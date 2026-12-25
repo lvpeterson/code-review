@@ -601,7 +601,7 @@ project-level findings (dependencies, end of life, and most code rules) are list
 | A02 Security Misconfiguration | 9 | 7 | 11 | 3 |
 | A03 Software Supply Chain Failures | 7 | 7 | 7 | 7 |
 | A04 Cryptographic Failures | 7 | 7 | 7 | 8 |
-| A05 Injection | 11 | 11 | 11 | 13 |
+| A05 Injection | 11 | 11 | 11 | 14 |
 | A06 Insecure Design | 7 | 6 | 7 | 7 |
 | A07 Authentication Failures | 10 | 9 | 9 | 11 |
 | A08 Software or Data Integrity Failures | 7 | 7 | 7 | 9 |

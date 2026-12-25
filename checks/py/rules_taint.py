@@ -547,6 +547,7 @@ def lambda_findings(project: PyProject) -> list:
 
 def _lambda_scan(project: PyProject) -> list:
     from checks.py import lambda_util as A
+    from checks.py.lambda_response import response_findings
     mods = [m for m in project.iter_modules(include_tests=True)
             if m.pf.tree is not None and A.is_lambda_source(m.pf.text)]
     if not mods:
@@ -554,9 +555,11 @@ def _lambda_scan(project: PyProject) -> list:
     cache = get_summaries(project)
     recs: dict = {}
     neutral: dict = {}
+    every: list = []
     for mod in mods:
         handlers = [Symbol(mod.name, q, k, n) for q, k, n in _defs(mod.pf.tree)
                     if k in ("function", "method") and A.is_handler(n)]
+        every += handlers
         for h in handlers:
             self_taint = cache.self_taint(h) if h.kind == "method" else {}
             for entry in entries_for_lambda(project, mod.name, h):
@@ -575,4 +578,4 @@ def _lambda_scan(project: PyProject) -> list:
         f = _lambda_finding(key, rec)
         if f is not None:
             out.append(f)
-    return out + _finish(neutral)
+    return out + _finish(neutral) + response_findings(project, every)

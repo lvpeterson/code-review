@@ -716,6 +716,7 @@ class _Solver:
         self.ret_stack: list = []
         self.nested_ret: dict = {}
         self.collecting = False
+        self.probe: Optional[dict] = None  # id(expression) -> its taint, filled when a caller asks
         self.hit_map: dict = {}
         self.ret_strs: list = []
         self.unresolved_nodes: set = set()
@@ -1006,9 +1007,11 @@ class _Solver:
         if node is None:
             return NO_TAINT
         m = getattr(self, "_ev_" + type(node).__name__, None)
-        if m is not None:
-            return m(node)
-        return self._union(c for c in ast.iter_child_nodes(node) if isinstance(c, ast.expr))
+        out = (m(node) if m is not None
+               else self._union(c for c in ast.iter_child_nodes(node) if isinstance(c, ast.expr)))
+        if self.probe is not None and self.collecting:
+            self.probe[id(node)] = self.probe.get(id(node), NO_TAINT) | out
+        return out
 
     def _union(self, nodes) -> frozenset:
         out: set = set()
@@ -1977,8 +1980,10 @@ class _Solver:
 def analyze_function(project: PyProject, sym: Symbol, seeds: dict,
                      summary_of: Callable[[Symbol], "Optional[object]"],
                      self_taint: Optional[dict] = None,
-                     request_params: frozenset = frozenset()) -> FunctionResult:
-    return _Solver(project, sym, seeds, summary_of, self_taint, request_params).solve()
+                     request_params: frozenset = frozenset(), probe: Optional[dict] = None) -> FunctionResult:
+    solver = _Solver(project, sym, seeds, summary_of, self_taint, request_params)
+    solver.probe = probe
+    return solver.solve()
 
 
 def call_targets(project: PyProject, sym: Symbol) -> list:

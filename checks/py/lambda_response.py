@@ -1,0 +1,936 @@
+"""Event data in the response a Lambda handler returns to API Gateway, an ALB or a function URL.
+
+The proxy response is a dict: `body` sent with an HTML Content-Type is XSS (PY-XSS-003), and event
+data in a `Location` header is an open redirect (REDIRECT-001). This module follows the *shape* of
+what a handler returns -- dict literals, `dict(...)`, stores, `update`, unpacking, and helpers in
+any project module whose value is returned (or that are handed the dict) -- one state per path, so
+a type set on one branch is not read as set on another. It runs no taint analysis of its own: what
+each value expression carries comes from the taint solver (`analyze_function(..., probe=...)`).
+
+Sure needs a proven HTML type (body) or a certain `Location` key. Anything that cannot be read --
+a missing or non-constant type, an unknown dict merged in, too many paths -- is REVIEW. A constant
+JSON or plain-text type clears the body. Not followed: a response object of a library, a handler
+reached by dynamic dispatch, and a decorator that rewrites what the handler returns.
+"""
+from __future__ import annotations
+
+import ast
+from typing import Optional
+
+from checks.py import taint_tables as T
+from checks.py.aws_clients import service_of
+from checks.py.callgraph import find_method, resolve_call
+from checks.py.entry import entries_for_lambda, entry_self_taint
+from checks.py.project import PyProject, Symbol
+from checks.py.summaries import get_summaries
+from checks.py.taint import NO_TAINT, Label, SinkHit, _Solver, analyze_function, effective_labels
+
+_MAX_STATES = 24
+_MAX_DEPTH = 5
+_MAX_CALLS = 200
+_FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_RESPONSE_KEYS = ("statusCode", "body", "headers", "multiValueHeaders")
+_HEADER_KEYS = ("headers", "multiValueHeaders")
+# Calls that only read a dict handed to them; any other unresolved call may change it.
+_READERS = frozenset({"dumps", "str", "repr", "len", "print", "list", "sorted", "debug", "info", "warning", "warn",
+                      "error", "exception", "critical", "log", "isinstance"})
+_SAFE_TYPES = ("application/json", "text/plain", "text/csv", "application/pdf", "application/octet-stream")
+
+
+class _Ctx:
+    """One analysed function (or module): where its expressions are and what each one carries."""
+
+    def __init__(self, sym: Symbol, taints: Optional[dict], failed: bool = False):
+        self.sym = sym
+        self.taints = taints if taints is not None else {}
+        self.failed = failed
+
+    def taint(self, node) -> frozenset:
+        if self.failed:
+            return frozenset({Label("unknown", f"{self.sym.qualname}:analysis-failed")})
+        return self.taints.get(id(node), NO_TAINT)
+
+
+class _Leaf:
+    """A value that is not a container. `node` produced it; `use` is the name that read it here
+    (it sees guards applied after the assignment); `parts` are earlier values it was built from."""
+
+    def __init__(self, node, ctx: _Ctx, use: Optional[tuple] = None, parts: tuple = ()):
+        self.node, self.ctx, self.use, self.parts = node, ctx, use, parts
+
+    def labels(self, kind: str) -> frozenset:
+        own = NO_TAINT
+        if self.node is not None:
+            own = effective_labels(self.ctx.taint(self.node), kind)
+        for p in self.parts:
+            own |= p.labels(kind)
+        if self.use is None:
+            return own
+        if self.node is not None and not own:
+            return NO_TAINT  # this path assigned a clean value, whatever the name holds elsewhere
+        return effective_labels(self.use[1].taint(self.use[0]), kind)
+
+    def site(self) -> tuple:
+        return self.use if self.use is not None else (self.node, self.ctx)
+
+    def sig(self) -> tuple:
+        return (id(self.node), id(self.use[0]) if self.use else 0, id(self.ctx), tuple(p.sig() for p in self.parts))
+
+
+class _Dict:
+    def __init__(self, fields=None, extra=(), opened=False, shadow=frozenset()):
+        self.fields: dict = dict(fields or {})   # constant key -> ref
+        self.extra: tuple = tuple(extra)         # refs that may sit under any key
+        self.opened = opened                     # other keys may exist
+        self.shadow: frozenset = shadow          # keys an unknown merge may have replaced
+
+    def copy(self) -> "_Dict":
+        return _Dict(self.fields, self.extra, self.opened, self.shadow)
+
+    def set(self, key: str, ref: int) -> None:
+        self.fields[key] = ref
+        self.shadow = self.shadow - {key}
+
+    def open_with(self, ref: Optional[int]) -> None:
+        self.opened = True
+        self.shadow = frozenset(self.fields)
+        if ref is not None and ref not in self.extra:
+            self.extra = self.extra + (ref,)
+
+    def merge(self, other: "_Dict") -> None:
+        if other.opened:
+            self.opened = True
+            self.shadow = self.shadow | (frozenset(self.fields) - frozenset(other.fields))
+            self.extra = self.extra + tuple(r for r in other.extra if r not in self.extra)
+        for k, r in other.fields.items():
+            self.fields[k] = r
+            self.shadow = (self.shadow | {k}) if k in other.shadow else (self.shadow - {k})
+
+
+class _Seq:
+    """A list, a tuple, or (`choice`) one of several values after paths were joined."""
+
+    def __init__(self, items=(), choice: bool = False):
+        self.items: tuple = tuple(items)
+        self.choice = choice
+
+
+class _State:
+    def __init__(self, env=None, heap=None, imprecise: bool = False):
+        self.env: dict = dict(env or {})
+        self.heap: dict = dict(heap or {})  # ref -> object; objects are replaced, never changed
+        self.imprecise = imprecise
+
+    def fork(self) -> "_State":
+        return _State(self.env, self.heap, self.imprecise)
+
+    def sig(self) -> tuple:
+        seen: set = set()
+
+        def of(ref):
+            obj = self.heap.get(ref)
+            if isinstance(obj, _Leaf):
+                return obj.sig()
+            if ref in seen or obj is None:
+                return (ref,)
+            seen.add(ref)
+            if isinstance(obj, _Dict):
+                out = (tuple((k, of(r)) for k, r in sorted(obj.fields.items())), tuple(of(r) for r in obj.extra),
+                       obj.opened, tuple(sorted(obj.shadow)))
+            else:
+                out = tuple(of(r) for r in obj.items)
+            seen.discard(ref)
+            return out
+
+        return tuple((n, of(r)) for n, r in sorted(self.env.items()))
+
+
+class _Frame:
+    def __init__(self, ctx: _Ctx, fn, relevant: frozenset, depth: int, local_defs: dict):
+        self.ctx, self.fn, self.relevant, self.depth = ctx, fn, relevant, depth
+        self.returns: list = []  # (state, ref or None)
+        self.local_defs = local_defs
+
+
+def _structural(expr) -> set:
+    """Names whose container shape the value of `expr` may carry."""
+    out: set = set()
+    stack = [expr]
+    while stack:
+        e = stack.pop()
+        if isinstance(e, ast.Name):
+            out.add(e.id)
+        elif isinstance(e, ast.Dict):
+            stack += e.values
+        elif isinstance(e, (ast.List, ast.Tuple)):
+            stack += e.elts
+        elif isinstance(e, ast.IfExp):
+            stack += [e.body, e.orelse]
+        elif isinstance(e, ast.BoolOp):
+            stack += e.values
+        elif isinstance(e, ast.BinOp):
+            stack += [e.left, e.right]
+        elif isinstance(e, (ast.Subscript, ast.Attribute, ast.Starred, ast.Await, ast.NamedExpr)):
+            stack.append(e.value)
+        elif isinstance(e, ast.Call):
+            stack += list(e.args) + [k.value for k in e.keywords]
+            if isinstance(e.func, ast.Attribute):
+                stack.append(e.func.value)
+    return out
+
+
+def _root(node) -> Optional[str]:
+    while isinstance(node, (ast.Subscript, ast.Attribute, ast.Call)):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _relevant(fn) -> frozenset:
+    """Names that can reach a dict the caller sees; other assignments are not tracked. That is
+    what a return carries, key names, the parameters (the caller's objects) and every name the
+    function does not bind itself (a module's dict)."""
+    args = {a.arg for a in ast.walk(fn.args) if isinstance(a, ast.arg)}
+    bound = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    names: set = set(args)
+    names |= {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id not in bound}
+    flows: list = []  # (target root, value)
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Dict):
+            names |= {k.id for k in n.keys if isinstance(k, ast.Name)}
+        elif isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Name):
+            names.add(n.slice.id)
+        if isinstance(n, ast.Return) and n.value is not None:
+            names |= _structural(n.value)
+        elif isinstance(n, ast.Assign):
+            flows += [(_root(t), n.value) for t in n.targets]
+        elif isinstance(n, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and n.value is not None:
+            flows.append((_root(n.target), n.value))
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+            flows += [(_root(n.func.value), a) for a in list(n.args) + [k.value for k in n.keywords]]
+    while True:
+        before = len(names)
+        for target, value in flows:
+            if target in names:
+                names |= _structural(value)
+            elif target and isinstance(value, (ast.Name, ast.Subscript, ast.Attribute)) and _root(value) in names:
+                names.add(target)  # an alias: a store through it changes the returned dict
+        if len(names) == before:
+            return frozenset(names)
+
+
+class _Walker:
+    def __init__(self, project: PyProject):
+        self.project = project
+        self.next_ref = 0
+        self.calls = 0
+        self.ctxs: dict = {}
+        self.modules: dict = {}
+        self.found: dict = {}  # (rule, file, line) -> [review, source, node, kind, sink]
+
+    # -- objects ----------------------------------------------------------
+
+    def new(self, state: _State, obj) -> int:
+        self.next_ref += 1
+        state.heap[self.next_ref] = obj
+        return self.next_ref
+
+    def leaf(self, state: _State, frame: _Frame, node) -> int:
+        return self.new(state, _Leaf(node, frame.ctx))
+
+    def as_dict(self, state: _State, ref: int) -> Optional[_Dict]:
+        """A private, writable copy of the dict at `ref` (an unknown value becomes an open dict)."""
+        obj = state.heap.get(ref)
+        if isinstance(obj, _Dict):
+            out = obj.copy()
+        elif isinstance(obj, _Leaf):
+            out = _Dict(opened=True, extra=(self.new(state, obj),))
+        else:
+            return None
+        state.heap[ref] = out
+        return out
+
+    # -- analysis ---------------------------------------------------------
+
+    def context(self, sym: Symbol, seeds: dict, self_taint: Optional[dict] = None,
+                request_params: frozenset = frozenset()) -> _Ctx:
+        key = (id(sym.node), frozenset(seeds.items()))
+        ctx = self.ctxs.get(key)
+        if ctx is None:
+            cache = get_summaries(self.project)
+            probe: dict = {}
+            try:
+                if self_taint is None:
+                    self_taint = cache.self_taint(sym) if sym.kind == "method" else {}
+                analyze_function(self.project, sym, seeds, cache.summary, self_taint, request_params, probe=probe)
+                ctx = _Ctx(sym, probe)
+            except Exception:
+                cache.failed.append(sym)
+                ctx = _Ctx(sym, None, failed=True)
+            self.ctxs[key] = ctx
+        return ctx
+
+    def run_function(self, ctx: _Ctx, fn, state: _State, depth: int, outer: Optional[_Frame] = None) -> list:
+        """[(state, ref or None)] for every way `fn` returns, starting from `state`."""
+        local = {n.name: n for n in ast.walk(fn) if isinstance(n, _FUNCS) and n is not fn}
+        frame = _Frame(ctx, fn, _relevant(fn), depth, {**(outer.local_defs if outer else {}), **local})
+        for live in self.body(frame, fn.body, [state]):
+            frame.returns.append((live, None))
+        return frame.returns
+
+    def body(self, frame: _Frame, body: list, states: list) -> list:
+        for st in body:
+            if not states:
+                break
+            states = self.limit(self.stmt(frame, st, states))
+        return states
+
+    def limit(self, states: list) -> list:
+        if len(states) < 2:
+            return states
+        unique: dict = {}
+        for s in states:
+            unique.setdefault((s.sig(), s.imprecise), s)
+        states = list(unique.values())
+        return states if len(states) <= _MAX_STATES else [self.join(states)]
+
+    def join(self, states: list) -> _State:
+        """One state for many paths. Which value goes with which is lost, so it is imprecise."""
+        out = _State(imprecise=True)
+        for s in states:
+            for ref, obj in s.heap.items():
+                have = out.heap.get(ref)
+                if have is None:
+                    out.heap[ref] = obj
+                elif have is not obj and isinstance(have, _Dict) and isinstance(obj, _Dict):
+                    merged = have.copy()
+                    merged.opened = have.opened or obj.opened
+                    merged.shadow = have.shadow | obj.shadow
+                    merged.extra = have.extra + tuple(r for r in obj.extra if r not in have.extra)
+                    for k, r in obj.fields.items():
+                        old = merged.fields.get(k)
+                        merged.fields[k] = r if old is None or old == r else self.choice(out, (old, r))
+                    out.heap[ref] = merged
+        for name in {n for s in states for n in s.env}:
+            refs = tuple(dict.fromkeys(s.env[name] for s in states if name in s.env))
+            out.env[name] = refs[0] if len(refs) == 1 else self.choice(out, refs)
+        return out
+
+    def choice(self, state: _State, refs) -> int:
+        flat: list = []
+        for r in refs:
+            obj = state.heap.get(r)
+            flat += obj.items if isinstance(obj, _Seq) and obj.choice else [r]
+        return self.new(state, _Seq(dict.fromkeys(flat), choice=True))
+
+    # -- statements -------------------------------------------------------
+
+    def stmt(self, frame: _Frame, st, states: list) -> list:
+        if isinstance(st, ast.Return):
+            for s in states:
+                if st.value is None:
+                    frame.returns.append((s, None))
+                else:
+                    frame.returns += self.eval(frame, st.value, s)
+            return []
+        if isinstance(st, ast.Raise):
+            return []
+        if isinstance(st, (ast.Assign, ast.AnnAssign)):
+            if st.value is None:
+                return states
+            targets = st.targets if isinstance(st, ast.Assign) else [st.target]
+            if not isinstance(st.value, (ast.Call, ast.Await)) and not any(
+                    _root(t) in frame.relevant or isinstance(t, (ast.Tuple, ast.List)) for t in targets):
+                return states
+            out: list = []
+            for s in states:
+                for s2, ref in self.eval(frame, st.value, s):
+                    for t in targets:
+                        self.store(frame, s2, t, ref, st.value)
+                    out.append(s2)
+            return out
+        if isinstance(st, ast.AugAssign):
+            if _root(st.target) not in frame.relevant:
+                return states
+            out = []
+            for s in states:
+                for s2, ref in self.eval(frame, st.value, s):
+                    out.append(self.augment(frame, s2, st, ref))
+            return out
+        if isinstance(st, ast.Expr):
+            out = []
+            for s in states:
+                out += [s2 for s2, _ in self.eval(frame, st.value, s)]
+            return out
+        if isinstance(st, ast.Delete):
+            for s in states:
+                for t in st.targets:
+                    if isinstance(t, ast.Subscript):
+                        self.delete(frame, s, t)
+            return states
+        if isinstance(st, ast.If):
+            return (self.body(frame, st.body, [s.fork() for s in states])
+                    + self.body(frame, st.orelse, [s.fork() for s in states]))
+        if isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+            for _ in range(2):  # none, one and two passes of the loop
+                entry = [s.fork() for s in states]
+                if not isinstance(st, ast.While):
+                    for s in entry:
+                        self.store(frame, s, st.target, None, st.iter)
+                states = self.limit(states + self.body(frame, st.body, entry))
+            return self.body(frame, st.orelse, states)
+        if isinstance(st, (ast.With, ast.AsyncWith)):
+            for item in st.items:
+                if item.optional_vars is not None:
+                    for s in states:
+                        self.store(frame, s, item.optional_vars, None, item.context_expr)
+            return self.body(frame, st.body, states)
+        if isinstance(st, ast.Try) or type(st).__name__ == "TryStar":
+            mark = len(frame.returns)
+            seen = [s.fork() for s in states]
+            live = states
+            for inner in st.body:
+                live = self.limit(self.stmt(frame, inner, live)) if live else []
+                seen = self.limit(seen + [s.fork() for s in live])
+            out = self.body(frame, st.orelse, live)
+            for h in st.handlers:
+                out += self.body(frame, h.body, [s.fork() for s in seen])
+            if st.finalbody:
+                for s, _ in frame.returns[mark:]:
+                    for after in self.body(frame, st.finalbody, [s.fork()])[:1]:
+                        s.heap, s.env = after.heap, after.env
+                out = self.body(frame, st.finalbody, out)
+            return out
+        if isinstance(st, ast.Match):
+            out = [s.fork() for s in states]
+            for case in st.cases:
+                out += self.body(frame, case.body, [s.fork() for s in states])
+            return out
+        return states
+
+    def store(self, frame: _Frame, state: _State, target, ref: Optional[int], value) -> None:
+        if isinstance(target, ast.Name):
+            state.env[target.id] = ref if ref is not None else self.leaf(state, frame, value)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            obj = state.heap.get(ref) if ref is not None else None
+            elts = obj.items if isinstance(obj, _Seq) and not obj.choice and len(obj.items) == len(target.elts) else None
+            for i, t in enumerate(target.elts):
+                self.store(frame, state, t, elts[i] if elts else None, value)
+        elif isinstance(target, ast.Subscript):
+            box = self.lookup(frame, state, target.value)
+            d = self.as_dict(state, box) if box is not None else None
+            if d is None:
+                return
+            ref = ref if ref is not None else self.leaf(state, frame, value)
+            key = self.constant(frame, state, target.slice)
+            if key is None:
+                d.open_with(ref)
+            else:
+                d.set(key, ref)
+
+    def augment(self, frame: _Frame, state: _State, st: ast.AugAssign, ref: int) -> _State:
+        box = self.lookup(frame, state, st.target)
+        obj = state.heap.get(box) if box is not None else None
+        if isinstance(obj, _Dict) and isinstance(st.op, ast.BitOr):
+            d, other = self.as_dict(state, box), state.heap.get(ref)
+            if isinstance(other, _Dict):
+                d.merge(other)
+            else:
+                d.open_with(ref)
+            return state
+        old = (obj,) if isinstance(obj, _Leaf) else ()
+        self.store(frame, state, st.target,
+                   self.new(state, _Leaf(st.value, frame.ctx, parts=old)), st.value)
+        return state
+
+    def delete(self, frame: _Frame, state: _State, target: ast.Subscript) -> None:
+        box = self.lookup(frame, state, target.value)
+        key = self.constant(frame, state, target.slice)
+        if box is not None and key is not None and isinstance(state.heap.get(box), _Dict):
+            self.as_dict(state, box).fields.pop(key, None)
+
+    def lookup(self, frame: _Frame, state: _State, expr) -> Optional[int]:
+        """The object a store goes into: a name, or a key or `.get` chain below one."""
+        if isinstance(expr, ast.Name):
+            if expr.id not in state.env:
+                ref = self.module_value(state, frame.ctx.sym.module, expr.id)
+                state.env[expr.id] = ref if ref is not None else self.leaf(state, frame, expr)
+            return state.env[expr.id]
+        if isinstance(expr, ast.Subscript):
+            box = self.lookup(frame, state, expr.value)
+            key = self.constant(frame, state, expr.slice)
+            if box is None or key is None:
+                return None
+            obj = state.heap.get(box)
+            if isinstance(obj, _Dict) and key in obj.fields:
+                return obj.fields[key]
+            d = self.as_dict(state, box)
+            if d is None:
+                return None
+            child = self.new(state, _Dict(opened=d.opened))
+            d.fields[key] = child
+            return child
+        if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                and expr.func.attr in ("get", "setdefault")):
+            got = self.method(frame, expr, state)  # `r.setdefault('headers', {})['Location'] = v`
+            return got[0][1] if got else None
+        return None
+
+    # -- values -----------------------------------------------------------
+
+    def constant(self, frame: _Frame, state: _State, node) -> Optional[str]:
+        if isinstance(node, ast.Constant):
+            return node.value if isinstance(node.value, str) else None
+        if isinstance(node, ast.Name):
+            ref = state.env.get(node.id)
+            if ref is None:
+                ref = self.module_value(state, frame.ctx.sym.module, node.id)
+            obj = state.heap.get(ref)
+            if isinstance(obj, _Leaf) and isinstance(obj.node, ast.Constant) and isinstance(obj.node.value, str):
+                return obj.node.value
+        return None
+
+    def module_value(self, state: _State, module: str, name: str, depth: int = 0) -> Optional[int]:
+        """A module-level (or imported) constant, dict or list; None when it is not one."""
+        mod = self.project.module(module)
+        if mod is None or depth > 3:
+            return None
+        info = self.modules.get(mod.name)
+        if info is None:
+            values: dict = {}
+            for st in mod.pf.tree.body:
+                if isinstance(st, ast.Assign):
+                    for t in st.targets:
+                        if isinstance(t, ast.Name):
+                            values.setdefault(t.id, []).append(st.value)
+            changed: set = set()
+            for fn in (n for n in ast.walk(mod.pf.tree) if isinstance(n, _FUNCS)):
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.Subscript) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                        changed.add(_root(n))
+                    elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                          and n.func.attr in ("update", "setdefault", "pop", "clear")):
+                        changed.add(_root(n.func.value))
+                    elif isinstance(n, ast.Global):
+                        changed.update(n.names)
+            info = self.modules[mod.name] = (values, changed)
+        values, changed = info
+        bound = values.get(name)
+        if bound is None:
+            other = self.project.resolve(mod.name, name)
+            if other is not None and other.kind == "assign" and other.module != mod.name:
+                return self.module_value(state, other.module, other.qualname, depth + 1)
+            return None
+        if len(bound) != 1 or not isinstance(bound[0], (ast.Constant, ast.Dict, ast.List, ast.Call, ast.BinOp)):
+            return None
+        ctx = _Ctx(Symbol(mod.name, "<module>", "class", mod.pf.tree), {})
+        frame = _Frame(ctx, None, frozenset(), _MAX_DEPTH, {})
+        got = self.eval(frame, bound[0], state.fork())
+        if len(got) != 1:
+            return None
+        after, ref = got[0]
+        state.heap.update(after.heap)
+        if name in changed:
+            d = self.as_dict(state, ref)
+            if d is not None:
+                d.open_with(None)
+        return ref
+
+    def eval(self, frame: _Frame, expr, state: _State) -> list:
+        """[(state, ref)]: the value of `expr`, one entry per path through it."""
+        if isinstance(expr, ast.Name):
+            ref = state.env.get(expr.id)
+            if ref is None:
+                local = frame.fn is None or any(a.arg == expr.id for a in ast.walk(frame.fn.args)
+                                                if isinstance(a, ast.arg))
+                ref = None if local else self.module_value(state, frame.ctx.sym.module, expr.id)
+                if ref is None:
+                    return [(state, self.leaf(state, frame, expr))]
+            obj = state.heap.get(ref)
+            if isinstance(obj, _Leaf) and not isinstance(obj.node, ast.Constant):
+                origin = None if isinstance(obj.node, ast.Name) and obj.use is None and obj.node is expr else obj
+                if origin is not None:
+                    ref = self.new(state, _Leaf(origin.node, origin.ctx, (expr, frame.ctx), origin.parts))
+            return [(state, ref)]
+        if isinstance(expr, ast.Dict):
+            out = [(state, _Dict())]
+            for k, v in zip(expr.keys, expr.values):
+                step: list = []
+                for s, d in out:
+                    for s2, ref in self.eval(frame, v, s):
+                        d2 = d.copy()
+                        key = None if k is None else self.constant(frame, s2, k)
+                        if k is None:
+                            other = s2.heap.get(ref)
+                            if isinstance(other, _Dict):
+                                d2.merge(other)
+                            else:
+                                d2.open_with(ref)
+                        elif key is None:
+                            d2.open_with(ref)
+                        else:
+                            d2.set(key, ref)
+                        step.append((s2, d2))
+                out = step[:_MAX_STATES]
+            return [(s, self.new(s, d)) for s, d in out]
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            refs = []
+            for e in expr.elts:
+                state, ref = self.eval(frame, e, state)[0]
+                refs.append(ref)
+            return [(state, self.new(state, _Seq(refs)))]
+        if isinstance(expr, ast.IfExp):
+            return self.eval(frame, expr.body, state.fork()) + self.eval(frame, expr.orelse, state.fork())
+        if isinstance(expr, ast.BoolOp):
+            return [r for v in expr.values for r in self.eval(frame, v, state.fork())]
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            out = []
+            for s, left in self.eval(frame, expr.left, state):
+                for s2, right in self.eval(frame, expr.right, s):
+                    a, b = s2.heap.get(left), s2.heap.get(right)
+                    if isinstance(a, _Dict) or isinstance(b, _Dict):
+                        d = a.copy() if isinstance(a, _Dict) else _Dict(opened=True, extra=(left,))
+                        if isinstance(b, _Dict):
+                            d.merge(b)
+                        else:
+                            d.open_with(right)
+                        out.append((s2, self.new(s2, d)))
+                    else:
+                        out.append((s2, self.leaf(s2, frame, expr)))
+            return out
+        if isinstance(expr, ast.Await):
+            return self.eval(frame, expr.value, state)
+        if isinstance(expr, ast.NamedExpr):
+            out = self.eval(frame, expr.value, state)
+            for s, ref in out:
+                self.store(frame, s, expr.target, ref, expr.value)
+            return out
+        if isinstance(expr, ast.Subscript):
+            out = []
+            for s, box in self.eval(frame, expr.value, state):
+                obj = s.heap.get(box)
+                key = self.constant(frame, s, expr.slice)
+                if isinstance(obj, _Dict) and key in obj.fields and key not in obj.shadow:
+                    out.append((s, obj.fields[key]))
+                else:
+                    out.append((s, self.leaf(s, frame, expr)))
+            return out
+        if isinstance(expr, ast.Call):
+            return self.call(frame, expr, state)
+        return [(state, self.leaf(state, frame, expr))]
+
+    # -- calls ------------------------------------------------------------
+
+    def arguments(self, frame: _Frame, call: ast.Call, state: _State) -> tuple:
+        """(state, [(None | keyword | "**" | "*", ref)])"""
+        out: list = []
+        for a in call.args:
+            state, ref = self.eval(frame, a.value if isinstance(a, ast.Starred) else a, state)[0]
+            out.append(("*" if isinstance(a, ast.Starred) else None, ref))
+        for k in call.keywords:
+            state, ref = self.eval(frame, k.value, state)[0]
+            out.append((k.arg or "**", ref))
+        return state, out
+
+    def call(self, frame: _Frame, call: ast.Call, state: _State) -> list:
+        func = call.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if name in ("run", "run_until_complete") and len(call.args) == 1 and isinstance(call.args[0], ast.Call):
+            return self.call(frame, call.args[0], state)  # asyncio.run(main(event))
+        if isinstance(func, ast.Name) and name == "dict":
+            state, args = self.arguments(frame, call, state)
+            d = _Dict()
+            for key, ref in args:
+                if key not in (None, "*", "**"):
+                    d.set(key, ref)
+                elif isinstance(state.heap.get(ref), _Dict):
+                    d.merge(state.heap[ref])
+                else:
+                    d.open_with(ref)
+            return [(state, self.new(state, d))]
+        if isinstance(func, ast.Attribute):
+            done = self.method(frame, call, state)
+            if done is not None:
+                return done
+        if name in ("copy", "deepcopy") and len(call.args) == 1:
+            out = self.eval(frame, call.args[0], state)
+            return [(s, self.new(s, s.heap[r].copy()) if isinstance(s.heap.get(r), _Dict) else r) for s, r in out]
+        target = self.target(frame, call)
+        state, args = self.arguments(frame, call, state)
+        if target is not None:
+            got = self.inline(frame, call, target, state, args)
+            if got is not None:
+                return got
+        if name not in _READERS:
+            others = [r for _, r in args if not isinstance(state.heap.get(r), _Dict)]
+            for _, ref in args:
+                if isinstance(state.heap.get(ref), _Dict):
+                    d = self.as_dict(state, ref)
+                    for other in others or [None]:
+                        d.open_with(other)  # it may have written any other argument under any key
+        return [(state, self.leaf(state, frame, call))]
+
+    def method(self, frame: _Frame, call: ast.Call, state: _State) -> Optional[list]:
+        """`d.get/copy/update/setdefault/pop` and `l.append` on a tracked container, else None."""
+        func = call.func
+        if func.attr not in ("get", "copy", "update", "setdefault", "pop", "append") or _root(func.value) is None:
+            return None
+        if _root(func.value) not in frame.relevant:
+            return None
+        box = self.lookup(frame, state, func.value)
+        obj = state.heap.get(box) if box is not None else None
+        if func.attr == "append" and isinstance(obj, _Seq):
+            state, args = self.arguments(frame, call, state)
+            state.heap[box] = _Seq(obj.items + tuple(r for _, r in args), obj.choice)
+            return [(state, self.leaf(state, frame, call))]
+        if not isinstance(obj, _Dict):
+            return None
+        key = self.constant(frame, state, call.args[0]) if call.args else None
+        if func.attr == "copy":
+            return [(state, self.new(state, obj.copy()))]
+        if func.attr == "get":
+            if key in obj.fields and key not in obj.shadow:
+                return [(state, obj.fields[key])]
+            return None
+        state, args = self.arguments(frame, call, state)
+        d = self.as_dict(state, box)
+        if func.attr == "update":
+            for k, ref in args:
+                if k not in (None, "*", "**"):
+                    d.set(k, ref)
+                elif isinstance(state.heap.get(ref), _Dict):
+                    d.merge(state.heap[ref])
+                else:
+                    d.open_with(ref)
+        elif func.attr == "setdefault" and key is not None:
+            if key not in d.fields:
+                d.set(key, args[1][1] if len(args) > 1 else self.leaf(state, frame, call))
+            return [(state, d.fields[key])]
+        elif func.attr == "pop" and key is not None:
+            ref = d.fields.pop(key, None)
+            if ref is not None:
+                return [(state, ref)]
+        return [(state, self.leaf(state, frame, call))]
+
+    def target(self, frame: _Frame, call: ast.Call):
+        """(function node, symbol or None for a local def) of a project call, else None."""
+        func = call.func
+        if isinstance(func, ast.Name) and func.id in frame.local_defs:
+            return frame.local_defs[func.id], None
+        sym = resolve_call(self.project, frame.ctx.sym, call)
+        if sym is None and isinstance(func, ast.Attribute):
+            solver = _Solver(self.project, frame.ctx.sym, {}, lambda s: None, None, frozenset())
+            found = solver._instance_methods(func)
+            sym = found[0] if len(found) == 1 else None
+        if sym is not None and sym.kind == "class":
+            return None
+        if sym is None or not isinstance(sym.node, _FUNCS):
+            return None
+        return sym.node, sym
+
+    def inline(self, frame: _Frame, call: ast.Call, target: tuple, state: _State, args: list) -> Optional[list]:
+        fn, sym = target
+        self.calls += 1
+        if frame.depth >= _MAX_DEPTH or self.calls > _MAX_CALLS:
+            return None
+        a = fn.args
+        params = [p.arg for p in a.posonlyargs + a.args]
+        if sym is not None and sym.kind == "method" and params and isinstance(call.func, ast.Attribute):
+            params = params[1:]
+        bound: dict = {}
+        positional = [ref for k, ref in args if k is None]
+        for name, ref in zip(params, positional):
+            bound[name] = ref
+        names = params + [p.arg for p in a.kwonlyargs]
+        for key, ref in args:
+            if key in ("*", "**"):
+                for name in names:
+                    bound.setdefault(name, ref)
+            elif key is not None and key in names:
+                bound[key] = ref
+        if a.vararg:
+            bound[a.vararg.arg] = self.new(state, _Seq(positional[len(params):]))
+        if a.kwarg:
+            rest = _Dict({k: r for k, r in args if k not in (None, "*", "**") and k not in names})
+            bound[a.kwarg.arg] = self.new(state, rest)
+        pos = a.posonlyargs + a.args
+        defaults = dict(zip([p.arg for p in pos[len(pos) - len(a.defaults):]], a.defaults))
+        defaults.update({p.arg: d for p, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
+        for name, node in defaults.items():
+            if name not in bound:
+                got = self.constant(frame, state, node)
+                if got is not None or isinstance(node, ast.Constant):
+                    bound[name] = self.new(state, _Leaf(node, _Ctx(frame.ctx.sym, {})))
+        if sym is None:  # a nested def reads the names around it
+            ctx, env = frame.ctx, dict(state.env)
+        else:
+            seeds = {n: t for n, t in ((n, self.taint_of(state, r)) for n, r in bound.items()) if t}
+            ctx, env = self.context(sym, seeds), {}
+        inner = _State({**env, **bound}, state.heap, state.imprecise)
+        out: list = []
+        for s, ref in self.run_function(ctx, fn, inner, frame.depth + 1, frame if sym is None else None):
+            back = _State(state.env, s.heap, s.imprecise)
+            out.append((back, ref if ref is not None else self.leaf(back, frame, call)))
+        if len(out) > _MAX_STATES:
+            joined = self.join([_State({**s.env, "<r>": r}, s.heap) for s, r in out])
+            ref = joined.env.pop("<r>")
+            out = [(joined, ref)]
+        return out or [(state, self.leaf(state, frame, call))]
+
+    def taint_of(self, state: _State, ref: int) -> frozenset:
+        out: set = set()
+        for leaf in self.leaves(state, ref):
+            out |= leaf.ctx.taint(leaf.node) if leaf.use is None else leaf.use[1].taint(leaf.use[0])
+            for p in leaf.parts:
+                out |= p.ctx.taint(p.node)
+        return frozenset(out)
+
+    def leaves(self, state: _State, ref: int) -> list:
+        out: list = []
+        stack, seen = [ref], set()
+        while stack:
+            r = stack.pop()
+            if r in seen:
+                continue
+            seen.add(r)
+            obj = state.heap.get(r)
+            if isinstance(obj, _Leaf):
+                out.append(obj)
+            elif isinstance(obj, _Dict):
+                stack += list(obj.fields.values()) + list(obj.extra)
+            elif isinstance(obj, _Seq):
+                stack += list(obj.items)
+        return out
+
+    # -- verdicts ---------------------------------------------------------
+
+    def judge(self, state: _State, ref: int, depth: int = 0) -> None:
+        obj = state.heap.get(ref)
+        if isinstance(obj, _Seq) and obj.choice and depth < 3:
+            for r in obj.items:
+                self.judge(state, r, depth + 1)
+            return
+        if not isinstance(obj, _Dict) or not any(k in obj.fields for k in _RESPONSE_KEYS):
+            return
+        types: list = []
+        places: list = []  # (ref, certain): values sent as Location
+        unread: list = []  # refs that may be sent as any header
+        sure_type = not obj.opened or all(k in obj.fields and k not in obj.shadow for k in _HEADER_KEYS[:1])
+        for field in _HEADER_KEYS:
+            if field not in obj.fields:
+                continue
+            for headers, choice in self.alternatives(state, obj.fields[field]):
+                if isinstance(headers, _Dict):
+                    for key, r in headers.fields.items():
+                        certain = key not in headers.shadow and field not in obj.shadow and not choice
+                        if key.lower() == "content-type":
+                            values = self.values(state, r)
+                            types += [self.content_type(state, v) if certain else None for v in values]
+                        elif key.lower() == "location":
+                            places += [(v, certain) for v in self.values(state, r)]
+                    if headers.opened:
+                        unread += headers.extra
+                        if not any(k.lower() == "content-type" and k not in headers.shadow for k in headers.fields):
+                            types.append(None)
+                else:
+                    none = isinstance(headers, _Leaf) and isinstance(headers.node, ast.Constant)
+                    if not none:
+                        types.append(None)
+                        unread += [obj.fields[field]]
+        kinds = {self.kind_of(t) for t in types}
+        verdict = kinds.pop() if len(kinds) == 1 and sure_type else "unknown"
+        if "body" in obj.fields and verdict != "safe":
+            sure = verdict == "html" and "body" not in obj.shadow and not state.imprecise
+            for leaf in self.leaves(state, obj.fields["body"]):
+                self.report("PY-XSS-003", "html", leaf, leaf.labels("html"), sure, "the response body")
+        for r, certain in places:
+            for leaf in self.leaves(state, r):
+                signed = self.presigned(leaf)
+                if signed != "s3":
+                    self.report("REDIRECT-001", "redirect", leaf, leaf.labels("redirect"),
+                                certain and signed is None and not state.imprecise, "the Location header")
+        for r in unread + list(obj.extra):
+            for leaf in self.leaves(state, r):
+                self.report("REDIRECT-001", "redirect", leaf, leaf.labels("redirect"), False, "the response headers")
+        for r in obj.extra:
+            for leaf in self.leaves(state, r):
+                if verdict != "safe":
+                    self.report("PY-XSS-003", "html", leaf, leaf.labels("html"), False, "the response")
+
+    def alternatives(self, state: _State, ref: int) -> list:
+        """[(object, one of several)]"""
+        obj = state.heap.get(ref)
+        if isinstance(obj, _Seq) and obj.choice:
+            return [(state.heap.get(r), True) for r in obj.items]
+        return [(obj, False)]
+
+    def values(self, state: _State, ref: int) -> list:
+        """The refs of a header value: itself, or the items of a multi-value list."""
+        obj = state.heap.get(ref)
+        return [v for r in obj.items for v in self.values(state, r)] if isinstance(obj, _Seq) else [ref]
+
+    def content_type(self, state: _State, ref: int) -> Optional[str]:
+        obj = state.heap.get(ref)
+        if isinstance(obj, _Leaf) and isinstance(obj.node, ast.Constant) and isinstance(obj.node.value, str):
+            return obj.node.value
+        return None
+
+    @staticmethod
+    def kind_of(value: Optional[str]) -> str:
+        if value is None:
+            return "unknown"
+        base = value.split(";", 1)[0].strip().lower()
+        if "html" in base or "svg" in base:
+            return "html"
+        if base in _SAFE_TYPES or (base.startswith("application/") and base.endswith("+json")):
+            return "safe"
+        return "safe" if base.startswith("image/") else "unknown"
+
+    def presigned(self, leaf: _Leaf) -> Optional[str]:
+        """"s3" for a URL boto3's S3 client signed (the host is not the caller's), "other" for a
+        call of that name on an unproven receiver, else None."""
+        node = leaf.node
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "generate_presigned_url"):
+            return None
+        return "s3" if service_of(self.project, leaf.ctx.sym, node.func.value) == "s3" else "other"
+
+    def report(self, rule: str, kind: str, leaf: _Leaf, labels: frozenset, sure: bool, sink: str) -> None:
+        from checks.py.rules_taint import _classify, _rel
+        node, ctx = leaf.site()
+        if not labels or node is None:
+            return
+        got = _classify(SinkHit(T.SinkSpec(rule, kind, ("*",), review_only=not sure), node, ctx.sym.module,
+                                ctx.sym.qualname, labels, False))
+        if got is None:
+            return
+        rule, review, source = got
+        key = (rule, _rel(self.project, ctx.sym.module), node.lineno)
+        have = self.found.get(key)
+        if have is None or (have[0] and not review):
+            self.found[key] = [review, source, kind, sink]
+
+
+def response_findings(project: PyProject, handlers: list) -> list:
+    """PY-XSS-003 and REDIRECT-001 for the responses the Lambda `handlers` return."""
+    from checks.py.rules_taint import build_finding
+    walker = _Walker(project)
+    cache = get_summaries(project)
+    for handler in handlers:
+        try:
+            self_taint = cache.self_taint(handler) if handler.kind == "method" else {}
+            for entry in entries_for_lambda(project, handler.module, handler):
+                walker.calls = 0
+                ctx = walker.context(handler, entry.seeds, entry_self_taint(project, entry, handler) or self_taint,
+                                     entry.request_params)
+                for state, ref in walker.run_function(ctx, handler.node, _State(), 0):
+                    if ref is not None:
+                        walker.judge(state, ref)
+        except Exception:
+            cache.failed.append(handler)
+    out: list = []
+    for (rule, file, line), (review, source, kind, sink) in walker.found.items():
+        f = build_finding(rule, kind, source, review, sink, file, line, [])
+        if review and kind == "html":
+            f.severity = "low"
+        out.append(f)
+    return out
