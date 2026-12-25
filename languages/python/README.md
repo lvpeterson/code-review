@@ -47,6 +47,7 @@ project-level findings when nothing else does.
 If none of the three web frameworks is detected, `generic` is selected (see
 Engine). A dependency file anywhere in the tree that declares something (or
 cannot be read) is a Python signal too, so a manifest-only project is checked.
+Runtime files, Dockerfiles and Lambda templates are not a signal on their own.
 `detector.py` checks `requirements.txt`/`pyproject.toml`/`setup.py`/`Pipfile`
 text (or falls back to per-file source scan) for `"django"`/`"fastapi"`/
 `"flask"` substrings, or a `manage.py` file for Django specifically. More
@@ -344,14 +345,16 @@ unpacking, and project helpers and methods whose value is returned or that are
 handed the dict. A reply that cannot be followed (a library response object, a
 call that does not resolve, a handler under an unknown decorator) is listed in
 one scan note, and is REVIEW when event data went into the call. A library given
-the whole event (`app.resolve(event, context)`) is listed only. Not followed and
-not noted: a reply built by a comprehension or round-tripped through
-`json.loads`.
+the whole event (`app.resolve(event, context)`) is listed only.
 
-For Lambda these stay REVIEW or are not traced from `event`: outbound request
-URLs (LMB-005 is always REVIEW), log messages (PY-LOG-001 REVIEW) and calls to a
-web framework's redirect (REVIEW) are REVIEW; `Markup`/`mark_safe` and a web
-framework's response constructors are not traced.
+For Lambda some sinks are weaker than for a web route:
+
+- Outbound request URLs (LMB-005) are always REVIEW.
+- A built log message (f-string, `+`, `%`) is PY-LOG-001 REVIEW low.
+- **Event data used as a regular expression pattern** (`re.compile(event['q'])`)
+  is not reported. Search the handlers for `re.` calls on event values.
+- A web framework's response constructor, `Markup` or redirect returned from a
+  handler is REVIEW low, as a reply that is not followed.
 
 Configuration-style (no taint needed): LMB-007 whole event logged
 (headers/tokens into CloudWatch); LMB-008 `verify=False`; LMB-009 requests
@@ -371,9 +374,15 @@ in the file, and LMB-019 is high when an admin-level role meets a
 high-severity code finding or a public trigger.
 
 Not followed: attributes on arbitrary objects beyond `self`, code in Lambda
-layers outside the repo, values round-tripped through S3/DynamoDB. The Terraform side of the same
-function (runtime, env vars, function URL auth, invoke permissions) is
-checked by `infra/terraform` (TF-LMB-xxx).
+layers outside the repo, values round-tripped through S3/DynamoDB. These are
+missed with no note, so read such handlers by hand:
+
+- a reply built by a dict comprehension;
+- a reply round-tripped through `json.loads(json.dumps(..))`;
+- a handler bound as `handler = A().handle`, which is not seen as a handler.
+
+The Terraform side of the same function (runtime, env vars, function URL auth,
+invoke permissions) is checked by `infra/terraform` (TF-LMB-xxx).
 
 ## Configuration and API rules
 
@@ -558,6 +567,10 @@ Routes and frameworks
 - PY-ERR-001 gives REVIEW low for `detail=e.errors()`, a re-raised `HTTPException` detail or an upstream status code only.
 - PY-LOG-002 matches by name suffix (`password_changed`, `token_limit`, `has_password`); `session['user_agent']` in a login function is REVIEW; a reset token derived from the password reads as a password hash.
 - A constant key hashed in another function counts as constant; a token-named counter compared with an integer can be flagged; an option both in a `partial` and at its call is reported on both lines.
+- `pyproject.toml` ranges that pip-compile has already pinned in a requirements
+  file can still be reported: PY-SCA-005 when the file has no hashes, also
+  PY-SCA-002 when it is under `requirements/`, and advisories at the lowest
+  version of the range (REVIEW).
 - `169.254.169.254` is flagged as plain HTTP; an unanchored `(?:\s*;\s*[\w-]+=[^;]*)*` is reported as ReDoS.
 - A CAPTCHA gate under `if request.method == SOME_CONSTANT` or an unresolved captcha-named gate is reported.
 
@@ -567,52 +580,165 @@ Routes and frameworks
 - Very long call or attribute chains (about 500 links) may leave a function unanalyzed by taint, with a note.
 - A symlink loop can fail the configuration model on Python 3.12 and older, with a rule-failure note.
 
-## Dependencies (PY-SCA-001)
+## Dependencies (A03)
 
-Requirements and constraints files, `pyproject.toml`, `setup.py`, `setup.cfg`,
-`Pipfile` and the Pipfile, Poetry, uv and PDM locks are matched against a
-bundled, dated advisory table (`checks/py/data/py_advisories.json`). Locked and
-`==` versions are checked as written; a range with no lock is checked at the
-lowest version it allows (REVIEW). The scan note says what was not checked. The
-table is selected high-impact advisories only, so run `--sca` for full coverage.
+Dependencies are read from the files in the repository and compared with a
+bundled, dated table. Nothing is installed, imported or fetched. **No finding
+does not mean no vulnerable dependency**: the table is a selection of
+high-impact advisories and is never updated at scan time. Run `--sca` or another
+dependency scanner for full coverage.
 
-Five hygiene rules read the same files (`checks/py/rules_sca_hygiene.py`):
-PY-SCA-002 (no `==` pin and no covering lockfile), PY-SCA-003 (extra, plain
-HTTP or unverified package indexes), PY-SCA-004 (git refs and archive URLs
-whose content can change), PY-SCA-005 (an application with neither a lockfile
-nor `--hash` entries) and PY-SCA-006 (`setup.py` code that runs at install).
-For a library, 002 and 005 are REVIEW low. URLs are shown as scheme and host
-only, and the HTML report shows no source lines for these findings or for
-`setup.py`. Not judged: `[tool.uv.sources]` overrides (reported as unread),
-`uv.toml`, `pip.conf`, and calls made through `getattr` or `importlib`.
+### Files read
+
+- Requirements and constraints files: `.txt` or `.in` with a name segment that
+  starts with `requirements` or `constraints` (`dev-requirements.txt`,
+  `requirements.in`), files in a `requirements/` directory, and what they
+  include with `-r` and `-c`.
+- `pyproject.toml`, `setup.py`, `setup.cfg`, `Pipfile`.
+- Lockfiles: `Pipfile.lock`, `poetry.lock`, `uv.lock`, `pdm.lock`.
+- `pip.conf`, `pip.ini` and `uv.toml`, for package index settings only.
+
+What cannot be read is reported (PY-SCA-001, REVIEW low, "Dependencies not
+fully read"): for example a file over 2 MB or one that does not parse, a
+missing, remote or outside-the-root include, a value built from a variable, an
+archive or a local path that is not a project the scan reads, `pylock.toml`, and a conda `environment.yml|yaml` that
+lists dependencies. Files that are not read and not reported are in the limits.
+
+### Which version is checked
+
+- A locked version and an `==` pin are checked as written. An `==` pin is still
+  checked beside a lockfile that has a fixed version.
+- A range that the nearest lockfile (same directory or above) satisfies is
+  checked at the locked version.
+- Any other range is checked at the lowest version it allows (REVIEW). A
+  constraints file narrows a range only for the files that include it.
+- A requirement with no lower bound is not matched to any advisory. The note
+  counts it, and PY-SCA-002 lists it unless something pins it.
+- A requirement under an environment marker is checked (REVIEW).
+- A version that cannot be read lists every advisory of the package (REVIEW).
+- A git, URL or path dependency cannot be checked. If the package has rows, a
+  PY-SCA-001 names its advisories.
+
+Severity follows the advisory, one level lower for development or build use.
+Findings under `tests/`, `test/`, `examples/` or `fixtures/` are REVIEW low.
+
+### Rules
+
+| id | what |
+|---|---|
+| PY-SCA-001 | a version with an advisory in the table; also a dependency or file that could not be checked |
+| PY-SCA-002 | no `==` pin and no lockfile that covers it |
+| PY-SCA-003 | an extra, plain HTTP or unverified package index |
+| PY-SCA-004 | a git reference or archive URL whose content can change |
+| PY-SCA-005 | an application with neither a lockfile nor `--hash` entries |
+| PY-SCA-006 | `setup.py` code that runs commands or requests at install; REVIEW low for `cmdclass`, `exec`/`eval` of text not written there, or a `setup.py` that does not parse |
+| CONFIG-003 | a Python, Django, Flask or Werkzeug line past end of life (below) |
+
+For a library, 002 and 005 are REVIEW low.
+
+Descriptions show a URL as scheme and host only. The HTML report shows no source
+lines for PY-SCA and CONFIG-003 findings, but **it is not redacted**: snippets of
+other findings show source as written. In `setup.py`, a line with a URL holding
+`@` or `?` is hidden; a token in a URL path is not. Treat the report as
+sensitive.
+
+### The scan note
+
+One per scan. With a dependency file it gives the date of the advisory table and
+counts what was not checked: unread files, git, URL or path dependencies,
+requirements with no lower bound, ranges checked only at the lowest version,
+ranges checked only at a locked version that pip does not use, and dependencies
+with no row. With Python code and no dependency file it says so. It also names
+where the Python version is read from, and says when the end-of-life table is
+more than a year old. The advisory table has no age warning: read its date.
+
+### Adding an advisory or end-of-life row
+
+Advisory (`checks/py/data/py_advisories.json`): copy every field from the
+published record (`https://github.com/advisories/GHSA-...`, or the same record
+from GitHub's advisory API), never from memory. A withdrawn or unclear record is
+left out.
+
+    {"package": "...", "ghsa": "...", "cve": "... or null",
+     "url": "https://github.com/advisories/<ghsa>",
+     "affected": ">=2.0,<2.5||<1.9", "fixed": ["2.5", "1.9"],
+     "severity": "critical|high|moderate|low", "summary": "one line, own words"}
+
+In `tests/test_py_sca_data.py`, add one `CASES` entry per affected release line
+(a vulnerable and a patched version); a new package also goes in `PACKAGES`.
+Then update `as_of`.
+
+End of life (`checks/py/data/py_eol.json`): a row is
+`{"line": "3.12", "eol": "2028-10-31", "source": "https://..."}` or, for "older
+than this is unsupported", `{"below": "3.1", "source": "https://..."}`. The
+source is the project's own statement; a month with no day means its last day;
+for Django the date is the end of extended support. Update `as_of`, and the
+expected values in `tests/test_py_eol.py`.
 
 ## End of life (CONFIG-003)
 
-Python lines (from Dockerfiles, `runtime.txt`, `.python-version`, Pipfile,
-`requires-python` and the Lambda templates below) and Django, Flask and Werkzeug versions (the same locked,
-pinned or range-lowest versions as above) are compared with a bundled, dated
-table (`checks/py/data/py_eol.json`), one finding per file and release line.
-Pins, locks and runtime files are medium. A `requires-python` (also
-`python_requires`, Poetry `python`) is judged by the release lines it allows:
-with no supported one it is medium, with a supported and an unsupported one it
-is REVIEW low at the lowest line, and nothing when it has no lower bound. A
-dependency range checked at its lowest version, a runtime line that never
-existed and any runtime that cannot be judged are REVIEW low. A Docker base
-image that is only a build argument with no default is reported when the file
-otherwise shows Python.
+Python lines and Django, Flask and Werkzeug versions (chosen as above) are
+compared with the bundled table, one finding per file and release line.
 
-Lambda runtimes are read line by line from `Runtime:` / `runtime:` in files
-named `template.yaml|yml` and `serverless.yml|yaml`. A reference (`!Ref`,
-`${...}`) is REVIEW low when the same file mentions python. Terraform has its
-own rule.
+The Python version is read from Dockerfiles (the official `python` image, also
+from ECR Public and `mirror.gcr.io`, and the AWS Lambda Python image),
+`runtime.txt`, `.python-version`, `Pipfile` and `Pipfile.lock`,
+`requires-python` / `python_requires` / Poetry `python`, and `Runtime:` /
+`runtime:` lines in `template.yaml|yml` and `serverless.yml|yaml`. Lambda
+runtimes are judged by Python's end-of-life dates, not AWS's deprecation dates.
 
-Flask and Werkzeug follow the Pallets policy: only the newest feature release
-is supported. **FastAPI and Starlette have no rows**: neither project states
-which release lines are unsupported. Not read: CI matrices, `tox.ini`,
-`Runtime` settings in templates with other names or in JSON, and images that
-are not the official `python` image (Docker Hub and its ECR Public and
-`mirror.gcr.io` copies) or the AWS Lambda Python image (`pypy`, SAM build
-images).
+- Pins, locks and runtime files are medium.
+- A specifier such as `requires-python` is judged by the lines it allows: none
+  supported is medium, a mix is REVIEW low at the lowest line, and one with no
+  lower bound that allows a supported line is not reported.
+- A dependency range checked at its lowest version, a marker, or a runtime that
+  cannot be judged is REVIEW low. So is a template runtime reference in a file
+  that mentions python.
+
+Flask and Werkzeug follow the Pallets policy: only the newest feature release is
+supported. **FastAPI and Starlette have no rows**: neither project states which
+release lines are unsupported.
+
+## Limits of the dependency and end-of-life checks
+
+A clean result says nothing about the following.
+
+- **Advisories outside the table**, including every package with no row. Run
+  `--sca`.
+- **Indirect dependencies without a lockfile.** Commit a lockfile, or run a
+  scanner on the installed environment.
+- **Other places dependencies are listed**: `tox.ini`, cibuildwheel settings,
+  `noxfile.py`, `pixi.toml`, `pip install` in a Dockerfile or CI file, conda
+  files under other names, requirements files under other names (`reqs.txt`) that
+  nothing includes, and `requires=` in `setup()`. Move them into a file that is
+  read, or check them by hand.
+- **Skipped and linked directories** (`vendor`, `venv`, `dist`, `build`, `bin`,
+  `target`, `node_modules` and the like; a linked directory other than
+  `requirements/`). Scan them as their own target.
+- **A range beside a lockfile that pip ignores.** A `requirements.txt` range that
+  a Poetry, uv, PDM or Pipenv lock satisfies is checked only at the locked
+  version, though `pip install -r` can take a newer one. Pin it with `==`.
+- **Later versions in an unlocked range.** Only the lowest is checked: an
+  advisory that starts higher is not found. Lock or pin.
+- **No lower bound** (`django`, `flask<2`): no advisory is matched. Add a bound
+  or a lockfile.
+- **A float or date anywhere in `pyproject.toml` on Python 3.10** leaves the whole
+  file unread (it is reported). Run the scan on Python 3.11 or newer.
+- **A URL requirement with `@` in its path** can lose its package name: it is
+  reported as unread, without that package's advisories.
+- **Python versions set elsewhere**: templates under other names or in JSON, uv
+  and other non-official images (`pypy`, SAM build images), CI matrices, CDK.
+  Terraform is checked only by TF-LMB-001, which flags `python2.7` and
+  `python3.0` to `3.8` -- not later end-of-life lines. Check these by hand.
+- **A project with only runtime files** (a Dockerfile, `runtime.txt` or a
+  template, with no `.py` file or dependency file) is not detected as Python.
+- **FastAPI and Starlette end of life.** Check their versions by hand.
+- **The next Flask or Werkzeug feature release**: the floor (`below`) is raised
+  by hand in `py_eol.json` when 3.2 ships; until then 3.1 reads as supported.
+- **Install-time code** other than `setup.py` (build backends and hooks), and
+  calls made there through `getattr` or `importlib`.
+- **Index settings outside the repository** (environment variables, a user's
+  `pip.conf`).
 
 ## OWASP coverage by framework
 
@@ -663,8 +789,3 @@ there. API9 for Lambda rests on the end-of-life runtime rule (CONFIG-003) alone.
   the value is produced. Unparsed files get only the `REVIEW` pattern check.
 - Where a Django route shows `methods_unknown`, verify the view's HTTP-method
   handling yourself.
-- **End of life is judged for Python, Django, Flask and Werkzeug only** (see
-  End of life). Check FastAPI and Starlette versions by hand.
-- **Supply chain (OWASP A03) is partly covered** (see Dependencies). The
-  advisory table is selected and dated; run `--sca` or another dependency
-  scanner.
