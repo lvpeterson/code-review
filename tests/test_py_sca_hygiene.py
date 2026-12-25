@@ -1080,3 +1080,15 @@ def test_uv_keys_that_are_one_name_are_linear(tmp_path):
 def test_uv_git_source_with_a_harmless_key_is_judged(tmp_path, extra):
     source = f'{{ git = "{REPO}", branch = "main", {extra} }}'
     assert one(tmp_path, {"pyproject.toml": uv(source)}, "PY-SCA-004").severity == "medium"
+
+
+@pytest.mark.parametrize("files", [
+    {"requirements.txt": f"x @ https://{A}/\n{B}/x@host.example.com/r.git\n"},
+    {"setup.cfg": f"[options]\ninstall_requires =\n    x @ https://{A}/\n    {B}/x@host.example.com/r.git\n"},
+    {"requirements.txt": f"--extra-index-url https://{A}\n  middle {B}@host.example.com/s\n"},
+    {"requirements.txt": f"--trusted-host {A}\u2028{B}@host.example.com\n"},
+], ids=["path-rest", "cfg-path-rest", "later-word", "trusted-host"])
+def test_wrapped_url_shapes_from_the_probes(tmp_path, files):
+    got = scan(tmp_path, files)
+    assert got
+    assert not [f.description for f in got if A in f.title + f.description]

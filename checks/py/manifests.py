@@ -146,6 +146,7 @@ class Inventory:
     local_dirs: set = field(default_factory=set)      # (directory, directory of a project it installs by path)
     workspaces: list = field(default_factory=list)    # (directory, uv workspace member patterns, excluded ones)
     spaced: set = field(default_factory=set)   # (file, line) where what follows a URL on the line may be its rest
+    rests: set = field(default_factory=set)    # (file, line) that may be the rest of a URL on an earlier line
 
 
 def _read(path: Path) -> tuple[str | None, str]:
@@ -439,6 +440,8 @@ class _Scan:
                 continue
             try:
                 # a later word with "@" and no scheme may be the rest of a URL that had a space in its user info
+                if any(map(_is_rest, line.split())):
+                    self.inv.rests.add((f.rel, number))
                 if _holds_rest(line.split()):
                     self.inv.spaced.add((f.rel, number))
                 self.line(f, number, _strip_comment(line).strip())
@@ -609,6 +612,8 @@ def _add_requirement(inv: Inventory, rel: str, line: int, text: str, group: str,
     if "@" in text[len(kept):]:
         inv.spaced.add((rel, line))
     text = kept.strip()
+    if any(map(_is_rest, text[:MAX_LINE].split())):
+        inv.rests.add((rel, line))
     if not text:
         return
     got, why, local = _requirement(text) if len(text) <= MAX_LINE else (None, "line too long to read", "")
@@ -1951,6 +1956,7 @@ def _mark_cut_urls(inv: Inventory) -> None:
     wrapped = {(r.file, r.line) for r in inv.requirements
                if not r.name and r.url and not _SCHEMED.match(r.url)}
     wrapped |= {(u.file, u.line) for u in inv.unread if u.why == _NOT_A_REQUIREMENT}
+    wrapped |= inv.rests
     if not (wrapped or inv.spaced):
         return
 
@@ -1958,6 +1964,7 @@ def _mark_cut_urls(inv: Inventory) -> None:
         url = entry.url
         # nothing but a host, or cut right after a "/": the rest is on the line, or on one of the next two
         start = "://" in url and ("/" not in url.partition("://")[2] or url.endswith("/"))
+        start = start or (getattr(entry, "kind", "") == "trusted-host" and "/" not in url)     # a bare host
         if url and ((entry.file, entry.line) in inv.spaced or start and any(
                 (entry.file, entry.line + n) in wrapped for n in range(3))):
             return replace(entry, cut=True)
