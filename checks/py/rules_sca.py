@@ -1,0 +1,452 @@
+"""PY-SCA-001: Python dependencies against a bundled, dated advisory table, and the note that says what was checked.
+
+The inventory comes from ``manifests.read_inventory``; the table is ``data/py_advisories.json`` and is never updated at
+scan time. Every dependency that is not compared with its rows ends up in a finding or in a sentence of the note.
+Manifest text is not quoted: a version is shown only when it parses, and URLs and markers are never shown.
+
+Severity follows the advisory (critical and high are high, moderate is medium), one lower when every read of that
+version is a development or build one. A finding is REVIEW when the version that gets installed is not certain.
+"""
+from __future__ import annotations
+
+import json
+import posixpath
+from datetime import date
+from pathlib import Path
+
+from checks.py import manifests
+from checks.py.pep440 import Version, in_range, lowest_allowed, matches, parse_specifier, parse_version, pinned
+from checks.py.project import PyProject
+from checks.py.rulebase import py_finding
+from core.models import Finding
+
+ADVISORY_PATH = Path(__file__).parent / "data" / "py_advisories.json"
+MAX_BYTES = 8 * 1024 * 1024
+RULE = "PY-SCA-001"
+REVIEW = "REVIEW"
+_CACHE = "_py_sca"
+_SEVERITY = {"critical": "high", "high": "high", "moderate": "medium", "low": "low"}
+_RANK = {"low": 0, "medium": 1, "high": 2}
+_LEVELS = ("low", "medium", "high")
+_ALIASES = {"psycopg2-binary": "psycopg2"}                 # the same code under a second distribution name
+_DEV_GROUPS = {"dev", "build"}
+_TEST_DIRS = {"tests", "test", "examples", "fixtures"}
+_MAX_REASONS = 5
+# A scanned file can repeat one name any number of times, so what one read is compared with is bounded. Past either
+# bound a range is checked at its lowest version, which only adds checks.
+_MAX_CONSTRAINTS = 50                                      # distinct constraints of a name that may narrow a range
+_MAX_COVER = 200                                           # distinct locked versions of a name that may cover one
+
+_R_LOWEST = "checked at the lowest version the range allows"
+_R_MARKER = "it applies only under an environment marker"
+_R_LOCAL = "it has a local version label, so it may not be the published release"
+_R_CONSTRAINT = "it is pinned in a constraints file and nothing read requires it"
+_R_UNPARSED = "its version could not be read, so every advisory for the package is listed"
+_R_GIT = "it is installed from a git source, which may differ from the release of that version"
+_R_TESTS = "the file is under a test or example directory"
+
+
+# -- the table -----------------------------------------------------------------------------------------------------
+def _text(row: dict, key: str) -> bool:
+    return isinstance(row.get(key), str) and bool(row[key].strip())
+
+
+def _row_ok(row) -> bool:
+    if not isinstance(row, dict) or not all(_text(row, k) for k in ("package", "ghsa", "url", "affected", "summary")):
+        return False
+    fixed, cve = row.get("fixed"), row.get("cve")
+    return (row["url"].startswith("https://") and row.get("severity") in tuple(_SEVERITY)
+            and (cve is None or isinstance(cve, str))
+            and isinstance(fixed, list) and all(parse_version(v) is not None for v in fixed)
+            and all(parse_specifier(part) for part in row["affected"].split("||")))
+
+
+def load_advisories(path=None) -> tuple[dict | None, list[str]]:
+    """The table as {"as_of", "packages": {canonical name: [rows]}} and notes. None when it cannot be used at all."""
+    path = Path(path or ADVISORY_PATH)
+    try:
+        if path.stat().st_size > MAX_BYTES:
+            raise ValueError("file too large")
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or not isinstance(data.get("advisories"), list):
+            raise ValueError("not an advisory table")
+    except (OSError, ValueError, RecursionError) as ex:
+        return None, [f"Python advisory table could not be read ({type(ex).__name__}); no dependency was checked "
+                      "against advisories."]
+    notes: list[str] = []
+    as_of = data.get("as_of")
+    try:
+        date.fromisoformat(as_of)
+    except (TypeError, ValueError):
+        as_of = None
+        notes.append("Python advisory table has no valid as_of date.")
+    packages: dict[str, list[dict]] = {}
+    skipped = 0
+    for row in data["advisories"]:
+        if _row_ok(row):
+            packages.setdefault(manifests.canonical_name(row["package"]), []).append(row)
+        else:
+            skipped += 1
+    if skipped:
+        notes.append(f"{skipped} advisory rows were skipped because they could not be read.")
+    return {"as_of": as_of, "packages": packages}, notes
+
+
+# -- versions ------------------------------------------------------------------------------------------------------
+def _clauses(spec: str):
+    """(clauses, the pinned version), or (None, None) when the specifier cannot be trusted: unreadable, two
+    different pins, or nothing can satisfy it."""
+    clauses = parse_specifier(spec)
+    if clauses is None:
+        return None, None
+    pins = set()
+    for c in clauses:
+        if c.op == "===":
+            version = parse_version(c.version)
+            if version is None:
+                return None, None
+            pins.add(version)
+        elif c.op == "==" and not c.wildcard:
+            pins.add(c.version)
+    if len(pins) > 1:
+        return None, None
+    pin = pinned(clauses)
+    if pin is not None:
+        return (clauses, pin) if matches(clauses, pin) else (None, None)
+    low, excluded = lowest_allowed(clauses)
+    if low is not None and _empty(clauses, low, excluded):
+        return None, None
+    return clauses, None
+
+
+def _empty(clauses, low: Version, excluded: bool) -> bool:
+    """Whether no version at or above the lower bound ``low`` can satisfy every clause."""
+    for c in clauses:
+        if c.op == "<" and c.version <= low:
+            return True
+        if c.op == "<=" and (c.version < low or (c.version == low and excluded)):
+            return True
+        if (c.op == "~=" or (c.op == "==" and c.wildcard)) and c.version < low and not matches((c,), low):
+            return True
+    return False
+
+
+def _above(v: Version) -> Version:
+    return Version(v.epoch, v.release + (0, 0, 0, 1), v.pre, v.post, v.dev, ())
+
+
+def _hit(row: dict, version: Version) -> bool:
+    return bool(in_range(row["affected"], version))
+
+
+def _fix_after(row: dict, version: Version) -> Version | None:
+    """The first fixed version of the row above ``version``, on its release line when the row has one."""
+    later = [v for v in map(parse_version, row["fixed"]) if v > version]
+
+    def line(v: Version, n: int):
+        return v.epoch, (v.release + (0,) * n)[:n]
+
+    for n in (2, 1):
+        same = [v for v in later if line(v, n) == line(version, n)]
+        if same:
+            return min(same)
+    return min(later) if later else None
+
+
+def _update_to(rows: list, hits: list, version: Version) -> Version | None:
+    """The highest of the fixes that apply, raised until no row of the package covers it. None when there is none."""
+    fixes = [_fix_after(row, version) for row in hits]
+    if not fixes or None in fixes:
+        return None
+    target = max(fixes)
+    for _ in range(len(rows)):
+        higher = [_fix_after(row, target) for row in rows if _hit(row, target)]
+        if not higher:
+            return target
+        if None in higher:
+            return None
+        target = max(higher)
+    return None
+
+
+# -- the analysis --------------------------------------------------------------------------------------------------
+class _Analysis:
+    def __init__(self, project: PyProject):
+        self.inv = manifests.read_inventory(project)
+        self.table, self.notes = load_advisories()
+        self.packages = self.table["packages"] if self.table else {}
+        self.hits: dict = {}                     # (file, name, version or raw text) -> one finding being collected
+        self.uncheckable: dict = {}              # (file, name) -> line, for packages that have rows
+        self.not_checkable: set = set()          # names with a git, URL or path entry
+        self.unbounded: set = set()              # names with rows and a read with no lower bound
+        self.lowest: set = set()                 # (file, name) checked only at the lowest version
+        self.compared: set = set()               # names whose version was compared with their rows
+        self.names = {e.name for e in (*self.inv.requirements, *self.inv.locked) if e.name}
+        self.memo: dict = {}
+
+    def rows(self, name: str) -> list:
+        own = self.packages.get(name, [])
+        return own + self.packages.get(_ALIASES[name], []) if name in _ALIASES else own
+
+    def matching(self, name: str, version: Version) -> list:
+        got = self.memo.get((name, version))
+        if got is None:
+            got = self.memo[name, version] = [r for r in self.rows(name) if _hit(r, version)]
+        return got
+
+    def record(self, entry, version: Version | None, hits: list, reasons: list, raw: str = "") -> None:
+        if not hits:
+            return
+        got = self.hits.setdefault((entry.file, entry.name, raw if version is None else version), {
+            "line": entry.line, "version": version, "rows": {}, "reasons": [], "certain": False, "dev": True})
+        got["rows"].update((id(row), row) for row in hits)
+        got["certain"] = got["certain"] or not reasons
+        got["dev"] = got["dev"] and entry.group in _DEV_GROUPS
+        got["reasons"] += [r for r in reasons if r not in got["reasons"]]
+
+    def check(self, entry, version: Version | None, reasons: list, raw: str = "") -> None:
+        """Compare one version of one entry with the rows of its package."""
+        rows = self.rows(entry.name)
+        if not rows:
+            return
+        self.compared.add(entry.name)
+        if version is None:
+            self.record(entry, None, rows, reasons + [_R_UNPARSED], raw)
+            return
+        if version.local:
+            reasons = reasons + [_R_LOCAL]
+        self.record(entry, version, self.matching(entry.name, version), reasons)
+
+    def cannot_check(self, entry) -> None:
+        self.not_checkable.add(entry.name)
+        if self.rows(entry.name):
+            self.uncheckable.setdefault((entry.file, entry.name), entry.line)
+
+    # -- locks and requirements ------------------------------------
+
+    def run(self) -> None:
+        if self.table is None:
+            return
+        lock_dirs = {posixpath.dirname(f) for f in self.inv.lockfiles}
+        covering: dict = {}                      # (directory, name) -> locked versions
+        for entry in self.inv.locked:
+            if entry.vcs or not entry.version:
+                version = parse_version(entry.version) if entry.version else None
+                if version is None or not self.matching(entry.name, version):
+                    self.cannot_check(entry)
+                else:
+                    self.check(entry, version, [_R_GIT])
+                continue                             # a git, URL or path entry never covers a range
+            version = parse_version(entry.version)
+            covering.setdefault((posixpath.dirname(entry.file), entry.name), set()).add(version)
+            self.check(entry, version, [], entry.version)
+        self.requirements(lock_dirs, covering)
+
+    def requirements(self, lock_dirs: set, covering: dict) -> None:
+        reqs = [r for r in self.inv.requirements if r.name]
+        constraints: dict = {}                   # name -> {(file, spec, marker): requirement}
+        requiring: set = set()                   # names that something other than a constraint requires
+        unmarked: set = set()                    # of those, without an environment marker
+        bounded = set()
+        for r in reqs:
+            if r.url or r.vcs:
+                continue
+            if r.group == "constraint":
+                constraints.setdefault(r.name, {}).setdefault((r.file, r.spec, r.marker), r)
+            else:
+                requiring.add(r.name)
+                if not r.marker:
+                    unmarked.add(r.name)
+            clauses, pin = _clauses(r.spec)
+            if pin is not None or (clauses and lowest_allowed(clauses)[0] is not None):
+                bounded.add((r.file, r.name))
+        locked = {e.name for e in self.inv.locked}
+        reach: dict = {}
+        for r in reqs:
+            if r.url or r.vcs:
+                self.cannot_check(r)
+                continue
+            # a [tool.poetry] table of settings for a dependency that [project] declares has no version of its own
+            if not r.spec and posixpath.basename(r.file).lower() == "pyproject.toml" and (r.file, r.name) in bounded:
+                continue
+            clauses, pin = _clauses(r.spec)
+            reasons = [_R_MARKER] if r.marker else []
+            if clauses is None:
+                self.check(r, None, reasons, r.spec)
+            elif pin is not None:
+                if r.group == "constraint" and r.name not in locked:
+                    if r.name not in requiring:
+                        reasons.append(_R_CONSTRAINT)
+                    elif r.name not in unmarked and not r.marker:
+                        reasons.append(_R_MARKER)
+                self.check(r, pin, reasons)
+            elif r.group == "constraint" and r.name in requiring:
+                continue                          # it narrows the requirement, which is checked below
+            elif not self.covered(r, clauses, lock_dirs, covering):
+                self.range(r, clauses, reasons, list(constraints.get(r.name, {}).values())[:_MAX_CONSTRAINTS], reach)
+
+    def covered(self, r, clauses, lock_dirs: set, covering: dict) -> bool:
+        """The nearest lock has the package, and every version it has satisfies the range."""
+        directory = posixpath.dirname(r.file)
+        while directory not in lock_dirs:
+            if not directory:
+                return False
+            directory = posixpath.dirname(directory)
+        got = covering.get((directory, r.name))
+        return bool(got) and len(got) <= _MAX_COVER and all(v is not None and matches(clauses, v) for v in got)
+
+    def includes(self, rel: str, reach: dict) -> set:
+        """The file and everything it includes with -r or -c."""
+        got = reach.get(rel)
+        if got is None:
+            got = reach[rel] = {rel}
+            todo = [rel]
+            while todo:
+                for target in self.inv.includes.get(todo.pop(), ()):
+                    if target not in got:
+                        got.add(target)
+                        todo.append(target)
+        return got
+
+    def range(self, r, clauses, reasons: list, constraints, reach: dict) -> None:
+        for c in constraints:
+            # Only a constraint that this file is shown to use narrows the range; any other may not apply.
+            if c.marker or c.file not in self.includes(r.file, reach):
+                continue
+            more, pin = _clauses(c.spec)
+            if more is None:
+                continue
+            if pin is not None and matches(clauses, pin):
+                return                            # the constraint's pin is what is installed, and is checked there
+            clauses = clauses + more
+        low, excluded = lowest_allowed(clauses)
+        if low is None:
+            self.unbounded.add(r.name)
+            return
+        if not self.rows(r.name):
+            return
+        self.lowest.add((r.file, r.name))
+        self.compared.add(r.name)
+        hits = self.matching(r.name, low)
+        if excluded and not hits:
+            hits = self.matching(r.name, _above(low))
+        self.record(r, low, hits, reasons + [_R_LOWEST])
+
+    # -- findings --------------------------------------------------
+
+    def findings(self) -> list[Finding]:
+        out = [self.vulnerable(file, name, got) for (file, name, _), got in self.hits.items()]
+        out += [self.not_compared(file, name, line) for (file, name), line in self.uncheckable.items()]
+        out += self.unread()
+        return out
+
+    def finding(self, severity: str, title: str, description: str, file: str, line: int, reasons: list) -> Finding:
+        confidence = REVIEW if reasons else None
+        if any(part.lower() in _TEST_DIRS for part in file.split("/")[:-1]):
+            severity, confidence = "low", REVIEW
+            reasons = reasons + [_R_TESTS]
+        if reasons:
+            description += f" Review: {'; '.join(reasons)}."
+        return py_finding(RULE, severity, title, description, file, line, confidence=confidence)
+
+    def vulnerable(self, file: str, name: str, got: dict) -> Finding:
+        version = got["version"]
+        rows = sorted(got["rows"].values(), key=lambda r: (-_RANK[_SEVERITY[r["severity"]]], r["ghsa"]))
+        shown = "(version not readable)" if version is None else str(version)
+        listed = []
+        for row in rows:
+            ids = f"{row['cve']} ({row['ghsa']})" if row.get("cve") else row["ghsa"]
+            fixed = f"fixed in {', '.join(row['fixed'])}" if row["fixed"] else "no fixed release"
+            listed.append(f"{ids}: {row['summary']} [{fixed}] {row['url']}")
+        description = f"{name} {shown} has known advisories. " + " ; ".join(listed) + "."
+        if version is not None:
+            target = _update_to(self.rows(name), rows, version)
+            description += (f" Update to {target} or later." if target is not None
+                            else " No single fixed release is listed for all of them.")
+        level = _RANK[_SEVERITY[rows[0]["severity"]]]
+        if got["dev"]:
+            level = max(level - 1, 0)
+            description += " Severity is one level lower: used only in development or build."
+        return self.finding(_LEVELS[level], f"Vulnerable dependency: {name} {shown}", description, file, got["line"],
+                            [] if got["certain"] else got["reasons"])
+
+    def not_compared(self, file: str, name: str, line: int) -> Finding:
+        listed = "; ".join(f"{r.get('cve') or r['ghsa']} {r['url']}" for r in self.rows(name))
+        description = (f"{name} comes from a git, URL or path source, so its version cannot be checked. There are "
+                       f"advisories for this package: {listed}.")
+        return self.finding("low", f"Dependency cannot be checked: {name}", description, file, line,
+                            ["confirm which version is installed"])
+
+    def unread_files(self) -> dict:
+        files: dict = {}
+        for u in self.inv.unread:
+            if not manifests.is_runtime_file(u.file):
+                files.setdefault(u.file, []).append(u)
+        return files
+
+    def unread(self) -> list[Finding]:
+        out = []
+        for file, entries in self.unread_files().items():
+            whys = list(dict.fromkeys(u.why for u in entries))
+            shown = "; ".join(whys[:_MAX_REASONS])
+            if len(whys) > _MAX_REASONS:
+                shown += f"; and {len(whys) - _MAX_REASONS} more"
+            description = (f"Dependencies in {file} could not be fully read ({shown}); they were not checked against "
+                           "advisories")
+            out.append(py_finding(RULE, "low", f"Dependencies not fully read: {file}", description, file,
+                                  min(u.line for u in entries), confidence=REVIEW))
+        return out
+
+
+def _analysis(project: PyProject) -> _Analysis:
+    got = project.__dict__.get(_CACHE)
+    if got is None:
+        got = _Analysis(project)
+        got.run()
+        project.__dict__[_CACHE] = got
+    return got
+
+
+def vulnerable_dependencies(project: PyProject) -> list[Finding]:
+    return _analysis(project).findings()
+
+
+def _count(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def sca_notes(project: PyProject) -> list[str]:
+    """The one dependency note of a scan."""
+    got = _analysis(project)
+    inv, table = got.inv, got.table
+    out = []
+    has_manifest = bool(inv.manifests or inv.lockfiles)
+    if not has_manifest and (project.modules or project.unparsed or got.unread_files()):
+        out.append("No Python dependency manifest was found, so dependency versions could not be checked. Run "
+                   "--sca, or add a requirements or lock file.")
+    if table is None:
+        return out + got.notes
+    if not has_manifest:
+        return out
+    parts = [f"Python dependency check: bundled advisory set dated {table['as_of'] or 'unknown'}, selected "
+             "high-impact advisories only, not updated at scan time. A clean result is not \"no vulnerable "
+             "dependencies\" -- run --sca for full coverage.", *got.notes]
+    if not table["packages"]:
+        parts.append("The bundled set has no advisories.")
+    if got.unread_files():
+        parts.append(_count(len(got.unread_files()), "dependency file", "dependency files")
+                     + " could not be fully read.")
+    if got.not_checkable:
+        parts.append(_count(len(got.not_checkable), "dependency", "dependencies")
+                     + " from a git, URL or path source could not be checked.")
+    if got.unbounded:
+        parts.append(_count(len(got.unbounded), "dependency has", "dependencies have")
+                     + " no lower version bound and could not be matched at one.")
+    if got.lowest:
+        parts.append(_count(len(got.lowest), "version range was", "version ranges were")
+                     + " checked only at the lowest version allowed.")
+    if not got.compared:
+        parts.append("No dependency was checked against any advisory.")
+    without = sum(not got.rows(name) for name in got.names)
+    parts.append(f"{without} of {len(got.names)} dependencies have no row in the bundled set.")
+    return [*out, " ".join(parts)]

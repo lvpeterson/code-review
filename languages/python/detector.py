@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from checks.py import manifests
+from checks.py.project import get_project
 from core.fsutil import any_file_exists, iter_files, read_text_safe
 
 _LANGUAGE_SIGNAL_FILES = ("requirements.txt", "pyproject.toml", "setup.py", "Pipfile")
@@ -11,7 +13,17 @@ _LANGUAGE_SIGNAL_FILES = ("requirements.txt", "pyproject.toml", "setup.py", "Pip
 def detect_language(target_path: Path) -> bool:
     if any_file_exists(target_path, *_LANGUAGE_SIGNAL_FILES):
         return True
-    return any(True for _ in iter_files(target_path, (".py",)))
+    return any(True for _ in iter_files(target_path, (".py",))) or _lists_dependencies(target_path)
+
+
+def _lists_dependencies(target_path: Path) -> bool:
+    """A dependency file anywhere that declares something, or that could not be read. An empty one, or a tool
+    configuration file of the same name, does not make a project Python."""
+    if not manifests.has_manifest(target_path):
+        return False
+    inv = manifests.read_inventory(get_project(target_path))
+    return bool(inv.requirements or inv.locked
+                or any(not manifests.is_runtime_file(u.file) for u in inv.unread))
 
 
 def detect_frameworks(target_path: Path) -> list[str]:
@@ -53,9 +65,10 @@ def detect_frameworks(target_path: Path) -> list[str]:
         if "from flask" in text or "import flask" in text:
             found.add("flask")
 
-    # Python code with no recognised web framework still gets the generic
-    # analyzer (project-level findings, unparsed-file fallback).
-    if not found & {"django", "flask", "fastapi"} and any(True for _ in iter_files(target_path, (".py",))):
+    # Python code or a dependency manifest with no recognised web framework still gets the generic
+    # analyzer (project-level findings, unparsed-file fallback, dependency check).
+    if not found & {"django", "flask", "fastapi"} and (
+            any(True for _ in iter_files(target_path, (".py",))) or _lists_dependencies(target_path)):
         found.add("generic")
 
     return sorted(found)

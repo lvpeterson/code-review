@@ -260,6 +260,7 @@ _add(["PY-CFG-001", "PY-CFG-002", "PY-CFG-003", "PY-CFG-004"], "A02", "A05", "AP
 _add(["PY-SESS-001", "PY-SESS-002", "PY-SESS-003", "PY-SESS-004"], "A07", "A07", "API2")
 _add(["PY-SESS-005"], "A04", "A02", "API2")
 _add(["PY-ERR-001"], "A10", "A05", "API8")
+_add(["PY-SCA-001"], "A03", "A06", None)
 _add(["PY-ERR-002", "PY-ERR-003"], "A10", "A04", None)
 _add(["PY-LOG-002", "PY-LOG-003"], "A09", "A09", None)
 _add(["PY-ERR-004"], "A10", "A04", None)

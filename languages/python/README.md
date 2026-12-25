@@ -45,7 +45,9 @@ project-level findings when nothing else does.
 ## Detection
 
 If none of the three web frameworks is detected, `generic` is selected (see
-Engine). `detector.py` checks `requirements.txt`/`pyproject.toml`/`setup.py`/`Pipfile`
+Engine). A dependency file anywhere in the tree that declares something (or
+cannot be read) is a Python signal too, so a manifest-only project is checked.
+`detector.py` checks `requirements.txt`/`pyproject.toml`/`setup.py`/`Pipfile`
 text (or falls back to per-file source scan) for `"django"`/`"fastapi"`/
 `"flask"` substrings, or a `manage.py` file for Django specifically. More
 than one can be detected in the same repo (a Flask app growing FastAPI
@@ -536,6 +538,15 @@ Routes and frameworks
 - Cost grows quadratically with the number of app objects (about 11 s for 200), with one name loaded many times in a module, with loads times branches in one handler, with repeated string building (`url = url + x`), very large functions and very large class method lists.
 - Very long call or attribute chains (about 500 links) may leave a function unanalyzed by taint, with a note.
 - A symlink loop can fail the configuration model on Python 3.12 and older, with a rule-failure note.
+
+## Dependencies (PY-SCA-001)
+
+Requirements and constraints files, `pyproject.toml`, `setup.py`, `setup.cfg`,
+`Pipfile` and the Pipfile, Poetry, uv and PDM locks are matched against a
+bundled, dated advisory table (`checks/py/data/py_advisories.json`). Locked and
+`==` versions are checked as written; a range with no lock is checked at the
+lowest version it allows (REVIEW). The scan note says what was not checked. The
+table is selected high-impact advisories only, so run `--sca` for full coverage.
 
 ## What still needs a human
 

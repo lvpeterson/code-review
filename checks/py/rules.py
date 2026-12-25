@@ -25,6 +25,7 @@ from checks.py.rules_inventory import api_versions, debug_endpoints, django_admi
 from checks.py.rules_object import lambda_object_authz, object_authz
 from checks.py.rules_property import (exposure, function_level, lambda_function_level, lambda_mass_assignment,
                                       mass_assignment)
+from checks.py.rules_sca import vulnerable_dependencies
 from checks.py.rules_resources import (decompression, http_timeouts, lambda_decompression, lambda_pagination,
                                        lambda_regex, pagination, regex_literals)
 from checks.py.rules_session import jwt_rules, password_hashing, session_fixation, timing_compare
@@ -32,7 +33,8 @@ from checks.py.rules_session import jwt_rules, password_hashing, session_fixatio
 CODE_RULES: tuple = (secret_scan, crypto_calls, tls_calls, jwt_rules, password_hashing, session_fixation,
                      timing_compare, cookie_calls, logging_disabled,
                      swallowed_errors, fail_open, sensitive_logging,
-                     http_timeouts, template_integrity, dynamic_code, signed_data, runtime_install, insecure_upstream)
+                     http_timeouts, template_integrity, dynamic_code, signed_data, runtime_install, insecure_upstream,
+                     vulnerable_dependencies)
 FRAMEWORK_RULES: tuple = (django_config, django_csrf, flask_csrf, flask_config, asgi_config,
                           error_detail, auth_failure_logging, object_authz,
                           mass_assignment, exposure, function_level,

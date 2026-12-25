@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import stat
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,7 +22,7 @@ from urllib.parse import urlsplit
 
 from checks.py import toml_min
 from checks.py.pep440 import lowest_allowed, parse_specifier, parse_version
-from checks.py.project import PyProject
+from checks.py.project import _EXTRA_SKIP, _VENV_NAMES, PyProject, _is_venv_dir
 from core.fsutil import _SKIP_DIRS
 
 MAX_BYTES = 2 * 1024 * 1024
@@ -105,6 +106,7 @@ class Inventory:
     unread: list[Unread] = field(default_factory=list)
     manifests: list[str] = field(default_factory=list)
     lockfiles: list[str] = field(default_factory=list)
+    includes: dict[str, list[str]] = field(default_factory=dict)    # by -r or -c
 
 
 def _read(path: Path) -> tuple[str | None, str]:
@@ -494,6 +496,8 @@ class _Scan:
                 if new > target.role:
                     roles.append((target, new))
         for f in self.queue:
+            if f.includes:
+                self.inv.includes[f.rel] = [target.rel for _, target in f.includes]
             self.inv.requirements += [Requirement(file=f.rel, group=_GROUPS[f.role], **r) for r in f.requirements]
 
 
@@ -1538,6 +1542,48 @@ def _reader_for(rel: str):
     if name in _CONDA:
         return "", _read_conda
     return ("runtime", _read_dockerfile) if _is_dockerfile(name) else None
+
+
+def is_runtime_file(rel: str) -> bool:
+    """A file that says which Python is used, not what the project depends on."""
+    got = None if _name_role(rel) else _reader_for(rel)
+    return got is not None and got[0] == "runtime"
+
+
+_REDIRECTS = (stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT) if os.name == "nt" else ()
+
+
+def has_manifest(root: Path) -> bool:
+    """Whether a dependency file is named anywhere under the root outside the skipped directories. Names only: it
+    runs for every target without Python source, stops at the first hit and never raises."""
+    pending: list[tuple[str, str]] = [(os.fspath(root), "")]
+    while pending:
+        directory, prefix = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    name, rel = entry.name, prefix + entry.name
+                    link = entry.is_symlink() or (os.name == "nt"
+                                                  and entry.stat(follow_symlinks=False).st_reparse_tag in _REDIRECTS)
+                    if link and name.lower() == "requirements" and entry.is_dir():
+                        return True                          # not walked; the inventory lists its files
+                    if not link and entry.is_dir(follow_symlinks=False):
+                        skip = (name in _SKIP_DIRS or name in _EXTRA_SKIP or name.endswith(".egg-info")
+                                or (name in _VENV_NAMES and _is_venv_dir(Path(entry.path))))
+                        if not skip:
+                            pending.append((entry.path, rel + "/"))
+                    elif _name_role(rel) or _is_dependency_name(name.lower()):
+                        return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _is_dependency_name(name: str) -> bool:
+    got = READERS.get(name)
+    if got is not None:
+        return got[0] != "runtime"
+    return name in _CONDA or _PYLOCK.fullmatch(name) is not None
 
 
 def _discover(scan: _Scan) -> list[tuple[Path, str]]:

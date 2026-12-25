@@ -42,6 +42,7 @@ def project_level(root: Path, framework: str, peers: Optional[list[str]]) -> tup
     from checks.py.config_model import config_notes
     from checks.py.rulebase import run
     from checks.py.rules import code_findings
+    from checks.py.rules_sca import sca_notes
     from checks.py.rules_taint import project_findings
     from checks.py.summaries import get_summaries
     findings.extend(project_findings(project))
@@ -49,7 +50,7 @@ def project_level(root: Path, framework: str, peers: Optional[list[str]]) -> tup
     cache = get_summaries(project)  # notes after the pass: the budget may have been hit during it
     notes = [n for n in (unparsed_note(unparsed), project.skipped_note(), cache.cut_off_note(),
                          cache.failed_note()) if n]
-    notes.extend(run(project, (config_notes,)))  # a failure is recorded and becomes the failure note
+    notes.extend(run(project, (config_notes, sca_notes)))  # a failure is recorded and becomes the failure note
     return findings, notes
 
 
