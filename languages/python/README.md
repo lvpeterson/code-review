@@ -185,7 +185,7 @@ untainted base, on a name bound only by `realpath`/`abspath`/`resolve()`).
 
 | Rule | Kind | Examples |
 |---|---|---|
-| SQLI-001 | sql | `cursor.execute/executemany/executescript`, `.raw()`, `.extra(where=...)`, `RawSQL`, `sqlalchemy.text`, asyncpg `fetch/fetchrow/fetchval` (receivers named like a connection or pool, or bound from `asyncpg.connect`, `asyncpg.create_pool` or `<pool>.acquire()` in the same function, module or class, including `self.pool`), `pandas.read_sql/read_sql_query`, peewee `execute_sql`, tortoise `execute_query`, databases `fetch_all/fetch_one/fetch_val`; bound parameters (the second argument) are not a sink |
+| SQLI-001 | sql | `cursor.execute/executemany/executescript`, `.raw()`, `.extra(where=...)`, `RawSQL`, `sqlalchemy.text`, asyncpg `fetch/fetchrow/fetchval` (receivers named like a connection or pool, or bound from `asyncpg.connect`, `asyncpg.create_pool` or `<pool>.acquire()` in the same function, module or class, including `self.pool`), `pandas.read_sql/read_sql_query`, peewee `execute_sql`, tortoise `execute_query`, databases `fetch_all/fetch_one/fetch_val`; the boto3 statement text of DynamoDB PartiQL (`execute_statement`, `batch_execute_statement`, `execute_transaction`), RDS Data, Redshift Data and Athena `start_query_execution` (REVIEW unless the client is provably that service's); bound parameters are not a sink |
 | SORT-001 | sql_order | `.order_by(...)`, `.extra(order_by=...)` |
 | CMD-001 | cmd | `os.system/popen/exec*/spawn*`; `subprocess.*` with a shell, a non-literal program, or a launcher / argument-injection program (`git`, `tar`, `sh`, ...) |
 | PY-INJ-001 | code | `eval`, `exec`, `compile`, `importlib.import_module`, `__import__` |
@@ -320,10 +320,31 @@ path reach the same line, the web finding wins. Sinks:
 | LMB-001 | event data -> `os.system`/`subprocess(shell=True)` (high); shell with any non-literal (REVIEW) |
 | LMB-002 | `eval`/`exec`/`compile` |
 | LMB-003 | `pickle`/`marshal`/`dill`/`jsonpickle`, `yaml.load` without SafeLoader |
-| LMB-004 | SQL built with f-strings/`%`/`+`/`.format` (high when tainted) |
+| LMB-004 | SQL built with f-strings/`%`/`+`/`.format` (high when tainted), including the boto3 statement APIs (see SQLI-001) |
 | LMB-005 | event data -> outbound request URL (SSRF, incl. the Lambda runtime API / VPC services) |
 | LMB-006 | event data -> filesystem path (`/tmp` is shared across warm invocations) |
 | LMB-016 | event data chooses the `RoleArn` for `sts.assume_role` |
+
+`event` is traced to the sinks above, to the sinks that belong to no web
+framework under their own ids (SORT-001, PY-SSTI-001, PY-INJ-002 to -004,
+XML-001, with the severity and certainty a request would get) and to the
+**proxy response** the handler returns (REST or HTTP API, ALB, function URL):
+
+- PY-XSS-003: event data in `body` with an HTML `Content-Type` (`headers` or
+  `multiValueHeaders`, any case). A missing, non-constant or unreadable type is
+  REVIEW low. `application/json`, `+json`, `text/plain` and escaped values are clean.
+- REDIRECT-001: event data in a `Location` header, with the checks
+  `flask.redirect` accepts. A URL signed by a boto3 S3 client is clean.
+
+The response is read from dict literals, `dict(...)`, stores, `update`,
+unpacking, and project helpers whose value is returned or that are handed the
+dict. Not followed: response objects of a library (Powertools `Response`), a
+handler reached by dynamic dispatch, a decorator that rewrites the return value.
+
+For Lambda these stay REVIEW or are not traced from `event`: outbound request
+URLs (LMB-005 is always REVIEW), log messages (PY-LOG-001 REVIEW) and calls to a
+web framework's redirect (REVIEW) are REVIEW; `Markup`/`mark_safe` and a web
+framework's response constructors are not traced.
 
 Configuration-style (no taint needed): LMB-007 whole event logged
 (headers/tokens into CloudWatch); LMB-008 `verify=False`; LMB-009 requests
@@ -591,8 +612,12 @@ images).
 How many catalog rules (`checks/py/catalog.py`) can fire for each framework in each OWASP Web 2025 and
 API 2023 category. A count says a rule exists and fires on the test fixtures or generated projects, not that
 a category is covered in depth: see the limits above. API tags on most rules appear only on code an API
-reaches. A Lambda-only project is scanned by both the aws_lambda and generic analyzers, and its
-project-level findings (dependencies, end of life, and most code rules) are listed under generic.
+reaches.
+
+The aws_lambda column holds for the `aws_lambda` and `generic` results of a scan taken together. Both
+appear in every scan of a Lambda project with no web framework (beside Flask, Django or FastAPI, that
+framework takes the place of `generic`): dependencies, end of life and most code rules are listed
+there. API9 for Lambda rests on the end-of-life runtime rule (CONFIG-003) alone.
 
 <!-- py-coverage:start -->
 | Category | flask | fastapi | django | aws_lambda |

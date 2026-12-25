@@ -6,6 +6,8 @@ at run time, so no committed file holds one.
 """
 from __future__ import annotations
 
+import re
+
 _AWS_ID = "AKIA" + "QWERTYUIOPASDFGH"
 _GIT_TOKEN = "glpat-" + "a1b2c3d4e5f6g7h8i9j0"
 _PEM = "-----BEGIN " + "PRIVATE KEY-----"
@@ -491,6 +493,95 @@ _LAMBDA_HANDLER = (
     "    n = int(event['queryStringParameters']['limit'])\n    return {'body': str(table.scan(Limit=n))}\n"
 ).replace("@AWS_ID@", _AWS_ID).replace("@AWS_SECRET@", _AWS_SECRET)
 
+# Lambda-native shapes, one per line marked "# name": tests/test_py_coverage.py reads the line numbers.
+_SHAPES = '''import html
+import json
+
+import boto3
+import jinja2
+import ldap
+import ldap3
+from lxml import etree
+from pymongo import MongoClient
+from sqlalchemy.orm import Session
+
+from models import Memo
+
+ddb = boto3.client('dynamodb')
+ddb_table = boto3.resource('dynamodb')
+rds = boto3.client('rds-data')
+redshift = boto3.client('redshift-data')
+athena = boto3.client('athena')
+mongo = MongoClient()
+db = Session()
+HTML = {'Content-Type': 'text/html'}
+
+
+def statements(event, context):
+    v = event['queryStringParameters']['q']
+    ddb.execute_statement(Statement=f"SELECT * FROM t WHERE a = '{v}'")  # partiql
+    ddb.batch_execute_statement(Statements=[{'Statement': 'SELECT ' + v}])  # partiql_batch
+    ddb_table.meta.client.execute_transaction(TransactStatements=[{'Statement': 'SELECT ' + v}])  # partiql_tx
+    rds.execute_statement(sql='SELECT ' + v)  # rds
+    rds.batch_execute_statement(sql='DELETE ' + v)  # rds_batch
+    redshift.execute_statement(Sql='SELECT ' + v)  # redshift
+    athena.start_query_execution(QueryString='SELECT ' + v)  # athena
+    make_client().execute_statement(Statement='SELECT ' + v)  # unknown_client
+
+
+def searches(event, context):
+    v = event['queryStringParameters']['q']
+    db.query(Memo).order_by(v)  # order_by
+    Memo.objects.extra(order_by=[v])  # extra
+    jinja2.Environment(autoescape=True).from_string(v)  # from_string
+    jinja2.Template(v)  # template
+    mongo.app.users.find({'$where': v})  # mongo
+    ldap.initialize('ldap://directory.example.test').search_s('dc=x', 2, '(uid=' + v + ')')  # python_ldap
+    ldap3.Connection('directory.example.test').search('dc=x', '(uid=' + v + ')')  # ldap3
+    etree.parse('users.xml').xpath("//u[@n='" + v + "']")  # xpath
+    etree.fromstring(v, etree.XMLParser(resolve_entities=True))  # xml
+
+
+def respond(body, content_type='text/html'):
+    return {'statusCode': 200, 'headers': {'Content-Type': content_type}, 'body': body}  # helper_body
+
+
+def via_helper(event, context):
+    return respond('<p>' + event['queryStringParameters']['q'] + '</p>')
+
+
+def untyped(event, context):
+    return {'statusCode': 200, 'body': event['queryStringParameters']['q']}  # untyped
+
+
+def moved(event, context):
+    return {'statusCode': 302, 'headers': {'Location': event['queryStringParameters']['next']}}  # location
+
+
+def moved_multi(event, context):
+    headers = {}
+    headers['location'] = event['queryStringParameters']['next']  # location_multi
+    return {'statusCode': 302, 'multiValueHeaders': {'location': [headers['location']]}}
+
+
+def echo(event, context):
+    headers = {'Content-Type': 'application/json'}
+    return {'statusCode': 200, 'headers': headers, 'body': json.dumps(event)}  # json_echo
+
+
+def escaped(event, context):
+    return {'statusCode': 200, 'headers': HTML, 'body': html.escape(event['body'])}  # escaped
+'''
+
+_LAMBDA_MODELS = ('from sqlalchemy import Boolean, Column, Integer\n'
+                  'from sqlalchemy.orm import declarative_base\n\n'
+                  'Base = declarative_base()\n\n\n'
+                  'class Memo(Base):\n    __tablename__ = \'memos\'\n    id = Column(Integer, primary_key=True)\n'
+                  '    is_admin = Column(Boolean)\n')
+
+# A Lambda project imports no web framework: the shared library without its Flask lines.
+_NO_WEB = re.compile(r"(?m)^.*(flask|render_template_string|Markup).*\n")
+
 _LAMBDA_TF = (
     'resource "aws_lambda_function" "memos" {\n  function_name = "memos"\n  handler = "handler.handler"\n'
     '  filename = data.archive_file.code.output_path\n  role = aws_iam_role.memos.arn\n}\n'
@@ -530,5 +621,5 @@ def _project(framework: str) -> dict:
         }
     assert framework == "aws_lambda", framework
     return {**_KIT, **_manifests("boto3", "requests"), "handler.py": _LAMBDA_HANDLER, "main.tf": _LAMBDA_TF,
-            "models.py": "from django.db import models\nclass Memo(models.Model):\n"
-                         "    is_admin = models.BooleanField()\n"}
+            "kit/unread.py": _NO_WEB.sub("", _UNREAD), "kit/legacy.py": _NO_WEB.sub("", _LEGACY),
+            "shapes.py": _SHAPES, "models.py": _LAMBDA_MODELS}

@@ -49,12 +49,13 @@ NOT_RULE_IDS: frozenset[str] = frozenset()
 
 # Imports that correlate data rather than emit the importee's rules: the
 # Lambda scanner asks tf_graph which role a handler runs as (LMB-019) but
-# never emits POL-* itself. rules_crypto borrows rules_config's regexes for
+# never emits POL-* itself. checks/py/rules_flows reads the same graph to find a function's triggers.
+# rules_crypto borrows rules_config's regexes for
 # hardcoded credentials but never emits the Web.config rules (DNL-CFG-*);
 # rules_logging borrows its package / config-file regexes the same way.
 # rules_deser_xml imports rules_taint lazily and rules_resources imports rules_object; Core runs both
 # (taint and object rules are wired into languages/dotnet/analyzers.py), so those edges are NOT excluded.
-EXCLUDED_EDGES = {("aws_lambda", "tf_graph"), ("rules_crypto", "rules_config"), ("rules_logging", "rules_config")}
+EXCLUDED_EDGES = {("aws_lambda", "tf_graph"), ("py.rules_flows", "tf_graph"), ("rules_crypto", "rules_config"), ("rules_logging", "rules_config")}
 
 # Ids inside modules Core does run that do not fire on conventional SDK projects (see
 # languages/dotnet/CARRIED_RULES.md for the edge layouts, e.g. a stray .aspx inside an SDK project

@@ -17,7 +17,6 @@ _DJANGO = frozenset({"django"})
 _FLASK = frozenset({"flask"})
 _FLASK_DJANGO = frozenset({"flask", "django"})
 _FASTAPI_DJANGO = frozenset({"fastapi", "django"})
-_NEVER: frozenset = frozenset()
 
 CATALOG: dict[str, frozenset[str]] = {}
 
@@ -58,11 +57,6 @@ _declare(_DJANGO, (
 # PY-SESS-004 only reads modules that import flask.
 _declare(_FLASK, (
     "PY-SESS-004",))
-# The inventory counts these for Python because a Python module imports the Terraform graph, which
-# imports the policy checker. No Python analyzer emits them.
-_declare(_NEVER, (
-    "POL-001", "POL-002", "POL-003", "POL-004", "POL-005", "POL-006", "POL-007", "POL-008", "POL-009", "POL-010",
-    "POL-011"))
 
 
 def rules_for(framework: str) -> list[str]:
