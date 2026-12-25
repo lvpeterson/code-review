@@ -15,7 +15,6 @@ import ipaddress
 import os
 import posixpath
 import re
-from collections import Counter
 
 from checks.py import manifests, toml_min
 from checks.py.callgraph import _dotted
@@ -169,7 +168,9 @@ def _read_packaging(project: PyProject, directory: str) -> tuple[str, bool, bool
         poetry, build = _table(tool.get("poetry")), _table(data.get("build-system"))
         name = table.get("name") or poetry.get("name") or ""
         backend = bool(build.get("build-backend") or build.get("requires"))
+        points = _table(table.get("entry-points"))
         application = bool(table.get("scripts") or table.get("gui-scripts") or poetry.get("scripts")
+                           or points.get("console_scripts") or points.get("gui_scripts")
                            or poetry.get("package-mode") is False or _table(tool.get("uv")).get("package") is False)
     text = _text_of(project, join + "setup.cfg")
     if text:
@@ -247,29 +248,72 @@ def _above(directory: str):
         directory = posixpath.dirname(directory)
 
 
-def _compiled(got) -> tuple[set, dict]:
-    """pip-compile pairs, an x.in beside an x.txt that pins every name in it: (the .in files, directory -> names the
-    .txt files of such pairs pin)."""
+def _specs(got) -> dict:
+    """file -> {name: the specifiers it is declared with} for entries from an index."""
     by_file: dict = {}
     for r in got.inv.requirements:
         if r.name and not r.url and not r.vcs:
             by_file.setdefault(r.file, {}).setdefault(r.name, []).append(r.spec)
+    return by_file
+
+
+def _exact(names: dict) -> dict:
+    """name -> the versions it is pinned at, for names with only exact pins."""
+    pins = {}
+    for name, specs in names.items():
+        versions = [_clauses(s)[1] for s in specs]
+        if None not in versions:
+            pins[name] = set(versions)
+    return pins
+
+
+def _compiled(got) -> tuple[set, dict]:
+    """pip-compile pairs, an x.in beside an x.txt that pins every name in it and in the .in files it includes: (those
+    .in files, directory -> names the .txt files of such pairs pin)."""
+    by_file = _specs(got)
     sources: set = set()
     pins: dict = {}
-    for file, names in by_file.items():
+    for file in by_file.keys() | got.inv.includes.keys():
         stem, _, extension = file.rpartition(".")
-        if extension.lower() != "in":
+        if extension.lower() != "in" or stem + ".txt" not in by_file:
             continue
-        output = by_file.get(stem + ".txt", {})
-        pinned_at = {}
-        for name, specs in output.items():
-            versions = [_clauses(s)[1] for s in specs]
-            if None not in versions:
-                pinned_at[name] = set(versions)
-        if all(_satisfies(pinned_at.get(name), specs) for name, specs in names.items()):
-            sources.add(file)
-            pins.setdefault(_project_dir(file), set()).update(pinned_at)
+        pinned_at = _exact(by_file[stem + ".txt"])
+        layers = [f for f in got.includes(file) if f.lower().endswith(".in")]
+        if all(_satisfies(pinned_at.get(name), specs)
+               for layer in layers for name, specs in by_file.get(layer, {}).items()):
+            sources.update(layers)
+            for layer in layers:
+                pins.setdefault(_project_dir(layer), set()).update(pinned_at)
     return sources, pins
+
+
+def _pinned_beside(project: PyProject, got) -> set:
+    """(manifest, name) covered by a requirements .txt in the manifest's directory that pins every one of its main
+    names: the rule of an x.in beside its x.txt, for pyproject.toml, setup.py and setup.cfg."""
+    by_file = _specs(got)
+    outputs: dict = {}                     # directory -> the pins of each requirements .txt there
+    for file in by_file.keys() | got.inv.includes.keys():
+        if file.lower().endswith(".txt") and manifests._name_role(file) == manifests._MAIN:
+            names: dict = {}
+            for part in got.includes(file):
+                for name, specs in by_file.get(part, {}).items():
+                    names.setdefault(name, []).extend(specs)
+            outputs.setdefault(posixpath.dirname(file), []).append(_exact(names))
+    declared: dict = {}                    # manifest -> group -> name -> specifiers
+    for r in got.inv.requirements:
+        if r.name and not (r.url or r.vcs or r.settings or r.overridden) and r.group in _INSTALLED \
+                and posixpath.basename(r.file).lower() in _NOT_REQUIREMENTS:
+            declared.setdefault(r.file, {}).setdefault(r.group, {}).setdefault(r.name, []).append(r.spec)
+    covered: set = set()
+    for file, groups in declared.items():
+        own = _own_name(project, file)
+        main = {n: s for n, s in groups.get("main", {}).items() if n != own and not _is_local(project, got, file, n)}
+        for pins in outputs.get(posixpath.dirname(file), ())[:8]:
+            if main and all(_satisfies(pins.get(n), s) for n, s in main.items()):
+                covered.update((file, n) for n in main)
+                covered.update((file, n) for n, s in groups.get("optional", {}).items()
+                               if _satisfies(pins.get(n), s))
+    return covered
 
 
 def _satisfies(versions, specs) -> bool:
@@ -297,16 +341,17 @@ def unpinned(project: PyProject) -> list:
     pinning = {name: got.narrowers(entries.values()) for name, entries in constraints.items()}
     commits = _locked_commits(got)
     paired, _ = _compiled(got)
+    beside = _pinned_beside(project, got)
     files: dict = {}
     for r in reqs:
         if r.group not in _INSTALLED or r.overridden or _clauses(r.spec)[1] is not None or r.file in paired:
             continue
         key = (r.file, r.name)
-        if (r.settings and key in declared) or (not r.spec and key in pinned_here):
+        if (r.settings and key in declared) or (not r.spec and key in pinned_here) or key in beside:
             continue
         clauses = _clauses(r.spec)[0]
         if clauses is not None:
-            if got.covered(r, clauses) is not None:
+            if got.covered(r, clauses, every=False) is not None:
                 continue
             if any(pin is not None and not c.build_only and matches(clauses, pin) and c.file in got.includes(r.file)
                    for c, _, pin in pinning.get(r.name, ())):
@@ -385,8 +430,8 @@ _OPTION = {"index-url": "index URL", "extra-index-url": "extra index URL", "trus
            "find-links": "find-links location", "source": "package source"}
 
 
-def _index_problems(setting, alone: bool = False) -> list:
-    """(severity, needs a person, reason) for one index setting. ``alone``: the only source its file lists."""
+def _index_problems(setting) -> list:
+    """(severity, needs a person, reason) for one index setting."""
     if setting.kind == "trusted-host":
         return [("medium", False, "certificate checking is turned off for it")]
     out = []
@@ -394,10 +439,7 @@ def _index_problems(setting, alone: bool = False) -> list:
     if url.startswith("http://"):
         out.append(("low", True, "it is plain HTTP to this machine") if _loopback(url)
                    else ("medium", False, "it is plain HTTP, so packages can be replaced on the way"))
-    if setting.tool == "pdm" and setting.shared and alone:
-        out.append(("low", True, "PDM searches it as well as PyPI unless the PDM configuration says otherwise, so a "
-                                 "package of the same name on either one can be installed"))
-    elif setting.kind == "extra-index-url" or setting.shared:
+    if setting.kind == "extra-index-url" or setting.shared:
         out.append(("medium", False, "it is searched beside another index, so a package of the same name on either "
                                      "one can be installed (dependency confusion)"))
     elif setting.tool == "uv" and setting.kind == "source" and not setting.explicit and not out:
@@ -406,7 +448,7 @@ def _index_problems(setting, alone: bool = False) -> list:
 
 
 def _shown_index(setting) -> str:
-    value = setting.url.strip()
+    value = "" if setting.cut else setting.url.strip()
     shown = safe_url(value)
     if not shown and setting.kind == "trusted-host" and "://" not in value:
         shown = safe_url("host://" + value).partition("://")[2]
@@ -417,13 +459,12 @@ def untrusted_index(project: PyProject) -> list:
     got = _analysis(project)
     in_pipfile = {(posixpath.dirname(s.file), s.kind, s.url) for s in got.inv.indexes
                   if posixpath.basename(s.file).lower() == "pipfile"}
-    sources = Counter((s.file, s.tool) for s in got.inv.indexes if s.kind == "source")
     files: dict = {}
     for setting in got.inv.indexes:
         if posixpath.basename(setting.file).lower() == "pipfile.lock" \
                 and (posixpath.dirname(setting.file), setting.kind, setting.url) in in_pipfile:
             continue                                   # the lock repeats the Pipfile's sources
-        for severity, review, reason in _index_problems(setting, sources[setting.file, setting.tool] == 1):
+        for severity, review, reason in _index_problems(setting):
             text = f"{_OPTION.get(setting.kind, setting.kind)} {_shown_index(setting)}: {reason}"
             found = files.setdefault(setting.file, {}).setdefault(text, [severity, review, setting.line])
             found[2] = min(found[2], setting.line)
@@ -496,7 +537,7 @@ def mutable_reference(project: PyProject) -> list:
     for file, found in files.items():
         found.sort(key=lambda p: (p[0][1], -_LEVEL[p[0][0]], p[1].line))
         (severity, review, _), first = found[0]
-        listed = [f"line {r.line}, {r.name or 'a dependency with no name'} from {safe_url(r.url, r.ref) or '(URL not shown)'}: "
+        listed = [f"line {r.line}, {r.name or 'a dependency with no name'} from {(not r.cut and safe_url(r.url, r.ref)) or '(URL not shown)'}: "
                   f"{reason}" for (_, _, reason), r in found[:_LISTED + 1]]
         description = "Dependencies are installed from a reference whose content can change. " + _listed(listed) + "."
         if len(found) > _LISTED + 1:
@@ -572,6 +613,23 @@ def _dangerous(name: str) -> bool:
     return parts[-1] in ("urlopen", "urlretrieve") or bool(_OS.fullmatch(name))
 
 
+def _rebound(tree: ast.Module) -> dict:
+    """name -> whether every binding of it, imports aside, is plainly something of its own: a def, a class or a
+    literal. Any other binding could be the library by another route."""
+    literal = {id(t) for node in ast.walk(tree)
+               if isinstance(node, ast.Assign) and isinstance(node.value, (ast.Constant, ast.Dict, ast.List, ast.Set,
+                                                                           ast.Tuple))
+               for t in node.targets}
+    out: dict = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        plain = id(node) in literal or isinstance(node, (ast.ClassDef, *_FUNCTIONS))
+        for name in manifests._bindings(node):
+            out[name] = out.get(name, True) and plain
+    return out
+
+
 class _Run:
     """What runs when a setup.py is imported: module and class bodies, decorators and defaults, and the body of every
     function and class that is named from there, at any depth. A function or class is followed when it is named, not
@@ -579,7 +637,9 @@ class _Run:
 
     def __init__(self, project: PyProject):
         self.project = project
-        self.calls: list = []                  # (module, line, qualified name)
+        self.calls: list = []                  # (module, line, qualified name, it may not be the library)
+        self.followed: set = set()             # (module, hash of a name): each is looked up once, so linear
+        self.bound: dict = {}
         self.dynamic: list = []                # (module, line)
         self.tables: dict = {}
         self.seen: set = set()
@@ -615,18 +675,39 @@ class _Run:
                     return f"{source}.{name}"
         return name
 
+    def unsure(self, mod, dotted: str, qualified: str) -> bool | None:
+        """For requests, httpx and a bare urlopen, the name has to be an import. None: it is something of this
+        module's own. True: it is both, or cannot be told."""
+        first = dotted.partition(".")[0]
+        if not (qualified.partition(".")[0] in ("requests", "httpx") or dotted in ("urlopen", "urlretrieve")):
+            return False
+        if mod.name not in self.bound:
+            self.bound[mod.name] = _rebound(mod.pf.tree)
+        plain = self.bound[mod.name].get(first)
+        if self.project.binding(mod.name, first) is not None or qualified != dotted:
+            return plain is not None
+        return None if plain else True
+
     def name(self, mod, node) -> None:
         dotted = _dotted(node)
+        by_import = False
         value = getattr(node, "value", None)
         if not dotted and isinstance(node, ast.Attribute) and isinstance(value, ast.Call) \
                 and _dotted(value.func) == "__import__" and value.args and isinstance(value.args[0], ast.Constant):
             imported = str(value.args[0].value)               # any text can be written there; only a name is quoted
             dotted = f"{imported if _MODULE.fullmatch(imported) else 'imported_module'}.{node.attr}"
+            by_import = True
         if not dotted:
             return
         qualified = self.qualified(mod, dotted)
         if _dangerous(qualified):
-            self.calls.append((mod, node.lineno, qualified))
+            unsure = False if by_import else self.unsure(mod, dotted, qualified)
+            if unsure is not None:
+                self.calls.append((mod, node.lineno, qualified, unsure))
+        key = (mod.name, hash(dotted))         # a long attribute chain is not kept
+        if key in self.followed:
+            return
+        self.followed.add(key)
         for found in self.table(mod).get(dotted, ()):
             self.reach(mod, found)
         symbol = self.project.resolve(mod.name, dotted)
@@ -709,12 +790,17 @@ def _setup_script(project: PyProject, mod) -> Finding | None:
     def at(where, line: int) -> str:
         return f"line {line}" if where is mod else f"{where.pf.rel} line {line}"
 
-    if run.calls:
-        found = sorted({(where is not mod, line, name, at(where, line)) for where, line, name in run.calls})
+    sure = [c for c in run.calls if not c[3]]
+    if sure:
+        found = sorted({(where is not mod, line, name, at(where, line)) for where, line, name, _ in sure})
         description = ("Installing this package runs commands or network requests with the installer's rights: "
                        + _listed([f"{name} ({place})" for _, _, name, place in found]) + ".")
         return _setup_finding("medium", description, file, 1 if found[0][0] else found[0][1])
     reasons, lines = [], []
+    if run.calls:
+        names = sorted({name for _, _, name, _ in run.calls})
+        reasons.append(f"{', '.join(names[:_LISTED])} may or may not be the library of that name")
+        lines += [line for where, line, _, _ in run.calls if where is mod] or [1]
     if hook is not None:
         reasons.append("cmdclass replaces build or install commands")
         lines.append(hook)

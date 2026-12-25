@@ -184,7 +184,7 @@ def poetry_source(body):
      "medium", None),
     ({"pyproject.toml": '[[tool.pdm.source]]\nname = "private"\nurl = "https://e.example.com/s"\n'
                         '[[tool.pdm.source]]\nname = "other"\nurl = "https://f.example.com/s"\n'}, "medium", None),
-    ({"pyproject.toml": '[[tool.pdm.source]]\nname = "private"\nurl = "https://e.example.com/s"\n'}, "low", "REVIEW"),
+    ({"pyproject.toml": '[[tool.pdm.source]]\nname = "private"\nurl = "https://e.example.com/s"\n'}, "medium", None),
     ({"pyproject.toml": '[[tool.uv.index]]\nurl = "https://e.example.com/s"\n'}, "low", "REVIEW"),
     ({"requirements.txt": "--index-url http://127.0.0.1:8080/simple\n" + PIN}, "low", "REVIEW"),
     ({"requirements.txt": "--find-links http://localhost/pkgs\n" + PIN}, "low", "REVIEW"),
@@ -357,6 +357,11 @@ CREDENTIALS = [
     f"git+https://{A}.x/{B}@nexus",
     f"http://{A}:{B}@h.example.com/a.tar.gz?token={C}",
     f"{A}://h.example.com/x",
+    f"https://bob:p@{A}# -{B} -{C}@h.example.com/o/r.git",
+    f"https://{A}\t -{B}@nexus:8081",
+    f"https://{A}.x/ -{B}@nexus:8081/s",
+    f"https://svc:p@{A}\t{B}://{C}@h.example.com/s",
+    f"http://{A};://{B}/{C}@h.example.com/o/r.git",
 ]
 SCHEMELESS = [f"{A}@github.com/o/r.git", f"{A}@github.com/o/r.git#egg=x", f"{A}:{B}@host/s",
               f"git+{A}@github.com:o/r.git"]
@@ -751,4 +756,82 @@ def test_a_same_named_project_hides_nothing(tmp_path, files):
 ], ids=["workspace-members", "lock-marks-local", "poetry-path", "requirements-path"])
 def test_real_local_members_are_not_unpinned(tmp_path, files):
     assert scan(tmp_path, files, "PY-SCA-002") == []
+
+
+# -- covered ranges ------------------------------------------------------------------------------------------------
+RANGES = '[project]\nname = "a"\ndependencies = ["demo>=1", "other<3"]\n'
+BOTH = "demo==1.5\nother==2.0\nsqlparse==0.5\n"
+
+
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": RANGES, "requirements.txt": BOTH},
+    {"pyproject.toml": RANGES, "requirements-prod.txt": "-r pins.txt\n", "pins.txt": BOTH},
+    {"setup.py": "from setuptools import setup\nsetup(install_requires=['demo>=1'])\n", "requirements.txt": BOTH},
+    {"setup.cfg": "[options]\ninstall_requires =\n    demo>=1\n", "requirements.txt": BOTH},
+], ids=["pyproject", "included", "setup-py", "setup-cfg"])
+def test_ranges_beside_a_pinned_requirements_file_are_covered(tmp_path, files):
+    assert scan(tmp_path, files, "PY-SCA-002") == []
+
+
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": RANGES, "requirements.txt": "demo==1.5\n"},
+    {"pyproject.toml": RANGES, "requirements.txt": "demo==0.5\nother==2.0\n"},
+    {"pyproject.toml": RANGES, "deploy/requirements.txt": BOTH},
+    {"pyproject.toml": RANGES, "constraints.txt": BOTH},
+    {"pyproject.toml": RANGES, "requirements-dev.txt": BOTH},
+], ids=["one-missing", "does-not-satisfy", "other-directory", "constraints", "dev"])
+def test_ranges_not_covered_by_a_requirements_file(tmp_path, files):
+    assert "pyproject.toml" in [f.file for f in scan(tmp_path, files, "PY-SCA-002")]
+
+
+def test_split_marker_lock_covers_both_ranges(tmp_path):
+    files = {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["demo<2; python_version<\'3.12\'", '
+                               '"demo>=2; python_version>=\'3.12\'"]\n',
+             "uv.lock": 'version = 1\n' + lock(("demo", "1.26.4"), ("demo", "2.1.0"))}
+    assert scan(tmp_path / "a", files, "PY-SCA-002") == []
+    files["uv.lock"] = 'version = 1\n' + lock(("demo", "3.0"))
+    assert one(tmp_path / "b", files, "PY-SCA-002")
+
+
+def test_layered_pip_compile(tmp_path):
+    files = {"requirements.in": "-r base.in\nextra\n", "base.in": "-r deeper.in\ndjango>=4\n", "deeper.in": "demo\n",
+             "requirements.txt": "django==4.2.1\nextra==1.0\ndemo==1.0\n"}
+    assert scan(tmp_path / "a", files, "PY-SCA-002") == []
+    files["requirements.txt"] = "django==4.2.1\nextra==1.0\n"          # deeper.in's name is not pinned
+    assert {f.file for f in scan(tmp_path / "b", files, "PY-SCA-002")} >= {"deeper.in"}
+
+
+# -- PY-SCA-006 names ----------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("body", [
+    "requests = {}\nrequests.get('b')",
+    "def urlopen(x):\n    return x\nurlopen('a')",
+    "httpx = ['a']\nhttpx.get(0)",
+])
+def test_a_local_of_that_name_is_not_the_library(tmp_path, body):
+    assert scan(tmp_path, {"setup.py": SETUP.format(body)}, "PY-SCA-006") == []
+
+
+@pytest.mark.parametrize("body", [
+    "import requests\nif X:\n    requests = {}\nrequests.get('b')",
+    "from urllib.request import urlopen\ndef urlopen(x):\n    return x\nurlopen('a')",
+    "requests = __import__('requests')\nrequests.get('b')",
+    "def f(requests):\n    requests.get('b')\nf(x)",
+    "requests.get('b')",
+])
+def test_a_name_that_cannot_be_told_is_review(tmp_path, body):
+    f = one(tmp_path, {"setup.py": SETUP.format(body)}, "PY-SCA-006")
+    assert (f.severity, f.confidence) == ("low", "REVIEW")
+
+
+def test_console_scripts_entry_point_is_an_application(tmp_path):
+    f = one(tmp_path, {"pyproject.toml": LIBRARY + '[project.entry-points.console_scripts]\nd = "d:main"\n'},
+            "PY-SCA-002")
+    assert (f.severity, f.confidence) == ("medium", None)
+
+
+def test_followed_names_are_linear(tmp_path):
+    body = "def a():\n    pass\n" * 8000 + "a\n" * 8000
+    started = time.time()
+    assert scan(tmp_path, {"setup.py": SETUP.format(body)}, "PY-SCA-006") == []
+    assert time.time() - started < 8
 

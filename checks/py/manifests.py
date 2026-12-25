@@ -59,6 +59,7 @@ class Requirement:
     build_only: bool = field(default=False, kw_only=True)  # a constraint on build requirements only
     movable: bool = field(default=False, kw_only=True)    # ``ref`` names a tag or branch, so it is never a commit
     overridden: bool = field(default=False, kw_only=True)  # a uv source installs it from somewhere else
+    cut: bool = field(default=False, kw_only=True)        # ``url`` may be only the start of one: show no part of it
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,7 @@ class IndexSetting:
     explicit: bool = False
     tool: str = field(default="", kw_only=True)        # poetry, pdm, uv or pipfile; "" for a requirements file
     shared: bool = field(default=False, kw_only=True)  # searched beside another index
+    cut: bool = field(default=False, kw_only=True)     # ``url`` may be only the start of one: show no part of it
 
 
 @dataclass(frozen=True)
@@ -117,7 +119,7 @@ class Inventory:
     local_names: set = field(default_factory=set)     # (directory, name) declared or locked as a local member
     local_dirs: set = field(default_factory=set)      # (directory, directory of a project it installs by path)
     workspaces: list = field(default_factory=list)    # (directory, uv workspace member patterns, excluded ones)
-    cut: set = field(default_factory=set)      # (file, line) where what followed a URL may be the rest of it
+    spaced: set = field(default_factory=set)   # (file, line) where what follows a URL on the line may be its rest
 
 
 def _read(path: Path) -> tuple[str | None, str]:
@@ -144,6 +146,15 @@ _NAMED_URL = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*) ?(?:\[[^\]]*\])? ?@ ?(\S.
 _URL_START = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://|(?:git|hg|svn|bzr)\+)")
 # text that starts like a URL; after ``name@``, anything else may be the rest of a URL that lost its scheme
 _SCHEMED = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://|file:|(?:git|hg|svn|bzr)\+)")
+_PLAIN_URL = re.compile(r"(?:(?:git|hg|svn|bzr)\+)?(?:https?|ftps?|ssh|git|svn|file)://", re.IGNORECASE)
+
+
+def _is_rest(word: str) -> bool:
+    """A word with "@" that does not start as a URL does: it may be what follows the space or ``;`` in the user
+    info of the URL before it."""
+    return "@" in word and word != "@" and not _PLAIN_URL.match(word)
+
+
 _EXTRAS = re.compile(r"\[[^\[\]]*\]$")
 _ARCHIVES = (".whl", ".zip", ".egg", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")
 _NOT_A_REQUIREMENT = "not a requirement that can be read"
@@ -369,10 +380,10 @@ class _Scan:
                 self.unread(f.rel, number, "line too long to read")
                 continue
             try:
-                kept = _strip_comment(line)
-                if "@" in line[len(kept):]:
-                    self.inv.cut.add((f.rel, number))
-                self.line(f, number, kept.strip())
+                # a later word with "@" and no scheme may be the rest of a URL that had a space in its user info
+                if any(map(_is_rest, line.split()[1:])):
+                    self.inv.spaced.add((f.rel, number))
+                self.line(f, number, _strip_comment(line).strip())
             except Exception as ex:
                 self.unread(f.rel, number, f"line could not be read ({type(ex).__name__})")
 
@@ -538,7 +549,7 @@ _REQUIRE_GROUPS = {"install_requires": "main", "tests_require": "dev", "setup_re
 def _add_requirement(inv: Inventory, rel: str, line: int, text: str, group: str, marker: str = "") -> None:
     kept = _strip_comment(text)
     if "@" in text[len(kept):]:
-        inv.cut.add((rel, line))
+        inv.spaced.add((rel, line))
     text = kept.strip()
     if not text:
         return
@@ -801,7 +812,7 @@ def _read_setup_cfg(text: str, rel: str, inv: Inventory) -> None:
             number = next((n for n, line in got if line), at)
             pieces = value.split(";")
             first = value.find("://")
-            if first >= 0 and any("@" in p and "://" not in p for p in value[first:].split(";")[1:]):
+            if first >= 0 and any(_is_rest(p.strip()) for p in value[first:].split(";")[1:]):
                 pieces = [value]                             # the ``;`` is inside a URL's user info
             yield from ((number, item.strip()) for item in pieces if item.strip()[:1] not in ("", "#"))
             return
@@ -862,7 +873,7 @@ def _read_pip_conf(text: str, rel: str, inv: Inventory) -> None:
                 continue
             value = parser.get(section, key).strip()
             items = value.split()
-            if any("@" in item and "://" not in item for item in items):
+            if any(map(_is_rest, items[1:])):
                 items = [value]                  # a URL with a space in it: kept whole, so no part is shown as a host
             got = where.get((section, key), [])
             for item in items:
@@ -1866,17 +1877,18 @@ def _discover(scan: _Scan) -> list[tuple[Path, str]]:
 def _mark_cut_urls(inv: Inventory) -> None:
     """A URL wrapped or split inside its user info leaves ``scheme://token`` here and ``rest@host`` as the next entry.
     Such a first part is marked, so that nothing takes the token for a host."""
-    cut = inv.cut | {(r.file, r.line) for r in inv.requirements
-                     if not r.name and r.url and not _SCHEMED.match(r.url)}
-    cut |= {(u.file, u.line) for u in inv.unread if u.why == _NOT_A_REQUIREMENT}
-    if not cut:
+    wrapped = {(r.file, r.line) for r in inv.requirements
+               if not r.name and r.url and not _SCHEMED.match(r.url)}
+    wrapped |= {(u.file, u.line) for u in inv.unread if u.why == _NOT_A_REQUIREMENT}
+    if not (wrapped or inv.spaced):
         return
 
     def marked(entry):
         url = entry.url
-        if "://" in url and "/" not in url.partition("://")[2] and (
-                (entry.file, entry.line) in cut or (entry.file, entry.line + 1) in cut):
-            return replace(entry, url=url + " @")
+        start = "://" in url and "/" not in url.partition("://")[2]
+        if url and ((entry.file, entry.line) in inv.spaced or start and (
+                (entry.file, entry.line) in wrapped or (entry.file, entry.line + 1) in wrapped)):
+            return replace(entry, cut=True)
         return entry
 
     inv.requirements = [marked(r) for r in inv.requirements]

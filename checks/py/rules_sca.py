@@ -337,13 +337,16 @@ class _Analysis:
             directory = posixpath.dirname(directory)
         return directory
 
-    def covered(self, r, clauses) -> str | None:
-        """The directory of the nearest lock, when it has the package and every version it has satisfies the range."""
+    def covered(self, r, clauses, every: bool = True) -> str | None:
+        """The directory of the nearest lock, when it has the package and every version it has satisfies the range.
+        Not ``every``: when one of them does, which is enough to say the range is pinned (split markers lock several).
+        """
         directory = self.lock_dir(r.file)
         if directory is None:
             return None
         got = self.covering.get((directory, r.name))
-        if got and len(got) <= _MAX_COVER and all(v is not None and matches(clauses, v) for v in got):
+        if got and len(got) <= _MAX_COVER and (all if every else any)(v is not None and matches(clauses, v)
+                                                                      for v in got):
             return directory
         return None
 
