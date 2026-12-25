@@ -114,6 +114,19 @@ type hooks struct {
 	beforeAnalyzeAlloc func(fn *ssa.Function, n int)
 	// beforeGrade runs before the alloc flows are graded.
 	beforeGrade func()
+	// onSummary runs when a function uses the summary of another.
+	onSummary func(caller, callee *ssa.Function)
+	// everyRound analyses every function again in every round (see needsRound).
+	everyRound bool
+	// onSkippable runs, with everyRound, for a function that would have been skipped: changed says that it found
+	// something new after all.
+	onSkippable func(fn *ssa.Function, changed bool)
+}
+
+type paramKey struct {
+	fn  *ssa.Function
+	idx int
+	sub string
 }
 
 type siteInfo struct {
@@ -153,6 +166,7 @@ type world struct {
 	pulses int
 
 	origins      map[string]*Origin
+	params       map[paramKey]*Origin // the parameter origins of origins, without the text key
 	sinkPts      map[sinkKey]*SinkPoint
 	flows        map[flowKey]*Flow
 	objFlows     map[flowKey]*Flow
@@ -183,10 +197,14 @@ type world struct {
 	gdirty   map[*ssa.Global]bool
 	greaders map[*ssa.Global]map[*ssa.Function]bool
 
-	done   map[*ssa.Function]bool
-	forced map[*ssa.Function]bool
+	done map[*ssa.Function]bool
+	// changed holds the functions whose summary changed in this round.
+	changed map[*ssa.Function]bool
+	forced  map[*ssa.Function]bool
 	// respStored caches responseRequestStored: 0 not known yet, 1 yes, -1 no.
 	respStored int8
+	// newReqs caches returnsNewRequest.
+	newReqs map[resultKey]newRequestResult
 	// bailed holds the functions whose analysis stopped because a label set grew too big (see tooBig).
 	bailed    map[*ssa.Function]bool
 	stop      string
@@ -194,7 +212,7 @@ type world struct {
 }
 
 func newWorld(r *ssair.Result, t *tables.Tables, b Budget, h hooks) *world {
-	return &world{r: r, t: t, b: b, h: h, relPts: map[relKey]*SinkPoint{}, origins: map[string]*Origin{}, sinkPts: map[sinkKey]*SinkPoint{},
+	return &world{r: r, t: t, b: b, h: h, relPts: map[relKey]*SinkPoint{}, origins: map[string]*Origin{}, params: map[paramKey]*Origin{}, sinkPts: map[sinkKey]*SinkPoint{},
 		flows: map[flowKey]*Flow{}, objFlows: map[flowKey]*Flow{}, sums: map[*ssa.Function]*Summary{}, vals: map[*ssa.Function]map[ssa.Value][]Label{},
 		ptrPathCache: map[types.Type][]string{}, anchored: map[string]bool{}, globalInit: map[*ssa.Global]ssa.Value{},
 		modPkgs: map[*types.Package]bool{}, nodeIdx: map[*ssa.Function]int{}, sites: map[ssa.CallInstruction]*siteInfo{},
@@ -294,10 +312,30 @@ func (w *world) solve() {
 	w.checkBudget()
 	w.buildGraph()
 	for pass := 1; ; pass++ {
+		stale := map[*ssa.Function]bool{} // reads a package variable that changed since it was analysed
+		for g := range w.gdirty {
+			for fn := range w.greaders[g] {
+				stale[fn] = true
+			}
+		}
 		w.gdirty = map[*ssa.Global]bool{}
 		w.done = map[*ssa.Function]bool{}
+		w.changed = map[*ssa.Function]bool{}
 		for _, comp := range w.sccs {
+			skip := pass > 1 && !w.needsRound(comp, stale)
+			if skip && !w.h.everyRound {
+				for _, fn := range comp {
+					w.done[fn] = true
+				}
+				continue
+			}
+			found := len(w.flows) + len(w.objFlows)
 			w.solveComp(comp)
+			if skip && w.h.onSkippable != nil {
+				for _, fn := range comp {
+					w.h.onSkippable(fn, w.changed[fn] || len(w.flows)+len(w.objFlows) > found)
+				}
+			}
 		}
 		if len(w.gdirty) == 0 {
 			return
@@ -313,6 +351,29 @@ func (w *world) solve() {
 			return
 		}
 	}
+}
+
+// needsRound reports whether a round after the first can find anything new in comp: a function of it reads a
+// package variable that changed (in the round before or so far in this one), or the summary of something it calls
+// changed in this round. A function that is skipped has the inputs of its last analysis, so the rounds go exactly
+// as if it had been analysed again.
+func (w *world) needsRound(comp []*ssa.Function, stale map[*ssa.Function]bool) bool {
+	for _, fn := range comp {
+		if stale[fn] {
+			return true
+		}
+		for g := range w.gdirty { // changed earlier in this round
+			if w.greaders[g][fn] {
+				return true
+			}
+		}
+		for _, to := range w.edges[w.nodeIdx[fn]] {
+			if w.changed[w.nodes[to]] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // forceBailedReaders forces the readers of every package variable a stopped function may write (see
@@ -482,6 +543,7 @@ func (w *world) solveComp(comp []*ssa.Function) {
 		for _, fn := range comp {
 			if w.analyze(fn) {
 				changed = true
+				w.changed[fn] = true
 			}
 		}
 		if !recursive || !changed {
@@ -517,6 +579,7 @@ func (w *world) analyze(fn *ssa.Function) bool {
 	old := w.summary(fn)
 	part := newSummary(len(old.Results))
 	part.Sinks = a.sum.Sinks
+	part.ord = nil
 	atLimit(func() { old.merge(part) })
 	old.Results, old.Writes, old.Globals = make([]LabelSet, len(old.Results)), map[int]*LabelSet{}, map[*ssa.Global]*LabelSet{}
 	atLimit(func() { w.publishGlobals(a.partialGlobals()) })
@@ -629,8 +692,13 @@ func (w *world) intern(o *Origin) *Origin {
 
 func (w *world) paramOrigin(fn *ssa.Function, idx int, sub string) *Origin {
 	sub = trunc(sub)
+	pk := paramKey{fn, idx, sub}
+	if o, ok := w.params[pk]; ok {
+		return o
+	}
 	key := fmt.Sprintf("p|%s|%d|%d|%s", fn.String(), fn.Pos(), idx, sub)
 	if o, ok := w.origins[key]; ok {
+		w.params[pk] = o
 		return o
 	}
 	o := &Origin{Kind: OriginParam, Fn: fn, Index: idx, Sub: sub, key: key}
@@ -638,7 +706,8 @@ func (w *world) paramOrigin(fn *ssa.Function, idx int, sub string) *Origin {
 	if sub != "" {
 		o.root = w.paramOrigin(fn, idx, "")
 	}
-	return w.intern(o)
+	w.params[pk] = w.intern(o)
+	return w.params[pk]
 }
 
 // specialize narrows a parameter label to a part of the parameter; other labels are unchanged.
@@ -758,6 +827,27 @@ func (w *world) relocate(pt *SinkPoint, c ssa.CallInstruction, fn *ssa.Function,
 
 // ---- flows ----
 
+func (w *world) flowStore(pt *SinkPoint) map[flowKey]*Flow {
+	if pt.Bit == bitObjectID || pt.Bit == bitModelWrite {
+		return w.objFlows
+	}
+	return w.flows
+}
+
+// betterFlow reports whether a label with a chain of n hops replaces what is recorded for its origin and sink.
+func (w *world) betterFlow(l *Label, n int, pt *SinkPoint) bool {
+	old := w.flowStore(pt)[flowKey{l.Origin, pt}]
+	switch {
+	case old == nil:
+		return true
+	case old.ViaUnknown != (l.ViaUnknown || pt.ByName): // as addFlow records it
+		return old.ViaUnknown
+	case (old.Resolution == "name") != (l.Stub || pt.Stub):
+		return old.Resolution == "name"
+	}
+	return n < len(old.Hops)
+}
+
 func (w *world) addFlow(l *Label, pt *SinkPoint) {
 	if l.Origin.Kind != OriginSource {
 		return
@@ -766,24 +856,9 @@ func (w *world) addFlow(l *Label, pt *SinkPoint) {
 	if pt.Bit == bitAlloc {
 		w.recordPath(k, l)
 	}
-	store := w.flows
-	if pt.Bit == bitObjectID || pt.Bit == bitModelWrite {
-		store = w.objFlows
-	}
-	old := store[k]
-	if old != nil {
-		better := false
-		switch {
-		case old.ViaUnknown != l.ViaUnknown:
-			better = old.ViaUnknown
-		case (old.Resolution == "name") != (l.Stub || pt.Stub):
-			better = old.Resolution == "name"
-		default:
-			better = len(l.hops.forward()) < len(old.Hops)
-		}
-		if !better {
-			return
-		}
+	store := w.flowStore(pt)
+	if !w.betterFlow(l, l.hops.length(), pt) {
+		return
 	}
 	o := l.Origin
 	fid, cl := w.declPoint(pt.Fn)
@@ -1103,9 +1178,9 @@ func (w *world) buildGraph() {
 						out = append(out, f)
 					}
 				}
-				if f, ok := in.(*ssa.Call); ok && !w.alloc {
+				if f, ok := in.(ssa.CallInstruction); ok && !w.alloc {
 					// a named function given to a call without a body (once.Do(named)) is solved before its caller
-					for _, x := range f.Call.Args {
+					for _, x := range f.Common().Args {
 						if t, ok := x.(*ssa.Function); ok && len(t.Blocks) > 0 {
 							if _, seen := w.nodeIdx[t]; !seen {
 								w.nodeIdx[t] = -1

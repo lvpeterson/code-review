@@ -75,16 +75,18 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
   is in the body as well. When the parts may be mixed again the flow is `REVIEW`: the request was given to a function
   whose body is not in the program, or it sits so deep in a struct (3 steps or more) that the part is lost. A body that
   is read back and used as a URL is a normal flow. A later write to the path or query of a request that the same function
-  built is not reported (as before); in a function that gets the request it is. The front end keeps the parts apart
+  built is not reported, also when that function calls another one to write it; in a function that gets the request from
+  its caller it is. The front end keeps the parts apart
   only for a request the same function builds with `http.NewRequest*`; one that is also kept in another variable or a
   field, written as `&http.Request{...}` or given to a function together with other request data stays `REVIEW`.
   A request that came back from a function (`req := build(body)`, `req = withAuth(req)`) is followed when the function
-  that got it writes to its URL itself (`req.URL.Host = x`, `*req.URL = *u`, `u := req.URL; u.Host = x`).
+  that got it writes to its URL itself (`req.URL.Host = x`, `*req.URL = *u`, `u := req.URL; u.Host = x`) or gives
+  the URL to a function that does (`setURL(req.URL, x)`).
   Known gaps:
   - verify by hand (helper, a definite finding on body-only data): `req.Body = x` set by hand on a request that sits 3 steps
     or more deep in a struct.
-  - silent (helper): the URL of a request that came back from a function is changed by another function that gets only the
-    URL (`setURL(req.URL, x)`), or the request came back inside a struct (`j := newJob(); j.req.URL.Host = x`).
+  - silent (helper): the request came back inside a struct (`j := newJob(); j.req.URL.Host = x`), or its URL is changed through a
+    struct, an `any` parameter or a closure (`rw{req.URL}.set(x)`, `func() { u.Host = x }()`).
   - silent (both producers): the URL is changed through the result of a function that returns it
     (`urlOf(req).Host = x`); the front end reports it when the request itself came back from a function.
   - silent (front end): with `http.NewRequest*` in the same function and no request data in the body, a change of the URL
@@ -450,8 +452,7 @@ Not labelled; each is noise or a blind spot found in review, kept here so a read
   `Access-Control-Allow-Credentials` set in another function or a middleware that runs earlier is not seen, so a reflected origin
   there stays low. **verify by hand**. A header name held in a variable (`w.Header().Set(hdr, "*")`) is not read. **silent**. The
   literal `null` origin is treated as a fixed origin. **silent**.
-- Configuration rules: zero-config CORS constructors (rs/cors `cors.Default()`, echo `middleware.CORS()`, fiber `cors.New()`)
-  allow every origin and give no finding; an `AllowOriginFunc` that does not always return `true` is treated as safe; the echo
+- Configuration rules: a CORS constructor kept in a variable (`mk := cors.Default`) is not looked at (**silent**); an `AllowOriginFunc` that does not always return `true` is treated as safe; the echo
   `Debug` fallback reads only files that call `echo.New`; an aliased insecure import (`ins.NewCredentials()`) is not
   recognised. (GO-CFG-004 not looking at gin `Run`, echo `Start` and fiber `Listen` is listed under that rule.)
 - Error rules: a `go` statement in a helper the handler calls is not seen; a `recover()` anywhere in a function counts, even
@@ -484,7 +485,9 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
   on a `#` comment line of a deployment file does not count.
 - **GO-CFG-002** (high with credentials, low without) -- rs/cors and chi cors `Options`, gin-contrib/cors `Config`, echo
   `CORSConfig` and fiber cors `Config` with `"*"` in the origin list (fiber: a comma list), `AllowAllOrigins`, or an
-  `AllowOriginFunc` whose every return is `true`. `cors.Default()` (gin-contrib) and `cors.AllowAll()` (rs/cors) are low.
+  `AllowOriginFunc` whose every return is `true`. The constructors that allow every origin without a config are low: `cors.Default()`
+  (gin-contrib, rs/cors), `cors.AllowAll()` (rs/cors, chi), echo v4 `middleware.CORS()`, echo v5 `middleware.CORS("*")` and
+  fiber `cors.New()`.
   An origin list from a variable or a named origin function is `REVIEW`; so is credentials from a variable. CORS headers
   written by hand are read too: `Access-Control-Allow-Origin` (any letter case, or through `http.CanonicalHeaderKey`) set by
   `Header().Set/Add`, a `Header()["..."] = ...` map write (read from the source text, always `REVIEW`), gin `c.Header`, echo
@@ -609,13 +612,55 @@ vocabulary later rules reuse.
   `os.Exit`. The branch is the body of the `if`, its `else`, or the rest of the block after an `if err == nil` that always
   returns. A branch with no such call stays definite, and so does one that called next first or that
   gives the context only to the standard library (`slog.ErrorContext(c, ...)`).
+- An error tested in a `switch` (`case err != nil:`, `switch err { case nil: ... default: ... }`, `switch err.(type)`) is an
+  error branch as in an `if`: the case, a `default` or later case after `err == nil`, and the code after a switch that has
+  only the `err == nil` case. `break` and `fallthrough` are followed. A switch gives no proof, so the finding is always
+  medium `REVIEW`. The name must be `e` or have a word that ends in `err` or `error`. In gin a 401 or 403 abort on a copy (`c.Copy()`,
+  `cp := c.Copy()`) or in a new goroutine counts as a response written without `Abort`: the request goes on.
+- `errors.Is(err, X)` and `errors.As(err, &x)` on the error of a credential check are true only on an error, so in an `if` or a
+  `switch` case the branch where one is true is an error branch; with `!` in front it is the other branch, or the code
+  after the switch (every error but X was denied, X goes on). No proof either: the finding is medium `REVIEW`. The variable may have any name.
+  The mark stays on the path until the code shows that the error is nil (`if err != nil { deny }`, `switch err { case nil: }`), or
+  a value that came with the error, replaced in the branch, is tested for being empty and denied. A path that reaches next
+  with the mark, or on which the error is set to something else outside the branch, is the finding. In the branch
+  `err = refresh(raw)` counts as a new check. After an `if err != nil` that denied, an `errors.Is` on a later lookup marks nothing (no entry in
+  a revocation list is the good answer). `golang.org/x/xerrors` and `github.com/pkg/errors` are read too.
+- Two more branches carry the same mark, medium `REVIEW` too. A token parse or session lookup of `auth_lookups` whose error is
+  thrown away (`tok, _ := jwt.Parse(raw, kf)`): golang-jwt returns the token with the error, so only `tok.Valid` clears it, not
+  `tok == nil` or the type of the claims; for the other libraries any test of the result does. And the failing side of a
+  validity test (`tok.Valid`, `hmac.Equal`, `subtle.ConstantTimeCompare`, a call named valid, verify, authentic, authorize or
+  allowed) on the credential. A later credential check that holds clears both. A failed
+  validity test is no error on a path where the credential was checked: a validity test held, the credential equals a value named like
+  a secret (`raw == cfg.Token`), a call that checks it (a row of `auth_lookups`, or one named verify, validate, authenticate, compare, login,
+  session, parse token) gave no error, or a flag is set that is set only where one of these holds. After a mere lookup with it
+  (`user, ok := sessions[raw]`, `getUser(raw)`) only a test about a role, permission, email, format or CSRF is no error; in the `else` of a
+  failed test such a lookup is a second way to log in. Reading or decoding the credential (`r.Cookie`, `extractToken`, `hex.DecodeString`) or
+  comparing a name, scheme, issuer, type or length is no check.
+  `nil != err` reads as `err != nil`, without proof.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
-  - silent: a parse or session error assigned to `_`; an error tested in a
-    `switch` case (in gin only when the case does not return, or in a type switch on the error); `nil != err`; a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
+  - silent: only some errors denied
+    (`if errors.Is(err, X) { deny }`, then next for all others); an `errors.Is` whose first argument is not a plain variable (`st.err`), or whose
+    result is kept in a variable first; a second lookup error that only logs under `errors.Is` after a check that denied; an error replaced
+    under `errors.Is` by another call made with the credential (`err = logExpired(raw)`, which looks like a refresh), or a
+    value replaced there by a stand-in (`user = guest()`) that is tested for nil later; an `errors.Is` that is only in a `defer` or `go` closure; a switch on a value made from the error (`switch err != nil { case true: }`,
+    `switch status.Code(err)`); an error of another name (`failure != nil`), a looked-up user (`user == nil`) or `ok` (`case false:`)
+    in a `switch` that only logs; the same for an all-lowercase name that only starts with `err` (`errtoken`) or ends in `errs` (`jwterrs`); an `else if err != nil`
+    that only logs after a branch with its own `err := ...`; a failed validity test that only logs next to another right check of the credential, or
+    whose branch assigns a variable, or that is joined with `&&` (`!tok.Valid && strict`), or that is the tag of a switch (`switch validTok(raw) { case false: ... }`), or
+    that tests the variable of a `range` over parts of the credential, or a value not known as a credential (`X-Signature` of a
+    webhook), or that comes after a constant-time comparison of the user name only, or that is kept in a variable or has
+    another name (`expired(tok)`, `ok := check(raw)`); a parse error thrown away in a call that is no row of `auth_lookups`, or (front end
+    only) in a method (`store.Get(r, "s")`, `parser.Parse(raw, kf)`); a session lookup with a fixed
     name after a header check.
-  - verify by hand (GO-AUTHZ-001 reports the route): the same lookup with no header check; `errors.Is(err, X)` then next, with a
-    later deny on the error; a middleware whose only other deny uses status 400; a middleware held in a package variable of
+  - verify by hand (medium): an `if` or `switch` that only logs the error, followed by a check that does deny it; an
+    `errors.Is` on the error of one lookup (a cache miss) that only logs, before the right check of another error; an
+    `errors.Is` that only logs, before a test of the value that came with the error (`user == nil`, `!ok`; `!tok.Valid` is understood); a
+    password or token test that only logs after `user, ok := sessions[raw]` or `getUser(raw)` denied (also a plan or `isVerified` test there); a
+    second login method written as `sessions[raw] != ""`, `p != users[u].Hash` or an inline `comparePw(u, p) != nil`; a login kept as a status (`status = 200`, then `status != 200`);
+    `switch tok, _ := jwt.Parse(raw, kf); tok.Valid { case true: ... }`; a function
+    with more than 64 open combinations of such tests.
+  - verify by hand (GO-AUTHZ-001 reports the route): the same lookup with no header check; a middleware whose only other deny uses status 400; a middleware held in a package variable of
     another package.
   - verify by hand (medium `REVIEW`): an inline key function that assigns its own `err`; `err != nil && !dev`; an unrelated
     `if` after `if err == nil { set user }`; go-jose v3 `ParseSigned` and jwx `ParseHeader` and `ParseCookie`, which have no
@@ -627,8 +672,7 @@ vocabulary later rules reuse.
     `c.Next()` and a real bare return is `unknown`. An aborting helper in another package of the module is read by the helper
     (`denies`) but not by the front end (`unknown`).
   - silent (gin, both producers): a bare return on a boolean test of the credential whose name does not say that true is bad
-    (`if stale(tok) { return }`); a type switch on the error (`switch err.(type) { case *x: return }`); a `select` case
-    that only returns (a timeout); a 401 or 403 abort on `c.Copy()` or in a new goroutine, which stops nothing;
+    (`if stale(tok) { return }`); a `select` case that only returns (a timeout);
     `if lib.Check(c) { c.Next(); return }` that falls off the end when `Check` does not abort.
   - verify by hand (gin, both producers, a definite GO-ERR-004 on correct code): a chain that is stopped only after the
     error branch (`if err != nil { c.Set("err", err) }` and then `lib.Finish(c)`), or in the branch by a function of another
@@ -789,8 +833,7 @@ of `limiters` (an import path matching every major version, or an import path, `
   - silent: a lookup string joined from a literal and an expression (`"header:Authorization," + x`) reads only the first
     literal, so a cookie source after it is missed. A config wrapped in a helper that sets the credential source
     (`echojwt.WithConfig(withCookie(echojwt.Config{...}))`) reads as the plain config, and so gets the header default.
-  - silent: `csrf.New(withDefaults(csrf.Config{...}))` reads as the plain config, so a `Next` set inside the helper is missed
-    and the route counts as covered.
+  - verify by hand (`REVIEW`): `csrf.New(withDefaults(csrf.Config{...}))`: the helper may set a `Next`, and it is not read.
   - silent: a framework context in an untyped variable (`ctx := wrap(c)`) is dropped when a closure of the same function
     declares `ctx context.Context`, so `render.Decode(ctx, &f)` reads as no form. Fiber v2 `rc := c.Context()` then
     `render.Decode(rc, &f)` is silent too (the same call written `render.Decode(c.Context(), &f)` is `REVIEW`).

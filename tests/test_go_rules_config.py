@@ -1185,3 +1185,33 @@ def test_cfg002_hand_a_backtick_in_a_quoted_string_does_not_hide_code(tmp_path, 
     body = ('func h(w http.ResponseWriter) {\n\tq := ' + quoted
             + '\n\tw.Header()["Access-Control-Allow-Origin"] = []string{"*"}\n\tuse(q, ' + quoted + ')\n}')
     assert [(f.severity, f.confidence) for f in _hand(tmp_path, body)] == [("low", "REVIEW")]
+
+
+# -- GO-CFG-002 constructors that need no config -----------------------------------------------------------------------
+_RS, _CHI = "github.com/rs/cors", "github.com/go-chi/cors"
+_ECHO4, _ECHO5 = "github.com/labstack/echo/v4/middleware", "github.com/labstack/echo/v5/middleware"
+_FIBER = "github.com/gofiber/fiber/v2/middleware/cors"
+_STAR, _SITE, _VAR = _v('"*"', const="*"), _v('"https://a.example"', const="https://a.example"), _v("origins")
+
+
+@pytest.mark.parametrize("pkg, name, args, conf", [
+    (_RS, "Default", [], None), (_RS, "AllowAll", [], None), (_CHI, "AllowAll", [], None), (_ECHO4, "CORS", [], None),
+    (_FIBER, "New", [], None), ("github.com/gofiber/fiber/v3/middleware/cors", "New", [], None),
+    (_FIBER, "New", [_v("// defaults")], None), (_FIBER, "New", [_v("/* defaults */")], None),
+    (_FIBER, "New", [_v("cors.ConfigDefault")], None),
+    (_ECHO5, "CORS", [_STAR], None), (_ECHO5, "CORS", [_SITE, _STAR], None), (_ECHO5, "CORS", [_VAR], "REVIEW")])
+def test_cfg002_a_constructor_that_allows_every_origin_by_default_is_low(tmp_path, pkg, name, args, conf):
+    m = _scene(tmp_path, {"a.go": _HTTP}, [_call("a.go", 5, pkg, None, name, args)])
+    one(_run(m), "a.go", 5, "GO-CFG-002", conf, "low")
+
+
+@pytest.mark.parametrize("pkg, name, args", [
+    (_ECHO5, "CORS", [_SITE]), (_ECHO5, "CORS", [_SITE, _v("// prod")]), (_ECHO5, "CORS", []),                     # v5 refuses an empty list at startup
+    (_FIBER, "New", [_v("cors.Config{AllowOrigins: x}", kind="composite")]), (_FIBER, "New", [_v("cfg")])])
+def test_cfg002_a_constructor_that_gets_its_origins_is_judged_by_them(tmp_path, pkg, name, args):
+    none_at(_run(_scene(tmp_path, {"a.go": _HTTP}, [_call("a.go", 5, pkg, None, name, args)])), "a.go", 5)
+
+
+def test_cfg002_a_default_constructor_matched_by_name_only_is_review(tmp_path):
+    m = _scene(tmp_path, {"a.go": _HTTP}, [_call("a.go", 5, _RS, None, "Default", resolution="name")])
+    one(_run(m), "a.go", 5, "GO-CFG-002", "REVIEW", "low")

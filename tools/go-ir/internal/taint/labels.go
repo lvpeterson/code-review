@@ -94,17 +94,31 @@ func classesOf(names []string) ClassSet {
 const maxDepth = 3
 
 // trunc cuts a path to at most maxDepth steps.
-func trunc(p string) string {
+func trunc(p string) string { return cut(p, maxDepth) }
+
+// cut cuts a path to at most depth steps.
+func cut(p string, depth int) string {
+	if depth <= 0 {
+		return ""
+	}
 	n := 0
 	for i := 0; i < len(p); i++ {
 		if p[i] == '/' {
 			n++
-			if n == maxDepth {
+			if n == depth {
 				return p[:i]
 			}
 		}
 	}
 	return p
+}
+
+// steps is the number of steps of a path.
+func steps(p string) int {
+	if p == "" {
+		return 0
+	}
+	return strings.Count(p, "/") + 1
 }
 
 func joinPath(a, b string) string {
@@ -119,7 +133,7 @@ func joinPath(a, b string) string {
 
 // pathUnder reports whether p is q or lies below it.
 func pathUnder(p, q string) bool {
-	return q == "" || p == q || strings.HasPrefix(p, q+"/")
+	return q == "" || (strings.HasPrefix(p, q) && (len(p) == len(q) || p[len(q)] == '/'))
 }
 
 // relTo returns p relative to q; p must be under q.
@@ -180,12 +194,21 @@ type Origin struct {
 	key string
 }
 
+// hop is a chain of hops, seen from its last one. It is one hop after prev, or (rest set) all of prev and then
+// rest: a call joins the chain of its caller and that of the callee without copying either, because a program can
+// hold hundreds of thousands of labels that differ only in where they began. A chain is never changed.
 type hop struct {
 	file string
 	line int
 	note string
 	prev *hop
-	n    int
+	// rest follows prev, without its oldest hop when skip is set (that hop is the last one of prev).
+	rest *hop
+	skip bool
+	// first and last are the oldest and the newest hop of the chain. last is not known (nil) for a joined chain at
+	// the bound, which nothing is added to.
+	first, last *hop
+	n           int
 }
 
 func (h *hop) length() int {
@@ -195,26 +218,70 @@ func (h *hop) length() int {
 	return h.n
 }
 
+func (h *hop) same(file string, line int, note string) bool {
+	return h != nil && h.file == file && h.line == line && h.note == note
+}
+
 const maxHops = 20
 
 // push adds a hop to a chain. Repeating the last hop is skipped, and a chain keeps its first maxHops hops.
 func push(h *hop, file string, line int, note string) *hop {
-	if h != nil && h.file == file && h.line == line && h.note == note {
+	if h.length() >= maxHops || (h != nil && h.last.same(file, line, note)) {
 		return h
 	}
-	if h.length() >= maxHops {
+	nh := &hop{file: file, line: line, note: note, prev: h, n: h.length() + 1}
+	nh.first, nh.last = nh, nh
+	if h != nil {
+		nh.first = h.first
+	}
+	return nh
+}
+
+// join is the chain h followed by the hops of rest, as pushing them one by one gives it.
+func (h *hop) join(rest *hop) *hop {
+	if h == nil {
+		return rest
+	}
+	if rest == nil || h.n >= maxHops {
 		return h
 	}
-	return &hop{file: file, line: line, note: note, prev: h, n: h.length() + 1}
+	skip := h.last.same(rest.first.file, rest.first.line, rest.first.note)
+	n := h.n + rest.n
+	if skip {
+		n--
+	}
+	if n == h.n {
+		return h
+	}
+	out := &hop{prev: h, rest: rest, skip: skip, first: h.first, last: rest.last, n: n}
+	if n >= maxHops {
+		out.last, out.n = nil, maxHops
+	}
+	return out
 }
 
 // forward lists a chain oldest first.
 func (h *hop) forward() []*hop {
-	out := make([]*hop, h.length())
-	for x := h; x != nil; x = x.prev {
-		out[x.n-1] = x
+	if h == nil {
+		return nil
 	}
-	return out
+	return h.list(make([]*hop, 0, h.n), h.n, false)
+}
+
+// list adds the hops of h (without the oldest when skip is set) to out until it holds max. Every joined chain has
+// a hop in prev, so it never goes deeper than max.
+func (h *hop) list(out []*hop, max int, skip bool) []*hop {
+	if h == nil || len(out) >= max {
+		return out
+	}
+	if h.rest != nil {
+		return h.rest.list(h.prev.list(out, max, skip), max, h.skip)
+	}
+	out = h.prev.list(out, max, skip)
+	if len(out) >= max || (skip && h.prev == nil) {
+		return out
+	}
+	return append(out, h)
 }
 
 // Label is one piece of taint. Labels are immutable once made.

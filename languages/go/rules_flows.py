@@ -615,7 +615,7 @@ def _config_state(model: GoModel, ref: MiddlewareRef) -> str:
     if with_config:
         for a in _split_top(args):
             a = a.strip()
-            if a and "{" not in a and not re.match(r"[\"'`\d\[\-]", a):
+            if a and not re.match(r"[\"'`\d\[\-]|&?\s*(?:\w+\s*\.\s*)?\w+\s*\{", a):   # also a literal handed to a helper
                 return "cond"
     return "plain"
 

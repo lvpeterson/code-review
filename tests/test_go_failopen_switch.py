@@ -1,0 +1,459 @@
+"""GO-ERR-004: an error tested in a switch, and an abort that stops nothing (on ``c.Copy()``, in a new goroutine).
+
+Every middleware has a correct check first (no header -> 401), so a shape that is not seen makes the route look
+protected. A switch never gives the proof of a definite finding: ``fail_open`` is None there (medium, REVIEW).
+"""
+import shutil
+
+import pytest
+
+from languages.go import helper, model
+from tests.test_go_failopen import HTTP_HEAD, _front, _http_app, _mw
+from tests.test_go_failopen_parity import _refs
+from tests.test_go_failopen_proof import _gin_stop_app
+
+OPEN, DENIES, REVIEW = ("fail_open", None), ("denies", False), ("unknown", None)
+LOG = 'log.Println("auth", err)'
+DENY = "c.AbortWithStatus(401)\n\t\treturn"
+SET = 'c.Set("u", raw)'
+
+
+def _sw(tag, *cases):
+    return f"switch {tag}{' ' if tag else ''}{{\n" + "".join(f"\t{h}:\n\t\t{b}\n" for h, b in cases) + "\t}"
+
+
+NE, EQ, DEF = "case err != nil", "case err == nil", "default"
+
+OKERR = "if err != nil {\n\t\t" + DENY + "\n\t}\n\tc.Next()"
+
+# name -> (statements before the parse, statements that test err, (behaviour, fail_open))
+GIN = {
+    "swLog": ("", _sw("", (NE, LOG)), OPEN),
+    "swLogNext": ("", _sw("", (NE, LOG)) + "\n\tc.Next()", OPEN),
+    "swLogDeny": ("", _sw("", (NE, LOG), ('case raw == "x"', DENY)) + "\n\tc.Next()", OPEN),
+    "swNextInCase": ("", _sw("", (NE, LOG + "\n\t\tc.Next()"), (DEF, "c.Next()")), OPEN),
+    "swDefaultLogs": ("", _sw("", (EQ, SET), (DEF, LOG)) + "\n\tc.Next()", OPEN),
+    "swDefaultFirst": ("", _sw("", (DEF, LOG), (EQ, SET)) + "\n\tc.Next()", OPEN),
+    "swNilOnly": ("", _sw("", (EQ, SET)) + "\n\tc.Next()", OPEN),
+    "swLaterCase": ("", _sw("", (EQ, SET), ('case raw == "x"', LOG), (DEF, DENY)), OPEN),
+    "swTrue": ("", _sw("true", (NE, LOG)), OPEN),
+    "swList": ("", _sw("", ('case err != nil, raw == "x"', LOG)), OPEN),
+    "swAnd": ("", _sw("", ('case err != nil && raw != "x"', DENY)) + "\n\tc.Next()", OPEN),
+    "swWrites": ("", _sw("", (NE, 'c.String(401, "bad")')), OPEN),
+    "swReturn": ("", _sw("", (NE, "return")), OPEN),
+    "swDefaultReturns": ("", _sw("", (EQ, SET), (DEF, "return")), OPEN),
+    "swInit": ("", "switch _, err := jwt.Parse(raw, kf); {\n\tcase err != nil:\n\t\t" + LOG + "\n\t}\n\t_ = err", OPEN),
+    "swBreak": ("", _sw("", (NE, 'if raw == "x" {\n\t\t\tbreak\n\t\t}\n\t\t' + DENY)), OPEN),
+    "swFallLog": ("", _sw("", (NE, "fallthrough"), ('case raw == "x"', LOG)), OPEN),
+    "tagDefaultLogs": ("", _sw("err", ("case nil", SET), (DEF, LOG)) + "\n\tc.Next()", OPEN),
+    "tagOneLogs": ("", _sw("err", ("case http.ErrNoCookie", LOG), ("case nil", SET), (DEF, DENY)), OPEN),
+    "tagNilOnly": ("", _sw("err", ("case nil", SET)) + "\n\tc.Next()", OPEN),
+    "tagNilWithOther": ("", _sw("err", ("case nil, http.ErrNoCookie", SET), (DEF, DENY)), OPEN),
+    "tagUnwrap": ("", _sw("errors.Unwrap(err)", ("case nil", SET), (DEF, LOG)), OPEN),
+    "typeDefaultLogs": ("", _sw("err.(type)", ("case nil", SET), (DEF, LOG)), OPEN),
+    "typeCaseReturns": ("", _sw("err.(type)", ("case *http.ProtocolError", "return"), ("case nil", SET), (DEF, DENY)), OPEN),
+    "typeBound": ("", _sw("e := err.(type)", ("case nil", SET), (DEF, "log.Println(e)")), OPEN),
+    # correct code: nothing may be reported
+    "okDeny": ("", _sw("", (NE, DENY)) + "\n\tc.Next()", DENIES),
+    "okDenyLog": ("", _sw("", (NE, LOG + "\n\t\t" + DENY), (DEF, SET)) + "\n\tc.Next()", DENIES),
+    "okDefaultDenies": ("", _sw("", (EQ, SET), (DEF, DENY)) + "\n\tc.Next()", DENIES),
+    "okDefaultFirst": ("", _sw("", (DEF, DENY), (EQ, SET)) + "\n\tc.Next()", DENIES),
+    "okAbort500": ("", _sw("", (NE, "c.AbortWithStatus(500)\n\t\treturn")) + "\n\tc.Next()", DENIES),
+    "okEveryCase": ("", _sw("", (EQ, SET), ("case errors.Is(err, http.ErrNoCookie)", DENY), (DEF, DENY)), DENIES),
+    "okNilTwice": ("", _sw("", ('case err == nil && raw == "x"', SET), (EQ, SET), (DEF, DENY)), DENIES),
+    "okFall": ("", _sw("", (NE, LOG + "\n\t\tfallthrough"), ('case raw == "x"', DENY)) + "\n\tc.Next()", DENIES),
+    "okBreak": ("", _sw("", (EQ, SET + "\n\t\tbreak"), (DEF, DENY)) + "\n\tc.Next()", DENIES),
+    "okTagDeny": ("", _sw("err", ("case nil", SET), ("case http.ErrNoCookie", DENY), (DEF, DENY)), DENIES),
+    "okTypeDeny": ("", _sw("err.(type)", ("case nil", SET), (DEF, DENY)), DENIES),
+    # the error is the one before the switch, whatever an earlier clause assigns
+    "swShadow": ("", _sw("", ('case raw == "x"', 'err := http.ErrNoCookie\n\t\tlog.Println(err)'), (NE, LOG)), OPEN),
+    "swAssign": ("", _sw("", ('case raw == "x"', 'err = nil'), (NE, LOG)), OPEN),
+    "swParenTrue": ("", _sw("(true)", (NE, LOG)), OPEN),
+    "swShortName": ("", "_, e := jwt.Parse(raw, kf)\n\t" + _sw("", ("case e != nil", "log.Println(e)")) + "\n\t_ = err", OPEN),
+    # a switch on the credential, or on what was looked up with it, is no switch on an error
+    "okRaw": ("", _sw("raw", ('case "admin"', SET)) + "\n\t" + OKERR, DENIES),
+    "okRawDefault": ("", OKERR.replace("\n\tc.Next()", "") + "\n\t" + _sw("raw", ('case "a", "b"', SET), (DEF, DENY)), DENIES),
+    "okScheme": ("scheme := lower(raw)", _sw("scheme", ('case "bearer"', SET), (DEF, DENY)) + "\n\t" + OKERR, DENIES),
+    "okUserNil": ("user := lookupUser(raw)", _sw("", ("case user == nil", DENY), (DEF, SET)) + "\n\t" + OKERR, DENIES),
+    "okUserRole": ("userRole := lower(raw)", _sw("userRole", ('case "admin"', SET), (DEF, DENY)) + "\n\t" + OKERR, DENIES),
+    "okUserRecord": ("userRecord := lookupUser(raw)", _sw("", ("case userRecord == nil", DENY), (DEF, SET)) + "\n\t" + OKERR, DENIES),
+    "okHeaderRaw": ("headerRaw := lower(raw)", _sw("headerRaw", ('case "x"', SET)) + "\n\t" + OKERR, DENIES),
+    "swErrNames": ("", "_, parseErr := jwt.Parse(raw, kf)\n\t" + _sw("", ("case parseErr != nil", "log.Println(parseErr)")) + "\n\t_ = err", OPEN),
+    "swErrPrefix": ("", "_, perr := jwt.Parse(raw, kf)\n\t" + _sw("", ("case perr != nil", "log.Println(perr)")) + "\n\t_ = err", OPEN),
+    "swErrNumber": ("", "_, err2 := jwt.Parse(raw, kf)\n\t" + _sw("err2", ("case nil", SET), (DEF, LOG)) + "\n\t_ = err", OPEN),
+    "swErrJWT": ("", "_, JWTErr := jwt.Parse(raw, kf)\n\t" + _sw("JWTErr", ("case nil", SET), (DEF, LOG)) + "\n\t_ = err", OPEN),
+    "okUserSet": ("user := lookupUser(raw)", _sw("", ("case user != nil", SET), (DEF, DENY)) + "\n\t" + OKERR, DENIES),
+}
+
+RAW401 = 'if len(raw) == 0 {{\n\t\t{}\n\t\treturn\n\t}}'
+OKPARSE = "if err != nil {\n\t\t" + DENY + "\n\t}\n\tc.Next()"
+# an abort that stops nothing: the request goes on, as after a response written without Abort.
+# The error branch is a plain if, so a proven lookup error is definite as for any if.
+GIN_COPY = {
+    "copyCred": (RAW401.format("c.Copy().AbortWithStatus(401)"), OKPARSE, OPEN),
+    "copyVar": (RAW401.format("cp := c.Copy()\n\t\tcp.AbortWithStatusJSON(401, nil)"), OKPARSE, OPEN),
+    "copyShadow": (RAW401.format("c := c.Copy()\n\t\tc.AbortWithStatus(401)"), OKPARSE, OPEN),
+    "goCred": (RAW401.format("go c.AbortWithStatus(401)"), OKPARSE, OPEN),
+    "copyErr": ("", "if err != nil {\n\t\tc.Copy().AbortWithStatus(401)\n\t\treturn\n\t}\n\tc.Next()", ("fail_open", True)),
+    "copyErrSwitch": ("", _sw("", (NE, "c.Copy().AbortWithStatus(401)\n\t\treturn")) + "\n\tc.Next()", OPEN),
+    "okCopyUnused": ("cp := c.Copy()\n\tgo func() { log.Println(cp.FullPath()) }()", OKPARSE, DENIES),
+    "okShadowElsewhere": ('if raw == "z" {\n\t\tc := c.Copy()\n\t\tgo func() { log.Println(c.FullPath()) }()\n\t}', OKPARSE, DENIES),
+    "okCopyAndReal": (RAW401.format("c.Copy().AbortWithStatus(401)\n\t\tc.AbortWithStatus(401)"), OKPARSE, DENIES),
+}
+ERRBR = "if err != nil {{\n\t\t{}\n\t\treturn\n\t}}\n\tc.Next()"
+ROLE = OKERR.replace("\n\tc.Next()", "") + '\n\tif c.GetString("role") != "admin" {\n\t\t%s\n\t}\n\tc.Next()'
+VALID = "tok, err := jwt.Parse(raw, kf)\n\t" + OKERR.replace("\n\tc.Next()", "") + "\n\tif !tok.Valid {\n\t\t%s\n\t}\n\tc.Next()"
+GIN_COPY.update({
+    # no return after it: the handler runs
+    "copyRole": ("", ROLE % "c.Copy().AbortWithStatus(403)", REVIEW),
+    "goRole": ("", ROLE % "go c.AbortWithStatus(403)", REVIEW),
+    "copyInvalid": ("", VALID % "c.Copy().AbortWithStatus(401)", OPEN),
+    "goInvalid": ("", VALID % "go c.AbortWithStatus(401)", OPEN),
+    "goCopyRole": ("", ROLE % "go c.Copy().AbortWithStatus(403)", REVIEW),
+    "goCopyInvalid": ("", VALID % "go c.Copy().AbortWithStatus(401)", OPEN),
+    "helperCopyRole": ("", ROLE % "denyCopy(c)", REVIEW),
+    "helperCopyInvalid": ("", VALID % "denyCopyVar(c)", OPEN),
+    "helperCopyErr": ("", ERRBR.format("denyCopy(c)"), ("fail_open", True)),
+    "goHelperRole": ("", ROLE % "go denyCopy(c)", REVIEW),
+    "copyVarDecl": ("", ERRBR.format("var cp = c.Copy()\n\t\tcp.AbortWithStatus(401)"), ("fail_open", True)),
+    "copyOfCopy": ("", ERRBR.format("cp := c.Copy()\n\t\td := cp\n\t\td.AbortWithStatus(401)"), ("fail_open", True)),
+    "copyToHelper": ("", ERRBR.format("denyAll(c.Copy())"), OPEN),
+    "copyVarToHelper": ("", ERRBR.format("cp := c.Copy()\n\t\tdenyAll(cp)"), OPEN),
+    "goInHelper": ("", ERRBR.format("denyLater(c)"), REVIEW),
+    "copyInIf": ("", "if c := c.Copy(); err != nil {\n\t\tc.AbortWithStatus(401)\n\t\treturn\n\t}\n\tc.Next()", ("fail_open", True)),
+    "copyInSwitch": ("", "switch c := c.Copy(); {\n\tcase err != nil:\n\t\tc.AbortWithStatus(401)\n\t\treturn\n\t}\n\tc.Next()", OPEN),
+    "okHelper": ("", ERRBR.format("denyAll(c)"), DENIES),
+    "okHelperAfterCopy": ("", ERRBR.format("cp := c.Copy()\n\t\tlog.Println(cp.FullPath())\n\t\tdenyAll(c)"), DENIES),
+})
+IS, ISNOT = "errors.Is(err, http.ErrNoCookie)", "!errors.Is(err, http.ErrNoCookie)"
+NEXT = "\n\tc.Next()"
+
+
+def _if(cond, body, more=""):
+    return f"if {cond} {{\n\t\t{body}\n\t}}{more}"
+
+
+# errors.Is and errors.As are true only on an error
+GIN_IS = {
+    "isLog": ("", _if(IS, LOG) + NEXT, OPEN),
+    "isLogEnd": ("", _if(IS, LOG), OPEN),
+    "isNext": ("", _if(IS, "c.Next()\n\t\treturn") + "\n\t" + OKERR, OPEN),
+    "isWrites": ("", _if(IS, 'c.String(401, "bad")') + NEXT, OPEN),
+    "isReturn": ("", _if(IS, "return") + "\n\t" + OKERR, OPEN),
+    "isElseDenies": ("", _if(IS, LOG, " else if err != nil {\n\t\t" + DENY + "\n\t}") + NEXT, OPEN),
+    "isOr": ("", _if(IS + " || errors.Is(err, http.ErrBodyNotAllowed)", LOG) + NEXT, OPEN),
+    "isAnd": ("", _if(IS + ' && raw != "x"', LOG) + NEXT, OPEN),
+    "isNot": ("", _if(ISNOT, DENY) + NEXT, OPEN),
+    "isNotTwice": ("", _if(ISNOT + " && !errors.Is(err, http.ErrBodyNotAllowed)", DENY) + NEXT, OPEN),
+    "isNotElse": ("", _if(ISNOT, DENY, " else {\n\t\t" + LOG + "\n\t}") + NEXT, OPEN),
+    "asLog": ("", "var pe *http.ProtocolError\n\t" + _if("errors.As(err, &pe)", LOG) + NEXT, OPEN),
+    "isInit": ("", _if("_, err := jwt.Parse(raw, kf); " + IS, LOG) + "\n\t_ = err", OPEN),
+    "swIsLog": ("", _sw("", ("case " + IS, LOG)) + NEXT, OPEN),
+    "swIsLogDefaultDenies": ("", _sw("", ("case " + IS, LOG), (NE, DENY)) + NEXT, OPEN),
+    "swIsNext": ("", _sw("", ("case " + IS, "c.Next()\n\t\treturn"), (NE, DENY)) + NEXT, OPEN),
+    "swIsNot": ("", _sw("", ("case " + ISNOT, DENY)) + NEXT, OPEN),
+    "swAsLog": ("var pe *http.ProtocolError", _sw("", ("case errors.As(err, &pe)", LOG), (NE, DENY)) + NEXT, OPEN),
+    # correct code
+    "okIsDeny": ("", _if(IS, DENY) + "\n\t" + OKERR, DENIES),
+    "okIsInside": ("", _if("err != nil", _if(IS, LOG) + "\n\t\t" + DENY) + NEXT, DENIES),
+    "okIsBoth": ("", _if(IS, DENY, " else if err != nil {\n\t\t" + DENY + "\n\t}") + NEXT, DENIES),
+    "okSwIs": ("", _sw("", ("case " + IS, DENY), (NE, DENY)) + NEXT, DENIES),
+    "okSwIsDefault": ("", _sw("", (EQ, SET), ("case " + IS, LOG + "\n\t\t" + DENY), (DEF, DENY)) + NEXT, DENIES),
+    # any name: what errors.Is is given is an error
+    "isNamed": ("failure := lookupErr(raw)", _if("errors.Is(failure, http.ErrNoCookie)", "log.Println(failure)") + "\n\t" + OKERR, OPEN),
+    "swIsNamed": ("failure := lookupErr(raw)", _sw("", ("case errors.Is(failure, http.ErrNoCookie)", "log.Println(failure)")) + "\n\t" + OKERR, OPEN),
+    # an error that has nothing to do with the credential
+    "okIsOther": ("other := loadPrefs()", _if("errors.Is(other, http.ErrNoCookie)", "log.Println(other)") + "\n\t" + OKERR, DENIES),
+    "okSwIsOther": ("other := loadPrefs()", _sw("", ("case errors.Is(other, http.ErrNoCookie)", "log.Println(other)")) + "\n\t" + OKERR, DENIES),
+}
+DENYERR = OKERR.replace("\n\tc.Next()", "")
+GIN_IS.update({
+    # a later test of the error, or of what the branch replaced, decides
+    "okIsLogged": ("", _if(IS, LOG) + "\n\t" + OKERR, DENIES),
+    "okIsMsg": ("", 'msg := "bad"\n\t' + _if(IS, 'msg = "expired"') + "\n\t" + _if("err != nil", 'c.AbortWithStatusJSON(401, msg)\n\t\treturn') + NEXT, DENIES),
+    "okIsRefresh": ("", "tok, err := jwt.Parse(raw, kf)\n\t" + _if(IS, "tok, err = jwt.Parse(lower(raw), kf)") + "\n\t" + _if("err != nil || !tok.Valid", DENY) + NEXT, DENIES),
+    "okIsHeader": ("val, cerr := c.Cookie(raw)\n\t" + _if("errors.Is(cerr, http.ErrNoCookie)", 'val = c.GetHeader("X")') + "\n\t" + _if('val == ""', DENY), OKERR, DENIES),
+    "okIsRetry": ("", "for i := 0; i < 3; i++ {\n\t\t_, err = jwt.Parse(raw, kf)\n\t\tif " + ISNOT + " {\n\t\t\tbreak\n\t\t}\n\t}\n\t" + OKERR, DENIES),
+    "okSwIsLogged": ("", _sw("", ("case " + IS, LOG)) + "\n\t" + OKERR, DENIES),
+    # a second lookup after a correct check: no entry is the good answer
+    "okIsRevoked": ("", DENYERR + "\n\trerr := lookupErr(raw)\n\t" + _if("!errors.Is(rerr, http.ErrNoCookie)", DENY) + NEXT, DENIES),
+    "okSwIsRevoked": ("", DENYERR + "\n\trerr := lookupErr(raw)\n\t" + _sw("", ("case errors.Is(rerr, http.ErrNoCookie)", "c.Next()"), (DEF, DENY)), DENIES),
+    "okIsCreate": ("", DENYERR + "\n\tuerr := lookupErr(raw)\n\t" + _if("errors.Is(uerr, http.ErrNoCookie)", "uerr = loadPrefs()\n\t\tif uerr != nil {\n\t\t\t" + DENY + "\n\t\t}", " else if uerr != nil {\n\t\t" + DENY + "\n\t}") + NEXT, DENIES),
+    "okIsNil": ("", _if("!errors.Is(err, nil)", DENY) + NEXT, DENIES),
+    # the later test does not see the error, or there is none
+    "isClears": ("", _if(IS, "err = nil") + "\n\t" + OKERR, OPEN),
+    "isReplaced": ("", _if(IS, LOG) + '\n\t_, err = jwt.Parse("x", kf)\n\t' + OKERR, OPEN),
+    "isReplacedInit": ("", _if(IS, LOG) + '\n\t' + _if('_, err := jwt.Parse("x", kf); err != nil', DENY) + NEXT, OPEN),
+    "isOtherSide": ("", 'if raw == "x" {\n\t\t' + _if(IS, LOG) + "\n\t} else {\n\t\t" + DENYERR + "\n\t}" + NEXT, OPEN),
+    "isTwoOnly": ("", _if(IS, LOG) + "\n\t" + _if("errors.Is(err, http.ErrBodyNotAllowed)", DENY) + NEXT, OPEN),
+    "isSkips": ("", "skip := false\n\t" + _if(IS, "skip = true") + "\n\t" + _if("err != nil && !skip", DENY) + NEXT, OPEN),
+    # other ways to write the test
+    "isGroup": ("", _if('!(raw == "x" || ' + IS + ")", DENY) + NEXT, OPEN),
+    "isFalse": ("", _if(IS + " == false", DENY) + NEXT, OPEN),
+    "falseIs": ("", _if("false == " + IS, DENY) + NEXT, OPEN),
+    "isNotTrue": ("", _if(IS + " != true", DENY) + NEXT, OPEN),
+    "isTrue": ("", _if(IS + " == true", LOG) + NEXT, OPEN),
+    "isParen": ("", _if("errors.Is((err), http.ErrNoCookie)", LOG) + NEXT, OPEN),
+    "swIsGroup": ("", _sw("", ('case !(raw == "x" || ' + IS + ")", DENY)) + NEXT, OPEN),
+    "okIsInCall": ("", _if('lower(raw) == "x" && c.GetBool(lower(raw))', LOG) + "\n\t" + OKERR, DENIES),
+})
+DENYIF = _if("err != nil", DENY)
+SKIPS = "skip := false\n\t" + _if(IS, "skip = true") + "\n\t"
+AGAIN = '_, err = jwt.Parse("x", kf)'
+GIN_IS.update({
+    # the later test does not decide: it only logs, tests another value, or this path does not get to it
+    "isMsgLog": ('msg := ""', _if(IS, "msg = err.Error()") + "\n\t" + _if('msg != ""', "log.Println(msg)") + NEXT, OPEN),
+    "isLaterLog": ("", _if(IS, LOG) + "\n\t" + _if("err != nil", "log.Println(err)") + NEXT, OPEN),
+    "isAudit": ("", _if(IS, "aerr := loadPrefs()\n\t\t" + _if("aerr != nil", DENY)) + NEXT, OPEN),
+    "isBreak": ("", "for i := 0; i < 2; i++ {\n\t\t" + _if(IS, "break") + "\n\t\t" + DENYIF + "\n\t}" + NEXT, OPEN),
+    "isContinue": ("", "for i := 0; i < 2; i++ {\n\t\t" + _if(IS, "continue") + "\n\t\t" + DENYIF + "\n\t}" + NEXT, OPEN),
+    "isSwContinue": ("", "for i := 0; i < 2; i++ {\n\t\t" + _sw("", ("case " + IS, "continue")) + "\n\t\t" + DENYIF + "\n\t}" + NEXT, OPEN),
+    "isGoto": ("", _if(IS, "goto done") + "\n\t" + DENYIF + "\ndone:" + NEXT, OPEN),
+    "isFlagElse": ("", SKIPS + _if("skip", LOG, " else if err != nil {\n\t\t" + DENY + "\n\t}") + NEXT, OPEN),
+    "isFlagSw": ("", SKIPS + _sw("", ("case skip", LOG), ("case err != nil", DENY)) + NEXT, OPEN),
+    "isFlagNext": ("", SKIPS + _if("skip", "c.Next()\n\t\treturn") + "\n\t" + OKERR, OPEN),
+    "isNextIn": ("", _if(IS, "c.Next()") + "\n\t" + OKERR, OPEN),
+    # the error is replaced where the later test cannot tell
+    "isNestNil": ("", _if(IS, LOG) + "\n\t" + _if('raw != "x"', "err = nil") + "\n\t" + OKERR, OPEN),
+    "isNestNew": ("", _if(IS, LOG) + "\n\t" + _if('raw != "x"', AGAIN) + "\n\t" + OKERR, OPEN),
+    "isBlockNew": ("", _if(IS, LOG) + "\n\t{\n\t\t" + AGAIN + "\n\t}\n\t" + OKERR, OPEN),
+    "isNilPair": ('msg := ""', _if(IS, 'err, msg = nil, "a"') + "\n\tlog.Println(msg)\n\t" + OKERR, OPEN),
+    "isShadowNew": ("", _if(IS, "err := loadPrefs()\n\t\tlog.Println(err)") + "\n\t" + AGAIN + "\n\t" + OKERR, OPEN),
+    "isClosureNil": ("", _if(IS, "func() { err = nil }()") + "\n\t" + OKERR, OPEN),
+    "isInCall": ("", _if("keep(" + IS + ")", LOG) + NEXT, OPEN),
+    # the later test decides (a next before the last deny is unknown, with or without errors.Is)
+    "okIsWrap": ("", _if(IS, 'err = errors.New("w: " + err.Error())') + "\n\t" + OKERR, DENIES),
+    "okIsNamed": ("", _if(IS, "err = http.ErrNoCookie") + "\n\t" + OKERR, DENIES),
+    "okIsEqNil": ("", _if(IS, LOG) + "\n\t" + _if("err == nil", "c.Next()\n\t\treturn") + "\n\t" + DENY, ("unknown", None)),
+    "okIsSwNil": ("", _if(IS, LOG) + "\n\t" + _sw("err", ("case nil", "c.Next()"), (DEF, DENY)), DENIES),
+    "okIsSwNe": ("", _if(IS, LOG) + "\n\t" + _sw("", ("case err != nil", DENY)) + NEXT, DENIES),
+    "okIsRefreshIn": ("", _if(IS, "_, err = jwt.Parse(lower(raw), kf)\n\t\t" + DENYIF + "\n\t\tc.Next()\n\t\treturn") + "\n\t" + OKERR, ("unknown", None)),
+    "okIsRefreshInit": ("", _if(IS, "if _, err := jwt.Parse(lower(raw), kf); err != nil {\n\t\t\t" + DENY + "\n\t\t}", " else if err != nil {\n\t\t" + DENY + "\n\t}") + NEXT, DENIES),
+    "okIsRetryContinue": ("", "for i := 0; i < 3; i++ {\n\t\t_, err = jwt.Parse(raw, kf)\n\t\t" + _if(IS, "continue") + "\n\t\tbreak\n\t}\n\t" + OKERR, DENIES),
+})
+BLANK = "tok, _ := jwt.Parse(raw, kf)\n\t"
+SETU = 'c.Set("u", raw)'
+UNUSED = NEXT + "\n\t_ = err"
+VALID = _if("!validTok(raw)", LOG.replace("err", "raw"))
+GIN_MORE = {
+    # the operands of the comparison the other way round
+    "nilNeLog": ("", _if("nil != err", LOG) + NEXT, OPEN),
+    "nilEqSet": ("", _if("nil == err", SETU) + NEXT, OPEN),
+    "swNilNe": ("", _sw("", ("case nil != err", LOG)) + NEXT, OPEN),
+    "okNilNe": ("", _if("nil != err", DENY) + NEXT, DENIES),
+    "okSwNilEq": ("", _sw("", ("case nil == err", "c.Next()"), (DEF, DENY)), DENIES),
+    # the error of a token parse is thrown away
+    "blank": ("", BLANK + 'c.Set("u", tok)' + UNUSED, OPEN),
+    "blankAll": ("", "_, _ = jwt.Parse(raw, kf)" + UNUSED, OPEN),
+    "blankNil": ("", BLANK + _if("tok == nil", DENY) + UNUSED, OPEN),
+    "blankClaims": ("", BLANK + "_, ok := tok.Claims.(jwt.MapClaims)\n\t" + _if("!ok", DENY) + UNUSED, OPEN),
+    "blankLog": ("", BLANK + _if("!tok.Valid", 'log.Println("bad")') + UNUSED, OPEN),
+    "okBlankValid": ("", BLANK + _if("!tok.Valid", DENY) + UNUSED, DENIES),
+    "okBlankNilValid": ("", BLANK + _if("tok == nil || !tok.Valid", DENY) + UNUSED, DENIES),
+    "okBlankTwo": ("", BLANK + "_, ok := tok.Claims.(jwt.MapClaims)\n\t" + _if("!ok || !tok.Valid", DENY) + UNUSED, DENIES),
+    "okBlankSw": ("", BLANK + _sw("", ("case !tok.Valid", DENY)) + UNUSED, DENIES),
+    "okBlankFirst": ("", BLANK + "log.Println(tok)\n\t" + OKERR, DENIES),
+    "okBlankCookie": ('ck, _ := c.Cookie("s")\n\t' + _if('ck == ""', LOG.replace("err", "ck")), OKERR, DENIES),
+    # a validity test that fails and only logs
+    "validLog": ("", VALID + UNUSED, OPEN),
+    "validElse": ("", _if("validTok(raw)", SETU, " else {\n\t\tlog.Println(raw)\n\t}") + UNUSED, OPEN),
+    "validOnly": ("", _if("validTok(raw)", SETU) + UNUSED, OPEN),
+    "validFalse": ("", _if("validTok(raw) == false", "log.Println(raw)") + UNUSED, OPEN),
+    "validSw": ("", _sw("", ("case !validTok(raw)", "log.Println(raw)")) + UNUSED, OPEN),
+    "validHmac": ("", _if('!hmac.Equal([]byte(raw), []byte("x"))', "log.Println(raw)") + UNUSED, OPEN),
+    "validCmp": ("", _if('subtle.ConstantTimeCompare([]byte(raw), []byte("x")) != 1', "log.Println(raw)") + UNUSED, OPEN),
+    "okValid": ("", _if("!validTok(raw)", DENY) + UNUSED, DENIES),
+    "okValidLater": ("", VALID + "\n\t" + OKERR, DENIES),
+    "okValidTwice": ("", VALID + "\n\t" + _if("!validTok(raw)", DENY) + UNUSED, DENIES),
+    "okValidCached": ("", _if("validTok(raw)", "log.Println(raw)") + "\n\t" + OKERR, DENIES),
+    "okValidAny": ("", _if("validTok(raw)", SETU, " else if validTok(lower(raw)) {\n\t\t" + SETU + "\n\t} else {\n\t\t" + DENY + "\n\t}") + UNUSED, DENIES),
+    "okValidRepair": ("", _if("!validTok(raw)", 'raw = c.GetHeader("X")') + "\n\t" + _if('raw == ""', DENY) + UNUSED, DENIES),
+    "okPrefix": ('if !strings.HasPrefix(raw, "x") {\n\t\traw = "x" + raw\n\t}', OKERR, DENIES),
+}
+MANY = range(18)
+GIN_MORE.update({
+    # many tests in one function: the number of paths must stay small
+    "okIsMany": ("", "\n\t".join(_if(IS, LOG) for _ in MANY) + "\n\t" + OKERR, DENIES),
+    "isManySw": ("", "\n\t".join(_sw("", ("case " + IS, LOG), ("case errors.Is(err, http.ErrBodyNotAllowed)", LOG)) for _ in MANY) + NEXT, OPEN),
+    "isManyVars": ("", "\n\t".join(f"err{i} := lookupErr(raw)\n\t" + _if(f"errors.Is(err{i}, http.ErrNoCookie)", LOG) for i in MANY) + "\n\t" + OKERR, OPEN),
+    "validMany": ("", "\n\t".join(_if(f'!validTok(raw + "{i}")', "log.Println(raw)") for i in MANY) + UNUSED, OPEN),
+    "okIsSwContinue": ("", "for i := 0; i < 3; i++ {\n\t\t_, err = jwt.Parse(raw, kf)\n\t\t" + _sw("", ("case " + IS, "continue"), ("case err != nil", DENY)) + "\n\t\tbreak\n\t}\n\t" + OKERR, DENIES),
+    "okIsThenValid": ("tok, terr := jwt.Parse(raw, kf)", _if("errors.Is(terr, http.ErrNoCookie)", "log.Println(terr)") + "\n\t" + _if("tok == nil || !tok.Valid", DENY) + UNUSED, DENIES),
+    "isShadowVar": ("", _if(IS, LOG) + "\n\t{\n\t\tvar err error\n\t\t" + DENYIF + "\n\t}" + NEXT, OPEN),
+    "isNotEmpty": ("user, uerr := jwt.Parse(raw, kf)", _if("errors.Is(uerr, http.ErrNoCookie)", "user, uerr = jwt.Parse(lower(raw), kf)\n\t\tlog.Println(uerr)") + "\n\t" + _if("!(user == nil)", DENY) + UNUSED, OPEN),
+})
+CK = 'ck, cerr := c.Cookie("s")\n\t' + _if("cerr != nil", DENY)
+LOGRAW = "log.Println(raw)"
+EMAIL = _if("!validEmail(raw)", LOGRAW) + UNUSED
+GIN_MORE.update({
+    # reading the credential is not checking it
+    "blankCookie": (CK, "tok, _ := jwt.Parse(ck, kf)\n\t" + 'c.Set("u", tok)' + UNUSED, OPEN),
+    "blankExtract": ("ck, cerr := extractToken(c)\n\t" + _if("cerr != nil", DENY), "_, _ = jwt.Parse(ck, kf)" + UNUSED, OPEN),
+    "validCookie": (CK, _if("!validTok(ck)", "log.Println(ck)") + UNUSED, OPEN),
+    "isCookie": (CK, "_, perr := jwt.Parse(ck, kf)\n\t" + _if("errors.Is(perr, http.ErrNoCookie)", "log.Println(perr)") + UNUSED, OPEN),
+    "blankSwInit": ("", "switch tok, _ := jwt.Parse(raw, kf); {\n\tcase tok == nil:\n\t\t" + DENY + "\n\tdefault:\n\t\tc.Next()\n\t}\n\t_ = err", OPEN),
+    "validFormat": ("", _if("!validTok(raw)", DENY) + "\n\t" + BLANK + 'c.Set("u", tok)' + UNUSED, OPEN),
+    "validScheme": ("", _if('raw[:6] != "Bearer"', DENY) + "\n\t" + VALID + UNUSED, OPEN),
+    "validPrefix": ("", 'key, found := strings.CutPrefix(raw, "Bearer ")\n\t' + _if("!found", DENY) + "\n\t" + _if("!validTok(key)", LOGRAW) + UNUSED, OPEN),
+    "blankStored": ("", BLANK + "valid := tok.Valid\n\t" + _if('raw == "x"', "valid = true") + "\n\t" + _if("!valid", DENY) + UNUSED, OPEN),
+    # another right check of the credential
+    "okValidRole": ("", BLANK + _if("tok == nil || !tok.Valid", DENY) + "\n\t" + _if("claims, ok := tok.Claims.(jwt.MapClaims); ok && tok.Valid", 'c.Set("u", claims)') + UNUSED, DENIES),
+    "okValidEmail": ("", _if("!validTok(raw)", DENY) + "\n\t" + EMAIL, DENIES),
+    "okSecretEmail": ("", _if('raw != "Bearer "+secret', DENY) + "\n\t" + EMAIL, DENIES),
+    "okMapEmail": ("", "_, ok := sessions[raw]\n\t" + _if("!ok", DENY) + "\n\t" + EMAIL, DENIES),
+    "okValidOrSecret": ("", _if("validTok(raw)", SETU, " else if raw == secret {\n\t\t" + SETU + "\n\t} else {\n\t\t" + DENY + "\n\t}") + UNUSED, DENIES),
+    "okBlankStored": ("", BLANK + "valid := tok != nil && tok.Valid\n\t" + _if("!valid", DENY) + UNUSED, DENIES),
+    "validLoops": ("", "\n\t".join(f'for i := 0; i < 2; i++ {{\n\t\tif !validTok(raw + "{i}") {{\n\t\t\tbreak\n\t\t}}\n\t}}' for i in MANY) + UNUSED, OPEN),
+})
+BASIC = "u, p, _ := c.Request.BasicAuth()\n\t"
+BADPASS = _if("!validTok(p)", "log.Println(u)") + UNUSED
+GIN_MORE.update({
+    # finding the account, the key or the scheme is not checking the login
+    "validUserMap": ("", BASIC + "_, found := sessions[u]\n\t" + _if("!found", DENY) + "\n\t" + BADPASS, OPEN),
+    "validUserFind": ("", BASIC + "usr, uerr := findUser(u)\n\t" + _if("uerr != nil", DENY) + "\n\tlog.Println(usr)\n\t" + BADPASS, OPEN),
+    "validUserName": ("", BASIC + _if("u != account", DENY) + "\n\t" + BADPASS, OPEN),
+    "validFirst": ("", BASIC + BADPASS.replace(UNUSED, "") + "\n\t" + _if("u != account", DENY) + UNUSED, OPEN),
+    "validOkTrue": ("", "ok := true\n\t" + _if("len(raw) > 9", "_, ok = sessions[raw]") + "\n\t" + _if("!ok", DENY) + "\n\t" + EMAIL, OPEN),
+    "validFlagAny": ("", "found := false\n\t" + _if("validTok(raw)", "found = true") + "\n\t" + _if('raw == "x"', "found = true") + "\n\t" + _if("!found", DENY) + UNUSED, OPEN),
+    "validRoleOnly": ("", _if("!validRole(raw)", DENY) + "\n\t" + VALID + UNUSED, OPEN),
+    "validFlagAddr": ("", "found := false\n\tsetFlag(&found)\n\t" + _if("validTok(raw)", "found = true") + "\n\t" + _if("!found", DENY) + UNUSED, OPEN),
+    "validBearer": ("", _if("raw[:6] != bearer", DENY) + "\n\t" + VALID + UNUSED, OPEN),
+    "validKeyID": ("", _if("raw != signingKey.ID", DENY) + "\n\t" + VALID + UNUSED, OPEN),
+    "validType": ("", "typ := raw[:6]\n\t" + _if("typ != accessToken", DENY) + "\n\t" + VALID + UNUSED, OPEN),
+    "validDecode": ("", "sig, derr := unhex(raw)\n\t" + _if("derr != nil", DENY) + "\n\t" + _if("!hmac.Equal([]byte(sig), []byte(raw))", LOGRAW) + UNUSED, OPEN),
+    "validFetchKey": ("", "key, kerr := fetchKey(raw)\n\t" + _if("kerr != nil", DENY) + "\n\t" + _if("!validTok(raw + key)", LOGRAW) + UNUSED, OPEN),
+    # a second way to log in, and what the found user may do
+    "okKeyOrSession": ("", _if("validTok(raw)", SETU, ' else if u, ok := sessions[raw]; ok {\n\t\tc.Set("u", u)\n\t} else {\n\t\t' + DENY + "\n\t}") + UNUSED, DENIES),
+    "okKeyOrFind": ("", _if("!validTok(raw)", "usr, uerr := findUser(raw)\n\t\t" + _if("uerr != nil", DENY) + '\n\t\tc.Set("u", usr)') + UNUSED, DENIES),
+    "okKeyOrCookie": ("", _if("!validTok(raw)", 'ck, cerr := c.Cookie("s")\n\t\t' + _if("cerr != nil", DENY) + "\n\t\t" + _if("_, ok := sessions[ck]; !ok", DENY)) + UNUSED, DENIES),
+    "okFindAllowed": ("", "usr, uerr := findUser(raw)\n\t" + _if("uerr != nil", DENY) + "\n\t" + _if("allowed(usr)", SETU) + UNUSED, DENIES),
+    # a flag that is set only where a check held
+    "okFlagLoop": ("", 'found := false\n\tfor _, k := range []string{"a", "b"} {\n\t\t' + _if("subtle.ConstantTimeCompare([]byte(raw), []byte(k)) == 1", "found = true\n\t\tbreak") + "\n\t}\n\t" + _if("!found", DENY) + UNUSED, DENIES),
+    "okFlagGuard": ("", 'found := false\n\tfor _, k := range []string{"a", "b"} {\n\t\t' + _if("!validTok(raw + k)", "continue") + "\n\t\tfound = true\n\t\tbreak\n\t}\n\t" + _if("!found", DENY) + UNUSED, DENIES),
+    "okFlagElse": ("", "found := false\n\t" + _if("validTok(raw)", "found = true", " else if raw == secret {\n\t\tfound = true\n\t}") + "\n\t" + _if("!found", DENY) + UNUSED, DENIES),
+    "okFlagRole": ("", 'role := ""\n\t' + _if("validTok(raw)", 'role = "admin"') + "\n\t" + _if('role == ""', DENY) + UNUSED, DENIES),
+    "okErrNilValid": ("", "tok, terr := jwt.Parse(raw, kf)\n\t" + _if("terr == nil", _if("tok.Valid", 'c.Set("u", tok)'), " else {\n\t\t" + DENY + "\n\t}") + UNUSED, DENIES),
+    "validChain": ("", "a0 := validTok(raw)\n\t" + "\n\t".join(f'a{i} := validTok(raw + "{i}") && ' + " && ".join(f"a{j}" for j in range(i)) for i in range(1, 25)) + "\n\t" + _if("!a24", LOGRAW) + "\n\t" + VALID + UNUSED, OPEN),
+})
+HELPERS = """package main
+
+import "github.com/gin-gonic/gin"
+
+func denyAll(c *gin.Context) { c.AbortWithStatus(401) }
+
+func denyCopy(c *gin.Context) { c.Copy().AbortWithStatus(401) }
+
+func denyCopyVar(c *gin.Context) {
+	cp := c.Copy()
+	cp.AbortWithStatus(401)
+}
+
+func denyLater(c *gin.Context) { go c.AbortWithStatus(401) }
+
+func lower(s string) string { return s }
+
+func lookupErr(raw string) error { return nil }
+
+var secret = "s"
+var sessions = map[string]string{}
+func extractToken(c *gin.Context) (string, error) { return c.Cookie("s") }
+var account = "root"
+func findUser(name string) (string, error) { return name, nil }
+func setFlag(p *bool) { *p = true }
+func validRole(s string) bool { return s != "" }
+const bearer = "Bearer"
+const accessToken = "access"
+var signingKey = struct{ ID string }{"k1"}
+func unhex(s string) (string, error) { return s, nil }
+func fetchKey(s string) (string, error) { return s, nil }
+func allowed(u string) bool { return u != "" }
+func validEmail(s string) bool { return s != "" }
+func validTok(s string) bool { return s != "" }
+func keep(b bool) bool { return b }
+func loadPrefs() error { return nil }
+
+type user struct{}
+
+func lookupUser(raw string) *user { return nil }
+"""
+GIN_ALL = {**GIN, **GIN_COPY, **GIN_IS, **GIN_MORE}
+
+
+def _gin(root):
+    _gin_stop_app(root, GIN_ALL)
+    (root / "switchhelp.go").write_text(HELPERS, encoding="utf-8")
+
+HDENY = 'http.Error(w, "bad", 401)\n\t\t\treturn'
+PARSE = "_, err := jwt.Parse(raw, kf)\n\t\t"
+HTTP = {
+    "hLog": (_sw("", (NE, "logErr(err)")), OPEN),
+    "hDefaultLogs": (_sw("", (EQ, "logErr(nil)"), (DEF, "logErr(err)")), OPEN),
+    "hTag": (_sw("err", ("case nil", ""), (DEF, "logErr(err)")), OPEN),
+    "hIsLog": (_if(IS, "logErr(err)"), OPEN),
+    "hIsNot": (_if(ISNOT, HDENY), OPEN),
+    "hSwIsLog": (_sw("", ("case " + IS, "logErr(err)"), (NE, HDENY)), OPEN),
+    "hOkIsDeny": (_if(IS, HDENY) + "\n\t\t" + _if("err != nil", HDENY), DENIES),
+    "hWrites": (_sw("", (NE, 'http.Error(w, "bad", 401)')), OPEN),
+    "hOkDeny": (_sw("", (NE, HDENY)), DENIES),
+    "hOkDefault": (_sw("err", ("case nil", ""), (DEF, HDENY)), DENIES),
+    "hOkReturn": (_sw("", (NE, HDENY), ('case raw == "x"', HDENY)), DENIES),
+}
+
+
+def _http(root):
+    _http_app(root, [_mw(n, PARSE + b) for n, (b, _) in HTTP.items()], HTTP_HEAD.replace("import (", 'import (\n\t"errors"', 1))
+    (root / "log.go").write_text("package main\n\nfunc logErr(err error) {}\n", encoding="utf-8")
+
+
+def _both(root, monkeypatch):
+    model.clear_cache()
+    producer, helper_refs = _refs(root)
+    assert producer == "go-ir"
+    model.clear_cache()
+    with monkeypatch.context() as mp:
+        mp.setattr(helper, "find_go", lambda: None)
+        producer, front_refs = _refs(root)
+    model.clear_cache()
+    assert producer == "frontend_ts"
+    return helper_refs, front_refs
+
+
+def test_front_end_gin(tmp_path):
+    _gin(tmp_path)
+    got = _front(tmp_path)
+    assert {n: (got[n].behaviour, got[n].fail_open) for n in GIN_ALL} == {n: v[2] for n, v in GIN_ALL.items()}
+
+
+def test_front_end_http(tmp_path):
+    _http(tmp_path)
+    got = _front(tmp_path)
+    assert {n: (got[n].behaviour, got[n].fail_open) for n in HTTP} == {n: v[1] for n, v in HTTP.items()}
+
+
+@pytest.mark.needs_go
+def test_both_producers_gin(tmp_path, apps, go_helper, monkeypatch):
+    from tests.conftest import REPO_ROOT
+    shutil.copytree(apps / "gin", tmp_path, dirs_exist_ok=True)
+    shutil.copytree(REPO_ROOT / "tests/fixtures/go/failopen_base/vendor/github.com/golang-jwt/jwt/v5",
+                    tmp_path / "vendor/github.com/golang-jwt/jwt/v5")
+    dep = "github.com/golang-jwt/jwt/v5 v5.2.1"
+    with (tmp_path / "go.mod").open("a", encoding="utf-8") as fh:
+        fh.write(f"\nrequire {dep}\n")
+    with (tmp_path / "vendor" / "modules.txt").open("a", encoding="utf-8") as fh:
+        fh.write(f"# {dep}\n## explicit; go 1.26\ngithub.com/golang-jwt/jwt/v5\n")
+    _gin(tmp_path)
+    want = {n: v[2] for n, v in GIN_ALL.items()}
+    helper_refs, front_refs = _both(tmp_path, monkeypatch)
+    assert {n: helper_refs.get(n) for n in want} == want
+    assert {n: front_refs.get(n) for n in want} == want
+
+
+@pytest.mark.needs_go
+def test_both_producers_http(tmp_path, go_helper, monkeypatch):
+    from tests.conftest import REPO_ROOT
+    shutil.copytree(REPO_ROOT / "tests/fixtures/go/failopen_base", tmp_path, dirs_exist_ok=True)
+    _http(tmp_path)
+    want = {n: v[1] for n, v in HTTP.items()}
+    helper_refs, front_refs = _both(tmp_path, monkeypatch)
+    assert {n: helper_refs.get(n) for n in want} == want
+    assert {n: front_refs.get(n) for n in want} == want
