@@ -37,11 +37,11 @@ _declare(_ALL, (
     "PY-RES-003", "PY-RES-004", "PY-RES-005", "PY-SCA-001", "PY-SCA-002", "PY-SCA-003", "PY-SCA-004", "PY-SCA-005",
     "PY-SCA-006", "PY-SESS-001", "PY-SESS-002", "PY-SESS-003", "PY-SESS-005", "PY-SSTI-001", "PY-XSS-001",
     "PY-XSS-002", "REDIRECT-001", "SECRET-001", "SECRET-002", "SECRET-003", "SECRET-004", "SECRET-005",
-    "SECRET-006", "SQLI-001", "SSRF-001", "XML-001"))
+    "SECRET-006", "SORT-001", "SQLI-001", "SSRF-001", "XML-001"))
 # Rules that need a route or a web framework's configuration.
 _declare(_WEB, (
     "AUTH-001", "CONFIG-002", "IDOR-001", "PY-AUTHZ-004", "PY-CFG-001", "PY-ERR-001", "PY-INV-001", "PY-INV-002",
-    "PY-INV-003", "PY-LOG-003", "PY-XSS-003", "SORT-001"))
+    "PY-INV-003", "PY-LOG-003", "PY-XSS-003"))
 # Emitted by the Lambda analyzer alone.
 _declare(_LAMBDA, (
     "LMB-001", "LMB-002", "LMB-003", "LMB-004", "LMB-005", "LMB-006", "LMB-007", "LMB-008", "LMB-009", "LMB-010",

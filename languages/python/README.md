@@ -601,7 +601,7 @@ project-level findings (dependencies, end of life, and most code rules) are list
 | A02 Security Misconfiguration | 9 | 7 | 11 | 3 |
 | A03 Software Supply Chain Failures | 7 | 7 | 7 | 7 |
 | A04 Cryptographic Failures | 7 | 7 | 7 | 8 |
-| A05 Injection | 11 | 11 | 11 | 12 |
+| A05 Injection | 11 | 11 | 11 | 13 |
 | A06 Insecure Design | 7 | 6 | 7 | 7 |
 | A07 Authentication Failures | 10 | 9 | 9 | 11 |
 | A08 Software or Data Integrity Failures | 7 | 7 | 7 | 9 |
@@ -614,7 +614,7 @@ project-level findings (dependencies, end of life, and most code rules) are list
 | API5 Broken Function Level Authorization | 3 | 3 | 3 | 1 |
 | API6 Unrestricted Access to Sensitive Business Flows | 1 | 1 | 1 | 1 |
 | API7 Server Side Request Forgery | 1 | 1 | 1 | 2 |
-| API8 Security Misconfiguration | 15 | 13 | 16 | 14 |
+| API8 Security Misconfiguration | 15 | 13 | 16 | 15 |
 | API9 Improper Inventory Management | 4 | 4 | 5 | 1 |
 | API10 Unsafe Consumption of APIs | 3 | 3 | 3 | 4 |
 <!-- py-coverage:end -->
