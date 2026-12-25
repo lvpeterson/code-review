@@ -1,4 +1,5 @@
 """PY-SCA-002..006: pinning, package index, reference and install-time hygiene. Every manifest is made at test time."""
+import json
 import time
 
 import pytest
@@ -8,6 +9,7 @@ from pytaint import run, run_results
 from checks.py import rules_sca_hygiene as hygiene
 from checks.py.project import clear_project_cache, get_project
 from core import html_report, report, sarif_report
+from core.models import Finding
 
 IDS = ("PY-SCA-002", "PY-SCA-003", "PY-SCA-004", "PY-SCA-005", "PY-SCA-006")
 H = " --hash=sha256:" + "a" * 64
@@ -264,7 +266,7 @@ def test_index_credentials_are_redacted(tmp_path, capsys):
 
 
 def test_no_report_quotes_setup_py_lines(tmp_path):
-    """Any rule's finding on setup.py would otherwise show the lines around it, index URLs included."""
+    """Another rule's snippet of a setup.py stays, without the lines that hold a URL with credentials."""
     files = {"setup.py": "from setuptools import setup\nimport urllib.request\n"
                          "urllib.request.urlopen('https://u:s3cretpw@h.example.com/x')\n"
                          "setup(name='x', install_requires=['a @ https://u:s3cretpw@h.example.com/a.tar.gz'])\n"}
@@ -272,25 +274,168 @@ def test_no_report_quotes_setup_py_lines(tmp_path):
     results = run_results(tmp_path, files, ["generic"])
     assert any(f.check_id == "PY-RES-001" for r in results for f in r.findings)
     assert "s3cretpw" not in html_report.render_html(results, tmp_path)
+    page = html_report.render_html(results, tmp_path)
+    assert "(line not shown: it holds a URL with credentials)" in page and "finding-snippet" in page
 
 
-@pytest.mark.parametrize("url, shown", [
-    ("https://bob:pw@h.example.com:8/simple?token=x", "https://***@h.example.com:8"),
-    ("git+https://tok@github.com/o/r.git@main", "git+https://***@github.com"),
-    ("git+https://github.com/o/r.git@release/1.0", "git+https://github.com"),
-    ("https://${USER}:${PASS}@h.example.com/s", "https://***@h.example.com"),
-    ("https://h.example.com/t0ken/simple", "https://h.example.com"),
-    ("https://[::1]:9/x", "https://[::1]:9"),
-    ("https://bob:12/pw@h.example.com/", ""),
-    ("https://bob:pa/ss@h.example.com/", ""),
-    ("https://tok.en/x@h.example.com/", ""),
-    ("https://user:p@ss@h.example.com/", "https://***@h.example.com"),
-    ("http://[half", ""),
-    ("git@github.com:o/r.git", ""),
-    ("not a url", ""),
+@pytest.mark.parametrize("path, shown", [("app/setup.py", True), ("app\\setup.py", True), ("setup.py", True)])
+def test_setup_py_snippet(tmp_path, path, shown):
+    make_tree(tmp_path, {path.replace("\\", "/"): "A = 1\nKEY = 'zz'\nU = 'https://u:s3cretpw@h/x'\n"})
+    for rule, has in (("SECRET-005", True), ("PY-SCA-004", False)):
+        got = html_report._render_finding_snippet(
+            Finding(rule, "low", "t", "d", path, 2), tmp_path, "python")
+        assert bool(got) is has and "s3cretpw" not in got and ("KEY" in got) is has
+
+
+@pytest.mark.parametrize("url, ref, shown", [
+    ("https://bob:pw@h.example.com:8/simple?token=x", "", "https://***@h.example.com:8"),
+    ("git+https://tok@github.com/o/r.git@main", "main", "git+https://***@github.com"),
+    ("git+https://github.com/o/r.git@release/1.0#egg=a", "release/1.0", "git+https://github.com"),
+    ("https://${USER}:${PASS}@h.example.com/s", "", "https://***@h.example.com"),
+    ("https://h.example.com/t0ken/simple", "", "https://h.example.com"),
+    ("https://[::1]:9/x", "", "https://[::1]:9"),
+    ("https://h.example.com?q=1", "", "https://h.example.com"),
+    ("https://bob:12/pw@h.example.com/", "", ""),
+    ("https://bob:pa/ss@h.example.com/", "", ""),
+    ("https://tok.en/x@h.example.com/", "", ""),
+    ("https://tok.en/x@pkgs.example.com", "", ""),
+    ("https://user:p@ss@h.example.com/", "", ""),
+    ("https://svc:P@zqmka/2024@nexus.example.com/s", "", ""),
+    ("https://svc:P@zqmka#1@nexus.example.com/s", "", ""),
+    ("https://svc:P@zqmka?1@nexus.example.com/s", "", ""),
+    ("https://svc:P@zqmka\\1@nexus.example.com/s", "", ""),
+    ("git+https://svc:P@zqmka/x@nexus.example.com/r.git", "nexus.example.com/r.git", ""),
+    ("git+https://svc:P@zqmka/x@nexus:8081/r.git", "nexus:8081/r.git", ""),
+    ("https://me@corp.com:77123/rest@host/s", "", ""),
+    ("git+https://zqmka.x/zqmkb@pkgs.example.com", "pkgs.example.com", ""),
+    ("git+https://zqmka.x/zqmkb@nexus", "nexus", ""),
+    ("git+https://zqmka.x/a/b@10.0.0.1", "10.0.0.1", ""),
+    ("git+https://github.com/o/r@v1.2", "v1.2", "git+https://github.com"),
+    ("https://h.example.com:0/s", "", ""),
+    ("https://zqmka zqmkb@h/s", "", ""),
+    ("https://h_x.example.com/s", "", ""),
+    ("zqmka://h/x", "", ""),
+    ("http://[half", "", ""),
+    ("git@github.com:o/r.git", "", ""),
+    ("not a url", "", ""),
 ])
-def test_safe_url(url, shown):
-    assert hygiene.safe_url(url) == shown
+def test_safe_url(url, ref, shown):
+    assert hygiene.safe_url(url, ref) == shown
+
+
+@pytest.mark.parametrize("url", [
+    "https://a.com/@" + "." * 200_000, "https://a.com/" + "@." * 100_000, "https://" + "a" * 200_000,
+    "https://" + "a@" * 100_000, "https://" + "." * 200_000 + "@",
+    "git+https://h/r" + "@a" * 100_000,
+])
+def test_safe_url_is_linear(url):
+    started = time.time()
+    hygiene.safe_url(url, "a")
+    hygiene._loopback(url)
+    assert time.time() - started < 1
+
+
+# -- redaction, generated ------------------------------------------------------------------------------------------
+MARKS = ("zqkvxj", "wyjqzk", "xvqjzw")
+A, B, C = MARKS
+NEXUS = "nexus.example.com"
+CREDENTIALS = [
+    *(f"https://svc:{A}@{B}{d}{C}@{NEXUS}/simple" for d in ("/", "#", "?", "\\", " ", ";", " #", " ;")),
+    f"https://{A}.x/{B}@nexus:8081/s",
+    f"https://{A}.x/{B}@pkgs.example.com",
+    f"https://me@corp.com:77123/{B}@host/s",
+    f"https://{A}:4431/{B}@host/s",
+    f"https://{A} {B}@host/s",
+    f"https://bob:{A};{B}@host/s",
+    f"https://bob:{A};{B};{C}@host/s",
+    f"git+https://bob:{A}@{B}/{C}@github.com/o/r.git",
+    f"git+https://bob:{A}@{B}/{C}@github.com/o/r.git@main#egg=x",
+    f"git+https://{A}@github.com/o/r.git@main",
+    f"git+https://{A}.x/{B}@pkgs.example.com",
+    f"git+https://{A}.x/{B}@nexus",
+    f"http://{A}:{B}@h.example.com/a.tar.gz?token={C}",
+    f"{A}://h.example.com/x",
+]
+SCHEMELESS = [f"{A}@github.com/o/r.git", f"{A}@github.com/o/r.git#egg=x", f"{A}:{B}@host/s",
+              f"git+{A}@github.com:o/r.git"]
+WRAPPED = [f"git+https://bob:\n{A}@host/r.git", f"https://{A}\n{B}@host/s", f"https://bob:{A}\n{B}!{C}@host/s"]
+
+
+def _positions(url):
+    # {file: text}, one file for each place a URL can be written
+    one_line = "\n" not in url
+    literal = "'''" + url + "'''"
+    toml = '[project]\nname = "a"\n'
+    files = {}
+    for i, option in enumerate(("--extra-index-url ", "--index-url ", "--find-links ", "--trusted-host ",
+                                "--proxy ", "-e ", "", "x @ ", "-r ")):
+        files[f"r{i}/requirements.txt"] = option + url + "\n"
+    files["ed/requirements.txt"] = "-e x @ " + url + "\n"
+    files["cfg/setup.cfg"] = "[options]\ninstall_requires =\n    x @ " + url.replace("\n", "\n    ") + "\n"
+    files["cfg1/setup.cfg"] = "[options]\nsetup_requires = x @ " + url + "\ndependency_links = " + url + "\n"
+    files["pep/pyproject.toml"] = toml + f"dependencies = [{literal}]\n"
+    files["pepx/pyproject.toml"] = toml + "dependencies = ['''x @ " + url + "''']\n"
+    files["sp/setup.py"] = f"from setuptools import setup\nsetup(install_requires=[{'x @ ' + url!r}])\n"
+    if one_line:
+        files["ps/pyproject.toml"] = poetry("", f"[[tool.poetry.source]]\nname = 'p'\nurl = {literal}\n")
+        files["pg/pyproject.toml"] = poetry(f"x = {{ git = {literal} }}")
+        files["pu/pyproject.toml"] = poetry(f"django = {{ url = {literal}, rev = 'main' }}")
+        files["uv/pyproject.toml"] = toml + f"[[tool.uv.index]]\nurl = {literal}\n"
+        files["us/pyproject.toml"] = toml + f"dependencies = ['x']\n[tool.uv.sources]\nx = {{ git = {literal} }}\n"
+        files["pdm/pyproject.toml"] = f"[[tool.pdm.source]]\nname = 'p'\nurl = {literal}\n"
+        files["pf/Pipfile"] = f"[[source]]\nurl = {literal}\n[packages]\nx = {{ git = {literal} }}\n"
+        files["pl/Pipfile.lock"] = json.dumps({"_meta": {"sources": [{"url": url, "verify_ssl": False}]},
+                                              "default": {"django": {"git": url, "ref": url}}})
+        files["pc/pip.conf"] = f"[global]\nindex-url = {url}\nextra-index-url = {url}\ntrusted-host = {url}\n"
+        files["uvt/uv.toml"] = f"index-url = {literal}\n[[index]]\nurl = {literal}\n"
+        files["pk/poetry.lock"] = git_lock("django", "main").replace('"https://github.com/o/r.git"', literal)
+    return files
+
+
+def _everything(results, tmp_path, capsys):
+    out = tmp_path.parent / f"{tmp_path.name}-out"
+    out.mkdir(exist_ok=True)
+    report.write_json(results, out / "r.json")
+    sarif_report.write_sarif(results, out / "r.sarif")
+    report.print_console(results)
+    return [capsys.readouterr().out, (out / "r.json").read_text(encoding="utf-8"),
+            (out / "r.sarif").read_text(encoding="utf-8"), html_report.render_html(results, tmp_path)]
+
+
+def test_no_piece_of_a_credential_reaches_any_output(tmp_path, capsys):
+    files = {}
+    for number, url in enumerate(CREDENTIALS + SCHEMELESS + WRAPPED):
+        files.update({f"v{number}/{name}": text for name, text in _positions(url).items()})
+    clear_project_cache()
+    results = run_results(tmp_path / "p", files, ["generic"])
+    assert sum(f.check_id in IDS for r in results for f in r.findings) > 100
+    pieces = [(mark, mark[i:i + 4]) for mark in MARKS for i in range(len(mark) - 3)]
+    for text in _everything(results, tmp_path, capsys):
+        low = text.lower()
+        leaked = sorted({piece for mark, piece in pieces if piece in low})
+        where = [low[max(low.find(p) - 150, 0):low.find(p) + 40] for p in leaked[:2]]
+        assert not leaked, where
+
+
+@pytest.mark.parametrize("line", [f"{A}@github.com/o/r.git", f"-e {A}@github.com/o/r.git#egg=x"])
+def test_url_without_a_scheme_is_still_reported(tmp_path, line):
+    f = one(tmp_path, {"requirements.txt": line + "\n"}, "PY-SCA-004")
+    assert "a dependency with no name" in f.description and "(URL not shown)" in f.description
+
+
+def test_import_literal_is_not_printed(tmp_path):
+    text = SETUP.format(f"__import__('https://{A}@h/x').urlopen('y')")
+    f = one(tmp_path, {"setup.py": text}, "PY-SCA-006")
+    assert A not in f.description and "urlopen" in f.description
+
+
+@pytest.mark.parametrize("files, line", [
+    ({"pyproject.toml": '[project]\nname = "a"\n\n[[tool.uv.index]]\n# x\nurl = "http://h.example.com/s"\n'}, 6),
+    ({"Pipfile": '[[source]]\nname = "p"\n\nurl = \'http://h.example.com/s\'\n'}, 4),
+    ({"pyproject.toml": poetry("", '[[tool.poetry.source]]\nname = "p"\nurl = "http://h.example.com/s"\n')}, 8),
+], ids=["uv", "pipfile", "poetry"])
+def test_index_line(tmp_path, files, line):
+    assert one(tmp_path, files, "PY-SCA-003").line == line
 
 
 # -- PY-SCA-004 ----------------------------------------------------------------------------------------------------

@@ -112,6 +112,7 @@ class Inventory:
     manifests: list[str] = field(default_factory=list)
     lockfiles: list[str] = field(default_factory=list)
     includes: dict[str, list[str]] = field(default_factory=dict)    # by -r or -c
+    cut: set = field(default_factory=set)      # (file, line) where what followed a URL may be the rest of it
 
 
 def _read(path: Path) -> tuple[str | None, str]:
@@ -136,8 +137,11 @@ def _read(path: Path) -> tuple[str | None, str]:
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _NAMED_URL = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*) ?(?:\[[^\]]*\])? ?@ ?(\S.*)")
 _URL_START = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://|(?:git|hg|svn|bzr)\+)")
+# text that starts like a URL; after ``name@``, anything else may be the rest of a URL that lost its scheme
+_SCHEMED = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://|file:|(?:git|hg|svn|bzr)\+)")
 _EXTRAS = re.compile(r"\[[^\[\]]*\]$")
 _ARCHIVES = (".whl", ".zip", ".egg", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")
+_NOT_A_REQUIREMENT = "not a requirement that can be read"
 _DEV_SEGMENTS = {"dev", "test", "docs", "lint"}
 
 
@@ -155,6 +159,8 @@ def _url_fields(text: str) -> tuple[dict, str]:
     parts = re.split(r"\s;", text, maxsplit=1)
     url = parts[0].strip()
     out = {"url": url, "marker": parts[1].strip() if len(parts) > 1 else ""}
+    if "@" in out["marker"]:                  # no marker holds one: it is the rest of a URL that had a space
+        out = {"url": text.strip(), "marker": ""}
     why = "unexpected text after a URL" if len(url.split()) > 1 else ""
     vcs = re.match(r"(git|hg|svn|bzr)\+", url, re.IGNORECASE)
     out["vcs"] = vcs[1].lower() if vcs else ""
@@ -181,7 +187,9 @@ def _requirement(text: str) -> tuple[dict | None, str, str]:
     named = None if _URL_START.match(text) else _NAMED_URL.fullmatch(text)
     if named:
         out, why = _url_fields(named[2])
-        out.update(name=canonical_name(named[1]), spec="")
+        # ``token@host/path`` reads as ``name @ url``, so the name is kept only before what is plainly a URL
+        broken = not _SCHEMED.match(out["url"]) or why == "a URL that cannot be parsed"
+        out.update(name="" if broken else canonical_name(named[1]), spec="")
         return out, why, ""
     if _URL_START.match(text):
         out, why = _url_fields(text)
@@ -193,18 +201,18 @@ def _requirement(text: str) -> tuple[dict | None, str, str]:
     if "/" in head or "\\" in head or head.startswith((".", "~")) or head.lower().endswith(_ARCHIVES):
         return None, "", head
     m = _NAME.match(head)
-    if not m or not m[0][-1].isalnum():
-        return None, "not a requirement that can be read", ""
+    if not m or not m[0][-1].isalnum() or "@" in text:       # no specifier or marker holds one
+        return None, _NOT_A_REQUIREMENT, ""
     rest = head[m.end():].strip()
     if rest.startswith("["):
         _, closed, rest = rest.partition("]")
         if not closed:
-            return None, "not a requirement that can be read", ""
+            return None, _NOT_A_REQUIREMENT, ""
         rest = rest.strip()
     if rest.startswith("(") and rest.endswith(")"):
         rest = rest[1:-1].strip()
     if rest and rest[0] not in "<>=!~":
-        return None, "not a requirement that can be read", ""
+        return None, _NOT_A_REQUIREMENT, ""
     return {"name": canonical_name(m[0]), "spec": rest, "marker": marker.strip()}, "", ""
 
 
@@ -352,7 +360,10 @@ class _Scan:
                 self.unread(f.rel, number, "line too long to read")
                 continue
             try:
-                self.line(f, number, _strip_comment(line).strip())
+                kept = _strip_comment(line)
+                if "@" in line[len(kept):]:
+                    self.inv.cut.add((f.rel, number))
+                self.line(f, number, kept.strip())
             except Exception as ex:
                 self.unread(f.rel, number, f"line could not be read ({type(ex).__name__})")
 
@@ -406,6 +417,9 @@ class _Scan:
             if value is None and i < len(words):
                 value = words[i]
                 i += 1
+            if value and i < len(words) and not words[i].startswith("-") and (
+                    word in _INDEX_OPTIONS or (word in ("-e", "--editable") and _URL_START.match(value))):
+                value = f"{value} {words[i]}"               # not one URL: kept whole, so no part is taken for a host
             if not value:
                 self.unread(f.rel, number, "an option with no value")
             elif word == "--hash":
@@ -512,7 +526,10 @@ _REQUIRE_GROUPS = {"install_requires": "main", "tests_require": "dev", "setup_re
 
 
 def _add_requirement(inv: Inventory, rel: str, line: int, text: str, group: str, marker: str = "") -> None:
-    text = _strip_comment(text).strip()
+    kept = _strip_comment(text)
+    if "@" in text[len(kept):]:
+        inv.cut.add((rel, line))
+    text = kept.strip()
     if not text:
         return
     got, why, local = _requirement(text) if len(text) <= MAX_LINE else (None, "line too long to read", "")
@@ -772,7 +789,11 @@ def _read_setup_cfg(text: str, rel: str, inv: Inventory) -> None:
         got = where.get((section, key), [])
         if "\n" not in value:
             number = next((n for n, line in got if line), at)
-            yield from ((number, item.strip()) for item in value.split(";") if item.strip()[:1] not in ("", "#"))
+            pieces = value.split(";")
+            first = value.find("://")
+            if first >= 0 and any("@" in p and "://" not in p for p in value[first:].split(";")[1:]):
+                pieces = [value]                             # the ``;`` is inside a URL's user info
+            yield from ((number, item.strip()) for item in pieces if item.strip()[:1] not in ("", "#"))
             return
         numbers: dict[str, deque] = {}                      # then one item to a line
         for n, line in got:
@@ -922,6 +943,8 @@ _QUOTED_NAME = re.compile(r"""["'][ \t]*([A-Za-z0-9][A-Za-z0-9._-]*)(?=[ \t]*(?:
 _KEYED_NAME = re.compile(r"[ \t]*([A-Za-z0-9][A-Za-z0-9._-]*)[ \t]*=")
 _JSON_SHAPE = re.compile(r"""\"(?:[^"\\]+|\\[\s\S])*\"?|[\[\]{}]""")
 _VCS_KEYS = ("git", "hg", "svn", "bzr")
+# a quoted string of one line; the closing quote is optional, so a match never fails and the scan stays linear
+_STRING = re.compile(r"""\"((?:[^"\\]+|\\.)*)\"?|'([^']*)'?""")
 
 
 class _Doc:
@@ -931,6 +954,7 @@ class _Doc:
         self.text, self.rel, self.inv = text, rel, inv
         self.locals: list[tuple[int, str]] = []     # local paths it installs, checked as those of requirements files
         self.found: dict[str, int] | None = None
+        self.strings: dict[str, int] | None = None
         self.keys: dict[str, int] = {}
 
     def at(self, name: str) -> int:
@@ -951,6 +975,16 @@ class _Doc:
                 for got in names:
                     self.found.setdefault(canonical_name(got), number)
         return self.found.get(canonical_name(name), 1) if name else 1
+
+    def line_of(self, value: str) -> int:
+        """The first line with the value as a quoted string, else 1. The file is indexed once."""
+        if self.strings is None:
+            self.strings = {}
+            for number, line in enumerate(self.text.split("\n"), 1):
+                if len(line) <= MAX_LINE:
+                    for m in _STRING.finditer(line):
+                        self.strings.setdefault(m[1] if m[1] is not None else m[2], number)
+        return self.strings.get(value, 1)
 
     def unread(self, why: str, name: str = "") -> None:
         self.inv.unread.append(Unread(self.rel, self.at(name), why))
@@ -1009,7 +1043,8 @@ class _Doc:
     def index(self, kind: str, url, what: str, explicit: bool = False, *, tool: str = "",
               shared: bool = False) -> None:
         if isinstance(url, str) and url:
-            self.inv.indexes.append(IndexSetting(kind, url, self.rel, self.at(""), explicit, tool=tool, shared=shared))
+            self.inv.indexes.append(IndexSetting(kind, url, self.rel, self.line_of(url), explicit, tool=tool,
+                                                 shared=shared))
         else:
             self.unread(f"{what} has no URL that can be read")
 
@@ -1701,6 +1736,26 @@ def _discover(scan: _Scan) -> list[tuple[Path, str]]:
     return found
 
 
+def _mark_cut_urls(inv: Inventory) -> None:
+    """A URL wrapped or split inside its user info leaves ``scheme://token`` here and ``rest@host`` as the next entry.
+    Such a first part is marked, so that nothing takes the token for a host."""
+    cut = inv.cut | {(r.file, r.line) for r in inv.requirements
+                     if not r.name and r.url and not _SCHEMED.match(r.url)}
+    cut |= {(u.file, u.line) for u in inv.unread if u.why == _NOT_A_REQUIREMENT}
+    if not cut:
+        return
+
+    def marked(entry):
+        url = entry.url
+        if "://" in url and "/" not in url.partition("://")[2] and (
+                (entry.file, entry.line) in cut or (entry.file, entry.line + 1) in cut):
+            return replace(entry, url=url + " @")
+        return entry
+
+    inv.requirements = [marked(r) for r in inv.requirements]
+    inv.indexes = [marked(s) for s in inv.indexes]
+
+
 def read_inventory(project: PyProject) -> Inventory:
     got = project.__dict__.get("_inventory")
     if got is not None:
@@ -1746,6 +1801,7 @@ def read_inventory(project: PyProject) -> Inventory:
         scan.requirement_files()
     except Exception as ex:
         scan.unread(".", 1, f"requirements files could not all be grouped ({type(ex).__name__})")
+    _mark_cut_urls(inv)
     inv.manifests = sorted(set(inv.manifests))
     inv.lockfiles = sorted(set(inv.lockfiles))
     project.__dict__["_inventory"] = inv

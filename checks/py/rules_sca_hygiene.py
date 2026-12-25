@@ -52,30 +52,62 @@ def _listed(items: list) -> str:
 
 
 # -- URLs -----------------------------------------------------------------------------------------------------------
-_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,30}")
-_HOST = re.compile(r"(\[[0-9A-Fa-f:.]{2,45}\]|[A-Za-z0-9._-]{1,253})(:[0-9]{1,5})?")
-_HOST_AFTER_AT = re.compile(r"@[^/@]*\.[^/@]*/")
+_SCHEMES = frozenset(
+    "http https ftp ftps git ssh svn git+https git+http git+ssh git+git git+file hg+http hg+https hg+ssh "
+    "hg+static-http svn+http svn+https svn+ssh svn+svn bzr+http bzr+https bzr+ssh bzr+sftp bzr+ftp host".split())
+# [user-info@]host[:port], then the end or the start of the path, query or fragment. Linear: each part is one run.
+_AUTHORITY = re.compile(r"(?:[^/\\?#@\s\x00-\x1f\x7f]*@)?(\[[0-9A-Fa-f:.]{2,45}\]|[A-Za-z0-9.-]{1,253})"
+                        r"(?::([0-9]{1,5}))?(?=[/?#]|\Z)")
+_REF = re.compile(r"[^@:\\\s]+")
+_HOSTLIKE = re.compile(r"(?i)localhost|[a-z0-9.-]*\.[a-z]{2,}|[0-9]{1,3}(?:\.[0-9]{1,3}){3}")
+_BRANCH_PREFIXES = frozenset("release releases feature features bugfix hotfix fix refs heads tags users dependabot "
+                             "renovate".split())
 
 
-def safe_url(url: str) -> str:
-    """``scheme://host[:port]``, with ``***@`` for user info, or "" when the host cannot be told apart from a secret
-    (a password holding ``/``, ``?`` or ``#`` moves the rest of itself out of the authority)."""
+def _without_ref(url: str, ref: str) -> str:
+    """The URL without the ``@ref`` the reader split off, only when that is plainly a ref after a repository path.
+    Otherwise it may be the host behind a token or password that holds ``/``: a ref that reads as a host name, or with
+    a ``/`` that does not start like a branch name, or after a path of one part that is not ``*.git``."""
+    base, mark, fragment = url.partition("#")
+    if not (base.endswith("@" + ref) and _REF.fullmatch(ref)):
+        return url
+    first, slash, _ = ref.partition("/")
+    if _HOSTLIKE.fullmatch(first) or (slash and first.lower() not in _BRANCH_PREFIXES):
+        return url
+    path = base[:-len(ref) - 1].partition("://")[2].partition("/")[2].rstrip("/")
+    if not (path.endswith(".git") or "/" in path):
+        return url
+    return base[:-len(ref) - 1] + mark + fragment
+
+
+def _authority(url: str):
+    """The match of a URL's authority, only when the whole text has the one strict form: nothing before the host
+    but user info, and no ``@`` anywhere after it (a password holding ``/``, ``?`` or ``#`` moves the rest of itself
+    out of the authority). None otherwise."""
     scheme, separator, rest = url.partition("://")
-    if not separator or not _SCHEME.fullmatch(scheme):
+    if not separator or len(scheme) > 20 or scheme.lower() not in _SCHEMES:
+        return None
+    found = _AUTHORITY.match(rest)
+    if not found or rest.find("@", found.end()) >= 0 or (found[2] and not 0 < int(found[2]) <= 65535):
+        return None
+    return found
+
+
+def safe_url(url: str, ref: str = "") -> str:
+    """``scheme://host[:port]``, with ``***@`` for user info, or "" when the host is not positively known to be one.
+    The path, query and fragment are never shown. ``ref`` is the VCS ref the reader split off the URL."""
+    if ref:
+        url = _without_ref(url, ref)
+    found = _authority(url)
+    if not found:
         return ""
-    authority = re.split(r"[/?#\\]", rest, maxsplit=1)[0]
-    tail = rest[len(authority):]
-    _, at, host = authority.rpartition("@")
-    if not at and "@" in tail and (":" in host or "." not in host or _HOST_AFTER_AT.search(tail)):
-        return ""
-    if not _HOST.fullmatch(host):
-        return ""
-    return f"{scheme}://{'***@' if at else ''}{host}"
+    user = "***@" if found.start(1) else ""
+    port = f":{found[2]}" if found[2] else ""
+    return f"{url.partition('://')[0]}://{user}{found[1]}{port}"
 
 
 def _loopback(url: str) -> bool:
-    authority = re.split(r"[/?#]", url.partition("://")[2], maxsplit=1)[0]
-    found = _HOST.fullmatch(authority.rpartition("@")[2])
+    found = _authority(url)
     if not found:
         return False
     host = found[1].strip("[]").lower()
@@ -432,7 +464,7 @@ def mutable_reference(project: PyProject) -> list:
     for file, found in files.items():
         found.sort(key=lambda p: (p[0][1], -_LEVEL[p[0][0]], p[1].line))
         (severity, review, _), first = found[0]
-        listed = [f"line {r.line}, {r.name or 'a dependency with no name'} from {safe_url(r.url) or '(URL not shown)'}: "
+        listed = [f"line {r.line}, {r.name or 'a dependency with no name'} from {safe_url(r.url, r.ref) or '(URL not shown)'}: "
                   f"{reason}" for (_, _, reason), r in found[:_LISTED + 1]]
         description = "Dependencies are installed from a reference whose content can change. " + _listed(listed) + "."
         if len(found) > _LISTED + 1:
@@ -495,6 +527,7 @@ _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SUBPROCESS = frozenset("run call check_call check_output Popen getoutput getstatusoutput".split())
 _OS = re.compile(r"os\.(?:system|popen|startfile|posix_spawnp?|(?:exec|spawn)[lv]p?e?)")
 _HTTP = frozenset("get post put patch delete head options request stream session Session Client AsyncClient".split())
+_MODULE = re.compile(r"[A-Za-z_]\w{0,60}(?:\.[A-Za-z_]\w{0,60}){0,8}")
 _DYNAMIC = frozenset({"exec", "eval", "compile", "builtins.exec", "builtins.eval", "builtins.compile"})
 
 
@@ -555,7 +588,8 @@ class _Run:
         value = getattr(node, "value", None)
         if not dotted and isinstance(node, ast.Attribute) and isinstance(value, ast.Call) \
                 and _dotted(value.func) == "__import__" and value.args and isinstance(value.args[0], ast.Constant):
-            dotted = f"{value.args[0].value}.{node.attr}"
+            imported = str(value.args[0].value)               # any text can be written there; only a name is quoted
+            dotted = f"{imported if _MODULE.fullmatch(imported) else 'imported_module'}.{node.attr}"
         if not dotted:
             return
         qualified = self.qualified(mod, dotted)

@@ -405,6 +405,13 @@ def _render_group(result: ScanResult, target_path: Path, route_ids: itertools.co
 
 
 _SNIPPET_CONTEXT_LINES = 2
+_CREDENTIAL_LINE = "# (line not shown: it holds a URL with credentials)"
+
+
+def _holds_credentials(line: str) -> bool:
+    """``://`` followed later by ``@``."""
+    at = line.find("://")
+    return at >= 0 and line.find("@", at) >= 0
 
 
 def _render_finding_snippet(finding: Finding, target_path: Path, language: str) -> str:
@@ -414,16 +421,18 @@ def _render_finding_snippet(finding: Finding, target_path: Path, language: str) 
     is the open-in-editor link. Silently omitted if the file can't be read
     (the file:line link above it still works).
 
-    Python dependency findings, and every finding in a setup.py, get no
-    snippet: those lines hold package index and repository URLs, which can
-    carry credentials."""
-    if finding.check_id.startswith("PY-SCA-") or finding.file.rsplit("/", 1)[-1].lower() == "setup.py":
+    Python dependency findings get no snippet, and in a setup.py the lines
+    that hold a URL with credentials are replaced: package index and
+    repository URLs can carry them."""
+    if finding.check_id.startswith("PY-SCA-"):
         return ""
     start = finding.line - _SNIPPET_CONTEXT_LINES
     numbered_lines, error = _read_lines(target_path, finding.file, start, finding.line + _SNIPPET_CONTEXT_LINES)
     if error or not numbered_lines:
         return ""
     first = numbered_lines[0][0]
+    if finding.file.replace("\\", "/").rsplit("/", 1)[-1].lower() == "setup.py":
+        numbered_lines = [(n, _CREDENTIAL_LINE if _holds_credentials(text) else text) for n, text in numbered_lines]
     code_text = "\n".join(text for _, text in numbered_lines)
     formatter = HtmlFormatter(
         style=_PYGMENTS_STYLE,
