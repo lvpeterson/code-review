@@ -268,12 +268,14 @@ def _exact(names: dict) -> dict:
     return pins
 
 
-def _compiled(got) -> tuple[set, dict]:
+def _compiled(got) -> tuple[set, dict, set]:
     """pip-compile pairs, an x.in beside an x.txt that pins every name in it and in the .in files it includes: (those
-    .in files, directory -> names the .txt files of such pairs pin)."""
+    .in files, directory -> names the .txt files of such pairs pin, (directory, name) declared in an .in file that is
+    not compiled after all). An .in file that is included is compiled only when every file that includes it is itself
+    compiled, or pins all of the names it brings in."""
     by_file = _specs(got)
-    sources: set = set()
-    pins: dict = {}
+    candidates: dict = {}                  # .in file of a pair -> the pins of its .txt
+    pairs: list = []
     for file in by_file.keys() | got.inv.includes.keys():
         stem, _, extension = file.rpartition(".")
         if extension.lower() != "in" or stem + ".txt" not in by_file:
@@ -282,10 +284,45 @@ def _compiled(got) -> tuple[set, dict]:
         layers = [f for f in got.includes(file) if f.lower().endswith(".in")]
         if all(_satisfies(pinned_at.get(name), specs)
                for layer in layers for name, specs in by_file.get(layer, {}).items()):
-            sources.update(layers)
-            for layer in layers:
+            pairs.append((layers, pinned_at))
+            candidates.update(dict.fromkeys(layers))
+    includers: dict = {}
+    for file, targets in got.inv.includes.items():
+        for target in targets:
+            includers.setdefault(target, set()).add(file)
+    exact: dict = {}                       # file -> its own exact pins
+    budget = manifests.MAX_ITEMS * 10      # of names looked up; beyond it nothing more counts as pinned
+
+    def pins_all(file: str, layer: str) -> bool:
+        nonlocal budget
+        pinned = exact.get(file)
+        if pinned is None:
+            pinned = exact[file] = _exact(by_file.get(file, {}))
+        for brought in got.includes(layer):
+            budget -= 1
+            for name, specs in by_file.get(brought, {}).items():
+                budget -= 1
+                if budget < 0 or not _satisfies(pinned.get(name), specs):
+                    return False
+        return budget >= 0
+
+    # a file that is not compiled and pins too little uncovers what it includes, and so on downwards
+    todo = [f for f in candidates
+            if any(i not in candidates and not pins_all(i, f) for i in includers.get(f, ()))]
+    loose = set(todo)
+    while todo:
+        file = todo.pop()
+        for target in got.inv.includes.get(file, ()):
+            if target in candidates and target not in loose and not pins_all(file, target):
+                loose.add(target)
+                todo.append(target)
+    pins: dict = {}
+    for layers, pinned_at in pairs:
+        for layer in layers:
+            if layer not in loose:
                 pins.setdefault(_project_dir(layer), set()).update(pinned_at)
-    return sources, pins
+    uncovered = {(_project_dir(f), name) for f in loose for name in by_file.get(f, {})}
+    return candidates.keys() - loose, pins, uncovered
 
 
 def _pinned_beside(project: PyProject, got) -> set:
@@ -341,7 +378,7 @@ def unpinned(project: PyProject) -> list:
             pinned_here.add((r.file, r.name))
     pinning = {name: got.narrowers(entries.values()) for name, entries in constraints.items()}
     commits = _locked_commits(got)
-    paired, _ = _compiled(got)
+    paired, _, _ = _compiled(got)
     beside = _pinned_beside(project, got)
     files: dict = {}
     for r in reqs:
@@ -555,7 +592,7 @@ def no_lock_or_hashes(project: PyProject) -> list:
     for r in got.inv.requirements:
         if r.group != "constraint":
             by_file.setdefault(r.file, []).append(r)
-    _, fixed = _compiled(got)                          # directory -> names that are locked or hashed
+    _, fixed, loose = _compiled(got)                   # fixed: directory -> names that are locked or hashed
     dependencies: dict = {}                            # directory -> {name or URL: first entry}
     for file, entries in by_file.items():
         directory = _project_dir(file)
@@ -580,7 +617,7 @@ def no_lock_or_hashes(project: PyProject) -> list:
         above = next((d for d in _above(directory) if d in locks), None)
         if above is not None and all(n in locks[above] or _is_local(project, got, names[n].file, n) for n in names):
             continue
-        missing = [r for n, r in names.items() if n not in fixed.get(directory, ())]
+        missing = [r for n, r in names.items() if n not in fixed.get(directory, ()) or (directory, n) in loose]
         if not missing:
             continue
         first = missing[0]
@@ -603,6 +640,17 @@ _OS = re.compile(r"os\.(?:system|popen|startfile|posix_spawnp?|(?:exec|spawn)[lv
 _HTTP = frozenset("get post put patch delete head options request stream session Session Client AsyncClient".split())
 _MODULE = re.compile(r"[A-Za-z_]\w{0,60}(?:\.[A-Za-z_]\w{0,60}){0,8}")
 _DYNAMIC = frozenset({"exec", "eval", "compile", "builtins.exec", "builtins.eval", "builtins.compile"})
+
+
+_MAX_PARTS = 16       # no listed call or followed name has this many parts, so a longer prefix is not looked at
+
+
+def _short_dotted(node) -> str:
+    """``_dotted`` for a chain of at most ``_MAX_PARTS`` parts, else ""."""
+    inner, parts = node, 1
+    while isinstance(inner, ast.Attribute) and parts <= _MAX_PARTS:
+        inner, parts = inner.value, parts + 1
+    return _dotted(node) if parts <= _MAX_PARTS else ""
 
 
 def _dangerous(name: str) -> bool:
@@ -689,22 +737,34 @@ class _Run:
             return plain is not None
         return None if plain else True
 
-    def name(self, mod, node) -> None:
-        dotted = _dotted(node)
-        by_import = False
-        value = getattr(node, "value", None)
-        if not dotted and isinstance(node, ast.Attribute) and isinstance(value, ast.Call) \
-                and _dotted(value.func) == "__import__" and value.args and isinstance(value.args[0], ast.Constant):
-            imported = str(value.args[0].value)               # any text can be written there; only a name is quoted
-            dotted = f"{imported if _MODULE.fullmatch(imported) else 'imported_module'}.{node.attr}"
-            by_import = True
-        if not dotted:
-            return
+    def chain(self, mod, node) -> list:
+        """Look at a whole attribute chain at once, each prefix of up to ``_MAX_PARTS`` parts, so that a long chain is
+        walked once. Returns what is left to visit below it."""
+        links = []                                  # the Attribute nodes, innermost first
+        while isinstance(node, ast.Attribute):
+            links.append(node)
+            node = node.value
+        links.reverse()
+        if isinstance(node, ast.Name):
+            dotted = node.id
+            self.name(mod, dotted, node.lineno)
+            for link in links[:_MAX_PARTS - 1]:
+                dotted = f"{dotted}.{link.attr}"
+                self.name(mod, dotted, link.lineno)
+            return []
+        if isinstance(node, ast.Call) and _short_dotted(node.func) == "__import__" and node.args \
+                and isinstance(node.args[0], ast.Constant):
+            imported = str(node.args[0].value)        # any text can be written there; only a name is quoted
+            imported = imported if _MODULE.fullmatch(imported) else "imported_module"
+            self.name(mod, f"{imported}.{links[0].attr}", links[0].lineno, by_import=True)
+        return [(mod, node)]
+
+    def name(self, mod, dotted: str, line: int, by_import: bool = False) -> None:
         qualified = self.qualified(mod, dotted)
         if _dangerous(qualified):
             unsure = False if by_import else self.unsure(mod, dotted, qualified)
             if unsure is not None:
-                self.calls.append((mod, node.lineno, qualified, unsure))
+                self.calls.append((mod, line, qualified, unsure))
         key = (mod.name, hash(dotted))         # a long attribute chain is not kept
         if key in self.followed:
             return
@@ -746,10 +806,13 @@ class _Run:
                 continue
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 self.imported(mod, node)
-            elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
-                self.name(mod, node)
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+                self.todo += self.chain(mod, node)
+                continue
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                self.name(mod, node.id, node.lineno)
             elif isinstance(node, ast.Call):
-                dotted = _dotted(node.func)
+                dotted = _short_dotted(node.func)
                 if dotted and self.project.qualify(mod.name, dotted) in _DYNAMIC and not (
                         node.args and isinstance(node.args[0], ast.Constant)):
                     self.dynamic.append((mod, node.lineno))

@@ -1,4 +1,5 @@
 """PY-SCA-002..006: pinning, package index, reference and install-time hygiene. Every manifest is made at test time."""
+import ast
 import json
 import os
 import subprocess
@@ -963,3 +964,119 @@ def test_setup_py_url_lines(tmp_path, line, hidden):
                                               "python")
     assert got and ("zqmka" in got) is not hidden
     assert ("(line not shown: it holds a URL with credentials or a query string)" in got) is hidden
+
+
+# -- long attribute chains -----------------------------------------------------------------------------------------
+def _longest_chain(template):
+    low, high = 1, 1_000_000
+    while low < high:
+        middle = (low + high + 1) // 2
+        try:
+            ast.parse(template.format("a." * middle + "a"))
+            low = middle
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            high = middle - 1
+    return low
+
+
+@pytest.mark.parametrize("template", [
+    "import os\nx = os.{}\n", "x = unbound.{}\n", "import os\nos.{}()\n", "import os\nos.{} = 1\n",
+    "x = __import__('os').{}\n",
+], ids=["os", "unbound", "call", "store", "import"])
+def test_longest_attribute_chain_is_linear(tmp_path, template):
+    n = _longest_chain(template) * 9 // 10       # the scan parses from a deeper stack than the probe
+    assert n > 1000
+    make_tree(tmp_path, {"setup.py": SETUP.format(template.format("a." * n + "a"))})
+    clear_project_cache()
+    project = get_project(tmp_path)
+    assert not project.unparsed and list(project.iter_modules(include_tests=True))
+    started = time.time()
+    got = hygiene.install_time_code(project)
+    assert time.time() - started < 5
+    assert not [f for f in got if "could not be analyzed" in f.description]
+
+
+@pytest.mark.parametrize("body", [
+    "import os\nos.system.__call__('id')",
+    "import os\nos.system" + ".a" * 40 + "('id')",
+    "import helpers\nhelpers.fetch.__call__()",
+    "from urllib import request\nrequest.urlopen('a')",
+])
+def test_a_call_inside_a_longer_chain_is_still_found(tmp_path, body):
+    files = {"setup.py": SETUP.format(body), "helpers.py": "import os\ndef fetch():\n    os.system('id')\n"}
+    assert one(tmp_path, files, "PY-SCA-006").severity == "medium"
+
+
+# -- a compiled base.in --------------------------------------------------------------------------------------------
+PAIR = {"a/requirements.in": "-r ../common/base.in\n", "a/requirements.txt": "django==4.2.1\n",
+        "common/base.in": "django>=4\n"}
+
+
+@pytest.mark.parametrize("extra", [
+    {"b/requirements.txt": "-r ../common/base.in\n"},
+    {"requirements.txt": "-r common/base.in\n"},
+    {"a/requirements-prod.txt": "-r ../common/base.in\n"},
+    {"common/requirements-prod.txt": "-r base.in\n"},
+    {"b/requirements.in": "-r ../common/base.in\n"},
+], ids=["sibling", "root", "prod", "beside", "uncompiled-in"])
+def test_an_uncompiled_includer_uncovers_base_in(tmp_path, extra):
+    got = scan(tmp_path, {**PAIR, **extra})
+    assert [f.severity for f in got if f.check_id == "PY-SCA-002" and f.file == "common/base.in"] == ["medium"]
+    assert [f for f in got if f.check_id == "PY-SCA-005" and f.file == "common/base.in"]
+
+
+def test_base_in_uncovered_through_an_intermediate_and_in_one_directory(tmp_path):
+    files = {"a/requirements.in": "-r ../common/mid.in\n", "a/requirements.txt": "django==4.2.1\ndemo==1.0\n",
+             "common/mid.in": "-r base.in\ndemo\n", "common/base.in": "django>=4\n",
+             "b/requirements.txt": "-r ../common/mid.in\ndemo==1.0\n"}
+    assert "common/base.in" in {f.file for f in scan(tmp_path / "a", files, "PY-SCA-002")}
+    files = {"requirements.in": "-r base.in\n", "requirements.txt": "django==4.2.1\n", "base.in": "django>=4\n",
+             "requirements-prod.txt": "-r base.in\n"}
+    got = scan(tmp_path / "b", files)
+    assert [f.file for f in got if f.check_id == "PY-SCA-002"] == ["base.in"]
+    assert [f for f in got if f.check_id == "PY-SCA-005"]
+
+
+@pytest.mark.parametrize("extra", [
+    {},
+    {"b/requirements.in": "-r ../common/base.in\n", "b/requirements.txt": "django==4.2.1\n"},
+    {"b/requirements.txt": "-r ../common/base.in\ndjango==4.2.1\n"},
+], ids=["one", "two-compiled", "pinned-by-includer"])
+def test_base_in_stays_covered(tmp_path, extra):
+    assert [f for f in scan(tmp_path, {**PAIR, **extra}) if f.file == "common/base.in"] == []
+
+
+def test_many_includers_are_linear(tmp_path):
+    files = {"requirements.in": "-r base.in\n", "requirements.txt": "demo==1.0\n", "base.in": "demo\n" * 3000}
+    files.update({f"d{i}/requirements.txt": "-r ../base.in\ndemo==1.0\n" for i in range(600)})
+    clear_project_cache()
+    make_tree(tmp_path, files)
+    project = get_project(tmp_path)
+    manifests.read_inventory(project)
+    started = time.time()
+    hygiene.unpinned(project)
+    hygiene.no_lock_or_hashes(project)
+    assert time.time() - started < 20
+
+
+# -- uv source keys and lfs ----------------------------------------------------------------------------------------
+def test_uv_keys_that_are_one_name_are_linear(tmp_path):
+    def spelled(i):
+        return "a" + "".join("-_."[i // 3 ** k % 3] + "a" for k in range(8))
+
+    keys = "".join(f'"{spelled(i)}" = {{ git = "{REPO}" }}\n' for i in range(2000))
+    text = (f'[project]\nname = "p"\ndependencies = [{", ".join([repr(spelled(0))] * 8000)}]\n'
+            f"[tool.uv.sources]\n{keys}")
+    make_tree(tmp_path, {"pyproject.toml": text})
+    project = get_project(tmp_path)
+    started = time.time()
+    got = manifests.read_inventory(project)
+    assert time.time() - started < 10
+    assert sum("same package" in u.why for u in got.unread) == 1999
+    assert sum(bool(r.url) for r in got.requirements) == 1
+
+
+@pytest.mark.parametrize("extra", ["lfs = true", "lfs = false", 'subdirectory = "x"', "package = false"])
+def test_uv_git_source_with_a_harmless_key_is_judged(tmp_path, extra):
+    source = f'{{ git = "{REPO}", branch = "main", {extra} }}'
+    assert one(tmp_path, {"pyproject.toml": uv(source)}, "PY-SCA-004").severity == "medium"

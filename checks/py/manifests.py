@@ -1421,7 +1421,7 @@ def _uv_indexes(doc: _Doc, uv: dict) -> None:
 
 
 _UV_KINDS = ("git", "url", "path", "workspace", "index")
-_UV_KEYS = {*_UV_KINDS, "rev", "tag", "branch", "subdirectory", "editable", "package", "marker", "extra", "group"}
+_UV_KEYS = {*_UV_KINDS, "rev", "tag", "branch", "subdirectory", "editable", "package", "marker", "extra", "group", "lfs"}
 
 
 def _uv_source(value) -> str:
@@ -1446,7 +1446,12 @@ def _uv_sources(doc: _Doc, sources: dict, first: int, workspace: bool) -> None:
     for at in range(first, len(reqs)):
         if reqs[at].group != "constraint" and not reqs[at].url:
             declared.setdefault(reqs[at].name, []).append(at)
+    done: set = set()                  # each package once: its declared entries are walked for one spelling only
     for name, value in sources.items():
+        if canonical_name(name) in done:
+            doc.unread("a uv source that is a second spelling of the same package name; it is not read", name)
+            continue
+        done.add(canonical_name(name))
         items = value if isinstance(value, list) else [value]
         kinds = [_uv_source(item) for item in items]
         if not items or not all(kinds):
