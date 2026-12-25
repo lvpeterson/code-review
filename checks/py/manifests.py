@@ -1,4 +1,5 @@
-"""Readers for the files that say what a Python project depends on and which Python it runs on.
+"""Readers for the files that say what a Python project depends on and which Python it runs on: requirements, setup
+and runtime files, pyproject.toml, Pipfile and the lockfiles.
 
 Nothing is executed, imported or fetched. Every dependency a reader meets ends up as a ``Requirement`` or as an
 ``Unread``: what cannot be read is reported, never skipped. Specifiers are kept as written and are not evaluated here.
@@ -9,6 +10,7 @@ from __future__ import annotations
 import ast
 import codecs
 import configparser
+import json
 import os
 import re
 import shlex
@@ -17,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from checks.py import toml_min
+from checks.py.pep440 import lowest_allowed, parse_specifier, parse_version
 from checks.py.project import PyProject
 from core.fsutil import _SKIP_DIRS
 
@@ -891,14 +895,587 @@ def _read_dockerfile(text: str, rel: str, inv: Inventory) -> None:
             stages.add(alias)
 
 
+# -- TOML files and lockfiles --------------------------------------------------------------------------------------
+_QUOTED_NAME = re.compile(r"""["'][ \t]*([A-Za-z0-9][A-Za-z0-9._-]*)(?=[ \t]*(?:["'\[<>=!~;@(]|$))""")
+_KEYED_NAME = re.compile(r"[ \t]*([A-Za-z0-9][A-Za-z0-9._-]*)[ \t]*=")
+_JSON_SHAPE = re.compile(r"""\"(?:[^"\\]+|\\[\s\S])*\"?|[\[\]{}]""")
+_VCS_KEYS = ("git", "hg", "svn", "bzr")
+
+
+class _Doc:
+    """One TOML or JSON file being read. Every method that meets the wrong type says so as an Unread."""
+
+    def __init__(self, text: str, rel: str, inv: Inventory):
+        self.text, self.rel, self.inv = text, rel, inv
+        self.locals: list[tuple[int, str]] = []     # local paths it installs, checked as those of requirements files
+        self.found: dict[str, int] | None = None
+        self.keys: dict[str, int] = {}
+
+    def at(self, name: str) -> int:
+        """The first line with the name quoted or used as a key, else 1. The file is indexed once."""
+        if self.found is None:
+            self.found = {}
+            for number, line in enumerate(self.text.split("\n"), 1):
+                if len(line) > MAX_LINE:
+                    continue
+                names = _QUOTED_NAME.findall(line)
+                keyed = _KEYED_NAME.match(line)
+                if keyed:
+                    names.append(keyed[1])
+                    self.keys.setdefault(keyed[1], number)
+                head = line.strip()
+                if head.startswith("[") and head.endswith("]"):
+                    names.append(head.strip("[] ").rpartition(".")[2].strip("\"'"))
+                for got in names:
+                    self.found.setdefault(canonical_name(got), number)
+        return self.found.get(canonical_name(name), 1) if name else 1
+
+    def unread(self, why: str, name: str = "") -> None:
+        self.inv.unread.append(Unread(self.rel, self.at(name), why))
+
+    def table(self, value, what: str) -> dict:
+        if value is None or isinstance(value, dict):
+            return value or {}
+        self.unread(f"{what} is not a table")
+        return {}
+
+    def array(self, value, what: str) -> list:
+        if value is None or isinstance(value, list):
+            return value or []
+        self.unread(f"{what} is not an array")
+        return []
+
+    def tables(self, value, what: str):
+        for item in self.array(value, what):
+            if isinstance(item, dict):
+                yield item
+            else:
+                self.unread(f"{what} holds something that is not a table")
+
+    def requirement(self, value, what: str, group: str) -> None:
+        """One PEP 508 string."""
+        if not isinstance(value, str):
+            self.unread(f"{what} holds something that is not a requirement string")
+            return
+        text = value.strip()
+        named = _NAME.match(text)
+        line = self.at(named[0]) if named else 1
+        if "${" in text:
+            self.inv.unread.append(Unread(self.rel, line, "uses an environment variable, so its value is not known"))
+        before = len(self.inv.requirements) + len(self.inv.unread)
+        _add_requirement(self.inv, self.rel, line, text, group)
+        if before == len(self.inv.requirements) + len(self.inv.unread):
+            self.inv.unread.append(Unread(self.rel, line, f"{what} holds an empty requirement"))
+
+    def requirements(self, value, what: str, group: str) -> None:
+        for item in self.array(value, what):
+            self.requirement(item, what, group)
+
+    def add(self, name: str, spec: str, group: str, **fields) -> None:
+        self.inv.requirements.append(Requirement(canonical_name(name), spec, self.rel, self.at(name),
+                                                 group=group, **fields))
+
+    def valid_name(self, name) -> bool:
+        if isinstance(name, str) and _NAME.fullmatch(name):
+            return True
+        self.unread("a package with no name that can be read")
+        return False
+
+    def index(self, kind: str, url, what: str, explicit: bool = False) -> None:
+        if isinstance(url, str) and url:
+            self.inv.indexes.append(IndexSetting(kind, url, self.rel, self.at(""), explicit))
+        else:
+            self.unread(f"{what} has no URL that can be read")
+
+    def runtime(self, source: str, value, what: str, key: str) -> None:
+        if isinstance(value, str) and value.strip():
+            line = self.at(key)                                 # a line that sets the key beats one that names it
+            self.inv.runtimes.append(RuntimePin(source, value.strip(), self.rel, self.keys.get(key, line)))
+        elif value is not None:
+            self.unread(f"{what} is not a version that can be read", key)
+
+
+def _toml(doc: _Doc) -> dict | None:
+    try:
+        return toml_min.load(doc.text)
+    except toml_min.TomlError as ex:
+        doc.inv.unread.append(Unread(doc.rel, ex.lineno, "not readable as TOML"))
+        return None
+
+
+def _is_local_dir(value) -> bool:
+    """Whether a lock or manifest path names a directory: not a URL, and not an archive of a release."""
+    return isinstance(value, str) and "://" not in value and not value.lower().endswith(_ARCHIVES)
+
+
+# -- Poetry constraints --------------------------------------------------------------------------------------------
+_CONSTRAINT_PART = re.compile(r"[\s,]*(===|==|~=|!=|>=|<=|>|<|\^|~|=)?\s*([^\s,<>=!~^|]+)[\s,]*")
+
+
+def _poetry_clause(op: str, version: str) -> str | None:
+    if version == "*":
+        return "" if op in ("", "=", "==") else None
+    if version.endswith(".*"):
+        if op not in ("", "=", "==", "!="):
+            return None
+        return f"{'!=' if op == '!=' else '=='}{version}"
+    parsed = parse_version(version)
+    if parsed is None:
+        return None
+    if op in ("", "="):
+        return f"=={version}"
+    if op not in ("^", "~"):
+        return f"{op}{version}"
+    if parsed.local:
+        return None
+    release = parsed.release
+    if op == "~":
+        at = min(1, len(release) - 1)
+    else:
+        at = next((i for i, part in enumerate(release) if part), len(release) - 1)
+    upper = ".".join(map(str, (*release[:at], release[at] + 1)))
+    epoch = f"{parsed.epoch}!" if parsed.epoch else ""
+    return f">={version},<{epoch}{upper}"
+
+
+def _poetry_range(text: str) -> str | None:
+    """One alternative: the clauses that must all hold."""
+    text = text.strip()
+    if not text:
+        return None
+    out, pos = [], 0
+    while pos < len(text):
+        m = _CONSTRAINT_PART.match(text, pos)
+        if not m:
+            return None
+        clause = _poetry_clause(m[1] or "", m[2])
+        if clause is None:
+            return None
+        if clause:
+            out.append(clause)
+        pos = m.end()
+    spec = ",".join(out)
+    return spec if parse_specifier(spec) is not None else None
+
+
+def _poetry_spec(text: str) -> str | None:
+    """A Poetry constraint as a specifier, or None when it cannot be written as one. Alternatives (``||`` or ``|``)
+    are kept only as their one lowest bound, which is possible when each is a range with a lower bound."""
+    if not isinstance(text, str) or len(text) > MAX_ARG:
+        return None
+    parts = re.split(r"\|\|?", text)
+    if len(parts) == 1:
+        return _poetry_range(text)
+    lows = []
+    for part in parts:
+        spec = _poetry_range(part)
+        clauses = None if spec is None else parse_specifier(spec)
+        if not clauses or any(c.op in ("==", "===") and not c.wildcard for c in clauses):
+            return None
+        low, excluded = lowest_allowed(clauses)
+        if low is None:
+            return None
+        lows.append((low, excluded))
+    low, excluded = min(lows)
+    return f"{'>' if excluded else '>='}{low}"
+
+
+# -- pyproject.toml ------------------------------------------------------------------------------------------------
+_POETRY_MARKERS = ("markers", "python", "platform")
+_POETRY_KEYS = {*_POETRY_MARKERS, "version", "allow-prereleases", "allows-prereleases", "extras", "source",
+                "optional", "develop", "git", "branch", "tag", "rev", "subdirectory", "url", "path", "file"}
+
+
+def _marker(entry: dict, keys: tuple) -> str:
+    """The conditions on a dependency: ``markers`` as written, any other as ``key value``."""
+    return " and ".join(entry[k] if k == "markers" else f"{k} {entry[k]}" for k in keys if isinstance(entry.get(k), str))
+
+
+def _poetry_dependency(doc: _Doc, name: str, value, group: str) -> None:
+    if name.lower() == "python":
+        spec = _poetry_spec(value) if isinstance(value, str) else None
+        if spec is None:
+            doc.unread("the Python constraint cannot be written as a specifier", name)
+        elif spec:
+            doc.runtime("requires-python", spec, "the Python constraint", name)
+        return
+    if not doc.valid_name(name):
+        return
+    if isinstance(value, list):
+        doc.unread("a dependency with several constraints is not read", name)
+        return
+    entry = value if isinstance(value, dict) else {"version": value}
+    if set(entry) - _POETRY_KEYS:
+        doc.unread("a dependency has a key that is not understood", name)
+    if entry.get("optional") is True and group == "main":
+        group = "optional"
+    marker = _marker(entry, _POETRY_MARKERS)
+    if "path" in entry or "file" in entry:
+        doc.unread("a local path or archive whose dependencies are not read", name)
+        return
+    if "git" in entry or "url" in entry:
+        vcs = "git" if "git" in entry else ""
+        url = entry["git" if vcs else "url"]
+        ref = next((entry[k] for k in ("rev", "tag", "branch") if isinstance(entry.get(k), str)), "")
+        if isinstance(url, str):
+            doc.add(name, "", group, url=url, vcs=vcs, ref=ref, marker=marker)
+        doc.unread("a git or URL dependency, whose version is not known", name)
+        return
+    version = entry.get("version")
+    if version is None and isinstance(value, dict) and value:
+        spec = ""                                   # settings for a dependency that [project] declares
+    else:
+        spec = _poetry_spec(version) if isinstance(version, str) else None
+    if spec is None:
+        doc.unread("a version constraint that cannot be written as a specifier", name)
+    else:
+        doc.add(name, spec, group, marker=marker)
+
+
+def _poetry(doc: _Doc, poetry: dict) -> None:
+    sections = [(poetry.get("dependencies"), "main"), (poetry.get("dev-dependencies"), "dev")]
+    for group, body in doc.table(poetry.get("group"), "tool.poetry.group").items():
+        role = "dev" if _is_dev(group) else "main" if group == "main" else "optional"
+        sections.append((doc.table(body, "a Poetry group").get("dependencies"), role))
+    for body, group in sections:
+        for name, value in doc.table(body, "a Poetry dependency section").items():
+            _poetry_dependency(doc, name, value, group)
+    for source in doc.tables(poetry.get("source"), "tool.poetry.source"):
+        name = source.get("name")
+        if "url" not in source and isinstance(name, str) and name.lower() == "pypi":
+            continue
+        doc.index("source", source.get("url"), "a Poetry source", source.get("priority") == "explicit")
+
+
+def _pdm(doc: _Doc, pdm: dict) -> None:
+    for group, items in doc.table(pdm.get("dev-dependencies"), "tool.pdm.dev-dependencies").items():
+        for item in doc.array(items, "a PDM dev group"):
+            if isinstance(item, str) and item.startswith("-e "):
+                doc.locals.append((1, item[3:].strip()))
+            else:
+                doc.requirement(item, "a PDM dev group", "dev")
+    for source in doc.tables(pdm.get("source"), "tool.pdm.source"):
+        kind = "find-links" if source.get("type") == "find_links" else "source"
+        doc.index(kind, source.get("url"), "a PDM source")
+        if source.get("verify_ssl") is False:
+            doc.index("trusted-host", source.get("url"), "a PDM source")
+    resolution = doc.table(pdm.get("resolution"), "tool.pdm.resolution")
+    if resolution.get("overrides"):
+        doc.unread("tool.pdm.resolution.overrides changes versions and is not read", "overrides")
+
+
+def _hatch(doc: _Doc, hatch: dict) -> None:
+    for env in doc.table(hatch.get("envs"), "tool.hatch.envs").values():
+        env = doc.table(env, "a Hatch environment")
+        for key in ("dependencies", "extra-dependencies"):
+            doc.requirements(env.get(key), "a Hatch environment", "dev")
+        for matrix in doc.table(env.get("overrides"), "Hatch overrides").values():
+            if "dependencies" in str(list(_keys(matrix))):
+                doc.unread("Hatch dependency overrides are not read", "overrides")
+    build = doc.table(hatch.get("build"), "tool.hatch.build")
+    targets = [build, *(doc.table(t, "a Hatch build target")
+                        for t in doc.table(build.get("targets"), "tool.hatch.build.targets").values())]
+    for target in targets:
+        hooks = doc.table(target.get("hooks"), "Hatch build hooks").values()
+        for part in [target, *(doc.table(h, "a Hatch build hook") for h in hooks)]:
+            doc.requirements(part.get("dependencies"), "a Hatch build section", "build")
+
+
+def _keys(value, depth: int = 0):
+    if isinstance(value, dict) and depth <= toml_min.MAX_DOTS:
+        for key, inner in value.items():
+            yield key
+            yield from _keys(inner, depth + 1)
+
+
+def _uv(doc: _Doc, uv: dict) -> None:
+    for key, group in (("dev-dependencies", "dev"), ("override-dependencies", "main"),
+                       ("constraint-dependencies", "constraint"), ("build-constraint-dependencies", "constraint")):
+        doc.requirements(uv.get(key), f"tool.uv.{key}", group)
+    for name in doc.table(uv.get("sources"), "tool.uv.sources"):
+        doc.unread("a uv source override changes where a dependency comes from and is not read", name)
+    for index in doc.tables(uv.get("index"), "tool.uv.index"):
+        kind = "index-url" if index.get("default") is True else "source"
+        doc.index(kind, index.get("url"), "a uv index", index.get("explicit") is True)
+    for table in (uv, doc.table(uv.get("pip"), "tool.uv.pip")):
+        for key, kind in (("index-url", "index-url"), ("extra-index-url", "extra-index-url"),
+                          ("find-links", "find-links"), ("allow-insecure-host", "trusted-host")):
+            value = table.get(key)
+            for url in value if isinstance(value, list) else [] if value is None else [value]:
+                doc.index(kind, url, f"tool.uv {key}")
+
+
+def _dependency_groups(doc: _Doc, groups: dict) -> None:
+    known = {canonical_name(g) for g in groups}
+    for group, items in groups.items():
+        role = "dev" if _is_dev(group) else "optional"
+        for item in doc.array(items, "a dependency group"):
+            if isinstance(item, dict):                      # an included group is read where it is defined
+                name = item.get("include-group")
+                if set(item) != {"include-group"} or not isinstance(name, str) or canonical_name(name) not in known:
+                    doc.unread("a dependency group entry that is not understood")
+            else:
+                doc.requirement(item, "a dependency group", role)
+
+
+def _read_pyproject(text: str, rel: str, inv: Inventory):
+    doc = _Doc(text, rel, inv)
+    data = _toml(doc)
+    if data is None:
+        return doc.locals
+    project = doc.table(data.get("project"), "[project]")
+    doc.runtime("requires-python", project.get("requires-python"), "requires-python", "requires-python")
+    doc.requirements(project.get("dependencies"), "[project] dependencies", "main")
+    for extra, items in doc.table(project.get("optional-dependencies"), "[project] optional-dependencies").items():
+        doc.requirements(items, "an optional dependency list", _extra_group(extra)[0])
+    for name in doc.array(project.get("dynamic"), "[project] dynamic"):
+        if name in ("dependencies", "optional-dependencies", "requires-python"):
+            doc.unread(f"[project] {name} is dynamic, so it is not read", "dynamic")
+    build = doc.table(data.get("build-system"), "[build-system]")
+    doc.requirements(build.get("requires"), "[build-system] requires", "build")
+    _dependency_groups(doc, doc.table(data.get("dependency-groups"), "[dependency-groups]"))
+    tool = doc.table(data.get("tool"), "[tool]")
+    for name, reader in (("poetry", _poetry), ("pdm", _pdm), ("hatch", _hatch), ("uv", _uv)):
+        reader(doc, doc.table(tool.get(name), f"tool.{name}"))
+    rye = doc.table(tool.get("rye"), "tool.rye")
+    doc.requirements(rye.get("dev-dependencies"), "tool.rye.dev-dependencies", "dev")
+    flit = doc.table(doc.table(tool.get("flit"), "tool.flit").get("metadata"), "tool.flit.metadata")
+    if flit.get("requires") or flit.get("requires-extra"):
+        doc.unread("tool.flit.metadata requirements are not read", "requires")
+    if any("dependencies" in key for key in _keys(tool.get("pixi"))):
+        doc.unread("tool.pixi dependencies are not read", "pixi")
+    return doc.locals
+
+
+# -- Pipfile and Pipfile.lock --------------------------------------------------------------------------------------
+_PIPENV_MARKERS = ("os_name", "sys_platform", "platform_machine", "platform_python_implementation",
+                   "platform_release", "platform_system", "platform_version", "python_version",
+                   "python_full_version", "implementation_name", "implementation_version")
+_PIPENV_KEYS = {*_PIPENV_MARKERS, *_VCS_KEYS, "version", "extras", "markers", "index", "ref", "editable", "path",
+                "file", "subdirectory", "platform"}
+
+
+def _pipfile_group(section: str, main: str) -> str:
+    return "main" if section == main else "dev" if _is_dev(section) or section == "develop" else "optional"
+
+
+def _pipfile_dependency(doc: _Doc, name: str, value, group: str) -> None:
+    if not doc.valid_name(name):
+        return
+    entry = value if isinstance(value, dict) else {"version": value}
+    if set(entry) - _PIPENV_KEYS:
+        doc.unread("a dependency has a key that is not understood", name)
+    marker = _marker(entry, ("markers", *_PIPENV_MARKERS))
+    vcs = next((k for k in _VCS_KEYS if k in entry), "")
+    path = entry.get("path", entry.get("file"))
+    if vcs or (isinstance(path, str) and "://" in path):
+        url = entry[vcs] if vcs else path
+        ref = entry.get("ref")
+        if isinstance(url, str):
+            doc.add(name, "", group, url=url, vcs=vcs, ref=ref if isinstance(ref, str) else "", marker=marker)
+        doc.unread("a git or URL dependency, whose version is not known", name)
+    elif "path" in entry or "file" in entry:
+        if isinstance(path, str) and path:
+            doc.locals.append((doc.at(name), path))
+        else:
+            doc.unread("a local path that cannot be read", name)
+    else:
+        version = entry.get("version", "*")
+        if isinstance(version, str) and version.strip():
+            doc.add(name, "" if version.strip() == "*" else version.strip(), group, marker=marker)
+        else:
+            doc.unread("a version that cannot be read", name)
+
+
+def _pipenv_sources(doc: _Doc, value) -> None:
+    for source in doc.tables(value, "the Pipfile sources"):
+        doc.index("source", source.get("url"), "a Pipfile source")
+        if source.get("verify_ssl") is False:
+            doc.index("trusted-host", source.get("url"), "a Pipfile source")
+
+
+def _pipenv_requires(doc: _Doc, value) -> None:
+    requires = doc.table(value, "the Pipfile requires section")
+    for key in ("python_version", "python_full_version"):
+        doc.runtime("pipfile", requires.get(key), key, key)
+
+
+def _read_pipfile(text: str, rel: str, inv: Inventory):
+    doc = _Doc(text, rel, inv)
+    data = _toml(doc)
+    for section, body in (data or {}).items():
+        if section == "source":
+            _pipenv_sources(doc, body)
+        elif section == "requires":
+            _pipenv_requires(doc, body)
+        elif section not in ("scripts", "pipenv"):         # packages, dev-packages and custom categories
+            group = _pipfile_group(section, "packages")
+            for name, value in doc.table(body, "a Pipfile package section").items():
+                _pipfile_dependency(doc, name, value, group)
+    return doc.locals
+
+
+def _no_duplicates(pairs: list) -> dict:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate key")
+    return out
+
+
+def _json(doc: _Doc):
+    depth = 0
+    for m in _JSON_SHAPE.finditer(doc.text):
+        if m[0] in "[{":
+            depth += 1
+            if depth > toml_min.MAX_DEPTH:
+                doc.unread("nested too deeply to read")
+                return None
+        elif m[0] in "]}":
+            depth -= 1
+    try:
+        return json.loads(doc.text, object_pairs_hook=_no_duplicates)
+    except (ValueError, RecursionError):
+        doc.unread("not readable as JSON, or has a key twice")
+        return None
+
+
+def _locked_entry(doc: _Doc, name: str, version, *, group: str, hashes: bool, vcs: str = "", ref="") -> None:
+    """A git entry may have no version; any other must have one."""
+    if not (isinstance(version, str) and version.strip()):
+        if not vcs or version not in (None, ""):
+            doc.unread("a lock package without a version that can be read", name)
+            return
+        version = ""
+    doc.inv.locked.append(Locked(canonical_name(name), version.strip(), doc.rel, doc.at(name), hashes=hashes,
+                                 group=group, vcs=vcs, ref=ref if isinstance(ref, str) else ""))
+
+
+def _read_pipfile_lock(text: str, rel: str, inv: Inventory):
+    doc = _Doc(text, rel, inv)
+    data = _json(doc)
+    if data is None:
+        return
+    if not isinstance(data, dict) or not isinstance(data.get("default"), dict):
+        doc.unread("not the layout of a Pipfile.lock")
+        if not isinstance(data, dict):
+            return
+    meta = doc.table(data.get("_meta"), "_meta")
+    if meta.get("pipfile-spec", 6) != 6:
+        doc.unread("a Pipfile.lock layout version that is not known", "pipfile-spec")
+    _pipenv_sources(doc, meta.get("sources"))
+    _pipenv_requires(doc, meta.get("requires"))
+    for section, body in data.items():
+        if section == "_meta":
+            continue
+        group = _pipfile_group(section, "default")
+        for name, entry in doc.table(body, "a Pipfile.lock section").items():
+            if not doc.valid_name(name):
+                continue
+            if not isinstance(entry, dict):
+                doc.unread("a lock entry that is not an object", name)
+                continue
+            vcs = next((k for k in _VCS_KEYS if k in entry), "")
+            if not vcs and ("path" in entry or "file" in entry) and _is_local_dir(entry.get("path", entry.get("file"))):
+                continue                                    # this project or another local one
+            version = entry.get("version")
+            if version is not None:
+                version = version[2:].lstrip("=") if isinstance(version, str) and version.startswith("==") else 0
+            _locked_entry(doc, name, version, group=group, hashes=bool(entry.get("hashes")), vcs=vcs,
+                          ref=entry.get("ref"))
+
+
+# -- poetry.lock, uv.lock and pdm.lock -----------------------------------------------------------------------------
+def _lock(doc: _Doc, version, known: tuple) -> tuple[dict, list]:
+    """(the document, its packages). ``version`` picks the layout version out of the document."""
+    data = _toml(doc)
+    if data is None:
+        return {}, []
+    got = version(data)
+    unknown = got is not None and str(got).partition(".")[0] not in known
+    if unknown or (got is None and "package" not in data):
+        doc.unread("a lock layout version that is not known, so packages may be missed")
+    packages = [p for p in doc.tables(data.get("package"), "the package list") if doc.valid_name(p.get("name"))]
+    return data, packages
+
+
+def _metadata(data: dict) -> dict:
+    got = data.get("metadata")
+    return got if isinstance(got, dict) else {}
+
+
+def _groups_of(names, optional: bool = False) -> str:
+    """The group of a locked package by the groups the lock lists it under."""
+    names = [n for n in names if isinstance(n, str)]
+    if names and not {"main", "default"} & set(names):
+        return "dev" if all(_is_dev(n) for n in names) else "optional"
+    return "optional" if optional else "main"
+
+
+def _read_poetry_lock(text: str, rel: str, inv: Inventory):
+    doc = _Doc(text, rel, inv)
+    data, packages = _lock(doc, lambda d: _metadata(d).get("lock-version"), ("1", "2"))
+    files = doc.table(_metadata(data).get("files"), "metadata.files")
+    for package in packages:
+        name = package["name"]
+        source = doc.table(package.get("source"), "a package source")
+        kind = source.get("type")
+        if kind == "directory" and _is_local_dir(source.get("url")):
+            continue
+        vcs = kind if kind in _VCS_KEYS else ""
+        category = package.get("category")
+        groups = package.get("groups", [category] if isinstance(category, str) else [])
+        _locked_entry(doc, name, package.get("version"), vcs=vcs,
+                      ref=source.get("resolved_reference", source.get("reference")) if vcs else "",
+                      group=_groups_of(doc.array(groups, "package groups"), package.get("optional") is True),
+                      hashes=bool(package.get("files") or files.get(name)))
+
+
+def _read_uv_lock(text: str, rel: str, inv: Inventory):
+    doc = _Doc(text, rel, inv)
+    _, packages = _lock(doc, lambda d: d.get("version"), ("1",))
+    for package in packages:
+        source = doc.table(package.get("source"), "a package source")
+        if any(_is_local_dir(source.get(k)) for k in ("editable", "virtual", "directory")):
+            continue                                        # this project, a workspace member or a local one
+        vcs, ref = "", ""
+        if "git" in source:
+            vcs = "git"
+            if not isinstance(source["git"], str):
+                doc.unread("a git source that cannot be read", package["name"])
+            ref = str(source["git"]).partition("#")[2]
+        files = [package.get("sdist"), *doc.array(package.get("wheels"), "package wheels")]
+        _locked_entry(doc, package["name"], package.get("version"), vcs=vcs, ref=ref, group="main",
+                      hashes=any(isinstance(f, dict) and f.get("hash") for f in files))
+
+
+def _read_pdm_lock(text: str, rel: str, inv: Inventory):
+    doc = _Doc(text, rel, inv)
+    data, packages = _lock(doc, lambda d: _metadata(d).get("lock_version"), ("2", "3", "4"))
+    files = doc.table(_metadata(data).get("files"), "metadata.files")
+    for package in packages:
+        name, version = package["name"], package.get("version")
+        vcs = next((k for k in _VCS_KEYS if k in package), "")
+        if not vcs and "path" in package and _is_local_dir(package["path"]):
+            continue                                        # this project or another local one
+        _locked_entry(doc, name, version, vcs=vcs, ref=package.get("revision", package.get("ref")) if vcs else "",
+                      group=_groups_of(doc.array(package.get("groups"), "package groups")),
+                      hashes=bool(package.get("files") or files.get(f"{name} {version}")))
+
+
 # -- dispatch ------------------------------------------------------------------------------------------------------
 # lower-case file name -> (what the file counts as: "manifest", "lockfile", "runtime", or "" when the reader decides;
-# reader(text, rel, inventory))
+# reader(text, rel, inventory), which may return (line, local path) pairs to check)
 READERS = {
     "setup.py": ("manifest", _read_setup_py),
     "setup.cfg": ("", _read_setup_cfg),
     "runtime.txt": ("runtime", _runtime_reader("runtime.txt")),
     ".python-version": ("runtime", _runtime_reader(".python-version")),
+    "pyproject.toml": ("manifest", _read_pyproject),
+    "pipfile": ("manifest", _read_pipfile),
+    "pipfile.lock": ("lockfile", _read_pipfile_lock),
+    "poetry.lock": ("lockfile", _read_poetry_lock),
+    "uv.lock": ("lockfile", _read_uv_lock),
+    "pdm.lock": ("lockfile", _read_pdm_lock),
 }
 
 
@@ -991,7 +1568,8 @@ def read_inventory(project: PyProject) -> Inventory:
             scan.unread(rel, 1, why)
             continue
         try:
-            reader(text, rel, inv)
+            for line, value in reader(text, rel, inv) or ():
+                scan.local(_File(rel, path), line, value)
         except Exception as ex:
             scan.unread(rel, 1, f"could not be read ({type(ex).__name__})")
     try:
