@@ -620,7 +620,8 @@ def test_lowest_version_sentence(tmp_path, table):
     "dependencies:\n- x\n", '"dependencies":\n- x\n', "'dependencies' :\n- x\n", "dependencies :\n- x\n",
     "  name: a\n  dependencies:\n    - x\n", "---\n  dependencies:\n  - x\n", "{dependencies: [x]}\n",
     '{name: a, "dependencies": [x]}\n', "# c\n{\n  channels: [a, b],\n  dependencies: [x]\n}\n",
-    "--- {dependencies: [x]}\n",
+    "--- {dependencies: [x]}\n", '{% set v = "1" %}\nname: a\ndependencies:\n- x\n',
+    "{{ head }}\n{# c #}\ndependencies:\n- x\n",
 ])
 def test_conda_root_dependencies_key(tmp_path, table, text):
     (f,) = scan(tmp_path, {"environment.yml": text})

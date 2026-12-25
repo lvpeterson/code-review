@@ -1555,7 +1555,7 @@ def _conda_dependencies(text: str) -> int | None:
             indent = 0 if body.startswith("{") else indent
             if not body.startswith("{"):
                 body = ""
-        if body and not body.startswith(("#", "%")) and body != "...":
+        if body and not body.startswith(("#", "%", "{%", "{{", "{#")) and body != "...":     # {%: a template's own line
             content.append((number, indent, offset + len(line) - len(body), body))
         offset = text.find("\n", offset) + 1
     if not content:
