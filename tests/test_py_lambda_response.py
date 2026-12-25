@@ -67,7 +67,6 @@ def test_html_body_is_sure(tmp_path, code):
 
 @pytest.mark.parametrize("code", [
     "return {'statusCode': 200, 'body': v}",
-    "return {'statusCode': 200, 'body': json.dumps({'v': v})}",
     "return {'statusCode': 200, 'headers': {'Content-Type': w}, 'body': v}",
     "return {'statusCode': 200, 'headers': event['headers'] if False else None, 'body': v}",
     f"resp = {{'headers': {H}, 'body': v}}\nif w:\n    resp['headers']['Content-Type'] = 'application/json'\n"
@@ -75,6 +74,11 @@ def test_html_body_is_sure(tmp_path, code):
     f"return {{'headers': {{'Content-Type': 'application/json', **other()}}, 'body': v}}",
     "resp = other()\nresp['body'] = v\nreturn resp",
     "return respond(v, w)",
+    "return {'statusCode': 200, 'body': '<p>' + v}",
+    "return {'statusCode': 200, 'body': json.dumps(w) if w else v}",
+    "b = json.dumps(w)\nb += v\nreturn {'statusCode': 200, 'body': b}",
+    "return {'statusCode': 200, 'headers': json.loads(w), 'body': json.dumps(v)}",
+    "return {**json.loads(w), 'body': json.dumps(v)}",
 ])
 def test_unproven_type_is_review(tmp_path, code):
     got = _got(tmp_path, code)
@@ -97,6 +101,10 @@ def test_unproven_type_is_review(tmp_path, code):
     f"unused = {{'headers': {H}, 'body': v}}\nreturn {{'statusCode': 204}}",
     "return {'batchItemFailures': [{'itemIdentifier': v}]}",
     "return v",
+    "return {'statusCode': 200, 'body': json.dumps({'v': v})}",
+    "return {'body': json.dumps(event)}",
+    "b = json.dumps(v)\nreturn {'statusCode': 200, 'headers': {'Access-Control-Allow-Origin': '*'}, 'body': b}",
+    "return {'statusCode': 200, 'body': json.dumps(v) if w else json.dumps(w)}",
 ])
 def test_body_clean(tmp_path, code):
     assert _got(tmp_path, code) == []
@@ -108,12 +116,12 @@ def test_body_clean(tmp_path, code):
     "return {'statusCode': 302, 'multiValueHeaders': {'Location': [v]}}",
     "r = {'statusCode': 302, 'headers': {}}\nr['headers']['Location'] = v\nreturn r",
     "k = 'Location'\nreturn {'statusCode': 302, 'headers': {k: v}}",
-    "r = {}\nr.setdefault('headers', {})['Location'] = v\nreturn r",
-    "h = {}\ndef fill():\n    h['Location'] = v\nfill()\nreturn {'headers': h}",
-    "PAGE['Location'] = v\nreturn {'headers': PAGE}",
-    "if url_has_allowed_host_and_scheme(w, None):\n    return {'headers': {'Location': v}}\nreturn {}",
-    "if url_has_allowed_host_and_scheme(v, None):\n    pass\nreturn {'headers': {'Location': v}}",
-    "url = s3.generate_presigned_url('get_object')\nif w:\n    url = v\nreturn {'headers': {'Location': url}}",
+    "r = {'statusCode': 302}\nr.setdefault('headers', {})['Location'] = v\nreturn r",
+    "h = {}\ndef fill():\n    h['Location'] = v\nfill()\nreturn {'statusCode': 302, 'headers': h}",
+    "PAGE['Location'] = v\nreturn {'statusCode': 302, 'headers': PAGE}",
+    "if url_has_allowed_host_and_scheme(w, None):\n    return {'statusCode': 302, 'headers': {'Location': v}}\nreturn {}",
+    "if url_has_allowed_host_and_scheme(v, None):\n    pass\nreturn {'statusCode': 302, 'headers': {'Location': v}}",
+    "url = s3.generate_presigned_url('get_object')\nif w:\n    url = v\nreturn {'statusCode': 302, 'headers': {'Location': url}}",
 ])
 def test_location_is_sure(tmp_path, code):
     assert _got(tmp_path, code) == [SURE_GO]
@@ -255,7 +263,7 @@ def test_a_reply_that_cannot_be_followed_is_review(tmp_path, code):
 @pytest.mark.parametrize("code,want", [
     ("if (r := {'headers': PAGE, 'body': v}):\n    return r", SURE_XSS),
     ("r = {'headers': PAGE}\nr.__setitem__('body', v)\nreturn r", SURE_XSS),
-    ("r = {'headers': {}}\nr['headers'].__setitem__('Location', v)\nreturn r", SURE_GO),
+    ("r = {'statusCode': 302, 'headers': {}}\nr['headers'].__setitem__('Location', v)\nreturn r", SURE_GO),
     ("r = {'headers': {'Content-Type': 'application/json'}, 'body': v}\nh = r.get('headers')\n"
      "h['Content-Type'] = 'text/html'\nreturn r", SURE_XSS),
     ("r = {'headers': {'Content-Type': 'application/json'}, 'body': v}\nh = r.setdefault('headers', {})\n"
@@ -267,3 +275,63 @@ def test_stores_the_reader_used_to_miss(tmp_path, code, want):
 
 def test_a_store_into_an_unread_reply_keeps_it_unread(tmp_path):
     assert REVIEW_XSS in _got(tmp_path, "resp = unknown_builder(v)\nresp['headers']['X'] = '1'\nreturn resp")
+
+
+@pytest.mark.parametrize("status,want", [
+    ("301", [SURE_GO]), ("302", [SURE_GO]), ("308", [SURE_GO]), ("'302'", [SURE_GO]), ("HTTPStatus.FOUND", [SURE_GO]),
+    ("302 if w else 200", [SURE_GO]),
+    ("200", []), ("201", []), ("HTTPStatus.CREATED", []), ("201 if w else 200", []),
+    ("w", [REVIEW_GO]), ("int(w)", [REVIEW_GO]), ("201 if w else int(w)", [REVIEW_GO]),
+])
+def test_location_needs_a_redirect_status(tmp_path, status, want):
+    code = f"from http import HTTPStatus\nreturn {{'statusCode': {status}, 'headers': {{'Location': v}}}}"
+    assert _got(tmp_path, code) == want
+
+
+@pytest.mark.parametrize("code", [
+    "return {'headers': {'Location': v}}",
+    "r = {'headers': {'Location': v}}\nif w:\n    r['statusCode'] = 201\nreturn r",
+    "return {**json.loads(w), 'headers': {'Location': v}}",
+])
+def test_location_with_no_readable_status_is_review(tmp_path, code):
+    assert REVIEW_GO in _got(tmp_path, code) and SURE_GO not in _got(tmp_path, code)
+
+
+def _scan(tmp_path, files):
+    results = pytaint.run_results(tmp_path, files, ["lambda"])
+    return ([n for r in results for n in r.notes if "could not be followed" in n],
+            [f for r in results for f in r.findings])
+
+
+def test_unfollowed_replies_make_one_note(tmp_path):
+    handlers = "".join(f"def h{i}(event, context):\n    return app.resolve(event, context)\n" for i in range(7))
+    files = {"handler.py": "from aws_lambda_powertools.event_handler import APIGatewayRestResolver\n"
+                           "app = APIGatewayRestResolver()\n" + handlers}
+    notes, found = _scan(tmp_path, files)
+    assert len(notes) == 1 and notes[0].startswith("7 Lambda replies")
+    assert "handler.py:4" in notes[0] and "handler.py:12" in notes[0] and "handler.py:14" not in notes[0]
+    assert not [f for f in found if f.check_id in ("PY-XSS-003", "REDIRECT-001")]
+
+
+@pytest.mark.parametrize("source", [
+    "from aws_lambda_powertools.event_handler import Response\ndef handler(event, context):\n    return Response(200)\n",
+    "from x import render\ndef handler(event, context):\n    return render()\n",
+    "from x import cors\n@cors\ndef handler(event, context):\n    return {'statusCode': 200}\n",
+    "def wrap(f):\n    return f\n@wrap\ndef handler(event, context):\n    return {'statusCode': 200}\n",
+])
+def test_note_reasons(tmp_path, source):
+    notes, _ = _scan(tmp_path, {"handler.py": source})
+    assert len(notes) == 1 and notes[0].startswith("1 Lambda repl"), notes
+
+
+@pytest.mark.parametrize("source", [
+    "from aws_lambda_powertools import Logger, Tracer, Metrics\nfrom aws_lambda_powertools.utilities.validation import validator\n"
+    "logger, tracer, metrics = Logger(), Tracer(), Metrics()\n@logger.inject_lambda_context\n@tracer.capture_lambda_handler\n"
+    "@metrics.log_metrics\n@validator(inbound_schema={})\ndef handler(event, context):\n    return {'statusCode': 200}\n",
+    "import json\nimport boto3\ntable = boto3.resource('dynamodb').Table('t')\n"
+    "def handler(event, context):\n    return table.get_item(Key={'id': event['id']})\n",
+    "import json\ndef handler(event, context):\n    return json.loads(event['body']).get('x')\n",
+])
+def test_no_note_when_every_reply_is_read(tmp_path, source):
+    notes, found = _scan(tmp_path, {"handler.py": source})
+    assert notes == [] and not [f for f in found if f.check_id in ("PY-XSS-003", "REDIRECT-001")]

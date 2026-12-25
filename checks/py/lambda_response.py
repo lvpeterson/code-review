@@ -9,17 +9,21 @@ each value expression carries comes from the taint solver (`analyze_function(...
 
 Sure needs a proven HTML type (body) or a certain `Location` key. Anything that cannot be read --
 a missing or non-constant type, an unknown dict merged in, too many paths -- is REVIEW. A constant
-JSON or plain-text type clears the body. Not followed: a response object of a library, a handler
-reached by dynamic dispatch, and a decorator that rewrites what the handler returns.
+JSON or plain-text type clears the body, and so does `json.dumps` with no type when the headers are
+readable. A `Location` redirects only with a 3xx status; an unreadable status is REVIEW.
+
+A reply that cannot be followed (a library response object, a call that does not resolve, a handler
+under an unknown decorator) is listed in one scan note, and is REVIEW when event data went into it.
 """
 from __future__ import annotations
 
 import ast
+from http import HTTPStatus
 from typing import Optional
 
 from checks.py import taint_tables as T
-from checks.py.aws_clients import service_of
-from checks.py.callgraph import find_method, resolve_call
+from checks.py.aws_clients import _bindings, service_of
+from checks.py.callgraph import _dotted, find_method, resolve_call
 from checks.py.entry import entries_for_lambda, entry_self_taint
 from checks.py.project import PyProject, Symbol
 from checks.py.summaries import get_summaries
@@ -40,6 +44,10 @@ _DATA_CALLS = _READERS | frozenset({
     "loads", "int", "float", "bool", "round", "format", "join", "lower", "upper", "strip", "lstrip", "rstrip",
     "replace", "split", "encode", "decode", "hexdigest", "b64encode", "b64decode", "escape", "get", "items",
     "keys", "values", "pop", "copy", "deepcopy"})
+# Decorators that leave the reply alone: Powertools' (methods of a Logger, Tracer or Metrics, or
+# anything imported from the package) and the method kinds.
+_KEEPS_REPLY = frozenset({"inject_lambda_context", "capture_lambda_handler", "log_metrics", "capture_method",
+                          "capture_cold_start", "staticmethod", "classmethod"})
 _SAFE_TYPES = ("application/json", "text/plain", "text/csv", "application/pdf", "application/octet-stream")
 
 
@@ -64,6 +72,7 @@ class _Leaf:
     def __init__(self, node, ctx: _Ctx, use: Optional[tuple] = None, parts: tuple = ()):
         self.node, self.ctx, self.use, self.parts = node, ctx, use, parts
         self.unfollowed = False  # a value the reader cannot follow: it may be a reply of any shape
+        self.built = False  # an augmented value: `node` is only its last addition
 
     def labels(self, kind: str) -> frozenset:
         own = NO_TAINT
@@ -506,8 +515,9 @@ class _Walker:
                 d.open_with(ref)
             return state
         old = (obj,) if isinstance(obj, _Leaf) else ()
-        self.store(frame, state, st.target,
-                   self.new(state, _Leaf(st.value, frame.ctx, parts=old)), st.value)
+        leaf = _Leaf(st.value, frame.ctx, parts=old)
+        leaf.built = True
+        self.store(frame, state, st.target, self.new(state, leaf), st.value)
         return state
 
     def delete(self, frame: _Frame, state: _State, target: ast.Subscript) -> None:
@@ -618,7 +628,7 @@ class _Walker:
                 origin = None if isinstance(obj.node, ast.Name) and obj.use is None and obj.node is expr else obj
                 if origin is not None:
                     ref = self.new(state, _Leaf(origin.node, origin.ctx, (expr, frame.ctx), origin.parts))
-                    state.heap[ref].unfollowed = origin.unfollowed
+                    state.heap[ref].unfollowed, state.heap[ref].built = origin.unfollowed, origin.built
             return [(state, ref)]
         if isinstance(expr, ast.Dict):
             out = [(state, _Dict())]
@@ -753,8 +763,21 @@ class _Walker:
                     d = self.as_dict(state, ref)
                     for other in others or [None]:
                         d.open_with(other)  # it may have written any other argument under any key
-        sdk = isinstance(func, ast.Attribute) and service_of(self.project, frame.ctx.sym, func.value) is not None
+        sdk = isinstance(func, ast.Attribute) and self.is_sdk(frame.ctx.sym, func.value)
         return [(state, self.leaf(state, frame, call, name not in _DATA_CALLS and not sdk))]
+
+    def is_sdk(self, sym: Symbol, expr, depth: int = 0) -> bool:
+        """A boto3 client or resource, or something one built (`Table(...)`): what it returns is AWS's
+        answer, never a proxy reply."""
+        if service_of(self.project, sym, expr) is not None:
+            return True
+        if depth > 2:
+            return False
+        if isinstance(expr, ast.Call):
+            return isinstance(expr.func, ast.Attribute) and self.is_sdk(sym, expr.func.value, depth + 1)
+        name = _dotted(expr)
+        values, scope = _bindings(self.project, sym, name) if name else ([], sym)
+        return bool(values) and all(v is not None and self.is_sdk(scope, v, depth + 1) for v in values)
 
     def method(self, frame: _Frame, call: ast.Call, state: _State) -> Optional[list]:
         """`d.get/copy/update/setdefault/pop` and `l.append` on a tracked container, else None."""
@@ -977,23 +1000,61 @@ class _Walker:
                         unread += [obj.fields[field]]
         kinds = {self.kind_of(t) for t in types}
         verdict = kinds.pop() if len(kinds) == 1 and sure_type else "unknown"
+        status = self.status(state, obj)
+        if status == "none":
+            places, unread = [], []
         if "body" in obj.fields and verdict != "safe":
             sure = verdict == "html" and "body" not in obj.shadow and not state.imprecise
+            untyped = not types and not obj.opened  # every header is known and none sets a type
             for leaf in self.leaves(state, obj.fields["body"]):
+                if untyped and self.is_json(leaf):
+                    continue
                 self.report("PY-XSS-003", "html", leaf, leaf.labels("html"), sure, "the response body")
         for r, certain in places:
             for leaf in self.leaves(state, r):
                 signed = self.presigned(leaf)
                 if signed != "s3":
                     self.report("REDIRECT-001", "redirect", leaf, leaf.labels("redirect"),
-                                certain and signed is None and not state.imprecise, "the Location header")
-        for r in unread + list(obj.extra):
+                                certain and signed is None and status == "redirect" and not state.imprecise,
+                                "the Location header")
+        for r in unread + (list(obj.extra) if status != "none" else []):
             for leaf in self.leaves(state, r):
                 self.report("REDIRECT-001", "redirect", leaf, leaf.labels("redirect"), False, "the response headers")
         for r in obj.extra:
             for leaf in self.leaves(state, r):
                 if verdict != "safe":
                     self.report("PY-XSS-003", "html", leaf, leaf.labels("html"), False, "the response")
+
+    def status(self, state: _State, obj: _Dict) -> str:
+        """"redirect" when some path sends a 3xx, "none" when every path sends another status, else
+        "unknown"."""
+        ref = obj.fields.get("statusCode")
+        if ref is None:
+            return "unknown"
+        codes = [self.status_code(o) for o, _ in self.alternatives(state, ref)]
+        if any(c is not None and 300 <= c < 400 for c in codes):
+            return "redirect"
+        if None in codes or "statusCode" in obj.shadow or state.imprecise:
+            return "unknown"
+        return "none"
+
+    def status_code(self, obj) -> Optional[int]:
+        if not isinstance(obj, _Leaf) or obj.built or obj.node is None:
+            return None
+        node = obj.node
+        if isinstance(node, ast.Constant):
+            value = str(node.value)
+            return int(value) if value.isascii() and value.isdigit() and len(value) == 3 else None
+        name = _dotted(node)
+        full = self.project.qualify(obj.ctx.sym.module, name) if name else ""
+        member = HTTPStatus.__members__.get(full[len("http.HTTPStatus."):]) if full.startswith("http.HTTPStatus.") else None
+        return int(member) if member is not None else None
+
+    def is_json(self, leaf: _Leaf) -> bool:
+        if leaf.built or not isinstance(leaf.node, ast.Call):
+            return False
+        name = _dotted(leaf.node.func)
+        return bool(name) and self.project.qualify(leaf.ctx.sym.module, name) == "json.dumps"
 
     def cannot_follow(self, leaf: _Leaf) -> None:
         """A returned value the reader could not read: listed, and REVIEW when event data went into it."""
@@ -1083,6 +1144,28 @@ class _Walker:
             self.found[key] = [review, source, kind, sink]
 
 
+def _rewrites_reply(project: PyProject, module: str, handler) -> bool:
+    """The handler has a decorator that is not known to leave what it returns alone."""
+    for dec in handler.decorator_list:
+        name = _dotted(dec.func if isinstance(dec, ast.Call) else dec)
+        if (name.rpartition(".")[2] not in _KEEPS_REPLY
+                and project.qualify(module, name).split(".")[0] != "aws_lambda_powertools"):
+            return True
+    return False
+
+
+def reply_note(project: PyProject) -> Optional[str]:
+    """One scan note for the replies `response_findings` could not follow."""
+    places = sorted(project.__dict__.get("_unchecked_replies", ()))
+    if not places:
+        return None
+    shown = ", ".join(f"{file}:{line}" for file, line in places[:5])
+    return (f"{len(places)} Lambda {'reply' if len(places) == 1 else 'replies'} could not be followed by the response "
+            "reader (a library response object, a call it cannot resolve, or a handler under an unknown "
+            f"decorator) and were not checked for HTML or redirects: {shown}"
+            f"{', ...' if len(places) > 5 else ''}")
+
+
 def response_findings(project: PyProject, handlers: list) -> list:
     """PY-XSS-003 and REDIRECT-001 for the responses the Lambda `handlers` return."""
     from checks.py.rules_taint import build_finding
@@ -1090,6 +1173,9 @@ def response_findings(project: PyProject, handlers: list) -> list:
     cache = get_summaries(project)
     for handler in handlers:
         try:
+            if _rewrites_reply(project, handler.module, handler.node):
+                from checks.py.rules_taint import _rel
+                walker.unchecked.add((_rel(project, handler.module), handler.node.lineno))
             self_taint = cache.self_taint(handler) if handler.kind == "method" else {}
             for entry in entries_for_lambda(project, handler.module, handler):
                 walker.calls = 0
@@ -1101,6 +1187,7 @@ def response_findings(project: PyProject, handlers: list) -> list:
                         walker.judge(state, ref)
         except Exception:
             cache.failed.append(handler)
+    project.__dict__["_unchecked_replies"] = walker.unchecked
     out: list = []
     for (rule, file, line), (review, source, kind, sink) in walker.found.items():
         f = build_finding(rule, kind, source, review, sink, file, line, [])
