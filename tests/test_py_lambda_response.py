@@ -192,3 +192,78 @@ def test_more_paths_than_the_cap_are_joined_not_dropped(tmp_path):
     keys = ", ".join(f"'k{i}': 'a' if w else 'b'" for i in range(8))
     code = f"return {{'headers': PAGE, 'body': 'ok' if w else v, {keys}}}"
     assert [g[0] for g in _got(tmp_path, code)] == ["PY-XSS-003"]
+
+
+_KINDS = ("class R:\n"
+          "    @staticmethod\n    def s(body):\n        return {'headers': PAGE, 'body': body}\n"
+          "    @staticmethod\n    def s2(status, body):\n        return {'statusCode': status, 'headers': PAGE, 'body': body}\n"
+          "    @classmethod\n    def c(cls, body):\n        return {'headers': PAGE, 'body': body}\n"
+          "    def m(self, body):\n        return {'headers': PAGE, 'body': body}\n")
+
+
+@pytest.mark.parametrize("call", [
+    "return R.s(v)", "return R().s(v)", "f = R.s\nreturn f(v)", "r = R()\nf = r.s\nreturn f(v)", "Q = R\nreturn Q.s(v)",
+    "return R.s2(200, v)", "return R.c(v)", "return R().c(v)", "f = R.c\nreturn f(v)",
+    "return R().m(v)", "r = R()\nreturn r.m(v)", "r = R()\nf = r.m\nreturn f(v)", "return R.m(R(), v)",
+])
+def test_helper_arguments_follow_the_kind_of_method(tmp_path, call):
+    files = {"handler.py": "PAGE = {'Content-Type': 'text/html'}\n" + _KINDS
+             + "def handler(event, context):\n    v = event['q']\n    w = event['w']\n"
+             + "".join(f"    {line}\n" for line in call.split("\n"))}
+    got = [(f.check_id, f.severity, f.confidence or "sure") for f in pytaint.run(tmp_path, files, "lambda")
+           if f.check_id == "PY-XSS-003"]
+    assert got == [SURE_XSS]
+
+
+_RESP = ("class Resp:\n"
+         "    def __init__(self, body):\n        self.body = body\n"
+         "    def to_dict(self):\n        return {'statusCode': 200, 'headers': {'Content-Type': 'text/html'}, 'body': self.body}\n"
+         "    def go(self):\n        return {'statusCode': 302, 'headers': {'Location': self.body}}\n")
+
+
+@pytest.mark.parametrize("call,want", [
+    ("return Resp(v).to_dict()", SURE_XSS),
+    ("r = Resp(v)\nreturn r.to_dict()", SURE_XSS),
+    ("return Resp(v).go()", SURE_GO),
+])
+def test_constructor_state_is_carried(tmp_path, call, want):
+    files = {"web.py": _RESP, "handler.py": "from web import Resp\ndef handler(event, context):\n    v = event['q']\n"
+             + "".join(f"    {line}\n" for line in call.split("\n"))}
+    got = [(f.check_id, f.severity, f.confidence or "sure") for f in pytaint.run(tmp_path, files, "lambda")
+           if f.check_id in ("PY-XSS-003", "REDIRECT-001")]
+    assert got == [want]
+
+
+@pytest.mark.parametrize("code", [
+    "routes = {'a': {'headers': PAGE, 'body': v}}\nreturn routes[w]",
+    "routes = {'a': {'headers': PAGE, 'body': v}}\nreturn routes.get(w)",
+    "out = [{'headers': PAGE, 'body': v}]\nreturn out[0]",
+    "routes = {'a': lambda x: {'headers': PAGE, 'body': x}}\nreturn routes[w](v)",
+    "build = lambda x: {'headers': PAGE, 'body': x}\nreturn build(v)",
+    "build = functools.partial(respond, v)\nreturn build()",
+    "async def b(x):\n    return {'headers': PAGE, 'body': x}\nasync def main():\n"
+    "    t = asyncio.create_task(b(v))\n    return await t\nreturn asyncio.run(main())",
+    "return unknown_builder(v)",
+    "return dict(unknown_builder(v))",
+    "return unknown_builder(v)['response']",
+    "return Unknown(v).to_dict()",
+])
+def test_a_reply_that_cannot_be_followed_is_review(tmp_path, code):
+    assert _got(tmp_path, "import functools\n" + code) == [REVIEW_XSS]
+
+
+@pytest.mark.parametrize("code,want", [
+    ("if (r := {'headers': PAGE, 'body': v}):\n    return r", SURE_XSS),
+    ("r = {'headers': PAGE}\nr.__setitem__('body', v)\nreturn r", SURE_XSS),
+    ("r = {'headers': {}}\nr['headers'].__setitem__('Location', v)\nreturn r", SURE_GO),
+    ("r = {'headers': {'Content-Type': 'application/json'}, 'body': v}\nh = r.get('headers')\n"
+     "h['Content-Type'] = 'text/html'\nreturn r", SURE_XSS),
+    ("r = {'headers': {'Content-Type': 'application/json'}, 'body': v}\nh = r.setdefault('headers', {})\n"
+     "h['Content-Type'] = 'text/html'\nreturn r", SURE_XSS),
+])
+def test_stores_the_reader_used_to_miss(tmp_path, code, want):
+    assert want in _got(tmp_path, code)
+
+
+def test_a_store_into_an_unread_reply_keeps_it_unread(tmp_path):
+    assert REVIEW_XSS in _got(tmp_path, "resp = unknown_builder(v)\nresp['headers']['X'] = '1'\nreturn resp")
