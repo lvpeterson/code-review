@@ -12,6 +12,7 @@ import configparser
 import os
 import re
 import shlex
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -23,6 +24,9 @@ MAX_BYTES = 2 * 1024 * 1024
 MAX_LINE = 200_000          # a longer line is not read
 MAX_CFG_LINE = 10_000       # configparser's option regex is quadratic in a run of spaces
 MAX_ARG = 512
+MAX_ITEMS = 100_000         # requirements read out of one setup.py, where one list can be referenced many times
+MAX_CHARS = 4 * MAX_BYTES   # and their total length
+MAX_DEPTH = 25              # names looked through to decide that a setup.py name is a literal
 
 
 def canonical_name(name: str) -> str:
@@ -192,6 +196,11 @@ _GROUPS = {_CONSTRAINT: "constraint", _DEV: "dev", _MAIN: "main"}
 _COMMENT_LINE = re.compile(r"\s*#")
 _CODING = re.compile(r"coding[:=]\s*([-\w.]+)")
 _SHORT = ("-r", "-c", "-e", "-i", "-f", "-C")
+# Never handed to the filesystem: UNC and device paths, drive-relative paths and file: URLs. Opening a UNC path
+# connects to a host that the scanned file chose.
+_NEVER_OPENED = re.compile(r"[\\/]{2}|\\\?\?\\|file:|[A-Za-z]:(?![\\/])", re.IGNORECASE)
+_DEVICE = re.compile("(?:con|prn|aux|nul|conin\\$|conout\\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3]) *(?:[.:].*)?",
+                     re.IGNORECASE)
 _INCLUDES = {"-r": False, "--requirement": False, "-c": True, "--constraint": True}
 _INDEX_OPTIONS = {"-i": "index-url", "--index-url": "index-url", "--pypi-url": "index-url",
                   "--extra-index-url": "extra-index-url", "--trusted-host": "trusted-host",
@@ -210,11 +219,13 @@ def _name_role(rel: str) -> int | None:
     """The role a file has by its name, or None when it is not a requirements or constraints file by name."""
     parts = rel.lower().split("/")
     name = parts[-1]
-    if not name.endswith(".txt"):
+    stem, _, extension = name.rpartition(".")
+    if extension not in ("txt", "in"):
         return None
-    if name.startswith("constraints"):
+    words = re.split(r"[-_.]", stem)
+    if "constraints" in words:
         return _CONSTRAINT
-    if name.startswith("requirements") or (len(parts) > 1 and parts[-2] == "requirements"):
+    if "requirements" in words or (len(parts) > 1 and parts[-2] == "requirements"):
         return _own_role(name)
     return None
 
@@ -264,6 +275,7 @@ class _Scan:
     def __init__(self, project: PyProject):
         self.project = project
         self.root = project.root.resolve()
+        self.spellings = {os.path.normcase(str(self.root)), os.path.normcase(os.path.abspath(project.root))}
         self.inv = Inventory()
         self.files: dict[Path, _File] = {}                  # requirements files by resolved path
         self.queue: list[_File] = []
@@ -280,6 +292,22 @@ class _Scan:
         except (OSError, RuntimeError, ValueError):
             return None
         return real if real == self.root or self.root in real.parents else None
+
+    def lexical(self, base: Path, value: str) -> Path | None:
+        """The path that a scanned file names, when its text alone keeps it under the root. No filesystem call is
+        made here, and none may be made on a target this rejects. ``inside`` then checks where links lead."""
+        if _NEVER_OPENED.match(value):
+            return None
+        if os.name == "nt":
+            if any(_DEVICE.fullmatch(part) for part in re.split(r"[\\/]", value)):
+                return None
+        elif re.match(r"[A-Za-z]:", value):
+            return None
+        joined = os.path.normpath(os.path.join(base, value))
+        folded = os.path.normcase(joined)
+        if not any(folded == r or folded.startswith(r.rstrip(os.sep) + os.sep) for r in self.spellings):
+            return None
+        return Path(joined) if os.name == "nt" else base / value     # elsewhere ".." follows links
 
     def add(self, real: Path, path: Path, rel: str) -> _File:
         """The one entry for a file however it is reached."""
@@ -381,7 +409,9 @@ class _Scan:
         key = (f.path.parent, value)
         target = self.included.get(key)
         if target is None:
-            target = self.included[key] = self.target(f.path.parent / value)
+            path = self.lexical(f.path.parent, value)
+            target = self.included[key] = ("includes a file outside the scan root, or a network or device path, "
+                                           "which is not read") if path is None else self.target(path)
         if isinstance(target, str):
             self.unread(f.rel, number, target)
         else:
@@ -408,7 +438,8 @@ class _Scan:
         """A local path needs nothing more only when it is a project this scan reads on its own."""
         value = _EXTRAS.sub("", value.strip()).strip()
         for base in (f.path.parent, self.root):             # pip resolves against its working directory
-            real = self.inside(base / value) if value else None
+            path = self.lexical(base, value) if value else None
+            real = None if path is None else self.inside(path)
             if real is None or not real.is_dir():
                 continue
             parts = real.relative_to(self.root).parts
@@ -477,7 +508,8 @@ def _extra_group(key: str) -> tuple[str, str]:
     return ("dev" if _is_dev(name) else "optional"), marker.strip()
 
 
-def _setup_calls(tree: ast.Module) -> list[ast.Call]:
+def _setup_calls(tree: ast.Module) -> tuple[list[ast.Call], list[ast.expr]]:
+    """Every call of setup(), and every other use of the function, through which it could be called unseen."""
     functions, modules = {"setup"}, set(_SETUP_MODULES)
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module in _SETUP_MODULES:
@@ -486,89 +518,135 @@ def _setup_calls(tree: ast.Module) -> list[ast.Call]:
             modules.update(a.asname for a in node.names if a.asname and a.name in _SETUP_MODULES)
 
     def dotted(node) -> str:
-        if isinstance(node, ast.Attribute):
-            return f"{dotted(node.value)}.{node.attr}"
-        return node.id if isinstance(node, ast.Name) else "?"
+        parts: list[str] = []
+        while isinstance(node, ast.Attribute) and len(parts) < 3:     # no setup module has more parts
+            parts.append(node.attr)
+            node = node.value
+        return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else "?"
 
-    return [n for n in ast.walk(tree) if isinstance(n, ast.Call)
-            and ((isinstance(n.func, ast.Name) and n.func.id in functions)
-                 or (isinstance(n.func, ast.Attribute) and n.func.attr == "setup"
-                     and dotted(n.func.value) in modules))]
-
-
-def _bound_literals(tree: ast.Module, calls: list[ast.Call]) -> dict[str, ast.expr]:
-    """Module-level names bound once to an expression and used for nothing but setup() arguments, directly or as a
-    value of a dict that is. Any other use could change the value, so the name is then not known."""
-    stores: dict[str, int] = {}
-    loads: dict[str, list[ast.Name]] = {}
-    for node in ast.walk(tree):
-        bound = []
+    def is_setup(node) -> bool:
         if isinstance(node, ast.Name):
-            if isinstance(node.ctx, ast.Load):
-                if node.id in ("globals", "locals", "vars", "exec", "eval"):
-                    return {}
-                loads.setdefault(node.id, []).append(node)
-            else:
-                bound = [node.id]
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bound = [node.name]
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            if any(a.name == "*" for a in node.names):
-                return {}
-            bound = [a.asname or a.name.split(".")[0] for a in node.names]
-        elif isinstance(node, ast.Global):
-            bound = node.names
-        for name in bound:
-            stores[name] = stores.get(name, 0) + 1
-    values: dict[str, ast.expr] = {}
-    for st in tree.body:
-        if isinstance(st, ast.Assign) and len(st.targets) == 1:
-            target, value = st.targets[0], st.value
-        elif isinstance(st, ast.AnnAssign) and st.value is not None:
-            target, value = st.target, st.value
-        else:
-            continue
-        if isinstance(target, ast.Name) and stores.get(target.id) == 1:
-            values[target.id] = value
-    while True:
-        allowed: set[int] = set()
-        todo = [k.value for c in calls for k in c.keywords] + list(values.values())
-        direct = {id(k.value) for c in calls for k in c.keywords}
-        allowed |= direct
-        for node in todo:
-            if isinstance(node, ast.Dict):
-                allowed.update(map(id, node.values))
-        kept = {name: v for name, v in values.items() if all(id(n) in allowed for n in loads.get(name, []))}
-        if len(kept) == len(values):
-            return kept
-        values = kept
+            return node.id in functions and isinstance(node.ctx, ast.Load)
+        return isinstance(node, ast.Attribute) and node.attr == "setup" and dotted(node.value) in modules
+
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and is_setup(n.func)]
+    called = {id(c.func) for c in calls}
+    return calls, [n for n in ast.walk(tree) if id(n) not in called and is_setup(n)]
+
+
+def _bindings(node: ast.AST) -> list[str]:
+    """The names that a node binds, deletes or declares global or nonlocal."""
+    if isinstance(node, ast.Name):
+        return [] if isinstance(node.ctx, ast.Load) else [node.id]
+    if isinstance(node, ast.arg):
+        return [node.arg]
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return [a.asname or a.name.split(".")[0] for a in node.names]
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return node.names
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    # def, class, except-as, match captures and type parameters
+    name = None if isinstance(node, ast.alias) else getattr(node, "name", None)
+    return [name] if isinstance(name, str) else []
+
+
+class _Literals:
+    """The names that stand for a literal: bound exactly once in the whole file, by a plain module-level assignment,
+    and used for nothing but setup() arguments, directly or as a value of a dict that is. Any other use could change
+    the value, so the name is then not known. Names are decided when setup() asks for them."""
+
+    def __init__(self, tree: ast.Module, calls: list[ast.Call]):
+        stores: dict[str, int] = {}
+        self.loads: dict[str, list[ast.Name]] = {}
+        dynamic = False                                             # names can be bound without being seen
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                dynamic = dynamic or node.id in ("globals", "locals", "vars", "exec", "eval")
+                self.loads.setdefault(node.id, []).append(node)
+            elif isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+                dynamic = True
+            for name in _bindings(node):
+                stores[name] = stores.get(name, 0) + 1
+        self.values: dict[str, ast.expr] = {}
+        for st in [] if dynamic else tree.body:
+            if isinstance(st, ast.Assign) and len(st.targets) == 1:
+                target = st.targets[0]
+                if isinstance(target, ast.Name) and stores.get(target.id) == 1:
+                    self.values[target.id] = st.value
+        self.allowed = {id(k.value) for c in calls for k in c.keywords}
+        for call in calls:
+            for keyword in call.keywords:
+                if isinstance(keyword.value, ast.Dict):
+                    self.allowed.update(map(id, keyword.value.values))
+        self.owner = {id(v): name for name, d in self.values.items() if isinstance(d, ast.Dict) for v in d.values}
+        self.known: dict[str, bool] = {}
+
+    def unchanged(self, name: str, depth: int = 0) -> bool:
+        got = self.known.get(name)
+        if got is None:
+            if depth > MAX_DEPTH:
+                return False
+            self.known[name] = False                                # a cycle is not known
+            got = self.known[name] = all(
+                id(n) in self.allowed or (id(n) in self.owner and self.unchanged(self.owner[id(n)], depth + 1))
+                for n in self.loads.get(name, ()))
+        return got
+
+    def deref(self, node):
+        if isinstance(node, ast.Name) and node.id in self.values and self.unchanged(node.id):
+            return self.values[node.id]
+        return node
 
 
 def _read_setup_py(text: str, rel: str, inv: Inventory) -> None:
     tree = ast.parse(text)
-    calls = _setup_calls(tree)
+    calls, others = _setup_calls(tree)
+    for line in sorted({n.lineno for n in others}):
+        inv.unread.append(Unread(rel, line, "setup is used other than by calling it, so a call may not be read"))
     if not calls:
         inv.unread.append(Unread(rel, 1, "no setup() call that can be read"))
         return
-    bound = _bound_literals(tree, calls)
+    deref = _Literals(tree, calls).deref
+    seen: set = set()                   # (value, how it is read): one literal can be referenced any number of times
+    items = chars = 0
 
-    def deref(node):
-        return bound.get(node.id, node) if isinstance(node, ast.Name) else node
+    def first(value, *how) -> bool:
+        key = (id(value), *how)
+        new = key not in seen
+        seen.add(key)
+        return new
+
+    def afford(line: int, item: str = "") -> bool:
+        nonlocal items, chars
+        items += 1
+        chars += len(item)
+        if items <= MAX_ITEMS and chars <= MAX_CHARS:
+            return True
+        if first(None, "over"):
+            inv.unread.append(Unread(rel, line, "too many requirements to read; the rest are not read"))
+        return False
 
     def computed(node, what: str) -> None:
         inv.unread.append(Unread(rel, node.lineno, f"{what} is computed, so it is not known"))
 
     def requirements(node, what: str, group: str, marker: str = "") -> None:
         value = deref(node)
-        if isinstance(value, ast.Constant) and value.value is None:
+        if not first(value, group, marker) or (isinstance(value, ast.Constant) and value.value is None):
             return
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
-            for item in value.value.splitlines():
-                _add_requirement(inv, rel, value.lineno, item, group, marker)
+            if afford(value.lineno, value.value):
+                for item in value.value.splitlines():
+                    if not afford(value.lineno):
+                        return
+                    _add_requirement(inv, rel, value.lineno, item, group, marker)
         elif isinstance(value, (ast.List, ast.Tuple, ast.Set)):
             for element in value.elts:
                 item = deref(element)
-                if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                literal = isinstance(item, ast.Constant) and isinstance(item.value, str)
+                if not afford(element.lineno, item.value if literal else ""):
+                    return
+                if literal:
                     _add_requirement(inv, rel, item.lineno, item.value, group, marker)
                 else:
                     computed(element, what)
@@ -586,12 +664,16 @@ def _read_setup_py(text: str, rel: str, inv: Inventory) -> None:
                 requirements(node, name, _REQUIRE_GROUPS[name])
             elif name == "python_requires":
                 value = deref(node)
+                if not first(value, name):
+                    continue
                 if isinstance(value, ast.Constant) and isinstance(value.value, str):
                     inv.runtimes.append(RuntimePin("requires-python", value.value.strip(), rel, value.lineno))
                 elif not (isinstance(value, ast.Constant) and value.value is None):
                     computed(node, name)
             elif name == "extras_require":
                 extras = deref(node)
+                if not first(extras, name):
+                    continue
                 if not isinstance(extras, ast.Dict):
                     computed(node, name)
                     continue
@@ -606,6 +688,28 @@ def _read_setup_py(text: str, rel: str, inv: Inventory) -> None:
 
 
 # -- setup.cfg -----------------------------------------------------------------------------------------------------
+def _cfg_lines(lines: list[str]) -> dict[tuple[str, str], list[tuple[int, str]]]:
+    """(section, key) -> (line number, text) of the key's value, split into lines as configparser splits them."""
+    out: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    section, value, indent = "", None, 0
+    for number, line in enumerate(lines, 1):
+        text = line.strip()
+        if not text or text.startswith(("#", ";")):
+            continue
+        depth = len(line) - len(line.lstrip())
+        if value is not None and depth > indent:
+            value.append((number, text))
+            continue
+        indent = depth
+        header = re.match(r"\[(.+)\]", text)
+        if header:
+            section, value = header[1], None
+            continue
+        parts = re.split("[=:]", text, maxsplit=1)
+        value = out[section, parts[0].strip().lower()] = [(number, parts[-1].strip())]
+    return out
+
+
 def _read_setup_cfg(text: str, rel: str, inv: Inventory) -> None:
     lines = text.splitlines()
     if any(len(line) > MAX_CFG_LINE for line in lines):
@@ -618,14 +722,13 @@ def _read_setup_cfg(text: str, rel: str, inv: Inventory) -> None:
         inv.unread.append(Unread(rel, getattr(ex, "lineno", None) or 1, f"not readable as INI ({type(ex).__name__})"))
         return
 
+    if any(s == "options" or s.replace("-", "_") == "options.extras_require" for s in parser.sections()):
+        inv.manifests.append(rel)
+    where = _cfg_lines(lines)
+
     def key_line(section: str, key: str) -> int:
-        inside = False
-        for number, line in enumerate(lines, 1):
-            if line.startswith("["):
-                inside = line.startswith(f"[{section}]")
-            elif inside and re.split("[=:]", line, maxsplit=1)[0].strip().lower() == key:
-                return number
-        return 1
+        got = where.get((section, key))
+        return got[0][0] if got else 1
 
     def items(section: str, key: str):
         """(line number, item) of a list value, or nothing after reporting a file: or attr: one."""
@@ -634,16 +737,21 @@ def _read_setup_cfg(text: str, rel: str, inv: Inventory) -> None:
         if value.startswith(("file:", "attr:")):
             inv.unread.append(Unread(rel, at, "a file: or attr: value is not followed"))
             return
-        multiline = "\n" in value                           # then one item to a line
-        number = at - 1
-        for item in (value.splitlines() if multiline else value.split(";")):
+        got = where.get((section, key), [])
+        if "\n" not in value:
+            number = next((n for n, line in got if line), at)
+            yield from ((number, item.strip()) for item in value.split(";") if item.strip()[:1] not in ("", "#"))
+            return
+        numbers: dict[str, deque] = {}                      # then one item to a line
+        for n, line in got:
+            numbers.setdefault(line, deque()).append(n)
+        number = at
+        for item in value.splitlines():
             item = item.strip()
             if not item or item.startswith("#"):
                 continue
-            start = number + 1 if multiline else max(number, at)
-            number = next((n for n in range(start, len(lines) + 1)
-                           if item in (re.split("[=:]", lines[n - 1], maxsplit=1)[-1] if n == at else lines[n - 1])),
-                          max(number, at))
+            if numbers.get(item):
+                number = numbers[item].popleft()
             yield number, item
 
     for section in parser.sections():
@@ -778,10 +886,11 @@ def _read_dockerfile(text: str, rel: str, inv: Inventory) -> None:
 
 
 # -- dispatch ------------------------------------------------------------------------------------------------------
-# lower-case file name -> (what the file counts as: "manifest", "lockfile" or "runtime"; reader(text, rel, inventory))
+# lower-case file name -> (what the file counts as: "manifest", "lockfile", "runtime", or "" when the reader decides;
+# reader(text, rel, inventory))
 READERS = {
     "setup.py": ("manifest", _read_setup_py),
-    "setup.cfg": ("manifest", _read_setup_cfg),
+    "setup.cfg": ("", _read_setup_cfg),
     "runtime.txt": ("runtime", _runtime_reader("runtime.txt")),
     ".python-version": ("runtime", _runtime_reader(".python-version")),
 }
@@ -826,12 +935,11 @@ def _discover(scan: _Scan) -> list[tuple[Path, str]]:
                     continue
                 path = here / d
                 real = scan.inside(path)
-                if real is not None and real == here.resolve() / d:
+                if real is None:
+                    scan.unread(rel, 1, "a link to a place outside the scan root; not read")
+                elif real == here.resolve() / d:
                     walk.append(d)
                 elif d.lower() == "requirements":
-                    if real is None:
-                        scan.unread(rel, 1, "a link to a place outside the scan root; not read")
-                        continue
                     found += [(p, f"{rel}/{p.name}") for p in sorted(path.iterdir()) if p.is_file()]
             except (OSError, RuntimeError, ValueError) as ex:
                 scan.unread(rel, 1, f"directory could not be listed ({type(ex).__name__})")
@@ -863,7 +971,7 @@ def read_inventory(project: PyProject) -> Inventory:
                 scan.roles.append((scan.add(real, path, rel), role))
                 continue
             kind = "manifest" if role else entry[0]
-            if kind != "runtime":
+            if kind in ("manifest", "lockfile"):
                 (inv.lockfiles if kind == "lockfile" else inv.manifests).append(rel)
             if real is None:
                 scan.unread(rel, 1, "a link to a place outside the scan root; not read")

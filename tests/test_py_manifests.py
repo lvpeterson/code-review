@@ -2,7 +2,11 @@
 
 Every vulnerable or unpinned manifest here is written into tmp_path at test time.
 """
+import builtins
+import io
 import os
+import time
+from pathlib import Path
 
 import pytest
 
@@ -397,3 +401,217 @@ def test_a_linked_name_does_not_weaken_the_file(tmp_path):
 def test_setup_cfg_repeated_item_lines(tmp_path):
     i = inv(tmp_path, {"setup.cfg": "[options]\ninstall_requires =\n    a\n    a\n"})
     assert [r.line for r in i.requirements] == [3, 4]
+
+
+# -- fix round 1 ---------------------------------------------------------------------------------------------------
+def _timed(tmp_path, files):
+    make_tree(tmp_path, files)
+    start = time.perf_counter()
+    i = inv(tmp_path)
+    assert time.perf_counter() - start < 5
+    return i
+
+
+def test_setup_cfg_many_keys_is_linear(tmp_path):
+    i = _timed(tmp_path, {"setup.cfg": "[options.extras_require]\n" + "".join(f"k{j} = a\n" for j in range(10_000))})
+    assert len(i.requirements) == 10_000 and i.requirements[-1].line == 10_001
+
+
+def test_setup_cfg_many_items_is_linear(tmp_path):
+    i = _timed(tmp_path, {"setup.cfg": "[options]\ninstall_requires =\n" + "    a\n    # c\n\n" * 20_000})
+    assert len(i.requirements) == 20_000 and i.requirements[-1].line == 3 + 3 * 19_999
+
+
+@pytest.mark.parametrize("call", ["setup()", "setup(install_requires=v7999)"])
+def test_setup_py_name_chain_is_linear(tmp_path, call):
+    body = "".join(f"v{j}={{'k':v{j + 1}}}\n" for j in range(8_000))
+    i = _timed(tmp_path, {"setup.py": f"from setuptools import setup\n{body}print(v0)\n{call}\n"})
+    assert not i.requirements
+    assert bool(i.unread) == (call != "setup()")
+
+
+def test_setup_py_doubling_is_unread_not_expanded(tmp_path):
+    body = "a0 = ['six']\n" + "".join(f"a{j} = a{j - 1} + a{j - 1}\n" for j in range(1, 60))
+    i = _timed(tmp_path, {"setup.py": f"from setuptools import setup\n{body}setup(install_requires=a59)\n"})
+    assert i.unread and not i.requirements
+
+
+@pytest.mark.parametrize("body", [
+    # one list, many groups or markers
+    "R = [" + "'a'," * 3000 + "]\nsetup(extras_require={" + "".join(f"'k:x{j}': R," for j in range(3000)) + "})\n",
+    # one big string, many elements
+    "S = " + repr("a" * 150_000) + "\nsetup(extras_require={" + "".join(f"'k:x{j}': S," for j in range(20_000)) + "})\n",
+])
+def test_setup_py_shared_value_expansion_is_capped(tmp_path, body):
+    i = _timed(tmp_path, {"setup.py": "from setuptools import setup\n" + body})
+    assert any("too many" in u.why for u in i.unread), i.unread[:3]
+    assert len(i.requirements) <= 100_000
+
+
+def test_setup_py_repeated_reference_is_read_once(tmp_path):
+    i = _timed(tmp_path, {"setup.py": "from setuptools import setup\nR = [" + "'a'," * 3000 + "]\n"
+                          + "setup(install_requires=R)\n" * 3000})
+    assert len(i.requirements) == 3000 and not i.unread
+
+
+def _spy_filesystem(monkeypatch, marker):
+    """Record, and refuse, any filesystem call on a path holding ``marker``."""
+    seen = []
+
+    def guard(fn):
+        def call(path, *args, **kwargs):
+            if isinstance(path, (str, bytes, os.PathLike)) and marker in os.fsdecode(path):
+                seen.append((fn.__name__, os.fsdecode(path)))
+                raise OSError("refused by the test")
+            return fn(path, *args, **kwargs)
+        return call
+
+    for target, names_ in ((os, ("stat", "lstat", "open", "scandir", "listdir", "readlink")),
+                           (os.path, ("realpath", "isfile", "isdir", "exists")),
+                           (Path, ("resolve", "stat", "is_file", "is_dir", "exists", "open")),
+                           (builtins, ("open",)), (io, ("open",))):
+        for name in names_:
+            monkeypatch.setattr(target, name, guard(getattr(target, name)))
+    for name in ("_getfinalpathname", "_findfirstfile"):
+        if hasattr(os.path, name):
+            monkeypatch.setattr(os.path, name, guard(getattr(os.path, name)))
+    return seen
+
+
+@pytest.mark.parametrize("line", [
+    "-r //attacker.invalid/s/r.txt", "-c \\\\attacker.invalid\\s\\c.txt", "-r \\/attacker.invalid/s/r.txt",
+    "-r /\\attacker.invalid\\s", "//attacker.invalid/s/pkg", "-e //attacker.invalid/s/p",
+    "-e \\\\attacker.invalid\\s\\p", "--requirement=//attacker.invalid/s/r.txt",
+    "-r \\\\?\\UNC\\attacker.invalid\\s\\r.txt", "-r //./attacker.invalid", "-r \\??\\UNC\\attacker.invalid\\s",
+    '-r "\\\\\\\\attacker.invalid\\\\s\\\\r.txt"', "-r file://attacker.invalid/s/r.txt",
+    "-e file:\\\\attacker.invalid\\s", "-r ../attacker.invalid/r.txt", "-r sub/../../attacker.invalid",
+    "-e ../attacker.invalid", "../attacker.invalid/pkg", "-r /attacker.invalid/r.txt",
+    "-r C:/attacker.invalid/r.txt", "-r C:attacker.invalid", "-r Z:\\attacker.invalid\\r.txt",
+])
+def test_outside_targets_are_never_touched(tmp_path, monkeypatch, line):
+    make_tree(tmp_path, {"requirements.txt": line + "\nflask==1.0\n"})
+    seen = _spy_filesystem(monkeypatch, "attacker")
+    i = inv(tmp_path)
+    assert seen == []
+    assert ("requirements.txt", 1) in unread_at(i), i
+    assert "flask" in names(i)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows device names")
+@pytest.mark.parametrize("line", [
+    "-r CON", "-r nul", "-r sub/COM1", "-r aux.txt", "-r LPT9 .txt", "-c Prn:x", "-e ./con", "./NUL/pkg",
+])
+def test_device_names_are_not_opened(tmp_path, monkeypatch, line):
+    make_tree(tmp_path, {"requirements.txt": line + "\n", "sub/keep": ""})
+    seen = []
+    real = manifests._Scan.inside
+    monkeypatch.setattr(manifests._Scan, "inside", lambda self, p: seen.append(p) or real(self, p))
+    i = inv(tmp_path)
+    assert ("requirements.txt", 1) in unread_at(i), i
+    assert {p.name for p in seen} <= {"requirements.txt", "sub"}, seen
+
+
+def test_absolute_and_dotted_paths_inside_the_root_are_read(tmp_path):
+    i = inv(tmp_path, {"requirements.txt": f"-r sub/../a.lst\n-r {tmp_path / 'b.lst'}\n-r sub/../sub/c.lst\n",
+                       "a.lst": "a==1\n", "b.lst": "b==1\n", "sub/c.lst": "-r ../d.lst\n", "d.lst": "d==1\n"})
+    assert names(i) == ["a", "b", "d"] and not i.unread, i.unread
+
+
+@pytest.mark.parametrize("body", [
+    "def go(R):\n    setup(install_requires=R)\ngo(['django==1.0'])\n",
+    "(lambda R: setup(install_requires=R))(['django==1.0'])\n",
+    "def go(*R):\n    setup(install_requires=R)\n",
+    "def go(**R):\n    setup(install_requires=R)\n",
+    "def go(*, R=1):\n    setup(install_requires=R)\n",
+    "match load():\n    case R:\n        pass\nsetup(install_requires=R)\n",
+    "match load():\n    case [*R]:\n        pass\nsetup(install_requires=R)\n",
+    "match load():\n    case {**R}:\n        pass\nsetup(install_requires=R)\n",
+    "try:\n    pass\nexcept E as R:\n    pass\nsetup(install_requires=R)\n",
+    "for R in x:\n    pass\nsetup(install_requires=R)\n",
+    "with x as R:\n    pass\nsetup(install_requires=R)\n",
+    "if (R := load()):\n    pass\nsetup(install_requires=R)\n",
+    "[1 for R in x]\nsetup(install_requires=R)\n",
+    "del R\nsetup(install_requires=R)\n",
+    "def f():\n    def g():\n        nonlocal R\nsetup(install_requires=R)\n",
+    "def f():\n    global R\nsetup(install_requires=R)\n",
+    "import R\nsetup(install_requires=R)\n",
+    "from x import y as R\nsetup(install_requires=R)\n",
+    "class R:\n    pass\nsetup(install_requires=R)\n",
+    "R.extend(load())\nsetup(install_requires=R)\n",
+])
+def test_setup_py_any_second_binding_is_unread(tmp_path, body):
+    i = inv(tmp_path, {"setup.py": "from setuptools import setup\nR = ['six']\n" + body})
+    assert i.unread and not i.requirements, i
+
+
+def test_setup_py_annotated_assignment_is_not_a_literal(tmp_path):
+    i = inv(tmp_path, {"setup.py": "from setuptools import setup\nR: list = ['six']\nsetup(install_requires=R)\n"})
+    assert i.unread and not i.requirements
+
+
+@pytest.mark.parametrize("body", [
+    "s = setup\ns(install_requires=['django==1.0'])\nsetup()\n",
+    "run(setup, install_requires=['django==1.0'])\nsetup()\n",
+    "import functools\nfunctools.partial(setup, install_requires=['django==1.0'])()\nsetup()\n",
+    "import setuptools\ns = setuptools.setup\ns(install_requires=['django==1.0'])\nsetup()\n",
+    "import setuptools as st\nrun(st.setup)\nst.setup()\n",
+    "from distutils.core import setup as go\nx = [go]\ngo()\n",
+])
+def test_setup_py_setup_used_as_a_value_is_unread(tmp_path, body):
+    i = inv(tmp_path, {"setup.py": "from setuptools import setup\n" + body})
+    assert i.unread and all(u.file == "setup.py" for u in i.unread), i
+
+
+def test_setup_py_every_setup_call_is_read(tmp_path):
+    i = inv(tmp_path, {"setup.py": "import setuptools\nif x:\n    setuptools.setup(install_requires=['a'])\n"
+                                   "else:\n    setuptools.setup(install_requires=['b'])\n"})
+    assert names(i) == ["a", "b"] and not i.unread
+
+
+@pytest.mark.parametrize("name, group", [
+    ("requirements.in", "main"), ("dev-requirements.txt", "dev"), ("requirements_dev.in", "dev"),
+    ("test.requirements.txt", "dev"), ("base-requirements.txt", "main"), ("test-constraints.txt", "constraint"),
+    ("prod_constraints.in", "constraint"), ("Requirements-Prod.TXT", "main"), ("requirements/base.in", "main"),
+    ("requirements/dev.in", "dev"), ("requirements/constraints.in", "constraint"), ("api/py.requirements.in", "main"),
+])
+def test_discovered_file_names(tmp_path, name, group):
+    i = inv(tmp_path, {name: "django==1.0\n"})
+    assert [(r.name, r.group) for r in i.requirements] == [("django", group)]
+    assert i.manifests == [name]
+
+
+def test_other_file_names_are_not_discovered(tmp_path):
+    i = inv(tmp_path, {n: "django==1.0\n" for n in (
+        "myrequirementsdoc.txt", "requirementsdoc.txt", "myconstraints.txt", "requirements.md", "notes.in",
+        "requirements/sub/notes.txt")})
+    assert not i.requirements and not i.manifests and not i.unread
+
+
+def test_in_and_txt_are_both_read(tmp_path):
+    i = inv(tmp_path, {"requirements.in": "django\n", "requirements.txt": "django==1.0\n"})
+    assert [(r.file, r.spec) for r in i.requirements] == [("requirements.in", ""), ("requirements.txt", "==1.0")]
+
+
+@pytest.mark.parametrize("text, listed", [
+    ("[flake8]\nmax-line-length = 100\n", False), ("[metadata]\nname = x\n", False), ("", False),
+    ("[options]\nzip_safe = false\n", True), ("[options.extras_require]\nx = a\n", True),
+    ("[options.extras-require]\nx = a\n", True),
+])
+def test_setup_cfg_listed_only_with_options(tmp_path, text, listed):
+    assert inv(tmp_path, {"setup.cfg": text}).manifests == (["setup.cfg"] if listed else [])
+
+
+@pytest.mark.parametrize("data", [b"[", b"a = 1\n", b"x\x00y", b"a" * (3 * 1024 * 1024)])
+def test_setup_cfg_unreadable_is_still_reported(tmp_path, data):
+    (tmp_path / "setup.cfg").write_bytes(data)
+    i = inv(tmp_path)
+    assert unread_at(i) == {("setup.cfg", 1)} and i.manifests == []
+
+
+def test_linked_directory_outside_the_root_is_reported(tmp_path):
+    root = make_tree(tmp_path / "root", {"app.py": ""})
+    make_tree(tmp_path / "out", {"requirements.txt": "leaked==1\n"})
+    _link_dir(root / "vendored_deps", tmp_path / "out")
+    i = inv(root)
+    assert not i.requirements
+    assert [u.file for u in i.unread] == ["vendored_deps"]
