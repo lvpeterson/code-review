@@ -9,7 +9,6 @@ import pytest
 
 from languages.go import helper, model
 from tests.test_go_failopen import HTTP_HEAD, _front, _http_app, _mw
-from tests.test_go_failopen_parity import _refs
 from tests.test_go_failopen_proof import _gin_stop_app
 
 OPEN, DENIES, REVIEW = ("fail_open", None), ("denies", False), ("unknown", None)
@@ -375,8 +374,102 @@ func loadPrefs() error { return nil }
 type user struct{}
 
 func lookupUser(raw string) *user { return nil }
+
+type rec struct{ ID string }
+
+var ErrGone error
+
+func findRec(raw string) (*rec, error)           { return nil, nil }
+func findFlag(raw string) (string, bool, error) { return raw, true, nil }
 """
-GIN_ALL = {**GIN, **GIN_COPY, **GIN_IS, **GIN_MORE}
+# Lowercase error names, and only one specific error denied (LOW review).
+ONE = "only one kind of error is denied"
+LOW = ("fail_open", None, ONE)
+NF, GONE = "errors.Is(err, http.ErrBodyNotAllowed)", "errors.Is(err, ErrGone)"
+LOOK = "u, err := findRec(raw)\n\t"
+END = '\n\tc.Set("u", u)\n\tc.Next()'
+NEXTRET = "c.Next()\n\t\treturn"
+PARSETOK = "tok, err := jwt.Parse(raw, kf)\n\t"
+TOKEND = '\n\tc.Set("u", tok)\n\tc.Next()'
+
+
+def _look(body, end=END):
+    return ("", LOOK + body + end, LOW)
+
+
+def _ok(body, end=END):
+    return ("", LOOK + body + end, DENIES)
+
+
+def _low_name(name):
+    return ("", f"_, {name} := jwt.Parse(raw, kf)\n\t" + _sw("", (f"case {name} != nil", f"log.Println({name})"))
+            + "\n\t_ = err" + NEXT, OPEN)
+
+
+GIN_ONE = {
+    # an error name in lower case
+    "swLowerPrefix": _low_name("errtoken"),
+    "swLowerSuffix": _low_name("jwterrs"),
+    "swLowerTag": ("", "_, errtoken := jwt.Parse(raw, kf)\n\t" + _sw("errtoken", ("case nil", SET), (DEF, "log.Println(errtoken)"))
+                   + "\n\t_ = err" + NEXT, OPEN),
+    "okSwLower": ("", "_, errtoken := jwt.Parse(raw, kf)\n\t" + _sw("", ("case errtoken != nil", DENY)) + "\n\t_ = err" + NEXT, DENIES),
+    "okSwLowerTag": ("", "_, errtoken := jwt.Parse(raw, kf)\n\t" + _sw("errtoken", ("case nil", SET), (DEF, DENY))
+                     + "\n\t_ = err" + NEXT, DENIES),
+    "okVerrazano": ("verrazano := lower(raw)", _sw("verrazano", ('case "x"', SET)) + "\n\t" + OKERR, DENIES),
+    # only one kind of error is denied: any other goes on
+    "oneIs": _look(_if(NF, DENY)),
+    "oneEq": _look(_if("err == http.ErrBodyNotAllowed", DENY)),
+    "oneEqLocal": _look(_if("ErrGone == err", DENY)),
+    "oneNot": _look(_if("!" + NF, NEXTRET) + "\n\t" + DENY + "\n\tlog.Println(u)", ""),
+    "oneNotEq": _look(_if("err != ErrGone", NEXTRET) + "\n\t" + DENY + "\n\tlog.Println(u)", ""),
+    "oneElse": _look(_if(NF, DENY, " else {\n\t\tc.Next()\n\t}") + "\n\tlog.Println(u)", ""),
+    "oneSw": _look(_sw("", ("case " + NF, DENY))),
+    "oneSwEq": _look(_sw("", ("case err == ErrGone", DENY))),
+    "oneSwDefault": _look(_sw("", ("case " + NF, DENY), (DEF, SET))),
+    "oneTag": _look(_sw("err", ("case ErrGone", DENY))),
+    "oneTagDefault": _look(_sw("err", ("case ErrGone", DENY), (DEF, SET))),
+    "oneType": _look(_sw("err.(type)", ("case *http.ProtocolError", DENY))),
+    "twoIs": _look(_if(NF, DENY) + "\n\t" + _if(GONE, DENY)),
+    "oneAs": _look("var pe *http.ProtocolError\n\t" + _if("errors.As(err, &pe)", DENY)),
+    "oneThenAudit": _look(_if(NF, DENY) + "\n\terr = loadPrefs()\n\t" + DENYIF),
+    "oneThenNil": _look(_if(NF, DENY) + "\n\terr = nil\n\t" + DENYIF),
+    "oneThenUserLog": _look(_if(NF, DENY) + "\n\t" + _if("u == nil", "log.Println(raw)")),
+    "oneThenOtherUser": _look(_if(NF, DENY) + "\n\tu, _ = findRec(lower(raw))\n\t" + _if("u == nil", DENY)),
+    "oneContinue": _look(_if(NF, DENY) + '\n\tfor i := 0; i < 2; i++ {\n\t\t' + _if('raw == "x"', "continue") + "\n\t\t" + DENYIF + "\n\t}"),
+    "oneRange": _look(_if(NF, DENY) + "\n\tfor _, p := range []string{raw} {\n\t\tlog.Println(p)\n\t}"),
+    "okOneRange": _ok(_if(NF, DENY) + "\n\tfor _, p := range []string{raw} {\n\t\tlog.Println(p)\n\t}\n\t" + DENYIF),
+    "oneGoto": _look(_if(NF, DENY) + '\n\t' + _if('raw == "x"', "goto done") + "\n\t" + DENYIF + "\ndone:"),
+    "oneTokenNil": ("", PARSETOK + _if("errors.Is(err, ErrGone)", DENY) + "\n\t" + _if("tok == nil", DENY) + TOKEND, LOW),
+    # the medium verdict wins
+    "oneThenLog": ("", LOOK + _if(NF, DENY) + "\n\t" + _if("err != nil", "log.Println(err)") + END, OPEN),
+    # correct code
+    "okOneThenErr": _ok(_if(NF, DENY) + "\n\t" + DENYIF),
+    "okOneElseIf": _ok(_if(NF, DENY, " else if err != nil {\n\t\t" + DENY + "\n\t}")),
+    "okTwoThenErr": _ok(_if(NF, DENY) + "\n\t" + _if(GONE, DENY) + "\n\t" + DENYIF),
+    "okOneMsg": _ok('msg := "bad"\n\t' + _if(NF, 'msg = "gone"') + "\n\t" + _if("err != nil", "c.AbortWithStatusJSON(401, msg)\n\t\treturn")),
+    "okOneInside": _ok(_if("err != nil", _if(NF, DENY) + "\n\t\t" + DENY)),
+    "okOneSwErr": _ok(_sw("", ("case " + NF, DENY), (NE, DENY))),
+    "okOneSwErrDefault": _ok(_sw("", ("case " + NF, DENY), (NE, DENY), (DEF, SET))),
+    "okOneSwDefault": _ok(_sw("", ("case " + NF, DENY), (EQ, SET), (DEF, DENY))),
+    "okOneSwThenErr": _ok(_sw("", ("case " + NF, DENY)) + "\n\t" + DENYIF),
+    "okOneTag": _ok(_sw("err", ("case nil", "log.Println(raw)"), ("case ErrGone", DENY), (DEF, DENY))),
+    "okOneTagNilLast": _ok(_sw("err", ("case ErrGone", DENY), ("case nil", "log.Println(raw)"), (DEF, DENY))),
+    "okOneUserNil": _ok(_if(NF, DENY) + "\n\t" + _if("u == nil", DENY)),
+    "okOneUserID": _ok(_if(NF, DENY) + "\n\t" + _if('u.ID == ""', DENY)),
+    "okOneUserOr": _ok(_if(NF, DENY) + "\n\t" + _if('u == nil || u.ID == ""', DENY)),
+    # as before: a next ahead of the last deny is unknown, and the other side is denied
+    "okOneUserSet": ("", LOOK + _if(NF, DENY) + "\n\t" + _if("u != nil", 'c.Set("u", u)\n\t\t' + NEXTRET) + "\n\t" + DENY, ("unknown", None)),
+    "okOneFound": ("", "name, ok, err := findFlag(raw)\n\t" + _if(NF, DENY) + "\n\t" + _if("!ok", DENY) + '\n\tc.Set("u", name)\n\tc.Next()', DENIES),
+    "okOneCookie": ('ck, cerr := c.Cookie("s")\n\t' + _if("errors.Is(cerr, http.ErrNoCookie)", DENY) + "\n\t"
+                    + _if("_, ok := sessions[ck]; !ok", DENY), OKERR, DENIES),
+    "okOneThenParse": _ok(_if(NF, DENY) + "\n\ttok, err2 := jwt.Parse(raw, kf)\n\t" + _if("err2 != nil", DENY) + "\n\tlog.Println(tok)"),
+    "okOneReparse": ("", PARSETOK + _if("errors.Is(err, ErrGone)", DENY) + "\n\ttok, err = jwt.Parse(lower(raw), kf)\n\t"
+                     + _if("err != nil || !tok.Valid", DENY) + TOKEND, DENIES),
+    "okOneTokenValid": ("", PARSETOK + _if("errors.Is(err, ErrGone)", DENY) + "\n\t" + _if("!tok.Valid", DENY) + TOKEND, DENIES),
+    "okOneTokenNilValid": ("", PARSETOK + _if("errors.Is(err, ErrGone)", DENY) + "\n\t" + _if("tok == nil || !tok.Valid", DENY) + TOKEND, DENIES),
+    "okOneRevoked": ("", DENYERR + "\n\trerr := lookupErr(raw)\n\t" + _if("errors.Is(rerr, ErrGone)", DENY) + NEXT, DENIES),
+}
+GIN_ALL = {**GIN, **GIN_COPY, **GIN_IS, **GIN_MORE, **GIN_ONE}
 
 
 def _gin(root):
@@ -393,6 +486,8 @@ HTTP = {
     "hIsNot": (_if(ISNOT, HDENY), OPEN),
     "hSwIsLog": (_sw("", ("case " + IS, "logErr(err)"), (NE, HDENY)), OPEN),
     "hOkIsDeny": (_if(IS, HDENY) + "\n\t\t" + _if("err != nil", HDENY), DENIES),
+    "hOneIs": (_if(NF, HDENY), LOW),
+    "hOneThenErr": (_if(NF, HDENY) + "\n\t\t" + _if("err != nil", HDENY), DENIES),
     "hWrites": (_sw("", (NE, 'http.Error(w, "bad", 401)')), OPEN),
     "hOkDeny": (_sw("", (NE, HDENY)), DENIES),
     "hOkDefault": (_sw("err", ("case nil", ""), (DEF, HDENY)), DENIES),
@@ -403,6 +498,19 @@ HTTP = {
 def _http(root):
     _http_app(root, [_mw(n, PARSE + b) for n, (b, _) in HTTP.items()], HTTP_HEAD.replace("import (", 'import (\n\t"errors"', 1))
     (root / "log.go").write_text("package main\n\nfunc logErr(err error) {}\n", encoding="utf-8")
+
+
+def _verdict(behaviour, fail_open, reason):
+    return (behaviour, fail_open, reason) if reason == ONE else (behaviour, fail_open)
+
+
+def _seen(got, names):
+    return {n: _verdict(got[n].behaviour, got[n].fail_open, got[n].reason) for n in names}
+
+
+def _refs(root):
+    f = model.prepare(root, True).facts
+    return f.producer, {m.name: _verdict(m.behaviour, m.fail_open, m.reason) for r in f.routes for m in r.middleware}
 
 
 def _both(root, monkeypatch):
@@ -421,13 +529,13 @@ def _both(root, monkeypatch):
 def test_front_end_gin(tmp_path):
     _gin(tmp_path)
     got = _front(tmp_path)
-    assert {n: (got[n].behaviour, got[n].fail_open) for n in GIN_ALL} == {n: v[2] for n, v in GIN_ALL.items()}
+    assert _seen(got, GIN_ALL) == {n: v[2] for n, v in GIN_ALL.items()}
 
 
 def test_front_end_http(tmp_path):
     _http(tmp_path)
     got = _front(tmp_path)
-    assert {n: (got[n].behaviour, got[n].fail_open) for n in HTTP} == {n: v[1] for n, v in HTTP.items()}
+    assert _seen(got, HTTP) == {n: v[1] for n, v in HTTP.items()}
 
 
 @pytest.mark.needs_go
@@ -457,3 +565,18 @@ def test_both_producers_http(tmp_path, go_helper, monkeypatch):
     helper_refs, front_refs = _both(tmp_path, monkeypatch)
     assert {n: helper_refs.get(n) for n in want} == want
     assert {n: front_refs.get(n) for n in want} == want
+
+
+def test_one_denied_error_is_a_low_review(tmp_path):
+    from languages.go.rules_auth import _fail_open_findings
+    _http_app(tmp_path, [_mw(n, PARSE + b) for n, b in (("oneOnly", _if(NF, HDENY)), ("logOnly", _if(IS, "logErr(err)")))],
+              HTTP_HEAD.replace("import (", 'import (\n\t"errors"', 1))
+    (tmp_path / "log.go").write_text("package main\n\nfunc logErr(err error) {}\n", encoding="utf-8")
+    model.clear_cache()
+    found = {f.title.split()[2]: f for f in _fail_open_findings(model.prepare(tmp_path, True), None, True)}
+    low, medium = found["oneOnly"], found["logOnly"]
+    assert (low.severity, low.confidence) == ("low", "REVIEW")
+    assert "one specific error" in low.description and "next" in low.description
+    assert (medium.severity, medium.confidence) == ("medium", "REVIEW")
+    assert medium.description.startswith("logOnly rejects some requests but also calls next on an error branch")
+    model.clear_cache()

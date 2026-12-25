@@ -99,6 +99,9 @@ type errMark struct {
 	body  token.Pos
 	with  map[string]bool // values that came with the error
 	fresh map[string]bool // those of them that are replaced in the branch
+	// of a lo mark (only.go)
+	callee string
+	token  bool
 }
 
 type withNames struct {
@@ -221,6 +224,8 @@ func (a *analyzer) left(states []state, s ast.Stmt) []state {
 	}
 	return mapStates(out, func(q state) state {
 		q.e, q.ei = q.e || q.ei != "", ""
+		q = latch(q)
+		q.lo = ""
 		return q
 	})
 }
@@ -231,7 +236,8 @@ func loopEnd(states []state) []state {
 
 func (a *analyzer) addErrMark(m errMark) int {
 	for i, x := range a.marks {
-		if x.name == m.name && x.s == m.s && x.body == m.body && sameNames(x.with, m.with) && sameNames(x.fresh, m.fresh) {
+		if x.name == m.name && x.s == m.s && x.body == m.body && sameNames(x.with, m.with) && sameNames(x.fresh, m.fresh) &&
+			x.callee == m.callee && x.token == m.token {
 			return i
 		}
 	}
@@ -304,19 +310,12 @@ func (a *analyzer) stillError(rhs []ast.Expr) bool {
 func (a *analyzer) lose(states []state, nodes ...ast.Node) []state {
 	marked := false
 	for _, q := range states {
-		marked = marked || q.ei != ""
+		marked = marked || q.ei != "" || q.lo != ""
 	}
 	if !marked {
 		return states
 	}
-	type set struct {
-		name  string
-		never bool // in a function literal, or an address
-		at    token.Pos
-		names []string
-		rhs   []ast.Expr
-	}
-	var sets []set
+	var sets []assignment
 	var walk func(n ast.Node, inner bool)
 	walk = func(root ast.Node, inner bool) {
 		ast.Inspect(root, func(n ast.Node) bool {
@@ -328,12 +327,16 @@ func (a *analyzer) lose(states []state, nodes ...ast.Node) []state {
 				}
 			case *ast.AssignStmt, *ast.ValueSpec:
 				lhs, rhs := assigned(x) // var err error hides the marked one
+				end := x.Pos()
+				if len(rhs) > 0 { // the variables of a range have no right side, and End would panic
+					end = x.End()
+				}
 				for _, l := range lhs {
-					sets = append(sets, set{l, inner, x.Pos(), lhs, rhs})
+					sets = append(sets, assignment{l, inner, x.Pos(), end, lhs, rhs})
 				}
 			case *ast.UnaryExpr:
 				if id, ok := unparenExpr(x.X).(*ast.Ident); ok && x.Op == token.AND {
-					sets = append(sets, set{name: id.Name, never: true})
+					sets = append(sets, assignment{name: id.Name, never: true})
 				}
 			}
 			return true
@@ -363,6 +366,11 @@ func (a *analyzer) lose(states []state, nodes ...ast.Node) []state {
 				q.e = q.e || !again
 			}
 		}
+		lo := ""
+		for _, m := range a.marksOf(q.lo) {
+			lo = addMark(lo, a.addErrMark(a.replaced(m, sets)))
+		}
+		q.lo = lo
 		return q
 	})
 }
@@ -846,6 +854,9 @@ func (a *analyzer) validTests(e ast.Expr) []validTest {
 // clears: does the mark m go where cond has the value truth? denied: the other side always denied.
 func (a *analyzer) clears(m errMark, cond ast.Expr, truth, denied bool) bool {
 	kind := m.name[0]
+	if kind == '=' || kind == '#' {
+		return a.loClears(m, cond, truth)
+	}
 	if kind != '!' && kind != '?' && kind != '~' {
 		valid := func(e ast.Expr, value bool) bool { // tok.Valid is true only when the error that came with tok is nil
 			sel, ok := e.(*ast.SelectorExpr)
@@ -1022,8 +1033,11 @@ func (a *analyzer) emptyTest(e ast.Expr, names map[string]bool) bool {
 // there decides nothing.
 func jump(b *ast.BranchStmt, states []state) []state {
 	return mapStates(states, func(q state) state {
-		if q.ei != "" {
-			q.e = q.e || b.Tok == token.GOTO || b.Label != nil
+		if q.ei != "" || q.lo != "" {
+			if b.Tok == token.GOTO || b.Label != nil {
+				q.e = q.e || q.ei != ""
+				q = latch(q)
+			}
 			q.ct = b.Tok == token.CONTINUE && b.Label == nil
 		}
 		return q

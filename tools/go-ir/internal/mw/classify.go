@@ -65,7 +65,7 @@ func Classify(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *
 			f := false
 			r.FailOpen = &f
 		case "fail_open":
-			if an.failOpenRow {
+			if an.failOpenRow && reason != oneErrorReason {
 				f := true
 				r.FailOpen = &f
 			}
@@ -94,6 +94,9 @@ func Classify(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *
 		}
 		if an.failReturn {
 			return mk("fail_open", "")
+		}
+		if an.oneError {
+			return mk("fail_open", oneErrorReason)
 		}
 		return mk("denies", "")
 	case an.denyScoped:
@@ -152,6 +155,7 @@ type analysis struct {
 	writerThrough                    bool   // gin: a response without Abort
 	uncertain                        bool   // a deny helper that only denies on some paths
 	handed                           bool   // gin: a return after the context went to a callee that may have aborted
+	oneError                         bool   // one specific credential error is denied, any other reaches next
 	unmodelled                       string // a construct the walk does not model
 }
 
@@ -186,9 +190,11 @@ type posVal struct {
 // vs: past a lookup with the credential that found something; the same, for a test of a role or form.
 // vf: past an "if err != nil" on a credential error that always denied.
 // br: a break was run, the rest of the body of this switch, select or loop is skipped.
+// lo: marks of a credential error known not to be one specific error, maybe not nil (only.go); ln: next was reached
+// with such a mark, or the path left it where the rest may be skipped.
 type state struct {
-	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, ct, vv, vs, vf bool
-	ei                                                                                                                string
+	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, ct, vv, vs, vf, ln bool
+	ei, lo                                                                                                                string
 }
 
 func (q state) apply(nx, dn, un, wr bool) state {
@@ -208,6 +214,9 @@ func (q state) apply(nx, dn, un, wr bool) state {
 		q.k = q.ic && !q.x
 	}
 	q.e = q.e || (nx && q.ei != "")
+	if nx {
+		q = latch(q)
+	}
 	q.n, q.d = q.n || nx, q.d || dn
 	return q
 }
@@ -926,7 +935,7 @@ func (a *analyzer) header(nodes ...ast.Node) {
 func (a *analyzer) bypassReason(implicitNext bool) string {
 	var first token.Pos
 	for i, st := range a.exits {
-		if st.d || st.e || (st.ab && !st.n) || !(st.n || implicitNext) {
+		if st.d || st.e || st.ln || (st.ab && !st.n) || !(st.n || implicitNext) {
 			continue
 		}
 		pos := a.exitAt[i]
@@ -1215,6 +1224,7 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 				if q.h || a.handsCtx(s) {
 					q.hr = true // a callee that does not resolve may have aborted
 				} else {
+					q = latch(q)
 					q.n = true
 					a.failReturn = a.failReturn || q.ic || q.pe
 				}
@@ -1695,6 +1705,14 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		altStmts = []ast.Stmt{s.Else}
 	}
 	states = a.lose(states, s.Cond)
+	var loSides [2][]int // the lo marks of the side where the condition holds, and of the other
+	for _, name := range a.credErrors([]ast.Expr{s.Cond}, s.Cond.Pos(), reads) {
+		for i, truth := range []bool{true, false} {
+			if a.shows(s.Cond, truth, a.notX(name, false), nil) && !a.shows(s.Cond, truth, a.notX(name, true), nil) {
+				loSides[i] = append(loSides[i], a.oneMark(name, s.Cond.Pos()))
+			}
+		}
+	}
 	rowCons := hasNe && neRow && !(hasEq && mixed)
 	rowOther := hasEq && eqRow && !(hasNe && mixed)
 	allCred, absCons, absElse := a.condInfo(s.Cond, reads)
@@ -1709,7 +1727,17 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	for _, st := range states {
 		base := st
 		base.g, base.c, base.x = st.g || reads, st.c || creds, st.x || !allCred
+		loSide := func(i int, truth bool) string {
+			lo := st.lo
+			if !st.vf && !st.vv && !st.vs {
+				for _, n := range loSides[i] {
+					lo = addMark(lo, n)
+				}
+			}
+			return a.unmark(lo, func(m errMark) bool { return a.clears(m, s.Cond, truth, false) })
+		}
 		ci := base
+		ci.lo = loSide(0, true)
 		ci.e, ci.ic = st.e || errCons, allCred && absCons
 		ci.ei = a.unmark(st.ei, func(m errMark) bool { return a.clears(m, s.Cond, true, false) })
 		ci.vv, ci.vs = st.vv || ckCons, st.vs || fdCons
@@ -1731,6 +1759,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		io.vf, io.vv = st.vf || (hasCheck && !mixed && denied), st.vv || ckOther
 		io.vs = st.vs || fdOther
 		io.e, io.ic = st.e || errOther, allCred && absElse
+		io.lo = loSide(1, false)
 		io.ei = a.unmark(st.ei, func(m errMark) bool {
 			return a.clears(m, s.Cond, false, denied)
 		})
@@ -1745,7 +1774,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		switch alt := s.Else.(type) {
 		case nil:
 			o := st
-			o.e, o.ei, o.vf, o.vv, o.vs = io.e, io.ei, io.vf, io.vv, io.vs
+			o.e, o.ei, o.lo, o.vf, o.vv, o.vs = io.e, io.ei, io.lo, io.vf, io.vv, io.vs
 			o.ab = st.ab || abOther
 			o.row, o.eb = io.row, io.eb
 			other = []state{o}
@@ -1871,6 +1900,9 @@ func (a *analyzer) analyze(middleware bool) analysis {
 	for _, st := range ends {
 		a.noteExit(st) // explicit next only: an implicit next follows an abort
 		q := st
+		if implicitNext && !st.n && !st.d && !st.ab && !st.ca {
+			q = latch(q)
+		}
 		q.e = st.e || st.ei != ""
 		q.n = st.n || (implicitNext && !st.d && !st.ab && !st.ca)
 		q.hr = st.hr || (st.ca && !st.n && !st.d && !st.ab)
@@ -1918,6 +1950,10 @@ func (a *analyzer) analyze(middleware bool) analysis {
 				an.failOpenRow = an.failOpenRow || st.row
 			}
 		}
+	}
+
+	for _, st := range a.exits {
+		an.oneError = an.oneError || (st.n && !st.d && st.ln)
 	}
 
 	an.readsCreds = credRE.MatchString(a.fd.text(a.u.node))

@@ -563,7 +563,7 @@ vocabulary later rules reuse.
   `go` statement in a function that is not a route handler is out of scope. A handler written `http.HandlerFunc(x)`
   (any import alias of `net/http`) is judged as the same-package function `x`; a route whose handler still cannot be
   resolved gives one `REVIEW` (low) at the registration.
-- **GO-ERR-004** (`rules_auth.py`; high proven, medium `REVIEW` unproven) -- a middleware that rejects some requests but
+- **GO-ERR-004** (`rules_auth.py`; high proven, medium `REVIEW` unproven, low `REVIEW` when only one specific error is denied) -- a middleware that rejects some requests but
   reaches next when the call that checks the credential fails, one finding per definition at its first line. The fact is
   `middleware_ref.fail_open` (`true`, `false` or `null`, required). `true`: the behaviour is `fail_open` and the error that
   decides the passing branch comes from a token parse or session lookup row (a `taint.identity` row with `verified_by`, or a
@@ -637,15 +637,21 @@ vocabulary later rules reuse.
   failed test such a lookup is a second way to log in. Reading or decoding the credential (`r.Cookie`, `extractToken`, `hex.DecodeString`) or
   comparing a name, scheme, issuer, type or length is no check.
   `nil != err` reads as `err != nil`, without proof.
+- Only one specific error is denied (`if errors.Is(err, ErrNotFound) { deny }`, `errors.As`, `err == sql.ErrNoRows`, the same in a `switch`), and any
+  other error of that call goes on to next: **low** `REVIEW` with its own text, and the middleware no longer makes its routes protected. It is no
+  finding when the path shows that the error is nil, that a value which came with it is good (`user != nil`, `ok`; for a token parse only
+  `tok.Valid`), or that a credential check held. `http.ErrNoCookie` is the only error of `r.Cookie`, so it does not count. Any other finding of
+  GO-ERR-004 on the same middleware comes first.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
-  - silent: only some errors denied
-    (`if errors.Is(err, X) { deny }`, then next for all others); an `errors.Is` whose first argument is not a plain variable (`st.err`), or whose
+  - silent: only one specific error denied on a call that comes after a credential check that held (`jwt.Parse` denied, then
+    `user, err := find(tok)` with only not-found denied), in a helper that returns the result (`if !allowed(r)`), or told by its text
+    (`err.Error() == "..."`); an `errors.Is` whose first argument is not a plain variable (`st.err`), or whose
     result is kept in a variable first; a second lookup error that only logs under `errors.Is` after a check that denied; an error replaced
     under `errors.Is` by another call made with the credential (`err = logExpired(raw)`, which looks like a refresh), or a
     value replaced there by a stand-in (`user = guest()`) that is tested for nil later; an `errors.Is` that is only in a `defer` or `go` closure; a switch on a value made from the error (`switch err != nil { case true: }`,
     `switch status.Code(err)`); an error of another name (`failure != nil`), a looked-up user (`user == nil`) or `ok` (`case false:`)
-    in a `switch` that only logs; the same for an all-lowercase name that only starts with `err` (`errtoken`) or ends in `errs` (`jwterrs`); an `else if err != nil`
+    in a `switch` that only logs; an `else if err != nil`
     that only logs after a branch with its own `err := ...`; a failed validity test that only logs next to another right check of the credential, or
     whose branch assigns a variable, or that is joined with `&&` (`!tok.Valid && strict`), or that is the tag of a switch (`switch validTok(raw) { case false: ... }`), or
     that tests the variable of a `range` over parts of the credential, or a value not known as a credential (`X-Signature` of a
@@ -653,6 +659,7 @@ vocabulary later rules reuse.
     another name (`expired(tok)`, `ok := check(raw)`); a parse error thrown away in a call that is no row of `auth_lookups`, or (front end
     only) in a method (`store.Get(r, "s")`, `parser.Parse(raw, kf)`); a session lookup with a fixed
     name after a header check.
+  - verify by hand (low): only one specific error denied, then a `switch` on a value that came with it (`switch user.ID { case "": deny }`).
   - verify by hand (medium): an `if` or `switch` that only logs the error, followed by a check that does deny it; an
     `errors.Is` on the error of one lookup (a cache miss) that only logs, before the right check of another error; an
     `errors.Is` that only logs, before a test of the value that came with the error (`user == nil`, `!ok`; `!tok.Valid` is understood); a

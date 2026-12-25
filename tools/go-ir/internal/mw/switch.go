@@ -85,13 +85,59 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 		return false
 	}
 	tagged := tag != nil && a.fd.text(unparenExpr(tag)) != "true"
+	// onlyOne: the lo marks of clause i (len(list): of what runs when no clause matches)
+	onlyOne := func(i int) []int {
+		at := body.Lbrace
+		var vals []ast.Expr
+		for _, cl := range list {
+			vals = append(vals, cl.cc.List...)
+		}
+		if tagged { // switch err { case ErrX: }, switch err.(type) { ... }
+			if cred, _ := a.errOperand(tag); !cred {
+				return nil
+			}
+			n := unparenExpr(tag)
+			if call, ok := n.(*ast.CallExpr); ok {
+				n = unparenExpr(call.Args[0])
+			}
+			_, types := s.(*ast.TypeSwitchStmt)
+			earlier := list
+			if i < len(list) && len(list[i].cc.List) > 0 {
+				earlier = list[:i]
+			}
+			specific := false
+			for _, cl := range earlier {
+				for _, e := range cl.cc.List {
+					specific = specific || (types && a.fd.text(e) != "nil") || (!types && a.namedErr(e))
+				}
+			}
+			for _, e := range vals {
+				specific = specific && !strings.HasSuffix(a.fd.text(e), "ErrNoCookie")
+			}
+			if !specific {
+				return nil
+			}
+			return []int{a.oneMark(a.fd.text(n), at)}
+		}
+		var out []int
+		for _, name := range a.credErrors(vals, at, a.readsRequest(vals)) {
+			other := func(cookie bool) bool {
+				return shown(i, func(e ast.Expr, truth bool) bool { return a.shows(e, truth, a.notX(name, cookie), nil) })
+			}
+			if other(false) && !other(true) {
+				out = append(out, a.oneMark(name, at))
+			}
+		}
+		return out
+	}
 	// showsNil: the mark m goes where clause i runs
 	showsNil := func(i int, m errMark) bool {
 		if tagged {
 			if m.name == "~" {
 				return mentions(m.fresh, tag)
 			}
-			if i == len(list) || len(list[i].cc.List) == 0 || a.fd.text(unparenExpr(tag)) != m.name {
+			name := a.fd.text(unparenExpr(tag))
+			if i == len(list) || len(list[i].cc.List) == 0 || (name != m.name && "="+name != m.name) {
 				return false
 			}
 			for _, e := range list[i].cc.List {
@@ -103,13 +149,24 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 		}
 		return shown(i, func(e ast.Expr, truth bool) bool { return a.clears(m, e, truth, false) })
 	}
+	loAfter := func(q state, i int, added []int) string {
+		lo := q.lo
+		if !q.vf && !q.vv && !q.vs {
+			for _, n := range added {
+				lo = addMark(lo, n)
+			}
+		}
+		return a.unmark(lo, func(m errMark) bool { return showsNil(i, m) })
+	}
 	none := a.branchesX(states, poison)
 	if deflt >= 0 { // runs when no clause matches, wherever it is written
 		d := &list[deflt]
 		d.err, d.pe, d.on = left.after, left.pe, left.on
 	} else {
 		past, pastS := !tagged && shown(len(list), a.checked1), !tagged && shown(len(list), a.found1)
+		added := onlyOne(len(list))
 		none = mapStates(none, func(q state) state {
+			q.lo = loAfter(q, len(list), added)
 			q.vv, q.vs = q.vv || past, q.vs || pastS
 			q.e = q.e || left.after
 			q.ei = a.unmark(q.ei, func(m errMark) bool { return showsNil(len(list), m) })
@@ -123,8 +180,10 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 	for i, cl := range list {
 		failed := fails(cl.cc) || cl.pe
 		past, pastS := !tagged && shown(i, a.checked1), !tagged && shown(i, a.found1)
+		added := onlyOne(i)
 		for _, st := range states {
 			in := st
+			in.lo = loAfter(st, i, added)
 			in.pe = st.pe || (failed && !cl.clear)
 			err := cl.err && !cl.clear
 			in.e = st.e || err
@@ -219,8 +278,9 @@ func errName(name string) bool {
 		return true
 	}
 	for _, w := range words(name) {
-		if w == "errs" || w == "errors" || strings.HasSuffix(w, "err") || strings.HasSuffix(w, "error") {
-			return true // parseErr, perr, JWTErr, err2, but not userRole or headerRaw
+		if w == "errors" || strings.HasPrefix(w, "err") || strings.HasSuffix(w, "err") || strings.HasSuffix(w, "errs") ||
+			strings.HasSuffix(w, "error") {
+			return true // parseErr, perr, JWTErr, err2, errtoken, jwterrs, but not userRole or headerRaw
 		}
 	}
 	return false

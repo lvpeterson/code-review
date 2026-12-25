@@ -49,7 +49,7 @@ func noCase(states []state, exhaustive bool) []state {
 		if q.eb {
 			q.wrow = false
 		}
-		q.ei = "" // a clause always runs
+		q.ei, q.lo = "", "" // a clause always runs
 		return q
 	})
 }

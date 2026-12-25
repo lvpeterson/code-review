@@ -11,6 +11,7 @@ from typing import NamedTuple
 
 from tree_sitter import Node
 
+from languages.go.facts import ONE_ERROR_REASON
 from languages.go.frontend_common import (_assign_pairs, _bare, _default_name, _imports, _is_std, _params,
                                           _root, _stmts, _t, _walk)
 from languages.go.tables import load_tables
@@ -48,6 +49,7 @@ _CRED_ACCESS_RE = re.compile(
 _SCOPED = "deny condition is conjunctive, path-scoped or inverted"
 _BAD_TEST_RE = re.compile(r"(?i)expired|revoked|invalid|blocked|banned|disabled|denied|blacklist|denylist")
 _QUIT_RE = re.compile(r"^(?:panic|Panic(?:f|ln)?|Fatal(?:f|ln)?|Exit|Goexit)$")
+_NAMED_ERR_RE = re.compile(r"(?:^|\.)(?:[Ee]rr[A-Z]\w*|EOF)$")   # sql.ErrNoRows, io.EOF, ErrExpired
 _AUTH_CALLEE_RE = re.compile(r"(?i)auth|token|session|jwt|permission|acl|login|credential")
 
 
@@ -230,6 +232,13 @@ class _St(NamedTuple):
     eb: bool = False   # gin: inside the branch of a lookup error (or past an if whose other side left)
     ms: bool = False   # gin: a call in such a branch may have stopped the chain: nothing further here is proven
     br: bool = False   # a break was run: the rest of this switch, select or loop body is skipped
+    lo: frozenset = frozenset()   # marks of a credential error known not to be one specific error, maybe not nil
+    ln: bool = False   # ... next was reached with such a mark, or the path left it where the rest may be skipped
+
+
+def _latch(q: _St) -> _St:
+    """q, which reaches next or leaves a block early: with a mark in lo every other error goes this way too."""
+    return q._replace(ln=True) if q.lo and not (q.vv or q.vs) else q
 
 
 def _apply(q: _St, nx: bool, dn: bool, un: bool, wr: bool = False) -> _St:
@@ -243,6 +252,8 @@ def _apply(q: _St, nx: bool, dn: bool, un: bool, wr: bool = False) -> _St:
         q = q._replace(u=True)
     if dn and not q.d:
         q = q._replace(k=q.ic and not q.x)
+    if nx:
+        q = _latch(q)
     return q._replace(n=q.n or nx, d=q.d or dn, e=q.e or (nx and bool(q.ei)))
 
 
@@ -329,6 +340,7 @@ class _Analysis:
     unmodelled: str | None = None
     next_found: bool = False
     fail_open: bool = False
+    one_error: bool = False   # one specific credential error is denied, any other reaches next
     fail_open_row: bool = False   # fail_open, and the deciding error is a token parse or session lookup
     fail_return: bool = False   # gin: a return without Abort on a failed credential check or an error branch
     reads_creds: bool = False
@@ -1166,7 +1178,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     def lose(states, *nodes):
         """States after nodes ran: a marked error that is replaced (or whose address is taken) is lost for good, unless
         the branch itself puts the result of one more call with the credential there."""
-        if not any(st.ei for st in states):
+        if not any(st.ei or st.lo for st in states):
             return states
         gone = []   # (name, node or None for a replacement that never counts)
         for node in nodes:
@@ -1199,8 +1211,116 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                     again = one_call(right) and (reads_cred(right) or bool(
                         set(names) & came_with))
                     lost = lost or not (inside and (again or still_error(right)))
+            st = st._replace(lo=frozenset(replaced(k, gone) for k in st.lo))
             out.add(st._replace(e=True) if lost else st)
         return out
+
+    # errors.Is(err, X), errors.As and err == ErrX that do not hold say only that err is not X: every other error is
+    # still there. The path keeps a mark (_St.lo) in the same table: ("=" + variable, None, (callee, it is a token
+    # parse), the values that came with the error). The mark goes where the path shows that err is nil, or that such a
+    # value is good. When the error is replaced, the name becomes "#" + variable, which no test of the new one matches.
+
+    def lo_mark(name, came_with, info):
+        key = (name, info, tuple(sorted(came_with)))
+        marks[key] = (name, None, info, came_with)
+        return key
+
+    def replaced(key, gone):
+        """The lo mark after the assignments gone: without the values set again, and unclearable by name when the
+        error is one of them, unless its new value is non-nil or comes from another check of the credential."""
+        name, _, info, came_with = marks[key]
+        var, came = name[1:], set(came_with)
+        for gname, how in gone:
+            if gname != var and gname not in came:
+                continue
+            if how is not None:
+                n, (names, right) = how
+                # a value of the error is set again with it: a retry. Set alone, it says nothing about that error
+                if var in names and (still_error(right) or (one_call(right) and reads_cred(right) and (
+                        verifies(var, n.end_byte) or callee_of(var, n.end_byte) == info[0]))):
+                    continue
+            if gname == var:
+                name = "#" + var
+            else:
+                came.discard(gname)
+        return lo_mark(name, came, info)
+
+    def not_x(var, cookie=False):
+        """A leaf for shows: the part having this value shows that var is not one specific error. cookie: only
+        http.ErrNoCookie counts, the one error r.Cookie returns, so that not being it means there is no error."""
+        def leaf(n, truth):
+            if n.type == "binary_expression":
+                op = _t(n.child_by_field_name("operator"))
+                if op not in ("==", "!="):
+                    return False
+                left, right = unparen(n.child_by_field_name("left")), unparen(n.child_by_field_name("right"))
+                for x, y in ((left, right), (right, left)):
+                    if _t(y) in ("true", "false"):
+                        return shows(x, truth == ((op == "==") == (_t(y) == "true")), leaf)
+                    if _t(x) == var and named_err(y):
+                        return (op == "!=") == truth and (not cookie or _t(y).endswith("ErrNoCookie"))
+                return False
+            if truth or n.type != "call_expression" or (var, False) not in err_is(n):
+                return False
+            func = n.child_by_field_name("function")
+            if func.type != "selector_expression" or _bare(func) not in ("Is", "As"):
+                return False   # a test in the arguments of another call
+            target = [c for c in n.child_by_field_name("arguments").named_children if c.type != "comment"][1]
+            return not cookie or _t(target).endswith("ErrNoCookie")
+        return leaf
+
+    def named_err(x):
+        return x.type in ("identifier", "selector_expression") and _t(x) not in cassign and bool(
+            _NAMED_ERR_RE.search(_t(x)))
+
+    def cred_errors(nodes, at, reads):
+        names = {_t(c) for n in nodes for c in _walk(n) if c.type == "identifier"}
+        return [v for v in sorted(names) if is_err_var(v, at, reads)]
+
+    def one_mark(var, at):
+        """The lo mark of the credential error var at the byte offset at."""
+        came_with = _latest(beside, var, at) or set()
+        callee, token = callee_of(var, at), False
+        if callee.startswith("Parse"):
+            # a token parse returns the token with its error: a nil test of it says nothing
+            call = _latest(set_at, var, at)[2].named_children[0]
+            op = call.child_by_field_name("function").child_by_field_name("operand")
+            token = is_lookup_call(call) or (callee in ("Parse", "ParseWithClaims", "ParseSigned") and op is not None
+                                             and not (op.type == "identifier" and _t(op) in imports))
+        return lo_mark("=" + var, set(came_with) - {var, "_"}, (callee, token))
+
+    def lo_clears(m, cond, truth):
+        """Does the lo mark m go where cond has the value truth: err is nil, or a value that came with it is good?"""
+        name, _, (_, token), came_with = m
+
+        def valid(n, value):
+            return n.type == "selector_expression" and value and _bare(n) == "Valid" and _t(
+                n.child_by_field_name("operand")) in came_with
+
+        def rooted(x):
+            while x is not None and x.type == "selector_expression":
+                x = x.child_by_field_name("operand")
+            return x is not None and x.type == "identifier" and _t(x) in came_with
+
+        def good(n, value):   # user != nil, ok, user.ID != ""
+            if n.type in ("identifier", "selector_expression"):
+                return value and rooted(n) and not _BAD_TEST_RE.search(_t(n))
+            if n.type != "binary_expression":
+                return False
+            op = _t(n.child_by_field_name("operator"))
+            left, right = unparen(n.child_by_field_name("left")), unparen(n.child_by_field_name("right"))
+            for x, y in ((left, right), (right, left)):
+                length = is_len_call(x) and any(rooted(c) for c in x.child_by_field_name("arguments").named_children)
+                if op in ("==", "!=") and _t(y) in ("true", "false"):
+                    return shows(x, value == ((op == "==") == (_t(y) == "true")), good)
+                if op in ("==", "!=") and _t(y) in ("nil", '""', "``", "0") and (rooted(x) or length):
+                    return value == (op == "!=")
+                if op == ">" and x.id == left.id and length and _t(y) == "0":
+                    return value
+            return False
+
+        return shows(cond, truth, valid) or (name[0] == "=" and shows(cond, truth, nil_leaf(name[1:]))) or (
+            not token and shows(cond, truth, good))
 
     def shows(n, truth, leaf, stored=None):
         """Does the condition n being truth show what leaf(part, truth of that part) accepts? stored: what is known of
@@ -1399,6 +1519,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     def clears(m, cond, truth, denied=False):
         """Does the mark m go where cond has the value truth? denied: the other side always denied."""
         v, _, names, came_with = m
+        if v[0] in "=#":
+            return lo_clears(m, cond, truth)
         if v[0] not in "!?~":
             def valid(n, value):   # tok.Valid is true only when the error that came with tok is nil
                 return n.type == "selector_expression" and value and _bare(n) == "Valid" and _t(
@@ -1504,6 +1626,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             out.add(st)
         if len(out) > 64:
             out = {st._replace(e=True, ei=frozenset()) if st.ei else st for st in out}
+            out = {_latch(st)._replace(lo=frozenset()) for st in out}
         return out
 
     def unmark(st, gone):
@@ -1591,7 +1714,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     def err_name(name):
         """A switch is often on the credential or on what was looked up with it (switch scheme { ... }, case user ==
         nil), so what it tests is an error only when it is called one."""
-        return name == "e" or any(w in ("errs", "errors") or w.endswith(("err", "error"))   # parseErr, not userRole
+        return name == "e" or any(w == "errors" or w.startswith("err") or w.endswith(("err", "errs", "error"))
                                   for w in (t.lower() for t in _NAME_TOKEN_RE.findall(name)))
 
     def err_operand(n):
@@ -1678,6 +1801,32 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             got = got if part.type == "type_case" else got[0].named_children if got[0] is not None else []
             return [v for v in got if v.is_named and v.type != "comment"]
 
+        def only_one(part):
+            """The lo marks of the clause part (None: of what runs when no clause matches)."""
+            at = parts[0].start_byte
+            clauses = [p for p in parts if p.type != "default_case"]
+            if tag is not None and _t(unparen(tag)) != "true":   # switch err { case ErrX: }, switch err.(type) { }
+                if not err_operand(tag)[0]:
+                    return set()
+                n = unparen(tag)
+                if n.type == "call_expression":
+                    n = unparen(n.child_by_field_name("arguments").named_children[0])
+                earlier = parts[:parts.index(part)] if part in clauses else clauses
+                specific = [x for p in earlier if p in clauses for x in values(p)
+                            if (_t(x) != "nil" if p.type == "type_case" else named_err(x))]
+                if not specific or any(_t(x).endswith("ErrNoCookie") for p in clauses for x in values(p)):
+                    return set()
+                return {one_mark(_t(n), at)}
+            found_vals = [v for p in clauses for v in values(p)]
+            return {one_mark(var, at)
+                    for var in cred_errors(found_vals, at, any(reads_request(v) for v in found_vals))
+                    if shows_nil(part, None, lambda x, truth, var=var: shows(x, truth, not_x(var)))
+                    and not shows_nil(part, None, lambda x, truth, var=var: shows(x, truth, not_x(var, True)))}
+
+        def lo_after(st, part):
+            keys = st.lo if st.vf or st.vv or st.vs else st.lo | only_one(part)
+            return frozenset(k for k in keys if not shows_nil(part, marks[k]))
+
         def shows_nil(part, m, test=None):
             """The mark m goes where the clause part runs (None: where no clause does). test: another test of a
             condition and its value, in place of clears(m, ..)."""
@@ -1689,7 +1838,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                     return False
                 if v == "~":
                     return uses(tag, m[2])
-                return _t(unparen(tag)) == v and bool(vals) and all(_t(x) == "nil" for x in vals)
+                return v in (_t(unparen(tag)), "=" + _t(unparen(tag))) and bool(vals) and all(_t(x) == "nil" for x in vals)
             if vals and all(test(x, True) for x in vals):
                 return True
             before = parts[:parts.index(part)] if vals else [p for p in parts if p.type != "default_case"]
@@ -1701,10 +1850,10 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 exhaustive, known[part.id] = True, (after, pe_after)
                 is_err[part.id] = mark(on, s, _stmts(part))
         if exhaustive:
-            out = {st._replace(ei=frozenset(), wrow=st.wrow and not st.eb) for st in states}   # a clause always runs
+            out = {st._replace(ei=frozenset(), lo=frozenset(), wrow=st.wrow and not st.eb) for st in states}   # a clause always runs
         else:
             rest = mark(on, s, [])
-            out = {unmark(st, lambda m: shows_nil(None, m)) for st in states}
+            out = {unmark(st, lambda m: shows_nil(None, m))._replace(lo=lo_after(st, None)) for st in states}
             past, past_s = (shows_nil(None, None, lambda x, truth, f=f: checks(x, truth, f)) for f in (held, found))
             out = {st._replace(e=st.e or after, vv=st.vv or past, vs=st.vs or past_s,
                                ei=st.ei if after else st.ei | fresh_marks(rest, st, st.vv or past, st.vs or past_s)) for st in out}
@@ -1713,7 +1862,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             past, past_s = (shows_nil(part, None, lambda x, truth, f=f: checks(x, truth, f)) for f in (held, found))
             for st in states:
                 run = unmark(st, lambda m, part=part: shows_nil(part, m))
-                run = run._replace(x=st.x or poison, pe=st.pe or fails, e=st.e or err, vv=st.vv or past, vs=st.vs or past_s,
+                run = run._replace(lo=lo_after(st, part), x=st.x or poison, pe=st.pe or fails, e=st.e or err, vv=st.vv or past, vs=st.vs or past_s,
                                    ei=run.ei if err else run.ei | fresh_marks(is_err[part.id], st, st.vv or past, st.vs or past_s))
                 out |= {q._replace(x=st.x, pe=st.pe, eb=st.eb, br=False) for q in run_block(clause_body(parts, i), {run})}
         return left(out, s)
@@ -1812,6 +1961,10 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             mark_cons = mark(on, s, cons_stmts) if is_cons else frozenset()
             mark_other = mark(on, s, alt_stmts) if is_other else frozenset()
             states = lose(states, cond)
+            errs = [] if cond is None else cred_errors([cond], cond.start_byte, reads)
+            lo_sides = [{one_mark(v, cond.start_byte) for v in errs
+                         if shows(cond, truth, not_x(v)) and not shows(cond, truth, not_x(v, True))}
+                        for truth in (True, False)]
             ck_cons, ck_other = checks(cond, True), checks(cond, False)
             fd_cons, fd_other = checks(cond, True, found), checks(cond, False, found)
             # gin: the branch of a c.IsAborted() test that holds is on an aborted path
@@ -1822,9 +1975,12 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 c_row = row_cons and not st.x and not st.ms
                 o_row = row_other and not st.x and not st.ms
                 c_ei = unmark(st, lambda m: clears(m, cond, True)).ei | fresh_marks(mark_cons, st, st.vv or ck_cons, st.vs or fd_cons)
+                c_lo, o_lo = (frozenset(k for k in (st.lo if st.vf or st.vv or st.vs else st.lo | new)
+                                        if not clears(marks[k], cond, truth))
+                              for new, truth in zip(lo_sides, (True, False)))
                 n_exits = len(exits)
                 cons = run_block(cons_stmts, {base._replace(
-                    e=st.e or err_cons, ei=c_ei, ic=all_cred and abs_cons, row=c_row, eb=st.eb or c_row,
+                    lo=c_lo, e=st.e or err_cons, ei=c_ei, ic=all_cred and abs_cons, row=c_row, eb=st.eb or c_row,
                     ab=st.ab or ab_cons, pe=pe_ne, vv=st.vv or ck_cons, vs=st.vs or fd_cons)})
                 # the other side of a plain err != nil that always denied: the credential was checked
                 denied = not cons and len(exits) > n_exits and all(q.d and not q.n for q in exits[n_exits:])
@@ -1832,10 +1988,10 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 vs = st.vs or fd_other
                 o_ei = unmark(st, lambda m: clears(m, cond, False, denied)).ei
                 o_ei |= fresh_marks(mark_other, st, vv, vs)
-                ins_o = base._replace(vf=vf, vv=vv, vs=vs, e=st.e or err_other, ei=o_ei, ic=all_cred and abs_else,
+                ins_o = base._replace(lo=o_lo, vf=vf, vv=vv, vs=vs, e=st.e or err_other, ei=o_ei, ic=all_cred and abs_else,
                                       row=o_row, eb=st.eb or o_row, ab=st.ab or ab_other, pe=pe_eq)
                 if alt is None:
-                    other = {st._replace(vf=vf, vv=vv, vs=vs, e=st.e or err_other, ei=o_ei, row=o_row, eb=st.eb or o_row,
+                    other = {st._replace(lo=o_lo, vf=vf, vv=vv, vs=vs, e=st.e or err_other, ei=o_ei, row=o_row, eb=st.eb or o_row,
                                          ab=st.ab or ab_other)}
                 elif alt.type == "if_statement":
                     other = run_stmt(alt, {ins_o})
@@ -1878,7 +2034,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 return run_cases(s, states, poison)
             out = set(states)   # the path that takes no case: with a default, or in a select, there is none
             if t == "select_statement":
-                out = {st._replace(ei=frozenset(), wrow=st.wrow and not st.eb) for st in out}
+                out = {st._replace(ei=frozenset(), lo=frozenset(), wrow=st.wrow and not st.eb) for st in out}
             for part in s.named_children:
                 if part.type == "block" or part.type.endswith("_case") or part.type == "default_case":
                     for st in states:
@@ -1888,12 +2044,12 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         nx, dn, un, wr = effects(s)
         if t in ("break_statement", "continue_statement", "goto_statement") or (min_kind == 2 and (dn or un)):
             states = {st._replace(row=False) for st in states}
-        if t in ("break_statement", "continue_statement", "goto_statement") and any(st.ei for st in states):
+        if t in ("break_statement", "continue_statement", "goto_statement") and any(st.ei or st.lo for st in states):
             # the rest of the block does not run, so a test there decides nothing
             if t == "goto_statement" or s.named_children:
-                states = {st._replace(e=st.e or bool(st.ei)) for st in states}
+                states = {_latch(st._replace(e=st.e or bool(st.ei))) for st in states}
             elif t == "continue_statement":
-                states = {st._replace(ct=bool(st.ei)) for st in states}
+                states = {st._replace(ct=bool(st.ei or st.lo)) for st in states}
         states = checked(ignored(lose(states, s), s), s)
         if t == "break_statement" and not s.named_children:
             return {st._replace(br=True) for st in states}
@@ -1906,7 +2062,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                     if q.h or hd:
                         q = q._replace(hr=True)
                     else:
-                        q = q._replace(n=True)
+                        q = _latch(q)._replace(n=True)
                         a.fail_return = a.fail_return or q.ic or q.pe
                 note_exit(q)
                 exits.append(q._replace(e=q.e or bool(q.ei)))
@@ -1925,6 +2081,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     ends = run_block(_stmts(body), {_St(False, False, False, False, False)})
     for st in ends:
         note_exit(st)   # explicit next only: an implicit next follows an abort
+        if implicit_next and not st.n and not st.d and not st.ab and not st.ca:
+            st = _latch(st)
         exits.append(st._replace(e=st.e or bool(st.ei), n=st.n or (implicit_next and not st.d and not st.ab and not st.ca),
                                  hr=st.hr or (st.ca and not st.n and not st.d and not st.ab)))
         exit_at.append((body.end_byte, body.end_point[0] + 1))
@@ -1953,7 +2111,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         # (err-branch passes are the fail_open case and are left to it)
         first = None
         for st, at in zip(exits, exit_at):
-            if st.d or st.e or (st.ab and not st.n) or not (st.n or implicit_next):
+            if st.d or st.e or st.ln or (st.ab and not st.n) or not (st.n or implicit_next):
                 continue
             if any(not o.n and o.d and oa[0] > at[0] for o, oa in zip(exits, exit_at)):
                 if first is None or at[0] < first[0]:
@@ -1965,6 +2123,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     if (a.deny_data or a.deny_scoped) and any(st.n and not st.d and st.e for st in exits):
         a.fail_open = True
         a.fail_open_row = a.fail_open_row or any(st.n and not st.d and st.e and st.row for st in exits)
+    a.one_error = any(st.n and not st.d and st.ln for st in exits)
     text = _t(fn_node)
     a.reads_creds = bool(_CRED_RE.search(text))
     for c in _walk(fn_node):
@@ -1995,7 +2154,7 @@ def _classify_middleware(fn_node: Node, src: bytes, framework: str,
     if behaviour in ("denies", "never_denies"):
         fail_open = False
     elif behaviour == "fail_open":
-        fail_open = True if a.fail_open_row else None
+        fail_open = True if a.fail_open_row and reason != ONE_ERROR_REASON else None
     else:
         fail_open = None
     return behaviour, creds, reason, fail_open
@@ -2021,6 +2180,8 @@ def _middleware_verdict(a: _Analysis, framework: str) -> tuple[str, bool, str | 
             return "unknown", a.reads_creds, a.bypass
         if a.fail_return:
             return "fail_open", a.reads_creds, None
+        if a.one_error:
+            return "fail_open", a.reads_creds, ONE_ERROR_REASON
         return "denies", a.reads_creds, None
     if a.deny_scoped:
         if a.fail_open:
