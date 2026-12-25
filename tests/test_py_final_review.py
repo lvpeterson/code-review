@@ -22,7 +22,8 @@ def _async_flask(body, head=""):
 def _hits(tmp_path, files, fw="flask", ids=None):
     fs = run(tmp_path, files, fw)
     skip = ("AUTH", "IDOR", "CORS", "SECRET", "CSRF", "DEBUG", "RL", "INFO")
-    out = [f for f in fs if not f.check_id.startswith(skip)]
+    # the helpers' unpinned manifest is rightly reported by the two dependency hygiene rules
+    out = [f for f in fs if not f.check_id.startswith(skip) and f.check_id not in ("PY-SCA-002", "PY-SCA-005")]
     return [f for f in out if ids is None or f.check_id in ids]
 
 

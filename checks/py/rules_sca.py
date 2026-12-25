@@ -187,6 +187,10 @@ class _Analysis:
         self.lock_only: set = set()              # (file, name) of requirements ranges left to a lock pip ignores
         self.pip_ignored: set = set()            # (directory, name) pinned by such a lock
         self.walk = _MAX_WALK
+        self.reach: dict = {}                    # file -> itself and what it includes
+        self.lock_dirs = {posixpath.dirname(f) for f in self.inv.lockfiles}
+        self.covering: dict = {}                 # (directory, name) -> locked versions
+        self.index_locks()
         self.names = {e.name for e in (*self.inv.requirements, *self.inv.locked) if e.name}
         self.memo: dict = {}
 
@@ -230,30 +234,34 @@ class _Analysis:
 
     # -- locks and requirements ------------------------------------
 
+    def index_locks(self) -> None:
+        """What the lockfiles cover. A git, URL or path entry never covers a range."""
+        for entry in self.inv.locked:
+            if entry.unpublished or entry.vcs or not entry.version:
+                continue
+            key = (posixpath.dirname(entry.file), entry.name)
+            self.covering.setdefault(key, set()).add(parse_version(entry.version))
+            if posixpath.basename(entry.file).lower() in _PIP_IGNORES:
+                self.pip_ignored.add(key)
+
     def run(self) -> None:
         if self.table is None:
             return
-        lock_dirs = {posixpath.dirname(f) for f in self.inv.lockfiles}
-        covering: dict = {}                      # (directory, name) -> locked versions
         for entry in self.inv.locked:
             if entry.unpublished and not entry.vcs:
                 self.cannot_check(entry)
-                continue                             # not a published release, so it covers no range either
+                continue                             # not a published release
             if entry.vcs or not entry.version:
                 version = parse_version(entry.version) if entry.version else None
                 if version is None or not self.matching(entry.name, version):
                     self.cannot_check(entry)
                 else:
                     self.check(entry, version, [_R_GIT])
-                continue                             # a git, URL or path entry never covers a range
-            version = parse_version(entry.version)
-            covering.setdefault((posixpath.dirname(entry.file), entry.name), set()).add(version)
-            if posixpath.basename(entry.file).lower() in _PIP_IGNORES:
-                self.pip_ignored.add((posixpath.dirname(entry.file), entry.name))
-            self.check(entry, version, [], entry.version)
-        self.requirements(lock_dirs, covering)
+                continue
+            self.check(entry, parse_version(entry.version), [], entry.version)
+        self.requirements()
 
-    def requirements(self, lock_dirs: set, covering: dict) -> None:
+    def requirements(self) -> None:
         reqs = [r for r in self.inv.requirements if r.name]
         constraints: dict = {}                   # name -> {(file, spec, marker, build only): requirement}
         requiring: set = set()                   # names that something other than a constraint requires
@@ -277,7 +285,6 @@ class _Analysis:
                     bounded_main.add((r.file, r.name, r.marker))
         narrowing = {name: self.narrowers(got.values()) for name, got in constraints.items()}
         locked = {e.name for e in self.inv.locked}
-        reach: dict = {}
         for r in reqs:
             if r.url or r.vcs:
                 self.cannot_check(r)
@@ -302,9 +309,9 @@ class _Analysis:
             elif r.group == "constraint" and r.name in requiring:
                 continue                          # it narrows the requirement, which is checked below
             else:
-                lock_dir = self.covered(r, clauses, lock_dirs, covering)
+                lock_dir = self.covered(r, clauses)
                 if lock_dir is None:
-                    self.range(r, clauses, reasons, narrowing.get(r.name, ()), reach)
+                    self.range(r, clauses, reasons, narrowing.get(r.name, ()))
                 elif ((lock_dir, r.name) in self.pip_ignored and self.rows(r.name)
                       and posixpath.basename(r.file).lower() not in _NOT_REQUIREMENTS):
                     self.lock_only.add((r.file, r.name))
@@ -321,20 +328,28 @@ class _Analysis:
                 out.append((c, clauses, pin))
         return out
 
-    def covered(self, r, clauses, lock_dirs: set, covering: dict) -> str | None:
-        """The directory of the nearest lock, when it has the package and every version it has satisfies the range."""
-        directory = posixpath.dirname(r.file)
-        while directory not in lock_dirs:
+    def lock_dir(self, file: str) -> str | None:
+        """The directory of the nearest lock at or above the file's."""
+        directory = posixpath.dirname(file)
+        while directory not in self.lock_dirs:
             if not directory:
                 return None
             directory = posixpath.dirname(directory)
-        got = covering.get((directory, r.name))
+        return directory
+
+    def covered(self, r, clauses) -> str | None:
+        """The directory of the nearest lock, when it has the package and every version it has satisfies the range."""
+        directory = self.lock_dir(r.file)
+        if directory is None:
+            return None
+        got = self.covering.get((directory, r.name))
         if got and len(got) <= _MAX_COVER and all(v is not None and matches(clauses, v) for v in got):
             return directory
         return None
 
-    def includes(self, rel: str, reach: dict) -> set:
+    def includes(self, rel: str) -> set:
         """The file and everything it includes with -r or -c."""
+        reach = self.reach
         got = reach.get(rel)
         if got is None:
             got = reach[rel] = {rel}
@@ -351,10 +366,10 @@ class _Analysis:
                         todo.append(target)
         return got
 
-    def range(self, r, clauses, reasons: list, constraints, reach: dict) -> None:
+    def range(self, r, clauses, reasons: list, constraints) -> None:
         for c, more, pin in constraints:
             # Only a constraint that this file is shown to use narrows the range; any other may not apply.
-            if c.build_only != (r.group == "build") or c.file not in self.includes(r.file, reach):
+            if c.build_only != (r.group == "build") or c.file not in self.includes(r.file):
                 continue
             if pin is not None:
                 if matches(clauses, pin):

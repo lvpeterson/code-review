@@ -447,7 +447,9 @@ def r(v=Depends(a), w=Depends(b), name: str = '', db=None):
 
 def _crypto(tmp_path, source, prefix, name="settings.py"):
     found = pytaint.run(tmp_path, {"requirements.txt": "flask\n", name: source}, "generic")
-    return [(f.check_id, f.line, f.severity, f.confidence) for f in found if f.check_id.startswith(prefix)]
+    # the unpinned manifest above is rightly reported by the two dependency hygiene rules
+    return [(f.check_id, f.line, f.severity, f.confidence) for f in found
+            if f.check_id.startswith(prefix) and f.check_id not in ("PY-SCA-002", "PY-SCA-005")]
 
 
 @pytest.mark.parametrize("source", [

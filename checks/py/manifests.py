@@ -81,6 +81,8 @@ class IndexSetting:
     file: str
     line: int
     explicit: bool = False
+    tool: str = field(default="", kw_only=True)        # poetry, pdm, uv or pipfile; "" for a requirements file
+    shared: bool = field(default=False, kw_only=True)  # searched beside another index
 
 
 @dataclass(frozen=True)
@@ -1004,9 +1006,10 @@ class _Doc:
         self.unread("a package with no name that can be read")
         return False
 
-    def index(self, kind: str, url, what: str, explicit: bool = False) -> None:
+    def index(self, kind: str, url, what: str, explicit: bool = False, *, tool: str = "",
+              shared: bool = False) -> None:
         if isinstance(url, str) and url:
-            self.inv.indexes.append(IndexSetting(kind, url, self.rel, self.at(""), explicit))
+            self.inv.indexes.append(IndexSetting(kind, url, self.rel, self.at(""), explicit, tool=tool, shared=shared))
         else:
             self.unread(f"{what} has no URL that can be read")
 
@@ -1172,11 +1175,16 @@ def _poetry(doc: _Doc, poetry: dict) -> None:
     for body, group in sections:
         for name, value in doc.table(body, "a Poetry dependency section").items():
             _poetry_dependency(doc, name, value, group)
-    for source in doc.tables(poetry.get("source"), "tool.poetry.source"):
+    sources = list(doc.tables(poetry.get("source"), "tool.poetry.source"))
+    searched = sum(source.get("priority") != "explicit" for source in sources)     # PyPI counts when it is listed
+    for source in sources:
         name = source.get("name")
         if "url" not in source and isinstance(name, str) and name.lower() == "pypi":
             continue
-        doc.index("source", source.get("url"), "a Poetry source", source.get("priority") == "explicit")
+        explicit = source.get("priority") == "explicit"
+        beside = not explicit and (searched > 1 or source.get("secondary") is True
+                                   or source.get("priority") in ("supplemental", "secondary"))
+        doc.index("source", source.get("url"), "a Poetry source", explicit, tool="poetry", shared=beside)
 
 
 def _pdm(doc: _Doc, pdm: dict) -> None:
@@ -1188,7 +1196,9 @@ def _pdm(doc: _Doc, pdm: dict) -> None:
                 doc.requirement(item, "a PDM dev group", "dev")
     for source in doc.tables(pdm.get("source"), "tool.pdm.source"):
         kind = "find-links" if source.get("type") == "find_links" else "source"
-        doc.index(kind, source.get("url"), "a PDM source")
+        name = source.get("name")
+        beside = kind == "source" and not (isinstance(name, str) and name.lower() == "pypi")   # PyPI stays in use
+        doc.index(kind, source.get("url"), "a PDM source", tool="pdm", shared=beside)
         if source.get("verify_ssl") is False:
             doc.index("trusted-host", source.get("url"), "a PDM source")
     resolution = doc.table(pdm.get("resolution"), "tool.pdm.resolution")
@@ -1231,7 +1241,7 @@ def _uv(doc: _Doc, uv: dict) -> None:
         doc.unread("a uv source override changes where a dependency comes from and is not read", name)
     for index in doc.tables(uv.get("index"), "tool.uv.index"):
         kind = "index-url" if index.get("default") is True else "source"
-        doc.index(kind, index.get("url"), "a uv index", index.get("explicit") is True)
+        doc.index(kind, index.get("url"), "a uv index", index.get("explicit") is True, tool="uv")
     for table in (uv, doc.table(uv.get("pip"), "tool.uv.pip")):
         for key, kind in (("index-url", "index-url"), ("extra-index-url", "extra-index-url"),
                           ("find-links", "find-links"), ("allow-insecure-host", "trusted-host")):
@@ -1323,8 +1333,10 @@ def _pipfile_dependency(doc: _Doc, name: str, value, group: str) -> None:
 
 
 def _pipenv_sources(doc: _Doc, value) -> None:
-    for source in doc.tables(value, "the Pipfile sources"):
-        doc.index("source", source.get("url"), "a Pipfile source")
+    sources = list(doc.tables(value, "the Pipfile sources"))
+    beside = len({str(source.get("url")) for source in sources}) > 1
+    for source in sources:
+        doc.index("source", source.get("url"), "a Pipfile source", tool="pipfile", shared=beside)
         if source.get("verify_ssl") is False:
             doc.index("trusted-host", source.get("url"), "a Pipfile source")
 

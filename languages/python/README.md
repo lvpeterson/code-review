@@ -548,6 +548,16 @@ bundled, dated advisory table (`checks/py/data/py_advisories.json`). Locked and
 lowest version it allows (REVIEW). The scan note says what was not checked. The
 table is selected high-impact advisories only, so run `--sca` for full coverage.
 
+Five hygiene rules read the same files (`checks/py/rules_sca_hygiene.py`):
+PY-SCA-002 (no `==` pin and no covering lockfile), PY-SCA-003 (extra, plain
+HTTP or unverified package indexes), PY-SCA-004 (git refs and archive URLs
+whose content can change), PY-SCA-005 (an application with neither a lockfile
+nor `--hash` entries) and PY-SCA-006 (`setup.py` code that runs at install).
+For a library, 002 and 005 are REVIEW low. URLs are shown as scheme and host
+only, and the HTML report shows no source lines for these findings or for
+`setup.py`. Not judged: `[tool.uv.sources]` overrides (reported as unread),
+`uv.toml`, `pip.conf`, and calls made through `getattr` or `importlib`.
+
 ## What still needs a human
 
 - **Ownership and business rules.** PY-AUTHZ-001 to -004 follow the loads and
@@ -563,6 +573,6 @@ table is selected high-impact advisories only, so run `--sca` for full coverage.
 - **No framework-version detection** (CONFIG-003 equivalent) for any of the
   three -- an outdated Flask/FastAPI/Django pinned in `requirements.txt` is
   not flagged; check manually.
-- **Supply chain (OWASP A03) is not covered for Python.** Dependency and
-  version analysis is planned as SCA work (Plan 4) and does not exist yet. Run
-  `--sca` or another dependency scanner.
+- **Supply chain (OWASP A03) is partly covered** (see Dependencies). The
+  advisory table is selected and dated; run `--sca` or another dependency
+  scanner.

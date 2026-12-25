@@ -1,0 +1,487 @@
+"""PY-SCA-002..006: pinning, package index, reference and install-time hygiene. Every manifest is made at test time."""
+import time
+
+import pytest
+
+from pyfix import make_tree
+from pytaint import run, run_results
+from checks.py import rules_sca_hygiene as hygiene
+from checks.py.project import clear_project_cache, get_project
+from core import html_report, report, sarif_report
+
+IDS = ("PY-SCA-002", "PY-SCA-003", "PY-SCA-004", "PY-SCA-005", "PY-SCA-006")
+H = " --hash=sha256:" + "a" * 64
+SHA = "0123456789abcdef0123456789abcdef01234567"
+BUILD = '[build-system]\nrequires = ["setuptools==70.0.0"]\nbuild-backend = "setuptools.build_meta"\n'
+LIBRARY = '[project]\nname = "demo-lib"\nversion = "1.0"\ndependencies = ["requests>=2"]\n' + BUILD
+
+
+def scan(tmp_path, files, rule=None):
+    got = [f for f in run(tmp_path, files, "generic") if f.check_id in IDS]
+    return [f for f in got if f.check_id == rule] if rule else got
+
+
+def one(tmp_path, files, rule):
+    (f,) = scan(tmp_path, files, rule)
+    return f
+
+
+def lock(*pins):
+    return "".join(f'[[package]]\nname = "{n}"\nversion = "{v}"\n\n' for n, v in pins) + \
+        '[metadata]\nlock-version = "2.0"\n'
+
+
+def git_lock(name, ref):
+    return (f'[[package]]\nname = "{name}"\nversion = "1.0"\n\n[package.source]\ntype = "git"\n'
+            f'url = "https://github.com/o/r.git"\nreference = "main"\nresolved_reference = "{ref}"\n\n'
+            '[metadata]\nlock-version = "2.0"\n')
+
+
+def poetry(dependencies, extra=""):
+    return f'[tool.poetry]\nname = "demo-app"\nversion = "1.0"\n[tool.poetry.dependencies]\n{dependencies}\n{extra}'
+
+
+# -- PY-SCA-002 ----------------------------------------------------------------------------------------------------
+def test_unpinned_aggregates_per_file_and_escalates(tmp_path):
+    names = [f"demo{i}" for i in range(12)]
+    f = one(tmp_path / "a", {"requirements.txt": "\n".join(names) + "\n"}, "PY-SCA-002")
+    assert (f.file, f.line, f.severity, f.confidence) == ("requirements.txt", 1, "low", None)
+    assert "demo9" in f.description and "demo10" not in f.description and "2 more" in f.description
+    f = one(tmp_path / "b", {"requirements.txt": "demo>=1\nDjango>=4\n"}, "PY-SCA-002")
+    assert f.severity == "medium"
+    f = one(tmp_path / "c", {"requirements.txt": "psycopg2_binary\n"}, "PY-SCA-002")
+    assert f.severity == "medium"
+    got = scan(tmp_path / "d", {"requirements.txt": "demo\n", "svc/requirements.txt": "demo\n"}, "PY-SCA-002")
+    assert sorted(f.file for f in got) == ["requirements.txt", "svc/requirements.txt"]
+
+
+@pytest.mark.parametrize("line", ["demo==1.*", "demo~=1.0", "demo==1.0,==2.0", "demo>=1,<2", "demo"])
+def test_not_a_pin(tmp_path, line):
+    assert one(tmp_path, {"requirements.txt": line + "\n"}, "PY-SCA-002")
+
+
+@pytest.mark.parametrize("files", [
+    {"requirements.txt": "demo==1.0" + H + "\nDjango===4.2.1" + H + "\n"},
+    {"pyproject.toml": poetry('python = "^3.11"\ndjango = "^4.2"\ndemo = "*"'),
+     "poetry.lock": lock(("django", "4.2.1"), ("demo", "1.0"))},
+    {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["demo>=1"]\n',
+     "uv.lock": 'version = 1\n[[package]]\nname = "a"\nversion = "1"\nsource = { editable = "." }\n'
+                '[[package]]\nname = "demo"\nversion = "1.2"\nsource = { registry = "https://pypi.org/simple" }\n'},
+    {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["demo>=1"]\n',
+     "pdm.lock": '[metadata]\nlock_version = "4.4"\n[[package]]\nname = "demo"\nversion = "1.2"\n'},
+    {"Pipfile": '[[source]]\nurl = "https://pypi.org/simple"\nname = "pypi"\n[packages]\ndjango = "*"\n',
+     "Pipfile.lock": '{"_meta": {"pipfile-spec": 6, "sources": [{"url": "https://pypi.org/simple"}]}, '
+                     '"default": {"django": {"version": "==4.2.1", "hashes": ["sha256:aa"]}}}'},
+    {"requirements.in": "django>=4\ndemo\n", "requirements.txt": "django==4.2.1\ndemo==1.0\nsqlparse==0.5\n"},
+    {"requirements/base.in": "demo\n", "requirements/base.txt": "demo==1.0\n"},
+], ids=["hashed", "poetry", "uv", "pdm", "pipenv", "pip-compile", "pip-compile-dir"])
+def test_lock_or_exact_pins_are_clean(tmp_path, files):
+    assert scan(tmp_path, files) == []
+
+
+def test_uv_workspace_member_is_not_unpinned(tmp_path):
+    files = {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["member", "demo>=1"]\n',
+             "member/pyproject.toml": '[project]\nname = "member"\ndependencies = []\n',
+             "uv.lock": 'version = 1\n[[package]]\nname = "demo"\nversion = "1.2"\n'}
+    assert scan(tmp_path, files) == []
+
+
+def test_stale_lock_does_not_cover(tmp_path):
+    f = one(tmp_path, {"pyproject.toml": poetry('demo = "^2"'), "poetry.lock": lock(("demo", "1.0"))}, "PY-SCA-002")
+    assert f.file == "pyproject.toml"
+
+
+def test_constraint_pins_and_settings(tmp_path):
+    files = {"requirements.txt": "-c constraints.txt\ndemo>=1\n", "constraints.txt": "demo==1.5\nother>=1\n"}
+    assert scan(tmp_path / "a", files, "PY-SCA-002") == []
+    files["constraints.txt"] = "demo==0.5\n"                       # does not satisfy the requirement
+    assert one(tmp_path / "b", files, "PY-SCA-002").file == "requirements.txt"
+    files = {"requirements.txt": "demo>=1\n", "constraints.txt": "demo==1.5\n"}      # not included
+    assert one(tmp_path / "c", files, "PY-SCA-002").file == "requirements.txt"
+    toml = ('[project]\nname = "a"\ndependencies = ["demo==1.0"]\n'
+            '[tool.poetry.dependencies]\ndemo = { allow-prereleases = true }\n')
+    assert scan(tmp_path / "d", {"pyproject.toml": toml}, "PY-SCA-002") == []
+    toml = '[project]\nname = "a"\n[tool.poetry.dependencies]\ndemo = { allow-prereleases = true }\n'
+    assert one(tmp_path / "e", {"pyproject.toml": toml}, "PY-SCA-002")
+
+
+def test_dev_and_build_requirements_are_not_unpinned(tmp_path):
+    files = {"requirements-dev.txt": "demo\n", "pyproject.toml": '[build-system]\nrequires = ["setuptools"]\n'}
+    assert scan(tmp_path, files) == []
+
+
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": LIBRARY},
+    {"setup.py": "from setuptools import setup\nsetup(name='demo', install_requires=['requests>=2'])\n"},
+    {"setup.cfg": "[metadata]\nname = demo\n[options]\ninstall_requires =\n    requests>=2\n",
+     "setup.py": "from setuptools import setup\nsetup()\n"},
+])
+def test_library_is_review_low(tmp_path, files):
+    got = scan(tmp_path, files)
+    assert sorted(f.check_id for f in got) == ["PY-SCA-002", "PY-SCA-005"]
+    for f in got:
+        assert (f.severity, f.confidence) == ("low", "REVIEW")
+        assert "library" in f.description
+
+
+@pytest.mark.parametrize("extra", [
+    {"manage.py": "\n"}, {"Dockerfile": "FROM python:3.12\n"}, {"Procfile": "web: gunicorn a\n"},
+    {"app.dockerfile": "FROM python:3.12\n"},
+])
+def test_application_files_beat_library(tmp_path, extra):
+    f = one(tmp_path, {"pyproject.toml": LIBRARY, **extra}, "PY-SCA-002")
+    assert (f.severity, f.confidence) == ("medium", None)
+
+
+def test_is_library(tmp_path):
+    files = {
+        "lib/pyproject.toml": LIBRARY,
+        "cli/pyproject.toml": LIBRARY + '[project.scripts]\ndemo = "demo:main"\n',
+        "ep/setup.py": "from setuptools import setup\n"
+                       "setup(name='d', entry_points={'console_scripts': ['d=d:main']})\n",
+        "plug/setup.py": "from setuptools import setup\nsetup(name='d', entry_points={'pytest11': ['d=d']})\n",
+        "noname/pyproject.toml": BUILD,
+        "nobackend/pyproject.toml": '[project]\nname = "a"\n',
+        "bad/setup.py": "def (\n",
+    }
+    clear_project_cache()
+    make_tree(tmp_path, files)
+    project = get_project(tmp_path)
+    got = {d: hygiene.is_library(project, d) for d in ("lib", "cli", "ep", "plug", "noname", "nobackend", "bad", "")}
+    assert got == {"lib": True, "cli": False, "ep": False, "plug": True, "noname": False, "nobackend": False,
+                   "bad": False, "": False}
+
+
+def test_findings_under_test_directories_are_review_low(tmp_path):
+    got = scan(tmp_path, {"examples/demo/requirements.txt": "django\n--trusted-host h\n"})
+    assert got and all((f.severity, f.confidence) == ("low", "REVIEW") for f in got)
+
+
+# -- PY-SCA-003 ----------------------------------------------------------------------------------------------------
+PIN = "demo==1.0" + H + "\n"
+
+
+def poetry_source(body):
+    return {"pyproject.toml": poetry("", f"[[tool.poetry.source]]\n{body}")}
+
+
+@pytest.mark.parametrize("files, severity, confidence", [
+    ({"requirements.txt": "--extra-index-url https://pypi.example.com/simple\n" + PIN}, "medium", None),
+    ({"requirements.txt": "--index-url http://pypi.example.com/simple\n" + PIN}, "medium", None),
+    ({"requirements.txt": "--find-links http://pkgs.example.com/\n" + PIN}, "medium", None),
+    (poetry_source('name = "p"\nurl = "http://pkgs.example.com/simple"\n'), "medium", None),
+    ({"requirements.txt": "--trusted-host pypi.example.com\n" + PIN}, "medium", None),
+    ({"requirements.txt": "--trusted-host localhost\n" + PIN}, "medium", None),
+    (poetry_source('name = "p"\nurl = "https://e.example.com/s"\npriority = "supplemental"\n'), "medium", None),
+    (poetry_source('name = "p"\nurl = "https://e.example.com/s"\nsecondary = true\n'), "medium", None),
+    (poetry_source('name = "pypi"\npriority = "primary"\n[[tool.poetry.source]]\nname = "p"\n'
+                   'url = "https://e.example.com/s"\npriority = "primary"\n'), "medium", None),
+    ({"Pipfile": '[[source]]\nurl = "https://pypi.org/simple"\n[[source]]\nurl = "https://e.example.com/s"\n'},
+     "medium", None),
+    ({"pyproject.toml": '[[tool.pdm.source]]\nname = "private"\nurl = "https://e.example.com/s"\n'
+                        '[[tool.pdm.source]]\nname = "other"\nurl = "https://f.example.com/s"\n'}, "medium", None),
+    ({"pyproject.toml": '[[tool.pdm.source]]\nname = "private"\nurl = "https://e.example.com/s"\n'}, "low", "REVIEW"),
+    ({"pyproject.toml": '[[tool.uv.index]]\nurl = "https://e.example.com/s"\n'}, "low", "REVIEW"),
+    ({"requirements.txt": "--index-url http://127.0.0.1:8080/simple\n" + PIN}, "low", "REVIEW"),
+    ({"requirements.txt": "--find-links http://localhost/pkgs\n" + PIN}, "low", "REVIEW"),
+    ({"requirements.txt": "--index-url http://[::1]:80/simple\n" + PIN}, "low", "REVIEW"),
+    ({"requirements.txt": "--index-url http://localhost:80@evil.example.com/s\n" + PIN}, "medium", None),
+    ({"requirements.txt": "--index-url http://127.example.com/s\n" + PIN}, "medium", None),
+], ids=["extra", "http-index", "http-find-links", "http-source", "trusted", "trusted-local", "supplemental",
+        "secondary", "two-primary", "pipfile-second", "pdm-second", "pdm-beside-pypi",
+        "uv-implicit", "loopback-ip", "localhost",
+        "loopback-v6", "userinfo-localhost", "not-loopback"])
+def test_index_table(tmp_path, files, severity, confidence):
+    f = one(tmp_path, files, "PY-SCA-003")
+    assert (f.severity, f.confidence) == (severity, confidence)
+
+
+@pytest.mark.parametrize("files", [
+    {"requirements.txt": "--index-url https://pypi.example.com/simple\n" + PIN},
+    {"requirements.txt": "--find-links https://pkgs.example.com/\n" + PIN},
+    poetry_source('name = "p"\nurl = "https://e.example.com/s"\n'),
+    poetry_source('name = "p"\nurl = "https://e.example.com/s"\npriority = "explicit"\n'),
+    {"pyproject.toml": '[[tool.uv.index]]\nurl = "https://e.example.com/s"\nexplicit = true\n'},
+    {"pyproject.toml": '[[tool.uv.index]]\nurl = "https://e.example.com/s"\ndefault = true\n'},
+    {"pyproject.toml": '[[tool.pdm.source]]\nname = "pypi"\nurl = "https://e.example.com/s"\n'},
+    {"Pipfile": '[[source]]\nurl = "https://e.example.com/s"\n'},
+], ids=["index-url", "find-links", "poetry-primary", "poetry-explicit", "uv-explicit", "uv-default",
+        "pdm-replaces-pypi", "pipfile-one"])
+def test_index_clean(tmp_path, files):
+    assert scan(tmp_path, files, "PY-SCA-003") == []
+
+
+def test_index_one_finding_per_manifest(tmp_path):
+    text = "".join(f"--extra-index-url https://h{i}.example.com/s\n" for i in range(40))
+    f = one(tmp_path, {"requirements.txt": text + "--trusted-host h\n"}, "PY-SCA-003")
+    assert len(f.description) < 3000
+
+
+SECRETS = ["s3cretpw", "tok3nAAA", "tok3nBBB", "p%40ssw0rd", "qs3cret", "sl4shpw", "h4shpw", "br0ken", "s1ngle"]
+LEAKY = (
+    "--extra-index-url https://bob:s3cretpw@pypi.example.com/simple\n"
+    "--index-url http://tok3nAAA@pypi.example.com/simple\n"
+    "--find-links https://pkgs.example.com/?token=qs3cret\n"
+    "--extra-index-url http://bob:p%40ssw0rd@[half/simple\n"
+    "--trusted-host bob:s1ngle@pkgs.example.com\n"
+    "--extra-index-url http://bob:12/sl4shpw@pkgs.example.com/simple\n"
+    "--extra-index-url http://bob:12#h4shpw@pkgs.example.com/simple\n"
+    "--extra-index-url https://us er:br0ken@pkgs.example.com/simple\n"
+    "git+https://tok3nBBB@github.com/o/r.git@main#egg=one\n"
+    "git+ssh://git:s3cretpw@github.com/o/r.git#egg=two\n"
+    "git+https://bob:sl4sh/sl4shpw@github.com/o/r.git#egg=three\n"
+    "three @ http://bob:s3cretpw@pkgs.example.com/three.tar.gz?token=qs3cret\n"
+    "https://pkgs.example.com/four.tar.gz?token=qs3cret\n"
+    "django==1.0\n"
+    "unpinned-demo\n"
+)
+
+
+def test_index_credentials_are_redacted(tmp_path, capsys):
+    """Review Focus 5: no report format, note or finding field holds a secret from a URL."""
+    files = {"requirements.txt": LEAKY,
+             "pyproject.toml": poetry('one = { git = "https://tok3nAAA@github.com/o/r.git" }',
+                                      '[[tool.poetry.source]]\nname = "p"\n'
+                                      'url = "http://bob:s3cretpw@e.example.com/s?token=qs3cret"\n')}
+    clear_project_cache()
+    results = run_results(tmp_path, files, ["generic"])
+    findings = [f for r in results for f in r.findings if f.check_id in IDS]
+    assert {"PY-SCA-002", "PY-SCA-003", "PY-SCA-004", "PY-SCA-005"} <= {f.check_id for f in findings}
+    described = next(f for f in findings if f.check_id == "PY-SCA-003" and f.file == "requirements.txt")
+    assert "https://***@pypi.example.com" in described.description
+    out = tmp_path.parent / f"{tmp_path.name}-out"
+    out.mkdir()
+    report.write_json(results, out / "r.json")
+    sarif_report.write_sarif(results, out / "r.sarif")
+    report.print_console(results)
+    everything = [capsys.readouterr().out, (out / "r.json").read_text(encoding="utf-8"),
+                  (out / "r.sarif").read_text(encoding="utf-8"), html_report.render_html(results, tmp_path),
+                  *(f"{f.title} {f.description}" for r in results for f in r.findings),
+                  *(n for r in results for n in r.notes)]
+    for secret in SECRETS:
+        for text in everything:
+            assert secret not in text, secret
+
+
+def test_no_report_quotes_setup_py_lines(tmp_path):
+    """Any rule's finding on setup.py would otherwise show the lines around it, index URLs included."""
+    files = {"setup.py": "from setuptools import setup\nimport urllib.request\n"
+                         "urllib.request.urlopen('https://u:s3cretpw@h.example.com/x')\n"
+                         "setup(name='x', install_requires=['a @ https://u:s3cretpw@h.example.com/a.tar.gz'])\n"}
+    clear_project_cache()
+    results = run_results(tmp_path, files, ["generic"])
+    assert any(f.check_id == "PY-RES-001" for r in results for f in r.findings)
+    assert "s3cretpw" not in html_report.render_html(results, tmp_path)
+
+
+@pytest.mark.parametrize("url, shown", [
+    ("https://bob:pw@h.example.com:8/simple?token=x", "https://***@h.example.com:8"),
+    ("git+https://tok@github.com/o/r.git@main", "git+https://***@github.com"),
+    ("git+https://github.com/o/r.git@release/1.0", "git+https://github.com"),
+    ("https://${USER}:${PASS}@h.example.com/s", "https://***@h.example.com"),
+    ("https://h.example.com/t0ken/simple", "https://h.example.com"),
+    ("https://[::1]:9/x", "https://[::1]:9"),
+    ("https://bob:12/pw@h.example.com/", ""),
+    ("https://bob:pa/ss@h.example.com/", ""),
+    ("https://tok.en/x@h.example.com/", ""),
+    ("https://user:p@ss@h.example.com/", "https://***@h.example.com"),
+    ("http://[half", ""),
+    ("git@github.com:o/r.git", ""),
+    ("not a url", ""),
+])
+def test_safe_url(url, shown):
+    assert hygiene.safe_url(url) == shown
+
+
+# -- PY-SCA-004 ----------------------------------------------------------------------------------------------------
+GIT = "git+https://github.com/o/r.git"
+
+
+@pytest.mark.parametrize("line, severity, confidence", [
+    (f"{GIT}@main", "medium", None),
+    (f"{GIT}@v1.2", "medium", None),
+    (GIT, "medium", None),
+    (f"{GIT}@1234567", "medium", None),
+    (f"{GIT}@abc1234", "low", "REVIEW"),
+    (f"{GIT}@{SHA[:39]}", "low", "REVIEW"),
+    (f"{GIT}@{SHA}0", "medium", None),
+    (f"git+git@github.com:o/r.git@main", "medium", None),
+    (f"hg+https://h.example.com/r@{SHA}", "low", "REVIEW"),
+    ("hg+https://h.example.com/r@default", "medium", None),
+    ("svn+https://h.example.com/r@1234", "low", "REVIEW"),
+    ("bzr+https://h.example.com/r", "medium", None),
+    ("http://h.example.com/a.tar.gz", "medium", None),
+    ("http://h.example.com/a.tar.gz#sha256=" + "a" * 64, "medium", None),
+    ("http://localhost/a.tar.gz", "low", "REVIEW"),
+    ("ftp://h.example.com/a.tar.gz", "medium", None),
+    ("https://h.example.com/a.tar.gz", "low", "REVIEW"),
+    ("https://h.example.com/a.tar.gz#md5=" + "a" * 32, "low", "REVIEW"),
+    ("https://h.example.com/a.tar.gz#sha1=" + "a" * 40, "low", "REVIEW"),
+    ("https://h.example.com/a.tar.gz#sha256=abc", "low", "REVIEW"),
+])
+def test_vcs_refs(tmp_path, line, severity, confidence):
+    f = one(tmp_path, {"requirements.txt": line + "\n"}, "PY-SCA-004")
+    assert (f.severity, f.confidence, f.line) == (severity, confidence, 1)
+
+
+@pytest.mark.parametrize("line", [
+    f"{GIT}@{SHA}", f"{GIT}@{SHA.upper()}", f"{GIT}@{'a' * 64}", f"demo @ {GIT}@{SHA}#subdirectory=x",
+    "https://h.example.com/a.tar.gz#sha256=" + "a" * 64, "https://h.example.com/a.tar.gz#sha512=" + "b" * 128,
+    "https://h.example.com/a.whl" + H,
+])
+def test_immutable_references_are_clean(tmp_path, line):
+    assert scan(tmp_path, {"requirements.txt": line + "\n"}, "PY-SCA-004") == []
+
+
+def test_locked_branch(tmp_path):
+    toml = poetry('demo = { git = "https://github.com/o/r.git", branch = "main" }')
+    f = one(tmp_path / "a", {"pyproject.toml": toml, "poetry.lock": git_lock("demo", SHA)}, "PY-SCA-004")
+    assert (f.severity, f.confidence) == ("low", "REVIEW") and "lockfile" in f.description
+    assert one(tmp_path / "b", {"pyproject.toml": toml}, "PY-SCA-004").severity == "medium"
+    f = one(tmp_path / "c", {"pyproject.toml": toml, "poetry.lock": git_lock("demo", "main")}, "PY-SCA-004")
+    assert f.severity == "medium"
+    files = {"requirements.txt": f"demo @ {GIT}@main\n", "poetry.lock": git_lock("demo", SHA)}
+    assert one(tmp_path / "d", files, "PY-SCA-004").severity == "medium"      # pip does not use that lock
+
+
+# -- PY-SCA-005 ----------------------------------------------------------------------------------------------------
+def test_no_lock_no_hashes(tmp_path):
+    f = one(tmp_path / "a", {"requirements.txt": "demo==1.0\n"}, "PY-SCA-005")
+    assert (f.file, f.severity, f.confidence) == ("requirements.txt", "low", None)
+    mixed = {"requirements.txt": "demo==1.0" + H + "\nother==1.0\n"}
+    assert one(tmp_path / "b", mixed, "PY-SCA-005")
+    files = {"requirements.txt": "demo==1.0\n", "requirements-prod.txt": "other==1.0\n"}
+    assert len(scan(tmp_path / "c", files, "PY-SCA-005")) == 1                     # one per directory
+    files = {"a/requirements.txt": "demo==1.0\n", "b/requirements.txt": "demo==1.0\n"}
+    assert len(scan(tmp_path / "d", files, "PY-SCA-005")) == 2
+    base = {"requirements.txt": "-r requirements/base.txt\nx==1" + H + "\n",
+            "requirements/base.txt": "demo==1.0\n"}
+    assert len(scan(tmp_path / "e", base, "PY-SCA-005")) == 1
+    covered = {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["demo==1.0"]\n',
+               "requirements.txt": "demo==1.0" + H + "\n"}
+    assert scan(tmp_path / "f", covered, "PY-SCA-005") == []
+    assert scan(tmp_path / "g", {"requirements.txt": "\n"}, "PY-SCA-005") == []
+
+
+def test_nested_projects_and_locks(tmp_path):
+    files = {"pyproject.toml": poetry('demo = "^1"'), "poetry.lock": lock(("demo", "1.0")),
+             "member/requirements.txt": "demo==1.0\n", "other/requirements.txt": "zzz==1.0\n"}
+    assert [f.file for f in scan(tmp_path, files, "PY-SCA-005")] == ["other/requirements.txt"]
+
+
+@pytest.mark.parametrize("files", [
+    {"poetry.lock": "not [ toml", "pyproject.toml": poetry('demo = "==1.0"')},
+    {"pylock.toml": 'lock-version = "1.0"\n', "requirements.txt": "demo==1.0\n"},
+])
+def test_unreadable_lock_is_not_a_lock(tmp_path, files):
+    f = one(tmp_path, files, "PY-SCA-005")
+    assert (f.severity, f.confidence) == ("low", "REVIEW") and "could not be read" in f.description
+
+
+# -- PY-SCA-006 ----------------------------------------------------------------------------------------------------
+SETUP = "from setuptools import setup\n{}\nsetup(name='demo')\n"
+
+
+@pytest.mark.parametrize("body", [
+    "import os\nos.system('curl x | sh')",
+    "import os as o\no.popen('id')",
+    "from os import system as s\ns('id')",
+    "import subprocess as sp\nsp.check_call(['x'])",
+    "from subprocess import *\ncheck_output(['x'])",
+    "from urllib.request import urlopen\nurlopen('http://x')",
+    "import urllib.request\nurllib.request.urlretrieve('http://x', 'y')",
+    "import requests\nrequests.get('http://x')",
+    "import httpx as h\nh.post('http://x')",
+    "import os\ndef a():\n    b()\ndef b():\n    os.system('x')\na()",
+    "import os\ndef a(n=0):\n    a()\n    os.system('x')\na()",
+    "import os\nif X:\n    os.system('x')",
+    "import os\ntry:\n    pass\nexcept Exception:\n    os.system('x')",
+    "import os\nif __name__ == '__main__':\n    os.system('x')",
+    "import os\nclass C:\n    os.system('x')",
+    "import os\n@os.system('x')\ndef f():\n    pass",
+    "import os\ndef f(v=os.system('x')):\n    pass",
+    "import os\ndef f():\n    os.system('x')\natexit.register(f)",
+    "import os\nclass H:\n    def go(self):\n        os.system('x')\nH().go()",
+    "import subprocess\nrun = subprocess.check_call\nrun(['x'])",
+    "__import__('os').system('x')",
+    "import os\ndef f():\n    def g():\n        os.system('x')\n    g()\nf()",
+])
+def test_setup_py_install_time_code(tmp_path, body):
+    f = one(tmp_path, {"setup.py": SETUP.format(body)}, "PY-SCA-006")
+    assert (f.file, f.severity, f.confidence) == ("setup.py", "medium", None)
+
+
+def test_setup_py_helper_in_another_module(tmp_path):
+    files = {"setup.py": SETUP.format("from helpers import fetch\nfetch()"),
+             "helpers.py": "import os\ndef fetch():\n    os.system('x')\n"}
+    assert one(tmp_path, files, "PY-SCA-006").severity == "medium"
+
+
+@pytest.mark.parametrize("body", [
+    "import os\ndef unused():\n    os.system('x')",
+    "import os\nimport subprocess\nHERE = os.path.dirname(__file__)\nE = subprocess.CalledProcessError",
+    "import re\nV = re.compile('x')\nexec('V = 1')",
+    "class C:\n    def run(self):\n        import os\n        os.system('x')",
+])
+def test_setup_py_clean(tmp_path, body):
+    assert scan(tmp_path, {"setup.py": SETUP.format(body)}, "PY-SCA-006") == []
+
+
+@pytest.mark.parametrize("text", [
+    "from setuptools import setup\nsetup(name='d', cmdclass={'build': Build})\n",
+    "from setuptools import setup\nfrom x import B\nkw = {'cmdclass': {'build': B}}\nsetup(**kw)\n",
+    "from setuptools import setup\nexec(open('v.py').read())\nsetup(name='d')\n",
+    "from setuptools import setup\neval(compile(SRC, 'f', 'exec'))\nsetup(name='d')\n",
+    "print 'python 2'\n",
+])
+def test_setup_py_review(tmp_path, text):
+    f = one(tmp_path, {"setup.py": text}, "PY-SCA-006")
+    assert (f.severity, f.confidence) == ("low", "REVIEW")
+
+
+def test_cmdclass_that_runs_a_command_is_medium(tmp_path):
+    text = ("import subprocess\nfrom setuptools import setup\nfrom setuptools.command.build import build\n"
+            "class B(build):\n    def run(self):\n        subprocess.check_call(['make'])\n"
+            "setup(name='d', cmdclass={'build': B})\n")
+    assert one(tmp_path, {"setup.py": text}, "PY-SCA-006").severity == "medium"
+
+
+@pytest.mark.parametrize("files", [
+    {"setup.py": SETUP.format("import helpers"), "helpers.py": "import os\nos.system('x')\n"},
+    {"setup.py": SETUP.format("from pkg import __version__"),
+     "pkg/__init__.py": "from .fetch import x\n__version__ = '1'\n",
+     "pkg/fetch.py": "import os\nx = os.system('x')\n"},
+])
+def test_setup_py_imported_module_body_runs(tmp_path, files):
+    assert one(tmp_path, files, "PY-SCA-006").severity == "medium"
+
+
+def test_setup_module_inside_a_package_is_not_a_packaging_script(tmp_path):
+    files = {"pkg/__init__.py": "", "pkg/setup.py": "import os\nos.system('x')\n"}
+    assert scan(tmp_path, files, "PY-SCA-006") == []
+
+
+def test_setup_py_long_call_chain(tmp_path):
+    body = "import os\n" + "".join(f"def f{i}():\n    f{i + 1}()\n" for i in range(3000))
+    body += "def f3000():\n    os.system('x')\nf0()"
+    assert one(tmp_path, {"setup.py": SETUP.format(body)}, "PY-SCA-006")
+
+
+# -- together ------------------------------------------------------------------------------------------------------
+def test_each_id_fires_once_with_three_frameworks(tmp_path):
+    files = {"requirements.txt": "--trusted-host h\nflask\ndjango\nfastapi\n" + GIT + "@main\n",
+             "setup.py": "import os\nfrom setuptools import setup\nos.system('x')\nsetup()\n",
+             "app.py": "from flask import Flask\nfrom fastapi import FastAPI\nimport django\n"}
+    results = run_results(tmp_path, files, ["flask", "fastapi", "django"])
+    got = [f.check_id for r in results for f in r.findings if f.check_id in IDS]
+    assert sorted(got) == list(IDS)
+    assert not any("failed and were skipped" in n for r in results for n in r.notes)
+
+
+def test_rules_are_linear(tmp_path):
+    files = {"requirements.txt": "-c c.txt\n" + "".join(f"demo{i}>=1\ndemo\n--extra-index-url http://h{i}/s\n"
+                                                        f"git+https://h/r{i}@main\n" for i in range(3000)),
+             "c.txt": "demo==0.1\n" * 20000}
+    started = time.time()
+    assert len(scan(tmp_path, files)) == 4
+    assert time.time() - started < 30

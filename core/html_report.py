@@ -412,7 +412,13 @@ def _render_finding_snippet(finding: Finding, target_path: Path, language: str) 
     that line highlighted -- these have no route card to show the handler
     body in, so without this the only way to see the flagged code at all
     is the open-in-editor link. Silently omitted if the file can't be read
-    (the file:line link above it still works)."""
+    (the file:line link above it still works).
+
+    Python dependency findings, and every finding in a setup.py, get no
+    snippet: those lines hold package index and repository URLs, which can
+    carry credentials."""
+    if finding.check_id.startswith("PY-SCA-") or finding.file.rsplit("/", 1)[-1].lower() == "setup.py":
+        return ""
     start = finding.line - _SNIPPET_CONTEXT_LINES
     numbered_lines, error = _read_lines(target_path, finding.file, start, finding.line + _SNIPPET_CONTEXT_LINES)
     if error or not numbered_lines:
