@@ -405,13 +405,13 @@ def _render_group(result: ScanResult, target_path: Path, route_ids: itertools.co
 
 
 _SNIPPET_CONTEXT_LINES = 2
-_CREDENTIAL_LINE = "# (line not shown: it holds a URL with credentials)"
+_CREDENTIAL_LINE = "# (line not shown: it holds a URL with credentials or a query string)"
 
 
 def _holds_credentials(line: str) -> bool:
-    """``://`` followed later by ``@``."""
+    """``://`` followed later by ``@`` or ``?``."""
     at = line.find("://")
-    return at >= 0 and line.find("@", at) >= 0
+    return at >= 0 and (line.find("@", at) >= 0 or line.find("?", at) >= 0)
 
 
 def _render_finding_snippet(finding: Finding, target_path: Path, language: str) -> str:
@@ -422,7 +422,7 @@ def _render_finding_snippet(finding: Finding, target_path: Path, language: str) 
     (the file:line link above it still works).
 
     Python dependency findings get no snippet, and in a setup.py the lines
-    that hold a URL with credentials are replaced: package index and
+    that hold a URL with credentials or a query string are replaced: package index and
     repository URLs can carry them."""
     if finding.check_id.startswith("PY-SCA-"):
         return ""

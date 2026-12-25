@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import re
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -29,9 +30,17 @@ class ParsedFile:
     error: Optional[str]  # "python2" | "newer-syntax" | "syntax" | None
 
 
+def quiet_parse(text: str, filename: str = "<unknown>", mode: str = "exec"):
+    """``ast.parse`` for scanned text. Python's own warnings about it are silenced: they print the source line, which
+    can hold a password."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return ast.parse(text, filename=filename, mode=mode)
+
+
 def _try_parse(text: str, rel: str) -> Optional[ast.Module]:
     try:
-        return ast.parse(text, filename=rel)
+        return quiet_parse(text, rel)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
 

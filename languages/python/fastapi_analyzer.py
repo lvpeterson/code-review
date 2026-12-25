@@ -26,6 +26,7 @@ from checks.py.rules import framework_findings
 from checks.py.rules_taint import route_findings
 from checks.py.project import Symbol, get_project
 from checks.py.surface import return_kind
+from checks.py.parse import quiet_parse
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.paths import extract_path_param_names, join_path_segments
@@ -148,7 +149,7 @@ def _annotation_deps(project, module: str, ann: Optional[ast.AST], depth: int = 
         return []
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
         try:
-            return _annotation_deps(project, module, ast.parse(ann.value, mode="eval").body, depth + 1)
+            return _annotation_deps(project, module, quiet_parse(ann.value, mode="eval").body, depth + 1)
         except SyntaxError:
             return []
     if isinstance(ann, (ast.Name, ast.Attribute)):

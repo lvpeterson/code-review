@@ -18,6 +18,7 @@ import re
 
 from checks.py import manifests, toml_min
 from checks.py.callgraph import _dotted
+from checks.py.parse import quiet_parse
 from checks.py.project import PyProject
 from checks.py.rulebase import py_finding
 from checks.py.rules_sca import _NOT_REQUIREMENTS, _TEST_DIRS, _analysis, _clauses, _count
@@ -184,7 +185,7 @@ def _read_packaging(project: PyProject, directory: str) -> tuple[str, bool, bool
         application = application or bool(entry_points.strip() or parser.get("options", "scripts", fallback=""))
     text = _text_of(project, join + "setup.py")
     if text:
-        calls, _ = manifests._setup_calls(ast.parse(text))
+        calls, _ = manifests._setup_calls(quiet_parse(text))
         for call in calls:
             backend = True
             for keyword in call.keywords:

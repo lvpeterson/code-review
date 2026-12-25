@@ -18,6 +18,7 @@ from checks.py.callgraph import callees, class_bases, enclosing_class, resolve_c
 from checks.py.entry import handler_functions, handler_symbol
 from checks.py.project import PyProject, Symbol
 from checks.py.rulebase import any_api, app_modules, call_sites, py_finding
+from checks.py.parse import quiet_parse
 from core.fsutil import read_text_safe
 
 _ID = "AUTH-003"
@@ -337,7 +338,7 @@ class _Auth:
                 return self.listed(sym.module, node)
         kw = route.meta.get("as_view_authentication")
         if kw:
-            return self.listed(kw[0], ast.parse(kw[1], mode="eval").body)
+            return self.listed(kw[0], quiet_parse(kw[1], mode="eval").body)
         for n in mro:
             if n[0] == "p":
                 for st in n[1].node.body:

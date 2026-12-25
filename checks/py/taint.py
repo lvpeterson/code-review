@@ -37,6 +37,7 @@ from checks.py.callgraph import (
 )
 from checks.py.project import PyProject, Symbol
 from checks.py.taint_tables import SinkSpec
+from checks.py.parse import quiet_parse
 
 
 @dataclass(frozen=True)
@@ -201,7 +202,7 @@ def _ann_class(project: PyProject, module: str, ann, depth: int = 0) -> Optional
         return None
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
         try:
-            return _ann_class(project, module, ast.parse(ann.value, mode="eval").body, depth + 1)
+            return _ann_class(project, module, quiet_parse(ann.value, mode="eval").body, depth + 1)
         except SyntaxError:
             return None
     if isinstance(ann, ast.Subscript):
@@ -656,7 +657,7 @@ def is_sanitizing_annotation(project: PyProject, module: str, ann, depth: int = 
             return True
         if isinstance(ann.value, str):
             try:
-                return is_sanitizing_annotation(project, module, ast.parse(ann.value, mode="eval").body, depth + 1)
+                return is_sanitizing_annotation(project, module, quiet_parse(ann.value, mode="eval").body, depth + 1)
             except SyntaxError:
                 return False
         return False
@@ -813,7 +814,7 @@ class _Solver:
         """`httpx.Client`, `Optional[requests.Session]`, `'aiohttp.ClientSession'`, `httpx.Client | None`."""
         if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
             try:
-                ann = ast.parse(ann.value.strip(), mode="eval").body
+                ann = quiet_parse(ann.value.strip(), mode="eval").body
             except SyntaxError:
                 return False
         if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):

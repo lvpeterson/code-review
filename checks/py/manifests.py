@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from checks.py import toml_min
+from checks.py.parse import quiet_parse
 from checks.py.pep440 import lowest_allowed, parse_specifier, parse_version
 from checks.py.project import _EXTRA_SKIP, _VENV_NAMES, PyProject, _is_venv_dir
 from core.fsutil import _SKIP_DIRS
@@ -39,6 +40,23 @@ MAX_DEPTH = 25              # names looked through to decide that a setup.py nam
 def canonical_name(name: str) -> str:
     """PEP 503."""
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+_VALID_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
+_NO_NAME = "a package with no name that can be read"
+
+
+def valid_package_name(name) -> bool:
+    """PEP 508."""
+    return isinstance(name, str) and _VALID_NAME.fullmatch(name) is not None
+
+
+def _checked_name(entry) -> None:
+    """Every Requirement and Locked is built through this: a name is a package name or it is "". The text it was
+    taken from may be a URL with a password, so it is not kept; ``unnamed`` makes the inventory report it."""
+    if entry.name and not valid_package_name(entry.name):
+        object.__setattr__(entry, "name", "")
+        object.__setattr__(entry, "unnamed", True)
 
 
 @dataclass(frozen=True)
@@ -60,6 +78,10 @@ class Requirement:
     movable: bool = field(default=False, kw_only=True)    # ``ref`` names a tag or branch, so it is never a commit
     overridden: bool = field(default=False, kw_only=True)  # a uv source installs it from somewhere else
     cut: bool = field(default=False, kw_only=True)        # ``url`` may be only the start of one: show no part of it
+    unnamed: bool = field(default=False, kw_only=True)    # it was given a name that is not a package name
+
+    def __post_init__(self) -> None:
+        _checked_name(self)
 
 
 @dataclass(frozen=True)
@@ -73,6 +95,10 @@ class Locked:
     vcs: str = field(default="", kw_only=True)
     ref: str = field(default="", kw_only=True)
     unpublished: bool = field(default=False, kw_only=True)    # from a URL, file or directory, not an index
+    unnamed: bool = field(default=False, kw_only=True)
+
+    def __post_init__(self) -> None:
+        _checked_name(self)
 
 
 @dataclass(frozen=True)
@@ -155,6 +181,34 @@ def _is_rest(word: str) -> bool:
     return "@" in word and word != "@" and not _PLAIN_URL.match(word)
 
 
+def _holds_rest(words: list) -> bool:
+    """Whether a later word may be the rest of a URL: one that ``_is_rest``, or a lone "@" right after a URL."""
+    return any(_is_rest(word) or (word == "@" and "://" in before) for before, word in zip(words, words[1:]))
+
+
+# a URL whose every "@" and "://" is one of the scheme, the user info or a VCS ref
+_STRICT_URL = re.compile(r"(?:(?:git|hg|svn|bzr)\+)?(?:https?|ftps?|sftp|ssh|git|svn|static-http|file)://"
+                         r"(?:[^/?#@\s]*@)?[^/?#@\s]*", re.IGNORECASE)
+
+
+def _accounted(url: str) -> bool:
+    """Only the name of an entry whose URL passes this is kept: any other URL may hold the rest of a password, which
+    the name would then be taken from."""
+    if any(c.isspace() for c in url):
+        return False
+    if url[:5].lower() == "file:":
+        return "@" not in url and "://" not in url[5:]
+    found = _STRICT_URL.match(url)
+    if not found:
+        return False
+    tail = url[found.end():]
+    if tail[:1] not in ("", "/", "?", "#") or "://" in tail:
+        return False
+    path = re.split("[?#]", tail, maxsplit=1)[0]
+    refs = 1 if re.match(r"(?:git|hg|svn|bzr)\+", url, re.IGNORECASE) else 0
+    return tail.count("@") == path.count("@") <= refs
+
+
 _EXTRAS = re.compile(r"\[[^\[\]]*\]$")
 _ARCHIVES = (".whl", ".zip", ".egg", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")
 _NOT_A_REQUIREMENT = "not a requirement that can be read"
@@ -208,11 +262,15 @@ def _requirement(text: str) -> tuple[dict | None, str, str]:
     if named:
         out, why = _url_fields(named[2])
         # ``token@host/path`` reads as ``name @ url``, so the name is kept only before what is plainly a URL
-        broken = not _SCHEMED.match(out["url"]) or why == "a URL that cannot be parsed"
+        broken = not _accounted(out["url"]) or why == "a URL that cannot be parsed"
         out.update(name="" if broken else canonical_name(named[1]), spec="")
+        if broken:
+            why = why or "a direct reference whose URL cannot be read, so it names no package"
         return out, why, ""
     if _URL_START.match(text):
         out, why = _url_fields(text)
+        if not _accounted(out["url"]):
+            out["name"] = ""                                   # an ``#egg=`` of a broken URL may be its password
         out.setdefault("name", "")
         out["spec"] = ""
         return out, why or ("" if out["name"] else "a URL requirement that names no package"), ""
@@ -381,7 +439,7 @@ class _Scan:
                 continue
             try:
                 # a later word with "@" and no scheme may be the rest of a URL that had a space in its user info
-                if any(map(_is_rest, line.split()[1:])):
+                if _holds_rest(line.split()):
                     self.inv.spaced.add((f.rel, number))
                 self.line(f, number, _strip_comment(line).strip())
             except Exception as ex:
@@ -670,7 +728,7 @@ class _Literals:
 
 
 def _read_setup_py(text: str, rel: str, inv: Inventory) -> None:
-    tree = ast.parse(text)
+    tree = quiet_parse(text)
     calls, others = _setup_calls(tree)
     for line in sorted({n.lineno for n in others}):
         inv.unread.append(Unread(rel, line, "setup is used other than by calling it, so a call may not be read"))
@@ -873,11 +931,15 @@ def _read_pip_conf(text: str, rel: str, inv: Inventory) -> None:
                 continue
             value = parser.get(section, key).strip()
             items = value.split()
-            if any(map(_is_rest, items[1:])):
+            if _holds_rest(items):
                 items = [value]                  # a URL with a space in it: kept whole, so no part is shown as a host
             got = where.get((section, key), [])
+            numbers: dict = {}                       # word -> the first line of the value that holds it
+            for n, line in got:
+                for word in line.split():
+                    numbers.setdefault(word, n)
             for item in items:
-                number = next((n for n, line in got if item in line), got[0][0] if got else 1)
+                number = numbers.get(item, got[0][0] if got else 1)
                 inv.indexes.append(IndexSetting(kind, item, rel, number, tool="pip"))
 
 
@@ -1099,7 +1161,7 @@ class _Doc:
     def valid_name(self, name) -> bool:
         if isinstance(name, str) and _NAME.fullmatch(name):
             return True
-        self.unread("a package with no name that can be read")
+        self.unread(_NO_NAME)
         return False
 
     def index(self, kind: str, url, what: str, explicit: bool = False, *, tool: str = "",
@@ -1889,9 +1951,10 @@ def _mark_cut_urls(inv: Inventory) -> None:
 
     def marked(entry):
         url = entry.url
-        start = "://" in url and "/" not in url.partition("://")[2]
-        if url and ((entry.file, entry.line) in inv.spaced or start and (
-                (entry.file, entry.line) in wrapped or (entry.file, entry.line + 1) in wrapped)):
+        # nothing but a host, or cut right after a "/": the rest is on the line, or on one of the next two
+        start = "://" in url and ("/" not in url.partition("://")[2] or url.endswith("/"))
+        if url and ((entry.file, entry.line) in inv.spaced or start and any(
+                (entry.file, entry.line + n) in wrapped for n in range(3))):
             return replace(entry, cut=True)
         return entry
 
@@ -1945,6 +2008,8 @@ def read_inventory(project: PyProject) -> Inventory:
     except Exception as ex:
         scan.unread(".", 1, f"requirements files could not all be grouped ({type(ex).__name__})")
     _mark_cut_urls(inv)
+    inv.unread += [Unread(file, line, _NO_NAME) for file, line in
+                   dict.fromkeys((e.file, e.line) for e in [*inv.requirements, *inv.locked] if e.unnamed)]
     inv.manifests = sorted(set(inv.manifests))
     inv.lockfiles = sorted(set(inv.lockfiles))
     project.__dict__["_inventory"] = inv

@@ -16,6 +16,7 @@ from typing import Iterator, Optional
 from checks.py.callgraph import class_bases, find_method
 from checks.py.project import PyProject, Symbol
 from checks.py.taint import Label, Taint, is_sanitizing_annotation, layout_keys, param_layout
+from checks.py.parse import quiet_parse
 from core.models import Route
 
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -249,7 +250,7 @@ def _ann_parts(ann) -> tuple:
     annotations are parsed."""
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
         try:
-            ann = ast.parse(ann.value, mode="eval").body
+            ann = quiet_parse(ann.value, mode="eval").body
         except SyntaxError:
             return ann, []
     if isinstance(ann, ast.Subscript) and _leaf(ann.value) == "Annotated":

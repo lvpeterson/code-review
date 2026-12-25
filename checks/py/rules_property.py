@@ -24,6 +24,7 @@ from checks.py.rulebase import call_sites, py_finding
 from checks.py.rules_object import OWNED, _bindings_of, _leaf, _shape, _trigger, ownership
 from checks.py.guards import _suppresses
 from checks.py.rules_taint import _is_test_module, caller_text, dedupe_routes, pick_route, with_callers
+from checks.py.parse import quiet_parse
 from core.models import Finding
 
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -1875,7 +1876,7 @@ def _response_fields(project: PyProject, module: str, ann, depth: int = 0) -> tu
     """(filters the response, [(class name, field)], unread) for a response model annotation."""
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
         try:
-            ann = ast.parse(ann.value, mode="eval").body
+            ann = quiet_parse(ann.value, mode="eval").body
         except SyntaxError:
             return True, [], True
     if isinstance(ann, ast.Constant):

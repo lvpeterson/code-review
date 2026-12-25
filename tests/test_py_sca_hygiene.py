@@ -1,6 +1,10 @@
 """PY-SCA-002..006: pinning, package index, reference and install-time hygiene. Every manifest is made at test time."""
 import json
+import os
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -277,7 +281,7 @@ def test_no_report_quotes_setup_py_lines(tmp_path):
     assert any(f.check_id == "PY-RES-001" for r in results for f in r.findings)
     assert "s3cretpw" not in html_report.render_html(results, tmp_path)
     page = html_report.render_html(results, tmp_path)
-    assert "(line not shown: it holds a URL with credentials)" in page and "finding-snippet" in page
+    assert "(line not shown: it holds a URL with credentials or a query string)" in page and "finding-snippet" in page
 
 
 @pytest.mark.parametrize("path, shown", [("app/setup.py", True), ("app\\setup.py", True), ("setup.py", True)])
@@ -842,3 +846,120 @@ def test_uv_source_of_an_undeclared_name(tmp_path):
     assert scan(tmp_path / "a", {"pyproject.toml": source}, "PY-SCA-004") == []
     files = {"pyproject.toml": '[tool.uv.workspace]\nmembers = ["m"]\n' + source}
     assert one(tmp_path / "b", files, "PY-SCA-004").severity == "medium"
+
+
+# -- names that are not package names ------------------------------------------------------------------------------
+MARKED_NAMES = (
+    f"mylib @ git+https://bob:{A}@host.example.com/o/r.git",
+    f"{A}@host.example.com/o/r.git",
+    f"https://bob:{A}@host.example.com/s",
+    f"{A}@github.com://o/r.git",
+    f"https://bob:p#egg={A}@host.example.com/r.git",
+    f"git+https://bob:p#egg={A}@host.example.com/r.git",
+    f"https://bob:p w#egg={A}@host.example.com/r.git",
+)
+
+
+def _named(key):
+    # {file: text}: the text in every place where a reader takes a name from, or takes a key
+    k, items = json.dumps(key), f"[{json.dumps(key)}]"
+    table = f"{k} = {{ git = 'https://h.example.com/o/r.git', branch = 'main' }}\n"
+    plain = f"{k} = '1.0'\n"
+    return {
+        "req/requirements.txt": f"{key}\n{key}==1.0\n-e {key}\n",
+        "sp/setup.py": f"from setuptools import setup\nsetup(install_requires={items}, extras_require={{{k}: {items}}})\n",
+        "cfg/setup.cfg": f"[options]\ninstall_requires =\n    {key}\n[options.extras_require]\n{key} = {key}\n",
+        "pep/pyproject.toml": f'[project]\nname = "a"\ndependencies = {items}\n'
+                              f"[project.optional-dependencies]\n{k} = {items}\n[dependency-groups]\n{k} = {items}\n",
+        "poe/pyproject.toml": poetry(table, f"[tool.poetry.group.{k}.dependencies]\n{plain}"),
+        "pdm/pyproject.toml": f"[tool.pdm.dev-dependencies]\n{k} = {items}\n",
+        "hat/pyproject.toml": f"[tool.hatch.envs.{k}]\ndependencies = {items}\n",
+        "uv/pyproject.toml": f'[project]\nname = "a"\ndependencies = []\n[tool.uv.workspace]\nmembers = ["m/*"]\n'
+                             f"[tool.uv.sources]\n{table}",
+        "pf/Pipfile": f"[packages]\n{table}[dev-packages]\n{plain}[{k}]\n{plain}",
+        "pfl/Pipfile.lock": json.dumps({"_meta": {}, "default": {key: {"version": "==1.0"}},
+                                        "develop": {key: {"git": "https://h.example.com/r.git", "ref": "main"}}}),
+        "pk/poetry.lock": git_lock(key, "main").replace(f'"{key}"', k),
+        "ul/uv.lock": f"version = 1\n[[package]]\nname = {k}\nversion = '1.0'\n",
+        "pl/pdm.lock": f"[metadata]\nlock_version = '4.4'\n[[package]]\nname = {k}\nversion = '1.0'\n",
+        "pc/pip.conf": f"[global]\n{key} = x\n[{key}]\nindex-url = http://h.example.com/s\n",
+        "ut/uv.toml": f"{k} = 'x'\n[[index]]\nname = {k}\nurl = 'http://h.example.com/s'\n",
+    }
+
+
+def test_no_reader_takes_a_url_for_a_name(tmp_path, capsys):
+    files = {}
+    for number, key in enumerate(MARKED_NAMES):
+        files.update({f"v{number}/{name}": text for name, text in _named(key).items()})
+    clear_project_cache()
+    results = run_results(tmp_path / "p", files, ["generic"])
+    got = manifests.read_inventory(get_project(tmp_path / "p"))
+    assert all(not e.name or manifests.valid_package_name(e.name) for e in [*got.requirements, *got.locked])
+    pieces = [A[i:i + 4] for i in range(len(A) - 3)]
+    for text in _everything(results, tmp_path, capsys):
+        low = text.lower()
+        leaked = [p for p in pieces if p in low]
+        assert not leaked, low[max(low.find(leaked[0]) - 150, 0):low.find(leaked[0]) + 40]
+
+
+@pytest.mark.parametrize("kind", [manifests.Requirement, manifests.Locked])
+def test_an_entry_cannot_be_built_with_an_invalid_name(kind):
+    for bad in ("x@h/r", "a b", "https://h", "-x", "x-"):
+        got = kind(bad, "", "f", 1)
+        assert got.name == "" and got.unnamed
+    assert kind("a-b", "", "f", 1).name == "a-b"
+
+
+def test_pip_conf_with_many_items_is_linear(tmp_path):
+    text = "[global]\nfind-links =\n" + "".join(f"  {i:x}g\n" for i in range(16 ** 4, 16 ** 4 + 180_000))
+    make_tree(tmp_path, {"pip.conf": text})
+    assert (tmp_path / "pip.conf").stat().st_size < manifests.MAX_BYTES
+    started = time.time()
+    got = manifests.read_inventory(get_project(tmp_path))
+    assert time.time() - started < 30
+    assert len(got.indexes) == 180_000 and got.indexes[-1].line == len(got.indexes) + 2
+
+
+@pytest.mark.parametrize("files", [
+    {"pip.conf": f"[global]\nextra-index-url = https://{A} @ host.example.com/s\n"},
+    {"requirements.txt": f"--extra-index-url https://{A} @ host.example.com/s\n"},
+    {"requirements.txt": f"{A}@host.com://o/r.git\n"},
+    {"requirements.txt": f"https://bob:p#egg={A}@host.example.com/r.git\n"},
+    {"requirements.txt": f"x @ https://{A}/\n{B}@host.example.com/r.git\n"},
+    {"requirements.txt": f"x @ https://{A}\nmiddle\n{B}@host.example.com/r.git\n"},
+    {"requirements.txt": f"x @ https://{A}/\x0bmiddle\u2028{B}@host.example.com/r.git\n"},
+    {"requirements.txt": f"--index-url https://{A}/\n{B}@host.example.com/s\n"},
+], ids=["conf-at", "req-at", "scheme", "egg", "slash", "three", "separators", "index"])
+def test_reviewers_leftover_shapes(tmp_path, files):
+    got = scan(tmp_path, files)
+    assert got
+    assert not [f.description for f in got if A in f.title + f.description]
+
+
+# -- warnings quote source lines -----------------------------------------------------------------------------------
+def test_python_warnings_do_not_print_source(tmp_path):
+    body = (f"from setuptools import setup\nW = 'https://bob:{A}\\d{B}@host.example.com/s'\n"
+            "x: 'int\\d' = 1\nsetup(name='a', install_requires=['django'])\n")
+    make_tree(tmp_path, {"setup.py": body})
+    tool = Path(__file__).resolve().parents[1] / "main.py"
+    done = subprocess.run([sys.executable, "-B", str(tool), "."], cwd=tmp_path, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    assert "PY-SCA-002" in done.stdout
+    for mark in (A, B):
+        assert mark not in done.stdout.lower() and mark not in done.stderr.lower()
+
+
+# -- setup.py lines in the HTML report -----------------------------------------------------------------------------
+@pytest.mark.parametrize("line, hidden", [
+    ("U = 'https://h.example.com/s?k=zqmka'", True),
+    ("U = 'https://h.example.com/s?zqmka'", True),
+    ("U = 'https://u:zqmka@h.example.com/x'", True),
+    ("U = 'https://h.example.com/s'  # zqmka", False),
+    ("U = 'zqmka?x@y'", False),
+])
+def test_setup_py_url_lines(tmp_path, line, hidden):
+    make_tree(tmp_path, {"setup.py": f"A = 1\n{line}\n"})
+    got = html_report._render_finding_snippet(Finding("SECRET-005", "low", "t", "d", "setup.py", 2), tmp_path,
+                                              "python")
+    assert got and ("zqmka" in got) is not hidden
+    assert ("(line not shown: it holds a URL with credentials or a query string)" in got) is hidden

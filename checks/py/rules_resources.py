@@ -23,6 +23,7 @@ from checks.py.project import PyProject, Symbol
 from checks.py.rulebase import app_modules, call_sites, py_finding
 from checks.py.rules_crypto import _FUNCS, _Out, _arg, _keywords, _kw, _lib, _splat, _tree, _values_of
 from checks.py.rules_taint import caller_text, dedupe_routes, pick_route, with_callers
+from checks.py.parse import quiet_parse
 
 try:  # Python 3.11+
     from re import _constants as _sre
@@ -1197,7 +1198,7 @@ class _Caps:
             return False
         if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
             try:
-                ann = ast.parse(ann.value, mode="eval").body
+                ann = quiet_parse(ann.value, mode="eval").body
             except SyntaxError:
                 return False
         if isinstance(ann, ast.Call):
