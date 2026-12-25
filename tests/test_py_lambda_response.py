@@ -1,4 +1,6 @@
 """Event data in a Lambda proxy response: HTML body (PY-XSS-003) and Location header (REDIRECT-001)."""
+import time
+
 import pytest
 
 import pytaint
@@ -335,3 +337,62 @@ def test_note_reasons(tmp_path, source):
 def test_no_note_when_every_reply_is_read(tmp_path, source):
     notes, found = _scan(tmp_path, {"handler.py": source})
     assert notes == [] and not [f for f in found if f.check_id in ("PY-XSS-003", "REDIRECT-001")]
+
+
+@pytest.mark.parametrize("body", [
+    "b = ''\n" + "b += v\n" * 1000 + "return {'headers': PAGE, 'body': b}",
+    "b = ''\n" + "".join(f"b += event['k{i}']\n" for i in range(1000)) + "return {'headers': PAGE, 'body': b}",
+    "if w:\n    return {'statusCode': 302, 'headers': {'Location': v}}\nb = ''\n" + "b += v\n" * 1000
+    + "return {'headers': PAGE, 'body': b}",
+], ids=["one-source", "many-sources", "beside-a-redirect"])
+def test_a_long_build_chain_keeps_every_finding(tmp_path, body):
+    got = _got(tmp_path, body)
+    assert SURE_XSS in got and (SURE_GO in got) == ("Location" in body), got
+
+
+def test_many_sequential_ifs_stay_fast(tmp_path):
+    body = "r = {'headers': {}, 'body': v}\n" + "".join(
+        f"if event.get('{i}'):\n    r['headers']['X-{i}'] = 'a'\n" for i in range(800)) + "return r"
+    started = time.monotonic()
+    assert REVIEW_XSS in _got(tmp_path, body)
+    assert time.monotonic() - started < 10
+
+
+def test_a_large_module_dict_is_read_once(tmp_path):
+    files = {"handler.py": "D = {" + ",".join(f"'k{i}': 'v'" for i in range(800)) + "}\n"
+             "def handler(event, context):\n    v = event['q']\n" + "    x = dict(D)\n" * 800
+             + "    return {'body': v, **x}\n"}
+    started = time.monotonic()
+    assert [f.check_id for f in pytaint.run(tmp_path, files, "lambda") if f.check_id == "PY-XSS-003"]
+    assert time.monotonic() - started < 10
+
+
+_FILL = "".join(f"if event.get('a{i}'):\n    pad{i} = {{'n': '1'}}\n    r['pad'] = pad{i}\n" for i in range(30))
+
+
+@pytest.mark.parametrize("code,want", [
+    # past the path cap the states are joined: "sure" may go, the finding may not
+    ("if w:\n    r = {'headers': PAGE}\nelse:\n    r = {'headers': {}}\nr['body'] = v\nreturn r", "PY-XSS-003"),
+    ("r = {'headers': {}}\nif w:\n    t = {'headers': {}}\nelse:\n    t = r\nt['headers']['Location'] = v\n"
+     "return t", "REDIRECT-001"),
+    ("r = {}\nout = []\nif w:\n    out.append(v)\nr = {'headers': PAGE, 'body': ''.join(out)}\nreturn r",
+     "PY-XSS-003"),
+])
+def test_joined_paths_keep_later_stores(tmp_path, code, want):
+    fill = "r = {}\n" + _FILL
+    assert want in [g[0] for g in _got(tmp_path, fill + code)]
+
+
+_HELD = ("class Held:\n    def set(self, x):\n        self.b = x\n"
+         "    def reply(self):\n        return {'headers': PAGE, 'body': self.b}\n"
+         "    def chain(self):\n        return self.reply()\n"
+         "    @property\n    def shown(self):\n        return {'headers': PAGE, 'body': self.b}\n")
+
+
+@pytest.mark.parametrize("last,want", [("h.chain()", SURE_XSS), ("h.shown", REVIEW_XSS)])
+def test_state_reaches_a_method_of_a_method_and_a_property_is_not_silent(tmp_path, last, want):
+    files = {"handler.py": "PAGE = {'Content-Type': 'text/html'}\n" + _HELD + "def handler(event, context):\n"
+             f"    h = Held()\n    h.set(event['q'])\n    return {last}\n"}
+    got = [(f.check_id, f.severity, f.confidence or "sure") for f in pytaint.run(tmp_path, files, "lambda")
+           if f.check_id == "PY-XSS-003"]
+    assert got == [want]

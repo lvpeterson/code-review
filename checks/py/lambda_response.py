@@ -93,6 +93,18 @@ class _Leaf:
         return (id(self.node), id(self.use[0]) if self.use else 0, id(self.ctx), tuple(p.sig() for p in self.parts))
 
 
+def _flat(leaf: _Leaf) -> tuple:
+    """`leaf` and its parts as parts with none of their own, so a long `b += v` chain does not
+    nest. A part that carries nothing, or what another part already carries, adds nothing."""
+    out: dict = {}
+    for p in leaf.parts + (leaf,):
+        own = p.ctx.taint(p.node) if p.node is not None else NO_TAINT
+        if own:
+            key = (own, None if p.use is None else p.use[1].taint(p.use[0]))
+            out.setdefault(key, p if not p.parts else _Leaf(p.node, p.ctx, p.use))
+    return tuple(out.values())
+
+
 class _Dict:
     def __init__(self, fields=None, extra=(), opened=False, shadow=frozenset()):
         self.fields: dict = dict(fields or {})   # constant key -> ref
@@ -167,6 +179,7 @@ class _Frame:
         self.ctx, self.fn, self.relevant, self.depth = ctx, fn, relevant, depth
         self.returns: list = []  # (state, ref or None)
         self.local_defs = local_defs
+        self.joined = False  # past the path cap: every later branch is joined at once
 
 
 def _structural(expr) -> set:
@@ -249,6 +262,8 @@ class _Walker:
         self.calls = 0
         self.ctxs: dict = {}
         self.modules: dict = {}
+        self.evaluated: dict = {}  # (module, name) -> (ref, the objects under it)
+        self.solvers: dict = {}
         self.found: dict = {}  # (rule, file, line) -> [review, source, node, kind, sink]
         self.unchecked: set = set()  # (file, line) of replies that were not followed
         self.entry_params: frozenset = frozenset()  # the running handler's parameter names
@@ -272,6 +287,14 @@ class _Walker:
             return any(isinstance(state.heap.get(r), _Dict) for r in obj.fields.values())
         return isinstance(obj, _Seq) and not obj.choice and any(isinstance(state.heap.get(r), _Dict) for r in obj.items)
 
+    def spread(self, state: _State, d: _Dict, ref: int) -> None:
+        """`{**d, **<ref>}`: a value that is not a known dict may hold any key."""
+        other = state.heap.get(ref)
+        if isinstance(other, _Dict):
+            d.merge(other)
+        else:
+            d.open_with(ref)
+
     def as_dict(self, state: _State, ref: int) -> Optional[_Dict]:
         """A private, writable copy of the dict at `ref` (an unknown value becomes an open dict)."""
         obj = state.heap.get(ref)
@@ -279,6 +302,16 @@ class _Walker:
             out = obj.copy()
         elif isinstance(obj, _Leaf):
             out = _Dict(opened=True, extra=(self.new(state, obj),))
+        elif (isinstance(obj, _Seq) and obj.choice
+              and any(isinstance(state.heap.get(r), _Dict) for r in obj.items)):
+            out = _Dict()  # one of several dicts: a store goes into whichever it is
+            for r in obj.items:
+                item = state.heap.get(r)
+                if isinstance(item, _Dict):
+                    self.either(state, out, item)
+                else:
+                    out.opened, out.extra = True, out.extra + (r,)
+            state.imprecise = True
         else:
             return None
         state.heap[ref] = out
@@ -316,35 +349,41 @@ class _Walker:
         for st in body:
             if not states:
                 break
-            states = self.limit(self.stmt(frame, st, states))
+            states = self.limit(frame, self.stmt(frame, st, states))
         return states
 
-    def limit(self, states: list) -> list:
+    def limit(self, frame: _Frame, states: list) -> list:
         if len(states) < 2:
             return states
+        if frame.joined:  # comparing states costs their size at every statement
+            return [self.join(states)]
         unique: dict = {}
         for s in states:
             unique.setdefault((s.sig(), s.imprecise), s)
         states = list(unique.values())
-        return states if len(states) <= _MAX_STATES else [self.join(states)]
+        if len(states) <= _MAX_STATES:
+            return states
+        frame.joined = True
+        return [self.join(states)]
 
     def join(self, states: list) -> _State:
         """One state for many paths. Which value goes with which is lost, so it is imprecise."""
-        out = _State(imprecise=True)
-        for s in states:
+        out = _State(heap=states[0].heap, imprecise=True)
+        for s in states[1:]:
             for ref, obj in s.heap.items():
                 have = out.heap.get(ref)
+                if have is obj:
+                    continue
                 if have is None:
                     out.heap[ref] = obj
-                elif have is not obj and isinstance(have, _Dict) and isinstance(obj, _Dict):
-                    merged = have.copy()
-                    merged.opened = have.opened or obj.opened
-                    merged.shadow = have.shadow | obj.shadow
-                    merged.extra = have.extra + tuple(r for r in obj.extra if r not in have.extra)
-                    for k, r in obj.fields.items():
-                        old = merged.fields.get(k)
-                        merged.fields[k] = r if old is None or old == r else self.choice(out, (old, r))
-                    out.heap[ref] = merged
+                elif isinstance(obj, _Dict):  # over a leaf, the dict made from it holds it too
+                    if isinstance(have, _Dict):
+                        merged = have.copy()
+                        self.either(out, merged, obj)
+                        obj = merged
+                    out.heap[ref] = obj
+                elif isinstance(obj, _Seq) and isinstance(have, _Seq) and not obj.choice:
+                    out.heap[ref] = _Seq(dict.fromkeys(have.items + obj.items), have.choice)
         for name in {n for s in states for n in s.env}:
             refs = tuple(dict.fromkeys(s.env[name] for s in states if name in s.env))
             out.env[name] = refs[0] if len(refs) == 1 else self.choice(out, refs)
@@ -362,15 +401,18 @@ class _Walker:
         """(state, dict) holding every dict of `step`: a key with several values holds a choice."""
         state = self.join([s for s, _ in step])
         out = _Dict()
-        dicts = [d for _, d in step]
-        for d in dicts:
-            out.opened = out.opened or d.opened
-            out.shadow = out.shadow | d.shadow
-            out.extra = out.extra + tuple(r for r in d.extra if r not in out.extra)
-        for key in dict.fromkeys(k for d in dicts for k in d.fields):
-            refs = tuple(dict.fromkeys(d.fields[key] for d in dicts if key in d.fields))
-            out.fields[key] = refs[0] if len(refs) == 1 else self.choice(state, refs)
+        for _, d in step:
+            self.either(state, out, d)
         return state, out
+
+    def either(self, state: _State, into: _Dict, other: _Dict) -> None:
+        """`into` now stands for itself or `other`: a key with two values holds a choice."""
+        into.opened = into.opened or other.opened
+        into.shadow = into.shadow | other.shadow
+        into.extra = into.extra + tuple(r for r in other.extra if r not in into.extra)
+        for key, ref in other.fields.items():
+            old = into.fields.get(key)
+            into.fields[key] = ref if old is None or old == ref else self.choice(state, (old, ref))
 
     def choice(self, state: _State, refs) -> int:
         flat: list = []
@@ -436,7 +478,7 @@ class _Walker:
                 if not isinstance(st, ast.While):
                     for s in entry:
                         self.store(frame, s, st.target, None, st.iter)
-                states = self.limit(states + self.body(frame, st.body, entry))
+                states = self.limit(frame, states + self.body(frame, st.body, entry))
             return self.body(frame, st.orelse, states)
         if isinstance(st, (ast.With, ast.AsyncWith)):
             for item in st.items:
@@ -449,8 +491,8 @@ class _Walker:
             seen = [s.fork() for s in states]
             live = states
             for inner in st.body:
-                live = self.limit(self.stmt(frame, inner, live)) if live else []
-                seen = self.limit(seen + [s.fork() for s in live])
+                live = self.limit(frame, self.stmt(frame, inner, live)) if live else []
+                seen = self.limit(frame, seen + [s.fork() for s in live])
             out = self.body(frame, st.orelse, live)
             for h in st.handlers:
                 out += self.body(frame, h.body, [s.fork() for s in seen])
@@ -508,13 +550,9 @@ class _Walker:
         box = self.lookup(frame, state, st.target)
         obj = state.heap.get(box) if box is not None else None
         if isinstance(obj, _Dict) and isinstance(st.op, ast.BitOr):
-            d, other = self.as_dict(state, box), state.heap.get(ref)
-            if isinstance(other, _Dict):
-                d.merge(other)
-            else:
-                d.open_with(ref)
+            self.spread(state, self.as_dict(state, box), ref)
             return state
-        old = (obj,) if isinstance(obj, _Leaf) else ()
+        old = _flat(obj) if isinstance(obj, _Leaf) else ()
         leaf = _Leaf(st.value, frame.ctx, parts=old)
         leaf.built = True
         self.store(frame, state, st.target, self.new(state, leaf), st.value)
@@ -598,6 +636,12 @@ class _Walker:
             if other is not None and other.kind == "assign" and other.module != mod.name:
                 return self.module_value(state, other.module, other.qualname, depth + 1)
             return None
+        key = (mod.name, name)
+        if key in self.evaluated:
+            ref, objects = self.evaluated[key]
+            if ref not in state.heap:
+                state.heap.update(objects)
+            return ref
         if len(bound) != 1 or not isinstance(bound[0], (ast.Constant, ast.Dict, ast.List, ast.Call, ast.BinOp)):
             return None
         ctx = _Ctx(Symbol(mod.name, "<module>", "class", mod.pf.tree), {})
@@ -611,6 +655,19 @@ class _Walker:
             d = self.as_dict(state, ref)
             if d is not None:
                 d.open_with(None)
+        objects: dict = {}
+        stack = [ref]
+        while stack:
+            r = stack.pop()
+            obj = state.heap.get(r)
+            if r in objects or obj is None:
+                continue
+            objects[r] = obj
+            if isinstance(obj, _Dict):
+                stack += [*obj.fields.values(), *obj.extra]
+            elif isinstance(obj, _Seq):
+                stack += obj.items
+        self.evaluated[key] = (ref, objects)
         return ref
 
     def eval(self, frame: _Frame, expr, state: _State) -> list:
@@ -639,11 +696,7 @@ class _Walker:
                         d2 = d.copy()
                         key = None if k is None else self.constant(frame, s2, k)
                         if k is None:
-                            other = s2.heap.get(ref)
-                            if isinstance(other, _Dict):
-                                d2.merge(other)
-                            else:
-                                d2.open_with(ref)
+                            self.spread(s2, d2, ref)
                         elif key is None:
                             d2.open_with(ref)
                         else:
@@ -682,10 +735,7 @@ class _Walker:
                     a, b = s2.heap.get(left), s2.heap.get(right)
                     if isinstance(a, _Dict) or isinstance(b, _Dict):
                         d = a.copy() if isinstance(a, _Dict) else _Dict(opened=True, extra=(left,))
-                        if isinstance(b, _Dict):
-                            d.merge(b)
-                        else:
-                            d.open_with(right)
+                        self.spread(s2, d, right)
                         out.append((s2, self.new(s2, d)))
                     else:
                         out.append((s2, self.leaf(s2, frame, expr)))
@@ -712,6 +762,11 @@ class _Walker:
             return out
         if isinstance(expr, ast.Call):
             return self.call(frame, expr, state)
+        if isinstance(expr, ast.Attribute):
+            sym = self.resolve(frame, ast.Call(func=expr, args=[], keywords=[]))
+            prop = sym is not None and sym.kind == "method" and any(
+                _dotted(d) == "property" for d in sym.node.decorator_list)
+            return [(state, self.leaf(state, frame, expr, prop))]  # a property is a call that is not followed
         return [(state, self.leaf(state, frame, expr))]
 
     # -- calls ------------------------------------------------------------
@@ -738,10 +793,8 @@ class _Walker:
             for key, ref in args:
                 if key not in (None, "*", "**"):
                     d.set(key, ref)
-                elif isinstance(state.heap.get(ref), _Dict):
-                    d.merge(state.heap[ref])
                 else:
-                    d.open_with(ref)
+                    self.spread(state, d, ref)
             return [(state, self.new(state, d))]
         if isinstance(func, ast.Attribute):
             done = self.method(frame, call, state)
@@ -763,8 +816,9 @@ class _Walker:
                     d = self.as_dict(state, ref)
                     for other in others or [None]:
                         d.open_with(other)  # it may have written any other argument under any key
-        sdk = isinstance(func, ast.Attribute) and self.is_sdk(frame.ctx.sym, func.value)
-        return [(state, self.leaf(state, frame, call, name not in _DATA_CALLS and not sdk))]
+        unread = name not in _DATA_CALLS and not (
+            isinstance(func, ast.Attribute) and self.is_sdk(frame.ctx.sym, func.value))
+        return [(state, self.leaf(state, frame, call, unread))]
 
     def is_sdk(self, sym: Symbol, expr, depth: int = 0) -> bool:
         """A boto3 client or resource, or something one built (`Table(...)`): what it returns is AWS's
@@ -810,10 +864,8 @@ class _Walker:
             for k, ref in args:
                 if k not in (None, "*", "**"):
                     d.set(k, ref)
-                elif isinstance(state.heap.get(ref), _Dict):
-                    d.merge(state.heap[ref])
                 else:
-                    d.open_with(ref)
+                    self.spread(state, d, ref)
         elif func.attr == "__setitem__" and len(args) == 2:
             if key is None:
                 d.open_with(args[1][1])
@@ -847,7 +899,10 @@ class _Walker:
     def resolve(self, frame: _Frame, call: ast.Call) -> Optional[Symbol]:
         sym = resolve_call(self.project, frame.ctx.sym, call)
         if sym is None and isinstance(call.func, ast.Attribute):
-            solver = _Solver(self.project, frame.ctx.sym, {}, lambda s: None, None, frozenset())
+            solver = self.solvers.get(id(frame.ctx.sym.node))  # building one walks the function
+            if solver is None:
+                solver = self.solvers[id(frame.ctx.sym.node)] = _Solver(
+                    self.project, frame.ctx.sym, {}, lambda s: None, None, frozenset())
             found = solver._instance_methods(call.func)
             sym = found[0] if len(found) == 1 else None
         return sym
@@ -889,7 +944,8 @@ class _Walker:
             me, params = params[0], params[1:]
             if is_plain_method(sym) and isinstance(func, ast.Attribute):
                 if _resolve_class(self.project, frame.ctx.sym.module, func.value) is None:
-                    held = frame.ctx.taint(func.value)
+                    # the attribute's own taint covers `self.m()`, where `self` is not read by itself
+                    held = frame.ctx.taint(func.value) | frame.ctx.taint(func)
                 elif positional:  # Class.method(obj, ...)
                     held, positional = self.taint_of(state, positional[0]), positional[1:]
         bound: dict = {}
@@ -1060,6 +1116,8 @@ class _Walker:
         """A returned value the reader could not read: listed, and REVIEW when event data went into it."""
         from checks.py.rules_taint import _rel
         node, ctx = leaf.node, leaf.ctx
+        if node is None:
+            return
         self.unchecked.add((_rel(self.project, ctx.sym.module), node.lineno))
         if self.dispatches(leaf):
             return
@@ -1078,6 +1136,9 @@ class _Walker:
         node, ctx = leaf.node, leaf.ctx
         if not isinstance(node, ast.Call) or any(isinstance(n, ast.Subscript) for n in ast.walk(node.func)):
             return False
+        carried = [a for a in [*node.args, *(k.value for k in node.keywords)] if ctx.taint(a)]
+        if not carried or not all(isinstance(a, ast.Name) and a.id in self.entry_params for a in carried):
+            return False
         root = _root(node.func)
         if root is None or resolve_call(self.project, ctx.sym, node) is not None:
             return False
@@ -1087,8 +1148,7 @@ class _Walker:
             return False
         if self.project.qualify(ctx.sym.module, root) == root and self.project.resolve(ctx.sym.module, root) is None:
             return False
-        carried = [a for a in [*node.args, *(k.value for k in node.keywords)] if ctx.taint(a)]
-        return bool(carried) and all(isinstance(a, ast.Name) and a.id in self.entry_params for a in carried)
+        return True
 
     def alternatives(self, state: _State, ref: int) -> list:
         """[(object, one of several)]"""
