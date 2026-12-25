@@ -460,7 +460,8 @@ def _lambda_record(project: PyProject, recs: dict, hits: list) -> None:
             recs[key] = _LamRec(h, tainted, unknown)
         else:
             prev.unknown = prev.unknown or unknown
-            if tainted and not prev.tainted:
+            sharper = prev.hit.spec.review_only and not h.spec.review_only
+            if tainted and (not prev.tainted or sharper):
                 prev.hit, prev.tainted = h, True
 
 
@@ -502,6 +503,8 @@ def _lambda_finding(key: tuple, rec: _LamRec) -> Optional[Finding]:
         note = ("Use parameterized queries (cursor.execute(sql, params)) -- never f-strings, % or + "
                 "to splice values into SQL.")
         built = A.built_string(first)
+        if t and rec.hit.spec.review_only:
+            return mk("medium", "Event data may reach an SQL statement", note, "REVIEW")
         if t:
             return mk("high", "SQL built with string formatting from event data" if built
                       else "Event data reaches an SQL statement", note)

@@ -28,10 +28,12 @@ Design rules:
 from __future__ import annotations
 
 import ast
+import dataclasses
 from dataclasses import dataclass, field
 from typing import Callable, NamedTuple, Optional
 
 from checks.py import taint_tables as T
+from checks.py.aws_clients import service_of
 from checks.py.callgraph import (
     _self_names, call_name, class_bases, enclosing_class, find_method, resolve_call,
 )
@@ -1480,6 +1482,29 @@ class _Solver:
                         take(kn.value, t)
         return out
 
+    def _statement(self, node, spec) -> tuple:
+        """(expr, taint) pairs of a boto3 statement argument, and whether they are exactly the
+        statement text. A `**kwargs` or a list that cannot be read may also hold bound
+        parameters: the whole value is watched, and the hit stays REVIEW."""
+        name, _, key = spec.args[0].partition("[].")
+        out: list = []
+        exact = True
+        for k in node.keywords:
+            if k.arg not in (name, None):
+                continue
+            exprs = [k.value]
+            if k.arg is None:
+                exact = False
+            elif key:
+                items = k.value.elts if isinstance(k.value, (ast.List, ast.Tuple)) else []
+                if items and all(isinstance(i, ast.Dict) and all(isinstance(x, ast.Constant) for x in i.keys)
+                                 for i in items):
+                    exprs = [v for i in items for x, v in zip(i.keys, i.values) if x.value == key]
+                else:
+                    exact = False
+            out += [(e, self.ev(e)) for e in exprs]
+        return out, exact
+
     def _ctx_into(self, expr, add) -> None:
         """Per-variable taint of a render context expression."""
         if isinstance(expr, ast.Dict):
@@ -1571,7 +1596,12 @@ class _Solver:
         matcher = T.match_sinks_exact if exact else T.match_sinks
         for spec in (matcher(q, node, self.module_imports) if exact
                      else matcher(q, node, self.module_imports, self.mongo_colls, self.asyncpg_recvs)):
-            trig = self._triggers(node, spec, pos, kws, recv)
+            if spec.service:
+                trig, exact_statement = self._statement(node, spec)
+                if exact_statement and service_of(self.project, self.sym, node.func.value) == spec.service:
+                    spec = dataclasses.replace(spec, review_only=False)
+            else:
+                trig = self._triggers(node, spec, pos, kws, recv)
             raw = frozenset().union(*[t for _, t in trig]) if trig else NO_TAINT
             eff = effective_labels(raw, spec.kind)
             if raw and not eff:

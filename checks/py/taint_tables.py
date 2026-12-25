@@ -39,6 +39,7 @@ class SinkSpec:
     lambda_rule: Optional[str] = None
     review_only: bool = False
     lambda_only: bool = False
+    service: str = ""  # boto3 service: REVIEW unless the solver proves the receiver is that client
 
 
 ARG_INJECTION_PROGRAMS = frozenset({"git", "tar", "find", "zip", "rsync", "ssh", "scp", "curl", "wget"})
@@ -50,8 +51,8 @@ _SHELL_PROGRAMS = frozenset({
 })
 
 
-def _S(rule, kind, args, lam=None, review=False, lam_only=False) -> SinkSpec:
-    return SinkSpec(rule, kind, tuple(args), lam, review, lam_only)
+def _S(rule, kind, args, lam=None, review=False, lam_only=False, service="") -> SinkSpec:
+    return SinkSpec(rule, kind, tuple(args), lam, review, lam_only, service)
 
 
 # --- call-shape helpers -------------------------------------------------------
@@ -241,6 +242,25 @@ _row("*.execute_sql *.execute_query", _S("SQLI-001", "sql", (0, "sql", "query"),
 _row("*.fetch_all *.fetch_one *.fetch_val", _S("SQLI-001", "sql", (0, "query"), "LMB-004"))  # databases
 _row("sqlalchemy.text sqlalchemy.sql.text", _S("SQLI-001", "sql", (0, "text"), "LMB-004"))
 _row("*.extra", _S("SQLI-001", "sql", ("where", "select", "tables"), "LMB-004"))
+
+
+def _c_statement(spec, q, call, imports):
+    """boto3 statement APIs: the keyword names the statement, so bound parameters are never watched."""
+    name = spec.args[0].partition("[")[0]
+    return spec if any(k.arg in (name, None) for k in call.keywords) else None
+
+
+# (method, keyword that holds the statement, service). `X[].Statement`: a list of dicts.
+for _method, _keyword, _service in (
+        ("execute_statement", "Statement", "dynamodb"),
+        ("batch_execute_statement", "Statements[].Statement", "dynamodb"),
+        ("execute_transaction", "TransactStatements[].Statement", "dynamodb"),
+        ("execute_statement", "sql", "rds-data"),
+        ("batch_execute_statement", "sql", "rds-data"),
+        ("execute_statement", "Sql", "redshift-data"),
+        ("batch_execute_statement", "Sqls", "redshift-data"),
+        ("start_query_execution", "QueryString", "athena")):
+    _row(f"*.{_method}", _S("SQLI-001", "sql", (_keyword,), "LMB-004", review=True, service=_service), _c_statement)
 _row("*.order_by", _S("SORT-001", "sql_order", ("*",)))
 _row("*.extra", _S("SORT-001", "sql_order", ("order_by",)))
 
