@@ -28,6 +28,8 @@ MAX_BYTES = 2 * 1024 * 1024
 MAX_LINE = 200_000          # a longer line is not read
 MAX_CFG_LINE = 10_000       # configparser's option regex is quadratic in a run of spaces
 MAX_ARG = 512
+MAX_PATH_CHARS = 1024       # of a path that a scanned file names; resolving one is quadratic in its parts
+MAX_PATH_PARTS = 100
 MAX_ITEMS = 100_000         # requirements read out of one setup.py, where one list can be referenced many times
 MAX_CHARS = 4 * MAX_BYTES   # and their total length
 MAX_DEPTH = 25              # names looked through to decide that a setup.py name is a literal
@@ -134,6 +136,11 @@ _DEV_SEGMENTS = {"dev", "test", "docs", "lint"}
 
 def _is_dev(name: str) -> bool:
     return any(s in _DEV_SEGMENTS for s in re.split(r"[^a-z0-9]+", name.lower()))
+
+
+def _long_path(value: str) -> bool:
+    """Checked before the value is split or joined."""
+    return len(value) > MAX_PATH_CHARS or value.count("/") + value.count("\\") >= MAX_PATH_PARTS
 
 
 def _url_fields(text: str) -> tuple[dict, str]:
@@ -410,6 +417,9 @@ class _Scan:
         if "://" in value:
             self.unread(f.rel, number, "includes a remote file, which is not fetched")
             return
+        if _long_path(value):
+            self.unread(f.rel, number, "includes a path too long to read")
+            return
         key = (f.path.parent, value)
         target = self.included.get(key)
         if target is None:
@@ -440,6 +450,9 @@ class _Scan:
 
     def local(self, f: _File, number: int, value: str) -> None:
         """A local path needs nothing more only when it is a project this scan reads on its own."""
+        if _long_path(value):
+            self.unread(f.rel, number, "a local path too long to read")
+            return
         value = _EXTRAS.sub("", value.strip()).strip()
         for base in (f.path.parent, self.root):             # pip resolves against its working directory
             path = self.lexical(base, value) if value else None
@@ -1132,7 +1145,15 @@ def _poetry_dependency(doc: _Doc, name: str, value, group: str) -> None:
         doc.add(name, spec, group, marker=marker)
 
 
+def _not_read(doc: _Doc, table: dict, key: str, what: str) -> None:
+    """One Unread for a table of dependencies that is not modelled."""
+    if table.get(key):
+        doc.unread(f"{what} is not read", key)
+
+
 def _poetry(doc: _Doc, poetry: dict) -> None:
+    for key in ("requires-plugins", "build-constraints"):
+        _not_read(doc, poetry, key, f"tool.poetry.{key}")
     sections = [(poetry.get("dependencies"), "main"), (poetry.get("dev-dependencies"), "dev")]
     for group, body in doc.table(poetry.get("group"), "tool.poetry.group").items():
         role = "dev" if _is_dev(group) else "main" if group == "main" else "optional"
@@ -1162,9 +1183,11 @@ def _pdm(doc: _Doc, pdm: dict) -> None:
     resolution = doc.table(pdm.get("resolution"), "tool.pdm.resolution")
     if resolution.get("overrides"):
         doc.unread("tool.pdm.resolution.overrides changes versions and is not read", "overrides")
+    _not_read(doc, pdm, "overrides", "tool.pdm.overrides")
 
 
 def _hatch(doc: _Doc, hatch: dict) -> None:
+    _not_read(doc, doc.table(hatch.get("env"), "tool.hatch.env"), "requires", "tool.hatch.env.requires")
     for env in doc.table(hatch.get("envs"), "tool.hatch.envs").values():
         env = doc.table(env, "a Hatch environment")
         for key in ("dependencies", "extra-dependencies"):
@@ -1189,6 +1212,7 @@ def _keys(value, depth: int = 0):
 
 
 def _uv(doc: _Doc, uv: dict) -> None:
+    _not_read(doc, uv, "extra-build-dependencies", "tool.uv.extra-build-dependencies")
     for key, group in (("dev-dependencies", "dev"), ("override-dependencies", "main"),
                        ("constraint-dependencies", "constraint"), ("build-constraint-dependencies", "constraint")):
         doc.requirements(uv.get(key), f"tool.uv.{key}", group)
@@ -1462,6 +1486,24 @@ def _read_pdm_lock(text: str, rel: str, inv: Inventory):
                       hashes=bool(package.get("files") or files.get(f"{name} {version}")))
 
 
+# -- dependency files in formats that are not read -----------------------------------------------------------------
+_PYLOCK = re.compile(r"pylock(?:\.[^.]+)?\.toml")
+_CONDA = ("environment.yml", "environment.yaml")
+_NOT_A_FORMAT = "not a format this check reads"
+
+
+def _read_pylock(text: str, rel: str, inv: Inventory) -> None:
+    inv.unread.append(Unread(rel, 1, _NOT_A_FORMAT))
+
+
+def _read_conda(text: str, rel: str, inv: Inventory) -> None:
+    """Only one that lists dependencies: other tools use the same file name."""
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.startswith("dependencies:"):
+            inv.unread.append(Unread(rel, number, _NOT_A_FORMAT))
+            return
+
+
 # -- dispatch ------------------------------------------------------------------------------------------------------
 # lower-case file name -> (what the file counts as: "manifest", "lockfile", "runtime", or "" when the reader decides;
 # reader(text, rel, inventory), which may return (line, local path) pairs to check)
@@ -1491,6 +1533,10 @@ def _reader_for(rel: str):
     name = rel.rpartition("/")[2].lower()
     if name in READERS:
         return READERS[name]
+    if _PYLOCK.fullmatch(name):
+        return "", _read_pylock
+    if name in _CONDA:
+        return "", _read_conda
     return ("runtime", _read_dockerfile) if _is_dockerfile(name) else None
 
 

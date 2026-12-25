@@ -17,10 +17,11 @@ except ImportError:         # Python 3.10
 MAX_DEPTH = 64              # nested arrays and inline tables
 MAX_DOTS = 100              # on one line outside strings and comments; a key, and so a table path, is on one line
 
-# Strings and comments, so that what is inside them is not counted. A closing quote is optional, so a match never
-# fails part way and is never scanned twice.
-_SHAPE = re.compile(r'''"""(?:[^"\\]+|\\[\s\S]|"(?!""))*(?:""")?|\'\'\'(?:[^']+|'(?!''))*(?:\'\'\')?'''
-                    r'''|"(?:[^"\\\n]+|\\.)*"?|'[^'\n]*'?|\#[^\n]*|[.\n\[\]{}]''')
+# Strings and comments, so that what is inside them is not counted. A multi-line string may end in three to five
+# quotes. A closing quote is optional, so a match never fails part way and is never scanned twice; each string
+# captures its own, and a string without it stops the check, which could not tell what follows.
+_SHAPE = re.compile(r'''"""(?:[^"\\]+|\\[\s\S]|"(?!""))*("{3,5})?|\'\'\'(?:[^']+|'(?!''))*('{3,5})?'''
+                    r'''|"(?:[^"\\\n]+|\\.)*(")?|'[^'\n]*(')?|\#[^\n]*|[.\n\[\]{}]''')
 
 
 class TomlError(ValueError):
@@ -47,7 +48,9 @@ def _check_shape(src: str) -> None:
                 raise TomlError("nested too deeply", line)
         elif token in "]}":
             depth -= 1
-        elif "\n" in token:
+        elif token[0] in "\"'":
+            if m.lastindex is None:
+                raise TomlError("an unterminated string", line)
             line += token.count("\n")
 
 

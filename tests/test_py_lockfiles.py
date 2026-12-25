@@ -3,6 +3,7 @@
 Committed fixtures hold safe, current pins; anything unpinned or vulnerable is written into tmp_path.
 """
 import ast
+import random
 import sys
 import time
 from pathlib import Path
@@ -336,3 +337,195 @@ def test_stdlib_only():
                      else [node.module] if isinstance(node, ast.ImportFrom) else [])
             for name in names:
                 assert name.partition(".")[0] in sys.stdlib_module_names | {"checks", "core", "tomllib"}, name
+
+
+# -- the shape check -----------------------------------------------------------------------------------------------
+_LONG_KEY = "a." * 200 + "a = 1\n"
+_DEEP = "b = " + "[" * 80 + "]" * 80 + "\n"
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("first", [
+    'x = [""""a"""", "\'\'\'"]\n',
+    'x = ["""a""""", "\'\'\'"]\n',
+    "x = [''''a'''', '\"\"\"']\n",
+    "x = ['''a''''', '\"\"\"']\n",
+    'x = """a""""  # \'\'\'\ny = """b""""\nz = "\'\'\'"\n',
+])
+@pytest.mark.parametrize("rest", [_LONG_KEY, _DEEP], ids=["dots", "depth"])
+def test_extra_closing_quotes_do_not_switch_the_caps_off(first, rest, fallback, monkeypatch):
+    if fallback:
+        monkeypatch.setattr(toml_min, "_tomllib", None)
+    toml_min.load(first)                                            # valid on its own
+    with pytest.raises(toml_min.TomlError, match="too many parts|too deeply"):
+        toml_min.load(first + rest)
+
+
+def scan_strings(src):
+    """Where strings and comments start and end, one character at a time; None for a string with no end."""
+    spans, i, size = [], 0, len(src)
+    while i < size:
+        start, char = i, src[i]
+        if char == "#":
+            while i < size and src[i] != "\n":
+                i += 1
+        elif char in "\"'":
+            multi = src[i:i + 3] == char * 3
+            i += 3 if multi else 1
+            while True:
+                if i >= size or (src[i] == "\n" and not multi):
+                    return None
+                if src[i] == "\\" and char == '"':
+                    if src[i + 1:i + 2] in ("", "\n") and not multi:
+                        return None
+                    i += 2
+                elif multi and src[i:i + 3] == char * 3:
+                    run = 3
+                    while run < 5 and src[i + run:i + run + 1] == char:
+                        run += 1
+                    i += run
+                    break
+                elif not multi and src[i] == char:
+                    i += 1
+                    break
+                else:
+                    i += 1
+        else:
+            i += 1
+            continue
+        spans.append((start, i))
+    return spans
+
+
+def test_shape_check_agrees_with_a_character_scanner():
+    atoms = ['"', "'", '"', "'", '"""', "'''", '""""', "'''''", "\\", "#", "\n", "a", " ", "=", ",", ".", "[", "]"]
+    rng = random.Random(1)
+    ended = unended = 0
+    for _ in range(60_000):
+        src = "".join(rng.choices(atoms, k=rng.randint(1, 16)))
+        want = scan_strings(src)
+        if want is None:
+            unended += 1
+            with pytest.raises(toml_min.TomlError):
+                toml_min._check_shape(src)
+        else:
+            ended += 1
+            toml_min._check_shape(src)
+            assert [m.span() for m in toml_min._SHAPE.finditer(src) if m[0][0] in "\"'#"] == want, repr(src)
+    assert ended > 10_000 and unended > 10_000
+
+
+@pytest.mark.parametrize("text", ['a = "open\n', "a = 'open", 'a = """open""', "a = '''open''", 'a = """x\\',
+                                  'a = "x\\\ny"\n'])
+def test_an_unterminated_string_stops_the_shape_check(text):
+    with pytest.raises(toml_min.TomlError):
+        toml_min._check_shape(text)
+
+
+# -- local paths ---------------------------------------------------------------------------------------------------
+_DEEP_PATH = "a/" * 30_000 + "a"
+
+
+@pytest.mark.parametrize("name, text", [
+    ("Pipfile", f"[packages]\na = {{path = '{_DEEP_PATH}'}}\n"),
+    ("pyproject.toml", f"[tool.pdm.dev-dependencies]\nx = ['-e ./{_DEEP_PATH}']\n"),
+    ("requirements.txt", f"-e ./{_DEEP_PATH}\n"),
+    ("requirements.txt", f"./{_DEEP_PATH}\n"),
+    ("requirements.txt", f"-r {_DEEP_PATH}\n"),
+    ("requirements.txt", f"-c {_DEEP_PATH}\n"),
+], ids=["pipfile", "pdm", "editable", "bare", "include", "constraint"])
+def test_a_path_with_very_many_parts_is_unread_at_once(tmp_path, name, text):
+    start = time.perf_counter()
+    i = inv(tmp_path, {name: text})
+    assert time.perf_counter() - start < 5
+    assert [u.file for u in i.unread] == [name], i.unread
+
+
+@pytest.mark.parametrize("value", ["a/" * 100 + "a", "a\\" * 100 + "a", "a" * 1025],
+                         ids=["slashes", "backslashes", "long"])
+def test_a_path_over_the_cap_is_not_looked_at(tmp_path, monkeypatch, value):
+    seen = []
+    monkeypatch.setattr(manifests._Scan, "lexical", lambda self, base, v: seen.append(v))
+    i = inv(tmp_path, {"requirements.txt": f"-e {value}\n-r {value}\n"})
+    assert not seen and [u.line for u in i.unread] == [1, 2], i.unread
+
+
+def test_a_path_at_the_cap_is_still_followed(tmp_path):
+    deep = "d/" * 99
+    i = inv(tmp_path, {"requirements.txt": f"-r {deep}r\n", f"{deep}r": "django==5.2.9\n"})
+    assert [r.name for r in i.requirements] == ["django"] and not i.unread, i.unread
+
+
+# -- tables and files that are not read ----------------------------------------------------------------------------
+@pytest.mark.parametrize("text", [
+    '[tool.hatch.env]\nrequires = ["hatch-pip-compile==1.0"]\n',
+    '[tool.poetry.requires-plugins]\npoetry-plugin-export = ">=1.8"\n',
+    '[tool.poetry.build-constraints]\ndemo = { setuptools = "<75" }\n',
+    '[tool.uv.extra-build-dependencies]\nfoo = ["cython==3"]\n',
+    '[tool.pdm.overrides]\ndemo = "1.0"\n',
+])
+def test_tool_tables_that_are_not_read(tmp_path, text):
+    i = inv(tmp_path, {"pyproject.toml": text})
+    assert [(u.file, u.line > 0) for u in i.unread] == [("pyproject.toml", True)] and not i.requirements, i
+
+
+def test_empty_tool_tables_are_quiet(tmp_path):
+    i = inv(tmp_path, {"pyproject.toml": (
+        "[tool.hatch.env]\nrequires = []\n[tool.poetry.requires-plugins]\n[tool.poetry.build-constraints]\n"
+        "[tool.uv.extra-build-dependencies]\n[tool.pdm.overrides]\n")})
+    assert not i.unread, i.unread
+
+
+@pytest.mark.parametrize("name", ["pylock.toml", "pylock.dev.toml", "environment.yml", "environment.yaml",
+                                  "sub/Environment.yml"])
+def test_dependency_files_in_a_format_that_is_not_read(tmp_path, name):
+    i = inv(tmp_path, {name: "name: x\ndependencies:\n  - django=1.0\n"})
+    assert [(u.file, u.why) for u in i.unread] == [(name, "not a format this check reads")], i.unread
+    assert not i.manifests and not i.lockfiles
+
+
+@pytest.mark.parametrize("name, text", [
+    ("environment.yml", "name: x\nservices:\n  dependencies:\n    - a\n# dependencies:\n"),
+    ("pylock.a.b.toml", "a = 1\n"), ("mypylock.toml", "a = 1\n"), ("venv/pylock.toml", "a = 1\n"),
+    ("node_modules/environment.yml", "dependencies:\n"),
+])
+def test_other_files_are_not_reported(tmp_path, name, text):
+    assert not inv(tmp_path, {name: text}).unread
+
+
+@pytest.mark.parametrize("name", ["pylock.toml", "environment.yml"])
+def test_an_unread_format_over_the_size_cap_is_one_unread(tmp_path, name):
+    i = inv(tmp_path, {name: "dependencies:\n" + "#" * manifests.MAX_BYTES})
+    assert [(u.file, u.why) for u in i.unread] == [(name, "larger than 2 MB")]
+
+
+# -- evidence read from the locks ----------------------------------------------------------------------------------
+def test_poetry_1_lock(tmp_path):
+    i = inv(tmp_path, {"poetry.lock": (
+        '[[package]]\nname = "django"\nversion = "5.2.9"\ncategory = "main"\noptional = false\n'
+        '[[package]]\nname = "pytest"\nversion = "9.0.1"\ncategory = "dev"\noptional = false\n'
+        '[metadata]\nlock-version = "1.1"\n[metadata.files]\n'
+        'django = [{ file = "django.whl", hash = "sha256:aa" }]\npytest = []\n')})
+    assert [(x.name, x.version, x.group, x.hashes) for x in i.locked] == [
+        ("django", "5.2.9", "main", True), ("pytest", "9.0.1", "dev", False)]
+    assert not i.unread, i.unread
+
+
+def test_pdm_metadata_files_hashes(tmp_path):
+    i = inv(tmp_path, {"pdm.lock": (
+        '[[package]]\nname = "a"\nversion = "1.0"\n[[package]]\nname = "b"\nversion = "1.0"\n'
+        '[metadata]\nlock_version = "3.0"\n[metadata.files]\n"a 1.0" = [{ file = "a.whl", hash = "sha256:aa" }]\n')})
+    assert [(x.name, x.hashes) for x in i.locked] == [("a", True), ("b", False)] and not i.unread
+
+
+def test_uv_sdist_hashes(tmp_path):
+    i = inv(tmp_path, {"uv.lock": (
+        'version = 1\n[[package]]\nname = "a"\nversion = "1"\n'
+        'sdist = { url = "https://example.com/a.tar.gz", hash = "sha256:aa" }\n')})
+    assert [x.hashes for x in i.locked] == [True]
+
+
+def test_rev_is_the_git_ref(tmp_path):
+    i = inv(tmp_path, {"pyproject.toml": (
+        f'[tool.poetry.dependencies]\ndemo = {{ git = "https://example.com/x.git", rev = "{COMMIT}" }}\n')})
+    assert [(r.vcs, r.ref) for r in i.requirements] == [("git", COMMIT)]
