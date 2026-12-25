@@ -341,11 +341,29 @@ XML-001, with the severity and certainty a request would get) and to the
   client is clean.
 
 The response is read from dict literals, `dict(...)`, stores, `update`,
-unpacking, and project helpers and methods whose value is returned or that are
-handed the dict. A reply that cannot be followed (a library response object, a
+unpacking, and project helper functions whose value is returned or that are
+handed the dict; methods are followed only in part (see the missed replies
+below). A reply that cannot be followed (a library response object, a
 call that does not resolve, a handler under an unknown decorator) is listed in
 one scan note, and is REVIEW when event data went into the call. A library given
 the whole event (`app.resolve(event, context)`) is listed only.
+
+**Missed replies.** These give no finding and no note. **Check such handlers by
+hand for XSS and open redirects.**
+
+- **Class-based handlers**: one method stores event data on `self`
+  (`self.v = event[...]`, `self.event = event`) and another builds the HTML body
+  or `Location` header from it. Some call forms are reported; `A().handle(event)`
+  is not.
+- **Reply builders**: `__init__` or a class attribute sets the response dict, a
+  later method fills in `body` or `Location`, and the dict is returned.
+- Headers taken as `h = r.get('headers') or {}` and then changed.
+- A reply returned as `Resp(v).__dict__`.
+- A base class whose `run` returns the result of a method that the subclass
+  overrides to build the HTML reply.
+- A reply built by a dict comprehension, or round-tripped through
+  `json.loads(json.dumps(..))`.
+- A handler bound as `handler = A().handle`, which is not seen as a handler.
 
 For Lambda some sinks are weaker than for a web route:
 
@@ -374,12 +392,7 @@ in the file, and LMB-019 is high when an admin-level role meets a
 high-severity code finding or a public trigger.
 
 Not followed: attributes on arbitrary objects beyond `self`, code in Lambda
-layers outside the repo, values round-tripped through S3/DynamoDB. These are
-missed with no note, so read such handlers by hand:
-
-- a reply built by a dict comprehension;
-- a reply round-tripped through `json.loads(json.dumps(..))`;
-- a handler bound as `handler = A().handle`, which is not seen as a handler.
+layers outside the repo, values round-tripped through S3/DynamoDB.
 
 The Terraform side of the same function (runtime, env vars, function URL auth,
 invoke permissions) is checked by `infra/terraform` (TF-LMB-xxx).
