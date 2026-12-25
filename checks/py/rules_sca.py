@@ -32,9 +32,12 @@ _ALIASES = {"psycopg2-binary": "psycopg2"}                 # the same code under
 _DEV_GROUPS = {"dev", "build"}
 _TEST_DIRS = {"tests", "test", "examples", "fixtures"}
 _MAX_REASONS = 5
-# A scanned file can repeat one name any number of times, so what one read is compared with is bounded. Past either
+# A scanned file can repeat one name any number of times, so what one read is compared with is bounded. Past any
 # bound a range is checked at its lowest version, which only adds checks.
-_MAX_CONSTRAINTS = 50                                      # distinct constraints of a name that may narrow a range
+_MAX_CONSTRAINT_CLAUSES = 64                               # clauses of one name's constraints that may narrow ranges
+_MAX_WALK = 200_000                                        # -r and -c links followed, over the whole scan
+_PIP_IGNORES = {"poetry.lock", "uv.lock", "pdm.lock"}
+_NOT_REQUIREMENTS = {"pyproject.toml", "setup.py", "setup.cfg", "pipfile"}
 _MAX_COVER = 200                                           # distinct locked versions of a name that may cover one
 
 _R_LOWEST = "checked at the lowest version the range allows"
@@ -181,6 +184,9 @@ class _Analysis:
         self.unbounded: set = set()              # names with rows and a read with no lower bound
         self.lowest: set = set()                 # (file, name) checked only at the lowest version
         self.compared: set = set()               # names whose version was compared with their rows
+        self.lock_only: set = set()              # (file, name) of requirements ranges left to a lock pip ignores
+        self.pip_ignored: set = set()            # (directory, name) pinned by such a lock
+        self.walk = _MAX_WALK
         self.names = {e.name for e in (*self.inv.requirements, *self.inv.locked) if e.name}
         self.memo: dict = {}
 
@@ -230,6 +236,9 @@ class _Analysis:
         lock_dirs = {posixpath.dirname(f) for f in self.inv.lockfiles}
         covering: dict = {}                      # (directory, name) -> locked versions
         for entry in self.inv.locked:
+            if entry.unpublished and not entry.vcs:
+                self.cannot_check(entry)
+                continue                             # not a published release, so it covers no range either
             if entry.vcs or not entry.version:
                 version = parse_version(entry.version) if entry.version else None
                 if version is None or not self.matching(entry.name, version):
@@ -239,35 +248,45 @@ class _Analysis:
                 continue                             # a git, URL or path entry never covers a range
             version = parse_version(entry.version)
             covering.setdefault((posixpath.dirname(entry.file), entry.name), set()).add(version)
+            if posixpath.basename(entry.file).lower() in _PIP_IGNORES:
+                self.pip_ignored.add((posixpath.dirname(entry.file), entry.name))
             self.check(entry, version, [], entry.version)
         self.requirements(lock_dirs, covering)
 
     def requirements(self, lock_dirs: set, covering: dict) -> None:
         reqs = [r for r in self.inv.requirements if r.name]
-        constraints: dict = {}                   # name -> {(file, spec, marker): requirement}
+        constraints: dict = {}                   # name -> {(file, spec, marker, build only): requirement}
         requiring: set = set()                   # names that something other than a constraint requires
         unmarked: set = set()                    # of those, without an environment marker
-        bounded = set()
+        bounded: set = set()                     # (file, name) with a version or lower bound, constraints aside
+        bounded_main: set = set()                # (file, name, marker) of those in the main group
         for r in reqs:
             if r.url or r.vcs:
                 continue
             if r.group == "constraint":
-                constraints.setdefault(r.name, {}).setdefault((r.file, r.spec, r.marker), r)
+                constraints.setdefault(r.name, {}).setdefault((r.file, r.spec, r.marker, r.build_only), r)
             else:
                 requiring.add(r.name)
                 if not r.marker:
                     unmarked.add(r.name)
             clauses, pin = _clauses(r.spec)
-            if pin is not None or (clauses and lowest_allowed(clauses)[0] is not None):
+            # a constraint requires nothing, so it never stands in for a requirement of its name
+            if r.group != "constraint" and (pin is not None or (clauses and lowest_allowed(clauses)[0] is not None)):
                 bounded.add((r.file, r.name))
+                if r.group == "main":
+                    bounded_main.add((r.file, r.name, r.marker))
+        narrowing = {name: self.narrowers(got.values()) for name, got in constraints.items()}
         locked = {e.name for e in self.inv.locked}
         reach: dict = {}
         for r in reqs:
             if r.url or r.vcs:
                 self.cannot_check(r)
                 continue
-            # a [tool.poetry] table of settings for a dependency that [project] declares has no version of its own
-            if not r.spec and posixpath.basename(r.file).lower() == "pyproject.toml" and (r.file, r.name) in bounded:
+            # One pyproject.toml can name a dependency twice. A Poetry table of settings has no version of its own, and
+            # an unversioned entry adds nothing to a main one with a version; any other is counted on its own.
+            if not r.spec and posixpath.basename(r.file).lower() == "pyproject.toml" and (
+                    (r.file, r.name) in bounded if r.settings
+                    else {(r.file, r.name, ""), (r.file, r.name, r.marker)} & bounded_main):
                 continue
             clauses, pin = _clauses(r.spec)
             reasons = [_R_MARKER] if r.marker else []
@@ -282,18 +301,37 @@ class _Analysis:
                 self.check(r, pin, reasons)
             elif r.group == "constraint" and r.name in requiring:
                 continue                          # it narrows the requirement, which is checked below
-            elif not self.covered(r, clauses, lock_dirs, covering):
-                self.range(r, clauses, reasons, list(constraints.get(r.name, {}).values())[:_MAX_CONSTRAINTS], reach)
+            else:
+                lock_dir = self.covered(r, clauses, lock_dirs, covering)
+                if lock_dir is None:
+                    self.range(r, clauses, reasons, narrowing.get(r.name, ()), reach)
+                elif ((lock_dir, r.name) in self.pip_ignored and self.rows(r.name)
+                      and posixpath.basename(r.file).lower() not in _NOT_REQUIREMENTS):
+                    self.lock_only.add((r.file, r.name))
 
-    def covered(self, r, clauses, lock_dirs: set, covering: dict) -> bool:
-        """The nearest lock has the package, and every version it has satisfies the range."""
+    def narrowers(self, constraints) -> list:
+        """(constraint, clauses, pin) for those of one name that may narrow a range, each parsed once."""
+        out, budget = [], _MAX_CONSTRAINT_CLAUSES
+        for c in constraints:
+            if c.marker:
+                continue
+            clauses, pin = _clauses(c.spec)
+            if clauses and len(clauses) <= budget:
+                budget -= len(clauses)
+                out.append((c, clauses, pin))
+        return out
+
+    def covered(self, r, clauses, lock_dirs: set, covering: dict) -> str | None:
+        """The directory of the nearest lock, when it has the package and every version it has satisfies the range."""
         directory = posixpath.dirname(r.file)
         while directory not in lock_dirs:
             if not directory:
-                return False
+                return None
             directory = posixpath.dirname(directory)
         got = covering.get((directory, r.name))
-        return bool(got) and len(got) <= _MAX_COVER and all(v is not None and matches(clauses, v) for v in got)
+        if got and len(got) <= _MAX_COVER and all(v is not None and matches(clauses, v) for v in got):
+            return directory
+        return None
 
     def includes(self, rel: str, reach: dict) -> set:
         """The file and everything it includes with -r or -c."""
@@ -302,23 +340,30 @@ class _Analysis:
             got = reach[rel] = {rel}
             todo = [rel]
             while todo:
-                for target in self.inv.includes.get(todo.pop(), ()):
+                targets = self.inv.includes.get(todo.pop(), ())
+                self.walk -= len(targets)
+                if self.walk < 0:
+                    got = reach[rel] = {rel}
+                    break
+                for target in targets:
                     if target not in got:
                         got.add(target)
                         todo.append(target)
         return got
 
     def range(self, r, clauses, reasons: list, constraints, reach: dict) -> None:
-        for c in constraints:
+        for c, more, pin in constraints:
             # Only a constraint that this file is shown to use narrows the range; any other may not apply.
-            if c.marker or c.file not in self.includes(r.file, reach):
+            if c.build_only != (r.group == "build") or c.file not in self.includes(r.file, reach):
                 continue
-            more, pin = _clauses(c.spec)
-            if more is None:
+            if pin is not None:
+                if matches(clauses, pin):
+                    return                        # the constraint's pin is what is installed, and is checked there
                 continue
-            if pin is not None and matches(clauses, pin):
-                return                            # the constraint's pin is what is installed, and is checked there
-            clauses = clauses + more
+            both = clauses + more
+            low, excluded = lowest_allowed(both)
+            if low is None or not _empty(both, low, excluded):    # a contradiction narrows nothing
+                clauses = both
         low, excluded = lowest_allowed(clauses)
         if low is None:
             self.unbounded.add(r.name)
@@ -444,7 +489,11 @@ def sca_notes(project: PyProject) -> list[str]:
                      + " no lower version bound and could not be matched at one.")
     if got.lowest:
         parts.append(_count(len(got.lowest), "version range was", "version ranges were")
-                     + " checked only at the lowest version allowed.")
+                     + " checked only at the lowest version allowed; advisories that start at a later version in the "
+                       "range are not found.")
+    if got.lock_only:
+        parts.append(_count(len(got.lock_only), "range in requirements files was", "ranges in requirements files were")
+                     + " checked only at the version a Poetry/uv/PDM lockfile pins; pip does not use that lockfile.")
     if not got.compared:
         parts.append("No dependency was checked against any advisory.")
     without = sum(not got.rows(name) for name in got.names)

@@ -16,7 +16,7 @@ import re
 import shlex
 import stat
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -55,6 +55,8 @@ class Requirement:
     hashes: bool = field(default=False, kw_only=True)
     marker: str = field(default="", kw_only=True)
     group: str = field(default="main", kw_only=True)      # main, dev, optional, constraint or build
+    settings: bool = field(default=False, kw_only=True)   # a Poetry table of settings, with no version of its own
+    build_only: bool = field(default=False, kw_only=True)  # a constraint on build requirements only
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,7 @@ class Locked:
     group: str = field(default="main", kw_only=True)
     vcs: str = field(default="", kw_only=True)
     ref: str = field(default="", kw_only=True)
+    unpublished: bool = field(default=False, kw_only=True)    # from a URL, file or directory, not an index
 
 
 @dataclass(frozen=True)
@@ -969,7 +972,7 @@ class _Doc:
             else:
                 self.unread(f"{what} holds something that is not a table")
 
-    def requirement(self, value, what: str, group: str) -> None:
+    def requirement(self, value, what: str, group: str, build_only: bool = False) -> None:
         """One PEP 508 string."""
         if not isinstance(value, str):
             self.unread(f"{what} holds something that is not a requirement string")
@@ -980,13 +983,16 @@ class _Doc:
         if "${" in text:
             self.inv.unread.append(Unread(self.rel, line, "uses an environment variable, so its value is not known"))
         before = len(self.inv.requirements) + len(self.inv.unread)
+        kept = len(self.inv.requirements)
         _add_requirement(self.inv, self.rel, line, text, group)
+        if build_only:
+            self.inv.requirements[kept:] = [replace(r, build_only=True) for r in self.inv.requirements[kept:]]
         if before == len(self.inv.requirements) + len(self.inv.unread):
             self.inv.unread.append(Unread(self.rel, line, f"{what} holds an empty requirement"))
 
-    def requirements(self, value, what: str, group: str) -> None:
+    def requirements(self, value, what: str, group: str, build_only: bool = False) -> None:
         for item in self.array(value, what):
-            self.requirement(item, what, group)
+            self.requirement(item, what, group, build_only)
 
     def add(self, name: str, spec: str, group: str, **fields) -> None:
         self.inv.requirements.append(Requirement(canonical_name(name), spec, self.rel, self.at(name),
@@ -1139,14 +1145,15 @@ def _poetry_dependency(doc: _Doc, name: str, value, group: str) -> None:
         doc.unread("a git or URL dependency, whose version is not known", name)
         return
     version = entry.get("version")
-    if version is None and isinstance(value, dict) and value:
+    settings = version is None and isinstance(value, dict) and bool(value)
+    if settings:
         spec = ""                                   # settings for a dependency that [project] declares
     else:
         spec = _poetry_spec(version) if isinstance(version, str) else None
     if spec is None:
         doc.unread("a version constraint that cannot be written as a specifier", name)
     else:
-        doc.add(name, spec, group, marker=marker)
+        doc.add(name, spec, group, marker=marker, settings=settings)
 
 
 def _not_read(doc: _Doc, table: dict, key: str, what: str) -> None:
@@ -1219,7 +1226,7 @@ def _uv(doc: _Doc, uv: dict) -> None:
     _not_read(doc, uv, "extra-build-dependencies", "tool.uv.extra-build-dependencies")
     for key, group in (("dev-dependencies", "dev"), ("override-dependencies", "main"),
                        ("constraint-dependencies", "constraint"), ("build-constraint-dependencies", "constraint")):
-        doc.requirements(uv.get(key), f"tool.uv.{key}", group)
+        doc.requirements(uv.get(key), f"tool.uv.{key}", group, key == "build-constraint-dependencies")
     for name in doc.table(uv.get("sources"), "tool.uv.sources"):
         doc.unread("a uv source override changes where a dependency comes from and is not read", name)
     for index in doc.tables(uv.get("index"), "tool.uv.index"):
@@ -1367,7 +1374,8 @@ def _json(doc: _Doc):
         return None
 
 
-def _locked_entry(doc: _Doc, name: str, version, *, group: str, hashes: bool, vcs: str = "", ref="") -> None:
+def _locked_entry(doc: _Doc, name: str, version, *, group: str, hashes: bool, vcs: str = "", ref="",
+                  unpublished: bool = False) -> None:
     """A git entry may have no version; any other must have one."""
     if not (isinstance(version, str) and version.strip()):
         if not vcs or version not in (None, ""):
@@ -1375,7 +1383,8 @@ def _locked_entry(doc: _Doc, name: str, version, *, group: str, hashes: bool, vc
             return
         version = ""
     doc.inv.locked.append(Locked(canonical_name(name), version.strip(), doc.rel, doc.at(name), hashes=hashes,
-                                 group=group, vcs=vcs, ref=ref if isinstance(ref, str) else ""))
+                                 group=group, vcs=vcs, ref=ref if isinstance(ref, str) else "",
+                                 unpublished=unpublished))
 
 
 def _read_pipfile_lock(text: str, rel: str, inv: Inventory):
@@ -1452,7 +1461,7 @@ def _read_poetry_lock(text: str, rel: str, inv: Inventory):
         vcs = kind if kind in _VCS_KEYS else ""
         category = package.get("category")
         groups = package.get("groups", [category] if isinstance(category, str) else [])
-        _locked_entry(doc, name, package.get("version"), vcs=vcs,
+        _locked_entry(doc, name, package.get("version"), vcs=vcs, unpublished=kind in ("url", "file", "directory"),
                       ref=source.get("resolved_reference", source.get("reference")) if vcs else "",
                       group=_groups_of(doc.array(groups, "package groups"), package.get("optional") is True),
                       hashes=bool(package.get("files") or files.get(name)))
@@ -1472,7 +1481,9 @@ def _read_uv_lock(text: str, rel: str, inv: Inventory):
                 doc.unread("a git source that cannot be read", package["name"])
             ref = str(source["git"]).partition("#")[2]
         files = [package.get("sdist"), *doc.array(package.get("wheels"), "package wheels")]
+        unpublished = any(k in source for k in ("url", "path", "directory", "editable", "virtual"))
         _locked_entry(doc, package["name"], package.get("version"), vcs=vcs, ref=ref, group="main",
+                      unpublished=unpublished,
                       hashes=any(isinstance(f, dict) and f.get("hash") for f in files))
 
 
@@ -1486,6 +1497,7 @@ def _read_pdm_lock(text: str, rel: str, inv: Inventory):
         if not vcs and "path" in package and _is_local_dir(package["path"]):
             continue                                        # this project or another local one
         _locked_entry(doc, name, version, vcs=vcs, ref=package.get("revision", package.get("ref")) if vcs else "",
+                      unpublished="url" in package or "path" in package,
                       group=_groups_of(doc.array(package.get("groups"), "package groups")),
                       hashes=bool(package.get("files") or files.get(f"{name} {version}")))
 
@@ -1500,12 +1512,66 @@ def _read_pylock(text: str, rel: str, inv: Inventory) -> None:
     inv.unread.append(Unread(rel, 1, _NOT_A_FORMAT))
 
 
+_CONDA_KEY = re.compile(r"""(?:dependencies|"dependencies"|'dependencies')[ \t]*:""")
+_YAML_TOKEN = re.compile(r""""(?:[^"\\]+|\\[\s\S])*"?|'[^']*'?|#[^\n]*|[\[\]{},:]|[^\s\[\]{},:"'#][^\s\[\]{},:]*""")
+
+
+def _flow_key(text: str, start: int) -> int | None:
+    """Where the flow mapping that opens at ``start`` has its own ``dependencies`` key, else None."""
+    depth, key_next, found = 0, False, None
+    for m in _YAML_TOKEN.finditer(text, start):
+        token = m[0]
+        if token.startswith("#"):
+            continue
+        if found is not None and token == ":":
+            return found
+        found = None
+        if token in ("{", "["):
+            depth += 1
+            key_next = depth == 1
+        elif token in ("}", "]"):
+            depth -= 1
+            if depth <= 0:
+                return None
+        elif token == ",":
+            key_next = depth == 1
+        else:
+            if key_next and token.strip("\"'") == "dependencies":
+                found = m.start()
+            key_next = False
+    return None
+
+
+def _conda_dependencies(text: str) -> int | None:
+    """The line of the root ``dependencies`` key, else None. The root is the least indented level."""
+    content = []                                            # (line number, indent, offset of the text, text)
+    offset = 0
+    for number, line in enumerate(text.split("\n"), 1):
+        line = line.rstrip("\r")
+        body = line.lstrip(" \t")
+        indent = len(line) - len(body)
+        if indent == 0 and (body == "---" or body.startswith("--- ")):
+            body = body[3:].lstrip(" \t")
+            indent = 0 if body.startswith("{") else indent
+            if not body.startswith("{"):
+                body = ""
+        if body and not body.startswith(("#", "%")) and body != "...":
+            content.append((number, indent, offset + len(line) - len(body), body))
+        offset = text.find("\n", offset) + 1
+    if not content:
+        return None
+    if content[0][3].startswith("{"):
+        at = _flow_key(text, content[0][2])
+        return None if at is None else text.count("\n", 0, at) + 1
+    root = min(indent for _, indent, _, _ in content)
+    return next((number for number, indent, _, body in content if indent == root and _CONDA_KEY.match(body)), None)
+
+
 def _read_conda(text: str, rel: str, inv: Inventory) -> None:
     """Only one that lists dependencies: other tools use the same file name."""
-    for number, line in enumerate(text.splitlines(), 1):
-        if line.startswith("dependencies:"):
-            inv.unread.append(Unread(rel, number, _NOT_A_FORMAT))
-            return
+    number = _conda_dependencies(text)
+    if number is not None:
+        inv.unread.append(Unread(rel, number, _NOT_A_FORMAT))
 
 
 # -- dispatch ------------------------------------------------------------------------------------------------------

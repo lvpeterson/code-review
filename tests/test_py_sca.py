@@ -1,5 +1,7 @@
 """PY-SCA-001 and the dated scan note, against a test advisory table (the bundled one is tested on its own)."""
 import json
+import random
+import time
 
 import pytest
 
@@ -377,3 +379,250 @@ def test_git_lock_entry_with_a_version_never_covers(tmp_path, table):
             'url = "https://host.example/d"\n[metadata]\nlock-version = "2.0"\n')
     found = scan(tmp_path, {"poetry.lock": lock, "requirements.txt": "demo-pkg>=1.0\n"})
     assert sorted(f.file for f in found) == ["poetry.lock", "requirements.txt"]
+
+
+# -- a constraint may narrow a requirement, never remove or satisfy it ---------------------------------------------
+PROJECT = '[project]\nname = "x"\nversion = "1"\n'
+
+
+@pytest.mark.parametrize("body, key", [
+    ('dependencies = ["demo-pkg"]\n', "constraint-dependencies"),
+    ('[build-system]\nrequires = ["demo-pkg"]\n', "build-constraint-dependencies"),
+])
+def test_uv_constraint_range_does_not_hide_the_requirement(tmp_path, table, body, key):
+    files = {"pyproject.toml": PROJECT + body + f'[tool.uv]\n{key} = ["demo-pkg>=1.0,<2.0"]\n'}
+    (f,) = scan(tmp_path, files)
+    assert f.confidence == "REVIEW" and f.title.endswith("demo-pkg 1.0")
+
+
+@pytest.mark.parametrize("files", [
+    {"requirements.txt": "-c constraints.txt\ndemo-pkg\n", "constraints.txt": "demo-pkg>=1.0,<2.0\n"},
+    {"requirements.txt": "-c pins.txt\ndemo-pkg\n", "pins.txt": "demo-pkg>=1.0\n"},
+])
+def test_constraints_file_range_narrows_the_requirement(tmp_path, table, files):
+    (f,) = scan(tmp_path, files)
+    assert f.confidence == "REVIEW" and f.title.endswith("demo-pkg 1.0")
+
+
+def test_unlinked_constraint_range_leaves_the_requirement_counted(tmp_path, table):
+    files = {"requirements.txt": "demo-pkg\n", "constraints.txt": "demo-pkg>=1.0,<2.0\n"}
+    assert scan(tmp_path, files) == []
+    assert "1 dependency has no lower version bound" in dated(tmp_path, files)
+
+
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": PROJECT + 'dependencies = ["demo-pkg>=1.0"]\n'
+                                 '[tool.uv]\nbuild-constraint-dependencies = ["demo-pkg==2.0"]\n'},
+    {"pyproject.toml": PROJECT + '[build-system]\nrequires = ["demo-pkg>=1.0"]\n'
+                                 '[tool.uv]\nconstraint-dependencies = ["demo-pkg==2.0"]\n'},
+    {"requirements.txt": "-c constraints.txt\ndemo-pkg>=1.0,<2.0\n", "constraints.txt": "demo-pkg>=3\n"},
+])
+def test_a_constraint_that_cannot_apply_does_not_clear(tmp_path, table, files):
+    (f,) = scan(tmp_path, files)
+    assert f.title.endswith("demo-pkg 1.0")
+
+
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": PROJECT + 'dependencies = ["demo-pkg>=1.0"]\n'
+                                 '[tool.uv]\nconstraint-dependencies = ["demo-pkg==2.0"]\n'},
+    {"pyproject.toml": PROJECT + '[build-system]\nrequires = ["demo-pkg>=1.0"]\n'
+                                 '[tool.uv]\nbuild-constraint-dependencies = ["demo-pkg==2.0"]\n'},
+])
+def test_uv_constraint_narrows_its_own_kind(tmp_path, table, files):
+    assert scan(tmp_path, files) == []
+
+
+def _generated(rng):
+    """A project of manifests and locks over a few names, every version of which is affected."""
+    names = ["demo-pkg", "other-pkg", "third-pkg"]
+
+    def req(marked=True):
+        spec = rng.choice(["", "", "==1.5", ">=1.0", "<3", ">=1.0,<2.0", "==1.0,==2.0"])
+        mark = '; sys_platform == \'win32\'' if marked and rng.random() < 0.15 else ""
+        return rng.choice(names) + spec + mark
+
+    def array(n=3):
+        return "[" + ", ".join(f'"{req()}"' for _ in range(rng.randint(0, n))) + "]"
+
+    def table_of(n=2):
+        return "".join(f'{name} = {rng.choice(["\"*\"", "\">=1.0\"", "{extras = [\"a\"]}", "\"^1.2\""])}\n'
+                       for name in rng.sample(names, rng.randint(0, n)))
+
+    def reqfile():
+        return "".join(req() + "\n" for _ in range(rng.randint(1, 3)))
+
+    files = {}
+    if rng.random() < 0.8:
+        text = PROJECT + f"dependencies = {array()}\n"
+        if rng.random() < 0.3:
+            text += f"[project.optional-dependencies]\nextra = {array()}\n"
+        if rng.random() < 0.3:
+            text += f"[build-system]\nrequires = {array()}\n"
+        if rng.random() < 0.3:
+            text += f"[dependency-groups]\ndev = {array()}\n"
+        if rng.random() < 0.4:
+            text += (f"[tool.uv]\nconstraint-dependencies = {array()}\nbuild-constraint-dependencies = {array()}\n"
+                     f"dev-dependencies = {array(1)}\n")
+        if rng.random() < 0.3:
+            text += f"[tool.poetry.dependencies]\n{table_of()}[tool.poetry.group.dev.dependencies]\n{table_of()}"
+        if rng.random() < 0.2:
+            text += f"[tool.pdm.dev-dependencies]\ntest = {array()}\n"
+        files["pyproject.toml"] = text
+    if rng.random() < 0.2:
+        files["sub/Pipfile"] = f"[packages]\n{table_of()}[dev-packages]\n{table_of()}"
+    if rng.random() < 0.5:
+        files["requirements.txt"] = ("-c constraints.txt\n" if rng.random() < 0.5 else "") + reqfile()
+    if rng.random() < 0.3:
+        files["constraints.txt"] = reqfile()
+    for lock in ("poetry.lock", "uv.lock", "sub/poetry.lock"):
+        if rng.random() < 0.15:
+            pins = poetry_lock(*[(n, "1.4") for n in rng.sample(names, rng.randint(0, 2))])
+            files[lock] = 'version = 1\n' + pins.partition("[metadata]")[0] if lock == "uv.lock" else pins
+    return files
+
+
+def test_every_declared_name_is_accounted_for(tmp_path, table):
+    """With every version affected, a name is in a finding or counted as having no lower bound -- never silent."""
+    table(*[_row(package=p, affected=">=0", n=i + 1) for i, p in enumerate(["demo-pkg", "other-pkg", "third-pkg"])])
+    rng = random.Random(7)
+    for number in range(400):
+        files = _generated(rng)
+        root = tmp_path / str(number)
+        root.mkdir()
+        make_tree(root, files)
+        clear_project_cache()
+        project = get_project(root)
+        found = rules_sca.vulnerable_dependencies(project)
+        (note,) = rules_sca.sca_notes(project) if files else [""]
+        analysis = rules_sca._analysis(project)
+        said = {f.title.split()[2] for f in found if f.title.startswith("Vulnerable")}
+        said |= {f.title.split()[-1] for f in found if f.title.startswith("Dependency cannot")}
+        declared = {r.name for r in analysis.inv.requirements}
+        assert declared - said <= analysis.unbounded, files
+        if analysis.unbounded:
+            assert f"{len(analysis.unbounded)} dependenc" in note and "no lower version bound" in note, files
+
+
+# -- cost ----------------------------------------------------------------------------------------------------------
+def test_a_long_constraint_is_not_reread_for_every_requirement(tmp_path, table):
+    make_tree(tmp_path, {"requirements.txt": "-c constraints.txt\n" + "demo-pkg>=1.0\n" * 400,
+                         "constraints.txt": "demo-pkg>=1.0" + ",!=9.9" * 28000 + "\n"})
+    clear_project_cache()
+    project = get_project(tmp_path)
+    start = time.monotonic()
+    found = rules_sca.vulnerable_dependencies(project)
+    assert time.monotonic() - start < 10
+    assert [f.title.split()[-1] for f in found] == ["1.0"]
+
+
+def test_past_the_clause_cap_a_constraint_does_not_narrow(tmp_path, table):
+    pins = "demo-pkg==2.0" + ",!=9.9" * rules_sca._MAX_CONSTRAINT_CLAUSES + "\n"
+    found = scan(tmp_path, {"requirements.txt": "-c constraints.txt\ndemo-pkg>=1.0\n", "constraints.txt": pins})
+    assert [(f.file, f.title.split()[-1]) for f in found] == [("requirements.txt", "1.0")]
+
+
+def test_past_the_walk_cap_a_constraint_does_not_narrow(tmp_path, table, monkeypatch):
+    monkeypatch.setattr(rules_sca, "_MAX_WALK", 2)
+    found = scan(tmp_path, {"requirements.txt": "-r a.txt\n-r b.txt\n-c constraints.txt\ndemo-pkg>=1.0\n",
+                            "a.txt": "", "b.txt": "", "constraints.txt": "demo-pkg==2.0\n"})
+    assert [f.title.split()[-1] for f in found] == ["1.0"]
+
+
+# -- lock sources that are not a published release -----------------------------------------------------------------
+def _locks(kind, source):
+    if kind == "poetry.lock":
+        return (f'[[package]]\nname = "demo-pkg"\nversion = "2.5"\n[package.source]\n{source}\n'
+                '[metadata]\nlock-version = "2.0"\n')
+    if kind == "uv.lock":
+        return f'version = 1\n[[package]]\nname = "demo-pkg"\nversion = "2.5"\nsource = {{ {source} }}\n'
+    return f'[metadata]\nlock_version = "4.0"\n[[package]]\nname = "demo-pkg"\nversion = "2.5"\n{source}\n'
+
+
+URL = "https://u:hunter2@host.example/demo-2.5.tar.gz"
+
+
+@pytest.mark.parametrize("kind, source", [
+    ("poetry.lock", f'type = "url"\nurl = "{URL}"'),
+    ("poetry.lock", 'type = "file"\nurl = "vendor/demo-2.5.whl"'),
+    ("poetry.lock", f'type = "directory"\nurl = "{URL}"'),
+    ("uv.lock", f'url = "{URL}"'),
+    ("uv.lock", 'path = "vendor/demo-2.5.whl"'),
+    ("uv.lock", f'directory = "{URL}"'),
+    ("pdm.lock", f'url = "{URL}"'),
+    ("pdm.lock", 'path = "vendor/demo-2.5.whl"'),
+])
+def test_url_and_file_lock_entries_are_not_checked(tmp_path, table, kind, source):
+    files = {kind: _locks(kind, source), "requirements.txt": "demo-pkg>=1.0\n"}
+    found = scan(tmp_path, files)
+    assert sorted((f.file, f.severity, f.confidence) for f in found) == sorted(
+        [(kind, "low", "REVIEW"), ("requirements.txt", "high", "REVIEW")])
+    assert not any("hunter2" in f.title + f.description for f in found)
+    assert "from a git, URL or path source could not be checked" in dated(tmp_path, files)
+
+
+@pytest.mark.parametrize("kind, source", [
+    ("poetry.lock", 'type = "legacy"\nurl = "https://host.example/simple"'),
+    ("uv.lock", 'registry = "https://host.example/simple"'),
+])
+def test_an_index_source_is_a_release(tmp_path, table, kind, source):
+    assert scan(tmp_path, {kind: _locks(kind, source), "requirements.txt": "demo-pkg>=1.0\n"}) == []
+
+
+# -- what hides an unpinned entry, and what the note says ----------------------------------------------------------
+@pytest.mark.parametrize("other", [
+    '[dependency-groups]\ndev = ["demo-pkg>=2.0"]\n',
+    '[project.optional-dependencies]\nextra = ["demo-pkg>=2.0"]\n',
+    '[build-system]\nrequires = ["demo-pkg>=2.0"]\n',
+    '[tool.poetry.group.dev.dependencies]\ndemo-pkg = ">=2.0"\n',
+])
+def test_a_bounded_entry_of_another_group_does_not_hide_the_unpinned_one(tmp_path, table, other):
+    files = {"pyproject.toml": PROJECT + 'dependencies = ["demo-pkg"]\n' + other}
+    assert "1 dependency has no lower version bound" in dated(tmp_path, files)
+
+
+def test_poetry_settings_beside_an_optional_dependency(tmp_path, table):
+    files = {"pyproject.toml": PROJECT + '[project.optional-dependencies]\nextra = ["demo-pkg>=2.0"]\n'
+                                         '[tool.poetry.dependencies]\ndemo-pkg = {extras = ["a"]}\n'}
+    assert "lower version bound" not in dated(tmp_path, files)
+
+
+LOCK_NOTE = ("checked only at the version a Poetry/uv/PDM lockfile pins; pip does not use that lockfile.")
+
+
+def test_ranges_covered_by_a_lock_are_counted(tmp_path, table):
+    lock = poetry_lock(("demo-pkg", "2.5"))
+    files = {"poetry.lock": lock, "requirements.txt": "demo-pkg>=1.0\n", "constraints.txt": "demo-pkg<3\n",
+             "sub/requirements.txt": "demo-pkg\n", "pyproject.toml": PROJECT + 'dependencies = ["demo-pkg>=1.0"]\n'}
+    assert scan(tmp_path, files) == []
+    # constraints.txt only narrows, so it is not one of them
+    assert f"2 ranges in requirements files were {LOCK_NOTE}" in dated(tmp_path, files)
+    one = {"uv.lock": _locks("uv.lock", 'registry = "https://pypi.org/simple"'), "constraints.txt": "demo-pkg>=1\n"}
+    assert f"1 range in requirements files was {LOCK_NOTE}" in dated(tmp_path / "b", one)
+
+
+def test_lowest_version_sentence(tmp_path, table):
+    note = dated(tmp_path, {"requirements.txt": "demo-pkg>=2.0\n"})
+    assert ("1 version range was checked only at the lowest version allowed; advisories that start at a later "
+            "version in the range are not found.") in note
+    assert "lockfile" not in note
+
+
+# -- conda ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("text", [
+    "dependencies:\n- x\n", '"dependencies":\n- x\n', "'dependencies' :\n- x\n", "dependencies :\n- x\n",
+    "  name: a\n  dependencies:\n    - x\n", "---\n  dependencies:\n  - x\n", "{dependencies: [x]}\n",
+    '{name: a, "dependencies": [x]}\n', "# c\n{\n  channels: [a, b],\n  dependencies: [x]\n}\n",
+    "--- {dependencies: [x]}\n",
+])
+def test_conda_root_dependencies_key(tmp_path, table, text):
+    (f,) = scan(tmp_path, {"environment.yml": text})
+    assert "not a format this check reads" in f.description
+
+
+@pytest.mark.parametrize("text", [
+    "jobs:\n  a:\n    dependencies:\n    - x\n", "  a:\n    dependencies: [x]\n  b: 1\n", "{a: {dependencies: [x]}}\n",
+    "{a: dependencies, b: [dependencies, c]}\n", '{a: "x, dependencies: y"}\n', "# dependencies:\nname: a\n",
+    "- name: a\n  dependencies: x\n", "dependencies-dev:\n- x\n",
+])
+def test_other_yaml_stays_quiet(tmp_path, table, text):
+    assert scan(tmp_path, {"environment.yml": text}) == []
