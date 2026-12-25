@@ -437,6 +437,9 @@ def project_findings(project: PyProject) -> list:
 # sink rows are the shared taint tables; the rule id is `SinkSpec.lambda_rule`.
 
 _LMB_TAINT = frozenset({"event", "request"})
+# Sink kinds that belong to no web framework and have no LMB id: an event reaching one is reported
+# with the rule id, severity and certainty a request reaching it would get.
+_NEUTRAL_KINDS = frozenset({"sql_order", "ssti", "nosql", "ldap", "xpath", "xml"})
 
 
 class _LamRec:
@@ -534,7 +537,8 @@ def _lambda_finding(key: tuple, rec: _LamRec) -> Optional[Finding]:
 
 
 def lambda_findings(project: PyProject) -> list:
-    """LMB-001..006 and LMB-016 for the project's Lambda handler files (cached per project)."""
+    """LMB-001..006, LMB-016 and the framework-neutral sinks an event reaches, for the project's
+    Lambda handler files (cached per project)."""
     cached = project.__dict__.get("_lambda_findings")
     if cached is None:
         cached = project.__dict__["_lambda_findings"] = _lambda_scan(project)
@@ -549,6 +553,7 @@ def _lambda_scan(project: PyProject) -> list:
         return []
     cache = get_summaries(project)
     recs: dict = {}
+    neutral: dict = {}
     for mod in mods:
         handlers = [Symbol(mod.name, q, k, n) for q, k, n in _defs(mod.pf.tree)
                     if k in ("function", "method") and A.is_handler(n)]
@@ -557,6 +562,8 @@ def _lambda_scan(project: PyProject) -> list:
             for entry in entries_for_lambda(project, mod.name, h):
                 hits = _analyze(project, h, entry.seeds, self_taint, entry.request_params).hits
                 _lambda_record(project, recs, hits)
+                _record(project, neutral, [hit for hit in hits if not hit.spec.lambda_rule
+                                           and hit.spec.kind in _NEUTRAL_KINDS and "event" in _kinds(hit)], [])
         skip = {id(h.node) for h in handlers}
         for fn in _project_symbols(mod.name, mod.pf.tree):
             if id(fn.node) in skip:
@@ -568,4 +575,4 @@ def _lambda_scan(project: PyProject) -> list:
         f = _lambda_finding(key, rec)
         if f is not None:
             out.append(f)
-    return out
+    return out + _finish(neutral)
