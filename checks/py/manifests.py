@@ -1081,9 +1081,12 @@ def _read_dockerfile(text: str, rel: str, inv: Inventory) -> None:
 
 # -- Lambda templates ----------------------------------------------------------------------------------------------
 _RUNTIME_KEY = re.compile(r"""(?:^\s*(?:-\s+)?|[{,]\s*)(["']?)[Rr]untime\1\s*:(?=\s|$)""")
+_SPACES = re.compile(r"\s*")
 _YAML_COMMENT = re.compile(r"(?:^|(?<=\s))#.*")
 _YAML_PROPERTY = re.compile(r"(?:[&!][\w!.:-]*\s+)*")          # an anchor or a type tag before a value
 _PY_RUNTIME = re.compile(r"""(["']?)python(\d+\.\d+)\1\s*(?:[,}\]].*)?""")
+_BLOCK_VALUE = re.compile(r"[>|][-+\d]{0,2}")
+_MAX_RUNTIME = 300                                         # of a value: a line can hold very many keys
 _REFERENCE = re.compile(r"""["']?(?:[!*{]|python|Ref\s*:|Fn::)|.*(?:\$\{|\{\{)""")
 
 
@@ -1096,9 +1099,10 @@ def _read_template(text: str, rel: str, inv: Inventory) -> None:
             inv.unread.append(Unread(rel, number, "line too long to read"))
             continue
         for key in _RUNTIME_KEY.finditer(line):
-            value = line[key.end():].strip()
+            start = _SPACES.match(line, key.end()).end()
+            value = line[start:start + _MAX_RUNTIME].strip()
             value = value[_YAML_PROPERTY.match(value + " ").end():] if value.startswith(("&", "!!")) else value
-            if not value or value[0] in ">|":               # the value is on the next line
+            if not value or _BLOCK_VALUE.fullmatch(value):  # the value is on the next line
                 after = next((x for x in lines[number:number + 5] if x), "")
                 if len(after) - len(after.lstrip()) > len(line) - len(line.lstrip()):
                     value = after.strip()

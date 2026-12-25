@@ -1,6 +1,7 @@
 """CONFIG-003 for Python: end-of-life interpreter and framework lines, against a test table (and the bundled one's
 shape and dates)."""
 import json
+import time
 from datetime import date
 from urllib.parse import urlsplit
 
@@ -9,6 +10,7 @@ import pytest
 from pyfix import make_tree
 from pytaint import run, run_results
 from checks.py import rules_sca
+from checks.py.manifests import Inventory, _read_template
 from checks.py.project import clear_project_cache
 from core import html_report
 from core.owasp_web import owasp_for
@@ -401,3 +403,17 @@ def test_template_reference_is_review(tmp_path, table, text):
 def test_templates_are_not_manifests(tmp_path, table):
     files = {"template.yaml": SAM + "Runtime: python3.8\n", "h.py": HANDLER}
     assert "No Python dependency manifest was found" in notes(tmp_path, files)
+
+
+@pytest.mark.parametrize("key", [",runtime: x", ",runtime: >", ",runtime: &a x", ",runtime:   "])
+def test_many_runtime_keys_on_a_line_are_linear(key):
+    text = "python: 1\n" + (key * (199_000 // len(key)) + "\n") * 10
+    start = time.perf_counter()
+    _read_template(text, "template.yaml", Inventory())
+    assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize("text", ["Runtime:" + " " * 900 + "python3.8\n", "Runtime: >-\n    python3.8\n",
+                                  "F: {Runtime: python3.8, Description: " + "x" * 900 + "}\n"])
+def test_template_value_beside_long_text(tmp_path, table, text):
+    assert [f.severity for f in eol(tmp_path, {"template.yaml": text, "a.py": ""})] == ["medium"]
