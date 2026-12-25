@@ -36,7 +36,7 @@ _MAX_REASONS = 5
 # bound a range is checked at its lowest version, which only adds checks.
 _MAX_CONSTRAINT_CLAUSES = 64                               # clauses of one name's constraints that may narrow ranges
 _MAX_WALK = 200_000                                        # -r and -c links followed, over the whole scan
-_PIP_IGNORES = {"poetry.lock", "uv.lock", "pdm.lock"}
+_PIP_IGNORES = {"poetry.lock", "uv.lock", "pdm.lock", "pipfile.lock"}
 _NOT_REQUIREMENTS = {"pyproject.toml", "setup.py", "setup.cfg", "pipfile"}
 _MAX_COVER = 200                                           # distinct locked versions of a name that may cover one
 
@@ -493,7 +493,8 @@ def sca_notes(project: PyProject) -> list[str]:
                        "range are not found.")
     if got.lock_only:
         parts.append(_count(len(got.lock_only), "range in requirements files was", "ranges in requirements files were")
-                     + " checked only at the version a Poetry/uv/PDM lockfile pins; pip does not use that lockfile.")
+                     + " checked only at the version a Poetry/uv/PDM/Pipenv lockfile pins; pip does not use that "
+                       "lockfile.")
     if not got.compared:
         parts.append("No dependency was checked against any advisory.")
     without = sum(not got.rows(name) for name in got.names)

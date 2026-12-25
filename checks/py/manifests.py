@@ -1418,7 +1418,7 @@ def _read_pipfile_lock(text: str, rel: str, inv: Inventory):
             if version is not None:
                 version = version[2:].lstrip("=") if isinstance(version, str) and version.startswith("==") else 0
             _locked_entry(doc, name, version, group=group, hashes=bool(entry.get("hashes")), vcs=vcs,
-                          ref=entry.get("ref"))
+                          ref=entry.get("ref"), unpublished="path" in entry or "file" in entry)
 
 
 # -- poetry.lock, uv.lock and pdm.lock -----------------------------------------------------------------------------

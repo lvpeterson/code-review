@@ -533,6 +533,8 @@ def _locks(kind, source):
     if kind == "poetry.lock":
         return (f'[[package]]\nname = "demo-pkg"\nversion = "2.5"\n[package.source]\n{source}\n'
                 '[metadata]\nlock-version = "2.0"\n')
+    if kind == "Pipfile.lock":
+        return json.dumps({"_meta": {"pipfile-spec": 6}, "default": {"demo-pkg": {"version": "==2.5", **source}}})
     if kind == "uv.lock":
         return f'version = 1\n[[package]]\nname = "demo-pkg"\nversion = "2.5"\nsource = {{ {source} }}\n'
     return f'[metadata]\nlock_version = "4.0"\n[[package]]\nname = "demo-pkg"\nversion = "2.5"\n{source}\n'
@@ -550,6 +552,8 @@ URL = "https://u:hunter2@host.example/demo-2.5.tar.gz"
     ("uv.lock", f'directory = "{URL}"'),
     ("pdm.lock", f'url = "{URL}"'),
     ("pdm.lock", 'path = "vendor/demo-2.5.whl"'),
+    ("Pipfile.lock", {"file": URL}),
+    ("Pipfile.lock", {"path": "vendor/demo-2.5.whl"}),
 ])
 def test_url_and_file_lock_entries_are_not_checked(tmp_path, table, kind, source):
     files = {kind: _locks(kind, source), "requirements.txt": "demo-pkg>=1.0\n"}
@@ -563,6 +567,7 @@ def test_url_and_file_lock_entries_are_not_checked(tmp_path, table, kind, source
 @pytest.mark.parametrize("kind, source", [
     ("poetry.lock", 'type = "legacy"\nurl = "https://host.example/simple"'),
     ("uv.lock", 'registry = "https://host.example/simple"'),
+    ("Pipfile.lock", {"index": "private"}),
 ])
 def test_an_index_source_is_a_release(tmp_path, table, kind, source):
     assert scan(tmp_path, {kind: _locks(kind, source), "requirements.txt": "demo-pkg>=1.0\n"}) == []
@@ -586,7 +591,7 @@ def test_poetry_settings_beside_an_optional_dependency(tmp_path, table):
     assert "lower version bound" not in dated(tmp_path, files)
 
 
-LOCK_NOTE = ("checked only at the version a Poetry/uv/PDM lockfile pins; pip does not use that lockfile.")
+LOCK_NOTE = ("checked only at the version a Poetry/uv/PDM/Pipenv lockfile pins; pip does not use that lockfile.")
 
 
 def test_ranges_covered_by_a_lock_are_counted(tmp_path, table):
@@ -598,6 +603,9 @@ def test_ranges_covered_by_a_lock_are_counted(tmp_path, table):
     assert f"2 ranges in requirements files were {LOCK_NOTE}" in dated(tmp_path, files)
     one = {"uv.lock": _locks("uv.lock", 'registry = "https://pypi.org/simple"'), "constraints.txt": "demo-pkg>=1\n"}
     assert f"1 range in requirements files was {LOCK_NOTE}" in dated(tmp_path / "b", one)
+    pipenv = {"Pipfile.lock": _locks("Pipfile.lock", {}), "requirements.txt": "demo-pkg>=1\n",
+              "Pipfile": '[packages]\ndemo-pkg = ">=1"\n'}
+    assert f"1 range in requirements files was {LOCK_NOTE}" in dated(tmp_path / "c", pipenv)
 
 
 def test_lowest_version_sentence(tmp_path, table):
