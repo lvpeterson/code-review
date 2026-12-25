@@ -556,6 +556,8 @@ def test_setup_py_annotated_assignment_is_not_a_literal(tmp_path):
     "import setuptools\ns = setuptools.setup\ns(install_requires=['django==1.0'])\nsetup()\n",
     "import setuptools as st\nrun(st.setup)\nst.setup()\n",
     "from distutils.core import setup as go\nx = [go]\ngo()\n",
+    "import setuptools\ns = setuptools\ns.setup(install_requires=['django==1.0'])\nsetup()\n",
+    "import setuptools as st\ngetattr(st, 'setup')(install_requires=['django==1.0'])\nsetup()\n",
 ])
 def test_setup_py_setup_used_as_a_value_is_unread(tmp_path, body):
     i = inv(tmp_path, {"setup.py": "from setuptools import setup\n" + body})
@@ -591,6 +593,13 @@ def test_other_file_names_are_not_discovered(tmp_path):
 def test_in_and_txt_are_both_read(tmp_path):
     i = inv(tmp_path, {"requirements.in": "django\n", "requirements.txt": "django==1.0\n"})
     assert [(r.file, r.spec) for r in i.requirements] == [("requirements.in", ""), ("requirements.txt", "==1.0")]
+
+
+def test_setup_cfg_long_line_of_carriage_returns_is_unread(tmp_path):
+    """configparser splits on newlines only, so splitlines() would not see this line's length."""
+    (tmp_path / "setup.cfg").write_bytes(b"[options]\na" + b"\r" * 40_000 + b"b\n")
+    i = inv(tmp_path, {})
+    assert [u.why for u in i.unread] == ["has a line too long to read"]
 
 
 @pytest.mark.parametrize("text, listed", [

@@ -509,7 +509,7 @@ def _extra_group(key: str) -> tuple[str, str]:
 
 
 def _setup_calls(tree: ast.Module) -> tuple[list[ast.Call], list[ast.expr]]:
-    """Every call of setup(), and every other use of the function, through which it could be called unseen."""
+    """Every call of setup(), and every other use of it or its module, through which it could be called unseen."""
     functions, modules = {"setup"}, set(_SETUP_MODULES)
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module in _SETUP_MODULES:
@@ -531,7 +531,13 @@ def _setup_calls(tree: ast.Module) -> tuple[list[ast.Call], list[ast.expr]]:
 
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and is_setup(n.func)]
     called = {id(c.func) for c in calls}
-    return calls, [n for n in ast.walk(tree) if id(n) not in called and is_setup(n)]
+    bases = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+
+    def passed_on(node) -> bool:
+        return (isinstance(node, ast.Name) and node.id in modules and isinstance(node.ctx, ast.Load)
+                and id(node) not in bases)
+
+    return calls, [n for n in ast.walk(tree) if id(n) not in called and (is_setup(n) or passed_on(n))]
 
 
 def _bindings(node: ast.AST) -> list[str]:
@@ -712,7 +718,7 @@ def _cfg_lines(lines: list[str]) -> dict[tuple[str, str], list[tuple[int, str]]]
 
 def _read_setup_cfg(text: str, rel: str, inv: Inventory) -> None:
     lines = text.splitlines()
-    if any(len(line) > MAX_CFG_LINE for line in lines):
+    if any(len(line) > MAX_CFG_LINE for line in text.split("\n")):     # the only line end configparser knows
         inv.unread.append(Unread(rel, 1, "has a line too long to read"))
         return
     parser = configparser.ConfigParser(interpolation=None, default_section="\n")
