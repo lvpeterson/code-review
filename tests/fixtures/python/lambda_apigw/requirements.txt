@@ -1,0 +1,4 @@
+boto3==1.40.0
+requests==2.33.0
+PyJWT==2.14.0
+SQLAlchemy==2.0.43

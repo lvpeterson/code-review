@@ -91,6 +91,8 @@ def _sources() -> list[Path]:
                 continue
             if p.name in ("owasp_web.py", "owasp_isr.py"):
                 continue
+            if parts == ("checks", "py", "catalog.py"):  # declares ids, emits none
+                continue
             out.append(p)
     out.append(ROOT / "main.py")
     return out

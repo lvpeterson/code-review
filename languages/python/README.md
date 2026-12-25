@@ -586,6 +586,39 @@ are not the official `python` image (Docker Hub and its ECR Public and
 `mirror.gcr.io` copies) or the AWS Lambda Python image (`pypy`, SAM build
 images).
 
+## OWASP coverage by framework
+
+How many catalog rules (`checks/py/catalog.py`) can fire for each framework in each OWASP Web 2025 and
+API 2023 category. A count says a rule exists and fires on the test fixtures or generated projects, not that
+a category is covered in depth: see the limits above. API tags on most rules appear only on code an API
+reaches. A Lambda-only project is scanned by both the aws_lambda and generic analyzers, and its
+project-level findings (dependencies, end of life, and most code rules) are listed under generic.
+
+<!-- py-coverage:start -->
+| Category | flask | fastapi | django | aws_lambda |
+|---|---|---|---|---|
+| A01 Broken Access Control | 9 | 9 | 10 | 12 |
+| A02 Security Misconfiguration | 9 | 7 | 11 | 3 |
+| A03 Software Supply Chain Failures | 7 | 7 | 7 | 7 |
+| A04 Cryptographic Failures | 7 | 7 | 7 | 8 |
+| A05 Injection | 11 | 11 | 11 | 12 |
+| A06 Insecure Design | 7 | 6 | 7 | 7 |
+| A07 Authentication Failures | 10 | 9 | 9 | 11 |
+| A08 Software or Data Integrity Failures | 7 | 7 | 7 | 9 |
+| A09 Security Logging and Alerting Failures | 4 | 4 | 4 | 4 |
+| A10 Mishandling of Exceptional Conditions | 4 | 3 | 4 | 3 |
+| API1 Broken Object Level Authorization | 2 | 2 | 2 | 1 |
+| API2 Broken Authentication | 11 | 10 | 10 | 11 |
+| API3 Broken Object Property Level Authorization | 1 | 2 | 2 | 1 |
+| API4 Unrestricted Resource Consumption | 5 | 4 | 5 | 5 |
+| API5 Broken Function Level Authorization | 3 | 3 | 3 | 1 |
+| API6 Unrestricted Access to Sensitive Business Flows | 1 | 1 | 1 | 1 |
+| API7 Server Side Request Forgery | 1 | 1 | 1 | 2 |
+| API8 Security Misconfiguration | 15 | 13 | 16 | 14 |
+| API9 Improper Inventory Management | 4 | 4 | 5 | 1 |
+| API10 Unsafe Consumption of APIs | 3 | 3 | 3 | 4 |
+<!-- py-coverage:end -->
+
 ## What still needs a human
 
 - **Ownership and business rules.** PY-AUTHZ-001 to -004 follow the loads and
