@@ -98,6 +98,7 @@ class _Dict:
             self.extra = self.extra + (ref,)
 
     def merge(self, other: "_Dict") -> None:
+        """`{**self, **other}`."""
         if other.opened:
             self.opened = True
             self.shadow = self.shadow | (frozenset(self.fields) - frozenset(other.fields))
@@ -315,6 +316,28 @@ class _Walker:
             out.env[name] = refs[0] if len(refs) == 1 else self.choice(out, refs)
         return out
 
+    def squash(self, pairs: list) -> list:
+        """(state, ref) pairs, joined into one when there are more than the cap: never dropped."""
+        if len(pairs) <= _MAX_STATES:
+            return pairs
+        joined = self.join([_State({**s.env, "<value>": r}, s.heap, s.imprecise) for s, r in pairs])
+        ref = joined.env.pop("<value>")
+        return [(joined, ref)]
+
+    def one_dict(self, step: list) -> tuple:
+        """(state, dict) holding every dict of `step`: a key with several values holds a choice."""
+        state = self.join([s for s, _ in step])
+        out = _Dict()
+        dicts = [d for _, d in step]
+        for d in dicts:
+            out.opened = out.opened or d.opened
+            out.shadow = out.shadow | d.shadow
+            out.extra = out.extra + tuple(r for r in d.extra if r not in out.extra)
+        for key in dict.fromkeys(k for d in dicts for k in d.fields):
+            refs = tuple(dict.fromkeys(d.fields[key] for d in dicts if key in d.fields))
+            out.fields[key] = refs[0] if len(refs) == 1 else self.choice(state, refs)
+        return state, out
+
     def choice(self, state: _State, refs) -> int:
         flat: list = []
         for r in refs:
@@ -368,8 +391,9 @@ class _Walker:
                         self.delete(frame, s, t)
             return states
         if isinstance(st, ast.If):
-            return (self.body(frame, st.body, [s.fork() for s in states])
-                    + self.body(frame, st.orelse, [s.fork() for s in states]))
+            held = [(s, self.truth(frame, s, st.test)) for s in states]
+            return (self.body(frame, st.body, [s.fork() for s, t in held if t is not False])
+                    + self.body(frame, st.orelse, [s.fork() for s, t in held if t is not True]))
         if isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
             for _ in range(2):  # none, one and two passes of the loop
                 entry = [s.fork() for s in states]
@@ -406,6 +430,23 @@ class _Walker:
                 out += self.body(frame, case.body, [s.fork() for s in states])
             return out
         return states
+
+    def truth(self, frame: _Frame, state: _State, test) -> Optional[bool]:
+        """What `test` is on this path when it tests a tracked name bound to a constant, else None."""
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            got = self.truth(frame, state, test.operand)
+            return None if got is None else not got
+        is_none = None
+        if (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], (ast.Is, ast.IsNot))
+                and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value is None):
+            is_none, test = isinstance(test.ops[0], ast.Is), test.left
+        # only a tracked name: every one of its assignments was followed on this path
+        if not (isinstance(test, ast.Name) and test.id in frame.relevant and test.id in state.env):
+            return None
+        obj = state.heap.get(state.env[test.id])
+        if not (isinstance(obj, _Leaf) and isinstance(obj.node, ast.Constant) and not obj.parts):
+            return None
+        return bool(obj.node.value) if is_none is None else (obj.node.value is None) == is_none
 
     def store(self, frame: _Frame, state: _State, target, ref: Optional[int], value) -> None:
         if isinstance(target, ast.Name):
@@ -570,7 +611,7 @@ class _Walker:
                         else:
                             d2.set(key, ref)
                         step.append((s2, d2))
-                out = step[:_MAX_STATES]
+                out = step if len(step) <= _MAX_STATES else [self.one_dict(step)]
             return [(s, self.new(s, d)) for s, d in out]
         if isinstance(expr, (ast.List, ast.Tuple)):
             refs = []
@@ -581,7 +622,21 @@ class _Walker:
         if isinstance(expr, ast.IfExp):
             return self.eval(frame, expr.body, state.fork()) + self.eval(frame, expr.orelse, state.fork())
         if isinstance(expr, ast.BoolOp):
-            return [r for v in expr.values for r in self.eval(frame, v, state.fork())]
+            out = []
+            pending = [state]
+            for i, v in enumerate(expr.values):
+                last = i == len(expr.values) - 1
+                still: list = []
+                for p in pending:
+                    known = self.truth(frame, p, v)
+                    if not last and known is (not isinstance(expr.op, ast.Or)):
+                        still.append(p)  # falsy in `or`, truthy in `and`: the next value decides
+                        continue
+                    out += self.eval(frame, v, p.fork())
+                    if known is None:
+                        still.append(p)
+                pending = still
+            return out
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
             out = []
             for s, left in self.eval(frame, expr.left, state):
@@ -770,10 +825,7 @@ class _Walker:
         for s, ref in self.run_function(ctx, fn, inner, frame.depth + 1, frame if sym is None else None):
             back = _State(state.env, s.heap, s.imprecise)
             out.append((back, ref if ref is not None else self.leaf(back, frame, call)))
-        if len(out) > _MAX_STATES:
-            joined = self.join([_State({**s.env, "<r>": r}, s.heap) for s, r in out])
-            ref = joined.env.pop("<r>")
-            out = [(joined, ref)]
+        out = self.squash(out)
         return out or [(state, self.leaf(state, frame, call))]
 
     def taint_of(self, state: _State, ref: int) -> frozenset:

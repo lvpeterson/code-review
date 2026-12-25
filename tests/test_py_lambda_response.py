@@ -163,3 +163,32 @@ def test_many_branches_stay_fast_and_flagged(tmp_path):
     files = {"handler.py": "def handler(event, context):\n    r = {}\n" + lines + "    return r\n"}
     got = [f.check_id for f in pytaint.run(tmp_path, files, "lambda") if f.check_id == "PY-XSS-003"]
     assert got
+
+
+_DEFAULTS = ("def reply(body, headers=None):\n"
+             "    resp = {'headers': {'Content-Type': 'application/json', **(headers or {})}, 'body': body}\n"
+             "    if headers is not None:\n        resp['headers'].update(headers)\n"
+             "    return resp\n")
+
+
+@pytest.mark.parametrize("call,want", [
+    ("reply(v)", []),
+    ("reply(v, None)", []),
+    (f"reply(v, {H})", [SURE_XSS]),
+    ("reply(v, event['h'])", [REVIEW_XSS]),
+])
+def test_helper_with_optional_headers(tmp_path, call, want):
+    got = _got(tmp_path, f"{_DEFAULTS}return {call}")
+    assert [g for g in got if g[0] == "PY-XSS-003"] == want
+
+
+def test_a_stale_constant_does_not_prune_a_branch(tmp_path):
+    code = ("def none():\n    return None\nflag = none()\nflag = event['f']\n"
+            f"if flag:\n    return {{'headers': {H}, 'body': v}}\nreturn {{}}")
+    assert _got(tmp_path, code) == [SURE_XSS]
+
+
+def test_more_paths_than_the_cap_are_joined_not_dropped(tmp_path):
+    keys = ", ".join(f"'k{i}': 'a' if w else 'b'" for i in range(8))
+    code = f"return {{'headers': PAGE, 'body': 'ok' if w else v, {keys}}}"
+    assert [g[0] for g in _got(tmp_path, code)] == ["PY-XSS-003"]
