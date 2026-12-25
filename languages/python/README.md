@@ -558,6 +558,20 @@ only, and the HTML report shows no source lines for these findings or for
 `setup.py`. Not judged: `[tool.uv.sources]` overrides (reported as unread),
 `uv.toml`, `pip.conf`, and calls made through `getattr` or `importlib`.
 
+## End of life (CONFIG-003)
+
+Python lines (from Dockerfiles, `runtime.txt`, `.python-version`, Pipfile and
+`requires-python`) and Django, Flask and Werkzeug versions (the same locked,
+pinned or range-lowest versions as above) are compared with a bundled, dated
+table (`checks/py/data/py_eol.json`), one finding per file and release line.
+Pins and locks are medium; a `requires-python` or dependency range checked at
+its lowest version, and any runtime that cannot be judged, are REVIEW low.
+Flask and Werkzeug follow the Pallets policy: only the newest feature release
+is supported. **FastAPI and Starlette have no rows**: neither project states
+which release lines are unsupported. Not read: CI matrices, `tox.ini`, AWS
+SAM / serverless `Runtime:` settings, and images that are not named `python`
+or the AWS Lambda Python image (`pypy`, SAM build images).
+
 ## What still needs a human
 
 - **Ownership and business rules.** PY-AUTHZ-001 to -004 follow the loads and
@@ -570,9 +584,8 @@ only, and the HTML report shows no source lines for these findings or for
   the value is produced. Unparsed files get only the `REVIEW` pattern check.
 - Where a Django route shows `methods_unknown`, verify the view's HTTP-method
   handling yourself.
-- **No framework-version detection** (CONFIG-003 equivalent) for any of the
-  three -- an outdated Flask/FastAPI/Django pinned in `requirements.txt` is
-  not flagged; check manually.
+- **End of life is judged for Python, Django, Flask and Werkzeug only** (see
+  End of life). Check FastAPI and Starlette versions by hand.
 - **Supply chain (OWASP A03) is partly covered** (see Dependencies). The
   advisory table is selected and dated; run `--sca` or another dependency
   scanner.

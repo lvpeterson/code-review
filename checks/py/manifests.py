@@ -130,6 +130,7 @@ class Unread:
     file: str
     line: int
     why: str
+    runtime: bool = field(default=False, kw_only=True)    # what is unread says which Python is used
 
 
 @dataclass
@@ -761,7 +762,8 @@ def _read_setup_py(text: str, rel: str, inv: Inventory) -> None:
         return False
 
     def computed(node, what: str) -> None:
-        inv.unread.append(Unread(rel, node.lineno, f"{what} is computed, so it is not known"))
+        inv.unread.append(Unread(rel, node.lineno, f"{what} is computed, so it is not known",
+                                 runtime=what == "python_requires"))
 
     def requirements(node, what: str, group: str, marker: str = "") -> None:
         value = deref(node)
@@ -901,7 +903,7 @@ def _read_setup_cfg(text: str, rel: str, inv: Inventory) -> None:
                 elif name == "python_requires":
                     value = parser.get(section, key).strip()
                     if value.startswith(("file:", "attr:")):
-                        inv.unread.append(Unread(rel, key_line(section, key), "a file: or attr: value is not followed"))
+                        inv.unread.append(Unread(rel, key_line(section, key), "a file: or attr: value is not followed", runtime=True))
                     elif value:
                         inv.runtimes.append(RuntimePin("requires-python", value, rel, key_line(section, key)))
                 elif name == "extras_require":
@@ -974,7 +976,7 @@ def _runtime_reader(source: str):
 
 
 _VAR = re.compile(r"\$(?:\{([A-Za-z_]\w*)(?:(:?-)([^{}$]*))?\}|([A-Za-z_]\w*))")
-_TAG = re.compile(r"(\d+(?:\.\d+){0,2}(?:(?:a|b|rc)\d+)?)(?:-.*)?")
+_TAG = re.compile(r"(\d+(?:\.\d+){0,2}(?:(?:a|b|rc)\d+)?)t?(?:-.*)?")      # "t": free-threaded
 _DOCKER_HUB = {"", "docker.io", "index.docker.io", "registry-1.docker.io"}
 
 
@@ -1048,14 +1050,16 @@ def _read_dockerfile(text: str, rel: str, inv: Inventory) -> None:
             if "$" in image:
                 if last == "python" or "$" in last:
                     why = "the base image uses a build argument with no default, so its version is not known"
-            elif last == "python":
+            elif last == "python" or (last == "aws-lambda-python" and parts[:-1] == ["amazon"]):
                 m = _TAG.fullmatch(tag)
-                if registry not in _DOCKER_HUB or parts[:-1] not in ([], ["library"]):
+                aws = ((registry == "public.ecr.aws" and parts[:-1] == ["lambda"])
+                       or (registry in _DOCKER_HUB and last == "aws-lambda-python"))
+                if not aws and (registry not in _DOCKER_HUB or parts[:-1] not in ([], ["library"])):
                     why = "a python image that is not the official one; its version is not checked"
                 elif m:
                     version = m[1]
                 else:
-                    why = "the python image has no tag that names a version"
+                    why = "the python image has no tag that names a version, so it is not pinned to a line"
         if why:
             inv.unread.append(Unread(rel, number, why))
         if version:
@@ -1115,8 +1119,8 @@ class _Doc:
     def local_name(self, name: str) -> None:
         self.inv.local_names.add((_dir(self.rel), canonical_name(name)))
 
-    def unread(self, why: str, name: str = "") -> None:
-        self.inv.unread.append(Unread(self.rel, self.at(name), why))
+    def unread(self, why: str, name: str = "", *, runtime: bool = False) -> None:
+        self.inv.unread.append(Unread(self.rel, self.at(name), why, runtime=runtime))
 
     def table(self, value, what: str) -> dict:
         if value is None or isinstance(value, dict):
@@ -1182,7 +1186,7 @@ class _Doc:
             line = self.at(key)                                 # a line that sets the key beats one that names it
             self.inv.runtimes.append(RuntimePin(source, value.strip(), self.rel, self.keys.get(key, line)))
         elif value is not None:
-            self.unread(f"{what} is not a version that can be read", key)
+            self.unread(f"{what} is not a version that can be read", key, runtime=not isinstance(value, str))      # an empty string constrains nothing
 
 
 def _toml(doc: _Doc) -> dict | None:
@@ -1285,7 +1289,7 @@ def _poetry_dependency(doc: _Doc, name: str, value, group: str) -> None:
     if name.lower() == "python":
         spec = _poetry_spec(value) if isinstance(value, str) else None
         if spec is None:
-            doc.unread("the Python constraint cannot be written as a specifier", name)
+            doc.unread("the Python constraint cannot be written as a specifier", name, runtime=True)
         elif spec:
             doc.runtime("requires-python", spec, "the Python constraint", name)
         return
@@ -1512,7 +1516,8 @@ def _read_pyproject(text: str, rel: str, inv: Inventory):
         doc.requirements(items, "an optional dependency list", _extra_group(extra)[0])
     for name in doc.array(project.get("dynamic"), "[project] dynamic"):
         if name in ("dependencies", "optional-dependencies", "requires-python"):
-            doc.unread(f"[project] {name} is dynamic, so it is not read", "dynamic")
+            doc.unread(f"[project] {name} is dynamic, so it is not read", "dynamic",
+                       runtime=name == "requires-python")
     build = doc.table(data.get("build-system"), "[build-system]")
     doc.requirements(build.get("requires"), "[build-system] requires", "build")
     _dependency_groups(doc, doc.table(data.get("dependency-groups"), "[dependency-groups]"))

@@ -421,10 +421,10 @@ def _render_finding_snippet(finding: Finding, target_path: Path, language: str) 
     is the open-in-editor link. Silently omitted if the file can't be read
     (the file:line link above it still works).
 
-    Python dependency findings get no snippet, and in a setup.py the lines
+    Python dependency and end-of-life findings get no snippet, and in a setup.py the lines
     that hold a URL with credentials or a query string are replaced: package index and
     repository URLs can carry them."""
-    if finding.check_id.startswith("PY-SCA-"):
+    if finding.check_id.startswith("PY-SCA-") or (finding.check_id == "CONFIG-003" and language == "python"):
         return ""
     start = finding.line - _SNIPPET_CONTEXT_LINES
     numbered_lines, error = _read_lines(target_path, finding.file, start, finding.line + _SNIPPET_CONTEXT_LINES)

@@ -1,4 +1,5 @@
 """PY-SCA-001: Python dependencies against a bundled, dated advisory table, and the note that says what was checked.
+CONFIG-003: interpreter and framework lines past end of life, from ``data/py_eol.json``.
 
 The inventory comes from ``manifests.read_inventory``; the table is ``data/py_advisories.json`` and is never updated at
 scan time. Every dependency that is not compared with its rows ends up in a finding or in a sentence of the note.
@@ -11,9 +12,11 @@ from __future__ import annotations
 
 import json
 import posixpath
+import re
 from datetime import date
 from pathlib import Path
 
+from checks.config import outdated_framework_finding
 from checks.py import manifests
 from checks.py.pep440 import Version, in_range, lowest_allowed, matches, parse_specifier, parse_version, pinned
 from checks.py.project import PyProject
@@ -30,6 +33,11 @@ _RANK = {"low": 0, "medium": 1, "high": 2}
 _LEVELS = ("low", "medium", "high")
 _ALIASES = {"psycopg2-binary": "psycopg2"}                 # the same code under a second distribution name
 _DEV_GROUPS = {"dev", "build"}
+EOL_PATH = Path(__file__).parent / "data" / "py_eol.json"
+_EOL_CACHE = "_py_eol"
+_LABELS = {"python": "Python", "django": "Django", "flask": "Flask", "werkzeug": "Werkzeug",
+           "fastapi": "FastAPI", "starlette": "Starlette"}
+_FRAMEWORKS = frozenset(_LABELS) - {"python"}
 _TEST_DIRS = {"tests", "test", "examples", "fixtures"}
 _MAX_REASONS = 5
 # A scanned file can repeat one name any number of times, so what one read is compared with is bounded. Past any
@@ -47,6 +55,7 @@ _R_CONSTRAINT = "it is pinned in a constraints file and nothing read requires it
 _R_UNPARSED = "its version could not be read, so every advisory for the package is listed"
 _R_GIT = "it is installed from a git source, which may differ from the release of that version"
 _R_TESTS = "the file is under a test or example directory"
+_R_NOT_PUBLISHED = "it comes from a git, URL or path source"
 
 
 # -- the table -----------------------------------------------------------------------------------------------------
@@ -184,6 +193,7 @@ class _Analysis:
         self.unbounded: set = set()              # names with rows and a read with no lower bound
         self.lowest: set = set()                 # (file, name) checked only at the lowest version
         self.compared: set = set()               # names whose version was compared with their rows
+        self.frameworks: list = []               # (entry, version or None, reasons): what CONFIG-003 judges
         self.lock_only: set = set()              # (file, name) of requirements ranges left to a lock pip ignores
         self.pip_ignored: set = set()            # (directory, name) pinned by such a lock
         self.walk = _MAX_WALK
@@ -214,8 +224,16 @@ class _Analysis:
         got["dev"] = got["dev"] and entry.group in _DEV_GROUPS
         got["reasons"] += [r for r in reasons if r not in got["reasons"]]
 
+    def select(self, entry, version: Version | None, reasons: list) -> None:
+        """Keep the version a framework was judged at, whether or not it has advisories."""
+        if entry.name in _FRAMEWORKS:
+            if version is not None and version.local:
+                reasons = reasons + [_R_LOCAL]
+            self.frameworks.append((entry, version, reasons))
+
     def check(self, entry, version: Version | None, reasons: list, raw: str = "") -> None:
         """Compare one version of one entry with the rows of its package."""
+        self.select(entry, version, reasons)
         rows = self.rows(entry.name)
         if not rows:
             return
@@ -227,8 +245,9 @@ class _Analysis:
             reasons = reasons + [_R_LOCAL]
         self.record(entry, version, self.matching(entry.name, version), reasons)
 
-    def cannot_check(self, entry) -> None:
+    def cannot_check(self, entry, version: Version | None = None) -> None:
         self.not_checkable.add(entry.name)
+        self.select(entry, version, [_R_GIT if version is not None else _R_NOT_PUBLISHED])
         if self.rows(entry.name):
             self.uncheckable.setdefault((entry.file, entry.name), entry.line)
 
@@ -245,8 +264,6 @@ class _Analysis:
                 self.pip_ignored.add(key)
 
     def run(self) -> None:
-        if self.table is None:
-            return
         for entry in self.inv.locked:
             if entry.unpublished and not entry.vcs:
                 self.cannot_check(entry)
@@ -254,7 +271,7 @@ class _Analysis:
             if entry.vcs or not entry.version:
                 version = parse_version(entry.version) if entry.version else None
                 if version is None or not self.matching(entry.name, version):
-                    self.cannot_check(entry)
+                    self.cannot_check(entry, version)
                 else:
                     self.check(entry, version, [_R_GIT])
                 continue
@@ -386,6 +403,7 @@ class _Analysis:
         if low is None:
             self.unbounded.add(r.name)
             return
+        self.select(r, low, reasons + [_R_LOWEST])
         if not self.rows(r.name):
             return
         self.lowest.add((r.file, r.name))
@@ -471,7 +489,239 @@ def _analysis(project: PyProject) -> _Analysis:
 
 
 def vulnerable_dependencies(project: PyProject) -> list[Finding]:
-    return _analysis(project).findings()
+    got = _analysis(project)
+    return got.findings() if got.table is not None else []
+
+
+# -- end of life (CONFIG-003) --------------------------------------------------------------------------------------
+_LINE = re.compile(r"(\d{1,4})\.(\d{1,4})")
+_BARE = re.compile(r"(\d{1,4})(?:\.(\d{1,4}))?(?:[.A-Za-z-][A-Za-z0-9.-]*)?")
+_MAX_PYTHON_CLAUSES = 64
+_LAST_MINOR = 40
+_UNPINNED = "it is not pinned to a line"
+
+
+def _today() -> date:
+    return date.today()
+
+
+def _line_of(text) -> tuple | None:
+    m = _LINE.fullmatch(text) if isinstance(text, str) else None
+    return (int(m[1]), int(m[2])) if m else None
+
+
+def _eol_row_ok(row) -> bool:
+    if not isinstance(row, dict) or not (_text(row, "source") and row["source"].startswith("https://")):
+        return False
+    if "below" in row:
+        return _line_of(row["below"]) is not None
+    try:
+        date.fromisoformat(row.get("eol"))
+    except (TypeError, ValueError):
+        return False
+    return _line_of(row.get("line")) is not None
+
+
+def load_eol(path=None) -> tuple[dict | None, list[str]]:
+    """The table as {"as_of", "products": {name: [rows]}} and notes. None when it cannot be used at all."""
+    path = Path(path or EOL_PATH)
+    try:
+        if path.stat().st_size > MAX_BYTES:
+            raise ValueError("file too large")
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or not isinstance(data.get("products"), dict):
+            raise ValueError("not an end-of-life table")
+    except (OSError, ValueError, RecursionError) as ex:
+        return None, [f"Python end-of-life table could not be read ({type(ex).__name__}); no Python or framework "
+                      "version was checked for end of life."]
+    notes: list[str] = []
+    as_of = data.get("as_of")
+    try:
+        date.fromisoformat(as_of)
+    except (TypeError, ValueError):
+        as_of = None
+        notes.append("Python end-of-life table has no valid as_of date.")
+    products, skipped = {}, 0
+    for name, rows in data["products"].items():
+        rows = rows if isinstance(rows, list) else [rows]
+        products[name] = [r for r in rows if _eol_row_ok(r)]
+        skipped += len(rows) - len(products[name])
+    if skipped:
+        notes.append(f"{skipped} end-of-life rows were skipped because they could not be read.")
+    return {"as_of": as_of, "products": products}, notes
+
+
+def _eol(project: PyProject) -> tuple[dict | None, list[str]]:
+    got = project.__dict__.get(_EOL_CACHE)
+    if got is None:
+        got = project.__dict__[_EOL_CACHE] = load_eol()
+    return got
+
+
+def _ended(rows: list, line: tuple) -> tuple[str, str] | None:
+    """(why the release line is past end of life, the source), or None when the table does not say that it is."""
+    for row in rows:
+        if "below" in row and line < _line_of(row["below"]):
+            return f"is older than {row['below']}, the oldest line the project's policy supports", row["source"]
+    dated = {_line_of(r["line"]): r for r in rows if "below" not in r}
+    if not dated:
+        return None
+    row = dated.get(line)
+    if row is not None:
+        if date.fromisoformat(row["eol"]) < _today():
+            return f"reached end of life on {row['eol']}", row["source"]
+        return None
+    oldest = dated[min(dated)]
+    if line < min(dated):
+        return f"is older than {oldest['line']}, the oldest line in the table, and is past end of life", \
+            oldest["source"]
+    return None
+
+
+def _ended_major(rows: list, major: int) -> tuple[str, str] | None:
+    """For a version that names only the major number: past end of life when every line of it is."""
+    lines = [_line_of(r["line"]) for r in rows if "below" not in r]
+    mine = [line for line in lines if line[0] == major]
+    if mine:
+        got = [_ended(rows, line) for line in mine]
+        return got[-1] if all(got) else None
+    return _ended(rows, (major, 0))
+
+
+def _admits(clauses, line: tuple) -> bool:
+    """Whether any version of the release line satisfies the specifier."""
+    tries = [Version(0, (*line, 0), None, None, None, ()), Version(0, (*line, 999_999), None, None, None, ())]
+    for c in clauses:
+        if isinstance(c.version, Version) and (c.version.release + (0,))[:2] == line:
+            tries += [c.version, _above(c.version)]
+    return any(matches(clauses, v) for v in tries)
+
+
+def _requires_python(rows: list, spec: str):
+    """(line or None, (why, source) or None, certain) for a ``requires-python`` specifier, or None for nothing to
+    report."""
+    clauses = parse_specifier(spec)
+    if clauses is None or len(clauses) > _MAX_PYTHON_CLAUSES:
+        return None, None, "it cannot be read as a version specifier"
+    pin = pinned(clauses)
+    low = pin if pin is not None else lowest_allowed(clauses)[0]
+    if low is None:
+        return None                                     # no lower bound: nothing to judge
+    start = (low.release + (0,))[:2]
+    first = None
+    for major in range(start[0], max(start[0] + 3, 5)):      # past Python 3 even from a bound like >=0
+        for minor in range(start[1] if major == start[0] else 0, _LAST_MINOR):
+            if not _admits(clauses, (major, minor)):
+                continue
+            ended = _ended(rows, (major, minor))
+            if first is None:
+                if ended is None:
+                    return None
+                first = (major, minor), ended
+            elif ended is None:
+                return *first, "checked at the lowest version the range allows"
+    if first is None:
+        return None, None, "no Python version satisfies it"
+    return *first, ""
+
+
+def _runtime_pin(rows: list, pin):
+    """As ``_requires_python``, for any runtime pin."""
+    if pin.source == "requires-python":
+        return _requires_python(rows, pin.spec)
+    m = _BARE.fullmatch(pin.spec)
+    if not m:
+        return None, None, "it is not a plain version number"
+    major = int(m[1])
+    if m[2] is None:
+        ended = _ended_major(rows, major)
+        if ended:
+            return (major,), ended, ""
+        newest = max((_line_of(r["line"])[0] for r in rows if "below" not in r), default=0)
+        return (None, None, _UNPINNED) if major <= newest else None
+    line = (major, int(m[2]))
+    ended = _ended(rows, line)
+    return (line, ended, "") if ended else None
+
+
+class _EndOfLife:
+    """One finding per (file, product, release line); a certain read is never replaced by a doubtful one."""
+
+    def __init__(self, table: dict):
+        self.table = table
+        self.found: dict = {}
+
+    def add(self, file: str, number: int, product: str, line: tuple | None, ended, doubt: str) -> None:
+        key = (file, product, line)
+        old = self.found.get(key)
+        if old is None or (not doubt, -number) > (not old[2], -old[0]):
+            self.found[key] = number, ended, doubt
+
+    def finding(self, file: str, product: str, line: tuple | None, number: int, ended, doubt: str) -> Finding:
+        label = _LABELS[product]
+        dated = f"{product} end-of-life table dated {self.table['as_of'] or 'unknown'}"
+        if line is None:
+            shown = "(line not determined)"
+            text = (f"Whether this {label} is still supported could not be judged ({dated}). Confirm the release "
+                    "line that is used.")
+        else:
+            shown = ".".join(map(str, line))
+            text = (f"{label} {shown} {ended[0]}, so it gets no security fixes. Source: {ended[1]} ({dated}). "
+                    "Move to a supported line.")
+        severity, confidence = ("low", REVIEW) if doubt else ("medium", None)
+        reasons = [doubt] if doubt else []
+        if any(part.lower() in _TEST_DIRS for part in file.split("/")[:-1]):
+            severity, confidence = "low", REVIEW
+            reasons.append(_R_TESTS)
+        if reasons:
+            text += f" Review: {'; '.join(reasons)}."
+        finding = outdated_framework_finding(file, number, severity, label, shown, text)
+        finding.confidence = confidence
+        return finding
+
+    def findings(self) -> list[Finding]:
+        return [self.finding(*key, *value) for key, value in self.found.items()]
+
+
+def end_of_life(project: PyProject) -> list[Finding]:
+    table, _ = _eol(project)
+    if table is None:
+        return []
+    got = _analysis(project)
+    inv, products = got.inv, table["products"]
+    out = _EndOfLife(table)
+    python = products.get("python")
+    if python:
+        for pin in inv.runtimes:
+            judged = _runtime_pin(python, pin)
+            if judged:
+                out.add(pin.file, pin.line, "python", *judged)
+        for u in inv.unread:
+            if u.runtime or manifests.is_runtime_file(u.file):
+                out.add(u.file, u.line, "python", None, None, u.why)
+    for entry, version, reasons in got.frameworks:
+        rows = products.get(entry.name)
+        if not rows:
+            continue
+        if version is None:
+            # a member of this project installed from its own directory is not an outside release
+            if (posixpath.dirname(entry.file), entry.name) not in inv.local_names:
+                out.add(entry.file, entry.line, entry.name, None, None,
+                        "; ".join(["its version could not be read", *reasons]))
+            continue
+        line = (version.release + (0,))[:2]
+        ended = _ended(rows, line)
+        if ended:
+            out.add(entry.file, entry.line, entry.name, line, ended, "; ".join(reasons))
+    return out.findings()
+
+
+def _eol_notes(project: PyProject) -> list[str]:
+    table, notes = _eol(project)
+    if table and table["as_of"] and (_today() - date.fromisoformat(table["as_of"])).days > 365:
+        notes = [*notes, f"The bundled Python end-of-life table dated {table['as_of']} is out of date (more than a "
+                         "year old); end-of-life dates announced since then are not known."]
+    return notes
 
 
 def _count(n: int, one: str, many: str) -> str:
@@ -488,9 +738,9 @@ def sca_notes(project: PyProject) -> list[str]:
         out.append("No Python dependency manifest was found, so dependency versions could not be checked. Run "
                    "--sca, or add a requirements or lock file.")
     if table is None:
-        return out + got.notes
+        return out + got.notes + _eol_notes(project)
     if not has_manifest:
-        return out
+        return out + _eol_notes(project)
     parts = [f"Python dependency check: bundled advisory set dated {table['as_of'] or 'unknown'}, selected "
              "high-impact advisories only, not updated at scan time. A clean result is not \"no vulnerable "
              "dependencies\" -- run --sca for full coverage.", *got.notes]
@@ -517,4 +767,5 @@ def sca_notes(project: PyProject) -> list[str]:
         parts.append("No dependency was checked against any advisory.")
     without = sum(not got.rows(name) for name in got.names)
     parts.append(f"{without} of {len(got.names)} dependencies have no row in the bundled set.")
+    parts += _eol_notes(project)
     return [*out, " ".join(parts)]
