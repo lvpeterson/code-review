@@ -159,7 +159,7 @@ def dynamic_code(project: PyProject) -> list:
         else:
             continue
         if not all(_fixed(project, module, a) for a in args):
-            found.append((project.module(module).pf.rel, call.lineno))
+            found.append((project.module(module).pf.rel.replace("\\", "/"), call.lineno))
     if not found:
         return []
     taken = {(str(f.file).replace("\\", "/"), f.line)
@@ -303,7 +303,7 @@ def runtime_install(project: PyProject) -> list:
 
     for site in call_sites(project):
         module, call = site.module, site.call
-        rel = project.module(module).pf.rel
+        rel = project.module(module).pf.rel.replace("\\", "/")
         q = _qualified(project, module, call.func)
         if q in ("exec", "eval", "compile", "builtins.exec", "builtins.eval", "builtins.compile"):
             if _is_response(project, module, call.args[0] if call.args else _kw(call, "source")):

@@ -285,7 +285,8 @@ def test_no_report_quotes_setup_py_lines(tmp_path):
     assert "(line not shown: it holds a URL with credentials or a query string)" in page and "finding-snippet" in page
 
 
-@pytest.mark.parametrize("path, shown", [("app/setup.py", True), ("app\\setup.py", True), ("setup.py", True)])
+@pytest.mark.parametrize("path, shown", [("app/setup.py", True), ("setup.py", True), pytest.param(
+    "app\\setup.py", True, marks=pytest.mark.skipif(os.sep != "\\", reason="a Windows path"))])
 def test_setup_py_snippet(tmp_path, path, shown):
     make_tree(tmp_path, {path.replace("\\", "/"): "A = 1\nKEY = 'zz'\nU = 'https://u:s3cretpw@h/x'\n"})
     for rule, has in (("SECRET-005", True), ("PY-SCA-004", False)):

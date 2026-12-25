@@ -91,6 +91,7 @@ import hmac
 import importlib
 import json
 import logging
+import os
 import random
 import re
 import subprocess
@@ -187,6 +188,10 @@ def audit(user, token):
 
 def load_plugin(request_body):
     return importlib.import_module(json.loads(request_body)["module"])
+
+
+def load_driver():
+    return importlib.import_module(os.environ["DRIVER"])
 
 
 def install(name):

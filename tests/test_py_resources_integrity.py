@@ -796,3 +796,9 @@ def test_redos_duplicated_readings_are_review(pattern):
                                      r"^(?:foo|foobar;)*$"])
 def test_redos_distinct_readings_stay_clean(pattern):
     assert R.catastrophic(pattern) is False
+
+
+def test_dynamic_import_in_a_folder_is_reported_once(tmp_path):
+    files = {"kit/m.py": "import importlib\ndef a(n):\n    return importlib.import_module(n)\n"}
+    found = [f.check_id for r in run_results(tmp_path, files, ["generic"]) for f in r.findings]
+    assert found == ["PY-INJ-001"]
