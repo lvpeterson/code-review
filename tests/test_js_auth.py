@@ -155,10 +155,10 @@ def test_hono_basepath_inherits_parent_use(tmp_path, js_mode):
     assert st == {"/v1/x": "protected"}
 
 
-def test_method_origin_middleware_is_unknown(tmp_path, js_mode):
+def test_a_route_listed_in_unless_is_not_covered(tmp_path, js_mode):
     src = _EXP + "const { expressjwt: jwt } = require('express-jwt');\n" + _H + \
         "app.use(jwt({ secret: 's' }).unless({ path: ['/a'] }));\napp.get('/a', h);\n"
-    assert _states(tmp_path, {"app.js": src}) == {"/a": "unknown"}
+    assert _states(tmp_path, {"app.js": src}) == {"/a": "unprotected"}
 
 
 def test_dynamic_path_with_prefixed_auth_is_unknown(tmp_path, js_mode):
@@ -2359,3 +2359,62 @@ def test_passport_jwt_env_key_with_the_env_switch_on(js_mode, tmp_path_factory, 
     _asm(monkeypatch, env=True)
     state, reasons = _r4(js_mode, tmp_path_factory, "pps_env_on", _pps_files("jwt_env_key"))
     assert state == "protected", (state, reasons)
+
+
+# -- express-jwt `.unless({ path: [...] })` ---------------------------------------------------------------
+
+_UNL_PRE = ("const express = require('express');\nconst app = express();\nconst r = express.Router();\n"
+            "const h = (req, res) => res.json({});\nconst { expressjwt } = require('express-jwt');\n"
+            "const mw = expressjwt({ secret: 'k', algorithms: ['HS256'] });\n")
+
+
+def _unl(options, route="/a", how="use"):
+    call = f"mw.unless({options})"
+    if how == "use":
+        return f"app.use({call});\napp.get('{route}', h);\n"
+    if how == "route":
+        return f"app.get('{route}', {call}, h);\n"
+    return f"app.use({call});\nr.get('{route}', h);\napp.use('/api', r);\n"
+
+
+# name: (source, route, state)
+_UNLESS = {
+    "other_path": (_unl("{ path: ['/login'] }"), "/a", "protected"),
+    "single_string": (_unl("{ path: '/login' }"), "/a", "protected"),
+    "list_variable": ("const open = ['/login', '/health'];\n" + _unl("{ path: open }"), "/a", "unknown"),
+    "listed": (_unl("{ path: ['/login', '/a'] }"), "/a", "unprotected"),
+    "listed_route_level": (_unl("{ path: ['/a'] }", how="route"), "/a", "unprotected"),
+    "other_route_level": (_unl("{ path: ['/b'] }", how="route"), "/a", "protected"),
+    "case_variant": (_unl("{ path: ['/A'] }"), "/a", "unknown"),
+    "slash_variant": (_unl("{ path: ['/a/'] }"), "/a", "unknown"),
+    "parameter_could_match": (_unl("{ path: ['/users/me'] }", "/users/:id"), "/users/:id", "unknown"),
+    "parameter_cannot_match": (_unl("{ path: ['/login'] }", "/users/:id"), "/users/:id", "protected"),
+    "optional_parameter": (_unl("{ path: ['/users'] }", "/users/:id?"), "/users/:id?", "unknown"),
+    "wildcard_could_match": (_unl("{ path: ['/files/x/y'] }", "/files/*"), "/files/*", "unknown"),
+    "wildcard_cannot_match": (_unl("{ path: ['/login'] }", "/files/*"), "/files/*", "protected"),
+    "mounted_full_path_listed": (_unl("{ path: ['/api/a'] }", how="mounted"), "/api/a", "unprotected"),
+    "mounted_local_path_listed": (_unl("{ path: ['/a'] }", how="mounted"), "/api/a", "protected"),
+    "regex": (_unl("{ path: [/^\\/pub/] }"), "/a", "unknown"),
+    "object_entry": (_unl("{ path: [{ url: '/x', methods: ['GET'] }] }"), "/a", "unknown"),
+    "method_key": (_unl("{ path: ['/x'], method: 'OPTIONS' }"), "/a", "unknown"),
+    "ext_key": (_unl("{ ext: ['css'] }"), "/a", "unknown"),
+    "custom": (_unl("{ custom: (req) => true }"), "/a", "unknown"),
+    "original_url_off": (_unl("{ path: ['/x'], useOriginalUrl: false }"), "/a", "unknown"),
+    "function_argument": (_unl("(req) => true"), "/a", "unknown"),
+    "no_path": (_unl("{}"), "/a", "unknown"),
+    "computed_entry": (_unl("{ path: [process.env.OPEN] }"), "/a", "unknown"),
+    "list_changed": ("const open = ['/x'];\nopen.push('/a');\n" + _unl("{ path: open }"), "/a", "unknown"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_UNLESS))
+def test_unless_with_literal_paths(tmp_path, js_mode, name):
+    src, route, want = _UNLESS[name]
+    auths, _, _ = _run(tmp_path, {"app.js": _UNL_PRE + src})
+    assert auths[route]["state"] == want, auths[route]["reasons"]
+
+
+def test_unless_on_another_table_middleware(tmp_path, js_mode):
+    src = _PPS_HEAD + _pps_jwt(_PPS_JWT_OK) + ("app.use(passport.authenticate('jwt').unless({ path: ['/login'] }));\n"
+                                               "app.get('/a', h);\napp.get('/login', h);\n")
+    assert _states(tmp_path, {"app.js": src}) == {"/a": "protected", "/login": "unprotected"}

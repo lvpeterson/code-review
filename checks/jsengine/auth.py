@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from checks.jsengine import assumptions, flow, table_options
+from checks.jsengine import assumptions, flow, table_options, unless
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, STATE_READERS, key_in, table_class
 from checks.jsengine.bindings import origins, resolve_value
 from checks.jsengine.exprs import callee_name as _callee_name
@@ -449,7 +449,26 @@ def _verdict(model, rel, f, depth, style, res, where, hinted, reqs, nexts) -> _C
     return _Cls("not_auth", f"{where} has no deny path and no auth-like name", files=files)
 
 
-def _classify_origin(model, o, depth: int) -> _Cls:
+def _classify_unless(model, o, depth: int, path: str | None) -> _Cls:
+    """A table middleware called through `.unless`: protective for the routes it is not skipped for."""
+    base = _classify_origin(model, o.base, depth, path)
+    if base.cls != "protective":
+        return base
+    listed = unless.listed_paths(model, o, _top_fn(model, o.file))
+    if listed is None:
+        return _Cls("unknown", f"{o.base.key}: only .unless with literal strings in `path` is read")
+    covered = "maybe" if path is None else unless.covers(listed, path)
+    if covered == "maybe":
+        return _Cls("unknown", f"{o.base.key}: .unless may skip it for requests to {path or 'this route'}")
+    if covered == "no":
+        return _Cls("not_auth", f"{o.base.key}: .unless lists {path}, so it does not run for this route")
+    return _Cls("protective", f"{base.reason}; .unless does not list {path}")
+
+
+def _classify_origin(model, o, depth: int, path: str | None = None) -> _Cls:
+    if (o.kind == "method" and o.key == "unless" and o.base is not None and o.base.kind == "call"
+            and table_class(o.base.key) == "protective"):
+        return _classify_unless(model, o, depth, path)
     if o.kind in ("npm", "call", "new") and o.key.startswith("npm:"):
         tc = table_class(o.key)
         if tc == "protective":
@@ -477,18 +496,19 @@ def _classify_origin(model, o, depth: int) -> _Cls:
     return _Cls("unknown", f"a {o.kind} value is used as middleware")
 
 
-def _classify(model, file: str, expr: dict, fn: FunctionIR) -> _Cls:
+def _classify(model, file: str, expr: dict, fn: FunctionIR, path: str | None = None) -> _Cls:
+    """`path` is the full path of the route being resolved, when it is known."""
     memo = _memo(model, "jsauth_expr")
-    key = (file, id(expr))
+    key = (file, id(expr), path)
     if key in memo:
         return memo[key]
     k = expr.get("k")
     if k == "arr":
-        res = _sequence([_classify(model, file, i, fn) for i in expr.get("items") or []])
+        res = _sequence([_classify(model, file, i, fn, path) for i in expr.get("items") or []])
     elif k == "spread":
         res = _Cls("unknown", "spread middleware list")
     else:
-        res = _combine([_classify_origin(model, o, 0) for o in origins(model, file, expr, fn)]
+        res = _combine([_classify_origin(model, o, 0, path) for o in origins(model, file, expr, fn)]
                        or [_Cls("unknown", "middleware has no resolvable origin")])
     memo[key] = res
     return res
@@ -624,9 +644,9 @@ class _Walk:
         self.files: list[str] = []
 
 
-def _consider(model, w: _Walk, ev: RouterEvent, exprs, label: str, *, route_level=False):
+def _consider(model, w: _Walk, ev: RouterEvent, exprs, label: str, path, *, route_level=False):
     for e in exprs:
-        c = _classify(model, ev.file, e, ev.fn)
+        c = _classify(model, ev.file, e, ev.fn, path)
         text = _text(e)
         w.files += [ev.file, *c.files]
         w.reasons.append(f"{label}: {text} is {c.cls} ({c.reason})")
@@ -707,6 +727,9 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
     framework = route.meta.get("framework", "express")
     dynamic = bool(route.meta.get("path_dynamic") or route.meta.get("path_regex"))
     w = _Walk()
+    # what `.unless` compares: the whole path of the route, only when all of it is known
+    known = not (dynamic or _caps(route))
+    full = join_path_segments(*[(x.path or "/") for x in chain], ev.path or "/") if known else None
     levels = [(m.router, m, join_path_segments(*[(x.path or "/") for x in chain[i:]], ev.path or "/"))
               for i, m in enumerate(chain)]
     levels.append((ev.router, ev, ev.path or "/"))
@@ -723,7 +746,7 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
             order = _order(model, u, anchor)
             w.files.append(u.file)
             for e in _mw_exprs(u.args):
-                c = _classify(model, u.file, e, u.fn)
+                c = _classify(model, u.file, e, u.fn, full)
                 text = _text(e)
                 w.files += c.files
                 if order == "after":
@@ -748,10 +771,10 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
                     w.unknown.append(f"{where}: {text}: {c.reason}")
         if anchor.kind == "mount":
             _consider(model, w, anchor, _mw_exprs(anchor.args[:-1]),
-                      f"mount middleware at {anchor.file}:{anchor.line}")
+                      f"mount middleware at {anchor.file}:{anchor.line}", full)
         else:
             _consider(model, w, anchor, _mw_exprs(anchor.args[:-1]),
-                      f"route middleware at {anchor.file}:{anchor.line}", route_level=True)
+                      f"route middleware at {anchor.file}:{anchor.line}", full, route_level=True)
     return w
 
 
