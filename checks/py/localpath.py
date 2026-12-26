@@ -16,7 +16,9 @@ _NT_OBJECT = re.compile(r"[\\/]\?\?[\\/]")                  # \??\ in any mix of
 DEVICE = re.compile("(?:con|prn|aux|nul|conin\\$|conout\\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3]) *(?:[.:].*)?",
                     re.IGNORECASE)
 MAX_TEXT = 1000
+_UNC = re.compile(r"[\\/]{2}(?![?.\\/])")                   # a share; not \\?\, \\.\ or more separators
 _REFUSED = "_refused_paths"
+_ROOT = "_root_spellings"
 _SHOWN = 5
 
 
@@ -31,9 +33,22 @@ def safe_name(part: str) -> bool:
     return not (":" in part or "\0" in part or part.endswith((".", " ")) or DEVICE.fullmatch(part))
 
 
+def _written(root: Path) -> tuple:
+    """The scan root as resolved and as given. The root is the user's own choice, not scanned text."""
+    return str(Path(root).resolve()), os.path.abspath(root)
+
+
+def root_spellings(project) -> tuple:
+    """`_written` for the project's root, worked out once per project."""
+    got = project.__dict__.get(_ROOT)
+    if got is None:
+        got = project.__dict__[_ROOT] = _written(project.root)
+    return got
+
+
 def spellings(root: Path) -> set:
-    """The ways the scan root itself is written. The root is the user's own choice, not scanned text."""
-    return {os.path.normcase(str(Path(root).resolve())), os.path.normcase(os.path.abspath(root))}
+    """The ways the scan root itself is written, case folded for comparison."""
+    return {os.path.normcase(s) for s in _written(root)}
 
 
 def under(roots: set, path: str) -> Optional[str]:
@@ -48,13 +63,32 @@ def under(roots: set, path: str) -> Optional[str]:
     return None
 
 
-def local_path(root: Path, base: Path, text: str) -> Optional[Path]:
+def in_root(written: tuple, joined: str) -> Optional[Path]:
+    """`joined` (normalised already) as a path under the root, or None when its text does not keep it there or a
+    part below the root is unsafe. The root part of the result is the root's own spelling, never the text's."""
+    for root in written:
+        rest = under({os.path.normcase(root)}, joined)
+        if rest is not None:
+            parts = [p for p in rest.split(os.sep) if p]
+            return Path(root, *parts) if all(map(safe_name, parts)) else None
+    return None
+
+
+def local_path(root: Path, base: Path, text: str, written: Optional[tuple] = None) -> Optional[Path]:
     """The path `text` names from `base`, when its text alone keeps it under the scan root, else None.
 
     The same on every system: a backslash is a separator, and ".." is worked out on the text. The result is the
-    very text that was judged, so the caller must use it and not join again."""
-    if not text or len(text) > MAX_TEXT or "\0" in text or NEVER_OPENED.match(text) or _NT_OBJECT.match(text):
+    very text that was judged, so the caller must use it and not join again. `written` is `root_spellings` of
+    the project, so the root is not resolved again for every text.
+
+    A network path is refused, except on Windows an absolute one inside a scan root that is itself on a share."""
+    if not text or len(text) > MAX_TEXT or "\0" in text:
         return None
+    if NEVER_OPENED.match(text) or _NT_OBJECT.match(text):
+        if os.name != "nt" or not _UNC.match(text):
+            return None
+        shares = tuple(s for s in written or _written(root) if _UNC.match(s))
+        return in_root(shares, os.path.normpath(text)) if shares else None
     text = text.replace("\\", "/")
     if os.name == "nt" and re.match(r"[A-Za-z]:/", text):
         joined = text                                       # it replaces the base: judged like any other
@@ -62,11 +96,7 @@ def local_path(root: Path, base: Path, text: str) -> Optional[Path]:
         joined = os.path.splitdrive(os.path.abspath(base))[0] + text
     else:
         joined = os.path.join(os.path.abspath(base), text)
-    joined = os.path.normpath(joined)
-    rest = under(spellings(root), joined)
-    if rest is None or not all(safe_name(p) for p in rest.split(os.sep) if p):
-        return None
-    return Path(joined)
+    return in_root(written or _written(root), os.path.normpath(joined))
 
 
 def refuse(project, file: str, line: int, text: str) -> None:

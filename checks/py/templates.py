@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Optional
 
 from checks.py import taint_tables as T
-from checks.py.localpath import MAX_TEXT, local_path, outward, refuse, safe_name
+from checks.py.localpath import MAX_TEXT, local_path, outward, refuse, root_spellings, safe_name
 from checks.py.project import PyProject
 from checks.py.taint import NO_TAINT, unsanitize
 from core.fsutil import read_text_safe
@@ -118,14 +118,20 @@ def template_roots(project: PyProject) -> list:
     found: list = []
     seen: set = set()
 
-    def add(p: Path) -> None:
+    def add(p: Path) -> bool:
+        """Take `p` as a root when it is a folder; False when it is none."""
         try:
             key = p.resolve()
+            if not p.is_dir():
+                return False
         except OSError:
-            return
-        if key not in seen and p.is_dir():
+            return False
+        if key not in seen:
             seen.add(key)
             found.append(p)
+        return True
+
+    written = root_spellings(project)
 
     for dirpath, dirnames, _files in os.walk(root):
         rel_parts = Path(dirpath).relative_to(root).parts
@@ -151,12 +157,12 @@ def template_roots(project: PyProject) -> list:
                 bases.append(anc)
                 if anc == root.parent:
                     break
-            paths = [p for p in (local_path(root, base, lit) for base in bases) if p is not None]
-            if not paths:
+            paths = [local_path(root, base, lit, written) for base in bases]
+            there = [add(p) for p in paths if p is not None]
+            # a base was not opened and no other one has the folder: the folder may be the one not opened
+            if None in paths and not any(there):
                 refuse(project, mod.pf.rel, line, lit)
                 project.__dict__[_REFUSED_DIRS] = True
-            for p in paths:
-                add(p)
     found.sort(key=lambda p: (len(p.parts), str(p)))
     project.__dict__["_template_roots"] = found
     return found
@@ -167,19 +173,29 @@ def has_refused_folders(project: PyProject) -> bool:
     return bool(project.__dict__.get(_REFUSED_DIRS))
 
 
+def _parts(name: str) -> list:
+    return [p for p in name.replace("\\", "/").split("/") if p not in ("", ".")]
+
+
+def refused_name(name: str) -> bool:
+    """A template name that is not opened: too long, outward, or with an unsafe part. A `..` name is an
+    ordinary miss."""
+    if len(name) > MAX_TEXT or outward(name):
+        return True
+    parts = _parts(name)
+    return ".." not in parts and not all(map(safe_name, parts))
+
+
 def find_template(project: PyProject, name: str, where: tuple) -> Optional[Path]:
     """First template called `name` across the roots (names are `/`-separated, never escape the root).
     `where` is the (file, line) that names it, for the note when the name is refused."""
     if not isinstance(name, str) or not name:
         return None
-    if len(name) > MAX_TEXT or outward(name):
+    if refused_name(name):
         refuse(project, *where, name)
         return None
-    parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".")]
+    parts = _parts(name)
     if not parts or ".." in parts:
-        return None
-    if not all(map(safe_name, parts)):
-        refuse(project, *where, name)
         return None
     for r in template_roots(project):
         cand = r.joinpath(*parts)

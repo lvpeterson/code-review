@@ -26,7 +26,7 @@ from typing import Callable, Optional
 
 from checks.py import env as pyenv
 from checks.py.callgraph import _dotted, enclosing_class, find_method
-from checks.py.localpath import local_path, refuse
+from checks.py.localpath import local_path, refuse, root_spellings
 from checks.py.project import PyProject
 from checks.py.rulebase import app_modules, call_sites
 from core.fsutil import iter_files, iter_named_files, read_text_safe
@@ -3133,7 +3133,8 @@ class _Walk(_Ev):
         dirs = [root]
         for f in (self.file, app.file):
             dirs.append(root.joinpath(*[x for x in f.split("/")[:-1] if x]))
-        paths = [local_path(root, d, v.value) for d in dirs + [d / "instance" for d in dirs]]
+        written = root_spellings(self.project)
+        paths = [local_path(root, d, v.value, written) for d in dirs + [d / "instance" for d in dirs]]
         if all(p is None for p in paths):
             refuse(self.project, self.file, getattr(node, "lineno", 0) or 0, v.value)
         found = None

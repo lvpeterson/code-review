@@ -272,7 +272,10 @@ and Django `TEMPLATES[...]["DIRS"]` entries.
 **Limit:** a template folder, template name or config file path in scanned code that
 is outside the scan root, or is a network, device or drive-relative path, is never
 opened, so its contents are not checked; a scan note counts them (names that only
-climb with `..` are not looked up and not counted).
+climb with `..` are not looked up and not counted). The note also covers a template
+folder that may lie above the scan root and is not found inside it. When the scan
+root is itself on a Windows network share, an absolute path inside that root is
+opened like any other.
 
 The scan records, per variable and line, expressions rendered unescaped
 (`|safe`, unless an escape filter precedes it; everything inside

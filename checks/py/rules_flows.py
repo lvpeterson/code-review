@@ -10,6 +10,7 @@ default limit, a CAPTCHA) take the best; methods of one route take the worst.
 from __future__ import annotations
 
 import ast
+import os
 import re
 from pathlib import Path, PurePosixPath
 from typing import Optional
@@ -18,7 +19,7 @@ from checks.py import config_model as cm
 from checks.py import entry as pyentry
 from checks.py import env as pyenv
 from checks.py.callgraph import _dotted, class_bases
-from checks.py.localpath import local_path
+from checks.py.localpath import in_root, refuse, root_spellings, under
 from checks.py.project import PyProject, Symbol
 from checks.py.rulebase import any_api, app_modules, call_sites, py_finding
 from checks.py.rules_config_web import _dev_only
@@ -1382,6 +1383,13 @@ def flow_note(project: PyProject) -> Optional[str]:
 # -- Lambda -------------------------------------------------------------------------------------
 
 
+def _refuse_code(project: PyProject, written: tuple, block, code: str) -> None:
+    """A Lambda code file outside the project: noted at the Terraform block that names it."""
+    file = str(getattr(block, "file", "") or "Terraform")
+    rel = under({os.path.normcase(s) for s in written}, file)
+    refuse(project, rel or file, getattr(block, "line", 0) or 0, code)
+
+
 def _terraform_paths(project: PyProject) -> dict:
     """{code file (posix, relative): API Gateway route paths that integrate its function}."""
     try:
@@ -1414,8 +1422,11 @@ def _terraform_paths(project: PyProject) -> dict:
                 paths += [attr(r, "path_part").strip('"') for r in tf.by_type.get("aws_api_gateway_resource", [])
                           if m and len(r.labels) > 1 and r.labels[1] == m.group(1)]
         for code in lam.code_files:
-            path = local_path(root, root, str(code))        # named by scanned Terraform
+            # absolute and finished, but named by scanned Terraform: compared with the root on its text
+            written = root_spellings(project)
+            path = in_root(written, os.path.normpath(str(code)))
             if path is None:
+                _refuse_code(project, written, lam.block, str(code))
                 continue
             try:
                 rel = path.resolve().relative_to(root.resolve()).as_posix()
