@@ -189,12 +189,13 @@ type posVal struct {
 // vv: past a check of the credential that held; a failed validity test is no error after it.
 // vs: past a lookup with the credential that found something; the same, for a test of a role or form.
 // vf: past an "if err != nil" on a credential error that always denied.
+// vl: past a test that settles the lo marks (see settles); it has no say over anything else.
 // br: a break was run, the rest of the body of this switch, select or loop is skipped.
 // lo: marks of a credential error known not to be one specific error, maybe not nil (only.go); ln: next was reached
 // with such a mark, or the path left it where the rest may be skipped.
 type state struct {
-	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, ct, vv, vs, vf, ln bool
-	ei, lo                                                                                                                string
+	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, ct, vv, vs, vf, vl, ln bool
+	ei, lo                                                                                                                    string
 }
 
 func (q state) apply(nx, dn, un, wr bool) state {
@@ -239,6 +240,8 @@ type analyzer struct {
 	forms      []nextForm
 	ctxNames   map[string]bool
 	tainted    map[string]bool
+	hard       map[string]bool       // validity tests that are handed a value of the request (see soft)
+	reqMemo    map[token.Pos][2]bool // see reqValue
 	cassign    map[string][]posVal
 	eassign    map[string][]posVal
 	beside     map[string][]withNames // the names each assignment to a name sets with it
@@ -1723,13 +1726,14 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	}
 	ckCons, ckOther := a.checks(s.Cond, true, a.held), a.checks(s.Cond, false, a.held)
 	fdCons, fdOther := a.checks(s.Cond, true, a.found), a.checks(s.Cond, false, a.found)
+	lkCons, lkOther := a.checks(s.Cond, true, a.settles), a.checks(s.Cond, false, a.settles)
 	var out []state
 	for _, st := range states {
 		base := st
 		base.g, base.c, base.x = st.g || reads, st.c || creds, st.x || !allCred
 		loSide := func(i int, truth bool) string {
 			lo := st.lo
-			if !st.vf && !st.vv && !st.vs {
+			if !st.vl {
 				for _, n := range loSides[i] {
 					lo = addMark(lo, n)
 				}
@@ -1740,7 +1744,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		ci.lo = loSide(0, true)
 		ci.e, ci.ic = st.e || errCons, allCred && absCons
 		ci.ei = a.unmark(st.ei, func(m errMark) bool { return a.clears(m, s.Cond, true, false) })
-		ci.vv, ci.vs = st.vv || ckCons, st.vs || fdCons
+		ci.vv, ci.vs, ci.vl = st.vv || ckCons, st.vs || fdCons, st.vl || lkCons
 		if isCons {
 			ci.ei = a.pathMarks(ci, on, s, s.Body.List)
 		}
@@ -1757,7 +1761,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		}
 		// the other side of a plain err != nil that always denied: the credential was checked
 		io.vf, io.vv = st.vf || (hasCheck && !mixed && denied), st.vv || ckOther
-		io.vs = st.vs || fdOther
+		io.vs, io.vl = st.vs || fdOther, st.vl || lkOther
 		io.e, io.ic = st.e || errOther, allCred && absElse
 		io.lo = loSide(1, false)
 		io.ei = a.unmark(st.ei, func(m errMark) bool {
@@ -1774,7 +1778,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		switch alt := s.Else.(type) {
 		case nil:
 			o := st
-			o.e, o.ei, o.lo, o.vf, o.vv, o.vs = io.e, io.ei, io.lo, io.vf, io.vv, io.vs
+			o.e, o.ei, o.lo, o.vf, o.vv, o.vs, o.vl = io.e, io.ei, io.lo, io.vf, io.vv, io.vs, io.vl
 			o.ab = st.ab || abOther
 			o.row, o.eb = io.row, io.eb
 			other = []state{o}

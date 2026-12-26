@@ -37,6 +37,12 @@ _SOFT_RE = re.compile(r"(?i)role|permission|scope|allowed|authoriz|\.\w*verified
 # a call of which no error says that the credential is good, and names that say otherwise
 _VERIFY_RE = re.compile(r"(?i)verif|valid|authentic|log_?in|sign_?in|session|introspect|compare|(?:parse|check|decrypt|open)\w*(?:token|jwt|claims|password|passwd|credentials?|signature)")
 _UNVERIFIED_RE = re.compile(r"(?i)unverified|format|rate|limit|csrf|email|origin|syntax")
+# a call of such a name may check the login
+_LOGIN_RE = re.compile(r"(?i)session|token|user|account|member|principal|identity|login|auth|apikey|whoami")
+# reads one value straight from the request
+_REQUEST_READ_RE = re.compile(r"(?:Header|Query\(\)|Form)\.(?:Get|Values)$|\.(?:GetHeader|Query|DefaultQuery|FormValue|"
+                              r"PostForm|DefaultPostForm|PostFormValue|Cookie|Param)$")
+_FORM_WORDS = {"hex", "unhex", "uuid", "atoi", "format", "syntax", "rate", "limit", "limiter", "ratelimit", "throttle"}
 _CHECK_RE = re.compile(r"(?i)valid|verif|check|claims|session|user|authentic|authoriz")
 _NAME_TOKEN_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 _CRED_TOKENS = frozenset({"authorization", "auth", "bearer", "token", "jwt", "session",
@@ -49,7 +55,7 @@ _CRED_ACCESS_RE = re.compile(
 _SCOPED = "deny condition is conjunctive, path-scoped or inverted"
 _BAD_TEST_RE = re.compile(r"(?i)expired|revoked|invalid|blocked|banned|disabled|denied|blacklist|denylist")
 _QUIT_RE = re.compile(r"^(?:panic|Panic(?:f|ln)?|Fatal(?:f|ln)?|Exit|Goexit)$")
-_NAMED_ERR_RE = re.compile(r"(?:^|\.)(?:[Ee]rr[A-Z]\w*|EOF)$")   # sql.ErrNoRows, io.EOF, ErrExpired
+_NAMED_ERR_RE = re.compile(r"(?:^|\.)(?:[Ee]rr[A-Z]\w*|EOF|Nil)$")   # sql.ErrNoRows, io.EOF, ErrExpired, redis.Nil
 _AUTH_CALLEE_RE = re.compile(r"(?i)auth|token|session|jwt|permission|acl|login|credential")
 
 
@@ -229,6 +235,7 @@ class _St(NamedTuple):
     vv: bool = False   # past a check of the credential that held; a failed validity test is no error after it
     vs: bool = False   # past a lookup with the credential that found something; the same, for a test of a role or form
     vf: bool = False   # past an ``if err != nil`` on a credential error that always denied
+    vl: bool = False   # past a test that settles the lo marks (see settles); it has no say over anything else
     eb: bool = False   # gin: inside the branch of a lookup error (or past an if whose other side left)
     ms: bool = False   # gin: a call in such a branch may have stopped the chain: nothing further here is proven
     br: bool = False   # a break was run: the rest of this switch, select or loop body is skipped
@@ -238,7 +245,7 @@ class _St(NamedTuple):
 
 def _latch(q: _St) -> _St:
     """q, which reaches next or leaves a block early: with a mark in lo every other error goes this way too."""
-    return q._replace(ln=True) if q.lo and not (q.vv or q.vs) else q
+    return q._replace(ln=True) if q.lo and not q.vl else q
 
 
 def _apply(q: _St, nx: bool, dn: bool, un: bool, wr: bool = False) -> _St:
@@ -1416,7 +1423,11 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         else:
             func = n.child_by_field_name("function") if n.type == "call_expression" else None
             good = func is not None and _VALID_RE.search(_t(func)) and not _BAD_TEST_RE.search(_t(func))
-        return (_t(n), True) if good and reads_cred(n) else None
+        if not (good and reads_cred(n)):
+            return None
+        if n.type == "call_expression" and any(req_value(a)[0] for a in call_args(n)):
+            hard.add(_t(n))
+        return _t(n), True
 
     def weak(n):
         return bool(_WEAK_RE.search(_t(n)))
@@ -1467,11 +1478,101 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 return True
         return False
 
-    def found(n, value):
-        """held, no error of any call with the credential but a read, or the second result of a lookup with it."""
+    def call_args(call):
+        an = call.child_by_field_name("arguments")
+        return [c for c in an.named_children if c.type != "comment"] if an is not None else []
+
+    req_memo: dict[int, tuple[bool, bool]] = {}
+
+    def req_value(n):
+        """(is n a value read straight from the request, also through a plain re-assignment, a slice, a conversion or
+        strings.*, is it the user name of BasicAuth)."""
+        n = unparen(n)
+        if n is None:
+            return False, False
+        if n.type in ("slice_expression", "index_expression", "selector_expression", "type_conversion_expression"):
+            return req_value(n.child_by_field_name("operand"))
+        if n.type == "call_expression":
+            text = _t(n.child_by_field_name("function"))
+            if text.startswith("strings.") or text in ("string", "[]byte"):
+                return next((got for got in map(req_value, call_args(n)) if got[0]), (False, False))
+            return bool(_REQUEST_READ_RE.search(text)), False
+        if n.type != "identifier":
+            return False, False
+        if n.start_byte in req_memo:
+            return req_memo[n.start_byte]
+        out = False, False
+        got = _latest(set_at, _t(n), n.start_byte)
+        if got:
+            i, count, right = got
+            values = [c for c in right.named_children if c.type != "comment"]
+            if len(values) == count:
+                out = req_value(values[i])
+            elif values[0].type == "call_expression":
+                func = values[0].child_by_field_name("function")
+                if _bare(func) == "BasicAuth":
+                    out = i < 2, i == 0
+                else:
+                    out = i == 0 and bool(_REQUEST_READ_RE.search(_t(func))), False
+        req_memo[n.start_byte] = out
+        return out
+
+    def only_user_name(args):
+        """Of the arguments that hold a credential, each is the user name of BasicAuth."""
+        got = [req_value(a)[1] for a in args if reads_request(a) and reads_cred(a)]
+        return bool(got) and all(got)
+
+    def one_call_args(name, pos):
+        got = _latest(set_at, name, pos)
+        if not got or len(got[2].named_children) != 1 or got[2].named_children[0].type != "call_expression":
+            return []
+        return call_args(got[2].named_children[0])
+
+    def decodes(name, pos):
+        """Is name, at pos, the error of a call that only decodes a value, checks its form or counts requests?"""
+        got = _latest(set_at, name, pos)
+        if not callee_of(name, pos):
+            return False
+        func = got[2].named_children[0].child_by_field_name("function")
+        w = [x.lower() for x in _NAME_TOKEN_RE.findall(_bare(func))]
+        op = func.child_by_field_name("operand")
+        if op is not None and op.type == "identifier" and _t(op) in imports:
+            w = [x.lower() for x in _NAME_TOKEN_RE.findall(_t(op))] + w
+        if _FORM_WORDS & set(w) or any(a == "base" and b == "64" or a == "parse" and b in ("int", "uint")
+                                       for a, b in zip(w, w[1:])):
+            return True
+        return any(x.startswith("decode") for x in w) and not {"token", "jwt", "claims"} & set(w)
+
+    def settles(n, value):
+        """Does the test n, having this value, settle the one-error marks? held, the second result of a lookup as in
+        found, or no error of a call that is known to check the login. An unknown name does not."""
+        if held(n, value):
+            return True
+        if n.type == "identifier":
+            return value and found(n, value)
+        if n.type != "binary_expression":
+            return False
+        at = n.start_byte
+        for x, _, _ in _nil_cmps(_t(n)):
+            if not (nil_leaf(x)(n, value) and is_err_var(x, at, reads_request(n))):
+                continue
+            callee = callee_of(x, at)
+            if verifies(x, at) or _ACCOUNT_RE.search(callee) or (
+                    _LOGIN_RE.search(callee) and not only_read(x, at) and not decodes(x, at)):
+                return True
+        return False
+
+    def found_another(n, value):
+        """found, but looking up the user name of BasicAuth is no second way to log in."""
+        return found(n, value, False)
+
+    def found(n, value, by_name=True):
+        """held, no error of any call with the credential but a read or a decoding, or the second result of a lookup
+        with it."""
         if n.type != "identifier" or not value:
             return held(n, value) or (n.type == "binary_expression" and any(
                 nil_leaf(x)(n, value) and is_err_var(x, n.start_byte, reads_request(n)) and not only_read(x, n.start_byte)
+                and not decodes(x, n.start_byte) and (by_name or not only_user_name(one_call_args(x, n.start_byte)))
                 for x, _, _ in _nil_cmps(_t(n))))
         got = _latest(set_at, _t(n), n.start_byte)
         if (not got or got[1] < 2 or got[0] != got[1] - 1 or len(got[2].named_children) != 1 or _t(n) in addr_taken
@@ -1480,10 +1581,13 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         v = got[2].named_children[0]
         if v.type == "index_expression":
             key = v.child_by_field_name("index")
-            return key is not None and reads_request(key) and reads_cred(key) and not weak(v.child_by_field_name("operand"))
+            return (key is not None and reads_request(key) and reads_cred(key) and not weak(v.child_by_field_name("operand"))
+                    and (by_name or not only_user_name([key])))
         if v.type != "call_expression":
             return False
         func, an = v.child_by_field_name("function"), v.child_by_field_name("arguments")
+        if not by_name and only_user_name(call_args(v)):
+            return False
         return not weak(func) and not re.match(r"(?:strings|bytes)\.", _t(func)) and not _READ_RE.search(_bare(func)) and any(
             x.type == "identifier" and _t(x) not in ctx_names and reads_request(x) and reads_cred(x) for x in an.named_children)
 
@@ -1493,7 +1597,11 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     def soft(name):
         """A failed validity test about a role or the form of a value (validEmail(raw))."""
         callee = name.split("(")[0]
-        return "(" in name and bool(_WEAK_RE.search(callee) or _SOFT_RE.search(callee))
+        # allowed, authoriz and verified say nothing of the kind when the call is handed a value of the request
+        return "(" in name and bool(_WEAK_RE.search(callee) or _ROLE_RE.search(callee) or (
+            _SOFT_RE.search(callee) and name[1:] not in hard))
+
+    hard: set[str] = set()   # validity tests that are handed a value of the request
 
     def fresh_marks(keys, st, vv, vs):
         """Those of keys that a path sets: no failed validity test past a check, no other error past a denied one."""
@@ -1529,9 +1637,9 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         at = cond.start_byte
         if v[0] == "!":
             # still in the if that set it, a lookup is another way to log in
-            key = (soft(v) or m[1] is not None, cond.id, truth)
+            key = (2 if m[1] is not None else int(soft(v)), cond.id, truth)
             if key not in clear_memo:
-                clear_memo[key] = checks(cond, truth, found if key[0] else held)
+                clear_memo[key] = checks(cond, truth, (held, found, found_another)[key[0]])
             return clear_memo[key]
 
         def good(n, value):   # another credential test that holds
@@ -1824,7 +1932,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                     and not shows_nil(part, None, lambda x, truth, var=var: shows(x, truth, not_x(var, True)))}
 
         def lo_after(st, part):
-            keys = st.lo if st.vf or st.vv or st.vs else st.lo | only_one(part)
+            keys = st.lo if st.vl else st.lo | only_one(part)
             return frozenset(k for k in keys if not shows_nil(part, marks[k]))
 
         def shows_nil(part, m, test=None):
@@ -1854,16 +1962,18 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         else:
             rest = mark(on, s, [])
             out = {unmark(st, lambda m: shows_nil(None, m))._replace(lo=lo_after(st, None)) for st in states}
-            past, past_s = (shows_nil(None, None, lambda x, truth, f=f: checks(x, truth, f)) for f in (held, found))
-            out = {st._replace(e=st.e or after, vv=st.vv or past, vs=st.vs or past_s,
+            past, past_s, past_l = (shows_nil(None, None, lambda x, truth, f=f: checks(x, truth, f))
+                                    for f in (held, found, settles))
+            out = {st._replace(e=st.e or after, vv=st.vv or past, vs=st.vs or past_s, vl=st.vl or past_l,
                                ei=st.ei if after else st.ei | fresh_marks(rest, st, st.vv or past, st.vs or past_s)) for st in out}
         for i, part in enumerate(parts):
             err, fails = known[part.id]
-            past, past_s = (shows_nil(part, None, lambda x, truth, f=f: checks(x, truth, f)) for f in (held, found))
+            past, past_s, past_l = (shows_nil(part, None, lambda x, truth, f=f: checks(x, truth, f))
+                                    for f in (held, found, settles))
             for st in states:
                 run = unmark(st, lambda m, part=part: shows_nil(part, m))
                 run = run._replace(lo=lo_after(st, part), x=st.x or poison, pe=st.pe or fails, e=st.e or err, vv=st.vv or past, vs=st.vs or past_s,
-                                   ei=run.ei if err else run.ei | fresh_marks(is_err[part.id], st, st.vv or past, st.vs or past_s))
+                                   vl=st.vl or past_l, ei=run.ei if err else run.ei | fresh_marks(is_err[part.id], st, st.vv or past, st.vs or past_s))
                 out |= {q._replace(x=st.x, pe=st.pe, eb=st.eb, br=False) for q in run_block(clause_body(parts, i), {run})}
         return left(out, s)
 
@@ -1967,6 +2077,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                         for truth in (True, False)]
             ck_cons, ck_other = checks(cond, True), checks(cond, False)
             fd_cons, fd_other = checks(cond, True, found), checks(cond, False, found)
+            lk_cons, lk_other = checks(cond, True, settles), checks(cond, False, settles)
             # gin: the branch of a c.IsAborted() test that holds is on an aborted path
             ab_cons, ab_other = aborted_cond(cond) if min_kind == 2 else (False, False)
             result: set[_St] = set()
@@ -1975,23 +2086,25 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 c_row = row_cons and not st.x and not st.ms
                 o_row = row_other and not st.x and not st.ms
                 c_ei = unmark(st, lambda m: clears(m, cond, True)).ei | fresh_marks(mark_cons, st, st.vv or ck_cons, st.vs or fd_cons)
-                c_lo, o_lo = (frozenset(k for k in (st.lo if st.vf or st.vv or st.vs else st.lo | new)
+                c_lo, o_lo = (frozenset(k for k in (st.lo if st.vl else st.lo | new)
                                         if not clears(marks[k], cond, truth))
                               for new, truth in zip(lo_sides, (True, False)))
                 n_exits = len(exits)
                 cons = run_block(cons_stmts, {base._replace(
                     lo=c_lo, e=st.e or err_cons, ei=c_ei, ic=all_cred and abs_cons, row=c_row, eb=st.eb or c_row,
-                    ab=st.ab or ab_cons, pe=pe_ne, vv=st.vv or ck_cons, vs=st.vs or fd_cons)})
+                    ab=st.ab or ab_cons, pe=pe_ne, vv=st.vv or ck_cons, vs=st.vs or fd_cons,
+                    vl=st.vl or lk_cons)})
                 # the other side of a plain err != nil that always denied: the credential was checked
                 denied = not cons and len(exits) > n_exits and all(q.d and not q.n for q in exits[n_exits:])
                 vf, vv = st.vf or (has_check and not mixed and denied), st.vv or ck_other
                 vs = st.vs or fd_other
                 o_ei = unmark(st, lambda m: clears(m, cond, False, denied)).ei
                 o_ei |= fresh_marks(mark_other, st, vv, vs)
-                ins_o = base._replace(lo=o_lo, vf=vf, vv=vv, vs=vs, e=st.e or err_other, ei=o_ei, ic=all_cred and abs_else,
+                vl = st.vl or lk_other
+                ins_o = base._replace(lo=o_lo, vf=vf, vv=vv, vs=vs, vl=vl, e=st.e or err_other, ei=o_ei, ic=all_cred and abs_else,
                                       row=o_row, eb=st.eb or o_row, ab=st.ab or ab_other, pe=pe_eq)
                 if alt is None:
-                    other = {st._replace(lo=o_lo, vf=vf, vv=vv, vs=vs, e=st.e or err_other, ei=o_ei, row=o_row, eb=st.eb or o_row,
+                    other = {st._replace(lo=o_lo, vf=vf, vv=vv, vs=vs, vl=vl, e=st.e or err_other, ei=o_ei, row=o_row, eb=st.eb or o_row,
                                          ab=st.ab or ab_other)}
                 elif alt.type == "if_statement":
                     other = run_stmt(alt, {ins_o})

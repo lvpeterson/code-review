@@ -17,11 +17,11 @@ import (
 // oneErrorReason is the reason of that verdict. languages/go/facts.py has the same text.
 const oneErrorReason = "only one kind of error is denied"
 
-var onlyNamedErrRE = regexp.MustCompile(`(?:^|\.)(?:[Ee]rr[A-Z]\w*|EOF)$`) // sql.ErrNoRows, io.EOF, ErrExpired
+var onlyNamedErrRE = regexp.MustCompile(`(?:^|\.)(?:[Ee]rr[A-Z]\w*|EOF|Nil)$`) // sql.ErrNoRows, io.EOF, ErrExpired, redis.Nil
 
 // latch: q reaches next or leaves a block early, so with a mark in lo every other error goes this way too.
 func latch(q state) state {
-	q.ln = q.ln || (q.lo != "" && !q.vv && !q.vs)
+	q.ln = q.ln || (q.lo != "" && !q.vl)
 	return q
 }
 

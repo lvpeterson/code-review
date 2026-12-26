@@ -381,6 +381,30 @@ var ErrGone error
 
 func findRec(raw string) (*rec, error)           { return nil, nil }
 func findFlag(raw string) (string, bool, error) { return raw, true, nil }
+type acct struct{}
+
+func (a *acct) Allowed(role string) bool       { return a != nil }
+func findAccount(raw string) (*acct, error)    { return nil, nil }
+func validPass(a *acct, p string) bool         { return p != "" }
+func authorized(n, p string) bool              { return n == p }
+func allowedLogin(n, p string) bool            { return n == p }
+func isAuthorized(s string, r ...string) bool  { return s != "" }
+func parseUUID(s string) (string, error)       { return s, nil }
+func checkRate(s string) (string, error)       { return s, nil }
+func checkFormat(s string) (string, error)     { return s, nil }
+func tenantFor(s string) (string, error)       { return s, nil }
+func getSession(s string) (string, error)      { return s, nil }
+func decodeToken(s string) (string, error)     { return s, nil }
+
+type service struct{}
+
+func (service) Touch(s string) (string, error)  { return s, nil }
+func (service) Allow(s string) (string, error)  { return s, nil }
+func (service) Whoami(s string) (string, error) { return s, nil }
+func (service) Login(s string) (string, error)  { return s, nil }
+
+var svc service
+var Nil error
 """
 # Lowercase error names, and only one specific error denied (LOW review).
 ONE = "only one kind of error is denied"
@@ -469,11 +493,87 @@ GIN_ONE = {
     "okOneTokenNilValid": ("", PARSETOK + _if("errors.Is(err, ErrGone)", DENY) + "\n\t" + _if("tok == nil || !tok.Valid", DENY) + TOKEND, DENIES),
     "okOneRevoked": ("", DENYERR + "\n\trerr := lookupErr(raw)\n\t" + _if("errors.Is(rerr, ErrGone)", DENY) + NEXT, DENIES),
 }
+# A range without variables; a failed password test after a lookup; lookups that prove nothing; redis.Nil.
+def _deny(cond):
+    return _if(cond, DENY)
+
+
+def _after(pre, cond, body="log.Println(raw)"):
+    return ("", pre + _if(cond, body) + UNUSED, OPEN)
+
+
+BASICOK = "n, p, ok := c.Request.BasicAuth()\n\t" + _deny("!ok") + "\n\t"
+def _find(name):
+    return f"usr, uerr := findUser({name})\n\t" + _deny("uerr != nil") + "\n\t"
+
+
+def _sess(name):
+    return f"usr, sok := sessions[{name}]\n\t" + _deny("!sok") + "\n\t"
+
+
+def _before(call, var="id"):
+    return _look_at(f"{var}, err := {call}\n\t" + DENYIF + f"\n\tu, err := findRec({var})\n\t" + _if(NF, DENY), LOW)
+
+
+def _then(call):
+    return _look(_if(NF, DENY) + f"\n\t_, err2 := {call}\n\t" + _deny("err2 != nil"))
+
+
+def _look_at(body, want):
+    return ("", body + END, want)
+
+
+GIN_ONE.update({
+    "rangeLog": ("", _if("err != nil", LOG) + "\n\tfor range 3 {\n\t\tlog.Println(raw)\n\t}" + NEXT, OPEN),
+    "rangeVarLog": ("", _if("err != nil", LOG) + "\n\tfor range raw {\n\t}" + NEXT, OPEN),
+    "oneRangeBare": _look(_if(NF, DENY) + "\n\tfor range raw {\n\t}"),
+    "okOneRangeBare": _ok(_if(NF, DENY) + "\n\tfor range raw {\n\t}\n\t" + DENYIF),
+    # the words allowed and authoriz do not make a test of the password soft
+    "passAuthorized": _after(BASICOK + _find("n") + "log.Println(usr)\n\t", "!authorized(n, p)"),
+    "passAllowedMap": _after(BASICOK + _sess("n") + "log.Println(usr)\n\t", "!allowedLogin(n, p)"),
+    "passIsAuthorized": _after(_find("raw") + "log.Println(usr)\n\t", "!isAuthorized(raw)"),
+    "passTrimmed": _after("k := raw\n\tk = strings.TrimPrefix(k, bearer)[1:]\n\t" + _find("k") + "log.Println(usr)\n\t", "!isAuthorized(k)"),
+    "okRoleArg": ("", _find("raw") + _if('!isAuthorized(usr, "admin")', "log.Println(raw)") + UNUSED, DENIES),
+    "okMethodAllowed": ("", "usr, uerr := findAccount(raw)\n\t" + _deny("uerr != nil") + "\n\t" + _if('!usr.Allowed("admin")', "log.Println(raw)") + UNUSED, DENIES),
+    "okAllowedUser": ("", _find("raw") + _if("!allowed(usr)", "log.Println(raw)") + UNUSED, DENIES),
+    # the user name of BasicAuth is no second way to log in
+    "nameFind": _after("n, p, _ := c.Request.BasicAuth()\n\t", "!validPass(nil, p)",
+                       "usr, uerr := findUser(n)\n\t\t" + _deny("uerr != nil") + "\n\t\tlog.Println(usr)"),
+    "nameMap": _after("n, p, _ := c.Request.BasicAuth()\n\t", "!validPass(nil, p)",
+                      "usr, sok := sessions[strings.ToLower(n)]\n\t\t" + _deny("!sok") + "\n\t\tlog.Println(usr)"),
+    "okPassOrMap": ("", BASICOK + _if("!validPass(nil, p)", "usr, sok := sessions[raw]\n\t\t" + _deny("!sok") + "\n\t\tlog.Println(usr, n)") + UNUSED, DENIES),
+    # calls that check nothing do not settle the one error
+    "oneAfterUUID": _before("parseUUID(raw)"),
+    "oneAfterUnhex": _before("unhex(raw)"),
+    "oneAfterAtoi": _look_at("num, err := strconv.Atoi(raw)\n\t" + DENYIF + "\n\tlog.Println(num)\n\tu, err := findRec(raw)\n\t" + _if(NF, DENY), LOW),
+    "oneAfterRate": _before("checkRate(raw)"),
+    "oneAfterFormat": _before("checkFormat(raw)"),
+    "oneAfterTenant": _before("tenantFor(raw)"),
+    "oneThenRate": _then("checkRate(raw)"),
+    "oneThenUnhex": _then("unhex(raw)"),
+    "oneThenTouch": _then("svc.Touch(raw)"),
+    "oneThenAllow": _then("svc.Allow(raw)"),
+    "okOneThenFind": _ok(_if(NF, DENY) + "\n\t_, err2 := findUser(raw)\n\t" + _deny("err2 != nil")),
+    "okOneThenSession": _ok(_if(NF, DENY) + "\n\t_, err2 := getSession(raw)\n\t" + _deny("err2 != nil")),
+    "okOneThenWhoami": _ok(_if(NF, DENY) + "\n\t_, err2 := svc.Whoami(raw)\n\t" + _deny("err2 != nil")),
+    "okOneThenLogin": _ok(_if(NF, DENY) + "\n\t_, err2 := svc.Login(raw)\n\t" + _deny("err2 != nil")),
+    # a decoded value is not a found account
+    "unhexAuth": _after("sig, serr := unhex(raw)\n\t" + _deny("serr != nil") + "\n\t", "!isAuthorized(raw)"),
+    "unhexSoft": _after("sig, serr := unhex(raw)\n\t" + _deny("serr != nil") + "\n\t", "!allowed(sig)"),
+    "okDecodeToken": ("", "claims, derr := decodeToken(raw)\n\t" + _deny("derr != nil") + "\n\t" + _if("!validRole(claims)", "log.Println(raw)") + UNUSED, DENIES),
+    # redis.Nil is a named error
+    "oneNilEq": _look(_if("err == Nil", DENY)),
+    "oneNilTag": _look(_sw("err", ("case Nil", DENY))),
+    "oneNilNot": _look(_if("err != Nil", NEXTRET) + "\n\t" + DENY + "\n\tlog.Println(u)", ""),
+    "okNilThenErr": _ok(_if("err == Nil", DENY) + "\n\t" + DENYIF),
+})
 GIN_ALL = {**GIN, **GIN_COPY, **GIN_IS, **GIN_MORE, **GIN_ONE}
 
 
 def _gin(root):
     _gin_stop_app(root, GIN_ALL)
+    main = root / "main.go"
+    main.write_text(main.read_text(encoding="utf-8").replace('"errors"\n', '"errors"\n\t"strconv"\n\t"strings"\n'), encoding="utf-8")
     (root / "switchhelp.go").write_text(HELPERS, encoding="utf-8")
 
 HDENY = 'http.Error(w, "bad", 401)\n\t\t\treturn'

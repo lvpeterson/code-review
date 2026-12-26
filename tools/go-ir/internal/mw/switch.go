@@ -151,7 +151,7 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 	}
 	loAfter := func(q state, i int, added []int) string {
 		lo := q.lo
-		if !q.vf && !q.vv && !q.vs {
+		if !q.vl {
 			for _, n := range added {
 				lo = addMark(lo, n)
 			}
@@ -164,10 +164,11 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 		d.err, d.pe, d.on = left.after, left.pe, left.on
 	} else {
 		past, pastS := !tagged && shown(len(list), a.checked1), !tagged && shown(len(list), a.found1)
+		pastL := !tagged && shown(len(list), a.settled1)
 		added := onlyOne(len(list))
 		none = mapStates(none, func(q state) state {
 			q.lo = loAfter(q, len(list), added)
-			q.vv, q.vs = q.vv || past, q.vs || pastS
+			q.vv, q.vs, q.vl = q.vv || past, q.vs || pastS, q.vl || pastL
 			q.e = q.e || left.after
 			q.ei = a.unmark(q.ei, func(m errMark) bool { return showsNil(len(list), m) })
 			if !left.after {
@@ -180,6 +181,7 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 	for i, cl := range list {
 		failed := fails(cl.cc) || cl.pe
 		past, pastS := !tagged && shown(i, a.checked1), !tagged && shown(i, a.found1)
+		pastL := !tagged && shown(i, a.settled1)
 		added := onlyOne(i)
 		for _, st := range states {
 			in := st
@@ -188,7 +190,7 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 			err := cl.err && !cl.clear
 			in.e = st.e || err
 			in.ei = a.unmark(st.ei, func(m errMark) bool { return showsNil(i, m) })
-			in.vv, in.vs = st.vv || past, st.vs || pastS
+			in.vv, in.vs, in.vl = st.vv || past, st.vs || pastS, st.vl || pastL
 			if !err {
 				in.ei = a.pathMarks(in, cl.on, s, cl.body)
 			}

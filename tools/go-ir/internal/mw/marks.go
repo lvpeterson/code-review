@@ -326,13 +326,13 @@ func (a *analyzer) lose(states []state, nodes ...ast.Node) []state {
 					return false
 				}
 			case *ast.AssignStmt, *ast.ValueSpec:
-				lhs, rhs := assigned(x) // var err error hides the marked one
-				end := x.Pos()
-				if len(rhs) > 0 { // the variables of a range have no right side, and End would panic
-					end = x.End()
+				lhs, rhs := assigned(x)             // var err error hides the marked one
+				at, end := token.NoPos, token.NoPos // a range may have no variables, and then Pos would panic
+				if len(rhs) > 0 {
+					at, end = x.Pos(), x.End()
 				}
 				for _, l := range lhs {
-					sets = append(sets, assignment{l, inner, x.Pos(), end, lhs, rhs})
+					sets = append(sets, assignment{l, inner, at, end, lhs, rhs})
 				}
 			case *ast.UnaryExpr:
 				if id, ok := unparenExpr(x.X).(*ast.Ident); ok && x.Op == token.AND {
@@ -545,6 +545,10 @@ var (
 	// a test of such a name is about what the user may do or what a value looks like, not about the credential
 	roleRE = regexp.MustCompile(`(?i)role|permission|scope`)
 	softRE = regexp.MustCompile(`(?i)role|permission|scope|allowed|authoriz|\.\w*verified$`)
+	// a call of such a name may check the login
+	loginRE = regexp.MustCompile(`(?i)session|token|user|account|member|principal|identity|login|auth|apikey|whoami`)
+	// reads one value straight from the request
+	requestReadRE = regexp.MustCompile(`(?:Header|Query\(\)|Form)\.(?:Get|Values)$|\.(?:GetHeader|Query|DefaultQuery|FormValue|PostForm|DefaultPostForm|PostFormValue|Cookie|Param)$`)
 	// a call of which no error says that the credential is good, and names that say otherwise
 	verifyRE     = regexp.MustCompile(`(?i)verif|valid|authentic|log_?in|sign_?in|session|introspect|compare|(?:parse|check|decrypt|open)\w*(?:token|jwt|claims|password|passwd|credentials?|signature)`)
 	unverifiedRE = regexp.MustCompile(`(?i)unverified|format|rate|limit|csrf|email|origin|syntax`)
@@ -663,8 +667,131 @@ func inSelector(n ast.Node) bool {
 	return ok
 }
 
-// found: held, no error of any call with the credential but a read, or the second result of a lookup with it.
-func (a *analyzer) found(e ast.Expr, value bool) bool {
+// reqValue: is e a value read straight from the request, also through a plain re-assignment, a slice, a conversion
+// or strings.*? user: it is the user name of BasicAuth.
+func (a *analyzer) reqValue(e ast.Expr) (straight, user bool) {
+	switch x := unparenExpr(e).(type) {
+	case *ast.SliceExpr:
+		return a.reqValue(x.X)
+	case *ast.IndexExpr:
+		return a.reqValue(x.X)
+	case *ast.SelectorExpr:
+		return a.reqValue(x.X)
+	case *ast.CallExpr:
+		if fn := a.fd.text(x.Fun); strings.HasPrefix(fn, "strings.") || fn == "string" || fn == "[]byte" {
+			for _, arg := range x.Args {
+				if s, u := a.reqValue(arg); s {
+					return s, u
+				}
+			}
+			return false, false
+		}
+		return requestReadRE.MatchString(a.fd.text(x.Fun)), false
+	case *ast.Ident:
+		if got, ok := a.reqMemo[x.Pos()]; ok {
+			return got[0], got[1]
+		}
+		if v, ok := a.lastSet(x.Name, x.Pos()); ok {
+			if len(v.rhs) == v.n {
+				straight, user = a.reqValue(v.rhs[v.i])
+			} else if call, isCall := v.rhs[0].(*ast.CallExpr); isCall && lastName(call.Fun) == "BasicAuth" {
+				straight, user = v.i < 2, v.i == 0
+			} else if isCall {
+				straight = v.i == 0 && requestReadRE.MatchString(a.fd.text(call.Fun))
+			}
+		}
+		if a.reqMemo == nil {
+			a.reqMemo = map[token.Pos][2]bool{}
+		}
+		a.reqMemo[x.Pos()] = [2]bool{straight, user}
+	}
+	return
+}
+
+// onlyUserName: of the arguments that hold a credential, each is the user name of BasicAuth.
+func (a *analyzer) onlyUserName(args []ast.Expr) bool {
+	some := false
+	for _, arg := range args {
+		if a.fromCred(arg) {
+			if _, user := a.reqValue(arg); !user {
+				return false
+			}
+			some = true
+		}
+	}
+	return some
+}
+
+// decodes: name, at pos, is the error of a call that only decodes a value, checks its form or counts requests.
+func (a *analyzer) decodes(name string, pos token.Pos) bool {
+	v, ok := a.lastSet(name, pos)
+	if !ok || !oneCall(v.rhs) {
+		return false
+	}
+	fun := v.rhs[0].(*ast.CallExpr).Fun
+	w := words(lastName(fun))
+	if sel, ok := fun.(*ast.SelectorExpr); ok {
+		if id, ok := sel.X.(*ast.Ident); ok && a.imports[id.Name] != "" {
+			w = append(words(id.Name), w...)
+		}
+	}
+	decode, token := false, false
+	for i, x := range w {
+		next := ""
+		if i+1 < len(w) {
+			next = w[i+1]
+		}
+		switch x {
+		case "hex", "unhex", "uuid", "atoi", "format", "syntax", "rate", "limit", "limiter", "ratelimit", "throttle":
+			return true
+		case "base":
+			if next == "64" {
+				return true
+			}
+		case "parse":
+			if next == "int" || next == "uint" {
+				return true
+			}
+		case "token", "jwt", "claims":
+			token = true
+		}
+		decode = decode || strings.HasPrefix(x, "decode")
+	}
+	return decode && !token
+}
+
+// settles: does the test e, having this value, settle the one-error marks? held, the second result of a lookup as in
+// found, or no error of a call that is known to check the login. An unknown name does not.
+func (a *analyzer) settles(e ast.Expr, value bool) bool {
+	if a.held(e, value) {
+		return true
+	}
+	if _, ok := e.(*ast.Ident); ok {
+		return value && a.found(e, value)
+	}
+	if _, bin := e.(*ast.BinaryExpr); bin {
+		for _, m := range nilCmps(a.fd.text(e)) {
+			if !a.nilLeaf(m.name)(e, value) || !a.isErrVar(m.name, e.Pos(), a.readsRequest([]ast.Expr{e})) {
+				continue
+			}
+			callee := a.calleeOf(m.name, e.Pos())
+			if a.verifies(m.name, e.Pos()) || accountRE.MatchString(callee) ||
+				(loginRE.MatchString(callee) && !a.onlyRead(m.name, e.Pos()) && !a.decodes(m.name, e.Pos())) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// found: held, no error of any call with the credential but a read or a decoding, or the second result of a lookup
+// with it.
+func (a *analyzer) found(e ast.Expr, value bool) bool { return a.foundBy(e, value, true) }
+
+// foundAnother: found, but looking up the user name of BasicAuth is no second way to log in.
+func (a *analyzer) foundAnother(e ast.Expr, value bool) bool { return a.foundBy(e, value, false) }
+
+func (a *analyzer) foundBy(e ast.Expr, value, byName bool) bool {
 	x, ok := e.(*ast.Ident)
 	if !ok || !value {
 		if a.held(e, value) {
@@ -673,7 +800,11 @@ func (a *analyzer) found(e ast.Expr, value bool) bool {
 		if _, bin := e.(*ast.BinaryExpr); bin {
 			for _, m := range nilCmps(a.fd.text(e)) {
 				if a.nilLeaf(m.name)(e, value) && a.isErrVar(m.name, e.Pos(), a.readsRequest([]ast.Expr{e})) &&
-					!a.onlyRead(m.name, e.Pos()) {
+					!a.onlyRead(m.name, e.Pos()) && !a.decodes(m.name, e.Pos()) {
+					if v, ok := a.lastSet(m.name, e.Pos()); !byName && ok && oneCall(v.rhs) &&
+						a.onlyUserName(v.rhs[0].(*ast.CallExpr).Args) {
+						continue
+					}
 					return true
 				}
 			}
@@ -691,11 +822,15 @@ func (a *analyzer) found(e ast.Expr, value bool) bool {
 	}
 	switch r := v.rhs[0].(type) {
 	case *ast.IndexExpr:
-		return a.fromCred(r.Index) && !weakRE.MatchString(a.fd.text(r.X))
+		return a.fromCred(r.Index) && !weakRE.MatchString(a.fd.text(r.X)) &&
+			(byName || !a.onlyUserName([]ast.Expr{r.Index}))
 	case *ast.CallExpr:
 		fn := a.fd.text(r.Fun)
 		if weakRE.MatchString(fn) || strings.HasPrefix(fn, "strings.") || strings.HasPrefix(fn, "bytes.") ||
 			readRE.MatchString(lastName(r.Fun)) {
+			return false
+		}
+		if !byName && a.onlyUserName(r.Args) {
 			return false
 		}
 		for _, arg := range r.Args {
@@ -713,15 +848,18 @@ func (a *analyzer) checks(cond ast.Expr, truth bool, leaf func(ast.Expr, bool) b
 
 func (a *analyzer) checked1(cond ast.Expr, truth bool) bool { return a.checks(cond, truth, a.held) }
 func (a *analyzer) found1(cond ast.Expr, truth bool) bool   { return a.checks(cond, truth, a.found) }
+func (a *analyzer) settled1(cond ast.Expr, truth bool) bool { return a.checks(cond, truth, a.settles) }
 
 // soft: a failed validity test about a role or the form of a value (validEmail(raw)).
-func soft(name string) bool {
+func (a *analyzer) soft(name string) bool {
 	callee, _, call := strings.Cut(name, "(")
-	return call && (weakRE.MatchString(callee) || softRE.MatchString(callee))
+	// allowed, authoriz and verified say nothing of the kind when the call is handed a value of the request
+	return call && (weakRE.MatchString(callee) || roleRE.MatchString(callee) ||
+		(softRE.MatchString(callee) && !a.hard[name[1:]]))
 }
 
 type clearKey struct {
-	soft  bool
+	leaf  int // 0: held, 1: found, 2: foundAnother
 	cond  ast.Expr
 	truth bool
 }
@@ -730,7 +868,7 @@ type clearKey struct {
 func (a *analyzer) pathMarks(q state, names map[string]bool, s ast.Stmt, body []ast.Stmt) string {
 	some := map[string]bool{}
 	for n := range names {
-		if (n[0] == '!' && !q.vv && !(q.vs && soft(n))) || (n[0] != '!' && !q.vf) {
+		if (n[0] == '!' && !q.vv && !(q.vs && a.soft(n))) || (n[0] != '!' && !q.vf) {
 			some[n] = true
 		}
 	}
@@ -807,7 +945,16 @@ func (a *analyzer) validLeaf(e ast.Expr) (text string, good, ok bool) {
 	case *ast.CallExpr:
 		fn := a.fd.text(x.Fun)
 		if validRE.MatchString(fn) && !badTestRE.MatchString(fn) && a.readsCred([]ast.Expr{x}) {
-			return a.fd.text(x), true, true
+			text = a.fd.text(x)
+			for _, arg := range x.Args {
+				if straight, _ := a.reqValue(arg); straight {
+					if a.hard == nil {
+						a.hard = map[string]bool{}
+					}
+					a.hard[text] = true
+				}
+			}
+			return text, true, true
 		}
 	}
 	return
@@ -866,13 +1013,15 @@ func (a *analyzer) clears(m errMark, cond ast.Expr, truth, denied bool) bool {
 	}
 	if kind == '!' {
 		// still in the if that set it, a lookup is another way to log in
-		key := clearKey{soft(m.name) || m.s != nil, cond, truth}
+		leaf := 0
+		if m.s != nil {
+			leaf = 2
+		} else if a.soft(m.name) {
+			leaf = 1
+		}
+		key := clearKey{leaf, cond, truth}
 		if _, ok := a.clearMemo[key]; !ok {
-			if key.soft {
-				a.clearMemo[key] = a.found1(cond, truth)
-			} else {
-				a.clearMemo[key] = a.checked1(cond, truth)
-			}
+			a.clearMemo[key] = a.checks(cond, truth, []func(ast.Expr, bool) bool{a.held, a.found, a.foundAnother}[leaf])
 		}
 		return a.clearMemo[key]
 	}
