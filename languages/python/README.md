@@ -499,6 +499,21 @@ parent already shown to be owned, or a project helper doing one of these.
 Evidence that cannot be read gives REVIEW. A role or scope requirement, or a
 route with no authentication, lowers the finding one step; it does not clear it.
 
+A DynamoDB key clears a call only when it pins the item to the user: the user is
+the partition key, or the sort key under a partition key the client does not
+choose. Key names are read from Terraform `aws_dynamodb_table`, SAM,
+CloudFormation and serverless tables, and boto3 `create_table`, indexes
+included. They are used for a call only when the table is proven to be that one:
+the same literal name, or an environment variable (no default) that every
+definition in the project sets to tables of the same keys. Test files are not
+read. Without the key names, the user is taken as the partition key when it is
+the whole key, is in `pk` (or in `id` beside `sk`), or a query condition that
+only a sort key takes (`between`, `begins_with`, `<`, `>`) is on the other part.
+Any other key holding the user and a client value is REVIEW. A `put_item` is
+REVIEW when the user is in a sort key attribute (`sk`) and the client chooses an
+attribute that looks like a key. A condition that repeats a key value
+(`Attr('sk').eq(sub)` with the user in `sk`) clears nothing.
+
 ### What clears PY-DES-001
 
 A rate limiter that covers that route, on that app, for every mutating method
@@ -547,7 +562,9 @@ Object, property and function level authorization
 - `request.auth`, `jwt` current user helpers, `Security`, `get_list_or_404` and `find_by_id` style loads are not all sources.
 - `or_(owner == user, public == True)` and `filter(region=user.region)` count as limited to the user; `owner__in=[request.user, None]` counts as owned.
 - A plain `begins_with(sub)` condition counts as limited; `sub` in a non-key `Key` attribute or in an SQL comment reads as scoping.
-- A DynamoDB `put_item` with the user only in `sk` under a partition key named other than `pk` or `id` (`{'order_id': ..., 'sk': sub}`) is clean.
+- DynamoDB `batch_get_item`, `batch_write_item`, `transact_get_items` and `transact_write_items` are not read as keyed access.
+- Without readable key names, a `pk` holding the user is trusted to be the partition key, and a `put_item` under a partition key with no key-like name (`{'tenant': ..., 'sk': sub}`) or with the user in an owner column (`{'tenant': ..., 'user_id': sub}`) is clean.
+- An environment variable is resolved from Lambda definitions in Terraform and templates: a service that gets the same name from somewhere else (a container definition, a shell) is assumed to get the same table.
 - A self-referencing foreign key (`Order.objects.get(pk=item_id, order=order_id)`) is credited; a key overwritten through an alias after `pk=sub` is not seen.
 - An intermediate name (`shop = order.shop`) is still treated as owned; `.get()` and `.filter_by()` on a relation of a loaded object are not load sites.
 - An unguarded `.first()` parent used as `order=order` is credited.
@@ -623,6 +640,7 @@ Routes and frameworks
 - `and_()`, a variable-separator `join`, attribute calls inside filter arguments, external scoping managers and `request.user.visible(qs)` give REVIEW.
 - A route on an app object whose constructor is out of sight is listed by both Flask and FastAPI; duplicate findings are merged, but a Flask-only rule can still fire on a FastAPI route.
 - After one permission class that allows every read, later loads in the same route can be rated REVIEW.
+- A DynamoDB key whose names cannot be read (a `!Sub` or variable table name, an environment default, a YAML anchor, a table passed as a parameter) is judged without them, so `{'user_id': sub, 'order_id': oid}` is REVIEW. A key spread from a dict built by the server, and typed client keys (`{'S': sub}`) in `get_item`, are still reported.
 - `repo.query(**body)` and tuple-unpacked keys give REVIEW; a `put_item` with no key entry, or with the user outside the key, is REVIEW.
 - DRF `get_queryset` filtered by a request value gives two findings; `IsOwner | AllowAny` is REVIEW low; nested routes may report twice; routes past the analysis cap lose the user marks.
 - Parameterised raw `SELECT` and attribute stores on non-model locals count as writes on function views under `users/` (REVIEW low).
