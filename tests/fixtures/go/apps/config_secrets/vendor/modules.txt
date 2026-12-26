@@ -1,0 +1,6 @@
+# github.com/golang-jwt/jwt/v5 v5.2.1
+## explicit; go 1.26
+github.com/golang-jwt/jwt/v5
+# golang.org/x/crypto v0.31.0
+## explicit; go 1.26
+golang.org/x/crypto/chacha20poly1305

@@ -1,0 +1,116 @@
+[
+ {
+  "rule": "GO-SESS-001",
+  "file": "main.go",
+  "line": 27,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-SESS-001",
+  "file": "main.go",
+  "line": 29,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-SESS-001",
+  "file": "main.go",
+  "line": 31,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-SESS-001",
+  "file": "main.go",
+  "line": 32,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-SESS-001",
+  "file": "main.go",
+  "line": 34,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-SESS-001",
+  "file": "main.go",
+  "line": 36,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-SESS-001",
+  "file": "main.go",
+  "line": 38,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-SESS-002",
+  "file": "main.go",
+  "line": 43,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-SESS-002",
+  "file": "main.go",
+  "line": 45,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-SESS-002",
+  "file": "main.go",
+  "line": 46,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-SESS-003",
+  "file": "main.go",
+  "line": 55,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-SESS-003",
+  "file": "main.go",
+  "line": 56,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-SESS-003",
+  "file": "main.go",
+  "line": 57,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-JWT-001",
+  "file": "main.go",
+  "line": 61,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-JWT-001",
+  "file": "main.go",
+  "line": 72,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-JWT-001",
+  "file": "main.go",
+  "line": 78,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-JWT-002",
+  "file": "main.go",
+  "line": 78,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-JWT-001",
+  "file": "main.go",
+  "line": 83,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-JWT-002",
+  "file": "main.go",
+  "line": 87,
+  "confidence": "REVIEW"
+ }
+]

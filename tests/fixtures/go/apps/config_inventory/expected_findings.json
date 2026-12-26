@@ -1,0 +1,122 @@
+[
+ {
+  "rule": "GO-INV-001",
+  "file": "main.go",
+  "line": 5,
+  "confidence": null
+ },
+ {
+  "rule": "GO-INV-001",
+  "file": "main.go",
+  "line": 8,
+  "confidence": null
+ },
+ {
+  "rule": "GO-INV-001",
+  "file": "main.go",
+  "line": 55,
+  "confidence": null
+ },
+ {
+  "rule": "GO-INV-002",
+  "file": "gin.go",
+  "line": 30,
+  "confidence": null
+ },
+ {
+  "rule": "GO-INV-002",
+  "file": "gin.go",
+  "line": 31,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-INV-002",
+  "file": "main.go",
+  "line": 56,
+  "confidence": null
+ },
+ {
+  "rule": "GO-INV-002",
+  "file": "main.go",
+  "line": 69,
+  "confidence": null
+ },
+ {
+  "rule": "GO-INV-003",
+  "file": "main.go",
+  "line": 57,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-INV-004",
+  "file": "echo.go",
+  "line": 33,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-002",
+  "file": "echo.go",
+  "line": 20,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-002",
+  "file": "echo.go",
+  "line": 28,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-002",
+  "file": "gin.go",
+  "line": 28,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-002",
+  "file": "gin.go",
+  "line": 29,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-002",
+  "file": "gin.go",
+  "line": 35,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-002",
+  "file": "main.go",
+  "line": 60,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-002",
+  "file": "main.go",
+  "line": 62,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-002",
+  "file": "main.go",
+  "line": 63,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-002",
+  "file": "main.go",
+  "line": 65,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-002",
+  "file": "main.go",
+  "line": 68,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-RES-005",
+  "file": "gin.go",
+  "line": 34,
+  "confidence": null
+ }
+]

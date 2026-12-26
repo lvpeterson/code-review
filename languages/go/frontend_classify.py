@@ -1,0 +1,1316 @@
+"""Middleware and handler classification for the degraded Go front end.
+
+Name-resolved, flow-aware analysis of a function body: does it call the
+framework's next function, does it deny, and is the deny tied to credentials.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import NamedTuple
+
+from tree_sitter import Node
+
+from languages.go.frontend_common import (_assign_pairs, _bare, _default_name, _imports, _is_std, _params,
+                                          _root, _stmts, _t, _walk)
+from languages.go.tables import load_tables
+
+_REQ_RE = re.compile(r"Header|Cookie|Query|FormValue|PostForm|Authorization|BasicAuth|"
+                     r"[Bb]earer|[Tt]oken|[Ss]ession|[Jj][Ww][Tt]|[Aa]pi[_-]?[Kk]ey")
+_CRED_RE = re.compile(r"Authorization|\.Cookies?\(|BasicAuth\(")
+_NIL_CMP_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(!=|==)\s*nil")
+_NAME_TOKEN_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+_CRED_TOKENS = frozenset({"authorization", "auth", "bearer", "token", "jwt", "session",
+                          "sessionid", "cookie", "apikey", "csrf"})
+_CRED_PAIRS = frozenset({("api", "key"), ("x", "key"), ("access", "key"), ("secret", "key")})
+_CRED_FIXED_RE = re.compile(r"Authorization|\.Cookies?\(|BasicAuth\(|[Bb]earer")
+_CRED_ACCESS_RE = re.compile(
+    r'(?:Header\.(?:Get|Values)|GetHeader|Query\(\)\.Get|Query|Form\.Get|FormValue|PostForm|Cookie|Param|'
+    r'\b(?:md|meta|metadata)\.(?:Get|Values))\(\s*"([^"]*)"')
+_SCOPED = "deny condition is conjunctive, path-scoped or inverted"
+_BAD_TEST_RE = re.compile(r"(?i)expired|revoked|invalid|blocked|banned|disabled|denied|blacklist|denylist")
+_QUIT_RE = re.compile(r"^(?:panic|Panic(?:f|ln)?|Fatal(?:f|ln)?|Exit|Goexit)$")
+_AUTH_CALLEE_RE = re.compile(r"(?i)auth|token|session|jwt|permission|acl|login|credential")
+
+
+# --------------------------------------------------------------------------
+# middleware / handler classification
+
+def _is_auth_status(text: str) -> bool:
+    return text in ("401", "403") or text.endswith(
+        ("StatusUnauthorized", "StatusForbidden", "codes.Unauthenticated", "codes.PermissionDenied"))
+
+
+def _is_deny_call(call: Node, spec: dict, imports: dict[str, str], min_kind: int = 1) -> bool:
+    return _deny_kind(call, spec, imports) >= min_kind
+
+
+def _deny_kind(call: Node, spec: dict, imports: dict[str, str], any_status: bool = False) -> int:
+    """0 not a deny, 1 a deny that only writes a response, 2 a deny that also stops the
+    chain (gin Abort family: the ``aborts`` flag of the table entry)."""
+    func = call.child_by_field_name("function")
+    args_node = call.child_by_field_name("arguments")
+    args = list(args_node.named_children) if args_node is not None else []
+    if func is None:
+        return 0
+    op = None
+    if func.type == "selector_expression":
+        op, name = func.child_by_field_name("operand"), _t(func.child_by_field_name("field"))
+    elif func.type == "identifier":
+        name = _t(func)
+    else:
+        return 0
+    is_pkg = op is not None and op.type == "identifier" and _t(op) in imports
+    for d in spec["deny_calls"]:
+        if d["name"] != name:
+            continue
+        kind = d["receiver_kind"]
+        if kind == "package":
+            ok = is_pkg and _default_name(imports[_t(op)]) == d["receiver"]
+        elif kind == "type":
+            ok = op is not None and not is_pkg
+        else:
+            ok = op is None
+        if not ok:
+            continue
+        if any_status or d["kind"] == "redirect":
+            hit = True
+        elif d["status_arg"] is not None:
+            sa = d["status_arg"]
+            hit = sa < len(args) and _is_auth_status(_t(args[sa]))
+        elif d["status"] is not None:
+            hit = d["status"] in (401, 403)
+        else:
+            hit = True
+        if not hit:
+            return 0
+        return 2 if d.get("aborts") else 1
+    return 0
+
+
+def _deny_value(sel: Node, spec: dict, imports: dict[str, str]) -> bool:
+    op, fld = sel.child_by_field_name("operand"), _t(sel.child_by_field_name("field"))
+    if op is None or op.type != "identifier" or _t(op) not in imports:
+        return False
+    return any(d["name"] == fld and d["receiver"] == _default_name(imports[_t(op)])
+               for d in spec["deny_values"])
+
+
+def _name_is_cred(name: str) -> bool:
+    """Header/param/cookie name by tokens: `X-Auth-Token` yes, `X-Author`/`keyword` no."""
+    toks = [t.lower() for t in _NAME_TOKEN_RE.findall(name)]
+    return bool(set(toks) & _CRED_TOKENS) or any(pair in _CRED_PAIRS for pair in zip(toks, toks[1:]))
+
+
+def _latest(table: dict, name: str, pos: int):
+    """Value of the most recent assignment to ``name`` at or before ``pos`` (None: untracked)."""
+    found = None
+    for p, v in table.get(name, ()):
+        if p > pos:
+            break
+        found = v
+    return found
+
+
+def _cred_text(text: str) -> bool:
+    """True if the text reads an Authorization/Cookie/API-key-like request value."""
+    if _CRED_FIXED_RE.search(text):
+        return True
+    return any(_name_is_cred(m) for m in _CRED_ACCESS_RE.findall(text))
+
+
+class _St(NamedTuple):
+    """Path state: next reached, deny action done, a condition read request data,
+    a condition read credentials, passed through an err-non-nil path; ``db`` is a
+    deny done before next with ``dc``/``de`` the credential/err context of that
+    deny; ``u`` an uncertain deny (a helper that denies only on some paths)."""
+    n: bool
+    d: bool
+    g: bool
+    c: bool
+    e: bool
+    db: bool = False
+    dc: bool = False
+    de: bool = False
+    u: bool = False
+    w: bool = False    # gin: a response written without Abort
+    wc: bool = False
+    we: bool = False
+    ic: bool = False   # innermost branch condition is a credential absence/invalid test
+    x: bool = False    # an enclosing branch condition is not wholly credential-derived
+    k: bool = False    # the first deny was credential-tied (ic and not x at that point)
+    row: bool = False  # the error behind the last err branch is a token parse or session lookup (GO-ERR-004)
+    drow: bool = False  # ... at the first deny (follows de)
+    wrow: bool = False  # ... at the first gin response (follows we)
+    h: bool = False    # gin: the context was handed to a callee that does not resolve (it may have aborted)
+    hr: bool = False   # gin: ... and the path returned after that
+    ab: bool = False   # gin: the path is known aborted
+    ca: bool = False   # gin: the path called a local closure or stored method value that aborts
+    pe: bool = False   # the innermost branch tests an error (any error, not only a credential one)
+    eb: bool = False   # gin: inside the branch of a lookup error (or past an if whose other side left)
+    ms: bool = False   # gin: a call in such a branch may have stopped the chain: nothing further here is proven
+
+
+def _apply(q: _St, nx: bool, dn: bool, un: bool, wr: bool = False) -> _St:
+    if wr and not q.w:
+        q = q._replace(w=True, wc=q.c, we=q.e, wrow=q.row)
+    if dn and not q.n:
+        if not q.db:
+            q = q._replace(dc=q.c, de=q.e, drow=q.row)
+        q = q._replace(db=True)
+    if un and not q.d and not dn:
+        q = q._replace(u=True)
+    if dn and not q.d:
+        q = q._replace(k=q.ic and not q.x)
+    return q._replace(n=q.n or nx, d=q.d or dn)
+
+
+_LOOPS = ("for_statement", "expression_switch_statement", "type_switch_statement", "select_statement")
+
+
+def _is_case_or_block(part: Node) -> bool:
+    return part.type == "block" or part.type.endswith("_case") or part.type == "default_case"
+
+
+def _helper_denies_on_all_paths(target: Node, spec: dict, min_kind: int = 1) -> bool:
+    """True when every path of the helper denies before it leaves (one level, no callees)."""
+    timp = _imports(_root(target))
+
+    def has_deny(n: Node) -> bool:
+        return any(c.type == "call_expression" and _is_deny_call(c, spec, timp, min_kind)
+                   for c in _walk(n, skip_literals=True))
+
+    def block(stmts):
+        esc = False
+        for st in stmts:
+            d, e = stmt(st)
+            esc = esc or e
+            if d:
+                return True, esc
+        return False, esc
+
+    def stmt(st):
+        t = st.type
+        if t == "if_statement":
+            init = st.child_by_field_name("initializer")
+            if init is not None and has_deny(init):
+                return True, False
+            cd, ce = block(_stmts(st.child_by_field_name("consequence")))
+            alt = st.child_by_field_name("alternative")
+            ad = ae = False
+            if alt is not None:
+                ad, ae = stmt(alt) if alt.type == "if_statement" else block(_stmts(alt))
+            return cd and ad, ce or ae
+        if t == "block":
+            return block(_stmts(st))
+        if t == "labeled_statement":
+            inner = [c for c in st.named_children if c.type != "label_name"]
+            return stmt(inner[-1]) if inner else (False, False)
+        if t == "return_statement":
+            return (True, False) if has_deny(st) else (False, True)
+        if t in _LOOPS:
+            esc = any(block(_stmts(part))[1] for part in st.named_children if _is_case_or_block(part))
+            return False, esc
+        return has_deny(st), False
+
+    body = target.child_by_field_name("body")
+    d, e = block(_stmts(body))
+    return d and not e
+
+
+class PkgFuncs(dict):
+    """The functions of one package by name, with what ``func_fields`` read from its files (once per package)."""
+    memo: tuple | None = None
+
+
+@dataclass
+class _Analysis:
+    deny_data: bool = False
+    deny_general: bool = False
+    deny_other: bool = False
+    deny_scoped: bool = False
+    early: str | None = None
+    factory: bool = False
+    fall_open: bool = False
+    fall_through: bool = False
+    writer_through: bool = False
+    uncertain: bool = False
+    handed: bool = False        # gin: a return after the context went to a callee that may have aborted
+    bypass: str | None = None   # requests can pass before the credential check (reason text)
+    unmodelled: str | None = None
+    next_found: bool = False
+    fail_open: bool = False
+    fail_open_row: bool = False   # fail_open, and the deciding error is a token parse or session lookup
+    fail_return: bool = False   # gin: a return without Abort on a failed credential check or an error branch
+    reads_creds: bool = False
+    auth_calls: bool = False
+    unread_deny: bool = False   # gin: a deny the walk does not see (closure, stored method value, goto)
+    func_fields: set | None = None   # names read once per analysis, see func_fields() and calls_holder()
+    pkg_vars: set = field(default_factory=set)
+    func_vars: set = field(default_factory=set)      # the package variables that are known to hold a function
+    func_types: set = field(default_factory=set)
+    holders: set | None = None
+    assigned: dict = field(default_factory=dict)     # scope -> name -> values, see lhs_values()
+
+
+def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, middleware: bool,
+             file: str = "") -> _Analysis:
+    tables = load_tables()
+    spec = tables.frameworks[framework]
+    siblings = siblings or {}
+    imports = _imports(_root(fn_node))
+    a = _Analysis()
+    imports_by_root = {_root(fn_node).id: imports}
+
+    def imports_of(node):
+        """The imports of the file that holds node; a file is read once per analysis."""
+        root = _root(node)
+        if root.id not in imports_by_root:
+            imports_by_root[root.id] = _imports(root)
+        return imports_by_root[root.id]
+
+    def next_forms(node):
+        forms = []
+        for pname, ptype in _params(node):
+            alias, _, tname = ptype.lstrip("*").partition(".")
+            for nc in spec["next_calls"]:
+                pk, ty = nc["param_type"].split(".", 1)
+                if tname == ty and alias in imports and _default_name(imports[alias]) == pk:
+                    forms.append((pname, nc["form"], nc["name"]))
+        return forms
+
+    def is_next(call, forms):
+        func = call.child_by_field_name("function")
+        for pname, form, mname in forms:
+            if form == "call" and func is not None and func.type == "identifier" and _t(func) == pname:
+                return True
+            if form == "method" and func is not None and func.type == "selector_expression":
+                opx = _t(func.child_by_field_name("operand"))
+                if _t(func.child_by_field_name("field")) == mname and (opx == pname or opx.endswith("." + pname)):
+                    return True
+        return False
+
+    work = fn_node
+    forms = next_forms(fn_node)
+
+    def own_next(n):
+        return any(c.type == "call_expression" and is_next(c, forms) for c in _walk(n, skip_literals=True))
+
+    def return_paths(level):
+        """Returns of one factory level (not inside nested literals); returning the
+        wrapped handler itself counts as one more path."""
+        count = 0
+        pnames = {f[0] for f in forms}
+        for r in _walk(level, skip_literals=True):
+            if r.type == "return_statement":
+                count += 1
+                for lst in r.named_children:
+                    count += sum(1 for x in lst.named_children if x.type == "identifier" and _t(x) in pnames)
+        return count
+
+    if middleware:
+        lits = [lit for lit in _walk(fn_node)
+                if lit.type == "func_literal" and lit is not fn_node and own_next(lit)]
+        if lits:
+            chosen = lits[0]
+            work = chosen
+            # analysed on the returned literal only when that is the factory's single way out
+            if len(lits) > 1 or own_next(fn_node):
+                a.factory = True
+            levels = [fn_node]
+            p = chosen.parent
+            while p is not None and p is not fn_node:
+                if p.type == "func_literal":
+                    levels.append(p)
+                p = p.parent
+            if any(return_paths(lv) != 1 for lv in levels):
+                a.factory = True
+    forms = forms or next_forms(work)
+    ctx_names = {n for n, ty in _params(fn_node) if "Request" in ty or "Context" in ty}
+    a.next_found = any(c.type == "call_expression" and is_next(c, forms) for c in _walk(work))
+    implicit_next = framework == "gin" and middleware   # fiber stops without c.Next()
+    min_kind = 2 if implicit_next else 1   # gin middleware: only the Abort family denies
+
+    def gin_ctx(node):
+        """Names of a function's own and nested parameters of a pointer type X.Context (context.Context is no pointer)."""
+        return {n for n, ty in _params(node) if ty.startswith("*") and ty.endswith(".Context")}
+
+    own_params = work.child_by_field_name("parameters")
+    # a factory body that only returns a handler is not itself on the chain
+    gin_body = implicit_next and own_params is not None and bool(gin_ctx(own_params))
+    gin_names = gin_ctx(fn_node)
+
+    tainted: set[str] = set()
+
+    def reads_request(node: Node) -> bool:
+        if _REQ_RE.search(_t(node)):
+            return True
+        for n in _walk(node):
+            if n.type == "identifier" and _t(n) in tainted:
+                return True
+            if n.type == "call_expression":
+                an = n.child_by_field_name("arguments")
+                if an is not None and any(c.type == "identifier" and _t(c) in ctx_names
+                                          for c in an.named_children):
+                    return True
+        return False
+
+    for _ in range(5):
+        before = len(tainted)
+        for n in _walk(work):
+            if n.type in ("short_var_declaration", "assignment_statement"):
+                left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+                if left is not None and right is not None and reads_request(right):
+                    tainted.update(_t(c) for c in left.named_children)
+            elif n.type == "var_spec":
+                value = n.child_by_field_name("value")
+                if value is not None and reads_request(value):
+                    tainted.update(_t(c) for c in n.children_by_field_name("name"))
+        if len(tainted) == before:
+            break
+
+    cassign: dict[str, list[tuple[int, bool]]] = {}
+    eassign: dict[str, list[tuple[int, bool]]] = {}
+
+    def reads_cred(node: Node) -> bool:
+        if _cred_text(_t(node)):
+            return True
+        for n in _walk(node):
+            if n.type == "identifier" and _latest(cassign, _t(n), node.start_byte):
+                return True
+            if n.type != "call_expression":
+                continue
+            func = n.child_by_field_name("function")
+            if func is None:
+                continue
+            name = _bare(func)
+            if func.type == "selector_expression":
+                op = func.child_by_field_name("operand")
+                if op is not None and op.type == "identifier" and _t(op) in imports:
+                    if tables.catalog_entry(imports[_t(op)], name) is not None or tables.looks_like_auth(_t(op)):
+                        return True
+            if tables.looks_like_auth(name):
+                return True
+            an = n.child_by_field_name("arguments")
+            if _AUTH_CALLEE_RE.search(name) and an is not None and any(
+                    c.type == "identifier" and _t(c) in ctx_names for c in an.named_children):
+                return True
+        return False
+
+    row_at: dict[str, list[int]] = {}   # name -> end byte of each assignment to it
+    row_err: dict[str, bool] = {}   # err name -> every assignment to it is one token parse or session lookup call
+
+    def is_lookup_call(call):
+        # no types here: only a package-qualified function resolves (through the import), never a method
+        func = call.child_by_field_name("function")
+        if func is None or func.type != "selector_expression":
+            return False
+        op = func.child_by_field_name("operand")
+        return (op is not None and op.type == "identifier" and _t(op) in imports
+                and tables.auth_lookup(imports[_t(op)], None, _bare(func)))
+
+    def record(table, name, pos, val):
+        table.setdefault(name, []).append((pos, val))
+        table[name].sort(key=lambda x: x[0])
+
+    # straight-line, source-order tracking: the latest assignment before a use wins
+    for n in _walk(work):
+        if n.type in ("short_var_declaration", "assignment_statement"):
+            left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+            names = [_t(c) for c in left.named_children] if left is not None else []
+        elif n.type == "var_spec":
+            right = n.child_by_field_name("value")
+            names = [_t(c) for c in n.children_by_field_name("name")]
+        else:
+            continue
+        if right is None or not names:
+            continue
+        cred = reads_cred(right)
+        single_call = len(right.named_children) == 1 and right.named_children[0].type == "call_expression"
+        is_row = single_call and is_lookup_call(right.named_children[0])
+        for i, nm in enumerate(names):
+            record(cassign, nm, n.end_byte, cred)
+            record(eassign, nm, n.end_byte, cred and single_call and i == len(names) - 1)
+            row = is_row and i == len(names) - 1
+            row_err[nm] = (row_err[nm] and row) if nm in row_err else row
+            row_at.setdefault(nm, []).append(n.end_byte)
+
+    row_at = {k: sorted(v) for k, v in row_at.items()}
+    ctl_at = []
+    for n in _walk(work):
+        if n.type == "if_statement":
+            c = n.child_by_field_name("condition")
+            ctl_at.append((c or n).start_byte)
+        elif n.type == "expression_switch_statement":
+            ctl_at.append(next((c.start_byte for c in n.children if c.type == "{"), n.start_byte))
+        elif n.type in _LOOPS:
+            ctl_at.append(n.start_byte)
+        elif n.type == "unary_expression" and _t(n.child_by_field_name("operator")) == "&":
+            # a taken address lets another function write the error: the name no longer proves a lookup
+            x = n.child_by_field_name("operand")
+            if x is not None and x.type == "identifier":
+                row_err[_t(x)] = False
+
+    def row_holds(name, test):
+        # no if, switch, select or loop starts between the latest assignment to name and the if that tests it
+        asg = None
+        cond = test.child_by_field_name("condition")
+        for e in row_at.get(name, ()):
+            if cond is not None and e > cond.start_byte:
+                break
+            asg = e
+        return asg is None or not any(asg <= p < test.start_byte for p in ctl_at)
+
+    def callee_denies(call):
+        """0 no deny, 1 the helper denies on every path, 2 only on some paths."""
+        func = call.child_by_field_name("function")
+        if func is None:
+            return 0
+        if func.type == "selector_expression":
+            op = func.child_by_field_name("operand")
+            if op is not None and op.type == "identifier" and _t(op) in imports:
+                return 0
+        elif func.type != "identifier":
+            return 0
+        target = siblings.get(_bare(func))
+        if target is None or target.id == fn_node.id:
+            return 0
+        timp = imports_of(target)
+        if not any(c.type == "call_expression" and _is_deny_call(c, spec, timp, min_kind)
+                   for c in _walk(target)):
+            return 0
+        return 1 if _helper_denies_on_all_paths(target, spec, min_kind) else 2
+
+    def effects(s):
+        nx = dn = un = wr = False
+        for n in _walk(s, skip_literals=True):
+            if n.type == "call_expression":
+                nx = nx or is_next(n, forms)
+                kind = _deny_kind(n, spec, imports)
+                dn = dn or kind >= min_kind
+                wr = wr or (min_kind == 2 and kind == 1)
+                cd = callee_denies(n)
+                dn = dn or cd == 1
+                un = un or cd == 2
+            elif n.type == "selector_expression":
+                dn = dn or _deny_value(n, spec, imports)
+        return nx, dn, un, wr
+
+    def on_ctx(sel, names):
+        """A selector on a gin context parameter itself (c.Abort, not job.Abort or c.Copy().Abort)."""
+        op = unparen(sel.child_by_field_name("operand"))
+        return op is not None and op.type == "identifier" and _t(op) in names
+
+    def has_abort(s):
+        """gin: a call under s on the context aborts the chain whatever its status (a 429 abort is no auth deny);
+        one in a new goroutine does not count."""
+        for n in _walk(s, skip_literals=True):
+            if n.type != "call_expression" or _deny_kind(n, spec, imports, True) != 2:
+                continue
+            func = n.child_by_field_name("function")
+            if func.type != "selector_expression" or not on_ctx(func, gin_names):
+                continue
+            p = n.parent
+            while p is not None and p.id != s.id and p.type != "go_statement":
+                p = p.parent
+            if s.type != "go_statement" and (p is None or p.type != "go_statement"):
+                return True
+        return False
+
+    def abort_values(node, names):
+        """An Abort method value under node (c.Abort that is stored, passed or returned, not called there)."""
+        for n in _walk(node):
+            if n.type == "selector_expression" and _bare(n).startswith("Abort") and on_ctx(n, names):
+                p = n.parent
+                func = p.child_by_field_name("function") if p is not None and p.type == "call_expression" else None
+                if func is None or func.id != n.id:
+                    return True
+        return False
+
+    def calls_abort(s):
+        """s calls a local variable whose only value is an abort: c.Abort, or a literal that aborts before it
+        can leave."""
+        call = s.named_children[0] if s.type == "expression_statement" and s.named_children else None
+        func = call.child_by_field_name("function") if call is not None and call.type == "call_expression" else None
+        if func is None or func.type != "identifier":
+            return False
+        vals = [v for n in _walk(fn_node) for nm, v in _assign_pairs(n) if nm == _t(func)]
+        if len(vals) != 1:
+            return False
+        v = unparen(vals[0])
+        if v.type == "selector_expression":
+            return on_ctx(v, gin_names) and _bare(v).startswith("Abort")
+        if v.type == "func_literal":
+            for st in _stmts(v.child_by_field_name("body")):
+                if st.type == "expression_statement" and has_abort(st):
+                    return True
+                if any(n.type in ("return_statement", "break_statement", "continue_statement", "goto_statement")
+                       for n in _walk(st)):
+                    return False
+        return False
+
+    def unread_deny():
+        """A deny that the walk does not see: an Abort method value, a deny in a nested literal that is not
+        deferred, or any deny when a goto can jump to it."""
+        if abort_values(fn_node, gin_names):
+            return True
+        jump = any(n.type == "goto_statement" for n in _walk(fn_node))
+        for n in _walk(fn_node):
+            if n.type != "call_expression" or _deny_kind(n, spec, imports) != 2:
+                continue
+            in_lit, p = False, n.parent
+            while p is not None and p.id != fn_node.id and p.type != "defer_statement":
+                in_lit = in_lit or (p.type == "func_literal" and not own_next(p))
+                p = p.parent
+            if (p is None or p.type != "defer_statement") and (in_lit or jump):
+                return True
+        return False
+
+    def quits(call):
+        func = call.child_by_field_name("function")
+        return func is not None and bool(_QUIT_RE.match(_bare(func)))
+
+    def resolve(func, imps):
+        """The same-package function a call reaches by name, or None."""
+        if func is None or func.type not in ("identifier", "selector_expression"):
+            return None
+        op = func.child_by_field_name("operand") if func.type == "selector_expression" else None
+        if op is not None and op.type == "identifier" and _t(op) in imps:
+            return None
+        return siblings.get(_bare(func))
+
+    def passes_ctx(call, names):
+        an = call.child_by_field_name("arguments")
+        return an is not None and any(c.type == "identifier" and _t(c) in names for c in an.named_children)
+
+    def stores_ctx(n, names):
+        """The context itself is put in a struct or variable (resp.Gin{C: c}, g.C = c), returned or sent: a method
+        of it may abort."""
+        if n.type == "literal_element":
+            vals = n.named_children
+        elif n.type == "var_spec":
+            value = n.child_by_field_name("value")
+            vals = value.named_children if value is not None else []
+        elif n.type == "return_statement":
+            vals = [v for lst in n.named_children for v in lst.named_children]
+        elif n.type == "send_statement":
+            vals = [v for v in (n.child_by_field_name("value"),) if v is not None]
+        elif n.type in ("short_var_declaration", "assignment_statement"):
+            right = n.child_by_field_name("right")
+            vals = right.named_children if right is not None else []
+        else:
+            return False
+        return any(v.type == "identifier" and _t(v) in names for v in vals)
+
+    def closure_aborts(call):
+        """The call runs, or is given, a function literal (in place, or held in a local variable) that aborts or
+        hands the context on, or an abort method value (c.Abort, deny := c.AbortWithStatusJSON)."""
+        func, an = unparen(call.child_by_field_name("function")), call.child_by_field_name("arguments")
+        exprs = [unparen(c) for c in an.named_children] if an is not None else []
+        if func is not None and func.type != "selector_expression":   # c.Abort() itself is an abort, see has_abort
+            exprs.append(func)
+        vals = []
+        for e in exprs:
+            if e.type == "identifier":
+                vals += [v for n in _walk(fn_node) for nm, v in _assign_pairs(n) if nm == _t(e)]
+            else:
+                vals.append(e)
+        for v in vals:
+            if v.type == "func_literal" and aborts_below(v, 4, set()):
+                return True
+            if v.type == "selector_expression" and _bare(v).startswith("Abort"):
+                op = v.child_by_field_name("operand")
+                if op is not None and op.type == "identifier" and _t(op) in ctx_names:
+                    return True
+        return False
+
+    def std_call(call, imps):
+        """The call names a function of an imported standard library package, which cannot abort gin."""
+        func = unparen(call.child_by_field_name("function"))
+        if func is None or func.type != "selector_expression":
+            return False
+        op = func.child_by_field_name("operand")
+        return op.type == "identifier" and _is_std(imps.get(_t(op)) or ".")
+
+    def aborts_below(target, depth, seen, proof=False):
+        """A same-package function reached by at most depth calls holds an Abort call of any status, or hands the
+        gin context to a function that does not resolve, or holds an Abort method value, or can panic."""
+        timp = imports_of(target)
+        names = gin_names if target.type == "func_literal" else gin_ctx(target)
+        if abort_values(target, names):
+            return True
+        for n in _walk(target):
+            if stores_ctx(n, names):
+                return True
+            if n.type != "call_expression":
+                continue
+            if _deny_kind(n, spec, timp, True) == 2 or quits(n):
+                return True
+            func = n.child_by_field_name("function")
+            t = resolve(func, timp)
+            if t is None and passes_ctx(n, names) and not (proof and std_call(n, timp)):
+                return True
+            if t is not None and depth > 0 and t.id != fn_node.id and t.id not in seen:
+                seen.add(t.id)
+                if aborts_below(t, depth - 1, seen, proof):
+                    return True
+        return False
+
+    def hands_ctx(s, proof=False):
+        """gin: s hands the context to a function whose body is not in the file, or makes an Abort method value or a
+        literal that aborts (wherever it is kept), or may end in a panic or exit. The chain may be stopped, so a
+        later return is not proven to leave it running. proof: the standard library may get the context."""
+        if abort_values(s, gin_names) or any(n.type == "func_literal" and aborts_below(n, 4, set(), proof)
+                                             for n in _walk(s)):
+            return True
+        for n in _walk(s, skip_literals=True):
+            if stores_ctx(n, gin_names) or (n.type == "call_expression" and (closure_aborts(n) or quits(n))):
+                return True
+            if n.type != "call_expression" or is_next(n, forms) or _deny_kind(n, spec, imports) > 0:
+                continue
+            func = n.child_by_field_name("function")
+            if func is not None and func.type in ("identifier", "selector_expression"):
+                op = func.child_by_field_name("operand") if func.type == "selector_expression" else None
+                if not (op is not None and op.type == "identifier" and _t(op) in imports):
+                    t = siblings.get(_bare(func))
+                    if t is not None:
+                        # a resolved callee that aborts in some form (not an auth deny) may stop the chain
+                        if t.id != fn_node.id and aborts_below(t, 4, set(), proof):
+                            return True
+                        continue
+            if proof and std_call(n, imports):
+                continue
+            an = n.child_by_field_name("arguments")
+            if an is not None and any(c.type == "identifier" and _t(c) in ctx_names
+                                      for c in an.named_children):
+                return True
+        return False
+
+    # The proof of GO-ERR-004: an error branch without a return is a proven fail-open only when nothing in it may
+    # stop the chain (or end the request with a panic or exit). Same model as stop.go of the go-ir helper, by name.
+
+    def lhs_values(name, scope):
+        """The values given to a variable under scope; None for one that is not a plain value of its own."""
+        if scope.id not in a.assigned:
+            a.assigned[scope.id] = table = {}
+            empty = []
+            for n in _walk(scope):
+                if n.type in ("short_var_declaration", "assignment_statement"):
+                    left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+                    names = [_t(c) for c in left.named_children] if left is not None else []
+                elif n.type == "var_spec":
+                    right = n.child_by_field_name("value")
+                    names = [_t(c) for c in n.children_by_field_name("name")]
+                    if right is None:   # var f func(): the later assignments count, if there are any
+                        empty += names
+                        continue
+                elif n.type == "range_clause":   # a loop variable holds an element, not a plain value
+                    left, right = n.child_by_field_name("left"), None
+                    names = [_t(c) for c in left.named_children] if left is not None else []
+                else:
+                    continue
+                vs = right.named_children if right is not None else []
+                for i, nm in enumerate(names):
+                    table.setdefault(nm, []).append(vs[i] if i < len(vs) else None)
+            for nm in empty:
+                table.setdefault(nm, [None])
+        return a.assigned[scope.id].get(name, [])
+
+    def calls_literal(lit, depth, seen):
+        """calls_value of a closure, read once (a closure that calls itself is being read already)."""
+        if lit.id in seen:
+            return False
+        seen.add(lit.id)
+        return calls_value(lit, depth, seen)
+
+    def func_type(text):
+        return text.startswith("func(") or text in a.func_types or bool(re.fullmatch(r"\w+\.\w*Func", text))
+
+    def func_fields():
+        """Names of struct fields of the package that can hold a function (a func type, a named func type)."""
+        if a.func_fields is None:
+            memo = getattr(siblings, "memo", None)
+            if memo is not None and _root(fn_node).id in memo[0]:
+                _, a.func_fields, a.pkg_vars, a.func_vars, a.func_types = memo
+                return a.func_fields
+            roots = {}
+            for nd in (fn_node, *siblings.values()):
+                root = _root(nd)
+                roots[root.id] = root
+            named, fields, pkg_specs = set(), [], []
+            for root in roots.values():
+                for n in _walk(root):
+                    if n.type == "type_spec":
+                        ty = n.child_by_field_name("type")
+                        if ty is not None and ty.type == "function_type":
+                            named.add(_t(n.child_by_field_name("name")))
+                    elif n.type == "field_declaration":
+                        fields.append(n)
+                    elif n.type == "var_spec" and n.parent.type != "block":
+                        top = n.parent if n.parent.type == "var_declaration" else n.parent.parent
+                        if top is not None and top.parent is not None and top.parent.type == "source_file":
+                            names = {_t(c) for c in n.children_by_field_name("name")}
+                            a.pkg_vars |= names
+                            pkg_specs.append((n, names))
+            a.func_types, a.func_fields = named, set()
+            for n in fields:
+                ty = n.child_by_field_name("type")
+                if ty is not None and func_type(_t(ty)):
+                    a.func_fields |= {_t(c) for c in n.children_by_field_name("name")}
+            for n, names in pkg_specs:
+                ty, value = n.child_by_field_name("type"), n.child_by_field_name("value")
+                if (ty is not None and func_type(_t(ty))) or (
+                        value is not None and any(v.type == "func_literal" for v in value.named_children)):
+                    a.func_vars |= names
+            if isinstance(siblings, PkgFuncs):
+                siblings.memo = (set(roots), a.func_fields, a.pkg_vars, a.func_vars, a.func_types)
+        return a.func_fields
+
+    def unknown_value(name, scope, depth, seen):
+        """name is a function variable that may hold something other than a literal that calls no value itself."""
+        vals = lhs_values(name, scope)
+        if vals:
+            return any(v is None or unparen(v).type != "func_literal" or depth == 0
+                       or calls_literal(unparen(v), depth - 1, seen) for v in vals)
+        func_fields()
+        outer = scope   # a parameter, a variable of an enclosing function, or a package variable
+        while outer is not None:
+            if outer.type in ("func_literal", "function_declaration", "method_declaration") and (
+                    any(nm == name for nm, _ in _params(outer)) or lhs_values(name, outer)):
+                return True
+            outer = outer.parent
+        return name in a.pkg_vars
+
+    def calls_value(node, depth, seen):
+        """A call under node, or in a same-package function it reaches, runs a function value (a field, a map
+        element, a package variable, a parameter). A local that only ever holds literals is read through."""
+        scope = node
+        while scope.parent is not None and scope.type not in ("function_declaration", "method_declaration") \
+                and scope.id != fn_node.id:
+            scope = scope.parent
+        timp = imports_of(node)
+        for n in _walk(node):
+            if n.type != "call_expression":
+                continue
+            func = unparen(n.child_by_field_name("function"))
+            if func is None:
+                continue
+            t = resolve(func, timp)
+            if func.type == "identifier" and t is None and unknown_value(_t(func), scope, depth, seen):
+                return True
+            if func.type == "selector_expression":
+                op = func.child_by_field_name("operand")
+                if not (op.type == "identifier" and (_t(op) in timp or _t(op) in gin_names)) \
+                        and _bare(func) in func_fields():
+                    return True
+            if func.type == "index_expression":   # a generic call f[T]() names a function, m["k"]() does not
+                op = func.child_by_field_name("operand")
+                if not (resolve(op, timp) is not None or (
+                        op.type == "selector_expression" and _t(op.child_by_field_name("operand")) in timp)):
+                    return True
+            if func.type in ("call_expression", "type_assertion_expression"):
+                return True
+            if t is not None and depth > 0 and t.id != fn_node.id and t.id not in seen:
+                seen.add(t.id)
+                if calls_value(t, depth - 1, seen):
+                    return True
+            an = n.child_by_field_name("arguments")
+            if an is not None and any(stop_value(c, scope, timp, depth, seen) for c in an.named_children):
+                return True
+        return False
+
+    def stop_value(e, scope, imps, depth, seen):
+        """The argument e is a function that may stop the chain when the callee runs it (once.Do(d.fail),
+        lib.Run(die)). A literal in place is read by calls_value and hands_ctx."""
+        e = unparen(e)
+        if e.type not in ("identifier", "selector_expression"):
+            return False
+        fields, name = func_fields(), _bare(e)
+        if e.type == "selector_expression":
+            op = e.child_by_field_name("operand")
+            if op.type == "identifier" and _t(op) in imps:
+                return bool(_QUIT_RE.match(name))
+            if op.type == "identifier" and _t(op) in gin_names:
+                return False
+            if name in fields:
+                return True
+        else:
+            vals = [unparen(v) for v in lhs_values(name, scope) if v is not None]
+            if vals:
+                return any(calls_literal(v, depth - 1, seen) if v.type == "func_literal" and depth > 0
+                           else v.type == "selector_expression" and _bare(v) in fields
+                           or resolve(v, imps) is not None for v in vals)
+            outer = scope
+            while outer is not None:
+                own = outer.child_by_field_name("parameters") if outer.type in (
+                    "func_literal", "function_declaration", "method_declaration") else None
+                for nm, ty in _params(own) if own is not None else ():
+                    if nm == name:
+                        return func_type(ty)
+                outer = outer.parent
+            if name in a.pkg_vars:
+                return name in a.func_vars
+        t = resolve(e, imps)
+        return t is not None and t.id != fn_node.id and depth > 0 and (
+            aborts_below(t, depth, set(), True) or calls_value(t, depth - 1, seen))
+
+    def keeps_ctx(node, names, depth, seen):
+        """node stores the context, or gives it to a function that does not resolve or that stores it."""
+        timp = imports_of(node)
+        for n in _walk(node):
+            if stores_ctx(n, names):
+                return True
+            if n.type != "call_expression" or not passes_ctx(n, names):
+                continue
+            t = resolve(n.child_by_field_name("function"), timp)
+            if t is None:
+                return True
+            if depth > 0 and t.id not in seen:
+                seen.add(t.id)
+                if keeps_ctx(t, gin_ctx(t), depth - 1, seen):
+                    return True
+        return False
+
+    def root_of(n):
+        while n is not None and n.type in ("selector_expression", "index_expression", "call_expression",
+                                           "parenthesized_expression", "unary_expression"):
+            n = (n.child_by_field_name("operand") or n.child_by_field_name("function")
+                 or (n.named_children[0] if n.named_children else None))
+        return n
+
+    def wraps_ctx(e):
+        """e is c, (c), &c or *c for a gin context c."""
+        while e is not None and (e.type == "parenthesized_expression"
+                                 or (e.type == "unary_expression" and _t(e)[0] in "&*")):
+            e = e.named_children[0] if e.named_children else None
+        return e is not None and e.type == "identifier" and _t(e) in ctx_names
+
+    def calls_holder(node):
+        """A call under node has a receiver or an argument that was made from the gin context (g := lib.Wrap(c),
+        g := resp.Gin{C: c}): it may abort the chain through it. The standard library cannot. The same holds
+        for the context in brackets or behind & or *."""
+        if a.holders is None:
+            a.holders = set()
+            for n in _walk(fn_node):
+                if n.type in ("short_var_declaration", "assignment_statement"):
+                    left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+                    names = [_t(c) for c in left.named_children] if left is not None else []
+                elif n.type == "var_spec":
+                    right, names = n.child_by_field_name("value"), [_t(c) for c in n.children_by_field_name("name")]
+                else:
+                    continue
+                vals = right.named_children if right is not None else []
+                for i, nm in enumerate(names):
+                    v = vals[0] if len(vals) == 1 else (vals[i] if i < len(vals) else None)
+                    if v is None or "err" in nm.lower():
+                        continue
+                    v = unparen(v)
+                    if _t(v) in gin_names if v.type == "identifier" else keeps_ctx(v, gin_names, 4, set()):
+                        a.holders.add(nm.split(".", 1)[0])
+            a.holders -= {"_"} | gin_names
+        for n in _walk(node):
+            if n.type != "call_expression":
+                continue
+            func, an = unparen(n.child_by_field_name("function")), n.child_by_field_name("arguments")
+            args = [unparen(c) for c in an.named_children] if an is not None else []
+            if not std_call(n, imports) and resolve(func, imports) is None and any(
+                    c.type != "identifier" and wraps_ctx(c) for c in (an.named_children if an is not None else ())):
+                return True
+            if func is not None and func.type == "selector_expression":
+                if std_call(n, imports):
+                    continue
+                args.append(root_of(func.child_by_field_name("operand")))
+            for e in args:
+                if e is not None and e.type == "unary_expression" and _t(e).startswith("&"):
+                    e = unparen(e.child_by_field_name("operand"))
+                if e is not None and e.type == "identifier" and _t(e) in a.holders:
+                    return True
+        return False
+
+    def may_stop(node):
+        return hands_ctx(node, True) or calls_value(node, 4, set()) or calls_holder(node)
+
+    def stopped(states, *nodes):
+        """Mark the paths of an error branch that run nodes when one of them may stop the chain. A path that
+        reached next already keeps its proof."""
+        if min_kind != 2 or not any(st.eb and not st.n and not st.ms for st in states) \
+                or not any(n is not None and may_stop(n) for n in nodes):
+            return states
+        return {st._replace(ms=True, row=False, wrow=False) if st.eb and not st.n else st for st in states}
+
+    def header(st):
+        """A call with an effect (next, deny) in a loop or switch header is not modelled."""
+        for part in st.named_children:
+            if not _is_case_or_block(part) and part.type != "comment" and any(effects(part)):
+                a.unmodelled = "call in a loop or switch header is not modelled"
+
+    def unparen(n):
+        while n is not None and n.type == "parenthesized_expression" and n.named_children:
+            n = n.named_children[0]
+        return n
+
+    def is_err_var(vname, pos, reads):
+        tracked = _latest(eassign, vname, pos)
+        return tracked if tracked is not None else (
+            reads and "err" in vname.lower() and vname not in eassign)
+
+    def is_len_call(n):
+        func = n.child_by_field_name("function") if n is not None and n.type == "call_expression" else None
+        return func is not None and func.type == "identifier" and _t(func) == "len"
+
+    def leaf_polarity(n, reads):
+        """"abs" when the leaf is true on an absent or invalid credential, "pres" when it is
+        true on a present or valid one, None when the direction is not known."""
+        if n.type != "binary_expression":
+            return "pres"   # a bare boolean (ok, valid, validate(tok)) is true when valid
+        op = _t(n.child_by_field_name("operator"))
+        left, right = unparen(n.child_by_field_name("left")), unparen(n.child_by_field_name("right"))
+        if op in ("==", "!="):
+            for val, lit in ((left, right), (right, left)):
+                if _t(lit) in ('""', "``", "nil"):
+                    if _t(lit) == "nil" and val.type == "identifier" and is_err_var(_t(val), n.start_byte, reads):
+                        return "abs" if op == "!=" else "pres"
+                    return "abs" if op == "==" else "pres"
+            if (is_len_call(left) and _t(right) == "0") or (is_len_call(right) and _t(left) == "0"):
+                return "abs" if op == "==" else "pres"
+            return "pres" if op == "==" else "abs"
+        if op in (">", ">=", "<", "<=") and is_len_call(left) and right.type == "int_literal":
+            return "pres" if op in (">", ">=") else "abs"
+        return None
+
+    def cond_info(n, reads):
+        """(every term credential-derived, the true branch means a credential is absent or
+        invalid, the false branch means the same) for a branch condition."""
+        n = unparen(n)
+        if n.type == "unary_expression" and _t(n.child_by_field_name("operator")) == "!":
+            a_, c_, e_ = cond_info(n.child_by_field_name("operand"), reads)
+            return a_, e_, c_
+        if n.type == "binary_expression" and _t(n.child_by_field_name("operator")) in ("&&", "||"):
+            lt, rt = (cond_info(n.child_by_field_name(f), reads) for f in ("left", "right"))
+            return lt[0] and rt[0], lt[1] and rt[1], lt[2] and rt[2]
+        pol = leaf_polarity(n, reads)
+        return reads_cred(n), pol == "abs", pol == "pres"
+
+    def aborted_cond(n):
+        """(the true branch, the false branch) of a condition is on a path known to be aborted."""
+        n = unparen(n)
+        if n is None:
+            return False, False
+        if n.type == "call_expression":
+            func = n.child_by_field_name("function")
+            return (func is not None and func.type == "selector_expression" and _bare(func) == "IsAborted"
+                    and on_ctx(func, gin_names)), False
+        if n.type == "unary_expression" and _t(n.child_by_field_name("operator")) == "!":
+            t_, f_ = aborted_cond(n.child_by_field_name("operand"))
+            return f_, t_
+        if n.type == "binary_expression" and _t(n.child_by_field_name("operator")) in ("&&", "||"):
+            (lt, lf), (rt, rf) = (aborted_cond(n.child_by_field_name(f)) for f in ("left", "right"))
+            if _t(n.child_by_field_name("operator")) == "&&":
+                return lt or rt, lf and rf
+            return lt and rt, lf or rf
+        return False, False
+
+    def bad_test(n):
+        """expired(tok), claims.Revoked: true on a bad credential."""
+        return "!" not in _t(n) and bool(_BAD_TEST_RE.search(_t(n)))
+
+    def case_fails(s, case):
+        """The case is entered on an error or a failed credential test."""
+        tag, val = s.child_by_field_name("value"), case.child_by_field_name("value")
+        vals = val.named_children if val is not None else []
+        if tag is not None:   # switch err { case errExpired: ... }
+            return "err" in _t(tag).lower() and bool(vals) and all(_t(v) != "nil" for v in vals)
+        for v in vals:
+            if any(m.group(2) == "!=" and "err" in m.group(1).lower() for m in _NIL_CMP_RE.finditer(_t(v))):
+                return True
+            all_cred, absent, _ = cond_info(v, reads_request(v))
+            if all_cred and (absent or bad_test(v)):
+                return True
+        return False
+
+    def switch_clean(s):
+        tag = s.child_by_field_name("value")
+        if tag is not None:
+            return reads_cred(tag)
+        vals = [c.child_by_field_name("value") for c in s.named_children if c.type == "expression_case"]
+        return bool(vals) and all(v is not None and reads_cred(v) for v in vals)
+
+    byp = {"open": False, "open_row": False, "through": False, "writer": False}
+
+    def note_exit(st):
+        if st.w and not st.d:   # gin: a response without Abort leaves the chain running
+            if st.wc or st.we:
+                byp["open"] = True
+                byp["open_row"] = byp["open_row"] or (st.we and st.wrow)
+            else:
+                byp["writer"] = True
+        if st.n and st.db:
+            byp["open" if (st.dc or st.de) else "through"] = True
+            if st.dc or st.de:
+                byp["open_row"] = byp["open_row"] or (st.de and st.drow)
+
+    exits: list[_St] = []
+    exit_at: list[tuple[int, int]] = []   # (byte offset, line) of each exit
+
+    def run_block(stmts, states):
+        for s in stmts:
+            if not states:
+                break
+            states = run_stmt(s, states)
+        return states
+
+    def run_stmt(s, states):
+        t = s.type
+        if t == "if_statement":
+            init = s.child_by_field_name("initializer")
+            if init is not None:
+                states = run_stmt(init, states)
+            cond = s.child_by_field_name("condition")
+            if min_kind == 2 and cond is not None and hands_ctx(cond):
+                states = {st._replace(h=True) for st in states}
+            if cond is not None:
+                states = stopped(states, cond)
+            reads = cond is not None and reads_request(cond)
+            creds = cond is not None and reads_cred(cond)
+            ctext = _t(cond)
+            has_ne = has_eq = pe_ne = pe_eq = False
+            ne_row = eq_row = True   # every err variable compared that way is a lookup error
+            for m in _NIL_CMP_RE.finditer(ctext):
+                vname, op = m.group(1), m.group(2)
+                # a field (st.err) is not the lookup variable of that name; a control statement or an
+                # address-of between the lookup and this test also ends the proof
+                proof = (m.start(1) == 0 or ctext[m.start(1) - 1] != ".") and row_holds(vname, s)
+                tracked = _latest(eassign, vname, cond.start_byte) if cond is not None else None
+                if "err" in vname.lower():
+                    pe_ne, pe_eq = pe_ne or op == "!=", pe_eq or op == "=="
+                is_err = tracked if tracked is not None else (
+                    reads and "err" in vname.lower() and vname not in eassign)
+                if is_err:
+                    has_ne, has_eq = has_ne or op == "!=", has_eq or op == "=="
+                    if op == "!=":
+                        ne_row = ne_row and proof and row_err.get(vname, False)
+                    else:
+                        eq_row = eq_row and proof and row_err.get(vname, False)
+            if "!(" in ctext or (min_kind == 2 and (has_ne or has_eq) and may_stop(cond)):
+                ne_row = eq_row = False   # a negated test, or one that may itself stop the chain
+            mixed = (has_ne and "&&" in ctext) or (has_eq and "||" in ctext)
+            err_cons = has_ne or (has_eq and mixed)
+            err_other = has_eq or (has_ne and mixed)
+            row_cons = has_ne and ne_row and not (has_eq and mixed)
+            row_other = has_eq and eq_row and not (has_ne and mixed)
+            all_cred, abs_cons, abs_else = (cond_info(cond, reads) if cond is not None
+                                            else (False, False, False))
+            pe_ne = pe_ne or (cond is not None and all_cred and bad_test(cond))
+            cons_stmts = _stmts(s.child_by_field_name("consequence"))
+            alt = s.child_by_field_name("alternative")
+            # gin: the branch of a c.IsAborted() test that holds is on an aborted path
+            ab_cons, ab_other = aborted_cond(cond) if min_kind == 2 else (False, False)
+            result: set[_St] = set()
+            for st in states:
+                base = st._replace(g=st.g or reads, c=st.c or creds, x=st.x or not all_cred)
+                c_row = row_cons and not st.x and not st.ms
+                o_row = row_other and not st.x and not st.ms
+                cons = run_block(cons_stmts, {base._replace(
+                    e=st.e or err_cons, ic=all_cred and abs_cons, row=c_row, eb=st.eb or c_row,
+                    ab=st.ab or ab_cons, pe=pe_ne)})
+                ins_o = base._replace(e=st.e or err_other, ic=all_cred and abs_else,
+                                      row=o_row, eb=st.eb or o_row, ab=st.ab or ab_other, pe=pe_eq)
+                if alt is None:
+                    other = {st._replace(e=st.e or err_other, row=o_row, eb=st.eb or o_row,
+                                         ab=st.ab or ab_other)}
+                elif alt.type == "if_statement":
+                    other = run_stmt(alt, {ins_o})
+                else:
+                    other = run_block(_stmts(alt), {ins_o})
+                # when one side never leaves the if, the rest of the block belongs to the other side
+                for side, alt_side in ((cons, other), (other, cons)):
+                    result |= {q._replace(ic=st.ic, x=st.x, pe=st.pe, eb=st.eb or (q.eb and not alt_side))
+                               for q in side}
+            return result
+        if t == "block":
+            return run_block(_stmts(s), states)
+        if t == "labeled_statement":
+            inner = [c for c in s.named_children if c.type != "label_name"]
+            if inner and (inner[-1].type in _LOOPS or inner[-1].type in ("block", "if_statement")):
+                a.unmodelled = "labelled control flow is not modelled"
+                return states
+            return run_stmt(inner[-1], states) if inner else states
+        if t in _LOOPS:
+            header(s)
+            if min_kind == 2 and t == "expression_switch_statement":
+                heads = [s.child_by_field_name("initializer"), s.child_by_field_name("value")]
+                heads += [c.child_by_field_name("value") for c in s.named_children if c.type == "expression_case"]
+            else:   # for, range and type switch headers
+                heads = [c for c in s.named_children if not _is_case_or_block(c)]
+            if min_kind == 2 and any(h is not None and hands_ctx(h) for h in heads):
+                states = {st._replace(h=True) for st in states}
+            states = stopped(states, *heads)
+            if t == "for_statement":   # the path that never enters the loop proves nothing when its body may stop
+                states = stopped(states, s.child_by_field_name("body"))
+            poison = t in ("type_switch_statement", "select_statement") or (
+                t == "expression_switch_statement" and not switch_clean(s))
+            states = {st._replace(row=False) for st in states}
+            out = set(states)   # the path that takes no case: with a default, or in a select, there is none
+            if t == "select_statement" or any(p.type == "default_case" for p in s.named_children):
+                out = {st._replace(wrow=False) if st.eb else st for st in out}
+            for part in s.named_children:
+                if part.type == "block" or part.type.endswith("_case") or part.type == "default_case":
+                    fails = part.type == "expression_case" and case_fails(s, part)
+                    for st in states:
+                        run = st._replace(x=st.x or (poison and part.type != "block"), pe=st.pe or fails)
+                        out |= {q._replace(x=st.x, pe=st.pe, eb=st.eb) for q in run_block(_stmts(part), {run})}
+            return out
+        nx, dn, un, wr = effects(s)
+        if t in ("break_statement", "continue_statement", "goto_statement") or (min_kind == 2 and (dn or un)):
+            states = {st._replace(row=False) for st in states}
+        if t == "return_statement":
+            hd = min_kind == 2 and hands_ctx(s)
+            for st in states:
+                q = _apply(st, nx, dn, un, wr)
+                if gin_body and not q.n and not q.d and not q.ab:
+                    # gin: the return leaves the chain running unless the path aborted
+                    if q.h or hd:
+                        q = q._replace(hr=True)
+                    else:
+                        q = q._replace(n=True)
+                        a.fail_return = a.fail_return or q.ic or q.pe
+                note_exit(q)
+                exits.append(q)
+                exit_at.append((s.start_byte, s.start_point[0] + 1))
+            return set()
+        if t == "expression_statement" and _t(s).startswith("panic("):
+            return set()
+        hd = min_kind == 2 and hands_ctx(s)
+        ab = min_kind == 2 and has_abort(s)
+        ca = min_kind == 2 and calls_abort(s)
+        states = stopped(states, s)
+        return {_apply(st, nx, dn, un, wr)._replace(h=st.h or hd, ab=st.ab or ab, ca=st.ca or ca)
+                for st in states}
+
+    body = work.child_by_field_name("body")
+    ends = run_block(_stmts(body), {_St(False, False, False, False, False)})
+    for st in ends:
+        note_exit(st)   # explicit next only: an implicit next follows an abort
+        exits.append(st._replace(n=st.n or (implicit_next and not st.d and not st.ab and not st.ca),
+                                 hr=st.hr or (st.ca and not st.n and not st.d and not st.ab)))
+        exit_at.append((body.end_byte, body.end_point[0] + 1))
+        if middleware and not (st.n or implicit_next) and not st.d:
+            a.early = ("fiber middleware ends without Next" if framework == "fiber"
+                       else "falls off the end without calling next")
+    for st in exits:
+        if not st.n and st.d and st.k:
+            a.deny_data = True
+        elif not st.n and st.d and st.c:
+            a.deny_scoped = True
+        elif not st.n and st.d and st.g:
+            a.deny_general = True
+        elif not st.n and st.d:
+            a.deny_other = True
+        elif not st.n and not st.d and a.early is None:
+            a.early = ("fiber middleware ends without Next" if framework == "fiber"
+                       else "early return without calling next")
+    if any(st.u for st in exits):
+        a.uncertain = True
+    a.handed = any(st.hr for st in exits)
+    a.unread_deny = implicit_next and unread_deny()
+    if middleware:
+        # the earliest exit that reaches next (gin: leaves the chain running) without a deny,
+        # with a deny exit after it in source order: requests on it skip the later check
+        # (err-branch passes are the fail_open case and are left to it)
+        first = None
+        for st, at in zip(exits, exit_at):
+            if st.d or st.e or (st.ab and not st.n) or not (st.n or implicit_next):
+                continue
+            if any(not o.n and o.d and oa[0] > at[0] for o, oa in zip(exits, exit_at)):
+                if first is None or at[0] < first[0]:
+                    first = at
+        if first is not None:
+            a.bypass = f"requests can pass before the credential check at {file}:{first[1]}"
+    a.fall_open, a.fall_through, a.writer_through = byp["open"], byp["through"], byp["writer"]
+    a.fail_open_row = byp["open_row"]
+    if (a.deny_data or a.deny_scoped) and any(st.n and not st.d and st.e for st in exits):
+        a.fail_open = True
+        a.fail_open_row = a.fail_open_row or any(st.n and not st.d and st.e and st.row for st in exits)
+    text = _t(fn_node)
+    a.reads_creds = bool(_CRED_RE.search(text))
+    for c in _walk(fn_node):
+        if c.type != "call_expression":
+            continue
+        func = c.child_by_field_name("function")
+        if func is None:
+            continue
+        if func.type == "selector_expression":
+            op = func.child_by_field_name("operand")
+            if op is not None and op.type == "identifier" and _t(op) in imports:
+                if tables.catalog_entry(imports[_t(op)], _bare(func)) is not None:
+                    a.reads_creds = True
+                if tables.looks_like_auth(_t(op)):
+                    a.auth_calls = True
+        if tables.looks_like_auth(_bare(func)):
+            a.auth_calls = True
+    return a
+
+
+def _classify_middleware(fn_node: Node, src: bytes, framework: str,
+                         siblings: dict[str, Node] | None = None,
+                         file: str = "") -> tuple[str, bool, str | None, bool | None]:
+    """(behaviour, reads_credentials, reason, fail_open) for a middleware function body; ``file`` is the
+    scan-relative path of the file that holds it (named in the pass-before-check reason)."""
+    a = _analyze(fn_node, framework, siblings, True, file)
+    behaviour, creds, reason = _middleware_verdict(a, framework)
+    if behaviour in ("denies", "never_denies"):
+        fail_open = False
+    elif behaviour == "fail_open":
+        fail_open = True if a.fail_open_row else None
+    else:
+        fail_open = None
+    return behaviour, creds, reason, fail_open
+
+
+def _middleware_verdict(a: _Analysis, framework: str) -> tuple[str, bool, str | None]:
+    if a.unmodelled:
+        return "unknown", a.reads_creds, a.unmodelled
+    if a.factory:
+        return "unknown", a.reads_creds, "factory has multiple return paths"
+    if a.fall_open:
+        return "fail_open", a.reads_creds, None
+    if a.fall_through:
+        return "unknown", a.reads_creds, "deny falls through to next"
+    if a.writer_through:
+        return "unknown", a.reads_creds, "gin response without Abort continues the chain"
+    if a.uncertain or (a.handed and not a.fail_open):   # another path that is proven open is still reported
+        return "unknown", a.reads_creds, "helper denies on some paths only"
+    if a.deny_data:
+        if a.fail_open:
+            return "fail_open", a.reads_creds, None
+        if a.bypass:
+            return "unknown", a.reads_creds, a.bypass
+        if a.fail_return:
+            return "fail_open", a.reads_creds, None
+        return "denies", a.reads_creds, None
+    if a.deny_scoped:
+        if a.fail_open:
+            return "fail_open", a.reads_creds, None
+        return "unknown", a.reads_creds, _SCOPED
+    if a.deny_general:
+        return "unknown", a.reads_creds, "deny not tied to credentials"
+    if a.deny_other:
+        return "unknown", a.reads_creds, "deny exit not conditioned on request data"
+    if a.early:
+        return "unknown", a.reads_creds, a.early
+    if a.unread_deny:
+        return "unknown", a.reads_creds, "an abort in a closure, a stored value or behind a goto is not modelled"
+    if a.next_found or framework == "gin":
+        return "never_denies", a.reads_creds, None
+    return "unknown", a.reads_creds, "no next call found"
+
+
+def _classify_handler(fn_node: Node, framework: str, siblings: dict[str, Node] | None) -> str:
+    a = _analyze(fn_node, framework, siblings, False)
+    if a.unmodelled or a.uncertain:
+        return "unknown"
+    if a.deny_data:
+        return "denies"
+    if a.deny_scoped or a.deny_general or a.deny_other or a.auth_calls:
+        return "unknown"
+    return "none"
