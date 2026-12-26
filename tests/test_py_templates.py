@@ -179,9 +179,10 @@ def test_find_template_and_roots(tmp_path):
     make_tree(tmp_path, {"app/templates/a/x.html": "x", "other/y.html": "y",
                          "settings.py": "BASE_DIR = 1\nTEMPLATES = [{'DIRS': [BASE_DIR / 'other']}]\n"})
     project = get_project(tmp_path)
-    assert find_template(project, "a/x.html") == tmp_path / "app" / "templates" / "a" / "x.html"
-    assert find_template(project, "y.html") is not None
-    assert find_template(project, "../settings.py") is None
+    at = ("settings.py", 1)
+    assert find_template(project, "a/x.html", at) == tmp_path / "app" / "templates" / "a" / "x.html"
+    assert find_template(project, "y.html", at) is not None
+    assert find_template(project, "../settings.py", at) is None
     assert len(template_roots(project)) == 2
 
 

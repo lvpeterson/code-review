@@ -24,6 +24,8 @@ A template variable named `request` is a request source by itself.
 Roots: every `templates/` directory, plus literal `template_folder=` /
 `Jinja2Templates(directory=)` / `FileSystemLoader(...)` arguments and Django
 `TEMPLATES[...]["DIRS"]` entries (string paths, `BASE_DIR / "x"`, `os.path.join`).
+Those strings and the template names are scanned text: `checks.py.localpath` judges
+them before any filesystem call, so nothing outside the project is opened.
 
 PY-XSS-002 (autoescape disabled) is a code-level scan, `env_findings`.
 """
@@ -37,6 +39,7 @@ from pathlib import Path
 from typing import Optional
 
 from checks.py import taint_tables as T
+from checks.py.localpath import MAX_TEXT, local_path, outward, refuse, safe_name
 from checks.py.project import PyProject
 from checks.py.taint import NO_TAINT, unsanitize
 from core.fsutil import read_text_safe
@@ -45,6 +48,7 @@ from core.models import Finding
 TEMPLATE_EXTS = (".html", ".htm", ".jinja", ".jinja2", ".j2", ".djhtml", ".txt.j2")
 _MAX_BYTES = 2_000_000
 _MAX_CLOSURE = 50
+_REFUSED_DIRS = "_refused_template_dirs"
 _SKIP_WALK = frozenset({".git", "node_modules", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"})
 
 
@@ -78,6 +82,7 @@ def _str_parts(node: ast.AST) -> Optional[str]:
 
 
 def _literal_dirs(tree: ast.AST) -> list:
+    """(text, line) of every literal template folder."""
     out: list = []
     for n in ast.walk(tree):
         if isinstance(n, ast.Call):
@@ -93,14 +98,14 @@ def _literal_dirs(tree: ast.AST) -> list:
                 for e in (v.elts if isinstance(v, (ast.List, ast.Tuple)) else [v]):
                     s = _str_parts(e)
                     if s:
-                        out.append(s)
+                        out.append((s, e.lineno))
         elif isinstance(n, ast.Dict):
             for k, v in zip(n.keys, n.values):
                 if isinstance(k, ast.Constant) and k.value == "DIRS" and isinstance(v, (ast.List, ast.Tuple)):
                     for e in v.elts:
                         s = _str_parts(e)
                         if s:
-                            out.append(s)
+                            out.append((s, e.lineno))
     return out
 
 
@@ -138,28 +143,43 @@ def template_roots(project: PyProject) -> list:
         if tree is None:
             continue
         here = (root / mod.pf.rel).parent
-        for lit in _literal_dirs(tree):
-            p = Path(lit)
-            if p.is_absolute():
-                add(p)
-                continue
-            add(here / p)  # Flask: relative to the app module
-            add(root / p)  # Starlette / Django / loaders: relative to the project
-            for anc in here.parents:  # settings in a package: BASE_DIR is an ancestor
-                add(anc / p)
+        for lit, line in _literal_dirs(tree):
+            # Flask: relative to the app module; Starlette / Django / loaders: relative to the project;
+            # settings in a package: BASE_DIR is an ancestor
+            bases = [here, root]
+            for anc in here.parents:
+                bases.append(anc)
                 if anc == root.parent:
                     break
+            paths = [p for p in (local_path(root, base, lit) for base in bases) if p is not None]
+            if not paths:
+                refuse(project, mod.pf.rel, line, lit)
+                project.__dict__[_REFUSED_DIRS] = True
+            for p in paths:
+                add(p)
     found.sort(key=lambda p: (len(p.parts), str(p)))
     project.__dict__["_template_roots"] = found
     return found
 
 
-def find_template(project: PyProject, name: str) -> Optional[Path]:
-    """First template called `name` across the roots (names are `/`-separated, never escape the root)."""
-    if not isinstance(name, str) or not name or "\x00" in name:
+def has_refused_folders(project: PyProject) -> bool:
+    """A template folder was not opened, so the template found for a name may not be the one that is rendered."""
+    return bool(project.__dict__.get(_REFUSED_DIRS))
+
+
+def find_template(project: PyProject, name: str, where: tuple) -> Optional[Path]:
+    """First template called `name` across the roots (names are `/`-separated, never escape the root).
+    `where` is the (file, line) that names it, for the note when the name is refused."""
+    if not isinstance(name, str) or not name:
+        return None
+    if len(name) > MAX_TEXT or outward(name):
+        refuse(project, *where, name)
         return None
     parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".")]
     if not parts or ".." in parts:
+        return None
+    if not all(map(safe_name, parts)):
+        refuse(project, *where, name)
         return None
     for r in template_roots(project):
         cand = r.joinpath(*parts)
@@ -208,6 +228,7 @@ class TemplateScan:
     safe_vars: dict = field(default_factory=dict)
     attr_vars: dict = field(default_factory=dict)
     includes: list = field(default_factory=list)
+    include_lines: dict = field(default_factory=dict)      # name -> line of its first include
 
 
 _TOKEN = re.compile(r"\{\{.*?\}\}|\{%.*?%\}|\{#.*?#\}", re.S)
@@ -280,6 +301,7 @@ def scan_text(text: str) -> TemplateScan:
             inc = _INCLUDE.match(tok)
             if inc and inc.group(1) not in scan.includes:
                 scan.includes.append(inc.group(1))
+                scan.include_lines[inc.group(1)] = _line_of(text, s)
             ae = _AUTOESCAPE.match(tok)
             if ae:
                 stack.append(ae.group(1).lower() in ("off", "false"))
@@ -345,8 +367,9 @@ def template_closure(project: PyProject, path: Path) -> list:
             continue
         seen.add(key)
         out.append(p)
-        for name in scan_template(p).includes:
-            q = find_template(project, name)
+        scan = scan_template(p)
+        for name in scan.includes:
+            q = find_template(project, name, (rel_path(project, p), scan.include_lines[name]))
             if q is not None:
                 todo.append(q)
     return out
@@ -405,8 +428,10 @@ def link_templates(project: PyProject, items: list, fallback: bool) -> list:
         if hit.ctx is None:
             continue
         star = hit.ctx.get("*", NO_TAINT)
+        mod = project.module(hit.module)
+        where = (mod.pf.rel if mod else hit.module, getattr(hit.node, "lineno", 0))
         for name in hit.names:
-            p = find_template(project, name)
+            p = find_template(project, name, where)
             if p is None:
                 continue
             for tp in template_closure(project, p):

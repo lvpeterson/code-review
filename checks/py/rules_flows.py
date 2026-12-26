@@ -18,6 +18,7 @@ from checks.py import config_model as cm
 from checks.py import entry as pyentry
 from checks.py import env as pyenv
 from checks.py.callgraph import _dotted, class_bases
+from checks.py.localpath import local_path
 from checks.py.project import PyProject, Symbol
 from checks.py.rulebase import any_api, app_modules, call_sites, py_finding
 from checks.py.rules_config_web import _dev_only
@@ -1413,8 +1414,11 @@ def _terraform_paths(project: PyProject) -> dict:
                 paths += [attr(r, "path_part").strip('"') for r in tf.by_type.get("aws_api_gateway_resource", [])
                           if m and len(r.labels) > 1 and r.labels[1] == m.group(1)]
         for code in lam.code_files:
+            path = local_path(root, root, str(code))        # named by scanned Terraform
+            if path is None:
+                continue
             try:
-                rel = code.resolve().relative_to(root.resolve()).as_posix()
+                rel = path.resolve().relative_to(root.resolve()).as_posix()
             except ValueError:
                 continue
             out.setdefault(rel, []).extend(paths)

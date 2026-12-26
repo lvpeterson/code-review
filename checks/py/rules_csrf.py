@@ -1135,11 +1135,14 @@ def _template_form(project: PyProject, fn: Symbol) -> Optional[bool]:
             if _FORM_TAG.search(name.value):
                 return True
         else:
-            path = templates.find_template(project, name.value)
+            mod = project.module(fn.module)
+            path = templates.find_template(project, name.value, (mod.pf.rel if mod else fn.module, n.lineno))
             if path is None:
                 unknown = True
             elif any(_FORM_TAG.search(read_text_safe(p)) for p in templates.template_closure(project, path)):
                 return True
+            elif templates.has_refused_folders(project):
+                unknown = True
     return None if unknown else False
 
 

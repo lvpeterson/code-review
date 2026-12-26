@@ -3,13 +3,14 @@ scan root."""
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 from fs_standin import Standin
 from pyfix import make_tree
 from pytaint import _ANALYZERS
 
-from checks.py.project import clear_project_cache
+from checks.py.project import clear_project_cache, get_project
 from languages import python
 
 
@@ -157,3 +158,34 @@ def test_whole_scan(tmp_path, monkeypatch):
     results = enumerate_target(root)
     assert standin.calls == []
     assert any(noted(r.notes) for r in results)
+
+
+def test_a_refused_folder_never_makes_a_form_check_clean(tmp_path, monkeypatch):
+    from checks.py import rules_csrf, templates
+    app = ("from flask import Flask, render_template\napp = Flask(__name__, template_folder='//h/s')\n"
+           "def p():\n    return render_template('f.html')\n")
+    root = tmp_path / "scan"
+    make_tree(root, {"app.py": app, "templates/f.html": "<p>no form</p>\n"})
+    standin = Standin(monkeypatch, root)
+    clear_project_cache()
+    project = get_project(root)
+    fn = next(s for s in project.symbols("app").values() if s.qualname == "p")
+    assert rules_csrf._template_form(project, fn) is None
+    assert templates.has_refused_folders(project) and standin.calls == []
+
+
+def test_code_files_named_by_terraform(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from checks import tf_graph
+    from checks.py.rules_flows import _terraform_paths
+
+    root = tmp_path / "scan"
+    make_tree(root, {"main.tf": "", "h.py": ""})
+    lam = NS(block=NS(labels=["aws_lambda_function", "f"]), code_files=[Path("//h/s/x.py"), root / "h.py"])
+    monkeypatch.setattr(tf_graph, "iter_tf_files", lambda _root: [root / "main.tf"])
+    monkeypatch.setattr(tf_graph, "load", lambda _root: NS(lambdas=[lam], by_type={}))
+    standin = Standin(monkeypatch, root)
+    clear_project_cache()
+    assert list(_terraform_paths(get_project(root))) == ["h.py"]
+    assert standin.calls == []
