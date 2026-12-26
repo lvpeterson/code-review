@@ -79,3 +79,31 @@ def test_a_key_that_is_not_read_as_written_is_reported(tmp_path, call):
 @pytest.mark.parametrize("call", _PINNED.values(), ids=_PINNED)
 def test_user_pinning_the_key_is_clean(tmp_path, call):
     assert _probe(tmp_path, call) == []
+
+
+# -- put_item --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("call", [
+    "table.put_item(Item={'order_id': oid, 'sk': sub})",
+    "table.put_item(Item={'sk': sub, 'order_id': oid, 'note': 'x'})",
+    "table.put_item(Item={'hash_key': oid, 'sk': sub})",
+    "table.put_item(Item={'partitionKey': oid, 'SK': f'USER#{sub}'})",
+    "item = {'order_id': oid, 'sk': sub}\ntable.put_item(Item=item)",
+    "item = {'sk': sub}\nitem['order_id'] = oid\ntable.put_item(Item=item)",
+    "item = {'sk': sub}\nif other:\n    item['thread_key'] = oid\ntable.put_item(Item=item)",
+    "table.put_item(Item={'order_id': oid, 'sk': sub}, ConditionExpression=Attr('sk').eq(sub))",
+], ids=["id", "order", "hash_key", "named_upper", "bound", "added", "sometimes", "restated"])
+def test_put_under_a_client_key_with_the_user_as_sort_key_is_review(tmp_path, call):
+    assert _probe(tmp_path, call) == _REVIEW
+
+
+@pytest.mark.parametrize("call", [
+    "table.put_item(Item={'order_id': str(uuid.uuid4()), 'sk': sub, 'note': oid})",
+    "table.put_item(Item={'pk': sub, 'sk': oid, 'ref_id': other})",
+    "table.put_item(Item={'sk': sub, 'note': oid})",
+    "table.put_item(Item={'order_id': oid, 'sk': sub}, ConditionExpression=Attr('owner').eq(sub))",
+    "table.put_item(Item={'order_id': oid, 'sk': sub}, ConditionExpression='attribute_not_exists(order_id)')",
+], ids=["server_key", "partition_is_user", "no_key_like", "owner_condition", "new_only"])
+def test_put_that_cannot_take_another_item_stays_clean(tmp_path, call):
+    assert _probe(tmp_path, call) == []

@@ -1279,6 +1279,8 @@ class _Run:
         """The key arguments the client chooses part of."""
         if _leaf(call) == "put_item" and not self._open_partition(frame, call, args[0]):
             args = self._written_keys(frame, call, args[0]) or args
+        if _leaf(call) == "put_item" and self._sorted_by_user(frame, call):
+            args = [*args, *self._key_like_values(frame, call)]
         return [a for a in args if REQ in self.marks(frame, a)]
 
     def _open_partition(self, frame, call: ast.Call, item) -> bool:
@@ -1382,6 +1384,8 @@ class _Run:
     def _restated(self, frame, call: ast.Call) -> frozenset:
         """The key attributes the call gives the user as their value: a condition that says the same
         of one of them holds for whatever item the key reaches, so it restricts nothing."""
+        if _leaf(call) == "put_item":
+            return self._sorted_by_user(frame, call)
         key = next((k.value for k in call.keywords if k.arg == "Key"), None)
         entries = self._key_entries(frame, key) if key is not None else None
         return frozenset(n for n, v, _op in entries or () if self.user_value(frame, v) == YES)
@@ -1434,9 +1438,34 @@ class _Run:
         # The user as the partition key puts the item among their own. As the sort key alone it
         # does not, when the partition key is someone else's to choose.
         partition = [keys[n] for n in ("pk", "id") if n in keys]
-        if any(partition) or keys.get("sk") and not partition and not self._open_partition(frame, call, item):
+        if any(partition) or keys.get("sk") and not partition and not self._open_partition(frame, call, item) \
+                and not any(REQ in self.marks(frame, v) for v in self._key_like_values(frame, call)):
             return True
         return self._condition_scoped(frame, call) or self._new_item_only(frame, call, item)
+
+    def _item_attributes(self, frame, call: ast.Call) -> list:
+        """(name, value) for every attribute seen written to the item of a `put_item`, on any path."""
+        item = next((k.value for k in call.keywords if k.arg == "Item"), None)
+        if item is None:
+            return []
+        docs, out = [item], []
+        if isinstance(item, ast.Name):
+            docs = [v for _s, v in _bindings_of(_shape(self.project, frame.fn.node), item.id) if v is not None]
+            out = [(_key_name(t.slice), n.value) for n in ast.walk(frame.fn.node) if isinstance(n, ast.Assign)
+                   for t in n.targets if isinstance(t, ast.Subscript) and dotted(t.value) == item.id]
+        for doc in docs:
+            out += [(n, v) for n, v, _op in self._key_entries(frame, doc) or ()]
+        return out
+
+    def _sorted_by_user(self, frame, call: ast.Call) -> frozenset:
+        """The attributes of a put item that look like a sort key and hold the user."""
+        return frozenset(n for n, v in self._item_attributes(frame, call)
+                         if _sort_like(n) and self.user_value(frame, v) == YES)
+
+    def _key_like_values(self, frame, call: ast.Call) -> list:
+        """What a put item gives the attributes that look like a key other than the sort key."""
+        return [v for n, v in self._item_attributes(frame, call)
+                if not _sort_like(n) and (_is_id(n) or n.lower().endswith(("key", "pk", "hash", "partition")))]
 
     def scoped_access(self, frame, call: ast.Call, args: list) -> bool:
         """The key or condition of the call pins it to the user's own items."""
@@ -2218,6 +2247,11 @@ class _Sites:
 
 
 _LOWER = {"high": "medium", "medium": "low", "low": "low"}
+
+
+def _sort_like(name: str) -> bool:
+    flat = name.lower().replace("_", "").replace("-", "")
+    return flat == "sk" or name.lower().endswith("_sk") or flat.endswith(("sortkey", "rangekey"))
 
 
 def _is_id(name: str) -> bool:
