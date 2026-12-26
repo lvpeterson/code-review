@@ -45,6 +45,7 @@ class _Checker:
         self.tree = tree
         self.text = text
         self.findings: list[Finding] = []
+        self._events: Optional[set] = None
         self.security_context = bool(re.search(r"(?i)token|secret|password|nonce|otp|api_?key|salt", text))
 
     def add(self, cid, sev, title, note, node, conf=None):
@@ -84,11 +85,9 @@ class _Checker:
                      "from one request can leak into the next. Use tempfile and clean up.", c, "REVIEW")
         # logging the raw event
         if _LOG_FUNCS.match(name) or name == "print":
-            if any(self._is_raw_event(a) for a in args):
-                self.add("LMB-007", "medium", "Whole Lambda event written to logs",
-                         "The raw event includes Authorization headers, cookies, tokens and request "
-                         "bodies -- all of it lands in CloudWatch for anyone with logs:GetLogEvents. Log "
-                         "selected, non-sensitive fields only.", c)
+            if self._events is None:  # every handler's event parameter of this file
+                self._events = {fn.args.args[0].arg for fn in ast.walk(self.tree) if is_handler(fn)}
+            self.logged(c, self._events)
         # weak crypto / randomness
         if name in ("hashlib.md5", "hashlib.sha1", "md5", "sha1"):
             self.add("LMB-010", "low", f"Weak hash {name}()",
@@ -121,16 +120,32 @@ class _Checker:
                 self.add("LMB-018", "low", f"Presigned URL valid for {exp.value // 3600}h",
                          "Long-lived presigned URLs are bearer tokens that can be shared/leaked. Keep them short.", c)
 
-    def _is_raw_event(self, node: ast.AST) -> bool:
-        handlers_event = {fn.args.args[0].arg for fn in ast.walk(self.tree) if is_handler(fn)}
-        if isinstance(node, ast.Name) and node.id in handlers_event:
-            return True
+    def logged(self, c: ast.Call, events: set, packed: frozenset = frozenset(), conf: Optional[str] = None) -> None:
+        """LMB-007 when the logging call `c` writes a name of `events` (or `args[0]` of a `*args`
+        name in `packed`). Also applied to helper functions (checks/py/lambda_helpers.py)."""
+        name = dotted(c.func)
+        if not (_LOG_FUNCS.match(name) or name == "print"):
+            return
+        args = list(c.args) + [k.value for k in c.keywords]
+        if any(self._is_raw_event(a, events, packed) for a in args):
+            self.add("LMB-007", "low" if conf else "medium", "Whole Lambda event written to logs",
+                     "The raw event includes Authorization headers, cookies, tokens and request "
+                     "bodies -- all of it lands in CloudWatch for anyone with logs:GetLogEvents. Log "
+                     "selected, non-sensitive fields only.", c, conf)
+
+    def _is_raw_event(self, node: ast.AST, events: set, packed: frozenset) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in events
+        if isinstance(node, ast.Subscript):
+            return (isinstance(node.value, ast.Name) and node.value.id in packed
+                    and isinstance(node.slice, ast.Constant) and node.slice.value == 0)
         if isinstance(node, ast.Call) and dotted(node.func) in ("json.dumps", "str", "repr") and node.args:
-            return self._is_raw_event(node.args[0])
+            return self._is_raw_event(node.args[0], events, packed)
         if isinstance(node, ast.JoinedStr):
-            return any(isinstance(v, ast.FormattedValue) and self._is_raw_event(v.value) for v in node.values)
+            return any(isinstance(v, ast.FormattedValue) and self._is_raw_event(v.value, events, packed)
+                       for v in node.values)
         if isinstance(node, ast.BinOp):
-            return self._is_raw_event(node.left) or self._is_raw_event(node.right)
+            return self._is_raw_event(node.left, events, packed) or self._is_raw_event(node.right, events, packed)
         return False
 
     @staticmethod
@@ -146,24 +161,30 @@ class _Checker:
                          "Any website can read this API's responses from a victim's browser. Echo back only "
                          "allow-listed origins.", d)
 
-    def except_handler(self, h: ast.ExceptHandler) -> None:
+    def except_handler(self, h: ast.ExceptHandler, conf: Optional[str] = None) -> None:
         for node in ast.walk(h):
-            if not isinstance(node, ast.Return) or node.value is None:
-                continue
-            leaks = False
-            for sub in ast.walk(node.value):
-                if isinstance(sub, ast.Call):
-                    n = dotted(sub.func)
-                    if n in ("traceback.format_exc", "traceback.format_exception"):
-                        leaks = True
-                    elif n in ("str", "repr") and sub.args and isinstance(sub.args[0], ast.Name) and sub.args[0].id == h.name:
-                        leaks = True
-                elif isinstance(sub, ast.FormattedValue) and isinstance(sub.value, ast.Name) and sub.value.id == h.name:
-                    leaks = True
+            if isinstance(node, ast.Return):
+                self.returned(node, {h.name}, True, conf)
+
+    def returned(self, node: ast.Return, errors: set, trace: bool, conf: Optional[str] = None) -> None:
+        """LMB-012 when `node` returns the text of an exception named in `errors`, or (`trace`: an
+        exception is being handled) the traceback. Also applied to helper functions."""
+        if node.value is None:
+            return
+        for sub in ast.walk(node.value):
+            if isinstance(sub, ast.Call):
+                n = dotted(sub.func)
+                leaks = trace and n in ("traceback.format_exc", "traceback.format_exception") or (
+                    n in ("str", "repr") and bool(sub.args) and isinstance(sub.args[0], ast.Name)
+                    and sub.args[0].id in errors)
+            else:
+                leaks = (isinstance(sub, ast.FormattedValue) and isinstance(sub.value, ast.Name)
+                         and sub.value.id in errors)
             if leaks:
                 self.add("LMB-012", "low", "Exception details returned to the caller",
                          "Stack traces / exception messages reveal internals (paths, SQL, ARNs, library "
-                         "versions). Log them, return a generic error and a request id.", node)
+                         "versions). Log them, return a generic error and a request id.", node, conf)
+                return
 
 
 def scan_file(path: Path, root: Path) -> tuple[list[Finding], list[EntryPoint]]:
@@ -241,6 +262,20 @@ def _taint_findings(root: Path) -> list[Finding]:
     return found
 
 
+def _helper_findings(root: Path, found: list[Finding]) -> list[Finding]:
+    """LMB-007 and LMB-012 in the functions the handlers call, wherever they are: the two rules
+    above read one handler file and know only its event names."""
+    from checks.py.lambda_helpers import helper_findings
+    from checks.py.project import get_project
+    have = {(f.check_id, str(Path(f.file)), f.line) for f in found}
+    out = []
+    for f in helper_findings(get_project(root), _Checker):
+        f.file = str(Path(f.file))
+        if (f.check_id, f.file, f.line) not in have:
+            out.append(f)
+    return out
+
+
 def scan_project(root: Path) -> tuple[list[Finding], list[EntryPoint]]:
     findings: list[Finding] = []
     entry_points: list[EntryPoint] = []
@@ -252,6 +287,7 @@ def scan_project(root: Path) -> tuple[list[Finding], list[EntryPoint]]:
         findings += f
         entry_points += e
     findings += _taint_findings(root)
+    findings += _helper_findings(root, findings)
     _terraform_context(root, findings, entry_points)
     return findings, entry_points
 

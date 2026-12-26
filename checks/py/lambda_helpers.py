@@ -1,0 +1,499 @@
+"""Where the Lambda event and the caught exceptions go, so LMB-007 and LMB-012 apply in helpers.
+
+The two rules live in checks/aws_lambda.py (`_Checker.logged`, `.returned`, `.except_handler`) and
+read one handler file at a time. This module only says which functions to apply them to, and with
+which names:
+
+- a function a handler reaches through the call graph: the parameters that are handed the event (or
+  its headers, body or requestContext) or the caught exception, and whether its result is part of the
+  reply. A decorator of a handler counts, its wrapper being handed what the handler is.
+- a function that nothing is seen to call, in the handlers' package: a parameter named `event` and
+  its own `except` blocks are REVIEW low.
+"""
+from __future__ import annotations
+
+import ast
+from typing import Optional
+
+from checks.py.callgraph import _dotted
+from checks.py.lambda_util import is_handler, is_lambda_source
+from checks.py.project import PyProject, Symbol
+from checks.py.rulebase import app_modules, call_sites
+from checks.py.rules_logging import sensitive_name
+from checks.py.rules_taint import _project_symbols
+from checks.py.summaries import get_summaries
+from checks.py.taint import calls_with_targets, is_plain_method, param_layout
+
+_PARTS = frozenset({"headers", "multiValueHeaders", "body", "requestContext"})
+_SAME_TEXT = frozenset({"json.loads", "json.dumps", "str", "repr"})
+_FILLS = frozenset({"append", "extend", "insert", "add", "update", "setdefault"})
+_WEB = frozenset({"flask", "fastapi", "django", "starlette", "rest_framework", "aiohttp", "tornado", "bottle",
+                  "pyramid", "falcon", "sanic"})
+_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+class _Fn:
+    """What one reached function is handed. Every set only grows."""
+
+    def __init__(self, sym: Symbol):
+        self.sym = sym
+        self.events: set = set()  # parameter names holding the event or a whole part of it
+        self.packed: set = set()  # `*args` names whose first item is the event
+        self.errors: set = set()  # parameter names holding a caught exception
+        self.in_except = False    # called while an exception is handled
+        self.reply = False        # its result is part of a handler's reply
+
+    def sig(self) -> tuple:
+        return len(self.events), len(self.packed), len(self.errors), self.in_except, self.reply
+
+
+def _own_nodes(fn):
+    """The nodes of a function body, without the bodies of nested defs."""
+    stack = list(reversed(fn.body))
+    while stack:
+        n = stack.pop()
+        yield n
+        if not isinstance(n, _DEFS + (ast.ClassDef, ast.Lambda)):
+            stack.extend(reversed(list(ast.iter_child_nodes(n))))
+
+
+def _const(node) -> Optional[str]:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _holds(expr, names: set, packed: set) -> bool:
+    """`expr` is the event, or a whole part of it. A copy (`dict(event)`, `{**event}`) is not: it
+    is how a redacted one is made."""
+    stack = [expr]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, ast.Name):
+            if n.id in names:
+                return True
+        elif isinstance(n, ast.Subscript):
+            if isinstance(n.value, ast.Name) and n.value.id in packed \
+                    and isinstance(n.slice, ast.Constant) and n.slice.value == 0:
+                return True
+            if _const(n.slice) in _PARTS:
+                stack.append(n.value)
+        elif isinstance(n, ast.Call):
+            if isinstance(n.func, ast.Attribute) and n.func.attr == "get" and n.args and _const(n.args[0]) in _PARTS:
+                stack.append(n.func.value)
+            elif _dotted(n.func) in _SAME_TEXT and n.args:
+                stack.append(n.args[0])
+        elif isinstance(n, ast.JoinedStr):
+            stack.extend(v.value for v in n.values if isinstance(v, ast.FormattedValue))
+        elif isinstance(n, ast.BinOp):
+            stack += [n.left, n.right]
+        elif isinstance(n, ast.BoolOp):
+            stack += n.values
+        elif isinstance(n, ast.IfExp):
+            stack += [n.body, n.orelse]
+        elif isinstance(n, (ast.Await, ast.NamedExpr)):
+            stack.append(n.value)
+    return False
+
+
+def _root(node) -> str:
+    while isinstance(node, (ast.Subscript, ast.Attribute, ast.Starred)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+def _names(node) -> list:
+    return [n.id for n in ast.walk(node) if isinstance(n, ast.Name)]
+
+
+def _bindings(fn) -> list:
+    """(target names, value) of every assignment, loop, `with` and container fill of `fn`."""
+    out: list = []
+    for n in _own_nodes(fn):
+        if isinstance(n, ast.Assign):
+            roots = [_root(x) for t in n.targets for x in (t.elts if isinstance(t, (ast.Tuple, ast.List)) else [t])]
+            out.append((roots, n.value))
+        elif isinstance(n, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and n.value is not None:
+            out.append(([_root(n.target)], n.value))
+        elif isinstance(n, (ast.For, ast.AsyncFor)):
+            out.append((_names(n.target), n.iter))
+        elif isinstance(n, (ast.With, ast.AsyncWith)):
+            out += [(_names(i.optional_vars), i.context_expr) for i in n.items if i.optional_vars is not None]
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _FILLS:
+            out += [([_root(n.func.value)], a) for a in list(n.args) + [k.value for k in n.keywords]]
+    return out
+
+
+def _redacted(fn) -> set:
+    """Names a field is removed from or overwritten in: an alias of the event is not the whole
+    event after that."""
+    out: set = set()
+    for n in _own_nodes(fn):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("pop", "clear"):
+            out.add(_root(n.func.value))
+        elif isinstance(n, ast.Delete):
+            out.update(_root(t) for t in n.targets if isinstance(t, ast.Subscript))
+        elif isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store):
+            key = _const(n.slice)
+            if key is not None and (key in _PARTS or sensitive_name(key)):
+                out.add(_root(n))
+    return out
+
+
+def _holders(fn, state: _Fn) -> set:
+    """The parameters handed the event, and the local names then bound to it."""
+    skip = _redacted(fn)
+    waiting: dict = {}  # name -> assignments whose value reads it
+    for roots, value in _bindings(fn):
+        for name in set(_names(value)):
+            waiting.setdefault(name, []).append((roots, value))
+    names = set(state.events)
+    todo = list(names) + list(state.packed)
+    while todo:
+        for roots, value in waiting.get(todo.pop(), ()):
+            new = [r for r in roots if r and r not in names and r not in skip]
+            if new and _holds(value, names, state.packed):
+                names.update(new)
+                todo += new
+    return names
+
+
+def _flowing(fn) -> set:
+    """ids of the calls whose result can be part of what `fn` returns."""
+    sources: dict = {}
+    for roots, value in _bindings(fn):
+        for r in roots:
+            sources.setdefault(r, []).append(value)
+    todo = [n.value for n in _own_nodes(fn) if isinstance(n, ast.Return) and n.value is not None]
+    out: set = set()
+    seen: set = set()
+    while todo:
+        for n in ast.walk(todo.pop()):
+            if isinstance(n, ast.Call):
+                out.add(id(n))
+            elif isinstance(n, ast.Name) and n.id not in seen:
+                seen.add(n.id)
+                todo += sources.get(n.id, [])
+    return out
+
+
+def _excepts(fn) -> dict:
+    """id(call) -> names of the exceptions being handled around it."""
+    out: dict = {}
+    for h in ast.walk(fn):
+        if isinstance(h, ast.ExceptHandler):
+            for st in h.body:
+                for n in ast.walk(st):
+                    if isinstance(n, ast.Call):
+                        out.setdefault(id(n), set()).add(h.name)
+    return out
+
+
+def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, names: set, errors: set, unbound: bool) -> None:
+    """Bind the arguments of `call` that hold the event or an exception to the callee's parameters."""
+    lay = param_layout(callee.sym)
+    args = list(call.args)[1 if unbound else 0:]
+
+    def give(param: str, value) -> None:
+        if _holds(value, names, state.packed):
+            callee.events.add(param)
+        if isinstance(value, ast.Name) and value.id in errors:
+            callee.errors.add(param)
+
+    for i, a in enumerate(args):
+        if isinstance(a, ast.Starred):
+            if isinstance(a.value, ast.Name) and a.value.id in state.packed:
+                if i < len(lay.pos):
+                    callee.events.add(lay.pos[i])
+                elif lay.vararg:
+                    callee.events.add(lay.vararg)
+                    callee.packed.add(lay.vararg)
+        elif i < len(lay.pos):
+            give(lay.pos[i], a)
+        elif lay.vararg:
+            give(lay.vararg, a)
+            if i == len(lay.pos) and _holds(a, names, state.packed):
+                callee.packed.add(lay.vararg)
+    for k in call.keywords:
+        if k.arg is None:
+            continue
+        if k.arg in lay.pos or k.arg in lay.kwonly:
+            give(k.arg, k.value)
+        elif lay.kwarg:
+            give(lay.kwarg, k.value)
+
+
+def _wrappers(project: PyProject, handler: Symbol) -> list:
+    """(state of the decorator itself or of the function it wraps the handler in)."""
+    out: list = []
+    for d in handler.node.decorator_list:
+        name = _dotted(d.func if isinstance(d, ast.Call) else d)
+        deco = project.resolve(handler.module, name) if name else None
+        if deco is None or deco.kind not in ("function", "class"):
+            continue
+        out.append(_Fn(deco))
+        outer = deco.node
+        if deco.kind == "class":
+            call = next((m for m in outer.body if isinstance(m, _DEFS) and m.name == "__call__"), None)
+            if call is None:
+                continue
+            outer = call
+        inner = [n for n in ast.walk(outer) if isinstance(n, _DEFS) and n is not outer]
+        wrapped = {a.arg for f in [outer] + inner for a in f.args.posonlyargs + f.args.args}
+        found = [f for f in inner if any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                                         and c.func.id in wrapped for c in ast.walk(f))]
+        if deco.kind == "class" and not found and not isinstance(d, ast.Call):
+            found = [outer]  # `__call__` is the wrapper
+        for w in found:
+            state = _Fn(Symbol(deco.module, f"{deco.qualname}.<{w.name}>", "function", w))
+            params = [a.arg for a in w.args.posonlyargs + w.args.args if a.arg not in ("self", "cls")]
+            if params:
+                state.events.add(params[0])
+            elif w.args.vararg:
+                state.events.add(w.args.vararg.arg)
+                state.packed.add(w.args.vararg.arg)
+            state.reply = True
+            out.append(state)
+    return out
+
+
+def _reach(project: PyProject, seeds: list, skipped: set) -> dict:
+    """id(function node) -> _Fn for everything the handlers call (a monotone worklist)."""
+    states: dict = {}
+    todo: list = []
+    waiting: set = set()
+
+    def state_of(sym: Symbol) -> _Fn:
+        return states.get(id(sym.node)) or _Fn(sym)
+
+    def settle(state: _Fn, before: Optional[tuple]) -> None:
+        key = id(state.sym.node)
+        if key not in states:
+            states[key] = state
+        elif before == state.sig():
+            return
+        if key not in waiting:
+            waiting.add(key)
+            todo.append(key)
+
+    for seed in seeds:
+        have = state_of(seed.sym)
+        before = have.sig()
+        have.events |= seed.events
+        have.packed |= seed.packed
+        have.reply |= seed.reply
+        settle(have, before)
+    while todo:
+        key = todo.pop()
+        waiting.discard(key)
+        state = states[key]
+        fn = state.sym.node
+        if not isinstance(fn, _DEFS):
+            continue
+        try:
+            names = _holders(fn, state)
+            flowing = _flowing(fn)
+            excepts = _excepts(fn)
+            for call, targets in calls_with_targets(project, state.sym):
+                handled = excepts.get(id(call))
+                errors = state.errors | (handled or set())
+                for target in targets:
+                    if target.module in skipped:
+                        continue
+                    callee = state_of(target)
+                    before = callee.sig()
+                    unbound = False
+                    if is_plain_method(target) and isinstance(call.func, ast.Attribute):
+                        owner = _dotted(call.func.value)
+                        ref = project.resolve(state.sym.module, owner) if owner else None
+                        unbound = ref is not None and ref.kind == "class"
+                    _hand_over(state, callee, call, names, errors, unbound)
+                    callee.in_except |= state.in_except or handled is not None
+                    callee.reply |= state.reply and id(call) in flowing
+                    settle(callee, before)
+        except Exception:
+            get_summaries(project).failed.append(state.sym)
+    return states
+
+
+class _Callers:
+    """Whether a function that no handler reaches is one whose callers cannot be seen."""
+
+    def __init__(self, project: PyProject, names: set, states: dict, handler_modules: set):
+        self.project, self.states = project, states
+        self.sites: dict = {}
+        for site in call_sites(project):
+            leaf = _dotted(site.call.func).rpartition(".")[2] if isinstance(site.call.func, (ast.Name, ast.Attribute)) \
+                else ""
+            self.sites.setdefault(leaf, []).append(site)
+        self.targets: dict = {}
+        self.by_leaf: dict = {}
+        self.webs: dict = {}
+        self.refs: dict = {}  # id(node) -> True when referenced as a value by Lambda code
+        reached: dict = {}
+        for s in states.values():
+            reached.setdefault(s.sym.module, []).append(s.sym.node)
+        for mod in app_modules(project):
+            tree = mod.pf.tree
+            called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+            top = {id(n) for st in tree.body if not isinstance(st, _DEFS + (ast.ClassDef,)) for n in ast.walk(st)}
+            inside = {id(n) for fn in reached.get(mod.name, ()) for n in ast.walk(fn)}
+            for n in ast.walk(tree):
+                if not isinstance(n, (ast.Name, ast.Attribute)) or id(n) in called \
+                        or not isinstance(n.ctx, ast.Load):
+                    continue
+                dotted = _dotted(n)
+                if not dotted or dotted.rpartition(".")[2] not in names:
+                    continue
+                sym = project.resolve(mod.name, dotted)
+                if sym is None or sym.kind not in ("function", "method"):
+                    continue
+                lam = id(n) in inside or (mod.name in handler_modules and id(n) in top)
+                self.refs[id(sym.node)] = self.refs.get(id(sym.node), False) or lam
+
+    def _of(self, sym: Symbol) -> list:
+        """The enclosing function (None at module level) of every call that may reach `sym`.
+        The calls of one name are resolved once, however many functions share it."""
+        leaf = sym.qualname.rpartition(".")[2]
+        if leaf == "__init__":
+            leaf = sym.qualname.split(".")[-2]
+        table = self.by_leaf.get(leaf)
+        if table is None:
+            table = self.by_leaf[leaf] = {}
+            for site in self.sites.get(leaf, ()):
+                if site.func is None:
+                    found = self.project.resolve(site.module, _dotted(site.call.func))
+                    if found is not None:
+                        table.setdefault(id(found.node), []).append(None)
+                    continue
+                targets = self.targets.get(id(site.func.node))
+                if targets is None:
+                    targets = self.targets[id(site.func.node)] = {
+                        id(c): [t.node for t in ts] for c, ts in calls_with_targets(self.project, site.func)}
+                for node in targets.get(id(site.call), ()):
+                    table.setdefault(id(node), []).append(site.func)
+        return table.get(id(sym.node), [])
+
+    def _web(self, module: str) -> bool:
+        hit = self.webs.get(module)
+        if hit is None:
+            hit = self.webs[module] = self._imports_web(module)
+        return hit
+
+    def _imports_web(self, module: str) -> bool:
+        tree = self.project.module(module).pf.tree
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import) and any(a.name.split(".")[0] in _WEB for a in n.names):
+                return True
+            if isinstance(n, ast.ImportFrom) and not n.level and (n.module or "").split(".")[0] in _WEB:
+                return True
+        return False
+
+    def unseen(self, sym: Symbol) -> bool:
+        """True when `sym`, or every chain of callers up from one of them, has no caller to read."""
+        seen: set = set()
+        todo = [sym]
+        while todo:
+            s = todo.pop()
+            key = id(s.node)
+            if key in seen or key in self.states:
+                continue
+            seen.add(key)
+            if self.refs.get(key):
+                return True
+            callers = self._of(s)
+            if callers:
+                todo += [c for c in callers if c is not None]
+            elif key not in self.refs and not self._web(s.module):
+                return True
+        return False
+
+
+def _quick(fn) -> tuple:
+    """(logs a parameter named `event`, has an `except` block that returns)."""
+    a = fn.args
+    event = any(p.arg == "event" for p in a.posonlyargs + a.args + a.kwonlyargs)
+    returns = any(isinstance(h, ast.ExceptHandler) and any(isinstance(n, ast.Return) for n in ast.walk(h))
+                  for h in ast.walk(fn))
+    return event and any(isinstance(n, ast.Name) and n.id == "event" for n in ast.walk(fn)), returns
+
+
+def helper_findings(project: PyProject, checker_cls) -> list:
+    """LMB-007 and LMB-012 for the functions of a Lambda project, by what they are handed."""
+    modules = {m.name: m for m in app_modules(project) if m.pf.tree is not None}
+    seeds: list = []
+    handler_modules: set = set()
+    for name, mod in modules.items():
+        if not is_lambda_source(mod.pf.text):
+            continue
+        for sym in _project_symbols(name, mod.pf.tree):
+            if sym.kind in ("function", "method") and is_handler(sym.node):
+                handler_modules.add(name)
+                state = _Fn(sym)
+                params = [a.arg for a in sym.node.args.args if a.arg not in ("self", "cls")]
+                state.events.update(params[:1])
+                state.reply = True
+                seeds += [state] + _wrappers(project, sym)
+    if not seeds:
+        return []
+    skipped = {m.name for m in project.iter_modules(include_tests=True)} - set(modules)
+    states = _reach(project, seeds, skipped)
+
+    checkers: dict = {}
+    probes: dict = {}
+
+    def checker(module: str, table: dict):
+        hit = table.get(module)
+        if hit is None:
+            pf = modules[module].pf
+            hit = table[module] = checker_cls(pf.rel, pf.tree, pf.text)
+        return hit
+
+    def apply(c, state: _Fn, conf: Optional[str]) -> None:
+        try:
+            for n in ast.walk(state.sym.node):
+                if isinstance(n, ast.Call):
+                    c.logged(n, state.events, state.packed, conf)
+                elif state.reply and isinstance(n, ast.ExceptHandler):
+                    c.except_handler(n, conf)
+                elif state.reply and isinstance(n, ast.Return) and (state.errors or state.in_except):
+                    c.returned(n, state.errors, state.in_except, conf)
+        except Exception:  # an expression too deep to read: the other functions are still checked
+            get_summaries(project).failed.append(state.sym)
+
+    for state in states.values():
+        if state.sym.module in modules and isinstance(state.sym.node, _DEFS):
+            apply(checker(state.sym.module, checkers), state, None)
+
+    # functions no handler is seen to call
+    packages = {modules[m].pf.rel.replace("\\", "/").rpartition("/")[0] for m in handler_modules}
+    reached = {s.sym.module for s in states.values()}
+    candidates: list = []
+    for name, mod in modules.items():
+        path = mod.pf.rel.replace("\\", "/")
+        if name not in reached and not any(not d or path.startswith(d + "/") for d in packages):
+            continue
+        for sym in _project_symbols(name, mod.pf.tree):
+            if sym.kind not in ("function", "method") or id(sym.node) in states:
+                continue
+            logs, returns = _quick(sym.node)
+            if not logs and not returns:
+                continue
+            state = _Fn(sym)
+            state.events = {"event"} if logs else set()
+            state.reply = returns
+            probe = checker(name, probes)
+            before = len(probe.findings)
+            apply(probe, state, "REVIEW")
+            if len(probe.findings) > before:
+                candidates.append((sym, probe.findings[before:]))
+    review: list = []
+    if candidates:
+        callers = _Callers(project, {s.qualname.rpartition(".")[2] for s, _f in candidates}, states, handler_modules)
+        for sym, found in candidates:
+            if callers.unseen(sym):
+                review += found
+
+    out: dict = {}
+    for f in [f for c in checkers.values() for f in c.findings] + review:
+        if f.check_id == "LMB-007":
+            out.setdefault((f.check_id, str(f.file), f.line), f)  # a proven one is listed first
+    return [out[k] for k in sorted(out)]

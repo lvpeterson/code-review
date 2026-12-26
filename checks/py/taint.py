@@ -1986,10 +1986,10 @@ def analyze_function(project: PyProject, sym: Symbol, seeds: dict,
     return solver.solve()
 
 
-def call_targets(project: PyProject, sym: Symbol) -> list:
-    """Project functions/methods the calls inside `sym` may reach, resolved the way
-    the solver resolves them (constructors go to `__init__`, instance receivers to
-    their class methods). Deterministic order, no duplicates."""
+def calls_with_targets(project: PyProject, sym: Symbol) -> list:
+    """(call, project functions/methods it may reach) for the calls inside `sym`, resolved the
+    way the solver resolves them (constructors go to `__init__`, instance receivers to their
+    class methods). Source order."""
     solver = _Solver(project, sym, {}, lambda s: None, None, frozenset())
     calls = [n for n in ast.walk(sym.node) if isinstance(n, ast.Call)]
     calls.sort(key=lambda n: (n.lineno, n.col_offset))
@@ -2003,6 +2003,14 @@ def call_targets(project: PyProject, sym: Symbol) -> list:
             cand = [callee]
         else:
             cand = solver._instance_methods(c.func)
+        out.append((c, cand))
+    return out
+
+
+def call_targets(project: PyProject, sym: Symbol) -> list:
+    """The project functions/methods `calls_with_targets` finds, in order, no duplicates."""
+    out: list = []
+    for _c, cand in calls_with_targets(project, sym):
         for t in cand:
             if t not in out:
                 out.append(t)

@@ -305,15 +305,22 @@ def _apply_lmb_precedence(py: list) -> None:
     """A web finding is dropped when its Lambda id covers it (`_lmb_covers`). Never by file
     alone. The Lambda finding that stays takes the higher severity and the more certain
     confidence of the two."""
-    lambdas = [f for r in py for f in r.findings if f.check_id in LMB_CONFIG]
-    dropped = [w for r in py for w in r.findings if any(_lmb_covers(f, w) for f in lambdas)]
+    lambdas: dict = {}  # by file: `_lmb_covers` never crosses one
+    for r in py:
+        for f in r.findings:
+            if f.check_id in LMB_CONFIG:
+                lambdas.setdefault(_posix(f), []).append(f)
+    dropped = [w for r in py for w in r.findings if any(_lmb_covers(f, w) for f in lambdas.get(_posix(w), ()))]
     if not dropped:
         return
     gone = {id(w) for w in dropped}
+    by_file: dict = {}
+    for w in dropped:
+        by_file.setdefault(_posix(w), []).append(w)
     for r in py:
         out = list(r.findings)
         for i, f in enumerate(out):
-            others = [o for o in dropped if _lmb_covers(f, o)]
+            others = [o for o in by_file.get(_posix(f), ()) if _lmb_covers(f, o)]
             if not others:
                 continue
             severity = max([f.severity] + [o.severity for o in others], key=lambda x: _SEVERITY.get(x, 0))
