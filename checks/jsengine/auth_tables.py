@@ -23,8 +23,6 @@ AUTH_MIDDLEWARE: frozenset[str] = frozenset({
     "npm:hono/jwk#jwk",
     "npm:hono/basic-auth#basicAuth",
     "npm:hono/bearer-auth#bearerAuth",
-    "npm:@hono/clerk-auth#clerkMiddleware",
-    "npm:@auth/express#ExpressAuth",
 })
 
 # Protective only because they read login state that something else set on the request

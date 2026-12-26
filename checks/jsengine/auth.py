@@ -17,19 +17,16 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from checks.jsengine import assumptions, flow
+from checks.jsengine import assumptions, flow, table_options
 from checks.jsengine.auth_tables import (AUTH_NAME_HINT, FAIL_CLOSED_STRATEGIES, STATE_READERS, key_in,
                                        table_class)
 from checks.jsengine.bindings import origins, resolve_value
 from checks.jsengine.exprs import callee_name as _callee_name
-from checks.jsengine.exprs import literal_bool as _literal_bool
 from checks.jsengine.exprs import nodes as _nodes
 from checks.jsengine.exprs import prop_of as _prop_of
 from checks.jsengine.ir import FunctionIR, iter_calls
 from checks.jsengine.passport_reg import registrations
 from checks.jsengine.options import MAX_DEPTH as _MAX_DEPTH
-from checks.jsengine.options import UNREADABLE as _UNREADABLE
-from checks.jsengine.options import option_sets as _option_sets
 from checks.jsengine.options import plain_value as _plain_value
 from checks.jsengine.routes_express import RouterEvent, _text
 from core.models import Route
@@ -93,8 +90,6 @@ def _pkg(key: str) -> str:
     return key[4:].rpartition("#")[0]
 
 
-_STRICT_OPTION_PKGS = {"express-jwt", "koa-jwt"}
-_WEAK_KEYS = {"credentialsRequired": False, "passthrough": True}
 _PASSPORT_PKGS = {"passport", "koa-passport"}
 
 
@@ -150,31 +145,15 @@ def _weak_auth(model, origin) -> str | None:
     pkg = _pkg(origin.key) if origin.key.startswith("npm:") else ""
     if key_in(STATE_READERS, origin.key) and not assumptions.server_state_trusted():
         return assumptions.STATE_REASON
-    strict = pkg in _STRICT_OPTION_PKGS
     fn = _top_fn(model, origin.file)
     args = site.get("args") or []
     if fn is None:
-        if strict and args:
+        if args:
             return "options could not be read"
     else:
-        for a in args:
-            if a.get("k") == "func":
-                continue
-            for opts in _option_sets(model, origin.file, a.get("e") if a.get("k") == "spread" else a, fn):
-                if opts is None:
-                    if strict:
-                        return "options could not be read"
-                    continue
-                if _UNREADABLE in opts:
-                    return "an options variable is changed after it is defined or handed to other code"
-                for key, bad in _WEAK_KEYS.items():
-                    if key not in opts:
-                        continue
-                    v = _literal_bool(opts[key])
-                    if v is bad:
-                        return f"{key} is {str(bad).lower()}, so requests without credentials pass"
-                    if v is None and strict:
-                        return "options could not be read"
+        why = table_options.refusal(model, origin, fn)
+        if why:
+            return why
     callee = site.get("callee") or {}
     if callee.get("k") == "member" and callee.get("prop") == "authenticate":
         if any(a.get("k") == "func" for a in args):

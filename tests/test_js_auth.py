@@ -912,7 +912,7 @@ _BY_DESIGN_GROUPS = {
     "Delegation: next handed to a protective middleware (table factory without a weakness, or a first-party "
     "function that is itself protective) invoked with the request": [
         "c2_wrap_deleg_await", "c2_wrap_deleg_in_timeout", "c2_wrap_firstparty", "c2_wrap_logger_inner",
-        "c3_deleg_conditional", "c3_deleg_failWithError", "c3_deleg_failureRedirect", "c3_deleg_jwt_opt_cfg",
+        "c3_deleg_conditional", "c3_deleg_failWithError", "c3_deleg_failureRedirect",  # c3_deleg_jwt_opt_cfg: unreadable options
     ],
     "Delegation: a function literal passed as the last argument, with `err` falsy proving it": [
         "c2_opt_passport_cb_err_next"],
@@ -1601,9 +1601,9 @@ _R4_VERIFY = {
     "token_or_empty_string": (f"jwt.verify({_R4_T} || '', k); next();", True),
     "token_nullish_empty_string": (f"jwt.verify({_R4_T} ?? '', k); next();", True),
     "token_local_or_empty": ("const t = req.headers.authorization || ''; jwt.verify(t, k); next();", True),
-    "key_resolver_first_party": (f"jwt.verify({_R4_T}, getKey, {{ algorithms: ['RS256'] }}, (err, d) => {{ if (err) return res.sendStatus(401); next(); }});", True),
-    "key_resolver_no_options": (f"jwt.verify({_R4_T}, getKey, (err, d) => {{ if (err) return res.sendStatus(401); next(); }});", True),
-    "key_resolver_literal": (f"jwt.verify({_R4_T}, (header, cb) => cb(null, k), {{}}, (err, d) => {{ if (err) return res.sendStatus(401); next(); }});", True),
+    "key_resolver_first_party": (f"jwt.verify({_R4_T}, getKey, {{ algorithms: ['RS256'] }}, (err, d) => {{ if (err) return res.sendStatus(401); next(); }});", False),  # a function as the key is never accepted
+    "key_resolver_no_options": (f"jwt.verify({_R4_T}, getKey, (err, d) => {{ if (err) return res.sendStatus(401); next(); }});", False),  # a function as the key is never accepted
+    "key_resolver_literal": (f"jwt.verify({_R4_T}, (header, cb) => cb(null, k), {{}}, (err, d) => {{ if (err) return res.sendStatus(401); next(); }});", False),  # a function as the key is never accepted
     "key_constant_local": (f"const key = process.env.JWT_SECRET; jwt.verify({_R4_T}, key); next();", True),
     "key_two_definitions_constant": (f"let key = 'a'; if (process.env.X) {{ key = 'b'; }} jwt.verify({_R4_T}, key); next();", True),
     # not protected
@@ -2161,3 +2161,105 @@ def test_env_secret_results_with_the_env_switch_on(tmp_path, js_mode, monkeypatc
 def test_literal_keys_need_no_switch(tmp_path, js_mode, name):
     state, why = _asm_state(tmp_path, _NEEDS_NEITHER[name])
     assert state == "protected", why
+
+
+# -- table middleware: only known options, and never a function --------------------------------------------
+
+_TBL_PRE = ("const express = require('express');\nconst app = express();\nconst h = (req, res) => res.json({});\n"
+            "const { expressjwt } = require('express-jwt');\nconst { auth } = require('express-openid-connect');\n"
+            "const basicAuth = require('express-basic-auth');\nconst jwks = require('jwks-rsa');\n"
+            "const passport = require('passport');\n")
+_TBL_EXPRESS = {
+    "jwt_literal": "expressjwt({ secret: 'k', algorithms: ['HS256'], audience: 'a', issuer: 'i', requestProperty: 'auth', credentialsRequired: true })",
+    "oidc_default": "auth()",
+    "oidc_options": "auth({ authRequired: true, secret: 'x', baseURL: 'http://a', clientID: 'c', issuerBaseURL: 'https://i' })",
+    "basic_users": "basicAuth({ users: { admin: 'pw' }, challenge: true, realm: 'r' })",
+    "passport_options": "passport.authenticate('jwt', { session: false, failureRedirect: '/login' })",
+}
+_TBL_EXPRESS_UNKNOWN = {
+    "jwt_secret_function": "expressjwt({ secret: (req, token) => req.query.k, algorithms: ['HS256'] })",
+    "jwt_secret_library_resolver": "expressjwt({ secret: jwks.expressJwtSecret({ jwksUri: 'https://i' }), algorithms: ['RS256'] })",
+    "jwt_secret_empty": "expressjwt({ secret: '', algorithms: ['HS256'] })",
+    "jwt_is_revoked": "expressjwt({ secret: 'k', algorithms: ['HS256'], isRevoked: async () => false })",
+    "jwt_get_token": "expressjwt({ secret: 'k', algorithms: ['HS256'], getToken: (req) => 'x' })",
+    "jwt_alg_none": "expressjwt({ secret: 'k', algorithms: ['none'] })",
+    "jwt_unknown_option": "expressjwt({ secret: 'k', algorithms: ['HS256'], clockTolerance: 1e9 })",
+    "jwt_value_from_call": "expressjwt({ secret: 'k', algorithms: ['HS256'], audience: pick() })",
+    "oidc_auth_not_required": "auth({ authRequired: false })",
+    "oidc_hook": "auth({ afterCallback: (req, res, s) => s })",
+    "basic_authorizer": "basicAuth({ authorizer: (u, p) => true })",
+    "basic_authorizer_name": "basicAuth({ authorizer: allow })",
+    "basic_response_function": "basicAuth({ users: { a: 'pw' }, unauthorizedResponse: (req) => 'no' })",
+    "basic_spread": "basicAuth({ users: { a: 'pw' }, ...extra })",
+    "passport_unknown_option": "passport.authenticate('jwt', { session: false, verify: true })",
+    "auth_express_never_rejects": "ExpressAuth({ providers: [] })",
+}
+_TBL_ENV = {  # protected only with the env switch on
+    "jwt_env": "expressjwt({ secret: process.env.JWT_SECRET, algorithms: ['HS256'] })",
+    "jwt_env_fallback": "expressjwt({ secret: process.env.JWT_SECRET || 'dev', algorithms: ['HS256'] })",
+    "oidc_env": "auth({ secret: process.env.SECRET })",
+    "basic_env": "basicAuth({ users: { admin: process.env.ADMIN_PASSWORD } })",
+}
+_TBL_HONO_PRE = ("import { Hono } from 'hono'\nimport { jwt } from 'hono/jwt'\nimport { jwk } from 'hono/jwk'\n"
+                 "import { bearerAuth } from 'hono/bearer-auth'\nimport { basicAuth } from 'hono/basic-auth'\n"
+                 "import { clerkMiddleware } from '@hono/clerk-auth'\nconst app = new Hono()\n")
+_TBL_HONO = {
+    "jwt": "jwt({ secret: 's', alg: 'HS256' })",
+    "jwk": "jwk({ jwks_uri: 'https://i/jwks' })",
+    "bearer": "bearerAuth({ token: 't', realm: 'r' })",
+    "basic": "basicAuth({ username: 'u', password: 'p' })",
+    "basic_two_users": "basicAuth({ username: 'u', password: 'p' }, { username: 'v', password: 'q' })",
+}
+_TBL_HONO_UNKNOWN = {
+    "clerk_only_reads_auth": "clerkMiddleware()",
+    "bearer_verify": "bearerAuth({ verifyToken: async (t, c) => true })",
+    "basic_verify": "basicAuth({ verifyUser: (u, p, c) => true })",
+    "basic_second_user_function": "basicAuth({ username: 'u', password: 'p' }, { verifyUser: () => true })",
+    "jwk_allow_anon": "jwk({ jwks_uri: 'https://i/jwks', allow_anon: true })",
+    "jwk_uri_function": "jwk({ jwks_uri: (c) => c.req.query('u') })",
+    "bearer_no_token": "bearerAuth({ token: '' })",
+}
+
+
+def _tbl_bodies(table, hono=False):
+    if hono:
+        return {n: f"app.use('/a', {e})\napp.get('/a', (c) => c.json({{}}))\n" for n, e in table.items()}
+    return {n: f"app.use({e});\napp.get('/a', h);\n" for n, e in table.items()}
+
+
+@pytest.mark.parametrize("name", sorted({**_TBL_EXPRESS, **_TBL_EXPRESS_UNKNOWN, **_TBL_ENV}))
+def test_express_table_options_are_an_allowlist(js_mode, tmp_path_factory, name):
+    bodies = _tbl_bodies({**_TBL_EXPRESS, **_TBL_EXPRESS_UNKNOWN, **_TBL_ENV})
+    pre = _TBL_PRE + "const { ExpressAuth } = require('@auth/express');\n"
+    state, reasons = _state_of(js_mode, tmp_path_factory, "tbl", pre, "", bodies, name)
+    assert (state == "protected") == (name in _TBL_EXPRESS), f"{name}: {state} {reasons}"
+
+
+@pytest.mark.parametrize("name", sorted({**_TBL_HONO, **_TBL_HONO_UNKNOWN}))
+def test_hono_table_options_are_an_allowlist(js_mode, tmp_path_factory, name):
+    bodies = _tbl_bodies({**_TBL_HONO, **_TBL_HONO_UNKNOWN}, hono=True)
+    state, reasons = _state_of(js_mode, tmp_path_factory, "tbl_hono", _TBL_HONO_PRE, "", bodies, name, hono=True)
+    assert (state == "protected") == (name in _TBL_HONO), f"{name}: {state} {reasons}"
+
+
+@pytest.mark.parametrize("name", sorted(_TBL_ENV))
+def test_table_secrets_from_the_environment_need_the_env_switch(tmp_path, js_mode, monkeypatch, name):
+    _asm(monkeypatch, env=True)
+    auths, _, _ = _run(tmp_path, {"app.js": _TBL_PRE + _tbl_bodies(_TBL_ENV)[name]})
+    assert auths["/a"]["state"] == "protected", auths["/a"]["reasons"]
+    project.reset_cache()
+    _asm(monkeypatch)
+    model = project.get_model(tmp_path)
+    model.cache.clear()
+    routes, events = routes_express.discover(model)
+    state = auth.resolve(model, routes[0], events)
+    assert state.state == "unknown" and any("process.env secret" in r for r in state.reasons), state.reasons
+
+
+def test_a_library_key_resolver_is_refused_with_the_env_switch_on(tmp_path, js_mode, monkeypatch):
+    _asm(monkeypatch, env=True)
+    src = ("const { createRemoteJWKSet, jwtVerify } = require('jose');\n"
+           "const keys = createRemoteJWKSet(new URL('https://i/jwks'));\n"
+           "async function mw(req, res, next) { try { await jwtVerify(req.headers.authorization, keys) } "
+           "catch (e) { return res.status(401).end() } next(); }\n")
+    assert _asm_state(tmp_path, src)[0] == "unknown"

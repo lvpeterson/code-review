@@ -639,7 +639,7 @@ VERIFY = [
     ("v_option_ignore_not_before", "@T jwt.verify(token, K, { ignoreNotBefore: true }); next();", "U"),
     ("v_option_empty_algorithms", "@T jwt.verify(token, K, { algorithms: [] }); next();", "U"),
     ("v_option_algorithm_none", "@T jwt.verify(token, K, { algorithm: 'none' }); next();", "U"),
-    ("v_resolver_literal", "@T jwt.verify(token, (h, cb) => cb(null, K), {}, (err, d) => { if (err) return @D; next(); });", "P"),
+    ("v_resolver_literal", "@T jwt.verify(token, (h, cb) => cb(null, K), {}, (err, d) => { if (err) return @D; next(); });", "U"),
     ("v_resolver_closure", "@T jwt.verify(token, (h, cb) => cb(null, req.headers.k), {}, (err, d) => { if (err) return @D; next(); });", "U"),
     ("v_resolver_without_callback", "@T jwt.verify(token, (h, cb) => cb(null, K)); next();", "U"),
 ]

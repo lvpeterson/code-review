@@ -133,7 +133,6 @@ FLOW = {
     "test_unpoisoned_writes_keep_the_term[proven_position]": "state",
     "test_unpoisoned_writes_keep_the_term[verified]": "state",
     "test_verify[v_key_constant_local]": "env",
-    "test_verify[v_resolver_literal]": "env",
 }
 
 AUTH = {
@@ -196,9 +195,6 @@ AUTH = {
     "test_r20_trusted_writes_keep_the_guard_protected[write_in_test_file]": "state",
     "test_r20_trusted_writes_keep_the_guard_protected[write_when_proven]": "state",
     "test_r22_verifier_arguments[key_constant_local]": "env",
-    "test_r22_verifier_arguments[key_resolver_first_party]": "env",
-    "test_r22_verifier_arguments[key_resolver_literal]": "env",
-    "test_r22_verifier_arguments[key_resolver_no_options]": "env",
     "test_r22_verifier_arguments[key_two_definitions_constant]": "env",
     "test_r23_object_members_need_an_unchanged_object[exported]": "state",
     "test_r23_object_members_need_an_unchanged_object[passed_whole_to_a_library]": "state",
