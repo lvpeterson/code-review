@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from checks.py import toml_min
+from checks.py.localpath import DEVICE, NEVER_OPENED, spellings, under
 from checks.py.parse import quiet_parse
 from checks.py.pep440 import lowest_allowed, parse_specifier, parse_version
 from checks.py.project import _EXTRA_SKIP, _VENV_NAMES, PyProject, _is_venv_dir
@@ -302,11 +303,6 @@ _GROUPS = {_CONSTRAINT: "constraint", _DEV: "dev", _MAIN: "main"}
 _COMMENT_LINE = re.compile(r"\s*#")
 _CODING = re.compile(r"coding[:=]\s*([-\w.]+)")
 _SHORT = ("-r", "-c", "-e", "-i", "-f", "-C")
-# Never handed to the filesystem: UNC and device paths, drive-relative paths and file: URLs. Opening a UNC path
-# connects to a host that the scanned file chose.
-_NEVER_OPENED = re.compile(r"[\\/]{2}|\\\?\?\\|file:|[A-Za-z]:(?![\\/])", re.IGNORECASE)
-_DEVICE = re.compile("(?:con|prn|aux|nul|conin\\$|conout\\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3]) *(?:[.:].*)?",
-                     re.IGNORECASE)
 _INCLUDES = {"-r": False, "--requirement": False, "-c": True, "--constraint": True}
 _INDEX_OPTIONS = {"-i": "index-url", "--index-url": "index-url", "--pypi-url": "index-url",
                   "--extra-index-url": "extra-index-url", "--trusted-host": "trusted-host",
@@ -381,7 +377,7 @@ class _Scan:
     def __init__(self, project: PyProject):
         self.project = project
         self.root = project.root.resolve()
-        self.spellings = {os.path.normcase(str(self.root)), os.path.normcase(os.path.abspath(project.root))}
+        self.spellings = spellings(project.root)
         self.inv = Inventory()
         self.files: dict[Path, _File] = {}                  # requirements files by resolved path
         self.queue: list[_File] = []
@@ -402,16 +398,15 @@ class _Scan:
     def lexical(self, base: Path, value: str) -> Path | None:
         """The path that a scanned file names, when its text alone keeps it under the root. No filesystem call is
         made here, and none may be made on a target this rejects. ``inside`` then checks where links lead."""
-        if _NEVER_OPENED.match(value):
+        if NEVER_OPENED.match(value):
             return None
         if os.name == "nt":
-            if any(_DEVICE.fullmatch(part) for part in re.split(r"[\\/]", value)):
+            if any(DEVICE.fullmatch(part) for part in re.split(r"[\\/]", value)):
                 return None
         elif re.match(r"[A-Za-z]:", value):
             return None
         joined = os.path.normpath(os.path.join(base, value))
-        folded = os.path.normcase(joined)
-        if not any(folded == r or folded.startswith(r.rstrip(os.sep) + os.sep) for r in self.spellings):
+        if under(self.spellings, joined) is None:
             return None
         return Path(joined) if os.name == "nt" else base / value     # elsewhere ".." follows links
 
