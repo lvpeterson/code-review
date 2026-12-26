@@ -16,6 +16,7 @@ import ast
 from typing import Optional
 
 from checks.py.callgraph import _dotted
+from checks.py.lambda_flow import MAYBE, SURE, Flow, View, holds, root
 from checks.py.lambda_util import is_handler, is_lambda_source
 from checks.py.project import PyProject, Symbol
 from checks.py.rulebase import app_modules, call_sites
@@ -24,8 +25,6 @@ from checks.py.rules_taint import _project_symbols
 from checks.py.summaries import get_summaries
 from checks.py.taint import calls_with_targets, is_plain_method, param_layout
 
-_PARTS = frozenset({"headers", "multiValueHeaders", "body", "requestContext"})
-_SAME_TEXT = frozenset({"json.loads", "json.dumps", "str", "repr"})
 _FILLS = frozenset({"append", "extend", "insert", "add", "update", "setdefault"})
 _WEB = frozenset({"flask", "fastapi", "django", "starlette", "rest_framework", "aiohttp", "tornado", "bottle",
                   "pyramid", "falcon", "sanic"})
@@ -39,12 +38,13 @@ class _Fn:
         self.sym = sym
         self.events: set = set()  # parameter names holding the event or a whole part of it
         self.packed: set = set()  # `*args` names whose first item is the event
+        self.maybe: set = set()   # parameter names that may still hold it: REVIEW only
         self.errors: set = set()  # parameter names holding a caught exception
         self.in_except = False    # called while an exception is handled
         self.reply = False        # its result is part of a handler's reply
 
     def sig(self) -> tuple:
-        return len(self.events), len(self.packed), len(self.errors), self.in_except, self.reply
+        return len(self.events), len(self.packed), len(self.maybe), len(self.errors), self.in_except, self.reply
 
 
 def _own_nodes(fn):
@@ -57,49 +57,6 @@ def _own_nodes(fn):
             stack.extend(reversed(list(ast.iter_child_nodes(n))))
 
 
-def _const(node) -> Optional[str]:
-    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
-
-
-def _holds(expr, names: set, packed: set) -> bool:
-    """`expr` is the event, or a whole part of it. A copy (`dict(event)`, `{**event}`) is not: it
-    is how a redacted one is made."""
-    stack = [expr]
-    while stack:
-        n = stack.pop()
-        if isinstance(n, ast.Name):
-            if n.id in names:
-                return True
-        elif isinstance(n, ast.Subscript):
-            if isinstance(n.value, ast.Name) and n.value.id in packed \
-                    and isinstance(n.slice, ast.Constant) and n.slice.value == 0:
-                return True
-            if _const(n.slice) in _PARTS:
-                stack.append(n.value)
-        elif isinstance(n, ast.Call):
-            if isinstance(n.func, ast.Attribute) and n.func.attr == "get" and n.args and _const(n.args[0]) in _PARTS:
-                stack.append(n.func.value)
-            elif _dotted(n.func) in _SAME_TEXT and n.args:
-                stack.append(n.args[0])
-        elif isinstance(n, ast.JoinedStr):
-            stack.extend(v.value for v in n.values if isinstance(v, ast.FormattedValue))
-        elif isinstance(n, ast.BinOp):
-            stack += [n.left, n.right]
-        elif isinstance(n, ast.BoolOp):
-            stack += n.values
-        elif isinstance(n, ast.IfExp):
-            stack += [n.body, n.orelse]
-        elif isinstance(n, (ast.Await, ast.NamedExpr)):
-            stack.append(n.value)
-    return False
-
-
-def _root(node) -> str:
-    while isinstance(node, (ast.Subscript, ast.Attribute, ast.Starred)):
-        node = node.value
-    return node.id if isinstance(node, ast.Name) else ""
-
-
 def _names(node) -> list:
     return [n.id for n in ast.walk(node) if isinstance(n, ast.Name)]
 
@@ -109,51 +66,17 @@ def _bindings(fn) -> list:
     out: list = []
     for n in _own_nodes(fn):
         if isinstance(n, ast.Assign):
-            roots = [_root(x) for t in n.targets for x in (t.elts if isinstance(t, (ast.Tuple, ast.List)) else [t])]
+            roots = [root(x) for t in n.targets for x in (t.elts if isinstance(t, (ast.Tuple, ast.List)) else [t])]
             out.append((roots, n.value))
         elif isinstance(n, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and n.value is not None:
-            out.append(([_root(n.target)], n.value))
+            out.append(([root(n.target)], n.value))
         elif isinstance(n, (ast.For, ast.AsyncFor)):
             out.append((_names(n.target), n.iter))
         elif isinstance(n, (ast.With, ast.AsyncWith)):
             out += [(_names(i.optional_vars), i.context_expr) for i in n.items if i.optional_vars is not None]
         elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _FILLS:
-            out += [([_root(n.func.value)], a) for a in list(n.args) + [k.value for k in n.keywords]]
+            out += [([root(n.func.value)], a) for a in list(n.args) + [k.value for k in n.keywords]]
     return out
-
-
-def _redacted(fn) -> set:
-    """Names a field is removed from or overwritten in: an alias of the event is not the whole
-    event after that."""
-    out: set = set()
-    for n in _own_nodes(fn):
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("pop", "clear"):
-            out.add(_root(n.func.value))
-        elif isinstance(n, ast.Delete):
-            out.update(_root(t) for t in n.targets if isinstance(t, ast.Subscript))
-        elif isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store):
-            key = _const(n.slice)
-            if key is not None and (key in _PARTS or sensitive_name(key)):
-                out.add(_root(n))
-    return out
-
-
-def _holders(fn, state: _Fn) -> set:
-    """The parameters handed the event, and the local names then bound to it."""
-    skip = _redacted(fn)
-    waiting: dict = {}  # name -> assignments whose value reads it
-    for roots, value in _bindings(fn):
-        for name in set(_names(value)):
-            waiting.setdefault(name, []).append((roots, value))
-    names = set(state.events)
-    todo = list(names) + list(state.packed)
-    while todo:
-        for roots, value in waiting.get(todo.pop(), ()):
-            new = [r for r in roots if r and r not in names and r not in skip]
-            if new and _holds(value, names, state.packed):
-                names.update(new)
-                todo += new
-    return names
 
 
 def _flowing(fn) -> set:
@@ -187,30 +110,36 @@ def _excepts(fn) -> dict:
     return out
 
 
-def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, names: set, errors: set, unbound: bool) -> None:
+def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, env: dict, errors: set, unbound: bool) -> None:
     """Bind the arguments of `call` that hold the event or an exception to the callee's parameters."""
     lay = param_layout(callee.sym)
     args = list(call.args)[1 if unbound else 0:]
 
+    names, packed = View(env, SURE), View(env, SURE, state.packed)
+    may, may_packed = View(env, MAYBE), View(env, MAYBE, state.packed)
+
     def give(param: str, value) -> None:
-        if _holds(value, names, state.packed):
+        if holds(value, names, packed):
             callee.events.add(param)
+        elif holds(value, may, may_packed):
+            callee.maybe.add(param)
         if isinstance(value, ast.Name) and value.id in errors:
             callee.errors.add(param)
 
     for i, a in enumerate(args):
         if isinstance(a, ast.Starred):
-            if isinstance(a.value, ast.Name) and a.value.id in state.packed:
+            if isinstance(a.value, ast.Name) and a.value.id in may_packed:
+                got = callee.events if a.value.id in packed else callee.maybe
                 if i < len(lay.pos):
-                    callee.events.add(lay.pos[i])
+                    got.add(lay.pos[i])
                 elif lay.vararg:
-                    callee.events.add(lay.vararg)
+                    got.add(lay.vararg)
                     callee.packed.add(lay.vararg)
         elif i < len(lay.pos):
             give(lay.pos[i], a)
         elif lay.vararg:
             give(lay.vararg, a)
-            if i == len(lay.pos) and _holds(a, names, state.packed):
+            if i == len(lay.pos) and holds(a, may, may_packed):
                 callee.packed.add(lay.vararg)
     for k in call.keywords:
         if k.arg is None:
@@ -255,6 +184,10 @@ def _wrappers(project: PyProject, handler: Symbol) -> list:
     return out
 
 
+def _walk(state: _Fn, visit) -> None:
+    Flow(state.sym.node, state.events, state.maybe, state.packed, visit).run()
+
+
 def _reach(project: PyProject, seeds: list, skipped: set) -> dict:
     """id(function node) -> _Fn for everything the handlers call (a monotone worklist)."""
     states: dict = {}
@@ -289,10 +222,12 @@ def _reach(project: PyProject, seeds: list, skipped: set) -> dict:
         if not isinstance(fn, _DEFS):
             continue
         try:
-            names = _holders(fn, state)
             flowing = _flowing(fn)
             excepts = _excepts(fn)
-            for call, targets in calls_with_targets(project, state.sym):
+            found = {id(c): ts for c, ts in calls_with_targets(project, state.sym)}
+
+            def visit(call, env):
+                targets = found.get(id(call), ())
                 handled = excepts.get(id(call))
                 errors = state.errors | (handled or set())
                 for target in targets:
@@ -305,10 +240,12 @@ def _reach(project: PyProject, seeds: list, skipped: set) -> dict:
                         owner = _dotted(call.func.value)
                         ref = project.resolve(state.sym.module, owner) if owner else None
                         unbound = ref is not None and ref.kind == "class"
-                    _hand_over(state, callee, call, names, errors, unbound)
+                    _hand_over(state, callee, call, env, errors, unbound)
                     callee.in_except |= state.in_except or handled is not None
                     callee.reply |= state.reply and id(call) in flowing
                     settle(callee, before)
+
+            _walk(state, visit)
         except Exception:
             get_summaries(project).failed.append(state.sym)
     return states
@@ -416,6 +353,14 @@ def _quick(fn) -> tuple:
     return event and any(isinstance(n, ast.Name) and n.id == "event" for n in ast.walk(fn)), returns
 
 
+class _Among:
+    def __init__(self, *sets):
+        self.sets = sets
+
+    def __contains__(self, name) -> bool:
+        return any(name in s for s in self.sets)
+
+
 def helper_findings(project: PyProject, checker_cls) -> list:
     """LMB-007 and LMB-012 for the functions of a Lambda project, by what they are handed."""
     modules = {m.name: m for m in app_modules(project) if m.pf.tree is not None}
@@ -434,6 +379,9 @@ def helper_findings(project: PyProject, checker_cls) -> list:
                 seeds += [state] + _wrappers(project, sym)
     if not seeds:
         return []
+    # a local of this name is the event in the handler file, and so here
+    names_of_the_event = {n for s in seeds if s.sym.module in handler_modules and is_handler(s.sym.node)
+                          for n in s.events}
     skipped = {m.name for m in project.iter_modules(include_tests=True)} - set(modules)
     states = _reach(project, seeds, skipped)
 
@@ -449,10 +397,18 @@ def helper_findings(project: PyProject, checker_cls) -> list:
 
     def apply(c, state: _Fn, conf: Optional[str]) -> None:
         try:
+            params = state.events | state.maybe
+            among = _Among(params, names_of_the_event)
+
+            def visit(call, env):
+                before = len(c.findings)
+                c.logged(call, View(env, SURE, among), View(env, SURE, state.packed), conf)
+                if len(c.findings) == before:
+                    c.logged(call, View(env, MAYBE, among), View(env, MAYBE, state.packed), "REVIEW")
+
+            _walk(state, visit)
             for n in ast.walk(state.sym.node):
-                if isinstance(n, ast.Call):
-                    c.logged(n, state.events, state.packed, conf)
-                elif state.reply and isinstance(n, ast.ExceptHandler):
+                if state.reply and isinstance(n, ast.ExceptHandler):
                     c.except_handler(n, conf)
                 elif state.reply and isinstance(n, ast.Return) and (state.errors or state.in_except):
                     c.returned(n, state.errors, state.in_except, conf)
