@@ -185,6 +185,7 @@ class _Frame:
     def __init__(self, ctx: _Ctx, fn, relevant: frozenset, depth: int, local_defs: dict, method=None, cls=None):
         self.method = method  # (receiver name, class of the instance, class defining this method)
         self.cls = cls  # (first parameter of a classmethod, its class)
+        self.class_body = False  # reading a class attribute: names are the module's
         self.params = frozenset() if fn is None else frozenset(
             a.arg for a in ast.walk(fn.args) if isinstance(a, ast.arg))
         self.ctx, self.fn, self.relevant, self.depth = ctx, fn, relevant, depth
@@ -704,8 +705,8 @@ class _Walker(Objects):
         if len(bound) != 1 or not isinstance(bound[0], (ast.Constant, ast.Dict, ast.List, ast.Call, ast.BinOp)):
             return None
         frame = self.module_frame(mod.name)
-        if not (isinstance(bound[0], ast.Call) and self.class_of(frame, bound[0])):
-            frame.depth = _MAX_DEPTH  # only a constructor is run; other module calls are not inlined
+        if not (isinstance(bound[0], ast.Call) and self.builds_instance(frame, bound[0])):
+            frame.depth = _MAX_DEPTH  # only what makes an instance is run; other calls are not inlined
         self.evaluated[key] = (None, {})  # `A.x = A()` style cycles end here
         got = self.eval(frame, bound[0], state.fork())
         if len(got) != 1:
@@ -736,6 +737,31 @@ class _Walker(Objects):
             state.env[held] = ref
         return ref
 
+    def used(self, frame: _Frame, expr, state: _State, ref: int) -> int:
+        """The value at `ref` as `expr` reads it: it sees guards applied after the assignment, and
+        is reported where it is read."""
+        obj = state.heap.get(ref)
+        if not isinstance(obj, _Leaf) or isinstance(obj.node, ast.Constant):
+            return ref
+        if isinstance(obj.node, ast.Name) and obj.use is None and obj.node is expr:
+            return ref
+        if obj.fixed and not frame.ctx.taint(expr):
+            return ref
+        new = _Leaf(obj.node, obj.ctx, (expr, frame.ctx), obj.parts)
+        new.unfollowed, new.built, new.review, new.fixed = obj.unfollowed, obj.built, obj.review, obj.fixed
+        return self.new(state, new)
+
+    def builds_instance(self, frame: _Frame, call: ast.Call) -> bool:
+        """A constructor, or a project function that returns one."""
+        if self.class_of(frame, call):
+            return True
+        sym = self.resolve(frame, call)
+        if sym is None or not isinstance(sym.node, _FUNCS):
+            return False
+        inside = _Frame(_Ctx(sym, {}), None, frozenset(), 0, {})
+        return any(isinstance(n, ast.Return) and isinstance(n.value, ast.Call) and self.class_of(inside, n.value)
+                   for n in ast.walk(sym.node))
+
     def eval(self, frame: _Frame, expr, state: _State) -> list:
         """[(state, ref)]: the value of `expr`, one entry per path through it."""
         if isinstance(expr, ast.Name):
@@ -745,15 +771,7 @@ class _Walker(Objects):
                 ref = None if local else self.module_value(state, frame.ctx.sym.module, expr.id)
                 if ref is None:
                     return [(state, self.leaf(state, frame, expr))]
-            obj = state.heap.get(ref)
-            if isinstance(obj, _Leaf) and not isinstance(obj.node, ast.Constant):
-                origin = None if isinstance(obj.node, ast.Name) and obj.use is None and obj.node is expr else obj
-                if origin is not None and not (origin.fixed and not frame.ctx.taint(expr)):
-                    ref = self.new(state, _Leaf(origin.node, origin.ctx, (expr, frame.ctx), origin.parts))
-                    new = state.heap[ref]
-                    new.unfollowed, new.built = origin.unfollowed, origin.built
-                    new.review, new.fixed = origin.review, origin.fixed
-            return [(state, ref)]
+            return [(state, self.used(frame, expr, state, ref))]
         if isinstance(expr, ast.Dict):
             out = [(state, _Dict())]
             for k, v in zip(expr.keys, expr.values):
@@ -838,7 +856,8 @@ class _Walker(Objects):
                 _dotted(d) == "property" for d in sym.node.decorator_list)
             return [(state, self.leaf(state, frame, expr, prop))]  # a property is a call that is not followed
         self.effects(frame, expr, state)
-        return [(state, self.leaf(state, frame, expr))]
+        ref = self.overridden_results(frame, expr, state)
+        return [(state, self.leaf(state, frame, expr) if ref is None else ref)]
 
     # -- calls ------------------------------------------------------------
 
@@ -858,6 +877,14 @@ class _Walker(Objects):
         name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
         if name in ("run", "run_until_complete") and len(call.args) == 1 and isinstance(call.args[0], ast.Call):
             return self.call(frame, call.args[0], state)  # asyncio.run(main(event))
+        if name == "getattr" and len(call.args) == 2 and self.constant(frame, state, call.args[1]) is not None:
+            owner = self.held_object(frame, state, call.args[0])
+            if owner is not None and isinstance(func, ast.Name):
+                read = ast.copy_location(ast.Attribute(value=call.args[0], attr=self.constant(
+                    frame, state, call.args[1]), ctx=ast.Load()), call)
+                self.synthetic.append(read)
+                if not frame.ctx.taint(call):
+                    return self.read(frame, read, state, owner)
         done = self.object_call(frame, call, state)
         if done is not None:
             return done
@@ -885,6 +912,7 @@ class _Walker(Objects):
                 return got
         if name not in _READERS:
             self.open_dicts(state, args)
+            self.methods_handed_away(frame, call, state, args)
             for _, ref in args:
                 for one in self.instances(state, ref):  # unread code may write anything into it
                     self.lose(state, one, [r for _, r in args])
@@ -1048,7 +1076,7 @@ class _Walker(Objects):
                     cls = (me, info)
             elif recv is not None:
                 method = (me, info, info.owners.get(id(fn)))
-                if state.heap[recv].unproven:  # as for any receiver: the solver's own view of it
+                if state.heap[recv].unproven or self.uses_self(fn):  # the solver's own view of it
                     held = frame.ctx.taint(func) | (
                         frame.ctx.taint(func.value) if isinstance(func, ast.Attribute) else NO_TAINT)
             elif isinstance(func, ast.Attribute):

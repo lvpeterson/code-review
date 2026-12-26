@@ -398,3 +398,56 @@ def test_a_long_chain_stays_fast_and_flagged(tmp_path, reader_time):
     got, _ = _run(tmp_path, classes, "return A()" + ".add(v)" * 500 + ".out()")
     assert [g[0] for g in got] == ["PY-XSS-003"], got
     assert 0 < reader_time() < 5
+
+
+_LOAD = ("def __init__(self):\n    self.v = 'k'", "def load(self, x):\n    self.v = x", "def out(self):\n    return REPLY")
+
+
+@pytest.mark.parametrize("kind", _KINDS, ids=_IDS)
+@pytest.mark.parametrize("body", [
+    "a = A()\n[a.load(i) for i in [v]]\nreturn a.out()",
+    "a = A()\nlist(map(a.load, [v]))\nreturn a.out()",
+], ids=["comprehension", "bound-method-handed-away"])
+def test_a_write_the_reader_does_not_run_is_not_silent(tmp_path, body, kind):
+    got, _ = _run(tmp_path, _cls(kind[0] % "self.v", *_LOAD), body)
+    assert [g[0] for g in got] == [kind[1][0]], got
+
+
+@pytest.mark.parametrize("reply", ["getattr(self, 'v')", "'{0.v}'.format(self)"])
+def test_the_whole_self_used_as_a_value(tmp_path, reply):
+    classes = _cls(_HTML % reply, "def __init__(self, x):\n    self.v = x", "def out(self):\n    return REPLY")
+    assert _run(tmp_path, classes, "return A(v).out()")[0] == [SURE_XSS]
+
+
+@pytest.mark.parametrize("kind", _KINDS, ids=_IDS)
+def test_module_level_instance_from_a_factory(tmp_path, kind):
+    classes = _cls(kind[0] % "self.v", *_LOAD) + "def make():\n    return A()\napp = make()\n"
+    assert _run(tmp_path, classes, "app.load(v)\nreturn app.out()")[0] == [kind[1]]
+
+
+def test_a_field_is_reported_where_it_is_used(tmp_path):
+    src = (_HEAD + _cls(_HTML % "self.v", "def __init__(self, x):\n    self.v = x", "def out(self):\n    return REPLY")
+           + "def handler(event, context):\n    return A(event['q']).out()\n")
+    line = src.split("\n").index(next(l for l in src.split("\n") if "'body': self.v" in l)) + 1
+    found = pytaint.run(tmp_path, {"handler.py": src}, "lambda")
+    assert [f.line for f in found if f.check_id == "PY-XSS-003"] == [line]
+
+
+@pytest.mark.parametrize("head,want", [("resp = {'headers': PAGE}", [SURE_XSS]),
+                                       ("resp = {'headers': JSON}", [])])
+def test_a_class_attribute_names_a_module_constant(tmp_path, head, want):
+    classes = "JSON = {'Content-Type': 'application/json'}\n" + _cls(
+        "", "def set(self, x):\n    self.resp['body'] = x", "def out(self):\n    return self.resp", head=head)
+    assert _run(tmp_path, classes, "A().set(v)\nreturn A().out()")[0] == want
+
+
+@pytest.mark.parametrize("run,want", [
+    ("def run(self):\n    body = self.render()\n    return " + _HTML % "body", [SURE_XSS]),
+    ("def run(self):\n    return " + _HTML % "self.render()", [SURE_XSS]),
+    ("def run(self):\n    return " + _HTML % "f'<p>{self.render()}</p>'", [REVIEW_XSS]),
+    ("def run(self):\n    body = '<p>' + self.render()\n    return " + _HTML % "body", [REVIEW_XSS]),
+], ids=["local", "direct", "fstring", "concatenated"])
+def test_a_base_method_reads_what_an_override_returns(tmp_path, run, want):
+    classes = (_cls("", run, "def render(self):\n    raise NotImplementedError", name="B")
+               + _cls("", "def __init__(self, x):\n    self.v = x", "def render(self):\n    return self.v", base="B"))
+    assert _run(tmp_path, classes, "return A(v).run()")[0] == want

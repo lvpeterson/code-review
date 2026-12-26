@@ -43,6 +43,7 @@ class _Class(NamedTuple):
     dynamic: bool       # attributes are written in ways that cannot be followed
     record: bool        # dataclass or NamedTuple: fields come from the annotations
     writers: frozenset  # methods that may change the object
+    overridden: frozenset  # methods a subclass replaces: the solver may read the wrong one
 
 
 class _Obj:
@@ -118,6 +119,7 @@ def class_info(project, sym: Symbol) -> Optional[_Class]:
     mro = (sym, *class_bases(project, sym))
     methods, setters, owners, scans = {}, {}, {}, {}
     opaque = dynamic = record = False
+    overridden: set = set()
     unseen: set = set()
     for cls in mro:
         for base in cls.node.bases:
@@ -154,7 +156,8 @@ def class_info(project, sym: Symbol) -> Optional[_Class]:
             have = scans.get(fn.name, (False, set()))
             scans[fn.name] = (have[0] or writes, have[1] | calls)
         for name, found in own.items():
-            methods.setdefault(name, found)
+            if methods.setdefault(name, found) is not found:
+                overridden.add(name)
     callers: dict = {}
     for name, (_, calls) in scans.items():
         for c in calls:
@@ -168,7 +171,7 @@ def class_info(project, sym: Symbol) -> Optional[_Class]:
                 stack.append(name)
     dynamic |= bool(unseen & writers)
     out = cache[id(sym.node)] = _Class(sym, mro, methods, setters, owners, opaque, dynamic, record,
-                                       frozenset(writers))
+                                       frozenset(writers), frozenset(overridden))
     return out
 
 
@@ -180,11 +183,12 @@ class Objects:
         self.field_refs: set = set()
         self.running: set = set()    # methods being inlined, to stop at recursion
         self.reads: dict = {}        # id(function) -> the attribute names it reads on `self`
+        self.whole: dict = {}        # function -> it uses `self` as a value
 
     # -- finding the object ------------------------------------------------
 
     def is_local(self, frame, name: str) -> bool:
-        return frame.fn is None or name in frame.params
+        return name in frame.params or frame.fn is None and not frame.class_body
 
     def instances(self, state, ref: int) -> list:
         """The instances at `ref`: itself, or those among the values joined paths left there."""
@@ -305,7 +309,14 @@ class Objects:
         if obj.unproven:  # it may keep them where the reader does not look
             self.keep(state, ref, [r for _, r in args])
         got = self.inline(frame, call, (sym.node, sym, call.func), state, args, recv=ref, info=obj.info)
-        return got if got is not None else self.not_followed(frame, call, state, ref, args)
+        if got is None:
+            return self.not_followed(frame, call, state, ref, args)
+        if name in obj.info.overridden:
+            for s, value in got:
+                held = s.heap.get(value)
+                if held is not None and hasattr(held, "fixed"):
+                    held.fixed = True
+        return got
 
     def super_call(self, frame, call, state) -> Optional[list]:
         if frame.method is None:
@@ -415,6 +426,7 @@ class Objects:
         """The value of a class-body expression, `field(...)` included."""
         from checks.py.lambda_response import _Dict, _Seq
         frame = self.module_frame(cls.module)
+        frame.class_body = True
         if isinstance(value, ast.Call) and _dotted(value.func).rpartition(".")[2] in ("field", "Field"):
             given = {k.arg: k.value for k in value.keywords}
             factory = given.get("default_factory")
@@ -480,13 +492,18 @@ class Objects:
             call = ast.copy_location(ast.Call(func=expr, args=[], keywords=[]), expr)
             self.synthetic.append(call)
             got = self.inline(frame, call, (sym.node, sym, expr), state, [], recv=ref, info=obj.info)
-            return got if got is not None else self.not_followed(frame, expr, state, ref, [])
+            if got is None:
+                return self.not_followed(frame, expr, state, ref, [])
+            if frame.method and _root_name(expr) == frame.method[0]:
+                got = [(s, self.used(frame, expr, s, v)) for s, v in got]
+            return got
         value = obj.fields.get(name)
         if value is not None:
             held = state.heap.get(value)
             if held is not None and hasattr(held, "fixed") and not (
                     frame.method and _root_name(expr) == frame.method[0]):
                 held.fixed = True  # the solver does not see what another object's field holds
+            value = self.used(frame, expr, state, value)
             if obj.dirty and obj.bag and not self.taint_of(state, value):
                 # code that was not followed may have replaced it
                 other = self.unread_from(frame, expr, state, ref)
@@ -569,6 +586,7 @@ class Objects:
         while stack:
             e = stack.pop()
             if isinstance(e, _DEFERRED):
+                self.unseen_writes(frame, e, state)
                 continue
             if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
                 owner = self.held_object(frame, state, e.func.value)
@@ -581,7 +599,54 @@ class Objects:
                     continue
             stack += list(ast.iter_child_nodes(e))
 
+    def unseen_writes(self, frame, expr, state) -> None:
+        """A comprehension or lambda that calls a method which writes: what it wrote is unknown."""
+        for e in ast.walk(expr):
+            if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
+                owner = self.held_object(frame, state, e.func.value)
+                for one in [] if owner is None else self.instances(state, owner):
+                    if e.func.attr in state.heap[one].info.writers:
+                        self.lose(state, one, [self.leaf(state, frame, expr)])
+
+    def methods_handed_away(self, frame, call, state, args: list) -> None:
+        """`map(a.load, rows)`: unread code may call the method with anything."""
+        for arg in [*call.args, *(k.value for k in call.keywords)]:
+            if not isinstance(arg, ast.Attribute):
+                continue
+            owner = self.held_object(frame, state, arg.value)
+            for one in [] if owner is None else self.instances(state, owner):
+                if arg.attr in state.heap[one].info.writers:
+                    self.lose(state, one, [r for _, r in args])
+
+    def overridden_results(self, frame, expr, state) -> Optional[int]:
+        """`'<p>' + self.render()` where a subclass replaces `render`: the solver read the base's.
+        What the override returns is REVIEW in the whole expression."""
+        if frame.method is None or not frame.method[1].overridden:
+            return None
+        me, info, _ = frame.method
+        taint: set = set()
+        for e in ast.walk(expr):
+            if (e is not expr and isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute)
+                    and isinstance(e.func.value, ast.Name) and e.func.value.id == me and e.func.attr in info.overridden):
+                owner = self.held_object(frame, state, e.func.value)
+                for s, value in (owner is not None and self.dispatch(frame, e, state.fork(), owner)) or ():
+                    taint |= self.taint_of(s, value)
+        if not taint or frame.ctx.taint(expr):
+            return None
+        return self.review_leaf(state, frame, expr, frozenset(taint))
+
     # -- the solver's view of `self` ------------------------------------------
+
+    def uses_self(self, fn) -> bool:
+        """`self` is used other than for an attribute or a plain return: the solver must hold it."""
+        known = self.whole.get(fn)
+        if known is None:
+            me = _me(fn)
+            skipped = {id(n.value) for n in ast.walk(fn) if isinstance(n, (ast.Attribute, ast.Return))}
+            known = self.whole[fn] = any(
+                isinstance(n, ast.Name) and n.id == me and isinstance(n.ctx, ast.Load) and id(n) not in skipped
+                for n in ast.walk(fn))
+        return known
 
     def field_taint(self, frame, state, sym: Symbol, fn, ref: int) -> dict:
         """attribute -> taint, for the solver's `self.<attr>` while it reads `fn`."""
