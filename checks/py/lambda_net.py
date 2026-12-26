@@ -120,7 +120,16 @@ class Net:
         self.in_loop: set = set()     # those run inside a loop
         self.voided: set = set()      # those that may also run where the reader does not look
         self.net_info: dict = {}      # owner -> its class, for the `net:` labels
+        self.made: dict = {}          # instance -> its class, for the handler being read
         self.looping = 0
+
+    def mark_named(self, name: str) -> None:
+        """A method call on an unresolved receiver: a writer of that name may have run on any
+        instance."""
+        for ref, info in self.made.items():
+            found = info.methods.get(name)
+            if found and name in info.writers:
+                self.voided.update({(ref, id(found[0].node)), (-id(info.sym.node), id(found[0].node))})
 
     def ran_method(self, ref: int, info, fn) -> None:
         for key in ((ref, id(fn)), (-id(info.sym.node), id(fn))):

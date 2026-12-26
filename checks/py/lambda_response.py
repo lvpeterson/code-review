@@ -402,10 +402,11 @@ class _Walker(Objects):
         return [self.join(states, frame.method is not None)]
 
     def join(self, states: list, by_field: bool = False) -> _State:
-        """One state for many paths. Which value goes with which is lost, so it is imprecise --
-        except `by_field` (the paths of an object's methods) while no dict with keys differs: each
-        field then holds what any path left, and nothing of a reply's shape is mixed."""
-        out = _State(heap=states[0].heap, imprecise=not by_field or any(s.imprecise for s in states))
+        """One state for many paths. Which value goes with which is lost, so it is imprecise when
+        a name or a dict differs between them; when only objects' fields do, each field holds what
+        any path left and nothing of a reply's shape is mixed. `by_field` (the paths of an object's
+        methods) also allows one differing key of a dict and names that hold no dict with keys."""
+        out = _State(heap=states[0].heap, imprecise=any(s.imprecise for s in states))
 
         def shaped(refs) -> bool:
             return any(isinstance(o, _Dict) and o.fields
@@ -430,7 +431,12 @@ class _Walker(Objects):
                         obj = merged
                     out.heap[ref] = obj
                 elif isinstance(obj, _Dict):  # over a leaf, the dict made from it holds it too
-                    out.imprecise |= bool(obj.fields or getattr(have, "fields", None))
+                    if isinstance(have, _Dict):
+                        out.imprecise |= not by_field or have.fields.keys() != obj.fields.keys() \
+                            or (have.opened, have.shadow, have.extra) != (obj.opened, obj.shadow, obj.extra) \
+                            or sum(have.fields[k] != r for k, r in obj.fields.items()) > 1
+                    else:
+                        out.imprecise |= not by_field or bool(obj.fields)
                     if isinstance(have, _Dict):
                         merged = have.copy()
                         self.either(out, merged, obj)
@@ -441,7 +447,7 @@ class _Walker(Objects):
         for name in {n for s in states for n in s.env}:
             refs = tuple(dict.fromkeys(s.env[name] for s in states if name in s.env))
             out.env[name] = refs[0] if len(refs) == 1 else self.choice(out, refs)
-            out.imprecise |= len(refs) > 1 and shaped(refs)
+            out.imprecise |= len(refs) > 1 and (not by_field or shaped(refs))
         return out
 
     def squash(self, pairs: list) -> list:
@@ -547,6 +553,9 @@ class _Walker(Objects):
             return self.body(frame, st.orelse, states)
         if isinstance(st, (ast.With, ast.AsyncWith)):
             for item in st.items:
+                if item.optional_vars is None:
+                    for s in states:
+                        self.effects(frame, item.context_expr, s)
                 if item.optional_vars is not None:
                     for s in states:
                         entered = self.receiver(frame, s, item.context_expr)
@@ -572,6 +581,8 @@ class _Walker(Objects):
                 out = self.body(frame, st.finalbody, out)
             return out
         if isinstance(st, ast.Match):
+            for s in states:
+                self.effects(frame, st.subject, s)
             out = [s.fork() for s in states]
             for case in st.cases:
                 out += self.body(frame, case.body, [s.fork() for s in states])
@@ -941,6 +952,8 @@ class _Walker(Objects):
                     self.lose(state, one, [r for _, r in args])
         unread = name not in _DATA_CALLS and not (
             isinstance(func, ast.Attribute) and self.is_sdk(frame.ctx.sym, func.value))
+        if isinstance(func, ast.Attribute) and self.held_object(frame, state, func.value) is None:
+            self.mark_named(func.attr)  # the receiver may be an instance the reader lost track of
         plain = self.leaf(state, frame, call, unread)
         # a callee picked at run time may be any method of an object that holds event data
         picked = (not isinstance(func, (ast.Name, ast.Attribute))
@@ -1468,6 +1481,7 @@ def response_findings(project: PyProject, handlers: list) -> list:
             for entry in entries_for_lambda(project, handler.module, handler):
                 walker.calls = 0
                 walker.ran, walker.in_loop, walker.voided = set(walker.module_ran), set(), set()
+                walker.made = {}
                 walker.running = set()
                 walker.entry_params = frozenset(a.arg for a in ast.walk(handler.node.args) if isinstance(a, ast.arg))
                 ctx = walker.context(handler, entry.seeds, entry_self_taint(project, entry, handler) or self_taint,

@@ -406,6 +406,7 @@ class Objects(Net):
         state, args = self.arguments(frame, call, state)
         plain = self.leaf(state, frame, call, True)  # the instance read as a value, as for any other call
         ref = self.new(state, _Obj(info, plain, dirty=info.dynamic))
+        self.made[ref] = info
         for cls in reversed(info.mro):
             for name, value in self.class_values(cls):
                 self.set_field(state, ref, name, self.class_ref(state, cls, name, value))
@@ -623,9 +624,7 @@ class Objects(Net):
         while stack:
             e = stack.pop()
             if isinstance(e, _DEFERRED):
-                for n in ast.walk(e):
-                    if isinstance(n, ast.Attribute):
-                        self.mark_value(frame, n, state)
+                self.unseen_writes(frame, e, state)
                 continue
             if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
                 owner = self.held_object(frame, state, e.func.value)
@@ -642,6 +641,18 @@ class Objects(Net):
             if isinstance(e, ast.Attribute):
                 self.mark_value(frame, e, state)
             stack += list(ast.iter_child_nodes(e))
+
+    def unseen_writes(self, frame, expr, state) -> None:
+        """A comprehension or lambda: a method it names may run at any time, and what a writer it
+        calls wrote is unknown."""
+        for e in ast.walk(expr):
+            if isinstance(e, ast.Attribute):
+                self.mark_value(frame, e, state)
+            elif isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
+                owner = self.held_object(frame, state, e.func.value)
+                for one in [] if owner is None else self.instances(state, owner):
+                    if e.func.attr in state.heap[one].info.writers:
+                        self.lose(state, one, [self.leaf(state, frame, expr)])
 
     def overridden_results(self, frame, expr, state) -> Optional[int]:
         """`'<p>' + self.render()` where a subclass replaces `render`: the solver read the base's.

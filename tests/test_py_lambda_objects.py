@@ -523,7 +523,11 @@ _WRITER = ("def __init__(self):\n    self.v = 'k'", "def load(self, x):\n    sel
     "a = A()\nfn = a.load\nfn(v)\nreturn a.out()",
     "a = A()\na.load('k')\nfns = {'x': a.load}\nfns[v](v)\nreturn a.out()",
     "a = A()\nfor x in [a]:\n    x.load(v)\nreturn a.out()",
-], ids=["assert", "augmented", "and", "conditional", "bound-name", "bound-dict", "unread-receiver"])
+    "a = A()\na.load('k')\nfor x in [a]:\n    x.load(v)\nreturn a.out()",
+    "a = A()\nwith a.load(v):\n    pass\nreturn a.out()",
+    "a = A()\nmatch a.load(v):\n    case _:\n        return a.out()",
+], ids=["assert", "augmented", "and", "conditional", "bound-name", "bound-dict", "unread-receiver",
+        "unread-receiver-again", "with", "match"])
 def test_a_write_in_a_position_the_reader_may_skip_is_not_silent(tmp_path, body, kind):
     got, _ = _run(tmp_path, _cls(kind[0] % "self.v", *_WRITER), body)
     assert got and got[0][0] == kind[1][0], got
