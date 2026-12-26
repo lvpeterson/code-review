@@ -18,8 +18,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from checks.jsengine import assumptions, flow, table_options
-from checks.jsengine.auth_tables import (AUTH_NAME_HINT, FAIL_CLOSED_STRATEGIES, STATE_READERS, key_in,
-                                       table_class)
+from checks.jsengine.auth_tables import AUTH_NAME_HINT, STATE_READERS, key_in, table_class
 from checks.jsengine.bindings import origins, resolve_value
 from checks.jsengine.exprs import callee_name as _callee_name
 from checks.jsengine.exprs import nodes as _nodes
@@ -121,19 +120,21 @@ def _strategies(model, file, expr, fn, depth=0) -> list[str] | None:
 
 def _weak_strategy(model, strategies: list[str]) -> str | None:
     """Why a passport.authenticate over these strategy names may let a request through, else None.
-    Only the well-known fail-closed names and the names the project registers with a passport-*
-    package qualify (see passport_reg); everything else is weak."""
+    Only a name whose every registration is a strategy that checks the credential itself qualifies
+    (see passport_reg)."""
     reg = registrations(model)
     for name in strategies:
         if name == "anonymous":
             return "the anonymous strategy lets requests without credentials pass"
         if name == "session":
             return "the session strategy passes requests without a session on to the route"
-        if name in reg.bad or reg.bad_all:
-            return (f"the project registers the passport strategy {name!r} with something other than a "
-                    f"passport-* package, so it may let requests through")
-        if name not in FAIL_CLOSED_STRATEGIES and name not in reg.allowed:
-            return f"the passport strategy {name!r} is not known to fail closed"
+        if reg.bad_all:
+            return "the project has a passport registration that cannot be followed, so any strategy may let requests through"
+        if name in reg.bad:
+            return f"the passport strategy {name!r} is not accepted: {reg.bad[name]}"
+        if name not in reg.ok:
+            return (f"no registration of the passport strategy {name!r} with a library that checks the credential "
+                    f"itself was found, and a verify callback is not analysed")
     return None
 
 

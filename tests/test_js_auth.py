@@ -14,6 +14,10 @@ _AUTHFN = ("function requireAuth(req, res, next) {\n"
            "  if (!req.user) { return res.status(401).json({ error: 'no' }) }\n"
            "  next()\n}\n")
 _H = "const h = (req, res) => res.json({});\n"
+# A passport-jwt registration the engine accepts: without a visible one the name 'jwt' is unknown
+_JWT_STRATEGY = ("const { Strategy: JwtStrategy, ExtractJwt } = require('passport-jwt');\n"
+                 "require('passport').use(new JwtStrategy({ jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(), "
+                 "secretOrKey: 'k' }, (p, done) => done(null, p)));\n")
 _HONO = "import { Hono } from 'hono'\nimport { jwt } from 'hono/jwt'\nconst app = new Hono()\n"
 
 
@@ -74,7 +78,7 @@ def _states(tmp_path, files, hono=False):
 
 
 def test_route_level_passport_is_protected(tmp_path, js_mode):
-    auths, _, routes = _run(tmp_path, {"app.js": _EXP + "const passport = require('passport');\n" + _H +
+    auths, _, routes = _run(tmp_path, {"app.js": _EXP + "const passport = require('passport');\n" + _JWT_STRATEGY + _H +
                                        "app.get('/me', passport.authenticate('jwt'), h);\n"})
     assert auths["/me"]["state"] == "protected"
     assert "passport.authenticate" in auths["/me"]["source"]
@@ -163,7 +167,7 @@ def test_dynamic_path_with_prefixed_auth_is_unknown(tmp_path, js_mode):
 
 
 def test_unmounted_router_is_unknown_unless_route_level_auth(tmp_path, js_mode):
-    src = ("const { Router } = require('express');\nconst passport = require('passport');\n" + _H +
+    src = ("const { Router } = require('express');\nconst passport = require('passport');\n" + _JWT_STRATEGY + _H +
            "const r = Router();\nr.get('/solo', h);\nr.get('/safe', passport.authenticate('jwt'), h);\n")
     assert _states(tmp_path, {"r.js": src}) == {"/solo": "unknown", "/safe": "protected"}
 
@@ -357,7 +361,7 @@ def test_middleware_reassigned_in_an_expression_is_unknown(tmp_path, js_mode):
 # -- task 1: weak options and strategies, denies that run after next() -----------------
 
 _EJWT = "const { expressjwt } = require('express-jwt');\n"
-_PASSPORT = "const passport = require('passport');\n"
+_PASSPORT = "const passport = require('passport');\n" + _JWT_STRATEGY
 
 
 def _each(tmp_path, cases, hono=False):
@@ -719,7 +723,7 @@ def test_options_variable_only_read_or_passed_to_a_library_is_readable(tmp_path,
 
 # -- fix round 2: next(<arg>), finally, switch, delegation, arguments, conditions ------------
 
-_R2_PRE = "const passport = require('passport');\nfunction noop() {}\n"
+_R2_PRE = "const passport = require('passport');\nfunction noop() {}\n" + _JWT_STRATEGY
 _DR = f"return {_D}"
 
 
@@ -912,7 +916,8 @@ _BY_DESIGN_GROUPS = {
     "Delegation: next handed to a protective middleware (table factory without a weakness, or a first-party "
     "function that is itself protective) invoked with the request": [
         "c2_wrap_deleg_await", "c2_wrap_deleg_in_timeout", "c2_wrap_firstparty", "c2_wrap_logger_inner",
-        "c3_deleg_conditional", "c3_deleg_failWithError", "c3_deleg_failureRedirect",  # c3_deleg_jwt_opt_cfg: unreadable options
+        "c3_deleg_conditional", "c3_deleg_failWithError",
+        # not here: c3_deleg_jwt_opt_cfg (unreadable options), c3_deleg_failureRedirect ('local': verify callback)
     ],
     "Delegation: a function literal passed as the last argument, with `err` falsy proving it": [
         "c2_opt_passport_cb_err_next"],
@@ -1510,16 +1515,33 @@ def test_r20_koa_style_state_write(js_mode, tmp_path_factory):
 
 # -- Ruling 21: passport strategies are an allowlist ----------------------------------------------
 
-_R4_FAIL_CLOSED = ["jwt", "local", "basic", "digest", "bearer", "oauth2", "openidconnect", "google", "github", "facebook",
-                   "twitter", "linkedin", "microsoft", "azure-ad", "auth0", "saml", "ldapauth", "headerapikey", "localapikey"]
 _R4_PP = _R4_HEAD + "const passport = require('passport');\n"
+# strategy name: the package that registers it
+_R4_CHECKS = {"oauth2": "passport-oauth2", "openidconnect": "passport-openidconnect", "google": "passport-google-oauth20",
+              "github": "passport-github2", "facebook": "passport-facebook", "twitter": "passport-twitter",
+              "linkedin": "passport-linkedin-oauth2", "microsoft": "passport-microsoft", "azure-ad": "passport-azure-ad",
+              "auth0": "passport-auth0", "saml": "passport-saml"}
+_R4_CALLBACK_DECIDES = {"local": "passport-local", "basic": "passport-http", "digest": "passport-http",
+                        "bearer": "passport-http-bearer", "ldapauth": "passport-ldapauth",
+                        "headerapikey": "passport-headerapikey", "localapikey": "passport-localapikey"}
 
 
-@pytest.mark.parametrize("name", _R4_FAIL_CLOSED)
+def _r4_named(package, name):
+    return (_R4_PP + f"const S = require('{package}').Strategy;\npassport.use('{name}', new S({{}}, () => {{}}));\n"
+            f"app.get('/a', passport.authenticate('{name}', {{ session: false }}), h);\n")
+
+
+@pytest.mark.parametrize("name", sorted(_R4_CHECKS))
 def test_r21_listed_strategies_are_protective(js_mode, tmp_path_factory, name):
-    src = _R4_PP + f"app.get('/a', passport.authenticate('{name}', {{ session: false }}), h);\n"
-    state, reasons = _r4(js_mode, tmp_path_factory, f"pp_{name}", {"app.js": src})
+    state, reasons = _r4(js_mode, tmp_path_factory, f"pp_{name}", {"app.js": _r4_named(_R4_CHECKS[name], name)})
     assert state == "protected", (state, reasons)
+
+
+@pytest.mark.parametrize("name", sorted(_R4_CALLBACK_DECIDES))
+def test_strategies_whose_verify_callback_decides_are_unknown(js_mode, tmp_path_factory, name):
+    src = _r4_named(_R4_CALLBACK_DECIDES[name], name)
+    state, reasons = _r4(js_mode, tmp_path_factory, f"ppc_{name}", {"app.js": src})
+    assert state == "unknown", (state, reasons)
 
 
 _R4_PP_WEAK = {
@@ -1546,7 +1568,8 @@ def test_r21_unlisted_or_weak_strategies_are_unknown(js_mode, tmp_path_factory, 
 
 def test_r21_koa_passport_is_an_allowlist_too(js_mode, tmp_path_factory):
     for strategy, want in (("jwt", True), ("session", False), ("mystery", False)):
-        src = _R4_PP.replace("require('passport')", "require('koa-passport')") + \
+        head = _R4_PP + _JWT_STRATEGY
+        src = head.replace("require('passport')", "require('koa-passport')") + \
             f"app.get('/a', passport.authenticate('{strategy}'), h);\n"
         state, reasons = _r4(js_mode, tmp_path_factory, f"koapp_{strategy}", {"app.js": src})
         assert (state == "protected") == want, (strategy, state, reasons)
@@ -1554,10 +1577,10 @@ def test_r21_koa_passport_is_an_allowlist_too(js_mode, tmp_path_factory):
 
 _R4_REG = {
     # (registration source in auth.js, strategy used by the route, protected?)
-    "package_class_unlisted_name": ("const { Strategy } = require('passport-jwt');\npassport.use('mine', new Strategy({}, () => {}));\n", "mine", True),
-    "package_class_local": ("const LocalStrategy = require('passport-local').Strategy;\npassport.use('staff', new LocalStrategy(() => {}));\n", "staff", True),
-    "package_import_form": ("import { Strategy as BearerStrategy } from 'passport-http-bearer';\npassport.use('tok', new BearerStrategy(() => {}));\n", "tok", True),
-    "variable_holding_package_instance": ("const { Strategy } = require('passport-jwt');\nconst s = new Strategy({}, () => {});\npassport.use('mine', s);\n", "mine", True),
+    "package_class_unlisted_name": ("const { Strategy } = require('passport-jwt');\npassport.use('mine', new Strategy({ secretOrKey: 'k', jwtFromRequest: require('passport-jwt').ExtractJwt.fromAuthHeaderAsBearerToken() }, () => {}));\n", "mine", True),
+    "package_class_local": ("const LocalStrategy = require('passport-local').Strategy;\npassport.use('staff', new LocalStrategy(() => {}));\n", "staff", False),  # the verify callback decides
+    "package_import_form": ("import { Strategy as BearerStrategy } from 'passport-http-bearer';\npassport.use('tok', new BearerStrategy(() => {}));\n", "tok", False),  # the verify callback decides
+    "variable_holding_package_instance": ("const { Strategy } = require('passport-jwt');\nconst s = new Strategy({ secretOrKey: 'k', jwtFromRequest: require('passport-jwt').ExtractJwt.fromAuthHeaderAsBearerToken() }, () => {});\npassport.use('mine', s);\n", "mine", True),
     "first_party_class": ("class Mine { authenticate() { this.pass(); } }\npassport.use('mine', new Mine());\n", "mine", False),
     "first_party_class_listed_name": ("class Mine { authenticate() { this.pass(); } }\npassport.use('jwt', new Mine());\n", "jwt", False),
     "first_party_overrides_local": ("class Mine { authenticate() { this.pass(); } }\npassport.use('local', new Mine());\n", "local", False),
@@ -1569,9 +1592,9 @@ _R4_REG = {
     "session_even_if_registered": ("const { Strategy } = require('passport-jwt');\npassport.use('session', new Strategy({}, () => {}));\n", "session", False),
     "dynamic_name_first_party": ("class Mine { authenticate() { this.pass(); } }\npassport.use(process.env.NAME, new Mine());\n", "jwt", False),
     "unnamed_first_party": ("class Mine { constructor() { this.name = 'jwt'; } authenticate() { this.pass(); } }\npassport.use(new Mine());\n", "jwt", False),
-    "unnamed_package": ("const { Strategy } = require('passport-jwt');\npassport.use(new Strategy({}, () => {}));\n", "jwt", True),
+    "unnamed_package": ("const { Strategy } = require('passport-jwt');\npassport.use(new Strategy({ secretOrKey: 'k', jwtFromRequest: require('passport-jwt').ExtractJwt.fromAuthHeaderAsBearerToken() }, () => {}));\n", "jwt", True),
     "unresolved_value": ("passport.use('mine', makeStrategy());\n", "mine", False),
-    "registration_in_test_file": ("module.exports = 1;\n", "jwt", True),
+    "registration_in_test_file": ("const { Strategy } = require('passport-jwt');\npassport.use(new Strategy({ secretOrKey: 'k', jwtFromRequest: require('passport-jwt').ExtractJwt.fromAuthHeaderAsBearerToken() }, () => {}));\n", "jwt", True),
 }
 
 
@@ -2168,7 +2191,7 @@ def test_literal_keys_need_no_switch(tmp_path, js_mode, name):
 _TBL_PRE = ("const express = require('express');\nconst app = express();\nconst h = (req, res) => res.json({});\n"
             "const { expressjwt } = require('express-jwt');\nconst { auth } = require('express-openid-connect');\n"
             "const basicAuth = require('express-basic-auth');\nconst jwks = require('jwks-rsa');\n"
-            "const passport = require('passport');\n")
+            "const passport = require('passport');\n" + _JWT_STRATEGY)
 _TBL_EXPRESS = {
     "jwt_literal": "expressjwt({ secret: 'k', algorithms: ['HS256'], audience: 'a', issuer: 'i', requestProperty: 'auth', credentialsRequired: true })",
     "oidc_default": "auth()",
@@ -2263,3 +2286,76 @@ def test_a_library_key_resolver_is_refused_with_the_env_switch_on(tmp_path, js_m
            "async function mw(req, res, next) { try { await jwtVerify(req.headers.authorization, keys) } "
            "catch (e) { return res.status(401).end() } next(); }\n")
     assert _asm_state(tmp_path, src)[0] == "unknown"
+
+
+# -- passport: only strategies whose library checks the credential itself ----------------------------------
+
+_PPS_HEAD = ("const express = require('express');\nconst app = express();\nconst h = (req, res) => res.json({});\n"
+             "const passport = require('passport');\nconst { Strategy: JwtStrategy, ExtractJwt } = require('passport-jwt');\n"
+             "const GoogleStrategy = require('passport-google-oauth20').Strategy;\n"
+             "const LocalStrategy = require('passport-local').Strategy;\n"
+             "const BearerStrategy = require('passport-http-bearer').Strategy;\n"
+             "const cb = (p, done) => done(null, p);\n"
+             "const from = ExtractJwt.fromAuthHeaderAsBearerToken();\n")
+
+
+def _pps_jwt(options):
+    return f"passport.use(new JwtStrategy({options}, cb));\n"
+
+
+_PPS_JWT_OK = "{ jwtFromRequest: from, secretOrKey: 'k' }"
+# name: (registrations, strategy the route asks for, protected)
+_PPS = {
+    "jwt_literal_key": (_pps_jwt(_PPS_JWT_OK), "jwt", True),
+    "jwt_inline_extract": (_pps_jwt("{ jwtFromRequest: ExtractJwt.fromHeader('x'), secretOrKey: 'k', issuer: 'i', "
+                                    "audience: 'a', algorithms: ['HS256'], ignoreExpiration: false }"), "jwt", True),
+    "google": ("passport.use(new GoogleStrategy({ clientID: 'c', clientSecret: 's', callbackURL: '/cb' }, cb));\n",
+               "google", True),
+    "google_named": ("passport.use('g', new GoogleStrategy({}, cb));\n", "g", True),
+    "jwt_no_registration": ("", "jwt", False),
+    "google_no_registration": ("", "google", False),
+    "jwt_key_provider": (_pps_jwt("{ jwtFromRequest: from, secretOrKeyProvider: (req, t, done) => done(null, req.query.k) }"),
+                         "jwt", False),
+    "jwt_key_and_provider": (_pps_jwt("{ jwtFromRequest: from, secretOrKey: 'k', secretOrKeyProvider: pick }"), "jwt", False),
+    "jwt_no_key": (_pps_jwt("{ jwtFromRequest: from }"), "jwt", False),
+    "jwt_key_from_request": (_pps_jwt("{ jwtFromRequest: from, secretOrKey: app.locals.k }"), "jwt", False),
+    "jwt_env_key": (_pps_jwt("{ jwtFromRequest: from, secretOrKey: process.env.K }"), "jwt", False),
+    "jwt_custom_extractor": (_pps_jwt("{ jwtFromRequest: (req) => req.query.t, secretOrKey: 'k' }"), "jwt", False),
+    "jwt_no_extractor": (_pps_jwt("{ secretOrKey: 'k' }"), "jwt", False),
+    "jwt_ignores_expiry": (_pps_jwt("{ jwtFromRequest: from, secretOrKey: 'k', ignoreExpiration: true }"), "jwt", False),
+    "jwt_expiry_unreadable": (_pps_jwt("{ jwtFromRequest: from, secretOrKey: 'k', ignoreExpiration: pick() }"), "jwt", False),
+    "jwt_nested_options": (_pps_jwt("{ jwtFromRequest: from, secretOrKey: 'k', jsonWebTokenOptions: { ignoreExpiration: true } }"),
+                           "jwt", False),
+    "jwt_options_unreadable": ("passport.use(new JwtStrategy(makeOptions(), cb));\n", "jwt", False),
+    "local": ("passport.use(new LocalStrategy((u, p, done) => done(null, { id: u })));\n", "local", False),
+    "bearer": ("passport.use(new BearerStrategy((t, done) => done(null, {})));\n", "bearer", False),
+    "local_under_an_oauth_name": ("passport.use('google', new LocalStrategy((u, p, done) => done(null, {})));\n",
+                                  "google", False),
+    "one_of_two_registrations_weak": (_pps_jwt(_PPS_JWT_OK) + "passport.use('jwt', new BearerStrategy(cb));\n", "jwt", False),
+    "use_bound": (_pps_jwt(_PPS_JWT_OK) + "const use = passport.use.bind(passport);\nuse('jwt', makeAnonymous());\n",
+                  "jwt", False),
+    "use_aliased": (_pps_jwt(_PPS_JWT_OK) + "const use = passport.use;\n", "jwt", False),
+    "use_call": (_pps_jwt(_PPS_JWT_OK) + "passport.use.call(passport, 'jwt', makeAnonymous());\n", "jwt", False),
+    "use_apply": (_pps_jwt(_PPS_JWT_OK) + "passport.use.apply(passport, ['jwt', makeAnonymous()]);\n", "jwt", False),
+    "use_destructured": (_pps_jwt(_PPS_JWT_OK) + "const { use } = passport;\n", "jwt", False),
+    "use_computed": (_pps_jwt(_PPS_JWT_OK) + "passport[process.env.M]('jwt', makeAnonymous());\n", "jwt", False),
+    "passport_handed_on": (_pps_jwt(_PPS_JWT_OK) + "require('./setup')(passport);\n", "jwt", False),
+}
+
+
+def _pps_files(name):
+    reg, strategy, _ = _PPS[name]
+    src = _PPS_HEAD + reg + f"app.get('/a', passport.authenticate('{strategy}', {{ session: false }}), h);\n"
+    return {"app.js": src, "setup.js": "module.exports = (p) => { p.use('jwt', makeAnonymous()) };\n"}
+
+
+@pytest.mark.parametrize("name", sorted(_PPS))
+def test_passport_strategies_the_library_checks(js_mode, tmp_path_factory, name):
+    state, reasons = _r4(js_mode, tmp_path_factory, f"pps_{name}", _pps_files(name))
+    assert (state == "protected") == _PPS[name][2], f"{name}: {state} {reasons}"
+
+
+def test_passport_jwt_env_key_with_the_env_switch_on(js_mode, tmp_path_factory, monkeypatch):
+    _asm(monkeypatch, env=True)
+    state, reasons = _r4(js_mode, tmp_path_factory, "pps_env_on", _pps_files("jwt_env_key"))
+    assert state == "protected", (state, reasons)

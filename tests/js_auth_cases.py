@@ -4,7 +4,7 @@ considered correct guards: they may be `protected` or `unknown`; every other cas
 without authentication, or cannot be proven to, and must not be `protected` unless `BY_DESIGN` says why.
 Used by tests/test_js_auth.py.
 """
-PRE = "const express=require('express');const app=express();const h=(req,res)=>res.json({});\nconst jwt=require('jsonwebtoken');const k='k';const passport=require('passport');function noop(){}\nconst { jwtVerify } = require('jose');const config=require('./config');\nconst PUBLIC=['/login','/health'];const PUB_SET=new Set(['/login']);\nasync function verifyToken(t){ return jwt.verify(t,k); }\nasync function getUser(t){ return null; }\nfunction checkToken(t){ return {valid: !!t}; }\nfunction isValidSync(t){ return jwt.verify(t,k) ? true : false; }\n"
+PRE = "const express=require('express');const app=express();const h=(req,res)=>res.json({});\nconst jwt=require('jsonwebtoken');const k='k';const passport=require('passport');function noop(){}\nconst { Strategy: JwtStrategy, ExtractJwt } = require('passport-jwt');\npassport.use(new JwtStrategy({ jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(), secretOrKey: 'k' }, (p, done) => done(null, p)));\nconst { jwtVerify } = require('jose');const config=require('./config');\nconst PUBLIC=['/login','/health'];const PUB_SET=new Set(['/login']);\nasync function verifyToken(t){ return jwt.verify(t,k); }\nasync function getUser(t){ return null; }\nfunction checkToken(t){ return {valid: !!t}; }\nfunction isValidSync(t){ return jwt.verify(t,k) ? true : false; }\n"
 POST = "\napp.use(requireAuth); app.get('/a',h);\n"
 CASES = {
     'c2_hdr_present_next': 'function requireAuth(req,res,next){ if (req.headers.authorization) return next(); res.status(401).end(); }',

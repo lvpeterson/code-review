@@ -63,16 +63,6 @@ NON_AUTH_MIDDLEWARE: frozenset[str] = frozenset({
     "npm:hono/body-limit#bodyLimit",
 })
 
-# `passport.authenticate(<name>)` fails closed (answers 401, or redirects to the provider) for these
-# strategies. `session` and `anonymous` pass requests without credentials on, and any other name
-# is whatever the project registered under it.
-FAIL_CLOSED_STRATEGIES: frozenset[str] = frozenset({
-    "jwt", "local", "basic", "digest", "bearer", "oauth2", "openidconnect", "google", "github", "facebook",
-    "twitter", "linkedin", "microsoft", "azure-ad", "auth0", "saml", "ldapauth", "headerapikey", "localapikey",
-})
-# npm packages named passport-* whose strategies pass requests on instead of failing
-PASS_THROUGH_STRATEGY_PKGS: frozenset[str] = frozenset({"passport-anonymous", "passport-custom"})
-
 AUTH_NAME_HINT = re.compile(r"(?i)(auth|login|session|jwt|token|guard|protect|verify|permission|role|admin|ensure)")
 
 
