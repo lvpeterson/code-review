@@ -269,6 +269,11 @@ template engine imported. Template roots are every `templates/` directory plus
 literal `template_folder=`, `Jinja2Templates(directory=)`, `FileSystemLoader(...)`
 and Django `TEMPLATES[...]["DIRS"]` entries.
 
+**Limit:** a template folder, template name or config file path in scanned code that
+is outside the scan root, or is a network, device or drive-relative path, is never
+opened, so its contents are not checked; a scan note counts them (names that only
+climb with `..` are not looked up and not counted).
+
 The scan records, per variable and line, expressions rendered unescaped
 (`|safe`, unless an escape filter precedes it; everything inside
 `{% autoescape off %}`) and expressions in attribute or script contexts
