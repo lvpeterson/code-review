@@ -148,7 +148,7 @@ AUTH = {
     "test_mounted_router_inherits_app_use_before_mount": "state",
     "test_next_error_counts_only_for_auth_named_middleware": "state",
     "test_next_in_one_branch_followed_by_a_deny_does_not_protect": "state",
-    "test_next_with_an_error_construction_or_the_catch_parameter_still_denies": "state",
+    "test_next_with_an_error_construction_still_denies": "state",
     "test_prefix_use_only_covers_prefix": "state",
     "test_protective_reason_names_the_proof": "state",
     "test_provable_guards_are_protected[anon_api_key]": "env",

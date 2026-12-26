@@ -21,9 +21,6 @@ _SWITCH: list = [None]  # the switch of a test listed in js_switch_cases
 _PAIRS: list = []  # (default state, state with the switch on) of the routes such a test resolves
 
 
-_MIXED = {"test_next_with_an_error_construction_or_the_catch_parameter_still_denies"}
-
-
 @pytest.fixture(autouse=True)
 def _switched(request, monkeypatch):
     """A listed test resolves every route twice: with the defaults, then with its switch on."""
@@ -54,10 +51,7 @@ def _switched(request, monkeypatch):
     monkeypatch.setattr(auth, "resolve", real)
     _SWITCH[0] = None
     # nothing that the switch makes protected is protected without it
-    if key in _MIXED:  # several projects, some of which need no switch
-        assert any(d != "protected" for d, _ in _PAIRS), (switch, _PAIRS)
-    else:
-        assert not [p for p in _PAIRS if p == ("protected", "protected")], (switch, _PAIRS)
+    assert not [p for p in _PAIRS if p == ("protected", "protected")], (switch, _PAIRS)
 
 
 def _w(root: Path, files: dict) -> None:
@@ -798,17 +792,18 @@ def test_rest_and_destructured_next_position_are_unknown(tmp_path, js_mode):
         assert _r2_state(tmp_path / name, body, sig) == "unknown", name
 
 
-def test_next_with_an_error_construction_or_the_catch_parameter_still_denies(tmp_path, js_mode):
+def test_next_with_an_error_construction_still_denies(tmp_path, js_mode):
     cases = {
         "new_error": "if (!req.user) return next(new Error('x')); next();",
         "named_error": "if (!req.user) return next(new HttpError(401)); next();",
         "error_call": "if (!req.user) return next(createError(401)); next();",
         "http_errors": "if (!req.user) return next(httpErrors.Unauthorized()); next();",
-        "catch_param": "try { jwt.verify(req.token, k); next(); } catch (e) { next(e); }",
     }
     pre = "const createError = require('http-errors');\nconst httpErrors = require('http-errors');\n"  # round 4: only http-errors counts
     for name, body in cases.items():
         assert _r2_state(tmp_path / name, body, pre=pre) == "protected", name
+    passed_on = "try { jwt.verify(req.token, k); next(); } catch (e) { next(e); }"
+    assert _r2_state(tmp_path / "catch_param", passed_on, pre=pre) == "unknown"
 
 
 _R2_PROTECTED = {
@@ -1815,7 +1810,8 @@ _R4_NEXT_ERR = {
     "new_error": ("if (!req.user) return next(new Error('no')); next();", True),
     "http_errors_default": ("if (!req.user) return next(createError(401)); next();", True),
     "http_errors_member": ("if (!req.user) return next(httpErrors.Unauthorized()); next();", True),
-    "catch_parameter": (f"try {{ jwt.verify({_R4_T}, k); }} catch (e) {{ return next(e); }} next();", True),
+    # what a catch block receives may be undefined (`throw x`, a library that rejects with nothing)
+    "catch_parameter": (f"try {{ jwt.verify({_R4_T}, k); }} catch (e) {{ return next(e); }} next();", False),
     "new_custom_class": ("if (!req.user) return next(new HttpError(401)); next();", True),
     # anything else may be undefined: a pass-through
     "first_party_error_named": (f"try {{ jwt.verify({_R4_T}, k); }} catch (e) {{ return next(handleError(e)); }} next();", False),
@@ -1834,27 +1830,20 @@ def test_r25_next_error_arguments(js_mode, tmp_path_factory, name):
     assert (state == "protected") == _R4_NEXT_ERR[name][1], f"{name}: {state} {reasons}"
 
 
-_R4_FALSY_THROWS = {
-    "throw_undefined": "function f() { throw undefined; }\n",
-    "throw_null": "function f() { throw null; }\n",
-    "reject_empty": "function f() { return Promise.reject(); }\n",
-    "reject_undefined": "function f() { return Promise.reject(undefined); }\n",
-    "reject_null": "function f() { return Promise.reject(null); }\n",
-    "executor_reject_empty": "function f() { return new Promise((resolve, reject) => { reject(); }); }\n",
-    "executor_reject_null": "function f() { return new Promise((resolve, reject) => { reject(null); }); }\n",
+_R4_CATCH_PASS = {
+    "thrown_variable": "const nothing = undefined;\nasync function chk() { throw nothing }\n",
+    "library_rejects": "const { check: chk } = require('weird-lib');\n",
+    "nothing_thrown_in_the_project": "async function chk() { throw new Error('x') }\n",
 }
 
 
-@pytest.mark.parametrize("name", sorted(_R4_FALSY_THROWS))
-def test_r25_catch_parameter_may_be_undefined_when_the_project_throws_nothing(js_mode, tmp_path_factory, name):
-    mw = (f"function requireAuth(req, res, next) {{ try {{ jwt.verify({_R4_T}, k); }} catch (e) {{ return next(e); }} next(); }}\n"
+@pytest.mark.parametrize("name", sorted(_R4_CATCH_PASS))
+def test_next_of_a_catch_parameter_is_a_pass_through(js_mode, tmp_path_factory, name):
+    mw = (_R4_CATCH_PASS[name] + "async function requireAuth(req, res, next) { try { await chk(req); "
+          f"jwt.verify({_R4_T}, k); }} catch (e) {{ return next(e); }} next(); }}\n"
           "app.use(requireAuth); app.get('/a', h);\n")
-    files = {"app.js": _R4_HEAD + mw, "other.js": _R4_FALSY_THROWS[name]}
-    assert _r4(js_mode, tmp_path_factory, f"throws_{name}", files)[0] in _NOT_PROTECTED_SET
-    files["other.js"] = "function f() { throw new Error('x'); }\nfunction g() { return Promise.reject(new Error('y')); }\n"
-    assert _r4(js_mode, tmp_path_factory, f"throws_ok_{name}", files)[0] == "protected"
-    files = {"app.js": _R4_HEAD + mw, "other.test.js": _R4_FALSY_THROWS[name]}
-    assert _r4(js_mode, tmp_path_factory, f"throws_test_{name}", files)[0] == "protected"
+    state, reasons = _r4(js_mode, tmp_path_factory, f"catch_{name}", {"app.js": _R4_HEAD + mw})
+    assert state == "unknown", (state, reasons)
 
 
 _R4_FLAGS = {

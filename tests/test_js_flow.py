@@ -246,7 +246,7 @@ ERRORS = [
     ("err_create_error", "next(createError(401));", "N"),
     ("err_create_http", "next(createHttpError(401));", "N"),
     ("err_http_errors", "next(httpErrors.Unauthorized());", "N"),
-    ("err_catch", "try { work(); } catch (err) { next(err); }", "N"),
+    ("err_catch", "try { work(); } catch (err) { next(err); }", "U"),
     ("err_catch_assigned", "try { work(); } catch (err) { err = undefined; next(err); }", "U"),
     ("err_catch_assigned_in_closure", "try { work(); } catch (err) { const f = () => { err = null; }; f(); next(err); }", "U"),
     ("err_http_errors_member_call", "next(httpErrors.createError(401));", "N"),

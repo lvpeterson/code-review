@@ -40,7 +40,6 @@ from checks.jsengine.exprs import (assigned_names, chain, declared_names, falsy_
 from checks.jsengine.ir import FunctionIR
 from checks.jsengine.localdefs import find_class, index_for
 from checks.jsengine.proof import Prover
-from checks.jsengine.throws import may_throw_nothing
 
 MAX_HELPER_DEPTH = 3
 MAX_NESTED = 40
@@ -126,7 +125,6 @@ class Scope:
     derived: frozenset
     terms: frozenset
     falsy_err: frozenset
-    catch: tuple
     entry: str | None  # `proven` at the start of this function
     top: bool
     params: frozenset = frozenset()  # while collecting: the parameters of the function and those around it
@@ -195,7 +193,7 @@ class Flow:
         hidden = declared_names(fn.body) | self.lost(fn.id, fn.body)
         env = self.env
         self.scope = Scope(fn, env.req - hidden, env.res - hidden, env.derived - hidden, env.terms - hidden,
-                           env.falsy_err - hidden, (), start, True)
+                           env.falsy_err - hidden, start, True)
         self._check_untrackable()
         for q in fn.params:
             self.ev(q.pattern, start)  # default values are evaluated when the function is called
@@ -452,10 +450,8 @@ class Flow:
             saved = self.scope
             name = s.get("param") or ""
             hide = {name}
-            # a catch parameter that is assigned in the handler is no longer the caught error
-            kept = () if name in assigned_names(tree_body(self.file, s["catch"])) else (name,)
             self.scope = Scope(saved.fn, saved.req - hide, saved.res - hide, saved.derived - hide,
-                               saved.terms - hide, saved.falsy_err - hide, saved.catch + kept,
+                               saved.terms - hide, saved.falsy_err - hide,
                                saved.entry, saved.top, saved.params - hide)
             try:
                 falls, q = self.block(s["catch"], p)
@@ -544,16 +540,15 @@ class Flow:
 
     def is_error_arg(self, a) -> bool:
         """An argument that makes `next(x)` an error, never a pass-through to the route: a `new`
-        expression (always an object), a call that resolves to `http-errors` (its default export or
-        any member), or the parameter of the enclosing `catch` when nothing in the project throws or
-        rejects with nothing. Any other value may be undefined, which Express reads as "no error"."""
+        expression (always an object) or a call that resolves to `http-errors` (its default export
+        or any member). Any other value may be undefined, which Express reads as "no error"."""
         k = a.get("k")
         if k == "new":
             return True
         if k == "call":
             found = origins(self.model, self.rel, a, self.scope.fn)
             return bool(found) and all(o.kind == "call" and o.key.startswith("npm:http-errors#") for o in found)
-        return k == "name" and a.get("id") in self.scope.catch and not may_throw_nothing(self.model)
+        return False
 
     def call(self, e, p) -> None:
         callee, args = e.get("callee") or {}, e.get("args") or []
@@ -630,8 +625,7 @@ class Flow:
             mine = ({n for n in own if n} | {nm.get("id") for q in g.params for nm, _, _ in pattern_names(q.pattern)})
             req, res = req | (mine - lost), res | (mine - lost)
             params = (s.params - inner) | mine
-        self.scope = Scope(g, req, res, s.derived - hidden, terms, falsy,
-                           tuple(c for c in s.catch if c not in hidden), p, False, params)
+        self.scope = Scope(g, req, res, s.derived - hidden, terms, falsy, p, False, params)
         try:
             self.block(g.body, p)
         finally:
