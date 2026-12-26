@@ -39,6 +39,7 @@ class _Fn:
         self.events: set = set()  # parameter names holding the event or a whole part of it
         self.packed: set = set()  # `*args` names whose first item is the event
         self.maybe: set = set()   # parameter names that may still hold it: REVIEW only
+        self.bags: set = set()    # a wrapper's `**kwargs`: the handler's arguments by name
         self.errors: set = set()  # parameter names holding a caught exception
         self.in_except = False    # called while an exception is handled
         self.reply = False        # its result is part of a handler's reply
@@ -179,16 +180,18 @@ def _wrappers(project: PyProject, handler: Symbol) -> list:
             elif w.args.vararg:
                 state.events.add(w.args.vararg.arg)
                 state.packed.add(w.args.vararg.arg)
+            if w.args.kwarg:
+                state.bags.add(w.args.kwarg.arg)
             state.reply = True
             out.append(state)
     return out
 
 
-def _walk(state: _Fn, visit) -> None:
-    Flow(state.sym.node, state.events, state.maybe, state.packed, visit).run()
+def _walk(state: _Fn, visit, event_names: set) -> None:
+    Flow(state.sym.node, state.events, state.maybe, state.packed, visit, state.bags, event_names).run()
 
 
-def _reach(project: PyProject, seeds: list, skipped: set) -> dict:
+def _reach(project: PyProject, seeds: list, skipped: set, event_names: set) -> dict:
     """id(function node) -> _Fn for everything the handlers call (a monotone worklist)."""
     states: dict = {}
     todo: list = []
@@ -212,6 +215,7 @@ def _reach(project: PyProject, seeds: list, skipped: set) -> dict:
         before = have.sig()
         have.events |= seed.events
         have.packed |= seed.packed
+        have.bags |= seed.bags
         have.reply |= seed.reply
         settle(have, before)
     while todo:
@@ -245,7 +249,7 @@ def _reach(project: PyProject, seeds: list, skipped: set) -> dict:
                     callee.reply |= state.reply and id(call) in flowing
                     settle(callee, before)
 
-            _walk(state, visit)
+            _walk(state, visit, event_names)
         except Exception:
             get_summaries(project).failed.append(state.sym)
     return states
@@ -383,7 +387,7 @@ def helper_findings(project: PyProject, checker_cls) -> list:
     names_of_the_event = {n for s in seeds if s.sym.module in handler_modules and is_handler(s.sym.node)
                           for n in s.events}
     skipped = {m.name for m in project.iter_modules(include_tests=True)} - set(modules)
-    states = _reach(project, seeds, skipped)
+    states = _reach(project, seeds, skipped, names_of_the_event)
 
     checkers: dict = {}
     probes: dict = {}
@@ -406,7 +410,7 @@ def helper_findings(project: PyProject, checker_cls) -> list:
                 if len(c.findings) == before:
                     c.logged(call, View(env, MAYBE, among), View(env, MAYBE, state.packed), "REVIEW")
 
-            _walk(state, visit)
+            _walk(state, visit, names_of_the_event)
             for n in ast.walk(state.sym.node):
                 if state.reply and isinstance(n, ast.ExceptHandler):
                     c.except_handler(n, conf)
