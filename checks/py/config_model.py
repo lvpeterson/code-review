@@ -26,6 +26,7 @@ from typing import Callable, Optional
 
 from checks.py import env as pyenv
 from checks.py.callgraph import _dotted, enclosing_class, find_method
+from checks.py.localpath import local_path, refuse
 from checks.py.project import PyProject
 from checks.py.rulebase import app_modules, call_sites
 from core.fsutil import iter_files, iter_named_files, read_text_safe
@@ -3123,18 +3124,22 @@ class _Walk(_Ev):
     def _repo_keys(self, node, app: _App) -> Optional[set]:
         """The upper-case words of a config file that is in the project, found by its path: the project
         root, the folder of this module, the folder of the app, and an `instance` folder in each. None when
-        the path cannot be read, leads outside the project or names no file. The file is not parsed or run."""
+        the path cannot be read, leads outside the project or names no file. The file is not parsed or run.
+        The path is scanned text: one that could reach outside the project is refused before any call."""
         v = self.ev(node)
-        if v.state != "const" or not isinstance(v.value, str) or not v.value or "\0" in v.value or len(v.value) > 1000:
+        if v.state != "const" or not isinstance(v.value, str) or not v.value:
             return None
         root = Path(self.project.root).resolve()
         dirs = [root]
         for f in (self.file, app.file):
             dirs.append(root.joinpath(*[x for x in f.split("/")[:-1] if x]))
+        paths = [local_path(root, d, v.value) for d in dirs + [d / "instance" for d in dirs]]
+        if all(p is None for p in paths):
+            refuse(self.project, self.file, getattr(node, "lineno", 0) or 0, v.value)
         found = None
-        for d in dirs + [d / "instance" for d in dirs]:
+        for path in filter(None, paths):
             try:
-                cand = (d / v.value).resolve()
+                cand = path.resolve()
                 cand.relative_to(root)
                 if not cand.is_file() or cand.stat().st_size > 2_000_000:
                     continue

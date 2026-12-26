@@ -27,6 +27,7 @@ from pathlib import Path
 from checks.py import taint_tables as T
 from checks.py import project as _project
 from checks.py import rulebase
+from checks.py.localpath import REFUSED_NOTE, refused_note
 from checks.py.owner import OWNER_ORDER, owner_framework
 from checks.py.rules_taint import caller_text, dedupe_routes, pick_route, suppress_consume, with_callers
 
@@ -427,11 +428,27 @@ def _flow_note(py: list) -> None:
         target.notes.extend(sorted(notes - set(target.notes)))
 
 
+def _refused_path_note(py: list) -> None:
+    """The note of scanned paths that were not opened, once, on the owner's result. Read after every analyzer:
+    templates are linked, and so refused, while each one runs."""
+    notes: set = set()
+    for root in {Path(r._taint_root).resolve() for r in py if getattr(r, "_taint_root", None) is not None}:
+        proj = _project._CACHE.get(root)
+        note = refused_note(proj) if proj is not None else None
+        if note:
+            notes.add(note)
+    for r in py:
+        r.notes[:] = [n for n in r.notes if not n.startswith(REFUSED_NOTE)]
+    if notes:
+        owner = owner_framework([r.framework for r in py])
+        next((r for r in py if r.framework == owner), py[0]).notes.extend(sorted(notes))
+
+
 def _rule_steps(py: list) -> None:
     """The rule steps, each guarded on its own: a failing step keeps the findings of the steps
     before it (and of the taint merge) and adds one note."""
     for step in (_collapse_code_duplicates, _collapse_secret_duplicates, _attribute_code_findings, _apply_lmb_precedence, _one_object_finding, _one_per_place,
-                 _flow_note, _failure_note):
+                 _flow_note, _refused_path_note, _failure_note):
         snapshot = [list(r.findings) for r in py]
         try:
             step(py)
