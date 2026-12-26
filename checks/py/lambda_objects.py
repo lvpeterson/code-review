@@ -199,6 +199,7 @@ class Objects(Net):
         self.running: set = set()    # methods being inlined, to stop at recursion
         self.reads: dict = {}        # id(function) -> the attribute names it reads on `self`
         self.whole: dict = {}        # function -> it uses `self` as a value
+        self.loads: dict = {}        # id(function) -> the attribute names it loads from `self`
         self.init_net()
 
     def one(self, pairs: list) -> tuple:
@@ -699,7 +700,12 @@ class Objects(Net):
             reads = self.reads[id(fn)] = frozenset(
                 n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
                 and n.value.id == me)
-        for name in reads | (frozenset(obj.info.written) if self.uses_self(fn) else frozenset()):
+        loaded = self.loads.get(id(fn))
+        if loaded is None:  # a field only stored to here is not read here
+            loaded = self.loads[id(fn)] = frozenset(
+                n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load)
+                and isinstance(n.value, ast.Name) and n.value.id == me)
+        for name in loaded | (frozenset(obj.info.written) if self.uses_self(fn) else frozenset()):
             labels = NO_TAINT if name in obj.info.methods else self.net(ref, obj.info, name)
             if labels:
                 out[name] = out.get(name, NO_TAINT) | labels

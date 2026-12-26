@@ -356,17 +356,31 @@ the whole event (`app.resolve(event, context)`) is listed only.
 field and per instance, in call order: `__init__` (also a dataclass's or
 NamedTuple's), setters, properties, inherited and overridden methods, `super()`,
 class attributes shared by instances, module-level instances, factories and
-`return self` chains. Where the state cannot be proven (an unknown base class or
-class decorator, `setattr`, `__dict__`, a method that is not in the project, a
-call that was not followed, recursion, the depth or call cap), event data that
-went into the object makes a reply built from it REVIEW and is counted in the
-scan note; a case the taint engine already proves stays sure. Past the path cap
-(many `if`s in a row) paths are joined and a finding is REVIEW.
+`return self` chains. Every path of a constructor, chain step, argument and
+factory is kept: the paths are joined field by field, so optional parameters do
+not lower a finding. A reply whose parts differ between paths (two keys of one
+dict, or one of several dicts) is REVIEW.
 
-**Missed replies.** These give no finding and no note. **Check such handlers by
-hand for XSS and open redirects.**
+Under that is a net that does not depend on the paths followed. A field that
+some method may write event data into (unescaped, taking every parameter as the
+event) is REVIEW low and counted in the scan note when the reader found nothing
+but did not run every method that writes it on that instance. A method held as a
+value or named in a comprehension or lambda never counts as run, and a field
+copied from another field in a loop is never proven. So a method that the
+handler does not call, such as an unused setter of a response helper, also gives
+REVIEW when a reply reads what it writes.
 
-- Headers taken as `h = r.get('headers') or {}` and then changed.
+Where the state cannot be proven (an unknown base class or class decorator,
+`setattr`, `__dict__`, a method that is not in the project, recursion, the depth
+or call cap), and where a method is picked at run time (a dict or list of
+methods, a bound method in a variable, `getattr`), event data held by the object
+makes the reply REVIEW; a case the taint engine already proves stays sure.
+
+**Missed replies.** These give no finding, and no note unless one is named.
+**Check such handlers by hand for XSS and open redirects.**
+
+- A `Content-Type` changed through `h = r.get('headers') or {}` (a `Location`
+  added that way is reported).
 - A reply built by a dict comprehension, or round-tripped through
   `json.loads(json.dumps(..))`.
 - A handler bound as `handler = A().handle`, which is not seen as a handler.
@@ -374,8 +388,10 @@ hand for XSS and open redirects.**
 - A value carried on a raised exception and read where it is caught.
 - A string built outside the class from a method of an instance that a factory
   returned (`a = make(); a.set(v); '<p>' + a.get()`).
-- A method called only through a local lambda (`f = lambda x: a.set(x)`).
-- State that another handler function left on a module-level instance.
+- A method of an instance kept in a list and called through it
+  (`xs[0].out()`): the scan note only.
+- Fields of an object shifted into each other by stores outside the class, in a
+  loop (`x.a = x.b; x.b = x.c; x.c = v`): the loop is read twice.
 
 For Lambda some sinks are weaker than for a web route:
 

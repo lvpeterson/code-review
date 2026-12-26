@@ -551,3 +551,11 @@ def test_an_unrun_writer_beside_a_run_one_is_review_and_noted(tmp_path, kind):
 def test_a_call_on_a_new_instance_is_followed(tmp_path):
     classes = _cls(_HTML % "x", "def __call__(self, x):\n    return REPLY")
     assert _run(tmp_path, classes, "return A()(v)")[0] == [SURE_XSS]
+
+
+def test_many_unrun_writers_stay_fast(tmp_path, reader_time):
+    methods = [f"def m{i}(self, x):\n    self.f{i} = x" for i in range(500)]
+    out = "def out(self):\n    return {'headers': PAGE, 'body': f'" + "".join(f"{{self.f{i}}}" for i in range(500)) + "'}"
+    got, _ = _run(tmp_path, _cls("", *methods, out), "return A().out()")
+    assert got == [REVIEW_XSS]
+    assert 0 < reader_time() < 5
