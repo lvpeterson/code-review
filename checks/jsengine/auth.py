@@ -17,8 +17,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from checks.jsengine import flow
-from checks.jsengine.auth_tables import AUTH_NAME_HINT, FAIL_CLOSED_STRATEGIES, table_class
+from checks.jsengine import assumptions, flow
+from checks.jsengine.auth_tables import (AUTH_NAME_HINT, FAIL_CLOSED_STRATEGIES, STATE_READERS, key_in,
+                                       table_class)
 from checks.jsengine.bindings import origins, resolve_value
 from checks.jsengine.exprs import callee_name as _callee_name
 from checks.jsengine.exprs import literal_bool as _literal_bool
@@ -147,6 +148,8 @@ def _weak_auth(model, origin) -> str | None:
     if not site or site.get("k") != "call":
         return None
     pkg = _pkg(origin.key) if origin.key.startswith("npm:") else ""
+    if key_in(STATE_READERS, origin.key) and not assumptions.server_state_trusted():
+        return assumptions.STATE_REASON
     strict = pkg in _STRICT_OPTION_PKGS
     fn = _top_fn(model, origin.file)
     args = site.get("args") or []
@@ -367,6 +370,14 @@ def _delegate_hook(model, rel, f, depth, style):
     return hook
 
 
+def _refusals(res, out: _Cls) -> _Cls:
+    """A result that would have been different with a switch of assumptions.py on is `unknown`."""
+    if not res.refused or out.cls == "protective":
+        return out
+    why = "; ".join(sorted(res.refused))
+    return _Cls("unknown", f"{out.reason}; {why}", files=out.files)
+
+
 def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
     name = f.name or "<anonymous>"
     where = f"{name} ({rel}:{f.line})"
@@ -384,6 +395,11 @@ def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
                    res=frozenset(names[1:2]) if style == "express" else frozenset(),
                    delegate=_delegate_hook(model, rel, f, depth, style))
     res = flow.run(model, rel, f, sinks=frozenset(nexts), env=env)
+    return _refusals(res, _verdict(model, rel, f, depth, style, res, where, hinted, reqs, nexts))
+
+
+def _verdict(model, rel, f, depth, style, res, where, hinted, reqs, nexts) -> _Cls:
+    name = f.name or "<anonymous>"
     files = list(res.files)
 
     if res.sinks and not res.unproven:

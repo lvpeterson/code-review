@@ -115,6 +115,7 @@ class Result:
     proofs: list = field(default_factory=list)  # what proved each reached sink
     sink_lines: list = field(default_factory=list)
     writes: list = field(default_factory=list)
+    refused: set = field(default_factory=set)  # reasons a proof was not taken because a switch is off
 
 
 @dataclass
@@ -685,6 +686,7 @@ class Flow:
                                   _stack=self.stack + ((self.rel, self.top_fn.id),))
         if out is not None:
             self.res.files += [f for f in out.files if f not in self.res.files]
+            self.res.refused |= out.refused
         return out
 
     # -- writes to request state (recorded only while building the write index, see writes.py) ----------

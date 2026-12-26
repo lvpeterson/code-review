@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 
-from checks.jsengine import passwords, verifiers
+from checks.jsengine import assumptions, passwords, verifiers
 from checks.jsengine.bindings import origins
 from checks.jsengine.exprs import chain, is_name, is_null, is_undefined, literal_bool, nodes, prop_of, text
 
@@ -125,6 +125,9 @@ class Prover:
             else:
                 return None
         else:
+            return None
+        if not assumptions.server_state_trusted():
+            self.f.res.refused.add(assumptions.STATE_REASON)
             return None
         return text(e) if self.f.usable_state(path) else None
 
@@ -369,7 +372,11 @@ class Prover:
         return None
 
     def secret_compare(self, a, b):
-        return self._secret_pair(a, b) or self._secret_pair(b, a)
+        got = self._secret_pair(a, b) or self._secret_pair(b, a)
+        if got and not assumptions.env_secrets_assumed():
+            self.f.res.refused.add(assumptions.ENV_REASON)
+            return None
+        return got
 
     def timing_safe(self, c):
         found = origins(self.f.model, self.f.rel, c.get("callee") or {}, self.scope.fn)

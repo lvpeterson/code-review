@@ -27,6 +27,13 @@ AUTH_MIDDLEWARE: frozenset[str] = frozenset({
     "npm:@auth/express#ExpressAuth",
 })
 
+# Protective only because they read login state that something else set on the request
+STATE_READERS: frozenset[str] = frozenset({
+    "npm:connect-ensure-login#ensureLoggedIn",
+    "npm:express-openid-connect#requiresAuth",
+    "npm:@clerk/express#requireAuth",
+})
+
 NON_AUTH_MIDDLEWARE: frozenset[str] = frozenset({
     "npm:cors#default",
     "npm:helmet#default",
@@ -79,6 +86,10 @@ def _variants(key: str) -> list[str]:
     elif "." not in exp and exp not in ("default", "*"):
         out.append(f"npm:{spec}#default.{exp}")
     return out
+
+
+def key_in(keys, key: str) -> bool:
+    return any(v in keys for v in _variants(key))
 
 
 def table_class(key: str) -> str | None:

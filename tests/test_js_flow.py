@@ -5,9 +5,12 @@ frontend, one function per case. `P` cases must reach every sink only with proof
 authentication, `U` cases must report an unproven sink, `N` cases have no sink at all.
 `@D` expands to a deny response and `@T` to a token read from the request.
 """
+import re
+
 import pytest
 
-from checks.jsengine import flow, project
+import js_switch_cases
+from checks.jsengine import assumptions, flow, project
 
 _MODELS: dict = {}
 
@@ -83,8 +86,38 @@ def _find(model, name, rel="app.js"):
     return next(f for f in model.ir[rel].functions if f.name == name)
 
 
+_SWITCH: list = []  # [(switch name, monkeypatch)] while a test listed in js_switch_cases runs
+
+
+def switch_key(node_name: str) -> str:
+    return re.sub(r"\[(helper|degraded)\]$", "", re.sub(r"\[(helper|degraded)-", "[", node_name))
+
+
+@pytest.fixture(autouse=True)
+def _switched(request, monkeypatch):
+    name = js_switch_cases.FLOW.get(switch_key(request.node.name))
+    _SWITCH[:] = [(name, monkeypatch)] if name else []
+    yield
+    _SWITCH.clear()
+
+
 def _run(model, name, *, rel="app.js", sinks=("next",), env=None, proven=False):
-    return flow.run(model, rel, _find(model, name, rel), sinks=frozenset(sinks), env=env or flow.Env(), proven=proven)
+    def go():
+        model.cache.clear()
+        return flow.run(model, rel, _find(model, name, rel), sinks=frozenset(sinks), env=env or flow.Env(),
+                        proven=proven)
+
+    if not _SWITCH:
+        return go()
+    switch, monkeypatch = _SWITCH[0]
+    var = "TRUST_SERVER_STATE" if switch == "state" else "ASSUME_ENV_SECRETS"
+    with monkeypatch.context() as m:  # the defaults: no completion is proven by the dependency
+        m.setattr(assumptions, var, False)
+        r = go()
+        assert proven or r.sinks == 0 or r.unproven or r.unproven_completion or r.term_completion or r.falsy_completion, \
+            f"{name}: proven with the {switch} switch off: {r}"
+    monkeypatch.setattr(assumptions, var, True)
+    return go()
 
 
 def _check(r, expect, name):

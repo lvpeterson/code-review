@@ -5,7 +5,8 @@ return a result instead (`getUser`, `getSession`, `authenticate`, `authorize`, `
 `totp.verify`, ...) are never verifiers, and neither is `decode`. A call counts only when:
 
 * its token argument is request data (not a constant, not a fallback to a constant),
-* its key argument is present, is not an empty literal and does not come from the request,
+* its key argument is present and is a non-empty literal; with the env switch on (assumptions.py) any
+  value that is not empty and does not come from the request,
 * every option object can be read, does not set `ignoreExpiration` and does not allow the
   `none` algorithm,
 * an asynchronous verifier is awaited (or its promise is returned to a caller that awaits it),
@@ -18,9 +19,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from checks.jsengine.auth_tables import _variants
+from checks.jsengine import assumptions
+from checks.jsengine.auth_tables import _variants, key_in
 from checks.jsengine.bindings import origins, resolve_value
-from checks.jsengine.exprs import (is_null, is_undefined, literal_bool, optional_chain, prop_of, text,
+from checks.jsengine.exprs import (is_name, is_null, is_undefined, literal_bool, optional_chain, prop_of, text,
                                    unwrap_await)
 from checks.jsengine.options import UNREADABLE, option_sets
 
@@ -67,10 +69,6 @@ def _lookup(table: dict, key: str):
         if v in table:
             return table[v]
     return None
-
-
-def key_in(keys, key: str) -> bool:
-    return any(v in keys for v in _variants(key))
 
 
 def spec_of(model, rel, fn, call) -> Spec | None:
@@ -150,16 +148,42 @@ def _token_expr(f, spec: Spec, arg):
     return found
 
 
+def literal_key(f, a, depth=0) -> bool:
+    """A key that is a non-empty literal in the code: a string, a name with that single definition, or
+    `new TextEncoder().encode(..)` / `Buffer.from(..)` of one."""
+    if not isinstance(a, dict) or depth > 4:
+        return False
+    k = a.get("k")
+    if k == "str":
+        return a.get("v", "") != ""
+    if k == "name":
+        r = resolve_value(f.model, f.rel, a, f.scope.fn)
+        return r is not None and r[0] is not a and literal_key(f, r[0], depth + 1)
+    if k == "call":
+        callee, args = a.get("callee") or {}, a.get("args") or []
+        if callee.get("k") != "member" or len(args) != 1:
+            return False
+        obj = callee.get("obj") or {}
+        encode = (callee.get("prop") == "encode" and obj.get("k") == "new"
+                  and is_name(obj.get("callee"), "TextEncoder"))
+        buffer = callee.get("prop") == "from" and is_name(obj, "Buffer")
+        return (encode or buffer) and literal_key(f, args[0], depth + 1)
+    return False
+
+
 def _bad_key(f, a) -> bool:
-    """A key that is empty, or that may come from the request (followed through locals as the token
-    is). A function literal or first-party function used as the key resolver is fine unless it
-    reads the request."""
+    """A key that is empty, may come from the request, or (with the env switch off) is not a literal."""
     k = a.get("k")
     if k == "str" and a.get("v") == "":
         return True
     if is_null(a) or is_undefined(a) or literal_bool(a) is False:
         return True
-    return f.pr.request_reaches(a)
+    if f.pr.request_reaches(a):
+        return True
+    if assumptions.env_secrets_assumed() or literal_key(f, a):
+        return False
+    f.res.refused.add(assumptions.ENV_REASON)
+    return True
 
 
 def _conditions(f, spec: Spec, args: list) -> bool:

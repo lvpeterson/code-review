@@ -2,7 +2,10 @@
 import re
 from pathlib import Path
 
-from checks.jsengine import auth, project, routes_express, routes_hono, rules_auth
+import pytest
+
+import js_switch_cases
+from checks.jsengine import assumptions, auth, project, routes_express, routes_hono, rules_auth
 from core.allowlist import apply_allowlist
 from core.models import ScanResult
 
@@ -12,6 +15,49 @@ _AUTHFN = ("function requireAuth(req, res, next) {\n"
            "  next()\n}\n")
 _H = "const h = (req, res) => res.json({});\n"
 _HONO = "import { Hono } from 'hono'\nimport { jwt } from 'hono/jwt'\nconst app = new Hono()\n"
+
+
+_SWITCH: list = [None]  # the switch of a test listed in js_switch_cases
+_PAIRS: list = []  # (default state, state with the switch on) of the routes such a test resolves
+
+
+_MIXED = {"test_next_with_an_error_construction_or_the_catch_parameter_still_denies"}
+
+
+@pytest.fixture(autouse=True)
+def _switched(request, monkeypatch):
+    """A listed test resolves every route twice: with the defaults, then with its switch on."""
+    key = re.sub(r"\[(helper|degraded)\]$", "", re.sub(r"\[(helper|degraded)-", "[", request.node.name))
+    switch = js_switch_cases.AUTH.get(key)
+    _SWITCH[0] = switch
+    _PAIRS.clear()
+    if not switch:
+        yield
+        return
+    var = "TRUST_SERVER_STATE" if switch == "state" else "ASSUME_ENV_SECRETS"
+    real = auth.resolve
+
+    def both(model, route, events):
+        out = []
+        for on in (False, True):
+            monkeypatch.setattr(assumptions, var, on)
+            model.cache.clear()
+            out.append(real(model, route, events))
+        default, switched = out
+        switched.default = default.state
+        _PAIRS.append((default.state, switched.state))
+        return switched
+
+    monkeypatch.setattr(auth, "resolve", both)
+    monkeypatch.setattr(assumptions, var, True)  # what calls classify() directly sees the switch on
+    yield
+    monkeypatch.setattr(auth, "resolve", real)
+    _SWITCH[0] = None
+    # nothing that the switch makes protected is protected without it
+    if key in _MIXED:  # several projects, some of which need no switch
+        assert any(d != "protected" for d, _ in _PAIRS), (switch, _PAIRS)
+    else:
+        assert not [p for p in _PAIRS if p == ("protected", "protected")], (switch, _PAIRS)
 
 
 def _w(root: Path, files: dict) -> None:
@@ -162,6 +208,14 @@ def test_allow_path_suppresses_js_authz_case_insensitively(tmp_path, js_mode):
     result = ScanResult(language="javascript", framework="express", routes=routes, findings=findings)
     apply_allowlist([result], ["/Health"])
     assert result.findings == []
+
+
+def test_classify_first_party_guard_needs_the_state_switch(tmp_path, js_mode):
+    _w(tmp_path, {"app.js": _EXP + _AUTHFN + _H + "app.use(requireAuth);\napp.get('/a', h);\n"})
+    model = project.get_model(tmp_path)
+    _, events = routes_express.discover(model)
+    use = next(e for evs in events.values() for e in evs if e.kind == "use")
+    assert [auth.classify(model, use.file, a, use.fn)[0] for a in use.args] == ["unknown"]
 
 
 def test_classify_tables_and_first_party(tmp_path, js_mode):
@@ -546,7 +600,6 @@ def test_verification_call_must_be_able_to_fail(tmp_path, js_mode):
 
 # -- fix round 1: only understood uses of `next` and understood verifications are trusted ----
 
-import pytest  # noqa: E402
 
 _JWT = "const jwt = require('jsonwebtoken');\nconst k = 'k';\n"
 _D = "res.status(401).end()"
@@ -805,7 +858,7 @@ _NOT_PROTECTED_SET = {"unknown", "unprotected"}
 
 def _shared(js_mode, factory, name, files, hono=False):
     """{file: {path: (state, reasons)}} for a project built once per table and frontend."""
-    key = (js_mode, name)
+    key = (js_mode, name, _SWITCH[0])
     if key not in _SHARED:
         root = factory.mktemp(f"auth_{name}_{js_mode}")
         _w(root, files)
@@ -814,8 +867,9 @@ def _shared(js_mode, factory, name, files, hono=False):
         out: dict = {}
         for r in routes:
             st = auth.resolve(model, r, events)
-            out.setdefault(r.file, {})[r.path] = (st.state, st.reasons)
+            out.setdefault(r.file, {})[r.path] = (st.state, st.reasons, getattr(st, "default", None))
         _SHARED[key] = out
+        _PAIRS.clear()  # the other cases of the table are checked by their own tests
     return _SHARED[key]
 
 
@@ -829,7 +883,10 @@ def _case_files(pre, post, bodies, hono=False):
 def _state_of(js_mode, factory, table, pre, post, bodies, name, hono=False):
     files, names = _case_files(pre, post, bodies, hono)
     got = _shared(js_mode, factory, table, files, hono)
-    return got[names[name]]["/a"]
+    state, reasons, default = got[names[name]]["/a"]
+    if _SWITCH[0] and state == "protected":
+        assert default != "protected", f"{name}: protected with the {_SWITCH[0]} switch off"
+    return state, reasons
 
 
 _REVIEW = {n: s for n, s in _cases.CASES.items() if n not in _cases.IDEAL}
@@ -1994,3 +2051,111 @@ def test_r23_shared_option_objects(js_mode, tmp_path_factory, name):
         assert state in {"protected", "unknown"}  # the tree-sitter frontend cannot follow this import (unknown is fine)
         return
     assert (state == "protected") == ok, f"{name}: {state} {reasons}"
+
+
+# -- the two assumption switches (checks/jsengine/assumptions.py) ------------------------------------------
+
+_ASM_HEAD = ("const express = require('express');\nconst app = express();\nconst h = (req, res) => res.json({});\n"
+             "const jwt = require('jsonwebtoken');\nconst crypto = require('crypto');\n")
+_ASM_USE = "app.use(mw);\napp.get('/a', h);\n"
+
+
+def _asm_fn(body, pre="", sig="req, res, next"):
+    return f"{pre}function mw({sig}) {{ {body} }}\n"
+
+
+def _asm_verify(key, pre=""):
+    return _asm_fn(f"try {{ jwt.verify(req.headers.authorization, {key}) }} catch (e) {{ return res.status(401).end() }} next();",
+                   pre)
+
+
+_NEEDS_STATE = {
+    "session_guard": _asm_fn("if (!req.session.userId) return res.status(401).end(); next();"),
+    "user_guard": _asm_fn("if (!req.user) return res.status(401).end(); next();"),
+    "is_authenticated": _asm_fn("if (!req.isAuthenticated()) return res.status(401).end(); next();"),
+    "locals_guard": _asm_fn("if (!res.locals.user) return res.status(401).end(); next();"),
+    "literal_compare": _asm_fn("if (req.user.role !== 'admin') return res.status(403).end(); next();"),
+    "no_deny_form": _asm_fn("if (req.user) next();"),
+    "delegated": ("function inner(req, res, next) { if (!req.user) return res.status(401).end(); next(); }\n"
+                  "function mw(req, res, next) { inner(req, res, next); }\n"),
+    "helper_term": _asm_fn("if (!current(req)) return res.status(401).end(); next();",
+                           "function current(req) { return req.user }\n"),
+    "ensure_logged_in": "const { ensureLoggedIn } = require('connect-ensure-login');\nconst mw = ensureLoggedIn();\n",
+}
+_NEEDS_ENV = {
+    "verify_env_key": _asm_verify("process.env.JWT_SECRET"),
+    "verify_env_template": _asm_verify("`${process.env.JWT_SECRET}`"),
+    "verify_env_string": _asm_verify("String(process.env.JWT_SECRET)"),
+    "verify_env_concat": _asm_verify("process.env.JWT_SECRET + ''"),
+    "verify_env_fallback": _asm_verify("process.env.JWT_SECRET || 'dev-secret'"),
+    "verify_env_config": _asm_verify("config.jwtSecret", "const config = { jwtSecret: process.env.JWT_SECRET || 'x' };\n"),
+    "jose_env": ("const { jwtVerify } = require('jose');\nasync function mw(req, res, next) { try { await jwtVerify("
+                 "req.headers.authorization, new TextEncoder().encode(process.env.JWT_SECRET)) } "
+                 "catch (e) { return res.status(401).end() } next(); }\n"),
+    "secret_compare": _asm_fn("if (req.headers['x-api-key'] !== process.env.API_KEY) return res.status(401).end(); next();"),
+    "secret_compare_no_deny": _asm_fn("if (req.headers['x-api-key'] === process.env.API_KEY) next();"),
+    "timing_safe": _asm_fn("if (!crypto.timingSafeEqual(Buffer.from(req.headers['x-api-key']), "
+                           "Buffer.from(process.env.API_KEY))) return res.status(401).end(); next();"),
+}
+_NEEDS_NEITHER = {
+    "literal_key": _asm_verify("'literal-secret'"),
+    "const_key": _asm_verify("K", "const K = 'literal-secret';\n"),
+    "jose_literal": ("const { jwtVerify } = require('jose');\nconst secret = new TextEncoder().encode('s');\n"
+                     "async function mw(req, res, next) { try { await jwtVerify(req.headers.authorization, secret) } "
+                     "catch (e) { return res.status(401).end() } next(); }\n"),
+}
+
+
+def _asm(monkeypatch, state=False, env=False):
+    from checks.jsengine import assumptions
+
+    monkeypatch.setattr(assumptions, "TRUST_SERVER_STATE", state)
+    monkeypatch.setattr(assumptions, "ASSUME_ENV_SECRETS", env)
+
+
+def _asm_state(tmp_path, decl):
+    auths, _, _ = _run(tmp_path, {"app.js": _ASM_HEAD + decl + _ASM_USE})
+    return auths["/a"]["state"], " | ".join(auths["/a"]["reasons"])
+
+
+def test_assumptions_are_off_by_default():
+    from checks.jsengine import assumptions
+
+    assert assumptions.TRUST_SERVER_STATE is False and assumptions.ASSUME_ENV_SECRETS is False
+
+
+@pytest.mark.parametrize("name", sorted(_NEEDS_STATE))
+def test_server_state_results_are_unknown_by_default(tmp_path, js_mode, monkeypatch, name):
+    _asm(monkeypatch, env=True)  # the other switch does not help
+    state, why = _asm_state(tmp_path, _NEEDS_STATE[name])
+    assert state == "unknown", why
+    assert "server-set login state" in why
+
+
+@pytest.mark.parametrize("name", sorted(_NEEDS_STATE))
+def test_server_state_results_with_the_state_switch_on(tmp_path, js_mode, monkeypatch, name):
+    _asm(monkeypatch, state=True)
+    state, why = _asm_state(tmp_path, _NEEDS_STATE[name])
+    # a next() call that is only conditional, with no deny, is protective under the switch
+    assert state == "protected", why
+
+
+@pytest.mark.parametrize("name", sorted(_NEEDS_ENV))
+def test_env_secret_results_are_unknown_by_default(tmp_path, js_mode, monkeypatch, name):
+    _asm(monkeypatch, state=True)
+    state, why = _asm_state(tmp_path, _NEEDS_ENV[name])
+    assert state == "unknown", why
+    assert "process.env secret" in why
+
+
+@pytest.mark.parametrize("name", sorted(_NEEDS_ENV))
+def test_env_secret_results_with_the_env_switch_on(tmp_path, js_mode, monkeypatch, name):
+    _asm(monkeypatch, env=True)
+    state, why = _asm_state(tmp_path, _NEEDS_ENV[name])
+    assert state == "protected", why
+
+
+@pytest.mark.parametrize("name", sorted(_NEEDS_NEITHER))
+def test_literal_keys_need_no_switch(tmp_path, js_mode, name):
+    state, why = _asm_state(tmp_path, _NEEDS_NEITHER[name])
+    assert state == "protected", why
