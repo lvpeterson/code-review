@@ -451,3 +451,99 @@ def test_a_base_method_reads_what_an_override_returns(tmp_path, run, want):
     classes = (_cls("", run, "def render(self):\n    raise NotImplementedError", name="B")
                + _cls("", "def __init__(self, x):\n    self.v = x", "def render(self):\n    return self.v", base="B"))
     assert _run(tmp_path, classes, "return A(v).run()")[0] == want
+
+
+# -- every path of a constructor, chain step, argument and factory -----------
+
+_DEFAULT = ("def __init__(self, x):\n    self.v = x.get('v')\n    if not self.v:\n        self.v = 'anon'",
+            "def out(self):\n    return REPLY")
+
+
+@pytest.mark.parametrize("kind", _KINDS, ids=_IDS)
+@pytest.mark.parametrize("methods,extra,body", [
+    (_DEFAULT, "", "return A(event).out()"),
+    (_DEFAULT, "", "return A(event).me().out()"),
+    (_DEFAULT, "def make(x):\n    return A(x)\n", "return make(event).out()"),
+    (_DEFAULT, "def make(x):\n    if not x.get('v'):\n        return A({'v': 'a'})\n    return A(x)\n",
+     "return make(event).out()"),
+    (("def __init__(self):\n    self.v = 'k'", "def set(self, x):\n    if x:\n        self.v = 'a'\n    else:\n"
+      "        self.v = x\n    return self", "def out(self):\n    return REPLY"), "", "return A().set(v).out()"),
+    (("def title(self, x):\n    if not x:\n        return 'anon'\n    return x", "def put(self, t):\n    self.v = t\n"
+      "    return self.out()", "def run(self, x):\n    return self.put(self.title(x))", "def out(self):\n    return REPLY"),
+     "", "return A().run(v)"),
+], ids=["init", "chain", "factory", "factory-returns", "chain-step", "argument"])
+def test_every_path_is_kept(tmp_path, kind, methods, extra, body):
+    classes = _cls(kind[0] % "self.v", "def me(self):\n    return self", *methods) + extra
+    assert _run(tmp_path, classes, body)[0] == [kind[1]]
+
+
+@pytest.mark.parametrize("count", [4, 12])
+@pytest.mark.parametrize("form", [
+    "self.fN = ''\nif 'kN' in p:\n    self.fN = p['kN']", "if 'kN' in p:\n    self.fN = p['kN']",
+    "self.fN = p.get('kN') or ''", "self.fN = p['kN'] if 'kN' in p else ''",
+], ids=["default", "if", "or", "ifexp"])
+def test_optional_parameters_stay_sure(tmp_path, count, form):
+    lines = "\n".join(form.replace("N", str(i)) for i in range(count))
+    init = "def __init__(self, e):\n    p = e.get('queryStringParameters') or {}\n" + "".join(
+        f"    {line}\n" for line in lines.split("\n"))
+    classes = _cls(_HTML % "self.f0", init, "def out(self):\n    return REPLY")
+    assert _run(tmp_path, classes, "a = A(event)\nreturn a.out()")[0] == [SURE_XSS]
+
+
+# -- the net: what the reader does not run is not clean ----------------------
+
+_ROUTER = ("def __init__(self, event):\n    self.event = event\n    self.routes = {'a': self.a}",
+           "def a(self):\n    return REPLY")
+
+
+@pytest.mark.parametrize("run", [
+    "def run(self):\n    return self.routes[self.event['p']]()",
+    "def run(self):\n    routes = {'a': self.a}\n    return routes[self.event['p']]()",
+    "def run(self):\n    fn = self.a if self.event['p'] else self.a\n    return fn()",
+    "def run(self):\n    self.pick = self.a\n    return self.pick()",
+    "def run(self):\n    for name, fn in (('a', self.a),):\n        return fn()",
+    "def run(self):\n    fn = getattr(self, self.event['p'])\n    return fn()",
+], ids=["self-dict", "local-dict", "conditional", "field", "loop", "getattr"])
+def test_a_method_picked_at_run_time_is_review(tmp_path, run):
+    classes = _cls(_HTML % "self.event['q']", *_ROUTER, run)
+    got, _ = _run(tmp_path, classes, "return A(event).run()")
+    assert got and got[0][0] == "PY-XSS-003", got
+
+
+_WRITER = ("def __init__(self):\n    self.v = 'k'", "def load(self, x):\n    self.v = x\n    return 1",
+           "def out(self):\n    return REPLY")
+
+
+@pytest.mark.parametrize("kind", _KINDS, ids=_IDS)
+@pytest.mark.parametrize("body", [
+    "a = A()\nassert a.load(v)\nreturn a.out()",
+    "a = A()\nn = 0\nn += a.load(v)\nreturn a.out()",
+    "a = A()\nreturn a.load(v) and a.out()",
+    "a = A()\nreturn a.out() if a.load(v) else {}",
+    "a = A()\nfn = a.load\nfn(v)\nreturn a.out()",
+    "a = A()\na.load('k')\nfns = {'x': a.load}\nfns[v](v)\nreturn a.out()",
+    "a = A()\nfor x in [a]:\n    x.load(v)\nreturn a.out()",
+], ids=["assert", "augmented", "and", "conditional", "bound-name", "bound-dict", "unread-receiver"])
+def test_a_write_in_a_position_the_reader_may_skip_is_not_silent(tmp_path, body, kind):
+    got, _ = _run(tmp_path, _cls(kind[0] % "self.v", *_WRITER), body)
+    assert got and got[0][0] == kind[1][0], got
+
+
+@pytest.mark.parametrize("kind", _KINDS, ids=_IDS)
+def test_a_field_shifted_through_others_in_a_loop(tmp_path, kind):
+    classes = _cls(kind[0] % "self.a", "def __init__(self):\n    self.a = self.b = self.c = 'k'",
+                   "def load(self, x, rows):\n    for _ in rows:\n        self.a = self.b\n        self.b = self.c\n"
+                   "        self.c = x", "def out(self):\n    return REPLY")
+    got, notes = _run(tmp_path, classes, "a = A()\na.load(v, event['rows'])\nreturn a.out()")
+    assert got and got[0][0] == kind[1][0] and notes, (got, notes)
+
+
+@pytest.mark.parametrize("kind", _KINDS, ids=_IDS)
+def test_an_unrun_writer_beside_a_run_one_is_review_and_noted(tmp_path, kind):
+    got, notes = _run(tmp_path, _cls(kind[0] % "self.v", *_WRITER), "a = A()\nreturn a.out()")
+    assert got == [(kind[1][0], "low", "REVIEW")] and len(notes) == 1, (got, notes)
+
+
+def test_a_call_on_a_new_instance_is_followed(tmp_path):
+    classes = _cls(_HTML % "x", "def __call__(self, x):\n    return REPLY")
+    assert _run(tmp_path, classes, "return A()(v)")[0] == [SURE_XSS]

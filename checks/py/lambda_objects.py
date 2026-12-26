@@ -9,6 +9,8 @@ and call caps, and by recursion.
 Where the state cannot be proven -- an unknown base, `setattr` or `__dict__`, an unknown method, a
 call that was not followed, an instance handed to unread code -- the values that went into the
 object are kept in its bag, and a read that would otherwise be clean is REVIEW.
+
+Under all of that is the net in `lambda_net`, which does not depend on the paths followed.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import ast
 from typing import NamedTuple, Optional
 
 from checks.py.callgraph import _dotted, class_bases
+from checks.py.lambda_net import Net, field_writes
 from checks.py.project import Symbol
 from checks.py.taint import NO_TAINT
 
@@ -44,6 +47,7 @@ class _Class(NamedTuple):
     record: bool        # dataclass or NamedTuple: fields come from the annotations
     writers: frozenset  # methods that may change the object
     overridden: frozenset  # methods a subclass replaces: the solver may read the wrong one
+    written: dict  # field -> ((method symbol, the values it writes, copies a field, in a loop))
 
 
 class _Obj:
@@ -120,6 +124,8 @@ def class_info(project, sym: Symbol) -> Optional[_Class]:
     methods, setters, owners, scans = {}, {}, {}, {}
     opaque = dynamic = record = False
     overridden: set = set()
+    every: dict = {}  # id(function) -> (symbol, name)
+    supered: set = set()
     unseen: set = set()
     for cls in mro:
         for base in cls.node.bases:
@@ -150,6 +156,9 @@ def class_info(project, sym: Symbol) -> Optional[_Class]:
                         "property" if {d.rpartition(".")[2] for d in names} & {"property", "cached_property"}
                         else "method")
                 own[fn.name] = (method, kind)
+            if not names & {"staticmethod", "classmethod"}:
+                every[id(fn)] = (method, fn.name)
+            supered |= {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute) and Objects.is_super(n.value)}
             writes, hidden, calls, deferred = _scan_method(fn)
             unseen |= deferred
             dynamic |= hidden or fn.name in ("__getattr__", "__setattr__", "__getattribute__")
@@ -170,12 +179,18 @@ def class_info(project, sym: Symbol) -> Optional[_Class]:
                 writers.add(name)
                 stack.append(name)
     dynamic |= bool(unseen & writers)
+    reached = {id(m.node) for m, _ in methods.values()} | {id(m.node) for m in setters.values()}
+    written: dict = {}
+    for key, (method, name) in every.items():
+        if key in reached or name in supered:  # a replaced method nothing calls writes nothing
+            for field, (values, copies, looped) in field_writes(method.node).items():
+                written[field] = written.get(field, ()) + ((method, values, copies, looped),)
     out = cache[id(sym.node)] = _Class(sym, mro, methods, setters, owners, opaque, dynamic, record,
-                                       frozenset(writers), frozenset(overridden))
+                                       frozenset(writers), frozenset(overridden), written)
     return out
 
 
-class Objects:
+class Objects(Net):
     """The object half of the reply reader (mixed into its `_Walker`)."""
 
     def init_objects(self) -> None:
@@ -184,6 +199,16 @@ class Objects:
         self.running: set = set()    # methods being inlined, to stop at recursion
         self.reads: dict = {}        # id(function) -> the attribute names it reads on `self`
         self.whole: dict = {}        # function -> it uses `self` as a value
+        self.init_net()
+
+    def one(self, pairs: list) -> tuple:
+        """One (state, ref) for every path's (state, ref): each field holds what any path left."""
+        if len(pairs) == 1:
+            return pairs[0]
+        from checks.py.lambda_response import _State
+        joined = self.join([_State({**s.env, "<value>": r}, s.heap, s.imprecise) for s, r in pairs], True)
+        ref = joined.env.pop("<value>")
+        return joined, ref
 
     # -- finding the object ------------------------------------------------
 
@@ -234,7 +259,7 @@ class Objects:
                 continue
             state, ref = got
             out = self.dispatch(frame, call, state.fork(), ref)
-            got = self.as_object(out[0]) if out else None
+            got = self.as_object(self.one(out)) if out else None
         return got
 
     def as_object(self, pair: tuple) -> Optional[tuple]:
@@ -246,7 +271,7 @@ class Objects:
             if not (isinstance(call.func, ast.Attribute) and self.held_object(frame, state, call.func.value)):
                 return None
         out = self.call(frame, call, state.fork())
-        return self.as_object(out[0]) if out else None
+        return self.as_object(self.one(out)) if out else None
 
     @staticmethod
     def is_super(expr) -> bool:
@@ -283,6 +308,9 @@ class Objects:
             func = aliased
             call = ast.copy_location(ast.Call(func=func, args=call.args, keywords=call.keywords), call)
             self.synthetic.append(call)
+        if isinstance(func, ast.Call):  # `G()(event)`
+            got = self.first_object(frame, state, func)
+            return None if got is None else self.dispatch(frame, call, got[0], got[1], "__call__")
         if not isinstance(func, ast.Attribute):
             return None
         if self.is_super(func.value):
@@ -363,7 +391,7 @@ class Objects:
         """A value read from an unproven object: what the solver says of `expr`, else whatever
         went into the object, as REVIEW."""
         plain = self.leaf(state, frame, expr, True)
-        if self.taint_of(state, plain):
+        if self.carries(state, plain):
             return plain
         taint = self.bag_taint(state, state.heap[ref])
         return self.review_leaf(state, frame, expr, taint) if taint else plain
@@ -436,8 +464,7 @@ class Objects:
                 return self.new(state, _Dict() if _dotted(factory) == "dict" else _Seq())
             else:
                 value = given.get("default", factory or value)
-        got = self.eval(frame, value, state.fork())
-        after, ref = got[0]
+        after, ref = self.one(self.eval(frame, value, state.fork()))
         state.heap.update(after.heap)
         return ref
 
@@ -499,20 +526,30 @@ class Objects:
             return got
         value = obj.fields.get(name)
         if value is not None:
-            held = state.heap.get(value)
-            if held is not None and hasattr(held, "fixed") and not (
-                    frame.method and _root_name(expr) == frame.method[0]):
-                held.fixed = True  # the solver does not see what another object's field holds
-            value = self.used(frame, expr, state, value)
+            value = self.field_value(frame, expr, state, value)
             if obj.dirty and obj.bag and not self.taint_of(state, value):
                 # code that was not followed may have replaced it
                 other = self.unread_from(frame, expr, state, ref)
                 if self.taint_of(state, other):
                     value = self.choice(state, (value, other))
-            return [(state, value)]
-        if found is not None or not obj.unproven:
+            return [(state, self.netted(state, frame, expr, value, obj.info, ref, name))]
+        if found is not None:
+            self.voided.update({(ref, id(found[0].node)), (-id(obj.info.sym.node), id(found[0].node))})
             return [(state, self.leaf(state, frame, expr))]
+        if not obj.unproven:
+            return [(state, self.netted(state, frame, expr, self.leaf(state, frame, expr), obj.info, ref, name))]
         return [(state, self.unread_from(frame, expr, state, ref))]
+
+    def field_value(self, frame, expr, state, ref: int) -> int:
+        """A field's value as `expr` reads it; each of the values paths may have left in it too."""
+        from checks.py.lambda_response import _Seq
+        held = state.heap.get(ref)
+        if isinstance(held, _Seq) and held.choice:
+            return self.choice(state, [self.field_value(frame, expr, state, r) for r in held.items])
+        if held is not None and hasattr(held, "fixed") and not (
+                frame.method and _root_name(expr) == frame.method[0]):
+            held.fixed = True  # the solver does not see what another object's field holds
+        return self.used(frame, expr, state, ref)
 
     def store_attribute(self, frame, state, target: ast.Attribute, value: int) -> None:
         owner = self.held_object(frame, state, target.value)
@@ -541,7 +578,7 @@ class Objects:
         if got is None:
             self.lose(state, owner, [value])
         else:
-            joined = self.join([s for s, _ in got]) if len(got) > 1 else got[0][0]
+            joined = self.one(got)[0]
             state.heap, state.imprecise = joined.heap, joined.imprecise
 
     def field_box(self, frame, state, expr) -> Optional[int]:
@@ -586,7 +623,9 @@ class Objects:
         while stack:
             e = stack.pop()
             if isinstance(e, _DEFERRED):
-                self.unseen_writes(frame, e, state)
+                for n in ast.walk(e):
+                    if isinstance(n, ast.Attribute):
+                        self.mark_value(frame, n, state)
                 continue
             if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
                 owner = self.held_object(frame, state, e.func.value)
@@ -594,29 +633,15 @@ class Objects:
                                              for r in self.instances(state, owner)):
                     out = self.dispatch(frame, e, state.fork(), owner)
                     if out:
-                        joined = self.join([s for s, _ in out]) if len(out) > 1 else out[0][0]
+                        joined = self.one(out)[0]
                         state.heap, state.imprecise = joined.heap, joined.imprecise
                     continue
-            stack += list(ast.iter_child_nodes(e))
-
-    def unseen_writes(self, frame, expr, state) -> None:
-        """A comprehension or lambda that calls a method which writes: what it wrote is unknown."""
-        for e in ast.walk(expr):
             if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
-                owner = self.held_object(frame, state, e.func.value)
-                for one in [] if owner is None else self.instances(state, owner):
-                    if e.func.attr in state.heap[one].info.writers:
-                        self.lose(state, one, [self.leaf(state, frame, expr)])
-
-    def methods_handed_away(self, frame, call, state, args: list) -> None:
-        """`map(a.load, rows)`: unread code may call the method with anything."""
-        for arg in [*call.args, *(k.value for k in call.keywords)]:
-            if not isinstance(arg, ast.Attribute):
+                stack += [e.func.value, *e.args, *(k.value for k in e.keywords)]
                 continue
-            owner = self.held_object(frame, state, arg.value)
-            for one in [] if owner is None else self.instances(state, owner):
-                if arg.attr in state.heap[one].info.writers:
-                    self.lose(state, one, [r for _, r in args])
+            if isinstance(e, ast.Attribute):
+                self.mark_value(frame, e, state)
+            stack += list(ast.iter_child_nodes(e))
 
     def overridden_results(self, frame, expr, state) -> Optional[int]:
         """`'<p>' + self.render()` where a subclass replaces `render`: the solver read the base's.
@@ -663,6 +688,10 @@ class Objects:
             reads = self.reads[id(fn)] = frozenset(
                 n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
                 and n.value.id == me)
+        for name in reads | (frozenset(obj.info.written) if self.uses_self(fn) else frozenset()):
+            labels = NO_TAINT if name in obj.info.methods else self.net(ref, obj.info, name)
+            if labels:
+                out[name] = out.get(name, NO_TAINT) | labels
         for name in reads:
             found = obj.info.methods.get(name)
             if found is None or found[1] != "property" or found[0].node in self.running:

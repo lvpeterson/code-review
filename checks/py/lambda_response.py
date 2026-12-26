@@ -14,7 +14,8 @@ readable. A `Location` redirects only with a 3xx status; an unreadable status is
 
 A reply that cannot be followed (a library response object, a call that does not resolve, a handler
 under an unknown decorator) is listed in one scan note, and is REVIEW when event data went into it.
-Instances of project classes and their methods are in `lambda_objects`.
+Instances of project classes and their methods are in `lambda_objects`, with a net under them: a
+field that may hold event data is REVIEW unless the methods that write it were run.
 """
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ from checks.py.lambda_objects import Objects, _Obj, class_info
 from checks.py.project import PyProject, Symbol
 from checks.py.summaries import get_summaries
 from checks.py.taint import (NO_TAINT, Label, SinkHit, _resolve_class, _Solver, analyze_function, effective_labels,
-                             is_plain_method, is_static)
+                             is_plain_method, is_static, unsanitize)
 
 _MAX_STATES = 24
 _MAX_DEPTH = 5
@@ -76,6 +77,7 @@ class _Leaf:
         self.unfollowed = False  # a value the reader cannot follow: it may be a reply of any shape
         self.built = False  # an augmented value: `node` is only its last addition
         self.review = False  # stands for what an unproven object may hold: never sure
+        self.net: frozenset = NO_TAINT  # the net's label, when the leaf only stands for it
         self.fixed = False  # read from another object's field: a later name keeps these labels
 
     def labels(self, kind: str) -> frozenset:
@@ -131,10 +133,10 @@ class _Dict:
 
     def merge(self, other: "_Dict") -> None:
         """`{**self, **other}`."""
+        self.extra = self.extra + tuple(r for r in other.extra if r not in self.extra)
         if other.opened:
             self.opened = True
             self.shadow = self.shadow | (frozenset(self.fields) - frozenset(other.fields))
-            self.extra = self.extra + tuple(r for r in other.extra if r not in self.extra)
         for k, r in other.fields.items():
             self.fields[k] = r
             self.shadow = (self.shadow | {k}) if k in other.shadow else (self.shadow - {k})
@@ -278,10 +280,13 @@ class _Walker(Objects):
         self.solvers: dict = {}
         self.found: dict = {}  # (rule, file, line) -> [review, source, node, kind, sink]
         self.unchecked: set = set()  # (file, line) of replies that were not followed
+        self.netted_only: list = []  # what only the net saw in the reply being judged
+        self.seen_rules: set = set()  # the rules the reader itself found in it
         self.entry_params: frozenset = frozenset()  # the running handler's parameter names
         self.aliases: dict = {}
         self.synthetic: list = []  # nodes made here, kept so their ids stay their own
         self.relevants: dict = {}
+        self.bound: dict = {}
         self.init_objects()
 
     def module_frame(self, module: str) -> _Frame:
@@ -386,7 +391,7 @@ class _Walker(Objects):
         if len(states) < 2:
             return states
         if frame.joined:  # comparing states costs their size at every statement
-            return [self.join(states)]
+            return [self.join(states, frame.method is not None)]
         unique: dict = {}
         for s in states:
             unique.setdefault((s.sig(), s.imprecise), s)
@@ -394,11 +399,18 @@ class _Walker(Objects):
         if len(states) <= _MAX_STATES:
             return states
         frame.joined = True
-        return [self.join(states)]
+        return [self.join(states, frame.method is not None)]
 
-    def join(self, states: list) -> _State:
-        """One state for many paths. Which value goes with which is lost, so it is imprecise."""
-        out = _State(heap=states[0].heap, imprecise=True)
+    def join(self, states: list, by_field: bool = False) -> _State:
+        """One state for many paths. Which value goes with which is lost, so it is imprecise --
+        except `by_field` (the paths of an object's methods) while no dict with keys differs: each
+        field then holds what any path left, and nothing of a reply's shape is mixed."""
+        out = _State(heap=states[0].heap, imprecise=not by_field or any(s.imprecise for s in states))
+
+        def shaped(refs) -> bool:
+            return any(isinstance(o, _Dict) and o.fields
+                       or isinstance(o, _Seq) and o.choice and shaped(o.items)
+                       for o in (out.heap.get(r) for r in refs))
         for s in states[1:]:
             for ref, obj in s.heap.items():
                 have = out.heap.get(ref)
@@ -418,6 +430,7 @@ class _Walker(Objects):
                         obj = merged
                     out.heap[ref] = obj
                 elif isinstance(obj, _Dict):  # over a leaf, the dict made from it holds it too
+                    out.imprecise |= bool(obj.fields or getattr(have, "fields", None))
                     if isinstance(have, _Dict):
                         merged = have.copy()
                         self.either(out, merged, obj)
@@ -428,15 +441,12 @@ class _Walker(Objects):
         for name in {n for s in states for n in s.env}:
             refs = tuple(dict.fromkeys(s.env[name] for s in states if name in s.env))
             out.env[name] = refs[0] if len(refs) == 1 else self.choice(out, refs)
+            out.imprecise |= len(refs) > 1 and shaped(refs)
         return out
 
     def squash(self, pairs: list) -> list:
         """(state, ref) pairs, joined into one when there are more than the cap: never dropped."""
-        if len(pairs) <= _MAX_STATES:
-            return pairs
-        joined = self.join([_State({**s.env, "<value>": r}, s.heap, s.imprecise) for s, r in pairs])
-        ref = joined.env.pop("<value>")
-        return [(joined, ref)]
+        return pairs if len(pairs) <= _MAX_STATES else [self.one(pairs)]
 
     def one_dict(self, step: list) -> tuple:
         """(state, dict) holding every dict of `step`: a key with several values holds a choice."""
@@ -474,6 +484,10 @@ class _Walker(Objects):
             return []
         if isinstance(st, ast.Raise):
             return []
+        if isinstance(st, ast.Assert):
+            for s in states:
+                self.effects(frame, st.test, s)
+            return states
         if isinstance(st, (ast.Assign, ast.AnnAssign)):
             if st.value is None:
                 return states
@@ -492,6 +506,8 @@ class _Walker(Objects):
             return out
         if isinstance(st, ast.AugAssign):
             if _root(st.target) not in frame.relevant:
+                for s in states:
+                    self.effects(frame, st.value, s)
                 return states
             out = []
             for s in states:
@@ -511,7 +527,7 @@ class _Walker(Objects):
             return states
         if isinstance(st, ast.If):
             for walrus in (n for n in ast.walk(st.test) if isinstance(n, ast.NamedExpr)):
-                states = [self.eval(frame, walrus, s)[0][0] for s in states]
+                states = [self.one(self.eval(frame, walrus, s))[0] for s in states]
             for s in states:
                 self.effects(frame, st.test, s)
             held = [(s, self.truth(frame, s, st.test)) for s in states]
@@ -520,12 +536,14 @@ class _Walker(Objects):
         if isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
             for s in states:
                 self.effects(frame, st.test if isinstance(st, ast.While) else st.iter, s)
+            self.looping += 1
             for _ in range(2):  # none, one and two passes of the loop
                 entry = [s.fork() for s in states]
                 if not isinstance(st, ast.While):
                     for s in entry:
                         self.store(frame, s, st.target, None, st.iter)
                 states = self.limit(frame, states + self.body(frame, st.body, entry))
+            self.looping -= 1
             return self.body(frame, st.orelse, states)
         if isinstance(st, (ast.With, ast.AsyncWith)):
             for item in st.items:
@@ -708,11 +726,13 @@ class _Walker(Objects):
         if not (isinstance(bound[0], ast.Call) and self.builds_instance(frame, bound[0])):
             frame.depth = _MAX_DEPTH  # only what makes an instance is run; other calls are not inlined
         self.evaluated[key] = (None, {})  # `A.x = A()` style cycles end here
+        ran = set(self.ran)
         got = self.eval(frame, bound[0], state.fork())
-        if len(got) != 1:
+        self.module_ran |= self.ran - ran
+        if not got:
             del self.evaluated[key]
             return None
-        after, ref = got[0]
+        after, ref = self.one(got)
         state.heap.update(after.heap)
         if name in changed:
             d = self.as_dict(state, ref)
@@ -792,10 +812,11 @@ class _Walker(Objects):
         if isinstance(expr, (ast.List, ast.Tuple)):
             refs = []
             for e in expr.elts:
-                state, ref = self.eval(frame, e, state)[0]
+                state, ref = self.one(self.eval(frame, e, state))
                 refs.append(ref)
             return [(state, self.new(state, _Seq(refs)))]
         if isinstance(expr, ast.IfExp):
+            self.effects(frame, expr.test, state)
             return self.eval(frame, expr.body, state.fork()) + self.eval(frame, expr.orelse, state.fork())
         if isinstance(expr, ast.BoolOp):
             out = []
@@ -808,9 +829,12 @@ class _Walker(Objects):
                     if not last and known is (not isinstance(expr.op, ast.Or)):
                         still.append(p)  # falsy in `or`, truthy in `and`: the next value decides
                         continue
-                    out += self.eval(frame, v, p.fork())
-                    if known is None:
-                        still.append(p)
+                    got = self.eval(frame, v, p.fork())
+                    out += got
+                    if known is None:  # the next value is read after what this one did
+                        still += [s.fork() for s, _ in got]
+                if len(still) > _MAX_STATES:
+                    still = [self.join(still, frame.method is not None)]
                 pending = still
             return out
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
@@ -865,10 +889,10 @@ class _Walker(Objects):
         """(state, [(None | keyword | "**" | "*", ref)])"""
         out: list = []
         for a in call.args:
-            state, ref = self.eval(frame, a.value if isinstance(a, ast.Starred) else a, state)[0]
+            state, ref = self.one(self.eval(frame, a.value if isinstance(a, ast.Starred) else a, state))
             out.append(("*" if isinstance(a, ast.Starred) else None, ref))
         for k in call.keywords:
-            state, ref = self.eval(frame, k.value, state)[0]
+            state, ref = self.one(self.eval(frame, k.value, state))
             out.append((k.arg or "**", ref))
         return state, out
 
@@ -912,13 +936,30 @@ class _Walker(Objects):
                 return got
         if name not in _READERS:
             self.open_dicts(state, args)
-            self.methods_handed_away(frame, call, state, args)
             for _, ref in args:
                 for one in self.instances(state, ref):  # unread code may write anything into it
                     self.lose(state, one, [r for _, r in args])
         unread = name not in _DATA_CALLS and not (
             isinstance(func, ast.Attribute) and self.is_sdk(frame.ctx.sym, func.value))
-        return [(state, self.leaf(state, frame, call, unread))]
+        plain = self.leaf(state, frame, call, unread)
+        # a callee picked at run time may be any method of an object that holds event data
+        picked = (not isinstance(func, (ast.Name, ast.Attribute))
+                  or isinstance(func, ast.Name) and func.id in self.local_names(frame)
+                  or isinstance(func, ast.Attribute) and self.held_object(frame, state, func.value) is not None)
+        if unread and picked and not self.carries(state, plain):
+            taint = self.held_taint(state)
+            if taint:
+                plain = self.review_leaf(state, frame, call, taint)
+        return [(state, plain)]
+
+    def local_names(self, frame: _Frame) -> frozenset:
+        """The names the function binds itself: parameters and stores."""
+        names = self.bound.get(id(frame.fn))
+        if names is None:
+            names = self.bound[id(frame.fn)] = frame.params | frozenset(
+                n.id for n in (ast.walk(frame.fn) if frame.fn else ()) if isinstance(n, ast.Name)
+                and isinstance(n.ctx, ast.Store))
+        return names
 
     def open_dicts(self, state: _State, args: list) -> None:
         """Code that is not read may have written any other argument under any key of a dict it
@@ -1085,6 +1126,8 @@ class _Walker(Objects):
                     held = frame.ctx.taint(func.value) | frame.ctx.taint(func)
                 elif positional:  # Class.method(obj, ...)
                     held, positional = self.taint_of(state, positional[0]), positional[1:]
+        if recv is not None:
+            self.ran_method(recv, info, fn)
         bound: dict = {}
         if method is not None:
             bound[me] = recv
@@ -1166,6 +1209,20 @@ class _Walker(Objects):
 
     # -- verdicts ---------------------------------------------------------
 
+    def judge_reply(self, state: _State, ref: int) -> None:
+        """`judge`, then what only the net saw, for the rules the reader itself found nothing of."""
+        self.netted_only, self.seen_rules = [], set()
+        self.judge(state, ref)
+        for key, row in self.netted_only:
+            if key[0] not in self.seen_rules:
+                self.add(key, row)
+                self.unchecked.add(key[1:])
+
+    def add(self, key: tuple, row: list) -> None:
+        have = self.found.get(key)
+        if have is None or (have[0] and not row[0]):
+            self.found[key] = row
+
     def judge(self, state: _State, ref: int, depth: int = 0) -> None:
         obj = state.heap.get(ref)
         if isinstance(obj, _Seq) and obj.choice and depth < 3:
@@ -1183,11 +1240,12 @@ class _Walker(Objects):
             self.cannot_follow(obj)
         if not isinstance(obj, _Dict):
             return
+        reply = any(k in obj.fields for k in _RESPONSE_KEYS)
         for r in obj.extra:
             part = state.heap.get(r)
-            if isinstance(part, _Leaf) and part.unfollowed:
+            if isinstance(part, _Leaf) and part.unfollowed and not (part.net and reply):
                 self.cannot_follow(part)
-        if not any(k in obj.fields for k in _RESPONSE_KEYS):
+        if not reply:
             return
         types: list = []
         places: list = []  # (ref, certain): values sent as Location
@@ -1205,8 +1263,8 @@ class _Walker(Objects):
                             types += [self.content_type(state, v) if certain else None for v in values]
                         elif key.lower() == "location":
                             places += [(v, certain) for v in self.values(state, r)]
+                    unread += headers.extra
                     if headers.opened:
-                        unread += headers.extra
                         if not any(k.lower() == "content-type" and k not in headers.shadow for k in headers.fields):
                             types.append(None)
                 else:
@@ -1279,7 +1337,7 @@ class _Walker(Objects):
         """A returned value the reader could not read: listed, and REVIEW when event data went into it."""
         from checks.py.rules_taint import _rel
         node, ctx = leaf.node, leaf.ctx
-        if node is None:
+        if node is None or leaf.net and all(self.proven(unsanitize(lab)) for lab in leaf.net):
             return
         self.unchecked.add((_rel(self.project, ctx.sym.module), node.lineno))
         if self.dispatches(leaf):
@@ -1354,6 +1412,8 @@ class _Walker(Objects):
     def report(self, rule: str, kind: str, leaf: _Leaf, labels: frozenset, sure: bool, sink: str) -> None:
         from checks.py.rules_taint import _classify, _rel
         node, ctx = leaf.site()
+        netted = {lab for lab in labels if lab.origin.startswith("net:")}
+        labels -= {lab for lab in netted if self.proven(lab)}
         if not labels or node is None:
             return
         got = _classify(SinkHit(T.SinkSpec(rule, kind, ("*",), review_only=not sure), node, ctx.sym.module,
@@ -1363,11 +1423,13 @@ class _Walker(Objects):
         rule, review, source = got
         review = review or leaf.review
         key = (rule, _rel(self.project, ctx.sym.module), node.lineno)
+        if netted and labels <= netted:
+            self.netted_only.append((key, [True, source, kind, sink]))
+            return
+        self.seen_rules.add(rule)
         if leaf.review:
             self.unchecked.add(key[1:])
-        have = self.found.get(key)
-        if have is None or (have[0] and not review):
-            self.found[key] = [review, source, kind, sink]
+        self.add(key, [review, source, kind, sink])
 
 
 def _rewrites_reply(project: PyProject, module: str, handler) -> bool:
@@ -1405,13 +1467,14 @@ def response_findings(project: PyProject, handlers: list) -> list:
             self_taint = cache.self_taint(handler) if handler.kind == "method" else {}
             for entry in entries_for_lambda(project, handler.module, handler):
                 walker.calls = 0
+                walker.ran, walker.in_loop, walker.voided = set(walker.module_ran), set(), set()
                 walker.running = set()
                 walker.entry_params = frozenset(a.arg for a in ast.walk(handler.node.args) if isinstance(a, ast.arg))
                 ctx = walker.context(handler, entry.seeds, entry_self_taint(project, entry, handler) or self_taint,
                                      entry.request_params)
                 for state, ref in walker.run_function(ctx, handler.node, _State(), 0):
                     if ref is not None:
-                        walker.judge(state, ref)
+                        walker.judge_reply(state, ref)
         except Exception:
             cache.failed.append(handler)
     project.__dict__["_unchecked_replies"] = walker.unchecked
