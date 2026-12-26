@@ -413,6 +413,21 @@ the caller; LMB-013 `ACL="public-read"`; LMB-014 static boto3 keys; LMB-015
 `Access-Control-Allow-Origin: *`; LMB-017 fixed `/tmp` paths; LMB-018
 presigned URLs valid > 24h. Plus SECRET-xxx.
 
+**Helpers.** LMB-007 and LMB-012 also apply in the functions a handler calls,
+in any module, on the helper's line and once per line:
+
+- LMB-007: a parameter handed the event, or its `headers`,
+  `multiValueHeaders`, `body` or `requestContext`, is logged or printed. A
+  decorator of a handler counts.
+- LMB-012: the helper's result is part of the handler's reply and it returns
+  `str(e)`, `repr(e)`, `f'{e}'` or a traceback, in its own `except` or for an
+  exception it was handed.
+- REVIEW low: a function in the handler's package that nothing is seen to call
+  (or that is only passed around as a value by Lambda code) and that logs a
+  parameter named `event`, or returns exception text from its own `except`.
+  Modules that import a web framework are left out unless Lambda code passes
+  the function around.
+
 **LMB-019** -- when the same repo deploys the function with Terraform, each
 handler file is matched to its `aws_lambda_function` (via `handler` +
 `archive_file` source_dir/source_file) and gets: the execution role's
@@ -565,7 +580,10 @@ Errors and logging
 - A `before_request` hook with `except: return None`, a JWT middleware that logs and continues, and `require_token()` falling off the end are not fail-open findings.
 - A deny-named function without an auth word (`is_port_blocked`-like) is at most REVIEW; plain states such as `is_file_locked` are clean; returning `0` or `None` for a deny check is not covered.
 - `raise make_error()` is not counted as a failed login; logger method aliases and `for k, v in request.headers.items()` logging are missed; instance-method calls are not followed for PY-ERR-001.
-- In a Lambda helper module (not the handler file), logging the whole event and returning exception text are not reported.
+- LMB-007 reports the event itself, not a part read at the log call: `print(event['headers'])` is clean, in a handler and in a helper.
+- LMB-007 in a helper does not follow a copy (`f(dict(event))`, `f({**event})`), a local alias made inside the helper, the event kept on `self`, or other parts such as `f(event['queryStringParameters'])`. A logger reached through an attribute (`s.logger.info`) is not seen.
+- LMB-012 does not follow exception text kept in a variable first (`m = str(e)`), `'%s' % e`, or an exception carried on an object. An uncalled function that returns `str(e)` for a parameter (not its own `except`) is clean.
+- A function picked at run time (`getattr(mod, name)(event)`) is REVIEW only when it logs a parameter named `event`.
 - LMB-007 absorbing PY-LOG-002 drops the secret's name from the text.
 
 Resources and integrity
