@@ -760,23 +760,23 @@ REMOVALS = [
 ]
 test_removals = _make("removals", REMOVALS, isolate=True)
 
-# -- password checks (round 4, Ruling 20) ---------------------------------------------------------------------
+# -- password checks are never proof ---------------------------------------------------------------------
 
 _FIND = "const user = await User.findOne({ email: req.body.email }); "
 PASSWORD = [
-    ("pw_awaited_local", _FIND + "const ok = await bcrypt.compare(req.body.password, user.passwordHash); if (!ok) return @D; next();", "P"),
-    ("pw_awaited_inline", _FIND + "if (!(await bcrypt.compare(req.body.password, user.passwordHash))) return @D; next();", "P"),
-    ("pw_one_line", _FIND + "if (!user || !(await bcrypt.compare(req.body.password, user.passwordHash))) return @D; next();", "P"),
-    ("pw_and_branch", _FIND + "if (user && await bcrypt.compare(req.body.password, user.passwordHash)) { next(); } else { return @D; }", "P"),
-    ("pw_ternary", _FIND + "return (await bcrypt.compare(req.body.password, user.passwordHash)) ? next() : @D;", "P"),
-    ("pw_sync", _FIND + "if (!bcrypt.compareSync(req.body.password, user.passwordHash)) return @D; next();", "P"),
-    ("pw_bcryptjs", _FIND + "if (!(await bcryptjs.compare(req.body.password, user.passwordHash))) return @D; next();", "P"),
-    ("pw_argon2", _FIND + "if (!(await argon2.verify(user.passwordHash, req.body.password))) return @D; next();", "P"),
-    ("pw_strict_true", _FIND + "if ((await bcrypt.compare(req.body.password, user.passwordHash)) !== true) return @D; next();", "P"),
-    ("pw_destructured_hash", "const { passwordHash } = await User.findOne({ email: req.body.email }); if (!(await bcrypt.compare(req.body.password, passwordHash))) return @D; next();", "P"),
-    ("pw_optional_chain_hash", _FIND + "if (!(await bcrypt.compare(req.body.password, user?.passwordHash))) return @D; next();", "P"),
-    ("pw_hash_plain_call", "const user = User.findOneSync({ email: req.body.email }); if (!bcrypt.compareSync(req.body.password, user.hash)) return @D; next();", "P"),
-    ("pw_input_local", _FIND + "const pw = req.body.password; if (!(await bcrypt.compare(pw, user.passwordHash))) return @D; next();", "P"),
+    ("pw_awaited_local", _FIND + "const ok = await bcrypt.compare(req.body.password, user.passwordHash); if (!ok) return @D; next();", "U"),
+    ("pw_awaited_inline", _FIND + "if (!(await bcrypt.compare(req.body.password, user.passwordHash))) return @D; next();", "U"),
+    ("pw_one_line", _FIND + "if (!user || !(await bcrypt.compare(req.body.password, user.passwordHash))) return @D; next();", "U"),
+    ("pw_and_branch", _FIND + "if (user && await bcrypt.compare(req.body.password, user.passwordHash)) { next(); } else { return @D; }", "U"),
+    ("pw_ternary", _FIND + "return (await bcrypt.compare(req.body.password, user.passwordHash)) ? next() : @D;", "U"),
+    ("pw_sync", _FIND + "if (!bcrypt.compareSync(req.body.password, user.passwordHash)) return @D; next();", "U"),
+    ("pw_bcryptjs", _FIND + "if (!(await bcryptjs.compare(req.body.password, user.passwordHash))) return @D; next();", "U"),
+    ("pw_argon2", _FIND + "if (!(await argon2.verify(user.passwordHash, req.body.password))) return @D; next();", "U"),
+    ("pw_strict_true", _FIND + "if ((await bcrypt.compare(req.body.password, user.passwordHash)) !== true) return @D; next();", "U"),
+    ("pw_destructured_hash", "const { passwordHash } = await User.findOne({ email: req.body.email }); if (!(await bcrypt.compare(req.body.password, passwordHash))) return @D; next();", "U"),
+    ("pw_optional_chain_hash", _FIND + "if (!(await bcrypt.compare(req.body.password, user?.passwordHash))) return @D; next();", "U"),
+    ("pw_hash_plain_call", "const user = User.findOneSync({ email: req.body.email }); if (!bcrypt.compareSync(req.body.password, user.hash)) return @D; next();", "U"),
+    ("pw_input_local", _FIND + "const pw = req.body.password; if (!(await bcrypt.compare(pw, user.passwordHash))) return @D; next();", "U"),
     ("pw_not_awaited", _FIND + "if (!bcrypt.compare(req.body.password, user.passwordHash)) return @D; next();", "U"),
     ("pw_not_awaited_local", _FIND + "const ok = bcrypt.compare(req.body.password, user.passwordHash); if (!ok) return @D; next();", "U"),
     ("pw_argon2_not_awaited", _FIND + "if (!argon2.verify(user.passwordHash, req.body.password)) return @D; next();", "U"),

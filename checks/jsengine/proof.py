@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 
-from checks.jsengine import assumptions, passwords, verifiers
+from checks.jsengine import assumptions, verifiers
 from checks.jsengine.bindings import origins
 from checks.jsengine.exprs import chain, is_name, is_null, is_undefined, literal_bool, nodes, prop_of, text
 
@@ -84,7 +84,6 @@ class Prover:
 
     def __init__(self, f):
         self.f = f
-        self.passwords = passwords.Checker(self)
 
     @property
     def scope(self):
@@ -181,9 +180,6 @@ class Prover:
             got = self.state_info(e, allow_call)
             if got or k == "member" or not allow_call:
                 return got
-            pw = self.passwords.check(e, awaited)  # a password check that returned true
-            if pw:
-                return pw, 0, True, None
             d = self.helper_term(e, awaited)
             return (d, 0, True, None) if d else None
         if k == "bin" and allow_call:
@@ -395,7 +391,7 @@ class Prover:
             return None
         k = c.get("k")
         if k == "await":
-            t = self.term(c) if want else None  # `await bcrypt.compare(...)` is a term only as a whole
+            t = self.term(c) if want else None  # an awaited helper call is a term only as a whole
             return t or self.imp(c.get("e"), want)
         if k == "name" and c.get("id") in self.scope.falsy_err:
             return None if want else "an empty callback error"

@@ -1320,6 +1320,24 @@ _R4_TRUSTED = {
                                "{ if (err) return res.sendStatus(403); req.user = user; next(); }); };\n", None),
     "verify_callback_if_err_return": ("user", "module.exports = (req, res, next) => { jwt.verify(req.headers.authorization, k, (err, u) => "
                                               "{ if (err) { return res.sendStatus(403); } req.user = { id: u.id }; next(); }); };\n", None),
+    "logout_null": ("session", "module.exports = (req, res) => { req.session.userId = null; res.end(); };\n", None),
+    "logout_delete": ("session", "module.exports = (req, res) => { delete req.session.userId; res.end(); };\n", None),
+    "logout_false_undefined": ("user", "module.exports = (req, res) => { req.user = undefined; req.session.user = false; res.end(); };\n", None),
+    "value_is_term": ("session", "module.exports = (req, res, next) => { if (req.user) { req.session.userId = req.user.id; } next(); };\n", None),
+    "value_is_term_unguarded": ("session", "module.exports = (req, res, next) => { req.session.userId = req.user.id; next(); };\n", None),
+    "write_when_proven": ("user", "module.exports = async (req, res, next) => { if (req.session.userId) { req.user = await User.findById(req.session.userId); } next(); };\n", None),
+    "other_name": ("user", "module.exports = (req, res, next) => { req.profile = JSON.parse(req.headers.x); res.locals.theme = req.query.t; next(); };\n", None),
+    "below_the_state": ("user", "module.exports = (req, res, next) => { req.user.role = req.body.role; next(); };\n", None),
+    "plain_local_object": ("user", "module.exports = (req, res, next) => { const o = {}; o.user = JSON.parse(req.headers.x); next(); };\n", None),
+    "write_in_test_file": ("user", "module.exports = 1;\n", {"__tests__/set.js": "module.exports = (req) => { req.user = req.headers['x-user']; };\n",
+                                                           "set.test.js": "module.exports = (req) => { req.user = {}; };\n"}),
+    "verified_through_local": ("user", "module.exports = (req, res, next) => { const p = jwt.verify(req.headers.authorization, k); req.user = p; next(); };\n", None),
+    "ternary_verified_or_null": ("user", "module.exports = (req, res, next) => { req.user = req.query.a ? jwt.verify(req.headers.authorization, k) : null; next(); };\n", None),
+}
+
+
+# A password check is never proof: a login handler's write after one is an untrusted write
+_R4_LOGIN_WRITES = {
     "login_session": ("session", "module.exports = async (req, res) => {\n"
                                  "  const user = await User.findOne({ email: req.body.email });\n"
                                  "  if (!user) return res.status(401).end();\n"
@@ -1346,20 +1364,15 @@ _R4_TRUSTED = {
                                "  const user = await User.findOne({ email: req.body.email });\n"
                                "  if (!(await bcryptjs.compare(req.body.password, user.passwordHash))) return res.status(401).end();\n"
                                "  req.user = user; res.end();\n};\n", None),
-    "logout_null": ("session", "module.exports = (req, res) => { req.session.userId = null; res.end(); };\n", None),
-    "logout_delete": ("session", "module.exports = (req, res) => { delete req.session.userId; res.end(); };\n", None),
-    "logout_false_undefined": ("user", "module.exports = (req, res) => { req.user = undefined; req.session.user = false; res.end(); };\n", None),
-    "value_is_term": ("session", "module.exports = (req, res, next) => { if (req.user) { req.session.userId = req.user.id; } next(); };\n", None),
-    "value_is_term_unguarded": ("session", "module.exports = (req, res, next) => { req.session.userId = req.user.id; next(); };\n", None),
-    "write_when_proven": ("user", "module.exports = async (req, res, next) => { if (req.session.userId) { req.user = await User.findById(req.session.userId); } next(); };\n", None),
-    "other_name": ("user", "module.exports = (req, res, next) => { req.profile = JSON.parse(req.headers.x); res.locals.theme = req.query.t; next(); };\n", None),
-    "below_the_state": ("user", "module.exports = (req, res, next) => { req.user.role = req.body.role; next(); };\n", None),
-    "plain_local_object": ("user", "module.exports = (req, res, next) => { const o = {}; o.user = JSON.parse(req.headers.x); next(); };\n", None),
-    "write_in_test_file": ("user", "module.exports = 1;\n", {"__tests__/set.js": "module.exports = (req) => { req.user = req.headers['x-user']; };\n",
-                                                           "set.test.js": "module.exports = (req) => { req.user = {}; };\n"}),
-    "verified_through_local": ("user", "module.exports = (req, res, next) => { const p = jwt.verify(req.headers.authorization, k); req.user = p; next(); };\n", None),
-    "ternary_verified_or_null": ("user", "module.exports = (req, res, next) => { req.user = req.query.a ? jwt.verify(req.headers.authorization, k) : null; next(); };\n", None),
 }
+
+
+@pytest.mark.parametrize("name", sorted(_R4_LOGIN_WRITES))
+def test_a_write_after_a_password_check_is_not_trusted(js_mode, tmp_path_factory, monkeypatch, name):
+    monkeypatch.setattr(assumptions, "TRUST_SERVER_STATE", True)
+    guard, other, extra = _R4_LOGIN_WRITES[name]
+    state, reasons = _r4(js_mode, tmp_path_factory, f"pw_{name}", _r4_guard_project(guard, other, extra))
+    assert state == "unknown", (state, reasons)
 
 
 @pytest.mark.parametrize("name", sorted(_R4_TRUSTED))
