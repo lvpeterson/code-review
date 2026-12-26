@@ -737,9 +737,10 @@ class _Walker(Objects):
         if not (isinstance(bound[0], ast.Call) and self.builds_instance(frame, bound[0])):
             frame.depth = _MAX_DEPTH  # only what makes an instance is run; other calls are not inlined
         self.evaluated[key] = (None, {})  # `A.x = A()` style cycles end here
-        ran = set(self.ran)
+        ran, made = set(self.ran), set(self.made)
         got = self.eval(frame, bound[0], state.fork())
         self.module_ran |= self.ran - ran
+        self.module_made.update((r, i) for r, i in self.made.items() if r not in made)
         if not got:
             del self.evaluated[key]
             return None
@@ -1481,7 +1482,7 @@ def response_findings(project: PyProject, handlers: list) -> list:
             for entry in entries_for_lambda(project, handler.module, handler):
                 walker.calls = 0
                 walker.ran, walker.in_loop, walker.voided = set(walker.module_ran), set(), set()
-                walker.made = {}
+                walker.made, walker.looping = dict(walker.module_made), 0
                 walker.running = set()
                 walker.entry_params = frozenset(a.arg for a in ast.walk(handler.node.args) if isinstance(a, ast.arg))
                 ctx = walker.context(handler, entry.seeds, entry_self_taint(project, entry, handler) or self_taint,

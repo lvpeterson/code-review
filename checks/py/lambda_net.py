@@ -121,6 +121,7 @@ class Net:
         self.voided: set = set()      # those that may also run where the reader does not look
         self.net_info: dict = {}      # owner -> its class, for the `net:` labels
         self.made: dict = {}          # instance -> its class, for the handler being read
+        self.module_made: dict = {}   # those a module value holds
         self.looping = 0
 
     def mark_named(self, name: str) -> None:
