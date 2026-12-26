@@ -1101,8 +1101,11 @@ class _Walker:
         if isinstance(node, ast.Constant):
             value = str(node.value)
             return int(value) if value.isascii() and value.isdigit() and len(value) == 3 else None
+        if isinstance(node, ast.Call) and _dotted(node.func) == "int" and len(node.args) == 1 and not node.keywords:
+            node = node.args[0]
         name = _dotted(node)
         full = self.project.qualify(obj.ctx.sym.module, name) if name else ""
+        full = full.removesuffix(".value")  # `HTTPStatus.X.value` is the same number
         member = HTTPStatus.__members__.get(full[len("http.HTTPStatus."):]) if full.startswith("http.HTTPStatus.") else None
         return int(member) if member is not None else None
 

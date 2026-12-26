@@ -282,6 +282,8 @@ def test_a_store_into_an_unread_reply_keeps_it_unread(tmp_path):
 @pytest.mark.parametrize("status,want", [
     ("301", [SURE_GO]), ("302", [SURE_GO]), ("308", [SURE_GO]), ("'302'", [SURE_GO]), ("HTTPStatus.FOUND", [SURE_GO]),
     ("302 if w else 200", [SURE_GO]),
+    ("HTTPStatus.FOUND.value", [SURE_GO]), ("int(HTTPStatus.FOUND)", [SURE_GO]), ("int(HTTPStatus.FOUND.value)", [SURE_GO]),
+    ("HTTPStatus.CREATED.value", []), ("int(HTTPStatus.CREATED)", []), ("HTTPStatus.FOUND.name", [REVIEW_GO]),
     ("200", []), ("201", []), ("HTTPStatus.CREATED", []), ("201 if w else 200", []),
     ("w", [REVIEW_GO]), ("int(w)", [REVIEW_GO]), ("201 if w else int(w)", [REVIEW_GO]),
 ])
