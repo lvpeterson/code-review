@@ -51,12 +51,18 @@ class _Fn:
         self.errors: set = set()  # parameter names holding a caught exception
         self.in_except = False    # called while an exception is handled
         self.reply = False        # its result is part of a handler's reply
+        # the same three, only where the text is shown to reach that reply: else REVIEW
+        self.told: set = set()    # of `errors`
+        self.told_except = False  # of `in_except`
+        self.whole = False        # of `reply`: the result is used as it is, not one part of it
+        self.slots: set = set()   # else: the items of a returned tuple that reach it
         self.proven = False       # it does run: else everything about it is REVIEW
         self.depth = 0
         self.visits = 0
 
     def sig(self) -> tuple:
-        return len(self.events), len(self.packed), len(self.maybe), len(self.errors), self.in_except, self.reply, self.proven
+        return len(self.events), len(self.packed), len(self.maybe), len(self.errors), self.in_except, self.reply, self.proven, len(self.told), \
+            self.told_except, self.whole, len(self.slots)
 
 
 def _own_nodes(fn):
@@ -74,40 +80,54 @@ def _names(node) -> list:
 
 
 def _bindings(fn) -> list:
-    """(target names, value) of every assignment, loop, `with` and container fill of `fn`."""
+    """(target names, value, only a part of the value) of every assignment, loop, `with` and
+    container fill of `fn`."""
     out: list = []
     for n in _own_nodes(fn):
         if isinstance(n, ast.Assign):
+            part = any(isinstance(t, (ast.Tuple, ast.List)) for t in n.targets)
             roots = [root(x) for t in n.targets for x in (t.elts if isinstance(t, (ast.Tuple, ast.List)) else [t])]
-            out.append((roots, n.value))
+            out.append((roots, n.value, part))
         elif isinstance(n, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and n.value is not None:
-            out.append(([root(n.target)], n.value))
+            out.append(([root(n.target)], n.value, False))
         elif isinstance(n, (ast.For, ast.AsyncFor)):
-            out.append((_names(n.target), n.iter))
+            out.append((_names(n.target), n.iter, True))
         elif isinstance(n, (ast.With, ast.AsyncWith)):
-            out += [(_names(i.optional_vars), i.context_expr) for i in n.items if i.optional_vars is not None]
+            out += [(_names(i.optional_vars), i.context_expr, False) for i in n.items if i.optional_vars is not None]
         elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _FILLS:
-            out += [([root(n.func.value)], a) for a in list(n.args) + [k.value for k in n.keywords]]
+            out += [([root(n.func.value)], a, False) for a in list(n.args) + [k.value for k in n.keywords]]
     return out
 
 
-def _flowing(fn) -> set:
-    """ids of the calls whose result can be part of what `fn` returns."""
+def _flowing(fn) -> tuple:
+    """(ids of the calls whose result can be part of what `fn` returns, those of them whose result
+    gets there as it is: not one item, key or attribute of it, {call id: the items of an unpacked
+    result that do})."""
     sources: dict = {}
-    for roots, value in _bindings(fn):
-        for r in roots:
-            sources.setdefault(r, []).append(value)
-    todo = [n.value for n in _own_nodes(fn) if isinstance(n, ast.Return) and n.value is not None]
-    out: set = set()
+    for roots, value, part in _bindings(fn):
+        for i, r in enumerate(roots):
+            sources.setdefault(r, []).append((value, part, i))
+    slots: dict = {}
+    todo = [(n.value, True) for n in _own_nodes(fn) if isinstance(n, ast.Return) and n.value is not None]
+    any_of: set = set()
+    whole: set = set()
     seen: set = set()
     while todo:
-        for n in ast.walk(todo.pop()):
-            if isinstance(n, ast.Call):
-                out.add(id(n))
-            elif isinstance(n, ast.Name) and n.id not in seen:
-                seen.add(n.id)
-                todo += sources.get(n.id, [])
-    return out
+        n, direct = todo.pop()
+        if isinstance(n, ast.Call):
+            any_of.add(id(n))
+            if direct:
+                whole.add(id(n))
+        elif isinstance(n, ast.Name) and (n.id, direct) not in seen:
+            seen.add((n.id, direct))
+            for value, part, i in sources.get(n.id, []):
+                if direct and part and isinstance(value, ast.Call):
+                    slots.setdefault(id(value), set()).add(i)
+                todo.append((value, direct and not part))
+        if isinstance(n, (ast.Subscript, ast.Attribute)):
+            direct = False
+        todo += [(c, direct) for c in ast.iter_child_nodes(n)]
+    return any_of, whole, slots
 
 
 def _excepts(fn) -> dict:
@@ -122,7 +142,8 @@ def _excepts(fn) -> dict:
     return out
 
 
-def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, env: dict, errors: set, unbound: bool, edge: bool) -> None:
+def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, env: dict, errors: set, told: set, unbound: bool,
+               edge: bool) -> None:
     """Bind the arguments of `call` that hold the event or an exception to the callee's parameters."""
     lay = param_layout(callee.sym)
     args = list(call.args)[1 if unbound else 0:]
@@ -137,6 +158,8 @@ def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, env: dict, errors: set, 
             callee.maybe.add(param)
         if isinstance(value, ast.Name) and value.id in errors:
             callee.errors.add(param)
+            if value.id in told:
+                callee.told.add(param)
 
     for i, a in enumerate(args):
         if isinstance(a, ast.Starred):
@@ -203,7 +226,7 @@ def _decorator(d, deco: Symbol, proven: bool) -> list:
             state.packed.add(w.args.vararg.arg)
         if w.args.kwarg:
             state.bags.add(w.args.kwarg.arg)
-        state.reply = True
+        state.reply = state.whole = True
         out.append(state)
     for state in out:
         state.proven = proven
@@ -226,6 +249,16 @@ def _packaged_targets(project: PyProject, packaged: PackagedImports, module: str
         if sym is not None:
             out.append(sym)
     return out, proven
+
+
+def _reaching(state: _Fn, ret: ast.Return) -> Optional[ast.Return]:
+    """The part of `ret` shown to reach the reply: all of it, or the items the caller keeps."""
+    if state.whole:
+        return ret
+    if not state.slots or not isinstance(ret.value, ast.Tuple):
+        return None
+    kept = [e for i, e in enumerate(ret.value.elts) if i in state.slots]
+    return ast.copy_location(ast.Return(value=ast.copy_location(ast.Tuple(elts=kept, ctx=ast.Load()), ret)), ret)
 
 
 def _walk(state: _Fn, visit, event_names: set) -> None:
@@ -259,6 +292,7 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, pack
         have.packed |= seed.packed
         have.bags |= seed.bags
         have.reply |= seed.reply
+        have.whole |= seed.whole
         have.proven |= seed.proven
         settle(have, before)
     while todo:
@@ -277,7 +311,7 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, pack
             state.maybe.update(params)
             state.errors.update(params)
         try:
-            flowing = _flowing(fn)
+            flowing, whole, slots = _flowing(fn)
             excepts = _excepts(fn)
             found = wrapped.get(key)
             if found is None:
@@ -290,6 +324,8 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, pack
                 edge = edge and state.proven and state.depth < _MAX_DEPTH
                 handled = excepts.get(id(call))
                 errors = state.errors | (handled or set())
+                direct = edge and state.whole and id(call) in whole
+                told = state.told | (handled or set()) if direct else set()
                 for target in targets:
                     if target.module in skipped:
                         continue
@@ -302,10 +338,14 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, pack
                         owner = _dotted(call.func.value)
                         ref = project.resolve(state.sym.module, owner) if owner else None
                         unbound = ref is not None and ref.kind == "class"
-                    _hand_over(state, callee, call, env, errors, unbound, edge)
+                    _hand_over(state, callee, call, env, errors, told, unbound, edge)
                     callee.proven |= edge
                     callee.in_except |= state.in_except or handled is not None
                     callee.reply |= state.reply and id(call) in flowing
+                    callee.whole |= direct
+                    if edge and state.whole:
+                        callee.slots |= slots.get(id(call), set())
+                    callee.told_except |= direct and (state.told_except or handled is not None)
                     settle(callee, before)
 
             _walk(state, visit, event_names)
@@ -461,7 +501,7 @@ def helper_findings(project: PyProject, checker_cls) -> list:
                 state = _Fn(sym)
                 params = [a.arg for a in sym.node.args.args if a.arg not in ("self", "cls")]
                 state.events.update(params[:1])
-                state.reply = state.proven = True
+                state.reply = state.whole = state.proven = True
                 seeds += [state] + _wrappers(project, sym, packaged, decorators)
     if not seeds:
         return []
@@ -481,6 +521,13 @@ def helper_findings(project: PyProject, checker_cls) -> list:
             hit = table[module] = checker_cls(pf.rel, pf.tree, pf.text)
         return hit
 
+    def returned(c, node, shown, sure: tuple, may: tuple, conf: Optional[str]) -> None:
+        before = len(c.findings)
+        if shown is not None:
+            c.returned(shown, *sure, conf)
+        if len(c.findings) == before:
+            c.returned(node, *may, "REVIEW")
+
     def apply(c, state: _Fn, conf: Optional[str]) -> None:
         conf = conf if state.proven else "REVIEW"
         try:
@@ -496,9 +543,12 @@ def helper_findings(project: PyProject, checker_cls) -> list:
             _walk(state, visit, names_of_the_event)
             for n in ast.walk(state.sym.node):
                 if state.reply and isinstance(n, ast.ExceptHandler):
-                    c.except_handler(n, conf)
+                    for ret in ast.walk(n):
+                        if isinstance(ret, ast.Return):
+                            returned(c, ret, _reaching(state, ret), ({n.name}, True), ({n.name}, True), conf)
                 elif state.reply and isinstance(n, ast.Return) and (state.errors or state.in_except):
-                    c.returned(n, state.errors, state.in_except, conf)
+                    returned(c, n, n if state.whole else None, (state.told, state.told_except),
+                             (state.errors, state.in_except), conf)
         except Exception:  # an expression too deep to read: the other functions are still checked
             get_summaries(project).failed.append(state.sym)
 
@@ -547,7 +597,8 @@ def helper_findings(project: PyProject, checker_cls) -> list:
                 review += found
 
     out: dict = {}
-    for f in [f for c in checkers.values() for f in c.findings] + review:
+    found = [f for c in checkers.values() for f in c.findings] + review
+    for f in sorted(found, key=lambda f: f.confidence is not None):  # a proven one is listed first
         if f.check_id in ("LMB-007", "LMB-012"):
-            out.setdefault((f.check_id, str(f.file), f.line), f)  # a proven one is listed first
+            out.setdefault((f.check_id, str(f.file), f.line), f)
     return [out[k] for k in sorted(out)]

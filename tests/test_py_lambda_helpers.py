@@ -166,7 +166,11 @@ def test_error_formatting_helpers(tmp_path):
 def test_exception_helper_once_for_two_handlers_and_method(tmp_path):
     one = "from errors import fmt\n\ndef handler(event, context):\n    try:\n        pass\n" \
           "    except Exception as e:\n        return {'body': fmt(e)}\n"
-    files = {"one.py": one, "two.py": one, "errors.py": "def fmt(err):\n    return str(err)\n"}
+    three = "from errors import Fmt\n\ndef handler(event, context):\n    try:\n        pass\n" \
+            "    except Exception as e:\n        return {'body': Fmt().text(e)}\n"
+    files = {"one.py": one, "two.py": one, "three.py": three,
+             "errors.py": "def fmt(err):\n    return str(err)\n\nclass Fmt:\n    def text(self, err):\n"
+                          "        return fmt(err)\n"}
     assert found(tmp_path, files, "LMB-012") == [low("errors.py", 2)]
 
 
