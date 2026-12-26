@@ -14,6 +14,7 @@ which names:
 from __future__ import annotations
 
 import ast
+from collections import deque
 from typing import Optional
 
 from checks.py.callgraph import _dotted, find_method
@@ -31,6 +32,8 @@ _FILLS = frozenset({"append", "extend", "insert", "add", "update", "setdefault"}
 _WEB = frozenset({"flask", "fastapi", "django", "starlette", "rest_framework", "aiohttp", "tornado", "bottle",
                   "pyramid", "falcon", "sanic"})
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_MAX_VISITS = 6    # of one function; then everything it is handed is REVIEW
+_MAX_DEPTH = 50    # calls down from a handler; past it, REVIEW
 _TABLE_EVENTS = ("evt", "lambda_event")  # with `event`: what a function handed to a table calls it
 _REGISTERS = frozenset({"route", "register", "on", "get", "post", "put", "patch", "delete", "command", "handler",
                         "add", "subscribe", "action", "event"})
@@ -49,6 +52,8 @@ class _Fn:
         self.in_except = False    # called while an exception is handled
         self.reply = False        # its result is part of a handler's reply
         self.proven = False       # it does run: else everything about it is REVIEW
+        self.depth = 0
+        self.visits = 0
 
     def sig(self) -> tuple:
         return len(self.events), len(self.packed), len(self.maybe), len(self.errors), self.in_except, self.reply, self.proven
@@ -157,7 +162,7 @@ def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, env: dict, errors: set, 
             give(lay.kwarg, k.value)
 
 
-def _wrappers(project: PyProject, handler: Symbol, packaged: PackagedImports) -> list:
+def _wrappers(project: PyProject, handler: Symbol, packaged: PackagedImports, read: set) -> list:
     """(state of the decorator itself or of the function it wraps the handler in)."""
     out: list = []
     for d in handler.node.decorator_list:
@@ -166,7 +171,9 @@ def _wrappers(project: PyProject, handler: Symbol, packaged: PackagedImports) ->
         found_decos, proven = ([deco], True) if deco is not None else packaged.symbols(handler.module, name) \
             if name else ([], False)
         for deco in found_decos:
-            if deco.kind in ("function", "class"):
+            key = (id(deco.node), isinstance(d, ast.Call))
+            if deco.kind in ("function", "class") and key not in read:
+                read.add(key)
                 out += _decorator(d, deco, proven)
     return out
 
@@ -228,8 +235,9 @@ def _walk(state: _Fn, visit, event_names: set) -> None:
 def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, packaged: PackagedImports) -> dict:
     """id(function node) -> _Fn for everything the handlers call (a monotone worklist)."""
     states: dict = {}
-    todo: list = []
+    todo: deque = deque()  # first in, first out: callers settle before what they call
     waiting: set = set()
+    wrapped: dict = {}  # id(node) -> calls_with_targets, resolved once
 
     def state_of(sym: Symbol) -> _Fn:
         return states.get(id(sym.node)) or _Fn(sym)
@@ -254,22 +262,32 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, pack
         have.proven |= seed.proven
         settle(have, before)
     while todo:
-        key = todo.pop()
+        key = todo.popleft()
         waiting.discard(key)
         state = states[key]
         fn = state.sym.node
         if not isinstance(fn, _DEFS):
             continue
+        state.visits += 1
+        if state.visits > _MAX_VISITS + 3:  # the flags that can still change have changed
+            continue
+        if state.visits == _MAX_VISITS:
+            params = [a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs
+                      + [fn.args.vararg, fn.args.kwarg] if a is not None and a.arg not in ("self", "cls")]
+            state.maybe.update(params)
+            state.errors.update(params)
         try:
             flowing = _flowing(fn)
             excepts = _excepts(fn)
-            found = {id(c): ts for c, ts in calls_with_targets(project, state.sym)}
+            found = wrapped.get(key)
+            if found is None:
+                found = wrapped[key] = {id(c): ts for c, ts in calls_with_targets(project, state.sym)}
 
             def visit(call, env):
                 targets, edge = found.get(id(call), ()), True
                 if not targets:
                     targets, edge = _packaged_targets(project, packaged, state.sym.module, call)
-                edge = edge and state.proven
+                edge = edge and state.proven and state.depth < _MAX_DEPTH
                 handled = excepts.get(id(call))
                 errors = state.errors | (handled or set())
                 for target in targets:
@@ -277,6 +295,8 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, pack
                         continue
                     callee = state_of(target)
                     before = callee.sig()
+                    if id(target.node) not in states:
+                        callee.depth = state.depth + 1
                     unbound = False
                     if is_plain_method(target) and isinstance(call.func, ast.Attribute):
                         owner = _dotted(call.func.value)
@@ -431,6 +451,7 @@ def helper_findings(project: PyProject, checker_cls) -> list:
     seeds: list = []
     handler_modules: set = set()
     packaged = PackagedImports(project)
+    decorators: set = set()
     for name, mod in modules.items():
         if not is_lambda_source(mod.pf.text):
             continue
@@ -441,7 +462,7 @@ def helper_findings(project: PyProject, checker_cls) -> list:
                 params = [a.arg for a in sym.node.args.args if a.arg not in ("self", "cls")]
                 state.events.update(params[:1])
                 state.reply = state.proven = True
-                seeds += [state] + _wrappers(project, sym, packaged)
+                seeds += [state] + _wrappers(project, sym, packaged, decorators)
     if not seeds:
         return []
     # a local of this name is the event in the handler file, and so here
