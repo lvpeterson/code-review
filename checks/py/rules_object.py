@@ -88,6 +88,9 @@ _SECRET_STEPS = frozenset({"split", "rsplit", "partition", "replace", "removepre
                            "lstrip", "rstrip", "lower", "upper", "encode", "decode", "hexdigest", "digest",
                            "sha1", "sha256", "sha512", "blake2b", "new", "pbkdf2_hmac"})
 _PRIMARY_KEYS = frozenset({"id", "pk", "sk"})
+# `Key(...)` conditions only a sort key takes, and the parts of a condition written as a string.
+_SORT_OPERATORS = frozenset({"begins_with", "between", "lt", "lte", "gt", "gte"})
+_EXPRESSION_TOKEN = re.compile(r"[:#]?[\w.]+|<=|>=|<>|[=<>(),]")
 # Item attributes that say whose it is, compared without case or underscores.
 _OWNER_COLUMNS = frozenset({"owner", "ownerid", "user", "userid", "tenant", "tenantid", "accountid",
                             "createdby", "pk", "sk"})
@@ -864,14 +867,14 @@ class _Run:
                 return self._condition(frame, binds[0][1], seen | {node.id})
         return MAYBE if self.marks(frame, node) & {USER, UNSURE} else None
 
-    def _keyword(self, frame, kw: ast.keyword) -> Optional[str]:
+    def _keyword(self, frame, kw: ast.keyword, call: Optional[ast.Call] = None) -> Optional[str]:
         if kw.arg is None:
             return MAYBE if self.marks(frame, kw.value) & {USER, UNSURE} else None
         if kw.arg in _NOT_KEY_KW or kw.arg.rpartition("__")[2] in _BAD_LOOKUPS:
             return None
         if kw.arg in ("Key", "filter"):
             got = self._document(frame, kw.value, set())
-            if got == YES and kw.arg == "Key" and self._sort_keyed(frame, kw.value):
+            if got == YES and kw.arg == "Key" and self._sort_keyed(frame, call, kw.value):
                 return MAYBE
             return got
         return self.user_value(frame, kw.value)
@@ -908,7 +911,7 @@ class _Run:
         leaf = _leaf(call)
         if leaf not in _CONDITION_STEPS:
             return None
-        out = [self._keyword(frame, k) for k in call.keywords]
+        out = [self._keyword(frame, k, call) for k in call.keywords]
         for i, a in enumerate(call.args):
             if leaf in ("find_one", "find_one_and_update", "find_one_and_delete"):
                 out.append(self._document(frame, a, set()) if i == 0 else None)
@@ -1360,8 +1363,9 @@ class _Run:
         if condition is None:
             return False
         condition = self._bound(frame, condition)
+        restated = self._restated(frame, call)
         if not isinstance(condition, (ast.Constant, ast.JoinedStr)):
-            return self._key_condition(frame, condition)
+            return self._key_condition(frame, condition, restated)
         values = self._bound(frame, kw["ExpressionAttributeValues"]) if "ExpressionAttributeValues" in kw else None
         if not (isinstance(condition, ast.Constant) and isinstance(condition.value, str)
                 and isinstance(values, ast.Dict)) or re.search(r"(?i)\b(or|not)\b", condition.value):
@@ -1371,9 +1375,16 @@ class _Run:
         for m in re.finditer(r"([#\w.]+)\s*(?<![<>!=])=\s*(:\w+)|(:\w+)\s*=\s*([#\w.]+)", condition.value):
             column, value = (m.group(1), m.group(2)) if m.group(1) else (m.group(4), m.group(3))
             column = self._column(frame, call, column)
-            if value in users and (column is None or self._owner_column(column)):
+            if value in users and (column is None or self._owner_column(column) and column not in restated):
                 return True
         return False
+
+    def _restated(self, frame, call: ast.Call) -> frozenset:
+        """The key attributes the call gives the user as their value: a condition that says the same
+        of one of them holds for whatever item the key reaches, so it restricts nothing."""
+        key = next((k.value for k in call.keywords if k.arg == "Key"), None)
+        entries = self._key_entries(frame, key) if key is not None else None
+        return frozenset(n for n, v, _op in entries or () if self.user_value(frame, v) == YES)
 
     def _column(self, frame, call: ast.Call, name: str) -> Optional[str]:
         """The attribute an expression string names; "" when it cannot be read, None for a `#name`
@@ -1433,7 +1444,7 @@ class _Run:
         if leaf == "put_item":
             return self._put_scoped(frame, call, args[0])
         if leaf in _DYNAMO_KEYS:
-            pinned = self._user_entry(frame, args[0]) and not self._sort_keyed(frame, args[0])
+            pinned = self._user_entry(frame, args[0]) and not self._sort_keyed(frame, call, args[0])
             return pinned or leaf != "get_item" and self._condition_scoped(frame, call)
         if leaf == "query":
             condition = self._bound(frame, args[0])
@@ -1444,40 +1455,92 @@ class _Run:
                 and not self._sort_only(frame, self._condition_entries(frame, condition))
         return len(args) > 1 and self._sql_scoped(frame, args[0], args[1])
 
-    def _sort_only(self, frame, entries) -> bool:
-        """The user is the sort key only, under a partition key the client chooses: the key does not
-        pin the item to the user (as for `put_item`)."""
-        entries = [(name.lower(), v) for name, v in entries]
-        users = {name for name, v in entries if self.user_value(frame, v) == YES}
-        return users == {"sk"} and any(n in ("pk", "id") and REQ in self.marks(frame, v) for n, v in entries)
+    def _client_chosen(self, frame, node) -> bool:
+        """The client has, or may have, a say in the value: not shown to be the user's or the server's."""
+        return bool(self.marks(frame, node) & {REQ, UNSURE}) and self.user_value(frame, node) != YES
 
-    def _sort_keyed(self, frame, node) -> bool:
+    def _sort_only(self, frame, entries) -> bool:
+        """The key holds the user but nothing shows that it is the partition key, and the client
+        chooses another part of it: it may be the sort key, under anyone's partition.
+
+        `entries` are (attribute, value, operator): "eq"; "range" for a condition only a sort key
+        takes; "spread" for a part that cannot be read; "shadowed" for one a spread may overwrite."""
+        users = [(n.lower(), op) for n, v, op in entries
+                 if op != "spread" and self.user_value(frame, v) == YES]
+        clients = [(n.lower(), op) for n, v, op in entries if self._client_chosen(frame, v)]
+        if not users or not clients:
+            return False
+        sure = [(n, op) for n, op in users if op != "shadowed"]
+        # `pk`, and `id` beside `sk`, are the usual names of a partition key.
+        if ("pk", "eq") in sure or ("id", "eq") in sure and all(n == "sk" for n, _op in clients):
+            return False
+        # A query takes anything but equality on the sort key only, so the user's is the partition.
+        return not (any(op == "eq" for _n, op in sure) and all(op == "range" and n != "pk" for n, op in clients))
+
+    def _sort_keyed(self, frame, call: Optional[ast.Call], node) -> bool:
         """`_sort_only` for a key document."""
-        doc = self._bound(frame, node)
-        return isinstance(doc, ast.Dict) and self._sort_only(frame, zip(map(_key_name, doc.keys), doc.values))
+        entries = self._key_entries(frame, node)
+        return entries is not None and self._sort_only(frame, entries)
 
     def sort_keyed_load(self, site) -> bool:
         return isinstance(site.node, ast.Call) \
-            and any(k.arg == "Key" and self._sort_keyed(site.frame, k.value) for k in site.node.keywords)
+            and any(k.arg == "Key" and self._sort_keyed(site.frame, site.node, k.value) for k in site.node.keywords)
+
+    def _key_entries(self, frame, node, depth: int = 0) -> Optional[list]:
+        """The `_sort_only` entries of a key document, spreads laid out; None when it is not one."""
+        doc = self._bound(frame, node)
+        if not isinstance(doc, ast.Dict):
+            return None
+        out: list = []
+        for k, v in zip(doc.keys, doc.values):
+            if k is not None:
+                name = _key_name(k)
+                out = [e for e in out if not name or e[0] != name]
+                out.append((name, v, "eq"))
+                continue
+            inner = self._key_entries(frame, v, depth + 1) if depth < 3 else None
+            if inner is not None:
+                names = {n for n, _v, _op in inner if n}
+                out = [e for e in out if e[0] not in names] + inner
+            elif self._client_chosen(frame, v):
+                out = [(n, x, op if op == "spread" else "shadowed") for n, x, op in out] + [("", v, "spread")]
+        return out
 
     def _condition_entries(self, frame, node) -> list:
-        """(column, value) for each AND-ed `Key(column).eq(value)`."""
+        """The `_sort_only` entries of a `Key(...)` condition."""
         node = self._bound(frame, node)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
             return self._condition_entries(frame, node.left) + self._condition_entries(frame, node.right)
-        if isinstance(node, ast.Call) and len(node.args) == 1 and isinstance(node.func, ast.Attribute):
-            return [(_attr_name(node.func.value), node.args[0])]
-        return []
+        if isinstance(node, ast.Call) and node.args and isinstance(node.func, ast.Attribute):
+            op = "eq" if node.func.attr == "eq" else "range" if node.func.attr in _SORT_OPERATORS else ""
+            if op:
+                return [(_attr_name(node.func.value), a, op) for a in node.args]
+        return [("", node, "eq")]
 
     def _string_entries(self, frame, call: ast.Call, condition, values) -> list:
-        """(column, value) for each comparison of a literal key condition."""
+        """The `_sort_only` entries of a literal key condition."""
         values = self._bound(frame, values)
         if not (isinstance(condition, ast.Constant) and isinstance(condition.value, str)
                 and isinstance(values, ast.Dict)):
             return []
         named = {_key_name(k): v for k, v in zip(values.keys, values.values)}
-        pairs = re.findall(r"([#\w.]+)\s*(?:=|,)\s*(:\w+)", condition.value)
-        return [(self._column(frame, call, c) or "", named[v]) for c, v in pairs if v in named]
+        tokens = _EXPRESSION_TOKEN.findall(condition.value)
+        out = []
+        for i, token in enumerate(tokens):
+            if token not in named:
+                continue
+            before = [t.lower() for t in tokens[max(i - 4, 0):i]]
+            column, op = "", "eq"
+            if len(before) >= 2 and before[-1] == "=":
+                column = tokens[i - 2]
+            elif len(before) >= 2 and before[-1] in ("<", ">", "<=", ">=", ",", "between"):
+                column, op = tokens[i - 2], "range"
+            elif len(before) == 4 and before[-1] == "and" and before[-3] == "between":
+                column, op = tokens[i - 4], "range"
+            elif i + 2 < len(tokens) and tokens[i + 1] == "=":
+                column = tokens[i + 2]
+            out.append((self._column(frame, call, column) or "", named[token], op))
+        return out
 
     def _user_entry(self, frame, node) -> bool:
         doc = self._bound(frame, node)
@@ -1485,13 +1548,14 @@ class _Run:
             return any(self.user_value(frame, v) == YES for v in doc.values)
         return self.user_value(frame, node) == YES
 
-    def _key_condition(self, frame, node) -> bool:
+    def _key_condition(self, frame, node, restated: frozenset = frozenset()) -> bool:
         node = self._bound(frame, node)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
-            return self._key_condition(frame, node.left) or self._key_condition(frame, node.right)
+            return self._key_condition(frame, node.left, restated) \
+                or self._key_condition(frame, node.right, restated)
         return isinstance(node, ast.Call) and _leaf(node) in ("eq", "begins_with") and len(node.args) == 1 \
             and isinstance(node.func, ast.Attribute) and self._owner_column(_attr_name(node.func.value)) \
-            and self.user_value(frame, node.args[0]) == YES
+            and _attr_name(node.func.value) not in restated and self.user_value(frame, node.args[0]) == YES
 
     def _sql_scoped(self, frame, statement, parameters) -> bool:
         """A literal statement whose `column = <user>` is in its WHERE clause, or an INSERT of the user."""
@@ -2318,7 +2382,8 @@ def lambda_object_authz(project: PyProject, entry_points: list) -> list[Finding]
             review = []
             sort_key = verdict == UNCLEAR and run.sort_keyed_load(site)
             if sort_key:
-                review.append("the user is only the sort key, under a partition key the client chooses")
+                review.append("the user is not shown to be the partition key, and the client chooses another "
+                              "part of the key")
             elif verdict == UNCLEAR:
                 review.append("an access check is there but could not be read")
             if trigger == "unknown":

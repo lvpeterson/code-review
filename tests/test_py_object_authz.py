@@ -576,7 +576,7 @@ def test_lambda_write_is_high(tmp_path):
 
 @pytest.mark.parametrize("body", [
     "sub = event['requestContext']['authorizer']['claims']['sub']\norder_id = event['pathParameters']['id']\n"
-    "item = table.get_item(Key={'owner': sub, 'id': order_id}).get('Item')\n"
+    "item = table.get_item(Key={'pk': sub, 'id': order_id}).get('Item')\n"
     "return {'statusCode': 200, 'body': json.dumps(item)}",
     "sub = event['requestContext']['authorizer']['claims']['sub']\norder_id = event['pathParameters']['id']\n"
     "key = {'pk': f'USER#{sub}', 'sk': order_id}\n"
@@ -786,7 +786,7 @@ def test_lambda_opaque_access_by_the_authorizer_is_clean(tmp_path, call):
 
 
 @pytest.mark.parametrize("body", [
-    "table.delete_item(Key={'owner': sub, 'id': oid})",
+    "table.delete_item(Key={'pk': sub, 'id': oid})",
     "table.delete_item(Key={'pk': f'USER#{sub}', 'sk': oid})",
     "table.query(KeyConditionExpression=Key('pk').eq(sub) & Key('sk').eq(oid))",
     'cur.execute("DELETE FROM o WHERE id=%s AND owner=%s", (oid, sub))',
