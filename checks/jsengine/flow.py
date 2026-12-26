@@ -16,8 +16,7 @@ true on that path. A block returns (falls through, proven afterwards).
 * loop, switch: evaluated from the state before; afterwards that same state, falling through.
 * try: the body, the catch and the finally all start from the state BEFORE the try (anything in
   the body may throw); afterwards the AND over the body and the catch, whichever fall through.
-* A labelled `break`/`continue` (the frontends keep them as an `unknown` statement) makes every
-  statement list that contains one prove nothing to the code after it.
+* A labelled `break`/`continue` (a `jump` statement): a function that contains one proves nothing.
 * var, assign, expr: evaluate; then, if the statement is a VERIFICATION, `proven` becomes true.
 
 Expressions are walked with the state in force at that point (`a ? b : c`, `&&`, `||`, `??`). A
@@ -172,7 +171,6 @@ class Flow:
         self.pr = Prover(self)
         self.active: set = set()
         self.error_next = env.style == "express" and len(fn.params) == 3
-        self._jumps: dict[int, bool] = {}
         self._lost: dict = {}
         self.sink_syms, self.shadowed, self.name_level = self._sink_info()
         self.res = Result()
@@ -183,7 +181,20 @@ class Flow:
     def execute(self, proven) -> Result:
         start = proven if isinstance(proven, str) else ("assumed" if proven else None)
         self._pass(start)
+        self._check_jumps()
         return self.res
+
+    def _check_jumps(self) -> None:
+        """A labelled `break`/`continue` may skip any check, so a function that contains one (in
+        itself or a nested function) proves nothing."""
+        if not any(n.get("k") == "jump" for n in self._tree(self.top_fn)):
+            return
+        r = self.res
+        why = "a labelled break or continue can skip a check, so nothing in this function is proof"
+        r.unproven += [(line, why) for line in r.sink_lines if line not in {u for u, _ in r.unproven}]
+        r.proofs = []
+        r.unproven_completion = r.unproven_completion or r.completes
+        r.term_completion = r.returns_promise = False
 
     def _pass(self, start) -> None:
         self.res = Result(files=[self.rel])
@@ -342,14 +353,6 @@ class Flow:
 
     # -- statements ----------------------------------------------------------------------------
 
-    def has_jump(self, stmts) -> bool:
-        key = id(stmts)
-        if key not in self._jumps:
-            self._jumps[key] = any(
-                n.get("k") == "unknown" and str(n.get("text", "")).lstrip().startswith(("break ", "continue "))
-                for n in nodes(stmts))
-        return self._jumps[key]
-
     def hoist(self, stmts) -> None:
         """Function declarations in code that does not run can still be called from code that does."""
         for n in nodes(stmts):
@@ -357,14 +360,12 @@ class Flow:
                 self.run_nested(n["init"].get("ref"), self.scope.entry)
 
     def block(self, stmts, p):
-        start, falls = p, True
+        falls = True
         for i, s in enumerate(stmts or []):
             if not falls:
                 self.hoist(stmts[i:])
                 break
             falls, p = self.stmt(s, p)
-        if self.has_jump(stmts):
-            p = start  # a labelled jump may skip anything in this list
         return falls, p
 
     def verified(self, e, ret=False):

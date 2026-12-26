@@ -5,6 +5,14 @@ then with the named switch ("state" or "env") on, where its own assertions apply
 """
 
 FLOW = {
+    "test_statements[label_break_tab]": "state",
+    "test_statements[label_break_comment]": "state",
+    "test_statements[label_in_callback]": "state",
+    "test_statements[label_break_skips]": "state",
+    "test_statements[label_continue_skips]": "state",
+    "test_statements[label_inside]": "state",
+    "test_statements[label_after_proof]": "state",
+    "test_statements[unlabelled_break_is_fine]": "state",
     "test_any_sink_name_and_start_state": "state",
     "test_assigned[as_other_variable]": "state",
     "test_assigned[as_property_only]": "state",
@@ -90,8 +98,6 @@ FLOW = {
     "test_statements[else_if_chain]": "state",
     "test_statements[if_else]": "state",
     "test_statements[if_no_else]": "state",
-    "test_statements[label_after_proof]": "state",
-    "test_statements[label_inside]": "state",
     "test_statements[loop_body_guard]": "state",
     "test_statements[proof_stays]": "state",
     "test_statements[ret_guard]": "state",

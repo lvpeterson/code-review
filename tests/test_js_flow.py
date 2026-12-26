@@ -149,10 +149,14 @@ STATEMENTS = [
     ("try_finally_after", "@T try { jwt.verify(token, K); } catch (e) { return @D; } finally { log(); } next();", "P"),
     ("try_no_catch", "@T try { jwt.verify(token, K); } finally { log(); } next();", "P"),
     ("block_nested", "{ { if (!req.user) return @D; } } next();", "P"),
-    ("label_inside", "a: { if (req.q) break a; if (!req.user) return @D; next(); }", "P"),
-    ("label_after_proof", "if (!req.user) return @D;\na: { if (req.q) break a; }\nnext();", "P"),
+    ("label_inside", "a: { if (req.q) break a; if (!req.user) return @D; next(); }", "U"),  # a function with a labelled jump proves nothing
+    ("label_after_proof", "if (!req.user) return @D;\na: { if (req.q) break a; }\nnext();", "U"),  # a function with a labelled jump proves nothing
     ("proof_stays", "if (!req.user) return @D; log(); if (req.q) { log(); } next();", "P"),
     ("no_guard", "next();", "U"),
+    ("label_break_tab", "a: { if (req.q) break\ta; if (!req.user) return @D; }\nnext();", "U"),
+    ("label_break_comment", "a: { if (req.q) break/**/a; if (!req.user) return @D; }\nnext();", "U"),
+    ("label_in_callback", "const ok = () => { a: { if (req.q) break\ta; if (!req.user) return false; } return true };\nif (!ok()) return @D; next();", "U"),
+    ("unlabelled_break_is_fine", "for (const x of req.xs) { if (x) break; }\nif (!req.user) return @D; next();", "P"),
     ("branch_only", "if (req.q) { next(); }", "U"),
     ("guard_in_one_branch", "if (req.q) { if (!req.user) return @D; } next();", "U"),
     ("loop_after", "for (const x of req.xs) { if (!req.user) return @D; } next();", "U"),
@@ -867,3 +871,10 @@ def test_recursion_terminates(js_mode, tmp_path_factory):
     src = "function r(req, res, next) { r(req, res, next); if (!r(req)) return; next(); }\n"
     model = _model(js_mode, tmp_path_factory, "recursion", {"app.js": src})
     assert _run(model, "r").unproven
+
+
+def test_labelled_jumps_are_their_own_node(js_mode, tmp_path_factory):
+    src = ("function f(a) {\n  x: for (;;) { if (a) break\tx; if (a) continue/**/x; break; }\n}\n")
+    model = _model(js_mode, tmp_path_factory, "jump_nodes", {"app.js": src})
+    jumps = [n for n in flow.tree(model.ir["app.js"], _find(model, "f")) if n.get("k") == "jump"]
+    assert sorted(n["label"] for n in jumps) == ["x", "x"]

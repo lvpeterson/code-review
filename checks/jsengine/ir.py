@@ -13,7 +13,7 @@ from typing import Any, Iterator
 SCHEMA_VERSION = 1
 
 # Statement kinds; every other dict carrying "k" is an expression.
-STMT_KINDS = frozenset({"var", "assign", "expr", "return", "throw", "if", "loop", "switch", "try", "block"})
+STMT_KINDS = frozenset({"var", "assign", "expr", "return", "throw", "if", "loop", "switch", "try", "block", "jump"})
 
 
 @dataclass

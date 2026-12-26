@@ -26,6 +26,7 @@ Stmt      var    {"k":"var","line","name":str|null,"pattern":Expr|null,"init":Ex
           switch {"k":"switch","line","e":Expr,"cases":[{"test":Expr|null,"body":[Stmt]}]}
           try    {"k":"try","line","body":[Stmt],"param":str|null,"catch":[Stmt]|null,"finally":[Stmt]|null}
           block  {"k":"block","line","body":[Stmt]}
+          jump   {"k":"jump","line","label":str}              -- a labelled `break` or `continue`
 Expr      name   {"k":"name","line","id":str,"sym":Sym|null,"type":str|null}
           member {"k":"member","line","obj":Expr,"prop":str|null,"computed":Expr|null,"type":str|null,"optional":bool}
           call   {"k":"call","line","callee":Expr,"args":[Expr],"sym":Sym|null,"type":str|null}
