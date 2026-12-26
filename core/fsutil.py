@@ -46,3 +46,11 @@ def read_text_safe(path: Path) -> str:
 
 def any_file_exists(root: Path, *names: str) -> bool:
     return any((root / name).exists() for name in names)
+
+
+def names_other_root(ref: str) -> bool:
+    """True when a path written in a scanned file would replace the folder it is joined to: `\\\\host\\share`,
+    `//host/share`, `\\\\?\\UNC\\..`, `/x`, `C:\\x` or `C:x`. Decided from the text alone, for both path styles on
+    every platform. Check it BEFORE any resolve() / stat / is_file: on Windows those calls alone make the
+    machine log in to the named host."""
+    return ref[:1] in ("/", "\\") or ref[1:2] == ":"
