@@ -391,7 +391,7 @@ _HELD = ("class Held:\n    def set(self, x):\n        self.b = x\n"
          "    @property\n    def shown(self):\n        return {'headers': PAGE, 'body': self.b}\n")
 
 
-@pytest.mark.parametrize("last,want", [("h.chain()", SURE_XSS), ("h.shown", REVIEW_XSS)])
+@pytest.mark.parametrize("last,want", [("h.chain()", SURE_XSS), ("h.shown", SURE_XSS)])
 def test_state_reaches_a_method_of_a_method_and_a_property_is_not_silent(tmp_path, last, want):
     files = {"handler.py": "PAGE = {'Content-Type': 'text/html'}\n" + _HELD + "def handler(event, context):\n"
              f"    h = Held()\n    h.set(event['q'])\n    return {last}\n"}
