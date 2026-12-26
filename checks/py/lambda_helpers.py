@@ -15,8 +15,9 @@ from __future__ import annotations
 import ast
 from typing import Optional
 
-from checks.py.callgraph import _dotted
+from checks.py.callgraph import _dotted, find_method
 from checks.py.lambda_flow import MAYBE, SURE, Flow, View, holds, root
+from checks.py.lambda_imports import PackagedImports, packaging_root
 from checks.py.lambda_util import is_handler, is_lambda_source
 from checks.py.project import PyProject, Symbol
 from checks.py.rulebase import app_modules, call_sites
@@ -43,9 +44,10 @@ class _Fn:
         self.errors: set = set()  # parameter names holding a caught exception
         self.in_except = False    # called while an exception is handled
         self.reply = False        # its result is part of a handler's reply
+        self.proven = False       # it does run: else everything about it is REVIEW
 
     def sig(self) -> tuple:
-        return len(self.events), len(self.packed), len(self.maybe), len(self.errors), self.in_except, self.reply
+        return len(self.events), len(self.packed), len(self.maybe), len(self.errors), self.in_except, self.reply, self.proven
 
 
 def _own_nodes(fn):
@@ -111,7 +113,7 @@ def _excepts(fn) -> dict:
     return out
 
 
-def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, env: dict, errors: set, unbound: bool) -> None:
+def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, env: dict, errors: set, unbound: bool, edge: bool) -> None:
     """Bind the arguments of `call` that hold the event or an exception to the callee's parameters."""
     lay = param_layout(callee.sym)
     args = list(call.args)[1 if unbound else 0:]
@@ -120,7 +122,7 @@ def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, env: dict, errors: set, 
     may, may_packed = View(env, MAYBE), View(env, MAYBE, state.packed)
 
     def give(param: str, value) -> None:
-        if holds(value, names, packed):
+        if edge and holds(value, names, packed):
             callee.events.add(param)
         elif holds(value, may, may_packed):
             callee.maybe.add(param)
@@ -130,7 +132,7 @@ def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, env: dict, errors: set, 
     for i, a in enumerate(args):
         if isinstance(a, ast.Starred):
             if isinstance(a.value, ast.Name) and a.value.id in may_packed:
-                got = callee.events if a.value.id in packed else callee.maybe
+                got = callee.events if edge and a.value.id in packed else callee.maybe
                 if i < len(lay.pos):
                     got.add(lay.pos[i])
                 elif lay.vararg:
@@ -151,47 +153,75 @@ def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, env: dict, errors: set, 
             give(lay.kwarg, k.value)
 
 
-def _wrappers(project: PyProject, handler: Symbol) -> list:
+def _wrappers(project: PyProject, handler: Symbol, packaged: PackagedImports) -> list:
     """(state of the decorator itself or of the function it wraps the handler in)."""
     out: list = []
     for d in handler.node.decorator_list:
         name = _dotted(d.func if isinstance(d, ast.Call) else d)
         deco = project.resolve(handler.module, name) if name else None
-        if deco is None or deco.kind not in ("function", "class"):
-            continue
-        out.append(_Fn(deco))
-        outer = deco.node
-        if deco.kind == "class":
-            call = next((m for m in outer.body if isinstance(m, _DEFS) and m.name == "__call__"), None)
-            if call is None:
-                continue
-            outer = call
-        inner = [n for n in ast.walk(outer) if isinstance(n, _DEFS) and n is not outer]
-        wrapped = {a.arg for f in [outer] + inner for a in f.args.posonlyargs + f.args.args}
-        found = [f for f in inner if any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
-                                         and c.func.id in wrapped for c in ast.walk(f))]
-        if deco.kind == "class" and not found and not isinstance(d, ast.Call):
-            found = [outer]  # `__call__` is the wrapper
-        for w in found:
-            state = _Fn(Symbol(deco.module, f"{deco.qualname}.<{w.name}>", "function", w))
-            params = [a.arg for a in w.args.posonlyargs + w.args.args if a.arg not in ("self", "cls")]
-            if params:
-                state.events.add(params[0])
-            elif w.args.vararg:
-                state.events.add(w.args.vararg.arg)
-                state.packed.add(w.args.vararg.arg)
-            if w.args.kwarg:
-                state.bags.add(w.args.kwarg.arg)
-            state.reply = True
-            out.append(state)
+        found_decos, proven = ([deco], True) if deco is not None else packaged.symbols(handler.module, name) \
+            if name else ([], False)
+        for deco in found_decos:
+            if deco.kind in ("function", "class"):
+                out += _decorator(d, deco, proven)
     return out
+
+
+def _decorator(d, deco: Symbol, proven: bool) -> list:
+    out = [_Fn(deco)]
+    outer = deco.node
+    if deco.kind == "class":
+        call = next((m for m in outer.body if isinstance(m, _DEFS) and m.name == "__call__"), None)
+        if call is None:
+            out[0].proven = proven
+            return out
+        outer = call
+    inner = [n for n in ast.walk(outer) if isinstance(n, _DEFS) and n is not outer]
+    wrapped = {a.arg for f in [outer] + inner for a in f.args.posonlyargs + f.args.args}
+    found = [f for f in inner if any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                                     and c.func.id in wrapped for c in ast.walk(f))]
+    if deco.kind == "class" and not found and not isinstance(d, ast.Call):
+        found = [outer]  # `__call__` is the wrapper
+    for w in found:
+        state = _Fn(Symbol(deco.module, f"{deco.qualname}.<{w.name}>", "function", w))
+        params = [a.arg for a in w.args.posonlyargs + w.args.args if a.arg not in ("self", "cls")]
+        if params:
+            state.events.add(params[0])
+        elif w.args.vararg:
+            state.events.add(w.args.vararg.arg)
+            state.packed.add(w.args.vararg.arg)
+        if w.args.kwarg:
+            state.bags.add(w.args.kwarg.arg)
+        state.reply = True
+        out.append(state)
+    for state in out:
+        state.proven = proven
+    return out
+
+
+def _packaged_targets(project: PyProject, packaged: PackagedImports, module: str, call: ast.Call) -> tuple:
+    name = _dotted(call.func)
+    if not name:
+        return [], False
+    found, proven = packaged.symbols(module, name)
+    if not found and "." in name:  # a method of a class found that way
+        owner, _, method = name.rpartition(".")
+        found, proven = packaged.symbols(module, owner)
+        found = [m for c in found if c.kind == "class" for m in [find_method(project, c, method)] if m]
+    out: list = []
+    for sym in found:
+        if sym.kind == "class":
+            sym = find_method(project, sym, "__init__")
+        if sym is not None:
+            out.append(sym)
+    return out, proven
 
 
 def _walk(state: _Fn, visit, event_names: set) -> None:
     Flow(state.sym.node, state.events, state.maybe, state.packed, visit, state.bags, event_names).run()
 
 
-def _reach(project: PyProject, seeds: list, skipped: set, event_names: set) -> dict:
+def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, packaged: PackagedImports) -> dict:
     """id(function node) -> _Fn for everything the handlers call (a monotone worklist)."""
     states: dict = {}
     todo: list = []
@@ -217,6 +247,7 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set) -> d
         have.packed |= seed.packed
         have.bags |= seed.bags
         have.reply |= seed.reply
+        have.proven |= seed.proven
         settle(have, before)
     while todo:
         key = todo.pop()
@@ -231,7 +262,10 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set) -> d
             found = {id(c): ts for c, ts in calls_with_targets(project, state.sym)}
 
             def visit(call, env):
-                targets = found.get(id(call), ())
+                targets, edge = found.get(id(call), ()), True
+                if not targets:
+                    targets, edge = _packaged_targets(project, packaged, state.sym.module, call)
+                edge = edge and state.proven
                 handled = excepts.get(id(call))
                 errors = state.errors | (handled or set())
                 for target in targets:
@@ -244,7 +278,8 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set) -> d
                         owner = _dotted(call.func.value)
                         ref = project.resolve(state.sym.module, owner) if owner else None
                         unbound = ref is not None and ref.kind == "class"
-                    _hand_over(state, callee, call, env, errors, unbound)
+                    _hand_over(state, callee, call, env, errors, unbound, edge)
+                    callee.proven |= edge
                     callee.in_except |= state.in_except or handled is not None
                     callee.reply |= state.reply and id(call) in flowing
                     settle(callee, before)
@@ -370,6 +405,7 @@ def helper_findings(project: PyProject, checker_cls) -> list:
     modules = {m.name: m for m in app_modules(project) if m.pf.tree is not None}
     seeds: list = []
     handler_modules: set = set()
+    packaged = PackagedImports(project)
     for name, mod in modules.items():
         if not is_lambda_source(mod.pf.text):
             continue
@@ -379,15 +415,15 @@ def helper_findings(project: PyProject, checker_cls) -> list:
                 state = _Fn(sym)
                 params = [a.arg for a in sym.node.args.args if a.arg not in ("self", "cls")]
                 state.events.update(params[:1])
-                state.reply = True
-                seeds += [state] + _wrappers(project, sym)
+                state.reply = state.proven = True
+                seeds += [state] + _wrappers(project, sym, packaged)
     if not seeds:
         return []
     # a local of this name is the event in the handler file, and so here
     names_of_the_event = {n for s in seeds if s.sym.module in handler_modules and is_handler(s.sym.node)
                           for n in s.events}
     skipped = {m.name for m in project.iter_modules(include_tests=True)} - set(modules)
-    states = _reach(project, seeds, skipped, names_of_the_event)
+    states = _reach(project, seeds, skipped, names_of_the_event, packaged)
 
     checkers: dict = {}
     probes: dict = {}
@@ -400,6 +436,7 @@ def helper_findings(project: PyProject, checker_cls) -> list:
         return hit
 
     def apply(c, state: _Fn, conf: Optional[str]) -> None:
+        conf = conf if state.proven else "REVIEW"
         try:
             params = state.events | state.maybe
             among = _Among(params, names_of_the_event)
@@ -425,6 +462,12 @@ def helper_findings(project: PyProject, checker_cls) -> list:
 
     # functions no handler is seen to call
     packages = {modules[m].pf.rel.replace("\\", "/").rpartition("/")[0] for m in handler_modules}
+    for mod in modules.values():  # and what packaging puts beside them
+        parts = mod.pf.rel.replace("\\", "/").split("/")
+        top = packaging_root(parts)
+        if top and (parts[top - 1] == "python" or any(m.startswith("/".join(parts[:top]) + "/") for m in packages)
+                    or "/".join(parts[:top]) in packages):
+            packages.add("/".join(parts[:top]))
     reached = {s.sym.module for s in states.values()}
     candidates: list = []
     for name, mod in modules.items():
