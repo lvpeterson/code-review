@@ -20,6 +20,7 @@ from typing import Optional
 
 from checks import idor as idor_checks
 from checks.py import auth as pyauth
+from checks.py import dynamo_schema
 from checks.py import entry as pyentry
 from checks.py import rulebase
 from checks.py import valueflow as vf
@@ -1281,6 +1282,9 @@ class _Run:
             args = self._written_keys(frame, call, args[0]) or args
         if _leaf(call) == "put_item" and self._sorted_by_user(frame, call):
             args = [*args, *self._key_like_values(frame, call)]
+        schema = self._schema(frame, call) if _leaf(call) == "put_item" else None
+        if schema:
+            args = [*args, *(v for n, v in self._item_attributes(frame, call) if n == schema[0])]
         return [a for a in args if REQ in self.marks(frame, a)]
 
     def _open_partition(self, frame, call: ast.Call, item) -> bool:
@@ -1385,7 +1389,10 @@ class _Run:
         """The key attributes the call gives the user as their value: a condition that says the same
         of one of them holds for whatever item the key reaches, so it restricts nothing."""
         if _leaf(call) == "put_item":
-            return self._sorted_by_user(frame, call)
+            schema = self._schema(frame, call)
+            return self._sorted_by_user(frame, call) | frozenset(
+                n for n, v in self._item_attributes(frame, call)
+                if schema and n in schema and self.user_value(frame, v) == YES)
         key = next((k.value for k in call.keywords if k.arg == "Key"), None)
         entries = self._key_entries(frame, key) if key is not None else None
         return frozenset(n for n, v, _op in entries or () if self.user_value(frame, v) == YES)
@@ -1431,6 +1438,11 @@ class _Run:
     def _put_scoped(self, frame, call: ast.Call, item) -> bool:
         """A put replaces whatever holds the key: the key itself must be the user's, or the
         condition must keep it off another user's item."""
+        schema = self._schema(frame, call)
+        if schema:
+            partition = self._declared_partition(frame, call, item, schema[0])
+            if partition is not None:  # the declared key decides; None leaves it to the usual rule
+                return partition or self._condition_scoped(frame, call) or self._new_item_only(frame, call, item)
         keys: dict = {}  # primary key name -> whether every value written to it is the user
         for name, v, sure in self._written_entries(frame, call, item):
             if name in _PRIMARY_KEYS:
@@ -1467,6 +1479,31 @@ class _Run:
         return [v for n, v in self._item_attributes(frame, call)
                 if not _sort_like(n) and (_is_id(n) or n.lower().endswith(("key", "pk", "hash", "partition")))]
 
+    def _schema(self, frame, call: ast.Call) -> Optional[tuple]:
+        return dynamo_schema.schema_for(self.project, frame.fn, call)
+
+    def _declared_partition(self, frame, call: ast.Call, item, name: str) -> Optional[bool]:
+        """True when a put always writes the user to the declared partition key, False when the
+        client has a say in it, None when the server does."""
+        values = [v for n, v in self._item_attributes(frame, call) if n == name]
+        doc = self._bound(frame, item)
+        entries = self._key_entries(frame, doc)
+        if entries is not None:
+            sure = any(n == name and op != "shadowed" for n, _v, op in entries)
+            unread = any(op == "spread" for _n, _v, op in entries)
+        else:  # `item = body; item[name] = sub`
+            shape = _shape(self.project, frame.fn.node)
+            sure = isinstance(item, ast.Name) and any(
+                isinstance(n, ast.Assign) and id(call) in _walk_all(shape.following(n))
+                and any(isinstance(t, ast.Subscript) and dotted(t.value) == item.id and _key_name(t.slice) == name
+                        for t in n.targets) for n in ast.walk(frame.fn.node))
+            unread = True
+        if sure and values and all(self.user_value(frame, v) == YES for v in values):
+            return True
+        if any(self._client_chosen(frame, v) for v in values) or unread and not sure and REQ in self.marks(frame, item):
+            return False
+        return None
+
     def scoped_access(self, frame, call: ast.Call, args: list) -> bool:
         """The key or condition of the call pins it to the user's own items."""
         leaf = _leaf(call)
@@ -1477,9 +1514,15 @@ class _Run:
             return pinned or leaf != "get_item" and self._condition_scoped(frame, call)
         if leaf == "query":
             condition = self._bound(frame, args[0])
+            schema = self._schema(frame, call)
             if isinstance(condition, (ast.Constant, ast.JoinedStr)):
-                return len(args) > 1 and self._user_entry(frame, args[1]) \
-                    and not self._sort_only(frame, self._string_entries(frame, call, condition, args[1]))
+                if len(args) < 2 or not self._user_entry(frame, args[1]):
+                    return False
+                entries = self._string_entries(frame, call, condition, args[1])
+                return self._declared_pins(frame, entries, schema) if schema \
+                    else not self._sort_only(frame, entries)
+            if schema:
+                return self._declared_pins(frame, self._condition_entries(frame, condition), schema)
             return self._key_condition(frame, condition) \
                 and not self._sort_only(frame, self._condition_entries(frame, condition))
         return len(args) > 1 and self._sql_scoped(frame, args[0], args[1])
@@ -1509,7 +1552,28 @@ class _Run:
     def _sort_keyed(self, frame, call: Optional[ast.Call], node) -> bool:
         """`_sort_only` for a key document."""
         entries = self._key_entries(frame, node)
-        return entries is not None and self._sort_only(frame, entries)
+        if entries is None:
+            return False
+        schema = call is not None and self._schema(frame, call)
+        if not schema:
+            return self._sort_only(frame, entries)
+        return any(self.user_value(frame, v) == YES for _n, v, _op in entries) \
+            and not self._declared_pins(frame, entries, schema)
+
+    def _declared_pins(self, frame, entries, schema: tuple) -> bool:
+        """With the key names declared: the user is the partition key, or the sort key under a
+        partition key the client has no say in."""
+        partition, sort = schema
+
+        def given(name):
+            return [v for n, v, op in entries if n == name and op not in ("shadowed", "spread")]
+
+        head = given(partition)
+        if any(self.user_value(frame, v) == YES for v in head):
+            return True
+        return bool(head) and not any(op == "spread" for _n, _v, op in entries) \
+            and not any(self._client_chosen(frame, v) for v in head) \
+            and any(self.user_value(frame, v) == YES for v in given(sort))
 
     def sort_keyed_load(self, site) -> bool:
         return isinstance(site.node, ast.Call) \
