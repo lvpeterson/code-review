@@ -127,3 +127,76 @@ def test_safe_logging_helpers(tmp_path):
                         "def copy(event):\n    print(event)\n\n"
                         "def clean(event):\n    print(event)\n"}
     assert found(tmp_path, files, "LMB-007") == []
+
+
+# -- LMB-012 ---------------------------------------------------------------------------------
+
+def low(path, line):
+    return (path, line, "low", None)
+
+
+def test_exception_text_returned_by_a_helper(tmp_path):
+    files = {"app.py": "from util import load, trace, rep\nimport other as o\n\ndef handler(event, context):\n"
+                       "    if event.get('a'):\n        return load()\n    if event.get('b'):\n        r = trace()\n"
+                       "        return r\n    ok, err = rep()\n    return {'body': err}\n",
+             "util.py": "import traceback\n\ndef load():\n    try:\n        pass\n    except Exception as e:\n"
+                        "        return {'body': str(e)}\n\ndef trace():\n    try:\n        pass\n"
+                        "    except Exception:\n        return {'body': traceback.format_exc()}\n\n"
+                        "def rep():\n    try:\n        pass\n    except Exception as e:\n        return False, repr(e)\n",
+             "other.py": ""}
+    assert found(tmp_path, files, "LMB-012") == [low("util.py", 7), low("util.py", 13), low("util.py", 19)]
+
+
+def test_error_formatting_helpers(tmp_path):
+    files = {"app.py": "from errors import error_reply, traced, Responder\nimport errors as er\n\n"
+                       "def handler(event, context):\n    try:\n        pass\n    except KeyError as e:\n"
+                       "        return error_reply(e)\n    except ValueError as exc:\n        return er.outer(exc)\n"
+                       "    except TypeError:\n        return traced()\n    except OSError as e:\n"
+                       "        return Responder().fail(e)\n",
+             "errors.py": "import traceback\nfrom deep import render\n\ndef error_reply(err):\n"
+                          "    return {'body': str(err)}\n\ndef outer(x):\n    return render(x)\n\n"
+                          "def traced():\n    return {'body': traceback.format_exc()}\n\n"
+                          "class Responder:\n    def fail(self, e):\n        body = {'m': f'{e}'}\n"
+                          "        return {'body': repr(e)}\n",
+             "deep.py": "def render(y):\n    return {'body': f'{y}'}\n"}
+    assert found(tmp_path, files, "LMB-012") == [low("deep.py", 2), low("errors.py", 5), low("errors.py", 11),
+                                                 low("errors.py", 16)]
+
+
+def test_exception_helper_once_for_two_handlers_and_method(tmp_path):
+    one = "from errors import fmt\n\ndef handler(event, context):\n    try:\n        pass\n" \
+          "    except Exception as e:\n        return {'body': fmt(e)}\n"
+    files = {"one.py": one, "two.py": one, "errors.py": "def fmt(err):\n    return str(err)\n"}
+    assert found(tmp_path, files, "LMB-012") == [low("errors.py", 2)]
+
+
+def test_exception_helper_nobody_calls_is_review(tmp_path):
+    files = {"app.py": "def handler(event, context):\n    return 1\n",
+             "util.py": "def load():\n    try:\n        pass\n    except Exception as e:\n"
+                        "        return {'body': str(e)}\n"}
+    assert found(tmp_path, files, "LMB-012") == [("util.py", 5, "low", "REVIEW")]
+
+
+def test_exception_helper_of_a_flask_view_is_unchanged(tmp_path):
+    files = {"app.py": "def handler(event, context):\n    return 1\n",
+             "web.py": "from flask import Flask\nfrom util import load\napp = Flask(__name__)\n\n"
+                       "@app.route('/x')\ndef view():\n    return load()\n",
+             "util.py": "def load():\n    try:\n        pass\n    except Exception as e:\n"
+                        "        return {'body': str(e)}\n"}
+    assert found(tmp_path, files, "LMB-012") == []
+
+
+def test_safe_exception_helpers(tmp_path):
+    files = {"app.py": "from util import const, logs, unused, checked, plain\n\ndef handler(event, context):\n"
+                       "    logs()\n    unused()\n    if checked():\n        return plain(event)\n"
+                       "    try:\n        pass\n    except Exception as e:\n        unused_reply(e)\n"
+                       "        notify(e)\n        return const(e)\n",
+             "util.py": "import logging\n\ndef const(err):\n    logging.error(err)\n    return {'body': 'failed'}\n\n"
+                        "def logs():\n    try:\n        pass\n    except Exception as e:\n"
+                        "        logging.exception(str(e))\n        return {'body': 'failed'}\n\n"
+                        "def unused():\n    try:\n        pass\n    except Exception as e:\n        return str(e)\n\n"
+                        "def checked():\n    try:\n        return True\n    except Exception as e:\n"
+                        "        return str(e) == 'x' and None\n\n"
+                        "def plain(value):\n    return str(value)\n"}
+    got = found(tmp_path, files, "LMB-012")
+    assert got == [], got

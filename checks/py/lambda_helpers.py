@@ -494,6 +494,6 @@ def helper_findings(project: PyProject, checker_cls) -> list:
 
     out: dict = {}
     for f in [f for c in checkers.values() for f in c.findings] + review:
-        if f.check_id == "LMB-007":
+        if f.check_id in ("LMB-007", "LMB-012"):
             out.setdefault((f.check_id, str(f.file), f.line), f)  # a proven one is listed first
     return [out[k] for k in sorted(out)]
