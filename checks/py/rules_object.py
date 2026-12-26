@@ -1492,17 +1492,41 @@ class _Run:
             sure = any(n == name and op != "shadowed" for n, _v, op in entries)
             unread = any(op == "spread" for _n, _v, op in entries)
         else:  # `item = body; item[name] = sub`
-            shape = _shape(self.project, frame.fn.node)
-            sure = isinstance(item, ast.Name) and any(
-                isinstance(n, ast.Assign) and id(call) in _walk_all(shape.following(n))
-                and any(isinstance(t, ast.Subscript) and dotted(t.value) == item.id and _key_name(t.slice) == name
-                        for t in n.targets) for n in ast.walk(frame.fn.node))
-            unread = True
+            sure, unread = isinstance(item, ast.Name) and self._written_before(frame, call, item.id, name), True
         if sure and values and all(self.user_value(frame, v) == YES for v in values):
             return True
         if any(self._client_chosen(frame, v) for v in values) or unread and not sure and REQ in self.marks(frame, item):
             return False
         return None
+
+    def _written_before(self, frame, call: ast.Call, item: str, name: str) -> bool:
+        """The item called `item` certainly holds attribute `name` when `call` runs, and nothing that
+        happens to it before can put something else there unseen: it is only read, or written by a
+        literal attribute name."""
+        shape = _shape(self.project, frame.fn.node)
+        binds = _bindings_of(shape, item)
+        if len(binds) != 1 or binds[0][1] is None:
+            return False
+        literal = binds[0][1]
+        sure = isinstance(literal, ast.Dict) and None not in literal.keys \
+            and any(_key_name(k) == name for k in literal.keys)
+        for n in ast.walk(frame.fn.node):
+            if not (isinstance(n, ast.Name) and n.id == item and isinstance(n.ctx, ast.Load)) \
+                    or n.lineno > call.end_lineno:
+                continue
+            up = shape.parent.get(id(n))
+            if isinstance(up, ast.Subscript) and up.value is n:
+                if isinstance(up.ctx, ast.Load):
+                    continue
+                if not _key_name(up.slice):
+                    return False
+                st = shape.statement(up)
+                sure = sure or _key_name(up.slice) == name and isinstance(st, ast.Assign) \
+                    and id(call) in _walk_all(shape.following(st))
+            elif not (isinstance(up, ast.Attribute) and up.attr in ("get", "keys", "values", "items")
+                      or isinstance(up, ast.keyword) and up.arg == "Item" and shape.parent.get(id(up)) is call):
+                return False
+        return sure
 
     def scoped_access(self, frame, call: ast.Call, args: list) -> bool:
         """The key or condition of the call pins it to the user's own items."""

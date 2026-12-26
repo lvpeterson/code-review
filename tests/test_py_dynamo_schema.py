@@ -172,3 +172,26 @@ def test_yaml_reader():
 def test_a_hostile_template_does_not_stop_the_scan(tmp_path, text):
     files = {"template.yaml": "# AWS::DynamoDB::Table\n" + text}
     assert _probe(tmp_path, _GET, extra=files) == _REVIEW
+
+
+@pytest.mark.parametrize("call", [
+    "item = {}\nitem['customer'] = sub\nitem.update(json.loads(event['body']))\ntable.put_item(Item=item)",
+    "item = {}\nitem['customer'] = sub\nitem |= json.loads(event['body'])\ntable.put_item(Item=item)",
+    "item = {}\nitem['customer'] = sub\nitem[oid] = oid\ntable.put_item(Item=item)",
+    "item = {'order_id': oid}\nitem['customer'] = sub\nalias = item\nalias['customer'] = oid\ntable.put_item(Item=item)",
+    "item = {'order_id': oid}\nitem['customer'] = sub\nfill(item, event)\ntable.put_item(Item=item)",
+    "item = json.loads(event['body'])\nif oid:\n    item['customer'] = sub\ntable.put_item(Item=item)",
+], ids=["update", "merge", "computed_name", "alias", "helper", "sometimes"])
+def test_a_partition_key_that_may_be_overwritten_is_not_proven(tmp_path, call):
+    assert _probe(tmp_path, call, extra=_tf("customer", "order_id")) == _REVIEW
+
+
+@pytest.mark.parametrize("call", [
+    "item = json.loads(event['body'])\nitem['customer'] = sub\ntable.put_item(Item=item)",
+    "item = {'customer': sub, 'order_id': oid}\nitem['note'] = 'x'\ntable.put_item(Item=item)\nreturn item",
+    "item = {'order_id': oid}\nitem['customer'] = sub\nprint(item['order_id'], item.get('note'))\n"
+    "table.put_item(Item=item)",
+], ids=["copied", "literal_then_write", "read_between"])
+def test_a_partition_key_always_written_as_the_user_is_proven(tmp_path, call):
+    found = _probe(tmp_path, call, extra=_tf("customer", "order_id"))
+    assert found == []
