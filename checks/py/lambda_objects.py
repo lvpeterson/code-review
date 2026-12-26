@@ -76,9 +76,10 @@ def _root_name(node) -> Optional[str]:
 
 
 def _scan_method(fn) -> tuple:
-    """(writes self, writes it in a way that cannot be followed, the self methods it calls)."""
+    """(writes self, writes it in a way that cannot be followed, the self methods it calls, those it
+    calls where the reader does not look)."""
     me = _me(fn)
-    writes, dynamic, calls = False, False, set()
+    writes, dynamic, calls, unseen = False, False, set(), set()
     stack = [(n, False) for n in fn.body]
     while stack:
         n, deferred = stack.pop()
@@ -95,13 +96,15 @@ def _scan_method(fn) -> tuple:
                 base = n.func.value
                 if isinstance(base, ast.Name):
                     calls.add(n.func.attr)
+                    if deferred:
+                        unseen.add(n.func.attr)
                 elif n.func.attr in _MUTATORS:
                     wrote = True
         writes |= wrote
         dynamic |= wrote and deferred
         inside = deferred or isinstance(n, _DEFERRED)
         stack += [(c, inside) for c in ast.iter_child_nodes(n)]
-    return writes, dynamic, calls
+    return writes, dynamic, calls, unseen
 
 
 def class_info(project, sym: Symbol) -> Optional[_Class]:
@@ -115,6 +118,7 @@ def class_info(project, sym: Symbol) -> Optional[_Class]:
     mro = (sym, *class_bases(project, sym))
     methods, setters, owners, scans = {}, {}, {}, {}
     opaque = dynamic = record = False
+    unseen: set = set()
     for cls in mro:
         for base in cls.node.bases:
             name = _dotted(base.value if isinstance(base, ast.Subscript) else base)
@@ -144,7 +148,8 @@ def class_info(project, sym: Symbol) -> Optional[_Class]:
                         "property" if {d.rpartition(".")[2] for d in names} & {"property", "cached_property"}
                         else "method")
                 own[fn.name] = (method, kind)
-            writes, hidden, calls = _scan_method(fn)
+            writes, hidden, calls, deferred = _scan_method(fn)
+            unseen |= deferred
             dynamic |= hidden or fn.name in ("__getattr__", "__setattr__", "__getattribute__")
             have = scans.get(fn.name, (False, set()))
             scans[fn.name] = (have[0] or writes, have[1] | calls)
@@ -161,6 +166,7 @@ def class_info(project, sym: Symbol) -> Optional[_Class]:
             if name not in writers:
                 writers.add(name)
                 stack.append(name)
+    dynamic |= bool(unseen & writers)
     out = cache[id(sym.node)] = _Class(sym, mro, methods, setters, owners, opaque, dynamic, record,
                                        frozenset(writers))
     return out
@@ -296,6 +302,8 @@ class Objects:
             return self.not_followed(frame, call, state, ref, args)
         sym, kind = found
         state, args = self.arguments(frame, call, state)
+        if obj.unproven:  # it may keep them where the reader does not look
+            self.keep(state, ref, [r for _, r in args])
         got = self.inline(frame, call, (sym.node, sym, call.func), state, args, recv=ref, info=obj.info)
         return got if got is not None else self.not_followed(frame, call, state, ref, args)
 
@@ -325,6 +333,12 @@ class Objects:
     def lose(self, state, ref: int, values: list) -> None:
         obj = state.heap[ref].copy()
         obj.dirty = True
+        state.heap[ref] = obj
+        self.keep(state, ref, values)
+
+    def keep(self, state, ref: int, values: list) -> None:
+        """`values` went into the object."""
+        obj = state.heap[ref].copy()
         obj.bag = tuple(dict.fromkeys(obj.bag + tuple(r for r in values if r != ref)))
         state.heap[ref] = obj
 
@@ -367,7 +381,7 @@ class Objects:
                 out = [(s, ref) for s, _ in got]
         elif info.record:
             out = self.record_init(frame, call, state, info, ref, args)
-        if info.opaque:
+        if info.opaque or info.dynamic:
             for s, _ in out:
                 obj = s.heap[ref].copy()
                 obj.bag = tuple(dict.fromkeys(obj.bag + tuple(r for _, r in args)))
@@ -474,9 +488,10 @@ class Objects:
                     frame.method and _root_name(expr) == frame.method[0]):
                 held.fixed = True  # the solver does not see what another object's field holds
             if obj.dirty and obj.bag and not self.taint_of(state, value):
-                taint = self.bag_taint(state, obj)
-                if taint:  # code that was not followed may have replaced it
-                    value = self.choice(state, (value, self.review_leaf(state, frame, expr, taint)))
+                # code that was not followed may have replaced it
+                other = self.unread_from(frame, expr, state, ref)
+                if self.taint_of(state, other):
+                    value = self.choice(state, (value, other))
             return [(state, value)]
         if found is not None or not obj.unproven:
             return [(state, self.leaf(state, frame, expr))]

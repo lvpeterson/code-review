@@ -884,18 +884,23 @@ class _Walker(Objects):
             if got is not None:
                 return got
         if name not in _READERS:
-            others = [r for _, r in args if not isinstance(state.heap.get(r), _Dict)]
-            for _, ref in args:
-                if isinstance(state.heap.get(ref), _Dict):
-                    d = self.as_dict(state, ref)
-                    for other in others or [None]:
-                        d.open_with(other)  # it may have written any other argument under any key
+            self.open_dicts(state, args)
             for _, ref in args:
                 for one in self.instances(state, ref):  # unread code may write anything into it
                     self.lose(state, one, [r for _, r in args])
         unread = name not in _DATA_CALLS and not (
             isinstance(func, ast.Attribute) and self.is_sdk(frame.ctx.sym, func.value))
         return [(state, self.leaf(state, frame, call, unread))]
+
+    def open_dicts(self, state: _State, args: list) -> None:
+        """Code that is not read may have written any other argument under any key of a dict it
+        was handed."""
+        others = [r for _, r in args if not isinstance(state.heap.get(r), _Dict)]
+        for _, ref in args:
+            if isinstance(state.heap.get(ref), _Dict):
+                d = self.as_dict(state, ref)
+                for other in others or [None]:
+                    d.open_with(other)
 
     def is_sdk(self, sym: Symbol, expr, depth: int = 0) -> bool:
         """A boto3 client or resource, or something one built (`Table(...)`): what it returns is AWS's
