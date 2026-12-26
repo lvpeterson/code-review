@@ -390,7 +390,8 @@ class Flow:
             self.scan(st.value)
             call = st.value.value if isinstance(st.value, ast.Await) else st.value
             if isinstance(call, ast.Call) and _masking(call):  # masks what it is handed, in place
-                for a in list(call.args) + [k.value for k in call.keywords]:
+                own = [call.func.value] if isinstance(call.func, ast.Attribute) else []
+                for a in own + list(call.args) + [k.value for k in call.keywords]:
                     self.strip(root(a))
         elif isinstance(st, (ast.Return, ast.Raise)):
             for child in ast.iter_child_nodes(st):
@@ -414,6 +415,10 @@ class Flow:
                     for n in ast.walk(item.optional_vars):
                         if isinstance(n, ast.Name):
                             self.bind(n.id, held)
+            if any(isinstance(i.context_expr, ast.Call) and _dotted(i.context_expr.func).endswith("suppress")
+                   for i in st.items):  # the body may stop anywhere and the function goes on
+                self.merge([(True, {}), self.branch(lambda: self.block(st.body))])
+                return True
             return self.block(st.body)
         elif isinstance(st, ast.Try) or type(st).__name__ == "TryStar":
             return self.attempt(st)
@@ -427,6 +432,10 @@ class Flow:
         elif isinstance(st, _DEFS):
             for d in st.decorator_list + st.args.defaults + st.args.kw_defaults:
                 self.scan(d)
+            for n in ast.walk(st):  # it rebinds the outer name, at a time that is not known
+                if isinstance(n, ast.Nonlocal):
+                    for name in n.names:
+                        self.strip(name)
             self.nested.append(st)
         elif isinstance(st, ast.ClassDef):
             return self.block(st.body)
@@ -472,5 +481,9 @@ class Flow:
         falls, changes = self.branch(success)
         branches = [(body_falls and falls, changes)]
         branches += [self.branch(lambda h=h: handled(h)) for h in st.handlers]
+        before = {name: self.env.get(name) for name in body}
         falls = self.merge(branches)
+        if st.finalbody:  # it runs even when the body stopped before its end
+            for name, level in before.items():
+                self.put(name, join(level, self.env.get(name)))
         return self.block(st.finalbody) and falls
