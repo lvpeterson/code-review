@@ -7,8 +7,9 @@ which names:
 - a function a handler reaches through the call graph: the parameters that are handed the event (or
   its headers, body or requestContext) or the caught exception, and whether its result is part of the
   reply. A decorator of a handler counts, its wrapper being handed what the handler is.
-- a function that nothing is seen to call, in the handlers' package: a parameter named `event` and
-  its own `except` blocks are REVIEW low.
+- a function that nothing is seen to call, in the handlers' package or what packaging puts beside
+  it: a parameter named `event` and its own `except` blocks are REVIEW low. One kept in a dispatch
+  table or registered with a router counts too, by `event`, `evt` or `lambda_event`.
 """
 from __future__ import annotations
 
@@ -30,6 +31,9 @@ _FILLS = frozenset({"append", "extend", "insert", "add", "update", "setdefault"}
 _WEB = frozenset({"flask", "fastapi", "django", "starlette", "rest_framework", "aiohttp", "tornado", "bottle",
                   "pyramid", "falcon", "sanic"})
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_TABLE_EVENTS = ("evt", "lambda_event")  # with `event`: what a function handed to a table calls it
+_REGISTERS = frozenset({"route", "register", "on", "get", "post", "put", "patch", "delete", "command", "handler",
+                        "add", "subscribe", "action", "event"})
 
 
 class _Fn:
@@ -293,7 +297,7 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, pack
 class _Callers:
     """Whether a function that no handler reaches is one whose callers cannot be seen."""
 
-    def __init__(self, project: PyProject, names: set, states: dict, handler_modules: set):
+    def __init__(self, project: PyProject, names: set, states: dict):
         self.project, self.states = project, states
         self.sites: dict = {}
         for site in call_sites(project):
@@ -303,14 +307,14 @@ class _Callers:
         self.targets: dict = {}
         self.by_leaf: dict = {}
         self.webs: dict = {}
-        self.refs: dict = {}  # id(node) -> True when referenced as a value by Lambda code
+        self.refs: dict = {}  # id(node) -> True when referenced as a value outside a web module
         reached: dict = {}
         for s in states.values():
             reached.setdefault(s.sym.module, []).append(s.sym.node)
         for mod in app_modules(project):
             tree = mod.pf.tree
             called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
-            top = {id(n) for st in tree.body if not isinstance(st, _DEFS + (ast.ClassDef,)) for n in ast.walk(st)}
+            web = self._web(mod.name)
             inside = {id(n) for fn in reached.get(mod.name, ()) for n in ast.walk(fn)}
             for n in ast.walk(tree):
                 if not isinstance(n, (ast.Name, ast.Attribute)) or id(n) in called \
@@ -322,7 +326,7 @@ class _Callers:
                 sym = project.resolve(mod.name, dotted)
                 if sym is None or sym.kind not in ("function", "method"):
                     continue
-                lam = id(n) in inside or (mod.name in handler_modules and id(n) in top)
+                lam = id(n) in inside or not web
                 self.refs[id(sym.node)] = self.refs.get(id(sym.node), False) or lam
 
     def _of(self, sym: Symbol) -> list:
@@ -363,33 +367,54 @@ class _Callers:
                 return True
         return False
 
-    def unseen(self, sym: Symbol) -> bool:
-        """True when `sym`, or every chain of callers up from one of them, has no caller to read."""
+    def registered(self, sym: Symbol) -> bool:
+        """`sym` is kept as a value (a table, `router.add(path, sym)`) or decorated into a router."""
+        if self.refs.get(id(sym.node)):
+            return True
+        for d in getattr(sym.node, "decorator_list", ()):
+            name = _dotted(d.func if isinstance(d, ast.Call) else d)
+            if "." in name and name.rpartition(".")[2] in _REGISTERS and not self._web(sym.module):
+                return True
+        return False
+
+    def unseen(self, syms: list) -> set:
+        """ids of the nodes for which the function, or some chain of callers up from it, has no
+        caller to read. Every function is visited once, however many chains pass through it."""
+        found: set = set()
+        below: dict = {}  # caller -> the functions it calls
         seen: set = set()
-        todo = [sym]
+        todo = list(syms)
         while todo:
             s = todo.pop()
             key = id(s.node)
             if key in seen or key in self.states:
                 continue
             seen.add(key)
-            if self.refs.get(key):
-                return True
             callers = self._of(s)
-            if callers:
-                todo += [c for c in callers if c is not None]
-            elif key not in self.refs and not self._web(s.module):
-                return True
-        return False
+            if self.registered(s) or (not callers and key not in self.refs and not self._web(s.module)):
+                found.add(key)
+            for c in callers:
+                if c is not None:
+                    below.setdefault(id(c.node), []).append(key)
+                    todo.append(c)
+        work = list(found)
+        while work:
+            for key in below.get(work.pop(), ()):
+                if key not in found:
+                    found.add(key)
+                    work.append(key)
+        return found
 
 
 def _quick(fn) -> tuple:
-    """(logs a parameter named `event`, has an `except` block that returns)."""
+    """(the parameters named for the event that are used, has an `except` block that returns)."""
     a = fn.args
-    event = any(p.arg == "event" for p in a.posonlyargs + a.args + a.kwonlyargs)
+    params = {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs} & {"event", *_TABLE_EVENTS}
+    if params:
+        params &= {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
     returns = any(isinstance(h, ast.ExceptHandler) and any(isinstance(n, ast.Return) for n in ast.walk(h))
                   for h in ast.walk(fn))
-    return event and any(isinstance(n, ast.Name) and n.id == "event" for n in ast.walk(fn)), returns
+    return params, returns
 
 
 class _Among:
@@ -480,19 +505,24 @@ def helper_findings(project: PyProject, checker_cls) -> list:
             logs, returns = _quick(sym.node)
             if not logs and not returns:
                 continue
-            state = _Fn(sym)
-            state.events = {"event"} if logs else set()
-            state.reply = returns
-            probe = checker(name, probes)
-            before = len(probe.findings)
-            apply(probe, state, "REVIEW")
-            if len(probe.findings) > before:
-                candidates.append((sym, probe.findings[before:]))
+            # (the parameters read as the event, only for a function registered somewhere)
+            for names, table_only in (({"event"} & logs, False), (logs & set(_TABLE_EVENTS), True)):
+                if not names and (table_only or not returns):
+                    continue
+                state = _Fn(sym)
+                state.events = names
+                state.reply = returns and not table_only
+                probe = checker(name, probes)
+                before = len(probe.findings)
+                apply(probe, state, "REVIEW")
+                if len(probe.findings) > before:
+                    candidates.append((sym, table_only, probe.findings[before:]))
     review: list = []
     if candidates:
-        callers = _Callers(project, {s.qualname.rpartition(".")[2] for s, _f in candidates}, states, handler_modules)
-        for sym, found in candidates:
-            if callers.unseen(sym):
+        callers = _Callers(project, {s.qualname.rpartition(".")[2] for s, _t, _f in candidates}, states)
+        unseen = callers.unseen([s for s, _t, _f in candidates])
+        for sym, table_only, found in candidates:
+            if id(sym.node) in unseen and (not table_only or callers.registered(sym)):
                 review += found
 
     out: dict = {}

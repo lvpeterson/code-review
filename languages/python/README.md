@@ -414,19 +414,34 @@ the caller; LMB-013 `ACL="public-read"`; LMB-014 static boto3 keys; LMB-015
 presigned URLs valid > 24h. Plus SECRET-xxx.
 
 **Helpers.** LMB-007 and LMB-012 also apply in the functions a handler calls,
-in any module, on the helper's line and once per line:
+on the helper's line and once per line. A call is followed through the project's
+imports, and also through `src/` and a layer's `python/` directory, where
+packaging puts a module at another name.
 
 - LMB-007: a parameter handed the event, or its `headers`,
   `multiValueHeaders`, `body` or `requestContext`, is logged or printed. A
-  decorator of a handler counts.
+  decorator of a handler counts. A name rebound before the line to a picked
+  field, a copy or a masked value (`mask`, `redact`, `sanitize`, ...) is not
+  reported.
 - LMB-012: the helper's result is part of the handler's reply and it returns
   `str(e)`, `repr(e)`, `f'{e}'` or a traceback, in its own `except` or for an
   exception it was handed.
-- REVIEW low: a function in the handler's package that nothing is seen to call
-  (or that is only passed around as a value by Lambda code) and that logs a
-  parameter named `event`, or returns exception text from its own `except`.
-  Modules that import a web framework are left out unless Lambda code passes
-  the function around.
+- REVIEW low, where the code does not prove it:
+  - masked on one path only, rebound by a call that is not understood, or a
+    field removed in place;
+  - more than one file, or a file matched by name only, may be what an import
+    runs;
+  - the exception text may not reach the reply (the result is unpacked, or one
+    key of it is read);
+  - a chain of helpers past 50 calls, or a helper revisited past the limit;
+  - a function in the handler's package (or in `src/` or a layer) that nothing
+    is seen to call, and that logs a parameter named `event` or returns
+    exception text from its own `except`;
+  - a function kept in a dispatch table or registered with a router in any
+    module, that logs a whole `event`, `evt` or `lambda_event`.
+
+  Modules that import a web framework are left out of the last two unless
+  Lambda code passes the function around.
 
 **LMB-019** -- when the same repo deploys the function with Terraform, each
 handler file is matched to its `aws_lambda_function` (via `handler` +
