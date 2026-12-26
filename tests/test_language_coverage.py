@@ -30,7 +30,7 @@ def _cov(results):
     ("ruby", {"cmd/b.rb": "puts 2\n", "cmd/a.rb": "puts 1\n"}, "cmd/a.rb"),
     ("python", {"tool.py": "print(1)\n"}, "tool.py"),
     ("java", {"pom.xml": "<project/>", "src/App.java": "class App {}\n"}, "pom.xml"),
-    ("javascript", {"package.json": '{"dependencies": {"koa": "2"}}', "a.js": "let a = 1\n"}, "package.json"),
+    ("javascript", {"package.json": '{"dependencies": {"left-pad": "1"}}', "a.js": "let a = 1\n"}, "package.json"),
     ("ruby", {"lib/a.rb": "puts 1\n"}, "lib/a.rb"),
 ])
 def test_language_without_a_known_framework_is_reported(tmp_path, language, files, location):
@@ -42,6 +42,16 @@ def test_language_without_a_known_framework_is_reported(tmp_path, language, file
     assert Path(finding.file).as_posix() == location
     assert finding.line == 1
     assert finding.owasp
+
+
+def test_detected_framework_without_an_analyzer_is_reported(tmp_path):
+    # Koa is detected but has no analyzer yet: the language is still reported, naming the framework.
+    _write(tmp_path, "package.json", '{"dependencies": {"koa": "2"}}')
+    _write(tmp_path, "a.js", "let a = 1\n")
+    ((result, finding),) = _cov(enumerate_target(tmp_path))
+    assert (result.language, result.framework) == ("javascript", "koa")
+    assert (finding.severity, finding.confidence) == ("medium", "REVIEW")
+    assert "koa" in finding.description
 
 
 def test_covered_language_is_not_reported_but_an_uncovered_one_beside_it_is(tmp_path):

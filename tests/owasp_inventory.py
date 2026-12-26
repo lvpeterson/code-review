@@ -53,7 +53,9 @@ NOT_RULE_IDS: frozenset[str] = frozenset()
 # rules_logging borrows its package / config-file regexes the same way.
 # rules_deser_xml imports rules_taint lazily and rules_resources imports rules_object; Core runs both
 # (taint and object rules are wired into languages/dotnet/analyzers.py), so those edges are NOT excluded.
-EXCLUDED_EDGES = {("aws_lambda", "tf_graph"), ("rules_crypto", "rules_config"), ("rules_logging", "rules_config")}
+# main.py imports only the JS engine's helper preflight (JsPreflightError), none of its rules.
+EXCLUDED_EDGES = {("aws_lambda", "tf_graph"), ("rules_crypto", "rules_config"), ("rules_logging", "rules_config"),
+                  ("main", "jsengine")}
 
 # Ids inside modules Core does run that do not fire on conventional SDK projects (see
 # languages/dotnet/CARRIED_RULES.md for the edge layouts, e.g. a stray .aspx inside an SDK project
