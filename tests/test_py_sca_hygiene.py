@@ -1231,3 +1231,12 @@ def test_5000_names_are_linear(tmp_path):
     hygiene.no_lock_or_hashes(project)
     rules_sca.sca_notes(project)
     assert time.time() - started < 20
+
+
+def test_a_workspace_member_with_an_at_in_a_url_is_clean_of_false_findings(tmp_path):
+    url = f"https://h.example.com/dl/pkg@1.2.3.tar.gz#sha256={'a' * 64}"
+    files = {"pyproject.toml": '[project]\nname = "demo-app"\nversion = "1"\n[tool.uv.workspace]\nmembers = ["m"]\n',
+             "m/pyproject.toml": f'[project]\nname = "m"\nversion = "1"\ndependencies = ["pkg @ {url}"]\n',
+             "uv.lock": 'version = 1\n[[package]]\nname = "pkg"\nversion = "1.2.3"\n'}
+    got = run(tmp_path, files, "generic")
+    assert [f for f in got if f.check_id in IDS or f.check_id == "PY-SCA-001"] == []

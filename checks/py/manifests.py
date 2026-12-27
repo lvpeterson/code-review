@@ -194,8 +194,15 @@ _STRICT_URL = re.compile(r"(?:(?:git|hg|svn|bzr)\+)?(?:https?|ftps?|sftp|ssh|git
                          r"(?:[^/?#@\s]*@)?[^/?#@\s]*", re.IGNORECASE)
 
 
+# git's "user@host:path" form, which pip takes after "git+"; the user is "git", so it holds no secret
+_SCP = re.compile(r"git\+git@[A-Za-z0-9.-]+:(?!//)(?P<path>[^\s?#]+)")
+# the URL of a PEP 508 direct reference: a known scheme and no space. An "@" in its path, query or fragment is its own
+_DIRECT = re.compile(r"(?:(?:git|hg|svn|bzr)\+)?(?:(?:https?|ftps?|sftp|ssh|git|svn|static-http|file|s3|gs)://|file:)\S*",
+                     re.IGNORECASE)
+
+
 def _accounted(url: str) -> bool:
-    """Only the name of an entry whose URL passes this is kept: any other URL may hold the rest of a password, which
+    """Only the ``#egg=`` name of a URL that passes this is kept: any other URL may hold the rest of a password, which
     the name would then be taken from."""
     if any(c.isspace() for c in url):
         return False
@@ -246,10 +253,12 @@ def _url_fields(text: str) -> tuple[dict, str]:
         split = urlsplit(bare)
     except ValueError:
         return out, "a URL that cannot be parsed"
-    if not split.scheme or not (split.netloc or split.path):
+    scp = _SCP.match(bare)
+    if not scp and (not split.scheme or not (split.netloc or split.path)):
         why = why or "a direct reference that is not a URL"
-    if vcs and "@" in split.path:
-        out["ref"] = split.path.rpartition("@")[2]
+    path = scp["path"] if scp else split.path          # in the scp form the first "@" is the user's
+    if vcs and "@" in path:
+        out["ref"] = path.rpartition("@")[2]
     for item in fragment.split("&"):
         key, _, value = item.partition("=")
         m = _NAME.match(value) if key == "egg" else None
@@ -264,8 +273,10 @@ def _requirement(text: str) -> tuple[dict | None, str, str]:
     named = None if _URL_START.match(text) else _NAMED_URL.fullmatch(text)
     if named:
         out, why = _url_fields(named[2])
-        # ``token@host/path`` reads as ``name @ url``, so the name is kept only before what is plainly a URL
-        broken = not _accounted(out["url"]) or why == "a URL that cannot be parsed"
+        # ``token@host/path`` reads as ``name @ url``, so the name is kept only before what has the form of a URL
+        url = out["url"]
+        broken = not (_DIRECT.fullmatch(url) or _SCP.match(url) and not any(c.isspace() for c in url)) \
+            or why == "a URL that cannot be parsed"
         out.update(name="" if broken else canonical_name(named[1]), spec="")
         if broken:
             why = why or "a direct reference whose URL cannot be read, so it names no package"

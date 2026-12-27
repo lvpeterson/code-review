@@ -625,3 +625,46 @@ def test_linked_directory_outside_the_root_is_reported(tmp_path):
     i = inv(root)
     assert not i.requirements
     assert [u.file for u in i.unread] == ["vendored_deps"]
+
+
+# -- the name of a direct reference ----------------------------------------------------------------------------------
+@pytest.mark.parametrize("line", [
+    "pkg @ https://github.com/o/r/archive/refs/tags/pkg@1.2.3.tar.gz",
+    "pkg@https://h.example.com/s?mail=a@b.example",
+    "pkg @ https://h.example.com/@scope/a-1.0.whl",
+    "pkg[extra] @ file:///home/me@corp/x-1.0.whl",
+    "pkg @ https://proxy.example.com/https://h.example.com/a-1.0.whl",
+    "pkg @ s3://bucket/a@b/x-1.0.whl",
+    "pkg @ https://h.example.com/a.tar.gz#sha256=ab&x=@y",
+    "pkg @ git+git@github.com:o/r.git",
+    "pkg @ git+git@github.com:o/r.git@v1",
+    'pkg @ https://h.example.com/a@b.whl ; python_version > "3"',
+    "pkg   @   https://h.example.com/a@b.whl",
+])
+def test_a_direct_reference_with_an_at_keeps_its_name(tmp_path, line):
+    i = inv(tmp_path, {"requirements.txt": line + "\n"})
+    (r,) = i.requirements
+    assert r.name == "pkg" and not i.unread
+
+
+@pytest.mark.parametrize("line", [
+    "zqmka@h.example.com/s",
+    "zqmka@host.com://o/r.git",
+    "https://zqmka @ h.example.com/s",
+    "zqmka@@https://h.example.com/s",
+    "zqmka@b @ https://h.example.com/s",
+    "zqmka@git+git@github.com",
+    "zqmka@git+other@github.com:o/r.git",
+    "zqmka @ https://h.example.com/a b@c",
+    "https://bob:p#egg=zqmka@h.example.com/r.git",
+    "zqmka:x @ https://h.example.com/s",
+])
+def test_no_name_is_taken_from_a_broken_reference(tmp_path, line):
+    i = inv(tmp_path, {"requirements.txt": line + "\n"})
+    assert all("zqmka" not in r.name for r in i.requirements)
+
+
+@pytest.mark.parametrize("url, ref", [("git+git@github.com:o/r.git", ""), ("git+git@github.com:o/r.git@v1", "v1")])
+def test_the_ref_of_an_scp_style_git_url(tmp_path, url, ref):
+    (r,) = inv(tmp_path, {"requirements.txt": f"pkg @ {url}\n"}).requirements
+    assert (r.vcs, r.ref, r.url) == ("git", ref, url)
