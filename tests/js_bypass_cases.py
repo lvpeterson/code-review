@@ -549,6 +549,33 @@ def _c8():  # listed URLs, registrations and passport internals the model did no
     loads("pp_dynamic_import_left_out", "import('./vendor/reg.js');", {"vendor/reg.js": ANON})
     loads("pp_computed_require_left_out", "require('./vendor/' + process.env.REG);", {"vendor/reg.js": ANON})
     loads("pp_template_require_left_out", "require(`./vendor/reg`);", {"vendor/reg.js": ANON})
+    SWAP = "const Anon = require('passport-anonymous').Strategy;\n"
+
+    def internal(name, code, files=None):
+        add(name, {"app.js": EXP + PJ + H + USE + SWAP + code + "\n" + ROUTE, **(files or {})})
+
+    internal("pp_strategies_write", "passport._strategies.jwt = new Anon();")
+    internal("pp_strategies_write_computed", "passport['_strategies']['jwt'] = new Anon();")
+    internal("pp_computed_member", "passport[process.env.M].jwt = new Anon();")
+    internal("pp_strategies_read", "const all = passport._strategies;\nall.jwt = new Anon();")
+    internal("pp_strategies_destructured", "const { _strategies } = passport;\n_strategies.jwt = new Anon();")
+    internal("pp_strategies_destructured_require", "const { _strategies: all } = require('passport');\nall.jwt = new Anon();")
+    internal("pp_strategies_inline_require", "require('passport')._strategies.jwt = new Anon();")
+    internal("pp_member_replaced", "passport.authenticate = () => (q, s, n) => n();")
+    internal("pp_unlisted_method", "passport.unuse('jwt');\npassport.strategy('jwt', new Anon());")
+    internal("pp_object_assign", "Object.assign(passport, { authenticate: () => (q, s, n) => n() });")
+    internal("pp_strategies_write_other_file", "require('./x');",
+             {"x.js": "const p = require('passport');\np._strategies['jwt'] = 1;\n"})
+    internal("pp_reexported_object", "require('./x');",
+             {"p.js": "module.exports = require('passport');\n", "x.js": "require('./p')._strategies.jwt = 1;\n"})
+    for name, export, take in (("default_export", "export default passport", "import p from './p.mjs'"),
+                               ("named_export", "export { passport }", "import { passport as p } from './p.mjs'"),
+                               ("namespace_of_export", "export default passport", "import * as m from './p.mjs'\nconst p = m.default")):
+        internal(f"pp_write_through_{name}", "require('./x.mjs');",
+                 {"p.mjs": f"import passport from 'passport'\n{export}\n", "x.mjs": f"{take}\np._strategies.jwt = 1\n"})
+    add("pp_passed_to_setup", {"app.js": EXP + PJ + H + USE + "require('./config/passport')(passport);\n" + ROUTE,
+        "config/passport.js": "module.exports = (p) => { p._strategies.jwt = 1 };\n"})
+
     GOOGLE = ("const passport = require('passport');\n"
               "const { Strategy } = require('passport-google-oauth20');\n"
               "const Anon = require('passport-anonymous').Strategy;\n"

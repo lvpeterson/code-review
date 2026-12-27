@@ -15,9 +15,9 @@ A one-argument `passport.use(x)` registers `x.name`, so the package's default na
 when `x` is `new X(..)` written there (or a const holding one that is used nowhere else) whose options
 are readable and set no `name`.
 
-Every name is unknown when some registration cannot be followed: one whose name cannot be read, `use`
-reached any other way (alias, bind, call, apply, destructuring), or the passport object handed to
-first-party code. So is it when an analysed file loads source that was left out of the model, which may
+Every name is unknown when some registration cannot be followed: one whose name cannot be read, the
+passport object used for anything but a direct call of a member in _MEMBERS (so no `_strategies`, no
+computed member, no write, and `use` not aliased or bound), or the object handed to first-party code. So is it when an analysed file loads source that was left out of the model, which may
 register anything.
 """
 from __future__ import annotations
@@ -35,6 +35,8 @@ from checks.jsengine.project import SOURCE_EXTS
 
 _USE = {"npm:passport#use", "npm:koa-passport#use"}
 _PASSPORT_PKGS = {"passport", "koa-passport"}
+_MEMBERS = {"use", "authenticate", "authorize", "initialize", "session", "serializeUser", "deserializeUser",
+            "transformAuthInfo"}
 # packages whose strategy checks the credential before the verify callback, with the name an unnamed
 # `passport.use(new Strategy(..))` registers
 _VERIFYING = {
@@ -121,7 +123,7 @@ def _jwt_refusal(model, rel, fn, args) -> str | None:
     return None
 
 
-# -- is `use` only ever called directly? -------------------------------------------------------
+# -- is the passport object only used in the ways listed? ----------------------------------------
 
 def _is_passport(model, rel, fn, e) -> bool:
     found = origins(model, rel, e, fn)
@@ -134,57 +136,72 @@ def _library_call(model, rel, fn, call) -> bool:
     return bool(found) and all(o.kind in ("npm", "call", "new") and o.key.startswith("npm:") for o in found)
 
 
-def _bound_names(model, rel) -> set:
-    """The local names the passport object is bound to in `rel`; "use" imported alone is "" (escape)."""
-    out = set()
-    for imp in model.ir[rel].imports:
-        for n in imp.names:
-            local, imported = n.get("local"), n.get("imported")
-            if imp.spec in _PASSPORT_PKGS:
-                if imported in ("default", "*"):
-                    out.add(local)
-                elif imported == "use":
-                    out.add("")
-    return {n for n in out if n is not None}
+def _requires(body):
+    """(require call, its ancestors) for every `require(..)` in a function body."""
+    stack = [(body, ())]
+    while stack:
+        node, anc = stack.pop()
+        if isinstance(node, dict):
+            if node.get("k") == "call" and is_name(node.get("callee"), "require"):
+                yield node, anc
+            sub = anc + (node,)
+            stack.extend((v, sub) for v in node.values() if isinstance(v, (dict, list)))
+        elif isinstance(node, list):
+            stack.extend((v, anc) for v in node)
+
+
+def _use_of(model, rel, g, n, anc) -> bool | str:
+    """How `n`, or a member of the module `n` stands for, uses the passport object: True in a way that is
+    not listed (anything but a call of a listed member, an argument of a library call, or a new name),
+    the new name when it is given one, else False."""
+    cur, i, found = n, len(anc) - 1, _is_passport(model, rel, g, n)
+    while i >= 0 and anc[i].get("k") == "member" and anc[i].get("obj") is cur:
+        inner = _is_passport(model, rel, g, anc[i])  # `.default`: still the object
+        if found and not inner:
+            break
+        cur, i, found = anc[i], i - 1, inner
+    if not found:
+        return False
+    parent = anc[i] if i >= 0 else {}
+    k = parent.get("k")
+    if k == "member" and parent.get("obj") is cur:
+        grand = anc[i - 1] if i >= 1 else {}
+        return not (prop_of(parent) in _MEMBERS and grand.get("k") == "call" and grand.get("callee") is parent)
+    if k == "call" and any(a is cur for a in parent.get("args") or []):
+        return not _library_call(model, rel, g, parent)
+    if k == "var" and parent.get("init") is cur:
+        return parent.get("name") or True  # True: destructured
+    return k != "expr"
 
 
 def _escapes(model, rel) -> bool:
-    """Is the passport object of `rel` used in any way through which `use` may be reached unseen?"""
-    names = _bound_names(model, rel)
-    if "" in names:
-        return True
+    """Is the passport object used in `rel` in any way through which its registrations may be changed
+    unseen?"""
     refs = objuse.refs(model, rel)
-    todo, seen = list(names), set()
-    while todo:
-        name = todo.pop()
-        if name in seen:
-            continue
-        seen.add(name)
-        for g, n, anc in refs.get(name, []):
-            if not _is_passport(model, rel, g, n):
+    names = set()
+    for imp in model.ir[rel].imports:
+        for n in imp.names:
+            local, imported = n.get("local"), n.get("imported")
+            if not local:
                 continue
-            parent = anc[-1] if anc else {}
-            k = parent.get("k")
-            if k == "member" and parent.get("obj") is n:
-                prop = prop_of(parent)
-                grand = anc[-2] if len(anc) > 1 else {}
-                if prop is None or prop == "use" and not (grand.get("k") == "call" and grand.get("callee") is parent):
-                    return True
-            elif k == "call" and any(a is n for a in parent.get("args") or []):
-                if not _library_call(model, rel, g, parent):
-                    return True
-            elif k == "var" and parent.get("init") is n and parent.get("name"):
-                todo.append(parent["name"])
-            elif k != "expr":
-                return True
-    # `require('passport').use` without a name for the object
-    for fn in model.ir[rel].functions:
-        called = {id(n.get("callee")) for n in nodes(fn.body) if n.get("k") == "call"}
-        for n in nodes(fn.body):
-            if (n.get("k") == "member" and n.get("prop") == "use" and id(n) not in called
-                    and (n.get("obj") or {}).get("k") == "call" and is_name(n["obj"].get("callee"), "require")
-                    and _is_passport(model, rel, fn, n["obj"])):
-                return True
+            if imp.spec in _PASSPORT_PKGS:
+                if imported in ("default", "*"):
+                    names.add(local)
+                elif imported == "use" or local in refs:
+                    return True  # a member taken off the object
+            elif imp.resolved:
+                names.add(local)  # the file may pass the object on
+    todo = [use for fn in model.ir[rel].functions for n, anc in _requires(fn.body)
+            if (use := _use_of(model, rel, fn, n, anc))]
+    todo += [_use_of(model, rel, g, n, anc) for name in names for g, n, anc in refs.get(name, [])]
+    seen = set(names)
+    while todo:
+        use = todo.pop()
+        if use is True:
+            return True
+        if use and use not in seen:
+            seen.add(use)
+            todo += [_use_of(model, rel, g, n, anc) for g, n, anc in refs.get(use, [])]
     return False
 
 

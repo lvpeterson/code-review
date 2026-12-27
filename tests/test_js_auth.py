@@ -2410,6 +2410,34 @@ def test_passport_type_declaration_import_hides_nothing(tmp_path, js_mode):
     assert auths["/a"]["state"] == "protected", auths["/a"]["reasons"]
 
 
+# name: lines of app.js around the registration that only use what the allowlist names
+_PPS_MEMBERS = {
+    "session_setup": "app.use(passport.initialize());\napp.use(passport.session());\n",
+    "serialisers": ("passport.serializeUser((u, done) => done(null, u.id));\n"
+                    "passport.deserializeUser((id, done) => done(null, {}));\n"
+                    "passport.transformAuthInfo((i, done) => done(null, i));\n"),
+    "authorize": "app.get('/c', passport.authorize('google'), h);\n",
+    "inline_require": "app.use(require('passport').initialize());\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_PPS_MEMBERS))
+def test_passport_listed_members_hide_nothing(tmp_path, js_mode, name):
+    src = _PPS_APP.replace("LOAD", _PPS_MEMBERS[name])
+    auths, _, _ = _run(tmp_path, {"app.js": src})
+    assert auths["/a"]["state"] == "protected", auths["/a"]["reasons"]
+
+
+def test_passport_exported_and_only_authenticated_with(tmp_path, js_mode):
+    setup = ("import passport from 'passport'\nimport { Strategy } from 'passport-github2'\n"
+             "passport.use(new Strategy({}, () => {}))\nexport default passport\n")
+    app = ("import express from 'express'\nimport passport from './auth.mjs'\nconst app = express()\n"
+           "app.use(passport.initialize())\n"
+           "app.get('/a', passport.authenticate('github'), (req, res) => res.json({}))\n")
+    auths, _, _ = _run(tmp_path, {"app.mjs": app, "auth.mjs": setup})
+    assert auths["/a"]["state"] == "protected", auths["/a"]["reasons"]
+
+
 # -- express-jwt `.unless({ path: [...] })` ---------------------------------------------------------------
 
 _UNL_PRE = ("const express = require('express');\nconst app = express();\nconst r = express.Router();\n"
