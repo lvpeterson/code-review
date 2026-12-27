@@ -31,6 +31,7 @@ packages = [
     "checks",
     "checks.dnl",
     "checks.jsengine",
+    "checks.py",
     "checks.sqlcode",
     "languages",
     "languages.python",
@@ -48,6 +49,7 @@ packages = [
 [tool.setuptools.package-data]
 "checks.dnl" = ["data/*.json"]
 "checks.jsengine" = ["data/*.json"]
+"checks.py" = ["data/*.json"]
 "languages.go" = ["data/*.json"]
 
 [tool.pytest.ini_options]

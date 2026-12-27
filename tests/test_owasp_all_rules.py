@@ -123,12 +123,12 @@ def _findings(results):
     return [f for r in results for f in r.findings]
 
 
-FLASK = '''from flask import Flask, request
+FLASK = '''from flask import Flask, request, render_template
 app = Flask(__name__)
 
 @app.route("/orders/<int:order_id>")
 def get_order(order_id):
-    return {"id": order_id}
+    return render_template("order.html", id=order_id)
 
 if __name__ == "__main__":
     app.run(debug=True)

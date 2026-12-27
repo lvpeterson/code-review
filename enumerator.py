@@ -104,6 +104,8 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
         _report_not_analysed(results, target_path, language_name)
         return False
 
+    start = len(results)
+
     if language_name in _DOTNET_PACKAGES and not prepared:
         # Fail fast (PreflightError -> CLI exit 2) before any analyzer runs.
         project.prepare(target_path, allow_degraded)
@@ -132,5 +134,10 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
             continue
 
         analyzer = analyzer_cls(target_path)
+        analyzer.peer_frameworks = list(frameworks)
         results.append(analyzer.analyze())
+
+    module = LANGUAGE_MODULES.get(language_name)
+    if module is not None and hasattr(module, "postprocess"):
+        results[start:] = module.postprocess(results[start:])
     return prepared and language_name in _DOTNET_PACKAGES

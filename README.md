@@ -225,7 +225,13 @@ tests/                     pytest suite -- pure-logic unit tests + one integrati
 
 Currently implemented (route extraction + baseline checks):
 - **python**: flask, fastapi, django, aws_lambda (handlers as entry points,
-  event-taint into sinks)
+  event-taint into sinks); object, property and function level authorization, configuration,
+  session, crypto, error, logging and resource rules (see `languages/python/README.md`).
+  Dependencies (PY-SCA-001) are matched against a dated, partial bundled advisory table, so no finding
+  is not proof of safety (run `--sca` or another dependency scanner); PY-SCA-002..006 check pinning, package
+  indexes, dependency references, lockfiles and hashes, and install-time code in `setup.py`; CONFIG-003 flags
+  end-of-life Python, Django, Flask and Werkzeug lines from a dated bundled table (FastAPI and Starlette have
+  no rows: neither project states which lines are unsupported)
 - **java**: spring
 - **javascript**: express, nextjs, hono
 - **go**: gin, echo, fiber, chi, gorilla_mux, net_http, grpc (facts from the `go-ir` helper when Go is installed, a degraded tree-sitter front end with `--allow-degraded`; see `languages/go/README.md`). Five supply chain rules (GO-SCA-001..005) read `go.mod`, `go.sum`, `go.work`, `vendor/modules.txt` and the build files against a dated, partial bundled table, with no Go toolchain, so no finding there is not proof of safety (run `--sca` or `govulncheck`)
@@ -337,10 +343,10 @@ javascript/express (per handler), javascript/hono, go (gin, echo, fiber, grpc), 
 <!-- owasp-coverage:start -->
 | Family | Rules | Web 2025 covered | Web 2025 gaps | API 2023 covered | API 2023 gaps |
 |---|---|---|---|---|---|
-| python | 28 | A01 A02 A04 A05 A06 A07 A08 A09 A10 | A03 | API1 API2 API4 API5 API7 API8 API10 | API3 API6 API9 |
+| python | 97 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | java | 21 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
 | javascript | 9 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
-| go | 68 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
+| go | 62 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | ruby | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 | dotnet | 82 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | sql | 106 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API7 API8 API9 API10 | none |
