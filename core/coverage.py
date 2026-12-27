@@ -7,9 +7,10 @@ files no analyzer covers have their own finding (SQL-COV-001).
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
-from core.fsutil import iter_files
+from core.fsutil import iter_files, walk
 from core.models import Finding, ScanResult
 
 # language -> (project files looked for at the target root, source file extensions)
@@ -22,6 +23,25 @@ _SOURCES = {
     "dotnet": ((), (".csproj", ".cs")),
     "dotnet_legacy": ((), (".csproj", ".vbproj", ".cs", ".vb", ".ascx", ".asmx")),
 }
+
+
+def linked_folders(target_path: Path) -> str | None:
+    """The note for folder links whose files are reported under another path, or not at all. Links below a folder that
+    every scanner leaves out are not in it."""
+    not_read: list[tuple[str, str | None]] = []
+    for _folder, dirs, _names in walk(target_path, not_read):
+        dirs[:] = sorted(d for d in dirs if d not in ("node_modules", ".git"))
+    if not not_read:
+        return None
+    top = Path(os.path.realpath(target_path))
+
+    def show(link: str, real: str | None) -> str:
+        where = "a folder that cannot be told" if real is None else (
+            os.path.relpath(real, top) if Path(real).is_relative_to(top) else real)
+        return f"{os.path.relpath(link, target_path)} ({'the project itself' if where == '.' else where})"
+    more = f"; and {len(not_read) - 10} more" if len(not_read) > 10 else ""
+    return ("Linked folders not read a second time (rules that go by a folder's name see only the path that was read): "
+            + "; ".join(show(*n) for n in not_read[:10]) + more + ".")
 
 
 def not_analysed(target_path: Path, language: str, framework: str | None = None) -> ScanResult | None:

@@ -30,7 +30,7 @@ from typing import Optional
 from checks import iam_policy
 from checks.hcl import Block, expr_to_py, load_policy_value, parse_hcl
 from checks.tf_resolve import Resolver, resolve_project
-from core.fsutil import _SKIP_DIRS, names_other_root, read_text_safe
+from core.fsutil import _SKIP_DIRS, names_other_root, read_text_safe, walk_files
 
 TF_EXTENSIONS = (".tf", ".tfvars", ".hcl")
 
@@ -133,7 +133,7 @@ _CACHE: dict[Path, TfProject] = {}
 
 
 def iter_tf_files(root: Path):
-    for path in root.rglob("*"):
+    for path in walk_files(root, _SKIP_DIRS | {".terraform"}):
         if not path.is_file() or any(p in _SKIP_DIRS or p == ".terraform" for p in path.parts):
             continue
         if path.suffix in TF_EXTENSIONS or path.name.endswith(".tfvars.json"):
@@ -448,8 +448,8 @@ def _build_lambdas(proj: TfProject) -> None:
                 code = [(src_dir / mod_path).resolve()]
             else:
                 if py_files is None:
-                    py_files = [p.resolve() for p in proj.root.rglob("*.py")
-                                if not any(x in _SKIP_DIRS for x in p.parts)]
+                    py_files = [p.resolve() for p in walk_files(proj.root, _SKIP_DIRS)
+                                if p.suffix == ".py" and not any(x in _SKIP_DIRS for x in p.parts)]
                 matches = [p for p in py_files if p.as_posix().endswith("/" + mod_path)]
                 if src_dir:
                     matches = [p for p in matches if str(p).startswith(str(src_dir))] or matches

@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import functools
 import json
-import os
 import posixpath
 import re
 from datetime import date
 from pathlib import Path
 
+from core.fsutil import walk
 from core.models import Finding
 from languages.go import buildfiles, gomod
 from languages.go.model import GoModel
@@ -511,7 +511,7 @@ _VAR = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
 
 
 def _dockerfiles(root: Path):
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in _FROM_SKIP)
         for fn in sorted(filenames):
             low = fn.lower()

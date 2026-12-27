@@ -323,9 +323,9 @@ POLICY_FILE_SUFFIXES = (".json", ".json.tpl", ".json.tftpl", ".tpl", ".tftpl", "
 
 
 def _iter_policy_candidates(root):
-    from core.fsutil import _SKIP_DIRS
+    from core.fsutil import _SKIP_DIRS, walk_files
 
-    for path in root.rglob("*"):
+    for path in walk_files(root, _SKIP_DIRS | {".terraform"}):
         if not path.is_file() or any(p in _SKIP_DIRS or p == ".terraform" for p in path.parts):
             continue
         name = path.name.lower()

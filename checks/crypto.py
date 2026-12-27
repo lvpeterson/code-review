@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Optional
 
 from checks import secrets
-from core.fsutil import _SKIP_DIRS, read_text_safe
+from core.fsutil import _SKIP_DIRS, read_text_safe, walk_files
 from core.models import Finding
 from core.rulescan import LineRule, make_finding, mask_comments, rel, scan_text
 
@@ -207,7 +207,7 @@ def _vtuple(v: str) -> tuple:
 def bc_inventory(root: Path) -> list[tuple[str, str, Path, int]]:
     """(artifact, version, file, line) for every Bouncy Castle jar/dependency."""
     found = []
-    for path in root.rglob("*"):
+    for path in walk_files(root, _SKIP_DIRS):
         if not path.is_file() or any(p in _SKIP_DIRS for p in path.parts):
             continue
         name = path.name
@@ -224,7 +224,7 @@ def bc_inventory(root: Path) -> list[tuple[str, str, Path, int]]:
 
 
 def _iter(root: Path, exts: tuple[str, ...]):
-    for path in root.rglob("*"):
+    for path in walk_files(root, _SKIP_DIRS):
         if path.is_file() and path.suffix in exts and not any(p in _SKIP_DIRS for p in path.parts):
             yield path
 
@@ -264,10 +264,12 @@ def _bc_project_checks(root: Path, java_texts: dict[Path, str], facts) -> list[F
     # Everything else (scripts, java.security, properties, Dockerfiles) can
     # carry the approved-only switch or provider config too.
     other_text = ""
-    for path in root.rglob("*"):
+    for path in walk_files(root, _SKIP_DIRS):
         if path.is_file() and not any(p in _SKIP_DIRS for p in path.parts) and path.suffix in (
-                ".properties", ".security", ".sh", ".conf", ".yml", ".yaml", ".xml", ".env", ".cfg", ".json") \
-                or path.name in ("Dockerfile", "java.security", "jvm.config"):
+                ".properties", ".security", ".sh", ".conf", ".yml", ".yaml", ".xml", ".env", ".cfg", ".json"):
+            other_text += read_text_safe(path)
+    for path in walk_files(root, ()):   # these count in every folder
+        if path.name in ("Dockerfile", "java.security", "jvm.config"):
             other_text += read_text_safe(path)
     all_java = "\n".join(java_texts.values())
     code_uses_fips = re.search(r"BouncyCastleFipsProvider|\"BCFIPS\"|org\.bouncycastle\.crypto\.fips", all_java)

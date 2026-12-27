@@ -16,7 +16,7 @@ import posixpath
 import re
 from dataclasses import dataclass, replace
 
-from core.fsutil import names_other_root
+from core.fsutil import names_other_root, walk
 from core.models import Finding
 from languages.go import flow_tables, watch
 from languages.go.auth import effective_chain, resolve
@@ -141,7 +141,7 @@ def _strings(c: CallFact) -> list[str]:
 
 def _spec_in_dir(root: str) -> bool:
     seen = 0
-    for base, dirs, files in os.walk(root):
+    for base, dirs, files in walk(root):
         depth = base[len(root):].count(os.sep)
         if depth >= 4:
             dirs[:] = []
