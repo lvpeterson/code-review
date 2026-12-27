@@ -76,6 +76,7 @@ class Env:
     collect: bool = False
     bad: frozenset | None = None
     bad_all: bool = False
+    guard: object = None  # guards.py: what else is a sink, a term or the end of a path
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,7 @@ class Result:
     sink_lines: list = field(default_factory=list)
     writes: list = field(default_factory=list)
     refused: set = field(default_factory=set)  # reasons a proof was not taken because a switch is off
+    evidence: set = field(default_factory=set)  # what env.guard saw: ("getter", ""), ("note", why), ("file", rel)
 
 
 @dataclass
@@ -334,6 +336,8 @@ class Flow:
 
     def record_completion(self, e, p) -> None:
         r = self.res
+        if self.env.guard is not None and self.env.guard.completion(self, e, p):
+            return
         r.completes = True
         proof, promise = p, False
         if not proof and e is not None:
@@ -375,6 +379,8 @@ class Flow:
         k = s.get("k")
         if k == "expr":
             self.top_expr(s["e"], p)
+            if self.env.guard is not None and self.env.guard.ends(self, s["e"]):
+                return False, p
             return True, p or self._proof_of(s["e"])
         if k == "var":
             init = s.get("init")
@@ -491,6 +497,8 @@ class Flow:
                 self.ev(x, p)
             return
         if not isinstance(e, dict):
+            return
+        if self.env.guard is not None and self.env.guard.visit(self, e, p):
             return
         k = e.get("k")
         if k == "name":
@@ -667,7 +675,8 @@ class Flow:
             if self.pr.contains_request(a):
                 derived.add(q.name)
         key = (rel, h.id, tuple(sorted(req)), tuple(sorted(res)), tuple(sorted(derived)), self.env.style,
-               self.env.poison, self.env.bad, self.env.bad_all, self.depth)
+               self.env.poison, self.env.bad, self.env.bad_all, self.depth,
+               self.env.guard.key if self.env.guard is not None else None)
         memo = self.model.cache.setdefault("jsflow_helpers", {})
         if (rel, h.id) in self.stack or (rel, h.id) == (self.rel, self.top_fn.id):
             return None
@@ -675,13 +684,14 @@ class Flow:
             out = memo[key]
         else:
             env = Env(self.env.style, frozenset(req), frozenset(res), frozenset(derived), poison=self.env.poison,
-                      bad=self.env.bad, bad_all=self.env.bad_all)
+                      bad=self.env.bad, bad_all=self.env.bad_all, guard=self.env.guard)
             memo[key] = None  # a cycle through the same call shape finds no proof
             out = memo[key] = run(self.model, rel, h, sinks=frozenset(), env=env, _depth=self.depth + 1,
                                   _stack=self.stack + ((self.rel, self.top_fn.id),))
         if out is not None:
             self.res.files += [f for f in out.files if f not in self.res.files]
             self.res.refused |= out.refused
+            self.res.evidence |= out.evidence
         return out
 
     # -- writes to request state (recorded only while building the write index, see writes.py) ----------
@@ -808,6 +818,8 @@ class Flow:
         self.write(names, value, p, line, trusted=bool(p) or (simple and self.trusted_value(value)))
 
     def on_assign(self, target, value, p, line, op="=") -> None:
+        if self.env.guard is not None:
+            self.env.guard.write(self, target, p, line)
         if not self.env.collect:
             return
         for t in self._member_targets(target):
@@ -815,6 +827,8 @@ class Flow:
 
     def on_update(self, e, p) -> None:
         """`req.user++` is a write whose value is a number."""
+        if self.env.guard is not None:
+            self.env.guard.write(self, e.get("e"), p, e.get("line", 0))
         if self.env.collect and isinstance(e.get("e"), dict) and e["e"].get("k") == "member":
             self.write_member(e["e"], None, p, e.get("line", 0), "++")
 

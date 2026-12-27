@@ -220,7 +220,11 @@ def verification(f, e, ret: bool = False) -> Verif | None:
     callee = call.get("callee") or {}
     if callee.get("k") == "member" and prop_of(callee) in _SWALLOWERS:
         return None
-    return _library(f, call, awaited, ret) or _helper(f, call, awaited, ret)
+    got = _library(f, call, awaited, ret) or _helper(f, call, awaited, ret)
+    if got is None and f.env.guard is not None:
+        desc = f.env.guard.verification(f, call, awaited)
+        got = Verif(desc) if desc else None
+    return got
 
 
 def library_verification(f, e) -> Verif | None:

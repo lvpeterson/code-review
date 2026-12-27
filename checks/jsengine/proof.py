@@ -161,6 +161,10 @@ class Prover:
         """(description, depth, is a call, state name) when `e` is a term, else None."""
         if not isinstance(e, dict):
             return None
+        if self.f.env.guard is not None:
+            got = self.f.env.guard.term(self, e, awaited, seen, allow_call)
+            if got is not None:
+                return got or None
         k = e.get("k")
         if k == "await":
             return self.term_info(e.get("e"), True, seen, allow_call)
@@ -420,6 +424,10 @@ class Prover:
         equal = op in ("==", "===")
         strict = op in ("===", "!==")
         for a, b in ((left, right), (right, left)):
+            if strict and self.f.env.guard is not None and is_null(b) and equal != want:
+                d = self.f.env.guard.strict_null(self.f, a)
+                if d:
+                    return d
             if self._nullish(b, strict):
                 if is_name(a) and a.get("id") in self.scope.falsy_err:
                     return "an empty callback error" if equal == want else None
