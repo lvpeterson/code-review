@@ -45,7 +45,11 @@ def _never_denies(model, events: dict[str, list[RouterEvent]]) -> list[Finding]:
         for ev in evs:
             args = ev.args if ev.kind == "use" else ev.args[:-1]
             for a in args:
-                c = auth.classify_full(model, ev.file, a, ev.fn)
+                try:
+                    c = auth.classify_full(model, ev.file, a, ev.fn)
+                except RecursionError:
+                    auth.too_deep(model, ev.file, ev.line)
+                    continue
                 for rel, line, name, fid in c.never:
                     seen.setdefault((rel, fid), (line, name))
     out = []

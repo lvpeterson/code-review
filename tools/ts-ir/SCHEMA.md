@@ -59,7 +59,7 @@ Rules both frontends follow: `require('x')` and dynamic `import('x')` with a lit
 
 Re-exports: `export { a as b } from './x'` is `{"imported":"a","local":null,"exported":"b"}`, `export * as ns from` is `{"imported":"*","local":null,"exported":"ns"}` and `export * from` is `{"imported":"*","local":null,"exported":"*"}`. Type-only re-exports have no entry.
 
-`Export.value` is the expression of a default export that is not a plain identifier (`export default withAuth(h)`, an anonymous function or class), else null. `Export.local` is the name on the left of an `export {a as b}` clause without `from` (`a`), else null or absent.
+`Export.value` is the expression of a default export that is not a plain identifier (`export default withAuth(h)`, an anonymous function or class), else null. `Export.local` is the name on the left of an `export {a as b}` clause without `from` (`a`), and the declared name of an `export import a = ..`, else null or absent.
 
 JSX is `{"k":"jsx","line","items":[tag, attrs, ...children]}`, a value of its own and never a list: `tag` is always an expression, a `str` (a lowercase, dashed or namespaced tag; `""` for a fragment) or the component expression; `attrs` is an `obj` (a bare attribute has the value `bool` true, `{...x}` is a spread prop, a quoted value is the text between the quotes); `children` are the expressions of `{..}` containers and the nested elements. Text and empty containers are skipped.
 

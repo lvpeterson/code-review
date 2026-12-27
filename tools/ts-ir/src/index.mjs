@@ -37,7 +37,7 @@ function runIr() {
       try {
         const entry = S.entry(rel);
         if (!entry) {
-          failed.push({ file: rel, reason: "file could not be read" });
+          failed.push({ file: rel, reason: S.nestedTooDeep(rel) ? "nested too deeply" : "file could not be read" });
           continue;
         }
         const diags = entry.group.program.getSyntacticDiagnostics(entry.sf);

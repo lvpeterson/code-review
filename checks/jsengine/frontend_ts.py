@@ -42,6 +42,13 @@ CLASS_SIGNATURES = frozenset({"abstract_method_signature", "method_signature", "
 ANON_DEFAULTS = frozenset({"function_expression", "function", "generator_function", "class"})
 _CLAUSE_WORD = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|,|[^\s,{}'"/]+""", re.S)
 _ABSTRACT_DEFAULT = re.compile(rb"\b(export\s+default\s+)abstract(\s+class\b\s*(?:\{|extends\b|implements\b))")
+_NAME_TYPES = frozenset({
+    "identifier", "property_identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern",
+    "private_property_identifier", "statement_identifier", "type_identifier"})
+_NAME_ESC = re.compile(r"\\u(?:\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4}))")
+# stands for `export * from <source that was not read>`: any name may be among the exports
+_UNREADABLE_EXPORTS = {"spec": "#unreadable-name", "resolved": None, "line": 1,
+                       "names": [{"imported": "*", "local": None, "exported": "*"}]}
 WRAPPERS = frozenset({"parenthesized_expression", "as_expression", "non_null_expression", "satisfies_expression"})
 
 
@@ -242,6 +249,8 @@ class _File:
         self.root = Parser(lang).parse(self.src).root_node
         self.imports: list[dict] = []
         self.bindings: dict[int, tuple[str, str]] = {}
+        self.unreadable_name = False  # an identifier escape that cannot be decoded
+        self.too_deep = False  # something here overflowed the recursion limit and was lowered as unknown
         self.fids: dict[int, str] = {}
         self.fn_ranges: dict[str, tuple[int, int]] = {}
         self._import_syms: dict[tuple[str, str], str | None] = {}
@@ -255,7 +264,23 @@ class _File:
 
     # -- positions and text ----------------------------------------------------------
     def text(self, n: Node) -> str:
-        return self.src[n.start_byte:n.end_byte].decode("utf-8", "replace")
+        s = self.src[n.start_byte:n.end_byte].decode("utf-8", "replace")
+        return self.name_of(s) if "\\" in s and n.type in _NAME_TYPES else s
+
+    def name_of(self, raw: str) -> str:
+        """An identifier as the language reads it: `\\u0061uth` is `auth`. One that cannot be decoded
+        stays as written and marks the file."""
+        if "\\" not in raw:
+            return raw
+
+        def char(m):
+            code = int(m.group(1) or m.group(2), 16)
+            return m.group(0) if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF else chr(code)
+
+        name = _NAME_ESC.sub(char, raw)
+        if "\\" in name:
+            self.unreadable_name = True
+        return name
 
     def line_at(self, b: int) -> int:
         return bisect.bisect_right(self.starts, b)
@@ -312,6 +337,7 @@ class _File:
                 spec = self.str_value(src)
                 if spec is not None:
                     self.add_import(n, spec, self._reexport_names(n))
+                self._export_require(n)
             elif t == "call_expression":
                 self._call_import(n)
             stack.extend(reversed(n.children))
@@ -331,7 +357,7 @@ class _File:
             item: list[str] = []
             for w in words + [","]:
                 if w != ",":
-                    item.append(w[1:-1] if w[0] in "'\"" else w)
+                    item.append(w[1:-1] if w[0] in "'\"" else self.name_of(w))
                     continue
                 type_only = len(item) > 1 and item[0] == "type" and not (len(item) == 3 and item[1] == "as")
                 if item and not type_only:
@@ -364,6 +390,22 @@ class _File:
             ident = _first(ns)
             return [record("*", self._export_name(ident))] if ident is not None else []
         return [record("*", "*")] if any(c.type == "*" for c in n.children) else []
+
+    def _export_require(self, n: Node) -> None:
+        """`export import a = require('x')`: the grammar reads an alias of `require` and then `('x')`."""
+        decl = n.child_by_field_name("declaration")
+        rest = n.next_named_sibling
+        if decl is None or decl.type != "import_alias" or rest is None or rest.type != "expression_statement":
+            return
+        parts, paren = _kids(decl), _first(rest)
+        if len(parts) != 2 or self.text(parts[1]) != "require" or paren is None \
+                or paren.type != "parenthesized_expression":
+            return
+        spec = self.str_value(_first(paren))
+        if spec is not None:
+            names: list[dict] = []
+            self._bind(parts[0], spec, "default", names)
+            self.add_import(n, spec, names)
 
     def _import_statement(self, n: Node) -> None:
         names: list[dict] = []
@@ -640,7 +682,11 @@ class _File:
                 add(self._export_name(ident), None, n)
         elif decl is not None:
             t = decl.type
-            if t in ("lexical_declaration", "variable_declaration"):
+            if t == "import_alias":  # `export import a = ..`: named here, never followed
+                ident = _first(decl)
+                if ident is not None and not self._type_only(decl):
+                    add(self.text(ident), None, n, local=self.text(ident))
+            elif t in ("lexical_declaration", "variable_declaration"):
                 for d in _kids(decl):
                     if d.type == "variable_declarator":
                         for ident in self.pattern_idents(d.child_by_field_name("name")):
@@ -1249,6 +1295,7 @@ class _Lower:
             try:
                 out.extend(self.st(s))
             except RecursionError:  # too deeply nested: keep the rest of the file
+                self.f.too_deep = True
                 out.append({"k": "expr", "line": self.line(s), "e": self.unk(s)})
         return out
 
@@ -1584,6 +1631,22 @@ def _count_calls(node, counts: Counter) -> None:
             stack.extend(v for v in x if isinstance(v, (dict, list)))
 
 
+def _call_by_parts(lw: _Lower, n: Node) -> dict:
+    """A call too deep to lower as a whole: its callee and each argument on their own, so that the
+    call (a route registration, say) is kept and only what is too deep is unknown."""
+    def part(x: Node) -> dict:
+        try:
+            return lw.ex(x)
+        except RecursionError:
+            return lw.unk(x)
+
+    fn, args = n.child_by_field_name("function"), n.child_by_field_name("arguments")
+    if n.type != "call_expression" or fn is None or args is None or args.type != "arguments":
+        return lw.unk(n)
+    return {"k": "call", "line": lw.line(n), "callee": part(fn), "args": [part(a) for a in _kids(args)],
+            "sym": None, "type": None}
+
+
 def _safety_net(f: _File, lw: _Lower, funcs: list[dict]) -> None:
     """Every call/new in the source must appear in the IR. Any the structural lowering
     missed (parse-error shapes, odd grammar nesting) is lowered on its own and appended to
@@ -1616,7 +1679,10 @@ def _safety_net(f: _File, lw: _Lower, funcs: list[dict]) -> None:
             sub.extend(x.named_children)
         try:
             e = lw.ex(n)
-        except Exception:  # includes RecursionError
+        except RecursionError:
+            f.too_deep = True
+            e = _call_by_parts(lw, n)
+        except Exception:
             e = lw.unk(n)
         target = top
         p = n.parent
@@ -1722,7 +1788,10 @@ def _lower_one(f: _File, safety_net: bool = True) -> FileIR:
         funcs.sort(key=lambda x: int(x["id"][x["id"].rindex("#f") + 2:]))
         d["functions"] = funcs
     except RecursionError:
+        f.too_deep = True
         d = _fallback(f)
+    if f.unreadable_name:
+        d["imports"] = d["imports"] + [_UNREADABLE_EXPORTS]
     ext = f.ext
     d["lang"] = "tsx" if ext == ".tsx" else "jsx" if ext == ".jsx" else "ts" if ext in (".ts", ".mts", ".cts") else "js"
     d["approx"] = True
@@ -1740,6 +1809,8 @@ def lower_files(model: ProjectModel, rels: list[str]) -> dict[str, FileIR]:
             f = session.file(rel)
             if f is not None:
                 out[rel] = _lower_one(f)
+                if f.too_deep:
+                    model.notes.append(f"{rel}: code nested too deeply to read in full; that part is unknown")
     finally:
         sys.setrecursionlimit(old)
     return out

@@ -821,9 +821,22 @@ def _caps(route: Route) -> list[str]:
     return out
 
 
+def too_deep(model, file: str, line: int) -> str:
+    """Note that the code at `file:line` could not be evaluated, and say so."""
+    note = f"{file}:{line}: code nested too deeply to evaluate; its authentication is unknown"
+    if note not in model.notes:
+        model.notes.append(note)
+    return note
+
+
 def resolve(model, route: Route, events: dict[str, list[RouterEvent]]) -> AuthState:
     """Resolve `route`'s auth state; stores `route.meta["auth"]` and `route.auth_decorators`."""
-    state = _resolve(model, route, events)
+    try:
+        state = _resolve(model, route, events)
+    except RecursionError:  # evaluating deeply nested code: no verdict, and the other routes go on
+        route.auth_decorators = []
+        why = too_deep(model, route.file, route.line)
+        state = AuthState("unknown", why, [why], [route.file])
     route.meta["auth"] = {"state": state.state, "source": state.source, "reasons": state.reasons}
     return state
 

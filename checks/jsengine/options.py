@@ -16,15 +16,16 @@ UNREADABLE = "__unreadable__"
 
 
 def walk_parents(node, parent=None, grand=None):
-    """(node, parent, grandparent) for every dict under `node`; lists are transparent."""
-    if isinstance(node, dict):
-        yield node, parent, grand
-        for v in node.values():
-            if isinstance(v, (dict, list)):
-                yield from walk_parents(v, node, parent)
-    elif isinstance(node, list):
-        for v in node:
-            yield from walk_parents(v, parent, grand)
+    """(node, parent, grandparent) for every dict under `node`, in source order; lists are
+    transparent. A stack, not recursion: source can nest deeper than the recursion limit."""
+    stack = [(node, parent, grand)]
+    while stack:
+        node, parent, grand = stack.pop()
+        if isinstance(node, dict):
+            yield node, parent, grand
+            stack.extend((v, node, parent) for v in reversed(list(node.values())) if isinstance(v, (dict, list)))
+        elif isinstance(node, list):
+            stack.extend((v, parent, grand) for v in reversed(node))
 
 
 def plain_use(model, file, g: FunctionIR, n, parent, grand) -> bool:

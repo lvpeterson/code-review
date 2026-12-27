@@ -170,19 +170,24 @@ def assigned_names(found) -> set[str]:
 def pattern_names(p, path=(), default=False):
     """(name node, key path, has default) for each binding of a destructuring pattern; a None in
     the path means the position cannot be named (array item, rest, computed key)."""
-    if not isinstance(p, dict):
-        return
-    k = p.get("k")
-    if k == "name":
-        yield p, path, default
-    elif k == "assignx":
-        yield from pattern_names(p.get("target"), path, True)
-    elif k == "obj":
-        for pr in p.get("props") or []:
-            key = None if pr.get("spread") or pr.get("key") is None else pr["key"]
-            yield from pattern_names(pr.get("value"), path + (key,), default)
-    elif k == "arr":
-        for it in p.get("items") or []:
-            yield from pattern_names(it, path + (None,), default)
-    elif k == "spread":
-        yield from pattern_names(p.get("e"), path + (None,), default)
+    stack = [(p, path, default)]
+    while stack:
+        p, path, default = stack.pop()
+        if not isinstance(p, dict):
+            continue
+        k = p.get("k")
+        if k == "name":
+            yield p, path, default
+            continue
+        if k == "assignx":
+            inner = [(p.get("target"), path, True)]
+        elif k == "obj":
+            inner = [(pr.get("value"), path + (None if pr.get("spread") or pr.get("key") is None else pr["key"],),
+                      default) for pr in p.get("props") or []]
+        elif k == "arr":
+            inner = [(it, path + (None,), default) for it in p.get("items") or []]
+        elif k == "spread":
+            inner = [(p.get("e"), path + (None,), default)]
+        else:
+            continue
+        stack.extend(reversed(inner))

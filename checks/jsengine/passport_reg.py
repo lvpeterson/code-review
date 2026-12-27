@@ -333,11 +333,15 @@ def registrations(model) -> Registrations:
     if reg is not None:
         return reg
     reg = model.cache["jsauth_passport_reg"] = Registrations()
-    for rel, f in model.ir.items():
-        if _escapes(model, rel) or _loads_unread(model, rel):
-            reg.bad_all = True
-        for fn in f.functions:
-            for c in iter_calls(fn):
-                if c["k"] == "call" and _is_use(model, rel, fn, c):
-                    _register(model, rel, fn, c["args"], reg)
+    try:
+        for rel, f in model.ir.items():
+            if _escapes(model, rel) or _loads_unread(model, rel):
+                reg.bad_all = True
+            for fn in f.functions:
+                for c in iter_calls(fn):
+                    if c["k"] == "call" and _is_use(model, rel, fn, c):
+                        _register(model, rel, fn, c["args"], reg)
+    except BaseException:
+        reg.bad_all = True  # collected in part: no name can be trusted
+        raise
     return reg

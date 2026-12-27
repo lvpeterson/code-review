@@ -131,15 +131,16 @@ def load_response(d: dict) -> tuple[dict[str, FileIR], list[dict], list[str]]:
 # -- walking --------------------------------------------------------------
 
 def _walk(node: Any) -> Iterator[dict]:
-    """Depth-first over every dict nested in node (dicts and lists), node first."""
-    if isinstance(node, dict):
-        yield node
-        for v in node.values():
-            if isinstance(v, (dict, list)):
-                yield from _walk(v)
-    elif isinstance(node, list):
-        for v in node:
-            yield from _walk(v)
+    """Depth-first over every dict nested in node (dicts and lists), node first. A stack, not
+    recursion: source can nest deeper than the recursion limit."""
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, dict):
+            yield n
+            stack.extend(v for v in reversed(list(n.values())) if isinstance(v, (dict, list)))
+        elif isinstance(n, list):
+            stack.extend(v for v in reversed(n) if isinstance(v, (dict, list)))
 
 
 def iter_exprs(node: dict | list) -> Iterator[dict]:

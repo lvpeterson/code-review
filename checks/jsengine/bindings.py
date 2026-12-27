@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 
 from core.fsutil import names_other_root
 from checks.jsengine import exportwrites, objuse
+from checks.jsengine.exprs import pattern_names
 from checks.jsengine.ir import FileIR, FunctionIR, _walk
 
 MAX_DEPTH = 12
@@ -62,43 +63,31 @@ def _parse_sym(sym: str | None):
 
 
 def _stmts(body):
-    """Statements in body, recursing into compound statements but not into functions."""
-    for s in body or []:
+    """Statements in body, in order, going into compound statements but not into functions. A stack,
+    not recursion: source can nest deeper than the recursion limit."""
+    stack = list(reversed(body or []))
+    while stack:
+        s = stack.pop()
         yield s
         k = s.get("k")
         if k == "if":
-            yield from _stmts(s.get("then"))
-            yield from _stmts(s.get("else"))
+            inner = (s.get("then"), s.get("else"))
         elif k in ("loop", "block"):
-            yield from _stmts(s.get("body"))
+            inner = (s.get("body"),)
         elif k == "switch":
-            for c in s.get("cases") or []:
-                yield from _stmts(c.get("body"))
+            inner = tuple(c.get("body") for c in s.get("cases") or [])
         elif k == "try":
-            yield from _stmts(s.get("body"))
-            yield from _stmts(s.get("catch"))
-            yield from _stmts(s.get("finally"))
+            inner = (s.get("body"), s.get("catch"), s.get("finally"))
+        else:
+            continue
+        stack.extend(reversed([x for part in inner for x in part or []]))
 
 
 def _pattern_names(p, path=()):
     """(name expr, key path) for each binding in a destructuring pattern; a None in
     the path means the position cannot be named (array item, rest, computed key)."""
-    if not isinstance(p, dict):
-        return
-    k = p.get("k")
-    if k == "name":
-        yield p, path
-    elif k == "assignx":
-        yield from _pattern_names(p.get("target"), path)
-    elif k == "obj":
-        for pr in p.get("props") or []:
-            key = None if pr.get("spread") or pr.get("key") is None else pr["key"]
-            yield from _pattern_names(pr.get("value"), path + (key,))
-    elif k == "arr":
-        for it in p.get("items") or []:
-            yield from _pattern_names(it, path + (None,))
-    elif k == "spread":
-        yield from _pattern_names(p.get("e"), path + (None,))
+    for name, keys, _ in pattern_names(p, path):
+        yield name, keys
 
 
 def _is_module_exports(e) -> bool:
@@ -351,12 +340,25 @@ def _member_of(o, payload, prop, rel, line, ctx, depth):
     if o.kind == "obj" and payload is not None:
         if exportwrites.member_rewritten(ctx.model, o.file, prop):
             return _unk(f"member {prop} is written more than once or open to change", rel, line)
-        if o.holder is not None and objuse.changed(ctx.model, o.holder):
+        if o.holder is not None and objuse.changed(ctx.model, o.holder, _function_members(payload, o.file, ctx)):
             return _unk("the object is changed after it is created or handed to other code", rel, line)
         return _obj_member(payload, o.file, prop, rel, line, ctx, depth)
     if o.kind == "unknown":
         return [(o, None)]
     return _unk(f"member {prop} of {o.kind}", rel, line)
+
+
+def _function_members(obj, orel, ctx):
+    """(prop) -> is that member of the object literal a function, or a name of one?"""
+    def is_function(prop):
+        props = obj.get("props") or []
+        values = [p["value"] for p in props if p.get("key") == prop and p.get("computed") is None]
+        if prop is None or not values or any(p.get("spread") for p in props):
+            return False
+        found = _eval(values[-1], orel, None, ctx, 0)
+        return bool(found) and all(o.kind == "func" for o, _ in found)
+
+    return is_function
 
 
 def _obj_member(obj, orel, prop, rel, line, ctx, depth):

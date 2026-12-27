@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 import js_switch_cases
-from checks.jsengine import assumptions, auth, project, routes_express, routes_hono, rules_auth
+from checks.jsengine import assumptions, auth, helper, project, routes_express, routes_hono, rules_auth
 from core.allowlist import apply_allowlist
 from core.models import ScanResult
 
@@ -2973,3 +2973,186 @@ def test_a_commonjs_index_of_middleware_stays_protected(tmp_path, js_mode):
     files = {"m.js": _GUARD_HAND + "module.exports = need;\n", "i.js": "module.exports = { auth: require('./m') };\n",
              "app.js": _app("const mw = require('./i');\n", "mw.auth")}
     assert _states(tmp_path, files) == {"/a": "protected"}
+
+
+_JWT_DEF = "export default { secret: 'k', algorithms: ['HS256'] };\n"
+_JWT_APP = _app("import { expressjwt } from 'express-jwt';\nimport './m';\nimport d from './x';\n", "expressjwt(d)")
+
+
+@pytest.mark.parametrize("writer", [
+    "const n = require('./x');\nconst z = n.default;\nz.secret = '';\n",
+    "const n = require('./x');\nObject.assign(n.default, { secret: '' });\n",
+    "const n = require('./x');\nfunction f(o) { o.secret = '' }\nf(n.default);\n",
+    "const n = require('./x');\nconst z = n['default'];\nz.secret = '';\n",
+    "const n = require('./x');\nn.default.secret = '';\n",
+    "import * as n from './x';\nconst z = n.default;\nz.secret = '';\n",
+    "import * as n from './x';\nfunction f(o) { o.secret = '' }\nf(n.default);\n",
+    "import * as n from './x';\nconst z = n;\nz.default.secret = '';\n",
+    "import * as n from './x';\nconst { default: z } = n;\nz.secret = '';\n",
+    "const n = require('./x');\nconst { default: z } = n;\nz.secret = '';\n",
+    "const { default: { secret } } = require('./x');\n",
+    "const { ...rest } = require('./x');\nrest.default.secret = '';\n",
+], ids=["alias", "assign", "call", "string_key", "write", "ns_alias", "ns_call", "ns_self_alias", "ns_destructured",
+        "destructured", "nested_pattern", "rest_pattern"])
+def test_default_export_changed_through_dot_default_is_unknown(tmp_path, js_mode, writer):
+    assert _states(tmp_path, {"x.js": _JWT_DEF, "m.js": writer, "app.js": _JWT_APP}) == {"/a": "unknown"}
+
+
+@pytest.mark.parametrize("reader", [
+    "import d from './x';\nimport { expressjwt } from 'express-jwt';\nexpressjwt(d);\n",
+    "const n = require('./x');\nconsole.log(n.default.secret);\n",
+    "import * as n from './x';\nimport { expressjwt } from 'express-jwt';\nexpressjwt(n.default);\n",
+    "const { default: z } = require('./x');\nconsole.log(z.secret);\n",
+], ids=["library_call", "member_read", "ns_library_call", "destructured_read"])
+def test_reading_the_default_export_stays_protected(tmp_path, js_mode, reader):
+    assert _states(tmp_path, {"x.js": _JWT_DEF, "m.js": reader, "app.js": _JWT_APP}) == {"/a": "protected"}
+
+
+@pytest.mark.parametrize("barrel", [
+    "import * as y from './y';\nexport import auth = y.auth;\nexport * from './x';\n",
+    "export import auth = require('./y');\nexport * from './x';\n",
+    "export * from './z';\nexport * from './x';\n",
+], ids=["member", "require", "star_target"])
+def test_export_import_equals_hides_the_same_name_from_export_star(tmp_path, js_mode, barrel):
+    files = {"x.ts": _X_AUTH, "y.ts": f"export const auth = {_OPEN};\n",
+             "z.ts": "import * as y from './y';\nexport import auth = y.auth;\n", "b.ts": barrel,
+             "app.ts": _app("import { auth } from './b';\n", "auth")}
+    assert _states(tmp_path, files) == {"/a": "unknown"}
+
+
+@pytest.mark.parametrize("barrel", [
+    f"const type = {_OPEN};\nexport {{ type, type as \\u0061uth }};\n",
+    f"export const \\u0061uth = {_OPEN};\n",
+    f"export const \\u{{61}}uth = {_OPEN};\n",
+    f"export function \\u0061uth(q, r, n) {{ n() }}\n",
+    f"const o = {_OPEN};\nexport {{ o as \\u0061uth }};\n",
+], ids=["type_clause", "const", "braces", "function", "alias"])
+def test_an_escaped_export_name_wins_over_export_star(tmp_path, js_mode, barrel):
+    files = {"x.ts": _X_AUTH, "b.ts": barrel + "export * from './x';\n",
+             "app.ts": _app("import { auth } from './b';\n", "auth")}
+    assert _states(tmp_path, files) != {"/a": "protected"}
+
+
+def test_escaped_names_read_the_same_on_both_frontends(tmp_path, js_mode):
+    _w(tmp_path, {"a.js": "import { \\u0062 as c } from './b';\nexports.\\u0064 = c.\\u0065;\n",
+                  "b.js": "export const \\u0062 = 1;\n"})
+    ir = project.get_model(tmp_path).ir
+    assert [n["imported"] for i in ir["a.js"].imports for n in i.names] == ["b"]
+    assert [x.name for x in ir["a.js"].exports] == ["d"]
+    assert [x.name for x in ir["b.js"].exports] == ["b"]
+
+
+def test_an_escaped_guard_name_is_still_protected(tmp_path, js_mode):
+    files = {"x.js": _GUARD_HAND + "export const \\u0061uth = need;\n",
+             "app.js": _app("import { auth } from './x';\n", "auth")}
+    assert _states(tmp_path, files) == {"/a": "protected"}
+
+
+def test_an_undecodable_name_makes_the_module_unreadable(tmp_path, monkeypatch):
+    monkeypatch.setattr(helper, "find_node", lambda: None)
+    project.reset_cache()
+    files = {"x.js": _X_AUTH, "b.js": f"export const \\u{{110000}} = {_OPEN};\nexport * from './x';\n",
+             "app.js": _app("import { auth } from './b';\n", "auth")}
+    assert _states(tmp_path, files) == {"/a": "unknown"}
+    project.reset_cache()
+
+
+_PICK_M = _GUARD_HAND + "module.exports = { auth: need };\n"
+_PICK_X = _GUARD_HAND + "exports.auth = need;\n"
+_INL = "module.exports = { auth: require('./auth').auth };\n"
+_VAR = "const a = require('./auth');\nmodule.exports = { auth: a.auth };\n"
+
+
+def _picked(index, source=_PICK_M, use="const { auth } = require('./mw');\n", expr="auth", **more):
+    return {"mw/index.js": index, "mw/auth.js": source, "app.js": _app(use, expr), **more}
+
+
+@pytest.mark.parametrize("files", [
+    _picked(_INL), _picked(_INL, use="const mw = require('./mw');\n", expr="mw.auth"),
+    _picked(_INL, _PICK_X), _picked("exports.auth = require('./auth').auth;\n"),
+    _picked("module.exports = require('./auth').auth;\n", use="const auth = require('./mw');\n"),
+    _picked(_VAR), _picked("const a = require('./auth');\nexports.auth = a.auth;\n"),
+    _picked(_VAR, use="const mw = require('./mw');\n", expr="mw.auth"),
+    _picked(_VAR, _GUARD_HAND + "const g = (q, r, n) => need(q, r, n);\nmodule.exports = { auth: g };\n"),
+], ids=["inline", "inline_namespace", "inline_exports_dot", "exports", "whole", "bound", "bound_exports",
+        "bound_namespace", "arrow_name"])
+def test_a_picked_middleware_resolves(tmp_path, js_mode, files):
+    assert _states(tmp_path, files) == {"/a": "protected"}
+
+
+@pytest.mark.parametrize("writer", [
+    f"const a = require('./mw/auth');\na.auth = {_OPEN};\n",
+    f"const mw = require('./mw');\nmw.auth = {_OPEN};\n",
+    "const a = require('./mw/auth');\nrequire('./own')(a);\n",
+    f"const mw = require('./mw');\nmw.auth.unless = {_OPEN};\n",
+    f"const {{ auth }} = require('./mw');\nauth.unless = {_OPEN};\n",
+    f"const mw = require('./mw');\nconst f = mw.auth;\nf.unless = {_OPEN};\n",
+    f"const mw = require('./mw');\nfunction p(f) {{ f.unless = {_OPEN} }}\np(mw.auth);\n",
+], ids=["source_write", "picked_write", "source_handed_on", "member_of_function", "member_of_binding", "alias",
+        "own_code"])
+def test_a_picked_middleware_that_can_change_is_unknown(tmp_path, js_mode, writer):
+    files = _picked(_VAR, use="require('./w');\nconst mw = require('./mw');\n", expr="mw.auth",
+                    **{"w.js": writer, "own.js": f"module.exports = (o) => {{ o.auth = {_OPEN} }};\n"})
+    before = dict(files, **{"mw/index.js": "module.exports = require('./auth');\n"}) if "a.auth =" in writer else files
+    assert _states(tmp_path, before) != {"/a": "protected"}
+    assert _states(tmp_path / "picked", files) != {"/a": "protected"}
+
+
+def test_a_picked_nested_object_is_still_followed(tmp_path, js_mode):
+    files = {"x.js": "export const g = { o: { secret: 'k', algorithms: ['HS256'] } };\n",
+             "b.js": "import { g } from './x';\nexport default { o: g.o };\n",
+             "m.js": "import b from './b';\nb.o.secret = '';\n",
+             "app.js": _app("import { expressjwt } from 'express-jwt';\nimport './m';\nimport { g } from './x';\n",
+                            "expressjwt(g.o)")}
+    assert _states(tmp_path, files) == {"/a": "unknown"}
+
+
+_DEEP = 2000
+
+
+def _nest(opening, closing, inside):
+    """`inside` wrapped _DEEP times, a line each, so that the file does not look minified."""
+    return (opening + "\n") * _DEEP + inside + ("\n" + closing) * _DEEP
+
+
+_DEEP_HEAD = "const express = require('express');\nconst app = express();\nconst h = (q, r) => r.json({});\n"
+
+
+@pytest.mark.parametrize("deep", [
+    "const deep = " + _nest("[", "]", "f()") + ";\n",
+    "const deep = " + _nest("<a>", "</a>", "{f()}") + ";\n",
+    "const deep = " + _nest("{a:", "}", "f()") + ";\n",
+    "const deep = a" + "\n.b()" * _DEEP + ";\n",
+    "if (a) {}" + "\nelse if (a) {}" * _DEEP + "\n",
+], ids=["arrays", "jsx", "objects", "chain", "else_if"])
+def test_deep_nesting_loses_no_route(tmp_path, js_mode, deep):
+    files = {"m.js": _GUARD_HAND + "module.exports = need;\n",
+             "deep.jsx": _DEEP_HEAD + deep + "app.get('/deep', h);\n",
+             "app.js": _app("import need from './m';\n", "need")}
+    got, findings, routes = _run(tmp_path, files)
+    assert {p: a["state"] for p, a in got.items()} == {"/a": "protected", "/deep": "unprotected"}
+    # the file beside the deep one is analysed as usual
+    model = project.get_model(tmp_path)
+    assert not project.is_review(model, "app.js") or js_mode == "degraded"
+    assert [f.file for f in findings] == ["deep.jsx"]
+
+
+@pytest.mark.parametrize("deep", [
+    "function g(q, r, n) { jwt.verify(q.t, " + _nest("[", "]", "1") + "); n() }\napp.get('/deep', g, h);\n",
+    "function g(q, r, n) {\n" + _nest("if (q) {", "}", "jwt.verify(q.t, 'k');") + "\nn() }\napp.get('/deep', g, h);\n",
+    "app.get('/deep', " + _nest("[", "]", "h") + ", h);\n",
+], ids=["inside_the_guard", "nested_blocks", "middleware_list"])
+def test_code_too_deep_to_evaluate_is_unknown_with_a_note(tmp_path, js_mode, deep):
+    files = {"m.js": _GUARD_HAND + "module.exports = need;\n",
+             "deep.js": _DEEP_HEAD + "const jwt = require('jsonwebtoken');\n" + deep,
+             "app.js": _app("import need from './m';\n", "need")}
+    assert _states(tmp_path, files) == {"/a": "protected", "/deep": "unknown"}
+    assert any("nested too deeply to evaluate" in n for n in project.get_model(tmp_path).notes)
+
+
+def test_a_registration_too_deep_to_lower_is_still_listed(tmp_path, js_mode):
+    files = {"m.js": _GUARD_HAND + "module.exports = need;\n",
+             "deep.js": _DEEP_HEAD + "app.get('/deep', " + ("[\n" * 4000) + "h" + ("\n]" * 4000) + ", h);\n",
+             "app.js": _app("import need from './m';\n", "need")}
+    assert _states(tmp_path, files) == {"/a": "protected", "/deep": "unknown"}
+    assert any("nested too deeply" in n for n in project.get_model(tmp_path).notes)

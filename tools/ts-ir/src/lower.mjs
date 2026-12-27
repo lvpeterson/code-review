@@ -341,7 +341,7 @@ export function lowerFile(ts, S, entry, rel) {
   function inferredName(n) {
     if (n.kind === K.ClassStaticBlockDeclaration) return "<static>";
     if (n.name && (ts.isIdentifier(n.name) || ts.isStringLiteral(n.name))) return n.name.text;
-    if (n.name && n.kind !== K.FunctionExpression && n.kind !== K.ArrowFunction) return n.name.getText(sf);
+    if (n.name && n.kind !== K.FunctionExpression && n.kind !== K.ArrowFunction) return ts.isPrivateIdentifier(n.name) ? n.name.text : n.name.getText(sf);
     return assignedName(n);
   }
 
@@ -406,7 +406,7 @@ export function lowerFile(ts, S, entry, rel) {
     for (const m of n.members) {
       if (isFnLike(m)) c.methods.push(lowerFunction(m, key));
       else if (ts.isPropertyDeclaration(m)) {
-        c.fields.push({ name: m.name.getText(sf), init: m.initializer ? ex(m.initializer) : null, decorators: decoratorsOf(m) });
+        c.fields.push({ name: propName(m.name) ?? m.name.getText(sf), init: m.initializer ? ex(m.initializer) : null, decorators: decoratorsOf(m) });
       }
     }
     return key;
@@ -571,6 +571,8 @@ export function lowerFile(ts, S, entry, rel) {
           else for (const el of b.elements) if (!ts.isOmittedExpression(el)) names(el.name);
         })(d.name);
       }
+    } else if (ts.isImportEqualsDeclaration(n) && isExported(n) && !n.isTypeOnly) {
+      addExport(n.name.text, null, n, null, n.name.text); // `export import a = ..`: named here, never followed
     } else if ((ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n) || ts.isEnumDeclaration(n)) && isExported(n)) {
       addExport(isDefault(n) ? "default" : n.name ? n.name.text : "default", n.name ? S.declSym(n) : null, n, anonValue(n));
     } else if (ts.isExpressionStatement(n) && ts.isBinaryExpression(n.expression) && n.expression.operatorToken.kind === K.EqualsToken) {

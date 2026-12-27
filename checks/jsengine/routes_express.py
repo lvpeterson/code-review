@@ -246,18 +246,19 @@ def _post_order(fn: FunctionIR) -> dict[int, int]:
     before arguments before the call itself), so a chain reads in source order."""
     pos: dict[int, int] = {}
 
-    def walk(n):
+    stack = [(fn.body, False)]  # not recursion: source can nest deeper than the recursion limit
+    while stack:
+        n, inside_done = stack.pop()
+        if inside_done:
+            pos[id(n)] = len(pos)
+            continue
         if isinstance(n, dict):
-            for v in n.values():
-                if isinstance(v, (dict, list)):
-                    walk(v)
             if n.get("k") in ("call", "new"):
-                pos[id(n)] = len(pos)
-        elif isinstance(n, list):
-            for v in n:
-                walk(v)
-
-    walk(fn.body)
+                stack.append((n, True))
+            inner = n.values()
+        else:
+            inner = n
+        stack.extend((v, False) for v in reversed(list(inner)) if isinstance(v, (dict, list)))
     return pos
 
 

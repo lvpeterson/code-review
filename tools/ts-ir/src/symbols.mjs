@@ -5,6 +5,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
+// Looked at only after the compiler has overflowed: hand-written code stays far below this.
+const MAX_AST_DEPTH = 500;
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
 const CP1252 = new TextDecoder("windows-1252");
 
@@ -36,6 +38,7 @@ export function createSession(ts, request) {
   const groups = [];
   const resolveCache = new Map();
   const bindingSyms = new Map();
+  const skipped = new Set(); // keys of the files left out as nested too deeply
 
   const relOfFile = (f) => relByKey.get(key(f)) ?? null;
   const insideRoot = (f) => (key(f) + "/").startsWith(rootKey);
@@ -63,9 +66,23 @@ export function createSession(ts, request) {
     },
   };
 
-  function makeHost(options) {
+  function makeHost(options, tooDeep = new Set()) {
     const host = ts.createCompilerHost(options, true);
-    const { fileExists, directoryExists, getDirectories, realpath } = host;
+    const { fileExists, directoryExists, getDirectories, realpath, getSourceFile } = host;
+    // The parser recurses: a file nested too deeply is left out, so it does not fail the whole program.
+    host.getSourceFile = (...args) => {
+      try {
+        if (!tooDeep.has(key(args[0]))) return getSourceFile.apply(host, args);
+        skipped.add(key(args[0]));
+        return undefined;
+      } catch (err) {
+        if (err instanceof RangeError) {
+          skipped.add(key(args[0]));
+          return undefined;
+        }
+        throw err;
+      }
+    };
     host.readFile = (f) => {
       if (!readable(f)) return undefined;
       try {
@@ -81,11 +98,41 @@ export function createSession(ts, request) {
     return host;
   }
 
+  function build(group, tooDeep) {
+    const host = makeHost(group.options, tooDeep);
+    const program = ts.createProgram({ rootNames: group.files.map(abs), options: group.options, host });
+    const checker = program.getTypeChecker(); // binds every file, recursively
+    Object.assign(group, { host, program, checker });
+  }
+
+  /** Is the syntax tree of `rel` deeper than MAX_AST_DEPTH (or too deep to parse)? */
+  function isDeep(rel) {
+    let sf;
+    try {
+      const text = decodeSource(fs.readFileSync(abs(rel)));
+      sf = ts.createSourceFile(abs(rel), text, ts.ScriptTarget.ESNext, false);
+    } catch (err) {
+      return err instanceof RangeError;
+    }
+    const todo = [[sf, 0]];
+    while (todo.length) {
+      const [node, depth] = todo.pop();
+      if (depth > MAX_AST_DEPTH) return true;
+      ts.forEachChild(node, (child) => void todo.push([child, depth + 1]));
+    }
+    return false;
+  }
+
   function ensure(group) {
     if (!group.program) {
-      group.host = makeHost(group.options);
-      group.program = ts.createProgram({ rootNames: group.files.map(abs), options: group.options, host: group.host });
-      group.checker = group.program.getTypeChecker();
+      try {
+        build(group);
+      } catch (err) {
+        if (!(err instanceof RangeError)) throw err;
+        const tooDeep = new Set(group.files.filter((r) => readable(abs(r)) && isDeep(r)).map((r) => key(abs(r))));
+        if (!tooDeep.size) throw err;
+        build(group, tooDeep);
+      }
     }
     return group;
   }
@@ -255,5 +302,6 @@ export function createSession(ts, request) {
   }
 
   buildGroups();
-  return { root, abs, groups, entry, relOfFile, resolveSpec, declSym, importSym };
+  const nestedTooDeep = (rel) => skipped.has(key(abs(rel)));
+  return { root, abs, groups, nestedTooDeep, entry, relOfFile, resolveSpec, declSym, importSym };
 }
