@@ -72,6 +72,8 @@ def has_credentials(line: str) -> bool:
         if mark and (":" in user or not any(c in user for c in "/?#")):
             return True
         authority = re.split("[/?#]", rest, maxsplit=1)[0]
+        if "@" in authority:
+            return True                                    # a token, in a URL with another "@" after the host
         port = authority.rpartition(":")[2].rstrip("'\"),")
         if ":" in authority and not port.isdigit() and last_at > first_url:
             return True                                    # a password with a space, or one in another piece

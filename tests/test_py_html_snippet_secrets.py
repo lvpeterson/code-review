@@ -288,3 +288,18 @@ def test_a_long_line_of_another_python_file_is_fast(line):
     started = time.time()
     has_credentials(line)
     assert time.time() - started < 1
+
+
+# -- a user part with no password, in a URL that also names a branch or version ---------------------------------------
+@pytest.mark.parametrize("line", [
+    "session.install('git+https://zqmka@github.com/acme/lib@main')",
+    "session.install(\"lib @ git+https://zqmka@github.com/acme/lib.git@v1.2#egg=lib\")",
+    "U = 'https://zqmka@h.example.com/x?to=me@example.com'",
+])
+def test_a_token_before_a_ref_is_hidden(tmp_path, line):
+    got = page(tmp_path, line + "\n", name="noxfile.py")
+    assert HIDDEN in got and "zqmka" not in got
+
+
+def test_a_ref_without_a_user_part_stays(tmp_path):
+    assert "zqmka" in page(tmp_path, "session.install('git+https://github.com/acme/zqmka@main')\n", name="noxfile.py")
