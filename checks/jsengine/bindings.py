@@ -41,6 +41,11 @@ class Origin:
     # `obj`: what holds the object literal (see objuse.py); a member read from an object that may be
     # changed after it is created is unknown
     holder: tuple | None = field(default=None, compare=False)
+    # the column of `site`, so that two made on one line are not one; None without a column
+    col: int | None = field(default=None, init=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "col", (self.site or {}).get("col"))
 
 
 def object_identity(origin: Origin) -> str:

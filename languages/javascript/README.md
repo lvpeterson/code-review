@@ -48,6 +48,17 @@ detected but have no analyzer yet.
   router, may be called any number of times: each mount is listed with its own prefix. Otherwise the
   routes are listed once, without the mount prefix, as `unknown`, and a scan note says how many. A
   base controller with several subclasses that registers routes on its own router is such a case.
+- **Middleware or path**: where `use` has two or more arguments, the first is middleware only when
+  it is shown to be: a function, a router, or what a package gives (a call or a member of it).
+  Anything else is a path with an unknown value, so what follows it covers no route for certain:
+  what Node's own modules give, what `config`, `nconf`, `dotenv`, `convict`, `env-var`, `envalid`,
+  `env-schema`, `url-join`, `urljoin`, `join-path` or `path-join` give, a package member named like
+  a string method or a settings read (`concat`, `replace`, `join`, `get`, `has`, ...),
+  `process.env`, `new RegExp`, and an expression whose values are not all middleware. The first
+  argument of Hono's `route` is always a path.
+- **One of several routers**: a `use` whose receiver may be more than one router
+  (`(x ? a : b).use(mw)`, a reassigned variable) is certain for none of them: their routes are
+  `unknown` unless each also gets a guard for certain.
 - **Class members** prove authentication only for a plain class used in ways that can be
   followed: `new C()`, member reads and calls, `extends C`, export and import; no accessor,
   static block, decorator, computed member or `new.target`; `this` only as `this.name`; a method that reads
@@ -55,8 +66,11 @@ detected but have no analyzer yet.
   `.bind` with a spread argument or on a function whose `.bind` the project assigns.
 - **Test files** (`.test.`, `.spec.`, `__tests__`, `__mocks__`) are left out unless the app may
   load them: an import, `package.json` (`main`, `module`, `exports`, `bin`, `imports`, or a name or
-  `*` pattern in a script that is not a linter, formatter or test runner), a workspace entry, an
-  unresolved path alias, a computed `require`, or `require` used as anything but a direct call.
+  `*` pattern in a script that is not a linter, formatter or test runner; `nyc` and `c8` count, as
+  they run what they are given), a workspace entry, an unresolved path alias, a computed `require`,
+  `import()` or `.require(...)`, a `._load(...)` call, `import.meta.glob`, `require-dir`,
+  `require-all`, `require-directory` or `require-glob`, or `require` used as anything but a direct
+  call (`require.main` included).
 - **Auth resolution** is three-state per route: `protected`, `unprotected` or
   `unknown`. Middleware is classified from a table of well-known auth packages, a table
   of known non-auth packages, and the middleware's own body (does any path deny the
@@ -118,6 +132,12 @@ whose library checks the credential itself (not `local`, `basic` or `bearer`).
 
 A route may still be reported `protected` when it is not in these cases:
 
+- the first of several `use` arguments is a path that a package builds or keeps, by a name not
+  listed under "Middleware or path" (`app.use(require('my-settings').prefix, auth)`,
+  `app.use(paths.build('admin'), auth)`): it is read as middleware, and what follows it as covering
+  every path;
+- a function assigns its own parameter and then uses it as the router or the path
+  (`function f(r) { r = other; r.use(auth) }`): the engine reads what the function was called with;
 - an async setup function awaits something before it adds the guard, and the route is registered
   outside that function, so the route is live first;
 - a source file the engine left out replaces a passport strategy, and is loaded through a tsconfig

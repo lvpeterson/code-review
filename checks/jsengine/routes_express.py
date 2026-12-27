@@ -188,6 +188,19 @@ def _router_origins(ctx, file, expr, fn):
     return routers, other or (bool(routers) and bool(empty)), unresolved
 
 
+def _one_of_several(ctx, file, expr, fn) -> bool:
+    """May the receiver, in one evaluation, be a router other than the one an event is recorded
+    on? The routers a parameter is given by different calls are not such a case: each call has its
+    own."""
+    found = origins(ctx.model, file, expr, fn)
+    if len(found) == 1 and found[0].kind == "param":
+        given = [_classify(ctx, origins(ctx.model, rel, a, sfn), follow_params=False)
+                 for rel, sfn, a in _param_args(ctx, found[0])]
+    else:
+        given = [_classify(ctx, found)]
+    return any(len(routers) > 1 or routers and (empty or other) for routers, empty, other in given)
+
+
 def _chain_base(expr):
     """For `<r>.route(p).get(a).put(b)` receivers: (router expr, path expr) or None."""
     cur = expr
@@ -268,39 +281,66 @@ def _collect_events(model, spec):
     return events, app_ids
 
 
-_MIDDLEWARE_KINDS = ("func", "npm", "class", "new")
+_NODE_MODULES = frozenset((
+    "assert async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns "
+    "domain events fs http http2 https inspector module net os path perf_hooks process punycode querystring "
+    "readline repl stream string_decoder sys timers tls trace_events tty url util v8 vm wasi worker_threads "
+    "zlib").split())
+# packages that read settings or build paths: nothing they give is taken for middleware
+_VALUE_PACKAGES = frozenset(("config nconf dotenv convict env-var envalid env-schema "
+                             "url-join urljoin join-path path-join").split())
+# a member or export of a package with one of these names is a string method or reads a setting
+_VALUE_NAMES = frozenset((
+    "at charAt concat join match normalize padEnd padStart repeat replace replaceAll slice split substr "
+    "substring toLowerCase toString toUpperCase trim trimEnd trimStart valueOf format "
+    "get has getString getNumber getBoolean getValue getOrThrow").split())
 _MW = object()  # marker: this alternative's first argument is middleware, not a prefix
 _DYN_ALT = (_DYNAMIC, {"path_dynamic": True})
 
 
+def _is_value_read(key: str) -> bool:
+    """Is what `npm:<specifier>#<export>` names, or what calling it gives, a path or a setting?"""
+    spec, _, export = key[4:].rpartition("#")
+    if spec.startswith("node:"):
+        return True
+    parts = spec.split("/")
+    package = "/".join(parts[:2 if spec.startswith("@") else 1])
+    return (package in _NODE_MODULES or package in _VALUE_PACKAGES
+            or export.rsplit(".", 1)[-1] in _VALUE_NAMES)
+
+
 def _is_middleware_origin(ctx, o) -> bool:
-    return (o.kind in _MIDDLEWARE_KINDS or ctx.spec.is_router(o)
-            or (o.kind == "call" and o.key.startswith("npm:")))
+    """Is `o` shown to be something `use` runs: a function, a router, or what a package gives?"""
+    if o.kind in ("func", "class") or ctx.spec.is_router(o):
+        return True
+    return o.kind in ("npm", "call", "new") and o.key.startswith("npm:") and not _is_value_read(o.key)
+
+
+def _shown_middleware(ctx, found) -> bool:
+    """Is every value that may stand there middleware?"""
+    return bool(found) and all(_is_middleware_origin(ctx, o) for o in found)
 
 
 def _prefix_alts(ctx, rel, fn, e):
-    """Alternatives for a non-literal first argument of a router mount: a list of
-    (text, flags) prefixes or _MW; None when the argument is plainly middleware."""
-    if e.get("k") not in ("name", "member", "call"):
-        return None
+    """Alternatives for a non-literal first argument of several: a list of (text, flags) prefixes
+    or _MW (this call passes middleware); None when it is shown to be middleware. Whatever is not
+    shown to be is a path with an unknown value."""
     found = origins(ctx.model, rel, e, fn)
-    if any(_is_middleware_origin(ctx, o) for o in found):
+    if _shown_middleware(ctx, found):
         return None
+    if len(found) != 1 or found[0].kind != "param":
+        return [_DYN_ALT]
     alts = []
-    for o in found:
-        if o.kind != "param":
+    sites = _param_args(ctx, found[0])
+    if not sites:
+        alts.append(_DYN_ALT)
+    for srel, sfn, a in sites:
+        if a.get("k") in ("str", "tpl") and _path_one(a)[1] == {}:
+            alts.append(_path_one(a))
+        elif _shown_middleware(ctx, origins(ctx.model, srel, a, sfn)):
+            alts.append(_MW)
+        else:
             alts.append(_DYN_ALT)
-            continue
-        sites = _param_args(ctx, o)
-        if not sites:
-            alts.append(_DYN_ALT)
-        for srel, sfn, a in sites:
-            if a.get("k") in ("str", "tpl") and _path_one(a)[1] == {} and a.get("k") != "regex":
-                alts.append(_path_one(a))
-            elif any(_is_middleware_origin(ctx, x) for x in origins(ctx.model, srel, a, sfn)):
-                alts.append(_MW)
-            else:
-                alts.append(_DYN_ALT)
     uniq = []
     for x in alts:
         if x not in uniq:
@@ -427,20 +467,21 @@ def _use_events(ctx, rel, fn, c, prop, make):
     alts = [(None, {}, args)]
     if args and _is_path_like(args[0]) and not _middleware_list(ctx, rel, fn, args):
         alts = [(t, f, args[1:]) for t, f in _paths(args[0])]
+    one_of_several = bool(routers) and _one_of_several(ctx, rel, c["callee"]["obj"], fn)
     child_ids, child_mixed = [], False
     if args and (spec.use_mounts or must_mount):
         kids, child_mixed, _ = _router_origins(ctx, rel, args[-1], fn)
         child_ids = [_identity(ctx, o) for o in kids]
-        if child_ids and len(args) >= 2 and not _is_path_like(args[0]):
+    if len(args) >= 2 and not _is_path_like(args[0]):
+        # `use(<non-literal>, mw...)`: unless the first argument is shown to be middleware it is a
+        # prefix whose value the engine cannot read (never silently middleware: that would claim
+        # the whole router). A mount method's first argument is always a prefix.
+        if must_mount:
+            alts = [(t, f, args[1:]) for t, f in _prefix_texts(ctx, rel, fn, args[0])]
+        else:
             pa = _prefix_alts(ctx, rel, fn, args[0])
             if pa:
                 alts = [(None, {}, args) if x is _MW else (x[0], x[1], args[1:]) for x in pa]
-    if len(args) >= 2 and not child_ids and not _is_path_like(args[0]):
-        # `use(<non-literal>, mw...)`: the first argument is a prefix whose value the engine
-        # cannot read (never silently middleware: that would claim the whole router).
-        pa = _prefix_alts(ctx, rel, fn, args[0])
-        if pa:
-            alts = [(None, {}, args) if x is _MW else (x[0], x[1], args[1:]) for x in pa]
     if not routers:  # unresolved param receiver: only a router-valued mount has registration shape
         if not child_ids:
             return []
@@ -460,7 +501,8 @@ def _use_events(ctx, rel, fn, c, prop, make):
                 out.append(make(origin, mixed, "mount", text if text is not None else "/",
                                 {**flags, "child_unresolved": True}, rest, unresolved=unresolved))
             else:
-                out.append(make(origin, mixed, "use", text, flags, rest))
+                fl = {**flags, "one_of_several": True} if one_of_several else flags
+                out.append(make(origin, mixed, "use", text, fl, rest))
     return out
 
 

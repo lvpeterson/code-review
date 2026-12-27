@@ -7,7 +7,7 @@ import posixpath
 import re
 from typing import Iterator
 
-from checks.jsengine.exprs import default_values, hidden_writes, is_name, prop_of
+from checks.jsengine.exprs import default_values, hidden_writes, prop_of
 from checks.jsengine.exprs import is_test_file as exprs_is_test_file
 from checks.jsengine.ir import iter_calls
 from checks.jsengine.project import read_jsonc
@@ -147,10 +147,12 @@ def _manifest_names(model) -> tuple[set[str], list[str]]:
 
 
 # tools that read, check or delete the files a glob names, or run them as tests: none starts the app
-_NOT_THE_APP = {"eslint", "prettier", "stylelint", "tsc", "jest", "vitest", "mocha", "ava", "nyc", "c8", "jasmine",
+_NOT_THE_APP = {"eslint", "prettier", "stylelint", "tsc", "jest", "vitest", "mocha", "ava", "jasmine",
                 "rimraf", "rm", "del", "cp", "copyfiles", "standard", "xo", "biome"}
 _PREFIXES = {"npx", "cross-env", "env", "yarn", "pnpm", "exec"}
-_REQUIRE_READS = {"main", "cache", "resolve", "extensions"}
+_REQUIRE_READS = {"cache", "resolve", "extensions"}
+# packages that load whole directories or patterns of files
+_LOADER_PACKAGES = {"require-dir", "require-all", "require-directory", "require-glob"}
 
 
 def _script_globs(text: str) -> Iterator[str]:
@@ -188,8 +190,11 @@ def _literal(a) -> bool:
 
 
 def _dynamic_load(model, rel: str) -> bool:
-    """May the file load something it does not name? `require` or `import()` of what is not a literal,
-    or `require` used as anything but a direct call: passed on, `module.require(x)`, `createRequire`."""
+    """May the file load something it does not name? `require`, `import()` or a `.require` method of
+    what is not a literal, `._load`, `import.meta.glob`, a package that loads directories, or
+    `require` used as anything but a direct call: passed on, `require.main`, `createRequire`."""
+    if any(i.spec in _LOADER_PACKAGES for i in model.ir[rel].imports):
+        return True
     for n, parent in _code_of(model, rel):
         k = n.get("k")
         called = isinstance(parent, dict) and parent.get("k") == "call" and parent.get("callee") is n
@@ -203,8 +208,11 @@ def _dynamic_load(model, rel: str) -> bool:
         if k != "call":
             continue
         callee = n.get("callee") or {}
+        if prop_of(callee) == "_load" or prop_of(callee) in ("glob", "globEager") \
+                and (callee.get("obj") or {}).get("name") == "import.meta":
+            return True
         loads = callee.get("k") == "name" and callee.get("id") in ("require", "import") \
-            or prop_of(callee) == "require" and is_name(callee.get("obj"), "module")
+            or prop_of(callee) == "require"
         if loads and not _literal((n.get("args") or [{}])[0]):
             return True
     return False

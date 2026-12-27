@@ -34,6 +34,8 @@ def shared(model, origin) -> bool:
     rel, fn, cls, static = place
     if cls is None:
         return _repeats(model, rel, fn, set())
+    if static is None:  # the frontend does not say what the field belongs to
+        return True
     if static:
         holder = _holder(model, rel, cls)
         return holder is not None and _repeats(model, rel, holder, set())
@@ -69,7 +71,7 @@ def _creation_sites(model) -> dict:
             for cls in f.classes:
                 for x in cls.fields:
                     for c in _calls(x.get("init")):
-                        found[id(c)] = (rel, None, cls, x.get("static") is not False)
+                        found[id(c)] = (rel, None, cls, x.get("static"))
     return found
 
 

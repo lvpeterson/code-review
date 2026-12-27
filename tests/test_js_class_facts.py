@@ -291,6 +291,17 @@ _LOADS = {
     "package_imports": ("require('#z');", ',"imports":{"#z":"./__mocks__/z.js"}'),
     "script_glob": ("", ',"scripts":{"start":"node -r ./__mocks__/*.js app.js"}'),
     "script_brace_glob": ("", ',"scripts":{"start":"node -r ./__mocks__/*.{js,cjs} app.js"}'),
+    "nyc_glob": ("", ',"scripts":{"start":"nyc node ./__mocks__/*.js"}'),
+    "c8_glob": ("", ',"scripts":{"start":"c8 node ./__mocks__/*.js"}'),
+    "require_method": ("loader.require(process.env.Z);", ""),
+    "require_main": ("require.main.require('./__mocks__/z');", ""),
+    "internal_load": ("require('module')._load(process.env.Z);", ""),
+    "literal_internal_load": ("require('module')._load('./__mocks__/z');", ""),
+    "meta_glob": ("const m = import.meta.glob('./__mocks__/*.js', { eager: true });", ""),
+    "require_dir": ("require('require-dir')('./__mocks__');", ""),
+    "require_all": ("const all = require('require-all');\nall(__dirname + '/__mocks__');", ""),
+    "require_directory": ("require('require-directory')(module, './__mocks__');", ""),
+    "require_glob": ("require('require-glob').sync('./__mocks__/*.js');", ""),
 }
 
 
@@ -306,7 +317,7 @@ def test_a_test_file_that_may_be_loaded_counts(tmp_path, js_mode, name):
 
 
 @pytest.mark.parametrize("line,pkg", [
-    ("if (require.main === module) app.listen(1);", ""),
+    ("if (module === require.cache[__filename]) app.listen(1);", ""),
     ("const p = require.resolve('express');", ""),
     ("", ',"scripts":{"lint":"eslint **/*.js","format":"prettier --write \\"**/*.js\\"","test":"mocha __mocks__/*.js"}'),
 ])

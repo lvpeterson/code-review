@@ -813,7 +813,10 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
                     continue
                 w.reasons.append(f"{where}: {text} is {c.cls} ({c.reason})")
                 if c.cls == "protective":
-                    if _doubtful(model, u.file, route):
+                    if u.meta.get("one_of_several"):
+                        w.unknown.append(f"{where}: {text}: the receiver may be another router than "
+                                         f"this one")
+                    elif _doubtful(model, u.file, route):
                         w.unknown.append(f"{where}: {text}: {_doubtful(model, u.file, route)}")
                     elif order == "cross_file":
                         w.unknown.append(f"auth registered in {u.file} but call order versus "
