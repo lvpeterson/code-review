@@ -31,3 +31,48 @@ def roslyn_helper() -> str:
     binary = ROSLYN_BIN_DIR / name
     assert binary.exists(), f"publish did not produce {binary}"
     return str(binary)
+
+
+GO_IR_DIR = REPO_ROOT / "tools" / "go-ir"
+
+
+@pytest.fixture(scope="session")
+def go_helper() -> str:
+    if shutil.which("go") is None:
+        pytest.skip("Go toolchain not on PATH; go-ir helper cannot be built")
+    name = "go-ir.exe" if os.name == "nt" else "go-ir"
+    binary = GO_IR_DIR / "bin" / name
+    # Vendored once x/tools is added; until then the module has no requires.
+    flags = ["-mod=vendor"] if (GO_IR_DIR / "vendor").is_dir() else []
+    subprocess.run(
+        ["go", "build", *flags, "-o", str(binary), "."],
+        check=True, cwd=GO_IR_DIR,
+    )
+    assert binary.exists(), f"go build did not produce {binary}"
+    return str(binary)
+
+
+@pytest.fixture(scope="session")
+def apps() -> Path:
+    """Synthetic Go apps (stub vendor trees) used by the go-ir helper tests."""
+    return REPO_ROOT / "tests" / "fixtures" / "go" / "apps"
+
+
+@pytest.fixture
+def pinned_today(monkeypatch):
+    """Pin the run date of the ASP.NET Core SCA (end-of-support comparison) so the tests that depend on
+    which target frameworks are past end of support do not shift as the calendar moves."""
+    import datetime
+    from checks.dnl import rules_sca_core
+    day = datetime.date(2026, 11, 16)
+    monkeypatch.setattr(rules_sca_core, "_today", lambda: day)
+    return day
+
+
+@pytest.fixture(autouse=True)
+def pinned_python_today(monkeypatch):
+    """Pin the run date of the Python end-of-life check, so that which lines are past end of life, and whether the
+    bundled table counts as out of date, do not shift as the calendar moves."""
+    import datetime
+    from checks.py import rules_sca
+    monkeypatch.setattr(rules_sca, "_today", lambda: datetime.date(2026, 12, 24), raising=False)

@@ -189,6 +189,10 @@ class Finding:
     # findings that carry no web mapping. Separate from `category`, which
     # stays the ISR label.
     owasp: dict[str, str] = field(default_factory=dict)
+    # Set by an analyzer when the finding has no route but is known to sit on
+    # (or off) an API surface (Lambda trigger, project-level settings); wins
+    # over route and framework in core/owasp_web.api_surface_for.
+    api_surface: Optional[bool] = None
 
 
 @dataclass

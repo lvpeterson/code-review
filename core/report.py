@@ -12,6 +12,9 @@ from core.models import Finding, ScanResult
 _SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
 
+_ROUTE_MARKS = (("methods_unknown", "methods incomplete"), ("path_unknown", "address may lack a prefix"))
+
+
 def _owasp_labels(finding: Finding) -> list[str]:
     """"A01:2025", "A01:2021", "API5:2023" for whichever tags are present,
     in that fixed order (the code:year prefix of each owasp value)."""
@@ -33,7 +36,12 @@ def print_console(results: list[ScanResult]) -> None:
         for route in result.routes:
             methods = ",".join(route.methods) or "?"
             auth = ",".join(route.auth_decorators) if route.auth_decorators else "-"
-            print(f"  [{methods}] {route.path} -> {route.handler_name}  ({route.file}:{route.line})  auth={auth}")
+            # An analyzer that could not resolve auth (ASP.NET Core) says so: "?" is not "unprotected".
+            if not route.auth_decorators and (route.meta.get("auth") or {}).get("state") == "unknown":
+                auth = "?"
+            marks = [text for key, text in _ROUTE_MARKS if route.meta.get(key)]
+            tail = f"  ({'; '.join(marks)})" if marks else ""
+            print(f"  [{methods}] {route.path} -> {route.handler_name}  ({route.file}:{route.line})  auth={auth}{tail}")
 
         if result.entry_points:
             print(f"\nentry points found: {len(result.entry_points)}")

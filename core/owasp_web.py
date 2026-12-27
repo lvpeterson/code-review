@@ -56,6 +56,21 @@ TITLES: dict[str, dict[str, str]] = {
 
 _YEARS = {"2025": "2025", "2021": "2021", "api2023": "2023"}
 
+# family -> {category code (Web 2025 "A05" or API 2023 "API6"): why a static
+# rule cannot reach it}. Listed codes drop out of that family's coverage gaps;
+# families in tests/owasp_inventory.FULL_COVERAGE_FAMILIES must cover every
+# other category.
+NOT_APPLICABLE: dict[str, dict[str, str]] = {
+    "sql": {
+        "API6": (
+            "Abuse of a business flow (scripted purchasing, booking, sign-up) is "
+            "controlled at the application or edge; neither stored code nor an "
+            "ORDS handler definition carries a signal a static rule could use "
+            "without guessing which procedures are sensitive flows."
+        ),
+    },
+}
+
 # id -> (code2025, code2021, api code or None, api_mode)
 RULES: dict[str, tuple[str, str, Optional[str], str]] = {}
 
@@ -66,15 +81,27 @@ def _add(ids, c25, c21, api, mode="api_surface"):
 
 
 _add([f"DNL-CFG-00{n}" for n in range(1, 8)], "A02", "A05", "API8")
+_add(["DNL-CFG-008", "DNL-CFG-009"], "A02", "A05", "API8")
+_add(["DNL-CFG-010", "DNL-CFG-011", "DNL-CFG-013", "DNL-CFG-014", "DNL-CFG-015"], "A02", "A05", "API8")
+_add(["DNL-CFG-012"], "A02", "A05", "API8")
 _add(["DNL-XSS-002"], "A05", "A03", None)
 _add([f"DNL-SESS-00{n}" for n in range(1, 5)], "A07", "A07", "API2")
 _add(["DNL-SESS-005"], "A04", "A02", "API2")
+_add(["DNL-SESS-009"], "A07", "A07", "API2")
+_add(["DNL-SESS-010", "DNL-SESS-011"], "A07", "A07", "API2")
 _add(["DNL-INT-001", "DNL-INT-002"], "A08", "A08", None)
 _add(["DNL-SEC-001", "DNL-SEC-002"], "A07", "A07", "API2")
+_add(["DNL-SEC-004"], "A07", "A07", "API2")
+_add(["DNL-SEC-005", "DNL-SEC-006", "DNL-SEC-007"], "A07", "A07", "API2")
 _add(["DNL-INV-001"], "A02", "A05", "API9", "always")
+_add(["DNL-INV-003", "DNL-INV-004"], "A02", "A05", "API9", "always")
+_add(["DNL-CRY-009"], "A04", "A02", None)
 _add(["DNL-RES-001"], "A06", "A04", "API4")
+_add(["DNL-RES-004", "DNL-RES-005"], "A06", "A04", "API4")
 _add([f"DNL-AUTHZ-00{n}" for n in range(1, 5)], "A01", "A01", "API5")
+_add(["DNL-AUTHZ-008"], "A01", "A01", "API5")
 _add(["DNL-CSRF-001"], "A01", "A01", None)
+_add(["DNL-CSRF-002"], "A01", "A01", None)
 # Taint-analysis rules (Plan 2).
 _add([f"DNL-INJ-00{n}" for n in range(1, 7)], "A05", "A03", "API8")
 _add(["DNL-XSS-001", "DNL-XSS-003", "DNL-XSS-004"], "A05", "A03", None)
@@ -108,7 +135,7 @@ _add(["DNL-RES-002", "DNL-RES-003"], "A06", "A04", "API4")
 _add(["DNL-INV-002"], "A02", "A05", "API9", "always")
 _add(["DNL-CONSUME-001", "DNL-CONSUME-002"], "A08", "A08", "API10", "always")
 # Offline SCA rules (Plan 4).
-_add(["DNL-SCA-001", "DNL-SCA-002", "DNL-SCA-004"], "A03", "A06", None)
+_add(["DNL-SCA-001", "DNL-SCA-002", "DNL-SCA-004", "DNL-SCA-006"], "A03", "A06", None)
 _add(["DNL-SCA-003"], "A03", "A06", "API9", "always")
 _add(["DNL-SCA-005"], "A03", "A08", None)
 
@@ -124,6 +151,65 @@ _add(["AUTH-003"], "A01", "A01", None)                      # CSRF, as DNL-CSRF-
 _add(["AUTH-004"], "A02", "A05", "API8")                    # exposed actuator endpoints = misconfig
 _add(["AUTH-006"], "A07", "A07", "API2")                    # cookie flags, as DNL-SESS-001/002
 _add(["IDOR-001"], "A01", "A01", "API1")
+# Go (languages/go): function-level authorization, as AUTH-001.
+_add(["GO-AUTHZ-001", "GO-AUTHZ-004", "GO-AUTHZ-007"], "A01", "A01", "API5")
+# Go object-level rules (languages/go/rules_object.py): object id as IDOR (API1); model write and
+# response exposure as mass assignment / excessive exposure (API3), as MASS-001.
+_add(["GO-AUTHZ-003"], "A01", "A01", "API1")
+_add(["GO-AUTHZ-005", "GO-AUTHZ-006"], "A06", "A04", "API3")
+# Go taint rules (languages/go/rules_taint.py), as the shared injection, XSS, path, redirect,
+# SSRF, deserialization and logging rows. GO-CONSUME-001 is unsafe consumption of APIs (API10).
+_add([f"GO-INJ-00{n}" for n in range(1, 6)], "A05", "A03", "API8")
+_add([f"GO-XSS-00{n}" for n in range(1, 4)], "A05", "A03", None)
+_add(["GO-PATH-001", "GO-REDIR-001"], "A01", "A01", None)
+_add(["GO-SSRF-001"], "A01", "A10", "API7", "always")
+_add(["GO-DESER-001"], "A08", "A08", None)
+_add(["GO-CONSUME-001"], "A08", "A08", "API10", "always")
+_add(["GO-LOG-001"], "A09", "A09", None)
+# Errors and logging (languages/go/rules_errors.py), as the spec's mapping: sensitive data logged and denials not
+# logged (GO-LOG-002, 003) are logging failures like GO-LOG-001. Ignored errors and missing panic recovery (GO-ERR-001,
+# 003) are mishandled exceptional conditions (A10 in 2025, Insecure Design in 2021). Error text in a response
+# (GO-ERR-002) is the same in 2025 and security misconfiguration in 2021, and reads as API8 on an API surface.
+_add(["GO-LOG-002", "GO-LOG-003"], "A09", "A09", None)
+_add(["GO-ERR-001", "GO-ERR-003"], "A10", "A04", None)
+_add(["GO-ERR-002"], "A10", "A05", "API8")
+# A middleware that lets a request through when its token or session check fails is a fail-open error path (A10 in
+# 2025) and broken authentication (A07 in 2021, API2).
+_add(["GO-ERR-004"], "A10", "A07", "API2")
+# Go configuration rules (languages/go/rules_crypto.py): weak ciphers, TLS settings, small keys and password
+# hashing are cryptographic failures, as DNL-CRY-009. GO-CRY-006 (certificate verification off) is an
+# integrity failure of the peer, and a call to another service is unsafe consumption (API10), as GO-CONSUME-001.
+_add(["GO-CRY-003", "GO-CRY-005", "GO-CRY-007", "GO-CRY-008"], "A04", "A02", None)
+_add(["GO-CRY-006"], "A08", "A08", "API10", "always")
+# Weak hashes and generators, and hardcoded keys (languages/go/rules_crypto.py), are cryptographic failures as
+# above. A hardcoded credential (languages/go/rules_session.py) is an authentication failure, as DNL-SEC-001.
+_add(["GO-CRY-001", "GO-CRY-002", "GO-CRY-004"], "A04", "A02", None)
+# Cookies, session keys, secret comparison and JWT settings (languages/go/rules_session.py) are authentication and
+# session failures, as the credential rule above and DNL-SESS-001/002.
+_add(["GO-SEC-001", "GO-SESS-001", "GO-SESS-002", "GO-SESS-003", "GO-JWT-001", "GO-JWT-002"], "A07", "A07", "API2")
+# Server and framework configuration (languages/go/rules_config.py): debug mode, CORS, profiling endpoints, plaintext
+# listeners, security headers and gRPC transport are security misconfiguration, as CONFIG-001/002. Server and client
+# timeouts (GO-RES-001, 003) are unrestricted resource consumption (API4), a resource and design weakness.
+_add([f"GO-CFG-00{n}" for n in range(1, 7)], "A02", "A05", "API8")
+_add(["GO-RES-001", "GO-RES-002", "GO-RES-003", "GO-RES-004", "GO-RES-005"], "A06", "A04", "API4")
+# Route-level flow rules (languages/go/rules_flows.py), as the spec's mapping: a cookie-authenticated form route with no CSRF
+# protection is broken access control (A01, as AUTH-003 and DNL-CSRF-001, no API row), and a sensitive business flow with
+# no rate limit or CAPTCHA is insecure design and API6 on any API.
+_add(["GO-CSRF-001"], "A01", "A01", None)
+_add(["GO-DES-001"], "A06", "A04", "API6", "always")
+# Inventory and request size (languages/go/rules_inventory.py), as the spec's mapping: debug endpoints, API
+# documentation, old API versions and gRPC reflection are improper inventory management (API9) and a misconfiguration
+# of the deployed surface, on any API; an unbounded request body and a missing rate limit are unrestricted resource
+# consumption (API4), as GO-RES-001 and GO-RES-003.
+_add(["GO-INV-001", "GO-INV-002", "GO-INV-003", "GO-INV-004"], "A02", "A05", "API9", "always")
+# Go supply chain (languages/go/rules_sca.py, buildfiles.py), as the DNL-SCA rows: a vulnerable or abandoned module is a
+# vulnerable and outdated component (A03 in 2025, A06 in 2021, no API row); an end-of-support Go version is the same and
+# also an unpatched version of the deployed surface (API9, as CONFIG-003 and DNL-SCA-003). A missing or incomplete go.sum,
+# a replaced module and checksum protection switched off are failures of software supply chain integrity (A03 in 2025,
+# software and data integrity A08 in 2021), as DNL-SCA-005.
+_add(["GO-SCA-001"], "A03", "A06", None)
+_add(["GO-SCA-002"], "A03", "A06", "API9", "always")
+_add(["GO-SCA-003", "GO-SCA-004", "GO-SCA-005"], "A03", "A08", None)
 # Mass assignment: API3 (object property level). The web categories follow
 # DNL-AUTHZ-006/007 (over-posting) -> Insecure Design; CWE-915 is also
 # listed under A08, but the DNL precedent is kept so one risk reads the same.
@@ -155,18 +241,91 @@ _add(["LMB-011"], "A07", "A07", None)                        # secret in config,
 _add(["LMB-012"], "A10", "A05", "API8")                      # as DNL-ERR-002
 _add(["LMB-014"], "A07", "A07", "API2")
 _add(["LMB-015"], "A02", "A05", "API8")                      # as DNL-CFG-007
-# Oracle PL/SQL (checks/plsql.py). Stored code has no HTTP surface, so no
-# API tag is mapped.
-_add([f"INJ-{n}" for n in range(1, 7)], "A05", "A03", None)
-_add(["EXC-1", "EXC-2", "EXC-3"], "A10", "A04", None)        # as DNL-ERR-003
-_add([f"AUTHZ-{n}" for n in range(1, 6)], "A01", "A01", None)
-_add(["CRED-1", "CRED-2", "CRED-3"], "A07", "A07", None)
-_add(["NET-1"], "A01", "A10", None)                          # outbound UTL_HTTP: SSRF-shaped
-_add(["NET-2", "PRIV-3", "SYN-1"], "A01", "A01", None)
-_add(["NET-3", "PRIV-1", "PRIV-2", "XSS-1", "XSS-2"], "A05", "A03", None)
-_add(["NET-4", "DATA-2"], "A04", "A02", None)
-_add([f"CRYPTO-{n}" for n in range(1, 5)], "A04", "A02", None)
-_add(["PRAGMA-1", "DATA-1"], "A06", "A04", None)
+# Python engine (checks/py/).
+_add(["PY-INJ-001"], "A05", "A03", "API8")
+_add(["PY-SSTI-001"], "A05", "A03", "API8")
+_add(["PY-XSS-001"], "A05", "A03", None)
+_add(["PY-CRY-001", "PY-CRY-002", "PY-CRY-003", "PY-CRY-004", "PY-CRY-005"], "A04", "A02", None)
+_add(["PY-CRY-006"], "A08", "A08", "API10", "always")
+_add(["PY-AUTHZ-001"], "A01", "A01", "API1")
+_add(["PY-AUTHZ-004"], "A01", "A01", "API5")
+_add(["PY-AUTHZ-002"], "A01", "A01", "API3")
+_add(["PY-AUTHZ-003"], "A01", "A01", "API5")
+_add(["PY-INJ-002", "PY-INJ-003", "PY-INJ-004"], "A05", "A03", "API8")
+_add(["PY-XSS-002", "PY-XSS-003"], "A05", "A03", None)
+_add(["PY-LOG-001"], "A09", "A09", None)
+_add(["PY-RES-004"], "A06", "A04", "API4")
+_add(["PY-CONSUME-001"], "A08", "A08", "API10", "always")
+_add(["PY-CFG-001", "PY-CFG-002", "PY-CFG-003", "PY-CFG-004"], "A02", "A05", "API8")
+_add(["PY-SESS-001", "PY-SESS-002", "PY-SESS-003", "PY-SESS-004"], "A07", "A07", "API2")
+_add(["PY-SESS-005"], "A04", "A02", "API2")
+_add(["PY-ERR-001"], "A10", "A05", "API8")
+_add(["PY-SCA-001"], "A03", "A06", None)
+_add(["PY-SCA-002", "PY-SCA-003", "PY-SCA-004", "PY-SCA-005", "PY-SCA-006"], "A03", "A08", None)
+_add(["PY-ERR-002", "PY-ERR-003"], "A10", "A04", None)
+_add(["PY-LOG-002", "PY-LOG-003"], "A09", "A09", None)
+_add(["PY-ERR-004"], "A10", "A04", None)
+_add(["PY-LOG-004"], "A09", "A09", None)
+_add(["PY-RES-002"], "A06", "A04", "API4")
+_add(["PY-RES-001", "PY-RES-003", "PY-RES-005"], "A06", "A04", "API4")
+_add(["PY-INT-001", "PY-INT-002", "PY-INT-003"], "A08", "A08", None)
+_add(["PY-CONSUME-002"], "A08", "A08", "API10", "always")
+_add(["PY-DES-001"], "A06", "A04", "API6", "always")
+_add(["PY-INV-001", "PY-INV-002", "PY-INV-003", "PY-INV-004"], "A02", "A05", "API9", "always")
+# Oracle PL/SQL (checks/sqlcode/plsql_rules.py). API tags only reach findings on an API
+# surface (ORDS, Plan 4) unless marked always.
+_add([f"PLSQL-INJ-00{n}" for n in range(1, 7)], "A05", "A03", "API8")
+_add(["PLSQL-EXC-001", "PLSQL-EXC-002", "PLSQL-EXC-003"], "A10", "A04", None)        # as DNL-ERR-003
+_add([f"PLSQL-AUTHZ-00{n}" for n in range(1, 6)], "A01", "A01", "API5")
+_add(["PLSQL-CRED-001", "PLSQL-CRED-002", "PLSQL-CRED-003"], "A07", "A07", "API2")
+_add(["PLSQL-NET-001"], "A01", "A10", "API7", "always")                          # outbound UTL_HTTP: SSRF-shaped
+_add(["PLSQL-NET-002", "PLSQL-PRIV-003", "PLSQL-SYN-001"], "A01", "A01", None)
+_add(["PLSQL-NET-003", "PLSQL-PRIV-001", "PLSQL-PRIV-002", "PLSQL-XSS-001", "PLSQL-XSS-002"], "A05", "A03", None)
+_add(["PLSQL-NET-004", "PLSQL-DATA-002"], "A04", "A02", None)
+_add([f"PLSQL-CRYPTO-00{n}" for n in range(1, 5)], "A04", "A02", None)
+_add(["PLSQL-TXN-001"], "A06", "A04", None)
+_add(["PLSQL-DATA-001"], "A06", "A04", "API3")
+_add(["PLSQL-EXC-004"], "A10", "A05", "API8")
+_add(["PLSQL-AUTHZ-006"], "A01", "A01", "API1")
+_add(["PLSQL-CRED-004"], "A07", "A07", "API2")
+_add([f"PLSQL-CFG-00{n}" for n in range(1, 4)], "A02", "A05", "API8")
+_add(["PLSQL-SC-001", "PLSQL-SC-002"], "A03", "A08", None)
+_add(["PLSQL-SC-003"], "A03", "A06", "API9", "always")
+_add([f"PLSQL-INT-00{n}" for n in range(1, 5)], "A08", "A08", None)
+_add([f"PLSQL-LOG-00{n}" for n in range(1, 6)], "A09", "A09", None)
+_add(["PLSQL-CONSUME-001"], "A08", "A08", "API10", "always")
+# T-SQL (checks/sqlcode/tsql_rules.py).
+_add(["TSQL-INJ-001", "TSQL-INJ-002", "TSQL-INJ-003", "TSQL-INJ-004", "TSQL-INJ-005"], "A05", "A03", "API8")
+_add(["TSQL-CMD-001"], "A05", "A03", "API8")
+_add(["TSQL-CMD-002", "TSQL-PRIV-001", "TSQL-PRIV-002"], "A05", "A03", None)
+_add(["TSQL-INT-004"], "A08", "A08", None)
+_add(["TSQL-EXC-001", "TSQL-EXC-002", "TSQL-EXC-004"], "A10", "A04", None)
+_add(["TSQL-EXC-003"], "A10", "A05", "API8")
+_add(["TSQL-LOG-003"], "A09", "A09", None)
+_add(["TSQL-AUTHZ-001", "TSQL-AUTHZ-002", "TSQL-AUTHZ-003", "TSQL-AUTHZ-004", "TSQL-AUTHZ-005"], "A01", "A01", "API5")
+_add(["TSQL-CRED-001", "TSQL-CRED-002", "TSQL-CRED-003"], "A07", "A07", "API2")
+_add(["TSQL-CFG-001", "TSQL-CFG-002", "TSQL-CFG-003"], "A02", "A05", "API8")
+_add(["TSQL-LOG-001", "TSQL-LOG-002"], "A09", "A09", None)
+_add(["TSQL-CRYPTO-001", "TSQL-CRYPTO-002", "TSQL-CRYPTO-003", "TSQL-CRYPTO-004"], "A04", "A02", None)
+_add(["TSQL-SC-001", "TSQL-SC-002", "TSQL-SC-003", "TSQL-SC-005"], "A03", "A08", None)
+_add(["TSQL-SC-004"], "A03", "A06", "API9", "always")
+_add(["TSQL-INT-001", "TSQL-INT-002", "TSQL-INT-003"], "A08", "A08", None)
+_add(["TSQL-NET-001", "TSQL-NET-002"], "A01", "A10", "API7", "always")
+_add(["TSQL-NET-003"], "A01", "A01", None)
+_add(["TSQL-XSS-001"], "A05", "A03", None)
+_add(["TSQL-DATA-001"], "A06", "A04", "API3")
+_add(["TSQL-DATA-002"], "A04", "A02", None)
+_add(["TSQL-CONSUME-001"], "A08", "A08", "API10", "always")
+# ORDS (checks/sqlcode/ords.py). Every API tag is api_surface: the handler rules carry their route;
+# ORDS-CFG-001 and ORDS-EXPOSE-001 sit on an ORDS.ENABLE_* call, which has no route: the ORDS analyzer
+# tags them with api_surface=True itself (AutoREST is an API surface).
+_add(["ORDS-AUTH-001"], "A01", "A01", "API5")
+_add(["ORDS-AUTHZ-001"], "A01", "A01", "API1")
+_add(["ORDS-CFG-001"], "A02", "A05", "API8")
+_add(["ORDS-EXPOSE-001"], "A01", "A01", "API3")
+_add(["ORDS-RES-001"], "A06", "A04", "API4")
+_add(["SQL-COV-001"], "A06", "A04", None)  # coverage gap, not a risk category; excluded from family coverage
+_add(["LANG-COV-001"], "A06", "A04", None)  # the same, for a language no analyzer covers (core/coverage.py)
 
 # ---------------------------------------------------------------------------
 # Infrastructure rules (Terraform, IAM policy JSON, GitLab CI, shell, repo
@@ -293,17 +452,20 @@ def owasp_for(check_id: str, api_surface: bool = False) -> dict[str, str]:
 # MVC, ASP.NET MVC, net/http) are too vague to guess from the name; those
 # analyzers either stamp Route.meta["api_surface"] (Spring: @RestController,
 # ASP.NET Core: [ApiController] or a minimal-API route) or stay False.
-API_FRAMEWORKS = frozenset({"fastapi", "gin", "hono"})
+API_FRAMEWORKS = frozenset({"fastapi", "gin", "hono", "echo", "fiber", "grpc"})
 
 
 def api_surface_for(result, finding) -> bool:
     """Whether `finding` sits on an API surface.
 
-    1. The finding's route says so explicitly: Route.meta["api_surface"].
+    0. The finding itself says so: Finding.api_surface (not None).
+    1. Otherwise the finding's route says so explicitly: Route.meta["api_surface"].
     2. A route-less finding follows ScanResult.api_surface when it is set.
     3. Otherwise the scan's framework is API-only (API_FRAMEWORKS).
     4. Otherwise False -- infra, crypto and PL/SQL findings never count.
     """
+    if finding.api_surface is not None:
+        return finding.api_surface
     route = finding.route
     if route is not None and "api_surface" in route.meta:
         return bool(route.meta["api_surface"])

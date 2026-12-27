@@ -1,0 +1,513 @@
+"""Three-state auth model for the Python engine: protected / unprotected / unknown.
+
+Guards are classified by reading their definitions: a guard "protects" only when
+its body (or a callee, a few levels down) visibly denies the request. A guard that
+is auth-named but never denies is "never" (PY-AUTHZ-004). An unresolvable
+auth-named mechanism is "unknown", which surfaces as AUTH-001 at REVIEW -- never
+as protected. When unsure, prefer unknown.
+"""
+from __future__ import annotations
+
+import ast
+import re
+from dataclasses import dataclass, field
+from typing import Optional
+
+from checks.py import env
+from checks.py.callgraph import call_name, callees, find_method, resolve_call
+from checks.py.project import PyProject, Symbol
+from core.rulescan import mask_comments
+from core.models import Finding, Route
+
+PROTECTED = "protected"
+UNPROTECTED = "unprotected"
+UNKNOWN = "unknown"
+
+PUBLIC_MARKERS = frozenset({
+    "public", "public_route", "public_endpoint", "allow_anonymous", "no_auth",
+    "skip_auth", "login_not_required", "AllowAny",
+})
+
+NON_AUTH_DECORATORS = frozenset({
+    "wraps", "cached", "cache_page", "memoize", "limit", "exempt", "cross_origin",
+    "staticmethod", "classmethod", "property", "csrf_exempt", "require_http_methods",
+    "require_GET", "require_POST", "require_safe", "api_view", "action",
+    "swagger_auto_schema", "extend_schema", "doc", "response", "marshal_with",
+    "use_kwargs", "expose", "retry", "timeit", "transaction", "atomic", "never_cache",
+    "vary_on_headers", "gzip_page",
+})
+
+_AUTH_NAME = re.compile(
+    r"(?i)auth|login|permission|perm_|role|admin|token|jwt|require|protect|secure|staff"
+    r"|superuser|signed_in|logged_in|(?:^|_)user$|current_user|principal|identity"
+)
+_NAME_SEGMENT = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
+_STRICT_SEGMENTS = frozenset({
+    "auth", "authn", "authz", "authenticate", "authenticated", "authorize", "authorized",
+    "authorization", "login", "logged", "signin", "signed", "permission", "permissions",
+    "perm", "perms", "role", "roles", "admin", "staff", "superuser", "jwt", "principal",
+    "identity", "token",
+})
+_AUTH_EXC = re.compile(
+    r"^(PermissionDenied|NotAuthenticated|AuthenticationFailed|Unauthori[sz]ed|Forbidden"
+    r"|AccessDenied|InvalidToken|ExpiredSignature|LoginRequired|AuthError|AuthenticationError"
+    r"|Http401|Http403|HttpResponseForbidden|HttpResponseUnauthorized|HTTPForbidden"
+    r"|HTTPUnauthorized)(Error|Exception)?$"
+)
+_VERIFY_LEAF = re.compile(
+    r"(?i)^(verify_(token|jwt|password|signature|session|auth|user|credentials|id_token)"
+    r"|verify_id_token|authenticate|check_password|check_auth|validate_token|decode_token"
+    r"|verify_jwt_in_request)$"
+)
+_VERIFY_QUALIFIED = frozenset({
+    "jwt.decode", "jose.jwt.decode", "jose.jws.verify", "authlib.jose.jwt.decode",
+    "firebase_admin.auth.verify_id_token", "django.contrib.auth.authenticate",
+    "django.contrib.auth.hashers.check_password",
+    "itsdangerous.URLSafeTimedSerializer.loads",
+})
+_LOGIN_PATH = re.compile(r"(^|/)(accounts/)?(login|signin|sign_in)/?(\?|$)")
+_LOGIN_ENDPOINT = re.compile(r"(^|[._:])(login|signin|sign_in)$")
+_URL_BUILDERS = frozenset({"url_for", "reverse", "reverse_lazy"})
+_CODE_NAME = re.compile(
+    r"(?i)^(HTTP_)?(401|403)(_\w+)?$|^(HTTP_)?(401_)?UNAUTHORI[SZ]ED$|^(HTTP_)?(403_)?FORBIDDEN$"
+)
+_UNVERIFIED_KW = frozenset({"verify", "verify_signature"})
+_REDIRECTS = frozenset({"redirect", "HttpResponseRedirect"})
+_PERMISSION_METHODS = frozenset({"has_permission", "has_object_permission"})
+_CLASS_ENTRY_METHODS = _PERMISSION_METHODS | frozenset({
+    "dispatch", "__call__", "test_func", "process_request", "process_view", "authenticate",
+})
+_DENY_CODES = (401, 403)
+_RANK = {None: 0, "weak": 1, "strong": 2}
+
+
+def is_auth_named(name: str) -> bool:
+    return bool(_AUTH_NAME.search(name))
+
+
+def _is_strict_auth_name(name: str) -> bool:
+    """Segment-based: split on `_` and CamelCase so `validate_author` is not auth-shaped."""
+    segs = [x.lower() for x in _NAME_SEGMENT.findall(name)]
+    if not segs:
+        return False
+    if any(x in _STRICT_SEGMENTS for x in segs) or segs[-1] == "user":
+        return True
+    return any(a == "current" and b == "user" for a, b in zip(segs, segs[1:]))
+
+
+def _leaf(name: str) -> str:
+    return name.rpartition(".")[2]
+
+
+def _is_deny_code(expr: ast.AST) -> bool:
+    if isinstance(expr, ast.Constant):
+        return expr.value in _DENY_CODES and not isinstance(expr.value, bool)
+    if isinstance(expr, ast.Attribute):
+        return bool(_CODE_NAME.match(expr.attr))
+    if isinstance(expr, ast.Name):
+        return bool(_CODE_NAME.match(expr.id))
+    return False
+
+
+def _has_login_string(call: ast.Call) -> bool:
+    """A login redirect: a path string like /login or accounts/login/, or an
+    endpoint name passed to url_for/reverse that ends in login/signin."""
+    for arg in list(call.args) + [k.value for k in call.keywords]:
+        for n in ast.walk(arg):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                if _LOGIN_PATH.search(n.value):
+                    return True
+            elif isinstance(n, ast.Call) and _leaf(_exc_name(n)) in _URL_BUILDERS and n.args:
+                a0 = n.args[0]
+                if (isinstance(a0, ast.Constant) and isinstance(a0.value, str)
+                        and _LOGIN_ENDPOINT.search(a0.value)):
+                    return True
+    return False
+
+
+def _max(a: Optional[str], b: Optional[str]) -> Optional[str]:
+    return a if _RANK[a] >= _RANK[b] else b
+
+
+def _exc_name(expr: ast.AST) -> str:
+    target = expr.func if isinstance(expr, ast.Call) else expr
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    if isinstance(target, ast.Name):
+        return target.id
+    return ""
+
+
+def _first_arg_deny_code(call: ast.Call) -> bool:
+    return bool(call.args) and _is_deny_code(call.args[0])
+
+
+def _is_unverified(call: ast.Call) -> bool:
+    """A verifier call that explicitly turns signature checking off proves nothing."""
+    for kw in call.keywords:
+        v = kw.value
+        if kw.arg in _UNVERIFIED_KW and isinstance(v, ast.Constant) and v.value is False:
+            return True
+        if kw.arg == "options" and isinstance(v, ast.Dict):
+            for k, val in zip(v.keys, v.values):
+                if (isinstance(k, ast.Constant) and k.value == "verify_signature"
+                        and isinstance(val, ast.Constant) and val.value is False):
+                    return True
+    return False
+
+
+def _call_strength(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[str]:
+    if resolve_call(project, sym, call) is not None:
+        return None  # project code is judged by its body (callee recursion), never by name
+    written = _dotted_name(call.func)
+    if written and project.unparsed_origin(sym.module, written):
+        return None  # it may deny nothing: the file that says so did not parse
+    name = call_name(project, sym, call)
+    leaf = _leaf(name)
+    if not leaf:
+        return None
+    if _AUTH_EXC.match(leaf) or leaf == "redirect_to_login":
+        return "strong"
+    if leaf in _REDIRECTS and _has_login_string(call):
+        return "strong"
+    for kw in call.keywords:
+        if kw.arg in ("status", "status_code") and _is_deny_code(kw.value):
+            return "strong"
+    if leaf in ("abort", "HTTPException"):
+        return "strong" if _first_arg_deny_code(call) else "weak"
+    if name in _VERIFY_QUALIFIED or _VERIFY_LEAF.match(leaf):
+        return None if _is_unverified(call) else "strong"
+    if leaf == "HttpResponseNotAllowed":
+        return "weak"
+    return None
+
+
+def _node_strength(project: PyProject, sym: Symbol, node: ast.AST,
+                   in_handler: bool = False) -> Optional[str]:
+    if isinstance(node, ast.Raise):
+        if node.exc is not None and _AUTH_EXC.match(_exc_name(node.exc)):
+            return "strong"
+        # A bare raise or any raise inside an except handler is error propagation,
+        # not a decision to deny the request.
+        return None if node.exc is None or in_handler else "weak"
+    if isinstance(node, ast.Return):
+        v = node.value
+        if isinstance(v, ast.Tuple) and v.elts and _is_deny_code(v.elts[-1]):
+            return "strong"
+        return None
+    if isinstance(node, ast.Call):
+        return _call_strength(project, sym, node)
+    return None
+
+
+def _own_strength(project: PyProject, sym: Symbol) -> Optional[str]:
+    best: Optional[str] = None
+    node = sym.node
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _PERMISSION_METHODS:
+        for r in ast.walk(node):
+            if isinstance(r, ast.Return):
+                v = r.value
+                if not (isinstance(v, ast.Constant) and v.value is True):
+                    return "strong"
+    stack: list[tuple[ast.AST, bool]] = [(node, False)]
+    while stack and best != "strong":
+        n, in_handler = stack.pop()
+        best = _max(best, _node_strength(project, sym, n, in_handler))
+        child_in = in_handler or isinstance(n, ast.ExceptHandler)
+        stack.extend((c, child_in) for c in ast.iter_child_nodes(n))
+    return best
+
+
+def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
+                  _seen: Optional[set] = None) -> Optional[str]:
+    """Strongest deny evidence in `sym` or its resolved callees: "strong" (401/403,
+    auth-shaped exception, login redirect, credential verifier), "weak" (any other
+    raise or abort), or None. Cycle-safe and depth-limited. For classes only the
+    request-entry methods (has_permission, dispatch, ...) are examined."""
+    if depth <= 0:
+        return None
+    seen = _seen if _seen is not None else set()
+    if sym in seen:
+        return None
+    seen.add(sym)
+    if sym.kind == "class":
+        best: Optional[str] = None
+        for name in sorted(_CLASS_ENTRY_METHODS):
+            m = find_method(project, sym, name)
+            if m is not None:
+                best = _max(best, deny_strength(project, m, depth, seen))
+                if best == "strong":
+                    break
+        return best
+    best = _own_strength(project, sym)
+    if best == "strong":
+        return best
+    for callee in callees(project, sym):
+        # Only strong evidence propagates up from callees; a callee's bare raise/abort
+        # says nothing about this symbol being a guard.
+        if callee.kind != "assign" and deny_strength(project, callee, depth - 1, seen) == "strong":
+            return "strong"
+    return best
+
+
+def body_denies(project: PyProject, sym: Symbol, depth: int = 3) -> bool:
+    """True when `sym` visibly denies requests: strong evidence (here or in a callee),
+    or weak evidence (a bare raise/abort) in the symbol's own body when its name is
+    strictly auth-shaped. Validators and 404 helpers that only raise are not guards."""
+    s = deny_strength(project, sym, depth)
+    return s == "strong" or (s == "weak" and bool(_is_strict_auth_name(_leaf(sym.qualname))))
+
+
+@dataclass
+class Guard:
+    name: str
+    verdict: str  # "protects" | "never" | "unknown" | "not_guard"
+    symbol: Optional[Symbol] = None
+    unread: bool = False  # unknown because part of it is in a project file that could not be parsed
+
+
+def unread_guard(name: str, symbol: Optional[Symbol] = None) -> Guard:
+    return Guard(name, "unknown", symbol, True)
+
+
+def _dotted_name(node: ast.AST) -> Optional[str]:
+    names: list[str] = []
+    while isinstance(node, ast.Attribute):
+        names.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return ".".join(reversed(names + [node.id]))
+
+
+def rests_on_unparsed(project: PyProject, sym: Symbol, depth: int = 3, _seen: Optional[set] = None) -> bool:
+    """`sym` may deny in a file that could not be parsed: a base class of it is there, or it (or a project
+    callee) calls something there and one of the two is named like auth."""
+    seen = _seen if _seen is not None else set()
+    if not project.unparsed or depth <= 0 or sym in seen or sym.kind == "assign":
+        return False
+    seen.add(sym)
+    for base in getattr(sym.node, "bases", []):
+        d = _dotted_name(base)
+        if not d:
+            continue
+        if project.unparsed_origin(sym.module, d):
+            return True
+        parent = project.resolve(sym.module, d)
+        if parent is not None and parent.kind == "class" and rests_on_unparsed(project, parent, depth, seen):
+            return True
+    named = _is_strict_auth_name(_leaf(sym.qualname))
+    for n in ast.walk(sym.node):
+        d = _dotted_name(n.func) if isinstance(n, ast.Call) else None
+        if d and project.unparsed_origin(sym.module, d) and (named or is_auth_named(project.qualify(sym.module, d))):
+            return True
+    return any(rests_on_unparsed(project, c, depth - 1, seen) for c in callees(project, sym))
+
+
+# -- wiring that a file which did not parse may hold ------------------------------------------
+
+UNREAD_SOURCE = " could not be parsed and may add a guard"
+
+_FROM = re.compile(r"^[ \t]*from[ \t]+(\.*)((?:\w[\w.]*)?)[ \t]+import[ \t]+(\([^()]{0,4000}\)|[^\n#()]+)", re.MULTILINE)
+_IMPORT = re.compile(r"^[ \t]*import[ \t]+(\w[\w., \t]*)", re.MULTILINE)
+
+
+def _text_imports(project: PyProject, pf) -> set:
+    """Parsed project modules the text of an unparsed file imports, read line by line."""
+    here = pf.rel.replace("\\", "/").split("/")[:-1]
+    found: set = set()
+
+    def add(level: int, dotted: str) -> None:
+        if level:
+            parts = here[:len(here) - level + 1] + (dotted.split(".") if dotted else [])
+            path = "/".join(parts)
+            mod = project.module_for_rel(path + ".py") or project.module_for_rel(
+                (path + "/" if path else "") + "__init__.py")
+        else:
+            mod = project.module(dotted)
+        if mod is not None:
+            found.add(mod.name)
+
+    for m in _FROM.finditer(pf.text):
+        level, base = len(m.group(1)), m.group(2)
+        add(level, base)
+        for item in m.group(3).strip("()").split(","):
+            words = item.split()
+            if words and words[0].isidentifier():
+                add(level, f"{base}.{words[0]}" if base else words[0])
+    for m in _IMPORT.finditer(pf.text):
+        for item in m.group(1).split(","):
+            words = item.split()
+            if words:
+                add(0, words[0])
+    return found
+
+
+def unread_wiring(project: PyProject, marker: re.Pattern) -> list:
+    """(unparsed file, modules it imports, modules that import it) for each non-test file that did not parse
+    and mentions `marker`."""
+    cache = project.__dict__.setdefault("_unread_wiring", {})
+    hit = cache.get(marker.pattern)
+    if hit is None:
+        files = [pf for pf in project.unparsed
+                 if not env.is_test_file(pf.rel.replace("\\", "/")) and marker.search(mask_comments(pf.text, "hash"))]
+        importers: dict = {id(pf): set() for pf in files}
+        for mod in project.iter_modules() if files else ():
+            targets = list(project._bindings.get(mod.name, {}).values()) + list(project._stars.get(mod.name, []))
+            for target in targets:
+                parts = target.split(".")
+                for i in range(len(parts), 0, -1):
+                    pf = project.unparsed_import(mod, ".".join(parts[:i]))
+                    if pf is not None and id(pf) in importers:
+                        importers[id(pf)].add(mod.name)
+        hit = cache[marker.pattern] = [(pf, _text_imports(project, pf), importers[id(pf)]) for pf in files]
+    return hit
+
+
+def classify_guard(project: PyProject, module: str, dotted: str, known: set[str]) -> Guard:
+    leaf = _leaf(dotted)
+    if leaf in PUBLIC_MARKERS:
+        return Guard(dotted, "not_guard")
+    sym = project.resolve(module, dotted)
+    if sym is not None and sym.kind != "assign":
+        if body_denies(project, sym):
+            return Guard(dotted, "protects", sym)
+        if rests_on_unparsed(project, sym):
+            return unread_guard(dotted, sym)
+        return Guard(dotted, "never" if _is_strict_auth_name(_leaf(sym.qualname)) else "not_guard", sym)
+    if project.unparsed_origin(module, dotted):
+        return unread_guard(dotted, sym)
+    if sym is not None:
+        # Rebound in the project (e.g. `x = factory()`): its behaviour is not visible,
+        # so a known library name must not be trusted here.
+        if leaf in NON_AUTH_DECORATORS:
+            return Guard(dotted, "not_guard", sym)
+        return Guard(dotted, "unknown" if is_auth_named(leaf) else "not_guard", sym)
+    if project.local_unresolved(module, dotted):
+        # Imported from a local module the engine could not analyze (Python 2, newer
+        # syntax, skipped directory): a known library name must not be trusted.
+        if leaf in NON_AUTH_DECORATORS:
+            return Guard(dotted, "not_guard")
+        return Guard(dotted, "unknown" if (is_auth_named(leaf) or leaf in known or dotted in known) else "not_guard")
+    if leaf in known or dotted in known:
+        return Guard(dotted, "protects")
+    if leaf in NON_AUTH_DECORATORS:
+        return Guard(dotted, "not_guard")
+    if is_auth_named(leaf):
+        return Guard(dotted, "unknown")
+    return Guard(dotted, "not_guard")
+
+
+@dataclass
+class AuthResult:
+    state: str
+    source: str = ""
+    unresolved: str = ""
+    guards: list[Guard] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)  # names that are unknown because a file did not parse
+
+
+def _join(names: list[str]) -> str:
+    return ", ".join(dict.fromkeys(n for n in names if n))
+
+
+def decide(route_guards: list[Guard], globals_: list[tuple[str, str]]) -> AuthResult:
+    for g in route_guards:
+        if g.verdict == "protects":
+            return AuthResult(PROTECTED, source=f"@{g.name}", guards=list(route_guards))
+    for verdict, source in globals_:
+        if verdict == "protects":
+            return AuthResult(PROTECTED, source=source, guards=list(route_guards))
+    unresolved = [g.name for g in route_guards if g.verdict == "unknown"]
+    unresolved += [src for v, src in globals_ if v == "unknown"]
+    if unresolved:
+        unread = [g.name for g in route_guards if g.unread]
+        unread += [src for _v, src in globals_ if src.endswith(UNREAD_SOURCE)]
+        return AuthResult(UNKNOWN, unresolved=_join(unresolved), guards=list(route_guards), unread=unread)
+    return AuthResult(UNPROTECTED, guards=list(route_guards))
+
+
+def apply(route: Route, result: AuthResult) -> None:
+    route.meta["auth_state"] = result.state
+    route.meta["auth_source"] = result.source
+    if result.unresolved:
+        route.meta["auth_unresolved"] = result.unresolved
+    if result.unread:
+        route.meta["auth_unread"] = result.unread
+    route.auth_decorators = [g.name for g in result.guards if g.verdict == "protects"]
+
+
+_SENSITIVE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def missing_auth_findings(routes: list[Route]) -> list[Finding]:
+    out: list[Finding] = []
+    for route in routes:
+        if route.explicit_access:
+            continue
+        state = route.meta.get("auth_state")
+        if state not in (UNPROTECTED, UNKNOWN):
+            continue
+        severity = "medium" if route.meta.get("methods_unknown") \
+            or _SENSITIVE_METHODS & {m.upper() for m in route.methods} else "low"
+        if state == UNKNOWN:
+            unresolved = route.meta.get("auth_unresolved", "")
+            text = ("This route uses an auth-looking mechanism whose definition could not be "
+                    f"read ({unresolved}), so whether it enforces authentication is unknown. "
+                    "Confirm it actually denies unauthenticated requests.")
+            if route.meta.get("via_wrapper"):
+                seen = ", ".join(route.meta.get("auth_seen") or ())
+                text = ("This route is registered through a project helper, so its login check could not be "
+                        "confirmed" + (f" (seen: {seen})" if seen else "") + ". Confirm it actually denies "
+                        "unauthenticated requests.")
+            out.append(Finding(
+                check_id="AUTH-001",
+                severity=severity,
+                title="Auth mechanism on route could not be resolved",
+                description=text,
+                file=route.file,
+                line=route.line,
+                route=route,
+                confidence="REVIEW",
+            ))
+        else:
+            out.append(Finding(
+                check_id="AUTH-001",
+                severity=severity,
+                title="No recognized auth control detected on route",
+                description=(
+                    "No known auth decorator/middleware/dependency was found on this "
+                    "route. Confirm whether it's intentionally public; if not, check "
+                    "for auth enforced elsewhere (global middleware, gateway, base class)."
+                ),
+                file=route.file,
+                line=route.line,
+                route=route,
+            ))
+    return out
+
+
+def never_denies_findings(guards: list[Guard], project: PyProject) -> list[Finding]:
+    out: list[Finding] = []
+    seen: set[Symbol] = set()
+    for g in guards:
+        sym = g.symbol
+        if g.verdict != "never" or sym is None or sym in seen:
+            continue
+        seen.add(sym)
+        mod = project.module(sym.module)
+        file = mod.pf.rel.replace("\\", "/") if mod else sym.module
+        out.append(Finding(
+            check_id="PY-AUTHZ-004",
+            severity="high",
+            title=f"Auth-named guard `{sym.qualname}` never denies a request",
+            description=(
+                f"`{sym.qualname}` is used as an access guard and its name suggests it "
+                "enforces authentication or authorization, but its body (and the helpers it "
+                "calls) never raises, aborts, redirects to login, or returns a 401/403. "
+                "Routes relying on it are not actually protected."
+            ),
+            file=file,
+            line=getattr(sym.node, "lineno", 1),
+        ))
+    return out

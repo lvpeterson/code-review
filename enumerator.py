@@ -6,10 +6,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from checks.dnl import project
+from checks.dnl.helper import PreflightError
 import languages  # noqa: F401  (import triggers analyzer registration)
+from languages.go import model as go_model
+from core.coverage import linked_folders, not_analysed
+from core.links import network_links, refusal
 from core.models import ScanResult
 from core.owasp_web import tag_results
 from core.registry import get_analyzer
+from languages.sql.adapter import scan_run, set_reporting
 from languages import crypto, dotnet, dotnet_legacy, go, infra, java, javascript, python, ruby, sql
 
 # Maps a language name to its package (which exposes .detector).
@@ -28,6 +33,10 @@ LANGUAGE_MODULES = {
 }
 
 
+# Packages that read the shared .NET project model (checks.dnl.project).
+_DOTNET_PACKAGES = ("dotnet", "dotnet_legacy")
+
+
 def enumerate_target(
     target_path: Path,
     force_language: str | None = None,
@@ -39,8 +48,23 @@ def enumerate_target(
     language (e.g. a Python backend + a JS frontend), and more than one
     framework within a language (e.g. a Flask app growing FastAPI services
     alongside it) -- all matches run, each as its own ScanResult.
+
+    A link to a network host stops the scan (PreflightError -> CLI exit 2) before anything else looks at the tree.
     """
+    links = network_links(target_path)
+    if links:
+        raise PreflightError(refusal(links))
+    with scan_run():
+        results = _enumerate(target_path, force_language, force_framework, allow_degraded)
+    note = linked_folders(target_path)
+    if note and results:
+        results[0].notes.append(note)
+    return results
+
+
+def _enumerate(target_path, force_language, force_framework, allow_degraded) -> list[ScanResult]:
     results: list[ScanResult] = []
+    prepared = False
 
     if force_language:
         module = LANGUAGE_MODULES.get(force_language)
@@ -55,27 +79,60 @@ def enumerate_target(
         if not module.detector.detect_language(target_path):
             continue
         frameworks = module.detector.detect_frameworks(target_path)
-        _run_frameworks(target_path, language_name, frameworks, results, allow_degraded)
+        # One preparation (one helper run) serves every .NET package in this scan.
+        prepared = _run_frameworks(target_path, language_name, frameworks, results, allow_degraded, prepared) or prepared
 
     tag_results(results)
     return results
 
 
+def _report_not_analysed(results: list[ScanResult], target_path: Path, language_name: str,
+                         framework: str | None = None) -> None:
+    """Put the skip in the results: the console line alone leaves every report file empty."""
+    result = not_analysed(target_path, language_name, framework)
+    if result is not None:
+        results.append(result)
+
+
 def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str], results: list[ScanResult],
-                    allow_degraded: bool = False) -> None:
+                    allow_degraded: bool = False, prepared: bool = False) -> bool:
+    """Run the analyzers of one language. Returns True when the shared .NET model is
+    prepared (here or by an earlier call), so the caller does not prepare it again."""
     if not frameworks:
         print(f"[{language_name}] language detected but no known framework matched -- skipping deep-dive")
-        return
+        _report_not_analysed(results, target_path, language_name)
+        return False
 
-    if language_name == "dotnet_legacy":
+    start = len(results)
+
+    if language_name in _DOTNET_PACKAGES and not prepared:
         # Fail fast (PreflightError -> CLI exit 2) before any analyzer runs.
         project.prepare(target_path, allow_degraded)
+        prepared = True
+    if language_name in _DOTNET_PACKAGES:
+        # The analyzers route work to a framework that actually runs (see languages/dotnet/analyzers).
+        project.get_model(target_path).cache.setdefault("running", {})[language_name] = list(frameworks)
+
+    if language_name == "go":
+        # Same fail-fast contract: PreflightError -> CLI exit 2.
+        go_model.prepare(target_path, allow_degraded).cache["enumerated"] = [
+            fw for fw in frameworks if fw != "config" and get_analyzer(language_name, fw) is not None]
+
+    if language_name == "sql":
+        set_reporting(frameworks)   # the dialects that report: a hit is merged only with these
 
     for framework in frameworks:
         analyzer_cls = get_analyzer(language_name, framework)
         if analyzer_cls is None:
             print(f"[{language_name}/{framework}] detected but no analyzer registered yet")
+            _report_not_analysed(results, target_path, language_name, framework)
             continue
 
         analyzer = analyzer_cls(target_path)
+        analyzer.peer_frameworks = list(frameworks)
         results.append(analyzer.analyze())
+
+    module = LANGUAGE_MODULES.get(language_name)
+    if module is not None and hasattr(module, "postprocess"):
+        results[start:] = module.postprocess(results[start:])
+    return prepared and language_name in _DOTNET_PACKAGES

@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 from typing import Any
+from checks.py.parse import quiet_parse
 
 FunctionLike = ast.FunctionDef | ast.AsyncFunctionDef
 DecoratedNode = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
@@ -70,7 +71,7 @@ def iter_functions(tree: ast.AST):
 
 def parse_source(text: str, filename: str) -> ast.AST | None:
     try:
-        return ast.parse(text, filename=filename)
+        return quiet_parse(text, filename)
     except SyntaxError:
         return None
 
