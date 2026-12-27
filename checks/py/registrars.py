@@ -408,7 +408,6 @@ def _bound(tree: ast.AST) -> tuple:
 @dataclass(eq=False)
 class _Forward:
     call: ast.Call  # the call inside the registrar
-    top: bool
     attr: str
     target: Optional["_Registrar"] = None  # None for a direct add_url_rule / add_resource
 
@@ -469,7 +468,7 @@ class _Scanner:
                 for call, top in fn.calls:
                     if id(call) in taken:
                         continue
-                    forward, params = self._forward(fn, call, top)
+                    forward, params = self._forward(fn, call)
                     if params:
                         taken.add(id(call))
                         found.append((fn, forward, params))
@@ -483,7 +482,7 @@ class _Scanner:
                 reg.forwards.append(forward)
                 reg.vparams |= params
 
-    def _forward(self, fn: Fn, call: ast.Call, top: bool) -> tuple:
+    def _forward(self, fn: Fn, call: ast.Call) -> tuple:
         """(the forwarding call, the parameters of `fn` it hands on as the view) or (None, set())."""
         func = call.func
         leaf = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
@@ -493,7 +492,7 @@ class _Scanner:
                 isinstance(base, ast.Call) and _dotted(base.func) == "super")
             if not own and not self._web(fn.module, base, (fn,), fn.cls, leaf):
                 return None, set()
-            return _Forward(call, top, leaf), _view_params(fn, _view_expr(call, leaf))
+            return _Forward(call, leaf), _view_params(fn, _view_expr(call, leaf))
         if leaf in self.by_name:
             targets, by_name = self._matches(Site(fn.module, call, (fn,), fn.cls, False))
             for target in [] if by_name else targets:
@@ -507,7 +506,7 @@ class _Scanner:
                         v = v[1] if isinstance(v, tuple) else v
                         params |= _view_params(fn, v.node)
                 if params:
-                    return _Forward(call, top, target.forwards[0].attr, target), params
+                    return _Forward(call, target.forwards[0].attr, target), params
         return None, set()
 
     def _exempts(self, reg: _Registrar, seen: frozenset = frozenset()) -> list:
@@ -1103,30 +1102,31 @@ def wrapper_calls(tree: ast.AST) -> set:
     them: a wrapper's own forwarding call. Read from the syntax alone, so a scan that failed or ran
     out of steps changes nothing. Taken too widely it only asks for review."""
     found: set = set()
-    todo = [(n, frozenset()) for n in ast.walk(tree) if isinstance(n, ast.Module)]
+    todo = [(tree, frozenset(), None)]
     methods = {id(f) for c in ast.walk(tree) if isinstance(c, ast.ClassDef) for f in c.body if isinstance(f, _FUNC)
                and not any(_dotted(d) == "staticmethod" for d in f.decorator_list)}
     while todo:
-        scope, outer = todo.pop()
+        scope, outer, flows = todo.pop()  # `flows` of the outermost function serve all inside it
         params = set(outer)
         if isinstance(scope, (*_FUNC, ast.Lambda)):
             a = scope.args
             names = [p.arg for p in a.posonlyargs + a.args]
             names = names[1:] if id(scope) in methods else names
             params |= {*names, *(p.arg for p in a.kwonlyargs), *(p.arg for p in (a.vararg, a.kwarg) if p)}
+        if flows is None and isinstance(scope, (*_FUNC, ast.Lambda)):
+            flows = _flows(scope)
         calls: list = []
         stack = list(ast.iter_child_nodes(scope))
         while stack:
             node = stack.pop()
             if isinstance(node, (*_FUNC, ast.Lambda)):
-                todo.append((node, frozenset(params)))
+                todo.append((node, frozenset(params), flows))
                 continue
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in DIRECT:
                 calls.append(node)
             stack.extend(ast.iter_child_nodes(node))
-        if not calls or not params:
+        if not params:
             continue
-        flows = _flows(scope)
         for call in calls:
             view = _view_expr(call, call.func.attr)
             exprs = [view] if view is not None else [

@@ -118,6 +118,8 @@ SHAPES = {
                                        "    app.add_url_rule(rule, view_func=w)\nreg('/o', opened)\n"),
     "lambda_wrapper": _case(_A + _HOOK + "reg = lambda rule, view: app.add_url_rule(rule, view_func=view)\n"
                                          "reg('/o', opened)\n"),
+    "outer_local": _case(_A + _HOOK + "def init(target):\n    held = target\n    def reg(rule):\n"
+                                      "        app.add_url_rule(rule, view_func=held)\n    reg('/o')\ninit(opened)\n"),
 }
 
 
@@ -141,7 +143,7 @@ def test_a_wrapped_route_is_never_protected(tmp_path, app, extra):
     _assert_never_protected(_scan(tmp_path, app, extra))
 
 
-@pytest.mark.parametrize("name", ["plain_wrapper", "open_view", "app_hook", "failed_two_levels", "star_args"])
+@pytest.mark.parametrize("name", ["plain_wrapper", "open_view", "app_hook", "failed_two_levels", "star_args", "outer_local", "closure_view"])
 def test_a_failed_scan_changes_nothing(tmp_path, monkeypatch, name):
     monkeypatch.setattr(registrars._Scanner, "read", lambda self: (_ for _ in ()).throw(RecursionError()))
     got = _scan(tmp_path, *SHAPES[name])

@@ -102,23 +102,14 @@ ever treating it as a route.
   object, found from its constructor call. On any other object (a parameter, an
   annotation, an attribute) the method name counts only with a literal url
   starting with `/` and a view that is a project function or class.
-- **A wrapped route is protected only by the view's own guard**, and only when
-  all of this holds; otherwise its authentication is unknown (REVIEW).
-  - The wrapper is *plain*: no decorator on it (`staticmethod` / `classmethod`
-    aside), the view handed on bare (or as `view.as_view(...)`), nothing else
-    done with it, its own name bound once and never assigned as an attribute --
-    at every level.
-  - The view is *proven*: every name from the call to its definition has one
-    binding (no second `def`, loop target, `if` / `try` definition, `global`,
-    star import after it, lambda, comprehension or class-body name), nothing
-    stores into the function, class or base classes, and a resource's guard
-    lists are set once.
-  - No `before_request` hook, `decorators=` on a constructor, change of a
-    `decorators` list, `view_functions` use or WSGI middleware (werkzeug's own
-    aside) exists anywhere outside tests. With one, no wrapped route is shown as
-    protected or as certainly unprotected.
-  - The object's class is known. A method matched by its name alone (on a
-    parameter, an annotation, an attribute) is always unknown.
+- **A route registered through a project helper is always for review as to
+  login** (AUTH-001 at REVIEW): never protected, never certainly unprotected.
+  Whatever guards the view, its class or a `before_request` hook carry, the
+  helper, the names on the way to the view or the object registered on may undo
+  them, and proving they do not is not attempted. The finding names the guards
+  that were seen, as a hint. The same holds for a helper's own registration
+  line when it stays listed, also when reading the helpers failed. The other
+  rules run on the route as on a direct one.
 - **The object registered on only gives the shown prefix.** It is applied when the
   object is a Flask / flask-restful object, passed on bare, whose name is bound
   once. Otherwise (a project subclass, a computed prefix, a second object of that
@@ -132,7 +123,8 @@ ever treating it as a route.
 - **Registrations only counted**: one scan note gives the number and up to 5
   places for registrations whose routes are not checked: a view that is not a
   project function or class (a loop, a computed name, a local variable), a
-  registrar handed on as a value, a wrapper that cannot be followed (more than 3
+  registrar handed on as a value (under an imported name too), a view name with
+  more than one binding, a wrapper that cannot be followed (more than 3
   levels, a cycle, more than 1000 forwarding calls in one call or 5000 in a
   scan; the note says when the budget was spent), a method name that may be a registration on an unknown object, `.route()`
   used other than as a decorator, and FastAPI `add_api_route` / Starlette
