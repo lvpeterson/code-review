@@ -58,6 +58,11 @@ def _own_writes(model, rel) -> tuple[int, dict, bool]:
         else:
             names[name] = names.get(name, 0) + 1
 
+    for _, n, anc in objuse.refs(model, rel).get("module", []):
+        parent = anc[-1] if anc else {}
+        if parent.get("k") in ("var", "obj", "arr", "return", "call", "new") or (
+                parent.get("k") in _ASSIGN and parent.get("value") is n):
+            every = True  # `module` itself is handed on, and `.exports` with it
     for node, anc in _export_refs(model, rel):
         parent = anc[-1] if anc else {}
         k = parent.get("k")
