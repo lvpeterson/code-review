@@ -9,8 +9,10 @@ import pytest
 import js_bypass_cases
 from checks.jsengine import assumptions, auth, project, routes_express, routes_hono
 
-# proof here needs neither switch: a literal key, or a library that checks a session it made itself
-STAYS_PROTECTED = {"c3-hono_jwt_ctl", "c3-oidc_auth_default"}
+# proof here needs neither switch: a literal key, a library that checks a session it made itself, or
+# express-jwt's plain environment secret (it throws at startup when that is unset)
+STAYS_PROTECTED = {"c3-hono_jwt_ctl", "c3-oidc_auth_default", "c3-expressjwt_getToken_ok",
+                   "c3-noise_express_jwt", "c3-noise_express_jwt_route"}
 # protected only with TRUST_SERVER_STATE: the guard reads server-set state
 NEEDS_STATE = {
     "c1-assign_alias", "c1-assign_apply", "c1-assign_call", "c1-assign_destructured", "c1-bind_this_class",
