@@ -1581,6 +1581,10 @@ class _Lower:
                 kids = _kids(hb) if hb is not None else []
                 self.f.declare_lexical(kids, self.scope)
                 out["catch"] = self.stmts(kids)
+                if param is not None and param.type != "identifier":
+                    # `catch ({a = f()})` declares like a `var`, so that the default is not lost
+                    out["catch"].insert(0, {"k": "var", "line": self.line(param), "name": None,
+                                            "pattern": self.pat(param), "init": None, "sym": None})
             finally:
                 self.scope = prev
         if fin is not None:

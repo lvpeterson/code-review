@@ -368,6 +368,7 @@ CASES.update({
     "parameter_like_default": _before("const { a = await db.item.deleteMany() } = req;"),
     "assign_pattern_default": _before("let limit; ({ limit = db.item.count() } = req);"),
     "forof_default": _before("for (const { a = db.item.deleteMany() } of [req]) {}"),
+    "catch_pattern_default": _before("try { JSON.parse(req.url); } catch ({ message = db.item.deleteMany() }) {}"),
     "pattern_computed": _before("const { [await db.item.count()]: z } = req;"),
     # Clerk null comparisons
     "clerk_null_awaited": ("guarded", _gated("const { userId } = await clerkAuth();", "userId === null")),

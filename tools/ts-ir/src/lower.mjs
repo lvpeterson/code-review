@@ -508,10 +508,13 @@ export function lowerFile(ts, S, entry, rel) {
         }];
       case K.TryStatement: {
         const cv = n.catchClause && n.catchClause.variableDeclaration;
+        // `catch ({a = f()})` declares like a `var`, so that the default is not lost
+        const bound = cv && !ts.isIdentifier(cv.name)
+          ? [{ k: "var", line: line(cv), name: null, pattern: lowerBinding(cv.name), init: null, sym: null }] : [];
         return [{
           k: "try", line: line(n), body: stmts(n.tryBlock.statements),
           param: cv && ts.isIdentifier(cv.name) ? cv.name.text : null,
-          catch: n.catchClause ? stmts(n.catchClause.block.statements) : null,
+          catch: n.catchClause ? [...bound, ...stmts(n.catchClause.block.statements)] : null,
           finally: n.finallyBlock ? stmts(n.finallyBlock.statements) : null,
         }];
       }
