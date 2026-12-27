@@ -195,13 +195,6 @@ def _shape(project: PyProject, fn: ast.AST) -> _Shape:
     return hit
 
 
-def _falsy(node) -> bool:
-    """A literal that stands for "no": False, None, 0, an empty string or container."""
-    if isinstance(node, ast.Constant):
-        return not node.value
-    return isinstance(node, (ast.List, ast.Tuple, ast.Set)) and not node.elts
-
-
 def _segments(name: str) -> set:
     return {s.lower() for s in pyauth._NAME_SEGMENT.findall(name)}
 
@@ -603,21 +596,42 @@ class _Ctx:
             isinstance(n, ast.Attribute) and {x.lower() for x in pyauth._NAME_SEGMENT.findall(n.attr)}
             & (_ROLE_SEGMENTS | {"superuser", "groups"}) for n in ast.walk(test))
 
+    def _privileged_test(self, test, holds: bool) -> bool:
+        """`test` evaluating to `holds` shows that the user has a role only some accounts have: a flag
+        named for one, or a comparison in which every literal names one. Having some role, scope or
+        group, or not the ordinary one, is what every account does."""
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            return self._privileged_test(test.operand, not holds)
+        if isinstance(test, ast.BoolOp):
+            return all(self._privileged_test(v, holds) for v in test.values)  # every operand, never just one
+        if not self._role_test(test):
+            return False
+        if isinstance(test, ast.Attribute):
+            return holds and _privileged(test.attr)
+        if isinstance(test, ast.Call):  # `has_role('admin')`, `groups.filter(name='admin').exists()`
+            given = [a for c in ast.walk(test) if isinstance(c, ast.Call)
+                     for a in [*c.args, *(k.value for k in c.keywords)]]
+            if given:
+                return holds and all(map(_names_only_privileged, given))
+            return holds and isinstance(test.func, ast.Attribute) and _privileged(test.func.attr)
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], _COMPARISONS)):
+            return False
+        if isinstance(test.ops[0], (ast.NotEq, ast.IsNot, ast.NotIn)):
+            holds = not holds
+        left, right = test.left, test.comparators[0]
+        for flag, value in ((left, right), (right, left)):
+            if isinstance(value, ast.Constant) and isinstance(value.value, bool):
+                return self._privileged_test(flag, holds is value.value)
+        return holds and any(map(_names_only_privileged, (left, right)))
+
     def role_gated(self, node, strict: bool = False) -> bool:
-        """`node` is only reached by a user who passes a role test. `strict` also reads which side of a
-        comparison admits: after `!=`, `not in` or `== False` it is the users without the role."""
+        """`node` is only reached by a user who passes a role test. `strict` takes only a test that shows
+        a privileged role, on the side of it that admits."""
         def role(test, holds: bool) -> bool:
+            if strict:
+                return self._privileged_test(test, holds)
             if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
                 return role(test.operand, not holds)
-            if strict and isinstance(test, ast.BoolOp):
-                return all(role(v, holds) for v in test.values)  # every operand, never just one
-            if strict and isinstance(test, ast.Compare):
-                if len(test.ops) != 1 or isinstance(test.ops[0], (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
-                    return False
-                if isinstance(test.ops[0], (ast.NotEq, ast.IsNot, ast.NotIn)):
-                    holds = not holds
-                if any(_falsy(x) for x in (test.left, test.comparators[0])):
-                    holds = not holds
             return holds and self._role_test(test)
 
         child = node
@@ -1328,6 +1342,7 @@ class _Run:
                      if isinstance(x, ast.Name)]
             if leaf[:1].islower() and named & _USER_WORDS and self.project.unparsed_origin(module, func) \
                     and ("current" in named or not any(_is_id(x.id) for x in given)):  # not someone looked up
+                return True
             return isinstance(node.func, ast.Attribute) and self._unread_user(frame, node.func.value, seen)
         if not isinstance(node, ast.Name) or (id(frame), node.id) in seen or len(seen) > 32:
             return False

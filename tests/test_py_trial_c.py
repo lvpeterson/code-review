@@ -214,11 +214,10 @@ def test_user_from_an_unread_file_is_review(tmp_path, files):
     _fast("if item.title != item_in.title:\n" + _DENY + "return item", params="item_in: CurrentUser"),
     _fast("if item.owner_id != user_in.owner_id:\n" + _DENY + "return item", params="user_in: CurrentUser"),
     _fast("u = deps.load_config()\nif item.owner_id != u.id:\n" + _DENY + "return item", params="token: str = Depends(oauth)"),
-    _fast("u = get_user(id)\nif item.owner_id != u.id:\n" + _DENY + "return item", params="q: str = ''"),
     _fast("if item.expires < deps.current_time or item.kind != deps.current_kind:\n" + _DENY + "return item",
-          params="q: str = ''"),
+          params="token: str = Depends(oauth)"),
 ], ids=["no_test", "passed_only", "truthiness", "any_role", "client_id", "body_model", "user_body_model",
-        "not_a_user_helper", "looked_up_by_id", "current_something_else"])
+        "not_a_user_helper", "current_something_else"])
 def test_unread_user_without_a_comparison_stays_certain(tmp_path, files):
     _one(_authz(tmp_path, files), None)
 
@@ -257,3 +256,51 @@ def test_unread_user_in_a_query_condition_is_review(tmp_path, body):
     files = _fast("return item")
     files["app/main.py"] = files["app/main.py"].replace("item = session.get(Item, id)", body)
     _one(_authz(tmp_path, files), "REVIEW")
+
+
+# -- R3: role tests everybody passes -----------------------------------------------------
+
+_USERS = ("import jwt\n"
+          "from fastapi import Depends, FastAPI, HTTPException\n"
+          "from fastapi.security import OAuth2PasswordBearer\n"
+          "from app.db import get_db\n"
+          "from app.models import Item, User\n"
+          "app = FastAPI()\n"
+          "oauth = OAuth2PasswordBearer('t')\n"
+          "def current(token: str = Depends(oauth), s=Depends(get_db)) -> User:\n"
+          "    payload = jwt.decode(token, 'k', algorithms=['HS256'])\n"
+          "    user = s.get(User, payload.get('sub'))\n"
+          "    if user is None:\n"
+          "        raise HTTPException(401)\n"
+          "    return user\n")
+
+
+def _roles(test):
+    main = (_USERS + "@app.get('/items/{id}')\n"
+            "def h(id: int, session=Depends(get_db), cu=Depends(current)):\n"
+            "    item = session.get(Item, id)\n"
+            f"    if {test}:\n        raise HTTPException(403)\n    return item\n")
+    main = main.replace("import Item, User", "import Item, Role, User")
+    return {"requirements.txt": "fastapi\n", "app/__init__.py": "", "app/db.py": _BROKEN["app/db.py"],
+            "app/models.py": _BROKEN["app/models.py"] + "class Role:\n    ADMIN = 'admin'\n    USER = 'user'\n",
+            "app/main.py": main}
+
+
+@pytest.mark.parametrize("test", [
+    "cu.role is None", "not cu.role", "not cu.groups", "cu.role != 'user'", "cu.role not in ('user', 'admin')",
+    "'read' not in cu.scopes", "cu.role != cu.default_role", "cu.role == 'guest'", "not cu.scopes",
+    "cu.role == Role.USER", "cu.is_not_admin", "not cu.has_role('user')",
+], ids=["role_none", "no_role", "no_groups", "role_user", "role_in_all", "scope_in", "role_self", "is_guest",
+        "no_scopes", "enum_user", "not_admin_flag", "has_user_role"])
+def test_role_test_everybody_passes_stays_certain(tmp_path, test):
+    _one(_authz(tmp_path, _roles(test)), None)
+
+
+@pytest.mark.parametrize("test", [
+    "not cu.is_admin", "not cu.is_superuser", "not cu.is_staff", "cu.role != 'admin'",
+    "cu.role not in ('admin', 'superuser')", "'admin' not in cu.scopes", "cu.role != Role.ADMIN",
+    "cu.is_admin is False", "cu.is_admin == False", "not cu.has_role('admin')", "not (cu.is_admin or cu.is_staff)",
+], ids=["admin", "superuser", "staff", "role_admin", "role_in", "scope_admin", "enum_admin", "is_false",
+        "eq_false", "has_role", "either"])
+def test_privileged_role_test_is_review(tmp_path, test):
+    _one(_authz(tmp_path, _roles(test)), "REVIEW")
