@@ -549,6 +549,8 @@ def _middleware_entries(project, dotted: str, it: _MwItem, certain: bool) -> lis
     mod_name, _, name = dotted.rpartition(".")
     sym = project.resolve(mod_name, name) if mod_name and project.module(mod_name) is not None else None
     out: list = []
+    if sym is None and project.is_unparsed(mod_name):
+        return [Mw("unknown", leaf, it.file, it.line, confident=False)]
     if sym is not None and sym.kind == "class":
         for ext in _external_bases(project, sym):
             if ext.rpartition(".")[2] == "LoginRequiredMiddleware":
@@ -558,6 +560,8 @@ def _middleware_entries(project, dotted: str, it: _MwItem, certain: bool) -> lis
             if entry is not None and pyauth.body_denies(project, entry):
                 out.append(Mw("project", sym.qualname, it.file, it.line,
                               guards.scan_exempt(project, entry.module, entry, PROFILE), certain))
+        if not out and pyauth.rests_on_unparsed(project, sym):
+            return [Mw("unknown", leaf, it.file, it.line, confident=False)]
         return out
     if sym is not None and sym.kind == "function":
         inner = _inner_middleware(sym.node)

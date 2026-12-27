@@ -688,9 +688,16 @@ def _build_mws(project, reg: _Registry) -> list:
             if pyauth.body_denies(project, sym):
                 out.append(_Mw(r.fn.name, file, r.line, r.owner, "http",
                                pyguards.scan_exempt(project, mod.name, sym, _PROFILE), confident))
+            elif pyauth.rests_on_unparsed(project, sym):
+                out.append(_Mw(r.fn.name, file, r.line, r.owner, "http", pyguards.Exempt(), False, True))
             continue
         leaf = r.cls.rpartition(".")[2]
         cls = project.resolve(r.module, r.cls)
+        if (cls is None and project.unparsed_origin(r.module, r.cls)) or (
+                cls is not None and cls.kind == "class" and not pyauth.body_denies(project, cls)
+                and pyauth.rests_on_unparsed(project, cls)):
+            out.append(_Mw(leaf, file, r.line, r.owner, "http", pyguards.Exempt(), False, True))
+            continue
         if cls is None or cls.kind != "class":
             if leaf not in _BENIGN_MW and pyauth.is_auth_named(leaf) and cls is None:
                 out.append(_Mw(leaf, file, r.line, r.owner, "http", pyguards.Exempt(), False, True))

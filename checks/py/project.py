@@ -490,6 +490,9 @@ class PyProject:
         base = "/".join(parts + tuple(name.split(".")))
         return self._unparsed_rels.get(base + ".py") or self._unparsed_rels.get(base + "/__init__.py")
 
+    def is_unparsed(self, name: str) -> bool:
+        return name in self._unparsed_mods and self.module(name) is None
+
     def unparsed_origin(self, module: str, dotted: str) -> bool:
         """True when `dotted`, as seen from `module`, comes from a project file that exists but could not be
         parsed: imported from it, or bound to what such an import returns."""

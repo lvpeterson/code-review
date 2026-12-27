@@ -387,3 +387,22 @@ def test_lambda_beside_a_django_manage_py(tmp_path):
 def test_flask_cli_project_gets_no_django_settings_finding(tmp_path):
     results = run_results(tmp_path, _FLASK, ["flask"])
     assert [r.framework for r in results] == ["flask"]
+
+
+@pytest.mark.parametrize("middleware,extra", [
+    ("app.broken.Gate", {}),
+    ("app.web.Gate", {"app__web": "from app.broken import Base\nclass Gate(Base):\n    pass\n"}),
+], ids=["unread_module", "unread_base"])
+def test_django_middleware_from_an_unread_file_is_review(tmp_path, middleware, extra):
+    files = _dj("    path('x', views.o),\n", _O, f"MIDDLEWARE = ['{middleware}']\n", **extra)
+    assert _auth001(tmp_path, files, "django") == [("open", "REVIEW"), ("x", "REVIEW")]
+
+
+@pytest.mark.parametrize("wiring", [
+    "from app.broken import Gate\napp = FastAPI()\napp.add_middleware(Gate)\n",
+    "from app.broken import require_user\napp = FastAPI()\n@app.middleware('http')\nasync def gate(request, call_next):\n"
+    "    require_user(request)\n    return await call_next(request)\n",
+], ids=["class", "called"])
+def test_fastapi_middleware_from_an_unread_file_is_review(tmp_path, wiring):
+    main = wiring + "@app.get('/x')\ndef x():\n    return 1\n"
+    assert _auth001(tmp_path, _fa(main), "fastapi") == [("/x", "REVIEW")]
