@@ -275,7 +275,11 @@ opened, so its contents are not checked; a scan note counts them (names that onl
 climb with `..` are not looked up and not counted). The note also covers a template
 folder that may lie above the scan root and is not found inside it. When the scan
 root is itself on a Windows network share, an absolute path inside that root is
-opened like any other.
+opened like any other. There is one gap in that note: when only a subfolder is
+scanned and a template folder of the same name exists inside it, a template
+folder above the scan root is skipped without a note (for example Django
+`DIRS: [BASE_DIR.parent / 'templates']` with a `templates/` of the app's own).
+Scan the project root.
 
 The scan records, per variable and line, expressions rendered unescaped
 (`|safe`, unless an escape filter precedes it; everything inside
@@ -437,11 +441,20 @@ packaging puts a module at another name.
   - a function in the handler's package (or in `src/` or a layer) that nothing
     is seen to call, and that logs a parameter named `event` or returns
     exception text from its own `except`;
-  - a function kept in a dispatch table or registered with a router in any
-    module, that logs a whole `event`, `evt` or `lambda_event`.
+  - a function kept in a dispatch table or registered with a router, that logs a
+    whole `event`, `evt` or `lambda_event`.
 
   Modules that import a web framework are left out of the last two unless
   Lambda code passes the function around.
+
+  Not followed, so a helper that logs the event is silent:
+  - a dispatch table or router in a sibling folder that is imported by a name
+    built at run time;
+  - `event = dict(event)`, or the event passed straight through a function that
+    returns it unchanged (`show(same(event))`), then logged in the helper.
+
+  A helper that logs the whole parsed body is reported; the same line in the
+  handler file is not.
 
 **LMB-019** -- when the same repo deploys the function with Terraform, each
 handler file is matched to its `aws_lambda_function` (via `handler` +
@@ -689,10 +702,12 @@ Routes and frameworks
 - PY-ERR-001 gives REVIEW low for `detail=e.errors()`, a re-raised `HTTPException` detail or an upstream status code only.
 - PY-LOG-002 matches by name suffix (`password_changed`, `token_limit`, `has_password`); `session['user_agent']` in a login function is REVIEW; a reset token derived from the password reads as a password hash.
 - A constant key hashed in another function counts as constant; a token-named counter compared with an integer can be flagged; an option both in a `partial` and at its call is reported on both lines.
-- `pyproject.toml` ranges that pip-compile has already pinned in a requirements
-  file can still be reported: PY-SCA-005 when the file has no hashes, also
-  PY-SCA-002 when it is under `requirements/`, and advisories at the lowest
-  version of the range (REVIEW).
+- `pyproject.toml` ranges that pip-compile has already pinned can still be
+  reported by PY-SCA-002 and 005 when the compiled file is `requirements.lock`
+  (not read) or `requirements.d/main.txt` (read only with `requirements` in its
+  name), when it or a file it includes has an unpinned or unread line (such as
+  `-e file:.`), or when the pin is only under a platform marker. Advisories are
+  still also checked at the lowest version of the range (REVIEW).
 - `169.254.169.254` is flagged as plain HTTP; an unanchored `(?:\s*;\s*[\w-]+=[^;]*)*` is reported as ReDoS.
 - A CAPTCHA gate under `if request.method == SOME_CONSTANT` or an unresolved captcha-named gate is reported.
 
@@ -734,8 +749,20 @@ lists dependencies. Files that are not read and not reported are in the limits.
   checked at the locked version.
 - Any other range is checked at the lowest version it allows (REVIEW). A
   constraints file narrows a range only for the files that include it.
-- A requirement with no lower bound is not matched to any advisory. The note
-  counts it, and PY-SCA-002 lists it unless something pins it.
+- A requirement with no lower bound is not matched to any advisory at that
+  range. The note counts it, and PY-SCA-002 lists it, unless something pins it.
+
+### Compiled files
+
+A `pyproject.toml`, `setup.py` or `setup.cfg` range is pinned (PY-SCA-002 and
+005, and the note) by a requirements `.txt` in the same directory or in its
+`requirements/` or `requirements.d/` subdirectory that pins everything it lists
+and was read in full. A name it does not pin at a version the range allows is
+still listed. Main dependencies come from the one file that pins most of them;
+optional ones may come from any, dev files included. A sibling or parent
+directory's file does not count. The file is not checked to be pip-compile's
+output: a hand-written pinned list counts too, though it says nothing about
+transitive dependencies.
 - A requirement under an environment marker is checked (REVIEW).
 - A version that cannot be read lists every advisory of the package (REVIEW).
 - A git, URL or path dependency cannot be checked. If the package has rows, a
@@ -749,7 +776,7 @@ Findings under `tests/`, `test/`, `examples/` or `fixtures/` are REVIEW low.
 | id | what |
 |---|---|
 | PY-SCA-001 | a version with an advisory in the table; also a dependency or file that could not be checked |
-| PY-SCA-002 | no `==` pin and no lockfile that covers it |
+| PY-SCA-002 | no `==` pin, and no lockfile or compiled file that covers it |
 | PY-SCA-003 | an extra, plain HTTP or unverified package index |
 | PY-SCA-004 | a git reference or archive URL whose content can change |
 | PY-SCA-005 | an application with neither a lockfile nor `--hash` entries |
@@ -760,9 +787,14 @@ For a library, 002 and 005 are REVIEW low.
 
 Descriptions show a URL as scheme and host only. The HTML report shows no source
 lines for PY-SCA and CONFIG-003 findings, but **it is not redacted**: snippets of
-other findings show source as written. In `setup.py`, a line with a URL holding
-`@` or `?` is hidden; a token in a URL path is not. Treat the report as
-sensitive.
+other findings show source as written, except in Python files. In `setup.py`, a
+line is hidden when it may hold part of a URL with more than a scheme and host:
+a path, query or user, a piece of a split URL, or a value that goes into one
+(followed by name within the file; every line is hidden when it does not parse).
+In other Python files only a line with a URL that has a user or password is
+hidden. A token outside any URL, a URL built without its text in the file (from
+another module, or character by character), and the handler code shown on route
+and entry-point cards are not hidden. Treat the report as sensitive.
 
 ### The scan note
 
