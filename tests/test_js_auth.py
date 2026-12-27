@@ -2720,7 +2720,7 @@ def test_reexport_of_a_left_out_file_counts_as_unread_source(tmp_path, js_mode):
 
 # -- values handed on through barrels, `export *`, default exports and JSX --------------------------------
 
-_GUARD = ("const jwt = require('jsonwebtoken');\nfunction need(req, res, next) {\n"
+_GUARD_HAND = ("const jwt = require('jsonwebtoken');\nfunction need(req, res, next) {\n"
           "  try { jwt.verify(req.headers.authorization, 'k') }\n"
           "  catch (e) { return res.status(401).end() }\n  next() }\n")
 _OPEN = "(q, r, n) => n()"
@@ -2731,9 +2731,9 @@ def _app(imports, use):
     return f"{_ESM}{imports}app.get('/a', {use}, h);\n"
 
 
-_DEF_OBJ = _GUARD + "export default { auth: need };\n"
-_CJS_OBJ = _GUARD + "module.exports = { auth: need };\n"
-_NAMED_OBJ = _GUARD + "export const g = { auth: need };\n"
+_DEF_OBJ = _GUARD_HAND + "export default { auth: need };\n"
+_CJS_OBJ = _GUARD_HAND + "module.exports = { auth: need };\n"
+_NAMED_OBJ = _GUARD_HAND + "export const g = { auth: need };\n"
 _DEF_OPTS = "export default { secret: 'k', algorithms: ['HS256'] };\n"
 
 # (barrel file, writer file, statement of the writer that changes the object it imported as `o`)
@@ -2791,9 +2791,9 @@ def test_object_handed_on_but_not_changed_stays_protected(tmp_path, js_mode, bar
 
 
 @pytest.mark.parametrize("files", [
-    {"x.js": _GUARD + "const g = { auth: need };\nexport default { g };\nexport { g };\n",
+    {"x.js": _GUARD_HAND + "const g = { auth: need };\nexport default { g };\nexport { g };\n",
      "w.js": f"import b from './x';\nb.g.auth = {_OPEN};\n"},
-    {"x.js": _GUARD + "const g = { auth: need };\nexport default { k: { g } };\nexport { g };\n",
+    {"x.js": _GUARD_HAND + "const g = { auth: need };\nexport default { k: { g } };\nexport { g };\n",
      "w.js": f"import b from './x';\nb.k.g.auth = {_OPEN};\n"},
     {"x.js": _NAMED_OBJ, "b.js": "import * as n from './x';\nexport { n };\n",
      "w.js": f"import {{ n }} from './b';\nn.g.auth = {_OPEN};\n"},
@@ -2810,13 +2810,13 @@ def test_nested_or_namespace_object_changed_elsewhere_is_unknown(tmp_path, js_mo
 
 @pytest.mark.parametrize("writer_of", ["x", "c"])
 def test_function_export_written_through_a_commonjs_barrel_is_unknown(tmp_path, js_mode, writer_of):
-    files = {"x.js": _GUARD + "exports.auth = need;\n", "c.js": "module.exports = require('./x');\n",
+    files = {"x.js": _GUARD_HAND + "exports.auth = need;\n", "c.js": "module.exports = require('./x');\n",
              "b.js": "export * from './x';\n", "w.js": f"const x = require('./{writer_of}');\nx.auth = {_OPEN};\n",
              "app.js": _app("import { auth } from './b';\n", "auth")}
     assert _states(tmp_path, files) == {"/a": "unknown"}
 
 
-_X_AUTH = _GUARD + "export { need as auth };\n"
+_X_AUTH = _GUARD_HAND + "export { need as auth };\n"
 
 
 @pytest.mark.parametrize("barrel,others", [
@@ -2845,14 +2845,14 @@ def test_export_star_hit_stays_protected(tmp_path, js_mode, barrel, others):
     assert _states(tmp_path, files) == {"/a": "protected"}
 
 
-_ANON = _GUARD.replace("function need(", "export default function (")
-_NAMED_DEF = _GUARD.replace("function need(", "export default function need(")
+_ANON_HAND = _GUARD_HAND.replace("function need(", "export default function (")
+_NAMED_DEF = _GUARD_HAND.replace("function need(", "export default function need(")
 
 
 @pytest.mark.parametrize("x", [
-    _GUARD + "export default ((n) => n)(need);\n", _ANON, _NAMED_DEF,
-    _ANON.replace("export default function (req, res, next)", "export default (req, res, next) =>"),
-    _GUARD + "export default need;\n",
+    _GUARD_HAND + "export default ((n) => n)(need);\n", _ANON_HAND, _NAMED_DEF,
+    _ANON_HAND.replace("export default function (req, res, next)", "export default (req, res, next) =>"),
+    _GUARD_HAND + "export default need;\n",
 ], ids=["call", "anonymous", "named", "arrow", "identifier"])
 @pytest.mark.parametrize("write", [f"module.exports = {_OPEN};\n", f"exports.default = {_OPEN};\n",
                                    f"if (process.env.DEV) module.exports = {_OPEN};\n"],
@@ -2862,16 +2862,16 @@ def test_default_export_beside_a_commonjs_write_is_unknown(tmp_path, js_mode, x,
     assert _states(tmp_path, files) == {"/a": "unknown"}
 
 
-@pytest.mark.parametrize("x", [_NAMED_DEF, _GUARD + "export default need;\nmodule.exports = need;\n"])
+@pytest.mark.parametrize("x", [_NAMED_DEF, _GUARD_HAND + "export default need;\nmodule.exports = need;\n"])
 def test_default_export_without_a_different_write_stays_protected(tmp_path, js_mode, x):
     files = {"x.js": x, "app.js": _app("import a from './x';\n", "a")}
     assert _states(tmp_path, files) == {"/a": "protected"}
 
 
-_JWT = "import { expressjwt } from 'express-jwt';\n"
+_JWT_HAND = "import { expressjwt } from 'express-jwt';\n"
 
 
-def _jsx_app(body, imports=_JWT):
+def _jsx_app(body, imports=_JWT_HAND):
     return {"app.jsx": f"{_ESM}{imports}{body}app.get('/b', h);\n"}
 
 
@@ -2904,7 +2904,7 @@ def test_jsx_elsewhere_loses_no_route(tmp_path, js_mode, body):
 
 @pytest.mark.parametrize("key", ["<a/>", "'k', { algorithms: <a/> }"])
 def test_jsx_in_a_verifier_option_is_not_accepted(tmp_path, js_mode, key):
-    files = {"app.jsx": _app(_GUARD.replace("'k'", key), "need")}
+    files = {"app.jsx": _app(_GUARD_HAND.replace("'k'", key), "need")}
     assert _states(tmp_path, files) == {"/a": "unknown"}
 
 
@@ -2970,6 +2970,6 @@ def test_exported_object_reached_indirectly_is_unknown(tmp_path, js_mode, files)
 
 
 def test_a_commonjs_index_of_middleware_stays_protected(tmp_path, js_mode):
-    files = {"m.js": _GUARD + "module.exports = need;\n", "i.js": "module.exports = { auth: require('./m') };\n",
+    files = {"m.js": _GUARD_HAND + "module.exports = need;\n", "i.js": "module.exports = { auth: require('./m') };\n",
              "app.js": _app("const mw = require('./i');\n", "mw.auth")}
     assert _states(tmp_path, files) == {"/a": "protected"}
