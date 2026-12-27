@@ -51,4 +51,7 @@ packages = [
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-markers = ["needs_go: requires the Go toolchain (skipped when go is not on PATH)"]
+markers = [
+    "needs_go: requires the Go toolchain (skipped when go is not on PATH)",
+    "real_git: starts git on a repository the test itself made",
+]

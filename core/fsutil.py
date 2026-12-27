@@ -1,6 +1,8 @@
 """Small filesystem helpers shared by detectors and analyzers."""
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 from typing import Iterator
 
@@ -46,6 +48,18 @@ def read_text_safe(path: Path) -> str:
 
 def any_file_exists(root: Path, *names: str) -> bool:
     return any((root / name).exists() for name in names)
+
+
+# Windows reparse points that lead to another path: symlinks and junctions. (OneDrive files are reparse points
+# too, but not links.) A WSL symlink is left out: Windows itself cannot follow one.
+_NAME_SURROGATE = 0x20000000
+_WSL_SYMLINK = 0xA000001D
+
+
+def is_link(st: os.stat_result) -> bool:
+    """True for a symlink or junction, given its own stat (os.lstat / follow_symlinks=False)."""
+    tag = getattr(st, "st_reparse_tag", 0)
+    return stat.S_ISLNK(st.st_mode) or bool(tag & _NAME_SURROGATE and tag != _WSL_SYMLINK)
 
 
 def names_other_root(ref: str) -> bool:
