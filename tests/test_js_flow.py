@@ -246,7 +246,7 @@ test_expressions = _make("expressions", EXPRESSIONS)
 ERRORS = [
     ("err_new", "next(new Error('x'));", "N"),
     ("err_new_type", "next(new HttpError(401));", "N"),
-    ("err_call_name", "next(makeError('x'));", "U"),  # round 4: a name ending in Error is no longer enough
+    ("err_call_name", "next(makeError('x'));", "U"),  # a name ending in Error is no longer enough
     ("err_create_error", "next(createError(401));", "N"),
     ("err_create_http", "next(createHttpError(401));", "N"),
     ("err_http_errors", "next(httpErrors.Unauthorized());", "N"),
@@ -269,7 +269,7 @@ ERRORS = [
 ]
 test_errors = _make("errors", ERRORS)
 
-# -- parameters that are assigned (round 4, Ruling 25) --------------------------------------------------------
+# -- parameters that are assigned --------------------------------------------------------
 
 ASSIGNED = [
     ("as_req", "req = { user: 1 }; if (!req.user) return @D; next();", "U"),
@@ -509,7 +509,7 @@ SECRETS = [
     ("s_env_loose", "if (req.headers['x-api-key'] == process.env.API_KEY) next();", "P"),
     ("s_env_left", "if (process.env.API_KEY !== req.headers['x-api-key']) return @D; next();", "P"),
     ("s_local_key", "const key = req.headers['x-api-key']; if (key !== process.env.API_KEY) return @D; next();", "P"),
-    ("s_local_env", "const want = process.env.API_KEY; if (req.query.token !== want) return @D; next();", "P"),  # round 4: `key` alone is not a credential name
+    ("s_local_env", "const want = process.env.API_KEY; if (req.query.token !== want) return @D; next();", "P"),  # `key` alone is not a credential name
     ("s_template", "if (req.headers.authorization !== `Bearer ${process.env.API_TOKEN}`) return @D; next();", "P"),
     ("s_concat", "if (req.headers.authorization !== 'Bearer ' + process.env.API_TOKEN) return @D; next();", "P"),
     ("s_get", "if (req.get('x-api-key') !== process.env.SERVICE_SECRET) return @D; next();", "P"),
@@ -579,7 +579,7 @@ test_helpers = _make("helpers", HELPERS)
 VERIFY = [
     ("v_sync", "@T jwt.verify(token, K); next();", "P"),
     ("v_sync_options", "@T jwt.verify(token, K, { algorithms: ['HS256'] }); next();", "P"),
-    ("v_sync_ignore_false", "@T jwt.verify(token, K, { ignoreExpiration: false }); next();", "U"),  # round 4: options are an allowlist
+    ("v_sync_ignore_false", "@T jwt.verify(token, K, { ignoreExpiration: false }); next();", "U"),  # options are an allowlist
     ("v_sync_var", "@T const payload = jwt.verify(token, K); next();", "P"),
     ("v_sync_assign", "@T req.user = jwt.verify(token, K); next();", "P"),
     ("v_sync_local_token", "const t = req.headers.authorization.split(' ')[1]; jwt.verify(t, K); next();", "P"),
@@ -588,7 +588,7 @@ VERIFY = [
     ("v_sync_awaited", "@T await jwt.verify(token, K); next();", "P"),
     ("v_jose", "@T await jwtVerify(token, secret); next();", "P"),
     ("v_hono", "@T await honoVerify(token, K); next();", "P"),
-    ("v_clerk", "@T await verifyToken(token, { secretKey: K }); next();", "U"),  # round 4: `secretKey` is not an allowed option
+    ("v_clerk", "@T await verifyToken(token, { secretKey: K }); next();", "U"),  # `secretKey` is not an allowed option
     ("v_firebase", "@T await admin.auth().verifyIdToken(token); next();", "P"),
     ("v_firebase_get_auth", "@T await getAuth().verifyIdToken(token); next();", "P"),
     ("v_firebase_local", "@T const auth = getAuth(); await auth.verifyIdToken(token); next();", "P"),
@@ -630,7 +630,7 @@ VERIFY = [
     ("v_in_loop", "@T for (const x of req.xs) { jwt.verify(token, K); } next();", "U"),
     ("v_in_condition", "@T if (jwt.verify(token, K)) { next(); }", "U"),
     ("v_after_sink", "@T next(); jwt.verify(token, K);", "U"),
-    # round 4 (Ruling 22): token fallbacks, request-derived keys, the option allowlist, key resolvers
+    # token fallbacks, request-derived keys, the option allowlist, key resolvers
     ("v_token_or_empty", "const t = req.headers.authorization || ''; jwt.verify(t, K); next();", "P"),
     ("v_token_nullish_empty", "jwt.verify(req.headers.authorization ?? '', K); next();", "P"),
     ("v_token_or_constant", "const t = req.headers.authorization || 'x'; jwt.verify(t, K); next();", "U"),
@@ -699,7 +699,7 @@ POISON = {
     "guest_local": "const g = { id: 0 }; req.user = g;",
     "guest_flag": "req.session.userId = true;",
     "guest_in_branch": "if (req.query.debug) { req.user = { role: 'admin' }; }",
-    "lookup": "req.user = lookup(1);",  # round 4 (Ruling 20): a call is never a trusted value
+    "lookup": "req.user = lookup(1);",  # a call is never a trusted value
 }
 NOT_POISON = {
     "verified": "req.user = jwt.verify(req.headers.authorization, K);",
@@ -733,11 +733,11 @@ def test_unpoisoned_writes_keep_the_term(js_mode, tmp_path_factory, key):
     assert r.sinks == 1 and not r.unproven, f"{key}: {r}"
 
 
-def test_poison_in_a_test_file_is_ignored(js_mode, tmp_path_factory):
+def test_poison_in_a_test_file_is_not_ignored(js_mode, tmp_path_factory):
     model = _poison_model(js_mode, tmp_path_factory, "poison_in_test", POISON["decode"], rel="setter.test.js")
-    assert not _run(model, "guard").unproven
+    assert _run(model, "guard").unproven
     model = _poison_model(js_mode, tmp_path_factory, "poison_in_tests_dir", POISON["decode"], rel="__tests__/setter.js")
-    assert not _run(model, "guard").unproven
+    assert _run(model, "guard").unproven
 
 
 def test_poisoned_context_state(js_mode, tmp_path_factory):
@@ -751,14 +751,14 @@ def test_poisoned_context_state(js_mode, tmp_path_factory):
 
 REMOVALS = [
     ("rm_assign_obj", "req.user = { id: 1 }; if (!req.user) return @D; next();", "U"),
-    ("rm_assign_null", "req.user = null; if (!req.user) return @D; next();", "P"),  # round 4: null is a trusted write
+    ("rm_assign_null", "req.user = null; if (!req.user) return @D; next();", "P"),  # null is a trusted write
     ("rm_prefix", "req.session = {}; if (!req.session.userId) return @D; next();", "U"),
     ("rm_nested", "const f = () => { req.user = { id: 1 }; };\nf(); if (!req.user) return @D; next();", "U"),
     ("rm_alias", "const r = req; r.user = { id: 1 }; if (!req.user) return @D; next();", "U"),
     ("rm_object_assign", "Object.assign(req, { user: { id: 1 } }); if (!req.user) return @D; next();", "U"),
     ("rm_after_guard_proven", "if (req.session.userId) { req.user = await load(req.session.userId); }\nif (!req.user) return @D; next();", "P"),
     ("rm_verified_value", "@T try { req.user = jwt.verify(token, K); } catch (e) { }\nif (!req.user) return @D; next();", "P"),
-    ("rm_value_is_term", "req.user = req.session.user; if (!req.user) return @D; next();", "U"),  # round 4: the write is its own source
+    ("rm_value_is_term", "req.user = req.session.user; if (!req.user) return @D; next();", "U"),  # the write is its own source
     ("rm_below", "req.user.role = 'x'; if (!req.user) return @D; next();", "P"),
     ("rm_unrelated", "req.other = {}; if (!req.user) return @D; next();", "P"),
 ]

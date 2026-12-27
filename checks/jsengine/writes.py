@@ -31,7 +31,7 @@ from checks.jsengine.exprs import is_name, is_test_file, nodes
 
 MAX_ROUNDS = 8
 # objects whose properties are request state: `req`, `req.session`, `res.locals`, `ctx.state`, ...
-# (`var` is added to the ruling's list for Hono's `c.var`)
+# (`var` is Hono's `c.var`)
 STATE_HOLDERS = frozenset({"req", "request", "raw", "ctx", "context", "session", "locals", "state", "var"})
 CONTEXT_NAMES = STATE_HOLDERS | {"c"}  # `c` is Hono's context parameter
 WRITE_CALLS = {"assign", "defineProperty", "defineProperties", "set", "setPrototypeOf", "__defineGetter__",
@@ -85,7 +85,7 @@ def _run_rounds(model) -> Index:
     files = _candidates(model)
     todo = list(files)
     bad: frozenset = frozenset()
-    everything = True  # round 0 trusts no term: every name is untrusted
+    everything = True  # the first pass trusts no term: every name is untrusted
     per_file: dict[str, tuple] = {}
     for _ in range(MAX_ROUNDS):
         for rel in todo:
