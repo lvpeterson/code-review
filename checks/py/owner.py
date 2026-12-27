@@ -35,7 +35,7 @@ def _column_note(project) -> None:
     notes[:] = [n for n in notes if not n.startswith(_BY_COLUMN)]
     if count:
         notes.append(f"{_BY_COLUMN}{count}. The column name (for example `user_id`) says it holds the owner, and no "
-                     "table definition could be read, so check that the column does hold the owner.")
+                     "table definition could be tied to these calls, so check that the column does hold the owner.")
 
 
 def project_level(root: Path, framework: str, peers: Optional[list[str]]) -> tuple[list[Finding], list[str]]:
@@ -57,6 +57,7 @@ def project_level(root: Path, framework: str, peers: Optional[list[str]]) -> tup
             found = [f for f in found if str(f.check_id).startswith("SECRET-")]
         findings.extend(found)
     from checks.py.config_model import config_notes
+    from checks.py.gap_notes import gap_notes
     from checks.py.lambda_response import reply_note
     from checks.py.rulebase import run
     from checks.py.rules import code_findings
@@ -69,6 +70,7 @@ def project_level(root: Path, framework: str, peers: Optional[list[str]]) -> tup
     notes = [n for n in (unparsed_note(unparsed), project.skipped_note(), cache.cut_off_note(),
                          cache.failed_note(), reply_note(project)) if n]
     notes.extend(run(project, (config_notes, sca_notes)))  # a failure is recorded and becomes the failure note
+    notes.extend(run(project, (gap_notes,), running))
     project.__dict__["_owner_notes_list"] = notes
     _column_note(project)
     return findings, notes

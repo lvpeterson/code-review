@@ -1,0 +1,124 @@
+"""Scan notes for what the DynamoDB and Lambda rules do not check. Read from call names, keywords and
+the client bindings the rules already use; no finding comes from here."""
+from __future__ import annotations
+
+import ast
+import re
+
+from checks.py import aws_clients, dynamo_schema
+from checks.py.project import PyProject, Symbol
+
+_DYNAMO = frozenset({"dynamodb", "resource:dynamodb"})
+_BULK = frozenset({"batch_get_item", "batch_write_item", "transact_get_items", "transact_write_items"})
+_PARTIQL = frozenset({"execute_statement", "batch_execute_statement", "execute_transaction"})
+_PARTIQL_KEYWORDS = frozenset({"Statement", "Statements", "TransactStatements"})
+_SCAN_KEYWORDS = frozenset({"TableName", "FilterExpression", "ExpressionAttributeValues",
+                            "ExpressionAttributeNames", "ProjectionExpression", "ExclusiveStartKey"})
+_KEYED = {"get_item": "Key", "put_item": "Item", "update_item": "Key", "delete_item": "Key",
+          "query": "KeyConditionExpression"}
+_WEB = frozenset({"django", "flask", "fastapi"})
+_WORDS = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])")
+
+
+def _calls(project: PyProject, mod):
+    """(symbol of the function around it, call) for every call in the module."""
+    stack = [(mod.pf.tree, "", Symbol(mod.name, "<module>", "class", mod.pf.tree))]
+    while stack:
+        node, prefix, sym = stack.pop()
+        if isinstance(node, ast.Call):
+            yield sym, node
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                stack.append((child, f"{prefix}{child.name}.", sym))
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                kind = "method" if isinstance(node, ast.ClassDef) else "function"
+                inner = Symbol(mod.name, prefix + child.name, kind, child)
+                stack.append((child, f"{prefix}{child.name}.", inner))
+            else:
+                stack.append((child, prefix, sym))
+
+
+def _a_table(project: PyProject, sym: Symbol, node) -> bool:
+    """The receiver is made by `.Table(...)` or is named as a table."""
+    for _ in range(4):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "Table":
+            return True
+        inner = node.func if isinstance(node, ast.Call) else node
+        name = inner.attr if isinstance(inner, ast.Attribute) else getattr(inner, "id", "")
+        if {"table", "tables"} & {w.lower() for w in _WORDS.findall(name)}:
+            return True
+        got = dynamo_schema.bound(project, sym, node)
+        if got is None:
+            return False
+        sym, node = got
+    return False
+
+
+def _dynamo_calls(project: PyProject) -> tuple:
+    """(the project uses DynamoDB, places of the calls no rule judges, keyed call names seen)."""
+    uses, unread, keyed = False, set(), set()
+    for mod in project.iter_modules():
+        for sym, call in _calls(project, mod):
+            func = call.func
+            leaf = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            words = {k.arg for k in call.keywords}
+            first = call.args[0] if call.args else next(
+                (k.value for k in call.keywords if k.arg == "service_name"), None)
+            if leaf in ("client", "resource") and isinstance(first, ast.Constant) and first.value == "dynamodb":
+                uses = True
+            if not isinstance(func, ast.Attribute):
+                continue
+            if leaf in _KEYED and (_KEYED[leaf] in words or None in words):
+                keyed.add(leaf)
+                uses = uses or _KEYED[leaf] in words
+                continue
+            if leaf in _BULK:
+                uses = uses or bool(words & {"RequestItems", "TransactItems"})
+            elif leaf in _PARTIQL:
+                uses = uses or bool(words & _PARTIQL_KEYWORDS)
+            elif leaf == "get_paginator":
+                if not (call.args and isinstance(call.args[0], ast.Constant) and call.args[0].value in ("scan", "query")):
+                    continue
+            elif leaf != "scan":
+                continue
+            service = aws_clients.service_of(project, sym, func.value)
+            if service is not None and service not in _DYNAMO:
+                continue
+            if leaf in _PARTIQL and service is None and not words & _PARTIQL_KEYWORDS:
+                continue
+            if leaf == "scan" and service is None and not words & _SCAN_KEYWORDS \
+                    and not _a_table(project, sym, func.value):
+                continue
+            unread.add((mod.pf.rel.replace("\\", "/"), call.lineno, call.col_offset))
+    return uses, sorted(unread), keyed
+
+
+def _dynamo_note(project: PyProject, running) -> list:
+    uses, unread, keyed = _dynamo_calls(project)
+    if not uses:
+        return []
+    parts: list = []
+    if unread:
+        shown = ", ".join(f"{file}:{line}" for file, line, _col in unread[:5])
+        parts.append(f"{len(unread)} DynamoDB {'call' if len(unread) == 1 else 'calls'} (batch, transact, PartiQL, "
+                     f"scan or paginator) {'was' if len(unread) == 1 else 'were'} not checked for whose data "
+                     f"{'it reaches' if len(unread) == 1 else 'they reach'}: {shown}{', ...' if len(unread) > 5 else ''}.")
+    if _WEB & set(running) and keyed - {"get_item"}:
+        parts.append("In web routes only get_item is checked for whose data it reaches, not query, put_item, "
+                     "update_item or delete_item.")
+    if keyed:
+        parts.append("A key or item passed to a project function before the call, or a tenant or account claim "
+                     "beside a client-chosen user column, can go unreported.")
+    return [f"DynamoDB limits: {' '.join(parts)}"] if parts else []
+
+
+def _lambda_note(project: PyProject, running) -> list:
+    if "aws_lambda" not in running:
+        return []
+    return ["Lambda logging and error rules do not follow: error text kept in a variable before it is returned; "
+            "the event logged as a copy, inside another structure or under a second name; or headers, single "
+            "records or the parsed body logged in the handler file."]
+
+
+def gap_notes(project: PyProject, running) -> list:
+    return _dynamo_note(project, running) + _lambda_note(project, running)
