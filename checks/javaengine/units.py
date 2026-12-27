@@ -1,8 +1,9 @@
 """Deployment units: which modules deploy a source file, and what reaches each of them.
 
 A closure follows the dependency edges of a module. Build exclusions apply along every path,
-so each reached module keeps the exclusion sets of the paths that lead to it. An edge that
-cannot be decided never counts as reached: its target is listed as uncertain, with a reason.
+so each reached module keeps the exclusion sets of the paths that lead to it. An exclusion on
+an edge applies only beyond that edge's target, and a module's wildcard exclusion
+(`transitive = false`) only beyond its direct dependencies. An edge that cannot be decided never counts as reached: its target is listed as uncertain, with a reason.
 """
 from __future__ import annotations
 
@@ -11,7 +12,9 @@ from dataclasses import dataclass
 from checks.javaengine.ir import iter_types
 
 _SAME_GROUP = {"", "${project.groupId}", "${groupId}", "${pom.groupId}"}
-_SPRING_GROUPS = {"org.springframework.boot", "org.springframework.security"}
+_BOOT = "org.springframework.boot"
+_SPRING_SECURITY = "org.springframework.security"
+_SPRING_GROUPS = {_BOOT, _SPRING_SECURITY}
 _APPLICATION = {"SpringBootApplication", "QuarkusMain"}
 _OTHER_LANGUAGES = ("kotlin", "groovy", "scala")  # their entry points are not parsed
 _MAX_PATHS = 64  # distinct exclusion sets followed per module; beyond this it is uncertain
@@ -67,6 +70,52 @@ def excluded(exclusions, group, artifact) -> tuple[str, object]:
     return ("maybe", maybe) if maybe else ("no", None)
 
 
+def removes_security(e) -> bool:
+    """The exclusion can match the security starter or a Spring Security artifact."""
+    if e.artifact is None:
+        return e.group in (None, _BOOT, _SPRING_SECURITY)
+    if e.group == _SPRING_SECURITY:
+        return True
+    if e.artifact.startswith("spring-security-"):
+        return e.group is None
+    return e.group in (None, _BOOT) and (e.artifact == "spring-boot-starter-security"
+                                         or e.artifact.startswith("spring-boot-starter-oauth2-"))
+
+
+def _effect(model, e):
+    """What an exclusion can do on a path: which modules it matches and whether it removes
+    security. Exclusions with the same effect are interchangeable; None when it does nothing."""
+    cache = model.cache.setdefault("units_effect", {})
+    key = (e.group, e.artifact, e.certain)
+    if key not in cache:
+        coords = model.cache.get("units_coords")
+        if coords is None:
+            coords = model.cache["units_coords"] = list(dict.fromkeys(
+                (m.group_id, m.artifact_id) for m in model.modules))
+        hits = tuple(excluded((e,), g, a)[0] for g, a in coords)
+        removes = removes_security(e)
+        cache[key] = (hits, removes, e.certain) if removes or any(h != "no" for h in hits) else None
+    return cache[key]
+
+
+def _extend(model, ctx: dict, exclusions) -> dict:
+    """`ctx` (effect -> Exclusion) with the exclusions that add an effect to it."""
+    out = ctx
+    for e in exclusions:
+        effect = _effect(model, e)
+        if effect is not None and effect not in out:
+            if out is ctx:
+                out = dict(ctx)
+            out[effect] = e
+    return out
+
+
+def _wildcard(e) -> bool:
+    """Certainly everything (`transitive = false`): it cuts what lies beyond a direct
+    dependency, never the dependency itself."""
+    return e.group is None and e.artifact is None and e.certain
+
+
 def is_optional(mod, group: str, artifact: str) -> bool:
     return (group, artifact) in mod.optional_dependencies
 
@@ -109,20 +158,21 @@ def reach(model, start: str, root_edge: bool = True) -> Reach:
     states: dict[str, list] = {start: [(frozenset(), True)]}
     reasons: dict[str, str] = {}
     blocked: dict[str, object] = {}
-    todo = [(start, frozenset(), True, "")]
+    todo = [(start, {}, True, "")]
     while todo:
         cur, ctx, sure, why = todo.pop(0)
         mod = by_dir[cur]
-        out_ctx = ctx | frozenset(mod.global_exclusions)
+        out_ctx = _extend(model, ctx, mod.global_exclusions)
+        direct_ctx = _extend(model, ctx, [e for e in mod.global_exclusions if not _wildcard(e)])
         edges = edge_cache.get((cur, root_edge))
         if edges is None:
             edges = edge_cache[(cur, root_edge)] = list(_edges(model, mod, root_edge))
         for target, edge_sure, edge_why, keys, optional in edges:
             if optional and cur != start:
                 continue  # an optional dependency does not reach dependants
-            ectx = out_ctx | frozenset(e for k in keys for e in mod.edge_exclusions.get(k, []))
             other = by_dir[target]
-            hit, exclusion = excluded(ectx, other.group_id, other.artifact_id)
+            # the edge's own exclusions start beyond its target
+            hit, exclusion = excluded(direct_ctx.values(), other.group_id, other.artifact_id)
             if hit == "yes":
                 blocked.setdefault(target, exclusion)
                 continue
@@ -133,14 +183,16 @@ def reach(model, start: str, root_edge: bool = True) -> Reach:
             reason = why or edge_why
             if not now:
                 reasons.setdefault(target, reason)
+            ectx = _extend(model, out_ctx, [e for k in keys for e in mod.edge_exclusions.get(k, [])])
+            paths_key = frozenset(ectx.values())
             seen = states.setdefault(target, [])
-            if (ectx, now) in seen:
+            if any(now == s and ectx.keys() == {_effect(model, e) for e in c} for c, s in seen):
                 continue
             if len(seen) >= _MAX_PATHS:
                 reasons.setdefault(target, "too many dependency paths to follow")
                 blocked.setdefault(target, None)
                 continue
-            seen.append((ectx, now))
+            seen.append((paths_key, now))
             todo.append((target, ectx, now, "" if now else reason))
     paths: dict = {}
     uncertain: dict = {}
@@ -203,7 +255,10 @@ def deployable(model, module_dir: str) -> bool:
     mod = modules_by_dir(model).get(module_dir)
     if module_dir in cache or (mod and (mod.packaging == "war" or mod.packaging_uncertain)):
         return True
-    return any((model.root / module_dir / "src" / "main" / x).is_dir() for x in _OTHER_LANGUAGES)
+    other = model.cache.setdefault("units_other_language", {})
+    if module_dir not in other:
+        other[module_dir] = any((model.root / module_dir / "src" / "main" / x).is_dir() for x in _OTHER_LANGUAGES)
+    return other[module_dir]
 
 
 def _deployers(model, target: str) -> list[str]:

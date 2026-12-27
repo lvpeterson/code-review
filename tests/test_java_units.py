@@ -1,3 +1,5 @@
+import time
+
 import pytest
 from javaengine_util import write_tree, fresh_model
 from checks.javaengine import routes_spring, rules_auth, units
@@ -213,3 +215,113 @@ def test_unresolved_artifact_id_may_be_any_module(tmp_path):
     write_tree(tmp_path, files)
     auth, _ = auth_of(tmp_path)
     assert auth["state"] == "unknown" and "${which}" in auth["reason"]
+
+
+# -- an exclusion on an edge never removes the edge's own target ----------------
+
+
+def _wide(app_build, lib_build=None, extra=None):
+    files = _gradle(app_build, lib_build)
+    del files["app/src/main/java/x/C.java"]
+    files["lib/src/main/java/x/C.java"] = CTL
+    files["app/src/main/java/a/App.java"] = MAIN % "a"
+    files.update(extra or {})
+    return files
+
+
+def _wide_maven(app_extra):
+    files = _maven(app_extra)
+    del files["app/src/main/java/x/C.java"]
+    files["lib/src/main/java/x/C.java"] = CTL
+    files["app/src/main/java/a/App.java"] = MAIN % "a"
+    return files
+
+
+def _beyond_maven(app_extra):
+    """app -> lib -> starter-lib; only starter-lib declares the starter."""
+    files = _wide_maven(app_extra)
+    files["lib/pom.xml"] = _pom("lib", _dep("com.example", "starter-lib"))
+    files["starter-lib/pom.xml"] = _pom("starter-lib", _dep(_BOOT, "spring-boot-starter-security"))
+    return files
+
+
+def _beyond_gradle(app_build):
+    return _wide(app_build, "dependencies { implementation project(':starter-lib') }",
+                 {"settings.gradle": "include 'app', 'lib', 'starter-lib'",
+                  "starter-lib/build.gradle": f"dependencies {{ {STARTER} }}"})
+
+
+_LIB = "dependencies {{ implementation(project(':lib')) {{ {} }} }}"
+_PLAIN_LIB = "dependencies { implementation project(':lib') }"
+_NOT_TRANSITIVE = _LIB.format("transitive = false")
+
+EDGE_CASES = {
+    "edge-transitive-false": (_wide(_NOT_TRANSITIVE), "unprotected"),
+    "global-transitive-false": (_wide("configurations.all { transitive = false }\n" + _PLAIN_LIB), "unprotected"),
+    "maven-all": (_wide_maven(_exclusion("*", "*")), "unprotected"),
+    # the starter is org.springframework.boot's, so a com.example exclusion leaves it in the app
+    "maven-group-keeps-starter": (_wide_maven(_exclusion("com.example", "*")), "protected"),
+    "edge-group-keeps-starter": (_wide(_LIB.format("exclude group: 'com.example'")), "protected"),
+    "maven-group-cuts-beyond": (_beyond_maven(_exclusion("com.example", "*")), "unprotected"),
+    # a Gradle module's group is not known, so the module beyond may or may not be cut
+    "edge-group-beyond": (_beyond_gradle(_LIB.format("exclude group: 'com.example'")), "unknown"),
+    "transitive-false-cuts-beyond": (_beyond_gradle(_NOT_TRANSITIVE), "unprotected"),
+    "edge-names-its-target": (_wide(_LIB.format("exclude module: 'lib'")), "protected"),
+    "starter-edge-names-itself": (_wide(
+        _PLAIN_LIB, f"dependencies {{ implementation('{_BOOT}:spring-boot-starter-security:3.2.0') "
+                    f"{{ {_SEC_EXCL} }} }}"), "protected"),
+}
+
+
+@pytest.mark.parametrize("name", list(EDGE_CASES))
+def test_edge_exclusion_keeps_its_target(tmp_path, name):
+    files, expected = EDGE_CASES[name]
+    write_tree(tmp_path, files)
+    auth, fs = auth_of(tmp_path)
+    assert auth["state"] == expected, auth
+    assert units.units_for(fresh_model(tmp_path), "lib/src/main/java/x/C.java") == ["app"]
+    if expected == "unprotected":
+        assert [f for f in fs if f.check_id == "JAVA-AUTHZ-001"]
+
+
+@pytest.mark.parametrize("files", ["gradle", "maven"])
+def test_non_transitive_dependency_still_brings_its_own_classes(tmp_path, files):
+    if files == "gradle":
+        tree = _gradle(f"dependencies {{ {STARTER}\n implementation(project(':lib')) {{ transitive = false }} }}")
+    else:
+        tree = _maven()
+        tree["app/pom.xml"] = _pom("app", _dep(_BOOT, "spring-boot-starter-security")
+                                   + _dep("com.example", "lib", _exclusion("*", "*")))
+    tree["lib/src/main/java/s/Sec.java"] = chain("s", "permitAll")
+    write_tree(tmp_path, tree)
+    auth, _ = auth_of(tmp_path)
+    assert auth["state"] == "public" and "Sec.java" in auth["source"], auth
+
+
+def test_named_module_wide_exclusion_still_cuts_a_direct_module(tmp_path):
+    write_tree(tmp_path, _wide("configurations.all { exclude group: 'com.example', module: 'lib' }\n" + _PLAIN_LIB))
+    assert units.closure(fresh_model(tmp_path), "app").dirs == ["app"]
+
+
+def test_many_distinct_edge_exclusions_stay_fast(tmp_path):
+    n = 300
+    files = {"settings.gradle": "include " + ", ".join(f"'m{i}'" for i in range(n))}
+    edge = 0
+    for i in range(n):
+        lines = []
+        for k in range(i + 1, min(i + 4, n)):
+            edge += 1
+            if edge % 3 == 0:
+                lines.append(f"implementation(project(':m{k}')) {{ exclude group: 'org.unrelated{edge}' }}")
+            else:
+                lines.append(f"implementation project(':m{k}')")
+        if i == n - 1:
+            lines.append(STARTER)
+        files[f"m{i}/build.gradle"] = "dependencies {\n" + "\n".join(lines) + "\n}"
+        files[f"m{i}/src/main/java/x{i}/C.java"] = (
+            f'package x{i}; @RestController class C{i} {{ @PostMapping("/a{i}") public void a() {{}} }}')
+    write_tree(tmp_path, files)
+    started = time.monotonic()
+    m = fresh_model(tmp_path)
+    rules_auth.check(m, routes_spring.discover(m))
+    assert time.monotonic() - started < 20

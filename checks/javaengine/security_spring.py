@@ -130,18 +130,6 @@ _BOOT = "org.springframework.boot"
 _SPRING_SECURITY = "org.springframework.security"
 
 
-def _removes_security(e) -> bool:
-    """The exclusion can match the security starter or a Spring Security artifact."""
-    if e.artifact is None:
-        return e.group in (None, _BOOT, _SPRING_SECURITY)
-    if e.group == _SPRING_SECURITY:
-        return True
-    if e.artifact.startswith("spring-security-"):
-        return e.group is None
-    return e.group in (None, _BOOT) and (e.artifact == "spring-boot-starter-security"
-                                         or e.artifact.startswith("spring-boot-starter-oauth2-"))
-
-
 def _starter_reach(model, reached, unit: str) -> tuple[str, str]:
     """('present' | 'maybe' | 'dropped' | 'none', reason) for the security starter in a unit."""
     by_dir = units.modules_by_dir(model)
@@ -155,10 +143,12 @@ def _starter_reach(model, reached, unit: str) -> tuple[str, str]:
             if d != unit and units.is_optional(mod, group, artifact):
                 state = "dropped" if state == "none" else state
                 continue
-            own = [*mod.global_exclusions, *mod.edge_exclusions.get(f"{group}:{artifact}", [])]
+            # an exclusion naming the dependency itself does nothing on its own edge
+            own = [*mod.global_exclusions, *(e for e in mod.edge_exclusions.get(f"{group}:{artifact}", [])
+                                             if e.artifact != artifact)]
             results, lines = [], []
             for path in paths:
-                hits = [e for e in [*path, *own] if _removes_security(e)]
+                hits = [e for e in [*path, *own] if units.removes_security(e)]
                 results.append("no" if not hits else "yes" if any(e.certain for e in hits) else "maybe")
                 lines += [e.line for e in hits]
             if all(r == "yes" for r in results):
