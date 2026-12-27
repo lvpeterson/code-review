@@ -79,8 +79,12 @@ class _Leaf:
         self.review = False  # stands for what an unproven object may hold: never sure
         self.net: frozenset = NO_TAINT  # the net's label, when the leaf only stands for it
         self.fixed = False  # read from another object's field: a later name keeps these labels
+        self.loose: frozenset = NO_TAINT  # read from an escaped object
 
     def labels(self, kind: str) -> frozenset:
+        return self.value_labels(kind) | effective_labels(self.loose, kind)
+
+    def value_labels(self, kind: str) -> frozenset:
         own = NO_TAINT
         if self.node is not None:
             own = effective_labels(self.ctx.taint(self.node), kind)
@@ -96,7 +100,8 @@ class _Leaf:
         return self.use if self.use is not None else (self.node, self.ctx)
 
     def sig(self) -> tuple:
-        return (id(self.node), id(self.use[0]) if self.use else 0, id(self.ctx), tuple(p.sig() for p in self.parts))
+        return (id(self.node), id(self.use[0]) if self.use else 0, id(self.ctx), tuple(p.sig() for p in self.parts),
+                bool(self.loose))
 
 
 def _flat(leaf: _Leaf) -> tuple:
@@ -105,9 +110,13 @@ def _flat(leaf: _Leaf) -> tuple:
     out: dict = {}
     for p in leaf.parts + (leaf,):
         own = p.ctx.taint(p.node) if p.node is not None else NO_TAINT
-        if own:
-            key = (own, None if p.use is None else p.use[1].taint(p.use[0]))
-            out.setdefault(key, p if not p.parts else _Leaf(p.node, p.ctx, p.use))
+        if own or p.loose:
+            key = (own, None if p.use is None else p.use[1].taint(p.use[0]), p.loose)
+            flat = p
+            if p.parts:
+                flat = _Leaf(p.node, p.ctx, p.use)
+                flat.loose = p.loose
+            out.setdefault(key, flat)
     return tuple(out.values())
 
 
@@ -481,6 +490,8 @@ class _Walker(Objects):
     # -- statements -------------------------------------------------------
 
     def stmt(self, frame: _Frame, st, states: list) -> list:
+        for s in states:
+            self.expose(frame, st, s)
         if isinstance(st, ast.Return):
             for s in states:
                 if st.value is None:
@@ -562,15 +573,25 @@ class _Walker(Objects):
                         ref = None
                         if entered is not None:  # `with A(v) as a`: the instance itself
                             s.heap, ref = entered[0].heap, entered[1]
+                        else:
+                            self.effects(frame, item.context_expr, s)
                         self.store(frame, s, item.optional_vars, ref, item.context_expr)
             return self.body(frame, st.body, states)
         if isinstance(st, ast.Try) or type(st).__name__ == "TryStar":
             mark = len(frame.returns)
             seen = [s.fork() for s in states]
             live = states
+            goes_on = any(not isinstance(h.body[-1], (ast.Return, ast.Raise)) for h in st.handlers) \
+                or any(isinstance(n, ast.Return) for f in st.finalbody for n in ast.walk(f))
+            self.cut_short += goes_on
+            if goes_on and frame.method:  # this method's own writes may be left half done
+                me, info, _ = frame.method
+                for s in states:
+                    self.voided.update({(s.env.get(me), id(frame.fn)), (-id(info.sym.node), id(frame.fn))})
             for inner in st.body:
                 live = self.limit(frame, self.stmt(frame, inner, live)) if live else []
                 seen = self.limit(frame, seen + [s.fork() for s in live])
+            self.cut_short -= goes_on
             out = self.body(frame, st.orelse, live)
             for h in st.handlers:
                 out += self.body(frame, h.body, [s.fork() for s in seen])
@@ -585,6 +606,9 @@ class _Walker(Objects):
                 self.effects(frame, st.subject, s)
             out = [s.fork() for s in states]
             for case in st.cases:
+                if case.guard is not None:
+                    for s in states:
+                        self.effects(frame, case.guard, s)
                 out += self.body(frame, case.body, [s.fork() for s in states])
             return out
         return states
@@ -639,6 +663,7 @@ class _Walker(Objects):
         old = _flat(obj) if isinstance(obj, _Leaf) else ()
         leaf = _Leaf(st.value, frame.ctx, parts=old)
         leaf.built = True
+        leaf.loose = self.mentions(frame, state, st.value)
         self.store(frame, state, st.target, self.new(state, leaf), st.value)
         return state
 
@@ -781,6 +806,7 @@ class _Walker(Objects):
             return ref
         new = _Leaf(obj.node, obj.ctx, (expr, frame.ctx), obj.parts)
         new.unfollowed, new.built, new.review, new.fixed = obj.unfollowed, obj.built, obj.review, obj.fixed
+        new.loose = obj.loose
         return self.new(state, new)
 
     def builds_instance(self, frame: _Frame, call: ast.Call) -> bool:
@@ -870,6 +896,7 @@ class _Walker(Objects):
             return out
         if isinstance(expr, ast.Subscript):
             out = []
+            self.effects(frame, expr.slice, state)
             for s, box in self.eval(frame, expr.value, state):
                 obj = s.heap.get(box)
                 key = self.constant(frame, s, expr.slice)
@@ -880,20 +907,22 @@ class _Walker(Objects):
                 else:
                     picked = (key is None or isinstance(obj, _Seq)) and self.holds_dicts(s, box)
                     out.append((s, self.leaf(s, frame, expr, picked)))
-            return out
+            return [(s, self.loosen(frame, s, expr, r, self.mentions(frame, s, expr))) for s, r in out]
         if isinstance(expr, ast.Call):
             return self.call(frame, expr, state)
         if isinstance(expr, ast.Attribute):
             got = self.receiver(frame, state, expr.value)
             if got is not None:
                 return self.read(frame, expr, *got)
+            self.effects(frame, expr.value, state)
             sym = self.resolve(frame, ast.Call(func=expr, args=[], keywords=[]))
             prop = sym is not None and sym.kind == "method" and any(
                 _dotted(d) == "property" for d in sym.node.decorator_list)
             return [(state, self.leaf(state, frame, expr, prop))]  # a property is a call that is not followed
         self.effects(frame, expr, state)
         ref = self.overridden_results(frame, expr, state)
-        return [(state, self.leaf(state, frame, expr) if ref is None else ref)]
+        ref = self.leaf(state, frame, expr) if ref is None else ref
+        return [(state, self.loosen(frame, state, expr, ref, self.mentions(frame, state, expr)))]
 
     # -- calls ------------------------------------------------------------
 
@@ -937,6 +966,7 @@ class _Walker(Objects):
             done = self.method(frame, call, state)
             if done is not None:
                 return done
+            self.effects(frame, func.value, state)  # `fill(o, event).endswith('/')`
         if name in ("copy", "deepcopy") and len(call.args) == 1:
             out = self.eval(frame, call.args[0], state)
             return [(s, self.new(s, s.heap[r].copy()) if isinstance(s.heap.get(r), _Dict) else r) for s, r in out]
@@ -964,7 +994,7 @@ class _Walker(Objects):
             taint = self.held_taint(state)
             if taint:
                 plain = self.review_leaf(state, frame, call, taint)
-        return [(state, plain)]
+        return [(state, self.loosen(frame, state, call, plain, self.mentions(frame, state, call)))]
 
     def local_names(self, frame: _Frame) -> frozenset:
         """The names the function binds itself: parameters and stores."""
@@ -1198,6 +1228,7 @@ class _Walker(Objects):
         out: set = set()
         for leaf in self.leaves(state, ref, True):
             out |= leaf.ctx.taint(leaf.node) if leaf.use is None else leaf.use[1].taint(leaf.use[0])
+            out |= leaf.loose
             for p in leaf.parts:
                 out |= p.ctx.taint(p.node)
         return frozenset(out)
@@ -1482,8 +1513,8 @@ def response_findings(project: PyProject, handlers: list) -> list:
             for entry in entries_for_lambda(project, handler.module, handler):
                 walker.calls = 0
                 walker.ran, walker.in_loop, walker.voided = set(walker.module_ran), set(), set()
-                walker.made, walker.looping = dict(walker.module_made), 0
-                walker.running = set()
+                walker.made, walker.looping, walker.cut_short = dict(walker.module_made), 0, 0
+                walker.running, walker.loose = set(), set()
                 walker.entry_params = frozenset(a.arg for a in ast.walk(handler.node.args) if isinstance(a, ast.arg))
                 ctx = walker.context(handler, entry.seeds, entry_self_taint(project, entry, handler) or self_taint,
                                      entry.request_params)

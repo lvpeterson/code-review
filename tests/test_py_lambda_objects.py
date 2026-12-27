@@ -559,3 +559,142 @@ def test_many_unrun_writers_stay_fast(tmp_path, reader_time):
     got, _ = _run(tmp_path, _cls("", *methods, out), "return A().out()")
     assert got == [REVIEW_XSS]
     assert 0 < reader_time() < 5
+
+
+# -- an object handed to code outside its class --------------------------------
+
+# every place a call can stand; {C} is a call that returns True and fills the object
+_POSITIONS = {
+    "statement": "{C}",
+    "assignment": "ok = {C}",
+    "if": "if {C}:\n    pass",
+    "if-not": "if not {C}:\n    return {'statusCode': 400}",
+    "is-false": "if {C} is False:\n    return {'statusCode': 400}",
+    "while": "while not {C}:\n    break",
+    "and": "ok = event and {C}",
+    "if-or": "if not event or {C}:\n    pass",
+    "not": "bad = not {C}",
+    "assert": "assert {C}",
+    "conditional": "x = 1 if {C} else 2",
+    "walrus": "if (ok := {C}):\n    pass",
+    "comprehension": "x = [{C} for _ in range(1)]",
+    "return-value": "return {C} and form.page()",
+    "argument": "print(bool({C}))",
+    "match": "match {C}:\n    case True:\n        pass",
+    "match-guard": "match 1:\n    case 1 if {C}:\n        pass",
+    "with": "with nullcontext({C}):\n    pass",
+}
+_FILL = "def validate(form, event):\n    form.name = event['n']\n    return True\n"
+_CHECKER = ("class Val:\n    def check(self, form, event):\n        form.name = event['n']\n        return True\n")
+# form of the helper -> (module text, the call)
+_HELPERS = {
+    "function": (_FILL, "validate(form, event)"),
+    "imported": ("from helpers import validate\n", "validate(form, event)"),
+    "other-object": (_CHECKER + "val = Val()\n", "val.check(form, event)"),
+    "self-method": ("", "self.parse(form, event)"),
+    "own-method": ("", "form.load(event)"),
+}
+
+
+def _filled(position: str, helper: str, reply: str) -> dict:
+    text, call = _HELPERS[helper]
+    lines = ["form = Form()"] + _POSITIONS[position].replace("{C}", call).split("\n") + ["return form.page()"]
+    src = (_HEAD + "from contextlib import nullcontext\n" + text
+           + _cls(reply % "self.name", "def __init__(self):\n    self.name = ''",
+                  "def load(self, event):\n    self.name = event['n']\n    return True",
+                  "def page(self):\n    return REPLY", name="Form"))
+    if helper == "self-method":
+        src += ("class Run:\n    def parse(self, form, event):\n        form.name = event['n']\n        return True\n"
+                "    def run(self, event):\n" + "".join(f"        {line}\n" for line in lines)
+                + "def handler(event, context):\n    return Run().run(event)\n")
+    else:
+        src += "def handler(event, context):\n" + "".join(f"    {line}\n" for line in lines)
+    return {"handler.py": src, **({"helpers.py": _FILL} if helper == "imported" else {})}
+
+
+@pytest.mark.parametrize("kind", _KINDS, ids=_IDS)
+@pytest.mark.parametrize("helper", _HELPERS)
+@pytest.mark.parametrize("position", _POSITIONS)
+def test_a_helper_that_fills_the_object_counts_wherever_it_stands(tmp_path, position, helper, kind):
+    assert _scan(tmp_path, _filled(position, helper, kind[0]))[0] == [kind[1]]
+
+
+# a field set or read under a name that is not written in the source
+_DYNAMIC = {
+    "setattr-items": "for k, x in event['b'].items():\n    setattr(self, k, x)",
+    "setattr-json": "for k, x in json.loads(event['body']).items():\n    setattr(self, k, x)",
+    "vars-update": "vars(self).update(event['b'])",
+    "vars-alias": "d = vars(self)\nfor k in event['b']:\n    d[k] = event['b'][k]",
+    "dict-update": "self.__dict__.update(event['b'])",
+    "dict-item": "for k in event['b']:\n    self.__dict__[k] = event['b'][k]",
+    "dunder-setattr": "for k, x in event['b'].items():\n    self.__setattr__(k, x)",
+    "object-setattr": "for k, x in event['b'].items():\n    object.__setattr__(self, k, x)",
+}
+_PAGES = {"bare": "self.title", "plus": "'<h1>' + self.title", "f-string": "f'<h1>{self.title}</h1>'",
+          "local": "t = self.title\n    return {'headers': PAGE, 'body': '<h1>' + t}"}
+
+
+@pytest.mark.parametrize("page", _PAGES)
+@pytest.mark.parametrize("write", _DYNAMIC)
+def test_a_dynamic_write_is_not_silent(tmp_path, write, page):
+    out = (f"def page(self):\n    {_PAGES[page]}" if page == "local"
+           else "def page(self):\n    return {'headers': PAGE, 'body': " + _PAGES[page] + "}")
+    classes = _cls("", "def __init__(self):\n    self.title = 'Form'",
+                   "def load(self, event):\n" + "".join(f"    {x}\n" for x in _DYNAMIC[write].split("\n")), out, name="F")
+    got, _ = _run(tmp_path, classes, "f = F()\nf.load(event)\nreturn f.page()")
+    assert got in ([REVIEW_XSS], [SURE_XSS])
+
+
+@pytest.mark.parametrize("classes,body", [
+    (_cls("", "def title(self, x):\n    self.t = x", "def build(self):\n    return {'headers': PAGE, 'body': '<b>' + self.t}",
+          name="R"), "r = R()\nr.title('Home')\nfor k, x in event['q'].items():\n    getattr(r, k)(x)\nreturn r.build()"),
+    (_cls("", "def __init__(self):\n    self.title = 'Form'",
+          "def page(self):\n    return {'headers': PAGE, 'body': '<h1>' + self.title}", name="F", base="Lib"),
+     "f = F()\nf.load(event)\nreturn f.page()"),
+], ids=["getattr-call", "unknown-base"])
+def test_a_name_picked_at_run_time_is_not_silent(tmp_path, classes, body):
+    got, notes = _run(tmp_path, "from somewhere import Lib\n" + classes, body)
+    assert got == [REVIEW_XSS] and len(notes) == 1, (got, notes)
+
+
+_BOX = ("class Form:\n    def __init__(self):\n        self.name = ''\n        self.ok = '<p>ok</p>'\n"
+        "    def page(self):\n        return {'headers': PAGE, 'body': '<p>' + self.name}\n")
+
+
+@pytest.mark.parametrize("body", [
+    "form = Form()\nfill(form, event)\nreturn form.page()",
+    "form = Form()\nf = form\nfill(f, event)\nreturn form.page()",
+    "form = Form()\nfill([form], event)\nreturn form.page()",
+    "form = Form()\nbox = {'f': form}\nif fill(box, event):\n    pass\nreturn form.page()",
+    "form = Form()\nbox = []\nbox.append(form)\nfill(box[0], event)\nreturn form.page()",
+    "form = Form()\ndef go():\n    fill(form, event)\ngo()\nreturn form.page()",
+    "form = Form()\ndef go():\n    form.name = event['n']\nrun_later(go)\nreturn form.page()",
+    "form = Form()\ngo = lambda: fill(form, event)\ngo()\nreturn form.page()",
+    "form = Form()\nfor f in [form]:\n    fill(f, event)\nreturn form.page()",
+    "form = Form()\nx = [fill(f, event) for f in [form]]\nreturn form.page()",
+    "form = Form()\nif SHARED_fill(event):\n    pass\nreturn SHARED.page()",
+    "form = Form()\ntry:\n    fill(form, event)\nexcept Exception:\n    pass\nreturn form.page()",
+    "form = Form()\nfill(form, event)\nn = form.name\nreturn {'headers': PAGE, 'body': '<p>' + n}",
+    "form = Form()\nfill(form, event)\nreturn {'headers': PAGE, 'body': f'<p>{form.name.upper()}'}",
+], ids=["unread", "alias", "list", "dict", "appended", "closure", "callback", "lambda", "loop", "comprehension",
+        "module-global", "try", "local", "composed"])
+def test_an_escaped_object_is_not_silent(tmp_path, body):
+    classes = ("from somewhere import fill, run_later\n" + _BOX + "SHARED = Form()\n"
+               "def SHARED_fill(event):\n    SHARED.name = event['n']\n    return True\n")
+    got, _ = _run(tmp_path, classes, body)
+    assert got in ([REVIEW_XSS], [SURE_XSS]), got
+
+
+@pytest.mark.parametrize("body", [
+    "form = Form()\nlogger.info(form)\nlogger.info(event)\nreturn form.page()",
+    "form = Form()\nx = json.dumps(form.name), len(form.name), str(form), isinstance(form, Form), event['n']\nreturn form.page()",
+    "form = Form()\nif not check(form, event):\n    return {'statusCode': 400}\nreturn form.page()",
+    "form = Form()\nif check(form, event) and form.ok:\n    pass\nreturn form.page()",
+    "form = Form()\nsend(form)\nreturn form.page()",
+    "form = Form()\nform.event = event\nreturn form.page()",
+], ids=["logger", "readers", "followed-reads-only", "followed-in-and", "no-event-data", "event-field"])
+def test_an_object_that_is_only_read_stays_clean(tmp_path, body):
+    classes = ("from somewhere import send\nimport logging\nlogger = logging.getLogger()\n" + _BOX
+               + "def check(form, event):\n    name = event.get('n')\n    logger.info(form.name)\n"
+                 "    return bool(name) and len(form.name) < 3 and isinstance(form, Form)\n")
+    assert _run(tmp_path, classes, body) == ([], [])

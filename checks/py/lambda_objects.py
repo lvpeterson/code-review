@@ -10,7 +10,8 @@ Where the state cannot be proven -- an unknown base, `setattr` or `__dict__`, an
 call that was not followed, an instance handed to unread code -- the values that went into the
 object are kept in its bag, and a read that would otherwise be clean is REVIEW.
 
-Under all of that is the net in `lambda_net`, which does not depend on the paths followed.
+Under all of that are the net in `lambda_net` and the escape rule in `lambda_escape`, which do not
+depend on the paths followed.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import ast
 from typing import NamedTuple, Optional
 
 from checks.py.callgraph import _dotted, class_bases
+from checks.py.lambda_escape import LOOSE, Escape
 from checks.py.lambda_net import Net, field_writes
 from checks.py.project import Symbol
 from checks.py.taint import NO_TAINT
@@ -190,7 +192,7 @@ def class_info(project, sym: Symbol) -> Optional[_Class]:
     return out
 
 
-class Objects(Net):
+class Objects(Net, Escape):
     """The object half of the reply reader (mixed into its `_Walker`)."""
 
     def init_objects(self) -> None:
@@ -200,6 +202,8 @@ class Objects(Net):
         self.reads: dict = {}        # id(function) -> the attribute names it reads on `self`
         self.whole: dict = {}        # function -> it uses `self` as a value
         self.loads: dict = {}        # id(function) -> the attribute names it loads from `self`
+        self.sources: dict = {}      # function -> what each of its names may hold
+        self.loose: set = set()      # instances that escaped, for the handler being read
         self.init_net()
 
     def one(self, pairs: list) -> tuple:
@@ -505,6 +509,16 @@ class Objects(Net):
 
     def read(self, frame, expr, state, ref: int) -> list:
         """[(state, ref)] for `<instance>.<attr>`."""
+        out = []
+        for s, value in self.read_field(frame, expr, state, ref):
+            loose = LOOSE if ref in self.loose else frozenset()
+            if not loose and not frame.ctx.taint(expr) and not (frame.method and _root_name(expr) == frame.method[0]) \
+                    and not hasattr(s.heap.get(value), "extra"):  # a dict's shape is followed
+                loose = self.stored(s, value)
+            out.append((s, self.loosen(frame, s, expr, value, loose)))
+        return out
+
+    def read_field(self, frame, expr, state, ref: int) -> list:
         if not isinstance(state.heap[ref], _Obj):
             out: list = []
             for one in self.instances(state, ref):
@@ -620,21 +634,21 @@ class Objects(Net):
     # -- calls inside expressions the reader does not evaluate ---------------
 
     def effects(self, frame, expr, state) -> None:
-        """Run the methods called inside `expr` that change an object (`if not a.load(event)`)."""
+        """Run the calls inside `expr` that may change an object (`if not check(form, event)`), as
+        if each stood as a statement of its own."""
         stack = [expr]
         while stack:
             e = stack.pop()
             if isinstance(e, _DEFERRED):
+                if not isinstance(e, (ast.Lambda, *_FUNCS)):  # a comprehension runs where it stands
+                    for call in (n for n in ast.walk(e) if isinstance(n, ast.Call)):
+                        if self.involves(frame, call, state):
+                            self.run(frame, call, state)
                 self.unseen_writes(frame, e, state)
                 continue
-            if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
-                owner = self.held_object(frame, state, e.func.value)
-                if owner is not None and any(e.func.attr in state.heap[r].info.writers
-                                             for r in self.instances(state, owner)):
-                    out = self.dispatch(frame, e, state.fork(), owner)
-                    if out:
-                        joined = self.one(out)[0]
-                        state.heap, state.imprecise = joined.heap, joined.imprecise
+            if isinstance(e, ast.Call):
+                if self.involves(frame, e, state):
+                    self.run(frame, e, state)
                     continue
             if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
                 stack += [e.func.value, *e.args, *(k.value for k in e.keywords)]
@@ -642,6 +656,24 @@ class Objects(Net):
             if isinstance(e, ast.Attribute):
                 self.mark_value(frame, e, state)
             stack += list(ast.iter_child_nodes(e))
+
+    def involves(self, frame, call, state) -> bool:
+        """`call` is a method of an object, or is given one."""
+        if isinstance(call.func, ast.Attribute):
+            on = call.func.value
+            if self.held_object(frame, state, on) is not None \
+                    or isinstance(on, ast.Call) and self.receiver(frame, state.fork(), on) is not None:  # a chain
+                return True
+        if self.class_of(frame, call) is None and self.target(frame, call) is None:
+            return False  # nothing to run: the calls inside it are looked at instead
+        return any(self.held_object(frame, state, a) is not None for a in call.args) \
+            or bool(self.passed(frame, call, state)[0])
+
+    def run(self, frame, call, state) -> None:
+        out = self.eval(frame, call, state.fork())
+        if out:
+            joined = self.one(out)[0]
+            state.env, state.heap, state.imprecise = joined.env, joined.heap, joined.imprecise
 
     def unseen_writes(self, frame, expr, state) -> None:
         """A comprehension or lambda: a method it names may run at any time, and what a writer it

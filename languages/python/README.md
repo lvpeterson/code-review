@@ -377,11 +377,25 @@ copied from another field in a loop is never proven. So a method that the
 handler does not call, such as an unused setter of a response helper, also gives
 REVIEW when a reply reads what it writes.
 
-Where the state cannot be proven (an unknown base class or class decorator,
-`setattr`, `__dict__`, a method that is not in the project, recursion, the depth
-or call cap), and where a method is picked at run time (a dict or list of
-methods, a bound method in a variable, `getattr`), event data held by the object
-makes the reply REVIEW; a case the taint engine already proves stays sure.
+Where the state cannot be proven (an unknown base class or class decorator, a
+method that is not in the project, recursion, the depth or call cap), and where
+a method is picked at run time (a dict or list of methods, a bound method in a
+variable), event data held by the object makes the reply REVIEW; a case the
+taint engine already proves stays sure.
+
+**Escape.** An object escapes when it is given to code that is not proven to only
+read it (a function, or a method of another class: as receiver, argument, inside
+a container, through an alias or closure; a method of its own held as a value),
+when it is written through a name the reader does not follow (a loop variable,
+an element, `obj[key] = v`), or when a field is set or read under a name that is
+not written in the source (`setattr`, `vars()`, `__dict__`, `getattr` with a
+computed name). If event data can reach that code, everything built from the
+object is REVIEW low and counted in the scan note, also after a later constant
+write and also when that code would have HTML-escaped the value: the rule prefers noise to a
+missed reply. A helper that the reader follows is run wherever the call stands
+(a condition, `assert`, `match`, `with`, a comprehension, an argument), so what
+it writes is reported as it would be on a line of its own. A method that a
+`try` may cut short, with the reply still built afterwards, is not proven either.
 
 **Missed replies.** These give no finding, and no note unless one is named.
 **Check such handlers by hand for XSS and open redirects.**
@@ -391,7 +405,10 @@ makes the reply REVIEW; a case the taint engine already proves stays sure.
 - A reply built by a dict comprehension, or round-tripped through
   `json.loads(json.dumps(..))`.
 - A handler bound as `handler = A().handle`, which is not seen as a handler.
-- Event data stored on the class itself (`A.cache = v`, `cls.cache = v`).
+- Event data stored on the class by its name (`A.cache = v`) and read in a
+  method of a subclass.
+- An object reached through `globals()` or `locals()`, and event data that a
+  handler puts in a module global for a helper to read.
 - A value carried on a raised exception and read where it is caught.
 - A string built outside the class from a method of an instance that a factory
   returned (`a = make(); a.set(v); '<p>' + a.get()`).

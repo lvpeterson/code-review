@@ -12,6 +12,8 @@ from __future__ import annotations
 import ast
 from typing import Optional
 
+from checks.py.callgraph import _dotted
+from checks.py.lambda_escape import LOOSE
 from checks.py.taint import NO_TAINT, Label, analyze_function, effective_labels, mark_sanitized
 
 _KINDS = ("html", "redirect")
@@ -41,7 +43,7 @@ def field_writes(fn) -> dict:
     def write(name: Optional[str], values: list, looped: bool) -> None:
         if name and values:
             have = out.get(name, ((), False, False))
-            copies = any(own(e) for v in values for e in ast.walk(v))
+            copies = any(own(e) or isinstance(e, ast.Name) and e.id in alias for v in values for e in ast.walk(v))
             out[name] = (have[0] + tuple(values), have[1] or copies, have[2] or looped)
 
     def store(target, value, looped: bool, augmented: bool = False) -> None:
@@ -110,6 +112,12 @@ def may_hold(project, info) -> dict:
     return done
 
 
+def _swallows(project, info, decorator) -> bool:
+    """A project decorator with a `try` in it: the method may stop half way."""
+    sym = project.resolve(info.sym.module, _dotted(decorator.func if isinstance(decorator, ast.Call) else decorator))
+    return sym is not None and any(isinstance(n, ast.Try) for n in ast.walk(sym.node))
+
+
 class Net:
     """The net half of the reply reader (mixed into its `_Walker` through `Objects`). A run is kept
     under its instance and under its class (negative), for a class attribute every instance shares."""
@@ -123,6 +131,7 @@ class Net:
         self.made: dict = {}          # instance -> its class, for the handler being read
         self.module_made: dict = {}   # those a module value holds
         self.looping = 0
+        self.cut_short = 0        # inside a `try` whose failure does not leave the function
 
     def mark_named(self, name: str) -> None:
         """A method call on an unresolved receiver: a writer of that name may have run on any
@@ -135,6 +144,8 @@ class Net:
     def ran_method(self, ref: int, info, fn) -> None:
         for key in ((ref, id(fn)), (-id(info.sym.node), id(fn))):
             self.ran.add(key)
+            if self.cut_short or any(_swallows(self.project, info, d) for d in fn.decorator_list):
+                self.voided.add(key)
             if self.looping:
                 self.in_loop.add(key)
 
@@ -165,7 +176,7 @@ class Net:
     def proven(self, label) -> bool:
         """A `net:` label whose field's writers were all run, so the reader's own value stands. A
         field copied from a field in a loop is not proven: the loop is only run twice."""
-        if label.kind != "unknown" or not label.origin.startswith("net:"):
+        if label.kind != "unknown" or not label.origin.startswith("net:") or label in LOOSE:
             return False
         _, ref, name = label.origin.split(":", 2)
         for sym, _, copies, looped in self.net_info[int(ref)].written.get(name, ()):

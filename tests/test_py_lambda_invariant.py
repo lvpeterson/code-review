@@ -29,6 +29,9 @@ _PROVEN_FALSE = {
     "own-probes:headers-field-ct-json": "the content type is JSON on the only path",
     "own-probes:ctor-dict-arg": "the content type is JSON on the only path",
     "own-probes:status-field-201": "the status is a proven 201, not a redirect",
+    "r2-v4:S03_escape_page": "every write of the field read is escaped",
+    "r2-v4:S08_int_page": "the field is a number",
+    "r2-v4:S13_shared_json_unused_setter": "json.dumps under a JSON content type",
 }
 
 
