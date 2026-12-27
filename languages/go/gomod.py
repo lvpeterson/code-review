@@ -7,9 +7,13 @@ vendor, node_modules or a dot directory is not a module of the scan.
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+
+from core.fsutil import names_other_root
+from core.links import drive_is_network
 
 from .files import _walk, iter_go_mods
 
@@ -253,6 +257,32 @@ def _capped(notes: list[str]) -> list[str]:
                   for f, c in seen.items() if c > _MAX_LINE_NOTES]
 
 
+_ESCAPE = re.compile(r'"(?:[^"\\]|\\[\\"])*\\[^\\"]')
+_HOST = re.compile(r"[\\/]{2}|[\\/]\?\?")
+
+
+def network_paths(root: Path) -> list[str]:
+    """`file:line` of each go.mod / go.work line that may name a network host. The Go toolchain opens the folders in
+    `use` and `replace` itself, so it must not be started on such a project. Every line of every such file counts,
+    whatever its verb, and so does a quoted text with character escapes, which could spell a slash."""
+    out: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in ("go.mod", "go.work"):
+            if name not in filenames:
+                continue
+            path = Path(dirpath) / name
+            for no, raw in enumerate((_read(path, name, []) or "").split("\n"), 1):
+                try:
+                    toks, _comment = _tokens(raw)
+                except _BadLine:
+                    continue    # Go refuses the whole file
+                if _ESCAPE.search(raw) or any(
+                        _HOST.search(t) or any(map(drive_is_network, re.findall(r"([A-Za-z]):", t))) for t in toks):
+                    out.append(f"{path.relative_to(root).as_posix()}:{no}")
+    return out
+
+
 def read_modules(root: Path) -> tuple[list[GoModule], list[str]]:
     root = Path(root).resolve()
     notes: list[str] = []
@@ -311,6 +341,9 @@ def read_modules(root: Path) -> tuple[list[GoModule], list[str]]:
                 wsum = {}
                 _parse_sum(wst, wsrel, notes, wsum)
         for no, u in uses:
+            if names_other_root(u):     # judged as text: on Windows resolve() alone would contact a host
+                notes.append(f"{wrel}:{no}: use {u} is an absolute or network path; not followed")
+                continue
             try:
                 target = (wdir / u).resolve()
             except (OSError, RuntimeError, ValueError):

@@ -52,7 +52,7 @@ def _drive_device(letter: str) -> str:
     return buf.value
 
 
-def _drive_is_network(letter: str) -> bool:
+def drive_is_network(letter: str) -> bool:
     for _ in range(26):
         device = _drive_device(letter)
         if device.startswith("\\??\\") and device[5:6] == ":":  # `subst`: a name for a folder on another drive
@@ -76,7 +76,7 @@ def _is_network(text: str) -> bool:
             return not text.lower().startswith("volume{")
     elif text.startswith("\\\\" if not _WINDOWS else "\\"):
         return True
-    return text[1:2] == ":" and _drive_is_network(text[0])
+    return text[1:2] == ":" and drive_is_network(text[0])
 
 
 def _split(path: str) -> tuple[str, list[str]]:

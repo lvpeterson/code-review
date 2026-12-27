@@ -16,6 +16,7 @@ import posixpath
 import re
 from dataclasses import dataclass, replace
 
+from core.fsutil import names_other_root
 from core.models import Finding
 from languages.go import flow_tables, watch
 from languages.go.auth import effective_chain, resolve
@@ -164,7 +165,7 @@ def _mount_state(model: GoModel, c: CallFact) -> str:
     dirs_seen = False
     here = posixpath.dirname(c.file)
     for s in strings:
-        if not s or s.startswith("/") or "://" in s:
+        if not s or names_other_root(s) or "://" in s:
             continue
         for base in dict.fromkeys((here, _module(model, c.file), "")):
             d = model.root / base / s.removeprefix("./")
