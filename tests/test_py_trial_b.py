@@ -2,7 +2,9 @@
 and what makes a project Django."""
 import pytest
 
-from pytaint import run
+from pyfix import make_tree
+from pytaint import run, run_results
+from languages.python.detector import detect_frameworks
 from checks.py.parse import _classify, parse_text, unparsed_note
 
 # -- Part 0: owner OR admin as separate statements -------------------------------------
@@ -323,3 +325,65 @@ def test_unread_code_that_is_no_check_keeps_the_load_certain(tmp_path, imports, 
 def test_verifier_in_an_unread_file_does_not_protect(tmp_path, app):
     main = app + "app = FastAPI()\n@app.get('/x')\ndef x(u=Depends(dep)):\n    return u\n" + _PLAIN
     assert _auth001(tmp_path, _fa(main), "fastapi") == _UNREAD
+
+
+# -- T2: what makes a project Django ---------------------------------------------------
+
+_CLI = "from app import app\nif __name__ == '__main__':\n    app.cli()\n"
+_FLASK = {"requirements.txt": "flask\n", "manage.py": _CLI,
+          "app/__init__.py": "from flask import Flask\napp = Flask(__name__)\napp.config.from_object('settings')\n",
+          "settings/__init__.py": "DEBUG = True\nSECRET_KEY = 'not-a-real-secret-0123456789'\n"}
+
+
+def test_flask_with_a_cli_manage_py_is_not_django(tmp_path):
+    make_tree(tmp_path, _FLASK)
+    assert detect_frameworks(tmp_path) == ["flask"]
+
+
+@pytest.mark.parametrize("extra", [
+    {"manage.py": "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 's')\n"},
+    {"manage.py": "# Django entry point\nfrom boot import main\n"},
+    {"site/models.py": "from django.db import models\n"},
+    {"site/views.py": "def f():\n    import django\n"},
+    {"site/api.py": "from rest_framework.views import APIView\n"},
+    {"site/x.py": "import os, django.conf\n"},
+    {"site/bom.py": "\ufeffimport django\n"},
+    {"site/one.py": "try: import django\nexcept ImportError: pass\n"},
+], ids=["settings_module", "mentions", "from_django", "indented", "rest_framework", "import_list", "bom", "one_line"])
+def test_manage_py_with_django_evidence_is_django(tmp_path, extra):
+    make_tree(tmp_path, {**_FLASK, **extra})
+    assert detect_frameworks(tmp_path) == ["django", "flask"]
+
+
+@pytest.mark.parametrize("text", ["import django_environ_like\n", "# from django import x\n", "x = 'import django'\n",
+                                  "from mydjango import x\n"])
+def test_no_django_import_is_no_evidence(tmp_path, text):
+    make_tree(tmp_path, {**_FLASK, "helper.py": text})
+    assert detect_frameworks(tmp_path) == ["flask"]
+
+
+def test_manage_py_that_cannot_be_read_is_django(tmp_path):
+    make_tree(tmp_path, {k: v for k, v in _FLASK.items() if k != "manage.py"})
+    (tmp_path / "manage.py").mkdir()  # reading it fails
+    assert "django" in detect_frameworks(tmp_path)
+
+
+def test_django_manifest_alone_still_counts(tmp_path):
+    make_tree(tmp_path, {**_FLASK, "requirements.txt": "flask\ndjango\n"})
+    assert detect_frameworks(tmp_path) == ["django", "flask"]
+
+
+def test_nested_manage_py_without_a_manifest_is_django(tmp_path):
+    make_tree(tmp_path, {"site/manage.py": "import django\n", "site/proj/settings.py": "from django.urls import path\n"})
+    assert "django" in detect_frameworks(tmp_path)
+
+
+def test_lambda_beside_a_django_manage_py(tmp_path):
+    make_tree(tmp_path, {"manage.py": "x = 1\n", "a/h.py": "def lambda_handler(event, context):\n    return {}\n",
+                         "z/models.py": "from django.db import models\n"})
+    assert {"aws_lambda", "django"} <= set(detect_frameworks(tmp_path))
+
+
+def test_flask_cli_project_gets_no_django_settings_finding(tmp_path):
+    results = run_results(tmp_path, _FLASK, ["flask"])
+    assert [r.framework for r in results] == ["flask"]

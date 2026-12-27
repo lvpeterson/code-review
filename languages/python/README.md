@@ -64,7 +64,10 @@ cannot be read) is a Python signal too, so a manifest-only project is checked.
 Runtime files, Dockerfiles and Lambda templates are not a signal on their own.
 `detector.py` checks `requirements.txt`/`pyproject.toml`/`setup.py`/`Pipfile`
 text (or falls back to per-file source scan) for `"django"`/`"fastapi"`/
-`"flask"` substrings, or a `manage.py` file for Django specifically. More
+`"flask"` substrings, or a `manage.py` file for Django specifically. A
+`manage.py` counts only with Django evidence, because Flask projects use the
+name for their own commands: it mentions `django` in any case (or cannot be
+read), or some `.py` file imports `django` or `rest_framework`. More
 than one can be detected in the same repo (a Flask app growing FastAPI
 services alongside it mid-migration is a real pattern this is built to
 handle, not an edge case).
