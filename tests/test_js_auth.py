@@ -2457,6 +2457,12 @@ _UNLESS = {
     "function_argument": (_unl("(req) => true"), "/a", "unknown"),
     "no_path": (_unl("{}"), "/a", "unknown"),
     "computed_entry": (_unl("{ path: [process.env.OPEN] }"), "/a", "unknown"),
+    "called_on_the_call": ("app.use(expressjwt({ secret: 'k' }).unless({ path: ['/login'] }));\napp.get('/a', h);\n",
+                           "/a", "protected"),
+    "holder_also_used_as_middleware": ("app.get('/b', mw, h);\nr.use(mw);\n" + _unl("{ path: ['/login'] }"),
+                                       "/a", "protected"),
+    "holder_in_a_middleware_list": ("app.get('/b', [mw], h);\n" + _unl("{ path: ['/login'] }"), "/a", "protected"),
+    "holder_method_overwritten": ("mw.unless = () => h;\n" + _unl("{ path: ['/login'] }"), "/a", "unknown"),
     "list_changed": ("const open = ['/x'];\nopen.push('/a');\n" + _unl("{ path: open }"), "/a", "unknown"),
 }
 

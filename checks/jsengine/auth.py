@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from checks.jsengine import assumptions, casing, flow, table_options, unless, writes
+from checks.jsengine import assumptions, casing, flow, objuse, table_options, unless, writes
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, STATE_READERS, key_in, table_class
 from checks.jsengine.bindings import origins, resolve_value
 from checks.jsengine.exprs import callee_name as _callee_name
@@ -168,24 +168,6 @@ def _weak_auth(model, origin) -> str | None:
                 return "the passport strategy could not be read"
             return _weak_strategy(model, strategies)
     return None
-
-
-def _analyze_fn(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
-    memo = _memo(model, "jsauth_fn")
-    key = (rel, f.id)
-    if key in memo:
-        return memo[key]
-    memo[key] = _Cls("unknown", "recursive middleware", files=[rel])  # cycle guard
-    memo[key] = res = _analyze_fn_body(model, rel, f, depth)
-    return res
-
-
-def _first_party(model, o, f, rel):
-    t = model.ir.get(o.file)
-    h = t.function(o.key) if t else None
-    if h is None or (h.id == f.id and o.file == rel):
-        return None
-    return h
 
 
 _DENY_STATUS = {401, 403}
@@ -452,11 +434,49 @@ def _verdict(model, rel, f, depth, style, res, where, hinted, reqs, nexts) -> _C
     return _Cls("not_auth", f"{where} has no deny path and no auth-like name", files=files)
 
 
+_ROUTING = {"use", "all", "get", "post", "put", "patch", "delete", "options", "head"}
+
+
+def _middleware_argument(model, rel, g, n, anc) -> bool:
+    """Is `n` an argument (or an item of a list argument) of a routing call on an express app or router?"""
+    i = len(anc) - 1
+    while i >= 0 and anc[i].get("k") == "arr":
+        n, i = anc[i], i - 1
+    call = anc[i] if i >= 0 else {}
+    callee = call.get("callee") or {}
+    if call.get("k") != "call" or not any(a is n for a in call.get("args") or []) or _prop_of(callee) not in _ROUTING:
+        return False
+    found = origins(model, rel, callee["obj"], g)
+    return bool(found) and all(o.kind == "call" and o.key.startswith("npm:express#") for o in found)
+
+
+def _unless_method(model, o) -> bool:
+    """Is the `.unless` of this call still the one express-jwt put there? Only when it is called on the
+    middleware call itself, or on a variable holding it whose every reference is a `.unless(..)` call or
+    a middleware argument."""
+    receiver = ((o.site or {}).get("callee") or {}).get("obj") or {}
+    if receiver is o.base.site:
+        return True
+    found = objuse.private(model, o.file, receiver)
+    if found is None or found[0] is not o.base.site:
+        return False
+    for g, n, anc in found[1]:
+        parent, grand = (anc[-1] if anc else {}), (anc[-2] if len(anc) > 1 else {})
+        called = (_prop_of(parent) == "unless" and parent.get("obj") is n
+                  and grand.get("k") == "call" and grand.get("callee") is parent)
+        if not called and not _middleware_argument(model, o.file, g, n, anc):
+            return False
+    return True
+
+
 def _classify_unless(model, o, depth: int, path: str | None) -> _Cls:
     """A table middleware called through `.unless`: protective for the routes it is not skipped for."""
     base = _classify_origin(model, o.base, depth, path)
     if base.cls != "protective":
         return base
+    if not _unless_method(model, o):
+        return _Cls("unknown", f"{o.base.key}: .unless may have been replaced; the middleware is aliased, changed "
+                               f"or handed to other code")
     listed = unless.listed_paths(model, o, _top_fn(model, o.file))
     if listed is None:
         return _Cls("unknown", f"{o.base.key}: only .unless with literal strings in `path` is read")

@@ -245,15 +245,10 @@ def _instance(model, rel, fn, e) -> dict | None:
     in place, or a variable initialised with it whose one reference is `e` and which is not exported."""
     if e.get("k") == "new":
         return e
-    sym = e.get("sym")
-    if e.get("k") != "name" or not sym or not sym.startswith(rel + "#"):
+    found = objuse.private(model, rel, e)
+    if found is None or len(found[1]) != 1 or found[0].get("k") != "new":
         return None
-    refs = [n for _, n, _ in objuse.refs(model, rel).get(e.get("id"), []) if n.get("sym") == sym]
-    if len(refs) != 1 or any(x.sym == sym for x in model.ir[rel].exports):
-        return None
-    inits = [n.get("init") or {} for g in model.ir[rel].functions for n in nodes(g.body)
-             if n.get("k") == "var" and n.get("sym") == sym]
-    return inits[0] if len(inits) == 1 and inits[0].get("k") == "new" else None
+    return found[0]
 
 
 def _is_function(model, rel, fn, e) -> bool:

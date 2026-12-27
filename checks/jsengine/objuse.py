@@ -17,7 +17,7 @@ barrel file and `require('./x').opts.y = z` written without a binding are not se
 """
 from __future__ import annotations
 
-from checks.jsengine.exprs import chain, is_name, is_test_file, pattern_names, prop_of
+from checks.jsengine.exprs import chain, is_name, is_test_file, nodes, pattern_names, prop_of
 
 _EXPORT_ROOTS = {"module", "exports"}
 
@@ -49,6 +49,21 @@ def refs(model, rel: str) -> dict:
             _walk(g.body, g, out)
         cache[rel] = out
     return cache[rel]
+
+
+def private(model, rel: str, name: dict):
+    """(initial value, [(function, name node, ancestors)] references) of the variable a name expression
+    stands for, when it is declared once in `rel` and not exported; else None."""
+    sym = name.get("sym")
+    if name.get("k") != "name" or not sym or not sym.startswith(rel + "#"):
+        return None
+    if any(x.sym == sym for x in model.ir[rel].exports):
+        return None
+    inits = [n.get("init") for g in model.ir[rel].functions for n in nodes(g.body)
+             if n.get("k") == "var" and n.get("sym") == sym]
+    if len(inits) != 1 or not inits[0]:
+        return None
+    return inits[0], [r for r in refs(model, rel).get(name.get("id"), []) if r[1].get("sym") == sym]
 
 
 def importers(model, rel: str) -> list:

@@ -514,6 +514,21 @@ def _c8():  # listed URLs, registrations and passport internals the model did no
     unless("unless_backslash_star", "/public/health", "/:a")
     unless("unless_backslash_middle", "/a/x/b", "/:p/b")
 
+    def holder(name, between, use="app.use(m.unless({ path: ['/nothing'] }));", files=None):
+        add(name, {"app.js": EXP + JWT + H + f"const m = {MW};\n{between}\n{use}\napp.get('/x', h);\n", **(files or {})})
+
+    skip = "() => (q, s, n) => n()"
+    holder("unless_overwritten", f"m.unless = {skip};")
+    holder("unless_overwritten_by_key", f"m['unless'] = {skip};")
+    holder("unless_overwritten_through_alias", f"const n = m;\nn.unless = {skip};")
+    holder("unless_handed_to_assign", f"Object.assign(m, {{ unless: {skip} }});")
+    holder("unless_handed_to_a_function", f"function patch(x) {{ x.unless = {skip} }}\npatch(m);")
+    holder("unless_handed_to_a_package", "require('patcher').patch(m);")
+    holder("unless_handed_to_a_method", "const o = require('patcher');\no.use(m);")
+    holder("unless_exported", "require('./patch');\nmodule.exports.m = m;",
+           files={"patch.js": "require('./app').m.unless = () => (q, s, n) => n();\n"})
+    holder("unless_on_an_alias", "const n = m;", "app.use(n.unless({ path: ['/nothing'] }));")
+
     PJ = ("const passport = require('passport');\n"
           "const { Strategy: JwtStrategy, ExtractJwt } = require('passport-jwt');\n")
     USE = ("passport.use(new JwtStrategy({ secretOrKey: 'k', jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken() }, "
