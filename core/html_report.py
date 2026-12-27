@@ -27,6 +27,7 @@ from core.owasp_isr import ISR_TITLES, isr_code
 from core.owasp_web import TITLES as OWASP_TITLES
 from core.paths import extract_path_param_names
 from core.sarif_report import build_sarif
+from core.snippet_secrets import has_credentials, setup_py_hidden
 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
 _SEVERITY_LABEL = {"high": "High", "medium": "Medium", "low": "Low", "info": "Info"}
@@ -406,12 +407,25 @@ def _render_group(result: ScanResult, target_path: Path, route_ids: itertools.co
 
 _SNIPPET_CONTEXT_LINES = 2
 _CREDENTIAL_LINE = "# (line not shown: it holds a URL with credentials or a query string)"
+_PYTHON_SUFFIXES = (".py", ".pyw", ".pyi")
 
 
-def _holds_credentials(line: str) -> bool:
-    """``://`` followed later by ``@`` or ``?``."""
-    at = line.find("://")
-    return at >= 0 and (line.find("@", at) >= 0 or line.find("?", at) >= 0)
+@functools.lru_cache(maxsize=8)
+def _hidden_lines(full_path: Path) -> frozenset | None:
+    """The lines of a setup.py that are not quoted, or None for all of them. Cleared with ``_file_lines``."""
+    got = setup_py_hidden("\n".join(_file_lines(full_path)))
+    return None if got is None else frozenset(got)
+
+
+def _without_secrets(target_path: Path, file_rel: str, numbered: list) -> list:
+    """The snippet's lines, with those of a Python file that may hold a secret in a URL replaced."""
+    name = file_rel.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if not name.endswith(_PYTHON_SUFFIXES):
+        return numbered
+    if name == "setup.py":
+        hidden = _hidden_lines(target_path / file_rel)
+        return [(n, _CREDENTIAL_LINE if hidden is None or n in hidden else text) for n, text in numbered]
+    return [(n, _CREDENTIAL_LINE if has_credentials(text) else text) for n, text in numbered]
 
 
 def _render_finding_snippet(finding: Finding, target_path: Path, language: str) -> str:
@@ -421,9 +435,9 @@ def _render_finding_snippet(finding: Finding, target_path: Path, language: str) 
     is the open-in-editor link. Silently omitted if the file can't be read
     (the file:line link above it still works).
 
-    Python dependency and end-of-life findings get no snippet, and in a setup.py the lines
-    that hold a URL with credentials or a query string are replaced: package index and
-    repository URLs can carry them."""
+    Python dependency and end-of-life findings get no snippet. In a setup.py the lines that
+    may hold part of a secret URL are replaced, and in other Python files those with a URL
+    that has credentials: package index and repository URLs can carry them."""
     if finding.check_id.startswith("PY-SCA-") or (finding.check_id == "CONFIG-003" and language == "python"):
         return ""
     start = finding.line - _SNIPPET_CONTEXT_LINES
@@ -431,8 +445,7 @@ def _render_finding_snippet(finding: Finding, target_path: Path, language: str) 
     if error or not numbered_lines:
         return ""
     first = numbered_lines[0][0]
-    if finding.file.replace("\\", "/").rsplit("/", 1)[-1].lower() == "setup.py":
-        numbered_lines = [(n, _CREDENTIAL_LINE if _holds_credentials(text) else text) for n, text in numbered_lines]
+    numbered_lines = _without_secrets(target_path, finding.file, numbered_lines)
     code_text = "\n".join(text for _, text in numbered_lines)
     formatter = HtmlFormatter(
         style=_PYGMENTS_STYLE,
@@ -923,6 +936,7 @@ def _render_entry_points_tab(results: list[ScanResult], target_path: Path, item_
 
 def render_html(results: list[ScanResult], target_path: Path) -> str:
     _file_lines.cache_clear()
+    _hidden_lines.cache_clear()
     all_findings = [f for r in results for f in r.findings]
     all_routes = [rt for r in results for rt in r.routes]
     # Scoped to findings that actually attach to a route card -- the

@@ -956,7 +956,8 @@ def test_python_warnings_do_not_print_source(tmp_path):
     ("U = 'https://h.example.com/s?k=zqmka'", True),
     ("U = 'https://h.example.com/s?zqmka'", True),
     ("U = 'https://u:zqmka@h.example.com/x'", True),
-    ("U = 'https://h.example.com/s'  # zqmka", False),
+    ("U = 'https://h.example.com/s'  # zqmka", True),          # a path can hold a token
+    ("U = 'https://h.example.com'  # zqmka", False),
     ("U = 'zqmka?x@y'", False),
 ])
 def test_setup_py_url_lines(tmp_path, line, hidden):
