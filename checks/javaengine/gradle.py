@@ -1146,6 +1146,7 @@ class _PkgRef:
     rest: int | None            # index of the first member used on the task (`bootJar.include`), else None
     name: str | None            # the bare name it starts with, when it starts with one
     alias: str | None = None    # the variable the statement declares
+    params: frozenset = frozenset()     # the variable of a `for` loop over packaging tasks
 
 
 @dataclass
@@ -1249,6 +1250,17 @@ def _pkg_by_types(types: list, collection: bool) -> tuple[bool, bool] | None | s
 def _pkg_ref(T: list, in_tasks: bool, aliases: dict) -> _PkgRef | None:
     """The reference to a packaging task at the start of the statement T, or None."""
     n = len(T)
+    if n > 2 and T[0].kind == "id" and T[0].name == "for" and _is_open(T[1], "("):
+        m = _match(T, 1)
+        if m is not None and m + 1 < n:          # `for (t in [bootJar, war]) { }`
+            inner = [t.name if t.kind == "id" else t.value for t in T[2:m] if t.kind in ("id", "str")]
+            refs = [r for r in (_pkg_by_name(x, aliases) for x in inner) if r is not None]
+            if refs:
+                block = T[m + 1].kind == "block"
+                stop = next((k for k, t in enumerate(T[2:m], 2) if _is_op(t, ":") or (t.kind == "id" and t.name == "in")), 2)
+                return _PkgRef(all(r[0] for r in refs), any(r[1] for r in refs), [m + 1] if block else [],
+                               None if block else m + 1, None, None,
+                               frozenset(t.name for t in T[2:stop] if t.kind == "id"))
     i = _control_prefix_end(T)
     alias = None
     if i + 2 < n and T[i].kind == "id" and (T[i].name in _DECL_KEYWORDS or (T[i].name[:1].isupper() and T[i + 1].kind == "id")):
@@ -2020,6 +2032,8 @@ class _Analyzer:
             c2 = replace(ctx, nested=True, heads=ctx.heads + ("?control",), edge_certain=False)
         else:
             c2 = replace(ctx, nested=True, edge_certain=False)
+        if T[0].kind == "id" and T[0].name == "for" and not ctx.excluded and not self.unbalanced:
+            self._pkg_check(st, c2)             # the header of a loop over packaging tasks is read with its body
         cuts = [0]
         depth = 0
         for i, t in enumerate(T):
@@ -2581,7 +2595,7 @@ class _Analyzer:
             return
         if ref.alias is not None and ref.rest is not None and _pkg_safe(st, ref.rest, len(T)):
             return                              # `def f = bootJar.archiveFile` reads the task
-        env = _PkgEnv(ref.classes)
+        env = _PkgEnv(ref.classes, ref.params)
         if ref.rest is not None and (not ref.weak or _PKG_PACKS.search(self.text)):
             self._pkg_done.add(T[0].pos)
             self._pkg_statement(st, ref.rest, env, ctx)

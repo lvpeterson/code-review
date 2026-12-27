@@ -4433,6 +4433,8 @@ def _adds_wildcard(tmp_path, build, kotlin=False):
     "task fat(type: Jar) { from { configurations.runtimeClasspath.collect { zipTree(it) } }\n include 'x' }",
     "tasks.register('fat', Jar) { from(configurations.runtimeClasspath)\n exclude '**/*.jar' }",
     # anything else
+    "for (t in [bootJar, war]) { t.include 'x' }", "for (t in [bootJar, war]) t.include 'x'",
+    "def both = [bootJar, war]\nboth.each { it.include 'x' }", "def t = tasks.getByName('bootJar')\nt.include 'x'",
     "bootJar { setIncludes(x) }", "bootJar { classpath sourceSets.main.output }", "bootJar { providedClasspath files() }",
     "bootJar { getExcludes() }", "bootJar { eachFile { println name } }", "bootJar { mystery() }", "bootJar { mystery = true }",
     "shadowJar { dependencies { include(dependency('x:y')) } }", "bootJar { copy { from 'x'\n into 'y' } }",
