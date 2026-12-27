@@ -1227,7 +1227,7 @@ class _Run:
                         f = f.caller
             frames = [f for f in frames if id(f) in near or f.caller is not None and id(f.caller) in near]
         owned: dict = {}
-        unsure = False
+        unsure = any(self._unread_check(f) for f in frames)
         self.perm_unsure = False
         for f in frames:
             ctx = self.ctx(f)
@@ -1273,6 +1273,12 @@ class _Run:
             return True
         up = frame.caller
         return up is not None and hops <= vf.MAX_DEPTH and self._admitted(up, frame.call, hops + 1)
+
+    def _unread_check(self, frame) -> bool:
+        """The frame calls something that reads like an access check, in a file that could not be parsed."""
+        module = frame.fn.module
+        return any(isinstance(n, ast.Call) and _is_check_name(dotted(n.func))
+                   and self.project.unparsed_origin(module, dotted(n.func)) for n in ast.walk(frame.fn.node))
 
     def _seal(self, site, owned: dict, returns: dict):
         """The innermost frame, from the load's up to the route's, that has a check and returns
@@ -2414,6 +2420,14 @@ def _is_id(name: str) -> bool:
     return idor_checks._is_id_like(name)
 
 
+_CHECK_WORDS = frozenset({"own", "owns", "owner", "ownership", "access", "permission", "permissions", "perm", "perms",
+                          "check", "verify", "ensure", "require", "authorize", "authorise", "assert", "can"})
+
+
+def _is_check_name(name: str) -> bool:
+    return bool({s.lower() for s in pyauth._NAME_SEGMENT.findall(name.rpartition(".")[2])} & _CHECK_WORDS)
+
+
 def _role_guarded(project: PyProject, route, guards: tuple) -> bool:
     """A resolved role, staff, superuser or scope check guards the route."""
     names = [a for a in route.auth_decorators] + [g.name for g in guards if g.verdict == "protects"]
@@ -2449,7 +2463,8 @@ def _route_loads(project: PyProject, route, framework: str, sites: _Sites, hit) 
         if run.authentication(site, frozenset(extract_path_param_names(route.path))
                               | frozenset(route.extra_param_names)):
             continue
-        if route.meta.get("auth_state") == pyauth.UNPROTECTED and run.login_lookup(site):
+        unread = route.meta.get("auth_unread", ())
+        if (route.meta.get("auth_state") == pyauth.UNPROTECTED or unread) and run.login_lookup(site):
             continue  # AUTH-001 covers the open route; there is no user to own the row yet
         reached |= site.param_names
         verdict = run.ownership(site)
@@ -2459,6 +2474,10 @@ def _route_loads(project: PyProject, route, framework: str, sites: _Sites, hit) 
         review = []
         if verdict == UNCLEAR:
             review.append("an access check is there but could not be read")
+        # A login dependency says nothing about whose object it is; only a guard named like a check may.
+        elif any({s.lower() for s in pyauth._NAME_SEGMENT.findall(n.rpartition(".")[2])}
+                 & {"own", "owns", "owner", "ownership", "access", "permission", "permissions"} for n in unread):
+            review.append("an access check is in a file that could not be parsed")
         if _role_guarded(project, route, guards):
             review.append("the route requires a role or scope, so its users may reach every object")
         if route.meta.get("auth_state") == pyauth.UNPROTECTED:

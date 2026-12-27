@@ -13,8 +13,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
+from checks.py import env
 from checks.py.callgraph import call_name, callees, find_method, resolve_call
 from checks.py.project import PyProject, Symbol
+from core.rulescan import mask_comments
 from core.models import Finding, Route
 
 PROTECTED = "protected"
@@ -157,6 +159,9 @@ def _is_unverified(call: ast.Call) -> bool:
 def _call_strength(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[str]:
     if resolve_call(project, sym, call) is not None:
         return None  # project code is judged by its body (callee recursion), never by name
+    written = _dotted_name(call.func)
+    if written and project.unparsed_origin(sym.module, written):
+        return None  # it may deny nothing: the file that says so did not parse
     name = call_name(project, sym, call)
     leaf = _leaf(name)
     if not leaf:
@@ -258,6 +263,105 @@ class Guard:
     name: str
     verdict: str  # "protects" | "never" | "unknown" | "not_guard"
     symbol: Optional[Symbol] = None
+    unread: bool = False  # unknown because part of it is in a project file that could not be parsed
+
+
+def unread_guard(name: str, symbol: Optional[Symbol] = None) -> Guard:
+    return Guard(name, "unknown", symbol, True)
+
+
+def _dotted_name(node: ast.AST) -> Optional[str]:
+    names: list[str] = []
+    while isinstance(node, ast.Attribute):
+        names.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return ".".join(reversed(names + [node.id]))
+
+
+def rests_on_unparsed(project: PyProject, sym: Symbol, depth: int = 3, _seen: Optional[set] = None) -> bool:
+    """`sym` may deny in a file that could not be parsed: a base class of it is there, or it (or a project
+    callee) calls something there and one of the two is named like auth."""
+    seen = _seen if _seen is not None else set()
+    if not project.unparsed or depth <= 0 or sym in seen or sym.kind == "assign":
+        return False
+    seen.add(sym)
+    for base in getattr(sym.node, "bases", []):
+        d = _dotted_name(base)
+        if not d:
+            continue
+        if project.unparsed_origin(sym.module, d):
+            return True
+        parent = project.resolve(sym.module, d)
+        if parent is not None and parent.kind == "class" and rests_on_unparsed(project, parent, depth, seen):
+            return True
+    named = _is_strict_auth_name(_leaf(sym.qualname))
+    for n in ast.walk(sym.node):
+        d = _dotted_name(n.func) if isinstance(n, ast.Call) else None
+        if d and project.unparsed_origin(sym.module, d) and (named or is_auth_named(project.qualify(sym.module, d))):
+            return True
+    return any(rests_on_unparsed(project, c, depth - 1, seen) for c in callees(project, sym))
+
+
+# -- wiring that a file which did not parse may hold ------------------------------------------
+
+UNREAD_SOURCE = " could not be parsed and may add a guard"
+
+_FROM = re.compile(r"^[ \t]*from[ \t]+(\.*)((?:\w[\w.]*)?)[ \t]+import[ \t]+(\([^()]{0,4000}\)|[^\n#()]+)", re.MULTILINE)
+_IMPORT = re.compile(r"^[ \t]*import[ \t]+(\w[\w., \t]*)", re.MULTILINE)
+
+
+def _text_imports(project: PyProject, pf) -> set:
+    """Parsed project modules the text of an unparsed file imports, read line by line."""
+    here = pf.rel.replace("\\", "/").split("/")[:-1]
+    found: set = set()
+
+    def add(level: int, dotted: str) -> None:
+        if level:
+            parts = here[:len(here) - level + 1] + (dotted.split(".") if dotted else [])
+            path = "/".join(parts)
+            mod = project.module_for_rel(path + ".py") or project.module_for_rel(
+                (path + "/" if path else "") + "__init__.py")
+        else:
+            mod = project.module(dotted)
+        if mod is not None:
+            found.add(mod.name)
+
+    for m in _FROM.finditer(pf.text):
+        level, base = len(m.group(1)), m.group(2)
+        add(level, base)
+        for item in m.group(3).strip("()").split(","):
+            words = item.split()
+            if words and words[0].isidentifier():
+                add(level, f"{base}.{words[0]}" if base else words[0])
+    for m in _IMPORT.finditer(pf.text):
+        for item in m.group(1).split(","):
+            words = item.split()
+            if words:
+                add(0, words[0])
+    return found
+
+
+def unread_wiring(project: PyProject, marker: re.Pattern) -> list:
+    """(unparsed file, modules it imports, modules that import it) for each non-test file that did not parse
+    and mentions `marker`."""
+    cache = project.__dict__.setdefault("_unread_wiring", {})
+    hit = cache.get(marker.pattern)
+    if hit is None:
+        files = [pf for pf in project.unparsed
+                 if not env.is_test_file(pf.rel.replace("\\", "/")) and marker.search(mask_comments(pf.text, "hash"))]
+        importers: dict = {id(pf): set() for pf in files}
+        for mod in project.iter_modules() if files else ():
+            targets = list(project._bindings.get(mod.name, {}).values()) + list(project._stars.get(mod.name, []))
+            for target in targets:
+                parts = target.split(".")
+                for i in range(len(parts), 0, -1):
+                    pf = project.unparsed_import(mod, ".".join(parts[:i]))
+                    if pf is not None and id(pf) in importers:
+                        importers[id(pf)].add(mod.name)
+        hit = cache[marker.pattern] = [(pf, _text_imports(project, pf), importers[id(pf)]) for pf in files]
+    return hit
 
 
 def classify_guard(project: PyProject, module: str, dotted: str, known: set[str]) -> Guard:
@@ -268,7 +372,11 @@ def classify_guard(project: PyProject, module: str, dotted: str, known: set[str]
     if sym is not None and sym.kind != "assign":
         if body_denies(project, sym):
             return Guard(dotted, "protects", sym)
+        if rests_on_unparsed(project, sym):
+            return unread_guard(dotted, sym)
         return Guard(dotted, "never" if _is_strict_auth_name(_leaf(sym.qualname)) else "not_guard", sym)
+    if project.unparsed_origin(module, dotted):
+        return unread_guard(dotted, sym)
     if sym is not None:
         # Rebound in the project (e.g. `x = factory()`): its behaviour is not visible,
         # so a known library name must not be trusted here.
@@ -296,6 +404,7 @@ class AuthResult:
     source: str = ""
     unresolved: str = ""
     guards: list[Guard] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)  # names that are unknown because a file did not parse
 
 
 def _join(names: list[str]) -> str:
@@ -312,7 +421,9 @@ def decide(route_guards: list[Guard], globals_: list[tuple[str, str]]) -> AuthRe
     unresolved = [g.name for g in route_guards if g.verdict == "unknown"]
     unresolved += [src for v, src in globals_ if v == "unknown"]
     if unresolved:
-        return AuthResult(UNKNOWN, unresolved=_join(unresolved), guards=list(route_guards))
+        unread = [g.name for g in route_guards if g.unread]
+        unread += [src for _v, src in globals_ if src.endswith(UNREAD_SOURCE)]
+        return AuthResult(UNKNOWN, unresolved=_join(unresolved), guards=list(route_guards), unread=unread)
     return AuthResult(UNPROTECTED, guards=list(route_guards))
 
 
@@ -321,6 +432,8 @@ def apply(route: Route, result: AuthResult) -> None:
     route.meta["auth_source"] = result.source
     if result.unresolved:
         route.meta["auth_unresolved"] = result.unresolved
+    if result.unread:
+        route.meta["auth_unread"] = result.unread
     route.auth_decorators = [g.name for g in result.guards if g.verdict == "protects"]
 
 

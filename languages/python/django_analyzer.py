@@ -416,7 +416,8 @@ class _Walker:
         handler = _describe_view(view)
         func = dotted_name(call.func) or "path"
         info = dj.RouteInfo(sym, sym if sym is not None and sym.kind == "class" else None, wrappers, as_view,
-                            module=mod.name)
+                            module=mod.name,
+                            unread=d if sym is None and d and project.unparsed_origin(mod.name, d) else "")
         self._add(mod, call.lineno, path, handler, methods, surface, sym, info,
                   f"{func}({path!r}, {handler})", seen)
 
@@ -514,6 +515,7 @@ class _Walker:
             for n in _ancestor_names(project, cls):
                 caps |= _VIEWSET_CAPS.get(n, set())
             caps |= {a for a in _ACTION_ROUTE if find_method(project, cls, a) is not None}
+        unread = vname if cls is None and project.unparsed_origin(rmod.name, vname) else ""
         head = f"{prefix}{reg}/" if reg else prefix
         list_path = f"{prefix}{reg}{sl}" if reg else prefix
         known = cls is not None and _fully_known(project, cls, set(_VIEWSET_CAPS))
@@ -524,7 +526,7 @@ class _Walker:
             if "?" in (prefix, reg):
                 path = "?"
             self._add(rmod, line, path, vname, methods or None, True, cls,
-                      dj.RouteInfo(cls, cls, list(self._wstack)),
+                      dj.RouteInfo(cls, cls, list(self._wstack), unread=unread),
                       f"router.register({reg!r}, {vname})", kind=kind)
         if cls is None:
             return

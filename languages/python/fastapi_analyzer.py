@@ -190,6 +190,65 @@ def _param_deps(project, module: str, func) -> list:
     return out
 
 
+def _unread_type(project, module: str, ann: Optional[ast.AST], depth: int = 0) -> Optional[str]:
+    """The name in an annotation that comes from an unparsed file: it may be an alias carrying a dependency."""
+    if ann is None or depth > 4:
+        return None
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        try:
+            return _unread_type(project, module, quiet_parse(ann.value, mode="eval").body, depth + 1)
+        except SyntaxError:
+            return None
+    if isinstance(ann, (ast.Name, ast.Attribute)):
+        d = dotted_name(ann)
+        if not d:
+            return None
+        if project.unparsed_origin(module, d):
+            return d
+        sym = project.resolve(module, d)
+        if sym is not None and sym.kind == "assign":
+            return _unread_type(project, sym.module, getattr(sym.node, "value", None), depth + 1)
+        return None
+    if isinstance(ann, ast.BinOp):
+        return (_unread_type(project, module, ann.left, depth + 1)
+                or _unread_type(project, module, ann.right, depth + 1))
+    if isinstance(ann, ast.Subscript):
+        leaf = (dotted_name(ann.value) or "").rpartition(".")[2]
+        elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+        if leaf == "Annotated":
+            if not elts or any(_is_dep_call(e) and _dep_target(e) is not None for e in elts[1:]):
+                return None  # the dependency is written out here
+            return _unread_type(project, module, elts[0], depth + 1)
+        if leaf in ("Optional", "Union"):
+            return next(filter(None, (_unread_type(project, module, e, depth + 1) for e in elts)), None)
+    return None
+
+
+def _unread_params(project, module: str, func) -> list:
+    """Unknown guards for parameters whose dependency may be written in an unparsed file."""
+    args = getattr(func, "args", None)
+    if args is None:
+        return []
+    positional = args.posonlyargs + args.args
+    defaults = dict(zip((a.arg for a in reversed(positional)), reversed(args.defaults)))
+    defaults.update({a.arg: d for a, d in zip(args.kwonlyargs, args.kw_defaults) if d is not None})
+    out = []
+    for a in [*positional, *args.kwonlyargs]:
+        default = defaults.get(a.arg)
+        dep = default is not None and _is_dep_call(default)
+        if dep and _dep_target(default) is not None:
+            continue
+        name = _unread_type(project, module, a.annotation)
+        if name is None and dep and a.annotation is not None:  # `x: Checker = Depends()`
+            d = dotted_name(a.annotation)
+            sym = project.resolve(module, d) if d else None
+            if sym is not None and sym.kind == "class" and pyauth.rests_on_unparsed(project, sym):
+                name = d
+        if name:
+            out.append(pyauth.unread_guard(name))
+    return out
+
+
 def _scheme_verdict(project, module: str, call: ast.Call) -> Optional[str]:
     """Verdict for a library security-scheme instance (`HTTPBearer()`), None when not one."""
     d = dotted_name(call.func)
@@ -217,7 +276,7 @@ def _named_guard(project, module: str, dotted: str, depth: int, seen: frozenset)
             if inner and sym not in seen:
                 g = _named_guard(project, sym.module, inner, depth - 1, seen | {sym})
                 if g.verdict != "not_guard" or g.symbol is not None:
-                    return pyauth.Guard(dotted, g.verdict, g.symbol)
+                    return pyauth.Guard(dotted, g.verdict, g.symbol, g.unread)
     if sym is not None and sym.kind == "class" and find_method(project, sym, "__call__") is None:
         init = find_method(project, sym, "__init__")
         if init is not None:
@@ -225,6 +284,8 @@ def _named_guard(project, module: str, dotted: str, depth: int, seen: frozenset)
             strict = pyauth._is_strict_auth_name(sym.qualname.rpartition(".")[2])
             if strength == "strong" or (strength == "weak" and strict):
                 return pyguards.gate(project, pyauth.Guard(dotted, "protects", sym), _PROFILE)
+            if pyauth.rests_on_unparsed(project, sym):
+                return pyauth.unread_guard(dotted, sym)
             return pyauth.Guard(dotted, "never" if strict else "not_guard", sym)
     g = pyguards.gate(project, pyauth.classify_guard(project, module, dotted, KNOWN_AUTH_INDICATORS), _PROFILE)
     if sym is not None and sym.kind in ("function", "method") and depth > 0 and g.verdict != "protects":
@@ -236,6 +297,8 @@ def _named_guard(project, module: str, dotted: str, depth: int, seen: frozenset)
                 subs.append(sub)
         if any(s.verdict == "protects" for s in subs):
             return pyauth.Guard(dotted, "protects", sym)
+        if any(s.unread for s in subs) or _unread_params(project, sym.module, sym.node):
+            return pyauth.unread_guard(dotted, sym)
         if g.verdict != "never" and any(s.verdict == "unknown" for s in subs):
             return pyauth.Guard(dotted, "unknown", sym)
     return g
@@ -716,6 +779,16 @@ def _stacked_guards(project, module: str, decorators: list, skip_ids: set) -> tu
     return guards, public
 
 
+_UNREAD_WIRING = re.compile(r"\bdependencies\s*=|\badd_middleware\b|\.middleware\(")
+
+
+def _unread_globals(project, route: Route) -> list:
+    """An unparsed file that wires dependencies or middleware, linked by imports to this route's modules."""
+    mods = [project.module_for_rel(f) for f in (route.file, route.source_file) if f]
+    return [("unknown", source) for source in pyguards.unread_sources(
+        project, {m.name for m in mods if m is not None}, _UNREAD_WIRING)]
+
+
 _ROUTE_NAMES = _HTTP_METHODS | {"api_route", "websocket"}
 
 
@@ -780,6 +853,9 @@ def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
                     sub = sub if isinstance(sub, str) else None
                     guards = [_dep_guard(project, m, c) for _n, m, c in _param_deps(project, mod.name, node)]
                     guards = [g for g in guards if g is not None]
+                    guards += _unread_params(project, mod.name, node)
+                    if project.unparsed_origin(owner_mod, owner_dotted):
+                        guards.append(pyauth.unread_guard(owner_dotted))
                     guards += _deps_expr_guards(project, mod.name, _kw_node(deco.node, "dependencies"))
                     stacked, public = _stacked_guards(
                         project, mod.name, [d for j, d in enumerate(decorators) if j > pos], skip_ids)
@@ -819,12 +895,16 @@ def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
                         guards = [g for g in (_dep_guard(project, m, c)
                                               for _n, m, c in _param_deps(project, sym.module, sym.node))
                                   if g is not None]
+                        guards += _unread_params(project, sym.module, sym.node)
                     if hasattr(sym.node, "decorator_list"):
                         stacked, public = _stacked_guards(
                             project, sym.module, parse_decorators(sym.node),
                             {id(d.node) for d in parse_decorators(sym.node)
                              if _route_deco(project, sym.module, d) is not None})
                         guards += stacked
+                for unread in (ename, owner_dotted):
+                    if unread and project.unparsed_origin(mod.name, unread):
+                        guards.append(pyauth.unread_guard(unread))
                 if api:
                     guards += _deps_expr_guards(project, mod.name, _kw_node(node, "dependencies"))
                 reg.route_mods.setdefault(owner, set()).add(mod.name)
@@ -920,6 +1000,7 @@ class FastAPIAnalyzer(BaseFrameworkAnalyzer):
                     globals_.append(("protects", mw.source))
                 elif effect == "maybe":
                     globals_.append(("unknown", f"{mw.source}; scope or exemptions not statically resolvable"))
+            globals_ += _unread_globals(self._ctx["project"], route)
             result = pyauth.decide(info.guards, globals_)
             pyauth.apply(route, result)
             guards += result.guards

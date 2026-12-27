@@ -8,6 +8,7 @@ names resolve to None; nothing here raises on odd input.
 from __future__ import annotations
 
 import ast
+import builtins
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -119,6 +120,8 @@ class PyProject:
         # Module names (and package prefixes) of .py files the engine could not analyze:
         # unparsed files and files under skipped directories inside the target.
         self._unresolved_mods: set[str] = set()
+        self._unparsed_mods: dict[str, ParsedFile] = {}  # module names of files that exist but did not parse
+        self._unparsed_rels: dict[str, ParsedFile] = {}
         self.skipped_dirs: dict[str, int] = {}
         self._build()
 
@@ -178,6 +181,9 @@ class PyProject:
             if pf.tree is None:
                 self.unparsed.append(pf)
                 self._unresolved_mods.update(names)
+                self._unparsed_rels["/".join(parts)] = pf
+                for n in names:
+                    self._unparsed_mods.setdefault(n, pf)
                 continue
             canonical = next((n for n in names if n not in self.modules), None)
             if canonical is None:
@@ -471,6 +477,67 @@ class PyProject:
                 sm = self._find(m, src)
                 if self._names_unresolved(src.split(".")) or self._unres(sm.name if sm is not None else src, parts, seen, hops + 1):
                     return True
+        return False
+
+    def unparsed_import(self, importer: Module, name: str) -> Optional[ParsedFile]:
+        """The unparsed file an import of `name` in `importer` loads, None when a parsed module answers."""
+        if not self._unparsed_mods or self._find(importer, name) is not None:
+            return None
+        hit = self._unparsed_mods.get(name)
+        if hit is not None:
+            return hit
+        parts = tuple(importer.pf.rel.replace("\\", "/").split("/"))[:-1]
+        base = "/".join(parts + tuple(name.split(".")))
+        return self._unparsed_rels.get(base + ".py") or self._unparsed_rels.get(base + "/__init__.py")
+
+    def unparsed_origin(self, module: str, dotted: str) -> bool:
+        """True when `dotted`, as seen from `module`, comes from a project file that exists but could not be
+        parsed: imported from it, or bound to what such an import returns."""
+        if not self._unparsed_mods:
+            return False
+        return self._origin(module, tuple(dotted.split(".")), set(), 0)
+
+    def _origin(self, module: str, parts: tuple[str, ...], seen: set, hops: int) -> bool:
+        m = self.module(module)
+        if m is None or hops > _MAX_HOPS or not parts or not all(parts) or (m.name, parts) in seen:
+            return False
+        seen.add((m.name, parts))
+        for i in range(len(parts), 0, -1):
+            sym = self._symbols[m.name].get(_dotted(parts[:i]))
+            if sym is None:
+                continue
+            if sym.kind != "assign":
+                return False
+            value = getattr(sym.node, "value", None)
+            if isinstance(value, ast.Call):
+                value = value.func
+            names: list[str] = []
+            while isinstance(value, ast.Attribute):
+                names.append(value.attr)
+                value = value.value
+            if not isinstance(value, ast.Name):
+                return False
+            names.append(value.id)
+            return self._origin(m.name, tuple(reversed(names)) + parts[i:], seen, hops + 1)
+        target = self._bindings[m.name].get(parts[0])
+        if target is not None:
+            full = target.split(".") + list(parts[1:])
+            for i in range(len(full), 0, -1):
+                name = _dotted(tuple(full[:i]))
+                found = self._find(m, name)
+                if found is not None:
+                    return i < len(full) and self._origin(found.name, tuple(full[i:]), seen, hops + 1)
+                if self.unparsed_import(m, name) is not None:
+                    return True
+            return False
+        if parts[0].startswith("_") or hasattr(builtins, parts[0]):
+            return False
+        for src in self._stars[m.name]:
+            sm = self._find(m, src)
+            if sm is None and self.unparsed_import(m, src) is not None:
+                return True
+            if sm is not None and self._origin(sm.name, parts, seen, hops + 1):
+                return True
         return False
 
     def resolve(self, module: str, dotted: str) -> Optional[Symbol]:

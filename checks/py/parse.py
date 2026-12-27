@@ -62,11 +62,26 @@ _NEWER = [re.compile(p, re.MULTILINE) for p in (
 )]
 
 
+# `except A, B:` without parentheses is valid from Python 3.14. Each repetition needs a comma: linear.
+_EXCEPT_LIST = re.compile(r"^[ \t]*except[ \t]+([\w.]+(?:[ \t]*,[ \t]*[\w.]+)+)[ \t]*:", re.MULTILINE)
+
+
 def _classify(text: str) -> str:
     masked = mask_comments(text, "hash")
-    if any(rx.search(masked) for rx in _PY2):
+    listed = []
+
+    def types(m: re.Match) -> str:
+        """Blank a list of exception types; `except ValueError, e:` stays."""
+        names = [n.strip() for n in m.group(1).split(",")]
+        if len(names) < 3 and not all("." in n or n[:1].isupper() for n in names[1:]):
+            return m.group(0)
+        listed.append(m.start())
+        return ""
+
+    rest = _EXCEPT_LIST.sub(types, masked)
+    if any(rx.search(rest) for rx in _PY2):
         return "python2"
-    if any(rx.search(masked) for rx in _NEWER):
+    if listed or any(rx.search(masked) for rx in _NEWER):
         return "newer-syntax"
     return "syntax"
 

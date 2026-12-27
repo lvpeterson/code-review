@@ -30,6 +30,20 @@ project-level findings when nothing else does.
   `REVIEW` pattern checks and one note listing them; they are never analyzed
   in depth. The fallback reuses the id `PY-XSS-001` for `mark_safe`/`Markup`
   matches in these files.
+- **Newer syntax**: `except A, B:` without parentheses (Python 3.14) is
+  classed `newer-syntax` when it lists exception types (every name after the
+  first dotted or capitalised, or three names or more) and nothing else in the
+  file is a Python 2 sign.
+- **Guards in unparsed files**: a dependency, `Annotated` alias, decorator,
+  base class, mixin, permission class, view or app/router object that comes
+  from a project file that did not parse makes the route `unknown` (REVIEW),
+  never protected and not a certain missing-auth finding. So does an unparsed
+  file that wires `before_request` (Flask) or dependencies or middleware
+  (FastAPI) and is linked to the route by imports, or (Django) that names a
+  permission default or an auth-like middleware. A call into an unparsed file
+  never counts as a verifier. A load is `PY-AUTHZ-001` for review when a call
+  or guard named like an access check is in such a file. A route with no
+  reference to an unparsed file stays as it was.
 - **Unanalyzable local modules**: an auth name imported from a local module the
   engine could not analyze (an unparsed file, or a file under a skipped
   directory inside the target) is `unknown`, even when the name looks like a

@@ -648,6 +648,13 @@ def _leaf(name: str) -> str:
     return name.rpartition(".")[2]
 
 
+# A permission default, or a middleware named like auth (Django's own AuthenticationMiddleware only reads
+# the user). Bounded repeats: linear.
+_UNREAD_SETTINGS = re.compile(
+    r"\bDEFAULT_PERMISSION_CLASSES\b|\bLoginRequiredMiddleware\b"
+    r"|(?!\w*AuthenticationMiddleware)\b\w{0,60}(?:Auth|Login|Token|Jwt|JWT|Permission)\w{0,60}Middleware\b")
+
+
 # -- route info + resolver ------------------------------------------------------
 
 @dataclass
@@ -658,6 +665,7 @@ class RouteInfo:
     as_view: Optional[ast.Call] = None
     action_perm: Optional[tuple] = None               # (node, module) from @action(permission_classes=...)
     module: str = ""                                  # module of the urls.py entry (resolves `as_view(...)` kwargs)
+    unread: str = ""                                  # the view's name, when it comes from an unparsed file
 
 
 @dataclass
@@ -793,6 +801,8 @@ class Resolver:
         leaf = _leaf(qualified)
         if sym is not None and sym.kind == "class":
             v, s = self._perm_class(sym)
+            if v in ("never", "public") and pyauth.rests_on_unparsed(self.project, sym):
+                return [pyauth.unread_guard(sym.qualname, sym)], False
             if v == "unsafe_only":
                 v = "protects" if not (methods & _SAFE_METHODS) else "not_guard"
             elif v == "public":
@@ -871,6 +881,8 @@ class Resolver:
         sym, cls = info.sym, info.cls
         if sym is None and cls is None:
             res.unresolved_view = True
+            if info.unread:
+                res.guards.append(pyauth.unread_guard(info.unread))
             return res
         if cls is None and sym is not None and sym.kind == "class":
             cls = sym
@@ -924,6 +936,8 @@ class Resolver:
                       for n in mro)
         self._method_decorators(classes, methods, res)
         self._dispatch_chain(mro, res)
+        if pyauth.rests_on_unparsed(project, cls):
+            res.guards.append(pyauth.unread_guard(cls.qualname))  # an unread base or mixin may deny
         if res.drf:
             self._drf_perms(mro, info, methods, res)
 
@@ -1067,6 +1081,15 @@ class Resolver:
 
     def globals_for(self, route, res: Resolution) -> list:
         out: list = []
+        # Settings are loaded by name, never imported: any unparsed file with these may be them.
+        for pf, _imports, _importers in pyauth.unread_wiring(self.project, _UNREAD_SETTINGS):
+            hits = {m.group(0) for m in _UNREAD_SETTINGS.finditer(pf.text)}
+            permissions = "DEFAULT_PERMISSION_CLASSES" in hits
+            middleware = hits - {"DEFAULT_PERMISSION_CLASSES"}
+            if res.drf:
+                middleware -= {"LoginRequiredMiddleware"}  # DRF views are exempt from it
+            if middleware or res.drf and permissions:
+                out.append(("unknown", pf.rel + pyauth.UNREAD_SOURCE))
         for mw in self.mws:
             if mw.kind == "lrm":
                 if res.login_not_required:

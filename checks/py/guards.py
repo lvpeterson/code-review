@@ -510,6 +510,24 @@ def reachable(project, roots: Iterable) -> set:
     return seen
 
 
+def unread_sources(project, mods: set, marker) -> list:
+    """Files that did not parse, mention `marker`, and are linked by imports to one of `mods`: they import
+    it, or a module that reaches it imports them. A guard they register cannot be read."""
+    files = pyauth.unread_wiring(project, marker)
+    if not files or not mods:
+        return []
+    below = reachable(project, mods)
+    cache = project.__dict__.setdefault("_reach", {})
+
+    def reach(name: str) -> set:
+        if name not in cache:
+            cache[name] = reachable(project, [name])
+        return cache[name]
+
+    return [pf.rel + pyauth.UNREAD_SOURCE for pf, imports, importers in files
+            if any(mods & reach(n) for n in imports) or any(p in below or mods & reach(p) for p in importers)]
+
+
 # -- route/path matching ----------------------------------------------------
 
 _PARAM = re.compile(r"<([^>]*)>|\{([^}]*)\}")

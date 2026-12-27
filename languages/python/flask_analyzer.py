@@ -296,6 +296,9 @@ def _chains(reg: _Registry, key, seen: tuple = ()) -> list:
     return out[:_MAX_PREFIXES] or [(key,)]
 
 
+_UNREAD_WIRING = re.compile(r"\bbefore_(app_)?request\b")
+
+
 def _expr_dotted(node: ast.AST) -> Optional[str]:
     return dotted_name(node.func if isinstance(node, ast.Call) else node)
 
@@ -365,6 +368,8 @@ def _class_attr(project, cls, attr: str):
 def _class_guards(project, cls, methods: list) -> tuple:
     found: list = []
     public = False
+    if pyauth.rests_on_unparsed(project, cls):
+        found.append(pyauth.unread_guard(cls.qualname))  # an unread base may set method_decorators
     for attr in ("decorators", "method_decorators"):
         hit = _class_attr(project, cls, attr)
         if hit is not None:
@@ -573,15 +578,19 @@ def _collect_hooks(project, reg, route_mods: dict) -> list:
         if mod.is_test:
             return  # hooks in test modules never count
         sym = sym or Symbol(mod.name, f"{fn.name}@{fn.lineno}", "function", fn)
-        if not pyauth.body_denies(project, sym):
+        unread = not pyauth.body_denies(project, sym)
+        if unread and not pyauth.rests_on_unparsed(project, sym):
             return
+        register(mod, fn.name, fn.lineno, owner_dotted, attr, unconditional,
+                 guards.Exempt(unresolved=True) if unread else guards.scan_exempt(project, mod.name, sym, _PROFILE))
+
+    def register(mod, name, line, owner_dotted, attr, unconditional, exempt):
         scope, key, owner = _hook_owner(project, reg, mod.name, owner_dotted, attr)
         confident = unconditional
         if owner is not None:
             roots = {owner[0]} | route_mods.get(owner, set())
             confident = confident and mod.name in guards.reachable(project, roots)
-        hooks.append(_Hook(fn.name, mod.pf.rel.replace("\\", "/"), fn.lineno, scope, key,
-                           guards.scan_exempt(project, mod.name, sym, _PROFILE), confident))
+        hooks.append(_Hook(name, mod.pf.rel.replace("\\", "/"), line, scope, key, exempt, confident))
 
     for mod in project.iter_modules(include_tests=True):
         top = {id(st) for st in mod.pf.tree.body}
@@ -600,6 +609,9 @@ def _collect_hooks(project, reg, route_mods: dict) -> list:
                     fsym = Symbol(sym.module, f"{sym.qualname}@{sym.node.lineno}", "function", sym.node)
                     add(project.module(sym.module) or mod, sym.node, owner, node.func.attr,
                         id(node) in top_calls, fsym)
+                elif owner and target and not mod.is_test and project.unparsed_origin(mod.name, target):
+                    register(mod, target, node.lineno, owner, node.func.attr, id(node) in top_calls,
+                             guards.Exempt(unresolved=True))
     return hooks
 
 
@@ -759,6 +771,12 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                 base = explicit or name.lower()
             info = _make_info(project, reg, guard_module, owner_key, guard_names, guard_names,
                               sym, methods, base)
+            expr = _arg_or_kw(node, 2, "view_func") if attr == "add_url_rule" else (node.args or [None])[0]
+            view = _expr_dotted(expr) if sym is None and expr is not None else None
+            if view and project.unparsed_origin(mod.name, view):
+                info.guards.append(pyauth.unread_guard(view))
+            if owner_dotted and project.unparsed_origin(owner_module, owner_dotted):
+                info.guards.append(pyauth.unread_guard(owner_dotted))
             if via is not None:
                 info.path_guess = via.path_guess
                 _wrapper_guards(project, info, via.wraps)
@@ -822,6 +840,8 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                     info = _make_info(project, reg, mod.name, owner_key, guard_names,
                                       [d.dotted for d in others], sym, methods,
                                       explicit if explicit is not None else node.name)
+                    if project.unparsed_origin(mod.name, owner_dotted):
+                        info.guards.append(pyauth.unread_guard(owner_dotted))
                     kind_word = "class" if is_cls else "def"
                     for sub in subs:
                         for prefix in prefixes:
@@ -875,6 +895,11 @@ class FlaskAnalyzer(BaseFrameworkAnalyzer):
                         globals_.append(("protects", hook.source))
                     elif effect == "maybe":
                         globals_.append(("unknown", f"{hook.source}; scope or exemptions not statically resolvable"))
+            if reg is not None:
+                project = self._ctx["project"]
+                mods = [project.module_for_rel(f) for f in (route.file, route.source_file) if f]
+                globals_ += [("unknown", s) for s in guards.unread_sources(
+                    project, {m.name for m in mods if m is not None}, _UNREAD_WIRING)]
             result = pyauth.decide(info.guards if info else [], globals_)
             pyauth.apply(route, result)
             seen_guards += result.guards
