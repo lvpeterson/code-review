@@ -22,6 +22,22 @@ def owner_framework(running: list[str]) -> Optional[str]:
     return None
 
 
+_BY_COLUMN = "DynamoDB calls taken as the caller's own because of a column name: "
+
+
+def _column_note(project) -> None:
+    """One note, on the owner's result, for the reads, deletes and queries that only the name of a
+    column cleared. Every analyzer adds to the same set of call sites and rewrites the note."""
+    notes = project.__dict__.get("_owner_notes_list")
+    if notes is None:
+        return
+    count = len(project.__dict__.get("_dynamo_by_column", ()))
+    notes[:] = [n for n in notes if not n.startswith(_BY_COLUMN)]
+    if count:
+        notes.append(f"{_BY_COLUMN}{count}. The column name (for example `user_id`) says it holds the owner, and no "
+                     "table definition could be read, so check that the column does hold the owner.")
+
+
 def project_level(root: Path, framework: str, peers: Optional[list[str]]) -> tuple[list[Finding], list[str]]:
     """Fallback findings + unparsed note, only when `framework` is the owner."""
     if peers is not None:
@@ -29,9 +45,10 @@ def project_level(root: Path, framework: str, peers: Optional[list[str]]) -> tup
     else:
         from languages.python.detector import detect_frameworks
         running = detect_frameworks(root) + [framework]
-    if owner_framework(running) != framework:
-        return [], []
     project = get_project(root)
+    if owner_framework(running) != framework:
+        _column_note(project)  # the owner may have run already
+        return [], []
     unparsed = project.unparsed
     findings: list[Finding] = []
     for pf in unparsed:
@@ -52,6 +69,8 @@ def project_level(root: Path, framework: str, peers: Optional[list[str]]) -> tup
     notes = [n for n in (unparsed_note(unparsed), project.skipped_note(), cache.cut_off_note(),
                          cache.failed_note(), reply_note(project)) if n]
     notes.extend(run(project, (config_notes, sca_notes)))  # a failure is recorded and becomes the failure note
+    project.__dict__["_owner_notes_list"] = notes
+    _column_note(project)
     return findings, notes
 
 
@@ -62,3 +81,7 @@ def append_project_level(analyzer, result: ScanResult) -> None:
     result._taint_root = analyzer.target_path  # type: ignore[attr-defined]
     result.findings = collapse(result.findings + findings)
     result.notes.extend(notes)
+    if notes:  # the owner: later analyzers rewrite the note on this list
+        project = get_project(analyzer.target_path)
+        project.__dict__["_owner_notes_list"] = result.notes
+        _column_note(project)

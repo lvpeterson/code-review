@@ -20,7 +20,7 @@ from typing import Optional
 
 from checks import idor as idor_checks
 from checks.py import auth as pyauth
-from checks.py import dynamo_schema
+from checks.py import dynamo_keys, dynamo_schema
 from checks.py import entry as pyentry
 from checks.py import rulebase
 from checks.py import valueflow as vf
@@ -95,6 +95,8 @@ _EXPRESSION_TOKEN = re.compile(r"[:#]?[\w.]+|<=|>=|<>|[=<>(),]")
 # Item attributes that say whose it is, compared without case or underscores.
 _OWNER_COLUMNS = frozenset({"owner", "ownerid", "user", "userid", "tenant", "tenantid", "accountid",
                             "createdby", "pk", "sk"})
+# The columns of a DynamoDB key whose name says they hold the owner. `pk` and `sk` say nothing.
+_OWNER_KEY_COLUMNS = (_OWNER_COLUMNS - {"pk", "sk"}) | {"customerid"}
 # A call that does not come back when there is no such row.
 _MUST_FIND = frozenset({"get_object_or_404", "get_list_or_404", "get_or_404", "first_or_404", "one_or_404",
                         "one", "scalar_one"})
@@ -393,6 +395,8 @@ class _Ctx:
         unread = False
         for obj, user in ((left, right), (right, left)):
             om, um = self.marks(obj), self.marks(user)
+            if self.restates(obj):
+                continue  # it holds for whatever item the key reaches
             if OBJ not in om and not self.is_key(obj, user):
                 continue
             if OBJ not in um and REQ not in um:
@@ -402,6 +406,10 @@ class _Ctx:
                     return MAYBE
             unread = unread or self.touches_claim(user)
         return MAYBE if unread else None
+
+    def restates(self, node) -> bool:
+        """`node` is a field of the loaded object that the load's own key gave the user."""
+        return False
 
     def is_key(self, node, other) -> bool:
         """`node` is the client's id this load is keyed by, and `other` a verified claim."""
@@ -609,6 +617,20 @@ class _FlowCtx(_Ctx):
         got = self.run.marks(self.frame, node)
         return frozenset(OBJ if m == self.run.mark else m for m in got if m in (USER, UNSURE, REQ, self.run.mark))
 
+    def restates(self, node) -> bool:
+        columns = self.run.restated.get(self.run.mark)
+        if not columns:
+            return False
+        if isinstance(node, ast.Name):
+            binds = _bindings_of(self.shape, node.id)
+            node = binds[0][1] if len(binds) == 1 else node
+        key = None
+        if isinstance(node, ast.Subscript):
+            key = node.slice
+        elif isinstance(node, ast.Call) and _leaf(node) == "get" and node.args:
+            key = node.args[0]
+        return _key_name(key) != "" and bool(columns & {_key_name(key), "*"})
+
     def is_key(self, node, other) -> bool:
         return ast.dump(node) in self.run.load_keys().get(id(self.frame), ()) \
             and self.run.claim(self.frame, other, set())
@@ -675,6 +697,7 @@ class _Run:
         self._ctxs: dict = {}
         self._keys: dict = {}  # load mark -> `load_keys`
         self.guarded: dict = {}  # load site number -> frame id -> nodes behind a check on it
+        self.restated: dict = {}  # load mark -> columns its DynamoDB key was given the user in
         self.read_open = self.perm_unsure = False  # a permission that lets every object be read
         self._judging: set = set()  # load sites whose verdict is being worked out (cycle guard)
 
@@ -874,10 +897,7 @@ class _Run:
         if kw.arg in _NOT_KEY_KW or kw.arg.rpartition("__")[2] in _BAD_LOOKUPS:
             return None
         if kw.arg in ("Key", "filter"):
-            got = self._document(frame, kw.value, set())
-            if got == YES and kw.arg == "Key" and self._sort_keyed(frame, call, kw.value):
-                return MAYBE
-            return got
+            return self._document(frame, kw.value, set())
         return self.user_value(frame, kw.value)
 
     def _document(self, frame, node, seen: set) -> Optional[str]:
@@ -912,6 +932,9 @@ class _Run:
         leaf = _leaf(call)
         if leaf not in _CONDITION_STEPS:
             return None
+        if leaf == "get_item" and any(k.arg == "Key" for k in call.keywords):
+            pinned, held = self._get_item(frame, call)
+            return YES if pinned else MAYBE if held else None
         out = [self._keyword(frame, k, call) for k in call.keywords]
         for i, a in enumerate(call.args):
             if leaf in ("find_one", "find_one_and_update", "find_one_and_delete"):
@@ -1278,13 +1301,18 @@ class _Run:
 
     def client_key(self, frame, call: ast.Call, args: list) -> list:
         """The key arguments the client chooses part of."""
-        if _leaf(call) == "put_item" and not self._open_partition(frame, call, args[0]):
+        put = _leaf(call) == "put_item"
+        doc = self._reader(frame, call).doc(args[0]) if put else None
+        # A name something unread may have written over: the whole item is the client's to choose.
+        overwritten = doc is not None and bool(doc.unsure)
+        if put and not overwritten and not self._open_partition(frame, call, args[0]):
             args = self._written_keys(frame, call, args[0]) or args
-        if _leaf(call) == "put_item" and self._sorted_by_user(frame, call):
-            args = [*args, *self._key_like_values(frame, call)]
-        schema = self._schema(frame, call) if _leaf(call) == "put_item" else None
-        if schema:
-            args = [*args, *(v for n, v in self._item_attributes(frame, call) if n == schema[0])]
+        if put and doc is not None:
+            schema = self._schema(frame, call)
+            args = [*args, *(v for n, nodes in doc.values.items() for v in nodes.values()
+                             if _sort_like(n) and self.user_value(frame, v) == YES
+                             for v in self._key_like_values(frame, doc)),
+                    *(v for n, nodes in doc.values.items() if schema and n == schema[0] for v in nodes.values())]
         return [a for a in args if REQ in self.marks(frame, a)]
 
     def _open_partition(self, frame, call: ast.Call, item) -> bool:
@@ -1362,6 +1390,39 @@ class _Run:
             return statement.value.lower()
         return None
 
+    def _reader(self, frame, call: ast.Call) -> dynamo_keys.Reader:
+        return dynamo_keys.Reader(self.project, frame.fn, _shape(self.project, frame.fn.node), call)
+
+    def _is_the_user(self, frame, nodes) -> bool:
+        return all(self.user_value(frame, v) == YES for v in nodes)
+
+    def _holds_user(self, frame, node) -> bool:
+        """Some part of `node` is the user."""
+        return any(isinstance(n, (ast.Name, ast.Attribute, ast.Subscript, ast.Call))
+                   and self.user_value(frame, n) == YES for n in ast.walk(node))
+
+    def _restated(self, frame, call: ast.Call) -> frozenset:
+        """The columns the call's key or item is given the user in: a condition that says the same
+        of one of them holds for whatever item the key reaches, so it restricts nothing. "*" when a
+        part that cannot be read may hold the user."""
+        kw = {k.arg: k.value for k in call.keywords if k.arg}
+        node = kw.get("Item" if _leaf(call) == "put_item" else "Key")
+        if node is None:
+            return frozenset()
+        doc = self._reader(frame, call).doc(node)
+        if doc is None:
+            node = self._bound(frame, node)
+            made = any(isinstance(n, ast.Call) and not self.ctx(frame).external(n) for n in ast.walk(node))
+            return frozenset({"*"}) if made or self._holds_user(frame, node) else frozenset()
+        names = {n for n, nodes in doc.values.items()
+                 if any(self.user_value(frame, v) == YES for v in nodes.values())}
+        if any(self._holds_user(frame, v) for v in doc.opaque.values()):
+            names.add("*")
+        if _leaf(call) == "put_item":  # only what is part of the key restates
+            schema = self._schema(frame, call)
+            names = {n for n in names if n == "*" or _sort_like(n) or schema and n in schema}
+        return frozenset(names)
+
     def _condition_scoped(self, frame, call: ast.Call) -> bool:
         """A `ConditionExpression` that lets the write through only on the user's own item."""
         kw = {k.arg: k.value for k in call.keywords if k.arg}
@@ -1370,32 +1431,24 @@ class _Run:
             return False
         condition = self._bound(frame, condition)
         restated = self._restated(frame, call)
+        if "*" in restated:
+            return False
         if not isinstance(condition, (ast.Constant, ast.JoinedStr)):
             return self._key_condition(frame, condition, restated)
-        values = self._bound(frame, kw["ExpressionAttributeValues"]) if "ExpressionAttributeValues" in kw else None
         if not (isinstance(condition, ast.Constant) and isinstance(condition.value, str)
-                and isinstance(values, ast.Dict)) or re.search(r"(?i)\b(or|not)\b", condition.value):
+                and "ExpressionAttributeValues" in kw) or re.search(r"(?i)\b(or|not)\b", condition.value):
             return False
-        users = {k.value for k, v in zip(values.keys, values.values)
-                 if _key_name(k) and self.user_value(frame, v) == YES}
+        values = self._reader(frame, call).doc(kw["ExpressionAttributeValues"])
+        if values is None or any(p not in values.values or p in values.unsure
+                                 for p in re.findall(r":\w+", condition.value)):
+            return False
+        users = {n for n, nodes in values.values.items() if self._is_the_user(frame, nodes.values())}
         for m in re.finditer(r"([#\w.]+)\s*(?<![<>!=])=\s*(:\w+)|(:\w+)\s*=\s*([#\w.]+)", condition.value):
             column, value = (m.group(1), m.group(2)) if m.group(1) else (m.group(4), m.group(3))
             column = self._column(frame, call, column)
             if value in users and (column is None or self._owner_column(column) and column not in restated):
                 return True
         return False
-
-    def _restated(self, frame, call: ast.Call) -> frozenset:
-        """The key attributes the call gives the user as their value: a condition that says the same
-        of one of them holds for whatever item the key reaches, so it restricts nothing."""
-        if _leaf(call) == "put_item":
-            schema = self._schema(frame, call)
-            return self._sorted_by_user(frame, call) | frozenset(
-                n for n, v in self._item_attributes(frame, call)
-                if schema and n in schema and self.user_value(frame, v) == YES)
-        key = next((k.value for k in call.keywords if k.arg == "Key"), None)
-        entries = self._key_entries(frame, key) if key is not None else None
-        return frozenset(n for n, v, _op in entries or () if self.user_value(frame, v) == YES)
 
     def _column(self, frame, call: ast.Call, name: str) -> Optional[str]:
         """The attribute an expression string names; "" when it cannot be read, None for a `#name`
@@ -1407,10 +1460,11 @@ class _Run:
             return ""
         if "ExpressionAttributeNames" not in kw:
             return None
-        names = self._bound(frame, kw["ExpressionAttributeNames"])
-        if not isinstance(names, ast.Dict):
+        names = self._reader(frame, call).doc(kw["ExpressionAttributeNames"])
+        if names is None or name in names.unsure:
             return ""
-        return next((_key_name(v) for k, v in zip(names.keys, names.values) if _key_name(k) == name), "")
+        nodes = list(names.values.get(name, {}).values())
+        return _key_name(nodes[0]) if len(nodes) == 1 else ""
 
     def _owner_column(self, column: str) -> bool:
         return column.replace("_", "").lower() in _OWNER_COLUMNS
@@ -1435,242 +1489,163 @@ class _Run:
         # A column that is not the key is absent from other items too.
         return any(c.lower() in _PRIMARY_KEYS or ids == [c] for c in columns if c)
 
-    def _put_scoped(self, frame, call: ast.Call, item) -> bool:
-        """A put replaces whatever holds the key: the key itself must be the user's, or the
-        condition must keep it off another user's item."""
-        schema = self._schema(frame, call)
-        if schema:
-            partition = self._declared_partition(frame, call, item, schema[0])
-            if partition is not None:  # the declared key decides; None leaves it to the usual rule
-                return partition or self._condition_scoped(frame, call) or self._new_item_only(frame, call, item)
-        keys: dict = {}  # primary key name -> whether every value written to it is the user
-        for name, v, sure in self._written_entries(frame, call, item):
-            if name in _PRIMARY_KEYS:
-                keys[name] = keys.get(name, True) and sure and self.user_value(frame, v) == YES
-        # The user as the partition key puts the item among their own. As the sort key alone it
-        # does not, when the partition key is someone else's to choose.
-        partition = [keys[n] for n in ("pk", "id") if n in keys]
-        if any(partition) or keys.get("sk") and not partition and not self._open_partition(frame, call, item) \
-                and not any(REQ in self.marks(frame, v) for v in self._key_like_values(frame, call)):
-            return True
-        return self._condition_scoped(frame, call) or self._new_item_only(frame, call, item)
-
-    def _item_attributes(self, frame, call: ast.Call) -> list:
-        """(name, value) for every attribute seen written to the item of a `put_item`, on any path."""
-        item = next((k.value for k in call.keywords if k.arg == "Item"), None)
-        if item is None:
-            return []
-        docs, out = [item], []
-        if isinstance(item, ast.Name):
-            docs = [v for _s, v in _bindings_of(_shape(self.project, frame.fn.node), item.id) if v is not None]
-            out = [(_key_name(t.slice), n.value) for n in ast.walk(frame.fn.node) if isinstance(n, ast.Assign)
-                   for t in n.targets if isinstance(t, ast.Subscript) and dotted(t.value) == item.id]
-        for doc in docs:
-            out += [(n, v) for n, v, _op in self._key_entries(frame, doc) or ()]
-        return out
-
-    def _sorted_by_user(self, frame, call: ast.Call) -> frozenset:
-        """The attributes of a put item that look like a sort key and hold the user."""
-        return frozenset(n for n, v in self._item_attributes(frame, call)
-                         if _sort_like(n) and self.user_value(frame, v) == YES)
-
-    def _key_like_values(self, frame, call: ast.Call) -> list:
-        """What a put item gives the attributes that look like a key other than the sort key."""
-        return [v for n, v in self._item_attributes(frame, call)
-                if not _sort_like(n) and (_is_id(n) or n.lower().endswith(("key", "pk", "hash", "partition")))]
-
     def _schema(self, frame, call: ast.Call) -> Optional[tuple]:
         return dynamo_schema.schema_for(self.project, frame.fn, call)
 
-    def _declared_partition(self, frame, call: ast.Call, item, name: str) -> Optional[bool]:
-        """True when a put always writes the user to the declared partition key, False when the
-        client has a say in it, None when the server does."""
-        values = [v for n, v in self._item_attributes(frame, call) if n == name]
-        doc = self._bound(frame, item)
-        entries = self._key_entries(frame, doc)
-        if entries is not None:
-            sure = any(n == name and op != "shadowed" for n, _v, op in entries)
-            unread = any(op == "spread" for _n, _v, op in entries)
-        else:  # `item = body; item[name] = sub`
-            sure, unread = isinstance(item, ast.Name) and self._written_before(frame, call, item.id, name), True
-        if sure and values and all(self.user_value(frame, v) == YES for v in values):
-            return True
-        if any(self._client_chosen(frame, v) for v in values) or unread and not sure and REQ in self.marks(frame, item):
-            return False
+    def _key_like_values(self, frame, doc: dynamo_keys.Doc) -> list:
+        """What an item gives the attributes that look like a key other than the sort key."""
+        return [v for n, nodes in doc.values.items() if not _sort_like(n)
+                and (_is_id(n) or n.lower().endswith(("key", "pk", "hash", "partition"))) for v in nodes.values()]
+
+    def _parts(self, frame, doc: dynamo_keys.Doc) -> list:
+        out = []
+        for name, nodes in doc.values.items():
+            proven = name not in doc.unsure
+            user = proven and self._is_the_user(frame, nodes.values())
+            client = not proven or any(self._client_chosen(frame, v) for v in nodes.values())
+            out.append(dynamo_keys.Part(name, user, client, proven))
+        return out
+
+    def _key_pins(self, frame, call: ast.Call, node) -> tuple:
+        """(why the key `node` reaches only the user's items or None, whether the user is in it)."""
+        doc = self._reader(frame, call).doc(node)
+        if doc is None:
+            held = bool(self.marks(frame, node) & {USER, UNSURE}) or self._holds_user(frame, self._bound(frame, node))
+            return None, held
+        why = dynamo_keys.pins(self._parts(frame, doc), not doc.closed, self._schema(frame, call),
+                               _OWNER_KEY_COLUMNS)
+        return why, any(self._holds_user(frame, v) for v in doc.every.values())
+
+    def _get_item(self, frame, call: ast.Call) -> tuple:
+        return self._key_pins(frame, call, next(k.value for k in call.keywords if k.arg == "Key"))
+
+    def _query_entries(self, frame, call: ast.Call, node) -> Optional[list]:
+        """(column, values, operator) of a `Key(...)` condition; None when part of it is not read."""
+        node = self._bound(frame, node)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
+            left = self._query_entries(frame, call, node.left)
+            right = self._query_entries(frame, call, node.right)
+            return None if left is None or right is None else left + right
+        if isinstance(node, ast.Call) and node.args and isinstance(node.func, ast.Attribute):
+            made = node.func.value
+            op = "eq" if node.func.attr == "eq" else "range" if node.func.attr in _SORT_OPERATORS else ""
+            if op and isinstance(made, ast.Call) and len(made.args) == 1:
+                return [(self._reader(frame, call).name(made.args[0]) or "", [a], op) for a in node.args]
         return None
 
-    def _written_before(self, frame, call: ast.Call, item: str, name: str) -> bool:
-        """The item called `item` certainly holds attribute `name` when `call` runs, and nothing that
-        happens to it before can put something else there unseen: it is only read, or written by a
-        literal attribute name."""
-        shape = _shape(self.project, frame.fn.node)
-        binds = _bindings_of(shape, item)
-        if len(binds) != 1 or binds[0][1] is None:
-            return False
-        literal = binds[0][1]
-        sure = isinstance(literal, ast.Dict) and None not in literal.keys \
-            and any(_key_name(k) == name for k in literal.keys)
-        for n in ast.walk(frame.fn.node):
-            if not (isinstance(n, ast.Name) and n.id == item and isinstance(n.ctx, ast.Load)) \
-                    or n.lineno > call.end_lineno:
-                continue
-            up = shape.parent.get(id(n))
-            if isinstance(up, ast.Subscript) and up.value is n:
-                if isinstance(up.ctx, ast.Load):
-                    continue
-                if not _key_name(up.slice):
-                    return False
-                st = shape.statement(up)
-                sure = sure or _key_name(up.slice) == name and isinstance(st, ast.Assign) \
-                    and id(call) in _walk_all(shape.following(st))
-            elif not (isinstance(up, ast.Attribute) and up.attr in ("get", "keys", "values", "items")
-                      or isinstance(up, ast.keyword) and up.arg == "Item" and shape.parent.get(id(up)) is call):
-                return False
-        return sure
+    def _string_entries(self, frame, call: ast.Call, text, values) -> Optional[list]:
+        """The same for a condition written as a string: every placeholder must have one value."""
+        text = self._bound(frame, text)
+        if not (isinstance(text, ast.Constant) and isinstance(text.value, str) and values is not None):
+            return None
+        read = dynamo_keys.atoms(text.value)
+        doc = self._reader(frame, call).doc(values)
+        if read is None or doc is None or any(p not in doc.values or p in doc.unsure for _c, p, _o in read):
+            return None
+        return [(self._column(frame, call, c) or "", list(doc.values[p].values()), op) for c, p, op in read]
 
-    def scoped_access(self, frame, call: ast.Call, args: list) -> bool:
-        """The key or condition of the call pins it to the user's own items."""
+    def _query_pins(self, frame, call: ast.Call, args: list) -> Optional[str]:
+        kw = {k.arg: k.value for k in call.keywords if k.arg}
+        condition = self._bound(frame, args[0])
+        schema = self._schema(frame, call)
+        text = isinstance(condition, ast.Constant)
+        values = kw.get("ExpressionAttributeValues")
+        entries = self._string_entries(frame, call, condition, values) if text \
+            else self._query_entries(frame, call, condition)
+        if entries is None:
+            return None
+        parts = [dynamo_keys.Part(name, self._is_the_user(frame, nodes),
+                                  any(self._client_chosen(frame, v) for v in nodes), True, op)
+                 for name, nodes, op in entries]
+        why = dynamo_keys.pins(parts, False, schema, _OWNER_KEY_COLUMNS)
+        if why or schema or not text or "FilterExpression" not in kw:
+            return why
+        # A filter on the owner's column returns only the rows that name the user.
+        for name, nodes, op in self._string_entries(frame, call, kw["FilterExpression"], values) or ():
+            if op == "eq" and name.replace("_", "").lower() in _OWNER_KEY_COLUMNS and self._is_the_user(frame, nodes):
+                return "column"
+        return None
+
+    def _put_access(self, frame, call: ast.Call, item) -> str:
+        """A put replaces whatever holds the key: the key itself must be the user's, or the
+        condition must keep it off another user's item."""
+        doc = self._reader(frame, call).doc(item)
+        schema = self._schema(frame, call)
+
+        def user(name: str) -> bool:
+            return doc is not None and name in doc.values and name not in doc.unsure \
+                and self._is_the_user(frame, doc.values[name].values())
+
+        def client(name: str) -> bool:
+            return name in doc.unsure or any(self._client_chosen(frame, v) for v in doc.values[name].values())
+
+        if doc is not None and schema:
+            partition, sort = schema
+            if user(partition) or partition in doc.values and not client(partition) and sort and user(sort):
+                return ""
+        elif doc is not None:
+            names = {n.lower(): n for n in doc.values}
+            if "pk" in names and user(names["pk"]) or "id" in names and user(names["id"]) \
+                    and not ("pk" in names and client(names["pk"])):
+                return ""
+            # The user as the sort key alone, in an item with nothing that looks like another key.
+            if "sk" in names and user(names["sk"]) and doc.closed and not {"pk", "id"} & names.keys() \
+                    and not any(REQ in self.marks(frame, v) for v in self._key_like_values(frame, doc)):
+                return ""
+        if self._condition_scoped(frame, call) or self._new_item_only(frame, call, item):
+            return ""
+        if doc is None or schema:
+            return "medium"
+        owned = any(n.replace("_", "").lower() in _OWNER_KEY_COLUMNS and user(n) for n in doc.values)
+        # A client-chosen `id` or `pk` is likely the whole key: the put then replaces another's item.
+        whole = any(n.lower() in ("id", "pk") and client(n) for n in doc.values)
+        return "low" if owned and not whole else "medium"
+
+    def _by_column(self, frame, call: ast.Call) -> None:
+        """Count a call cleared only by the name of its column, for the scan note."""
+        mod = self.project.module(frame.fn.module)
+        if mod is not None and not mod.is_test and self._schema(frame, call) is None:
+            self.project.__dict__.setdefault("_dynamo_by_column", set()).add(
+                (mod.pf.rel.replace("\\", "/"), call.lineno, call.col_offset))
+
+    def access(self, frame, call: ast.Call, args: list) -> str:
+        """"" when the key or condition of the call pins it to the user's own items, else the
+        severity of the finding."""
         leaf = _leaf(call)
         if leaf == "put_item":
-            return self._put_scoped(frame, call, args[0])
+            return self._put_access(frame, call, args[0])
         if leaf in _DYNAMO_KEYS:
-            pinned = self._user_entry(frame, args[0]) and not self._sort_keyed(frame, call, args[0])
-            return pinned or leaf != "get_item" and self._condition_scoped(frame, call)
-        if leaf == "query":
-            condition = self._bound(frame, args[0])
-            schema = self._schema(frame, call)
-            if isinstance(condition, (ast.Constant, ast.JoinedStr)):
-                if len(args) < 2 or not self._user_entry(frame, args[1]):
-                    return False
-                entries = self._string_entries(frame, call, condition, args[1])
-                return self._declared_pins(frame, entries, schema) if schema \
-                    else not self._sort_only(frame, entries)
-            if schema:
-                return self._declared_pins(frame, self._condition_entries(frame, condition), schema)
-            return self._key_condition(frame, condition) \
-                and not self._sort_only(frame, self._condition_entries(frame, condition))
-        return len(args) > 1 and self._sql_scoped(frame, args[0], args[1])
+            why = self._key_pins(frame, call, args[0])[0]
+            if why == "proven" or leaf != "get_item" and self._condition_scoped(frame, call):
+                return ""
+            if why == "column" and leaf == "update_item":
+                return "low"  # it can create an item under a partition the client chose
+        elif leaf == "query":
+            why = self._query_pins(frame, call, args)
+        else:
+            return "" if len(args) > 1 and self._sql_scoped(frame, args[0], args[1]) else "medium"
+        if why == "column":
+            self._by_column(frame, call)
+        return "" if why else "medium"
 
     def _client_chosen(self, frame, node) -> bool:
         """The client has, or may have, a say in the value: not shown to be the user's or the server's."""
         return bool(self.marks(frame, node) & {REQ, UNSURE}) and self.user_value(frame, node) != YES
 
-    def _sort_only(self, frame, entries) -> bool:
-        """The key holds the user but nothing shows that it is the partition key, and the client
-        chooses another part of it: it may be the sort key, under anyone's partition.
-
-        `entries` are (attribute, value, operator): "eq"; "range" for a condition only a sort key
-        takes; "spread" for a part that cannot be read; "shadowed" for one a spread may overwrite."""
-        users = [(n.lower(), op) for n, v, op in entries
-                 if op != "spread" and self.user_value(frame, v) == YES]
-        clients = [(n.lower(), op) for n, v, op in entries if self._client_chosen(frame, v)]
-        if not users or not clients:
-            return False
-        sure = [(n, op) for n, op in users if op != "shadowed"]
-        # `pk`, and `id` beside `sk`, are the usual names of a partition key.
-        if ("pk", "eq") in sure or ("id", "eq") in sure and all(n == "sk" for n, _op in clients):
-            return False
-        # A query takes anything but equality on the sort key only, so the user's is the partition.
-        return not (any(op == "eq" for _n, op in sure) and all(op == "range" and n != "pk" for n, op in clients))
-
-    def _sort_keyed(self, frame, call: Optional[ast.Call], node) -> bool:
-        """`_sort_only` for a key document."""
-        entries = self._key_entries(frame, node)
-        if entries is None:
-            return False
-        schema = call is not None and self._schema(frame, call)
-        if not schema:
-            return self._sort_only(frame, entries)
-        return any(self.user_value(frame, v) == YES for _n, v, _op in entries) \
-            and not self._declared_pins(frame, entries, schema)
-
-    def _declared_pins(self, frame, entries, schema: tuple) -> bool:
-        """With the key names declared: the user is the partition key, or the sort key under a
-        partition key the client has no say in."""
-        partition, sort = schema
-
-        def given(name):
-            return [v for n, v, op in entries if n == name and op not in ("shadowed", "spread")]
-
-        head = given(partition)
-        if any(self.user_value(frame, v) == YES for v in head):
-            return True
-        return bool(head) and not any(op == "spread" for _n, _v, op in entries) \
-            and not any(self._client_chosen(frame, v) for v in head) \
-            and any(self.user_value(frame, v) == YES for v in given(sort))
-
     def sort_keyed_load(self, site) -> bool:
-        return isinstance(site.node, ast.Call) \
-            and any(k.arg == "Key" and self._sort_keyed(site.frame, site.node, k.value) for k in site.node.keywords)
-
-    def _key_entries(self, frame, node, depth: int = 0) -> Optional[list]:
-        """The `_sort_only` entries of a key document, spreads laid out; None when it is not one."""
-        doc = self._bound(frame, node)
-        if not isinstance(doc, ast.Dict):
-            return None
-        out: list = []
-        for k, v in zip(doc.keys, doc.values):
-            if k is not None:
-                name = _key_name(k)
-                out = [e for e in out if not name or e[0] != name]
-                out.append((name, v, "eq"))
-                continue
-            inner = self._key_entries(frame, v, depth + 1) if depth < 3 else None
-            if inner is not None:
-                names = {n for n, _v, _op in inner if n}
-                out = [e for e in out if e[0] not in names] + inner
-            elif self._client_chosen(frame, v):
-                out = [(n, x, op if op == "spread" else "shadowed") for n, x, op in out] + [("", v, "spread")]
-        return out
-
-    def _condition_entries(self, frame, node) -> list:
-        """The `_sort_only` entries of a `Key(...)` condition."""
-        node = self._bound(frame, node)
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
-            return self._condition_entries(frame, node.left) + self._condition_entries(frame, node.right)
-        if isinstance(node, ast.Call) and node.args and isinstance(node.func, ast.Attribute):
-            op = "eq" if node.func.attr == "eq" else "range" if node.func.attr in _SORT_OPERATORS else ""
-            if op:
-                return [(_attr_name(node.func.value), a, op) for a in node.args]
-        return [("", node, "eq")]
-
-    def _string_entries(self, frame, call: ast.Call, condition, values) -> list:
-        """The `_sort_only` entries of a literal key condition."""
-        values = self._bound(frame, values)
-        if not (isinstance(condition, ast.Constant) and isinstance(condition.value, str)
-                and isinstance(values, ast.Dict)):
-            return []
-        named = {_key_name(k): v for k, v in zip(values.keys, values.values)}
-        tokens = _EXPRESSION_TOKEN.findall(condition.value)
-        out = []
-        for i, token in enumerate(tokens):
-            if token not in named:
-                continue
-            before = [t.lower() for t in tokens[max(i - 4, 0):i]]
-            column, op = "", "eq"
-            if len(before) >= 2 and before[-1] == "=":
-                column = tokens[i - 2]
-            elif len(before) >= 2 and before[-1] in ("<", ">", "<=", ">=", ",", "between"):
-                column, op = tokens[i - 2], "range"
-            elif len(before) == 4 and before[-1] == "and" and before[-3] == "between":
-                column, op = tokens[i - 4], "range"
-            elif i + 2 < len(tokens) and tokens[i + 1] == "=":
-                column = tokens[i + 2]
-            out.append((self._column(frame, call, column) or "", named[token], op))
-        return out
-
-    def _user_entry(self, frame, node) -> bool:
-        doc = self._bound(frame, node)
-        if isinstance(doc, ast.Dict):
-            return any(self.user_value(frame, v) == YES for v in doc.values)
-        return self.user_value(frame, node) == YES
+        """A `get_item` whose key holds the user and does not pin the item."""
+        if not (isinstance(site.node, ast.Call) and any(k.arg == "Key" for k in site.node.keywords)
+                and _leaf(site.node) == "get_item"):
+            return False
+        pinned, held = self._get_item(site.frame, site.node)
+        return not pinned and held
 
     def _key_condition(self, frame, node, restated: frozenset = frozenset()) -> bool:
         node = self._bound(frame, node)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
             return self._key_condition(frame, node.left, restated) \
                 or self._key_condition(frame, node.right, restated)
-        return isinstance(node, ast.Call) and _leaf(node) in ("eq", "begins_with") and len(node.args) == 1 \
+        return isinstance(node, ast.Call) and _leaf(node) == "eq" and len(node.args) == 1 \
             and isinstance(node.func, ast.Attribute) and self._owner_column(_attr_name(node.func.value)) \
             and _attr_name(node.func.value) not in restated and self.user_value(frame, node.args[0]) == YES
 
@@ -1701,7 +1676,7 @@ class _Run:
         return False
 
     def unrecorded_access(self, verdicts: dict) -> list:
-        """(frame, call) for each keyed call by a client id that no load site answers for."""
+        """(frame, call, severity) for each keyed call by a client id that no load site answers for."""
         loads = {id(site.node) for site in self.flow.loads}
         out = []
         for f in self.flow.frames:
@@ -1715,7 +1690,8 @@ class _Run:
                                    for m in vf.expr_marks(self.project, self.flow, f, a)):
                     continue
                 client = self.client_key(f, n, args)
-                if not client or self.scoped_access(f, n, args):
+                severity = self.access(f, n, args) if client else ""
+                if not severity:
                     continue
                 origins = frozenset().union(*(vf.expr_origins(self.project, self.flow, f, a) for a in client))
                 # A load of the same ids is already reported, or its check covers this call.
@@ -1724,7 +1700,7 @@ class _Run:
                                         or _behind(self.guarded.get(site.id, {}), f, n))
                                    for site in self.flow.loads):
                     continue
-                out.append((f, n))
+                out.append((f, n, severity))
         return out
 
     # -- verdict -----------------------------------------------------------------
@@ -1758,8 +1734,16 @@ class _Run:
         elif isinstance(site.node, ast.Call):
             shape = _shape(self.project, frame.fn.node)
             top = self.chain_top(shape, site.node)
+            dynamo = _leaf(site.node) == "get_item" and any(k.arg == "Key" for k in site.node.keywords)
+            why = None
+            if dynamo:
+                why = self._get_item(frame, site.node)[0]
+                if why != "proven":
+                    self.restated[self.mark] = self._restated(frame, site.node)
             got = self.scope(frame, top, set())
             if got == YES:
+                if why == "column":
+                    self._noted(site)
                 return OWNED
             results.append(got or (MAYBE if self._added_later(frame, shape, top) else None))
             if self._from_owned(site, top) or self._pinned(site, top):
@@ -1771,6 +1755,15 @@ class _Run:
         if got == UNCLEAR or MAYBE in results or self.flow.truncated and self._leaves(site):
             return UNCLEAR
         return UNOWNED
+
+    def _noted(self, site) -> None:
+        """A load cleared by its column's name alone, not by a check of the object as well."""
+        had = site.id in self.guarded
+        checked = self.checked(site)
+        if not had:
+            self.guarded.pop(site.id, None)
+        if checked != OWNED:
+            self._by_column(site.frame, site.node)
 
     def _from_owned(self, site, top) -> bool:
         """The query starts from an object the user was shown to own: `order.items`."""
@@ -2513,10 +2506,10 @@ def lambda_object_authz(project: PyProject, entry_points: list) -> list[Finding]
             if review and (not sort_key or trigger == "unknown"):
                 severity = _LOWER[severity]
             sites.add(site, caller, None, severity, "; ".join(review) or None, trigger == "api")
-        for frame, call in run.unrecorded_access(verdicts):
+        for frame, call, severity in run.unrecorded_access(verdicts):
             review = ["the call reaches an item by a client-chosen key and no scoping to the user is visible"]
             if trigger == "unknown":
                 review.append("the handler's trigger is unknown, so whether clients can call it is too")
-            sites.add(SimpleNamespace(frame=frame, node=call, model=""), caller, None, "medium",
+            sites.add(SimpleNamespace(frame=frame, node=call, model=""), caller, None, severity,
                       "; ".join(review), trigger == "api")
     return sites.findings()

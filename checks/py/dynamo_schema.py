@@ -1,9 +1,11 @@
 """Which attribute is the partition key of the DynamoDB table a call reaches, as the project declares it.
 
 Read from Terraform (checks/tf_graph.py), SAM, CloudFormation and serverless files, and boto3
-`create_table`. A schema answers for a call only when the table is proven to be the one declared: the
-same literal name, or an environment variable that every definition in the project sets to tables of
-one schema. Everything else is unknown (None), and the caller then judges without a schema.
+`create_table`. A schema answers for a call only when its declaration is the only one in the project
+that can be the table, and is unconditional and literal. The table is named by the same literal, or by
+an environment variable that every definition in the project sets to tables of one schema. A name is
+followed only where it has one value on every path. Everything else is unknown (None), and the caller
+then judges without a schema.
 
 Nothing is executed. Test files are not read, so a test's own table cannot speak for the real one.
 The YAML reader knows the block and flow forms a template uses; anchors, merges and functions other
@@ -12,6 +14,7 @@ than `Ref` are unreadable.
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import os
 import re
@@ -19,6 +22,7 @@ from pathlib import Path
 from typing import Optional
 
 from checks.py import aws_clients, env
+from checks.py.callgraph import enclosing_class
 from checks.py.localpath import in_root, root_spellings
 from checks.py.project import PyProject, Symbol
 from core.fsutil import iter_files, read_text_safe
@@ -27,29 +31,54 @@ _CACHE = "_dynamo_declarations"
 _SUFFIXES = (".yml", ".yaml", ".json", ".template")
 _MAX_BYTES = 2_000_000
 _MAX_DEPTH = 40
+_MAX_LINE = 20_000
 _TABLES = ("AWS::DynamoDB::Table", "AWS::DynamoDB::GlobalTable")
 _SIMPLE = "AWS::Serverless::SimpleTable"
 _FUNCTIONS = ("AWS::Serverless::Function", "AWS::Lambda::Function")
 _UNREAD = object()                       # a value that is there and cannot be read
+_CHANGES = frozenset({"append", "extend", "insert", "remove", "pop", "reverse", "sort", "clear", "update",
+                      "setdefault", "popitem"})
+_BRANCHES = (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.BoolOp, ast.ExceptHandler,
+             ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp) \
+    + tuple(getattr(ast, n) for n in ("Match", "TryStar") if hasattr(ast, n))
+_FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 _TF_TABLE = re.compile(r"\$\{\s*aws_dynamodb_table\.([\w-]+)\.(?:name|id)\s*\}")
 
 
 class _Table:
-    def __init__(self, name: Optional[str], schema, indexes: dict):
-        self.name, self.schema, self.indexes = name, schema, indexes
+    """One declaration. `name` is None for a table the service names itself, _UNREAD for a name that
+    cannot be read; `sure` is False for one that may not be created."""
+
+    def __init__(self, name, schema=None, indexes: Optional[dict] = None, sure: bool = True):
+        self.name, self.schema, self.indexes, self.sure = name, schema, indexes or {}, sure
 
 
 class _Declared:
     def __init__(self):
+        self.tables: list = []           # every declaration read
         self.named: dict = {}            # literal table name -> [_Table]
         self.variables: dict = {}        # environment variable -> [_Table, a literal name, or None]
         self.unreadable = False          # some definition could set any variable
         self.module_text: list = []      # arguments of Terraform modules, which may set variables
 
     def table(self, table: _Table) -> _Table:
-        if table.name:
+        self.tables.append(table)
+        if isinstance(table.name, str):
             self.named.setdefault(table.name, []).append(table)
         return table
+
+    def unread(self) -> None:
+        """Something that may declare a table of any name."""
+        self.table(_Table(_UNREAD, sure=False))
+
+    @functools.cached_property
+    def nameless(self) -> list:
+        return [t for t in self.tables if t.name is _UNREAD]
+
+    def only(self, table: _Table) -> bool:
+        """Is `table` the only declaration that can be the table it declares?"""
+        same = self.named.get(table.name, []) if isinstance(table.name, str) else [table]
+        return table.sure and len({id(t) for t in [table, *same, *self.nameless]}) == 1
 
     def variable(self, name: str, value) -> None:
         self.variables.setdefault(name, []).append(value)
@@ -99,7 +128,9 @@ def _uncommented(line: str) -> str:
 
 
 _KEY_END = re.compile(r":(?=\s|$)")
-_FLOW_TOKEN = re.compile(r""""(?:[^"\\]|\\.)*"|'[^']*'|[{}\[\],]|:(?=\s)|(?:[^{}\[\],:'"\s]|:(?!\s))+""")
+# The closing quote is optional so that no quote is ever scanned from twice.
+_FLOW_TOKEN = re.compile(r""""(?:[^"\\]|\\.)*"?|'[^']*'?|[{}\[\],]|:(?=\s)|(?:[^{}\[\],:'"\s]|:(?!\s))+""")
+_QUOTED = re.compile(r""""(?:[^"\\]|\\.)*"|'[^']*'""")
 
 
 def _scalar(text: str):
@@ -120,6 +151,8 @@ def _flow(text: str):
             raise ValueError("flow")
         token = tokens[pos]
         pos += 1
+        if token[0] in "\"'" and not _QUOTED.fullmatch(token):
+            raise ValueError("unterminated")
         if token in ("{", "["):
             end = "}" if token == "{" else "]"
             out: list = []
@@ -232,6 +265,8 @@ def load_yaml(text: str) -> list:
     """The documents of a YAML text, each as far as this reader goes."""
     documents: list = [[]]
     for line in text.split("\n"):
+        if len(line) > _MAX_LINE:
+            raise ValueError("line too long")
         line = _uncommented(line)
         content = line.lstrip(" ")
         if line.startswith("---"):
@@ -269,29 +304,41 @@ def _resources(doc: dict) -> dict:
     for part in parts:
         if isinstance(part, dict):
             out.update(part)
-    return out
+    return out, any(p is _UNREAD or isinstance(p, dict) and "<<" in p or isinstance(p, str) for p in parts)
 
 
 def _template(doc, serverless: bool, declared: _Declared) -> None:
     if not isinstance(doc, dict):
+        if doc is _UNREAD:
+            declared.unread()
         return
     tables: dict = {}
     functions = []
-    for logical, resource in _resources(doc).items():
+    resources, unread = _resources(doc)
+    if unread:
+        declared.unread()
+    for logical, resource in resources.items():
         kind = _get(resource, "Type")
+        if kind is _UNREAD:
+            declared.unread()
         props = _get(resource, "Properties")
         if kind in _FUNCTIONS:
             functions.append(_get(props, "Environment"))
             continue
         if kind not in _TABLES and kind != _SIMPLE:
             continue
-        props = props if isinstance(props, dict) else {}
+        sure = _get(resource, "Condition") is None
+        if not isinstance(props, dict) or "<<" in props:
+            tables[logical] = declared.table(_Table(_UNREAD, sure=False))
+            continue
+        written = props.get("TableName")
+        name = None if written is None else _literal(written) or _UNREAD
         if kind == _SIMPLE:
             key = _get(props, "PrimaryKey", "Name")
             schema = ("id", None) if key is None else (key, None) if isinstance(key, str) else None
         else:
             schema = _schema(props.get("KeySchema"))
-        tables[logical] = declared.table(_Table(_literal(props.get("TableName")), schema, _indexes(props)))
+        tables[logical] = declared.table(_Table(name, schema, _indexes(props), sure))
 
     functions.append(_get(doc, "Globals", "Function", "Environment"))
     maps = []
@@ -332,6 +379,9 @@ def _templates(project: PyProject, declared: _Declared) -> None:
         serverless = path.name in ("serverless.yml", "serverless.yaml")
         try:
             if path.stat().st_size > _MAX_BYTES:
+                with open(path, "rb") as handle:
+                    if serverless or b"AWS::" in handle.read(_MAX_BYTES):
+                        declared.unread()
                 continue
         except OSError:
             continue
@@ -344,6 +394,7 @@ def _templates(project: PyProject, declared: _Declared) -> None:
                 _template(doc, serverless, declared)
         except (ValueError, RecursionError, IndexError, TypeError, AttributeError):
             declared.unreadable = True   # a function in it may set anything
+            declared.unread()
 
 
 # -- Terraform -----------------------------------------------------------------------
@@ -360,6 +411,11 @@ def _tf_string(block, name: str) -> Optional[str]:
     if text and len(text) >= 2 and text[0] == text[-1] == '"' and text.count('"') == 2:
         return _literal(text[1:-1])
     return None
+
+
+def _tf_name(block):
+    """A table's name; None when none is written, so the service makes one."""
+    return None if block.attr("name") is None else _tf_string(block, "name") or _UNREAD
 
 
 def _tf_schema(block, hash_key: Optional[str]) -> Optional[tuple]:
@@ -380,6 +436,7 @@ def _terraform(project: PyProject, declared: _Declared) -> None:
         tf = tf_graph.load(root)
     except Exception:  # noqa: BLE001 -- unread Terraform leaves every schema unknown
         declared.unreadable = True
+        declared.unread()
         return
 
     def real(block) -> bool:
@@ -398,8 +455,8 @@ def _terraform(project: PyProject, declared: _Declared) -> None:
             for i in b.blocks(kind):
                 indexes[_tf_string(i, "name")] = _tf_schema(
                     i, _tf_string(i, "hash_key") if kind.startswith("global") else hash_key)
-        tables[(b.file.parent, b.labels[1])] = declared.table(
-            _Table(_tf_string(b, "name"), _tf_schema(b, hash_key), indexes))
+        tables[(b.file.parent, b.labels[1])] = declared.table(_Table(
+            _tf_name(b), _tf_schema(b, hash_key), indexes, not (b.attr("count") or b.attr("for_each"))))
 
     for b in tf.by_type.get("aws_lambda_function", []):
         if not real(b):
@@ -422,37 +479,307 @@ def _terraform(project: PyProject, declared: _Declared) -> None:
                 declared.variable(name, got)
 
     for b in tf.by_type.get("module", []):
+        if real(b) and b.attr("hash_key"):  # a module that makes a table
+            declared.table(_Table(_tf_name(b), sure=False))
         declared.module_text += [a.value for a in b.attrs.values()]
         declared.module_text += [a.raw for a in b.attrs.values() if a.raw]
+
+
+# -- names with one value ------------------------------------------------------------
+
+
+def _own(node):
+    """Every node of a scope, not those of the functions and classes inside it."""
+    todo = list(ast.iter_child_nodes(node))
+    while todo:
+        n = todo.pop()
+        yield n
+        if not isinstance(n, (*_FUNC, ast.ClassDef, ast.Lambda)):
+            todo.extend(ast.iter_child_nodes(n))
+
+
+def _stores(nodes) -> dict:
+    """name -> the values it is bound to by those nodes; None for a binding that is not read."""
+    out: dict = {}
+    read: set = set()
+    pairs: list = []
+    nodes = list(nodes)
+    for n in nodes:
+        if isinstance(n, ast.Assign):
+            pairs += [(t, n.value) for t in n.targets]
+        elif isinstance(n, (ast.AnnAssign, ast.NamedExpr)) and n.value is not None:
+            pairs.append((n.target, n.value))
+    for target, value in pairs:
+        if isinstance(target, ast.Name):
+            read.add(id(target))
+            out.setdefault(target.id, []).append(value)
+    for n in nodes:
+        names: list = []
+        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) and id(n) not in read:
+            names = [n.id]
+        elif isinstance(n, (*_FUNC, ast.ClassDef)):
+            names = [n.name]
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            names = [(a.asname or a.name).partition(".")[0] for a in n.names]
+        for name in names:
+            out.setdefault(name, []).append(None)
+    return out
+
+
+def _params(fn) -> set:
+    a = fn.args
+    return {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if p is not None}
+
+
+def _facts(project: PyProject, module: str) -> tuple:
+    """(id of a function -> the functions around it and itself, module-level name -> values,
+    names that are bound conditionally or changed in place), once per module."""
+    cache = project.__dict__.setdefault("_dynamo_scopes", {})
+    got = cache.get(module)
+    if got is None:
+        tree = project.module(module).pf.tree
+        chains: dict = {}
+        todo = [(tree, [])]
+        while todo:
+            node, outer = todo.pop()
+            for child in ast.iter_child_nodes(node):
+                inner = [*outer, child] if isinstance(child, _FUNC) else outer
+                if isinstance(child, _FUNC):
+                    chains[id(child)] = inner
+                todo.append((child, inner))
+        top = _stores(_own(tree))
+        direct = {id(st.value) for st in tree.body if isinstance(st, (ast.Assign, ast.AnnAssign))
+                  and st.value is not None}
+        shaky = {name for name, values in top.items() if len(values) != 1 or id(values[0]) not in direct}
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Global):
+                shaky.update(n.names)  # a function may bind it again
+            elif isinstance(n, ast.Subscript) and not isinstance(n.ctx, ast.Load):
+                if isinstance(n.value, ast.Name):
+                    shaky.add(n.value.id)
+                elif isinstance(n.value, ast.Call) and aws_clients._dotted(n.value.func) == "globals":
+                    shaky.update(top if not isinstance(n.slice, ast.Constant) else {str(n.slice.value)})
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.attr in _CHANGES:
+                shaky.add(n.func.value.id)
+        got = cache[module] = (chains, top, shaky)
+    return got
+
+
+def _everywhere(project: PyProject) -> tuple:
+    """(attribute -> (module, id of the object's name, value) for every store, class name ->
+    [(module, ClassDef)]), once per project."""
+    got = project.__dict__.get("_dynamo_attributes")
+    if got is None:
+        stores: dict = {}
+        classes: dict = {}
+        for name, mod in project.modules.items():
+            if mod.is_test or mod.pf.tree is None:
+                continue
+            values: dict = {}
+            for n in ast.walk(mod.pf.tree):
+                if isinstance(n, ast.ClassDef):
+                    classes.setdefault(n.name, []).append((name, n))
+                elif isinstance(n, ast.Assign):
+                    values.update({id(t): n.value for t in n.targets})
+                elif isinstance(n, ast.AnnAssign) and n.value is not None:
+                    values[id(n.target)] = n.value
+            for n in ast.walk(mod.pf.tree):
+                if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load):
+                    on = n.value.id if isinstance(n.value, ast.Name) else ""
+                    stores.setdefault(n.attr, []).append((name, on, n, values.get(id(n))))
+                elif isinstance(n, ast.Call) and aws_clients._dotted(n.func) == "setattr" and len(n.args) == 3:
+                    key = n.args[1]
+                    attr = key.value if isinstance(key, ast.Constant) else ""
+                    stores.setdefault(attr, []).append((name, "", n, None))
+        got = project.__dict__["_dynamo_attributes"] = (stores, classes)
+    return got
+
+
+def _scope(project: PyProject, fn) -> tuple:
+    """(parameters, global names, name -> values, nonlocal names) of one function."""
+    cache = project.__dict__.setdefault("_dynamo_functions", {})
+    got = cache.get(id(fn))
+    if got is None:
+        got = cache[id(fn)] = (
+            _params(fn), {x for n in _own(fn) if isinstance(n, ast.Global) for x in n.names}, _stores(_own(fn)),
+            {x for n in ast.walk(fn) if isinstance(n, ast.Nonlocal) for x in n.names})
+    return got
+
+
+def _family(project: PyProject, cls: ast.ClassDef) -> list:
+    """`cls`, its bases and its subclasses, matched by name."""
+    _stores_, classes = _everywhere(project)
+
+    def bases(node):
+        return {aws_clients._dotted(b).rpartition(".")[2] for b in node.bases}
+
+    up, todo = {}, [cls]
+    while todo:
+        node = todo.pop()
+        if id(node) not in up:
+            up[id(node)] = node
+            todo += [c for b in bases(node) for _m, c in classes.get(b, ())]
+    below: dict = {}
+    for rows in classes.values():
+        for _m, c in rows:
+            for b in bases(c):
+                below.setdefault(b, []).append(c)
+    todo = [cls]
+    seen: set = set()
+    while todo:
+        node = todo.pop()
+        if id(node) not in seen:
+            seen.add(id(node))
+            up[id(node)] = node
+            todo += below.get(node.name, [])
+    return list(up.values())
+
+
+def _module_scope(project: PyProject, module: str) -> Symbol:
+    return Symbol(module, "<module>", "class", project.module(module).pf.tree)
+
+
+def _module_bound(project: PyProject, module: str, name: str, depth: int) -> Optional[tuple]:
+    _chains, top, shaky = _facts(project, module)
+    stores, _classes = _everywhere(project)
+    if name in shaky or any(on not in ("self", "cls") for _m, on, _n, _v in stores.get(name, ())):
+        return None
+    values = top.get(name)
+    if values and values[0] is not None:
+        return values[0], _module_scope(project, module)
+    other = project.resolve(module, name)
+    if depth < 4 and other is not None and other.kind == "assign" and other.module != module:
+        return _module_bound(project, other.module, other.qualname, depth + 1)
+    return None
+
+
+def _attribute_bound(project: PyProject, sym: Symbol, cls: ast.ClassDef, attr: str) -> Optional[tuple]:
+    """`self.attr`: the one binding in the whole class family."""
+    stores, _classes = _everywhere(project)
+    family = _family(project, cls)
+    members = {id(x) for c in family for x in ast.walk(c)}
+    found = []
+    for module, on, node, value in stores.get(attr, []) + stores.get("", []):
+        if on not in ("self", "cls"):
+            return None  # written from outside, to an object that may be one of these
+        if id(node) in members:
+            found.append((module, node, value))
+    for c in family:
+        for value in _stores(_own(c)).get(attr, []):
+            found.append((sym.module, c, value))
+    if len(found) != 1 or found[0][2] is None:
+        return None
+    module, node, value = found[0]
+    for c in family:
+        for method in c.body:
+            if isinstance(method, _FUNC) and any(x is node for x in ast.walk(method)):
+                return value, Symbol(module, f"{c.name}.{method.name}", "method", method)
+    return value, _module_scope(project, module)
+
+
+def bound(project: PyProject, sym: Symbol, node, depth: int = 0) -> Optional[tuple]:
+    """(the value, the scope it is written in) when the name or attribute `node` has that one value
+    on every path; None otherwise. A parameter has none."""
+    if project.module(sym.module) is None:
+        return None
+    if isinstance(node, ast.Name):
+        chains, _top, _shaky = _facts(project, sym.module)
+        for fn in reversed(chains.get(id(sym.node), [])):
+            params, declared_global, stores, declared_nonlocal = _scope(project, fn)
+            if node.id in params:
+                return None
+            if node.id in declared_global:
+                break
+            values = stores.get(node.id)
+            if values is None:
+                continue
+            if len(values) != 1 or values[0] is None or node.id in declared_nonlocal:
+                return None
+            return values[0], Symbol(sym.module, sym.qualname, "function", fn)
+        return _module_bound(project, sym.module, node.id, depth)
+    if not isinstance(node, ast.Attribute):
+        return None
+    if isinstance(node.value, ast.Name) and node.value.id in ("self", "cls"):
+        cls = enclosing_class(project, sym)
+        if cls is None:
+            return None
+        cache = project.__dict__.setdefault("_dynamo_members", {})
+        key = (id(cls.node), node.attr)
+        if key not in cache:
+            cache[key] = _attribute_bound(project, sym, cls.node, node.attr)
+        return cache[key]
+    name = aws_clients._dotted(node)
+    other = project.resolve(sym.module, name) if name else None
+    if other is None or other.kind != "assign" or "." in other.qualname:
+        return None
+    return _module_bound(project, other.module, other.qualname, depth)
+
+
+def literal(project: PyProject, sym: Symbol, node, depth: int = 0) -> Optional[str]:
+    """The string `node` is on every path, or None."""
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    got = bound(project, sym, node) if depth < 4 and node is not None else None
+    return None if got is None else literal(project, got[1], got[0], depth + 1)
 
 
 # -- Python --------------------------------------------------------------------------
 
 
-def _const(project: PyProject, module: str, node, depth: int = 0):
-    """`node` as a plain value, following names bound once at module level."""
+def _const(project: PyProject, sym: Symbol, node, depth: int = 0):
+    """`node` as a plain value."""
     if depth > 5:
         return _UNREAD
     if isinstance(node, ast.Constant):
         return node.value
     if isinstance(node, (ast.List, ast.Tuple)):
-        return [_const(project, module, e, depth + 1) for e in node.elts]
+        return [_const(project, sym, e, depth + 1) for e in node.elts]
     if isinstance(node, ast.Dict):
         if not all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in node.keys):
             return _UNREAD
-        return {k.value: _const(project, module, v, depth + 1) for k, v in zip(node.keys, node.values)}
-    if isinstance(node, ast.Name):
-        sym = project.resolve(module, node.id)
-        if sym is not None and sym.kind == "assign" and getattr(sym.node, "value", None) is not None:
-            return _const(project, sym.module, sym.node.value, depth + 1)
-    return _UNREAD
+        return {k.value: _const(project, sym, v, depth + 1) for k, v in zip(node.keys, node.values)}
+    got = bound(project, sym, node)
+    return _UNREAD if got is None else _const(project, got[1], got[0], depth + 1)
+
+
+def _unconditional(chain: list) -> bool:
+    """`chain` runs from the module down to a call: no branch, loop or handler on the way, and no
+    way out of the function before it."""
+    if any(isinstance(n, _BRANCHES) for n in chain):
+        return False
+    call = chain[-1]
+    return not any(isinstance(n, (ast.Return, ast.Raise)) and n.lineno < call.lineno
+                   for fn in chain if isinstance(fn, _FUNC) for n in _own(fn))
+
+
+def _create_table(project: PyProject, module: str, chain: list, declared: _Declared) -> None:
+    node = chain[-1]
+    kw = {k.arg: k.value for k in node.keywords}
+    if not (kw.keys() & {"TableName", "KeySchema"} or None in kw and not node.args):
+        return  # another library's `create_table`
+    functions = [n for n in chain if isinstance(n, _FUNC)]
+    sym = Symbol(module, functions[-1].name, "function", functions[-1]) if functions \
+        else _module_scope(project, module)
+    values = {k: _const(project, sym, v) for k, v in kw.items() if k}
+    spread = None in kw
+    name = None if spread else _literal(literal(project, sym, kw.get("TableName")))
+    declared.table(_Table(name or _UNREAD, None if spread else _schema(values.get("KeySchema")),
+                          _indexes(values), _unconditional(chain)))
 
 
 def _python(project: PyProject, declared: _Declared) -> None:
     for name, mod in project.modules.items():
         if mod.is_test:
             continue
-        for node in ast.walk(mod.pf.tree):
+        todo = [[mod.pf.tree]]
+        while todo:
+            chain = todo.pop()
+            node = chain[-1]
+            todo += [[*chain, c] for c in ast.iter_child_nodes(node)]
+            if isinstance(node, ast.AugAssign) \
+                    and project.qualify(name, aws_clients._dotted(node.target)) == "os.environ":
+                declared.unreadable = True
             if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load) \
                     and project.qualify(name, aws_clients._dotted(node.value)) == "os.environ":
                 _written_variable(declared, node.slice)
@@ -464,10 +791,7 @@ def _python(project: PyProject, declared: _Declared) -> None:
             elif called == "os.environ.update":
                 declared.unreadable = True
             if isinstance(node.func, ast.Attribute) and node.func.attr == "create_table":
-                kw = {k.arg: _const(project, name, k.value) for k in node.keywords if k.arg}
-                table = _literal(kw.get("TableName"))
-                if table:
-                    declared.table(_Table(table, _schema(kw.get("KeySchema")), _indexes(kw)))
+                _create_table(project, name, chain, declared)
 
 
 def _written_variable(declared: _Declared, key) -> None:
@@ -491,17 +815,6 @@ def _declared(project: PyProject) -> _Declared:
 # -- the table a call reaches --------------------------------------------------------
 
 
-def _bound_values(project: PyProject, sym: Symbol, name: str) -> tuple:
-    """(values, scope) for every binding of `name` seen from `sym`, through one import."""
-    values, scope = aws_clients._bindings(project, sym, name)
-    if not values:
-        other = project.resolve(sym.module, name)
-        if other is not None and other.kind == "assign" and other.module != sym.module:
-            scope = Symbol(other.module, "<module>", "class", project.module(other.module).pf.tree)
-            values, scope = aws_clients._bindings(project, scope, other.qualname)
-    return values, scope
-
-
 def _name_ref(project: PyProject, sym: Symbol, node, depth: int = 0) -> Optional[tuple]:
     """("name", literal) or ("env", variable) for a table name expression."""
     if depth > 4 or node is None:
@@ -519,12 +832,8 @@ def _name_ref(project: PyProject, sym: Symbol, node, depth: int = 0) -> Optional
                 and len(node.args) == 1 and not node.keywords and isinstance(node.args[0], ast.Constant):
             return "env", node.args[0].value
         return None
-    name = aws_clients._dotted(node)
-    if not name:
-        return None
-    values, scope = _bound_values(project, sym, name)
-    got = {None if v is None else _name_ref(project, scope, v, depth + 1) for v in values}
-    return got.pop() if len(got) == 1 else None
+    got = bound(project, sym, node)
+    return None if got is None else _name_ref(project, got[1], got[0], depth + 1)
 
 
 def _table_ref(project: PyProject, sym: Symbol, node, depth: int = 0) -> Optional[tuple]:
@@ -538,17 +847,21 @@ def _table_ref(project: PyProject, sym: Symbol, node, depth: int = 0) -> Optiona
             name = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
             return _name_ref(project, sym, name)
         return None
-    name = aws_clients._dotted(node)
-    if not name:
-        return None
-    values, scope = _bound_values(project, sym, name)
-    got = {None if v is None else _table_ref(project, scope, v, depth + 1) for v in values}
-    return got.pop() if len(got) == 1 else None
+    got = bound(project, sym, node)
+    return None if got is None else _table_ref(project, got[1], got[0], depth + 1)
 
 
 def schema_for(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[tuple]:
     """(partition key, sort key or None) of the table or index `call` reaches, or None when the
     project does not prove it."""
+    cache = project.__dict__.setdefault("_dynamo_schemas", {})
+    key = (sym.module, id(sym.node), id(call))
+    if key not in cache:
+        cache[key] = _schema_for(project, sym, call)
+    return cache[key]
+
+
+def _schema_for(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[tuple]:
     if not isinstance(call.func, ast.Attribute):
         return None
     kw = {k.arg: k.value for k in call.keywords}
@@ -573,7 +886,7 @@ def schema_for(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[tupl
     found: set = set()
     for value in values:
         tables = [value] if isinstance(value, _Table) else declared.named.get(value, []) if value else []
-        if not tables:
+        if len(tables) != 1 or not declared.only(tables[0]):
             return None
-        found.update(t.schema if index is None else t.indexes.get(index.value) for t in tables)
+        found.add(tables[0].schema if index is None else tables[0].indexes.get(index.value))
     return found.pop() if len(found) == 1 else None
