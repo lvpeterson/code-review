@@ -150,6 +150,17 @@ def _requires(body):
             stack.extend((v, anc) for v in node)
 
 
+def _imports_on_the_spot(model, rel) -> bool:
+    """`import('passport')` hands the object to whatever surrounds it, which is not followed."""
+    for fn in model.ir[rel].functions:
+        for n in nodes(fn.body):
+            if n.get("k") == "call" and is_name(n.get("callee"), "import"):
+                arg = (n.get("args") or [{}])[0]
+                if arg.get("k") == "str" and arg.get("v") in _PASSPORT_PKGS:
+                    return True
+    return False
+
+
 def _use_of(model, rel, g, n, anc) -> bool | str:
     """How `n`, or a member of the module `n` stands for, uses the passport object: True in a way that is
     not listed (anything but a call of a listed member, an argument of a library call, or a new name),
@@ -177,6 +188,8 @@ def _use_of(model, rel, g, n, anc) -> bool | str:
 def _escapes(model, rel) -> bool:
     """Is the passport object used in `rel` in any way through which its registrations may be changed
     unseen?"""
+    if _imports_on_the_spot(model, rel):
+        return True
     refs = objuse.refs(model, rel)
     names = set()
     for imp in model.ir[rel].imports:

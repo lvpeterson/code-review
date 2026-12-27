@@ -573,6 +573,7 @@ def _c8():  # listed URLs, registrations and passport internals the model did no
                                ("namespace_of_export", "export default passport", "import * as m from './p.mjs'\nconst p = m.default")):
         internal(f"pp_write_through_{name}", "require('./x.mjs');",
                  {"p.mjs": f"import passport from 'passport'\n{export}\n", "x.mjs": f"{take}\np._strategies.jwt = 1\n"})
+    internal("pp_write_on_dynamic_import", "(async () => { (await import('passport')).default._strategies.jwt = 1 })();")
     add("pp_passed_to_setup", {"app.js": EXP + PJ + H + USE + "require('./config/passport')(passport);\n" + ROUTE,
         "config/passport.js": "module.exports = (p) => { p._strategies.jwt = 1 };\n"})
 
