@@ -74,6 +74,7 @@ class Requirement:
     hashes: bool = field(default=False, kw_only=True)
     marker: str = field(default="", kw_only=True)
     group: str = field(default="main", kw_only=True)      # main, dev, optional, constraint or build
+    extra: str = field(default="", kw_only=True)          # the extra or group that lists it, canonical
     settings: bool = field(default=False, kw_only=True)   # a Poetry table of settings, with no version of its own
     build_only: bool = field(default=False, kw_only=True)  # a constraint on build requirements only
     movable: bool = field(default=False, kw_only=True)    # ``ref`` names a tag or branch, so it is never a commit
@@ -642,6 +643,12 @@ def _extra_group(key: str) -> tuple[str, str]:
     return ("dev" if _is_dev(name) else "optional"), marker.strip()
 
 
+def _name_extra(inv: Inventory, start: int, extra: str) -> None:
+    """The requirements read since ``start`` are listed by the extra or group of this name."""
+    inv.requirements[start:] = [replace(r, extra=canonical_name(extra.partition(":")[0].strip()))
+                                for r in inv.requirements[start:]]
+
+
 def _setup_calls(tree: ast.Module) -> tuple[list[ast.Call], list[ast.expr]]:
     """Every call of setup(), and every other use of it or its module, through which it could be called unseen."""
     functions, modules = {"setup"}, set(_SETUP_MODULES)
@@ -771,9 +778,9 @@ def _read_setup_py(text: str, rel: str, inv: Inventory) -> None:
         inv.unread.append(Unread(rel, node.lineno, f"{what} is computed, so it is not known",
                                  runtime=what == "python_requires"))
 
-    def requirements(node, what: str, group: str, marker: str = "") -> None:
+    def requirements(node, what: str, group: str, marker: str = "", extra: str = "") -> None:
         value = deref(node)
-        if not first(value, group, marker) or (isinstance(value, ast.Constant) and value.value is None):
+        if not first(value, group, marker, extra) or (isinstance(value, ast.Constant) and value.value is None):
             return
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
             if afford(value.lineno, value.value):
@@ -822,7 +829,9 @@ def _read_setup_py(text: str, rel: str, inv: Inventory) -> None:
                     if key is None:
                         computed(item, name)
                     elif isinstance(key, ast.Constant) and isinstance(key.value, str):
-                        requirements(item, name, *_extra_group(key.value))
+                        start = len(inv.requirements)
+                        requirements(item, name, *_extra_group(key.value), extra=key.value)
+                        _name_extra(inv, start, key.value)
                     else:
                         computed(key, "an extras_require name")
                         requirements(item, name, "optional")
@@ -917,8 +926,10 @@ def _read_setup_cfg(text: str, rel: str, inv: Inventory) -> None:
         elif section.replace("-", "_") == "options.extras_require":
             for key in parser.options(section):
                 group, marker = _extra_group(key)
+                start = len(inv.requirements)
                 for number, item in items(section, key):
                     _add_requirement(inv, rel, number, item, group, marker)
+                _name_extra(inv, start, key)
 
 
 # -- pip.conf, pip.ini and uv.toml: where packages come from, not what is depended on ------------------------------
@@ -1390,13 +1401,15 @@ def _not_read(doc: _Doc, table: dict, key: str, what: str) -> None:
 def _poetry(doc: _Doc, poetry: dict) -> None:
     for key in ("requires-plugins", "build-constraints"):
         _not_read(doc, poetry, key, f"tool.poetry.{key}")
-    sections = [(poetry.get("dependencies"), "main"), (poetry.get("dev-dependencies"), "dev")]
+    sections = [(poetry.get("dependencies"), "main", ""), (poetry.get("dev-dependencies"), "dev", "")]
     for group, body in doc.table(poetry.get("group"), "tool.poetry.group").items():
         role = "dev" if _is_dev(group) else "main" if group == "main" else "optional"
-        sections.append((doc.table(body, "a Poetry group").get("dependencies"), role))
-    for body, group in sections:
+        sections.append((doc.table(body, "a Poetry group").get("dependencies"), role, group))
+    for body, group, extra in sections:
+        start = len(doc.inv.requirements)
         for name, value in doc.table(body, "a Poetry dependency section").items():
             _poetry_dependency(doc, name, value, group)
+        _name_extra(doc.inv, start, extra)
     sources = list(doc.tables(poetry.get("source"), "tool.poetry.source"))
     searched = sum(source.get("priority") != "explicit" for source in sources)     # PyPI counts when it is listed
     for source in sources:
@@ -1545,6 +1558,7 @@ def _dependency_groups(doc: _Doc, groups: dict) -> None:
     known = {canonical_name(g) for g in groups}
     for group, items in groups.items():
         role = "dev" if _is_dev(group) else "optional"
+        start = len(doc.inv.requirements)
         for item in doc.array(items, "a dependency group"):
             if isinstance(item, dict):                      # an included group is read where it is defined
                 name = item.get("include-group")
@@ -1552,6 +1566,7 @@ def _dependency_groups(doc: _Doc, groups: dict) -> None:
                     doc.unread("a dependency group entry that is not understood")
             else:
                 doc.requirement(item, "a dependency group", role)
+        _name_extra(doc.inv, start, group)
 
 
 def _read_pyproject(text: str, rel: str, inv: Inventory):
@@ -1564,7 +1579,9 @@ def _read_pyproject(text: str, rel: str, inv: Inventory):
     doc.runtime("requires-python", project.get("requires-python"), "requires-python", "requires-python")
     doc.requirements(project.get("dependencies"), "[project] dependencies", "main")
     for extra, items in doc.table(project.get("optional-dependencies"), "[project] optional-dependencies").items():
+        start = len(inv.requirements)
         doc.requirements(items, "an optional dependency list", _extra_group(extra)[0])
+        _name_extra(inv, start, extra)
     for name in doc.array(project.get("dynamic"), "[project] dynamic"):
         if name in ("dependencies", "optional-dependencies", "requires-python"):
             doc.unread(f"[project] {name} is dynamic, so it is not read", "dynamic",
@@ -1880,6 +1897,16 @@ def _conda_dependencies(text: str) -> int | None:
     return next((number for number, indent, _, body in content if indent == root and _CONDA_KEY.match(body)), None)
 
 
+def _read_unread(text: str, rel: str, inv: Inventory) -> None:
+    inv.unread.append(Unread(rel, 1, _NOT_A_FORMAT))
+
+
+def _is_unread_lock(rel: str) -> bool:
+    """A list of pins in a place this check does not read by name. It is read when another file includes it."""
+    directory, _, name = rel.lower().rpartition("/")
+    return name == "requirements.lock" or directory.rpartition("/")[2] == "requirements.d" and name.endswith(".txt")
+
+
 def _read_conda(text: str, rel: str, inv: Inventory) -> None:
     """Only one that lists dependencies: other tools use the same file name."""
     number = _conda_dependencies(text)
@@ -1926,6 +1953,8 @@ def _reader_for(rel: str):
         return "", _read_pylock
     if name in _CONDA:
         return "", _read_conda
+    if _is_unread_lock(rel):
+        return "", _read_unread
     return ("runtime", _read_dockerfile) if _is_dockerfile(name) else None
 
 
@@ -1957,7 +1986,7 @@ def has_manifest(root: Path) -> bool:
                                 or (name in _VENV_NAMES and _is_venv_dir(Path(entry.path))))
                         if not skip:
                             pending.append((entry.path, rel + "/"))
-                    elif _name_role(rel) or _is_dependency_name(name.lower()):
+                    elif _name_role(rel) or _is_dependency_name(name.lower()) or _is_unread_lock(rel):
                         return True
         except (OSError, ValueError):
             continue
@@ -2063,7 +2092,11 @@ def read_inventory(project: PyProject) -> Inventory:
                 others.append((path, rel, entry[1]))
         except Exception as ex:
             scan.unread(rel, 1, f"could not be read ({type(ex).__name__})")
+    unless_included = []
     for path, rel, reader in others:
+        if reader is _read_unread:
+            unless_included.append((path, rel))
+            continue
         text, why = _read(path)
         if text is None:
             scan.unread(rel, 1, why)
@@ -2077,6 +2110,9 @@ def read_inventory(project: PyProject) -> Inventory:
         scan.requirement_files()
     except Exception as ex:
         scan.unread(".", 1, f"requirements files could not all be grouped ({type(ex).__name__})")
+    for path, rel in unless_included:
+        if scan.inside(path) not in scan.files:
+            _read_unread("", rel, inv)
     _mark_cut_urls(inv)
     inv.unread += [Unread(file, line, _NO_NAME) for file, line in
                    dict.fromkeys((e.file, e.line) for e in [*inv.requirements, *inv.locked] if e.unnamed)]

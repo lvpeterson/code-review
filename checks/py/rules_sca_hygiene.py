@@ -330,15 +330,40 @@ _OUTPUT_DIRS = frozenset({"requirements", "requirements.d"})
 _PYTHON_RANGE = re.compile(r"""python(?:_full)?_version ?>=? ?["'][0-9.]{1,12}["']"""
                            r"""(?: and python(?:_full)?_version ?<=? ?["'][0-9.]{1,12}["'])?""")
 _MAX_OUTPUTS = 16                          # compiled files looked at for one manifest
+# a compiled file named for one of these covers only the extra or group of its name
+_PURPOSES = frozenset("test tests testing ci tox nox build typing types mypy lint docs doc dev windows win macos "
+                      "linux lambda aws bench release tools".split())
+_MAIN_LABELS = frozenset("main base prod production default common all app".split())
+_WORD_BREAK = re.compile(r"[^a-z0-9]+")
 
 
-def _pinned_by_outputs(project: PyProject, got) -> tuple[set, dict]:
+def _label(file: str) -> str:
+    """What a compiled file is named for: its name without the word "requirements", or ""."""
+    stem = posixpath.basename(file).lower().rpartition(".")[0]
+    return "-".join(w for w in _WORD_BREAK.split(stem) if w and not w.startswith("requirements"))
+
+
+def _purpose(label: str) -> bool:
+    return not _PURPOSES.isdisjoint(label.split("-"))
+
+
+def _is_main_file(label: str, own: str, only: bool) -> bool:
+    """Whether a compiled file's name says, or does not deny, that it pins what is installed. ``own`` is the
+    project's name and ``only`` says it is the one compiled file of the project."""
+    if not label or label in _MAIN_LABELS or (label == own and own not in _PURPOSES):
+        return True
+    return only and not _purpose(label)
+
+
+def _pinned_by_outputs(project: PyProject, got) -> tuple[set, dict, dict]:
     """pyproject.toml, setup.py and setup.cfg against the compiled files of the same project: a requirements .txt in
     the manifest's directory or in its ``requirements``/``requirements.d`` subdirectory that pins everything it lists
-    and was read in full. Returns ((manifest, name) pinned there, directory -> names that count as locked). A name is
-    covered only when one such file pins it at a version every declared range allows. Main names come from the one
-    file that pins most of them, so a file for something else does not fill the gaps of the one that is installed.
-    A Pipfile keeps the older rule: its own directory, and every main name."""
+    and was read in full. Returns ((manifest, name) pinned there, directory -> names that count as locked,
+    directory -> names declared there that are not covered). A name is covered only when one such file pins it at a
+    version every declared range allows. Main names come from the one file that pins most of them, of those
+    ``_is_main_file`` accepts, so a file for tests or for one platform does not stand for what is installed. A file
+    named for a purpose covers only the extra or group of that name. A Pipfile also keeps the older rule: its own
+    directory, and every main name."""
     unread = {u.file for u in got.inv.unread}
     entries: dict = {}                     # file -> (name, version, marker) of what it lists
     loose: set = set()                     # files that list something from an index without pinning it
@@ -355,9 +380,9 @@ def _pinned_by_outputs(project: PyProject, got) -> tuple[set, dict]:
         role = manifests._name_role(file)
         if file.lower().endswith(".txt") and role in (manifests._MAIN, manifests._DEV):
             directory = posixpath.dirname(file)
-            in_directory.setdefault(directory, []).append((file, role))
+            in_directory.setdefault(directory, []).append(file)
             if posixpath.basename(directory).lower() in _OUTPUT_DIRS:
-                below.setdefault(posixpath.dirname(directory), []).append((file, role))
+                below.setdefault(posixpath.dirname(directory), []).append(file)
     cache: dict = {}
 
     def pins_of(file: str):
@@ -385,13 +410,14 @@ def _pinned_by_outputs(project: PyProject, got) -> tuple[set, dict]:
         directory, own = posixpath.dirname(file), _own_name(project, file)
         pipfile = posixpath.basename(file).lower() == "pipfile"
         found = in_directory.get(directory, []) + ([] if pipfile else below.get(directory, []))
-        outputs = [(f, role, pins) for f, role in found[:_MAX_OUTPUTS] if (pins := pins_of(f)) is not None]
+        outputs = [(f, _label(f), pins) for f in found[:_MAX_OUTPUTS] if (pins := pins_of(f)) is not None]
+        only = len(found) <= _MAX_OUTPUTS and len(outputs) == 1
         wanted = {n: e for n, e in names.items() if n != own and not _is_local(project, got, file, n)}
         main = {n: [r for r in e if r.group == "main"] for n, e in wanted.items()}
         main = {n: e for n, e in main.items() if e}
         best, matched = None, set()
-        for f, role, pins in outputs:
-            if role == manifests._MAIN:
+        for f, label, pins in outputs:
+            if _is_main_file(label, own, only):
                 got_here = {n for n, e in main.items() if _pinned(pins.get(n), e)}
                 if len(got_here) > len(matched):
                     best, matched = (f, pins), got_here
@@ -405,10 +431,15 @@ def _pinned_by_outputs(project: PyProject, got) -> tuple[set, dict]:
             if name in main and name not in matched:
                 continue
             if optional:
-                source = next(((f, pins) for f, _, pins in outputs if _pinned(pins.get(name), optional)), None)
-                if source is None or (pipfile and not main):
+                by_extra: dict = {}
+                for r in optional:
+                    by_extra.setdefault(r.extra, []).append(r)
+                found_in = [next(((f, pins) for f, label, pins in outputs
+                                  if (not _purpose(label) or label == extra) and _pinned(pins.get(name), listed_there)),
+                                 None) for extra, listed_there in by_extra.items()]
+                if None in found_in or (pipfile and not main):
                     continue
-                sources[source[0]] = source[1]
+                sources.update(found_in)
             here.add(name)
         covered.update((file, n) for n in here)
         project_dir = _project_dir(file)
@@ -417,7 +448,7 @@ def _pinned_by_outputs(project: PyProject, got) -> tuple[set, dict]:
         for output, pins in sources.items():
             for d in (project_dir, _project_dir(output)):
                 used.setdefault(d, set()).update(pins)
-    return covered, {d: names - uncovered.get(d, set()) for d, names in used.items()}
+    return covered, {d: names - uncovered.get(d, set()) for d, names in used.items()}, uncovered
 
 
 def _pinned(pins, entries) -> bool:
@@ -437,9 +468,14 @@ def _coverage(project: PyProject, got) -> tuple[set, set, dict, set]:
     cached = project.__dict__.get("_py_coverage")
     if cached is None:
         paired, locked, loose = _compiled(got)
-        covered, more = _pinned_by_outputs(project, got)
+        covered, more, missed = _pinned_by_outputs(project, got)
         for directory, names in more.items():
             locked.setdefault(directory, set()).update(names)
+        # neither the hashes nor the .in pair of a file for another purpose lock what a manifest declares
+        for r in got.inv.requirements:
+            directory = _project_dir(r.file)
+            if r.name in missed.get(directory, ()) and _purpose(_label(r.file)):
+                loose.add((directory, r.name))
         cached = project.__dict__["_py_coverage"] = (paired, covered, locked, loose)
     return cached
 

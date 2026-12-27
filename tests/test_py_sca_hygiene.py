@@ -1134,8 +1134,6 @@ def pinning(tmp_path, files):
      "requirements.txt": 'django==4.2.1\npywin32==306 ; sys_platform == "win32"\n'},
     {"pyproject.toml": declare("numpy>=1"),
      "requirements.txt": 'numpy==1.26.4 ; python_version < "3.12"\nnumpy==2.1.0 ; python_version >= "3.12"\n'},
-    {"pyproject.toml": declare("django>=4", extra='[project.optional-dependencies]\nci = ["pytest>=8"]\n'),
-     "requirements/main.txt": "django==4.2.1\n", "requirements/dev.txt": "django==4.2.1\npytest==8.3.0\n"},
     {"pyproject.toml": declare("django>=4", extra='[dependency-groups]\ndev = ["pytest>=8"]\n'),
      "requirements.txt": "django==4.2.1\n"},
     {"pyproject.toml": RANGES, "requirements.txt": PINS, "requirements/main.txt": "django==3.0.0\n"},
@@ -1144,7 +1142,7 @@ def pinning(tmp_path, files):
     {"pyproject.toml": RANGES, "requirements.txt": "".join(
         f'{p} ; python_version >= "3.11" and python_version < "4.0"\n' for p in PINS.split())},
 ], ids=["beside", "beside-hashed", "dir", "dir-hashed", "dir-d", "subproject", "editable", "editable-dir",
-        "dev-file", "dir-dev", "options", "spelling-extras", "marker", "forked-markers", "optional-in-dev",
+        "dev-file", "dir-dev", "options", "spelling-extras", "marker", "forked-markers",
         "dependency-group", "both-places", "setup-py", "poetry-export"])
 def test_a_compiled_output_covers_the_ranges(tmp_path, files):
     assert pinning(tmp_path, files) == {}
@@ -1168,11 +1166,14 @@ def test_a_compiled_output_covers_the_ranges(tmp_path, files):
     ({"pyproject.toml": RANGES, "requirements/main.txt": "-r gone.txt\n" + PINS}, "django", None),
     ({"pyproject.toml": RANGES, "requirements/dev.txt": PINS}, "django", None),
     ({"pyproject.toml": RANGES, "constraints.txt": PINS}, "django", None),
+    ({"pyproject.toml": declare("django>=4", extra='[project.optional-dependencies]\nci = ["pytest>=8"]\n'),
+      "requirements/main.txt": "django==4.2.1\n", "requirements/dev.txt": "django==4.2.1\npytest==8.3.0\n"},
+     "pytest", "django"),
     ({"pyproject.toml": declare("django>=4", "pywin32>=300"),
       "requirements.txt": 'django==4.2.1\npywin32==306 ; sys_platform == "win32"\n'}, "pywin32", "django"),
 ], ids=["stale", "missing", "missing-dir", "sibling", "sibling-dir", "parent-dir", "parent", "nested", "range",
         "unversioned", "included-range", "unreadable-line", "variable", "missing-include", "dev-only", "constraints",
-        "marked-pin"])
+        "optional-in-dev", "marked-pin"])
 def test_what_the_compiled_output_does_not_pin_is_reported(tmp_path, files, named, unnamed):
     got = scan(tmp_path, files)
     (f,) = [f for f in got if f.check_id == "PY-SCA-002" and f.file.endswith("pyproject.toml")]
@@ -1241,3 +1242,74 @@ def test_a_workspace_member_with_an_at_in_a_url_is_clean_of_false_findings(tmp_p
              "uv.lock": 'version = 1\n[[package]]\nname = "pkg"\nversion = "1.2.3"\n'}
     got = run(tmp_path, files, "generic")
     assert [f for f in got if f.check_id in IDS or f.check_id == "PY-SCA-001"] == []
+
+
+# -- a compiled file for another purpose does not cover what is installed ------------------------------------------
+def extras(*names):
+    return "[project.optional-dependencies]\n" + "".join(f"{n} = ['pytest>=8']\n" for n in names)
+
+
+TOOL_PINS = PINS + "pytest==8.3.0\n"
+
+
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": RANGES, "Dockerfile": "FROM python:3.12\nRUN pip install .\n",
+     "requirements/tests.txt": TOOL_PINS, "requirements/docs.txt": TOOL_PINS, "requirements/typing.txt": TOOL_PINS},
+    {"pyproject.toml": RANGES, "requirements/tests.in": "pytest\n", "requirements/tests.txt": TOOL_PINS,
+     "requirements/docs.in": "pytest\n", "requirements/docs.txt": TOOL_PINS},
+    {"pyproject.toml": RANGES, "requirements/tests.txt": "".join(f"{p}{H}\n" for p in TOOL_PINS.split())},
+    *[{"pyproject.toml": RANGES, f"requirements/{n}.txt": PINS} for n in (
+        "test", "tests", "testing", "ci", "tox", "nox", "build", "typing", "types", "mypy", "lint", "docs", "doc",
+        "dev", "windows", "win", "macos", "linux", "lambda", "aws", "bench", "release", "tools", "ci-base",
+        "base_linux")],
+    *[{"pyproject.toml": RANGES, f"requirements-{n}.txt": PINS} for n in ("tests", "ci", "windows", "lambda")],
+    {"pyproject.toml": RANGES, "test-requirements.txt": PINS},
+    {"pyproject.toml": RANGES, "requirements/web.txt": PINS, "requirements/worker.txt": PINS},
+    {"pyproject.toml": RANGES.replace("demo-app", "docs"), "requirements/docs.txt": PINS},
+], ids=lambda files: ",".join(n for n in files if n not in ("pyproject.toml", "Dockerfile"))[:60])
+def test_a_file_for_another_purpose_does_not_cover_the_main_set(tmp_path, files):
+    got = pinning(tmp_path, files)
+    assert "pyproject.toml" in got.get("PY-SCA-002", []) and "PY-SCA-005" in got
+    listed = [f.description for f in scan(tmp_path / "again", files, "PY-SCA-002") if f.file == "pyproject.toml"]
+    assert "django" in listed[0] and "requests" in listed[0]
+
+
+@pytest.mark.parametrize("files", [
+    *[{"pyproject.toml": RANGES, f"requirements/{n}.txt": PINS, "requirements/dev.txt": TOOL_PINS} for n in (
+        "main", "base", "prod", "production", "default", "common", "all", "app", "demo-app", "demo_app",
+        "requirements")],
+    {"pyproject.toml": RANGES, "requirements-prod.txt": PINS, "requirements-dev.txt": TOOL_PINS},
+    {"pyproject.toml": RANGES, "requirements/base.txt": PINS, "requirements/dev.txt": "-r base.txt\npytest==8.3.0\n"},
+    {"pyproject.toml": RANGES, "requirements/web.txt": PINS},
+    {"pyproject.toml": RANGES.replace("demo-app", "tools"), "requirements.txt": PINS},
+], ids=lambda files: ",".join(n for n in files if n != "pyproject.toml")[:60])
+def test_the_main_file_is_known_by_its_name(tmp_path, files):
+    assert pinning(tmp_path, files) == {}
+
+
+@pytest.mark.parametrize("extra, compiled, covered", [
+    ("aws", "requirements/aws.txt", True),
+    ("tests", "requirements-tests.txt", True),
+    ("Type_Check", "requirements/type-check.txt", True),
+    ("aws", "requirements/lambda.txt", False),
+    ("postgres", "requirements/ci.txt", False),
+    ("postgres", "requirements/web.txt", True),
+])
+def test_a_purpose_file_covers_only_the_extra_of_its_name(tmp_path, extra, compiled, covered):
+    files = {"pyproject.toml": declare("django>=4", extra=extras(extra)), "requirements.txt": "django==4.2.1\n",
+             compiled: "django==4.2.1\npytest==8.3.0\n"}
+    got = pinning(tmp_path, files)
+    assert (got == {}) if covered else ("pytest" in str([f.description for f in scan(tmp_path / "a", files,
+                                                                                      "PY-SCA-002")]))
+
+
+@pytest.mark.parametrize("name", ["requirements.lock", "requirements.d/main.txt", "svc/requirements.d/base.txt"])
+def test_a_lock_that_is_not_read_is_reported(tmp_path, name):
+    got = [f for f in run(tmp_path, {"pyproject.toml": RANGES, name: "django==4.2.0\n"}, "generic")
+           if f.check_id == "PY-SCA-001" and f.file == name]
+    assert len(got) == 1 and "4.2.0" not in got[0].description
+
+
+def test_an_included_requirements_d_file_is_read_and_not_reported(tmp_path):
+    files = {"requirements.txt": "-r requirements.d/main.txt\n", "requirements.d/main.txt": "demo==1.0\n"}
+    assert [f for f in run(tmp_path, files, "generic") if f.check_id == "PY-SCA-001"] == []
