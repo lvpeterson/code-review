@@ -241,6 +241,37 @@ _add(["LMB-011"], "A07", "A07", None)                        # secret in config,
 _add(["LMB-012"], "A10", "A05", "API8")                      # as DNL-ERR-002
 _add(["LMB-014"], "A07", "A07", "API2")
 _add(["LMB-015"], "A02", "A05", "API8")                      # as DNL-CFG-007
+# Python engine (checks/py/).
+_add(["PY-INJ-001"], "A05", "A03", "API8")
+_add(["PY-SSTI-001"], "A05", "A03", "API8")
+_add(["PY-XSS-001"], "A05", "A03", None)
+_add(["PY-CRY-001", "PY-CRY-002", "PY-CRY-003", "PY-CRY-004", "PY-CRY-005"], "A04", "A02", None)
+_add(["PY-CRY-006"], "A08", "A08", "API10", "always")
+_add(["PY-AUTHZ-001"], "A01", "A01", "API1")
+_add(["PY-AUTHZ-004"], "A01", "A01", "API5")
+_add(["PY-AUTHZ-002"], "A01", "A01", "API3")
+_add(["PY-AUTHZ-003"], "A01", "A01", "API5")
+_add(["PY-INJ-002", "PY-INJ-003", "PY-INJ-004"], "A05", "A03", "API8")
+_add(["PY-XSS-002", "PY-XSS-003"], "A05", "A03", None)
+_add(["PY-LOG-001"], "A09", "A09", None)
+_add(["PY-RES-004"], "A06", "A04", "API4")
+_add(["PY-CONSUME-001"], "A08", "A08", "API10", "always")
+_add(["PY-CFG-001", "PY-CFG-002", "PY-CFG-003", "PY-CFG-004"], "A02", "A05", "API8")
+_add(["PY-SESS-001", "PY-SESS-002", "PY-SESS-003", "PY-SESS-004"], "A07", "A07", "API2")
+_add(["PY-SESS-005"], "A04", "A02", "API2")
+_add(["PY-ERR-001"], "A10", "A05", "API8")
+_add(["PY-SCA-001"], "A03", "A06", None)
+_add(["PY-SCA-002", "PY-SCA-003", "PY-SCA-004", "PY-SCA-005", "PY-SCA-006"], "A03", "A08", None)
+_add(["PY-ERR-002", "PY-ERR-003"], "A10", "A04", None)
+_add(["PY-LOG-002", "PY-LOG-003"], "A09", "A09", None)
+_add(["PY-ERR-004"], "A10", "A04", None)
+_add(["PY-LOG-004"], "A09", "A09", None)
+_add(["PY-RES-002"], "A06", "A04", "API4")
+_add(["PY-RES-001", "PY-RES-003", "PY-RES-005"], "A06", "A04", "API4")
+_add(["PY-INT-001", "PY-INT-002", "PY-INT-003"], "A08", "A08", None)
+_add(["PY-CONSUME-002"], "A08", "A08", "API10", "always")
+_add(["PY-DES-001"], "A06", "A04", "API6", "always")
+_add(["PY-INV-001", "PY-INV-002", "PY-INV-003", "PY-INV-004"], "A02", "A05", "API9", "always")
 # Oracle PL/SQL (checks/sqlcode/plsql_rules.py). API tags only reach findings on an API
 # surface (ORDS, Plan 4) unless marked always.
 _add([f"PLSQL-INJ-00{n}" for n in range(1, 7)], "A05", "A03", "API8")
@@ -418,10 +449,13 @@ API_FRAMEWORKS = frozenset({"fastapi", "gin", "hono", "echo", "fiber", "grpc"})
 def api_surface_for(result, finding) -> bool:
     """Whether `finding` sits on an API surface.
 
-    1. The finding's route says so explicitly: Route.meta["api_surface"].
+    0. The finding itself says so: Finding.api_surface (not None).
+    1. Otherwise the finding's route says so explicitly: Route.meta["api_surface"].
     2. Otherwise the scan's framework is API-only (API_FRAMEWORKS).
     3. Otherwise False -- infra, crypto and PL/SQL findings never count.
     """
+    if finding.api_surface is not None:
+        return finding.api_surface
     route = finding.route
     if route is not None and "api_surface" in route.meta:
         return bool(route.meta["api_surface"])

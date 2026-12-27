@@ -1,0 +1,14 @@
+[build-system]
+requires = ["hatchling==1.28.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sample-app"
+version = "1.0.0"
+dependencies = ["fastapi==0.124.0"]
+
+[tool.hatch.envs.default]
+dependencies = ["pytest==9.0.1"]
+
+[tool.hatch.envs.lint]
+extra-dependencies = ["ruff==0.14.6"]

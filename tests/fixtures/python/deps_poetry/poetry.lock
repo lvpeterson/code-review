@@ -1,0 +1,66 @@
+# This file is generated.
+
+[[package]]
+name = "django"
+version = "5.2.9"
+description = "A web framework"
+optional = false
+python-versions = ">=3.10"
+groups = ["main"]
+files = [
+    {file = "django-5.2.9-py3-none-any.whl", hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+]
+
+[package.dependencies]
+asgiref = ">=3.8.1"
+
+[[package]]
+name = "pytest"
+version = "9.0.1"
+description = "Testing"
+optional = false
+python-versions = ">=3.10"
+groups = ["dev"]
+files = []
+
+[[package]]
+name = "gunicorn"
+version = "23.0.0"
+description = "Server"
+optional = true
+python-versions = ">=3.7"
+groups = ["main"]
+files = []
+
+[[package]]
+name = "sample-lib"
+version = "1.0.0"
+description = "From git"
+optional = false
+python-versions = "*"
+groups = ["main"]
+files = []
+
+[package.source]
+type = "git"
+url = "https://example.com/sample-lib.git"
+reference = "v1.0.0"
+resolved_reference = "0123456789abcdef0123456789abcdef01234567"
+
+[[package]]
+name = "local-lib"
+version = "0.1.0"
+description = "In this repository"
+optional = false
+python-versions = "*"
+groups = ["main"]
+files = []
+
+[package.source]
+type = "directory"
+url = "libs/local-lib"
+
+[metadata]
+lock-version = "2.1"
+python-versions = "^3.12"
+content-hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

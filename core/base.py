@@ -17,6 +17,10 @@ class BaseFrameworkAnalyzer(ABC):
     language: str = "unknown"
     framework: str = "unknown"
 
+    # Frameworks running for this scan (set by the enumerator before analyze());
+    # None when the analyzer is constructed directly.
+    peer_frameworks: list[str] | None = None
+
     def __init__(self, target_path: Path):
         self.target_path = target_path
 

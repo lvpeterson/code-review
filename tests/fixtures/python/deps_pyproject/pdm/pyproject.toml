@@ -1,0 +1,15 @@
+[project]
+name = "sample-app"
+version = "1.0.0"
+dependencies = ["flask==3.1.2"]
+
+[tool.pdm.dev-dependencies]
+test = ["pytest==9.0.1"]
+
+[[tool.pdm.source]]
+name = "internal"
+url = "https://packages.example.com/simple"
+
+[build-system]
+requires = ["pdm-backend==2.4.6"]
+build-backend = "pdm.backend"

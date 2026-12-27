@@ -12,7 +12,8 @@ Family membership (python, java, javascript, go, ruby, dotnet, sql, infra,
 crypto, plus "sca" for the --sca osv-scanner path in main.py):
   1. A literal inside languages/<lang>/ belongs to <lang>.
   2. A literal inside a checks/ module belongs to the languages whose code
-     reaches that module. When the literal sits in a top-level function
+     reaches that module. Package modules under checks/ are keyed
+     "pkg.module" (checks/py/parse.py -> "py.parse"), top-level ones by stem. When the literal sits in a top-level function
      that language code references by name (auth.insecure_cookie_finding
      called from the Spring analyzer), only the languages referencing that
      function count -- that keeps shared modules like checks/auth.py from
@@ -48,12 +49,14 @@ NOT_RULE_IDS: frozenset[str] = frozenset()
 
 # Imports that correlate data rather than emit the importee's rules: the
 # Lambda scanner asks tf_graph which role a handler runs as (LMB-019) but
-# never emits POL-* itself. rules_crypto borrows rules_config's regexes for
+# never emits POL-* itself. checks/py/rules_flows reads the same graph to find a function's triggers.
+# checks/py/dynamo_schema reads it for table key names.
+# rules_crypto borrows rules_config's regexes for
 # hardcoded credentials but never emits the Web.config rules (DNL-CFG-*);
 # rules_logging borrows its package / config-file regexes the same way.
 # rules_deser_xml imports rules_taint lazily and rules_resources imports rules_object; Core runs both
 # (taint and object rules are wired into languages/dotnet/analyzers.py), so those edges are NOT excluded.
-EXCLUDED_EDGES = {("aws_lambda", "tf_graph"), ("rules_crypto", "rules_config"), ("rules_logging", "rules_config")}
+EXCLUDED_EDGES = {("aws_lambda", "tf_graph"), ("py.rules_flows", "tf_graph"), ("py.dynamo_schema", "tf_graph"), ("rules_crypto", "rules_config"), ("rules_logging", "rules_config")}
 
 # Ids inside modules Core does run that do not fire on conventional SDK projects (see
 # languages/dotnet/CARRIED_RULES.md for the edge layouts, e.g. a stray .aspx inside an SDK project
@@ -68,6 +71,19 @@ API_CAPABLE = {"python", "java", "javascript", "go", "dotnet", "sql"}
 FAMILIES = ["python", "java", "javascript", "go", "ruby", "dotnet", "sql", "infra", "crypto", "sca"]
 
 
+def module_key(rel: str) -> str:
+    """"checks/auth.py" -> "auth"; "checks/py/parse.py" -> "py.parse"."""
+    parts = Path(rel).with_suffix("").parts
+    return ".".join(parts[1:]) if parts and parts[0] == "checks" else parts[-1]
+
+
+def import_key(module: str) -> str | None:
+    """"checks.auth" -> "auth"; "checks.py.parse" -> "py.parse"; non-checks -> None."""
+    if module.startswith("checks."):
+        return module[len("checks."):]
+    return None
+
+
 def _sources() -> list[Path]:
     out = []
     for base in ("checks", "languages", "core"):
@@ -76,6 +92,8 @@ def _sources() -> list[Path]:
             if "dnl" in parts or "dotnet_legacy" in parts or "__pycache__" in parts:
                 continue
             if p.name in ("owasp_web.py", "owasp_isr.py"):
+                continue
+            if parts == ("checks", "py", "catalog.py"):  # declares ids, emits none
                 continue
             out.append(p)
     out.append(ROOT / "main.py")
@@ -113,10 +131,15 @@ def _scan() -> tuple[dict[str, set[tuple[str, str | None]]], dict[str, set[str]]
             if isinstance(node, ast.ImportFrom) and node.module:
                 if node.module == "checks":
                     imps.update(a.name for a in node.names)
-                elif node.module.startswith("checks."):
-                    imps.add(node.module.split(".")[1])
+                else:
+                    key = import_key(node.module)
+                    if key is not None:
+                        imps.add(key)
+                        if "." not in key:
+                            # from checks.py import parse -> py.parse (also py itself)
+                            imps.update(f"{key}.{a.name}" for a in node.names)
             elif isinstance(node, ast.Import):
-                imps.update(a.name.split(".")[1] for a in node.names if a.name.startswith("checks."))
+                imps.update(k for k in (import_key(a.name) for a in node.names) if k is not None)
             elif isinstance(node, ast.Attribute):
                 refs.add(node.attr)
             elif isinstance(node, ast.Name):
@@ -186,25 +209,18 @@ def _lang_of(rel: str) -> str | None:
     return parts[1] if parts[0] == "languages" and len(parts) > 2 else None
 
 
-def _module_of(rel: str) -> str:
-    """checks/foo.py -> "foo"; checks/<pkg>/bar.py -> "<pkg>" (the name the
-    import parser already records for `from checks.<pkg>...` imports)."""
-    parts = rel.split("/")
-    return parts[1] if len(parts) > 2 else Path(rel).stem
-
-
 def _module_families(module: str, seen: frozenset[str] = frozenset()) -> set[str]:
     _, imports, _ = _scan()
     fams: set[str] = set()
     for rel, imps in imports.items():
-        if module not in imps or (Path(rel).stem, module) in EXCLUDED_EDGES:
+        if module not in imps or (module_key(rel), module) in EXCLUDED_EDGES:
             continue
         if _lang_of(rel):
             fams.add(_lang_of(rel))
         elif rel == "main.py":
             fams.add("sca")
         elif rel.startswith("checks/"):
-            stem = _module_of(rel)
+            stem = module_key(rel)
             if stem != module and stem not in seen:
                 fams |= _module_families(stem, seen | {module})
     return fams
@@ -223,11 +239,23 @@ def families_of(rid: str) -> set[str]:
         elif rel == "main.py":
             fams.add("sca")
         elif rel.startswith("checks/"):
-            module = _module_of(rel)
+            module = module_key(rel)
             by_func = set()
             if func and not func.startswith("_"):
-                by_func = {_lang_of(r) for r, n in names.items()
-                           if _lang_of(r) and func in n and module in imports[r]}
+                for r, n in names.items():
+                    if func not in n or module not in imports[r]:
+                        continue
+                    if _lang_of(r):
+                        by_func.add(_lang_of(r))
+                    elif r.startswith("checks/") and module_key(r) != module:
+                        # A shared helper called from another checks module (for example
+                        # checks/py/* calling config.debug_mode_finding) belongs to that
+                        # module's families, not to every importer of the helper's module.
+                        by_func |= _module_families(module_key(r), frozenset({module}))
+                    elif r == rel:
+                        # Also used inside its own module (e.g. secrets.secret_rules behind
+                        # scan helpers): every importer of the module can reach it.
+                        by_func |= _module_families(module)
             fams |= by_func or _module_families(module)
     return fams & set(FAMILIES)
 

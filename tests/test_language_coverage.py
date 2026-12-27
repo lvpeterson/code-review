@@ -28,7 +28,6 @@ def _cov(results):
 @pytest.mark.parametrize("language, files, location", [
     ("ruby", {"Gemfile": "source 'https://rubygems.org'\n", "lib/a.rb": "puts 1\n"}, "Gemfile"),
     ("ruby", {"cmd/b.rb": "puts 2\n", "cmd/a.rb": "puts 1\n"}, "cmd/a.rb"),
-    ("python", {"tool.py": "print(1)\n"}, "tool.py"),
     ("java", {"pom.xml": "<project/>", "src/App.java": "class App {}\n"}, "pom.xml"),
     ("javascript", {"package.json": '{"dependencies": {"koa": "2"}}', "a.js": "let a = 1\n"}, "package.json"),
     ("ruby", {"lib/a.rb": "puts 1\n"}, "lib/a.rb"),
@@ -42,6 +41,15 @@ def test_language_without_a_known_framework_is_reported(tmp_path, language, file
     assert Path(finding.file).as_posix() == location
     assert finding.line == 1
     assert finding.owasp
+
+
+def test_plain_python_runs_the_generic_analyzer_and_is_not_reported(tmp_path):
+    # A lone script has no web framework, but the generic Python analyzer covers it
+    # (code rules, taint, project findings), so there is no coverage gap to report.
+    _write(tmp_path, "tool.py", "print(1)\n")
+    results = enumerate_target(tmp_path)
+    assert _cov(results) == []
+    assert ("python", "generic") in {(r.language, r.framework) for r in results}
 
 
 def test_covered_language_is_not_reported_but_an_uncovered_one_beside_it_is(tmp_path):

@@ -67,3 +67,12 @@ def pinned_today(monkeypatch):
     day = datetime.date(2026, 11, 16)
     monkeypatch.setattr(rules_sca_core, "_today", lambda: day)
     return day
+
+
+@pytest.fixture(autouse=True)
+def pinned_python_today(monkeypatch):
+    """Pin the run date of the Python end-of-life check, so that which lines are past end of life, and whether the
+    bundled table counts as out of date, do not shift as the calendar moves."""
+    import datetime
+    from checks.py import rules_sca
+    monkeypatch.setattr(rules_sca, "_today", lambda: datetime.date(2026, 12, 24), raising=False)
