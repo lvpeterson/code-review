@@ -1313,3 +1313,25 @@ def test_a_lock_that_is_not_read_is_reported(tmp_path, name):
 def test_an_included_requirements_d_file_is_read_and_not_reported(tmp_path):
     files = {"requirements.txt": "-r requirements.d/main.txt\n", "requirements.d/main.txt": "demo==1.0\n"}
     assert [f for f in run(tmp_path, files, "generic") if f.check_id == "PY-SCA-001"] == []
+
+
+# -- a password with a raw "/" before a host that is not proven to be one --------------------------------------------
+@pytest.mark.parametrize("url, ref, shown", [
+    ("git+https://bob:1234/a/ss@host", "host", ""),
+    ("git+https://zqmka/a/b@host", "host", ""),
+    ("git+https://bob:1234/a/ss@host#egg=x", "host", ""),
+    ("git+https://gitlab:8443/o/r@main", "main", ""),
+    ("git+https://github.com/o/r@main", "main", "git+https://github.com"),
+    ("git+https://gitlab:8443/o/r.git@main", "main", "git+https://gitlab:8443"),
+    ("git+https://localhost/o/r@main", "main", "git+https://localhost"),
+    ("git+https://10.0.0.1/o/r@main", "main", "git+https://10.0.0.1"),
+    ("git+https://[::1]/o/r@main", "main", "git+https://[::1]"),
+    ("git+ssh://git@github.com/o/r@v1.0", "v1.0", "git+ssh://***@github.com"),
+])
+def test_safe_url_before_a_later_at(url, ref, shown):
+    assert hygiene.safe_url(url, ref) == shown
+
+
+def test_a_password_with_a_slash_is_in_no_description(tmp_path):
+    got = scan(tmp_path, {"requirements.txt": "x @ git+https://bob:1234/a/ss@host\n"}, "PY-SCA-004")
+    assert got and "1234" not in got[0].description and "bob" not in got[0].description

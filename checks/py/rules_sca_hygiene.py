@@ -96,12 +96,19 @@ def _authority(url: str):
 
 def safe_url(url: str, ref: str = "") -> str:
     """``scheme://host[:port]``, with ``***@`` for user info, or "" when the host is not positively known to be one.
-    The path, query and fragment are never shown. ``ref`` is the VCS ref the reader split off the URL."""
+    The path, query and fragment are never shown. ``ref`` is the VCS ref the reader split off the URL. When an "@"
+    follows the host, as before a ref, what reads as the host may be a user and the start of a password with a "/",
+    so it needs more proof: a dot, ``localhost``, an IP address, or a path that ends in ``.git``."""
+    whole = url
     if ref:
         url = _without_ref(url, ref)
     found = _authority(url)
     if not found:
         return ""
+    if url != whole:
+        host, path = found[1], re.split("[?#]", url.partition("://")[2][found.end():], maxsplit=1)[0]
+        if not ("." in host or host.startswith("[") or host.lower() == "localhost" or path.rstrip("/").endswith(".git")):
+            return ""
     user = "***@" if found.start(1) else ""
     port = f":{found[2]}" if found[2] else ""
     return f"{url.partition('://')[0]}://{user}{found[1]}{port}"

@@ -10,6 +10,7 @@ import pytest
 
 from pyfix import make_tree
 from core import html_report
+from core.snippet_secrets import has_credentials
 from core.models import Finding
 
 MARK = "zq" + "mka"
@@ -226,3 +227,64 @@ def test_a_statement_without_a_literal_stays(tmp_path):
 def test_a_comment_or_literal_of_a_hidden_statement_is_not_shown(tmp_path, source):
     got = page(tmp_path, source)
     assert HIDDEN in got and "zqmka" not in got and "8675309" not in got
+
+
+# -- shell variables in setup.py ------------------------------------------------------------------------------------
+PIP = "os.system('pip install -i https://$T@h.example.com/simple x')\n"
+
+
+@pytest.mark.parametrize("source", [
+    "import os\nos.environ['T'] = 'zqmka'\n" + PIP,
+    "import os\nos.environ['T'] = 'zqmka'\n" + PIP.replace("$T", "${T}"),
+    "import os\nos.environ.setdefault('T', 'zqmka')\n" + PIP,
+    "import os\nos.putenv('T', 'zqmka')\n" + PIP,
+    "import os\nos.environ.update(T='zqmka')\n" + PIP,
+    "import os\nos.environ.update({'T': 'zqmka'})\n" + PIP,
+    "import os, subprocess\nenv = dict(os.environ)\nenv['T'] = 'zqmka'\n" + PIP,
+    "import os, subprocess\nenv = {'T': 'zqmka'}\n" + PIP,
+    "import os, subprocess\nenv = dict(os.environ, T='zqmka')\n" + PIP,
+    "import os\nKEY = 'zqmka'\nos.environ['T'] = KEY\n" + PIP,
+    "import os\nT = 'zqmka'\nos.system('pip install -i https://${T:-x}@h.example.com/simple x')\n",
+], ids=["item", "braces", "setdefault", "putenv", "update", "update-dict", "env-item", "env-dict", "env-keyword",
+        "through-a-name", "python-name"])
+def test_a_value_that_reaches_a_url_as_a_shell_variable_is_hidden(tmp_path, source):
+    got = page(tmp_path, source)
+    assert HIDDEN in got and "zqmka" not in got
+
+
+def test_an_environment_value_no_url_reads_stays(tmp_path):
+    assert "zqmka" in page(tmp_path, "import os\nos.environ['OTHER'] = 'zqmka'\n" + PIP)
+
+
+# -- a user part split on one line, in other Python files ------------------------------------------------------------
+@pytest.mark.parametrize("line", [
+    "U = 'https://oauth2:' + os.environ.get('T', 'zqmka') + '@h.example.com/o/r'",
+    "U = 'https://oauth2:' + 'zqmka' + '@h.example.com'",
+    "U = 'https://bob:' 'zqmka@h.example.com'",
+    'U = "https://bob:" "zqmka@h.example.com"',
+    "U = 'https://' + 'zqmka' + '@h.example.com'",
+    "U = f'https://bob:' f'{x}zqmka@h.example.com'",
+    "U = 'https://bob:%s' % 'zqmka' + '@h.example.com'",
+    "U = 'https://bob' + ':zqmka@h.example.com'",
+])
+def test_a_split_user_part_is_hidden(tmp_path, line):
+    got = page(tmp_path, line + "\n", name="noxfile.py")
+    assert HIDDEN in got and "zqmka" not in got
+
+
+@pytest.mark.parametrize("line", [
+    "U = 'https://h.example.com' + path  # zqmka",
+    "U = ['https://h.example.com', 'zqmka@example.com']",
+    "U = 'https://h.example.com/x'; m = 'zqmka@example.com'",
+])
+def test_an_address_beside_a_url_stays(tmp_path, line):
+    assert "zqmka" in page(tmp_path, line + "\n", name="noxfile.py")
+
+
+@pytest.mark.parametrize("line", ["U = '" + "://a'" * 100_000, "U = '://" + "a" * 200_000 + "' @",
+                                  "U = '://a'" + " " * 200_000 + "@", "x = '" + "://'+" * 100_000 + "@"],
+                         ids=["quotes", "long-host", "spaces", "joins"])
+def test_a_long_line_of_another_python_file_is_fast(line):
+    started = time.time()
+    has_credentials(line)
+    assert time.time() - started < 1

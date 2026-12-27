@@ -30,7 +30,11 @@ _BARE_URL = re.compile(
 _NETWORK_PATH = re.compile(r"(?<![:/\w])//[^\s/]")
 _HOST_THEN = re.compile(r"[A-Za-z0-9.-]{1,253}[/?#:]")
 _SCHEME_END = re.compile(r"(?i)\b(?:https?|ftps?|sftp|ssh|git|svn|s3)(?:\+[a-z]{1,10})?:/{0,2}\Z")
-_PLACEHOLDER = re.compile(r"\{([A-Za-z_]\w{0,100})|%\(([A-Za-z_]\w{0,100})\)")
+_PLACEHOLDER = re.compile(r"\$\{?([A-Za-z_]\w{0,100})|\{([A-Za-z_]\w{0,100})|%\(([A-Za-z_]\w{0,100})\)")
+_SETS_VARIABLE = frozenset({"setdefault", "setenv", "putenv"})         # (name, value)
+_TAKES_VARIABLES = frozenset({"dict", "update"})                       # name=value
+# a quoted piece that ends inside the host or user part of a URL, and is joined to the next
+_CUT_URL = re.compile(r"""://[^/?#\s'"]{0,300}['"]\s*(?:\+|[rRbBuUfF]{0,2}['"])""")
 _NAMESPACES = frozenset({"locals", "globals", "vars", "eval"})
 _NAMESPACE_WORDS = frozenset({"__dict__", "modules"})
 _URL_BUILDERS = frozenset({"urljoin", "urlunparse", "urlunsplit"})     # make a URL from parts that hold no "://"
@@ -54,8 +58,11 @@ def _holds_url(text: str) -> bool:
 
 
 def has_credentials(line: str) -> bool:
-    """Whether the line holds a URL with a user name or password."""
+    """Whether the line holds a URL with a user name or password, whole or split before its "@"."""
     last_at, first_url = line.rfind("@"), line.find("://")
+    cut = _CUT_URL.search(line)
+    if cut and last_at >= cut.end() - 1:
+        return True
     for word in line.split():
         at = word.find("://")
         if at < 0:
@@ -66,8 +73,8 @@ def has_credentials(line: str) -> bool:
             return True
         authority = re.split("[/?#]", rest, maxsplit=1)[0]
         port = authority.rpartition(":")[2].rstrip("'\"),")
-        if ":" in authority and port and not port.isdigit() and last_at > first_url:
-            return True                                    # a password with a space
+        if ":" in authority and not port.isdigit() and last_at > first_url:
+            return True                                    # a password with a space, or one in another piece
     return False
 
 
@@ -112,7 +119,11 @@ class _Unit:
                     target = node.target
                     if isinstance(target, (ast.Name, ast.Attribute)):
                         self.loads.add(target.id if isinstance(target, ast.Name) else target.attr)
+                elif isinstance(node, ast.Dict):
+                    self._variables(k.value for k in node.keys if isinstance(k, ast.Constant))
                 elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+                    if isinstance(node.slice, ast.Constant):
+                        self._variables([node.slice.value])
                     base = node.value
                     if isinstance(base, (ast.Name, ast.Attribute)):
                         self.binds.add(base.id if isinstance(base, ast.Name) else base.attr)
@@ -122,7 +133,12 @@ class _Unit:
                     self.mentions.add(node.arg)
                 elif isinstance(node, ast.Call):
                     func = node.func
-                    builder = builder or (getattr(func, "id", "") or getattr(func, "attr", "")) in _URL_BUILDERS
+                    called = getattr(func, "id", "") or getattr(func, "attr", "")
+                    builder = builder or called in _URL_BUILDERS
+                    if called in _SETS_VARIABLE and node.args and isinstance(node.args[0], ast.Constant):
+                        self._variables([node.args[0].value])
+                    elif called in _TAKES_VARIABLES:
+                        self._variables(k.arg for k in node.keywords)
                     if isinstance(func, ast.Name) and func.id in _NAMESPACES:
                         self.namespace = True
                     elif isinstance(func, ast.Attribute):
@@ -132,14 +148,22 @@ class _Unit:
         self.strings = [value for _, _, value in sorted(strings, key=lambda s: s[:2])]
         for value in self.strings:
             for found in _PLACEHOLDER.finditer(value):
-                self.loads.add(found[1] or found[2])
-                self.mentions.add(found[1] or found[2])
+                names = [found[1], "$" + found[1]] if found[1] else [found[2] or found[3]]
+                self.loads.update(names)
+                self.mentions.update(names)
         self.material = any(map(_holds_url, self.strings)) or _holds_url("".join(self.strings))
         self.url = builder or self.material or any("://" in value for value in self.strings)
         self.plain = _plain(nodes)
         # another name for the same value: a literal or container of names, or ``g = obj.method``
         self.alias = self.plain or len(nodes) == 1 and isinstance(nodes[0], ast.Assign) \
             and isinstance(nodes[0].value, ast.Attribute)
+
+    def _variables(self, names) -> None:
+        """Names that a shell string may read as ``$name``, kept apart from those of the file."""
+        for name in names:
+            if isinstance(name, str) and name.isidentifier():
+                self.binds.add("$" + name)
+                self.mentions.add("$" + name)
 
 
 def _plain(nodes: list) -> bool:
