@@ -38,8 +38,7 @@ def _certain(got):
     "name = request.args['q']\nreturn f'hello {name}'",
     "return str(request.args['q'])",
     "return request.args['q'], 200, {'Content-Type': 'text/html'}",
-    "return svc.lookup(request.args['q'])",
-], ids=["json_key", "tuple", "concat", "fstring", "str", "header_overridden", "unread_call"])
+], ids=["json_key", "tuple", "concat", "fstring", "str", "header_overridden"])
 def test_plain_resource_return_is_not_html(tmp_path, body):
     assert _xss(tmp_path, _resource(body)) == []
 
@@ -50,11 +49,7 @@ def test_plain_resource_return_is_not_html(tmp_path, body):
     ("from flask import Flask, request\nfrom flask_restx import Api, Namespace, Resource\napp = Flask(__name__)\n"
      "api = Api(app)\nns = Namespace('n')\n@ns.route('/a')\nclass A(Resource):\n    def get(self):\n"
      "        return request.args['q']\napi.add_namespace(ns)\n"),
-    _resource("return request.args['q']",
-              extra="@api.representation('application/json')\ndef out(data, code, headers=None):\n    return data\n"),
-    _resource("return request.args['q']",
-              classbody="    def dispatch_request(self, *a, **k):\n        return super().dispatch_request(*a, **k)\n"),
-], ids=["restx", "project_base", "namespace", "json_representation", "super_dispatch"])
+], ids=["restx", "project_base", "namespace"])
 def test_plain_resource_return_variants(tmp_path, src):
     assert _xss(tmp_path, src) == []
 
@@ -116,6 +111,10 @@ _HTML_OUT = "def out(data, code, headers=None):\n    return make_response(data, 
 
 
 @pytest.mark.parametrize("src", [
+    _resource(_PLAIN, extra="@api.representation('application/json')\ndef out(data, code, headers=None):\n"
+                            "    return data\n"),
+    _resource(_PLAIN, classbody="    def dispatch_request(self, *a, **k):\n"
+                                "        return super().dispatch_request(*a, **k)\n"),
     _resource(_PLAIN, extra="@api.representation('text/html')\n" + _HTML_OUT),
     _resource(_PLAIN, extra="KIND = pick()\n@api.representation(KIND)\n" + _HTML_OUT),
     _resource(_PLAIN, extra=_HTML_OUT + "api.representations['text/html'] = out\n"),
@@ -136,7 +135,7 @@ _HTML_OUT = "def out(data, code, headers=None):\n    return make_response(data, 
                             "    return inner\n", classbody="    method_decorators = [html]\n"),
     _resource(_PLAIN, extra="def html(f):\n    def inner(*a):\n        return make_response(f(*a))\n    return inner\n"
                             "api = Api(app, decorators=[html])\n"),
-], ids=["html_representation", "computed_type", "table_entry", "default_mediatype", "class_representations",
+], ids=["json_representation", "super_dispatch", "html_representation", "computed_type", "table_entry", "default_mediatype", "class_representations",
         "dispatch_wraps", "dispatch_rebuilds", "make_response", "base_dispatch", "api_subclass",
         "method_decorator", "method_decorators", "api_decorators"])
 def test_another_representation_is_review(tmp_path, src):
@@ -412,12 +411,113 @@ def test_a_library_object_is_review(tmp_path, src):
 
 
 @pytest.mark.parametrize("src", [
-    _resource("return json.dumps(request.args['q'])", extra="import json\n"),
     _resource("return request.args.get('q')"),
     _resource("data = request.get_json()\nreturn data.get('q')"),
     _resource("return '<b>{}</b>'.format(request.args['q']).strip()"),
     _resource("return str(build(request.args['q']))", extra="from somelib import build\n"),
-    _resource("return marshal(request.args['q'], {})", extra="from flask_restful import marshal\n"),
-], ids=["stdlib", "request_get", "json_get", "str_methods", "str_of", "marshal"])
+], ids=["request_get", "json_get", "str_methods", "str_of"])
 def test_plain_data_from_a_call_stays_clean(tmp_path, src):
     assert _xss(tmp_path, src) == []
+
+
+# -- R1 the other way round: review unless the value is data by its form ------------------------------
+
+_H = "h = '<p>' + request.args['q']\n"
+
+
+def _sent(body, extra="", **kw):
+    return _resource(_H + body, extra="from werkzeug.wrappers import Response as WR\n" + extra, **kw)
+
+
+_OWN_API = ("class Api:\n    def add_resource(self, r, u):\n        app.add_url_rule(u, view_func=r.as_view(u))\n"
+            "api = Api()\n")
+
+
+@pytest.mark.parametrize("src", [
+    _sent("r, c = current_app.response_class(h), 200\nreturn r"),
+    _sent("self.r = current_app.response_class(h)\nreturn self.r"),
+    _sent("d = {'r': current_app.response_class(h)}\nreturn d['r']"),
+    _sent("def b():\n    return current_app.response_class(h)\nreturn b()"),
+    _sent("return (r := current_app.response_class(h))"),
+    _sent("return R(h)", extra="R = app.response_class\n"),
+    _sent("return done(current_app.response_class(h))", extra="def done(r):\n    return r\n"),
+    _sent("return WR.force_type(h)"),
+    _sent("return h", extra="class E(Api):\n    def output(self, resource):\n        def w(*a, **k):\n"
+                            "            return make_response(resource(*a, **k))\n        return w\napi = E(app)\n"),
+    _sent("return h", extra="r = api.representation\n@r('text/html')\ndef o(d, c, h=None):\n"
+                            "    return make_response(d, c)\n"),
+    _sent("return h", extra="api.output = wrap\n"),
+    _sent("return h", extra=_OWN_API),
+    _sent("return h", extra=_OWN_API.replace("Api", "Reg")),
+    _sent("return h", extra="from somelib import api\n"),
+    _sent("return h", extra="if FLAG:\n    api = other()\n"),
+    _sent("return h", extra="def setup(api):\n    api.add_resource(A, '/b')\n"),
+    _sent("return h", register="reg(api, A, '/a')\n",
+          extra="def reg(a, r, u):\n    a.add_resource(r, u)\n"),
+    _sent("return h", classbody="    output = custom\n"),
+    _resource("item = load(request.args['q'])\nreturn item.to_dict()", extra="from somelib import load\n"),
+    _resource("return Model(**request.get_json()).model_dump()", extra="from somelib import Model\n"),
+    _resource("return Schema().dump(request.args['q'])", extra="from somelib import Schema\n"),
+    _resource("return svc.lookup(request.args['q'])"),
+    _resource("return json.dumps(request.args['q'])", extra="import json\n"),
+    _resource("return marshal(request.args['q'], {})", extra="from flask_restful import marshal\n"),
+    _resource("h = '<p>'\nh += request.args['q']\nreturn h"),
+    _resource("h = request.args['q']\nif not h:\n    h = build()\nreturn h"),
+    _resource("a, h = request.args['q'], 1\nreturn a"),
+    _resource("for h in request.args.getlist('q'):\n    return h"),
+    _resource("h = request.args['q']\ndef f():\n    nonlocal h\n    h = build()\nf()\nreturn h"),
+    _resource("return request.args.get('q', type=current_app.response_class)"),
+    _resource("return request.args.get('q', build())"),
+    _resource("return request.args.get('q', '') and request.environ[request.args['k']]"),
+    _resource("return str(request.args['q'])", extra="def str(x):\n    return current_app.response_class(x)\n"),
+    _resource("t = (current_app.response_class(request.args['q']), 200)\nreturn t"),
+], ids=["unpacked", "attribute", "dict_item", "nested_function", "walrus", "module_alias", "helper_parameter",
+        "force_type", "api_output_override", "representation_by_name", "output_set", "own_api", "own_registrar",
+        "imported_api", "api_bound_twice", "api_parameter", "wrapper", "class_output", "to_dict", "pydantic",
+        "marshmallow", "unread_call", "json_dumps", "marshal", "augmented", "bound_twice", "unpacked_name",
+        "loop_name", "nonlocal", "get_type", "get_default", "environ", "own_str", "bound_tuple"])
+def test_what_is_not_proven_data_is_reported(tmp_path, src):
+    assert _xss(tmp_path, src)
+
+
+@pytest.mark.parametrize("body", [
+    "return {'q': request.args['q']}",
+    "return [x for x in request.args.getlist('q')]",
+    "return {x for x in request.args['q']}",
+    "return {x: 1 for x in request.args['q']}",
+    "return len(request.args['q']) + 1",
+    "data = request.get_json() or {}\nreturn data.get('q')",
+    "args = request.args\nreturn args['q'].strip()",
+    "q = request.args.get('q', '', type=str)\nreturn q if q else 'none'",
+    "name = request.args['q']\nh = 'hi ' + name\nreturn h, 201",
+    "return '%s' % request.args['q']",
+    "return ', '.join(request.args.getlist('q'))",
+], ids=["dict", "list_comp", "set_comp", "dict_comp", "number", "json_or_empty", "bound_args", "typed_get",
+        "bound_concat", "percent", "join"])
+def test_data_by_its_form_stays_silent(tmp_path, body):
+    assert _xss(tmp_path, _resource(body)) == []
+
+
+def test_factory_app_and_imported_api_stay_silent(tmp_path):
+    body = "    def get(self):\n        return request.args['q']\n"
+    head = "from flask import Flask, request\nfrom flask_restful import Api, Resource\n"
+    factory = head + ("class A(Resource):\n" + body + "def create_app():\n    app = Flask(__name__)\n"
+                      "    api = Api(app)\n    api.add_resource(A, '/a')\n    return app\n")
+    assert _xss(tmp_path / "f", factory) == []
+    files = {"ext.py": "from flask_restful import Api\napi = Api()\n",
+             "app.py": head + "from ext import api\nclass A(Resource):\n" + body + "api.add_resource(A, '/a')\n"}
+    assert _xss(tmp_path / "i", files) == []
+
+
+def test_five_ordinary_resources_give_no_certain_finding(tmp_path):
+    bodies = ["return request.get_json()['name']", "return item.to_dict()", "return schema.dump(request.args['q'])",
+              "args = parser.parse_args()\nreturn args['q'], 201", "return {'data': svc.find(request.args['q'])}"]
+    src = _HEAD + "".join(
+        f"class R{i}(Resource):\n    def post(self):\n" + "".join(f"        {x}\n" for x in b.splitlines())
+        + f"api.add_resource(R{i}, '/r{i}')\n" for i, b in enumerate(bodies))
+    assert _certain(_xss(tmp_path, src)) == []
+
+
+def test_a_very_long_concatenation_does_not_stop_the_scan(tmp_path):
+    assert _xss(tmp_path, _resource("return request.args['q']" + " + 'a'" * 1500)) == []
+

@@ -266,6 +266,18 @@ untainted base, on a name bound only by `realpath`/`abspath`/`resolve()`).
 | PY-RES-004 | redos | `re.compile/match/search/...` with a tainted pattern |
 | PY-CONSUME-001 | any | upstream-only data reaching one of the sinks above |
 
+**flask-restful / flask-restx resources.** A plain `return` in a resource
+method is serialised, so PY-XSS-003 is REVIEW there, and silent only when all of
+this is proven: the class ends at the library's `Resource` with no override of
+`dispatch_request`, `make_response`, `output`, `representation(s)` or
+`default_mediatype` (also none anywhere else on an Api); the registration is on an
+`Api` or `Namespace` the library made, bound once; every decorator is known to
+pass the value on; and the value is data by its form: a container, comprehension,
+string or number (constant or operation), data read from `request`, or a name
+bound once to one of these. A serialiser such as `to_dict()`, any other call, an
+attribute or an unpacked value is not proof. It stays certain where the return is
+read as a response object.
+
 **Findings.** One finding per (rule, file, sink line). Request or event taint
 gives the rule's own severity (high for SQL, command, code, path, SSRF,
 deserialization, XML, SSTI, XSS and the injection rules; medium for the rest).

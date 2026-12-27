@@ -1,14 +1,12 @@
 """What a flask-restful / flask-restx resource method returns.
 
-The Api serialises a returned value with a representation, JSON unless the project says otherwise,
-so a plain value is not HTML output. A response object is passed through as it is, so a value that
-may be one stays what it was. When the project has another representation, replaces the step that
-builds the response, wraps the method in a decorator not proven to pass the value on, or returns what
-a library made, the return is left for review."""
+A value is serialised, JSON unless the project says otherwise; a response object is sent as it is. So a
+plain return is for review unless all is proven: the class ends at the library's Resource, is registered
+on a library Api or Namespace, nothing changes how a response is built, every decorator passes the value
+on, and the value is data by its form."""
 from __future__ import annotations
 
 import ast
-import sys
 from typing import Optional
 
 from checks.py import auth as pyauth
@@ -22,9 +20,11 @@ PLAIN, REVIEW, HTML = "plain", "review", "html"
 _PACKAGES = ("flask_restful", "flask_restx")
 _RESOURCES = frozenset(f"{p}.{n}" for p in _PACKAGES for n in ("Resource", "resource.Resource"))
 _APIS = frozenset(f"{p}.{n}" for p in _PACKAGES for n in ("Api", "api.Api"))
-_HOOKS = ("dispatch_request", "make_response")
-_SETTINGS = frozenset({"representations", "default_mediatype"})
+_SETTINGS = frozenset({"representation", "representations", "default_mediatype"})
+_OVERRIDES = _SETTINGS | {"dispatch_request", "make_response", "output"}  # how a response is built
+_DECORATOR_LISTS = frozenset({"method_decorators", "decorators"})
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
+_SCOPES = (*_FUNC, ast.ClassDef, ast.Lambda)
 _MAX_DEPTH = 5
 _NAMESPACES = frozenset(f"{p}.{n}" for p in _PACKAGES for n in ("Namespace", "namespace.Namespace"))
 # Library decorators that hand on what the view returns.
@@ -35,16 +35,20 @@ _PASS_ON = frozenset({
     *(f"{p}.{n}" for p in _PACKAGES for n in ("marshal_with", "marshal_list_with", "fields.marshal_with")),
 })
 # The same, written on an Api or a Namespace (`@ns.doc(..)`).
-_ON_API = frozenset({"doc", "expect", "param", "response", "header", "produces", "deprecated", "hide", "marshal",
-                     "marshal_with", "marshal_list_with"})
-# Calls whose result is data: what the request holds, and serialisation.
-_DATA_CALLS = ("flask.request.", "flask.g.", "flask.session.", "flask.current_app.config.",
-               *(f"{p}.marshal" for p in _PACKAGES))
+_ON_API = frozenset({"route", "doc", "expect", "param", "response", "header", "produces", "deprecated", "hide",
+                     "marshal", "marshal_with", "marshal_list_with"})
+# What the client sent, as `flask.request` holds it, and the reads that only give more of it.
+_REQUEST_DATA = frozenset({"args", "form", "values", "json", "data", "headers", "cookies", "view_args", "files", "path",
+                           "full_path", "url", "base_url", "query_string", "remote_addr", "method", "content_type",
+                           "host"})
+_REQUEST_READS = frozenset({"get_json", "get_data"})
+_DATA_READS = frozenset({"get", "getlist", "to_dict", "strip", "lstrip", "rstrip", "lower", "upper", "title", "split",
+                         "replace", "decode"})
+_SCALARS = frozenset({"str", "int", "float", "bool", "len"})
 
 
 def return_disposition(project: PyProject, route, fn: Symbol) -> str:
-    """HTML: the returned value is the response body, as for any view. PLAIN: it is serialised.
-    REVIEW: how it is turned into a response could not be established."""
+    """HTML: the value is the response body. PLAIN: it is serialised, if it is data. REVIEW: unproven."""
     if not route.meta.get("resource_view"):
         return HTML
     cls = pyentry.handler_symbol(project, route)
@@ -53,9 +57,82 @@ def return_disposition(project: PyProject, route, fn: Symbol) -> str:
     chain = [cls, *class_bases(project, cls)]
     if not _is_resource(project, chain):
         return HTML
-    if _project_has_representation(project) or _chain_builds_response(project, chain, fn):
+    if _project_overrides(project) or _chain_builds_response(project, chain, fn) \
+            or not _on_library_api(project, route):
         return REVIEW
     return PLAIN
+
+
+def is_data(project: PyProject, fn: Symbol, expr) -> bool:
+    """The returned value is data by its form, so it can only be serialised. Every part that may be the
+    value is checked, each name once; a form not listed here is not proof."""
+    local = _bindings(fn.node)
+    todo, seen = [(expr, False)], set()  # (value, it has to be request data)
+
+    def builtin(node) -> bool:
+        name = node.id if isinstance(node, ast.Name) else ""
+        return name in _SCALARS and name not in local and project.binding(fn.module, name) is None \
+            and name not in project.symbols(fn.module)
+
+    def request(node) -> bool:
+        name = dotted(node)
+        return bool(name) and name.partition(".")[0] not in local \
+            and project.qualify(fn.module, name) == "flask.request"
+
+    def a_str(node) -> bool:  # a literal or `str(..)`, and whatever its methods give
+        while isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            node = node.func.value
+        if isinstance(node, ast.Call):
+            return builtin(node.func)
+        return isinstance(node, ast.JoinedStr) or isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+    def built(node):  # the parts still to check of a value that is not read from the request; None: not one
+        if isinstance(node, (ast.Dict, ast.List, ast.Set, ast.ListComp, ast.SetComp, ast.DictComp, ast.JoinedStr)):
+            return []
+        if isinstance(node, ast.Tuple):  # the body, then the status and headers
+            return node.elts[:1]
+        if isinstance(node, ast.NamedExpr):
+            return [node.value]
+        if isinstance(node, ast.UnaryOp):
+            return [] if isinstance(node.op, ast.Not) else [node.operand]
+        if isinstance(node, ast.BinOp):
+            return [] if isinstance(node.op, ast.Mod) and a_str(node.left) else [node.left, node.right]
+        if isinstance(node, ast.Compare):
+            return [node.left, *node.comparators]
+        return None
+
+    while todo:
+        node, sent = todo.pop()
+        parts = None if sent else built(node)
+        if parts is not None:
+            todo += [(v, False) for v in parts]
+        elif isinstance(node, ast.Name):
+            held = local.get(node.id, ())
+            if len(held) != 1 or held[0] is None:
+                return False
+            if (node.id, sent) not in seen:
+                seen.add((node.id, sent))
+                todo.append((held[0], sent))
+        elif isinstance(node, (ast.BoolOp, ast.IfExp)):
+            todo += [(v, sent) for v in (node.values if isinstance(node, ast.BoolOp) else (node.body, node.orelse))]
+        elif isinstance(node, ast.Constant) or isinstance(node, ast.Call) and a_str(node) \
+                or isinstance(node, (ast.Dict, ast.List)) and not (getattr(node, "keys", None)
+                                                                   or getattr(node, "elts", None)) \
+                or isinstance(node, ast.Attribute) and node.attr in _REQUEST_DATA and request(node.value):
+            continue
+        elif isinstance(node, ast.Subscript):
+            todo.append((node.value, True))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if not (node.func.attr in _REQUEST_READS and request(node.func.value)):
+                if node.func.attr not in _DATA_READS:
+                    return False
+                todo.append((node.func.value, True))
+            # A default, or a `type=` that builds the result, is returned in the value's place.
+            todo += [(v, False) for v in node.args]
+            todo += [(k.value, False) for k in node.keywords if not (k.arg == "type" and builtin(k.value))]
+        else:
+            return False
+    return True
 
 
 def may_be_response(project: PyProject, fn: Symbol, expr, seen: Optional[set] = None, depth: int = 0) -> bool:
@@ -63,8 +140,7 @@ def may_be_response(project: PyProject, fn: Symbol, expr, seen: Optional[set] = 
     if depth > _MAX_DEPTH:
         return True
     seen = set() if seen is None else seen
-    if isinstance(expr, ast.Await):
-        expr = expr.value
+    expr = _awaited(expr)
     if isinstance(expr, ast.Tuple) and expr.elts:
         expr = expr.elts[0]
     if isinstance(expr, ast.IfExp):
@@ -100,76 +176,6 @@ def may_be_response(project: PyProject, fn: Symbol, expr, seen: Optional[set] = 
     return isinstance(func, ast.Attribute) and may_be_response(project, fn, func.value, seen, depth + 1)
 
 
-def may_be_library_object(project: PyProject, fn: Symbol, expr, seen: Optional[set] = None, depth: int = 0) -> bool:
-    """The returned value, or what it was made from by method calls, comes out of a call into a library:
-    it may be a response of that library's making."""
-    if depth > _MAX_DEPTH:
-        return True
-    seen = set() if seen is None else seen
-
-    def again(value, at: Symbol = fn) -> bool:
-        return may_be_library_object(project, at, value, seen, depth + 1)
-
-    if isinstance(expr, ast.Await):
-        expr = expr.value
-    if isinstance(expr, ast.Tuple) and expr.elts:
-        expr = expr.elts[0]
-    if isinstance(expr, ast.IfExp):
-        return again(expr.body) or again(expr.orelse)
-    if isinstance(expr, ast.BoolOp):
-        return any(map(again, expr.values))
-    if isinstance(expr, ast.Name):
-        if (fn, expr.id) in seen:
-            return False
-        seen.add((fn, expr.id))
-        unpacked = [n.value for n in _own(fn.node) if isinstance(n, ast.Assign) and any(
-            isinstance(t, (ast.Tuple, ast.List)) and any(isinstance(e, ast.Name) and e.id == expr.id for e in t.elts)
-            for t in n.targets)]
-        return any(map(again, _bound_to(fn.node, expr.id) + unpacked))
-    if not isinstance(expr, ast.Call):
-        return False
-    target = resolve_call(project, fn, expr)
-    if target is not None and isinstance(target.node, _FUNC):
-        if (target, None) in seen:
-            return False
-        seen.add((target, None))
-        return any(again(r.value, target) for r in _own(target.node) if isinstance(r, ast.Return) and r.value)
-    if target is not None and target.kind == "class":
-        return False  # the project's own class: judged by what its bases say
-    name = dotted(expr.func)
-    if not name:  # a call on a call, or on an item
-        func = expr.func.func if isinstance(expr.func, ast.Call) else expr.func
-        return isinstance(func, ast.Attribute) and again(func.value)
-    head, _sep, rest = name.partition(".")
-    if project.binding(fn.module, head) is not None:
-        return _imported_object(project, _external(project, fn.module, name), again)
-    values = _bound_to(fn.node, head)
-    if values:
-        return any(again(_as_called(v, rest)) for v in values)
-    held = project.symbols(fn.module).get(head)
-    if held is not None and held.kind == "assign" and getattr(held.node, "value", None) is not None:
-        return again(_as_called(held.node.value, rest), held)
-    return False
-
-
-def _as_called(value: ast.AST, rest: str) -> ast.AST:
-    """What a called name was bound to: an alias (`make = lib.build`) stands for a call of it."""
-    if not rest and isinstance(value, (ast.Name, ast.Attribute)):
-        return ast.Call(value, [], [])
-    return value
-
-
-def _imported_object(project: PyProject, qualified: str, again) -> bool:
-    parts = qualified.split(".")
-    for i in range(len(parts) - 1, 0, -1):
-        mod = ".".join(parts[:i])
-        if project.module(mod) is not None:  # an object of the project: what was it made from?
-            held = project.symbols(mod).get(parts[i])
-            value = getattr(held.node, "value", None) if held is not None and held.kind == "assign" else None
-            return value is not None and again(value, held)
-    return not (parts[0] in sys.stdlib_module_names or qualified.startswith(_DATA_CALLS))
-
-
 def _says_response(name: str) -> bool:
     leaf = name.rpartition(".")[2]
     return any(s.lower() == "response" for s in pyauth._NAME_SEGMENT.findall(leaf))
@@ -186,19 +192,7 @@ def _own(fn: ast.AST):
 
 
 def _bound_to(fn: ast.AST, name: str) -> list:
-    out: list = []
-    for n in _own(fn):
-        if isinstance(n, ast.Assign):
-            targets, value = n.targets, n.value
-        elif isinstance(n, (ast.AnnAssign, ast.NamedExpr)):
-            targets, value = [n.target], n.value
-        elif isinstance(n, ast.withitem) and n.optional_vars is not None:
-            targets, value = [n.optional_vars], n.context_expr
-        else:
-            continue
-        if value is not None and any(isinstance(t, ast.Name) and t.id == name for t in targets):
-            out.append(value)
-    return out
+    return [v for v in _bindings(fn).get(name, ()) if v is not None]
 
 
 def _external(project: PyProject, module: str, name: str) -> str:
@@ -210,6 +204,85 @@ def _external(project: PyProject, module: str, name: str) -> str:
             break
         out = project.qualify(mod, leaf)
     return out
+
+
+def _bindings(scope: ast.AST) -> dict:
+    """name -> one entry for each way the scope binds it: the value of a plain assignment, else None."""
+    found = scope.__dict__.get("_restful_bindings")
+    if found is not None:
+        return found
+    found = scope.__dict__["_restful_bindings"] = {}
+
+    def add(name, value=None):
+        found.setdefault(name, []).append(value)
+
+    nodes = list(_own(scope))
+    values = {id(t): n.value for n in nodes if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
+              for t in (n.targets if isinstance(n, ast.Assign) else [n.target])}
+    values.update({id(n.optional_vars): n.context_expr for n in nodes if isinstance(n, ast.withitem)})
+    for n in nodes:
+        if isinstance(n, ast.arg):
+            add(n.arg)
+        elif isinstance(n, ast.arguments):
+            nodes += [a for a in (*n.posonlyargs, *n.args, *n.kwonlyargs, n.vararg, n.kwarg) if a is not None]
+        elif isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            add(n.id, values.get(id(n)))
+        elif isinstance(n, (*_FUNC, ast.ClassDef)):
+            add(n.name)
+        elif isinstance(n, ast.alias):
+            add(n.asname or n.name.partition(".")[0])
+        elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name:
+            add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            add(n.rest)
+    for n in ast.walk(scope):
+        if isinstance(n, (ast.Global, ast.Nonlocal)):
+            for name in n.names:
+                add(name)
+    return found
+
+
+def _library_object(project: PyProject, module: str, name: str, scopes: tuple = ()) -> bool:
+    """`name`, read inside `scopes`, is bound once, to an Api or a Namespace the library itself made."""
+    head = name.partition(".")[0]
+    for scope in reversed(scopes):
+        held = _bindings(scope).get(head)
+        if held:
+            break
+    else:
+        m, sym = project.module(module), project.resolve(module, name)
+        if m is None or sym is None or sym.kind != "assign" or len(_bindings(m.pf.tree).get(head, ())) != 1:
+            return False
+        module, name = sym.module, sym.qualname
+        head, held = name, _bindings(project.module(module).pf.tree).get(name, ())
+    value = held[0] if len(held) == 1 and head == name else None
+    made = dotted(value.func) if isinstance(value, ast.Call) else ""
+    imported = len(_bindings(project.module(module).pf.tree).get(made.partition(".")[0], ())) == 1
+    return imported and _external(project, module, made) in _APIS | _NAMESPACES
+
+
+def _on_library_api(project: PyProject, route) -> bool:
+    """The route's own line registers on a library Api or Namespace; a call of a project wrapper does not."""
+    mod = project._by_rel.get(route.file)
+    if mod is None:
+        return False
+    sites = mod.pf.tree.__dict__.get("_restful_sites")
+    if sites is None:  # line -> (what `add_resource` / a class `route` is called on, the scopes around it)
+        sites = mod.pf.tree.__dict__["_restful_sites"] = {}
+        todo = [(mod.pf.tree, ())]
+        while todo:
+            node, scopes = todo.pop()
+            calls = [(node, "add_resource")]
+            if isinstance(node, ast.ClassDef):
+                calls = [(d, "route") for d in node.decorator_list]
+            for call, attr in calls:
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == attr:
+                    sites.setdefault(call.lineno, []).append((dotted(call.func.value), scopes))
+            if isinstance(node, _SCOPES):
+                scopes = (*scopes, node)
+            todo += [(c, scopes) for c in ast.iter_child_nodes(node)]
+    found = sites.get(route.line, ())
+    return bool(found) and all(_library_object(project, mod.name, name, scopes) for name, scopes in found)
 
 
 def _is_resource(project: PyProject, chain: list) -> bool:
@@ -230,116 +303,54 @@ def _is_resource(project: PyProject, chain: list) -> bool:
     return found
 
 
-def _json_type(node) -> bool:
-    if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
-        return False
-    mime = node.value.split(";")[0].strip().lower()
-    return mime in ("application/json", "text/json") or mime.startswith("application/") and mime.endswith("+json")
-
-
-def _project_has_representation(project: PyProject) -> bool:
-    """Anywhere in the project: a representation that is not JSON, or an Api that builds its
-    responses its own way."""
-    hit = project.__dict__.get("_restful_representation")
+def _project_overrides(project: PyProject) -> bool:
+    """Anywhere in the project: something that changes how a returned value becomes a response."""
+    hit = project.__dict__.get("_restful_overrides")
     if hit is None:
-        hit = project.__dict__["_restful_representation"] = _scan_representations(project)
+        hit = project.__dict__["_restful_overrides"] = any(
+            w in pf.text for pf in project.unparsed for w in ("representation", "default_mediatype")) or any(
+            _changes_output(project, mod.name, n) for mod in project.iter_modules() for n in ast.walk(mod.pf.tree))
     return hit
 
 
-def _scan_representations(project: PyProject) -> bool:
-    words = ("representation", "default_mediatype")
-    if any(w in pf.text for pf in project.unparsed for w in words):
-        return True
-    for mod in project.iter_modules():
-        for n in ast.walk(mod.pf.tree):
-            if isinstance(n, ast.Call):
-                if isinstance(n.func, ast.Attribute) and n.func.attr == "representation" \
-                        and not (n.args and _json_type(n.args[0])):
-                    return True
-                if any(k.arg in _SETTINGS for k in n.keywords):
-                    return True
-                leaf = dotted(n.func).rpartition(".")[2]
-                check = _may_build if leaf.endswith(("Api", "Namespace")) else _decorators_build
-                if any(k.arg == "decorators" and check(project, mod.name, k.value) for k in n.keywords):
-                    return True
-                if isinstance(n.func, ast.Attribute) and n.func.attr in ("append", "extend", "insert") \
-                        and dotted(n.func.value).endswith(".method_decorators") \
-                        and any(_may_build(project, mod.name, a) for a in n.args[-1:]):
-                    return True
-            elif isinstance(n, ast.Assign) and any(
-                    isinstance(t, ast.Attribute) and t.attr == "method_decorators" for t in n.targets):
-                if _may_build(project, mod.name, n.value):
-                    return True
-            elif isinstance(n, ast.Attribute):
-                if n.attr in _SETTINGS or n.attr in _HOOKS and isinstance(n.ctx, ast.Store):
-                    return True
-            elif isinstance(n, ast.Name):
-                if n.id in _SETTINGS and isinstance(n.ctx, ast.Store):
-                    return True
-            elif isinstance(n, ast.Constant):
-                if isinstance(n.value, str) and n.value in _SETTINGS:
-                    return True
-            elif isinstance(n, ast.ClassDef) and _is_custom_api(project, mod.name, n):
-                return True
-    return False
+def _changes_output(project: PyProject, module: str, n: ast.AST) -> bool:
+    def wraps(value) -> bool:
+        return _may_build(project, module, value)
 
-
-def _is_custom_api(project: PyProject, module: str, node: ast.ClassDef) -> bool:
-    if not any(isinstance(st, _FUNC) and st.name in _HOOKS for st in node.body):
+    if isinstance(n, ast.Call):
+        func = n.func
+        return any(k.arg in _SETTINGS or k.arg == "decorators" and wraps(k.value) for k in n.keywords) \
+            or isinstance(func, ast.Attribute) and func.attr in ("append", "extend", "insert") \
+            and dotted(func.value).rpartition(".")[2] in _DECORATOR_LISTS and any(map(wraps, n.args[-1:]))
+    if isinstance(n, ast.Assign):
+        return any(isinstance(t, ast.Attribute) and t.attr in _DECORATOR_LISTS for t in n.targets) and wraps(n.value)
+    if isinstance(n, ast.Attribute):
+        return n.attr in _SETTINGS or n.attr in _OVERRIDES and isinstance(n.ctx, ast.Store) \
+            and dotted(n.value) not in ("self", "cls")
+    if isinstance(n, ast.Constant):
+        return isinstance(n.value, str) and n.value in _SETTINGS
+    if not (isinstance(n, ast.ClassDef) and _overrides(n)):
         return False
-    cls = Symbol(module, node.name, "class", node)
+    cls = Symbol(module, n.name, "class", n)  # a project Api that builds its responses its own way
     return any(_external(project, c.module, dotted(b)) in _APIS
                for c in [cls, *class_bases(project, cls)] for b in c.node.bases if dotted(b))
 
 
+def _overrides(node: ast.ClassDef) -> bool:
+    """The class body defines or assigns a step that builds the response."""
+    return not _OVERRIDES.isdisjoint(_bindings(node))
+
+
 def _chain_builds_response(project: PyProject, chain: list, fn: Symbol) -> bool:
     """The class or its bases replace the step that builds the response, or wrap the method in a
-    decorator that does."""
+    decorator not proven to pass the value on."""
     for c in chain:
-        if any(_decorators_build(project, c.module, d) for d in c.node.decorator_list):
+        if c.node.keywords or _overrides(c.node) \
+                or any(_may_build(project, c.module, d) for d in c.node.decorator_list):
             return True
-        for st in c.node.body:
-            if isinstance(st, _FUNC) and st.name in _HOOKS:
-                method = Symbol(c.module, f"{c.qualname}.{st.name}", "method", st)
-                if not _passes_on(project, method):
-                    return True
-            elif isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
-                targets = st.targets if isinstance(st, ast.Assign) else [st.target]
-                names = {t.id for t in targets if isinstance(t, ast.Name)}
-                if names & set(_HOOKS):
-                    return True
-                if names & {"method_decorators", "decorators"} and _may_build(project, c.module, st.value):
-                    return True
+        if any(_may_build(project, c.module, v) for n in _DECORATOR_LISTS for v in _bindings(c.node).get(n, ())):
+            return True
     return any(_may_build(project, fn.module, d) for d in getattr(fn.node, "decorator_list", ()))
-
-
-def _is_super_call(node, name: str) -> bool:
-    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == name
-            and isinstance(node.func.value, ast.Call) and dotted(node.func.value.func) == "super")
-
-
-def _passes_on(project: PyProject, method: Symbol) -> bool:
-    """An override that ends in `return super().<same>(...)` and returns no response of its own."""
-    fn = method.node
-    last = fn.body[-1]
-    if not (isinstance(last, ast.Return) and _is_super_call(last.value, fn.name)):
-        return False
-    return all(r.value is None or _is_super_call(r.value, fn.name)
-               or not may_be_response(project, method, r.value)
-               and isinstance(r.value.elts[0] if isinstance(r.value, ast.Tuple) and r.value.elts else r.value,
-                              (ast.Constant, ast.Dict))
-               for r in _own(fn) if isinstance(r, ast.Return))
-
-
-def _decorators_build(project: PyProject, module: str, expr) -> bool:
-    """A project decorator named in `expr` does more with the wrapped view's result than return it,
-    and so may build the response itself."""
-    for n in ast.walk(expr):
-        name = dotted(n) if isinstance(n, (ast.Name, ast.Attribute)) else ""
-        sym = project.resolve(module, name) if name else None
-        if sym is not None and isinstance(sym.node, _FUNC) and _uses_result(sym.node):
-            return True
-    return False
 
 
 def _may_build(project: PyProject, module: str, expr, depth: int = 0) -> bool:
@@ -370,19 +381,7 @@ def _may_build(project: PyProject, module: str, expr, depth: int = 0) -> bool:
     if _external(project, module, name) in _PASS_ON:
         return False
     head, _sep, leaf = name.partition(".")
-    return not (leaf in _ON_API and _is_api_object(project, module, head))
-
-
-def _is_api_object(project: PyProject, module: str, name: str) -> bool:
-    sym = project.resolve(module, name)
-    value = getattr(sym.node, "value", None) if sym is not None and sym.kind == "assign" else None
-    if not isinstance(value, ast.Call):
-        return False
-    made = resolve_call(project, sym, value)
-    if made is not None and made.kind == "class":  # a project subclass of Api or Namespace
-        return any(_external(project, c.module, dotted(b)) in _APIS | _NAMESPACES
-                   for c in [made, *class_bases(project, made)] for b in c.node.bases if dotted(b))
-    return _external(project, sym.module, dotted(value.func)) in _APIS | _NAMESPACES
+    return not (leaf in _ON_API and _library_object(project, module, head))
 
 
 def _returns_view_result(project: PyProject, module: str, decorator: ast.AST) -> bool:
@@ -417,10 +416,13 @@ def _returns_view_result(project: PyProject, module: str, decorator: ast.AST) ->
     return passes(decorator, set(), 0)
 
 
+def _awaited(node):
+    return node.value if isinstance(node, ast.Await) else node
+
+
 def _calls_one_of(node, wrapped: set) -> bool:
     """`f(..)` or `current_app.ensure_sync(f)(..)` for a name in `wrapped`, awaited or not."""
-    if isinstance(node, ast.Await):
-        node = node.value
+    node = _awaited(node)
     if not isinstance(node, ast.Call):
         return False
     func = node.func
@@ -443,24 +445,17 @@ def _uses_result(decorator: ast.AST) -> bool:
     functions = [n for n in ast.walk(decorator) if isinstance(n, _FUNC)]
     wrapped = {a.arg for f in functions for a in f.args.posonlyargs + f.args.args + f.args.kwonlyargs}
 
-    def calls_wrapped(node) -> bool:
-        return _calls_one_of(node, wrapped)
-
     for f in functions:
         nodes = list(_own(f))
-        returned: set = set()
-        for n in nodes:
-            if isinstance(n, ast.Return) and n.value is not None:
-                v = n.value.value if isinstance(n.value, ast.Await) else n.value
-                returned.add(id(v))
+        returned = {id(_awaited(n.value)) for n in nodes if isinstance(n, ast.Return) and n.value is not None}
         held: set = set()  # names bound to the wrapped view's result
         direct = set(returned)
         for n in nodes:
-            if isinstance(n, ast.Assign) and calls_wrapped(n.value) and all(isinstance(t, ast.Name) for t in n.targets):
+            if isinstance(n, ast.Assign) and _calls_one_of(n.value, wrapped) \
+                    and all(isinstance(t, ast.Name) for t in n.targets):
                 held |= {t.id for t in n.targets}
-                v = n.value.value if isinstance(n.value, ast.Await) else n.value
-                direct.add(id(v))
-        if any(calls_wrapped(n) and not isinstance(n, ast.Await) and id(n) not in direct for n in nodes):
+                direct.add(id(_awaited(n.value)))
+        if any(_calls_one_of(n, wrapped) and not isinstance(n, ast.Await) and id(n) not in direct for n in nodes):
             return True
         if any(isinstance(n, ast.Name) and n.id in held and isinstance(n.ctx, ast.Load) and id(n) not in returned
                for n in nodes):
