@@ -186,6 +186,13 @@ def _shape(project: PyProject, fn: ast.AST) -> _Shape:
     return hit
 
 
+def _falsy(node) -> bool:
+    """A literal that stands for "no": False, None, 0, an empty string or container."""
+    if isinstance(node, ast.Constant):
+        return not node.value
+    return isinstance(node, (ast.List, ast.Tuple, ast.Set)) and not node.elts
+
+
 def _walk_all(nodes) -> set:
     return {id(n) for root in nodes for n in ast.walk(root)}
 
@@ -568,11 +575,21 @@ class _Ctx:
             isinstance(n, ast.Attribute) and {x.lower() for x in pyauth._NAME_SEGMENT.findall(n.attr)}
             & (_ROLE_SEGMENTS | {"superuser", "groups"}) for n in ast.walk(test))
 
-    def role_gated(self, node) -> bool:
-        """`node` is only reached by a user who passes a role test."""
+    def role_gated(self, node, strict: bool = False) -> bool:
+        """`node` is only reached by a user who passes a role test. `strict` also reads which side of a
+        comparison admits: after `!=`, `not in` or `== False` it is the users without the role."""
         def role(test, holds: bool) -> bool:
             if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
                 return role(test.operand, not holds)
+            if strict and isinstance(test, ast.BoolOp):
+                return all(role(v, holds) for v in test.values)  # every operand, never just one
+            if strict and isinstance(test, ast.Compare):
+                if len(test.ops) != 1 or isinstance(test.ops[0], (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
+                    return False
+                if isinstance(test.ops[0], (ast.NotEq, ast.IsNot, ast.NotIn)):
+                    holds = not holds
+                if any(_falsy(x) for x in (test.left, test.comparators[0])):
+                    holds = not holds
             return holds and self._role_test(test)
 
         child = node
@@ -1223,7 +1240,7 @@ class _Run:
         def covered(frame, node) -> bool:
             return _behind(owned, frame, node)
 
-        bare: list = []  # frames where some use of the object is not behind a check
+        bare: list = []  # (frame, node) of each use of the object that is not behind a check
         returns: dict = {}  # frame id -> whether each return of the object is behind one
         for f in frames:
             for use, node in self._uses(f, site):
@@ -1238,13 +1255,24 @@ class _Run:
                     continue
                 if use == "pass" and self.children.get((id(f), id(node))):
                     continue
-                bare.append(f)
+                bare.append((f, node))
         seal = self._seal(site, owned, returns)
         if seal is not None:  # outside it, the object is only what it returned: already checked
-            bare = [f for f in bare if _within(f, seal)]
+            bare = [(f, node) for f, node in bare if _within(f, seal)]
         if any(owned.values()) and not bare:
             return OWNED
+        # Owner OR admin in separate statements: what is not owned is reached by a role holder only. The role
+        # does not show whose object it is, so this is for review, never cleared.
+        if bare and all(self._admitted(f, node) for f, node in bare):
+            return UNCLEAR
         return UNCLEAR if unsure else UNOWNED
+
+    def _admitted(self, frame, node, hops: int = 0) -> bool:
+        """`node`, or the call that led to its frame, is only reached by a user who passes a role test."""
+        if self.ctx(frame).role_gated(node, strict=True):
+            return True
+        up = frame.caller
+        return up is not None and hops <= vf.MAX_DEPTH and self._admitted(up, frame.call, hops + 1)
 
     def _seal(self, site, owned: dict, returns: dict):
         """The innermost frame, from the load's up to the route's, that has a check and returns
