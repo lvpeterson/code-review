@@ -13,8 +13,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-from checks.py import env
-from checks.py.callgraph import call_name, callees, enclosing_class, find_method, resolve_call
+from checks.py import callargs, env
+from checks.py.callgraph import (call_name, callees, enclosing_class, find_method, linearise, resolve_call,
+                                 unread_before)
 from checks.py.project import PyProject, Symbol
 from core.rulescan import mask_comments
 from core.models import Finding, Route
@@ -81,6 +82,8 @@ _DENY_CODES = (401, 403)
 # flask_jwt_extended: `optional` is the first parameter of both.
 _OPTIONAL_FIRST = frozenset({"jwt_required", "verify_jwt_in_request"})
 _RANK = {None: 0, "weak": 1, "strong": 2}
+# `try: from flask_restx import Resource / except ImportError: ...`: every branch is the library's.
+_LIBRARY_RESOURCES = ("flask_restx.", "flask_restplus.", "flask_restful.")
 
 
 def is_auth_named(name: str) -> bool:
@@ -188,39 +191,57 @@ def optional_login(project: PyProject, module: str, call: ast.Call, guard: bool 
     return "no"
 
 
-def _demanded(project: PyProject, sym: Symbol) -> list:
-    """The project callees of `sym` that at least one call asks to enforce the login."""
-    cache = project.__dict__.setdefault("_demanded_cache", {})
+def at_call(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[Symbol]:
+    """The callee of `call`, written in `sym`, read with the arguments the call gives it."""
+    target = resolve_call(project, sym, call)
+    if target is None or target.kind not in ("function", "method"):
+        return target
+    return callargs.specialise(project, target, callargs.bind(project, sym, sym.module, call, target))
+
+
+def called(project: PyProject, sym: Symbol) -> list:
+    """The project callees of `sym`, each as its calls run it."""
+    cache = project.__dict__.setdefault("_called_cache", {})
     hit = cache.get(sym)
     if hit is None:
-        hit = callees(project, sym)
-        calls = [n for n in ast.walk(sym.node) if isinstance(n, ast.Call)]
-        if any(k.arg == "optional" for c in calls for k in c.keywords):
-            asked = {resolve_call(project, sym, c) for c in calls if optional_login(project, sym.module, c) == "no"}
-            hit = [c for c in hit if c in asked]
+        nodes = sorted((n for n in ast.walk(sym.node) if isinstance(n, ast.Call)),
+                       key=lambda n: (n.lineno, n.col_offset))
+        hit = []
+        seen: set = set()
+        for call in nodes:
+            target = at_call(project, sym, call)
+            # A class takes its `optional` where this cannot follow it.
+            if target is not None and target.kind == "class" and optional_login(project, sym.module, call) != "no":
+                continue
+            if target is not None and target not in seen:
+                seen.add(target)
+                hit.append(target)
         cache[sym] = hit
     return hit
 
 
-def optional_unread(project: PyProject, sym: Symbol, depth: int = 3, _seen: Optional[set] = None) -> bool:
+def optional_unread(project: PyProject, sym: Symbol, depth: int = 3, _seen: Optional[set] = None,
+                    loose: bool = False) -> bool:
     """`sym` calls a verifier, or a project check that denies, with an `optional` that cannot be read: it
-    may deny, so it is for review rather than a guard that never does."""
+    may deny, so it is for review rather than a guard that never does. `loose`: callees read whatever the call
+    gives them."""
     seen = _seen if _seen is not None else set()
     if depth <= 0 or sym in seen or sym.kind == "assign":
         return False
     seen.add(sym)
     for n in ast.walk(sym.node):
         if isinstance(n, ast.Call) and optional_login(project, sym.module, n) == "maybe":
-            target = resolve_call(project, sym, n)
+            target = resolve_call(project, sym, n) if loose else at_call(project, sym, n)
             if target is None:
                 if _VERIFY_LEAF.match(_leaf(call_name(project, sym, n))):
                     return True
             elif target.kind != "assign" and deny_strength(project, target, depth - 1) == "strong":
                 return True
-    return any(optional_unread(project, c, depth - 1, seen) for c in callees(project, sym))
+    return any(optional_unread(project, c, depth - 1, seen, loose)
+               for c in (callees if loose else called)(project, sym))
 
 
-def _call_strength(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[str]:
+def _call_strength(project: PyProject, sym: Symbol, call: ast.Call, blind: bool = False) -> Optional[str]:
     if resolve_call(project, sym, call) is not None:
         return None  # project code is judged by its body (callee recursion), never by name
     written = _dotted_name(call.func)
@@ -240,7 +261,7 @@ def _call_strength(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[
     if leaf in ("abort", "HTTPException"):
         return "strong" if _first_arg_deny_code(call) else "weak"
     if name in _VERIFY_QUALIFIED or _VERIFY_LEAF.match(leaf):
-        if _is_unverified(call) or optional_login(project, sym.module, call) != "no":
+        if _is_unverified(call) or not blind and optional_login(project, sym.module, call) != "no":
             return None
         return "strong"
     if leaf == "HttpResponseNotAllowed":
@@ -249,7 +270,7 @@ def _call_strength(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[
 
 
 def _node_strength(project: PyProject, sym: Symbol, node: ast.AST,
-                   in_handler: bool = False) -> Optional[str]:
+                   in_handler: bool = False, blind: bool = False) -> Optional[str]:
     if isinstance(node, ast.Raise):
         if node.exc is not None and _AUTH_EXC.match(_exc_name(node.exc)):
             return "strong"
@@ -262,7 +283,7 @@ def _node_strength(project: PyProject, sym: Symbol, node: ast.AST,
             return "strong"
         return None
     if isinstance(node, ast.Call):
-        return _call_strength(project, sym, node)
+        return _call_strength(project, sym, node, blind)
     return None
 
 
@@ -374,7 +395,9 @@ def doubtful_bases(project: PyProject, cls: Symbol, _seen: Optional[set] = None)
         name = _dotted_name(base)
         if not name:
             continue
-        if project.ambiguous(cls.module, name):
+        if project.ambiguous(cls.module, name) and not all(
+                isinstance(o, str) and o.startswith(_LIBRARY_RESOURCES)
+                for o in project.lookup(cls.module, name)[2]):
             return True
         parent = project.resolve(cls.module, name)
         if parent is not None and parent.kind == "class" and doubtful_bases(project, parent, seen):
@@ -382,7 +405,7 @@ def doubtful_bases(project: PyProject, cls: Symbol, _seen: Optional[set] = None)
     return False
 
 
-def _own_strength(project: PyProject, sym: Symbol, sure: bool = False) -> Optional[str]:
+def _own_strength(project: PyProject, sym: Symbol, sure: bool = False, mode: str = "") -> Optional[str]:
     best: Optional[str] = None
     node = sym.node
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _PERMISSION_METHODS:
@@ -395,19 +418,21 @@ def _own_strength(project: PyProject, sym: Symbol, sure: bool = False) -> Option
     while stack and best != "strong":
         n, in_handler = stack.pop()
         if not (sure and isinstance(n, ast.Call) and redefined_call(project, sym, n)):
-            best = _max(best, _node_strength(project, sym, n, in_handler))
+            best = _max(best, _node_strength(project, sym, n, in_handler, mode == "blind"))
         child_in = in_handler or isinstance(n, ast.ExceptHandler)
         stack.extend((c, child_in) for c in ast.iter_child_nodes(n))
     return best
 
 
 def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
-                  _seen: Optional[set] = None, sure: bool = False) -> Optional[str]:
+                  _seen: Optional[set] = None, sure: bool = False, mode: str = "") -> Optional[str]:
     """Strongest deny evidence in `sym` or its resolved callees: "strong" (401/403,
     auth-shaped exception, login redirect, credential verifier), "weak" (any other
     raise or abort), or None. Cycle-safe and depth-limited. For classes only the
     request-entry methods (has_permission, dispatch, ...) are examined.
-    `sure`: only what does not rest on a function or class with more than one definition."""
+    `sure`: only what does not rest on a function or class with more than one definition.
+    `mode` says what would be denied without a rule: "loose" reads callees whatever the call gives them,
+    "blind" also reads an optional login as a login."""
     if depth <= 0:
         return None
     seen = _seen if _seen is not None else set()
@@ -424,33 +449,56 @@ def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
                 if doubtful and (m.module, m.qualname) != (sym.module, own) or project.redefined(sym.module, own):
                     continue
             if m is not None:
-                best = _max(best, deny_strength(project, m, depth, seen, sure))
+                best = _max(best, deny_strength(project, m, depth, seen, sure, mode))
                 if best == "strong":
                     break
         return best
     # Where the decision itself rests on a redefined callee, only an unconditional strict callee is sure.
-    best = None if sure and shaky(project, sym) else _own_strength(project, sym, sure)
+    best = None if sure and shaky(project, sym) else _own_strength(project, sym, sure, mode)
     if best == "strong":
         return best
-    called = _demanded(project, sym)
+    if mode:
+        targets = callees(project, sym)
+    else:
+        targets = called(project, sym)
     if sure:
-        kept = {resolve_call(project, sym, n) for n in ast.walk(sym.node)
+        kept = {at_call(project, sym, n) for n in ast.walk(sym.node)
                 if isinstance(n, ast.Call) and not redefined_call(project, sym, n)}
-        called = [c for c in called if c in kept]
-    for callee in called:
+        targets = [c for c in targets if c in kept]
+    for callee in targets:
         # Only strong evidence propagates up from callees; a callee's bare raise/abort
         # says nothing about this symbol being a guard.
-        if callee.kind != "assign" and deny_strength(project, callee, depth - 1, seen, sure) == "strong":
+        if callee.kind != "assign" and deny_strength(project, callee, depth - 1, seen, sure, mode) == "strong":
             return "strong"
     return best
 
 
-def body_denies(project: PyProject, sym: Symbol, depth: int = 3, sure: bool = False) -> bool:
+def body_denies(project: PyProject, sym: Symbol, depth: int = 3, sure: bool = False, mode: str = "") -> bool:
     """True when `sym` visibly denies requests: strong evidence (here or in a callee),
     or weak evidence (a bare raise/abort) in the symbol's own body when its name is
     strictly auth-shaped. Validators and 404 helpers that only raise are not guards."""
-    s = deny_strength(project, sym, depth, sure=sure)
+    s = deny_strength(project, sym, depth, sure=sure, mode=mode)
     return s == "strong" or (s == "weak" and bool(_is_strict_auth_name(_leaf(sym.qualname))))
+
+
+def unproven_order(project: PyProject, sym: Symbol) -> bool:
+    """Every method the denial of the class `sym` rests on stands behind a base that was not read, which may
+    define it first."""
+    if sym.kind != "class":
+        return False
+    found = [find_method(project, sym, n) for n in sorted(_CLASS_ENTRY_METHODS)]
+    denying = [m for m in found if m is not None and body_denies(project, m)]
+    if not denying:
+        return False
+    order = linearise(project, sym)
+    if order is None:
+        return True
+
+    def behind(m: Symbol) -> bool:
+        owner = enclosing_class(project, m)
+        return owner is None or owner != sym and unread_before(project, sym, owner)
+
+    return all(map(behind, denying))
 
 
 def leans(project: PyProject, sym: Symbol) -> bool:
@@ -503,7 +551,8 @@ def any_denies(project: PyProject, module: str, dotted: str, known: frozenset = 
 
 def doubted(guards: list) -> list:
     """The guards of a view whose name may stand for more than one view: none of them is proven to run."""
-    return [Guard(g.name, "unknown", g.symbol, twice=True) if g.verdict == "protects" else g for g in guards]
+    return [Guard(g.name, "unknown", g.symbol, twice=True, lowered=True) if g.verdict == "protects" else g
+            for g in guards]
 
 
 def settle(project: PyProject, module: str, dotted: str, g: "Guard",
@@ -513,12 +562,14 @@ def settle(project: PyProject, module: str, dotted: str, g: "Guard",
     sym = g.symbol
     if g.verdict == "protects":
         if project.ambiguous(module, dotted) or sym is not None and leans(project, sym):
-            return Guard(g.name, "unknown", sym, twice=True)
+            return Guard(g.name, "unknown", sym, twice=True, lowered=True)
+        if sym is not None and unproven_order(project, sym):
+            return Guard(g.name, "unknown", sym, lowered=True)
     elif g.verdict in ("never", "not_guard"):
         other = project.ambiguous(module, dotted) and any_denies(project, module, dotted, known)
         if other or sym is not None and sym.kind != "assign" and not body_denies(project, sym) \
                 and may_deny(project, sym, known):
-            return Guard(g.name, "unknown", sym, twice=True, was_never=g.verdict == "never")
+            return Guard(g.name, "unknown", sym, twice=True, was_never=g.verdict == "never", lowered=g.lowered)
     elif project.ambiguous(module, dotted):
         g.twice = True
     return g
@@ -532,6 +583,9 @@ class Guard:
     unread: bool = False  # unknown because part of it is in a project file that could not be parsed
     twice: bool = False  # unknown because it has more than one definition or file
     was_never: bool = False  # the definition that was read never denies, another one does
+    # It would have been read as protecting, and a rule says that is not proven: rules that report on a
+    # protected route still do, for review.
+    lowered: bool = False
 
 
 def unread_guard(name: str, symbol: Optional[Symbol] = None) -> Guard:
@@ -633,23 +687,33 @@ def unread_wiring(project: PyProject, marker: re.Pattern) -> list:
     return hit
 
 
-def classify_guard(project: PyProject, module: str, dotted: str, known: set[str]) -> Guard:
+def classify_guard(project: PyProject, module: str, dotted: str, known: set[str],
+                   call: Optional[ast.Call] = None) -> Guard:
+    """`call`: the guard is written as a call (a factory), whose arguments may switch its login off."""
     if _leaf(dotted) in PUBLIC_MARKERS:
         return Guard(dotted, "not_guard")
-    return settle(project, module, dotted, _read_guard(project, module, dotted, known), frozenset(known))
+    return settle(project, module, dotted, _read_guard(project, module, dotted, known, call), frozenset(known))
 
 
-def _read_guard(project: PyProject, module: str, dotted: str, known: set[str]) -> Guard:
+def _read_guard(project: PyProject, module: str, dotted: str, known: set[str],
+                call: Optional[ast.Call] = None) -> Guard:
     leaf = _leaf(dotted)
     sym = project.resolve(module, dotted)
     if sym is not None and sym.kind != "assign":
-        if body_denies(project, sym):
-            return Guard(dotted, "protects", sym)
+        run = sym
+        if call is not None and sym.kind in ("function", "method"):
+            run = callargs.specialise(project, sym, callargs.bind(project, None, module, call, sym))
+        if body_denies(project, run):
+            return Guard(dotted, "protects", run)
         if rests_on_unparsed(project, sym):
             return unread_guard(dotted, sym)
-        if optional_unread(project, sym):
-            return Guard(dotted, "unknown", sym)
-        return Guard(dotted, "never" if _is_strict_auth_name(_leaf(sym.qualname)) else "not_guard", sym)
+        lowered = body_denies(project, sym, mode="blind")
+        # Denies only if a parameter is what the call does not give it: unknown, never "never denies".
+        if optional_unread(project, run) or optional_unread(project, sym, loose=True) \
+                or body_denies(project, sym, mode="loose"):
+            return Guard(dotted, "unknown", run, lowered=lowered)
+        return Guard(dotted, "never" if _is_strict_auth_name(_leaf(sym.qualname)) else "not_guard", run,
+                     lowered=lowered)
     if project.unparsed_origin(module, dotted):
         return unread_guard(dotted, sym)
     if sym is not None:
@@ -681,19 +745,21 @@ class AuthResult:
     guards: list[Guard] = field(default_factory=list)
     unread: list[str] = field(default_factory=list)  # names that are unknown because a file did not parse
     twice: list[str] = field(default_factory=list)  # names with more than one definition or file
+    lowered: bool = False  # not protected only because a guard is not proven (`Guard.lowered`)
 
 
 def _join(names: list[str]) -> str:
     return ", ".join(dict.fromkeys(n for n in names if n))
 
 
-def decide(route_guards: list[Guard], globals_: list[tuple[str, str]]) -> AuthResult:
+def decide(route_guards: list[Guard], globals_: list[tuple[str, str]], lowered: bool = False) -> AuthResult:
     for g in route_guards:
         if g.verdict == "protects":
             return AuthResult(PROTECTED, source=f"@{g.name}", guards=list(route_guards))
     for verdict, source in globals_:
         if verdict == "protects":
             return AuthResult(PROTECTED, source=source, guards=list(route_guards))
+    lowered = lowered or any(g.lowered for g in route_guards)
     unresolved = [g.name for g in route_guards if g.verdict == "unknown"]
     unresolved += [src for v, src in globals_ if v == "unknown"]
     if unresolved:
@@ -702,8 +768,8 @@ def decide(route_guards: list[Guard], globals_: list[tuple[str, str]]) -> AuthRe
         twice = [g.name for g in route_guards if g.twice]
         twice += [src.partition(TWICE_SOURCE)[0] for _v, src in globals_ if TWICE_SOURCE in src]
         return AuthResult(UNKNOWN, unresolved=_join(unresolved), guards=list(route_guards), unread=unread,
-                          twice=twice)
-    return AuthResult(UNPROTECTED, guards=list(route_guards))
+                          twice=twice, lowered=lowered)
+    return AuthResult(UNPROTECTED, guards=list(route_guards), lowered=lowered)
 
 
 def apply(route: Route, result: AuthResult) -> None:
@@ -715,6 +781,8 @@ def apply(route: Route, result: AuthResult) -> None:
         route.meta["auth_unread"] = result.unread
     if result.twice:
         route.meta["auth_twice"] = result.twice
+    if result.lowered:
+        route.meta["auth_lowered"] = True
     route.auth_decorators = [g.name for g in result.guards if g.verdict == "protects"]
 
 

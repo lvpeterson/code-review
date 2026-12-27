@@ -33,28 +33,110 @@ def enclosing_class(project: PyProject, sym: Symbol) -> Optional[Symbol]:
     return cls if cls is not None and cls.kind == "class" else None
 
 
+# Bases that change neither attribute lookup nor dispatch.
+HARMLESS_BASES = frozenset({
+    "object", "abc.ABC", "typing.Generic", "typing.Protocol", "typing_extensions.Generic",
+    "typing_extensions.Protocol",
+})
+
+
+def external_name(project: PyProject, module: str, name: str) -> str:
+    """The qualified name, followed through project modules that only re-export it."""
+    out = project.qualify(module, name)
+    for _ in range(4):
+        mod, _sep, leaf = out.rpartition(".")
+        if not mod or project.module(mod) is None:
+            break
+        out = project.qualify(mod, leaf)
+    return out
+
+
+def _direct_bases(project: PyProject, cls: Symbol) -> list:
+    """Each base as written: a project class Symbol, or a tuple of the names a class that was not read may be."""
+    out: list = []
+    for b in getattr(cls.node, "bases", []):
+        name = _dotted(b.value if isinstance(b, ast.Subscript) else b)
+        base = project.resolve(cls.module, name) if name else None
+        if base is not None and base.kind == "class":
+            out.append(base)
+            continue
+        names = (external_name(project, cls.module, name),) if name else ("<expression>",)
+        if name and project.ambiguous(cls.module, name):
+            got = project.lookup(cls.module, name)[2]
+            names = tuple(sorted({o if isinstance(o, str) else "<project>" for o in got})) or names
+        out.append(names)
+    return out
+
+
+def _merge(rows: list) -> Optional[list]:
+    """The C3 merge; None when there is no consistent order."""
+    out: list = []
+    rows = [list(r) for r in rows if r]
+    while rows:
+        for row in rows:
+            head = row[0]
+            if not any(head in other[1:] for other in rows):
+                break
+        else:
+            return None
+        out.append(head)
+        rows = [r for r in ([x for x in r if x != head] for r in rows) if r]
+    return out
+
+
+def linearise(project: PyProject, cls: Symbol, _stack: tuple = ()) -> Optional[list]:
+    """Python's method resolution order of `cls`, as far as it was read; None when it cannot be built. A base
+    that was not read is one entry (a tuple of its names): what it inherits from is not known."""
+    cache = project.__dict__.setdefault("_mro_cache", {})
+    if cls in cache:
+        return cache[cls]
+    if cls in _stack or len(_stack) > 100:
+        return None
+    bases = _direct_bases(project, cls)
+    rows: list = []
+    for base in bases:
+        row = linearise(project, base, (*_stack, cls)) if isinstance(base, Symbol) else [base]
+        if row is None:
+            break
+        rows.append(row)
+    else:
+        merged = _merge([*rows, bases])
+        cache[cls] = None if merged is None else [cls, *merged]
+        return cache[cls]
+    return None
+
+
 def class_bases(project: PyProject, cls: Symbol) -> list[Symbol]:
-    """Resolved project bases, transitively, depth-first left to right."""
+    """Resolved project bases, transitively, in Python's order (depth-first where no order can be built)."""
+    order = linearise(project, cls)
+    if order is not None:
+        return [c for c in order[1:] if isinstance(c, Symbol)]
     out: list[Symbol] = []
     seen: set[Symbol] = {cls}
 
     def visit(c: Symbol) -> None:
-        node = c.node
-        if not isinstance(node, ast.ClassDef):
-            return
-        for b in node.bases:
-            name = _dotted(b)
-            if not name:
-                continue
-            base = project.resolve(c.module, name)
-            if base is None or base.kind != "class" or base in seen:
-                continue
-            seen.add(base)
-            out.append(base)
-            visit(base)
+        for base in _direct_bases(project, c):
+            if isinstance(base, Symbol) and base not in seen:
+                seen.add(base)
+                out.append(base)
+                visit(base)
 
     visit(cls)
     return out
+
+
+def unread_before(project: PyProject, cls: Symbol, owner: Symbol, known: frozenset = frozenset()) -> bool:
+    """What `cls` takes from `owner` is not proven: a base that was not read stands before it, or there is no
+    order. `known` names library bases that do not set it."""
+    order = linearise(project, cls)
+    if order is None:
+        return True
+    for c in order:
+        if c == owner:
+            return False
+        if not isinstance(c, Symbol) and not all(n in HARMLESS_BASES or n in known for n in c):
+            return True
+    return True
 
 
 def _own_method(project: PyProject, cls: Symbol, name: str) -> Optional[Symbol]:

@@ -380,7 +380,7 @@ def _tools(project, sym: Symbol, prof: Profile):
     def call_denies(call: ast.Call) -> bool:
         if pyauth._call_strength(project, sym, call) is not None:
             return True
-        callee = resolve_call(project, sym, call)
+        callee = pyauth.at_call(project, sym, call)
         if pyauth.optional_login(project, sym.module, call) != "no":
             return False
         return callee is not None and callee.kind != "assign" and pyauth.deny_strength(project, callee, 2) == "strong"
@@ -797,7 +797,7 @@ def _queries(project, sym: Symbol, depth: int = 2, _seen: Optional[set] = None) 
             if n.func.attr in _QUERY_ATTRS or any(p in _STORE_ROOTS for p in parts[:-1]):
                 return True
     if depth > 0:
-        for callee in callees(project, sym):
+        for callee in pyauth.called(project, sym):
             if callee.kind in ("function", "method") and _queries(project, callee, depth - 1, seen):
                 return True
     return False
@@ -812,7 +812,7 @@ def _lookup_call(project, sym: Symbol, n: ast.AST, reqv: set) -> bool:
     d = dotted_name(n.func) or ""
     if any(d == p or d.startswith(p + ".") for p in _REQ_SOURCES) or _leaf_of(n) in _PLAIN_CALLS:
         return False
-    callee = resolve_call(project, sym, n)
+    callee = pyauth.at_call(project, sym, n)
     if callee is not None:
         return callee.kind in ("function", "method") and _queries(project, callee)
     if isinstance(n.func, ast.Attribute):
@@ -1028,7 +1028,7 @@ class _Ev:
                 return self.pol(n.args[0])
             if isinstance(n.func, ast.Attribute) and self.pol(n.func.value) == _POS:
                 return _POS
-            callee = resolve_call(project, self.sym, n)
+            callee = pyauth.at_call(project, self.sym, n)
             if callee is not None:
                 if callee.kind in ("function", "method") and self.depth > 0 and _returns_evidence(
                         project, callee, prof, self.depth - 1):
@@ -1164,7 +1164,7 @@ def _guard_flow_ok(project, sym: Symbol, prof: Profile, ev: "_Ev", denyish, swal
             if isinstance(n, ast.Call) and pyauth.optional_login(project, module, n) == "no":
                 if _gates_caller(project, module, n, prof):
                     return True
-                callee = resolve_call(project, sym, n)
+                callee = pyauth.at_call(project, sym, n)
                 if (callee is not None and callee.kind in ("function", "method")
                         and pyauth.deny_strength(project, callee, 2) == "strong"
                         and guard_sound(project, callee, prof, 1)):
@@ -1234,7 +1234,7 @@ def _guard_gates(project, sym: Symbol, prof: Profile, core: ast.AST) -> bool:
             if isinstance(n, ast.Call) and pyauth.optional_login(project, module, n) == "no":
                 if _gates_caller(project, module, n, prof):
                     return True
-                callee = resolve_call(project, sym, n)
+                callee = pyauth.at_call(project, sym, n)
                 if (callee is not None and callee.kind in ("function", "method")
                         and pyauth.deny_strength(project, callee, 2) == "strong" and guard_sound(project, callee, prof, 1)):
                     return True
@@ -1326,7 +1326,7 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
         if not sound_group and not _guard_gates(project, sym, prof, core):
             return False
     if depth > 0:
-        for callee in callees(project, sym):
+        for callee in pyauth.called(project, sym):
             if (callee.kind in ("function", "method") and pyauth.deny_strength(project, callee, 2) == "strong"
                     and not guard_sound(project, callee, prof, depth - 1, seen)):
                 return False
@@ -1337,7 +1337,7 @@ def gate(project, guard, prof: Profile):
     """Downgrade a resolved "protects" guard to "unknown" unless its body is sound."""
     sym = guard.symbol
     if guard.verdict == "protects" and sym is not None and not guard_sound(project, sym, prof):
-        return pyauth.Guard(guard.name, "unknown", sym, twice=pyauth.shaky(project, sym))
+        return pyauth.Guard(guard.name, "unknown", sym, twice=pyauth.shaky(project, sym), lowered=guard.lowered)
     return guard
 
 
@@ -1358,7 +1358,7 @@ def real_auth(project, module: str, sym: Symbol, prof: Profile, depth: int = 2, 
         if prof.server_leaf(project, module, n, svars):
             return True
     if depth > 0:
-        for callee in callees(project, sym):
+        for callee in pyauth.called(project, sym):
             if (callee.kind in ("function", "method")
                     and real_auth(project, callee.module, callee, prof, depth - 1, seen)):
                 return True
@@ -1449,7 +1449,7 @@ def predicate_sound(project, module: str, node: ast.AST, prof: Profile, owner: O
         if isinstance(e, ast.Call):
             if _leaf_of(e) in _BOOL_WRAPPERS and e.args:
                 return pos(e.args[0])
-            callee = resolve_call(project, owner, e) if owner is not None else None
+            callee = pyauth.at_call(project, owner, e) if owner is not None else None
             if callee is not None and callee.kind in ("function", "method") and depth > 0:
                 cargs = getattr(callee.node, "args", None)
                 cparams = [a.arg for a in (cargs.posonlyargs + cargs.args)] if cargs else []
@@ -1475,7 +1475,7 @@ def predicate_sound(project, module: str, node: ast.AST, prof: Profile, owner: O
             return False
         if verifier_call(project, module, call, prof):
             return True
-        callee = resolve_call(project, owner, call) if owner is not None else None
+        callee = pyauth.at_call(project, owner, call) if owner is not None else None
         return (callee is not None and callee.kind in ("function", "method")
                 and pyauth.deny_strength(project, callee, 2) == "strong"
                 and real_auth(project, callee.module, callee, prof) and guard_sound(project, callee, prof))

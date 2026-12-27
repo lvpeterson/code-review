@@ -95,6 +95,7 @@ class Symbol:
     qualname: str
     kind: str  # "function" | "class" | "method" | "assign"
     node: ast.AST = field(compare=False, hash=False)
+    spec: str = ""  # the arguments the node was read with (checks/py/callargs.py)
 
 
 def _is_venv_dir(d: Path) -> bool:

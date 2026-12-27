@@ -11,7 +11,8 @@ from typing import Optional
 
 from checks.py import auth as pyauth
 from checks.py import entry as pyentry
-from checks.py.callgraph import class_bases, resolve_call
+from checks.py.callgraph import (HARMLESS_BASES, class_bases, external_name as _external, linearise,
+                                 resolve_call)
 from checks.py.lambda_util import dotted
 from checks.py.project import PyProject, Symbol
 
@@ -19,9 +20,15 @@ PLAIN, REVIEW, HTML = "plain", "review", "html"
 
 _PACKAGES = ("flask_restful", "flask_restx")
 _RESOURCES = frozenset(f"{p}.{n}" for p in _PACKAGES for n in ("Resource", "resource.Resource"))
+# The classes whose `dispatch_request` applies `method_decorators` (restplus, restx's predecessor, too).
+_RUNS_LIST = _RESOURCES | {"flask_restplus.Resource", "flask_restplus.resource.Resource"}
+# Library MethodViews that set no decorator list and keep `as_view`; their dispatch reaches the next one.
+LIBRARY_VIEWS = frozenset({
+    "flasgger.SwaggerView", "flasgger.utils.SwaggerView", "flasgger.marshmallow_apispec.SwaggerView",
+    "flask_apispec.MethodResource", "flask_apispec.views.MethodResource",
+})
 # The classes whose `as_view` wraps the view in the `decorators` list.
-_VIEWS = _RESOURCES | {"flask.views.View", "flask.views.MethodView", "flask_restplus.Resource",
-                       "flask_restplus.resource.Resource"}
+_VIEWS = _RUNS_LIST | LIBRARY_VIEWS | {"flask.views.View", "flask.views.MethodView"}
 _APIS = frozenset(f"{p}.{n}" for p in _PACKAGES for n in ("Api", "api.Api"))
 _SETTINGS = frozenset({"representation", "representations", "default_mediatype"})
 _OVERRIDES = _SETTINGS | {"dispatch_request", "make_response", "output"}  # how a response is built
@@ -69,7 +76,7 @@ def return_disposition(project: PyProject, route, fn: Symbol) -> str:
 def is_data(project: PyProject, fn: Symbol, expr) -> bool:
     """The returned value is data by its form, so it can only be serialised. Every part that may be the
     value is checked, each name once; a form not listed here is not proof."""
-    local = _bindings(fn.node)
+    local = bindings(fn.node)
     todo, seen = [(expr, False)], set()  # (value, it has to be request data)
 
     def builtin(node) -> bool:
@@ -195,21 +202,10 @@ def _own(fn: ast.AST):
 
 
 def _bound_to(fn: ast.AST, name: str) -> list:
-    return [v for v in _bindings(fn).get(name, ()) if v is not None]
+    return [v for v in bindings(fn).get(name, ()) if v is not None]
 
 
-def _external(project: PyProject, module: str, name: str) -> str:
-    """The qualified name, followed through project modules that only re-export it."""
-    out = project.qualify(module, name)
-    for _ in range(4):
-        mod, _sep, leaf = out.rpartition(".")
-        if not mod or project.module(mod) is None:
-            break
-        out = project.qualify(mod, leaf)
-    return out
-
-
-def _bindings(scope: ast.AST) -> dict:
+def bindings(scope: ast.AST) -> dict:
     """name -> one entry for each way the scope binds it: the value of a plain assignment, else None."""
     found = scope.__dict__.get("_restful_bindings")
     if found is not None:
@@ -249,18 +245,18 @@ def _library_object(project: PyProject, module: str, name: str, scopes: tuple = 
     """`name`, read inside `scopes`, is bound once, to an Api or a Namespace the library itself made."""
     head = name.partition(".")[0]
     for scope in reversed(scopes):
-        held = _bindings(scope).get(head)
+        held = bindings(scope).get(head)
         if held:
             break
     else:
         m, sym = project.module(module), project.resolve(module, name)
-        if m is None or sym is None or sym.kind != "assign" or len(_bindings(m.pf.tree).get(head, ())) != 1:
+        if m is None or sym is None or sym.kind != "assign" or len(bindings(m.pf.tree).get(head, ())) != 1:
             return False
         module, name = sym.module, sym.qualname
-        head, held = name, _bindings(project.module(module).pf.tree).get(name, ())
+        head, held = name, bindings(project.module(module).pf.tree).get(name, ())
     value = held[0] if len(held) == 1 and head == name else None
     made = dotted(value.func) if isinstance(value, ast.Call) else ""
-    imported = len(_bindings(project.module(module).pf.tree).get(made.partition(".")[0], ())) == 1
+    imported = len(bindings(project.module(module).pf.tree).get(made.partition(".")[0], ())) == 1
     return imported and _external(project, module, made) in _APIS | _NAMESPACES
 
 
@@ -293,10 +289,10 @@ def list_runs(project: PyProject, cls: Symbol, attr: str) -> bool:
     `method_decorators` only by the `dispatch_request` of a flask-restful / flask-restx Resource."""
     by_resource = attr == "method_decorators"
     chain = [cls, *class_bases(project, cls)]
-    if not _is_resource(project, chain, _RESOURCES if by_resource else _VIEWS):
+    if not _reaches(project, cls, _RUNS_LIST if by_resource else _VIEWS):
         return False
     for c in chain:
-        held = _bindings(c.node)
+        held = bindings(c.node)
         if "as_view" in held:
             return False
         if by_resource and "dispatch_request" in held:
@@ -319,8 +315,28 @@ def _calls_super_dispatch(fn: ast.AST) -> bool:
     return False
 
 
-def _is_resource(project: PyProject, chain: list, roots: frozenset = _RESOURCES) -> bool:
-    """Every base is a project class, `object` or one of `roots`, and one of them is in `roots`."""
+def _reaches(project: PyProject, cls: Symbol, roots: frozenset) -> bool:
+    """One of `roots` comes, in Python's order, before any library base that could replace how it runs. A
+    library base after it cannot."""
+    for c in linearise(project, cls) or ():
+        if isinstance(c, Symbol):
+            continue
+        if all(n in roots for n in c):
+            return True
+        if not all(n in HARMLESS_BASES or n in LIBRARY_VIEWS for n in c):
+            return False
+    return False
+
+
+def takes_verb_dict(project: PyProject, cls: Symbol) -> bool:
+    """flask-restful looks a dict `method_decorators` up by the lower-case verb; restx and restplus call each
+    item of it, and no other class reads it."""
+    found = [n for c in linearise(project, cls) or () if not isinstance(c, Symbol) for n in c if n in _RUNS_LIST]
+    return bool(found) and all(n.startswith("flask_restful.") for n in found)
+
+
+def _is_resource(project: PyProject, chain: list) -> bool:
+    """Every base is a project class, `object` or a Resource of the library, and one of them is one."""
     found = False
     for c in chain:
         for b in c.node.bases:
@@ -330,7 +346,7 @@ def _is_resource(project: PyProject, chain: list, roots: frozenset = _RESOURCES)
             base = project.resolve(c.module, name)
             if base is not None and base.kind == "class":
                 continue
-            if _external(project, c.module, name) in roots:
+            if _external(project, c.module, name) in _RESOURCES:
                 found = True
             elif name != "object":
                 return False
@@ -372,7 +388,7 @@ def _changes_output(project: PyProject, module: str, n: ast.AST) -> bool:
 
 def _overrides(node: ast.ClassDef) -> bool:
     """The class body defines or assigns a step that builds the response."""
-    return not _OVERRIDES.isdisjoint(_bindings(node))
+    return not _OVERRIDES.isdisjoint(bindings(node))
 
 
 def _chain_builds_response(project: PyProject, chain: list, fn: Symbol) -> bool:
@@ -382,7 +398,7 @@ def _chain_builds_response(project: PyProject, chain: list, fn: Symbol) -> bool:
         if c.node.keywords or _overrides(c.node) \
                 or any(_may_build(project, c.module, d) for d in c.node.decorator_list):
             return True
-        if any(_may_build(project, c.module, v) for n in _DECORATOR_LISTS for v in _bindings(c.node).get(n, ())):
+        if any(_may_build(project, c.module, v) for n in _DECORATOR_LISTS for v in bindings(c.node).get(n, ())):
             return True
     return any(_may_build(project, fn.module, d) for d in getattr(fn.node, "decorator_list", ()))
 

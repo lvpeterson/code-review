@@ -264,8 +264,9 @@ def _scheme_verdict(project, module: str, call: ast.Call) -> Optional[str]:
     return "unknown"
 
 
-def _named_guard(project, module: str, dotted: str, depth: int, seen: frozenset) -> pyauth.Guard:
-    got = _read_named_guard(project, module, dotted, depth, seen)
+def _named_guard(project, module: str, dotted: str, depth: int, seen: frozenset,
+                 call: Optional[ast.Call] = None) -> pyauth.Guard:
+    got = _read_named_guard(project, module, dotted, depth, seen, call)
     return pyauth.settle(project, module, dotted, got, frozenset(KNOWN_AUTH_INDICATORS))
 
 
@@ -297,7 +298,8 @@ def _param_guards(project, module: str, func, depth: int = 3, seen: frozenset = 
     return out
 
 
-def _read_named_guard(project, module: str, dotted: str, depth: int, seen: frozenset) -> pyauth.Guard:
+def _read_named_guard(project, module: str, dotted: str, depth: int, seen: frozenset,
+                      call: Optional[ast.Call] = None) -> pyauth.Guard:
     sym = project.resolve(module, dotted)
     if sym is not None and sym.kind == "assign" and depth > 0:
         value = getattr(sym.node, "value", None)
@@ -309,7 +311,7 @@ def _read_named_guard(project, module: str, dotted: str, depth: int, seen: froze
             if inner and sym not in seen:
                 g = _named_guard(project, sym.module, inner, depth - 1, seen | {sym})
                 if g.verdict != "not_guard" or g.symbol is not None:
-                    return pyauth.Guard(dotted, g.verdict, g.symbol, g.unread, g.twice, g.was_never)
+                    return pyauth.Guard(dotted, g.verdict, g.symbol, g.unread, g.twice, g.was_never, g.lowered)
     if sym is not None and sym.kind == "class" and find_method(project, sym, "__call__") is None:
         init = find_method(project, sym, "__init__")
         if init is not None:
@@ -320,7 +322,7 @@ def _read_named_guard(project, module: str, dotted: str, depth: int, seen: froze
             if pyauth.rests_on_unparsed(project, sym):
                 return pyauth.unread_guard(dotted, sym)
             return pyauth.Guard(dotted, "never" if strict else "not_guard", sym)
-    g = pyguards.gate(project, pyauth.classify_guard(project, module, dotted, KNOWN_AUTH_INDICATORS), _PROFILE)
+    g = pyguards.gate(project, pyauth.classify_guard(project, module, dotted, KNOWN_AUTH_INDICATORS, call), _PROFILE)
     if sym is not None and sym.kind in ("function", "method") and depth > 0 and g.verdict != "protects":
         # A dependency that itself depends on a protecting dependency is protected through it.
         subs = _param_guards(project, sym.module, sym.node, depth - 1, seen | {sym})
@@ -344,13 +346,13 @@ def _dep_guard(project, module: str, call: ast.Call, depth: int = 3,
         d = dotted_name(target.func)
         if verdict and d:
             return pyauth.Guard(d, verdict)
-        return _named_guard(project, module, d, depth, seen) if d else pyauth.Guard("<expression>", "unknown")
+        return _named_guard(project, module, d, depth, seen, target) if d else pyauth.Guard("<expression>", "unknown")
     d = dotted_name(target)
     return _named_guard(project, module, d, depth, seen) if d else pyauth.Guard("<expression>", "unknown")
 
 
 def _downgrade(gs: list) -> list:
-    return [pyauth.Guard(g.name, "unknown", g.symbol, twice=g.twice) if g.verdict == "protects" else g
+    return [pyauth.Guard(g.name, "unknown", g.symbol, twice=g.twice, lowered=g.lowered) if g.verdict == "protects" else g
             for g in gs]
 
 

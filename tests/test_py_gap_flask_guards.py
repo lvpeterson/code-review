@@ -119,11 +119,12 @@ def test_optional_verify_does_not_gate_a_later_conditional_deny(tmp_path):
     assert _state(tmp_path, body)[0] != "protected"
 
 
-def test_passed_on_optional_is_review_not_certain(tmp_path):
+def test_passed_on_optional_is_read_at_the_call(tmp_path):
     body = ("def guard(optional=False):\n    def deco(f):\n        @wraps(f)\n        def w(*a, **k):\n"
             "            verify_jwt_in_request(optional=optional)\n            return f(*a, **k)\n        return w\n"
             "    return deco\n")
-    _review(tmp_path, body + _fn("@guard()"))
+    assert _state(tmp_path, body + _fn("@guard()"))[0] == "protected"
+    _review(tmp_path, body + _fn("@guard(optional=True)"))
 
 
 @pytest.mark.parametrize("inner", [
