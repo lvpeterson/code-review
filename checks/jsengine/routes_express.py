@@ -21,6 +21,7 @@ from typing import Callable
 from checks.jsengine import once
 from checks.jsengine.bindings import Origin, object_identity, origins
 from checks.jsengine.common import call_sites, is_test_file, read_lines, text_of, unrun
+from checks.jsengine.exprs import is_name, nodes
 from checks.jsengine.handlers import resolve_handler
 from checks.jsengine.ir import FunctionIR, iter_calls
 from core.bodyscan import extract_request_field_names
@@ -29,6 +30,7 @@ from core.paths import join_path_segments
 
 ROUTER_KEYS = ("npm:express#default", "npm:express#Router")
 APP_KEY = "npm:express#default"
+_CREATORS = {"express", "Router", "Hono"}
 
 VERBS = {
     "get": ["GET"], "post": ["POST"], "put": ["PUT"], "patch": ["PATCH"],
@@ -668,4 +670,53 @@ def discover_routes(model, spec: FrameworkSpec) -> tuple[list[Route], dict[str, 
     if pathless:  # one note per scan
         model.notes[:] = [n for n in model.notes if not n.endswith(_PATHLESS_NOTE)]
         model.notes.append(f"{len(pathless)} {_PATHLESS_NOTE}")
+    _note_unread_routers(ctx, events)
     return routes, events
+
+
+def _may_create(call, imported: set) -> bool:
+    """A cheap look before resolving a call: is it `X.Router()`, `require('x')()`, or a call into
+    something the file imports?"""
+    root = call.get("callee") or {}
+    if root.get("prop") in _CREATORS or root.get("id") in _CREATORS:
+        return True
+    while root.get("k") == "member":
+        root = root.get("obj") or {}
+    if root.get("k") == "call":
+        return is_name(root.get("callee"), "require")
+    return root.get("k") == "name" and root.get("id") in imported
+
+
+def _created(ctx) -> dict[str, tuple[str, int]]:
+    """identity -> (file, line) of every app and router the scanned code creates, however it is kept."""
+    out: dict[str, tuple[str, int]] = {}
+    for rel in sorted(ctx.model.ir):
+        f = ctx.model.ir[rel]
+        if not f.functions or unrun(ctx.model, rel, is_test_file):
+            continue
+        sites = [(fn, c) for fn in f.functions for c in iter_calls(fn)]
+        sites += [(f.functions[0], n) for cls in f.classes for x in cls.fields for n in nodes(x.get("init"))
+                  if n.get("k") in ("call", "new")]
+        imported = {n.get("local") for i in f.imports if not i.spec.startswith(".") for n in i.names}
+        for fn, c in sites:
+            if not _may_create(c, imported):
+                continue
+            for o in origins(ctx.model, rel, c, fn):
+                if o.site is c and ctx.spec.is_router(o):
+                    out.setdefault(_on_its_line(ctx, o), (rel, o.line))
+    return out
+
+
+def _note_unread_routers(ctx, events) -> None:
+    """One note for the routers on which no route and no mount was found: kept in a way the engine does
+    not follow (a constructor, an array, a computed name...), handed to a library, or not used."""
+    read = {ev.router.split(">")[0] for evs in events.values() for ev in evs if ev.kind in ("route", "mount")}
+    unread = sorted(at for key, at in _created(ctx).items() if key not in read)
+    if not unread:
+        return
+    file, line = unread[0]
+    many = "s" if len(unread) > 1 else ""
+    note = (f"no routes were found on {len(unread)} router{many} that the code creates (for example {file}:{line}); "
+            "any routes registered there were not checked")
+    if note not in ctx.model.notes:
+        ctx.model.notes.append(note)

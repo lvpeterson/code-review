@@ -71,11 +71,12 @@ detected but have no analyzer yet.
   `import()` or `.require(...)`, a `._load(...)` call, `import.meta.glob`, `require-dir`,
   `require-all`, `require-directory` or `require-glob`, or `require` used as anything but a direct
   call (comparing `require.main` or reading its `filename` is fine).
-- **Routers that are not followed:** routes are not listed, and no scan note says so, on a router
+- **Routers that are not followed:** routes are not listed on a router
   kept by a class constructor (`this.router = express.Router()`), taken from an array
   (`const [a, b] = [express.Router(), express.Router()]`), stored under a computed name
   (`routers[name] = express.Router()`) or used in the same chain that creates it
-  (`express.Router().use(mw).get(...)`).
+  (`express.Router().use(mw).get(...)`). A scan note counts the routers on which no route and no
+  mount was found, with one place to look; it also counts routers that are not used.
 - **Auth resolution** is three-state per route: `protected`, `unprotected` or
   `unknown`. Middleware is classified from a table of well-known auth packages, a table
   of known non-auth packages, and the middleware's own body (does any path deny the
