@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from core.fsutil import _SKIP_DIRS
+from core.fsutil import _SKIP_DIRS, names_other_root
 from checks.jsengine.ir import FileIR
 
 SOURCE_EXTS = (".js", ".cjs", ".mjs", ".jsx", ".ts", ".cts", ".mts", ".tsx")
@@ -217,7 +217,7 @@ def _expand(root: Path, globs: list[str]) -> set[Path]:
         if pat.startswith("./"):
             pat = pat[2:]
         pat = pat.rstrip("/")
-        if not pat:
+        if not pat or names_other_root(pat):
             continue
         hits = {p.resolve() for p in root.glob(pat) if p.is_dir()}
         (exclude if neg else include).update(hits)
@@ -237,6 +237,8 @@ def _first_str(v) -> str | None:
 
 def _resolve_entry(pdir: Path, candidate: str) -> Path | None:
     cand = candidate[2:] if candidate.startswith("./") else candidate
+    if names_other_root(cand):  # judged as text: asking about //host/x would contact the host
+        return None
     if cand.endswith(".d.ts"):
         cand = cand[:-5] + ".ts"
     parts = Path(cand).parts

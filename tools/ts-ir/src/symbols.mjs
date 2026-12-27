@@ -39,14 +39,33 @@ export function createSession(ts, request) {
 
   const relOfFile = (f) => relByKey.get(key(f)) ?? null;
   const insideRoot = (f) => (key(f) + "/").startsWith(rootKey);
+  // Judged from the text alone, before any file call: on Windows, asking about //host/x (or a mapped
+  // drive) logs in to that host. Packages may sit above the root, but only on the root's own drive.
+  const folded = (f) => (norm(f).startsWith("//") ? "/" : "") + path.posix.normalize(norm(f));
+  const drive = (f) => (/^[a-z]:(?=\/)/i.exec(f) || [""])[0].toLowerCase();
+  const onRootDrive = (f) => /^([a-z]:)?\/(?![/?])/i.test(norm(f)) && drive(norm(f)) === drive(root);
   const readable = (f) => {
-    const k = key(f) + "/";
-    return insideRoot(f) || k.includes("/node_modules/") || k.startsWith(libDir);
+    const k = key(folded(f)) + "/";
+    return k.startsWith(rootKey) || k.startsWith(libDir) || (k.includes("/node_modules/") && onRootDrive(f));
+  };
+
+  // What a tsconfig names (extends, include) is read through this. A base config may sit above the root.
+  const configReadable = (f) => readable(f) || (/\.json$/i.test(f) && onRootDrive(f));
+  const under = (dir, p) => (/^([a-z]:|[/\\])/i.test(p) ? p : `${dir}/${p}`);
+  const configHost = {
+    useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
+    fileExists: (f) => configReadable(f) && ts.sys.fileExists(f),
+    directoryExists: (d) => readable(d) && ts.sys.directoryExists(d),
+    readFile: (f) => (configReadable(f) ? ts.sys.readFile(f) : undefined),
+    readDirectory: (dir, exts, excludes, includes, depth) => {
+      const kept = (includes || []).filter((i) => readable(under(dir, i)));
+      return kept.length && readable(dir) ? ts.sys.readDirectory(dir, exts, excludes, kept, depth) : [];
+    },
   };
 
   function makeHost(options) {
     const host = ts.createCompilerHost(options, true);
-    const { fileExists, directoryExists } = host;
+    const { fileExists, directoryExists, getDirectories, realpath } = host;
     host.readFile = (f) => {
       if (!readable(f)) return undefined;
       try {
@@ -57,6 +76,8 @@ export function createSession(ts, request) {
     };
     host.fileExists = (f) => readable(f) && fileExists.call(host, f);
     host.directoryExists = directoryExists ? (d) => readable(d) && directoryExists.call(host, d) : undefined;
+    host.getDirectories = getDirectories ? (d) => (readable(d) ? getDirectories.call(host, d) : []) : undefined;
+    host.realpath = realpath ? (f) => (readable(f) ? realpath.call(host, f) : f) : undefined;
     return host;
   }
 
@@ -90,7 +111,7 @@ export function createSession(ts, request) {
       try {
         const read = ts.readConfigFile(cfgPath, ts.sys.readFile);
         if (read.error || !read.config) continue;
-        parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, path.dirname(cfgPath), undefined, cfgPath);
+        parsed = ts.parseJsonConfigFileContent(read.config, configHost, path.dirname(cfgPath), undefined, cfgPath);
       } catch {
         continue;
       }

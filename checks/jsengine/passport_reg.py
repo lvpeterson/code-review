@@ -32,6 +32,7 @@ from checks.jsengine.exprs import is_name, literal_bool, nodes, prop_of
 from checks.jsengine.ir import iter_calls
 from checks.jsengine.options import UNREADABLE, option_sets
 from checks.jsengine.project import SOURCE_EXTS
+from core.fsutil import names_other_root
 
 _USE = {"npm:passport#use", "npm:koa-passport#use"}
 _PASSPORT_PKGS = {"passport", "koa-passport"}
@@ -222,7 +223,11 @@ def _escapes(model, rel) -> bool:
 
 def _hidden_source(model, rel, spec, resolved) -> bool:
     """Does `rel` loading `spec` by a relative path run source that is not in the model?"""
-    if resolved in model.ir or resolved is None and not spec.startswith((".", "/")):
+    if resolved in model.ir:
+        return False
+    if resolved is None and names_other_root(spec):
+        return True  # never looked up: asking about //host/x would contact the host
+    if resolved is None and not spec.startswith("."):
         return False
     if (resolved or spec).lower().endswith(_NOT_CODE):
         return False
