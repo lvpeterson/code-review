@@ -122,6 +122,9 @@ class PyProject:
         # Module names (and package prefixes) of .py files the engine could not analyze:
         # unparsed files and files under skipped directories inside the target.
         self._unresolved_mods: set[str] = set()
+        # Package names of links and folders the walk did not enter. What is behind them is not listed: an import
+        # at or below one of these is unresolved unless a scanned module answers it.
+        self._unread_prefixes: set[str] = set()
         self._unparsed_mods: dict[str, ParsedFile] = {}  # module names of files that exist but did not parse
         self._unparsed_rels: dict[str, ParsedFile] = {}
         self.skipped_dirs: dict[str, int] = {}
@@ -254,11 +257,17 @@ class PyProject:
         got = self.module(name)
         if got is not None:
             return got
-        parts = tuple(importer.pf.rel.replace("\\", "/").split("/"))[:-1]
-        if not parts or "/".join(parts + ("__init__.py",)) in self._by_rel:
-            return None  # a package directory: absolute-import semantics
+        parts = self._script_dir(importer)
+        if not parts:
+            return None
         base = "/".join(parts + tuple(name.split(".")))
         return self._by_rel.get(base + ".py") or self._by_rel.get(base + "/__init__.py")
+
+    def _script_dir(self, importer: Module) -> tuple[str, ...]:
+        """The folder whose files `importer` imports by bare name when run as a script; () for the root and for a
+        package folder, which has absolute-import semantics."""
+        parts = tuple(importer.pf.rel.replace("\\", "/").split("/"))[:-1]
+        return () if "/".join(parts + ("__init__.py",)) in self._by_rel else parts
 
     def module_for_import(self, importer: str, name: str) -> Optional[Module]:
         """The project module an import of `name` in module `importer` refers to."""
@@ -268,9 +277,10 @@ class PyProject:
     def _scan_skipped(self, scanned: set, candidate_names) -> None:
         """Record .py files inside the target that were skipped (vendored, virtualenv,
         build output): their module names are unresolved and their directories are
-        reported once in a note."""
+        reported once in a note. Links and folders not entered only give a name prefix."""
         root = self.root
-        for parts in self._all_py(candidate_names):
+        found, unentered = self._all_py()
+        for parts in found:
             if root.joinpath(*parts) in scanned:
                 continue
             top = self._skipped_top(parts[:-1])
@@ -278,6 +288,11 @@ class PyProject:
                 continue
             self.skipped_dirs[top] = self.skipped_dirs.get(top, 0) + 1
             self._unresolved_mods.update(candidate_names(parts, parts[-1] == "__init__.py"))
+        for parts in unentered:
+            self._unread_prefixes.update(candidate_names(parts + ("__init__.py",), True))
+            top = self._skipped_top(parts)
+            if top is not None:
+                self.skipped_dirs.setdefault(top, 1)          # in the note, whatever is behind it
 
     def _skipped_top(self, dirs: tuple[str, ...]) -> Optional[str]:
         """The outermost folder on this path that is skipped, or None."""
@@ -286,29 +301,18 @@ class PyProject:
                 return "/".join(dirs[:i + 1])
         return None
 
-    def _all_py(self, candidate_names) -> list:
-        """The path parts of every .py file, skipped folders included. A file is listed once, and once more for
-        each link in a skipped folder that leads to it: its names there are imports of skipped code."""
+    def _all_py(self) -> tuple[list, list]:
+        """The path parts of every .py file, skipped folders included, each once; and those of every link or
+        folder that was not entered because it was read by another way, or could not be told."""
         root = self.root
         found: list[tuple[str, ...]] = []
         not_read: list[tuple[str, str | None]] = []
-        for folder, _dirs, names in walk(root, not_read):
+        dropped: list[tuple[str, str]] = []
+        for folder, _dirs, names in walk(root, not_read, dropped=dropped):
             here = Path(folder)
             found += [(here / n).relative_to(root).parts for n in names
                       if fnmatch(n, "*.py") and (here / n).is_file()]
-        links = [(parts, real) for link, real in not_read
-                 if self._skipped_top(parts := Path(link).relative_to(root).parts)]
-        if not links:
-            return found
-        reals = [(os.path.realpath(root.joinpath(*p[:-1])), p[-1]) for p in found]
-        for link, real in links:
-            if real is None:                                # its files cannot be listed
-                self._unresolved_mods.update(candidate_names(link + ("__init__.py",), True))
-                continue
-            below = os.path.join(real, "")
-            found += [link + Path(os.path.relpath(os.path.join(d, n), real)).parts
-                      for d, n in reals if os.path.join(d, "").startswith(below)]
-        return found
+        return found, [Path(p).relative_to(root).parts for p, _ in not_read + dropped]
 
     def skipped_note(self) -> Optional[str]:
         if not self.skipped_dirs:
@@ -395,7 +399,7 @@ class PyProject:
                         if base:
                             stars.append(base)
                         if (not node.level and base in _LIBRARY_STARS and self._find(mod, base) is None
-                                and not self._names_unresolved(base.split("."))):
+                                and not self._names_unresolved(mod, base.split("."))):
                             for name in _LIBRARY_STARS[base]:
                                 put(name, f"{base}.{name}")
                                 from_star[name] = f"{base}.{name}"
@@ -470,13 +474,20 @@ class PyProject:
             return dotted
         return target + sep + rest if sep else target
 
-    def _names_unresolved(self, full: list[str]) -> bool:
-        return any(_dotted(tuple(full[:i])) in self._unresolved_mods for i in range(1, len(full) + 1))
+    def _names_unresolved(self, importer: Module, full: list[str]) -> bool:
+        names = [_dotted(tuple(full[:i])) for i in range(1, len(full) + 1)]
+        if any(n in self._unresolved_mods for n in names):
+            return True
+        beside = _dotted(self._script_dir(importer))    # a link next to a script is imported by its bare name
+        for i, n in enumerate(names):
+            if n in self._unread_prefixes or beside and f"{beside}.{n}" in self._unread_prefixes:
+                return not any(self._find(importer, below) is not None for below in names[i:])
+        return False                               # a scanned module at or below the prefix answers the import
 
     def local_unresolved(self, module: str, dotted: str) -> bool:
         """True when `dotted`, as seen from `module`, is imported from a local module the
         engine could not analyze (unparsed or skipped): its real behaviour is invisible."""
-        if not self._unresolved_mods:
+        if not self._unresolved_mods and not self._unread_prefixes:
             return False
         return self._unres(module, tuple(dotted.split(".")), set(), 0)
 
@@ -490,7 +501,7 @@ class PyProject:
         target = self._bindings[m.name].get(parts[0])
         if target is not None:
             full = target.split(".") + list(parts[1:])
-            if self._names_unresolved(full):
+            if self._names_unresolved(m, full):
                 return True
             for i in range(len(full), 0, -1):
                 name = _dotted(tuple(full[:i]))
@@ -503,7 +514,7 @@ class PyProject:
         if not parts[0].startswith("_"):
             for src in self._stars[m.name]:
                 sm = self._find(m, src)
-                if self._names_unresolved(src.split(".")) or self._unres(sm.name if sm is not None else src, parts, seen, hops + 1):
+                if self._names_unresolved(m, src.split(".")) or self._unres(sm.name if sm is not None else src, parts, seen, hops + 1):
                     return True
         return False
 

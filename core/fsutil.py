@@ -24,14 +24,16 @@ def _is_junction(entry: os.DirEntry) -> bool:
 
 
 def walk(root: Path | str, not_read: list[tuple[str, str | None]] | None = None,
-         onerror: Callable[[OSError], None] | None = None) -> Iterator[tuple[str, list[str], list[str]]]:
+         onerror: Callable[[OSError], None] | None = None,
+         dropped: list[tuple[str, str]] | None = None) -> Iterator[tuple[str, list[str], list[str]]]:
     """Use this, not os.walk or rglob, on a scanned project: npm and pnpm link the packages of a workspace to each
     other with junctions, and those two follow every round trip.
 
     Like os.walk (change the folder list in place to leave folders out; symlinks to folders are never entered), but
     each real folder comes once. Junctions are entered last, and only where that shows a folder not seen so far. One
     not entered goes to not_read as (link, its real folder), with None when that cannot be told. A folder that
-    cannot be listed goes to onerror, as with os.walk."""
+    cannot be listed goes to onerror, as with os.walk. A plain folder left out because its real folder came already
+    (it was reached through a link before) goes to dropped, when given, as (folder, real folder)."""
     not_read = [] if not_read is None else not_read
     top = os.fspath(root)
     real_top = os.path.realpath(top)
@@ -43,6 +45,8 @@ def walk(root: Path | str, not_read: list[tuple[str, str | None]] | None = None,
         while todo:
             folder, real = todo.pop()
             if real in seen:
+                if dropped is not None:
+                    dropped.append((folder, real))
                 continue
             try:
                 with os.scandir(folder) as it:

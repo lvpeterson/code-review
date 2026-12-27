@@ -133,7 +133,8 @@ def template_roots(project: PyProject) -> list:
     written = root_spellings(project)
 
     not_read: list[tuple[str, str | None]] = []
-    for dirpath, dirnames, _files in walk(root, not_read):
+    dropped: list[tuple[str, str]] = []
+    for dirpath, dirnames, _files in walk(root, not_read, dropped=dropped):
         rel_parts = Path(dirpath).relative_to(root).parts
         keep = []
         for d in sorted(dirnames):
@@ -144,7 +145,7 @@ def template_roots(project: PyProject) -> list:
         dirnames[:] = keep
         if rel_parts and rel_parts[-1] == "templates":
             add(Path(dirpath))
-    for link, real in not_read:                             # read elsewhere, but the link's name makes it a root
+    for link, real in not_read + dropped:                   # read elsewhere, but its name here makes it a root
         if real is not None and Path(link).name == "templates":
             add(Path(link))
     for mod in project.iter_modules(include_tests=True):
