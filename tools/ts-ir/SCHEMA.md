@@ -62,6 +62,8 @@ fid       "<rel>#f<n>"  numbered in source order per file; "<rel>#f0" is the mod
 
 `too_deep` is true when something in the file was nested too deeply to lower and is `unknown` in the IR: a write there is not visible, so rules must not take anything it could change as proven. Optional, false when absent.
 
+A call written `f?.()` has `"optional": true`; other calls have no `optional`.
+
 `col` is the 1-based column of a call, in UTF-16 units; it may be absent from a call recovered around a
 syntax error. `for await` puts an `await` around the iterated value in the loop's `head`.
 

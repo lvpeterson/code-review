@@ -192,9 +192,11 @@ export function lowerFile(ts, S, entry, rel) {
       const key = p.name ? propName(p.name) : null;
       if (ts.isPropertyAssignment(p)) props.push({ key, computed, value: ex(p.initializer), spread: false });
       else if (ts.isShorthandPropertyAssignment(p)) {
+        const value = { k: "name", line: line(p.name), id: p.name.text, sym: symOfSymbol(checker.getShorthandAssignmentValueSymbol(p)), type: typeOf(p.name) };
+        const dflt = p.objectAssignmentInitializer; // `({a = f()} = x)`
         props.push({
           key: p.name.text, computed: null, spread: false,
-          value: { k: "name", line: line(p.name), id: p.name.text, sym: symOfSymbol(checker.getShorthandAssignmentValueSymbol(p)), type: typeOf(p.name) },
+          value: dflt ? { k: "assignx", line: line(p.name), target: value, value: ex(dflt) } : value,
         });
       } else if (ts.isSpreadAssignment(p)) props.push({ key: null, computed: null, value: ex(p.expression), spread: true });
       else if (ts.isMethodDeclaration(p) || ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) {
@@ -227,6 +229,7 @@ export function lowerFile(ts, S, entry, rel) {
           k: "call", line: line(n), col: column(n),
           callee: n.expression.kind === K.ImportKeyword ? { k: "name", line: line(n.expression), id: "import", sym: null, type: null } : ex(n.expression),
           args: n.arguments.map(ex), sym: calleeSym(n.expression), type: typeOf(n),
+          ...(n.questionDotToken ? { optional: true } : {}), // `f?.()`
         };
       case K.NewExpression:
         return { k: "new", line: line(n), col: column(n), callee: ex(n.expression), args: (n.arguments || []).map(ex), sym: calleeSym(n.expression) };

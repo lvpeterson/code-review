@@ -199,6 +199,8 @@ def _helper(f, call, awaited: bool, ret: bool) -> Verif | None:
         return None
     promise = False
     for h, res in runs:
+        if h.generator:  # calling it runs none of its body
+            return None
         if not res.completes or res.unproven_completion or res.falsy_completion or res.term_completion:
             return None
         need = h.is_async or res.returns_promise

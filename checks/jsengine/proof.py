@@ -205,7 +205,8 @@ class Prover:
         if not runs:
             return None
         for h, res in runs:
-            if not res.completes or res.unproven_completion or awaited != (h.is_async or res.returns_promise):
+            if h.generator or not res.completes or res.unproven_completion \
+                    or awaited != (h.is_async or res.returns_promise):
                 return None
         return f"{text(call.get('callee'))}(...) returning a value"
 

@@ -34,8 +34,8 @@ from typing import Callable
 
 from checks.jsengine import verifiers, writes
 from checks.jsengine.bindings import origins
-from checks.jsengine.exprs import (assigned_names, chain, declared_names, falsy_literal, is_name, is_undefined,
-                                   literal_bool, nodes, pattern_names, prop_of, unwrap_await)
+from checks.jsengine.exprs import (assigned_names, chain, declared_names, default_values, falsy_literal, is_name,
+                                   is_undefined, literal_bool, nodes, pattern_names, prop_of, unwrap_await)
 from checks.jsengine.ir import FunctionIR
 from checks.jsengine.localdefs import find_class, index_for
 from checks.jsengine.proof import Prover
@@ -77,6 +77,7 @@ class Env:
     bad: frozenset | None = None
     bad_all: bool = False
     guard: object = None  # guards.py: what else is a sink, a term or the end of a path
+    client: frozenset = frozenset()  # with `guard`: parameters that received only what the client sent
 
 
 @dataclass(frozen=True)
@@ -389,6 +390,9 @@ class Flow:
                     self.run_nested(init.get("ref"), self.scope.entry)  # hoisted declaration
                 else:
                     self.ev(init, p)
+            if self.env.guard is not None:  # defaults and computed keys of a pattern run too
+                for part in default_values(s.get("pattern")):
+                    self.ev(part, p)
             return True, p or (self._proof_of(init) if init is not None else None)
         if k == "assign":
             self.ev(s.get("target"), p)
@@ -649,6 +653,8 @@ class Flow:
         if self.depth >= MAX_HELPER_DEPTH:
             return None
         found = origins(self.model, self.rel, call.get("callee") or {}, self.scope.fn)
+        if self.env.guard is not None:
+            found = self.env.guard.unwrap(found)
         if not found or any(o.kind != "func" for o in found):
             return None
         runs = []
@@ -674,7 +680,8 @@ class Flow:
                 res.add(q.name)
             if self.pr.contains_request(a):
                 derived.add(q.name)
-        key = (rel, h.id, tuple(sorted(req)), tuple(sorted(res)), tuple(sorted(derived)), self.env.style,
+        client = self.env.guard.client_params(self, h, call) if self.env.guard is not None else frozenset()
+        key = (rel, h.id, tuple(sorted(req)), tuple(sorted(res)), tuple(sorted(derived)), client, self.env.style,
                self.env.poison, self.env.bad, self.env.bad_all, self.depth,
                self.env.guard.key if self.env.guard is not None else None)
         memo = self.model.cache.setdefault("jsflow_helpers", {})
@@ -684,7 +691,7 @@ class Flow:
             out = memo[key]
         else:
             env = Env(self.env.style, frozenset(req), frozenset(res), frozenset(derived), poison=self.env.poison,
-                      bad=self.env.bad, bad_all=self.env.bad_all, guard=self.env.guard)
+                      bad=self.env.bad, bad_all=self.env.bad_all, guard=self.env.guard, client=client)
             memo[key] = None  # a cycle through the same call shape finds no proof
             out = memo[key] = run(self.model, rel, h, sinks=frozenset(), env=env, _depth=self.depth + 1,
                                   _stack=self.stack + ((self.rel, self.top_fn.id),))

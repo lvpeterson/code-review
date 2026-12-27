@@ -8,20 +8,30 @@ The path analysis is flow.py; this module only says what matters on a path and w
 * middleware mode: every way of PASSING the request on must be reached proven: any completion that is
   not shown to be a redirect or a 401/403 response.
 * a session value is what a library getter of session_tables.py returns, found by the getter's origin,
-  never by a name, and only in the plain form of the call.
+  never by a name, and only in the plain form of the call. It stops counting when the function changes
+  it, or hands it to code the engine does not follow before the check.
+* everything is evaluated: a value is "data" only after each of its parts was judged. Names are resolved
+  by their declaration, never by spelling.
+
+Limits, all of which give `unknown` or `none`, never `guarded`:
+* `const [session] = await Promise.all([auth(), ..])`;
+* `getServerSession()` without arguments;
+* work before the check, such as `await dbConnect()`;
+* middleware that returns a first-party `updateSession(request)`.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Literal
 
-from checks.jsengine import flow, keys, objuse, session_tables as tables, verifiers
+from checks.jsengine import flow, objuse, session_tables as tables, verifiers
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, _variants
 from checks.jsengine.bindings import origins, resolve_value
 from checks.jsengine.common import unrun
 from checks.jsengine.exprs import (chain, declared_names, falsy_literal, hidden_writes, is_name, is_null, nodes,
                                    pattern_names, prop_of, proving, text, unwrap_await)
 from checks.jsengine.ir import FunctionIR, iter_calls
+from checks.jsengine.localdefs import find_class
 from checks.jsengine.options import UNREADABLE, option_sets
 
 COOKIE_REASON = "only checks that a cookie is present"
@@ -54,6 +64,18 @@ _DATA_METHODS = _HOLDER_METHODS | {
 _TOKEN_OPTIONS = {"req", "secret", "cookieName", "secureCookie", "salt"}
 _SESSION_OPTIONS = {"headers", "query"}
 _MOCKS = {"mock", "doMock", "unstable_mockModule", "setMock", "module"}
+# plain reads and string methods: what may stand between the request and a credential
+_CLIENT_METHODS = {"get", "header", "cookie", "json", "formData", "text", "split", "slice", "substring", "substr",
+                   "trim", "trimStart", "trimEnd", "toString", "toLowerCase", "toUpperCase", "at", "replace"}
+_CLIENT_WRAPPERS = {"String", "decodeURIComponent", "atob"}
+_REQUEST_PARTS = _HOLDERS | _PAYLOAD | {"ip", "geo", "referrer", "mode", "redirect", "credentials"}
+_MUTATORS = {"delete", "set", "add"}  # on a member of request data these may be a client's
+_WRITERS = {"set", "append", "delete", "push", "unshift", "splice"}  # put something into their receiver
+# methods that hand their receiver to nothing that could change it
+_READ_METHODS = {"includes", "indexOf", "has", "get", "toString", "startsWith", "endsWith", "trim", "toLowerCase",
+                 "toUpperCase", "split", "join", "slice", "match", "getTime", "toISOString", "localeCompare"}
+_READING_GLOBALS = {"console": None, "JSON": {"stringify"}, "Object": {"keys", "values", "entries", "fromEntries"},
+                    "Array": {"isArray"}, "Boolean": None, "String": None, "Number": None}
 
 
 @dataclass
@@ -144,6 +166,24 @@ def _mocked(model, files) -> str | None:
     return next((f for f in files if _stem(f) in stems), None)
 
 
+def _holds_package(model, rel, obj, fn, pkg: str) -> bool:
+    """Is `obj` a member of an object literal that holds the module `pkg` itself (`m.na` of
+    `const m = { na: require(pkg) }`)?"""
+    base, props = chain(obj)
+    got = resolve_value(model, rel, base, fn) if props and is_name(base) else None
+    value = got[0] if got else None
+    for prop in props:
+        entries = value.get("props") or [] if isinstance(value, dict) and value.get("k") == "obj" else []
+        value = next((p.get("value") for p in entries if p.get("key") == prop), None)
+    if not isinstance(value, dict):
+        return False
+    if value.get("k") == "name":
+        return str(value.get("sym") or "").startswith(f"npm:{pkg}#")
+    args = value.get("args") or []
+    return value.get("k") == "call" and is_name(value.get("callee"), "require") and len(args) == 1 \
+        and args[0].get("v") == pkg
+
+
 def _replaced(model, key: str, names: set, instance) -> bool:
     """Is the getter replaced: its package mocked, or a member of the module or instance written?"""
     pkg = key[4:].rpartition("#")[0]
@@ -155,6 +195,8 @@ def _replaced(model, key: str, names: set, instance) -> bool:
             continue
         if not isinstance(obj, dict):
             continue
+        if obj.get("k") == "member" and _holds_package(model, rel, obj, fn, pkg):
+            return True
         for o in origins(model, rel, obj, fn):
             if o.kind in ("npm", "module") and o.key.startswith(f"npm:{pkg}#"):
                 return True
@@ -178,8 +220,7 @@ class _Analysis:
     def lookup(self, f, call):
         """(getter, its symbol, its instance origin) for a call every origin of whose callee is a
         getter of the same shape, else None."""
-        callee = call.get("callee") or {}
-        found = origins(self.model, f.rel, callee, f.scope.fn)
+        found = self.callees(f, call.get("callee") or {})
         hits = []
         for o in found:
             if o.kind == "npm":
@@ -197,6 +238,24 @@ class _Analysis:
         if not hits or len({h[0] for h in hits}) != 1:
             return None
         return hits[0]
+
+    def unwrap(self, found, depth=0) -> list:
+        """`found` with `cache(fn)` from React replaced by the origins of `fn`."""
+        out = []
+        for o in found:
+            args = (o.site or {}).get("args") or []
+            if depth < 4 and o.kind == "call" and _in({tables.REACT_CACHE}, o.key) and len(args) == 1 \
+                    and not _replaced(self.model, o.key, {"cache"}, None):
+                file = self.model.ir[o.file]
+                inner = origins(self.model, o.file, args[0], file.function(file.top))
+                if inner:
+                    out.extend(self.unwrap(inner, depth + 1))
+                    continue
+            out.append(o)
+        return out
+
+    def callees(self, f, callee) -> list:
+        return self.unwrap(origins(self.model, f.rel, callee, f.scope.fn))
 
     def getter(self, f, call) -> _Source | None:
         """The session source of a getter call in its plain form, else None (with a note)."""
@@ -246,14 +305,20 @@ class _Analysis:
             if props is None or any(p.get("spread") or p.get("key") not in _SESSION_OPTIONS for p in props):
                 return "only getSession({ headers, query }) is read"
             return self._anonymous_plugin(instance.file, top, made)
-        if method == "auth.getUser":
+        if method == "getSession":  # auth0 v4
+            if not args or len(args) == 1 and self._from_request(f, args[0]):
+                return None
+            return "only getSession() and getSession(req) are read"
+        if method in ("auth.getUser", "auth.getClaims"):
             if _facts(self.model)["anonymous"]:
                 return "the project signs users in anonymously"
             if not args:
                 return None
+            if method == "auth.getClaims":
+                return "only getClaims() is read"
         if len(args) != 1:
             return "it is called with arguments that are not read"
-        return "the token or session id does not come from the request" if self._fixed(f, args[0]) else None
+        return None if self.from_client(f, args[0]) else "the token or session id does not come from the request"
 
     def _auth_options(self, rel, fn, expr) -> str | None:
         """next-auth options must be read in full and must not replace the token check."""
@@ -281,12 +346,12 @@ class _Analysis:
         secret = given.get("secret")
         if secret is None:
             return None
-        if secret.get("k") == "bin" or f.pr.request_reaches(secret):
-            return "the secret has a fallback or comes from the request"
-        ok, reason = keys.accepted(self.model, f.rel, f.scope.fn, secret)
-        if reason:
-            f.res.refused.add(reason)
-        return None if ok else reason or "the secret is empty or cannot be read"
+        # the library answers null, or throws, when the variable is not set
+        got = resolve_value(self.model, f.rel, secret, f.scope.fn) if secret.get("k") == "name" else None
+        value = got[0] if got else secret
+        if _env(value) and not _public_env(value):
+            return None
+        return "the secret is not read from an environment variable alone"
 
     def _anonymous_plugin(self, rel, fn, made) -> str | None:
         unreadable = "its plugins cannot be read"
@@ -307,21 +372,76 @@ class _Analysis:
                     return "the anonymous plugin gives a session to anyone"
         return None
 
-    def _fixed(self, f, e, depth=0) -> bool:
-        """A value that is the same for every request: a literal, the environment or a module value."""
-        e, _ = unwrap_await(e)
-        if not isinstance(e, dict) or depth > 4:
+    def client_params(self, f, h, call) -> frozenset:
+        """The parameters of the helper `h` that receive only what the client sent."""
+        out = set()
+        for q, a in zip(h.params, call.get("args") or []):
+            if a.get("k") == "spread":
+                break
+            if q.name and self.from_client(f, a):
+                out.add(q.name)
+        return frozenset(out)
+
+    def from_client(self, f, e, seen=()) -> bool:
+        """Is `e` shown to be what the client sent: the request, `cookies()` or `headers()` through
+        reads and plain string methods? A variable must hold nothing else."""
+        if not isinstance(e, dict) or len(seen) > 20:
             return False
-        if e.get("k") in ("str", "num", "null", "tpl") or _env(e):
-            return e.get("k") != "tpl" or all(isinstance(p, str) for p in e.get("parts") or [])
-        if e.get("k") == "bin":
-            return self._fixed(f, e.get("l"), depth + 1) or self._fixed(f, e.get("r"), depth + 1)
-        if e.get("k") != "name":
+        k = e.get("k")
+
+        def rest(x):  # what a fallback may be: nothing, or the client's again
+            return falsy_literal(x) or x.get("k") == "str" and x.get("v") == "" or self.from_client(f, x, seen)
+
+        if k == "await":
+            return self.from_client(f, e.get("e"), seen)
+        if k == "name":
+            sym = e.get("sym")
+            if e.get("id") in f.scope.req | f.env.client and sym not in self._scopes(f)[0]:
+                return self._as_received(f, e)
+            if self._changed(f, _Source(None, "", roots=(_key(e),)), e, handed=False):
+                return False
+            got = f.locals.values(e)
+            if got is None or sym in seen:
+                return False
+            vals, complete = got
+            return complete and bool(vals) and all(self.from_client(f, v, seen + (sym,)) or falsy_literal(v)
+                                                   for v in vals)
+        if k == "member":
+            computed = e.get("computed")
+            return (computed is None or computed.get("k") in ("str", "num")) \
+                and self.from_client(f, e.get("obj"), seen)
+        if k == "bin" and e.get("op") in ("||", "??"):
+            return self.from_client(f, e.get("l"), seen) and rest(e.get("r") or {})
+        if k == "cond":
+            return all(rest(e.get(side) or {}) for side in ("then", "else"))
+        callee, args = e.get("callee") or {}, e.get("args") or []
+        if k == "new":
+            return is_name(callee) and callee.get("id") in ("URL", "URLSearchParams") and len(args) == 1 \
+                and self._kind_of_name(f, callee) == "global" and self.from_client(f, args[0], seen)
+        if k != "call":
             return False
-        if self._kind_of_name(f, e) == "module":
+        if is_name(callee) and callee.get("id") in _CLIENT_WRAPPERS and self._kind_of_name(f, callee) == "global":
+            return bool(args) and self.from_client(f, args[0], seen)
+        found = origins(self.model, f.rel, callee, f.scope.fn)
+        if found and all(o.kind == "npm" and _in({"npm:next/headers#headers", "npm:next/headers#cookies"}, o.key)
+                         for o in found):
             return True
-        d = f.locals.definition(e)
-        return d is not None and self._fixed(f, d, depth + 1)
+        prop = prop_of(callee)
+        if callee.get("k") != "member" or prop not in _CLIENT_METHODS:
+            return False
+        if prop == "replace" and not (len(args) == 2 and args[1].get("k") == "str" and args[1].get("v") == ""):
+            return False  # a replacement text can put in anything
+        return self.from_client(f, callee.get("obj"), seen)
+
+    def _as_received(self, f, e) -> bool:
+        """Is the parameter `e` of the analysed function still what it was given: not assigned, not
+        another function's parameter of that name, and nothing put into it?"""
+        ident, line = e.get("id"), str(e.get("sym") or "").rpartition("@")[2]
+        if ident in f.lost(f.top_fn.id, f.top_fn.body):
+            return False
+        if line.isdigit() and any(ident in ps and a <= int(line) <= b for ps, a, b in self._scopes(f)[1][1:]):
+            return False
+        return not self._changed(f, _Source(None, "", roots=(_key(e),)), e, handed=False)
 
     def _from_request(self, f, e) -> bool:
         base, _ = chain(e)
@@ -348,7 +468,7 @@ class _Analysis:
                 return None
             got = self.source(f, d, awaited, seen + (sym,), allow_call)
             if got is not None:
-                got.roots += (e.get("id", ""),)
+                got.roots += (_key(e),)
             return got
         if k == "call":
             got = self.getter(f, e)
@@ -361,28 +481,121 @@ class _Analysis:
                     return _Source(tables.Getter(((),), is_async=False), desc, awaited=awaited, helper=True)
         return None
 
-    def _written(self, f, got: _Source) -> bool:
-        """May the value read at `got.path` have been put there by the function itself? Only through a
-        variable it was read through, or a copy of one."""
-        if not got.path or not got.roots:
+    def _events(self, f) -> list:
+        """(node, whether it may run at any time) for every node of the function, in source order.
+        A function declaration may be called before the line it is written on."""
+        cache = self.model.cache.setdefault("jsguard_events", {})
+        key = (f.rel, f.top_fn.id)
+        if key not in cache:
+            out, todo, seen = [], [(f.top_fn.body, False)], set()
+            while todo:
+                x, anytime = todo.pop()
+                if isinstance(x, list):
+                    todo.extend((v, anytime) for v in reversed(x))
+                    continue
+                if not isinstance(x, dict):
+                    continue
+                out.append((x, anytime))
+                k = x.get("k")
+                children = [v for v in x.values() if isinstance(v, (dict, list))]
+                ref = x.get("ref") if k == "func" else (x.get("init") or {}).get("ref") if k == "var" else None
+                g = f.file.function(ref) if ref else None
+                if k == "var" and g is not None and g.arrow is not True:
+                    anytime = True
+                if k == "func" and g is not None and g.id not in seen:
+                    seen.add(g.id)
+                    children = [[q.pattern for q in g.params], g.body]
+                elif k == "class":
+                    c = find_class(f.file, x.get("ref"))
+                    for g in (f.file.function(fid) for fid in (c.methods if c else [])):
+                        if g is not None:
+                            children.append(g.body)
+                todo.extend((v, anytime) for v in reversed(children))
+            cache[key] = out
+        return cache[key]
+
+    def _changed(self, f, got: _Source, at, handed=True) -> bool:
+        """May the session value checked at the node `at` be something the function put there: it, or
+        an object it was read from, is written, directly or through an alias, or is handed to code the
+        engine does not follow before the check? `handed=False` asks about writes only."""
+        if not got.roots:
             return False
-        roots = set(got.roots)
-        found = list(f._tree(f.top_fn))
-        for n in found:
-            if n.get("k") == "var" and n.get("name") and is_name(chain(unwrap_await(n.get("init"))[0])[0]) \
-                    and chain(unwrap_await(n["init"])[0])[0].get("id") in roots:
-                roots.add(n["name"])
-        for n in found:
+        events = self._events(f)
+        stop = next((i for i, (n, _) in enumerate(events) if n is at), len(events))
+        early = [anytime or i < stop for i, (_, anytime) in enumerate(events)]
+        held = set(got.roots)
+
+        def holds(v, depth=0) -> bool:
+            """Is `v` (or does it contain) a reference to one of the held objects?"""
+            if not isinstance(v, dict):
+                return False
+            if depth > 30:
+                return True
+            k = v.get("k")
+            if k == "name":
+                return _key(v) in held
+            parts = {"member": ("obj",), "await": ("e",), "spread": ("e",), "assignx": ("value",),
+                     "cond": ("then", "else")}.get(k)
+            if k == "bin" and v.get("op") in ("||", "&&", "??"):
+                parts = ("l", "r")
+            if parts:
+                return any(holds(v.get(p), depth + 1) for p in parts)
+            items = [p.get("value") for p in v.get("props") or []] if k == "obj" \
+                else v.get("items") or [] if k in ("arr", "seq") else []
+            return any(holds(x, depth + 1) for x in items)
+
+        size = None
+        while size != len(held):
+            size = len(held)
+            for i, (n, _) in enumerate(events):
+                k = n.get("k")
+                if k == "var" and holds(n.get("init")):
+                    if n.get("name"):
+                        held.add(n.get("sym") or n["name"])
+                    held.update(_key(nm) for nm, _, _ in pattern_names(n.get("pattern")))
+                elif k in ("assign", "assignx") and holds(n.get("value")):
+                    held.update(_key(nm) for nm, _, _ in pattern_names(n.get("target")))
+                    if early[i]:  # kept inside another object
+                        for t in f._member_targets(n.get("target")):
+                            base, _ = chain(t)
+                            if is_name(base):
+                                held.add(_key(base))
+
+        def rooted(t) -> bool:
+            base, _ = chain(t)
+            return is_name(base) and _key(base) in held
+
+        for i, (n, _) in enumerate(events):
             k = n.get("k")
             if k in ("assign", "assignx"):
-                t = n.get("target") or {}
-                if t.get("k") == "member" and is_name(chain(t)[0]) and chain(t)[0].get("id") in roots:
+                if any(rooted(t) for t in f._member_targets(n.get("target"))):
                     return True
-            elif k == "call" and is_name((n.get("callee") or {}).get("obj"), "Object"):
-                args = n.get("args") or []
-                if args and is_name(args[0]) and args[0].get("id") in roots:
+            elif k == "unary" and n.get("op") in ("++", "--", "delete"):
+                if (n.get("e") or {}).get("k") == "member" and rooted(n["e"]):
                     return True
+            elif k == "call" and prop_of(n.get("callee")) in _WRITERS and rooted(n["callee"]):
+                return True
+            elif not (handed and early[i]):
+                continue
+            elif k in ("call", "new"):
+                callee = n.get("callee") or {}
+                if self.lookup(f, n) or self._reads_only(f, callee):
+                    continue
+                if any(holds(a) for a in n.get("args") or []):
+                    return True
+                if callee.get("k") == "member" and prop_of(callee) not in _READ_METHODS and holds(callee.get("obj")):
+                    return True
+            elif k == "tpl" and n.get("tag") and any(holds(p) for p in n.get("parts") or []):
+                return True
         return False
+
+    def _reads_only(self, f, callee) -> bool:
+        """A global that only reads what it is given, or a response."""
+        base, _ = chain(callee)
+        if is_name(base) and base.get("id") in _READING_GLOBALS and self._kind_of_name(f, base) == "global":
+            allowed = _READING_GLOBALS[base["id"]]
+            return allowed is None or prop_of(callee) in allowed
+        return self._response(f, callee)
 
     def term(self, pr, e, awaited, seen, allow_call):
         """`Prover.term_info` for session values."""
@@ -403,10 +616,13 @@ class _Analysis:
             if got.getter.is_async and not got.awaited:
                 f.res.evidence.add(("note", f"{got.desc} is not awaited, and a promise is always truthy"))
                 return None
-            if self._written(f, got):
+            if self._changed(f, got, e):
+                f.res.evidence.add(("note", f"what {got.desc} returned may be changed before it is checked"))
                 return None
             depth = len(got.path) - len(path)
             return got.desc, depth, got.helper and depth == 0, got.path[-1] if got.path else None
+        if got.getter.note and not got.path:
+            f.res.evidence.add(("note", f"{got.desc}: {got.getter.note}"))
         return None
 
     def strict_null(self, f, e) -> str | None:
@@ -416,14 +632,14 @@ class _Analysis:
         if rec is not None and rec[2] is None:
             return None
         got = self.source(f, e, allow_call=False)
-        if got is None or got.optional or got.path not in got.getter.nulls or self._written(f, got) \
-                or (got.getter.is_async and not got.awaited):
+        if got is None or got.optional or got.path not in got.getter.nulls or self._changed(f, got, e) \
+                or ((got.getter.is_async or got.getter.awaited_null) and not got.awaited):
             return None
         return got.desc
 
     def verification(self, f, call, awaited) -> str | None:
         found = origins(self.model, f.rel, call.get("callee") or {}, f.scope.fn)
-        if awaited and found and all(o.kind == "npm" and _in(tables.SELF_DENYING, o.key) for o in found) \
+        if awaited and not call.get("optional") and found and all(o.kind == "npm" and _in(tables.SELF_DENYING, o.key) for o in found) \
                 and not any(_replaced(self.model, o.key, {"protect"}, None) for o in found):
             f.res.evidence.add(("getter", ""))
             return f"await {text(call.get('callee'))}()"
@@ -433,13 +649,19 @@ class _Analysis:
         call, _ = unwrap_await(e)
         if not isinstance(call, dict) or call.get("k") != "call":
             return False
+        if call.get("optional"):
+            return False
         found = origins(self.model, f.rel, call.get("callee") or {}, f.scope.fn)
-        return bool(found) and all(o.kind == "npm" and _in(tables.TERMINATORS, o.key) for o in found)
+        return bool(found) and all(o.kind == "npm" and _in(tables.TERMINATORS, o.key)
+                                   and not _replaced(self.model, o.key, {o.key.rpartition("#")[2]}, None)
+                                   for o in found)
 
     # -- completions ---------------------------------------------------------------------------
 
     def completion(self, f, e, p) -> bool:
         """True when the completion was dealt with here."""
+        if not p and not f.depth and self.mode == "handler":
+            self._handed_out(f, e, p)
         if f.depth:
             call, awaited = unwrap_await(e)
             if not p and not awaited and isinstance(call, dict) and call.get("k") == "call":
@@ -472,6 +694,29 @@ class _Analysis:
         return bool(found) and all(o.kind == "prop" and o.base is not None and any(
             o.key == m and _in({s}, o.base.key) for s, m in tables.SIGN_IN_REDIRECTS) for o in found)
 
+    def _handed_out(self, f, e, p, depth=0) -> None:
+        """What goes into a response from the request is what the client sent; any other property of
+        the request object may be a client, a database or somebody's record."""
+        if p or not isinstance(e, dict):
+            return
+        called = set()
+        for n in nodes(e):
+            cur = n.get("callee") if n.get("k") == "call" else None
+            while isinstance(cur, dict) and cur.get("k") == "member":
+                called.add(id(cur))
+                cur = cur.get("obj")
+        for n in nodes(e):
+            if n.get("k") == "name" and depth < 3:
+                d = f.locals.definition(n)
+                if d is not None and d.get("k") == "member":
+                    self._handed_out(f, d, p, depth + 1)
+            if n.get("k") != "member" or id(n) in called:
+                continue
+            base, props = chain(n)
+            if is_name(base) and props[0] not in _REQUEST_PARTS \
+                    and (base.get("id") in f.scope.req or self._kind(f, base) == "request"):
+                self._sink(f, n, f"the value {text(n)}")
+
     def _denies(self, f, e, depth=0) -> bool:
         if not isinstance(e, dict) or depth > 4:
             return False
@@ -479,27 +724,72 @@ class _Analysis:
         if k == "await":
             return self._denies(f, e.get("e"), depth + 1)
         if k == "name":
-            d = f.locals.definition(e)
-            return d is not None and self._denies(f, d, depth + 1)
+            return self._denial_variable(f, e, depth)
         if k not in ("call", "new"):
             return False
         callee, args = e.get("callee") or {}, e.get("args") or []
         if self.ends(f, e) or self._sign_in(origins(self.model, f.rel, callee, f.scope.fn)):
             return True
-        if not self._response(f, callee):
-            return False
-        if k == "call" and prop_of(callee) == "redirect":
-            return True
-        if k == "call" and prop_of(callee) != "json":
+        if not self._response(f, callee) or len(args) > 2:
             return False
         opts = args[1] if len(args) == 2 else {}
-        status = None
-        for pr in opts.get("props") or []:
-            if pr.get("spread") or pr.get("key") is None:
-                status = None
-            elif pr["key"] == "status":
-                status = pr.get("value")
+        if k == "call" and prop_of(callee) == "redirect":
+            return opts.get("k") == "num" or not opts or self._plain_options(f, opts) is not None
+        if k == "call" and prop_of(callee) != "json":
+            return False
+        props = self._plain_options(f, opts) if opts else None
+        status = (props or {}).get("status")
         return bool(status) and status.get("k") == "num" and status.get("v") in (401, 403)
+
+    def _literal_object(self, f, e) -> dict | None:
+        """The entries of an object literal all of whose keys can be read, or of a constant one."""
+        if isinstance(e, dict) and e.get("k") == "name":
+            got = resolve_value(self.model, f.rel, e, f.scope.fn, deep=True) if self._constant(f, e) else None
+            e = got[0] if got else None
+        if not isinstance(e, dict) or e.get("k") != "obj":
+            return None
+        props = e.get("props") or []
+        if any(p.get("spread") or p.get("key") is None or p.get("computed") is not None for p in props):
+            return None
+        return {p["key"]: p.get("value") for p in props}
+
+    def _plain_options(self, f, opts) -> dict | None:
+        """Response options that cannot tell Next.js to go on: no `x-middleware-*` header."""
+        props = self._literal_object(f, opts)
+        if props is None:
+            return None
+        if "headers" in props:
+            headers = self._literal_object(f, props["headers"])
+            if headers is None or any(h.lower().startswith("x-middleware-") for h in headers):
+                return None
+        return props
+
+    def _denial_variable(self, f, e, depth) -> bool:
+        """A returned variable is a denial only when it is declared with one, once, on the way to this
+        return, and nothing else is done with it but setting ordinary headers and cookies."""
+        sym = e.get("sym")
+        rec = f.locals.by_sym.get(sym or "")
+        if rec is None or rec[2] is None or rec[3] or f.locals.definition(e) is None:
+            return False
+        if not _reaches(f.top_fn.body, sym, e):
+            return False
+        allowed = set()
+        for n, _ in self._events(f):
+            if n.get("k") == "return" and isinstance(n.get("e"), dict):
+                allowed.add(id(n["e"]))
+            elif n.get("k") == "call":
+                callee, args = n.get("callee") or {}, n.get("args") or []
+                base, props = chain(callee)
+                if not is_name(base):
+                    continue
+                if len(props) == 2 and props[0] == "cookies" and props[1] in ("set", "delete", "get"):
+                    allowed.add(id(base))
+                elif len(props) == 2 and props[0] == "headers" and props[1] in ("set", "append") and args \
+                        and args[0].get("k") == "str" and not args[0]["v"].lower().startswith("x-middleware-"):
+                    allowed.add(id(base))
+        if any(n.get("k") == "name" and n.get("sym") == sym and id(n) not in allowed for n, _ in self._events(f)):
+            return False
+        return self._denies(f, rec[2], depth + 1)
 
     def _response(self, f, callee) -> bool:
         """Is this `Response` or `NextResponse` or a member of one?"""
@@ -513,35 +803,67 @@ class _Analysis:
 
     # -- names and values ------------------------------------------------------------------------
 
-    def _declared(self, f) -> set:
-        cache = self.model.cache.setdefault("jsguard_declared", {})
+    def _scopes(self, f) -> tuple:
+        """What the function declares, nested functions included: (the symbols of its variables,
+        (parameter names, first line, last line) of each function and `catch`)."""
+        cache = self.model.cache.setdefault("jsguard_scopes", {})
         key = (f.rel, f.top_fn.id)
         if key not in cache:
-            out = _param_names(f.top_fn) | declared_names(f.top_fn.body)
-            for n in f._tree(f.top_fn):
-                g = f.file.function(n.get("ref")) if n.get("k") == "func" else None
-                if g is not None:
-                    out |= _param_names(g) | declared_names(g.body)
-            cache[key] = out
+            syms, params = set(), []
+            top = f.top_fn
+            todo = [top]
+            done = {top.id}
+            while todo:
+                g = todo.pop()
+                params.append((_param_names(g), g.line, g.end_line))
+                for n in nodes(g.body):
+                    k = n.get("k")
+                    if k == "var":
+                        syms.add(n.get("sym"))
+                        syms.update(nm.get("sym") for nm, _, _ in pattern_names(n.get("pattern")))
+                    elif k == "try" and n.get("param"):
+                        params.append(({n["param"]}, n.get("line", 0), top.end_line))
+                    refs = [n.get("ref")] if k == "func" else []
+                    if k == "class":
+                        c = find_class(f.file, n.get("ref"))
+                        refs = c.methods if c else []
+                    for ref in refs:
+                        h = f.file.function(ref)
+                        if h is not None and h.id not in done:
+                            done.add(h.id)
+                            todo.append(h)
+            cache[key] = (syms - {None}, params)
         return cache[key]
 
-    def _module_names(self, f) -> set:
+    def _module_level(self, f) -> tuple:
+        """(names, symbols) declared by the module body, its imports and classes."""
         cache = self.model.cache.setdefault("jsguard_module", {})
         if f.rel not in cache:
-            out = {n.get("local") for imp in f.file.imports for n in imp.names}
-            for g in f.file.functions:
-                out |= declared_names(g.body) | {g.name}
-            cache[f.rel] = out | {c.name for c in f.file.classes}
+            body = f.file.function(f.file.top).body
+            names = declared_names(body) | {n.get("local") for imp in f.file.imports for n in imp.names} \
+                | {c.name for c in f.file.classes}
+            syms = {c.sym for c in f.file.classes}
+            for n in nodes(body):
+                if n.get("k") == "var":
+                    syms.add(n.get("sym"))
+                    syms.update(nm.get("sym") for nm, _, _ in pattern_names(n.get("pattern")))
+            cache[f.rel] = (names, syms - {None})
         return cache[f.rel]
 
     def _kind_of_name(self, f, e) -> str:
-        """local | module | global"""
-        ident = e.get("id")
-        if ident in self._declared(f):
-            return "local"
-        if ident in self._module_names(f) or str(e.get("sym") or "").startswith("npm:"):
-            return "module"
-        return "global"
+        """local | module | global, by the declaration the name refers to. A name that cannot be
+        told apart from a module or imported one is that one."""
+        ident, sym = e.get("id"), str(e.get("sym") or "")
+        names, module_syms = self._module_level(f)
+        if not sym:
+            return "module" if ident in names else "global"
+        if not sym.startswith("npm:") and sym not in module_syms:
+            where, _, line = sym.rpartition("@")
+            if where == f"{f.rel}#{ident}" and line.isdigit():
+                syms, params = self._scopes(f)
+                if sym in syms or any(ident in ps and a <= int(line) <= b for ps, a, b in params):
+                    return "local"
+        return "module"
 
     def _constant(self, f, e) -> bool:
         """A module value that is a literal in the code and is never changed."""
@@ -572,7 +894,21 @@ class _Analysis:
                 return False
         return True
 
+    def _once(self, f, tag: str, e, unknown, compute):
+        """`compute()` once per node in the scope it is read in: a chain of calls would otherwise be
+        judged again at every level."""
+        memo = f.__dict__.setdefault("_guard_memo", {})
+        key = (tag, id(e), f.scope.fn.id, f.scope.req, f.scope.derived)
+        got = memo.get(key)
+        if got is None or got[0] is not e:
+            memo[key] = (e, unknown)  # a cycle finds nothing
+            got = memo[key] = (e, compute())
+        return got[1]
+
     def _kind(self, f, e, seen=()) -> str | None:
+        return self._once(f, "kind", e, None, lambda: self._kind_of(f, e, seen)) if isinstance(e, dict) else None
+
+    def _kind_of(self, f, e, seen) -> str | None:
         """What a method may be called on: "request", "response", "holder", "data", "global:<name>",
         "zod", "next"; None for anything else (a client, a database, an unknown value)."""
         if not isinstance(e, dict) or len(seen) > 30:
@@ -618,7 +954,7 @@ class _Analysis:
                 return "request"
             if ident in f.scope.derived:
                 return "data"
-            if (f.rel, f.top_fn.id, ident) == self.response:
+            if (f.rel, f.top_fn.id, ident) == self.response and e.get("sym") not in self._scopes(f)[0]:
                 return "response"
             got = f.locals.values(e)
             if got is None:
@@ -680,19 +1016,22 @@ class _Analysis:
     # -- harmless calls ---------------------------------------------------------------------------
 
     def harmless(self, f, e, seen=()) -> bool:
+        return self._once(f, "harmless", e, False, lambda: self._harmless(f, e, seen))
+
+    def _harmless(self, f, e, seen) -> bool:
         """Does this `call` or `new` do nothing that needs a session? Its arguments are judged apart."""
         callee = e.get("callee") or {}
         base, _ = chain(callee)
         name = prop_of(callee) if callee.get("k") == "member" else callee.get("id")
         if name in self.sensitive or is_name(base) and base.get("id") in self.sensitive:
             return False
-        found = origins(self.model, f.rel, callee, f.scope.fn)
+        found = self.callees(f, callee)
         if e.get("k") == "new":
             if self._factory(found) or self._response(f, callee):
                 return True
             if is_name(callee) and callee.get("id") in _GLOBAL_NEW and self._kind_of_name(f, callee) == "global":
                 return True
-            return bool(name) and name.endswith("Error")
+            return bool(name) and name.endswith("Error") and self._plain_error(f, callee, found)
         if self.lookup(f, e) or self._factory(found) or self._response(f, callee) or self._sign_in(found):
             return True
         if found and all(o.kind == "npm" and any(_in(t, o.key) for t in (
@@ -713,7 +1052,7 @@ class _Analysis:
         if callee.get("k") != "member":
             return False
         if name in _PARSERS:
-            return not any(a.get("k") == "func" for a in e.get("args") or [])
+            return self._parser(f, callee.get("obj"))
         kind = self._kind(f, callee.get("obj"), seen)
         if kind is None:
             return False
@@ -724,7 +1063,62 @@ class _Analysis:
             return allowed is None or name in allowed
         allowed = {"request": _REQUEST_METHODS, "response": _RESPONSE_METHODS, "holder": _HOLDER_METHODS,
                    "data": _DATA_METHODS}[kind]
+        if kind == "data" and name in _MUTATORS and self._not_its_own(f, callee.get("obj")):
+            return False
         return name in allowed
+
+    def _not_its_own(self, f, obj) -> bool:
+        """A member of some value, or a parameter of an inner function: what was passed in."""
+        if obj.get("k") == "member":
+            return True
+        return is_name(obj) and obj.get("sym") not in self._scopes(f)[0] \
+            and obj.get("id") not in _param_names(f.top_fn) and self._kind_of_name(f, obj) == "local"
+
+    def _parser(self, f, obj) -> bool:
+        """`parse` only checks its input when it is zod's, or `JSON.parse` and `Date.parse`."""
+        if is_name(obj) and obj.get("id") in ("JSON", "Date") and self._kind_of_name(f, obj) == "global":
+            return True
+        found = origins(self.model, f.rel, obj, f.scope.fn)
+        for o in found:
+            while o.base is not None:
+                o = o.base
+            if not o.key.startswith("npm:zod#"):
+                return False
+        return bool(found)
+
+    def _plain_error(self, f, callee, found) -> bool:
+        """An error class whose construction only stores what it is given."""
+        if any(o.kind == "class" for o in found):
+            return self._plain_classes(found, 0)
+        if found and all(o.kind == "npm" for o in found):
+            return True
+        return is_name(callee) and self._kind_of_name(f, callee) == "global"
+
+    def _plain_classes(self, found, depth) -> bool:
+        for o in found:
+            if o.kind == "npm":
+                continue
+            file = self.model.ir.get(o.file) if o.kind == "class" else None
+            cls = next((c for c in file.classes if c.line == o.line), None) if file else None
+            if cls is None or cls.static_block is not False or cls.decorators \
+                    or any(x.get("init") is not None and x["init"].get("k") not in ("str", "num", "bool", "null")
+                           for x in cls.fields) \
+                    or cls.extends is not None and not self._plain_parent(o.file, cls.extends, depth):
+                return False
+            for fid in cls.methods:
+                method = file.function(fid)
+                if method is None or not all(map(_stores, method.body)):
+                    return False
+        return True
+
+    def _plain_parent(self, rel, extends, depth) -> bool:
+        if not is_name(extends) or not extends["id"].endswith("Error"):
+            return False
+        file = self.model.ir[rel]
+        found = origins(self.model, rel, extends, file.function(file.top))
+        if not any(o.kind == "class" for o in found):
+            return True  # `Error` itself or a library's
+        return depth < 3 and self._plain_classes(found, depth + 1)
 
     # -- sinks ------------------------------------------------------------------------------------
 
@@ -745,6 +1139,12 @@ class _Analysis:
         if k in ("call", "new"):
             self._visit_call(f, e, p)
             return True
+        if k == "class":
+            c = find_class(f.file, e.get("ref"))
+            if c is None or c.static_block is not False:
+                self._sink(f, e, "a static block")
+                return True
+            return False
         if k == "tpl" and e.get("tag"):
             self._sink(f, e, "a tagged template")
             return True
@@ -761,6 +1161,7 @@ class _Analysis:
             return True
         if k == "bin" and e.get("op") == "instanceof":
             f.ev(e.get("l"), p)
+            self._library_arg(f, e.get("r"), p)  # the class is only read
             return True
         if k == "bin" and e.get("op") in ("==", "===", "!=", "!=="):
             for side in (e.get("l"), e.get("r")):
@@ -781,33 +1182,57 @@ class _Analysis:
             return
         callee, args = e.get("callee") or {}, e.get("args") or []
         cur = callee
-        while isinstance(cur, dict):  # calls inside the receiver, such as `(await cookies()).get(..)`
-            k = cur.get("k")
-            if k == "member":
+        while cur.get("k") in ("member", "await"):  # the receiver runs like any other expression
+            if cur["k"] == "member":
                 f.ev(cur.get("computed"), p)
-                cur = cur.get("obj")
-            elif k == "await":
-                cur = cur.get("e")
-            else:
-                if k in ("call", "new", "func"):
-                    f.ev(cur, p)
-                break
-        found = origins(self.model, f.rel, callee, f.scope.fn)
+            cur = cur.get("obj" if cur["k"] == "member" else "e") or {}
+        if cur.get("k") != "name":
+            f.ev(cur, p)
+        found = self.callees(f, callee)
         if found and all(o.kind == "func" for o in found):
             # work that the function does behind its own guard is guarded work of this one
-            for _, res in f.helper_runs(e) or []:
-                if res.proofs:
+            for h, res in f.helper_runs(e) or []:
+                if res.proofs and not h.generator:
                     self._proven(f, e, res.proofs[0])
         if self.lookup(f, e) or self._factory(found) or verifiers.spec_of(self.model, f.rel, f.scope.fn, e):
-            # the options of a getter or a verifier are read by the library, not handed out
-            for n in nodes(args):
-                if n.get("k") in ("call", "new", "func"):
-                    f.ev(n, p)
+            for a in args:
+                self._library_arg(f, a, p)
             return
         url = e.get("k") == "new" and is_name(callee, "URL")
-        for a in args:
-            if not (url and _env(a)):
+        for i, a in enumerate(args):
+            if not (url and i == 1 and _env(a)):  # the base address of a link
                 f.ev(a, p)
+        if self._response(f, callee) or callee.get("k") == "member" \
+                and self._kind(f, callee.get("obj")) == "response":
+            self._handed_out(f, {"k": "arr", "items": args}, p)
+
+    def _library_arg(self, f, e, p) -> None:
+        """What a getter or verifier is given: the library reads it and hands nothing to the client, so
+        a value may be named; everything that runs is evaluated like anywhere else."""
+        if not isinstance(e, dict):
+            return
+        k = e.get("k")
+        if k in ("name", "member") and any(o.kind == "func" for o in self.callees(f, e)):
+            f.ev(e, p)  # the library would run it
+            return
+        if k in ("name", "str", "num", "bool", "null", "regex"):
+            return
+        if k == "member":
+            computed = e.get("computed")
+            if computed is not None and computed.get("k") not in ("str", "num"):
+                f.ev(computed, p)
+            self._library_arg(f, e.get("obj"), p)
+        elif k == "obj":
+            for pr in e.get("props") or []:
+                computed = pr.get("computed")
+                if computed is not None and computed.get("k") != "str":
+                    f.ev(computed, p)
+                self._library_arg(f, pr.get("value"), p)
+        elif k in ("arr", "spread"):
+            for x in e.get("items") or [] if k == "arr" else [e.get("e")]:
+                self._library_arg(f, x, p)
+        else:
+            f.ev(e, p)
 
     def write(self, f, target, p, line) -> None:
         """An assignment or `delete`: writing anything but the function's own data is sensitive."""
@@ -825,9 +1250,37 @@ class _Analysis:
                 self._sink(f, {"line": line}, f"a write to {nm.get('id')}")
 
 
+def _key(n) -> str:
+    """What tells a variable apart: its declaration, or its name when there is none."""
+    return n.get("sym") or n.get("id") or ""
+
+
 def _env(e) -> bool:
     base, props = chain(e)
-    return is_name(base, "process") and len(props) == 2 and props[0] == "env"
+    return is_name(base, "process") and len(props) == 2 and props[0] == "env" and props[1] is not None
+
+
+def _stores(stmt) -> bool:
+    """`super(a, 'b')` or `this.x = a`: a constructor that only stores."""
+    plain = ("name", "str", "num", "bool", "null")
+    if stmt.get("k") == "expr":
+        call = stmt.get("e") or {}
+        return call.get("k") == "call" and is_name(call.get("callee"), "super") \
+            and all(a.get("k") in plain for a in call.get("args") or [])
+    return stmt.get("k") == "assign" and is_name(chain(stmt.get("target"))[0], "this") \
+        and (stmt.get("value") or {}).get("k") in plain
+
+
+def _reaches(stmts, sym: str, use) -> bool:
+    """Is `use` in a statement that follows the declaration of `sym` in the same block?"""
+    for i, s in enumerate(stmts or []):
+        if s.get("k") == "var" and s.get("sym") == sym:
+            return any(n is use for n in nodes(stmts[i + 1:]))
+        if any(_reaches(s.get(k), sym, use) for k in ("then", "else", "body", "catch", "finally")):
+            return True
+        if any(_reaches(c.get("body"), sym, use) for c in s.get("cases") or []):
+            return True
+    return False
 
 
 def _public_env(e) -> bool:
@@ -850,31 +1303,30 @@ def _literal(e) -> bool:
 
 # -- entry points -------------------------------------------------------------------------------
 
-def _run(model, file: str, fn: FunctionIR, mode: str, sensitive: frozenset, request):
+def _run(model, file: str, fn: FunctionIR, mode: str, sensitive: frozenset, request: frozenset):
     params = fn.params
-    if request is None:
-        request = frozenset({params[0].name}) if params and params[0].name else frozenset()
-    second = params[1].name if len(params) > 1 else None
+    # the second parameter of a `(req, res)` handler answers the request
+    second = params[1].name if len(params) > 1 and params[0].name in request else None
     hooks = _Analysis(model, mode, sensitive, (file, fn.id, second))
     env = flow.Env(style="context", req=frozenset(request), res=frozenset(), guard=hooks)
     return hooks, flow.run(model, file, fn, sinks=frozenset(), env=env)
 
 
-def only_harmless(model, file: str, fn: FunctionIR) -> bool:
+def only_harmless(model, file: str, fn: FunctionIR, *, request: frozenset[str]) -> bool:
     """No sensitive operation anywhere in `fn`."""
     with proving(model):
         if hidden_writes(model, file):
             return False
         try:
-            hooks, res = _run(model, file, fn, "handler", frozenset(), None)
+            hooks, res = _run(model, file, fn, "handler", frozenset(), request)
         except RecursionError:
             return False
         return not res.unproven and not any(n.get("k") == "jump" for n in flow.tree(model.ir[file], fn))
 
 
 def analyze(model, file: str, fn: FunctionIR, *, mode: Literal["handler", "middleware"] = "handler",
-            sensitive: frozenset[str] = frozenset(), request: frozenset[str] | None = None) -> Guard:
-    """`request`: the parameter names that hold the request; the first parameter by default."""
+            sensitive: frozenset[str] = frozenset(), request: frozenset[str]) -> Guard:
+    """`request`: the parameter names that hold the request (empty when none does)."""
     with proving(model):
         try:
             return _analyze(model, file, fn, mode, sensitive, request)
@@ -901,12 +1353,15 @@ def _analyze(model, file, fn, mode, sensitive, request) -> Guard:
         what = "every way of passing the request on" if mode == "middleware" else "every sensitive operation"
         return Guard("guarded", f"{what} requires {why}", min(res.sink_lines, default=fn.line), files)
     line = min(lines, default=fn.line)
-    hint = seen_getter or res.proofs or res.refused or _auth_like(model, file, fn, request)
+    undecided = _undecided(model, hooks, file, fn, request)
+    hint = seen_getter or res.proofs or res.refused or undecided or _auth_like(model, file, fn, request)
     if not hint:
         if _cookie_test(model, file, fn):
             return Guard("unknown", COOKIE_REASON, line, files)
         return Guard("none", "no session check was found", line, files)
     why = notes + sorted(res.refused)
+    if undecided:
+        why.append(f"{undecided}() decides whether the handler goes on and could not be followed")
     if not seen_getter and _cookie_test(model, file, fn):
         why.insert(0, COOKIE_REASON)
     elif mode == "middleware" and res.unproven and _depends_on_request(f, fn):
@@ -919,7 +1374,7 @@ def _analyze(model, file, fn, mode, sensitive, request) -> Guard:
 def _auth_like(model, file, fn, request) -> bool:
     """A call with an auth-like name, or one that cannot be resolved and receives the request."""
     f = model.ir[file]
-    names = set(request or ()) | ({fn.params[0].name} if fn.params and fn.params[0].name else set())
+    names = set(request) | ({fn.params[0].name} if fn.params and fn.params[0].name else set())
     scopes = [fn] + [g for g in (f.function(n.get("ref")) for n in flow.tree(f, fn) if n.get("k") == "func") if g]
     for g in scopes:
         for c in iter_calls(g):
@@ -935,6 +1390,34 @@ def _auth_like(model, file, fn, request) -> bool:
                     and any(o.kind in ("unknown", "param") for o in origins(model, file, callee, g)):
                 return True
     return False
+
+
+def _undecided(model, hooks, file, fn, request) -> str | None:
+    """A call that cannot be followed and whose result a branch that leaves the handler depends on."""
+    f = model.ir[file]
+    values = {}
+    for n in flow.tree(f, fn):
+        if n.get("k") == "var" and n.get("init") is not None:
+            for name in [n.get("name")] + [nm.get("id") for nm, _, _ in pattern_names(n.get("pattern"))]:
+                values[name] = n["init"]
+    for n in flow.tree(f, fn):
+        if n.get("k") != "if" or not any(x.get("k") in ("return", "throw")
+                                         for x in nodes([n.get("then"), n.get("else")])):
+            continue
+        todo, seen = [n.get("cond")], set()
+        while todo:
+            for x in nodes(todo.pop()):
+                if x.get("k") == "name" and x.get("id") in values and x["id"] not in seen:
+                    seen.add(x["id"])
+                    todo.append(values[x["id"]])
+                callee = x.get("callee") or {}
+                if x.get("k") != "call" or callee.get("k") != "name" or callee.get("id") in request \
+                        or callee.get("id") in _GLOBAL_CALLS:
+                    continue
+                found = hooks.unwrap(origins(model, file, callee, fn))
+                if not found or any(o.kind not in ("func", "npm") for o in found):
+                    return callee.get("id")
+    return None
 
 
 def _tests(f, fn):

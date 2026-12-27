@@ -858,8 +858,11 @@ class _Lower:
             return {"k": "tpl", "line": self.line(n), "parts": self.tpl_parts(a), "tag": self.ex(fn)}
         callee = ({"k": "name", "line": self.line(fn), "id": "import", "sym": None, "type": None}
                   if fn.type == "import" else self.ex(fn))
-        return {"k": "call", "line": self.line(n), "col": self.column(n), "callee": callee, "args": self.args(a),
-                "sym": self.callee_sym(fn), "type": None}
+        out = {"k": "call", "line": self.line(n), "col": self.column(n), "callee": callee, "args": self.args(a),
+               "sym": self.callee_sym(fn), "type": None}
+        if any(c.type in ("optional_chain", "?.") for c in n.children):  # `f?.()`
+            out["optional"] = True
+        return out
 
     def x_new_expression(self, n):
         c = n.child_by_field_name("constructor")

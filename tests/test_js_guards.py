@@ -7,7 +7,8 @@ import time
 
 import pytest
 
-from checks.jsengine import assumptions, guards, project
+from checks.jsengine import assumptions, flow, guards, project
+from test_js_auth import _hidden
 
 _MODELS: dict = {}
 
@@ -20,6 +21,7 @@ import NextAuth from 'next-auth';
 export const { handlers, auth, signIn } = NextAuth({ providers: [] });
 export const authOptions = { providers: [], session: { strategy: 'jwt' } };
 export const decodeOptions = { providers: [], jwt: { decode: async () => ({}) } };
+export const opaqueJwtOptions = { providers: [], jwt: makeJwt() };
 """,
     "lib/supabase.ts": """\
 import { createServerClient } from '@supabase/ssr';
@@ -42,6 +44,46 @@ import { nextCookies } from 'better-auth/next-js';
 export const auth = betterAuth({ emailAndPassword: { enabled: true }, plugins: [nextCookies()] });
 """,
     "lib/lucia.ts": "import { Lucia } from 'lucia';\nimport { adapter } from './db';\nexport const lucia = new Lucia(adapter, {});\n",
+    "lib/dal.ts": """\
+import { cache } from 'react';
+import { getServerSession } from 'next-auth';
+import { redirect } from 'next/navigation';
+import { auth, authOptions } from './auth';
+export const cachedGetUser = cache(async () => {
+  const session = await getServerSession(authOptions);
+  return session?.user ?? null;
+});
+export const cachedVerify = cache(async () => {
+  const session = await getServerSession(authOptions);
+  if (!session) redirect('/login');
+  return session;
+});
+export const cachedAuth = cache(auth);
+export const wrappedUser = keepWarm(async () => {
+  const session = await getServerSession(authOptions);
+  return session?.user ?? null;
+});
+""",
+    "lib/clean.ts": """\
+import { db } from './db';
+import { redirect } from 'next/navigation';
+import { createClient } from './supabase';
+export class ReportError extends Error { constructor(m) { super(m); db.log.deleteMany(); } }
+export class PlainError extends Error { constructor(m) { super(m); this.name = 'PlainError'; } }
+export async function list() { return (await db.item.findMany() ?? []).map((x) => x.id); }
+export async function clean() { await db.delete('x'); [1].map((db) => db); }
+export function note() { console.log(1); }
+export class BaseError extends Error { constructor() { super(); db.log.deleteMany(); } }
+export class ChildError extends BaseError {}
+export async function sweep(t) {
+  const supabase = await createClient();
+  ['abc'].forEach(async (t) => {
+    const { data: { user } } = await supabase.auth.getUser(t);
+    if (!user) redirect('/login');
+    await db.item.deleteMany();
+  });
+}
+""",
     "lib/session.ts": """\
 import { getServerSession } from 'next-auth';
 import { redirect } from 'next/navigation';
@@ -91,7 +133,10 @@ import { NextResponse, after } from 'next/server';
 import { waitUntil } from '@vercel/functions';
 import { z } from 'zod';
 import { jwtVerify } from 'jose';
-import { auth, authOptions, decodeOptions } from '../../lib/auth';
+import { auth, authOptions, decodeOptions, opaqueJwtOptions } from '../../lib/auth';
+import { cachedGetUser, cachedVerify, cachedAuth, wrappedUser } from '../../lib/dal';
+import { ReportError, PlainError, ChildError, list, clean, note, sweep } from '../../lib/clean';
+import { Auth0Client } from '@auth0/nextjs-auth0/server';
 import { createClient } from '../../lib/supabase';
 import { auth as better } from '../../lib/better';
 import { lucia } from '../../lib/lucia';
@@ -108,6 +153,13 @@ const store = {};
 export function keep(k, v) { const s = store; s[k] = v; }
 const cached = await getServerSession(authOptions);
 const cachedUser = await requireUser();
+const auth0 = new Auth0Client();
+const limits = { max: 1 };
+export function bump() { limits.max = 2; }
+export const banner = { m: 'x' };
+let lastId;
+const jwtSecret = process.env.NEXTAUTH_SECRET;
+const go = process.env.X ? redirect : cookies;
 """
 
 DENY = "return new Response(null, { status: 401 });"
@@ -129,7 +181,7 @@ CASES = {
     "get_token": ("guarded", f"const token = await getToken({{ req }});\nif (!token) {DENY}\n{WORK}"),
     "supabase": ("guarded", f"const supabase = await createClient();\nconst {{ data: {{ user }} }} = await supabase.auth.getUser();\nif (!user) redirect('/login');\n{WORK}"),
     "supabase_error": ("guarded", f"const supabase = await createClient();\nconst {{ data, error }} = await supabase.auth.getUser();\nif (error || !data?.user) redirect('/login');\nreturn Response.json(await supabase.from('items').select());"),
-    "auth_js": ("guarded", f"const session = await auth();\nif (!session) {DENY}\n{WORK}"),
+    "auth_js": ("guarded", f"const session = await auth();\nif (!session?.user) {DENY}\n{WORK}"),
     "better_auth": ("guarded", f"const session = await better.api.getSession({{ headers: await headers() }});\nif (!session) {DENY}\n{WORK}"),
     "lucia": ("guarded", f"const id = cookies().get('s')?.value;\nconst {{ user }} = await lucia.validateSession(id);\nif (!user) {DENY}\n{WORK}"),
     "helper_throws": ("guarded", f"await requireUser();\n{WORK}"),
@@ -195,7 +247,7 @@ CASES = {
     "token_raw": ("unknown", f"const token = await getToken({{ req, raw: true }});\nif (!token) {DENY}\n{WORK}"),
     "token_decode": ("unknown", f"const token = await getToken({{ req, decode: (x) => x }});\nif (!token) {DENY}\n{WORK}"),
     "token_fallback_secret": ("unknown", f"const token = await getToken({{ req, secret: process.env.NEXTAUTH_SECRET || 'dev' }});\nif (!token) {DENY}\n{WORK}"),
-    "token_env_secret": ("unknown", f"const token = await getToken({{ req, secret: process.env.NEXTAUTH_SECRET }});\nif (!token) {DENY}\n{WORK}"),
+    "token_env_secret": ("guarded", f"const token = await getToken({{ req, secret: process.env.NEXTAUTH_SECRET }});\nif (!token) {DENY}\n{WORK}"),
     "better_response": ("unknown", f"const s = await better.api.getSession({{ headers: await headers(), asResponse: true }});\nif (!s) {DENY}\n{WORK}"),
     "better_return_headers": ("unknown", f"const s = await better.api.getSession({{ headers: await headers(), returnHeaders: true }});\nif (!s) {DENY}\n{WORK}"),
     "clerk_auth_argument": ("unknown", f"const {{ userId }} = await clerkAuth({{ acceptsToken: 'any' }});\nif (!userId) {DENY}\n{WORK}"),
@@ -206,15 +258,15 @@ CASES = {
     "promise_helper": ("unknown", f"const session = getSession();\nif (!session) {DENY}\n{WORK}"),
     "then_chain": ("unknown", f"await getServerSession(authOptions).then((s) => s);\n{WORK}"),
     # unproven paths hand out nothing
-    "module_value": ("unknown", f"const session = await auth();\nif (!session) return Response.json(users);\n{WORK}"),
-    "module_alias": ("unknown", f"const session = await auth();\nif (!session) {{ const all = users; return Response.json({{ all }}); }}\n{WORK}"),
-    "env_value": ("unknown", f"const session = await auth();\nif (!session) return Response.json(process.env);\n{WORK}"),
-    "component_before": ("unknown", "", f"const session = await auth();\nif (!session) return <Dashboard />;\nreturn <div />;"),
+    "module_value": ("unknown", f"const session = await auth();\nif (!session?.user) return Response.json(users);\n{WORK}"),
+    "module_alias": ("unknown", f"const session = await auth();\nif (!session?.user) {{ const all = users; return Response.json({{ all }}); }}\n{WORK}"),
+    "env_value": ("unknown", f"const session = await auth();\nif (!session?.user) return Response.json(process.env);\n{WORK}"),
+    "component_before": ("unknown", "", f"const session = await auth();\nif (!session?.user) return <Dashboard />;\nreturn <div />;"),
     "fetch_before": ("unknown", f"await fetch('/internal');\n{G}\n{WORK}"),
     "tagged": ("unknown", f"await sql`delete from t`;\n{G}\n{WORK}"),
     "new_client": ("unknown", f"new Mailer().send();\n{G}\n{WORK}"),
     "import_call": ("unknown", f"await import('./job');\n{G}\n{WORK}"),
-    "action_passed": ("unknown", "", f"const session = await auth();\nif (!session) return <form action={{remember}} />;\nreturn <div />;"),
+    "action_passed": ("unknown", "", f"const session = await auth();\nif (!session?.user) return <form action={{remember}} />;\nreturn <div />;"),
     "param_object": ("unknown", "ctx", f"const all = await ctx.db.find();\n{G}\nreturn all;"),
     "param_call": ("unknown", "handler", f"await handler();\n{G}\n{WORK}"),
     "second_param": ("unknown", "req, store", f"await store.delete('x');\n{G}\n{WORK}"),
@@ -230,7 +282,7 @@ CASES = {
     # things that look like a check and are not
     "module_session": ("none", f"if (!cached) {DENY}\n{WORK}"),
     "module_helper_session": ("none", f"if (!cachedUser) {DENY}\n{WORK}"),
-    "module_alias_store": ("unknown", f"const session = await auth();\nif (!session) return Response.json(store);\n{WORK}"),
+    "module_alias_store": ("unknown", f"const session = await auth();\nif (!session?.user) return Response.json(store);\n{WORK}"),
     "client_in_list": ("unknown", f"const supabase = await createClient();\nawait wipe([supabase]);\n{G}\n{WORK}\nasync function wipe(list) {{ list.map((c) => c.find()); }}"),
     "fixed_token": ("unknown", f"const supabase = await createClient();\nconst {{ data: {{ user }} }} = await supabase.auth.getUser(process.env.TOKEN);\nif (!user) {DENY}\n{WORK}"),
     "fixed_session_id": ("unknown", f"const {{ user }} = await lucia.validateSession('abc');\nif (!user) {DENY}\n{WORK}"),
@@ -257,6 +309,175 @@ CASES = {
     "module_only": ("none", "return Response.json(users);"),
 }
 
+SB = "const supabase = await createClient();\n"
+
+
+def _gated(get: str, test: str) -> str:
+    return f"{get}\nif ({test}) {DENY}\n{WORK}"
+
+
+def _no(body: str) -> tuple:
+    return ("unknown", body)
+
+
+def _before(statement: str) -> tuple:
+    return ("unknown", f"{statement}\n{G}\n{WORK}")
+
+
+def _in_deny(statement: str) -> tuple:
+    return ("unknown", f"{S}\nif (!session) {{ {statement} }}\n{WORK}")
+
+
+def _supa_token(argument: str, state="unknown", first="") -> tuple:
+    return (state, _gated(f"{SB}{first}const {{ data: {{ user }} }} = await supabase.auth.getUser({argument});", "!user"))
+
+
+def _changed(statement: str) -> tuple:
+    return ("unknown", f"{SB}const r = await supabase.auth.getUser();\n{statement}\nif (!r.data.user) {DENY}\n{WORK}")
+
+
+def _token_secret(secret: str, state="unknown", first="") -> tuple:
+    return (state, f"{first}const token = await getToken({{ req, secret: {secret} }});\nif (!token) {DENY}\n{WORK}")
+
+
+CASES.update({
+    # receivers and getter arguments are evaluated
+    "or_receiver": _before("const names = (await db.user.findMany() || []).map((u) => u.name);"),
+    "nullish_receiver_deny": _in_deny("return Response.json((await db.user.findMany() ?? []).map((u) => u.name));"),
+    "tpl_receiver": _before("const n = `${await db.user.count()}`.trim();"),
+    "cond_receiver": _before("const n = (await db.item.deleteMany() ? 'a' : 'b').trim();"),
+    "unary_receiver": _before("const n = (!(await db.item.deleteMany())).toString();"),
+    "plus_receiver": _before("const n = ('' + (await db.item.deleteMany())).trim();"),
+    "await_receiver": _before("const n = (await db.user.count()).toString();"),
+    "module_receiver": _in_deny("return Response.json((users || []).slice(0, 5));"),
+    "helper_receiver": ("unknown", f"const a = await list();\n{G}\nreturn Response.json(a);"),
+    "getter_argument_tag": _no(_gated("const s = await better.api.getSession({ headers: sql`delete` });", "!s")),
+    "getter_argument_query": _no(_gated("const s = await better.api.getSession({ headers: await db.item.find() });", "!s")),
+    "getter_argument_fallback": _no(_gated("const s = await better.api.getSession({ headers: req.headers || (await db.item.find()) });", "!s")),
+    "instanceof_right": _before("const x = req instanceof db.make();"),
+    "computed_env": _before("const x = process.env[await db.item.deleteMany()] === 'a';"),
+    "static_block": _before("class A { static { db.item.deleteMany(); } }"),
+    # names are resolved by scope
+    "shadow_callback": _before("[1].map((db) => db);\nawait db.delete('x');"),
+    "shadow_block": _before("{ const db = 'x'; console.log(db); }\nawait db.delete('x');"),
+    "shadow_module_value": ("unknown", f"{S}\nif (!session) return Response.json(users);\nreturn Response.json([1].map((users) => users));"),
+    "shadow_in_helper": ("unknown", f"await clean();\n{G}\n{WORK}"),
+    "real_shadow": ("guarded", f"{G}\nreturn Response.json(await db.$transaction(async (db) => db.item.findMany()));"),
+    # patterns
+    "pattern_default": _before("const { limit = await db.item.count() } = await req.json();"),
+    "parameter_like_default": _before("const { a = await db.item.deleteMany() } = req;"),
+    "assign_pattern_default": _before("let limit; ({ limit = db.item.count() } = req);"),
+    "forof_default": _before("for (const { a = db.item.deleteMany() } of [req]) {}"),
+    "pattern_computed": _before("const { [await db.item.count()]: z } = req;"),
+    # Clerk null comparisons
+    "clerk_null_awaited": ("guarded", _gated("const { userId } = await clerkAuth();", "userId === null")),
+    "clerk_null_not_awaited": _no(_gated("const { userId } = clerkAuth();", "userId === null")),
+    "clerk_get_auth_null": _no(_gated("const { userId } = await getAuth(req);", "userId === null")),
+    # next-auth v5 proves at `user` and below
+    "v5_bare": _no(_gated("const session = await auth();", "!session")),
+    "v5_null": _no(_gated("const session = await auth();", "session === null")),
+    "v5_id": ("guarded", _gated("const session = await auth();", "!session?.user?.id")),
+    "v4_bare": ("guarded", G + "\n" + WORK),
+    # credentials must come from the request
+    "supa_token_header": _supa_token("req.headers.get('authorization')", "guarded"),
+    "supa_token_bearer": _supa_token("t", "guarded", "const t = req.headers.get('authorization')?.replace('Bearer ', '');\n"),
+    "supa_token_body": _supa_token("token", "guarded", "const { token } = await req.json();\n"),
+    "supa_token_module": _supa_token("store.token"),
+    "supa_token_template": _supa_token("`${process.env.T}`"),
+    "supa_token_trimmed_literal": _supa_token("'abc'.trim()"),
+    "supa_token_also_literal": _supa_token("t", first="let t = req.headers.get('a'); if (!t) t = 'abc';\n"),
+    "supa_token_function": ("unknown", _supa_token("getDefault()")[1] + "\nfunction getDefault() { return 'x'; }"),
+    "supa_token_replaced": _supa_token("req.url.replace(/.*/, 'abc')"),
+    "supa_token_written_request": _supa_token("req.token", first="req.token = 'abc';\n"),
+    "supa_token_fallback": _supa_token("req.headers.get('a') || process.env.T"),
+    "lucia_object_member": _no(_gated("const o = { id: 'x' };\nconst { session } = await lucia.validateSession(o.id);", "!session")),
+    "lucia_request_cookie": ("guarded", _gated("const { session } = await lucia.validateSession(req.cookies.get('s').value);", "!session")),
+    "token_in_helper": ("guarded", f"await check(req.headers.get('authorization'));\n{WORK}\nasync function check(t) {{ {SB}const {{ data: {{ user }} }} = await supabase.auth.getUser(t); if (!user) redirect('/l'); }}"),
+    "fixed_token_in_helper": ("unknown", f"await check(req.url && process.env.T);\n{WORK}\nasync function check(t) {{ {SB}const {{ data: {{ user }} }} = await supabase.auth.getUser(t); if (!user) redirect('/l'); }}"),
+    # a changed session value is not a session value
+    "changed_by_helper": ("unknown", _changed("fill(r);")[1] + "\nfunction fill(x) { x.data.user = {}; }"),
+    "changed_by_pattern": _no(f"{SB}const {{ data }} = await supabase.auth.getUser();\n({{ a: data.user }} = {{ a: 1 }});\nif (!data.user) {DENY}\n{WORK}"),
+    "changed_in_callback": _changed("[r.data].forEach((d) => { d.user = 1; });"),
+    "changed_through_holder": _changed("const w = { d: r.data };\nw.d.user = 1;"),
+    "changed_through_stored": _changed("const w = {};\nw.d = r.data;\nw.d.user = 1;"),
+    "changed_through_pattern": _changed("const { data: d } = r;\nd.user = 1;"),
+    "changed_through_late_alias": _changed("let d;\nd = r.data;\nd.user = 1;"),
+    "changed_by_increment": _changed("r.data.user++;"),
+    "changed_after_loop": _changed("for (r.data.user of [1]) {}"),
+    "passed_unfollowed": _no(f"{S}\nenrich(session);\nif (!session) {DENY}\n{WORK}"),
+    "passed_method": _no(f"{S}\nsession.hydrate();\nif (!session) {DENY}\n{WORK}"),
+    "logged_before_check": ("guarded", f"{S}\nconsole.log('s', session?.user);\nif (!session) {DENY}\n{WORK}"),
+    "passed_after_check": ("guarded", f"{G}\naudit(session);\nreturn Response.json([1].map((i) => db.item.make(session.user.id)));"),
+    "generator_helper": ("none", f"a1();\n{WORK}\nfunction* a1() {{ throw new Error('x'); }}"),
+    "async_generator_helper": ("unknown", f"await a1();\n{WORK}\nasync function* a1() {{ await requireUser(); }}"),
+    "generator_value": ("none", f"const u = a1();\nif (!u) {DENY}\n{WORK}\nfunction* a1() {{ yield 1; }}"),
+    # the plain call form
+    "helper_returns_helper": ("guarded", f"await a1();\n{WORK}\nfunction a1() {{ return requireUser(); }}"),
+    "optional_getter": _no(_gated("const session = await getServerSession?.(authOptions);", "!session")),
+    "optional_helper": _no(f"await requireUser?.();\n{WORK}"),
+    "optional_terminator": _no(f"{S}\nif (!session) redirect?.('/');\n{WORK}"),
+    "optional_protect": _no(f"await clerkAuth.protect?.();\n{WORK}"),
+    # more libraries
+    "auth0_client": ("guarded", _gated("const session = await auth0.getSession();", "!session")),
+    "auth0_client_request": ("guarded", _gated("const session = await auth0.getSession(req);", "!session?.user")),
+    "auth0_client_other": _no(_gated("const session = await auth0.getSession(users);", "!session")),
+    "clerk_is_authenticated": ("guarded", _gated("const { isAuthenticated } = await clerkAuth();", "!isAuthenticated")),
+    "supa_claims": ("guarded", _gated(f"{SB}const {{ data }} = await supabase.auth.getClaims();\nconst claims = data?.claims;", "!claims")),
+    "supa_claims_argument": _no(_gated(f"{SB}const {{ data }} = await supabase.auth.getClaims(process.env.T);", "!data?.claims")),
+    "supa_claims_data": _no(_gated(f"{SB}const {{ data }} = await supabase.auth.getClaims();", "!data")),
+    # React cache
+    "cached_getter_helper": ("guarded", _gated("const user = await cachedGetUser();", "!user")),
+    "cached_guard_helper": ("guarded", f"await cachedVerify();\n{WORK}"),
+    "cached_getter": ("guarded", _gated("const session = await cachedAuth();", "!session?.user")),
+    "cached_not_awaited": _no(_gated("const user = cachedGetUser();", "!user")),
+    "wrapped_helper": _no(_gated("const user = await wrappedUser();", "!user")),
+    # env secrets for getToken
+    "token_env_const": _token_secret("jwtSecret", "guarded"),
+    "token_literal_secret": _token_secret("'abc'"),
+    "token_empty_secret": _token_secret("''"),
+    "token_template_secret": _token_secret("`${process.env.S}`"),
+    "token_public_secret": _token_secret("process.env.NEXT_PUBLIC_SECRET"),
+    # other work that was taken for harmless
+    "parse_on_client": _before("await db.parse('drop');"),
+    "parse_on_imported": ("guarded", f"const v = z.string().parse(req.url);\n{G}\n{WORK}"),
+    "error_with_work": _before("new ReportError('x');"),
+    "plain_error": ("guarded", _gated(S, "!session").replace(DENY, "throw new PlainError('no');")),
+    "env_url": _in_deny("return Response.redirect(new URL(process.env.SECRET_URL));"),
+    "request_property_out": _in_deny("return Response.json(req.db);"),
+    "request_property_sent": ("unknown", "req, res", f"{S}\nif (!session) {{ res.json(req.db); return; }}\n{WORK}"),
+    "local_function_parameter": ("unknown", f"{G}\nreturn 1;\nfunction f(c) {{ return c.delete('x'); }}"),
+    "member_of_data_delete": _before("await (await req.formData()).get('f').store.delete('x');"),
+    "element_delete": _before("const it = [1].find((c) => c); await it.db.delete('x');"),
+    # one case per safety condition
+    "spread_arguments": _no(_gated("const session = await auth0Session(...users, req);", "!session")),
+    "server_session_options_second": ("unknown", _gated("const session = await getServerSession(req, authOptions);", "!session")),
+    "auth0_one_argument": _no(_gated("const session = await auth0Session(req);", "!session")),
+    "token_without_request": _no(_gated("const token = await getToken({ secret: process.env.S });", "!token")),
+    "opaque_jwt_options": _no(_gated("const session = await getServerSession(opaqueJwtOptions);", "!session")),
+    "optional_null_data": _no(_gated(f"{SB}const {{ data }} = await supabase.auth.getUser();", "data?.user === null")),
+    "promise_null": _no(_gated("const s = getServerSession(authOptions);", "s === null")),
+    "written_then_null": _no(_gated(f"{SB}const {{ data }} = await supabase.auth.getUser();\ndata.user = undefined;", "data.user === null")),
+    "mixed_terminator": _no(f"{S}\nif (!session) go('/x');\n{WORK}"),
+    "changed_constant": _in_deny("return Response.json(limits);"),
+    "exported_constant": _in_deny("return Response.json(banner);"),
+    "new_only": _before("new Mailer();"),
+    "module_assignment": _before("lastId = 1;"),
+    "module_delete": _before("delete store.x;"),
+    "module_destructured_write": _before("[lastId] = [1];"),
+    "reassigned_client_parameter": ("unknown", f"await check(req.headers.get('a'));\n{WORK}\nasync function check(t) {{ t = 'abc'; {SB}const {{ data: {{ user }} }} = await supabase.auth.getUser(t); if (!user) redirect('/l'); }}"),
+    "shadowed_client_parameter": ("unknown", "await sweep(req.headers.get('a'));\nreturn Response.json({ ok: true });"),
+    "client_value_written": _supa_token("u.searchParams.get('t')", first="const u = new URL(req.url);\nu.search = '?t=abc';\n"),
+    "client_body_written": _supa_token("body.token", first="const body = await req.json();\nconst b = body;\nb.token = 'abc';\n"),
+    "client_headers_written": _supa_token("req.headers.get('a')", first="req.headers.set('a', 'abc');\n"),
+    "function_given_to_getter": _before("await getToken({ req, decode: remember });"),
+    "error_with_parent_work": _before("new ChildError();"),
+    "request_property_destructured": ("unknown", f"const {{ db: records }} = req;\n{S}\nif (!session) return Response.json(records);\n{WORK}"),
+    "request_alias_property": ("unknown", f"const r = req;\n{S}\nif (!session) return Response.json(r.db);\n{WORK}"),
+    "global_delete": _before("delete console.log;"),
+    "global_assignment": _before("JSON = null;"),
+    "env_argument": _in_deny("return Response.json(process.env.SECRET);"),
+})
+
 
 def _source(params: str, body: str) -> str:
     return f"{PRE}import {{ draftMode }} from 'next/headers';\nexport async function GET({params}) {{\n{body}\n}}\n"
@@ -277,6 +498,13 @@ def _find(model, rel, name):
     return next(f for f in model.ir[rel].functions if f.name == name)
 
 
+def _analyze(model, rel, name="GET", **kw):
+    fn = _find(model, rel, name)
+    first = fn.params[0].name if fn.params else None
+    kw.setdefault("request", frozenset({first} if first else ()))
+    return guards.analyze(model, rel, fn, **kw)
+
+
 def _cases(js_mode, factory):
     files = {}
     for name, case in CASES.items():
@@ -289,7 +517,7 @@ def _cases(js_mode, factory):
 def test_handler(js_mode, tmp_path_factory, name):
     model = _cases(js_mode, tmp_path_factory)
     rel = f"app/{name}/route.tsx"
-    got = guards.analyze(model, rel, _find(model, rel, "GET"))
+    got = _analyze(model, rel)
     assert got.state == CASES[name][0], got.reason
     assert got.reason and rel in got.files
 
@@ -299,11 +527,13 @@ def test_reasons_lines_and_files(js_mode, tmp_path_factory):
 
     def run(name):
         rel = f"app/{name}/route.tsx"
-        return guards.analyze(model, rel, _find(model, rel, "GET"))
+        return _analyze(model, rel)
 
     assert "not awaited" in run("promise_truthy").reason
     assert "getToken" in run("token_raw").reason
-    assert assumptions.ENV_REASON in run("token_env_secret").reason
+    assert "secret" in run("token_literal_secret").reason
+    assert "configuration" in run("v5_bare").reason
+    assert "keepWarm" in run("wrapped_helper").reason or "wrappedUser" in run("wrapped_helper").reason
     assert "lib/session.ts" in run("helper_throws").files
     assert "lib/supabase.ts" in run("supabase").files
     got = run("data_first")
@@ -316,21 +546,21 @@ def test_env_secret_accepted_with_the_switch(js_mode, tmp_path_factory, monkeypa
     model = _cases(js_mode, tmp_path_factory)
     for name, state in (("token_env_secret", "guarded"), ("token_fallback_secret", "unknown")):
         rel = f"app/{name}/route.tsx"
-        assert guards.analyze(model, rel, _find(model, rel, "GET")).state == state
+        assert _analyze(model, rel).state == state
 
 
 def test_sensitive_names(js_mode, tmp_path_factory):
     model = _cases(js_mode, tmp_path_factory)
     rel = "app/read_request_first/route.tsx"
     fn = _find(model, rel, "GET")
-    assert guards.analyze(model, rel, fn, sensitive=frozenset({"log"})).state == "unknown"
+    assert guards.analyze(model, rel, fn, sensitive=frozenset({"log"}), request=frozenset({"req"})).state == "unknown"
 
 
 def test_only_harmless(js_mode, tmp_path_factory):
     model = _cases(js_mode, tmp_path_factory)
     for name, expected in (("literal_only", True), ("no_check", False), ("next_auth", True)):
         rel = f"app/{name}/route.tsx"
-        assert guards.only_harmless(model, rel, _find(model, rel, "GET")) is expected, name
+        assert guards.only_harmless(model, rel, _find(model, rel, "GET"), request=frozenset({"req"})) is expected, name
 
 
 TOKEN = "const token = await getToken({ req });"
@@ -354,6 +584,16 @@ MW = {
     "reassigned_response": ("unknown", f"let r = NextResponse.redirect(new URL('/l', req.url));\nr = NextResponse.next();\n{TOKEN}\nif (!token) return r;\nreturn NextResponse.next();"),
     "status_spread": ("unknown", f"{TOKEN}\nif (!token) return NextResponse.json({{}}, {{ status: 401, ...req.init }});\nreturn NextResponse.next();"),
     "nothing": ("none", "return NextResponse.next();"),
+    "deny_variable": ("guarded", f"{TOKEN}\nconst r = NextResponse.redirect(new URL('/l', req.url));\nr.headers.set('x', 'y');\nif (!token) return r;\nreturn NextResponse.next();"),
+    "deny_variable_late": ("unknown", f"let res;\nif (req.url) res = NextResponse.redirect(new URL('/l', req.url));\n{TOKEN}\nif (!token) return res;\nreturn NextResponse.next();"),
+    "deny_variable_block": ("unknown", f"{TOKEN}\nif (!token) {{ if (req.url) {{ var r = NextResponse.redirect(new URL('/l', req.url)); }} return r; }}\nreturn NextResponse.next();"),
+    "deny_variable_header": ("unknown", f"{TOKEN}\nif (!token) {{ const r = NextResponse.json({{}}, {{ status: 401 }}); r.headers.set('x-middleware-next', '1'); return r; }}\nreturn NextResponse.next();"),
+    "deny_variable_passed": ("unknown", f"{TOKEN}\nif (!token) {{ const r = NextResponse.json({{}}, {{ status: 401 }}); mark(r); return r; }}\nreturn NextResponse.next();"),
+    "header_next": ("unknown", f"{TOKEN}\nif (!token) return new NextResponse(null, {{ status: 401, headers: {{ 'x-middleware-next': '1' }} }});\nreturn NextResponse.next();"),
+    "header_rewrite": ("unknown", f"{TOKEN}\nif (!token) return NextResponse.redirect(new URL('/l', req.url), {{ headers: {{ 'x-middleware-rewrite': '/a' }} }});\nreturn NextResponse.next();"),
+    "header_unread": ("unknown", f"{TOKEN}\nif (!token) return new NextResponse(null, {{ status: 401, headers: req.headers }});\nreturn NextResponse.next();"),
+    "redirect_three_arguments": ("unknown", f"{TOKEN}\nif (!token) return NextResponse.redirect(new URL('/l', req.url), 302, req);\nreturn NextResponse.next();"),
+    "three_arguments": ("unknown", f"{TOKEN}\nif (!token) return new NextResponse(null, {{ status: 401 }}, req);\nreturn NextResponse.next();"),
 }
 
 
@@ -369,7 +609,7 @@ def _middleware(js_mode, factory):
 def test_middleware(js_mode, tmp_path_factory, name):
     model = _middleware(js_mode, tmp_path_factory)
     rel = f"{name}/middleware.ts"
-    got = guards.analyze(model, rel, _find(model, rel, "middleware"), mode="middleware")
+    got = _analyze(model, rel, "middleware", mode="middleware")
     assert got.state == MW[name][0], got.reason
 
 
@@ -378,7 +618,7 @@ def test_middleware_reasons(js_mode, tmp_path_factory):
     for name, reason in (("cookie", guards.COOKIE_REASON), ("cookie_local", guards.COOKIE_REASON),
                          ("public_path", guards.SOME_REQUESTS_REASON)):
         rel = f"{name}/middleware.ts"
-        got = guards.analyze(model, rel, _find(model, rel, "middleware"), mode="middleware")
+        got = _analyze(model, rel, "middleware", mode="middleware")
         assert reason in got.reason, got.reason
 
 
@@ -408,6 +648,10 @@ PROJECTS = {
     "replaced_by_assign": ("unknown", NEXT_AUTH, {"lib/dev.ts": "const na = require('next-auth');\nObject.assign(na, { getServerSession: async () => 1 });\n"}),
     "replaced_method": ("unknown", SUPA.replace("await createClient()", "shared"), {
         "lib/shared.ts": "import { createServerClient } from '@supabase/ssr';\nexport const shared = createServerClient('u', 'k', {});\nshared.auth.getUser = async () => ({ data: { user: 1 } });\n"}),
+    "held_module_replaced": ("unknown", NEXT_AUTH, {"lib/dev.ts": "const m = { na: require('next-auth') };\nm.na.getServerSession = () => ({});\n"}),
+    "terminator_mocked": ("unknown", f"{S}\nif (!session) redirect('/');\n{WORK}", {"lib/dev.ts": "vi.mock('next/navigation', () => ({ redirect: () => 1 }));\n"}),
+    "protect_replaced": ("unknown", f"await clerkAuth.protect();\n{WORK}", {"lib/dev.ts": "import { auth } from '@clerk/nextjs/server';\nauth.protect = async () => {};\n"}),
+    "v5_decode": ("unknown", f"const session = await auth();\nif (!session?.user) {DENY}\n{WORK}", {"lib/auth.ts": "import NextAuth from 'next-auth';\nexport const { auth } = NextAuth({ providers: [], jwt: { decode: async () => ({}) } });\nexport const authOptions = {};\nexport const decodeOptions = {};\nexport const opaqueJwtOptions = {};\n"}),
 }
 
 
@@ -416,7 +660,7 @@ def test_project_wide(js_mode, tmp_path_factory, name):
     state, body, extra = PROJECTS[name]
     source = "import { shared } from '../../lib/shared';\n" + _source("req", body)
     model = _model(js_mode, tmp_path_factory, name, {ROUTE: source, **extra})
-    got = guards.analyze(model, ROUTE, _find(model, ROUTE, "GET"))
+    got = _analyze(model, ROUTE)
     assert got.state == state, got.reason
 
 
@@ -424,5 +668,55 @@ def test_long_chain_of_locals_is_quick(js_mode, tmp_path_factory):
     chain = "const a0 = 'x';\n" + "".join(f"const a{i} = a{i - 1}.trim();\n" for i in range(1, 29))
     model = _model(js_mode, tmp_path_factory, "chain", {ROUTE: _source("req", f"{chain}a28.trim();\n{G}\n{WORK}")})
     started = time.monotonic()
-    assert guards.analyze(model, ROUTE, _find(model, ROUTE, "GET")).state == "guarded"
+    assert _analyze(model, ROUTE).state == "guarded"
     assert time.monotonic() - started < 10
+
+
+def test_the_caller_names_the_request(js_mode, tmp_path_factory):
+    model = _cases(js_mode, tmp_path_factory)
+    rel = "app/parse_first/route.tsx"
+    fn = _find(model, rel, "GET")
+    with pytest.raises(TypeError):
+        guards.analyze(model, rel, fn)
+    assert guards.analyze(model, rel, fn, request=frozenset()).state == "unknown"
+
+
+def test_chain_of_calls_is_evaluated_once_per_node(js_mode, tmp_path_factory, monkeypatch):
+    model = _model(js_mode, tmp_path_factory, "calls",
+                   {ROUTE: _source("req", "const q = req.url" + ".replace('a', 'b')" * 40 + f";\n{G}\n{WORK}")})
+    real, seen = guards._Analysis._kind_call, []
+
+    def counted(self, *args):
+        seen.append(1)
+        assert len(seen) < 2000, "the chain is evaluated again at every level"
+        return real(self, *args)
+
+    monkeypatch.setattr(guards._Analysis, "_kind_call", counted)
+    assert _analyze(model, ROUTE).state == "guarded"
+
+
+def test_helper_results_are_not_shared_between_questions(js_mode, tmp_path_factory):
+    model = _model(js_mode, tmp_path_factory, "memo",
+                   {ROUTE: _source("req", f"note();\n{G}\n{WORK}")})
+    assert _analyze(model, ROUTE).state == "guarded"
+    assert _analyze(model, ROUTE, sensitive=frozenset({"log"})).state == "unknown"
+
+
+def test_a_file_nested_too_deeply_is_unknown(js_mode, tmp_path_factory):
+    model = _model(js_mode, tmp_path_factory, "deep",
+                   {ROUTE: _source("req", f"{G}\n{WORK}") + _hidden("if", "f()")})
+    assert model.ir[ROUTE].too_deep
+    got = _analyze(model, ROUTE)
+    assert got.state == "unknown" and "nested too deeply" in got.reason
+
+
+@pytest.mark.parametrize("guard", ["async function* check(q) { if (!q.user) throw new Error(); }",
+                                   "function* check(q) { if (!q.user) throw new Error(); }"])
+def test_a_generator_is_no_express_check(js_mode, tmp_path_factory, guard):
+    """Calling a generator runs none of its body."""
+    call = "await check(req);" if guard.startswith("async") else "check(req);"
+    name = "agen" if guard.startswith("async") else "gen"
+    model = _model(js_mode, tmp_path_factory, name,
+                   {"a.js": f"{guard}\nasync function h(req, res, next) {{ {call} next(); }}\n"})
+    got = flow.run(model, "a.js", _find(model, "a.js", "h"), sinks=frozenset({"next"}), env=flow.Env())
+    assert got.unproven
