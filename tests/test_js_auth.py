@@ -2200,6 +2200,8 @@ _TBL_EXPRESS = {
     "oidc_options": "auth({ authRequired: true, secret: 'x', baseURL: 'http://a', clientID: 'c', issuerBaseURL: 'https://i' })",
     "basic_users": "basicAuth({ users: { admin: 'pw' }, challenge: true, realm: 'r' })",
     "passport_options": "passport.authenticate('jwt', { session: false, failureRedirect: '/login' })",
+    # express-jwt throws when it is built without a secret, so a set variable needs no switch
+    "jwt_env": "expressjwt({ secret: process.env.JWT_SECRET, algorithms: ['HS256'] })",
 }
 _TBL_EXPRESS_UNKNOWN = {
     "jwt_secret_function": "expressjwt({ secret: (req, token) => req.query.k, algorithms: ['HS256'] })",
@@ -2220,7 +2222,6 @@ _TBL_EXPRESS_UNKNOWN = {
     "auth_express_never_rejects": "ExpressAuth({ providers: [] })",
 }
 _TBL_ENV = {  # protected only with the env switch on
-    "jwt_env": "expressjwt({ secret: process.env.JWT_SECRET, algorithms: ['HS256'] })",
     "jwt_env_fallback": "expressjwt({ secret: process.env.JWT_SECRET || 'dev', algorithms: ['HS256'] })",
     "oidc_env": "auth({ secret: process.env.SECRET })",
     "basic_env": "basicAuth({ users: { admin: process.env.ADMIN_PASSWORD } })",
@@ -2279,6 +2280,33 @@ def test_table_secrets_from_the_environment_need_the_env_switch(tmp_path, js_mod
     routes, events = routes_express.discover(model)
     state = auth.resolve(model, routes[0], events)
     assert state.state == "unknown" and any("process.env secret" in r for r in state.reasons), state.reasons
+
+
+_EJWT_ENV = {
+    # (lines before, express-jwt secret, protected with the env switch off)
+    "plain": ("", "process.env.JWT_SECRET", True),
+    "const": ("const s = process.env.JWT_SECRET;\n", "s", True),
+    "bracket": ("", "process.env['JWT_SECRET']", True),
+    "fallback": ("", "process.env.JWT_SECRET || 'dev'", False),
+    "nullish": ("", "process.env.JWT_SECRET ?? ''", False),
+    "template": ("", "`${process.env.JWT_SECRET}`", False),
+    "concatenated": ("", "process.env.JWT_SECRET + ''", False),
+    "coerced": ("", "String(process.env.JWT_SECRET)", False),
+    "const_of_fallback": ("const s = process.env.JWT_SECRET || 'dev';\n", "s", False),
+    "reassigned": ("let s = process.env.JWT_SECRET;\nif (process.env.X) s = 'a';\n", "s", False),
+    "in_an_array": ("", "[process.env.JWT_SECRET]", False),
+    "member_of_config": ("const c = { s: process.env.JWT_SECRET };\n", "c.s", False),
+    "local_process": ("const process = require('./fake');\n", "process.env.JWT_SECRET", False),
+    "whole_environment": ("", "process.env", False),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_EJWT_ENV))
+def test_express_jwt_takes_a_plain_environment_secret(tmp_path, js_mode, name):
+    pre, secret, want = _EJWT_ENV[name]
+    src = _EXP + _EJWT + _H + pre + f"app.use(expressjwt({{ secret: {secret}, algorithms: ['HS256'] }}));\napp.get('/a', h);\n"
+    auths, _, _ = _run(tmp_path, {"app.js": src, "fake.js": "module.exports = { env: {} };\n"})
+    assert (auths["/a"]["state"] == "protected") == want, auths["/a"]["reasons"]
 
 
 def test_a_library_key_resolver_is_refused_with_the_env_switch_on(tmp_path, js_mode, monkeypatch):
