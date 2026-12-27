@@ -15,7 +15,8 @@ _GAPS_NOTE = (
     "outside that function are live without it; (2) the login check is added on a path that comes from a "
     "package under a name the scanner does not know (`app.use(require('my-settings').prefix, auth)`), so "
     "it covers only that path; (3) a function assigns another router to its own parameter before it adds "
-    "the login check, so the router it was called with has none. "
+    "the login check, so the router it was called with has none; (4) a test file replaces the login check "
+    "and is loaded through a renamed `module.require` or `import.meta`. "
     "Other cases: languages/javascript/README.md, "
     "\"Known gaps with both switches off\".")
 

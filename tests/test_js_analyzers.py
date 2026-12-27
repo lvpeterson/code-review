@@ -88,6 +88,7 @@ def test_scan_note_names_the_known_gaps_when_a_route_is_protected(tmp_path, js_m
         assert "async setup function" in notes[0] and "languages/javascript/README.md" in notes[0]
         assert "require('my-settings').prefix" in notes[0]
         assert "assigns another router to its own parameter" in notes[0]
+        assert "renamed `module.require` or `import.meta`" in notes[0]
         assert "Known gaps with both switches off" in (
             Path(__file__).parent.parent / "languages/javascript/README.md").read_text(encoding="utf-8")
 

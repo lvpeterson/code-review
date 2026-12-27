@@ -71,6 +71,11 @@ detected but have no analyzer yet.
   `import()` or `.require(...)`, a `._load(...)` call, `import.meta.glob`, `require-dir`,
   `require-all`, `require-directory` or `require-glob`, or `require` used as anything but a direct
   call (comparing `require.main` or reading its `filename` is fine).
+- **Routers that are not followed:** routes are not listed, and no scan note says so, on a router
+  kept by a class constructor (`this.router = express.Router()`), taken from an array
+  (`const [a, b] = [express.Router(), express.Router()]`), stored under a computed name
+  (`routers[name] = express.Router()`) or used in the same chain that creates it
+  (`express.Router().use(mw).get(...)`).
 - **Auth resolution** is three-state per route: `protected`, `unprotected` or
   `unknown`. Middleware is classified from a table of well-known auth packages, a table
   of known non-auth packages, and the middleware's own body (does any path deny the
@@ -142,6 +147,8 @@ A route may still be reported `protected` when it is not in these cases:
   outside that function, so the route is live first;
 - a source file the engine left out replaces a passport strategy, and is loaded through a tsconfig
   path alias, a package `#import`, `createRequire`, `module.require` or a renamed `require`;
+- a test-named file the engine left out replaces a login check, and is loaded through a renamed
+  `module.require` or `import.meta` (`const q = module.require.bind(module)`);
 - a strategy is registered by a `passport.use(...)` call made in a class field or chained onto
   another one, or the `authenticate` method of a strategy class is replaced;
 - the project replaces a library function a check relies on, such as `jwt.verify = ...`;
