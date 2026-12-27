@@ -21,6 +21,7 @@ from checks.dnl.helper import PreflightError
 from checks.jsengine.helper import JsPreflightError
 from core.allowlist import apply_allowlist
 from core.html_report import write_html
+from core.links import refusal, target_links
 from core.owasp_web import tag_results
 from core.report import meets_or_exceeds, print_console, worst_severity, write_json
 from core.sarif_report import write_sarif
@@ -67,6 +68,12 @@ def main() -> int:
         "(REVIEW); without this flag a missing helper exits 2 with install steps",
     )
     args = parser.parse_args()
+
+    # Before exists(): that alone would open what a link points at.
+    links = target_links(args.target)
+    if links:
+        print(refusal(links), file=sys.stderr)
+        return 2
 
     if not args.target.exists():
         print(f"error: target path does not exist: {args.target}", file=sys.stderr)

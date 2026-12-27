@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 4
+# MiddlewareRef.reason of a fail_open verdict where one specific error is denied and any other goes on. The Go helper
+# (tools/go-ir) writes the same text.
+ONE_ERROR_REASON = "only one kind of error is denied"
 SCHEMA_PATH = Path(__file__).parent / "data" / "facts.schema.json"
 
 

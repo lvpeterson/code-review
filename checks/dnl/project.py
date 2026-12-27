@@ -17,6 +17,7 @@ from typing import Iterator
 from checks.dnl import frontend_ts, helper
 from checks.dnl.files import is_legacy_project, iter_dnl_files, read_source, resolve_ci
 from checks.dnl.ir import FileIR, TypeIR, load_file_ir
+from core.fsutil import names_other_root
 
 LOOSE = "(loose)"
 _LANG_EXT = {"cs": ".cs", "vb": ".vb"}
@@ -455,6 +456,8 @@ class _Facts:
     unresolved: list[str] = field(default_factory=list)
     # File whose only TargetFramework values are conditional (no unconditional value anywhere).
     cond_only: str | None = None
+    # Notes on imports that were not read.
+    refused: list[str] = field(default_factory=list)
 
 
 _ABOVE = re.compile(r"GetPathOfFileAbove|GetDirectoryNameOfFileAbove", re.I)
@@ -467,12 +470,23 @@ def _nearest_above(start: Path, root: Path, name: str) -> Path | None:
     return chain[-1] if chain else None
 
 
-def _props_layers(start: Path, root: Path) -> list:
+def _import_target(f: Path, ref: str, rroot: Path) -> Path | None:
+    """The file an `<Import Project="ref">` in f names, or None when it is outside the scan root. The text is
+    judged first, so a path that could name another host never reaches a filesystem call."""
+    ref = ref.replace("\\", "/")
+    if names_other_root(ref) or not Path(os.path.normpath(f.parent / ref)).is_relative_to(rroot):
+        return None
+    target = (f.parent / ref).resolve()
+    return target if target.is_relative_to(rroot) else None
+
+
+def _props_layers(start: Path, root: Path, refused: list[str]) -> list:
     """(file name, parsed XML) layers of Directory.Build.props / Directory.Packages.props for a project in
     `start`, farthest first. As MSBuild does, only the NEAREST file of each name applies, unless it imports
     its parent (`GetPathOfFileAbove(..)`, `GetDirectoryNameOfFileAbove(..)` or an explicit
     `<Import Project="../Directory.Build.props">`), in which case the parent applies first. Other literal
-    imports (`<Import Project="common.props">`) are followed and apply before their importer."""
+    imports (`<Import Project="common.props">`) are followed and apply before their importer; one that
+    points outside the scan root is not read and is described in `refused`."""
     layers: list = []
     seen: set[Path] = set()
     rroot = root.resolve()
@@ -494,9 +508,13 @@ def _props_layers(start: Path, root: Path) -> list:
                 m = _ABOVE_NAME.search(ref)
                 if f.parent != rroot and f.parent.parent.is_relative_to(rroot):
                     parent = _nearest_above(f.parent.parent, rroot, m.group(1).strip() if m else f.name)
-            elif "$(" not in ref and "*" not in ref:
-                target = (f.parent / ref.replace("\\", "/")).resolve()
-                if target.is_file():
+            elif names_other_root(ref) or ("$(" not in ref and "*" not in ref):
+                target = _import_target(f, ref, rroot)
+                if target is None:
+                    where = f.relative_to(rroot).as_posix() if f.is_relative_to(rroot) else f.name
+                    refused.append(f"{where}: import of {ref} was not read (outside the scanned folder); "
+                                   "settings it holds may be missing")
+                elif target.is_file():
                     parent = target
             if parent is not None:
                 load(parent, depth + 1, rank)
@@ -532,7 +550,8 @@ def _sdk_facts(path: Path, tree, root: Path) -> _Facts:
     # Per file with a TargetFramework(s): (name, [(values, conditional)] in order), farthest first.
     tfm_files: list[tuple[str, list[tuple[list[str], bool]]]] = []
     unresolved: list[str] = []
-    for src_name, src in [*_props_layers(path.parent, root), (path.name, tree)]:
+    refused: list[str] = []
+    for src_name, src in [*_props_layers(path.parent, root, refused), (path.name, tree)]:
         if src is None:
             continue
         file_tfms: list[tuple[str, bool]] = []
@@ -611,6 +630,7 @@ def _sdk_facts(path: Path, tree, root: Path) -> _Facts:
     facts.tfms = tfms
     facts.effective = effective
     facts.unresolved = unresolved
+    facts.refused = refused
     for pid, ver, override in refs:
         facts.packages[pid.lower()] = override or ver or central.get(pid.lower(), "")
     if props.get("ImplicitUsings", "").lower() in ("enable", "true"):
@@ -734,6 +754,7 @@ def _load_project(path: Path, notes: list[str], root: Path | None = None) -> Pro
         facts = _sdk_facts(path, tree, root or path.parent)
         proj.sdk, proj.target_frameworks, proj.packages = facts.sdk, facts.tfms, facts.packages
         proj.framework_refs = facts.framework_refs
+        notes.extend(n for n in dict.fromkeys(facts.refused) if n not in notes)
         for u in facts.unresolved:
             notes.append(f"{path.name}: TargetFramework value could not be resolved ({u}); "
                          "end-of-support checks may miss it")

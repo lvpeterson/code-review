@@ -60,9 +60,18 @@ Express and Hono targets need Node 18+ on PATH and the helper in `tools/ts-ir`
 `--allow-degraded` analyses with tree-sitter instead and marks every JS finding
 REVIEW. Details: `languages/javascript/README.md`.
 
+A symlink or junction in the target that leads to a network host (`\\host\share`, a mapped drive) stops the
+scan with exit 2 before any file is read, since opening one can send your Windows login to that host. The message
+names the link; remove it and scan again. On Windows a link that starts with a single backslash is refused too, as it
+cannot be told from a device name. Links to local folders are followed as before. git is never run in the
+target: tracked files are read from `.git/index`.
+
 `--sca` runs osv-scanner over the target's lockfiles/manifests and adds an
 SCA-001 finding per vulnerable package. It queries api.osv.dev with package
 names/versions; `--sca-offline` downloads the databases and matches locally.
+It treats the target as untrusted: `osv-scanner.toml` and `.gitignore` files in it are not applied, call analysis is
+off, and indirect dependencies of `pom.xml` / `requirements.txt` are not looked up. An osv-scanner too old for these
+options is not used, and the report says nothing was checked.
 
 `--allow-path` (repeatable, glob-style) suppresses AUTH-001 on routes you've
 already confirmed are intentionally public -- health checks, login itself,

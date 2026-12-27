@@ -181,7 +181,8 @@ func (a *fa) returnedRequest(call *ssa.Call, i int, t types.Type, targets []*ssa
 	a.built[o] = pkg
 }
 
-// writesURL reports whether the function stores to a url.URL or to a field of one through a pointer.
+// writesURL reports whether the function stores to a url.URL or to a field of one through a pointer, or gives a
+// *url.URL to a function that may (all but those of net/url itself, whose methods read it).
 func (a *fa) writesURL() bool {
 	if a.urlSet != nil {
 		return *a.urlSet
@@ -189,9 +190,17 @@ func (a *fa) writesURL() bool {
 	found := false
 	for _, b := range a.fn.Blocks {
 		for _, in := range b.Instrs {
-			if st, ok := in.(*ssa.Store); ok {
-				fld, isField := st.Addr.(*ssa.FieldAddr)
-				found = found || isURLPointer(st.Addr.Type()) || (isField && isURLPointer(fld.X.Type()))
+			switch x := in.(type) {
+			case *ssa.Store:
+				fld, isField := x.Addr.(*ssa.FieldAddr)
+				found = found || isURLPointer(x.Addr.Type()) || (isField && isURLPointer(fld.X.Type()))
+			case ssa.CallInstruction:
+				if sc := x.Common().StaticCallee(); sc != nil && a.w.identify(sc).pkg == "net/url" {
+					continue
+				}
+				for _, arg := range x.Common().Args {
+					found = found || isURLPointer(arg.Type())
+				}
 			}
 		}
 	}
