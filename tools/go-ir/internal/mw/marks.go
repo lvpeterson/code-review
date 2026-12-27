@@ -546,7 +546,8 @@ var (
 	roleRE = regexp.MustCompile(`(?i)role|permission|scope`)
 	softRE = regexp.MustCompile(`(?i)role|permission|scope|allowed|authoriz|\.\w*verified$`)
 	// a call of such a name may check the login
-	loginRE = regexp.MustCompile(`(?i)session|token|user|account|member|principal|identity|login|auth|apikey|whoami`)
+	loginRE         = regexp.MustCompile(`(?i)session|token|user|account|member|principal|identity|login|auth|apikey|whoami`)
+	authorizationRE = regexp.MustCompile(`(?i)authorization`)
 	// reads one value straight from the request
 	requestReadRE = regexp.MustCompile(`(?:Header|Query\(\)|Form)\.(?:Get|Values)$|\.(?:GetHeader|Query|DefaultQuery|FormValue|PostForm|DefaultPostForm|PostFormValue|Cookie|Param)$`)
 	// a call of which no error says that the credential is good, and names that say otherwise
@@ -696,6 +697,9 @@ func (a *analyzer) reqValue(e ast.Expr) (straight, user bool) {
 				straight, user = a.reqValue(v.rhs[v.i])
 			} else if call, isCall := v.rhs[0].(*ast.CallExpr); isCall && lastName(call.Fun) == "BasicAuth" {
 				straight, user = v.i < 2, v.i == 0
+			} else if isCall && strings.HasPrefix(a.fd.text(call.Fun), "strings.") {
+				s, _ := a.reqValue(call)
+				straight = s && v.i < v.n-1
 			} else if isCall {
 				straight = v.i == 0 && requestReadRE.MatchString(a.fd.text(call.Fun))
 			}
@@ -767,16 +771,19 @@ func (a *analyzer) settles(e ast.Expr, value bool) bool {
 		return true
 	}
 	if _, ok := e.(*ast.Ident); ok {
-		return value && a.found(e, value)
+		return value && a.foundAnother(e, value)
 	}
 	if _, bin := e.(*ast.BinaryExpr); bin {
 		for _, m := range nilCmps(a.fd.text(e)) {
 			if !a.nilLeaf(m.name)(e, value) || !a.isErrVar(m.name, e.Pos(), a.readsRequest([]ast.Expr{e})) {
 				continue
 			}
-			callee := a.calleeOf(m.name, e.Pos())
+			callee := authorizationRE.ReplaceAllString(a.calleeOf(m.name, e.Pos()), "")
+			if v, ok := a.lastSet(m.name, e.Pos()); ok && oneCall(v.rhs) && a.onlyUserName(v.rhs[0].(*ast.CallExpr).Args) {
+				continue
+			}
 			if a.verifies(m.name, e.Pos()) || accountRE.MatchString(callee) ||
-				(loginRE.MatchString(callee) && !a.onlyRead(m.name, e.Pos()) && !a.decodes(m.name, e.Pos())) {
+				(loginRE.MatchString(callee) && !readRE.MatchString(callee) && !a.onlyRead(m.name, e.Pos()) && !a.decodes(m.name, e.Pos())) {
 				return true
 			}
 		}

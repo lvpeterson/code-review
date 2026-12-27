@@ -1512,6 +1512,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 func = values[0].child_by_field_name("function")
                 if _bare(func) == "BasicAuth":
                     out = i < 2, i == 0
+                elif _t(func).startswith("strings."):
+                    out = i < count - 1 and req_value(values[0])[0], False
                 else:
                     out = i == 0 and bool(_REQUEST_READ_RE.search(_t(func))), False
         req_memo[n.start_byte] = out
@@ -1549,16 +1551,18 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         if held(n, value):
             return True
         if n.type == "identifier":
-            return value and found(n, value)
+            return value and found_another(n, value)
         if n.type != "binary_expression":
             return False
         at = n.start_byte
         for x, _, _ in _nil_cmps(_t(n)):
             if not (nil_leaf(x)(n, value) and is_err_var(x, at, reads_request(n))):
                 continue
-            callee = callee_of(x, at)
+            callee = re.sub(r"(?i)authorization", "", callee_of(x, at))
+            if only_user_name(one_call_args(x, at)):
+                continue
             if verifies(x, at) or _ACCOUNT_RE.search(callee) or (
-                    _LOGIN_RE.search(callee) and not only_read(x, at) and not decodes(x, at)):
+                    not _READ_RE.search(callee) and _LOGIN_RE.search(callee) and not only_read(x, at) and not decodes(x, at)):
                 return True
         return False
 

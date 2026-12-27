@@ -642,7 +642,8 @@ vocabulary later rules reuse.
   other error of that call goes on to next: **low** `REVIEW` with its own text, and the middleware no longer makes its routes protected. It is no
   finding when the path shows that the error is nil, that a value which came with it is good (`user != nil`, `ok`; for a token parse only
   `tok.Valid`), or that the login was checked: a check as above, or a call without an error whose name finds an account or has a login word (session, token,
-  user, auth). Any other name settles nothing (`parseUUID`, `checkRate`, `svc.Allow`). `http.ErrNoCookie` is the only error of `r.Cookie`, so it does not count. Any other finding of
+  user, auth). Any other name settles nothing (`parseUUID`, `checkRate`, `svc.Allow`),
+  nor does a reader of the header (`parseAuthorizationHeader`) or a lookup by the Basic auth user name alone. `http.ErrNoCookie` is the only error of `r.Cookie`, so it does not count. Any other finding of
   GO-ERR-004 on the same middleware comes first.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
@@ -653,7 +654,8 @@ vocabulary later rules reuse.
     (`err.Error() == "..."`) or a function (`IsNotFound(err)`), or together with something else (`errors.Is(err, X) && strict`), or
     `http.ErrNoCookie` alone on another call than `r.Cookie`; a failed test named allowed or
     authorize that only logs after the user was found, when the password was read in another way than by the request methods
-    (`chi.URLParam`) or decoded first; an `errors.Is` whose first argument is not a plain variable (`st.err`), or whose
+    called directly (`chi.URLParam`, `extractToken(raw)`, `q := r.URL.Query(); q.Get("token")`), decoded first or handed over in a struct; only one
+    specific error denied after a call that has a login word in its name but checks only a form (`validateUUID`, `trimToken`); an `errors.Is` whose first argument is not a plain variable (`st.err`), or whose
     result is kept in a variable first; a second lookup error that only logs under `errors.Is` after a check that denied; an error replaced
     under `errors.Is` by another call made with the credential (`err = logExpired(raw)`, which looks like a refresh), or a
     value replaced there by a stand-in (`user = guest()`) that is tested for nil later; an `errors.Is` that is only in a `defer` or `go` closure; a switch on a value made from the error (`switch err != nil { case true: }`,

@@ -394,6 +394,10 @@ func checkRate(s string) (string, error)       { return s, nil }
 func checkFormat(s string) (string, error)     { return s, nil }
 func tenantFor(s string) (string, error)       { return s, nil }
 func getSession(s string) (string, error)      { return s, nil }
+func comparePw(h, p string) (string, error)    { return h, nil }
+func parseAuthorizationHeader(s string) (string, error) { return s, nil }
+func extractAuthorization(s string) (string, error) { return s, nil }
+func authorizeUser(s string) (string, error)   { return s, nil }
 func decodeToken(s string) (string, error)     { return s, nil }
 
 type service struct{}
@@ -565,6 +569,20 @@ GIN_ONE.update({
     "oneNilEq": _look(_if("err == Nil", DENY)),
     "oneNilTag": _look(_sw("err", ("case Nil", DENY))),
     "oneNilNot": _look(_if("err != Nil", NEXTRET) + "\n\t" + DENY + "\n\tlog.Println(u)", ""),
+    # strings.Cut and CutPrefix give parts of the credential
+    "cutPrefixAuth": _after('t, cok := strings.CutPrefix(raw, "Bearer ")\n\t' + _deny("!cok") + "\n\t" + _find("t") + "log.Println(usr)\n\t", "!isAuthorized(t)"),
+    "cutAuth": _after('_, t, cok := strings.Cut(raw, " ")\n\t' + _deny("!cok") + "\n\t" + _find("t") + "log.Println(usr)\n\t", "!isAuthorized(t)"),
+    "okCutRole": ("", 't, cok := strings.CutPrefix(raw, "Bearer ")\n\t' + _deny("!cok") + "\n\t" + _find("t") + _if('!isAuthorized(usr, "admin")', "log.Println(raw)") + UNUSED, DENIES),
+    # finding the user by the Basic auth name does not settle the one error of the password check
+    "onePassFind": _look_at(BASICOK + _find("n") + "u, err := comparePw(usr, p)\n\t" + _if(GONE, DENY), LOW),
+    "onePassFindEq": _look_at(BASICOK + _find("n") + "u, err := comparePw(usr, p)\n\t" + _if("err == ErrGone", DENY), LOW),
+    "onePassFindSw": _look_at(BASICOK + _find("n") + "u, err := comparePw(usr, p)\n\t" + _sw("", ("case " + GONE, DENY)), LOW),
+    "onePassMap": _look_at(BASICOK + _sess("n") + "u, err := comparePw(usr, p)\n\t" + _if(GONE, DENY), LOW),
+    "okPassFind": _look_at(BASICOK + _find("n") + "u, err := comparePw(usr, p)\n\t" + _if(GONE, DENY) + "\n\t" + DENYIF, DENIES),
+    # reading the Authorization header is no login check, whatever the reader is called
+    "oneAfterHeader": _before("parseAuthorizationHeader(raw)"),
+    "oneAfterExtract": _before("extractAuthorization(raw)"),
+    "okOneThenAuthorize": _ok(_if(NF, DENY) + "\n\t_, err2 := authorizeUser(raw)\n\t" + _deny("err2 != nil")),
     "okNilThenErr": _ok(_if("err == Nil", DENY) + "\n\t" + DENYIF),
 })
 GIN_ALL = {**GIN, **GIN_COPY, **GIN_IS, **GIN_MORE, **GIN_ONE}
