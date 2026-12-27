@@ -20,6 +20,7 @@ import ast
 import copy
 from typing import Optional
 
+from checks.py import restful
 from checks.py import taint_tables as T
 from checks.py import templates as TPL
 from checks.py.callgraph import call_name
@@ -236,6 +237,7 @@ def _rel(project: PyProject, module: str) -> str:
 
 
 _RET_SPEC = T.SinkSpec(T.XSS_RESPONSE_RULE, "html", ("*",))
+_RET_REVIEW_SPEC = T.SinkSpec(T.XSS_RESPONSE_RULE, "html", ("*",), review_only=True)
 
 
 def _fallback_hits(project: PyProject, fn: Symbol) -> list:
@@ -264,9 +266,21 @@ def _analyze(project: PyProject, fn: Symbol, seeds: dict, self_taint: Optional[d
         return FunctionResult(hits=_fallback_hits(project, fn))
 
 
-def _ret_hits(fn: Symbol, res: FunctionResult) -> list:
-    """A built string returned from a Flask view is rendered as HTML (PY-XSS-003)."""
-    return [SinkHit(_RET_SPEC, expr, fn.module, fn.qualname, labels, False) for expr, labels in res.ret_strs]
+def _ret_hits(project: PyProject, route: Route, fn: Symbol, res: FunctionResult) -> list:
+    """A built string returned from a Flask view is rendered as HTML (PY-XSS-003). A resource's
+    plain value is serialised instead (see `restful`)."""
+    if not res.ret_strs:
+        return []
+    how = restful.return_disposition(project, route, fn)
+    out: list = []
+    for expr, labels in res.ret_strs:
+        spec = _RET_SPEC
+        if how != restful.HTML and not restful.may_be_response(project, fn, expr):
+            if how == restful.PLAIN:
+                continue
+            spec = _RET_REVIEW_SPEC
+        out.append(SinkHit(spec, expr, fn.module, fn.qualname, labels, False))
+    return out
 
 
 def _template_findings(project: PyProject, renders: list, fallback: bool) -> list:
@@ -327,7 +341,7 @@ def _record(project: PyProject, groups: dict, hits: list, routes: list) -> None:
 def _finish(groups: dict) -> list:
     # A returned string is the sink even when it is itself a call (`return os.popen(c).read()`): name the response.
     return [build_finding(g.rule, g.spec.kind, g.source, g.review,
-                          "the response" if g.spec is _RET_SPEC else _sink_name(g.node), g.file, g.line, g.routes,
+                          "the response" if g.spec in (_RET_SPEC, _RET_REVIEW_SPEC) else _sink_name(g.node), g.file, g.line, g.routes,
                           g.also_upstream)
             for g in groups.values()]
 
@@ -355,7 +369,7 @@ def route_findings(project: PyProject, routes: list, framework: str) -> list:
                     res = memo[key] = _analyze(project, fn, entry.seeds, self_taint, entry.request_params)
                 hits = list(res.hits)
                 if framework == "flask":
-                    hits += _ret_hits(fn, res)
+                    hits += _ret_hits(project, route, fn, res)
                 renders.extend((h, [route]) for h in hits if h.spec.kind == "render")
                 _record(project, groups, [h for h in hits if _kinds(h) and h.spec.kind != "render"], [route])
     return _finish(groups) + _template_findings(project, renders, False)

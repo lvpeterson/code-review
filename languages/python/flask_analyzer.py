@@ -663,10 +663,13 @@ def _hook_effect(reg, hook: _Hook, route: Route, info: Optional[_RouteInfo]) -> 
     return "yes"
 
 
-def _route_for(project, reg, mod, *, path, methods, sym, name, line, owner_key, snippet, info, infos):
+def _route_for(project, reg, mod, *, path, methods, sym, name, line, owner_key, snippet, info, infos,
+               resource_view=False):
     """Build a Route; `sym` is the resolved handler (None when unresolved)."""
     meta: dict = {"kind": "http"}
     owner = reg.objs.get(owner_key)
+    if resource_view:  # mounted by an Api or Namespace, which serialises what a Resource returns
+        meta["resource_view"] = True
     surface = None
     if sym is not None:
         if sym.kind == "class" and _is_restful_resource(project, sym):
@@ -798,7 +801,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                     listed_routes.add(same)
                     add(_route_for(
                         project, reg, mod, path=path, methods=list(methods), sym=sym, name=name,
-                        line=line, owner_key=owner_key, info=info, infos=infos,
+                        line=line, owner_key=owner_key, info=info, infos=infos, resource_view=attr == "add_resource",
                         snippet=f"{shown}.{attr}({sub!r}, {name})"))
 
         for node in ast.walk(tree):
@@ -856,6 +859,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                             add(_route_for(
                                 project, reg, mod, path=path, methods=list(methods), sym=sym, name=node.name,
                                 line=deco.node.lineno, owner_key=owner_key, info=info, infos=infos,
+                                resource_view=is_cls and (owner is None or owner.kind in ("api", "namespace")),
                                 snippet=f"@{deco.dotted}(...) {kind_word} {node.name}(...)"))
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 attr = node.func.attr
