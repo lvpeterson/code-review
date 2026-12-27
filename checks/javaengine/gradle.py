@@ -824,8 +824,13 @@ def _wd_args_ok(T: list, lo: int, hi: int) -> bool:
     """True when T[lo:hi] holds only what a `withDependencies` argument may hold (see above)."""
     depth = 0
     prev = None
+    last = None                                 # the token before this one, newlines skipped
     for k in range(lo, hi):
         t = T[k]
+        if t.kind == "open" and t.text == "(" and last is not None and last.kind in ("str", "close"):
+            return False                        # `it."clear"()`, `(it.clear)()`: a call the grammar cannot name
+        if t.kind != "nl":
+            last = t
         if t.kind == "nl":
             if depth == 0:
                 return False
@@ -851,7 +856,7 @@ def _wd_args_ok(T: list, lo: int, hi: int) -> bool:
                 if t.inner and not _wd_args_ok(t.inner, 0, len(t.inner)):
                     return False
             elif t.kind == "id":
-                nxt = T[k + 1] if k + 1 < hi else None
+                nxt = next((T[x] for x in range(k + 1, hi) if T[x].kind != "nl"), None)
                 if nxt is not None and _is_open(nxt, "(") and t.name not in _WD_CALLS:
                     return False
         prev = t

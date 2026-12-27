@@ -4319,3 +4319,16 @@ def test_more_shapes_of_packaging_filters_that_may_drop_the_security_jar(tmp_pat
 ])
 def test_ordinary_packaging_blocks_add_nothing(tmp_path, build):
     assert _pk(tmp_path, build) is False, build
+
+
+# == Task 1b fix round 5 =================================================================================================================
+
+# -- A: a call on a string or on the result of a call is not a readable argument ---------------------------------------------------------
+
+@pytest.mark.parametrize("body", [
+    'add(it."clear"())', "add(it.'clear'())", "add((it.clear)())", "add(x.y[0](it))", "add 'x', it.\"clear\"()",
+    'add(it."removeAll"(x))', 'add(create(it."pop"()))', "add(it.clear\n())", "add(it.\"clear\"\n())",
+])
+def test_a_call_after_a_string_or_a_bracket_adds_the_wildcard(tmp_path, body):
+    assert _wd(tmp_path, body) is True, body
+    assert _wd(tmp_path / "o", body, outside=True) is True, body
