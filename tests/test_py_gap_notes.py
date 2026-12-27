@@ -105,7 +105,8 @@ def test_other_scans_in_a_dynamodb_project_are_not_counted(tmp_path):
 def test_one_lambda_note(tmp_path, frameworks):
     notes = _notes(tmp_path, _lambda("pass", head=""), frameworks, _LAM)
     assert len(notes) == 1, notes
-    for part in ("kept in a variable", "copy", "second name", "headers", "records", "parsed body"):
+    for part in ("kept in a variable", "copy", "second name", "headers", "records", "parsed body logged in the handler function itself",
+                 "keeps between its methods"):
         assert part in notes[0]
 
 

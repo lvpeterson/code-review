@@ -354,68 +354,29 @@ XML-001, with the severity and certainty a request would get) and to the
 
 The response is read from dict literals, `dict(...)`, stores, `update`,
 unpacking, and project helper functions whose value is returned or that are
-handed the dict. A reply that cannot be followed (a library response object, a
+handed the dict; methods are followed only in part (see the missed replies
+below). A reply that cannot be followed (a library response object, a
 call that does not resolve, a handler under an unknown decorator) is listed in
 one scan note, and is REVIEW when event data went into the call. A library given
 the whole event (`app.resolve(event, context)`) is listed only.
 
-**Objects.** An instance of a project class is followed across its methods, per
-field and per instance, in call order: `__init__` (also a dataclass's or
-NamedTuple's), setters, properties, inherited and overridden methods, `super()`,
-class attributes shared by instances, module-level instances, factories and
-`return self` chains. Every path of a constructor, chain step, argument and
-factory is kept: the paths are joined field by field, so optional parameters do
-not lower a finding. A reply whose parts differ between paths (two keys of one
-dict, or one of several dicts) is REVIEW.
+**Missed replies.** These give no finding. The scan note on Lambda projects names
+only the first two. **Check such handlers by hand for XSS and open redirects.**
 
-Under that is a net that does not depend on the paths followed. A field that
-some method may write event data into (unescaped, taking every parameter as the
-event) is REVIEW low and counted in the scan note when the reader found nothing
-but did not run every method that writes it on that instance. A method held as a
-value or named in a comprehension or lambda never counts as run, and a field
-copied from another field in a loop is never proven. So a method that the
-handler does not call, such as an unused setter of a response helper, also gives
-REVIEW when a reply reads what it writes.
-
-Where the state cannot be proven (an unknown base class or class decorator, a
-method that is not in the project, recursion, the depth or call cap), and where
-a method is picked at run time (a dict or list of methods, a bound method in a
-variable), event data held by the object makes the reply REVIEW; a case the
-taint engine already proves stays sure.
-
-**Escape.** An object escapes when it is given to code that is not proven to only
-read it (a function, or a method of another class: as receiver, argument, inside
-a container, through an alias or closure; a method of its own held as a value),
-when it is written through a name the reader does not follow (a loop variable,
-an element, `obj[key] = v`), or when a field is set or read under a name that is
-not written in the source (`setattr`, `vars()`, `__dict__`, `getattr` with a
-computed name). If event data can reach that code, everything built from the
-object is REVIEW low and counted in the scan note, also after a later constant
-write and also when that code would have HTML-escaped the value: the rule prefers noise to a
-missed reply. A helper that the reader follows is run wherever the call stands
-(a condition, `assert`, `match`, `with`, a comprehension, an argument), so what
-it writes is reported as it would be on a line of its own. A method that a
-`try` may cut short, with the reply still built afterwards, is not proven either.
-
-**Missed replies.** These give no finding, and no note unless one is named.
-**Check such handlers by hand for XSS and open redirects.**
-
-- A `Content-Type` changed through `h = r.get('headers') or {}` (a `Location`
-  added that way is reported).
+- **Class-based handlers**: one method stores event data on `self`
+  (`self.v = event[...]`, `self.event = event`) and another builds the HTML body
+  or `Location` header from it. Some forms are reported (data passed to the
+  constructor, stored on the class, or set with `setattr`); `A().handle(event)`
+  is not.
+- **Reply builders**: `__init__` or a class attribute sets the response dict, a
+  later method fills in `body` or `Location`, and the dict is returned.
+- Headers taken as `h = r.get('headers') or {}` and then changed.
+- A reply returned as `Resp(v).__dict__`.
+- A base class whose `run` returns the result of a method that the subclass
+  overrides to build the HTML reply.
 - A reply built by a dict comprehension, or round-tripped through
   `json.loads(json.dumps(..))`.
 - A handler bound as `handler = A().handle`, which is not seen as a handler.
-- Event data stored on the class by its name (`A.cache = v`) and read in a
-  method of a subclass.
-- An object reached through `globals()` or `locals()`, and event data that a
-  handler puts in a module global for a helper to read.
-- A value carried on a raised exception and read where it is caught.
-- A string built outside the class from a method of an instance that a factory
-  returned (`a = make(); a.set(v); '<p>' + a.get()`).
-- A method of an instance kept in a list and called through it
-  (`xs[0].out()`): the scan note only.
-- Fields of an object shifted into each other by stores outside the class, in a
-  loop (`x.a = x.b; x.b = x.c; x.c = v`): the loop is read twice.
 
 For Lambda some sinks are weaker than for a web route:
 
@@ -473,8 +434,8 @@ packaging puts a module at another name.
     returns it unchanged (`show(same(event))`), then logged in the helper.
 
   A helper that logs the whole parsed body is reported, in the handler file too;
-  the same line in the handler function itself is not. A scan note on every Lambda project names what the logging
-  and error rules do not follow.
+  the same line in the handler function itself is not. A scan note on every Lambda
+  project names what the logging and error rules do not follow.
 
 **LMB-019** -- when the same repo deploys the function with Terraform, each
 handler file is matched to its `aws_lambda_function` (via `handler` +
@@ -485,8 +446,8 @@ permission to `*`, API Gateway). That context is appended to every finding
 in the file, and LMB-019 is high when an admin-level role meets a
 high-severity code finding or a public trigger.
 
-Not followed by the sink rules: attributes on arbitrary objects beyond `self`,
-code in Lambda layers outside the repo, values round-tripped through S3/DynamoDB.
+Not followed: attributes on arbitrary objects beyond `self`, code in Lambda
+layers outside the repo, values round-tripped through S3/DynamoDB.
 
 The Terraform side of the same function (runtime, env vars, function URL auth,
 invoke permissions) is checked by `infra/terraform` (TF-LMB-xxx).

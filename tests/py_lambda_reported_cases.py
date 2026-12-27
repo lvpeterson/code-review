@@ -1,5 +1,4 @@
-"""Class-based Lambda handlers that the reply reader reported before objects were followed (commit
-546b7d2), for tests/test_py_lambda_invariant.py. Each row: id, rules reported then (X = PY-XSS-003,
+"""Class-based Lambda handlers that are reported, for tests/test_py_lambda_invariant.py. Each row: id, rules reported then (X = PY-XSS-003,
 R = REDIRECT-001), shared header, the rest of handler.py, other files."""
 HEADS = {
     'rev-flaw': "import json\nfrom http import HTTPStatus\nimport html\nPAGE = {'Content-Type': 'text/html'}\n",

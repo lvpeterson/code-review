@@ -117,7 +117,8 @@ def _lambda_note(project: PyProject, running) -> list:
         return []
     return ["Lambda logging and error rules do not follow: error text kept in a variable before it is returned; "
             "the event logged as a copy, inside another structure or under a second name; or headers, single "
-            "records or the parsed body logged in the handler file."]
+            "records or the parsed body logged in the handler function itself. An HTML body or redirect built from "
+            "event data that a class keeps between its methods can go unreported."]
 
 
 def gap_notes(project: PyProject, running) -> list:

@@ -1,12 +1,13 @@
-"""What the Lambda reply reader reported before it followed objects (546b7d2) must not be silent."""
+"""Class-based Lambda handlers with a real flaw that the reply reader and the taint engine report: any
+change to how object state is read must keep every one of them."""
 import pytest
 
 import pytaint
 from py_lambda_reported_cases import CASES, HEADS
 
 _RULE = {"X": "PY-XSS-003", "R": "REDIRECT-001"}
-# Reported then, proven false positives: silent on purpose.
-_PROVEN_FALSE = {
+# Safe handlers that are reported as well (known false alarms): a finding is not demanded here.
+_SAFE = {
     "rev-safe:s05_template_json": "json.dumps under a JSON content type",
     "rev-safe:s32_context_json_error": "json.dumps under a JSON content type",
     "c8-safe:29 class self.response": "json.dumps under a JSON content type",
@@ -33,13 +34,28 @@ _PROVEN_FALSE = {
     "r2-v4:S08_int_page": "the field is a number",
     "r2-v4:S13_shared_json_unused_setter": "json.dumps under a JSON content type",
 }
+_FLAWS = [c for c in CASES if c[0] not in _SAFE]
 
 
-@pytest.mark.parametrize("name,rules,head,rest,files", [(*c, {})[:5] for c in CASES], ids=[c[0] for c in CASES])
+@pytest.mark.parametrize("name,rules,head,rest,files", [(*c, {})[:5] for c in _FLAWS], ids=[c[0] for c in _FLAWS])
 def test_a_reported_handler_is_not_silent(tmp_path, name, rules, head, rest, files):
     results = pytaint.run_results(tmp_path, {"handler.py": HEADS[head] + rest, **files}, ["lambda"])
     got = {f.check_id for r in results for f in r.findings}
-    if name in _PROVEN_FALSE:
-        assert not got & set(_RULE.values()), "now reported: take it off the list"
-    else:
-        assert got & set(_RULE.values()), f"silent, was {[_RULE[c] for c in rules]}"
+    assert got & set(_RULE.values()), f"silent, was {[_RULE[c] for c in rules]}"
+
+
+_PAGE = "    def show(self):\n        return {'headers': {'Content-Type': 'text/html'}, 'body': '<p>' + self.v}\n"
+_LOGIN = "    def show(self):\n        return {'statusCode': 302, 'headers': {'Location': self.v + '/login'}}\n"
+
+
+@pytest.mark.parametrize("method,rule", [(_PAGE, "PY-XSS-003"), (_LOGIN, "REDIRECT-001")], ids=["html", "location"])
+@pytest.mark.parametrize("extra,write", [
+    ("", "A.v = event['q']; a = A()"),
+    ("    @classmethod\n    def load(cls, event):\n        cls.v = event['q']\n", "A.load(event); a = A()"),
+    ("    def __init__(self, v):\n        A.v = v\n", "a = A(event['q'])"),
+], ids=["class-name", "classmethod", "init"])
+def test_event_data_on_the_class_read_through_self(tmp_path, method, rule, extra, write):
+    code = (f"class A:\n    v = 'https://app.example.com'\n{extra}{method}\n"
+            f"def handler(event, context):\n    {write}\n    return a.show()\n")
+    results = pytaint.run_results(tmp_path, {"handler.py": code}, ["lambda"])
+    assert rule in {f.check_id for r in results for f in r.findings}
