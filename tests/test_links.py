@@ -237,3 +237,31 @@ def test_real_symlinks(root):
     os.symlink("a.py", root / "src" / "ok")
     os.symlink(f"//{MARK}/share", root / "src" / "bad")
     assert links.network_links(root) == [("src/bad", f"//{MARK}/share")]
+
+
+# -- the scan target itself --------------------------------------------------
+
+@pytest.mark.parametrize("below", ["", "sub"])
+def test_target_that_is_or_is_under_a_hostile_link(root, fake_links, guard, monkeypatch, capsys, below):  # noqa: F811
+    """`main.py clone/src` where the project made `src` a link to a host: stopped before the target is opened."""
+    link = Path(os.path.realpath(root)) / MARK
+    link.write_text("")
+    real = links._link_text
+    monkeypatch.setattr(links, "_link_text", lambda p, st: rf"\\{MARK}\share" if p == str(link) else real(p, st))
+    lstat = os.lstat
+    guard()
+    monkeypatch.setattr(links.os, "lstat", lstat)   # reading the link itself is allowed; opening through it is not
+    target = link / below if below else link
+    monkeypatch.setattr("sys.argv", ["main.py", str(target)])
+    assert main.main() == 2
+    err = capsys.readouterr().err
+    assert rf"{link} -> \\{MARK}\share" in err
+    with pytest.raises(PreflightError):
+        enumerator.enumerate_target(target)
+
+
+def test_target_reached_through_a_local_link_still_scans(root, fake_links):
+    fake_links({root.parent / "alias": "repo"})
+    assert links.target_links(root.parent / "alias") == []
+    assert links.target_links(root) == []
+    assert links.target_links(root / "missing") == []

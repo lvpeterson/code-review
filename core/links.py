@@ -134,9 +134,20 @@ def _inside(path: str, top: str) -> bool:
     return path == top or path.startswith(top.rstrip(os.sep) + os.sep)
 
 
+def target_links(target: Path) -> list[tuple[str, str]]:
+    """(link, where it points) if the scan target is, or is reached through, a link to a network host. A network path
+    the user typed is not a link, so it is allowed."""
+    found: dict[str, str] = {}
+    _follow(os.path.abspath(target), found)
+    return sorted(found.items())
+
+
 def network_links(root: Path) -> list[tuple[str, str]]:
     """(link, where it points) for each link under root that leads to a network host. Folders outside root that a
     link leads to are checked as well, up to a limit; one too large to check is reported like a network link."""
+    on_the_way = target_links(root)
+    if on_the_way:
+        return on_the_way
     top = os.path.realpath(root)
     found: dict[str, str] = {}
     seen = {top}  # as spelled: a Windows folder can hold both `Lib` and `lib`

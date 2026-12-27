@@ -63,6 +63,9 @@ target: tracked files are read from `.git/index`.
 `--sca` runs osv-scanner over the target's lockfiles/manifests and adds an
 SCA-001 finding per vulnerable package. It queries api.osv.dev with package
 names/versions; `--sca-offline` downloads the databases and matches locally.
+It treats the target as untrusted: `osv-scanner.toml` and `.gitignore` files in it are not applied, call analysis is
+off, and indirect dependencies of `pom.xml` / `requirements.txt` are not looked up. An osv-scanner too old for these
+options is not used, and the report says nothing was checked.
 
 `--allow-path` (repeatable, glob-style) suppresses AUTH-001 on routes you've
 already confirmed are intentionally public -- health checks, login itself,

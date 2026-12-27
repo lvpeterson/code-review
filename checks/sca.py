@@ -11,13 +11,19 @@ Confidentiality: by default osv-scanner sends package names + versions to
 api.osv.dev. Use `--sca-offline` to download the OSV databases once and
 match locally instead (osv-scanner v2 flags --offline-vulnerabilities
 --download-offline-databases).
+
+The scanned project is not trusted. osv-scanner is started with options that keep the project from hiding its
+own vulnerabilities (its osv-scanner.toml and .gitignore), running code (call analysis starts the Go toolchain in
+the project) or naming a server to contact (<repositories> in pom.xml, when indirect dependencies are looked up).
+A version that does not know these options fails and is reported as "nothing checked"; it is never run without them.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
-import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -40,14 +46,39 @@ def _severity(group_max: Optional[str], db_sev: list[str]) -> str:
     return "low"
 
 
+def _find(root: Path) -> Optional[str]:
+    """osv-scanner on PATH, never from the current folder (which Windows searches first), a relative PATH entry or
+    the scanned project: a project could ship its own."""
+    cwd = os.path.realpath(os.getcwd())
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not os.path.isabs(d):
+            continue
+        real = Path(os.path.realpath(d))
+        if real == Path(cwd) or real.is_relative_to(root):
+            continue
+        p = os.path.join(d, "osv-scanner.exe" if os.name == "nt" else "osv-scanner")
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
 def _run(binary: str, root: Path, offline: bool) -> Optional[dict]:
-    attempts = [[binary, "scan", "source", "-r", "--format", "json"], [binary, "--format", "json", "-r"]]
+    with tempfile.TemporaryDirectory(prefix="osv-") as neutral:
+        config = Path(neutral) / "osv-scanner.toml"
+        config.write_text("")  # empty, and used in place of every settings file in the project
+        return _attempt(binary, root, offline, neutral, [f"--config={config}", "--no-ignore", "--no-call-analysis=all"])
+
+
+def _attempt(binary: str, root: Path, offline: bool, cwd: str, safe: list[str]) -> Optional[dict]:
+    attempts = [[binary, "scan", "source", "-r", "--format", "json", *safe, "--no-resolve"],      # v2
+                [binary, "--format", "json", "-r", *safe, "--experimental-no-resolve"]]           # v1
     if offline:
         attempts[0] += ["--offline-vulnerabilities", "--download-offline-databases"]
         attempts[1] += ["--experimental-offline", "--experimental-download-offline-databases"]
     for cmd in attempts:
         try:
-            proc = subprocess.run(cmd + [str(root)], capture_output=True, text=True, timeout=900)
+            proc = subprocess.run(cmd + [str(root)], capture_output=True, encoding="utf-8", errors="replace",
+                                  timeout=900, cwd=cwd)
         except (OSError, subprocess.TimeoutExpired):
             continue
         out = proc.stdout.strip()
@@ -98,18 +129,27 @@ def parse(data: dict, root: Path) -> list[Finding]:
 
 def run(root: Path, offline: bool = False) -> ScanResult:
     result = ScanResult(language="infra", framework="dependencies")
-    binary = shutil.which("osv-scanner")
+    root = root.resolve()
+    binary = _find(root)
     if not binary:
-        result.notes.append("--sca requested but osv-scanner isn't on PATH. Install it "
+        result.notes.append("--sca requested but osv-scanner isn't on PATH (the current folder and the "
+                            "scanned project are not searched). Install it "
                             "(https://google.github.io/osv-scanner/installation/) and re-run; no dependency "
                             "vulnerabilities were checked.")
         return result
     data = _run(binary, root, offline)
     if data is None:
-        result.notes.append("osv-scanner ran but produced no JSON output (no supported lockfiles found, or the "
-                            "scan failed). Run it by hand to see why.")
+        result.notes.append("osv-scanner ran but produced no JSON output; no dependency vulnerabilities were checked. "
+                            "Either there are no supported lockfiles, the scan failed, or this version is too old for "
+                            "the options that make it safe on an untrusted project (update it).")
         return result
     result.findings = parse(data, root)
     result.notes.append(f"osv-scanner{' (offline databases)' if offline else ' (queries api.osv.dev)'}: "
-                        f"{len(result.findings)} vulnerable package(s).")
+                        f"{len(result.findings)} vulnerable package(s). Indirect dependencies that only a pom.xml or "
+                        "requirements.txt implies were not looked up, because that can contact servers the project "
+                        "names.")
+    ignored = sorted(rel(p, root).replace("\\", "/") for p in root.rglob("osv-scanner.toml"))
+    if ignored:
+        result.notes.append(f"osv-scanner settings in the project were not applied, so nothing they ignore is hidden: "
+                            f"{', '.join(ignored[:5])}" + (f" (+{len(ignored) - 5} more)" if len(ignored) > 5 else ""))
     return result
