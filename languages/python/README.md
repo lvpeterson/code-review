@@ -472,8 +472,8 @@ packaging puts a module at another name.
     (`redact_none(event)`), or the event passed straight through a function that
     returns it unchanged (`show(same(event))`), then logged in the helper.
 
-  A helper that logs the whole parsed body is reported; the same line in the
-  handler file is not. A scan note on every Lambda project names what the logging
+  A helper that logs the whole parsed body is reported, in the handler file too;
+  the same line in the handler function itself is not. A scan note on every Lambda project names what the logging
   and error rules do not follow.
 
 **LMB-019** -- when the same repo deploys the function with Terraform, each
@@ -736,11 +736,14 @@ Routes and frameworks
 - PY-LOG-002 matches by name suffix (`password_changed`, `token_limit`, `has_password`); `session['user_agent']` in a login function is REVIEW; a reset token derived from the password reads as a password hash.
 - A constant key hashed in another function counts as constant; a token-named counter compared with an integer can be flagged; an option both in a `partial` and at its call is reported on both lines.
 - `pyproject.toml` ranges that pip-compile has already pinned can still be
-  reported by PY-SCA-002 and 005 when the compiled file is `requirements.lock`
-  (not read) or `requirements.d/main.txt` (read only with `requirements` in its
-  name), when it or a file it includes has an unpinned or unread line (such as
-  `-e file:.`), or when the pin is only under a platform marker. Advisories are
-  still also checked at the lowest version of the range (REVIEW).
+  reported by PY-SCA-002 and 005 when the compiled file is `requirements.lock` or
+  under `requirements.d/` without `requirements` in its name (not read), when its
+  name does not show that it pins what is installed (such as
+  `requirements/lambda.txt`, even in a Lambda project, or two files like
+  `requirements/web.txt` and `worker.txt`; see "Compiled files"), when it or a
+  file it includes has an unpinned or unread line (such as `-e file:.`), or when
+  the pin is only under a platform marker. Advisories are still also checked at
+  the lowest version of the range (REVIEW).
 - `169.254.169.254` is flagged as plain HTTP; an unanchored `(?:\s*;\s*[\w-]+=[^;]*)*` is reported as ReDoS.
 - A CAPTCHA gate under `if request.method == SOME_CONSTANT` or an unresolved captcha-named gate is reported.
 
@@ -771,7 +774,8 @@ dependency scanner for full coverage.
 What cannot be read is reported (PY-SCA-001, REVIEW low, "Dependencies not
 fully read"): for example a file over 2 MB or one that does not parse, a
 missing, remote or outside-the-root include, a value built from a variable, an
-archive or a local path that is not a project the scan reads, `pylock.toml`, and a conda `environment.yml|yaml` that
+archive or a local path that is not a project the scan reads, `pylock.toml`, `requirements.lock` and a
+`requirements.d/*.txt` file that is not otherwise read, and a conda `environment.yml|yaml` that
 lists dependencies. Files that are not read and not reported are in the limits.
 
 ### Which version is checked
@@ -791,11 +795,23 @@ A `pyproject.toml`, `setup.py` or `setup.cfg` range is pinned (PY-SCA-002 and
 005, and the note) by a requirements `.txt` in the same directory or in its
 `requirements/` or `requirements.d/` subdirectory that pins everything it lists
 and was read in full. A name it does not pin at a version the range allows is
-still listed. Main dependencies come from the one file that pins most of them;
-optional ones may come from any, dev files included. A sibling or parent
-directory's file does not count. The file is not checked to be pip-compile's
-output: a hand-written pinned list counts too, though it says nothing about
-transitive dependencies.
+still listed. A sibling or parent directory's file does not count.
+
+Main dependencies come from one file, the one that pins most of them, and only
+from a file whose name says it is the main one or says nothing:
+`requirements.txt`, or `main`, `base`, `prod`, `production`, `default`,
+`common`, `all`, `app` or the project's name (`requirements/base.txt`,
+`requirements-prod.txt`), or else the only compiled file of the project. A file
+named for a purpose (`test`, `tests`, `testing`, `ci`, `tox`, `nox`, `build`,
+`typing`, `types`, `mypy`, `lint`, `docs`, `doc`, `dev`, `windows`, `win`,
+`macos`, `linux`, `lambda`, `aws`, `bench`, `release`, `tools`) covers only the
+extra of the same name. Optional dependencies may come from any other compiled
+file. Names outside these lists are not understood: a lone `requirements/rtd.txt`
+counts as the main file.
+
+The file is not checked to be pip-compile's output: a hand-written pinned list
+counts too, though it says nothing about transitive dependencies.
+
 - A requirement under an environment marker is checked (REVIEW).
 - A version that cannot be read lists every advisory of the package (REVIEW).
 - A git, URL or path dependency cannot be checked. If the package has rows, a
@@ -820,14 +836,23 @@ For a library, 002 and 005 are REVIEW low.
 
 Descriptions show a URL as scheme and host only. The HTML report shows no source
 lines for PY-SCA and CONFIG-003 findings, but **it is not redacted**: snippets of
-other findings show source as written, except in Python files. In `setup.py`, a
-line is hidden when it may hold part of a URL with more than a scheme and host:
-a path, query or user, a piece of a split URL, or a value that goes into one
-(followed by name within the file; every line is hidden when it does not parse).
-In other Python files only a line with a URL that has a user or password is
-hidden. A token outside any URL, a URL built without its text in the file (from
-another module, or character by character), and the handler code shown on route
-and entry-point cards are not hidden. Treat the report as sensitive.
+other findings show source as written, except in Python files.
+
+- In `setup.py`, a line is hidden when it may hold part of a URL with more than a
+  scheme and host (a path, query or user, or a piece of a split URL), or a value
+  that goes into one, followed by name within the file, also as `$NAME` or
+  `${NAME}` in a shell string. Of a statement with no string or number in it,
+  only lines with a comment are hidden. Every line is hidden when the file does
+  not parse.
+- In other Python files a line is hidden only when it shows a URL with a user
+  name or password, also one split before its `@` on that line. A token in a URL
+  path or query, a URL split over lines, and a value that goes into a URL through
+  a variable can still show.
+- In no file are these hidden: a token outside any URL, a URL built without its
+  text in the file (from another module, or character by character), and the
+  handler code shown on route and entry-point cards.
+
+Treat the report as sensitive.
 
 ### The scan note
 
