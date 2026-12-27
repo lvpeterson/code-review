@@ -194,3 +194,22 @@ def test_method_security_off_in_one_unit_is_reported(tmp_path):
     assert auth["state"] == "unprotected"
     found = [f for f in fs if f.check_id == "JAVA-AUTHZ-003"]
     assert len(found) == 1 and " in b," in found[0].description
+
+
+def test_application_module_in_another_language_is_its_own_unit(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'app', 'harness'",
+        "app/build.gradle": "", "app/src/main/java/x/C.java": CTL,
+        "app/src/main/kotlin/x/App.kt": "fun main() {}",
+        "harness/build.gradle": f"dependencies {{ implementation project(':app')\n {STARTER} }}"})
+    assert auth_of(tmp_path)[0]["state"] == "unprotected"
+
+
+def test_unresolved_artifact_id_may_be_any_module(tmp_path):
+    files = _maven()
+    files["app/pom.xml"] = _pom("app", _dep("com.example", "${which}") + _dep(_BOOT, "spring-boot-starter-security"))
+    files["lib/pom.xml"] = _pom("lib")
+    files["lib/src/main/java/s/Sec.java"] = chain("s", "permitAll")
+    write_tree(tmp_path, files)
+    auth, _ = auth_of(tmp_path)
+    assert auth["state"] == "unknown" and "${which}" in auth["reason"]

@@ -13,6 +13,7 @@ from checks.javaengine.ir import iter_types
 _SAME_GROUP = {"", "${project.groupId}", "${groupId}", "${pom.groupId}"}
 _SPRING_GROUPS = {"org.springframework.boot", "org.springframework.security"}
 _APPLICATION = {"SpringBootApplication", "QuarkusMain"}
+_OTHER_LANGUAGES = ("kotlin", "groovy", "scala")  # their entry points are not parsed
 _MAX_PATHS = 64  # distinct exclusion sets followed per module; beyond this it is uncertain
 
 
@@ -36,6 +37,16 @@ def modules_by_dir(model) -> dict:
     out = model.cache.get("units_by_dir")
     if out is None:
         out = model.cache["units_by_dir"] = {m.dir: m for m in model.modules}
+    return out
+
+
+def _by_artifact(model) -> dict:
+    out = model.cache.get("units_by_artifact")
+    if out is None:
+        out = model.cache["units_by_artifact"] = {}
+        for m in model.modules:
+            if m.artifact_id:
+                out.setdefault(m.artifact_id, []).append(m)
     return out
 
 
@@ -72,8 +83,8 @@ def _edges(model, mod, root_edge: bool):
     declared = [(d, True) for d in mod.effective_dependencies]
     declared += [(d, False) for d in mod.uncertain_dependencies]
     for (group, artifact, _), sure in declared:
-        for other in model.modules:
-            if other.dir == mod.dir or not other.artifact_id or other.artifact_id != artifact:
+        for other in _by_artifact(model).get(artifact, ()):
+            if other.dir == mod.dir:
                 continue
             name = f"{group}:{artifact}" if group else artifact
             keys = [other.dir, f"{group}:{artifact}"]
@@ -94,6 +105,7 @@ def reach(model, start: str, root_edge: bool = True) -> Reach:
     if (start, root_edge) in cache:
         return cache[(start, root_edge)]
     by_dir = modules_by_dir(model)
+    edge_cache = model.cache.setdefault("units_edges", {})
     states: dict[str, list] = {start: [(frozenset(), True)]}
     reasons: dict[str, str] = {}
     blocked: dict[str, object] = {}
@@ -102,7 +114,10 @@ def reach(model, start: str, root_edge: bool = True) -> Reach:
         cur, ctx, sure, why = todo.pop(0)
         mod = by_dir[cur]
         out_ctx = ctx | frozenset(mod.global_exclusions)
-        for target, edge_sure, edge_why, keys, optional in _edges(model, mod, root_edge):
+        edges = edge_cache.get((cur, root_edge))
+        if edges is None:
+            edges = edge_cache[(cur, root_edge)] = list(_edges(model, mod, root_edge))
+        for target, edge_sure, edge_why, keys, optional in edges:
             if optional and cur != start:
                 continue  # an optional dependency does not reach dependants
             ectx = out_ctx | frozenset(e for k in keys for e in mod.edge_exclusions.get(k, []))
@@ -138,7 +153,9 @@ def reach(model, start: str, root_edge: bool = True) -> Reach:
             paths[d] = sure_paths
         elif found:
             uncertain[d] = reasons.get(d) or "dependency paths disagree about an exclusion"
-    unresolved = [r for d in states if states[d] for r in by_dir[d].unresolved_project_deps]
+    unresolved = [r for d in states for r in by_dir[d].unresolved_project_deps]
+    # an artifactId left as a placeholder can name any module of the tree
+    unresolved += [a for d in states for _, a, _ in by_dir[d].effective_dependencies if "${" in a]
     if unresolved:
         why = "unresolved project reference " + ", ".join(sorted(set(unresolved)))
         for m in model.modules:
@@ -166,7 +183,8 @@ def _is_main(t, m) -> bool:
 
 
 def deployable(model, module_dir: str) -> bool:
-    """The module can run on its own: a war (or possibly one), an application class or a main."""
+    """The module can run on its own: a war (or possibly one), an application class or a main, or
+    sources in a language whose entry points are not read."""
     cache = model.cache.get("units_deployable")
     if cache is None:
         cache = set()
@@ -183,7 +201,9 @@ def deployable(model, module_dir: str) -> bool:
                     break
         model.cache["units_deployable"] = cache
     mod = modules_by_dir(model).get(module_dir)
-    return module_dir in cache or bool(mod and (mod.packaging == "war" or mod.packaging_uncertain))
+    if module_dir in cache or (mod and (mod.packaging == "war" or mod.packaging_uncertain)):
+        return True
+    return any((model.root / module_dir / "src" / "main" / x).is_dir() for x in _OTHER_LANGUAGES)
 
 
 def _deployers(model, target: str) -> list[str]:
