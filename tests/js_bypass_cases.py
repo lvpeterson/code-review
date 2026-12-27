@@ -495,6 +495,27 @@ def _c7():  # helper terms
     return CASES
 
 
+def _c8():  # listed URLs, registrations and passport internals the model did not see
+    EXP = "const express = require('express');\nconst app = express();\n"
+    H = "const h = (req, res) => res.json({ secret: 1 });\n"
+    JWT = "const { expressjwt } = require('express-jwt');\n"
+    MW = "expressjwt({ secret: 'k', algorithms: ['HS256'] })"
+    CASES = {}
+    def add(name, files, expect=None, hono=False):
+        CASES[name] = dict(files=files, expect=expect or {}, hono=hono)
+
+    def unless(name, listed, *routes):
+        add(name, {"app.js": EXP + JWT + H + f"app.use({MW}.unless({{ path: ['{listed}'] }}));\n"
+                   + "".join(f"app.get('{r}', h);\n" for r in routes)})
+
+    # a backslash is a slash to express-unless and part of one segment to Express
+    unless("unless_backslash_param", "/api/auth/login", "/api/:resource")
+    unless("unless_backslash_only_param", "/login/x", "/:p")
+    unless("unless_backslash_star", "/public/health", "/files/*", "/:a")
+    unless("unless_backslash_middle", "/a/x/b", "/:p/b")
+    return CASES
+
+
 CASES = {f"{group}-{name}": case for group, table in (
     ("c1", _c1()),
     ("c2", _c2()),
@@ -503,4 +524,5 @@ CASES = {f"{group}-{name}": case for group, table in (
     ("c5", _c5()),
     ("c6", _c6()),
     ("c7", _c7()),
+    ("c8", _c8()),
 ) for name, case in table.items()}
