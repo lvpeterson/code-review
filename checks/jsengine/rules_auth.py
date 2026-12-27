@@ -9,6 +9,13 @@ from checks.jsengine.routes_express import RouterEvent
 from core.models import Finding, Route
 
 
+_GAPS_NOTE = (
+    "Some routes were counted as protected, so they have no finding. That can be wrong: for example, "
+    "when an async setup function awaits something before it adds the login check, routes registered "
+    "outside that function are live without it. Other cases: languages/javascript/README.md, "
+    "\"Known gaps with both switches off\".")
+
+
 def _route_findings(model, route: Route, events) -> list[Finding]:
     state = auth.resolve(model, route, events)
     api = bool(route.meta.get("api_surface"))
@@ -27,6 +34,8 @@ def _route_findings(model, route: Route, events) -> list[Finding]:
             f"{where}: the engine could not prove whether authentication runs before this "
             f"handler. Verify manually. Considered:\n{why}",
             route.file, route.line, model=model, route=route, api_surface=api, confidence="REVIEW")]
+    if _GAPS_NOTE not in model.notes:
+        model.notes.append(_GAPS_NOTE)
     return []
 
 

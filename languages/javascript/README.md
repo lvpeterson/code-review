@@ -80,9 +80,9 @@ one is `unknown` and says why. There is no command-line option for them yet.
 
 - **`TRUST_SERVER_STATE`**: trust login state the server is expected to set (`req.user`,
   `req.session.userId`, `c.get('user')`, `ensureLoggedIn()` and the like).
-- **`ASSUME_ENV_SECRETS`**: assume a verifier key read from `process.env.X` is set. express-jwt's
-  `secret` needs no switch when it is exactly `process.env.X` (or a const holding that), because
-  express-jwt throws at startup without one. A default, template or concatenation still does.
+- **`ASSUME_ENV_SECRETS`**: assume a verifier key read from `process.env.X` is set. This includes
+  express-jwt's `secret`: it throws at startup when unset, but an app can swallow that error or
+  write the variable itself.
 
 With `TRUST_SERVER_STATE` on, the engine checks the writes to that state that it can read. It does
 not see every one, so a route may be reported `protected` when:
@@ -97,6 +97,18 @@ test-named files that write such a name make every state check `unknown`.
 
 A password comparison is never proof, and `passport.authenticate` is proof only for strategies
 whose library checks the credential itself (not `local`, `basic` or `bearer`).
+
+### Known gaps with both switches off
+
+A route may still be reported `protected` when it is not in these cases:
+
+- an async setup function awaits something before it adds the guard, and the route is registered
+  outside that function, so the route is live first;
+- a source file the engine left out replaces a passport strategy, and is loaded through a tsconfig
+  path alias, a package `#import`, `createRequire`, `module.require` or a renamed `require`;
+- the strategy, the passport object or the `.unless` middleware is changed through a parameter
+  default, a class field or a chained `passport.use(...)` call, or the `authenticate` method of a
+  named strategy or its class is replaced.
 
 ## Rules emitted
 

@@ -64,6 +64,32 @@ def test_express_and_hono_in_one_monorepo(tmp_path, ts_helper):
     assert not any(f.check_id == "JS-CFG-001" for f in hono.findings)
 
 
+_JWT = "app.use(expressjwt({ secret: 'k', algorithms: ['HS256'] }));\n"
+_JWT_APP = ("const express = require('express');\nconst { expressjwt } = require('express-jwt');\n"
+            "const app = express();\n%sapp.get('/x', (req, res) => res.json({}));\n")
+_HONO_JWT_APP = ("import { Hono } from 'hono';\nimport { jwt } from 'hono/jwt';\nconst app = new Hono();\n"
+                 "app.use(jwt({ secret: 'k' }));\napp.get('/x', (c) => c.json({}));\nexport default app;\n")
+
+
+@pytest.mark.parametrize("framework, source, noted", [
+    ("express", _JWT_APP % _JWT, True),
+    # the gap the note names first: the route is live before the guard, and still counts as protected
+    ("express", _JWT_APP % ("async function setup() {\n  await db.connect();\n  " + _JWT + "}\nsetup();\n"), True),
+    ("hono", _HONO_JWT_APP, True),
+    ("express", _JWT_APP % "", False),
+    ("express", _JWT_APP % _JWT.replace("'k'", "process.env.S"), False),
+    ("express", "const express = require('express');\nconst app = express();\n", False),
+])
+def test_scan_note_names_the_known_gaps_when_a_route_is_protected(tmp_path, js_mode, framework, source, noted):
+    _w(tmp_path, {"package.json": _pkg(express="4", hono="4", **{"express-jwt": "8"}), "app.js": source})
+    notes = [n for n in _run(tmp_path, framework).notes if "counted as protected" in n]
+    assert len(notes) == noted
+    if noted:
+        assert "async setup function" in notes[0] and "languages/javascript/README.md" in notes[0]
+        assert "Known gaps with both switches off" in (
+            Path(__file__).parent.parent / "languages/javascript/README.md").read_text(encoding="utf-8")
+
+
 def test_rule_module_crash_becomes_note(tmp_path, ts_helper, monkeypatch):
     _w(tmp_path, {"package.json": _pkg(express="^4"), "server.js": _EXPRESS_APP,
                   "cors.js": _CORS_USES})
