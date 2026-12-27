@@ -1,5 +1,5 @@
-"""Scan notes for what the DynamoDB and Lambda rules do not check. Read from call names, keywords and
-the client bindings the rules already use; no finding comes from here."""
+"""Scan notes for what the Python rules do not check or can get wrong. Read from imports, call names, keywords
+and the client bindings the rules already use; no finding comes from here."""
 from __future__ import annotations
 
 import ast
@@ -18,6 +18,9 @@ _SCAN_KEYWORDS = frozenset({"TableName", "FilterExpression", "ExpressionAttribut
 _KEYED = {"get_item": "Key", "put_item": "Item", "update_item": "Key", "delete_item": "Key",
           "query": "KeyConditionExpression"}
 _WEB = frozenset({"django", "flask", "fastapi"})
+_GRAPHQL = frozenset({"graphene", "graphene_django", "graphene_sqlalchemy", "strawberry", "strawberry_django", "ariadne",
+                      "ariadne_django", "tartiflette", "flask_graphql", "graphql_server", "graphql",
+                      "starlette_graphene3"})
 _WORDS = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])")
 
 
@@ -141,5 +144,41 @@ def _route_note(project: PyProject, running) -> list:
                if got.spent else "")]
 
 
+def _login_note(project: PyProject, running) -> list:
+    """The known ways an open route can read as protected, or an object access as checked."""
+    if not _WEB & set(running):
+        return []
+    parts = ["when two files share a name, one in the main folder and one beside the app that imports it, the one in "
+             "the main folder can be read",
+             "a login check defined twice, for example with a development version, can be read as the strict one"]
+    if "flask" in running:
+        parts[:0] = ["an optional login (`optional=True`) counts as a login",
+                     "`method_decorators` counts as a login check on a plain `MethodView`, where Flask ignores it, and on "
+                     "a flask-restful resource whose own `dispatch_request` does not call the library's"]
+    return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
+            "A comparison of roles, or a check such as `is_active` beside an owner check, can count as an ownership "
+            "check, so access to another user's data can go unreported. Check these by hand."]
+
+
+def _imports_graphql(project: PyProject) -> bool:
+    for mod in project.iter_modules():
+        if not any(name in mod.pf.text for name in _GRAPHQL):  # most files need no walk
+            continue
+        for node in ast.walk(mod.pf.tree):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+                [node.module or ""] if isinstance(node, ast.ImportFrom) and not node.level else []
+            if any(name.partition(".")[0] in _GRAPHQL for name in names):
+                return True
+    return False
+
+
+def _graphql_note(project: PyProject, running) -> list:
+    if not _imports_graphql(project):
+        return []
+    return ["GraphQL limits: this project imports a GraphQL library. Its resolvers and mutations are not listed as routes, "
+            "and whether they check login and ownership was not checked. Review them by hand."]
+
+
 def gap_notes(project: PyProject, running) -> list:
-    return _dynamo_note(project, running) + _lambda_note(project, running) + _route_note(project, running)
+    return (_dynamo_note(project, running) + _lambda_note(project, running) + _route_note(project, running)
+            + _login_note(project, running) + _graphql_note(project, running))

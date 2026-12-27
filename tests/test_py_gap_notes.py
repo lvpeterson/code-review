@@ -135,3 +135,50 @@ def test_a_scan_receiver_is_followed_to_its_binding(tmp_path, body, count):
     assert len([n for n in notes if n.startswith(_LAM)]) == 1, notes
     found = [n for n in notes if n.startswith(_DYN)]
     assert len(found) == count and all("1 DynamoDB call " in n for n in found), notes
+
+
+_LOGIN = "Python login and ownership limits: "
+_GQL = "GraphQL limits: "
+_APPS = {
+    "flask": "from flask import Flask\napp = Flask(__name__)\n@app.route('/x')\ndef x():\n    return 'ok'\n",
+    "fastapi": "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/x')\ndef x():\n    return 'ok'\n",
+    "django": "from django.http import HttpResponse\ndef x(request):\n    return HttpResponse('ok')\n",
+}
+_ANY_WEB = ("shown as protected when it is not", "two files share a name", "main folder", "defined twice", "role", "is_active",
+            "ownership")
+_FLASK_ONLY = ("optional=True", "method_decorators", "MethodView", "dispatch_request")
+
+
+@pytest.mark.parametrize("framework", sorted(_APPS))
+def test_login_note_names_each_way_a_route_can_read_as_protected(tmp_path, framework):
+    notes = _notes(tmp_path, {"app.py": _APPS[framework]}, [framework], _LOGIN)
+    assert len(notes) == 1, notes
+    assert [p for p in _ANY_WEB if p not in notes[0]] == []
+    assert [p for p in _FLASK_ONLY if (p in notes[0]) != (framework == "flask")] == []
+
+
+def test_one_login_note_for_several_frameworks(tmp_path):
+    notes = _notes(tmp_path, {"app.py": _APPS["flask"], "api.py": _APPS["fastapi"]}, ["fastapi", "flask"], _LOGIN)
+    assert len(notes) == 1 and "optional=True" in notes[0], notes
+
+
+def test_no_login_note_without_a_web_framework(tmp_path):
+    assert not _notes(tmp_path, _lambda("pass"), ["lambda"], _LOGIN)
+
+
+@pytest.mark.parametrize("line", [
+    "import graphene", "from graphene_django.views import GraphQLView", "import strawberry.fastapi as sf",
+    "from strawberry_django import type", "from ariadne import QueryType", "from flask_graphql import GraphQLView",
+    "from graphql import GraphQLError", "def late():\n    import graphene",
+])
+def test_graphql_note_when_a_library_is_imported(tmp_path, line):
+    notes = _notes(tmp_path, {"app.py": _APPS["flask"], "schema.py": f"{line}\n"}, ["flask"], _GQL)
+    assert len(notes) == 1, notes
+    for part in ("resolvers", "login", "ownership", "not checked"):
+        assert part in notes[0]
+
+
+@pytest.mark.parametrize("text", ["import graphite", "# graphene is not used here", "from .graphql import x",
+                                  "NAME = 'strawberry'"])
+def test_no_graphql_note_without_a_library(tmp_path, text):
+    assert not _notes(tmp_path, {"app.py": _APPS["flask"], "schema.py": f"{text}\n"}, ["flask"], _GQL)
