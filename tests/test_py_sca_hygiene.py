@@ -11,7 +11,7 @@ import pytest
 
 from pyfix import make_tree
 from pytaint import run, run_results
-from checks.py import manifests, rules_sca_hygiene as hygiene
+from checks.py import manifests, rules_sca, rules_sca_hygiene as hygiene
 from checks.py.project import clear_project_cache, get_project
 from core import html_report, report, sarif_report
 from core.models import Finding
@@ -1093,3 +1093,141 @@ def test_wrapped_url_shapes_from_the_probes(tmp_path, files):
     got = scan(tmp_path, files)
     assert got
     assert not [f.description for f in got if A in f.title + f.description]
+
+
+# -- a pyproject.toml beside its compiled output ---------------------------------------------------------------------
+def declare(*deps, extra=""):
+    return ('[project]\nname = "demo-app"\nversion = "1"\ndependencies = ['
+            + ", ".join(f"'{d}'" for d in deps) + "]\n" + extra)
+
+
+RANGES = declare("django>=4", "requests")
+PINS = "django==4.2.1\nrequests==2.32.3\nsqlparse==0.5.0\n"
+HASHED = "django==4.2.1" + H + "\nrequests==2.32.3" + H + "\n"
+
+
+def pinning(tmp_path, files):
+    """rule id -> the files it is reported on, for the two pinning rules."""
+    got: dict = {}
+    for f in scan(tmp_path, files):
+        if f.check_id in ("PY-SCA-002", "PY-SCA-005"):
+            got.setdefault(f.check_id, []).append(f.file)
+    return got
+
+
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": RANGES, "requirements.txt": PINS},
+    {"pyproject.toml": RANGES, "requirements.txt": HASHED},
+    {"pyproject.toml": RANGES, "requirements/main.txt": PINS},
+    {"pyproject.toml": RANGES, "requirements/main.txt": HASHED},
+    {"pyproject.toml": RANGES, "requirements.d/requirements-main.txt": PINS},
+    {"svc/pyproject.toml": RANGES, "svc/requirements/main.txt": PINS},
+    {"pyproject.toml": RANGES, "requirements.txt": "-e .\n" + PINS},
+    {"pyproject.toml": RANGES, "requirements/main.txt": "-e .\n" + PINS},
+    {"pyproject.toml": RANGES, "requirements.txt": PINS, "requirements-dev.txt": "pytest==8.3.0\n" + PINS},
+    {"pyproject.toml": RANGES, "requirements/main.txt": PINS, "requirements/dev.txt": "-r main.txt\npytest==8.3.0\n"},
+    {"pyproject.toml": RANGES, "requirements.txt": "--index-url https://pypi.org/simple\n# generated\n" + PINS},
+    {"pyproject.toml": declare("Django_Demo.x>=1", "uvicorn[standard]>=0.1"),
+     "requirements.txt": "django-demo-x==1.2\nuvicorn[standard]==0.30.0\n"},
+    {"pyproject.toml": declare("django>=4", 'pywin32>=300; sys_platform == "win32"'),
+     "requirements.txt": 'django==4.2.1\npywin32==306 ; sys_platform == "win32"\n'},
+    {"pyproject.toml": declare("numpy>=1"),
+     "requirements.txt": 'numpy==1.26.4 ; python_version < "3.12"\nnumpy==2.1.0 ; python_version >= "3.12"\n'},
+    {"pyproject.toml": declare("django>=4", extra='[project.optional-dependencies]\nci = ["pytest>=8"]\n'),
+     "requirements/main.txt": "django==4.2.1\n", "requirements/dev.txt": "django==4.2.1\npytest==8.3.0\n"},
+    {"pyproject.toml": declare("django>=4", extra='[dependency-groups]\ndev = ["pytest>=8"]\n'),
+     "requirements.txt": "django==4.2.1\n"},
+    {"pyproject.toml": RANGES, "requirements.txt": PINS, "requirements/main.txt": "django==3.0.0\n"},
+    {"setup.py": "from setuptools import setup\nsetup(name='a', install_requires=['django>=4'])\n",
+     "requirements/main.txt": "django==4.2.1\n"},
+    {"pyproject.toml": RANGES, "requirements.txt": "".join(
+        f'{p} ; python_version >= "3.11" and python_version < "4.0"\n' for p in PINS.split())},
+], ids=["beside", "beside-hashed", "dir", "dir-hashed", "dir-d", "subproject", "editable", "editable-dir",
+        "dev-file", "dir-dev", "options", "spelling-extras", "marker", "forked-markers", "optional-in-dev",
+        "dependency-group", "both-places", "setup-py", "poetry-export"])
+def test_a_compiled_output_covers_the_ranges(tmp_path, files):
+    assert pinning(tmp_path, files) == {}
+
+
+@pytest.mark.parametrize("files, named, unnamed", [
+    ({"pyproject.toml": RANGES, "requirements/main.txt": "django==3.2.0\nrequests==2.32.3\n"}, "django", "requests"),
+    ({"pyproject.toml": RANGES, "requirements.txt": "django==4.2.1\n"}, "requests", "django"),
+    ({"pyproject.toml": RANGES, "requirements/main.txt": "django==4.2.1\n"}, "requests", "django"),
+    ({"a/pyproject.toml": RANGES, "b/requirements.txt": PINS}, "django", None),
+    ({"a/pyproject.toml": RANGES, "b/requirements/main.txt": PINS}, "django", None),
+    ({"a/pyproject.toml": RANGES, "requirements/main.txt": PINS}, "django", None),
+    ({"a/pyproject.toml": RANGES, "requirements.txt": PINS}, "django", None),
+    ({"pyproject.toml": RANGES, "docs/requirements/main.txt": PINS}, "django", None),
+    ({"pyproject.toml": RANGES, "requirements.txt": "django==4.2.1\nrequests>=2\n"}, "requests", None),
+    ({"pyproject.toml": RANGES, "requirements.txt": PINS + "flask\n"}, "django", None),
+    ({"pyproject.toml": RANGES, "requirements/main.txt": "-r more.txt\n" + PINS,
+      "requirements/more.txt": "flask>=1\n"}, "django", None),
+    ({"pyproject.toml": RANGES, "requirements.txt": PINS + "--no-such-option x\n"}, "django", None),
+    ({"pyproject.toml": RANGES, "requirements.txt": PINS + "${EXTRA}\n"}, "django", None),
+    ({"pyproject.toml": RANGES, "requirements/main.txt": "-r gone.txt\n" + PINS}, "django", None),
+    ({"pyproject.toml": RANGES, "requirements/dev.txt": PINS}, "django", None),
+    ({"pyproject.toml": RANGES, "constraints.txt": PINS}, "django", None),
+    ({"pyproject.toml": declare("django>=4", "pywin32>=300"),
+      "requirements.txt": 'django==4.2.1\npywin32==306 ; sys_platform == "win32"\n'}, "pywin32", "django"),
+], ids=["stale", "missing", "missing-dir", "sibling", "sibling-dir", "parent-dir", "parent", "nested", "range",
+        "unversioned", "included-range", "unreadable-line", "variable", "missing-include", "dev-only", "constraints",
+        "marked-pin"])
+def test_what_the_compiled_output_does_not_pin_is_reported(tmp_path, files, named, unnamed):
+    got = scan(tmp_path, files)
+    (f,) = [f for f in got if f.check_id == "PY-SCA-002" and f.file.endswith("pyproject.toml")]
+    listed = f.description.split("version the index serves then: ")[1].split(".")[0]
+    assert named in listed and (unnamed is None or unnamed not in listed)
+    assert [f for f in got if f.check_id == "PY-SCA-005"]
+
+
+def test_each_pyproject_is_judged_by_its_own_output(tmp_path):
+    files = {"a/pyproject.toml": RANGES, "a/requirements.txt": PINS, "b/pyproject.toml": RANGES,
+             "b/requirements/main.txt": "django==4.2.1\n"}
+    assert pinning(tmp_path, files) == {"PY-SCA-002": ["b/pyproject.toml"], "PY-SCA-005": ["b/pyproject.toml"]}
+
+
+def test_a_second_manifest_keeps_its_own_005(tmp_path):
+    files = {"pyproject.toml": declare("django>=4"), "requirements.txt": "django==4.2.1\n",
+             "setup.py": "from setuptools import setup\nsetup(name='demo-app', install_requires=['django>=5'])\n"}
+    got = pinning(tmp_path, files)
+    assert got["PY-SCA-002"] == ["setup.py"] and got["PY-SCA-005"]
+
+
+def test_the_pair_from_requirements_in_is_the_same(tmp_path):
+    for n, text in enumerate((PINS, HASHED)):
+        assert pinning(tmp_path / f"in{n}", {"requirements.in": "django>=4\nrequests\n", "requirements.txt": text}) \
+            == pinning(tmp_path / f"toml{n}", {"pyproject.toml": RANGES, "requirements.txt": text}) == {}
+
+
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": RANGES, "requirements/main.txt": PINS},
+    {"requirements.in": "django>=4\nrequests\n", "requirements.txt": PINS},
+], ids=["pyproject", "requirements-in"])
+def test_the_note_counts_no_matched_name_as_unbounded(tmp_path, files):
+    clear_project_cache()
+    make_tree(tmp_path, files)
+    (note,) = rules_sca.sca_notes(get_project(tmp_path))
+    assert "lower version bound" not in note
+
+
+def test_the_note_still_counts_the_name_that_is_not_pinned(tmp_path):
+    clear_project_cache()
+    make_tree(tmp_path, {"pyproject.toml": RANGES.replace("'django>=4'", "'django'"),
+                         "requirements.txt": "requests==2.32.3\n"})
+    (note,) = rules_sca.sca_notes(get_project(tmp_path))
+    assert "1 dependency has no lower version bound" in note
+
+
+def test_5000_names_are_linear(tmp_path):
+    names = [f"pkg{i}" for i in range(5000)]
+    files = {"pyproject.toml": declare(*names), "requirements/main.txt": "".join(f"{n}==1\n" for n in names[1:])}
+    files.update({f"requirements/x{i}.txt": f"{names[0]}>=1\n" for i in range(30)})
+    clear_project_cache()
+    make_tree(tmp_path, files)
+    project = get_project(tmp_path)
+    manifests.read_inventory(project)
+    started = time.time()
+    (f,) = hygiene.unpinned(project)[:1]
+    hygiene.no_lock_or_hashes(project)
+    rules_sca.sca_notes(project)
+    assert time.time() - started < 20

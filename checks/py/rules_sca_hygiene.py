@@ -325,33 +325,129 @@ def _compiled(got) -> tuple[set, dict, set]:
     return candidates.keys() - loose, pins, uncovered
 
 
-def _pinned_beside(project: PyProject, got) -> set:
-    """(manifest, name) covered by a requirements .txt in the manifest's directory that pins every one of its main
-    names: the rule of an x.in beside its x.txt, for pyproject.toml, setup.py and setup.cfg."""
-    by_file = _specs(got)
-    outputs: dict = {}                     # directory -> the pins of each requirements .txt there
-    for file in by_file.keys() | got.inv.includes.keys():
-        if file.lower().endswith(".txt") and manifests._name_role(file) == manifests._MAIN:
-            names: dict = {}
-            for part in got.includes(file):
-                for name, specs in by_file.get(part, {}).items():
-                    names.setdefault(name, []).extend(specs)
-            outputs.setdefault(posixpath.dirname(file), []).append(_exact(names))
-    declared: dict = {}                    # manifest -> group -> name -> specifiers
+_OUTPUT_DIRS = frozenset({"requirements", "requirements.d"})
+# the marker ``poetry export`` puts on every line: the project's own range of Python versions
+_PYTHON_RANGE = re.compile(r"""python(?:_full)?_version ?>=? ?["'][0-9.]{1,12}["']"""
+                           r"""(?: and python(?:_full)?_version ?<=? ?["'][0-9.]{1,12}["'])?""")
+_MAX_OUTPUTS = 16                          # compiled files looked at for one manifest
+
+
+def _pinned_by_outputs(project: PyProject, got) -> tuple[set, dict]:
+    """pyproject.toml, setup.py and setup.cfg against the compiled files of the same project: a requirements .txt in
+    the manifest's directory or in its ``requirements``/``requirements.d`` subdirectory that pins everything it lists
+    and was read in full. Returns ((manifest, name) pinned there, directory -> names that count as locked). A name is
+    covered only when one such file pins it at a version every declared range allows. Main names come from the one
+    file that pins most of them, so a file for something else does not fill the gaps of the one that is installed.
+    A Pipfile keeps the older rule: its own directory, and every main name."""
+    unread = {u.file for u in got.inv.unread}
+    entries: dict = {}                     # file -> (name, version, marker) of what it lists
+    loose: set = set()                     # files that list something from an index without pinning it
+    for r in got.inv.requirements:
+        if r.group != "constraint" and not (r.url or r.vcs):
+            version = _clauses(r.spec)[1]
+            if not r.name or version is None:
+                loose.add(r.file)
+            else:
+                entries.setdefault(r.file, []).append((r.name, version, r.marker))
+    in_directory: dict = {}                # directory -> requirements .txt files there
+    below: dict = {}                       # directory -> those in its requirements subdirectories
+    for file in sorted(entries.keys() | got.inv.includes.keys()):
+        role = manifests._name_role(file)
+        if file.lower().endswith(".txt") and role in (manifests._MAIN, manifests._DEV):
+            directory = posixpath.dirname(file)
+            in_directory.setdefault(directory, []).append((file, role))
+            if posixpath.basename(directory).lower() in _OUTPUT_DIRS:
+                below.setdefault(posixpath.dirname(directory), []).append((file, role))
+    cache: dict = {}
+
+    def pins_of(file: str):
+        """name -> {(version, marker)}, or None when the file is not a compiled output."""
+        if file not in cache:
+            parts = got.includes(file)
+            pins = None
+            if not (parts & unread or parts & loose):
+                pins = {}
+                for part in parts:
+                    for name, version, marker in entries.get(part, ()):
+                        pins.setdefault(name, set()).add((version, marker))
+            cache[file] = pins
+        return cache[file]
+
+    declared: dict = {}                    # manifest -> name -> its entries
     for r in got.inv.requirements:
         if r.name and not (r.url or r.vcs or r.settings or r.overridden) and r.group in _INSTALLED \
                 and posixpath.basename(r.file).lower() in _NOT_REQUIREMENTS:
-            declared.setdefault(r.file, {}).setdefault(r.group, {}).setdefault(r.name, []).append(r.spec)
+            declared.setdefault(r.file, {}).setdefault(r.name, []).append(r)
     covered: set = set()
-    for file, groups in declared.items():
-        own = _own_name(project, file)
-        main = {n: s for n, s in groups.get("main", {}).items() if n != own and not _is_local(project, got, file, n)}
-        for pins in outputs.get(posixpath.dirname(file), ())[:8]:
-            if main and all(_satisfies(pins.get(n), s) for n, s in main.items()):
-                covered.update((file, n) for n in main)
-                covered.update((file, n) for n, s in groups.get("optional", {}).items()
-                               if _satisfies(pins.get(n), s))
-    return covered
+    used: dict = {}                        # directory -> names its compiled outputs pin
+    uncovered: dict = {}                   # directory -> names declared there and not covered
+    for file, names in declared.items():
+        directory, own = posixpath.dirname(file), _own_name(project, file)
+        pipfile = posixpath.basename(file).lower() == "pipfile"
+        found = in_directory.get(directory, []) + ([] if pipfile else below.get(directory, []))
+        outputs = [(f, role, pins) for f, role in found[:_MAX_OUTPUTS] if (pins := pins_of(f)) is not None]
+        wanted = {n: e for n, e in names.items() if n != own and not _is_local(project, got, file, n)}
+        main = {n: [r for r in e if r.group == "main"] for n, e in wanted.items()}
+        main = {n: e for n, e in main.items() if e}
+        best, matched = None, set()
+        for f, role, pins in outputs:
+            if role == manifests._MAIN:
+                got_here = {n for n, e in main.items() if _pinned(pins.get(n), e)}
+                if len(got_here) > len(matched):
+                    best, matched = (f, pins), got_here
+        if pipfile and len(matched) < len(main):
+            best, matched = None, set()
+            wanted = {} if main else wanted
+        sources = dict([best] if best else [])
+        here = set()
+        for name, listed in wanted.items():
+            optional = [r for r in listed if r.group != "main"]
+            if name in main and name not in matched:
+                continue
+            if optional:
+                source = next(((f, pins) for f, _, pins in outputs if _pinned(pins.get(name), optional)), None)
+                if source is None or (pipfile and not main):
+                    continue
+                sources[source[0]] = source[1]
+            here.add(name)
+        covered.update((file, n) for n in here)
+        project_dir = _project_dir(file)
+        uncovered.setdefault(project_dir, set()).update(n for n in names if n != own and n not in here
+                                                        and not _is_local(project, got, file, n))
+        for output, pins in sources.items():
+            for d in (project_dir, _project_dir(output)):
+                used.setdefault(d, set()).update(pins)
+    return covered, {d: names - uncovered.get(d, set()) for d, names in used.items()}
+
+
+def _pinned(pins, entries) -> bool:
+    """Whether one compiled file's pins of a name satisfy every declared entry of it. A pin under a marker says nothing
+    about other platforms, unless the file pins the name under more than one."""
+    if not pins:
+        return False
+    markers = {"" if _PYTHON_RANGE.fullmatch(marker) else marker for _, marker in pins}
+    if "" not in markers and len(markers) < 2 and not all(r.marker for r in entries):
+        return False
+    return _satisfies({version for version, _ in pins}, list({r.spec for r in entries}))
+
+
+def _coverage(project: PyProject, got) -> tuple[set, set, dict, set]:
+    """What compiled files pin, for PY-SCA-002, PY-SCA-005 and the scan note: (.in files compiled in full,
+    (manifest, name) pinned by a compiled file, directory -> names locked, (directory, name) not compiled after all)."""
+    cached = project.__dict__.get("_py_coverage")
+    if cached is None:
+        paired, locked, loose = _compiled(got)
+        covered, more = _pinned_by_outputs(project, got)
+        for directory, names in more.items():
+            locked.setdefault(directory, set()).update(names)
+        cached = project.__dict__["_py_coverage"] = (paired, covered, locked, loose)
+    return cached
+
+
+def matched_by_pins(project: PyProject, got, entries) -> set:
+    """Of (file, name) entries, those whose version a compiled file pins."""
+    paired, covered, _, _ = _coverage(project, got)
+    return {(file, name) for file, name in entries if file in paired or (file, name) in covered}
 
 
 def _satisfies(versions, specs) -> bool:
@@ -378,8 +474,7 @@ def unpinned(project: PyProject) -> list:
             pinned_here.add((r.file, r.name))
     pinning = {name: got.narrowers(entries.values()) for name, entries in constraints.items()}
     commits = _locked_commits(got)
-    paired, _, _ = _compiled(got)
-    beside = _pinned_beside(project, got)
+    paired, beside, _, _ = _coverage(project, got)
     files: dict = {}
     for r in reqs:
         if r.group not in _INSTALLED or r.overridden or _clauses(r.spec)[1] is not None or r.file in paired:
@@ -592,7 +687,8 @@ def no_lock_or_hashes(project: PyProject) -> list:
     for r in got.inv.requirements:
         if r.group != "constraint":
             by_file.setdefault(r.file, []).append(r)
-    _, fixed, loose = _compiled(got)                   # fixed: directory -> names that are locked or hashed
+    _, _, locked, loose = _coverage(project, got)
+    fixed = {d: set(n) for d, n in locked.items()}     # directory -> names that are locked or hashed
     dependencies: dict = {}                            # directory -> {name or URL: first entry}
     for file, entries in by_file.items():
         directory = _project_dir(file)

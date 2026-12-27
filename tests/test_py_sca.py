@@ -7,7 +7,7 @@ import pytest
 
 from pyfix import make_tree
 from pytaint import run, run_results
-from checks.py import manifests, rules_sca
+from checks.py import manifests, rules_sca, rules_sca_hygiene as hygiene
 from checks.py.project import clear_project_cache, get_project
 from enumerator import enumerate_target
 from languages.python import detector
@@ -199,7 +199,7 @@ def test_nameless_url_does_not_crash_or_count(tmp_path, table):
     files = {"requirements.txt": "https://host.example/x.tar.gz\n"}
     (f,) = scan(tmp_path, files)
     assert "could not be fully read" in f.description
-    assert "0 of 0 dependencies" in dated(tmp_path, files)
+    assert "have no row" not in dated(tmp_path, files)    # nothing to count
 
 
 def test_stale_lock_does_not_cover_the_range(tmp_path, table):
@@ -499,9 +499,12 @@ def test_every_declared_name_is_accounted_for(tmp_path, table):
         said = {f.title.split()[2] for f in found if f.title.startswith("Vulnerable")}
         said |= {f.title.split()[-1] for f in found if f.title.startswith("Dependency cannot")}
         declared = {r.name for r in analysis.inv.requirements}
-        assert declared - said <= analysis.unbounded, files
-        if analysis.unbounded:
-            assert f"{len(analysis.unbounded)} dependenc" in note and "no lower version bound" in note, files
+        # what a compiled file pins was matched at that pin, so it is not counted
+        pinned = hygiene.matched_by_pins(project, analysis, analysis.unbounded_at)
+        unbounded = {name for _, name in analysis.unbounded_at - pinned}
+        assert declared - said <= unbounded, files
+        if unbounded:
+            assert f"{len(unbounded)} dependenc" in note and "no lower version bound" in note, files
 
 
 # -- cost ----------------------------------------------------------------------------------------------------------

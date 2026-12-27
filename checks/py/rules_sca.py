@@ -191,6 +191,7 @@ class _Analysis:
         self.uncheckable: dict = {}              # (file, name) -> line, for packages that have rows
         self.not_checkable: set = set()          # names with a git, URL or path entry
         self.unbounded: set = set()              # names with rows and a read with no lower bound
+        self.unbounded_at: set = set()           # (file, name) of those reads
         self.lowest: set = set()                 # (file, name) checked only at the lowest version
         self.compared: set = set()               # names whose version was compared with their rows
         self.frameworks: list = []               # (entry, version or None, reasons): what CONFIG-003 judges
@@ -402,6 +403,7 @@ class _Analysis:
         low, excluded = lowest_allowed(clauses)
         if low is None:
             self.unbounded.add(r.name)
+            self.unbounded_at.add((r.file, r.name))
             return
         self.select(r, low, reasons + [_R_LOWEST])
         if not self.rows(r.name):
@@ -774,8 +776,12 @@ def sca_notes(project: PyProject) -> list[str]:
     if got.not_checkable:
         parts.append(_count(len(got.not_checkable), "dependency", "dependencies")
                      + " from a git, URL or path source could not be checked.")
-    if got.unbounded:
-        parts.append(_count(len(got.unbounded), "dependency has", "dependencies have")
+    # a name that a compiled file pins was matched at that pin, so it is not counted
+    from checks.py.rules_sca_hygiene import matched_by_pins          # it imports this module
+    pinned = matched_by_pins(project, got, got.unbounded_at)
+    unbounded = {name for file, name in got.unbounded_at - pinned}
+    if unbounded:
+        parts.append(_count(len(unbounded), "dependency has", "dependencies have")
                      + " no lower version bound and could not be matched at one.")
     if got.lowest:
         parts.append(_count(len(got.lowest), "version range was", "version ranges were")
@@ -788,6 +794,7 @@ def sca_notes(project: PyProject) -> list[str]:
     if not got.compared:
         parts.append("No dependency was checked against any advisory.")
     without = sum(not got.rows(name) for name in got.names)
-    parts.append(f"{without} of {len(got.names)} dependencies have no row in the bundled set.")
+    if got.names:
+        parts.append(f"{without} of {len(got.names)} dependencies have no row in the bundled set.")
     parts += _eol_notes(project)
     return [*out, " ".join(parts)]
