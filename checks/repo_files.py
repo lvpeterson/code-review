@@ -1,17 +1,23 @@
 """Sensitive files sitting in the scanned tree -- REPO-xxx.
 
 Presence-based: a file on disk isn't necessarily committed. When the target
-is a git checkout, `git ls-files` is used to say which ones are tracked
-(those are the ones in every clone and in history); untracked ones are still
-reported at lower severity since they tend to leak via CI artifacts/images.
+is a git checkout, its `.git/index` says which ones are tracked (those are
+the ones in every clone and in history); untracked ones are still reported at
+lower severity since they tend to leak via CI artifacts/images.
+
+git itself is never started: it obeys the settings in the scanned `.git`, and
+those can run commands or point at another machine.
 """
 from __future__ import annotations
 
+import hashlib
+import os
 import re
-import subprocess
+import stat
+import struct
 from pathlib import Path
 
-from core.fsutil import _SKIP_DIRS, read_text_safe
+from core.fsutil import _SKIP_DIRS, is_link, read_text_safe
 from core.models import Finding
 from core.rulescan import make_finding, rel
 
@@ -20,23 +26,66 @@ _KEY_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
 _PLAN = re.compile(r"(?i)(?:\.tfplan|^tfplan(?:\.\w+)?|^plan\.(?:out|cache|bin))$")
 
 
+_MAX_INDEX_BYTES = 256 * 1024 * 1024
+_MAX_INDEX_ENTRIES = 2_000_000
+
+
+def _index_names(data: bytes) -> set[str] | None:
+    """The file names in a git index (versions 2 and 3, SHA-1). None for anything else: a damaged file, another
+    version, or an extension that must be understood to read it (split and sparse indexes)."""
+    end = len(data) - 20
+    if end < 12 or hashlib.sha1(data[:end], usedforsecurity=False).digest() != data[end:]:
+        return None
+    magic, version, count = struct.unpack_from(">4sII", data)
+    if magic != b"DIRC" or version not in (2, 3) or count > _MAX_INDEX_ENTRIES:
+        return None
+    names: set[str] = set()
+    pos = 12
+    for _ in range(count):
+        if pos + 62 > end:
+            return None
+        extended = struct.unpack_from(">H", data, pos + 60)[0] & 0x4000
+        if extended and version == 2:
+            return None
+        start = pos + (64 if extended else 62)
+        stop = data.find(b"\0", start, end)
+        if stop <= start:
+            return None
+        names.add(data[start:stop].decode("utf-8", "surrogateescape"))
+        pos += (stop - pos) // 8 * 8 + 8  # NUL-padded to a multiple of 8
+    while pos < end:
+        # An extension whose name starts with a capital letter may be skipped; any other may not.
+        if pos + 8 > end or not data[pos:pos + 1].isupper():
+            return None
+        pos += 8 + struct.unpack_from(">I", data, pos + 4)[0]
+    return names if pos == end else None
+
+
 def _tracked(root: Path) -> set[str] | None:
-    if not (root / ".git").exists():
-        return None
+    """Names tracked by the checkout at root; None when that cannot be told. A `.git` that is a file or a link
+    points somewhere else and is not followed."""
+    git = root / ".git"
     try:
-        out = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, timeout=30, check=True)
-    except (OSError, subprocess.SubprocessError):
+        d, f = os.lstat(git), os.lstat(git / "index")
+        if is_link(d) or is_link(f) or not stat.S_ISDIR(d.st_mode) or not stat.S_ISREG(f.st_mode) \
+                or f.st_size > _MAX_INDEX_BYTES:
+            return None
+        return _index_names((git / "index").read_bytes())
+    except OSError:
         return None
-    return {p for p in out.stdout.decode("utf-8", "ignore").split("\0") if p}
 
 
 def scan_project(root: Path) -> list[Finding]:
     tracked = _tracked(root)
+    checkout = os.path.lexists(root / ".git")
     findings: list[Finding] = []
     has_tf = False
 
     def sev(path: Path, high: str, low: str) -> tuple[str, str]:
         r = rel(path, root)
+        if tracked is None and checkout:
+            return high, ("present in the scanned tree (its .git file list could not be read -- confirm whether "
+                          "it's committed)")
         if tracked is None:
             return high, "present in the scanned tree (not a git checkout -- confirm whether it's committed)"
         if r.replace("\\", "/") in tracked:

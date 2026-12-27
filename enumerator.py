@@ -6,9 +6,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from checks.dnl import project
+from checks.dnl.helper import PreflightError
 import languages  # noqa: F401  (import triggers analyzer registration)
 from languages.go import model as go_model
 from core.coverage import not_analysed
+from core.links import network_links, refusal
 from core.models import ScanResult
 from core.owasp_web import tag_results
 from core.registry import get_analyzer
@@ -46,7 +48,12 @@ def enumerate_target(
     language (e.g. a Python backend + a JS frontend), and more than one
     framework within a language (e.g. a Flask app growing FastAPI services
     alongside it) -- all matches run, each as its own ScanResult.
+
+    A link to a network host stops the scan (PreflightError -> CLI exit 2) before anything else looks at the tree.
     """
+    links = network_links(target_path)
+    if links:
+        raise PreflightError(refusal(links))
     with scan_run():
         return _enumerate(target_path, force_language, force_framework, allow_degraded)
 
