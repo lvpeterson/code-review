@@ -1,0 +1,186 @@
+"""Is an export, or a member of an exported object, written more than once or open to change?
+
+`exports.auth = requireAuth; if (DEV) exports.auth = noop` leaves no single value for `auth`. The
+binding resolution asks here before it follows an export name, and a yes resolves to unknown.
+
+Counted as a change, anywhere in the file that exports the name: a second assignment (to
+`exports.x`, `module.exports.x` or `module.exports` itself), a computed key on the exports object,
+`this.x = ..` outside a class, and the exports object handed on in any form (an alias, `Object.assign`,
+`defineProperty` of the name, an argument). Counted in the files that import it, for a member of the
+module object: writing the member or a computed one, and handing the object to code that is not a
+library. Every doubt is a change.
+"""
+from __future__ import annotations
+
+from checks.jsengine import objuse
+from checks.jsengine.exprs import chain, is_name, nodes, prop_of
+
+_ASSIGN = ("assign", "assignx")
+_EVERY = None  # a write that may set any name
+
+
+def _key(e):
+    if e.get("prop") is not None:
+        return e["prop"]
+    c = e.get("computed")
+    return c.get("v") if isinstance(c, dict) and c.get("k") == "str" else _EVERY
+
+
+def _is_target(anc, node) -> bool:
+    """Is `node` what the nearest ancestor assigns, deletes or increments?"""
+    parent = anc[-1] if anc else {}
+    if parent.get("k") in _ASSIGN:
+        return parent.get("target") is node
+    return parent.get("k") == "unary" and parent.get("op") in ("delete", "++", "--")
+
+
+def _export_refs(model, rel):
+    """(node, ancestors) for every use of the exports object: `exports` or `module.exports`."""
+    refs = objuse.refs(model, rel)
+    for _, n, anc in refs.get("exports", []):
+        yield n, anc
+    for _, n, anc in refs.get("module", []):
+        if anc and anc[-1].get("k") == "member" and anc[-1].get("obj") is n and prop_of(anc[-1]) == "exports":
+            yield anc[-1], anc[:-1]
+
+
+def _own_writes(model, rel) -> tuple[int, dict, bool]:
+    """(writes of the whole module, {name: writes}, may any name be changed) in `rel` itself."""
+    cache = model.cache.setdefault("jsexp_own", {})
+    if rel in cache:
+        return cache[rel]
+    whole, names, every = 0, {}, False
+
+    def count(name):
+        nonlocal every
+        if name is _EVERY:
+            every = True
+        else:
+            names[name] = names.get(name, 0) + 1
+
+    for node, anc in _export_refs(model, rel):
+        parent = anc[-1] if anc else {}
+        k = parent.get("k")
+        if _is_target(anc, node):
+            if node.get("k") == "member":  # `module.exports = ..`; `exports = ..` only rebinds a name
+                whole += 1
+        elif k == "member" and parent.get("obj") is node:
+            if _is_target(anc[:-1], parent):
+                count(_key(parent))
+        elif k == "call" and any(a is node for a in parent.get("args") or []):
+            callee, args = parent.get("callee") or {}, parent.get("args") or []
+            if (prop_of(callee) == "defineProperty" and is_name(callee.get("obj"), "Object") and len(args) == 3
+                    and args[0] is node and args[1].get("k") == "str"):
+                count(args[1].get("v"))
+            else:
+                every = True
+        elif k in ("unary", "bin", "if", "cond", "expr", "spread"):
+            pass  # a test, `typeof module.exports`, `{ ...exports }`
+        else:
+            every = True  # aliased, stored or returned
+    for fn in model.ir[rel].functions:
+        if fn.class_ is not None:
+            continue
+        for n in nodes(fn.body):
+            if n.get("k") not in _ASSIGN:
+                continue
+            target = n.get("target") or {}
+            if target.get("k") == "member" and is_name(target.get("obj"), "this"):
+                key = _key(target)
+                if key is _EVERY:
+                    every = True
+                else:
+                    names[key] = names.get(key, 0) + 2  # on top of whatever defined it
+    cache[rel] = whole, names, every
+    return cache[rel]
+
+
+def member_rewritten(model, rel: str, prop: str) -> bool:
+    """May the member `prop` of an object literal in `rel` be replaced through the exports object
+    (`module.exports = {..}; module.exports.x = ..`) or through `this`?"""
+    whole, names, every = _own_writes(model, rel)
+    return every or names.get(prop, 0) > (0 if whole else 1)
+
+
+def _library_call(model, rel, g, call) -> bool:
+    from checks.jsengine.bindings import origins  # bindings imports this module
+
+    callee = call.get("callee") or {}
+    if is_name(callee.get("obj"), "Object") or is_name(callee.get("obj"), "Reflect"):
+        return False
+    found = origins(model, rel, callee, g)
+    return bool(found) and all(
+        (o.kind in ("npm", "call", "new") and o.key.startswith("npm:"))
+        or (o.kind == "method" and o.base is not None and o.base.key.startswith("npm:")) for o in found)
+
+
+def _changed_by(model, rel, name: str, local: str, seen: set) -> bool:
+    """May the file `rel`, which binds the module object to `local`, change its member `name`?"""
+    for g, n, anc in objuse.refs(model, rel).get(local, []):
+        parent = anc[-1] if anc else {}
+        k = parent.get("k")
+        if _is_target(anc, n):
+            continue  # the local name is assigned, the object is not
+        if k == "member" and parent.get("obj") is n:
+            if _is_target(anc[:-1], parent) and _key(parent) in (name, _EVERY):
+                return True
+        elif k == "call" and parent.get("callee") is n or k in ("new", "expr", "spread", "unary", "bin", "if"):
+            continue
+        elif k == "call":
+            if not _library_call(model, rel, g, parent):
+                return True
+        elif k == "var" and parent.get("init") is n and parent.get("name"):
+            if (rel, parent["name"]) not in seen:
+                seen.add((rel, parent["name"]))
+                if _changed_by(model, rel, name, parent["name"], seen):
+                    return True
+        elif not (k == "var" and parent.get("init") is n):  # destructuring reads members
+            return True
+    return False
+
+
+def _writes_through_require(model, irel, spec: str, name: str) -> bool:
+    """`require('./m').name = ..` without a name for the module."""
+    for fn in model.ir[irel].functions:
+        for n in nodes(fn.body):
+            if n.get("k") not in _ASSIGN:
+                continue
+            target = n.get("target") or {}
+            base = target.get("obj") if target.get("k") == "member" else None
+            if (isinstance(base, dict) and base.get("k") == "call" and is_name(base.get("callee"), "require")
+                    and base.get("args") and base["args"][0].get("v") == spec and _key(target) in (name, _EVERY)):
+                return True
+    return False
+
+
+def rewritten(model, rel: str, name: str) -> bool:
+    """May the export `name` of `rel` have a value other than the one its definition gives it?"""
+    cache = model.cache.setdefault("jsexp_rewritten", {})
+    if (rel, name) in cache:
+        return cache[(rel, name)]
+    cache[(rel, name)] = True  # a cycle proves nothing
+    cache[(rel, name)] = res = _rewritten(model, rel, name)
+    return res
+
+
+def _rewritten(model, rel: str, name: str) -> bool:
+    whole, names, every = _own_writes(model, rel)
+    if every or whole > 1 or names.get(name, 0) > 1:
+        return True
+    if name == "default":
+        return False
+    if whole and names.get(name):
+        return True
+    # beside an `export default`, a default import is that value and not the module object
+    module_objects = ("*",) if any(x.name == "default" for x in model.ir[rel].exports) else ("default", "*")
+    for irel, imp in objuse.importers(model, rel):
+        if irel not in model.ir:
+            continue
+        for bound in imp.names:
+            local = bound.get("local")
+            if local and bound.get("imported") in module_objects \
+                    and _changed_by(model, irel, name, local, {(irel, local)}):
+                return True
+        if _writes_through_require(model, irel, imp.spec, name):
+            return True
+    return False

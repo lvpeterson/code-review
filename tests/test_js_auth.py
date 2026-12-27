@@ -2418,3 +2418,57 @@ def test_unless_on_another_table_middleware(tmp_path, js_mode):
     src = _PPS_HEAD + _pps_jwt(_PPS_JWT_OK) + ("app.use(passport.authenticate('jwt').unless({ path: ['/login'] }));\n"
                                                "app.get('/a', h);\napp.get('/login', h);\n")
     assert _states(tmp_path, {"app.js": src}) == {"/a": "protected", "/login": "unprotected"}
+
+
+# -- an export that is written again is not the middleware it was ---------------------------------------------
+
+_XW_LIB = ("const jwt = require('jsonwebtoken');\n"
+           "function requireAuth(req, res, next) { try { jwt.verify(req.headers.authorization, 'k') } "
+           "catch (e) { return res.status(401).end() } next(); }\n"
+           "const noop = (req, res, next) => next();\n")
+_XW_HEAD = "const express = require('express');\nconst app = express();\nconst h = (req, res) => res.json({});\n"
+_XW_MEMBER = "const m = require('./m');\napp.get('/a', m.auth, h);\n"
+_XW_WHOLE = "const auth = require('./m');\napp.get('/a', auth, h);\n"
+_XW_NAMED = "const { auth } = require('./m');\nrequire('./patch');\napp.get('/a', auth, h);\n"
+# name: (lib/m.js after the two functions, app.js after the app, other files, protected)
+_XW = {
+    "once": ("exports.auth = requireAuth;\n", _XW_MEMBER, {}, True),
+    "once_module_exports": ("module.exports = requireAuth;\n", _XW_WHOLE, {}, True),
+    "once_object": ("module.exports = { auth: requireAuth };\n", _XW_MEMBER, {}, True),
+    "once_next_to_the_es_marker": ("Object.defineProperty(exports, '__esModule', { value: true });\n"
+                                   "exports.auth = requireAuth;\n", _XW_MEMBER, {}, True),
+    "module_object_given_to_the_framework": ("exports.auth = requireAuth;\n",
+                                             "const m = require('./m');\napp.locals.x = 1;\napp.get('/a', m.auth, h);\n", {}, True),
+    "conditional_second_write": ("exports.auth = requireAuth;\nif (process.env.DEV) exports.auth = noop;\n",
+                                 _XW_MEMBER, {}, False),
+    "conditional_module_exports": ("module.exports = requireAuth;\nif (process.env.T) module.exports = noop;\n",
+                                   _XW_WHOLE, {}, False),
+    "module_exports_member": ("exports.auth = requireAuth;\nmodule.exports.auth = noop;\n", _XW_MEMBER, {}, False),
+    "object_then_member": ("module.exports = { auth: requireAuth };\nmodule.exports.auth = noop;\n", _XW_MEMBER, {}, False),
+    "written_in_a_function": ("exports.auth = requireAuth;\nexports.disable = () => { exports.auth = noop };\n",
+                              _XW_MEMBER, {}, False),
+    "this_in_a_method": ("module.exports = { auth: requireAuth, off() { this.auth = noop } };\n", _XW_MEMBER, {}, False),
+    "define_property": ("exports.auth = requireAuth;\nObject.defineProperty(exports, 'auth', { value: noop });\n",
+                        _XW_MEMBER, {}, False),
+    "object_assign_on_exports": ("exports.auth = requireAuth;\nObject.assign(module.exports, require('./o'));\n",
+                                 _XW_MEMBER, {}, False),
+    "computed_on_exports": ("exports.auth = requireAuth;\nexports[process.env.N] = noop;\n", _XW_MEMBER, {}, False),
+    "exports_alias": ("exports.auth = requireAuth;\nconst e = exports;\ne.auth = noop;\n", _XW_MEMBER, {}, False),
+    "importer_assigns_the_module_object": ("module.exports = { auth: requireAuth };\n", _XW_NAMED,
+                                           {"patch.js": "const m = require('./lib/m');\nObject.assign(m, { auth: (q, s, n) => n() });\n"}, False),
+    "importer_writes_a_member": ("exports.auth = requireAuth;\n", _XW_NAMED,
+                                 {"patch.js": "const m = require('./lib/m');\nm.auth = (q, s, n) => n();\n"}, False),
+    "importer_writes_through_require": ("exports.auth = requireAuth;\n", _XW_NAMED,
+                                        {"patch.js": "require('./lib/m').auth = (q, s, n) => n();\n"}, False),
+    "importer_computed_write": ("exports.auth = requireAuth;\n", _XW_NAMED,
+                                {"patch.js": "const m = require('./lib/m');\nm[process.env.N] = (q, s, n) => n();\n"}, False),
+    "importer_hands_it_on": ("exports.auth = requireAuth;\n", _XW_NAMED,
+                             {"patch.js": "const m = require('./lib/m');\nrequire('./other')(m);\n"}, False),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_XW))
+def test_an_export_with_a_second_write_is_unknown(tmp_path, js_mode, name):
+    lib, app, extra, want = _XW[name]
+    auths, _, _ = _run(tmp_path, {"lib/m.js": _XW_LIB + lib, "app.js": _XW_HEAD + app.replace("'./", "'./lib/", 1), **extra})
+    assert (auths["/a"]["state"] == "protected") == want, auths["/a"]["reasons"]

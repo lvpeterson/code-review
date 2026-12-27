@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
-from checks.jsengine import objuse
+from checks.jsengine import exportwrites, objuse
 from checks.jsengine.ir import FileIR, FunctionIR, _walk
 
 MAX_DEPTH = 12
@@ -348,6 +348,8 @@ def _member_of(o, payload, prop, rel, line, ctx, depth):
         found = _find_export(o.key, prop, ctx, depth)
         return found if found is not None else _unk(f"export {prop} not found in {o.key}", rel, line)
     if o.kind == "obj" and payload is not None:
+        if exportwrites.member_rewritten(ctx.model, o.file, prop):
+            return _unk(f"member {prop} is written more than once or open to change", rel, line)
         if o.holder is not None and objuse.changed(ctx.model, o.holder):
             return _unk("the object is changed after it is created or handed to other code", rel, line)
         return _obj_member(payload, o.file, prop, rel, line, ctx, depth)
@@ -479,6 +481,8 @@ def _find_export(rel, name, ctx, depth):
     if depth > MAX_DEPTH:
         return _unk("depth limit reached", rel, 0)
     f = ctx.model.ir[rel]
+    if exportwrites.rewritten(ctx.model, rel, name):
+        return _unk(f"export {name} of {rel} is written more than once or open to change", rel, 0)
     ctx.active.add(key)
     try:
         for ex in f.exports:
