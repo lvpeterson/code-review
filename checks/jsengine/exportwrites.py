@@ -172,7 +172,8 @@ def _rewritten(model, rel: str, name: str) -> bool:
     if whole and names.get(name):
         return True
     # beside an `export default`, a default import is that value and not the module object
-    module_objects = ("*",) if any(x.name == "default" for x in model.ir[rel].exports) else ("default", "*")
+    esm = next(_export_refs(model, rel), None) is None and any(x.name == "default" for x in model.ir[rel].exports)
+    module_objects = ("*",) if esm else ("default", "*")
     for irel, imp in objuse.importers(model, rel):
         if irel not in model.ir:
             continue
