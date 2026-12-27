@@ -52,7 +52,19 @@ detected but have no analyzer yet.
   `cond && (mw = y)`, destructuring assignment) is `unknown` as well.
 - **Caveat: `passport.authenticate`** -- routes behind `passport.authenticate(...)`,
   including OAuth callback routes, count as protected only for a registered strategy whose
-  library checks the credential before the handler runs; others are `unknown`.
+  library checks the credential before the handler runs; others are `unknown`. A registration
+  without a name takes the package's default name only when the strategy is written as
+  `passport.use(new X(...))`, or held in a const used nowhere else, with readable options that
+  set no `name`. Every strategy name is `unknown` when that is not so, when the passport object is
+  used for anything but a direct call of `use`, `authenticate`, `authorize`, `initialize`,
+  `session`, `serializeUser`, `deserializeUser` or `transformAuthInfo`, when it is handed to
+  first-party code (`require('./config/passport')(passport)` included), or when an analysed file
+  loads source by a relative path that the engine did not read (or a computed path while source
+  was left out). Registrations in test-named files count like any other.
+- **Caveat: `.unless`** -- only express-jwt's `.unless({ path })` with literal strings is read, called
+  on the `expressjwt(...)` call itself or on a const used only for `.unless` and as route
+  middleware. A route with a parameter or wildcard is `unknown` when a listed string starts with the
+  literal text before it, because express-unless reads a backslash as a slash and Express does not.
 - **Caveat: conditional denies** -- a deny inside an auth-named middleware counts as
   protective even when it sits in a conditional branch (a heuristic). Verify middleware
   that denies only for some methods or paths.
@@ -68,7 +80,9 @@ one is `unknown` and says why. There is no command-line option for them yet.
 
 - **`TRUST_SERVER_STATE`**: trust login state the server is expected to set (`req.user`,
   `req.session.userId`, `c.get('user')`, `ensureLoggedIn()` and the like).
-- **`ASSUME_ENV_SECRETS`**: assume a verifier key read from `process.env.X` is set.
+- **`ASSUME_ENV_SECRETS`**: assume a verifier key read from `process.env.X` is set. express-jwt's
+  `secret` needs no switch when it is exactly `process.env.X` (or a const holding that), because
+  express-jwt throws at startup without one. A default, template or concatenation still does.
 
 With `TRUST_SERVER_STATE` on, the engine checks the writes to that state that it can read. It does
 not see every one, so a route may be reported `protected` when:
