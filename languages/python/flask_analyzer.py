@@ -303,7 +303,8 @@ class _Hook:
 
     @property
     def source(self) -> str:
-        return f"before_request '{self.name}' in {self.file}:{self.line}"
+        twice = pyauth.TWICE_SOURCE if self.exempt.twice else ""
+        return f"before_request '{self.name}' in {self.file}:{self.line}{twice}"
 
 
 def _chains(reg: _Registry, key, seen: tuple = ()) -> list:
@@ -362,7 +363,8 @@ def _exprs_guards(project, module: str, elts: list) -> tuple:
 
 
 def _downgrade(gs: list) -> list:
-    return [pyauth.Guard(g.name, "unknown", g.symbol) if g.verdict == "protects" else g for g in gs]
+    return [pyauth.Guard(g.name, "unknown", g.symbol, twice=g.twice) if g.verdict == "protects" else g
+            for g in gs]
 
 
 def _attr_guards(project, module: str, value: ast.AST, methods: list) -> tuple:
@@ -412,6 +414,15 @@ def _class_guards(project, cls, methods: list) -> tuple:
                 g = _downgrade(g)
             found += g
             public = public or p
+    if pyauth.doubtful_bases(project, cls):
+        # An inherited guard list may come from another definition of the base, or not exist in it.
+        found = pyauth.doubted(found)
+        if not found and any(
+                _class_attr(project, o, attr) is not None
+                for c in [cls, *class_bases(project, cls)] for b in c.node.bases if _expr_dotted(b)
+                for o in project.lookup(c.module, _expr_dotted(b))[2]
+                if not isinstance(o, str) and o.kind == "class" for attr in ("decorators", "method_decorators")):
+            found = [pyauth.Guard(cls.qualname, "unknown", twice=True)]
     return found, public
 
 
@@ -591,15 +602,20 @@ def _hook_owner(project, reg, module: str, owner_dotted: str, attr: str):
 def _collect_hooks(project, reg, route_mods: dict) -> list:
     hooks: list = []
 
-    def add(mod, fn, owner_dotted, attr, unconditional, sym=None):
+    def add(mod, fn, owner_dotted, attr, unconditional, sym=None, twice=False):
         if mod.is_test:
             return  # hooks in test modules never count
         sym = sym or Symbol(mod.name, f"{fn.name}@{fn.lineno}", "function", fn)
         unread = not pyauth.body_denies(project, sym)
-        if unread and not pyauth.rests_on_unparsed(project, sym) and not pyauth.optional_unread(project, sym):
+        other = unread and pyauth.may_deny(project, sym)
+        if unread and not other and not pyauth.rests_on_unparsed(project, sym) \
+                and not pyauth.optional_unread(project, sym):
             return
-        register(mod, fn.name, fn.lineno, owner_dotted, attr, unconditional,
-                 guards.Exempt(unresolved=True) if unread else guards.scan_exempt(project, mod.name, sym, _PROFILE))
+        exempt = guards.Exempt(unresolved=True, twice=other) if unread \
+            else guards.scan_exempt(project, mod.name, sym, _PROFILE)
+        if twice:  # the name it is registered by stands for more than one function
+            exempt.unresolved = exempt.twice = True
+        register(mod, fn.name, fn.lineno, owner_dotted, attr, unconditional, exempt)
 
     def register(mod, name, line, owner_dotted, attr, unconditional, exempt):
         scope, key, owner = _hook_owner(project, reg, mod.name, owner_dotted, attr)
@@ -622,10 +638,16 @@ def _collect_hooks(project, reg, route_mods: dict) -> list:
                   and node.func.attr in _HOOK_ATTRS and len(node.args) == 1):
                 owner, target = dotted_name(node.func.value), dotted_name(node.args[0])
                 sym = project.resolve(mod.name, target) if target else None
+                twice = bool(target) and project.ambiguous(mod.name, target)
                 if owner and sym is not None and sym.kind in ("function", "method"):
                     fsym = Symbol(sym.module, f"{sym.qualname}@{sym.node.lineno}", "function", sym.node)
+                    if twice and not pyauth.body_denies(project, fsym) and pyauth.any_denies(project, mod.name, target):
+                        if not mod.is_test:
+                            register(mod, target, node.lineno, owner, node.func.attr, id(node) in top_calls,
+                                     guards.Exempt(unresolved=True, twice=True))
+                        continue
                     add(project.module(sym.module) or mod, sym.node, owner, node.func.attr,
-                        id(node) in top_calls, fsym)
+                        id(node) in top_calls, fsym, twice)
                 elif owner and target and not mod.is_test and project.unparsed_origin(mod.name, target):
                     register(mod, target, node.lineno, owner, node.func.attr, id(node) in top_calls,
                              guards.Exempt(unresolved=True))
@@ -852,6 +874,9 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
             info = _make_info(project, reg, guard_module, owner_key, [d.node for d in decos],
                               [d.dotted for d in decos], sym, decided, base)
             expr = _arg_or_kw(node, 2, "view_func") if attr == "add_url_rule" else (node.args or [None])[0]
+            referred = _expr_dotted(expr) if expr is not None else None
+            if referred and project.ambiguous(view_module, referred):
+                info.guards[:] = pyauth.doubted(info.guards)
             view = _expr_dotted(expr) if sym is None and expr is not None else None
             if view and project.unparsed_origin(view_module, view):
                 info.guards.append(pyauth.unread_guard(view))

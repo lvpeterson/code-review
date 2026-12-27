@@ -501,7 +501,8 @@ class Mw:
 
     @property
     def source(self) -> str:
-        return f"middleware '{self.name}' in {self.file}:{self.line}"
+        twice = pyauth.TWICE_SOURCE if self.exempt.twice else ""
+        return f"middleware '{self.name}' in {self.file}:{self.line}{twice}"
 
 
 def _dj_path(path: str) -> str:
@@ -547,7 +548,28 @@ def _middleware_entries(project, dotted: str, it: _MwItem, certain: bool) -> lis
     if dotted == _LRM:
         return [Mw("lrm", "LoginRequiredMiddleware", it.file, it.line, confident=certain)]
     mod_name, _, name = dotted.rpartition(".")
-    sym = project.resolve(mod_name, name) if mod_name and project.module(mod_name) is not None else None
+    settings = project.module_for_rel(it.file)
+    sym, twice, every = project.resolve_string(settings.name, dotted) if settings is not None else (None, False, [])
+    out: list = _read_middleware(project, dotted, sym, it, certain)
+    denies = any(m.kind == "project" for m in out)
+    if twice:
+        for m in out:
+            m.exempt.unresolved = m.exempt.twice = True
+            m.confident = False
+    if denies:
+        return out
+    # Another definition of it, or of what it calls, may deny.
+    other = twice and any(pyauth.may_deny(project, o) for o in every)
+    if not other and sym is not None and sym.kind == "class":
+        other = pyauth.may_deny(project, sym)
+    if other:
+        return [Mw("unknown", leaf, it.file, it.line, guards.Exempt(unresolved=True, twice=True), False)]
+    return out
+
+
+def _read_middleware(project, dotted: str, sym: Optional[Symbol], it: _MwItem, certain: bool) -> list:
+    leaf = dotted.rpartition(".")[2]
+    mod_name = dotted.rpartition(".")[0]
     out: list = []
     if sym is None and project.is_unparsed(mod_name):
         return [Mw("unknown", leaf, it.file, it.line, confident=False)]
@@ -558,8 +580,10 @@ def _middleware_entries(project, dotted: str, it: _MwItem, certain: bool) -> lis
         for m in _ENTRY_METHODS:
             entry = find_method(project, sym, m)
             if entry is not None and pyauth.body_denies(project, entry):
-                out.append(Mw("project", sym.qualname, it.file, it.line,
-                              guards.scan_exempt(project, entry.module, entry, PROFILE), certain))
+                exempt = guards.scan_exempt(project, entry.module, entry, PROFILE)
+                if pyauth.leans(project, sym):
+                    exempt.unresolved = exempt.twice = True
+                out.append(Mw("project", sym.qualname, it.file, it.line, exempt, certain))
         if not out and pyauth.rests_on_unparsed(project, sym):
             return [Mw("unknown", leaf, it.file, it.line, confident=False)]
         return out
@@ -670,6 +694,7 @@ class RouteInfo:
     action_perm: Optional[tuple] = None               # (node, module) from @action(permission_classes=...)
     module: str = ""                                  # module of the urls.py entry (resolves `as_view(...)` kwargs)
     unread: str = ""                                  # the view's name, when it comes from an unparsed file
+    twice: bool = False                               # the view's name stands for more than one view
 
 
 @dataclass
@@ -704,7 +729,7 @@ class Resolver:
         return g, False, False
 
     def _upt(self, module: str, call: Optional[ast.Call]) -> pyauth.Guard:
-        arg = None
+        arg = sym = None
         if call is not None:
             arg = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "test_func"), None)
         ok = False
@@ -717,7 +742,12 @@ class Resolver:
             if sym is not None and sym.kind in ("function", "method"):
                 ps = sym.node.args.posonlyargs + sym.node.args.args
                 ok = bool(ps) and guards.predicate_sound(self.project, sym.module, sym.node, PROFILE, sym, {ps[0].arg})
-        return pyauth.Guard("user_passes_test", "protects" if ok else "unknown")
+        twice = arg is not None and (
+            pyauth.shaky(self.project, Symbol(module, f"<lambda>@{arg.lineno}", "function", arg))
+            if isinstance(arg, ast.Lambda) else
+            bool(dotted_name(arg)) and self.project.ambiguous(module, dotted_name(arg))
+            or sym is not None and sym.kind in ("function", "method") and pyauth.shaky(self.project, sym))
+        return pyauth.Guard("user_passes_test", "protects" if ok and not twice else "unknown", twice=twice)
 
     def _expr_guards(self, module: str, expr: ast.AST) -> tuple:
         """Guards for a decorator expression that may be a list/tuple of decorators."""
@@ -779,27 +809,41 @@ class Resolver:
             if isinstance(node.op, ast.BitAnd):
                 return ga + gb, pa and pb
             verdicts = [g.verdict for g in ga + gb]
+            twice = any(g.twice for g in ga + gb)
             if not ga or not gb or pa or pb:
                 v = "not_guard"
             elif all(x == "protects" for x in verdicts):
                 v = "protects"
             else:
                 v = "unknown" if "unknown" in verdicts else "not_guard"
-            return [pyauth.Guard("permission OR", v)], False
+            return [pyauth.Guard("permission OR", v, twice=twice)], False
         if isinstance(node, ast.UnaryOp):
             return [pyauth.Guard("permission NOT", "unknown")], False
         if isinstance(node, ast.Call):
             node = node.func
         s = _const_str(node)
         if s is not None:
-            mod_name, _, name = s.rpartition(".")
-            sym = project.resolve(mod_name, name) if mod_name and project.module(mod_name) is not None else None
-            return self._perm_for(sym, s, methods)
+            sym, twice, every = project.resolve_string(module, s)
+            gs, public = self._perm_for(sym, s, methods)
+            if twice:
+                got = pyauth.doubted(gs)
+                if not any(g.verdict == "unknown" for g in got) \
+                        and any(pyauth.may_deny(project, o) for o in every):
+                    return [pyauth.Guard(_leaf(s), "unknown", twice=True)], False
+                return got, public and got == gs
+            return self._leaning(gs), public
         d = dotted_name(node)
         if not d:
             return [pyauth.Guard("<expression>", "unknown")], False
         sym = project.resolve(module, d)
-        return self._perm_for(sym, project.qualify(module, d), methods)
+        gs, public = self._perm_for(sym, project.qualify(module, d), methods)
+        got = [pyauth.settle(project, module, d, g, _PERM_PROTECT) for g in self._leaning(gs)]
+        return got, public and not any(g.twice for g in got)
+
+    def _leaning(self, gs: list) -> list:
+        """A permission class whose denial rests on something with more than one definition is for review."""
+        return [pyauth.doubted([g])[0] if g.symbol is not None and pyauth.leans(self.project, g.symbol) else g
+                for g in gs]
 
     def _perm_for(self, sym: Optional[Symbol], qualified: str, methods: set) -> tuple:
         leaf = _leaf(qualified)
@@ -896,6 +940,8 @@ class Resolver:
                 self._func_decorators(sym, methods, res)
         elif sym is not None:
             self._func_decorators(sym, methods, res)
+        if info.twice:
+            res.guards = pyauth.doubted(res.guards)
         return res
 
     def _func_decorators(self, sym: Symbol, methods: set, res: Resolution) -> None:
@@ -944,6 +990,11 @@ class Resolver:
             res.guards.append(pyauth.unread_guard(cls.qualname))  # an unread base or mixin may deny
         if res.drf:
             self._drf_perms(mro, info, methods, res)
+        if pyauth.doubtful_bases(project, cls):  # a mixin or base may be another class than the one read
+            res.guards = pyauth.doubted(res.guards)
+            if not any(g.verdict == "unknown" for g in res.guards) \
+                    and pyauth.may_deny(project, cls, _AUTH_MIXINS):
+                res.guards.append(pyauth.Guard(cls.qualname, "unknown", twice=True))
 
     def _method_decorators(self, classes: list, methods: set, res: Resolution) -> None:
         covered: set = set()
@@ -995,6 +1046,8 @@ class Resolver:
                     continue
                 g = guards.gate(project, pyauth.Guard(m.qualname, "protects" if pyauth.body_denies(project, m)
                                                       else "not_guard", m), PROFILE)
+                if pyauth.leans(project, m):
+                    g = pyauth.doubted([g])[0]
                 if g.verdict != "not_guard":
                     if not bypass:
                         res.guards.append(g)
@@ -1035,6 +1088,8 @@ class Resolver:
     def _pred_guard(self, name: str, m: Symbol) -> pyauth.Guard:
         if not _can_deny(m.node):
             return pyauth.Guard(m.qualname, "never", m)
+        if pyauth.leans(self.project, m):
+            return pyauth.Guard(name, "unknown", m, twice=True)
         if guards.predicate_sound(self.project, m.module, m.node, PROFILE, m):
             return pyauth.Guard(name, "protects", m)
         return pyauth.Guard(name, "unknown", m)
@@ -1103,7 +1158,8 @@ class Resolver:
                 elif not res.drf:
                     out.append(("protects" if mw.confident else "unknown", mw.source))
             elif mw.kind == "unknown":
-                out.append(("unknown", f"{mw.name} in {mw.file}:{mw.line}; not statically resolvable"))
+                twice = pyauth.TWICE_SOURCE if mw.exempt.twice else ""
+                out.append(("unknown", f"{mw.name} in {mw.file}:{mw.line}{twice}; not statically resolvable"))
             else:
                 effect = mw_effect(mw, route.path)
                 if effect == "yes":

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from checks.py import env
-from checks.py.callgraph import call_name, callees, find_method, resolve_call
+from checks.py.callgraph import call_name, callees, enclosing_class, find_method, resolve_call
 from checks.py.project import PyProject, Symbol
 from core.rulescan import mask_comments
 from core.models import Finding, Route
@@ -266,7 +266,123 @@ def _node_strength(project: PyProject, sym: Symbol, node: ast.AST,
     return None
 
 
-def _own_strength(project: PyProject, sym: Symbol) -> Optional[str]:
+def redefined_call(project: PyProject, sym: Symbol, call: ast.Call) -> bool:
+    """The callee of `call`, written in `sym`, may be more than one function."""
+    name = _dotted_name(call.func)
+    if not name:
+        return False
+    head, _, rest = name.partition(".")
+    if sym.kind == "method" and head in ("self", "cls") and rest and "." not in rest:
+        name = f"{sym.qualname.rpartition('.')[0]}.{rest}"
+    return project.redefined(sym.module, name)
+
+
+def _deciders(node: ast.AST) -> list:
+    """The expressions that decide whether `node` denies: tests, what a permission method returns, what runs in
+    a `try` that has a handler, and whatever is assigned to a name one of these reads."""
+    if isinstance(node, ast.Lambda):
+        return [node.body]
+    nodes = list(ast.walk(node))
+    out = [n.test for n in nodes if isinstance(n, (ast.If, ast.While, ast.IfExp, ast.Assert))]
+    out += [c for n in nodes if isinstance(n, ast.comprehension) for c in n.ifs]
+    out += [st for n in nodes if isinstance(n, ast.Try) and n.handlers for st in n.body]
+    if getattr(node, "name", "") in _PERMISSION_METHODS | {"test_func"}:
+        out += [n.value for n in nodes if isinstance(n, ast.Return) and n.value is not None]
+    values: dict = {}
+    for n in nodes:
+        if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and n.value is not None:
+            for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                for x in ast.walk(t):
+                    if isinstance(x, ast.Name):
+                        values.setdefault(x.id, []).append(n.value)
+    read: set = set()
+    todo = list(out)
+    while todo:
+        for x in ast.walk(todo.pop()):
+            if isinstance(x, ast.Name) and x.id not in read:
+                read.add(x.id)
+                got = values.get(x.id, [])
+                out += got
+                todo += got
+    return out
+
+
+def _redefined_dependency(project: PyProject, sym: Symbol, deciders: list) -> bool:
+    """A parameter that decides is filled by a FastAPI dependency (or its alias) with more than one meaning."""
+    args = getattr(sym.node, "args", None)
+    if args is None:
+        return False
+    read = {n.id for e in deciders for n in ast.walk(e) if isinstance(n, ast.Name)}
+    positional = args.posonlyargs + args.args
+    defaults = dict(zip((a.arg for a in reversed(positional)), reversed(args.defaults)))
+    defaults.update({a.arg: d for a, d in zip(args.kwonlyargs, args.kw_defaults) if d is not None})
+    for a in [*positional, *args.kwonlyargs]:
+        if a.arg not in read:
+            continue
+        exprs = [x for x in (a.annotation, defaults.get(a.arg)) if x is not None]
+        alias = _dotted_name(a.annotation) if a.annotation is not None else None
+        if alias:
+            if project.redefined(sym.module, alias) or project.ambiguous(sym.module, alias) and any(
+                    getattr(o, "kind", "") == "assign" for o in project.lookup(sym.module, alias)[2]):
+                return True
+            got = project.resolve(sym.module, alias)
+            if got is not None and got.kind == "assign":
+                exprs.append(got.node)
+        for e in exprs:
+            for c in ast.walk(e):
+                if isinstance(c, ast.Call) and _leaf(_exc_name(c)) in ("Depends", "Security") and c.args:
+                    name = _dotted_name(c.args[0])
+                    if name and project.redefined(sym.module, name):
+                        return True
+    return False
+
+
+def shaky(project: PyProject, sym: Symbol, depth: int = 3, _seen: Optional[set] = None) -> bool:
+    """What `sym` decides on comes from a function, class or dependency that has more than one definition."""
+    cache = project.__dict__.setdefault("_shaky_cache", {})
+    key = (sym.module, id(sym.node), depth)
+    if key in cache:
+        return cache[key]
+    seen = _seen if _seen is not None else set()
+    if depth <= 0 or sym.kind == "assign" or sym in seen:
+        return False
+    seen.add(sym)
+    if sym.kind == "class":
+        methods = [find_method(project, sym, n) for n in sorted(_CLASS_ENTRY_METHODS | {"__init__", "test_func"})]
+        got = any(m is not None and shaky(project, m, depth, seen) for m in methods)
+    else:
+        deciders = _deciders(sym.node)
+        calls = [n for e in deciders for n in ast.walk(e) if isinstance(n, ast.Call)]
+        got = any(redefined_call(project, sym, c) for c in calls) or _redefined_dependency(project, sym, deciders)
+        if not got:
+            for c in calls:
+                target = resolve_call(project, sym, c)
+                if target is not None and target.kind != "assign" and shaky(project, target, depth - 1, seen):
+                    got = True
+                    break
+    cache[key] = got
+    return got
+
+
+def doubtful_bases(project: PyProject, cls: Symbol, _seen: Optional[set] = None) -> bool:
+    """A base class of `cls`, at any distance, may be more than one class."""
+    seen = _seen if _seen is not None else set()
+    if cls in seen:
+        return False
+    seen.add(cls)
+    for base in getattr(cls.node, "bases", []):
+        name = _dotted_name(base)
+        if not name:
+            continue
+        if project.ambiguous(cls.module, name):
+            return True
+        parent = project.resolve(cls.module, name)
+        if parent is not None and parent.kind == "class" and doubtful_bases(project, parent, seen):
+            return True
+    return False
+
+
+def _own_strength(project: PyProject, sym: Symbol, sure: bool = False) -> Optional[str]:
     best: Optional[str] = None
     node = sym.node
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _PERMISSION_METHODS:
@@ -278,18 +394,20 @@ def _own_strength(project: PyProject, sym: Symbol) -> Optional[str]:
     stack: list[tuple[ast.AST, bool]] = [(node, False)]
     while stack and best != "strong":
         n, in_handler = stack.pop()
-        best = _max(best, _node_strength(project, sym, n, in_handler))
+        if not (sure and isinstance(n, ast.Call) and redefined_call(project, sym, n)):
+            best = _max(best, _node_strength(project, sym, n, in_handler))
         child_in = in_handler or isinstance(n, ast.ExceptHandler)
         stack.extend((c, child_in) for c in ast.iter_child_nodes(n))
     return best
 
 
 def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
-                  _seen: Optional[set] = None) -> Optional[str]:
+                  _seen: Optional[set] = None, sure: bool = False) -> Optional[str]:
     """Strongest deny evidence in `sym` or its resolved callees: "strong" (401/403,
     auth-shaped exception, login redirect, credential verifier), "weak" (any other
     raise or abort), or None. Cycle-safe and depth-limited. For classes only the
-    request-entry methods (has_permission, dispatch, ...) are examined."""
+    request-entry methods (has_permission, dispatch, ...) are examined.
+    `sure`: only what does not rest on a function or class with more than one definition."""
     if depth <= 0:
         return None
     seen = _seen if _seen is not None else set()
@@ -298,30 +416,112 @@ def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
     seen.add(sym)
     if sym.kind == "class":
         best: Optional[str] = None
+        doubtful = sure and doubtful_bases(project, sym)
         for name in sorted(_CLASS_ENTRY_METHODS):
             m = find_method(project, sym, name)
+            if m is not None and sure:
+                own = f"{sym.qualname}.{name}"
+                if doubtful and (m.module, m.qualname) != (sym.module, own) or project.redefined(sym.module, own):
+                    continue
             if m is not None:
-                best = _max(best, deny_strength(project, m, depth, seen))
+                best = _max(best, deny_strength(project, m, depth, seen, sure))
                 if best == "strong":
                     break
         return best
-    best = _own_strength(project, sym)
+    # Where the decision itself rests on a redefined callee, only an unconditional strict callee is sure.
+    best = None if sure and shaky(project, sym) else _own_strength(project, sym, sure)
     if best == "strong":
         return best
-    for callee in _demanded(project, sym):
+    called = _demanded(project, sym)
+    if sure:
+        kept = {resolve_call(project, sym, n) for n in ast.walk(sym.node)
+                if isinstance(n, ast.Call) and not redefined_call(project, sym, n)}
+        called = [c for c in called if c in kept]
+    for callee in called:
         # Only strong evidence propagates up from callees; a callee's bare raise/abort
         # says nothing about this symbol being a guard.
-        if callee.kind != "assign" and deny_strength(project, callee, depth - 1, seen) == "strong":
+        if callee.kind != "assign" and deny_strength(project, callee, depth - 1, seen, sure) == "strong":
             return "strong"
     return best
 
 
-def body_denies(project: PyProject, sym: Symbol, depth: int = 3) -> bool:
+def body_denies(project: PyProject, sym: Symbol, depth: int = 3, sure: bool = False) -> bool:
     """True when `sym` visibly denies requests: strong evidence (here or in a callee),
     or weak evidence (a bare raise/abort) in the symbol's own body when its name is
     strictly auth-shaped. Validators and 404 helpers that only raise are not guards."""
-    s = deny_strength(project, sym, depth)
+    s = deny_strength(project, sym, depth, sure=sure)
     return s == "strong" or (s == "weak" and bool(_is_strict_auth_name(_leaf(sym.qualname))))
+
+
+def leans(project: PyProject, sym: Symbol) -> bool:
+    """Whether `sym` denies is not proven: its denial rests on a function, class or method with more than one
+    definition."""
+    if sym.kind == "assign":
+        return False
+    if sym.kind == "class" and not body_denies(project, sym):
+        init = find_method(project, sym, "__init__")
+        if init is not None and body_denies(project, init):
+            return doubtful_bases(project, sym) and init.qualname != f"{sym.qualname}.__init__" \
+                or leans(project, init)
+    if body_denies(project, sym, sure=True):
+        return False
+    return body_denies(project, sym) or shaky(project, sym)
+
+
+def may_deny(project: PyProject, sym: Symbol, known: frozenset = frozenset(), depth: int = 3) -> bool:
+    """`sym` denies under one of the meanings its callees and bases may have."""
+    if sym.kind == "assign" or depth <= 0:
+        return False
+    if body_denies(project, sym):
+        return True
+    if sym.kind == "class":
+        return any(name and project.ambiguous(sym.module, name)
+                   and any_denies(project, sym.module, name, known, depth - 1)
+                   for name in map(_dotted_name, getattr(sym.node, "bases", [])))
+    for n in ast.walk(sym.node):
+        if isinstance(n, ast.Call) and redefined_call(project, sym, n):
+            name = _dotted_name(n.func)
+            if any_denies(project, sym.module, name, known, depth - 1):
+                return True
+    return False
+
+
+def any_denies(project: PyProject, module: str, dotted: str, known: frozenset = frozenset(),
+               depth: int = 3) -> bool:
+    """One of the things `dotted` may stand for denies."""
+    for got in project.lookup(module, dotted)[2]:
+        if isinstance(got, str):
+            if got in known or _leaf(got) in known:
+                return True
+        elif got.kind != "assign":
+            if may_deny(project, got, known, depth):
+                return True
+        elif _leaf(dotted) in known:
+            return True
+    return False
+
+
+def doubted(guards: list) -> list:
+    """The guards of a view whose name may stand for more than one view: none of them is proven to run."""
+    return [Guard(g.name, "unknown", g.symbol, twice=True) if g.verdict == "protects" else g for g in guards]
+
+
+def settle(project: PyProject, module: str, dotted: str, g: "Guard",
+           known: frozenset = frozenset()) -> "Guard":
+    """`g`, the verdict on the code that was read for `dotted`, checked against the other things it may be: a
+    guard protects only when it is proven which code it is and that this code denies."""
+    sym = g.symbol
+    if g.verdict == "protects":
+        if project.ambiguous(module, dotted) or sym is not None and leans(project, sym):
+            return Guard(g.name, "unknown", sym, twice=True)
+    elif g.verdict in ("never", "not_guard"):
+        other = project.ambiguous(module, dotted) and any_denies(project, module, dotted, known)
+        if other or sym is not None and sym.kind != "assign" and not body_denies(project, sym) \
+                and may_deny(project, sym, known):
+            return Guard(g.name, "unknown", sym, twice=True, was_never=g.verdict == "never")
+    elif project.ambiguous(module, dotted):
+        g.twice = True
+    return g
 
 
 @dataclass
@@ -330,6 +530,8 @@ class Guard:
     verdict: str  # "protects" | "never" | "unknown" | "not_guard"
     symbol: Optional[Symbol] = None
     unread: bool = False  # unknown because part of it is in a project file that could not be parsed
+    twice: bool = False  # unknown because it has more than one definition or file
+    was_never: bool = False  # the definition that was read never denies, another one does
 
 
 def unread_guard(name: str, symbol: Optional[Symbol] = None) -> Guard:
@@ -373,6 +575,7 @@ def rests_on_unparsed(project: PyProject, sym: Symbol, depth: int = 3, _seen: Op
 # -- wiring that a file which did not parse may hold ------------------------------------------
 
 UNREAD_SOURCE = " could not be parsed and may add a guard"
+TWICE_SOURCE = " (it has more than one definition or file)"
 
 _FROM = re.compile(r"^[ \t]*from[ \t]+(\.*)((?:\w[\w.]*)?)[ \t]+import[ \t]+(\([^()]{0,4000}\)|[^\n#()]+)", re.MULTILINE)
 _IMPORT = re.compile(r"^[ \t]*import[ \t]+(\w[\w., \t]*)", re.MULTILINE)
@@ -431,9 +634,13 @@ def unread_wiring(project: PyProject, marker: re.Pattern) -> list:
 
 
 def classify_guard(project: PyProject, module: str, dotted: str, known: set[str]) -> Guard:
-    leaf = _leaf(dotted)
-    if leaf in PUBLIC_MARKERS:
+    if _leaf(dotted) in PUBLIC_MARKERS:
         return Guard(dotted, "not_guard")
+    return settle(project, module, dotted, _read_guard(project, module, dotted, known), frozenset(known))
+
+
+def _read_guard(project: PyProject, module: str, dotted: str, known: set[str]) -> Guard:
+    leaf = _leaf(dotted)
     sym = project.resolve(module, dotted)
     if sym is not None and sym.kind != "assign":
         if body_denies(project, sym):
@@ -473,6 +680,7 @@ class AuthResult:
     unresolved: str = ""
     guards: list[Guard] = field(default_factory=list)
     unread: list[str] = field(default_factory=list)  # names that are unknown because a file did not parse
+    twice: list[str] = field(default_factory=list)  # names with more than one definition or file
 
 
 def _join(names: list[str]) -> str:
@@ -491,7 +699,10 @@ def decide(route_guards: list[Guard], globals_: list[tuple[str, str]]) -> AuthRe
     if unresolved:
         unread = [g.name for g in route_guards if g.unread]
         unread += [src for _v, src in globals_ if src.endswith(UNREAD_SOURCE)]
-        return AuthResult(UNKNOWN, unresolved=_join(unresolved), guards=list(route_guards), unread=unread)
+        twice = [g.name for g in route_guards if g.twice]
+        twice += [src.partition(TWICE_SOURCE)[0] for _v, src in globals_ if TWICE_SOURCE in src]
+        return AuthResult(UNKNOWN, unresolved=_join(unresolved), guards=list(route_guards), unread=unread,
+                          twice=twice)
     return AuthResult(UNPROTECTED, guards=list(route_guards))
 
 
@@ -502,6 +713,8 @@ def apply(route: Route, result: AuthResult) -> None:
         route.meta["auth_unresolved"] = result.unresolved
     if result.unread:
         route.meta["auth_unread"] = result.unread
+    if result.twice:
+        route.meta["auth_twice"] = result.twice
     route.auth_decorators = [g.name for g in result.guards if g.verdict == "protects"]
 
 
@@ -528,6 +741,10 @@ def missing_auth_findings(routes: list[Route]) -> list[Finding]:
                 text = ("This route is registered through a project helper, so its login check could not be "
                         "confirmed" + (f" (seen: {seen})" if seen else "") + ". Confirm it actually denies "
                         "unauthenticated requests.")
+            elif route.meta.get("auth_twice"):
+                text = (f"A login check on this route ({_join(route.meta['auth_twice'])}) has more than one "
+                        "definition or file that it may come from, so which code runs, and whether it denies, "
+                        "is not proven. Confirm that the one that runs denies unauthenticated requests.")
             out.append(Finding(
                 check_id="AUTH-001",
                 severity=severity,
@@ -560,7 +777,7 @@ def never_denies_findings(guards: list[Guard], project: PyProject) -> list[Findi
     seen: set[Symbol] = set()
     for g in guards:
         sym = g.symbol
-        if g.verdict != "never" or sym is None or sym in seen:
+        if not (g.verdict == "never" or g.was_never) or sym is None or sym in seen:
             continue
         seen.add(sym)
         mod = project.module(sym.module)
@@ -578,4 +795,7 @@ def never_denies_findings(guards: list[Guard], project: PyProject) -> list[Findi
             file=file,
             line=getattr(sym.node, "lineno", 1),
         ))
+        if g.was_never:  # reported before, and still: but another definition of it does deny
+            out[-1].confidence = "REVIEW"
+            out[-1].description += " It has more than one definition or file, and another one does deny."
     return out

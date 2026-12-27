@@ -417,7 +417,8 @@ class _Walker:
         func = dotted_name(call.func) or "path"
         info = dj.RouteInfo(sym, sym if sym is not None and sym.kind == "class" else None, wrappers, as_view,
                             module=mod.name,
-                            unread=d if sym is None and d and project.unparsed_origin(mod.name, d) else "")
+                            unread=d if sym is None and d and project.unparsed_origin(mod.name, d) else "",
+                            twice=bool(d) and project.ambiguous(mod.name, d))
         self._add(mod, call.lineno, path, handler, methods, surface, sym, info,
                   f"{func}({path!r}, {handler})", seen)
 
@@ -526,7 +527,8 @@ class _Walker:
             if "?" in (prefix, reg):
                 path = "?"
             self._add(rmod, line, path, vname, methods or None, True, cls,
-                      dj.RouteInfo(cls, cls, list(self._wstack), unread=unread),
+                      dj.RouteInfo(cls, cls, list(self._wstack), unread=unread,
+                                   twice=project.ambiguous(rmod.name, vname)),
                       f"router.register({reg!r}, {vname})", kind=kind)
         if cls is None:
             return
@@ -550,7 +552,8 @@ class _Walker:
                         kw = next((k.value for k in d.node.keywords if k.arg == "permission_classes"), None)
                         perm = (kw, c.module) if kw is not None else None
                     self._add(rmod, st.lineno, path, f"{vname}.{st.name}", methods, True, msym,
-                              dj.RouteInfo(msym, cls, list(self._wstack), None, perm),
+                              dj.RouteInfo(msym, cls, list(self._wstack), None, perm,
+                                           twice=project.ambiguous(rmod.name, vname)),
                               f"@action {vname}.{st.name}", kind=f"action:{st.name}")
                     break
 

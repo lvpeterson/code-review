@@ -67,6 +67,7 @@ class Exempt:
     paths: set = field(default_factory=set)
     path_prefixes: set = field(default_factory=set)
     unresolved: bool = False
+    twice: bool = False  # unresolved because part of it has more than one definition or file
 
 
 # -- literal resolution -----------------------------------------------------
@@ -257,7 +258,7 @@ def _test_ok(project, module: str, test: ast.AST, auth_vars: set, prof: Profile)
 
 def verifier_call(project, module: str, call: ast.Call, prof: Profile) -> bool:
     d = dotted_name(call.func)
-    if not d:
+    if not d or project.redefined(module, d):
         return False
     q = project.qualify(module, d)
     return bool(pyauth._VERIFY_LEAF.match(q.rpartition(".")[2]) or q in pyauth._VERIFY_QUALIFIED
@@ -471,6 +472,8 @@ def scan_exempt(project, module: str, sym: Symbol, prof: Profile) -> Exempt:
                 positive_exits.update(id(r) for st in node.body for r in ast.walk(st) if isinstance(r, ast.Return))
     if not hook_sound(project, module, sym, positive_exits, prof) or not real_auth(project, module, sym, prof):
         ex.unresolved = True
+    if pyauth.leans(project, sym):
+        ex.unresolved = ex.twice = True
     if any(id(n) not in consumed for n in prof.scope_nodes(sym.node)):
         ex.unresolved = True
     # Helpers the guard calls may branch on the route in ways that are not readable.
@@ -1334,7 +1337,7 @@ def gate(project, guard, prof: Profile):
     """Downgrade a resolved "protects" guard to "unknown" unless its body is sound."""
     sym = guard.symbol
     if guard.verdict == "protects" and sym is not None and not guard_sound(project, sym, prof):
-        return pyauth.Guard(guard.name, "unknown", sym)
+        return pyauth.Guard(guard.name, "unknown", sym, twice=pyauth.shaky(project, sym))
     return guard
 
 

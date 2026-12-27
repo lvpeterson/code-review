@@ -265,6 +265,39 @@ def _scheme_verdict(project, module: str, call: ast.Call) -> Optional[str]:
 
 
 def _named_guard(project, module: str, dotted: str, depth: int, seen: frozenset) -> pyauth.Guard:
+    got = _read_named_guard(project, module, dotted, depth, seen)
+    return pyauth.settle(project, module, dotted, got, frozenset(KNOWN_AUTH_INDICATORS))
+
+
+def _alias_twice(project, module: str, func) -> dict:
+    """{parameter: alias} for the annotations that name more than one thing, one of which carries a dependency."""
+    args = func.args
+    out: dict = {}
+    for a in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
+        for n in ast.walk(a.annotation) if a.annotation is not None else ():
+            d = dotted_name(n) if isinstance(n, (ast.Name, ast.Attribute)) else None
+            if not d or not project.ambiguous(module, d):
+                continue
+            if any(o.kind == "assign" and _annotation_deps(project, o.module, getattr(o.node, "value", None))
+                   for o in project.lookup(module, d)[2] if not isinstance(o, str)):
+                out[a.arg] = d
+    return out
+
+
+def _param_guards(project, module: str, func, depth: int = 3, seen: frozenset = frozenset()) -> list:
+    """The guards a function's parameters bring."""
+    twice = _alias_twice(project, module, func)
+    out = []
+    for name, m, call in _param_deps(project, module, func):
+        g = _dep_guard(project, m, call, depth, seen)
+        if g is not None:
+            out += pyauth.doubted([g]) if name in twice else [g]
+    named = {name for name, _m, _c in _param_deps(project, module, func)}
+    out += [pyauth.Guard(alias, "unknown", twice=True) for name, alias in twice.items() if name not in named]
+    return out
+
+
+def _read_named_guard(project, module: str, dotted: str, depth: int, seen: frozenset) -> pyauth.Guard:
     sym = project.resolve(module, dotted)
     if sym is not None and sym.kind == "assign" and depth > 0:
         value = getattr(sym.node, "value", None)
@@ -276,7 +309,7 @@ def _named_guard(project, module: str, dotted: str, depth: int, seen: frozenset)
             if inner and sym not in seen:
                 g = _named_guard(project, sym.module, inner, depth - 1, seen | {sym})
                 if g.verdict != "not_guard" or g.symbol is not None:
-                    return pyauth.Guard(dotted, g.verdict, g.symbol, g.unread)
+                    return pyauth.Guard(dotted, g.verdict, g.symbol, g.unread, g.twice, g.was_never)
     if sym is not None and sym.kind == "class" and find_method(project, sym, "__call__") is None:
         init = find_method(project, sym, "__init__")
         if init is not None:
@@ -290,17 +323,13 @@ def _named_guard(project, module: str, dotted: str, depth: int, seen: frozenset)
     g = pyguards.gate(project, pyauth.classify_guard(project, module, dotted, KNOWN_AUTH_INDICATORS), _PROFILE)
     if sym is not None and sym.kind in ("function", "method") and depth > 0 and g.verdict != "protects":
         # A dependency that itself depends on a protecting dependency is protected through it.
-        subs = []
-        for _name, m, call in _param_deps(project, sym.module, sym.node):
-            sub = _dep_guard(project, m, call, depth - 1, seen | {sym})
-            if sub is not None:
-                subs.append(sub)
+        subs = _param_guards(project, sym.module, sym.node, depth - 1, seen | {sym})
         if any(s.verdict == "protects" for s in subs):
             return pyauth.Guard(dotted, "protects", sym)
         if any(s.unread for s in subs) or _unread_params(project, sym.module, sym.node):
             return pyauth.unread_guard(dotted, sym)
         if g.verdict != "never" and any(s.verdict == "unknown" for s in subs):
-            return pyauth.Guard(dotted, "unknown", sym)
+            return pyauth.Guard(dotted, "unknown", sym, twice=any(s.twice for s in subs))
     return g
 
 
@@ -321,7 +350,8 @@ def _dep_guard(project, module: str, call: ast.Call, depth: int = 3,
 
 
 def _downgrade(gs: list) -> list:
-    return [pyauth.Guard(g.name, "unknown", g.symbol) if g.verdict == "protects" else g for g in gs]
+    return [pyauth.Guard(g.name, "unknown", g.symbol, twice=g.twice) if g.verdict == "protects" else g
+            for g in gs]
 
 
 def _deps_expr_guards(project, module: str, expr: Optional[ast.AST], certain: bool = True) -> list:
@@ -329,12 +359,17 @@ def _deps_expr_guards(project, module: str, expr: Optional[ast.AST], certain: bo
     if expr is None or (isinstance(expr, ast.Constant) and expr.value is None):
         return []
     elts = None
+    listed_twice = None  # the list's name, when it stands for more than one list
     if isinstance(expr, (ast.List, ast.Tuple)):
         elts = expr.elts
     elif isinstance(expr, (ast.Name, ast.Attribute)):
         d = dotted_name(expr)
         sym = project.resolve(module, d) if d else None
         value = getattr(sym.node, "value", None) if sym is not None and sym.kind == "assign" else None
+        if d and project.ambiguous(module, d) and any(
+                not isinstance(o, str) and getattr(getattr(o.node, "value", None), "elts", None)
+                for o in project.lookup(module, d)[2]):
+            listed_twice = d
         if isinstance(value, (ast.List, ast.Tuple)):
             module, elts = sym.module, value.elts
     if elts is None:
@@ -347,6 +382,8 @@ def _deps_expr_guards(project, module: str, expr: Optional[ast.AST], certain: bo
                 out.append(g)
         else:
             out.append(pyauth.Guard("<expression>", "unknown"))
+    if listed_twice:
+        out = pyauth.doubted(out) + [pyauth.Guard(listed_twice, "unknown", twice=True)]
     return out if certain else _downgrade(out)
 
 
@@ -665,7 +702,8 @@ class _Mw:
 
     @property
     def source(self) -> str:
-        return f"middleware '{self.name}' in {self.file}:{self.line}"
+        twice = pyauth.TWICE_SOURCE if self.exempt.twice else ""
+        return f"middleware '{self.name}' in {self.file}:{self.line}{twice}"
 
 
 def _build_mws(project, reg: _Registry) -> list:
@@ -690,9 +728,19 @@ def _build_mws(project, reg: _Registry) -> list:
                                pyguards.scan_exempt(project, mod.name, sym, _PROFILE), confident))
             elif pyauth.rests_on_unparsed(project, sym):
                 out.append(_Mw(r.fn.name, file, r.line, r.owner, "http", pyguards.Exempt(), False, True))
+            elif pyauth.may_deny(project, sym):
+                out.append(_Mw(r.fn.name, file, r.line, r.owner, "http",
+                               pyguards.Exempt(unresolved=True, twice=True), False, True))
             continue
         leaf = r.cls.rpartition(".")[2]
         cls = project.resolve(r.module, r.cls)
+        twice = project.ambiguous(r.module, r.cls)
+        denies = cls is not None and cls.kind == "class" and pyauth.body_denies(project, cls)
+        if not denies and (twice and pyauth.any_denies(project, r.module, r.cls)
+                           or cls is not None and cls.kind == "class" and pyauth.may_deny(project, cls)):
+            out.append(_Mw(leaf, file, r.line, r.owner, "http",
+                           pyguards.Exempt(unresolved=True, twice=True), False, True))
+            continue
         if (cls is None and project.unparsed_origin(r.module, r.cls)) or (
                 cls is not None and cls.kind == "class" and not pyauth.body_denies(project, cls)
                 and pyauth.rests_on_unparsed(project, cls)):
@@ -708,8 +756,10 @@ def _build_mws(project, reg: _Registry) -> list:
         if entry is None or not pyauth.body_denies(project, cls):
             continue
         emod = project.module(entry.module) or mod
-        out.append(_Mw(cls.qualname, file, r.line, r.owner, style,
-                       pyguards.scan_exempt(project, emod.name, entry, _PROFILE), confident))
+        exempt = pyguards.scan_exempt(project, emod.name, entry, _PROFILE)
+        if twice or pyauth.leans(project, cls):
+            exempt.unresolved = exempt.twice = True
+        out.append(_Mw(cls.qualname, file, r.line, r.owner, style, exempt, confident))
     return out
 
 
@@ -858,8 +908,7 @@ def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
                         methods = [kind.upper()]
                     sub = deco.args[0] if deco.args else deco.kwargs.get("path")
                     sub = sub if isinstance(sub, str) else None
-                    guards = [_dep_guard(project, m, c) for _n, m, c in _param_deps(project, mod.name, node)]
-                    guards = [g for g in guards if g is not None]
+                    guards = _param_guards(project, mod.name, node)
                     guards += _unread_params(project, mod.name, node)
                     if project.unparsed_origin(owner_mod, owner_dotted):
                         guards.append(pyauth.unread_guard(owner_dotted))
@@ -899,9 +948,7 @@ def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
                 api = attr.startswith("add_api")
                 if sym is not None:
                     if api:
-                        guards = [g for g in (_dep_guard(project, m, c)
-                                              for _n, m, c in _param_deps(project, sym.module, sym.node))
-                                  if g is not None]
+                        guards = _param_guards(project, sym.module, sym.node)
                         guards += _unread_params(project, sym.module, sym.node)
                     if hasattr(sym.node, "decorator_list"):
                         stacked, public = _stacked_guards(
@@ -909,6 +956,8 @@ def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
                             {id(d.node) for d in parse_decorators(sym.node)
                              if _route_deco(project, sym.module, d) is not None})
                         guards += stacked
+                if ename and project.ambiguous(mod.name, ename):
+                    guards = pyauth.doubted(guards)
                 for unread in (ename, owner_dotted):
                     if unread and project.unparsed_origin(mod.name, unread):
                         guards.append(pyauth.unread_guard(unread))

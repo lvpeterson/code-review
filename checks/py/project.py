@@ -106,6 +106,130 @@ def _dotted(parts: tuple[str, ...]) -> str:
     return ".".join(parts)
 
 
+def _imported(node: ast.AST, pkg: str) -> list:
+    """(local name, dotted target) for each name an import statement binds; a star gives ("*", module)."""
+    if isinstance(node, ast.Import):
+        return [(a.asname, a.name) if a.asname else (a.name.split(".")[0],) * 2 for a in node.names]
+    base = node.module or ""
+    if node.level:
+        parts = pkg.split(".") if pkg else []
+        up = node.level - 1
+        if up > len(parts):
+            return []
+        parts = parts[:len(parts) - up]
+        if base:
+            parts.append(base)
+        base = ".".join(parts)
+    out = []
+    for a in node.names:
+        if a.name == "*":
+            if base:
+                out.append(("*", base))
+        else:
+            out.append((a.asname or a.name, f"{base}.{a.name}" if base else a.name))
+    return out
+
+
+def _stored(target: ast.AST) -> list:
+    return [n.id for n in ast.walk(target) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))]
+
+
+def _catches_import_error(handler: ast.ExceptHandler) -> bool:
+    types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return any(isinstance(t, ast.Name) and t.id in ("ImportError", "ModuleNotFoundError") for t in types)
+
+
+def _is_stub_def(node: ast.AST) -> bool:
+    """A property setter or an `@overload` signature: no second definition of the name."""
+    for d in node.decorator_list:
+        leaf = d.attr if isinstance(d, ast.Attribute) else getattr(d, "id", "")
+        if leaf == "overload" or isinstance(d, ast.Attribute) and leaf in ("setter", "getter", "deleter"):
+            return True
+    return False
+
+
+def _rebound(tree: ast.Module, pkg: str) -> dict:
+    """The names (and `Class.method`s) a module binds in more than one way at module level:
+    {name: {meaning key: (kind, payload)}} with kind "def" (node), "assign" (statement), "import" (target)
+    or "other". The same target imported twice, or the same value assigned twice, is one meaning."""
+    seen: dict = {}
+
+    def add(name: str, key: tuple, kind: str, payload) -> None:
+        if name != "_":
+            seen.setdefault(name, {}).setdefault(key, (kind, payload))
+
+    def other(target: ast.AST, st: ast.AST) -> None:
+        for name in _stored(target):
+            add(name, ("o", id(st)), "other", None)
+
+    def assign(st: ast.AST, target: ast.AST, value: ast.AST, optional: set) -> None:
+        if not isinstance(target, ast.Name):
+            other(target, st)
+        elif not (target.id in optional and isinstance(value, ast.Constant) and value.value is None):
+            add(target.id, ("a", ast.dump(value)), "assign", st)  # not `except ImportError: name = None`
+
+    def walk(body: list, prefix: str, optional: set) -> None:
+        for st in body:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if not _is_stub_def(st):
+                    add(prefix + st.name, ("n", id(st)), "def", st)
+                    if isinstance(st, ast.ClassDef) and not prefix:
+                        walk(st.body, st.name + ".", set())
+                continue
+            if isinstance(st, ast.Try):
+                walk(st.body, prefix, optional)
+                tried = {name for x in st.body if isinstance(x, (ast.Import, ast.ImportFrom))
+                         for name, _ in _imported(x, pkg)}
+                for h in st.handlers:
+                    walk(h.body, prefix, optional | tried if _catches_import_error(h) else optional)
+                walk(st.orelse, prefix, optional)
+                walk(st.finalbody, prefix, optional)
+                continue
+            if hasattr(ast, "Match") and isinstance(st, ast.Match):
+                for case in st.cases:
+                    walk(case.body, prefix, optional)
+                continue
+            walk(getattr(st, "body", []), prefix, optional)
+            walk(getattr(st, "orelse", []), prefix, optional)
+            if prefix:
+                continue  # in a class body only the methods count
+            if isinstance(st, (ast.Import, ast.ImportFrom)):
+                for name, target in _imported(st, pkg):
+                    if name != "*":
+                        add(name, ("i", target), "import", target)
+            elif isinstance(st, ast.Assign):
+                for t in st.targets:
+                    assign(st, t, st.value, optional)
+            elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                assign(st, st.target, st.value, optional)
+            elif isinstance(st, (ast.AugAssign, ast.For, ast.AsyncFor)):
+                other(st.target, st)
+            elif isinstance(st, ast.Delete):
+                for t in st.targets:
+                    other(t, st)
+
+    walk(tree.body, "", set())
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        declared = {name for n in ast.walk(fn) if isinstance(n, ast.Global) for name in n.names}
+        if not declared:
+            continue
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                written = [n.id]
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n is not fn:
+                written = [n.name]
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                written = [name for name, _ in _imported(n, pkg)]
+            else:
+                continue
+            for name in written:
+                if name in declared:
+                    add(name, ("o", id(fn)), "other", None)
+    return {name: meanings for name, meanings in seen.items() if len(meanings) > 1}
+
+
 class PyProject:
     def __init__(self, root: Path):
         self.root = root
@@ -128,6 +252,10 @@ class PyProject:
         self._unparsed_mods: dict[str, ParsedFile] = {}  # module names of files that exist but did not parse
         self._unparsed_rels: dict[str, ParsedFile] = {}
         self.skipped_dirs: dict[str, int] = {}
+        self._roots: set[tuple[str, ...]] = {()}
+        self._rebound: dict[str, dict] = {}
+        self._cand_cache: dict[tuple[str, str], list] = {}
+        self._lookups: dict[tuple[str, str], tuple] = {}
         self._build()
 
     def _skip_part(self, parts: tuple[str, ...], i: int) -> bool:
@@ -156,7 +284,7 @@ class PyProject:
                 files.append((path, parts))
         files.sort(key=lambda t: t[1])
 
-        roots: set[tuple[str, ...]] = {()}
+        roots = self._roots
         for path in iter_named_files(root, _ROOT_MARKERS):
             parts = path.relative_to(root).parts
             if self._skipped(parts):
@@ -243,10 +371,34 @@ class PyProject:
                     local.setdefault(_dotted(sub), other)
             self._local[mod.name] = local
 
+    def _candidates(self, importer: Module, name: str) -> list:
+        """The files an absolute `name` reaches from the source roots that contain `importer` and from its script
+        folder: parsed modules, or the ParsedFile of one that did not parse."""
+        key = (importer.name, name)
+        hit = self._cand_cache.get(key)
+        if hit is None:
+            local = self._local.get(importer.name, {}).get(name)
+            if local is not None:
+                hit = [local]
+            else:
+                here = tuple(importer.pf.rel.replace("\\", "/").split("/"))[:-1]
+                bases = [here[:i] for i in range(len(here) + 1) if here[:i] in self._roots]
+                found: dict = {}
+                for base in [*bases, self._script_dir(importer)]:
+                    stem = "/".join(base + tuple(name.split(".")))
+                    for rel in (stem + "/__init__.py", stem + ".py"):
+                        got = self._by_rel.get(rel) or self._unparsed_rels.get(rel)
+                        if got is not None:
+                            found[rel] = got  # a package beats a module of the same folder
+                            break
+                hit = list(found.values())
+            self._cand_cache[key] = hit
+        return hit
+
     def _find(self, importer: Module, name: str) -> Optional[Module]:
-        """Module `name` as imported from `importer`: its Lambda root first, then the project's
-        normal resolution, then a module or package in the importer's own directory (what Python
-        finds for a script run from that directory)."""
+        """Module `name` as imported from `importer`: its Lambda root first, then the one file the importer's
+        own source roots and script folder give. With none or several there: the project's normal resolution,
+        then a module or package in the importer's own directory."""
         if name.split(".")[0] in sys.builtin_module_names:
             return None  # builtin/frozen modules are never project files
         local = self._local.get(importer.name)
@@ -254,6 +406,9 @@ class PyProject:
             got = local.get(name)
             if got is not None:
                 return got
+        near = self._candidates(importer, name)
+        if len(near) == 1:
+            return near[0] if isinstance(near[0], Module) else None  # None: that file did not parse
         got = self.module(name)
         if got is not None:
             return got
@@ -361,12 +516,13 @@ class PyProject:
                     visit(st.finalbody)
 
         visit(tree.body)
+        pkg = mod.name if mod.is_package else mod.name.rpartition(".")[0]
+        self._rebound[mod.name] = _rebound(tree, pkg)
 
         binds: dict[str, str] = {}
         stars: list[str] = []
         self._bindings[mod.name] = binds
         self._stars[mod.name] = stars
-        pkg = mod.name if mod.is_package else mod.name.rpartition(".")[0]
         from_star: dict[str, str] = {}  # names bound from _LIBRARY_STARS
 
         def bind(node: ast.AST, top: bool) -> None:
@@ -376,35 +532,16 @@ class PyProject:
                 else:
                     binds.setdefault(k, v)
 
-            if isinstance(node, ast.Import):
-                for a in node.names:
-                    if a.asname:
-                        put(a.asname, a.name)
-                    else:
-                        top_name = a.name.split(".")[0]
-                        put(top_name, top_name)
-            elif isinstance(node, ast.ImportFrom):
-                base = node.module or ""
-                if node.level:
-                    parts = pkg.split(".") if pkg else []
-                    up = node.level - 1
-                    if up > len(parts):
-                        return
-                    parts = parts[:len(parts) - up]
-                    if base:
-                        parts.append(base)
-                    base = ".".join(parts)
-                for a in node.names:
-                    if a.name == "*":
-                        if base:
-                            stars.append(base)
-                        if (not node.level and base in _LIBRARY_STARS and self._find(mod, base) is None
-                                and not self._names_unresolved(mod, base.split("."))):
-                            for name in _LIBRARY_STARS[base]:
-                                put(name, f"{base}.{name}")
-                                from_star[name] = f"{base}.{name}"
-                        continue
-                    put(a.asname or a.name, f"{base}.{a.name}" if base else a.name)
+            for local, target in _imported(node, pkg):
+                if local != "*":
+                    put(local, target)
+                    continue
+                stars.append(target)
+                if (not getattr(node, "level", 0) and target in _LIBRARY_STARS and self._find(mod, target) is None
+                        and not self._names_unresolved(mod, target.split("."))):
+                    for name in _LIBRARY_STARS[target]:
+                        put(name, f"{target}.{name}")
+                        from_star[name] = f"{target}.{name}"
 
         # Module-body imports (including top-level if/try/with) win over nested ones.
         top_nodes: set[int] = set()
@@ -581,6 +718,115 @@ class PyProject:
             if sm is not None and self._origin(sm.name, parts, seen, hops + 1):
                 return True
         return False
+
+    # -- names with more than one meaning -----------------------------
+
+    def lookup(self, module: str, dotted: str) -> tuple:
+        """(ambiguous, redefined, outcomes) for `dotted` as seen from `module`. Ambiguous: some hop to it (a
+        re-export, a star import, the module lookup, the head of a dotted name) has more than one definition or
+        file. Redefined: ambiguous, and it is a function, class or import that differs, not only an assigned
+        value. Outcomes: every Symbol it may stand for, and the dotted name of every library one."""
+        key = (module, dotted)
+        hit = self._lookups.get(key)
+        if hit is None:
+            out: dict = {}
+            files: list = []
+            m = self.module(module)
+            if m is not None:
+                self._walk_name(m, tuple(dotted.split(".")), out, files, set(), 0)
+            many = bool(files) or len(out) > 1
+            hit = self._lookups[key] = (
+                many, bool(files) or len(out) > 1 and any(k[0] not in ("a", "o") for k in out),
+                [v for v in out.values() if v is not None])
+        return hit
+
+    def ambiguous(self, module: str, dotted: str) -> bool:
+        return self.lookup(module, dotted)[0]
+
+    def redefined(self, module: str, dotted: str) -> bool:
+        return self.lookup(module, dotted)[1]
+
+    def _walk_name(self, m: Module, parts: tuple, out: dict, files: list, seen: set, hops: int) -> None:
+        if hops > _MAX_HOPS or not parts or not all(parts) or (m.name, parts) in seen:
+            return
+        seen.add((m.name, parts))
+        rebound = self._rebound.get(m.name, {})
+        head, qual = parts[0], _dotted(parts)
+
+        def definition(key: tuple, node: ast.AST) -> None:
+            if len(parts) == 1:
+                out[key] = Symbol(m.name, head, "class" if isinstance(node, ast.ClassDef) else "function", node)
+                return
+            members = [st for st in getattr(node, "body", [])
+                       if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) and st.name == parts[1]]
+            out[key] = Symbol(m.name, qual, "method", members[-1]) if members and len(parts) == 2 else None
+
+        if head in rebound:
+            for key, (kind, payload) in rebound[head].items():
+                if kind == "import":
+                    self._walk_target(m, payload, parts[1:], out, files, seen, hops)
+                elif kind == "def":
+                    definition(key, payload)
+                elif kind == "assign" and len(parts) == 1:
+                    out[key] = Symbol(m.name, head, "assign", payload)
+                else:
+                    out[key] = None
+            return
+        if len(parts) > 1 and qual in rebound:
+            for key, (_kind, node) in rebound[qual].items():
+                out[key] = Symbol(m.name, qual, "method", node)
+            return
+        sym = self._symbols[m.name].get(qual)
+        if sym is not None:
+            out[("a" if sym.kind == "assign" else "n", id(sym.node))] = sym
+        elif head in self._bindings[m.name]:
+            self._walk_target(m, self._bindings[m.name][head], parts[1:], out, files, seen, hops)
+        if head.startswith("_"):
+            return
+        for src in self._stars[m.name]:
+            sm = self._find(m, src)
+            if sm is None:
+                continue
+            near = [c for c in self._candidates(m, src) if isinstance(c, Module)]
+            had = len(out)
+            for c in near if len(near) > 1 else [sm]:
+                self._walk_name(c, parts, out, files, seen, hops + 1)
+            if len(near) > 1 and len(out) > had:
+                files.append(src)
+
+    def _walk_target(self, m: Module, target: str, rest: tuple, out: dict, files: list, seen: set,
+                     hops: int) -> None:
+        full = tuple(target.split(".")) + rest
+        for i in range(len(full), 0, -1):
+            found = self._find(m, _dotted(full[:i]))
+            if found is None:
+                continue
+            if any(len(self._candidates(m, _dotted(full[:j]))) > 1 for j in range(1, i + 1)):
+                files.append(_dotted(full[:i]))
+            near = [c for c in self._candidates(m, _dotted(full[:i])) if isinstance(c, Module)]
+            for c in near if len(near) > 1 else [found]:
+                if i == len(full):
+                    out[("m", c.name)] = None
+                    continue
+                had = len(out)
+                self._walk_name(c, full[i:], out, files, seen, hops + 1)
+                if len(near) > 1 and len(out) == had:
+                    out[("m", c.name)] = None
+            return
+        out[("e", _dotted(full))] = _dotted(full)
+
+    def resolve_string(self, importer: str, dotted: str) -> tuple:
+        """(Symbol or None, ambiguous, every Symbol it may be) for a `package.module.Name` written as a string in
+        module `importer`."""
+        mod_name, _, name = dotted.rpartition(".")
+        found = self.module_for_import(importer, mod_name) if mod_name else None
+        if found is None:
+            return None, False, []
+        m = self.module(importer)
+        near = [c for c in self._candidates(m, mod_name) if isinstance(c, Module)] if m is not None else []
+        mods = near if len(near) > 1 else [found]
+        every = [o for c in mods for o in self.lookup(c.name, name)[2] if isinstance(o, Symbol)]
+        return self.resolve(found.name, name), len(mods) > 1 or self.ambiguous(found.name, name), every
 
     def resolve(self, module: str, dotted: str) -> Optional[Symbol]:
         return self._resolve(module, tuple(dotted.split(".")), set(), 0)

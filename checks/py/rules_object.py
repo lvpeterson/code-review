@@ -24,7 +24,7 @@ from checks.py import dynamo_keys, dynamo_schema
 from checks.py import entry as pyentry
 from checks.py import rulebase
 from checks.py import valueflow as vf
-from checks.py.callgraph import class_bases, find_method
+from checks.py.callgraph import enclosing_class, class_bases, find_method
 from checks.py.guards import _suppresses
 from checks.py.lambda_util import dotted
 from checks.py.project import PyProject, Symbol
@@ -1135,6 +1135,7 @@ class _Run:
         self.project, self.flow = project, flow
         self.unsafe_only, self.guards, self.methods = unsafe_only, guards, methods
         self.children: dict = {}
+        self.doubted_login: set = set()  # sign-in lookups whose dependency has more than one definition
         for f in flow.frames:
             if f.caller is not None and f.call is not None:
                 self.children.setdefault((id(f.caller), id(f.call)), []).append(f)
@@ -1555,6 +1556,9 @@ class _Run:
         unsure = False
         for g in self.guards:
             sym = g.symbol
+            if g.twice:
+                unsure = True
+                continue
             if sym is None or sym.kind != "class":
                 if g.verdict == "unknown" or g.name in ("DjangoObjectPermissions", "permission OR"):
                     unsure = True
@@ -2283,6 +2287,8 @@ class _Run:
         one it would have cleared, or left unclear, is for review."""
         self.refused = False
         got = self._ownership(site)
+        if got == OWNED and self._rests_on_redefined(site):
+            return UNCLEAR
         if got == OWNED or not self.refused:
             return got
         kept = self.guarded, self.restated, self._ctxs
@@ -2293,6 +2299,23 @@ class _Run:
             self.guarded, self.restated, self._ctxs = kept
             self.lenient = False
         return UNOWNED if again == UNOWNED else UNCLEAR
+
+    def _rests_on_redefined(self, site) -> bool:
+        """A function that takes part in clearing this load has more than one definition: one on the way to
+        the load, one the object is given to, one whose result is the user, or one the framework calls."""
+        chain: set = set()
+        f = site.frame
+        while f is not None:
+            chain.add(id(f))
+            f = f.caller
+        mark = f"load:{site.id}"
+        for f in self.flow.frames:
+            if not _frame_redefined(self.project, f):
+                continue
+            if id(f) in chain or f.call is None or any(mark in v for v in f.marks.values()) \
+                    or f.caller is not None and USER in self.marks(f.caller, f.call):
+                return True
+        return False
 
     def _ownership(self, site) -> str:
         self.mark = f"load:{site.id}"
@@ -2623,8 +2646,12 @@ class _Run:
             if f.call is not None and pyentry._is_depends(f.call):
                 sym = f.fn
                 dep = sym.qualname.rpartition(".")[0] if sym.kind == "method" else sym.qualname
-                return self._credential_key(site) \
-                    and pyauth.classify_guard(self.project, sym.module, dep, set()).verdict == "protects"
+                if not self._credential_key(site):
+                    return False
+                got = pyauth.classify_guard(self.project, sym.module, dep, set())
+                if got.twice:
+                    self.doubted_login.add(site.id)
+                return got.verdict == "protects"
             f = f.caller
         return False
 
@@ -2813,6 +2840,22 @@ def _credential_item(base: ast.AST, key: ast.AST) -> bool:
         and isinstance(key, ast.Constant) and isinstance(key.value, str) and vf._raw_label(key.value) == "cred"
 
 
+def _frame_redefined(project: PyProject, frame) -> bool:
+    """The function this frame runs may be another one: it, the name it was called by, or a base of its class."""
+    fn, call = frame.fn, frame.call
+    if project.redefined(fn.module, fn.qualname):
+        return True
+    if isinstance(call, ast.Call) and frame.caller is not None:
+        target = call.args[0] if pyentry._is_depends(call) and call.args else call.func
+        name = dotted(target)
+        if name and project.redefined(frame.caller.fn.module, name):
+            return True
+    if fn.kind == "method":
+        cls = enclosing_class(project, fn)
+        return cls is not None and pyauth.doubtful_bases(project, cls)
+    return False
+
+
 def _dependency_calls(project: PyProject, fn: Symbol, param: str) -> list:
     """The `Depends(...)` calls that fill one parameter of a dependency."""
     for name, ann, default in pyentry._params(fn):
@@ -2985,6 +3028,8 @@ def _route_loads(project: PyProject, route, framework: str, sites: _Sites, hit) 
         review = []
         if verdict == UNCLEAR:
             review.append("an access check is there but could not be read")
+        if site.id in run.doubted_login:
+            review.append("this looks like a sign-in lookup, and its dependency has more than one definition or file")
         # A login dependency says nothing about whose object it is; only a guard named like a check may.
         elif any({s.lower() for s in pyauth._NAME_SEGMENT.findall(n.rpartition(".")[2])}
                  & {"own", "owns", "owner", "ownership", "access", "permission", "permissions"} for n in unread):
