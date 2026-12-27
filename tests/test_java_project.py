@@ -2975,9 +2975,10 @@ def test_a_map_key_named_exclude_is_ignored_outside_dependencies_and_configurati
 
 def test_shadow_exclude_of_a_dependency_is_recorded_with_its_coordinate(tmp_path):
     app = _edge_of(tmp_path, "shadowJar { dependencies { exclude(dependency('g:a:1')) } }")
-    assert [(e.group, e.artifact, e.certain) for e in app.global_exclusions] == [("g", "a", False)]
+    # round 5: `dependencies { }` is not on the list of a packaging block, so the wildcard comes with the coordinate
+    assert [(e.group, e.artifact, e.certain) for e in app.global_exclusions] == [(None, None, False), ("g", "a", False)]
     k = _edge_of(tmp_path / "k", 'tasks.shadowJar { dependencies { exclude(dependency("g:a")) } }', "build.gradle.kts")
-    assert [(e.group, e.artifact, e.certain) for e in k.global_exclusions] == [("g", "a", False)]
+    assert [(e.group, e.artifact, e.certain) for e in k.global_exclusions] == [(None, None, False), ("g", "a", False)]
 
 
 def test_a_positional_kotlin_exclude_in_an_alias_dependency_body_is_recorded(tmp_path):
@@ -4094,7 +4095,7 @@ _PK_MISS = [
     "META-INF/*.SF", "META-INF/*.RSA", "**/*.properties", "application-local.yml", "**/package-info.class",
     "BOOT-INF/lib/spring-boot-devtools*.jar", "LICENSE*", "BOOT-INF/classes/**", "*.tmp", "BOOT-INF/lib/*.zip", "WEB-INF/lib/h2-*.jar",
     "BOOT-INF/lib/dev-tools.jar", "security.properties", "**/lib/security/**", "META-INF/MANIFEST.MF", "**/*.txt", "docs/**",
-    "BOOT-INF/lib/spring-boot-starter-web-6.2.0.jar", "lib/*.txt", "**/*.md", "static/**",
+    "lib/*.txt", "**/*.md", "static/**",
 ]
 
 
@@ -4199,7 +4200,8 @@ def test_the_plain_jar_counts_only_when_the_same_block_packs_dependencies(tmp_pa
     assert _pk(tmp_path / "c", "jar { %s\n exclude 'LICENSE*' }" % packs) is False, packs
     assert _pk(tmp_path / "d", "jar { exclude 'BOOT-INF/lib/**' }\n jar { %s }" % packs) is False, packs
     assert _pk(tmp_path / "e", "tasks.named('jar') { %s\n exclude '**/*.jar' }" % packs) is True, packs
-    assert _pk(tmp_path / "f", "task fatJar(type: Jar) { exclude 'BOOT-INF/lib/**' }") is True
+    assert _pk(tmp_path / "f", "task fatJar(type: Jar) { exclude 'BOOT-INF/lib/**' }") is False    # round 5: nothing packed
+    assert _pk(tmp_path / "g", "task fatJar(type: Jar) { %s\n exclude 'BOOT-INF/lib/**' }" % packs) is True, packs
 
 
 @pytest.mark.parametrize("build", [
@@ -4259,7 +4261,7 @@ def test_kotlin_excludes_and_the_root_spec_follow_the_exclude_rules(tmp_path, bu
     ("bootJar { filesMatching('**') { d -> if (x) { d.exclude() } } }", True), ("shadowJar { eachFile { exclude() } }", True),
     ("war { eachFile { exclude() } }", True), ("tasks.named('bootJar') { eachFile { exclude() } }", True),
     ("bootJar { filesMatching('**/*.properties') { filteringCharset = 'UTF-8' } }", False),
-    ("bootJar { eachFile { it.duplicatesStrategy = 'EXCLUDE' } }", False), ("bootJar { eachFile { println name } }", False),
+    ("bootJar { eachFile { it.duplicatesStrategy = 'EXCLUDE' } }", True), ("bootJar { eachFile { println name } }", True),
     ("jar { eachFile { exclude() } }", True), ("processResources { eachFile { exclude() } }", True),   # off the packaged app: the old, uncertain record
     ("jar { from(zipTree(x))\n eachFile { exclude() } }", True),
 ])
@@ -4281,9 +4283,9 @@ def test_kotlin_per_file_exclusion_on_a_packaging_head_adds_the_wildcard(tmp_pat
     ("bootJar { classpath = sourceSets.main.runtimeClasspath.filter { true } }", True), ("bootJar { setClasspath(x) }", True),
     ("war { classpath = files() }", True), ("bootWar { classpath -= x }", True), ("shadowJar { classpath = x }", True),
     ("bootJar.classpath = files()", True), ("tasks.bootJar.classpath -= x", True), ("tasks.named('bootJar') { classpath = files() }", True),
-    ("bootJar { classpath = classpath }", False), ("bootJar { classpath = sourceSets.main.runtimeClasspath }", False),
-    ("bootJar { setClasspath(classpath) }", False), ("bootJar { setClasspath(sourceSets.main.runtimeClasspath) }", False),
-    ("bootJar { classpath += files('x') }", False), ("bootJar { classpath files('x') }", False),
+    ("bootJar { classpath = classpath }", True), ("bootJar { classpath = sourceSets.main.runtimeClasspath }", True),
+    ("bootJar { setClasspath(classpath) }", True), ("bootJar { setClasspath(sourceSets.main.runtimeClasspath) }", True),
+    ("bootJar { classpath += files('x') }", True), ("bootJar { classpath files('x') }", True),
     ("test { classpath = files() }", False), ("javadoc { classpath = files() }", False), ("jar { classpath = files() }", False),
     ("bootJar { classpath = sourceSets.main.runtimeClasspath + files('x') }", True),
 ])
@@ -4293,8 +4295,8 @@ def test_changing_the_classpath_of_a_packaging_head_adds_the_wildcard(tmp_path, 
 
 @pytest.mark.parametrize("build,flag", [
     ('tasks.bootJar { classpath = files() }', True), ('tasks.bootJar { classpath -= files("x") }', True), ('tasks.bootJar { setClasspath(files("x")) }', True),
-    ('tasks.bootJar { classpath = classpath }', False), ('tasks.bootJar { classpath = sourceSets.main.get().runtimeClasspath }', True),
-    ('tasks.bootJar { setClasspath(sourceSets.main.runtimeClasspath) }', False), ('tasks.test { classpath = files() }', False),
+    ('tasks.bootJar { classpath = classpath }', True), ('tasks.bootJar { classpath = sourceSets.main.get().runtimeClasspath }', True),
+    ('tasks.bootJar { setClasspath(sourceSets.main.runtimeClasspath) }', True), ('tasks.test { classpath = files() }', False),
 ])
 def test_kotlin_changing_the_classpath_of_a_packaging_head(tmp_path, build, flag):
     assert _pk(tmp_path, build, True) is flag, build
@@ -4391,3 +4393,120 @@ def test_an_unread_module_beside_a_group_widens_to_any_module_on_the_edge_and_gl
     assert _edge_of(tmp_path, build, name).edge_exclusions == {"k:art": [_x("g", None, False)]}
     glob = _edge_of(tmp_path / "g", "configurations.all { exclude 'g', foo }")
     assert _gx(glob) == [("g", None, False)]
+
+
+# -- B: a statement of a packaging block is harmless only when it is on the list ---------------------------------------------------------
+
+_WILDCARD = (None, None, False)
+
+
+def _adds_wildcard(tmp_path, build, kotlin=False):
+    app = _edge_of(tmp_path, build, "build.gradle.kts" if kotlin else "build.gradle")
+    assert app.build_unreadable is None, build
+    return _WILDCARD in _gx(app)
+
+
+@pytest.mark.parametrize("build", [
+    # version-specific patterns
+    "bootJar { exclude '**/spring-security-core-7*.jar' }", "bootJar { exclude '**/spring-security-*-6.5*.jar' }",
+    "bootJar { exclude 'spring-security-core-6.5.?.jar' }", "bootJar { exclude '**/spring-security-core-6.5*' }",
+    "bootJar { exclude '**/spring-security*-7.?.?.jar' }", "bootJar { exclude { it.name == 'spring-security-core-6.4.1.jar' } }",
+    "bootJar { exclude { it.name == 'spring-security-web-6.5.1.jar' } }", "bootJar { exclude { it.name.startsWith('spring-security-core-7') } }",
+    "bootJar { exclude '**/spring-security-core-5.7.11.jar' }", "bootJar { exclude 'BOOT-INF/lib/*-10.1.0.jar' }",
+    # prefixes and nested blocks
+    "bootJar { it.classpath = files() }", "bootJar { this.classpath = files() }", "bootJar { this.setClasspath(files()) }",
+    "bootJar { it.include 'x' }", "bootJar { this.include 'x' }", "bootJar { it.setIncludes(['x']) }",
+    "tasks.named('bootJar') { it.include 'x' }", "tasks.withType(BootJar).configureEach { it.include '**/*.class' }",
+    "bootJar.configure { it.classpath = files() }", "[bootJar, bootWar].each { t -> t.include 'x' }",
+    "war { this.classpath = files() }", "bootWar { it.providedClasspath = files() }",
+    "bootJar { doFirst { classpath = files() } }", "bootJar { if (x) { classpath = files() } }", "bootJar { if (x) { include 'y' } }",
+    "bootJar { project.afterEvaluate { classpath = files() } }", "bootJar { doFirst { it.include 'x' } }",
+    # less common forms
+    "bootJar { getExcludes().add('**/*.jar') }", "bootJar { getClasspath().clear() }", "bootJar { setProperty('classpath', files()) }",
+    # previously out of scope
+    "shadowJar { configurations = [project.configurations.compileOnly] }", "shadowJar { minimize() }",
+    "tasks.withType(Zip) { exclude '**/*.jar' }",
+    # other packaging heads
+    "tasks.withType(AbstractArchiveTask) { exclude '**/*.jar' }", "tasks.withType(AbstractCopyTask).configureEach { include 'x' }",
+    "tasks.matching { it.name == 'bootJar' }.configureEach { include 'x' }", "tasks.all { exclude '**/*.jar' }",
+    "tasks.configureEach { if (it.name == 'bootJar') { classpath = files() } }", "tasks { withType<Jar> { include 'x' } }",
+    "task fat(type: Jar) { from { configurations.runtimeClasspath.collect { zipTree(it) } }\n include 'x' }",
+    "tasks.register('fat', Jar) { from(configurations.runtimeClasspath)\n exclude '**/*.jar' }",
+    # anything else
+    "bootJar { setIncludes(x) }", "bootJar { classpath sourceSets.main.output }", "bootJar { providedClasspath files() }",
+    "bootJar { getExcludes() }", "bootJar { eachFile { println name } }", "bootJar { mystery() }", "bootJar { mystery = true }",
+    "shadowJar { dependencies { include(dependency('x:y')) } }", "bootJar { copy { from 'x'\n into 'y' } }",
+    "bootJar { from('x').exclude('**/*.jar') }", "bootJar { from 'x' exclude '**/*.jar' }", "bootJar { from(configurations.foo) { include 'x' } }",
+    "bootJar { into('BOOT-INF/lib') { from(configurations.foo)\n include 'x' } }", "bootJar { println include('x') }",
+    "bootJar { archiveFileName = exclude('**/*.jar') }", "bootJar { dependsOn include('x') }",
+    "bootJar { filesMatching('**/*.jar') { exclude() } }", "bootJar.include 'x'", "tasks.getByName('bootJar').classpath = files()",
+])
+def test_a_statement_that_is_not_on_the_list_adds_the_wildcard(tmp_path, build):
+    assert _adds_wildcard(tmp_path, build) is True, build
+
+
+@pytest.mark.parametrize("build", [
+    'tasks.bootJar { this.classpath = files() }', 'tasks.named<BootJar>("bootJar") { this.include("x") }',
+    'tasks.bootJar { it.setClasspath(files()) }', 'tasks.bootJar { exclude { it.name == "spring-security-web-6.5.1.jar" } }',
+    'tasks.withType<BootJar> { include("x") }', 'tasks.withType<Jar>().configureEach { exclude("**/*.jar") }',
+])
+def test_kotlin_statements_that_are_not_on_the_list_add_the_wildcard(tmp_path, build):
+    assert _adds_wildcard(tmp_path, build, True) is True, build
+
+
+def test_a_packaging_statement_that_is_not_read_is_named_in_a_note(tmp_path):
+    files = _gtree("bootJar {\n  minimize(\n  )\n}")
+    write_tree(tmp_path, files)
+    from checks.javaengine import project
+    _, notes = project._discover_modules(tmp_path, {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()})
+    assert any("packaging block statement not read: minimize(" in n for n in notes), notes
+
+
+_ORDINARY = [
+    "bootJar { exclude 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA' }", "bootJar { exclude '**/*.properties' }",
+    "bootJar { exclude 'application-local.yml' }", "bootJar { exclude '**/package-info.class' }",
+    "bootJar { exclude 'BOOT-INF/lib/spring-boot-devtools*.jar' }", "bootJar { exclude 'LICENSE*', 'NOTICE*' }",
+    "bootJar { exclude 'module-info.class', 'static/**' }", "bootJar { manifest { attributes('Start-Class': 'x.Y') } }",
+    "bootJar { manifest { attributes 'Implementation-Version': project.version } }", "bootJar { manifest.attributes('a': 'b') }",
+    "bootJar { archiveClassifier = 'boot' }", "jar { enabled = false }", "jar.enabled = false",
+    "bootJar { layered { application { intoLayer('deps') { include '**' } } } }",
+    "bootJar { layered { dependencies { intoLayer('deps') { exclude 'com.example:*:*' } } } }",
+    "shadowJar { mergeServiceFiles()\n relocate('a', 'b') }", "bootJar { from('docs') { include '*.md' } }",
+    "task sourcesJar(type: Jar) { from sourceSets.main.allSource\n include '**/*.java' }",
+    "tasks.register('apiJar', Jar) { from sourceSets.main.output\n include 'com/x/api/**' }",
+    "tasks.register('javadocJar', Jar) { from javadoc\n include '**/*.html' }",
+    "bootJar { archiveBaseName = 'a'\n archiveVersion = '1'\n archiveExtension = 'jar'\n archiveAppendix = 'x'\n"
+    " destinationDirectory = file('x')\n mainClass = 'x.Y'\n duplicatesStrategy = DuplicatesStrategy.EXCLUDE\n zip64 = true\n"
+    " preserveFileTimestamps = false\n reproducibleFileOrder = true\n launchScript()\n requiresUnpack '**/x-*.jar'\n"
+    " dependsOn 'a', processResources\n mustRunAfter test\n finalizedBy 'x'\n group = 'build'\n description = 'x'\n"
+    " onlyIf { true }\n outputs.upToDateWhen { false }\n inputs.files('a')\n rename 'a', 'b'\n into('x') { from 'y' }\n"
+    " filesMatching('**/*.yml') { expand(project.properties) }\n webInf { from 'x' }\n loaderImplementation = 'CLASSIC'\n"
+    " doLast { println 'done'\n logger.lifecycle('ok') } }",
+    "bootJar { // include 'x'\n }", "war { archiveFileName = 'a.war'\n enabled = false }",
+    "springBoot { mainClass = 'x.Y' }", "plugins.withId('war') { dependencies { providedRuntime 'a:b' } }",
+    "publishing { publications { m(MavenPublication) { artifact(bootJar) { classifier = 'boot' } } } }",
+    "artifacts { archives bootJar }", "assemble.dependsOn(bootJar)", "def f = bootJar.archiveFile",
+    "task copyJar(type: Copy, dependsOn: bootJar) { from bootJar\n into 'x' }",
+    "jar { from { configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }\n exclude 'META-INF/*.SF'\n"
+    " duplicatesStrategy = DuplicatesStrategy.EXCLUDE\n manifest { attributes 'Main-Class': 'x.Y' } }",
+    "tasks.withType(Jar) { duplicatesStrategy = DuplicatesStrategy.EXCLUDE\n manifest { attributes('a': 'b') } }",
+    "test { exclude '**/lib/security/**' }",
+]
+
+
+@pytest.mark.parametrize("build", _ORDINARY)
+def test_an_ordinary_packaging_build_adds_nothing(tmp_path, build):
+    app = _edge_of(tmp_path, build)
+    assert app.global_exclusions == [] and app.build_unreadable is None, (build, app.global_exclusions)
+
+
+@pytest.mark.parametrize("build", [
+    'tasks.bootJar { archiveClassifier.set("boot") }', 'tasks.named<Jar>("jar") { enabled = false }',
+    'tasks.getByName<BootJar>("bootJar") { mainClass.set("x.Y")\n manifest { attributes["a"] = "b" } }',
+    'tasks.bootJar { layered { application { intoLayer("a") { include("**") } } } }',
+    'tasks.shadowJar { mergeServiceFiles()\n relocate("a", "b") }', 'tasks.register<Jar>("sourcesJar") { from(sourceSets.main.get().allSource)\n include("**/*.java") }',
+    'val apiJar by tasks.registering(Jar::class) { from(sourceSets.main.get().output)\n include("com/x/**") }',
+])
+def test_an_ordinary_kotlin_packaging_build_adds_nothing(tmp_path, build):
+    app = _edge_of(tmp_path, build, "build.gradle.kts")
+    assert app.global_exclusions == [] and app.build_unreadable is None, (build, app.global_exclusions)
