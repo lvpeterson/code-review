@@ -2,13 +2,9 @@
 
 A registrar is a project function or method whose own body hands one of its parameters, as the
 view or resource, to `add_url_rule`, `add_resource` or another registrar (at most 3 deep). A call
-of a registrar is read as the direct call it stands for. It proves little:
-
-- the registrar is PLAIN when it hands the view on bare, does nothing else with it, and its name
-  has one binding; the routes of any other are unknown;
-- the view is proven when every name from the call to its definition has one binding and nothing
-  stores into it; only its own guards can then protect the route;
-- the object registered on gives the shown prefix only, never a guard.
+of a registrar is read as the direct call it stands for, so that every rule sees the view. Nothing
+here says a route is protected: what a wrapper registers is for review as to login, which
+`flask_analyzer` decides from the mark on the route.
 
 What cannot be read is listed in `scan().unread`, for one scan note.
 """
@@ -31,17 +27,9 @@ _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 _WEB = ("flask", "apiflask", "quart", "fastapi", "starlette")
 _WEB_CLASSES = ("Flask", "Blueprint", "Api", "Namespace")
 _READS = frozenset({"__name__", "__qualname__", "__doc__", "__module__"})  # reading these changes nothing
-_GUARD_LISTS = ("decorators", "method_decorators")
-_VERBS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"})
-# Attributes that hang a check on an app, blueprint or Api; any use of one is taken for a guard.
-_HOOKS = frozenset({"before_request", "before_app_request", "before_first_request", "before_app_first_request",
-                    "before_request_funcs", "url_value_preprocessor", "app_url_value_preprocessor",
-                    "url_value_preprocessors", "view_functions", "add_middleware", "request_started"})
-_OVERRIDES = ("preprocess_request", "full_dispatch_request")
-_UNREAD_GUARD = re.compile(r"\bbefore_(app_)?request\b|\bdecorators\b|\bwsgi_app\b")
 _MUTATORS = frozenset({"append", "extend", "insert", "update", "setdefault", "pop", "popitem", "remove", "clear",
                        "sort", "reverse", "add", "discard", "__setitem__", "__delitem__", "__setattr__"})
-_TWICE = "a name of the view has more than one binding"
+_VERBS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"})
 _MAX_DEPTH = 3
 _MAX_NAMES = 200
 _MAX_FORWARDS = 1000  # forwarding calls read for one call of a registrar
@@ -83,8 +71,8 @@ class _Facts:
         self.uses: dict = {}  # name -> [(Name node, parent)]
         self.binds: dict = {}  # name -> [value or None]
         self.loops: dict = {}  # name -> p, for `for name in p:`
-        self.changed: set = set()  # names bound other than by `=`, or stored into / mutated
-        self.view_functions = False
+        self.stored: set = set()  # names assigned or deleted
+        self.changed: set = set()  # names bound some other way, or stored into / mutated
         self.cache: dict = {}
         stack = [(st, fn) for st in fn.body]
         while stack:
@@ -92,10 +80,11 @@ class _Facts:
             stack.extend((c, node) for c in ast.iter_child_nodes(node))
             if isinstance(node, ast.Name):
                 self.uses.setdefault(node.id, []).append((node, parent))
+                if not isinstance(node.ctx, ast.Load):
+                    self.stored.add(node.id)
             elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 value = None if isinstance(node, ast.AugAssign) else node.value
-                for t in targets:
+                for t in node.targets if isinstance(node, ast.Assign) else [node.target]:
                     for x in (t.elts if isinstance(t, (ast.Tuple, ast.List)) else [t]):
                         if isinstance(x, ast.Name):
                             self.binds.setdefault(x.id, []).append(value)
@@ -107,19 +96,14 @@ class _Facts:
                             self.loops[x.id] = node.iter.id
             elif isinstance(node, (ast.Global, ast.Nonlocal)):
                 self.changed.update(node.names)
-            elif isinstance(node, ast.ExceptHandler) and node.name:
-                self.changed.add(node.name)
             elif isinstance(node, ast.alias):
                 self.changed.add((node.asname or node.name).split(".")[0])
             elif isinstance(node, (*_FUNC, ast.ClassDef)):
                 self.changed.add(node.name)
-            elif isinstance(node, ast.arguments):
-                self.changed.update(a.arg for a in node.posonlyargs + node.args + node.kwonlyargs
-                                    + [x for x in (node.vararg, node.kwarg) if x])
-            elif type(node).__name__ in ("MatchAs", "MatchStar", "MatchMapping"):
+            elif isinstance(node, ast.arg):
+                self.changed.add(node.arg)
+            elif isinstance(node, ast.ExceptHandler) or type(node).__name__ in ("MatchAs", "MatchStar", "MatchMapping"):
                 self.changed.add(getattr(node, "name", None) or getattr(node, "rest", None))
-            if isinstance(node, ast.Attribute) and node.attr == "view_functions":
-                self.view_functions = True
             target = None
             if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
                 target = node.value
@@ -134,16 +118,10 @@ class _Facts:
                 self.changed.add(target.id)
 
     def rebound(self, name: str) -> bool:
-        return name in self.changed or self.stored(name)
-
-    def stored(self, name: str) -> bool:
-        key = ("stored", name)
-        if key not in self.cache:
-            self.cache[key] = any(not isinstance(n.ctx, ast.Load) for n, _ in self.uses.get(name, ()))
-        return self.cache[key]
+        return name in self.changed or name in self.stored
 
     def local(self, name: str) -> bool:
-        return name in self.binds or self.stored(name)
+        return name in self.binds or name in self.stored
 
     def only_iterated(self, name: str) -> bool:
         """Nothing that gets `name` could have changed what it holds."""
@@ -173,7 +151,6 @@ class Site:
     fns: tuple  # Fn, outermost first
     cls: Optional[Symbol]
     decorator: bool
-    shadow: frozenset = frozenset()  # names a lambda, comprehension or class body around the call binds
 
 
 @dataclass(eq=False)
@@ -185,7 +162,6 @@ class V:
     fns: tuple = ()
     known: bool = True
     default: bool = False  # a registrar's own default
-    shadow: frozenset = frozenset()
 
 
 @dataclass(eq=False)
@@ -197,13 +173,11 @@ class Registration:
     view_module: str
     owner_module: str
     owner: str  # dotted name of the object registered on
-    owner_known: bool  # a web object made where its only binding is
+    owner_known: bool  # a web object made where its only binding is: it gives the shown prefix
     path_guess: bool  # the url is undecided
-    opaque: str  # name of the registrar that is not plain, else ""
     exempts: list  # (module, `csrf.exempt` dotted, unconditional) applied by the registrars
     site: ast.Call = None
     methods_unknown: bool = False  # `call` lists a stand-in for methods the registrar does not show
-    unproven: str = ""  # why the view's own guards prove nothing
 
 
 @dataclass
@@ -213,7 +187,6 @@ class Scan:
     leftover: dict = field(default_factory=dict)  # id(direct forwarding call) -> Registration, when not listed
     unread: list = field(default_factory=list)  # (rel file, line, col) of calls whose routes are not checked
     exempts: set = field(default_factory=set)  # ids of `.exempt(view)` calls inside followed registrars
-    guard: str = ""  # a check on an app, blueprint or Api somewhere in the project
     spent: int = 0  # calls left unread by the step budget
     failed: bool = False
 
@@ -278,9 +251,13 @@ def _kw(call: ast.Call, name: str) -> Optional[ast.AST]:
 def _reach(fn: Fn, expr) -> set:
     """The parameters `expr` is built from, through locals; a name only called is not one of them
     unless there is no other. Cached by the names `expr` uses, so work does not grow with the calls."""
-    called = {n.func.id for n in ast.walk(expr) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
     facts = fn.facts
-    start = frozenset(n.id for n in ast.walk(expr) if isinstance(n, ast.Name))
+    if ("names", id(expr)) not in facts.cache:  # walked once, however often the registrar is called
+        nodes = list(ast.walk(expr))
+        facts.cache["names", id(expr)] = (
+            {n.func.id for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)},
+            frozenset(n.id for n in nodes if isinstance(n, ast.Name)))
+    called, start = facts.cache["names", id(expr)]
     if ("reach", start) not in facts.cache:
         out: set = set()
         seen: set = set()
@@ -333,7 +310,7 @@ def _value(fn: Fn, expr, env: dict) -> tuple:
             if source == fn.vararg:
                 return list(got or ()), True
             if isinstance(got, V) and got.known and isinstance(got.node, (ast.List, ast.Tuple)):
-                return [V(got.module, e, got.fns, shadow=got.shadow) for e in got.node.elts], True
+                return [V(got.module, e, got.fns) for e in got.node.elts], True
     if _literal(expr):
         return [V(fn.module, expr)], True
     return [V(fn.module, None, known=False)], True
@@ -389,269 +366,40 @@ def _bind(fn: Fn, call: ast.Call, skip: bool, value) -> dict:
     return env
 
 
-# -- what the project as a whole proves ---------------------------------------------------------
+# -- how often a name is bound ------------------------------------------------------------------
 
 
 def _bound(tree: ast.AST) -> tuple:
-    """(module-level name -> its bindings, name -> line of the first, line of the last star import,
-    name -> bindings in any scope, the module writes names dynamically)."""
+    """(module-level name -> its bindings, name -> its bindings in any scope)."""
     top: dict = {}
-    line: dict = {}
     every: dict = {}
-    star, dynamic = 0, False
-    stack = [(tree, True, False)]
+    stack = [(tree, True)]
     while stack:
-        node, module_scope, no_value = stack.pop()
+        node, module_scope = stack.pop()
         found: list = []  # (name, what it is bound to)
         if isinstance(node, (*_FUNC, ast.ClassDef)):
             found = [(node.name, id(node))]
-        elif isinstance(node, ast.Import):
-            found = [(a.asname, "i:" + a.name) if a.asname else (a.name.split(".")[0], "i:" + a.name.split(".")[0])
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):  # the same import twice is one binding
+            source = f"{getattr(node, 'level', 0)}:{getattr(node, 'module', None)}:"
+            found = [(a.asname or a.name.split(".")[0], source + (a.name if a.asname else a.name.split(".")[0]))
                      for a in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            if any(a.name == "*" for a in node.names):
-                star = max(star, node.lineno)
-            found = [(a.asname or a.name, f"f:{node.level}:{node.module}:{a.name}") for a in node.names
-                     if a.name != "*"]
-        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load) and not no_value:
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
             found = [(node.id, id(node))]
         elif isinstance(node, ast.arg):
             found = [(node.arg, id(node))]
         elif isinstance(node, ast.Global):
             for n in node.names:
                 top.setdefault(n, set()).add(id(node))
-        elif isinstance(node, ast.ExceptHandler) or type(node).__name__ in ("MatchAs", "MatchStar", "MatchMapping"):
-            name = getattr(node, "name", None) or getattr(node, "rest", None)
-            found = [(name, id(node))] if name else []
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            dynamic = dynamic or node.func.id in ("exec", "globals") or node.func.id == "vars" and not node.args
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            found = [(node.name, id(node))]
         for name, what in found:
             every.setdefault(name, set()).add(what)
             if module_scope:
                 top.setdefault(name, set()).add(what)
-                line[name] = min(line.get(name, node.lineno if hasattr(node, "lineno") else 0),
-                                 getattr(node, "lineno", 0))
         inner = module_scope and not isinstance(node, (*_FUNC, ast.ClassDef))
         unset = node.target if isinstance(node, ast.AnnAssign) and node.value is None else None
-        stack.extend((c, inner, c is unset) for c in ast.iter_child_nodes(node))
-    return top, line, star, every, dynamic
-
-
-def _body_binds(node: ast.AST, name: str) -> int:
-    """Bindings of `name` in the body of a class or function, nested scopes not entered."""
-    count = 0
-    stack = list(node.body)
-    while stack:
-        n = stack.pop()
-        if isinstance(n, (*_FUNC, ast.ClassDef)):
-            count += n.name == name
-            continue
-        if isinstance(n, ast.Name):
-            count += n.id == name and not isinstance(n.ctx, ast.Load)
-        elif isinstance(n, ast.alias):
-            count += (n.asname or n.name).split(".")[0] == name
-        stack.extend(ast.iter_child_nodes(n))
-    return count
-
-
-class _Proof:
-    """Single bindings, stores into objects, and guards that are not on the view."""
-
-    def __init__(self, project: PyProject):
-        self.project = project
-        self.modules: dict = {}  # module -> _bound(tree)
-        self.attrs: set = set()  # every attribute name stored or deleted outside tests
-        self.tampered: set = set()  # (module, qualname) of functions and classes stored into or mutated
-        self.written: set = set()  # modules whose names are written from outside, "*" when unknown
-        self.guard = ""
-        self._loaded = False
-
-    def bound(self, module: str) -> tuple:
-        mod = self.project.module(module)
-        if mod.name not in self.modules:
-            self.modules[mod.name] = _bound(mod.pf.tree)
-        return self.modules[mod.name]
-
-    def once(self, module: str, name: str) -> bool:
-        """`name` has exactly one module-level binding, and nothing can rebind it unseen."""
-        top, line, star, every, dynamic = self.bound(module)
-        bindings = top.get(name) or every.get(name, ())  # none at module level: a function's own import
-        if dynamic or "*" in self.written or self.project.module(module).name in self.written:
-            return False
-        return len(bindings) == 1 and not star > line.get(name, star)
-
-    def proven(self, module: str, dotted: str) -> Optional[Symbol]:
-        """The function or class `dotted` names, when every name on the way there is bound once."""
-        parts = dotted.split(".")
-        for _ in range(8):
-            if not self.once(module, parts[0]):
-                return None
-            sym = self.project.symbols(module).get(".".join(parts))
-            if sym is not None:
-                return sym if len(parts) == 1 and sym.kind in ("function", "class") else None
-            target = self.project.binding(module, parts[0])
-            if target is None:
-                return None
-            full = target.split(".") + parts[1:]
-            importer = self.project.module(module)
-            for i in range(len(full) - 1, 0, -1):
-                found = self.project.module_for_import(importer.name, ".".join(full[:i]))
-                if found is not None:
-                    module, parts = found.name, full[i:]
-                    break
-            else:
-                return None
-        return None
-
-    # -- the walk of the whole project, made only when something is registered through a wrapper
-
-    def load(self) -> "_Proof":
-        if self._loaded:
-            return self
-        self._loaded = True
-        stored: list = []  # (module, expression stored into)
-        for mod in self.project.iter_modules():
-            restful = "flask_rest" in mod.pf.text
-            for node in ast.walk(mod.pf.tree):
-                why = self._node(mod.name, node, stored, restful)
-                if why and not self.guard:
-                    self.guard = f"{why} in {mod.pf.rel.replace(chr(92), '/')}:{getattr(node, 'lineno', 0)}"
-        for pf in self.project.unparsed:
-            if not self.guard and _UNREAD_GUARD.search(pf.text):
-                self.guard = "a file that did not parse may set a guard"
-        for module, node in stored:
-            while isinstance(node, (ast.Attribute, ast.Subscript, ast.Call)):
-                d = _dotted(node)
-                if d and d.split(".")[0] not in ("self", "cls"):
-                    self._tamper(module, d)
-                node = node.func if isinstance(node, ast.Call) else node.value
-            if isinstance(node, ast.Name):
-                self._tamper(module, node.id)
-        return self
-
-    def _namespace(self, module: str, target) -> None:
-        """`target`'s attributes are written by a name that cannot be read: a module among them
-        proves nothing any more."""
-        if isinstance(target, ast.Subscript) and _dotted(target.value) and \
-                self.project.qualify(module, _dotted(target.value)) == "sys.modules":
-            self.written.add("*")
-            return
-        d = _dotted(target)
-        if d:
-            importer = self.project.module(module)
-            found = self.project.module_for_import(importer.name, self.project.qualify(module, d))
-            if found is not None:
-                self.written.add(found.name)
-
-    def _tamper(self, module: str, dotted: str) -> None:
-        sym = self.project.resolve(module, dotted)
-        if sym is not None and sym.kind in ("function", "class", "method"):
-            self.tampered.add((sym.module, sym.qualname))
-
-    def _node(self, module: str, node, stored: list, restful: bool) -> str:
-        """Note what `node` stores into; a text when it sets a check outside the view."""
-        if isinstance(node, ast.Attribute):
-            if node.attr == "__dict__":
-                self._namespace(module, node.value)
-            if not isinstance(node.ctx, ast.Load):
-                self.attrs.add(node.attr)
-                stored.append((module, node.value))
-                if node.attr in _GUARD_LISTS or node.attr == "dispatch_request":
-                    return f"'{node.attr}' is assigned"
-            return f"'{node.attr}' is used" if node.attr in _HOOKS else ""
-        if isinstance(node, _FUNC):
-            return f"'{node.name}' is redefined" if node.name in _OVERRIDES else ""
-        if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
-            stored.append((module, node.value))
-            key = node.slice
-            return "a 'decorators' key is set" if isinstance(key, ast.Constant) and key.value == "decorators" else ""
-        if isinstance(node, ast.Dict):
-            return "a 'decorators' key is set" if any(
-                isinstance(k, ast.Constant) and k.value == "decorators" for k in node.keys) else ""
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Attribute) and t.attr == "wsgi_app"
-                                                for t in node.targets):
-            d = _dotted(node.value.func) if isinstance(node.value, ast.Call) else ""
-            return "" if d and self.project.qualify(module, d).startswith("werkzeug.") else "WSGI middleware is set"
-        return self._call(module, node, stored, restful) if isinstance(node, ast.Call) else ""
-
-    def _call(self, module: str, node: ast.Call, stored: list, restful: bool) -> str:
-        func = node.func
-        leaf = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-        first = node.args[0] if node.args else None
-        second = node.args[1].value if len(node.args) > 1 and isinstance(node.args[1], ast.Constant) else None
-        if isinstance(func, ast.Attribute) and leaf in _MUTATORS:
-            stored.append((module, func.value))
-            if isinstance(func.value, ast.Attribute) and func.value.attr in _GUARD_LISTS:
-                return f"'{func.value.attr}' is changed"
-        if leaf == "vars" and first is not None:
-            self._namespace(module, first)
-        if leaf in ("setattr", "delattr") and first is not None:
-            stored.append((module, first))
-            if not isinstance(second, str) or isinstance(first, ast.Subscript):
-                self._namespace(module, first)
-            if isinstance(second, str):
-                self.attrs.add(second)
-                if second in _GUARD_LISTS or second in _HOOKS:
-                    return f"'{second}' is assigned"
-        if leaf == "getattr" and second in _HOOKS:
-            return f"'{second}' is used"
-        if leaf == "setdefault" and isinstance(first, ast.Constant) and first.value == "decorators":
-            return "a 'decorators' key is set"
-        for k in node.keywords:
-            if k.arg == "decorators" and not (isinstance(k.value, ast.Constant) and k.value.value is None
-                                              or isinstance(k.value, (ast.List, ast.Tuple)) and not k.value.elts):
-                return "'decorators=' is given"
-        # Api(app, prefix, default_mediatype, decorators, ...): a fourth argument, or one unpacked
-        unpacked = any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords)
-        if restful and leaf == "__init__" and len(node.args) > 3:
-            return "a constructor may be given decorators"
-        if (len(node.args) > 3 or unpacked) and self._api(module, func):
-            return "an Api may be given decorators"
-        return ""
-
-    def _api(self, module: str, func) -> bool:
-        d = _dotted(func)
-        if not d:
-            return False
-        sym = self.project.resolve(module, d)
-        if sym is None:
-            q = self.project.qualify(module, d)
-            return q.startswith("flask_rest") and q.endswith(("Api", "Namespace"))
-        return sym.kind == "class" and any(
-            self.project.qualify(c.module, _dotted(b)).startswith("flask_rest")
-            for c in [sym, *class_bases(self.project, sym)] for b in getattr(c.node, "bases", ()))
-
-    def unsound(self, sym: Symbol) -> str:
-        """Why the guards written on `sym` may not be the ones that run, else ""."""
-        self.load()
-        is_class = sym.kind == "class"
-        if is_class and sym.node.decorator_list:
-            return "the resource class is decorated"
-        for c in [sym, *class_bases(self.project, sym)] if is_class else [sym]:
-            if c.node.name in self.attrs or (c.module, c.qualname) in self.tampered \
-                    or not self.once(c.module, c.qualname.split(".")[0]):
-                return f"'{c.node.name}' is bound or stored into more than once"
-            named = [d.func if isinstance(d, ast.Call) else d for d in c.node.decorator_list]
-            if isinstance(c.node, ast.ClassDef):
-                named += c.node.bases
-                for attr in _GUARD_LISTS:
-                    if _body_binds(c.node, attr) > 1:
-                        return f"'{attr}' of '{c.node.name}' is set more than once"
-                for st in c.node.body:
-                    if isinstance(st, _FUNC):
-                        continue
-                    if any(isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
-                           and n.value.id in _GUARD_LISTS for n in ast.walk(st)):
-                        return f"a guard list of '{c.node.name}' is changed"
-                    if any(isinstance(t, ast.Name) and t.id in _GUARD_LISTS
-                           for t in getattr(st, "targets", [getattr(st, "target", None)])):
-                        named += [n for n in ast.walk(st.value) if isinstance(n, ast.Name)] if st.value else []
-            top = self.bound(c.module)[0]
-            for e in named:
-                d = _dotted(e)
-                if not d or len(top.get(d.split(".")[0], ())) > 1 or d.rsplit(".", 1)[-1] in self.attrs:
-                    return f"a base or decorator of '{c.node.name}' is not bound once"
-        return ""
+        stack.extend((c, inner) for c in ast.iter_child_nodes(node) if c is not unset)
+    return top, every
 
 
 # -- the scan ---------------------------------------------------------------------------------
@@ -671,10 +419,8 @@ class _Registrar:
     forwards: list = field(default_factory=list)
     vparams: set = field(default_factory=set)  # parameters that reach a view argument
     uses: list = field(default_factory=list)  # (call, listed) | (call, _Registrar) for a forwarding use
-    plain: bool = True
-    judged: bool = False
     forwarded_kwargs: set = field(default_factory=set)  # ids of the `x` in `**x` it forwards
-    exempts: list = field(default_factory=list)
+    exempts: Optional[list] = None
 
 
 class _Scanner:
@@ -686,15 +432,15 @@ class _Scanner:
         self.by_node: dict = {}  # id(function node) -> _Registrar
         self.by_name: dict = {}  # name -> [_Registrar]
         self.shapes: dict = {}  # name -> True when every method registrar of that name reads the same
-        self.proof = _Proof(project)
+        self.modules: dict = {}  # module -> _bound(tree)
         self.out = Scan()
         self.done: set = set()  # ids of calls already counted
         self.left = _BUDGET
         self._load()
-        if self.by_node:
-            self.out.guard = self.proof.load().guard
         for reg in self.by_node.values():
-            self._judge(reg)
+            reg.forwarded_kwargs = {id(k.value) for f in reg.forwards for k in f.call.keywords if k.arg is None}
+        for reg in self.by_node.values():
+            self._exempts(reg)
 
     def _load(self) -> None:
         """Index the modules that register routes, then those that name a registrar, and so on."""
@@ -764,78 +510,25 @@ class _Scanner:
                     return _Forward(call, top, target.forwards[0].attr, target), params
         return None, set()
 
-    def _judge(self, reg: _Registrar, seen: frozenset = frozenset()) -> None:
-        """Set `plain` and `exempts`: the registrar, and every one it forwards to, hands the view on
-        unchanged and does nothing else with it."""
-        if reg.judged:
-            return
-        fn = reg.fn
-        facts = fn.facts
-        reg.forwarded_kwargs = {id(k.value) for f in reg.forwards for k in f.call.keywords if k.arg is None}
-        passed: set = set()  # ids of the Name nodes that are a view argument of a forwarding call
-        plain = all(_dotted(d) in ("staticmethod", "classmethod") for d in fn.node.decorator_list) \
-            and not facts.view_functions and self._single(fn) \
-            and all(self._once_at(fn.module, f.call.func, (fn,), frozenset()) for f in reg.forwards)
-        names: set = set(reg.vparams)
-        exempts: list = []
-        for f in reg.forwards:
-            if f.target is None:
-                views = [_view_expr(f.call, f.attr)]
-            else:
-                env = _bind(f.target.fn, f.call, self._skips(f.target.fn, f.call), _raw(fn))
-                views = [env[p].node for p in f.target.vparams if isinstance(env.get(p), V)]
-                plain = plain and len(views) == len(f.target.vparams)
-                if f.target not in seen and len(seen) < _MAX_DEPTH:
-                    self._judge(f.target, seen | {reg})
-                    plain = plain and f.target.plain
-                    exempts += f.target.exempts
-                else:
-                    plain = False
-            for view in views:
-                base = _as_view(view)[0]
-                if isinstance(base, ast.Name) and base.id in reg.vparams:
-                    passed.add(id(base))
-                    names.add(base.id)
-                else:
-                    plain = False
-                    names |= {n.id for n in ast.walk(view) if isinstance(n, ast.Name)}
-        reg.plain = plain and all(facts.only_passed(n, passed) for n in reg.vparams)
-        for call, top in fn.calls:
-            func = call.func
-            if isinstance(func, ast.Attribute) and func.attr == "exempt" \
-                    and any(isinstance(a, ast.Name) and a.id in names for a in call.args):
-                exempts.append((fn.module, _dotted(func), top))
-        reg.exempts, reg.judged = list(dict.fromkeys(exempts)), True
-
-    def _single(self, fn: Fn) -> bool:
-        """The registrar's own name has one binding, so what runs is the body that was read."""
-        name = fn.node.name
-        if name in self.proof.attrs or "add_url_rule" in self.proof.attrs or "add_resource" in self.proof.attrs:
-            return False
-        if fn.cls is not None:
-            return not fn.cls.node.decorator_list and _body_binds(fn.cls.node, name) == 1 \
-                and len(self.proof.bound(fn.module)[0].get(fn.cls.node.name, ())) <= 1
-        if fn.parent is not None:
-            return _body_binds(fn.parent, name) == 1
-        return self.proof.once(fn.module, name)
-
-    def _once_at(self, module: str, func, fns: tuple, shadow: frozenset) -> bool:
-        """The name `func` is called by means one thing where it is written."""
-        d = _dotted(func)
-        if not d:
-            return True
-        head, dot, _ = d.partition(".")
-        if head in shadow:
-            return False
-        for f in reversed(fns):
-            if head in f.params or head in f.facts.binds or head in f.facts.changed:
-                # a local object: its class decides the method. A local function: one definition.
-                return bool(dot) or head not in f.params and head not in f.facts.binds \
-                    and _body_binds(f.node, head) == 1
-        sym = self.project.resolve(module, d)
-        if sym is not None and sym.kind == "function":
-            return self.proof.proven(module, d) is not None
-        return len(self.proof.bound(module)[0].get(head, ())) <= 1
+    def _exempts(self, reg: _Registrar, seen: frozenset = frozenset()) -> list:
+        """The `.exempt(view)` calls of the registrar and of every one it forwards to."""
+        if reg.exempts is None:
+            fn = reg.fn
+            out: list = []
+            names = set(reg.vparams)
+            for f in reg.forwards:
+                if f.target is None:
+                    view = _view_expr(f.call, f.attr)
+                    names |= {n.id for n in ast.walk(view) if isinstance(n, ast.Name)} if view is not None else set()
+                elif f.target not in seen and len(seen) < _MAX_DEPTH:
+                    out += self._exempts(f.target, seen | {reg})
+            for call, top in fn.calls:
+                func = call.func
+                if isinstance(func, ast.Attribute) and func.attr == "exempt" \
+                        and any(isinstance(a, ast.Name) and a.id in names for a in call.args):
+                    out.append((fn.module, _dotted(func), top))
+            reg.exempts = list(dict.fromkeys(out))
+        return reg.exempts
 
     # -- which registrar a call names --------------------------------------------------------
 
@@ -975,16 +668,56 @@ class _Scanner:
             return got if isinstance(got, V) else None
         return V(fn.module, base, (fn,), known=False) if base is not None else None
 
+    def bound(self, module: str) -> tuple:
+        mod = self.project.module(module)
+        if mod.name not in self.modules:
+            self.modules[mod.name] = _bound(mod.pf.tree)
+        return self.modules[mod.name]
+
+    def _single(self, module: str, expr) -> bool:
+        """Every name from `expr` to the definition of the view has one binding."""
+        for _ in range(8):
+            dotted = _dotted(_as_view(expr)[0])
+            if not dotted:
+                return False
+            parts = dotted.split(".")
+            top, every = self.bound(module)
+            if len(top.get(parts[0]) or every.get(parts[0], ())) != 1:
+                return False
+            sym = self.project.symbols(module).get(".".join(parts))
+            if sym is not None:
+                if sym.kind != "assign":
+                    return True
+                expr = getattr(sym.node, "value", None)
+                if not isinstance(expr, (ast.Name, ast.Attribute, ast.Call)):
+                    return False
+                if isinstance(expr, ast.Call) and _as_view(expr)[0] is expr:
+                    return True  # `x = Resource()`: made here, once
+                continue
+            target = self.project.binding(module, parts[0])
+            if target is None:
+                return False
+            full = target.split(".") + parts[1:]
+            importer = self.project.module(module)
+            for i in range(len(full) - 1, 0, -1):
+                found = self.project.module_for_import(importer.name, ".".join(full[:i]))
+                if found is not None:
+                    module, expr = found.name, ast.parse(".".join(full[i:]), mode="eval").body
+                    break
+            else:
+                return False
+        return False
+
     def _known(self, owner: Optional[V], cls: Optional[Symbol]) -> bool:
         """`owner` is an object of a web library, and its name has one binding in the module that
         makes it -- else another object of that name would lend it a prefix."""
         d = _dotted(owner.node) if owner is not None and owner.node is not None else ""
-        if not d or not owner.known or owner.default or d.split(".")[0] in owner.shadow \
+        if not d or not owner.known or owner.default \
                 or self._made(owner.module, owner.node, owner.fns, cls) != "web":
             return False
         sym = self.project.resolve(owner.module, d)
         module, name = (sym.module, sym.qualname) if sym is not None and sym.kind == "assign" else (owner.module, d)
-        return len(self.proof.bound(module)[3].get(name.split(".")[0], ())) == 1
+        return len(self.bound(module)[1].get(name.split(".")[0], ())) == 1
 
     def _expand(self, reg: _Registrar, env: dict, site: Site, seen: frozenset) -> tuple:
         """(direct registrations one call of `reg` stands for, all of it was read)."""
@@ -1007,27 +740,8 @@ class _Scanner:
                     _value(fn, call.args[0], env)[0][0] if call.args else None)
                 got, ok = self._expand(forward.target, sent, site, seen | {reg})
             complete = complete and ok
-            for r in got:
-                if not reg.plain or self._overrides(fn, forward, owner):
-                    r.opaque = r.opaque or fn.node.name
-                out.append(r)
+            out += got
         return out, complete
-
-    def _overrides(self, fn: Fn, forward: _Forward, owner: Optional[V]) -> bool:
-        """The project redefines, on the object's class, the method the registrar calls."""
-        base = forward.call.func.value if isinstance(forward.call.func, ast.Attribute) else None
-        if base is None:
-            return False
-        name, meant = forward.call.func.attr, None
-        if forward.target is not None:
-            meant = forward.target.fn.node
-        made = self._made(owner.module, owner.node, owner.fns, fn.cls) if owner is not None else None
-        for cls in (made, fn.cls if _dotted(base) == fn.me else None):
-            found = find_method(self.project, cls, name) if isinstance(cls, Symbol) else None
-            if found is not None and found.node is not meant \
-                    and not (isinstance(base, ast.Call) and cls is made):
-                return True
-        return False
 
     def _direct_call(self, reg: _Registrar, forward: _Forward, env: dict, owner: Optional[V],
                      site: Site) -> tuple:
@@ -1044,7 +758,7 @@ class _Scanner:
         bare = isinstance(base, ast.Name) and base.id in reg.vparams
         if bare:
             views = _value(fn, base, env)[0]
-        else:  # not plain, so unknown: list what was passed in, for the rules that read the handler
+        else:  # changed on the way: list what was passed in, for the rules that read the handler
             views = []
             for name in sorted(_view_params(fn, view_expr)):
                 got = env.get(name) or []
@@ -1114,15 +828,14 @@ class _Scanner:
             else:
                 calls = [ast.Call(call.func, [node, *url_nodes], list(keywords))]
             got = [Registration(site.module, attr, c, v.module, owner.module if owner else fn.module, owner_dotted,
-                                known, path_guess, "", reg.exempts, site.call, hidden) for c in calls]
+                                known, path_guess, reg.exempts, site.call, hidden) for c in calls]
             out += got
-            proof = self._proof(v)
-            if proof is not None:
-                for r in got:
-                    r.unproven = proof
+            resolved = self._resolved(v) is not None
+            if resolved:
                 read += got
-            # A part that is a constant (a flag, a default) is no view; any other that is unread counts the call.
-            if proof is None or proof == _TWICE:
+            # A part that is a constant (a flag, a default) is no view. Any other that is unread, or whose
+            # name may mean something else (two bindings, the default of a nested function), counts the call.
+            if not resolved or not self._single(v.module, v.node) or v.default and (fn.parent or fn.cls):
                 lost = lost or v.node is None or not isinstance(v.node, ast.Constant)
         direct_bare = bare and len(views) == 1 and views[0].known
         return read, bool(read) and not lost and (not direct_bare or len(read) == len(out))
@@ -1132,29 +845,11 @@ class _Scanner:
         if v.node is None:
             return None
         head = _dotted(_as_view(v.node)[0]).split(".")[0]
-        if head in v.shadow or any(head in f.params or f.facts.local(head) for f in v.fns) \
-                or any(head in f.facts.changed for f in v.fns) and len(self.proof.bound(v.module)[3].get(head, ())) != 1:
+        if any(head in f.params or f.facts.local(head) for f in v.fns) \
+                or any(head in f.facts.changed for f in v.fns) and len(self.bound(v.module)[1].get(head, ())) != 1:
             return None
         sym = view_target(self.project, v.module, v.node)[0]
         return sym if sym is not None and sym.kind in ("function", "class", "method") else None
-
-    def _proof(self, v: V) -> Optional[str]:
-        """None: no view can be named. "": its own guards are the ones that run. Else why not."""
-        sym = self._resolved(v)
-        if sym is None:
-            return None
-        module, node = v.module, v.node
-        for _ in range(4):
-            d = _dotted(_as_view(node)[0])
-            alias = self.project.resolve(module, d) if d else None
-            if alias is None or alias.kind != "assign":
-                break
-            if not (self.proof.once(module, d.split(".")[0]) and self.proof.once(alias.module, alias.qualname)):
-                return _TWICE
-            module, node = alias.module, getattr(alias.node, "value", None)
-        if not d or self.proof.proven(module, d) is None:
-            return _TWICE
-        return self.proof.unsound(sym)
 
     def _call(self, reg: _Registrar, site: Site) -> tuple:
         """(registrations of one call of `reg`, all of it was read)."""
@@ -1163,7 +858,7 @@ class _Scanner:
         def value(a) -> tuple:
             if isinstance(a, ast.keyword):
                 return [("**", V(site.module, None, known=False))], False
-            return [V(site.module, a, site.fns, shadow=site.shadow)], not isinstance(a, ast.Starred)
+            return [V(site.module, a, site.fns)], not isinstance(a, ast.Starred)
 
         skip = self._skips(reg.fn, call)
         receiver = call.func.value if reg.fn.method and isinstance(call.func, ast.Attribute) else None
@@ -1172,14 +867,11 @@ class _Scanner:
             env = _bind(reg.fn, ast.Call(call.func, call.args[1:], call.keywords), True, value)
         else:
             env = _bind(reg.fn, call, skip, value)
-        env["<self>"] = V(site.module, receiver, site.fns, shadow=site.shadow) if receiver is not None else None
+        env["<self>"] = V(site.module, receiver, site.fns) if receiver is not None else None
         self.start = self.left
         got, complete = self._expand(reg, env, site, frozenset())
         if self.left < 0:
             self.out.spent += 1
-        if not self._once_at(site.module, call.func, site.fns, site.shadow):
-            for r in got:
-                r.opaque = r.opaque or reg.fn.node.name
         return got, complete
 
     def _by_name_only(self, targets: list, site: Site) -> None:
@@ -1194,8 +886,6 @@ class _Scanner:
         if url:
             if agree and complete:
                 targets[0].uses.append((call, True))
-                for r in got:  # the object's class is not proven: nothing says this wrapper runs
-                    r.opaque = r.opaque or targets[0].fn.node.name
                 self.out.registrations.setdefault(site.module, []).extend(got)
             else:
                 self.count(site.module, call)
@@ -1243,20 +933,34 @@ class _Scanner:
                     self.count(site.module, site.call)
 
     def _references(self) -> None:
-        """A registrar handed on as a value (`add = api.add_org_resource`): its calls are not seen."""
+        """A registrar handed on as a value (`add = api.add_org_resource`), under its own name or an
+        imported one: its calls are not seen."""
         if not self.by_name:
             return
         for module, node, fns in self.refs:
             leaf = node.attr if isinstance(node, ast.Attribute) else node.id
-            if leaf not in self.by_name:
-                continue
-            targets, by_name = self._named(module, node, leaf, fns, fns[-1].cls if fns else None)
-            if by_name and not self._agree(leaf):
-                self.count(module, node)
+            dotted = _dotted(node)
+            if leaf in self.by_name:
+                targets, by_name = self._named(module, node, leaf, fns, fns[-1].cls if fns else None)
+                if by_name and not self._agree(leaf):
+                    self.count(module, node)
+                    continue
+            elif dotted and not any(dotted.split(".")[0] in f.params or f.facts.local(dotted.split(".")[0])
+                                    for f in fns):
+                sym = self.project.resolve(module, dotted)
+                reg = self.by_node.get(id(sym.node)) if sym is not None and sym.kind in ("function", "method") else None
+                targets = [reg] if reg is not None else []
+            else:
                 continue
             for reg in targets[:1]:
                 reg.uses.append((None, False))
                 self.count(module, node)
+        for reg in self.by_node.values():  # `put = add` in the class body
+            for st in reg.fn.cls.node.body if reg.fn.cls is not None else ():
+                value = getattr(st, "value", None)
+                if isinstance(st, ast.Assign) and isinstance(value, ast.Name) and value.id == reg.fn.node.name:
+                    reg.uses.append((None, False))
+                    self.count(reg.fn.module, value)
 
     def _followed(self) -> None:
         """Every use of a registrar is listed: its own forwarding calls stand for nothing more.
@@ -1276,25 +980,22 @@ class _Scanner:
                 continue
             for f in reg.forwards:
                 if f.target is None:
-                    self.out.leftover[id(f.call)] = self._as_written(reg.fn.module, f.attr, f.call, reg.exempts,
-                                                                     "" if reg.plain else reg.fn.node.name)
+                    self.out.leftover[id(f.call)] = self._as_written(reg.fn.module, f.attr, f.call, reg.exempts)
                 if not reg.uses:  # nothing calls it that could be read
                     self.count(reg.fn.module, f.call)
 
-    def _as_written(self, module: str, attr: str, call: ast.Call, exempts: list, opaque: str) -> Registration:
-        """A forwarding call listed as it stands: its view is a parameter, so nothing is proven."""
-        return Registration(module, attr, call, module, module, _dotted(call.func.value), False, True, opaque,
-                            exempts, call, unproven="the view is not known")
+    def _as_written(self, module: str, attr: str, call: ast.Call, exempts: list) -> Registration:
+        """A forwarding call listed as it stands: its view is a parameter."""
+        return Registration(module, attr, call, module, module, _dotted(call.func.value), False, True, exempts, call)
 
     def _shadowed(self, site: Site, attr: str, view) -> None:
-        """The view is a parameter around the call, but the module has that name too: listed, unknown."""
+        """The view is a parameter around the call, but the module has that name too: listed as written."""
         if view is None:
             return
         head = _dotted(_as_view(view)[0]).split(".")[0]
         if any(head in f.params and head != f.me for f in site.fns) \
                 and view_target(self.project, site.module, view)[0] is not None:
-            self.out.leftover[id(site.call)] = self._as_written(site.module, attr, site.call, [],
-                                                                 site.fns[-1].node.name)
+            self.out.leftover[id(site.call)] = self._as_written(site.module, attr, site.call, [])
 
     def _direct(self, forwarding: dict) -> None:
         """Direct registrations whose view cannot be read, `.route()` used as a function, and
@@ -1310,7 +1011,7 @@ class _Scanner:
                 if view is None and not (any(isinstance(a, ast.Starred) for a in call.args)
                                          or any(k.arg is None for k in call.keywords)):
                     continue
-                if not self._resolved(V(site.module, view, site.fns, shadow=site.shadow)) \
+                if not self._resolved(V(site.module, view, site.fns)) \
                         and self._web(site.module, func.value, site.fns, site.cls, attr):
                     self.count(site.module, call)
                     self._shadowed(site, attr, view)
@@ -1350,7 +1051,7 @@ def _arg(reg: _Registrar, a, env: dict) -> tuple:
     name = a.value.id if isinstance(a.value, ast.Name) else None
     if name and name == fn.kwarg and fn.facts.only_passed(name, reg.forwarded_kwargs):
         return list(env.get(name, ())), True
-    return [("**", _undecided(fn, a.value, env))], False
+    return [("**", V(fn.module, None, known=False))], False
 
 
 # Only a module whose text has one of these (or a registrar's name) can hold anything read here.
@@ -1363,51 +1064,110 @@ def _index(project: PyProject, modules: list, fns: list, sites: list, refs: list
     conditional = (ast.If, ast.IfExp, ast.Try, ast.While, ast.For, ast.AsyncFor, ast.BoolOp,
                    *(getattr(ast, n) for n in ("Match", "TryStar") if hasattr(ast, n)))
     for mod in modules:
-        symbols = project.symbols(mod.name)
-        classes = {id(s.node): s for s in symbols.values() if s.kind == "class"}
+        classes = {id(s.node): s for s in project.symbols(mod.name).values() if s.kind == "class"}
         decorators: set = set()
         called: set = set()
-        stack = [(mod.pf.tree, (), None, True, frozenset())]
+        stack = [(mod.pf.tree, (), None, True)]
         while stack:
-            node, around, cls, top, shadow = stack.pop()
+            node, around, cls, top = stack.pop()
             fn = around[-1] if around else None
             if isinstance(node, (*_FUNC, ast.ClassDef)):
                 decorators.update(id(d) for d in node.decorator_list)
-                stack.extend((d, around, cls, top, shadow) for d in node.decorator_list)
+                stack.extend((d, around, cls, top) for d in node.decorator_list)
             if isinstance(node, _FUNC):
                 inner = Fn(mod.name, node, cls, fn.node if fn is not None else None)
                 fns.append(inner)
-                stack.extend((c, around + (inner,), None, True, frozenset()) for c in reversed(node.body))
-                stack.extend((d, around, cls, top, shadow) for d in node.args.defaults + node.args.kw_defaults
+                stack.extend((c, around + (inner,), None, True) for c in reversed(node.body))
+                stack.extend((d, around, cls, top) for d in node.args.defaults + node.args.kw_defaults
                              if d is not None)
                 continue
             if isinstance(node, ast.ClassDef):
                 sym = classes.get(id(node)) or Symbol(mod.name, node.name, "class", node)
-                own = {t.id for st in node.body for t in ast.walk(st) if not isinstance(st, (*_FUNC, ast.ClassDef))
-                       and isinstance(t, ast.Name) and not isinstance(t.ctx, ast.Load)}
-                own |= {st.name for st in node.body if isinstance(st, (*_FUNC, ast.ClassDef))}
-                own |= {(a.asname or a.name).split(".")[0] for st in node.body
-                        if isinstance(st, (ast.Import, ast.ImportFrom)) for a in st.names}
-                stack.extend((c, around, sym, top, shadow | own) for c in reversed(node.body))
+                stack.extend((c, around, sym, top) for c in reversed(node.body))
                 continue
             if isinstance(node, ast.Call):
                 called.add(id(node.func))
                 sites.append(Site(mod.name, node, around, cls if not around else around[-1].cls,
-                                  id(node) in decorators, shadow))
+                                  id(node) in decorators))
                 if fn is not None:
                     fn.calls.append((node, top))
             elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
                 if id(node) not in called:
                     refs.append((mod.name, node, around))
             inner_top = top and not isinstance(node, conditional)
-            if isinstance(node, ast.Lambda):
-                a = node.args
-                shadow = shadow | {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs
-                                   + [x for x in (a.vararg, a.kwarg) if x]}
-            elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-                shadow = shadow | {t.id for g in node.generators for t in ast.walk(g.target)
-                                   if isinstance(t, ast.Name)}
-            stack.extend((c, around, cls, inner_top, shadow) for c in reversed(list(ast.iter_child_nodes(node))))
+            stack.extend((c, around, cls, inner_top) for c in reversed(list(ast.iter_child_nodes(node))))
+
+
+def wrapper_calls(tree: ast.AST) -> set:
+    """ids of the direct registration calls whose view comes from a parameter of a function around
+    them: a wrapper's own forwarding call. Read from the syntax alone, so a scan that failed or ran
+    out of steps changes nothing. Taken too widely it only asks for review."""
+    found: set = set()
+    todo = [(n, frozenset()) for n in ast.walk(tree) if isinstance(n, ast.Module)]
+    methods = {id(f) for c in ast.walk(tree) if isinstance(c, ast.ClassDef) for f in c.body if isinstance(f, _FUNC)
+               and not any(_dotted(d) == "staticmethod" for d in f.decorator_list)}
+    while todo:
+        scope, outer = todo.pop()
+        params = set(outer)
+        if isinstance(scope, (*_FUNC, ast.Lambda)):
+            a = scope.args
+            names = [p.arg for p in a.posonlyargs + a.args]
+            names = names[1:] if id(scope) in methods else names
+            params |= {*names, *(p.arg for p in a.kwonlyargs), *(p.arg for p in (a.vararg, a.kwarg) if p)}
+        calls: list = []
+        stack = list(ast.iter_child_nodes(scope))
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (*_FUNC, ast.Lambda)):
+                todo.append((node, frozenset(params)))
+                continue
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in DIRECT:
+                calls.append(node)
+            stack.extend(ast.iter_child_nodes(node))
+        if not calls or not params:
+            continue
+        flows = _flows(scope)
+        for call in calls:
+            view = _view_expr(call, call.func.attr)
+            exprs = [view] if view is not None else [
+                *(a for a in call.args if isinstance(a, ast.Starred)), *(k.value for k in call.keywords if k.arg is None)]
+            names = [n.id for e in exprs for n in ast.walk(e) if isinstance(n, ast.Name)]
+            seen: set = set()
+            while names:
+                name = names.pop()
+                if name in params:
+                    found.add(id(call))
+                    break
+                if name not in seen:
+                    seen.add(name)
+                    names += flows.get(name, ())
+    return found
+
+
+def _flows(scope: ast.AST) -> dict:
+    """name -> the names whose values can get into it, anywhere inside `scope`."""
+    flows: dict = {}
+    for node in ast.walk(scope):
+        targets, sources = [], []
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            sources = [node.value]
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            targets, sources = [node.target], [node.iter]
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            targets, sources = [node.optional_vars], [node.context_expr]
+        elif isinstance(node, (*_FUNC, ast.ClassDef)) and node is not scope:  # a closure, a local subclass
+            targets, sources = [ast.Name(node.name)], [*node.body, *getattr(node, "bases", ())]
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATORS:
+            targets, sources = [node.func.value], [*node.args, *(k.value for k in node.keywords)]
+        got = {n.id for s in sources if s is not None for n in ast.walk(s) if isinstance(n, ast.Name)}
+        for t in targets:
+            for x in t.elts if isinstance(t, (ast.Tuple, ast.List)) else [t]:
+                while isinstance(x, (ast.Attribute, ast.Subscript, ast.Starred)):
+                    x = x.value
+                if isinstance(x, ast.Name):
+                    flows.setdefault(x.id, set()).update(got)
+    return flows
 
 
 def scan(project: PyProject) -> Scan:

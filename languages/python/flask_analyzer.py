@@ -23,7 +23,7 @@ from checks.py.owner import append_project_level
 from checks.py.rules import framework_findings
 from checks.py.rules_taint import route_findings
 from checks.py.project import Symbol, get_project
-from checks.py.registrars import DIRECT, scan as scan_registrars, view_target as _view_target
+from checks.py.registrars import DIRECT, scan as scan_registrars, view_target as _view_target, wrapper_calls
 from checks.py.surface import HTTP_METHODS, return_kind
 from core.registry import register
 from languages.python._app_index import AppIndex
@@ -288,7 +288,6 @@ class _RouteInfo:
     endpoints: list = field(default_factory=list)
     endpoint_certain: bool = False
     chains: list = field(default_factory=list)
-    wrapped: bool = False  # through a wrapper: no hook settles its authentication
 
 
 @dataclass
@@ -456,16 +455,6 @@ def _make_info(project, reg, module, owner_key, guard_names, all_names, sym, met
     found += _obj_guards(project, reg, chains, methods)
     eps, certain = _endpoints(reg, owner_key, chains, base)
     return _RouteInfo(found, public, eps, certain, chains)
-
-
-def _wrapper_info(info: _RouteInfo, via, guard: str) -> None:
-    """A route registered through a wrapper is protected only by the view's own guard, with the
-    wrapper plain, the view proven and no check on an app, blueprint or Api anywhere."""
-    info.wrapped = True
-    why = f"wrapper '{via.opaque}'" if via.opaque else via.unproven or guard
-    if why:
-        info.public = False
-        info.guards = _downgrade(info.guards) + [pyauth.Guard(why, "unknown")]
 
 
 def _as_view_name(project, module: str, expr, depth: int = 0):
@@ -712,9 +701,12 @@ def _methods_hidden(node: ast.Call, via) -> bool:
 
 
 def _route_for(project, reg, mod, *, path, methods, sym, name, line, owner_key, snippet, info, infos,
-               resource_view=False, methods_unknown=False, path_unknown=False):
+               resource_view=False, methods_unknown=False, path_unknown=False,
+               via_wrapper=False):
     """Build a Route; `sym` is the resolved handler (None when unresolved)."""
     meta: dict = {"kind": "http"}
+    if via_wrapper:  # its login check is never confirmed: see `_review_wrapped`
+        meta["via_wrapper"] = True
     if methods_unknown:  # `methods` is what could be seen: no rule may take it for all of them
         meta["methods_unknown"] = True
         meta["methods_seen"] = list(methods)
@@ -770,7 +762,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
     app_index = AppIndex(project)
     routes: list[Route] = []
     wrapped = scan_registrars(project)
-    listed_routes: set = set()  # (path, methods, handler, owner, what wraps it) of every route listed
+    listed_routes: dict = {}  # (path, methods, handler, owner) -> the route listed for it
 
     for mod in project.iter_modules(include_tests=True):
         tree = mod.pf.tree
@@ -786,6 +778,8 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
 
         def add(route: Route) -> None:
             found.append((route.line, len(found), route))
+
+        forwarding = wrapper_calls(tree)  # read without the scan, which may have failed
 
         def register_call(node, attr, owner_module, owner_dotted, line, via=None, leftover=False) -> None:
             """A direct `add_url_rule` / `add_resource` call, or the one a registrar call stands for.
@@ -855,22 +849,22 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                 info.guards.append(pyauth.unread_guard(view))
             if owner_dotted and project.unparsed_origin(owner_module, owner_dotted):
                 info.guards.append(pyauth.unread_guard(owner_dotted))
-            if via is not None:
-                _wrapper_info(info, via, wrapped.guard)
             unsure_path = via is not None and _path_unknown(reg, via, owner_key, info.chains)
             shown = owner_dotted or "?"
             for sub in subs:
                 for prefix in prefixes:
                     path = _join(prefix, sub) if sub != "?" else sub
-                    same = (path, tuple(methods), hidden, sym, owner_key, via.opaque if via is not None else "")
+                    same = (path, tuple(methods), hidden, sym, owner_key)
                     if via is not None and not via.path_guess and sym is not None and same in listed_routes:
-                        continue  # registered twice: listed once
-                    listed_routes.add(same)
-                    add(_route_for(
+                        listed_routes[same].meta["via_wrapper"] = True  # registered twice: listed once
+                        continue
+                    listed_routes[same] = route = _route_for(
                         project, reg, mod, path=path, methods=list(methods), sym=sym, name=name,
                         line=line, owner_key=owner_key, info=info, infos=infos, resource_view=attr == "add_resource",
                         methods_unknown=hidden, path_unknown=unsure_path,
-                        snippet=f"{shown}.{attr}({sub!r}, {name})"))
+                        via_wrapper=via is not None or id(node) in forwarding,
+                        snippet=f"{shown}.{attr}({sub!r}, {name})")
+                    add(route)
 
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -947,6 +941,20 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
     return routes
 
 
+def _review_wrapped(route: Route, own: list, globals_: list) -> None:
+    """The one rule for a route a project helper registered: whether it needs a login is not known.
+    The guards that were seen are a hint for the reader, never a verdict."""
+    seen = [g.name for g in own if g.verdict == "protects"] + [s for v, s in globals_ if v == "protects"]
+    # What the guards alone would say: for the rules that only ever add a finding on it, never to clear one.
+    route.meta["auth_normal"] = route.meta["auth_state"]
+    route.meta["auth_state"] = pyauth.UNKNOWN
+    route.meta["auth_source"] = None
+    route.meta["auth_unresolved"] = "registered through a project helper"
+    route.meta["auth_seen"] = list(dict.fromkeys(seen))
+    route.auth_decorators = []
+    route.explicit_access = None
+
+
 @register("python", "flask")
 class FlaskAnalyzer(BaseFrameworkAnalyzer):
     def __init__(self, target_path):
@@ -980,11 +988,11 @@ class FlaskAnalyzer(BaseFrameworkAnalyzer):
                 mods = [project.module_for_rel(f) for f in (route.file, route.source_file) if f]
                 globals_ += [("unknown", s) for s in guards.unread_sources(
                     project, {m.name for m in mods if m is not None}, _UNREAD_WIRING)]
-            if info is not None and info.wrapped:  # a hook does not settle what a wrapper registered
-                globals_ = [("unknown", source) for _, source in globals_]
             result = pyauth.decide(info.guards if info else [], globals_)
             pyauth.apply(route, result)
             seen_guards += result.guards
+            if route.meta.get("via_wrapper"):  # last, so that nothing above can change it
+                _review_wrapped(route, info.guards if info else [], globals_)
         return seen_guards
 
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:

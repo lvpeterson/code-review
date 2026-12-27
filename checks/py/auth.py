@@ -452,15 +452,19 @@ def missing_auth_findings(routes: list[Route]) -> list[Finding]:
             or _SENSITIVE_METHODS & {m.upper() for m in route.methods} else "low"
         if state == UNKNOWN:
             unresolved = route.meta.get("auth_unresolved", "")
+            text = ("This route uses an auth-looking mechanism whose definition could not be "
+                    f"read ({unresolved}), so whether it enforces authentication is unknown. "
+                    "Confirm it actually denies unauthenticated requests.")
+            if route.meta.get("via_wrapper"):
+                seen = ", ".join(route.meta.get("auth_seen") or ())
+                text = ("This route is registered through a project helper, so its login check could not be "
+                        "confirmed" + (f" (seen: {seen})" if seen else "") + ". Confirm it actually denies "
+                        "unauthenticated requests.")
             out.append(Finding(
                 check_id="AUTH-001",
                 severity=severity,
                 title="Auth mechanism on route could not be resolved",
-                description=(
-                    "This route uses an auth-looking mechanism whose definition could not be "
-                    f"read ({unresolved}), so whether it enforces authentication is unknown. "
-                    "Confirm it actually denies unauthenticated requests."
-                ),
+                description=text,
                 file=route.file,
                 line=route.line,
                 route=route,

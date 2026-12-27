@@ -73,8 +73,10 @@ def _note(result):
 def _same_as_direct(tmp_path, wrapped, direct):
     a = _routes(tmp_path / "w", wrapped)
     b = _routes(tmp_path / "d", direct)
-    assert _table(a) == _table(b)
-    assert _ids(a) == _ids(b) and _ids(a)
+    assert [r[:3] for r in _table(a)] == [r[:3] for r in _table(b)]
+    assert {r[3] for r in _table(a)} == {"unknown"}  # login is for review; every other rule is as direct
+    assert [i for i in _ids(a) if i[0] != "AUTH-001"] == [i for i in _ids(b) if i[0] != "AUTH-001"] and _ids(a)
+    assert sorted((i[2], i[3]) for i in _ids(a) if i[0] == "AUTH-001") == sorted(("REVIEW", r.path) for r in a.routes)
     assert not _note(a), _note(a)
     return a
 
@@ -188,8 +190,8 @@ def test_wrapper_that_might_protect_is_review(tmp_path, body):
     assert [c for c, _ in _auth(got)] == ["REVIEW"], (_auth(got), _table(got))
 
 
-@pytest.mark.parametrize("body,confidence", [("", None), ("    log(view)\n", "REVIEW")], ids=["plain", "handed-on"])
-def test_only_a_plain_wrapper_is_certain(tmp_path, body, confidence):
+@pytest.mark.parametrize("body,confidence", [("", "REVIEW"), ("    log(view)\n", "REVIEW")], ids=["plain", "handed-on"])
+def test_a_wrapper_plain_or_not_is_review(tmp_path, body, confidence):
     got = _routes(tmp_path, _wrapped_view(body + "    app.add_url_rule(rule, view_func=view)\n"))
     assert [c for c, _ in _auth(got)] == [confidence], _auth(got)
 
@@ -291,8 +293,8 @@ def test_object_held_by_the_instance_only_gives_the_prefix(tmp_path):
     app = (_HEAD + "from views import plain\nclass Router:\n    def __init__(self, bp):\n        self.bp = bp\n"
            "    def add(self, rule, view):\n        self.bp.add_url_rule(rule, view_func=view)\n"
            "Router(app).add('/a', plain)\n")
-    got = _routes(tmp_path, _files(app))  # no check anywhere in the project: certain, the address marked
-    assert [c for c, _ in _auth(got)] == [None] and got.routes[0].meta.get("path_unknown"), (_auth(got), _table(got))
+    got = _routes(tmp_path, _files(app))  # no check anywhere in the project: still for review, the address marked
+    assert [c for c, _ in _auth(got)] == ["REVIEW"] and got.routes[0].meta.get("path_unknown"), (_auth(got), _table(got))
 
 
 def test_cycle_does_not_hang(tmp_path):

@@ -123,8 +123,8 @@ def test_n2_a_literal_prefix_of_a_library_object_is_not_marked(tmp_path):
            "app.register_blueprint(bp)\n")
     got = _scan(tmp_path, app)
     assert [(r.path, r.meta.get("path_unknown"), r.meta.get("auth_state")) for r in got.routes] == \
-        [("/p/r/<report_id>", None, "unprotected")], _table(got)
-    assert [c for c, _ in _auth(got)] == [None]
+        [("/p/r/<report_id>", None, "unknown")], _table(got)
+    assert [c for c, _ in _auth(got)] == ["REVIEW"]
 
 
 # -- point 2: a guard anywhere in the project ---------------------------------------------------
@@ -156,15 +156,16 @@ def test_a_guard_anywhere_makes_a_wrapped_route_unknown(tmp_path, view, guard):
     "from werkzeug.middleware.proxy_fix import ProxyFix\napp.wsgi_app = ProxyFix(app.wsgi_app)\n",
     "api = Api(app, decorators=[])\n",
 ], ids=["proxyfix", "empty_decorators"])
-def test_what_is_no_guard_keeps_the_verdicts(tmp_path, extra):
-    assert _states(_scan(tmp_path / "a", _APP + extra + _REG + _CALL)) == ["unprotected"]
-    assert _states(_scan(tmp_path / "b", _GUARDED + extra + _REG + _CALL)) == ["protected"]
+def test_a_wrapped_route_is_for_review_with_or_without_a_guard(tmp_path, extra):
+    _review(_scan(tmp_path / "a", _APP + extra + _REG + _CALL))
+    _review(_scan(tmp_path / "b", _GUARDED + extra + _REG + _CALL))
 
 
-def test_a_guard_in_test_code_does_not_count(tmp_path):
+def test_a_guard_in_test_code_is_not_named(tmp_path):
     got = _scan(tmp_path, _APP + _REG + _CALL,
                 tests__test_hooks="from app import app\n@app.before_request\ndef g():\n    pass\n")
-    assert _states(got) == ["unprotected"], _table(got)
+    _review(got)
+    assert not any("seen:" in f.description for f in got.findings), got.findings
 
 
 def test_a_guard_does_not_change_a_direct_registration(tmp_path):
@@ -301,8 +302,8 @@ def test_n7b_a_match_by_name_alone_is_for_review(tmp_path):
            "def start(msg):\n    return 'hi'\ndef setup(dispatcher):\n    dispatcher.register('/start', start)\n")
     got = _scan(tmp_path, app)
     states = {r.path: r.meta["auth_state"] for r in got.routes}
-    assert states == {"/ok": "protected", "/start": "unknown"}, _table(got)
-    assert [c for c, _ in _auth(got)] == ["REVIEW"], _auth(got)
+    assert states == {"/ok": "unknown", "/start": "unknown"}, _table(got)
+    assert [c for c, _ in _auth(got)] == ["REVIEW", "REVIEW"], _auth(got)
 
 
 def test_a_by_name_match_is_never_protected(tmp_path):
@@ -311,11 +312,11 @@ def test_a_by_name_match_is_never_protected(tmp_path):
     _review(_scan(tmp_path, app))
 
 
-def test_the_public_shape_stays_protected(tmp_path):
+def test_the_public_shape_is_for_review(tmp_path):
     from test_py_registrars import _ext_app
     got = _scan(tmp_path, _ext_app())
     assert [(r.handler_name, r.meta["auth_state"]) for r in sorted(got.routes, key=lambda r: r.path)] == \
-        [("OpenResource", "unprotected"), ("ReportResource", "protected")], _table(got)
+        [("OpenResource", "unknown"), ("ReportResource", "unknown")], _table(got)
 
 
 # -- N4 and N5: no crash, no hang, a step budget -------------------------------------------------

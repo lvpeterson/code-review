@@ -104,10 +104,10 @@ def test_inner_level_that_is_not_plain(tmp_path):
     _unknown(_routes(tmp_path, _files(app)))
 
 
-def test_plain_wrapper_keeps_the_guards_of_the_view(tmp_path):
+def test_a_plain_wrapper_is_review_though_the_view_is_guarded(tmp_path):
     body = "    if view is None:\n        return\n    app.add_url_rule(rule, view.__name__, view)\n    return view\n"
     got = _routes(tmp_path, _reg(body, head=_GUARDED))
-    assert _states(got) == ["protected"] and not _note(got), _table(got)
+    assert _states(got) == ["unknown"] and not _note(got), _table(got)
 
 
 _RS = (_H + "from flask_restful import Api, Resource\nfrom models import Report\napp = Flask(__name__)\n"
@@ -203,7 +203,7 @@ def test_a_guard_on_the_url_argument_is_no_guard_of_the_view(tmp_path, wrap):
            "def checked(rule):\n" + _DENY + "    return rule\n"
            f"def reg(rule, view):\n    reg2({wrap}, view)\n" + _CALL)
     got = _routes(tmp_path, _files(app))
-    assert _confidences(got) == [None], (_auth(got), _table(got))
+    assert _confidences(got) == ["REVIEW"], (_auth(got), _table(got))
 
 
 def test_every_url_of_one_call_is_read(tmp_path):
