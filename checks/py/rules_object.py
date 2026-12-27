@@ -64,6 +64,15 @@ _READ_CALLS = (vf._QUERY_METHODS | vf._SERIALIZERS | frozenset({
 _WRITES = frozenset({"save", "delete", "commit", "update_item", "delete_item", "put_item"})
 _ITEM_WRITES = frozenset({"update_item", "delete_item", "put_item"})
 _ROLE_SEGMENTS = frozenset({"admin", "admins", "staff", "superuser", "role", "roles", "scope", "scopes"})
+# A role or a flag that only some accounts have.
+_PRIVILEGED = frozenset({"admin", "admins", "administrator", "administrators", "superuser", "superusers",
+                         "superadmin", "staff"})
+# What a name says when it holds the current user, and when it holds what the client sent instead.
+_USER_WORDS = frozenset({"user", "principal", "account", "identity", "actor", "member", "me", "admin", "caller",
+                         "viewer", "requester", "operator", "auth", "login"})
+_BODY_WORDS = frozenset({"in", "input", "create", "update", "patch", "data", "body", "payload", "new", "request",
+                         "schema", "form"})
+_COMPARISONS = (ast.Eq, ast.NotEq, ast.In, ast.NotIn, ast.Is, ast.IsNot)
 _PLAIN_PERMS = frozenset({
     "IsAuthenticated", "IsAdminUser", "AllowAny", "IsAuthenticatedOrReadOnly", "DjangoModelPermissions",
     "DjangoModelPermissionsOrAnonReadOnly", "TokenHasReadWriteScope", "HasAPIKey",
@@ -191,6 +200,25 @@ def _falsy(node) -> bool:
     if isinstance(node, ast.Constant):
         return not node.value
     return isinstance(node, (ast.List, ast.Tuple, ast.Set)) and not node.elts
+
+
+def _segments(name: str) -> set:
+    return {s.lower() for s in pyauth._NAME_SEGMENT.findall(name)}
+
+
+def _privileged(name: str) -> bool:
+    """The name of a role or flag says admin, superuser or staff (and not the opposite)."""
+    words = _segments(name)
+    return not words & {"non", "not", "no"} and bool((words | {"".join(
+        s.lower() for s in pyauth._NAME_SEGMENT.findall(name))}) & _PRIVILEGED or {"super", "user"} <= words)
+
+
+def _names_only_privileged(node) -> bool:
+    """A literal, a container of literals or an enum member, every one of which names a privileged role."""
+    values = node.elts if isinstance(node, (ast.Tuple, ast.List, ast.Set)) else [node]
+    names = [v.value if isinstance(v, ast.Constant) else
+             v.attr if isinstance(v, ast.Attribute) and v.attr.isupper() else None for v in values]
+    return bool(names) and all(isinstance(n, str) and _privileged(n) for n in names)
 
 
 def _walk_all(nodes) -> set:
@@ -1227,7 +1255,7 @@ class _Run:
                         f = f.caller
             frames = [f for f in frames if id(f) in near or f.caller is not None and id(f.caller) in near]
         owned: dict = {}
-        unsure = any(self._unread_check(f) for f in frames)
+        unsure = any(self._unread_check(f) or self._unread_user_test(f, site) for f in frames)
         self.perm_unsure = False
         for f in frames:
             ctx = self.ctx(f)
@@ -1279,6 +1307,80 @@ class _Run:
         module = frame.fn.module
         return any(isinstance(n, ast.Call) and _is_check_name(dotted(n.func))
                    and self.project.unparsed_origin(module, dotted(n.func)) for n in ast.walk(frame.fn.node))
+
+    def _unread_user(self, frame, node, seen: Optional[set] = None) -> bool:
+        """`node` may be the user, coming from a file that could not be parsed: nothing says what it is, only
+        what it is called. It keeps its request mark, as it may as well be a body the client sent."""
+        node = _strip_await(node)
+        seen = set() if seen is None else seen
+        module = frame.fn.module
+        name = dotted(node)
+        words = _segments(name)
+        if "current" in words and words & _USER_WORDS and self.project.unparsed_origin(module, name):
+            return True
+        if isinstance(node, (ast.Attribute, ast.Subscript)):
+            return self._unread_user(frame, node.value, seen)
+        if isinstance(node, ast.Call):
+            func = dotted(node.func)
+            leaf = func.rpartition(".")[2]
+            named = _segments(leaf)
+            given = [x for a in [*node.args, *(k.value for k in node.keywords)] for x in ast.walk(a)
+                     if isinstance(x, ast.Name)]
+            if leaf[:1].islower() and named & _USER_WORDS and self.project.unparsed_origin(module, func) \
+                    and ("current" in named or not any(_is_id(x.id) for x in given)):  # not someone looked up
+            return isinstance(node.func, ast.Attribute) and self._unread_user(frame, node.func.value, seen)
+        if not isinstance(node, ast.Name) or (id(frame), node.id) in seen or len(seen) > 32:
+            return False
+        seen.add((id(frame), node.id))  # each name is followed once
+        shape = _shape(self.project, frame.fn.node)
+        if any(v is not None and self._unread_user(frame, v, seen) for _s, v in _bindings_of(shape, node.id)):
+            return True
+        args = frame.fn.node.args
+        param = next((a for a in [*args.posonlyargs, *args.args, *args.kwonlyargs] if a.arg == node.id), None)
+        if param is None:
+            return False
+        if frame.caller is not None:
+            return any(self._unread_user(frame.caller, v, seen) for v in _passed(frame, node.id))
+        types = [dotted(m) for m in pyentry._members(param.annotation)] if param.annotation is not None else []
+        words = set().union(_segments(node.id), *(_segments(t.rpartition(".")[2]) for t in types))
+        return bool(words & _USER_WORDS) and not words & _BODY_WORDS \
+            and any(t and self.project.unparsed_origin(module, t) for t in types)
+
+    def _unread_user_test(self, frame, site) -> bool:
+        """The object is compared with what may be the user, or that user's privileged role is tested."""
+        if not self.project.unparsed:
+            return False
+        ctx = self.ctx(frame)
+        model = site.model.rpartition(".")[2]
+        chain: set = set()  # the load's own query, whose `filter_by` names the model's columns
+        if frame is site.frame and not site.implicit and isinstance(site.node, ast.Call):
+            chain = _walk_all([self.chain_top(ctx.shape, site.node)])
+
+        def of_object(x) -> bool:
+            return OBJ in ctx.marks(x) \
+                or bool(model) and isinstance(x, ast.Attribute) and dotted(x.value).rpartition(".")[2] == model
+
+        tests: list = []
+        for n in ast.walk(frame.fn.node):
+            if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], _COMPARISONS):
+                sides = [n.left, n.comparators[0]]
+                if any(of_object(a) and self._unread_user(frame, b) for a, b in (sides, sides[::-1])):
+                    return True
+            elif isinstance(n, (ast.If, ast.IfExp, ast.While, ast.Assert)):
+                tests.append(n.test)
+            elif isinstance(n, ast.Call) and id(n) in chain and _leaf(n) == "filter_by":
+                if any(self._unread_user(frame, k.value) for k in n.keywords):
+                    return True
+        for name in [x for t in tests for x in ast.walk(t) if isinstance(x, ast.Name)]:
+            tests += [v for _s, v in _bindings_of(ctx.shape, name.id) if v is not None]
+        for n in (x for t in tests for x in ast.walk(t)):
+            if isinstance(n, ast.Attribute) and _privileged(n.attr) and self._unread_user(frame, n.value):
+                return True
+            if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], _COMPARISONS):
+                sides = [n.left, n.comparators[0]]
+                if any(_names_only_privileged(a) and self._unread_user(frame, b) for a, b in (sides, sides[::-1])):
+                    return True
+        return False
 
     def _seal(self, site, owned: dict, returns: dict):
         """The innermost frame, from the load's up to the route's, that has a check and returns

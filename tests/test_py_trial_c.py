@@ -149,3 +149,111 @@ def test_representation_in_an_unread_file_is_review(tmp_path):
              "reps.py": "from app import api\n@api.representation('text/html')\ndef out(:\n"}
     got = _xss(tmp_path, files)
     assert got and not _certain(got), got
+
+
+# -- R2: the user from a file that did not parse -------------------------------------------
+
+_BROKEN = {"requirements.txt": "fastapi\n", "app/__init__.py": "",
+           "app/db.py": "def get_db():\n    yield make()\n",
+           "app/models.py": "class Item:\n    pass\nclass User:\n    pass\n",
+           "app/deps.py": "def broken(:\n"}
+
+_FAST = ("from fastapi import Depends, FastAPI, HTTPException\n"
+         "from fastapi.security import OAuth2PasswordBearer\n"
+         "from app.db import get_db\n"
+         "from app.deps import CurrentUser, get_user\n"
+         "from app import deps\n"
+         "from app.models import Item, User\n"
+         "app = FastAPI()\n"
+         "oauth = OAuth2PasswordBearer('t')\n")
+
+
+def _fast(body, params="current_user: CurrentUser", model="Item", helper=""):
+    body = "".join(f"    {line}\n" for line in body.splitlines())
+    main = (_FAST + helper + "@app.get('/items/{id}')\n"
+            f"def h(id: int, {params}, session=Depends(get_db)):\n"
+            f"    item = session.get({model}, id)\n" + body)
+    return {**_BROKEN, "app/main.py": main}
+
+
+def _authz(tmp_path, files, framework="fastapi"):
+    return [(f.severity, f.confidence) for f in run(tmp_path, files, framework) if f.check_id == "PY-AUTHZ-001"]
+
+
+def _one(got, confidence):
+    assert len(got) == 1 and got[0][1] == confidence, got
+
+
+_DENY = "    raise HTTPException(403)\n"
+
+
+@pytest.mark.parametrize("files", [
+    _fast("if not current_user.is_superuser and (item.owner_id != current_user.id):\n" + _DENY + "return item"),
+    _fast("if item == current_user:\n    return item\nif not current_user.is_superuser:\n" + _DENY + "return item",
+          model="User"),
+    _fast("if item.owner_id != current_user.id:\n" + _DENY + "return item"),
+    _fast("if not current_user.is_superuser:\n" + _DENY + "return item"),
+    _fast("uid = current_user.id\nif item.owner_id != uid:\n" + _DENY + "return item"),
+    _fast("u = get_user()\nif item.owner_id != u.id:\n" + _DENY + "return item", params="token: str = Depends(oauth)"),
+    _fast("if item.owner_id != deps.get_user().id:\n" + _DENY + "return item", params="token: str = Depends(oauth)"),
+    _fast("check(item, current_user)\nreturn item",
+          helper="def check(obj, who):\n    if obj.owner_id != who.id:\n    " + _DENY),
+    _fast("assert item.owner_id == current_user.id\nreturn item"),
+], ids=["superuser_or_owner", "self_or_superuser", "owner", "role_only", "bound_id", "helper_call", "inline_call",
+        "passed_to_helper", "assert"])
+def test_user_from_an_unread_file_is_review(tmp_path, files):
+    _one(_authz(tmp_path, files), "REVIEW")
+
+
+@pytest.mark.parametrize("files", [
+    _fast("return item"),
+    _fast("log(current_user)\nreturn item"),
+    _fast("if current_user:\n    log()\nreturn item"),
+    _fast("if not current_user.role:\n" + _DENY + "return item"),
+    _fast("if item.owner_id != id:\n" + _DENY + "return item"),
+    _fast("if item.title != item_in.title:\n" + _DENY + "return item", params="item_in: CurrentUser"),
+    _fast("if item.owner_id != user_in.owner_id:\n" + _DENY + "return item", params="user_in: CurrentUser"),
+    _fast("u = deps.load_config()\nif item.owner_id != u.id:\n" + _DENY + "return item", params="token: str = Depends(oauth)"),
+    _fast("u = get_user(id)\nif item.owner_id != u.id:\n" + _DENY + "return item", params="q: str = ''"),
+    _fast("if item.expires < deps.current_time or item.kind != deps.current_kind:\n" + _DENY + "return item",
+          params="q: str = ''"),
+], ids=["no_test", "passed_only", "truthiness", "any_role", "client_id", "body_model", "user_body_model",
+        "not_a_user_helper", "looked_up_by_id", "current_something_else"])
+def test_unread_user_without_a_comparison_stays_certain(tmp_path, files):
+    _one(_authz(tmp_path, files), None)
+
+
+def test_flask_user_from_an_unread_helper_is_review(tmp_path):
+    files = {**_BROKEN, "requirements.txt": "flask\n",
+             "app/main.py": "from flask import Flask, abort\nfrom flask_login import login_required\n"
+                            "from app.deps import get_user\nfrom app.models import Item\napp = Flask(__name__)\n"
+                            "@app.route('/items/<int:id>')\n@login_required\ndef h(id):\n"
+                            "    item = Item.query.get_or_404(id)\n    user = get_user()\n"
+                            "    if item.owner_id != user.id:\n        abort(403)\n    return item.name\n"}
+    _one(_authz(tmp_path, files, "flask"), "REVIEW")
+
+
+def test_django_user_from_an_unread_helper_is_review(tmp_path):
+    files = {"requirements.txt": "django\n", "app/__init__.py": "", "app/deps.py": "def broken(:\n",
+             "app/models.py": "from django.db import models\nclass Item(models.Model):\n    pass\n",
+             "app/views.py": "from django.contrib.auth.decorators import login_required\n"
+                             "from django.core.exceptions import PermissionDenied\n"
+                             "from django.http import JsonResponse\nfrom django.shortcuts import get_object_or_404\n"
+                             "from app.deps import get_user\nfrom app.models import Item\n"
+                             "@login_required\ndef show(request, pk):\n    item = get_object_or_404(Item, pk=pk)\n"
+                             "    user = get_user()\n    if item.owner_id != user.id:\n"
+                             "        raise PermissionDenied\n    return JsonResponse({'n': item.name})\n",
+             "app/urls.py": "from django.urls import path\nfrom app import views\n"
+                            "urlpatterns = [path('items/<int:pk>/', views.show)]\n",
+             "settings.py": "ROOT_URLCONF = 'app.urls'\n"}
+    _one(_authz(tmp_path, files, "django"), "REVIEW")
+
+
+@pytest.mark.parametrize("body", [
+    "item = session.query(Item).filter(Item.id == id, Item.owner_id == current_user.id).first()",
+    "item = session.query(Item).filter_by(id=id, owner_id=current_user.id).first()",
+], ids=["filter", "filter_by"])
+def test_unread_user_in_a_query_condition_is_review(tmp_path, body):
+    files = _fast("return item")
+    files["app/main.py"] = files["app/main.py"].replace("item = session.get(Item, id)", body)
+    _one(_authz(tmp_path, files), "REVIEW")
