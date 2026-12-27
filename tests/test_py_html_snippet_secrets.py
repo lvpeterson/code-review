@@ -2,6 +2,8 @@
 
 The markers are made up and match no provider's format.
 """
+import html
+import re
 import time
 
 import pytest
@@ -57,7 +59,7 @@ LEAKS = {
     "locals": "token = 'S'\nU = 'https://h.example.com/{token}'.format(**locals())\n",
     "globals": "token = 'S'\nU = 'https://h.example.com/' + globals()['tok' + 'en']\n",
     "base-first": "BASE = 'https://h.example.com'\nT = 'S'\nU = BASE + '/' + T\n",
-    "base-join": "BASE = 'https://h.example.com'\nT = 'S'\nU = urljoin(BASE, T)\n",
+    "base-join": "base = 'https://h.example.com'\nT = 'S'\nU = urljoin(base, T)\n",
     "base-literal": "BASE = 'https://h.example.com'\nU = BASE + '/S/'\n",
     "base-augmented": "U = 'https://h.example.com/'\nT = 'S'\nU += T\n",
     "list-join": "P = ['https://h.example.com']\nP.append('S')\nU = '/'.join(P)\n",
@@ -68,7 +70,7 @@ LEAKS = {
     "parameter-default": "def mk(t='S'):\n    return 'https://h.example.com/' + t\n",
     "function-base": "def base():\n    return 'https://h.example.com'\nT = 'S'\nU = base() + T\n",
     "class-attribute": "class C:\n    token = 'S'\nU = 'https://h.example.com/' + C.token\n",
-    "attribute": "import types\nc = types.SimpleNamespace()\nc.token = 'S'\nU = 'https://h.example.com/' + c.token\n",
+    "attribute": "import types\nc = types.ModuleType('c')\nc.token = 'S'\nU = 'https://h.example.com/' + c.token\n",
     "environ-default": "import os\nT = os.environ.get('T', 'S')\nU = 'https://h.example.com/' + T\n",
     "returned": "def token():\n    return 'S'\nU = 'https://h.example.com/' + token()\n",
     "item": "C = {}\nC['u'] = 'https://h.example.com/'\nT = 'S'\nU = C['u'] + T\n",
@@ -166,3 +168,61 @@ def test_hiding_is_linear_and_never_raises(tmp_path, source):
     started = time.time()
     html_report._hidden_lines(tmp_path / "setup.py")
     assert time.time() - started < 10
+
+
+# -- time -----------------------------------------------------------------------------------------------------------
+_MANY = ",".join(f"v{i}" for i in range(8000))
+_HEAD = "import os\nos.system('make')\n"
+
+
+@pytest.mark.parametrize("source", [
+    f"{_HEAD}{_MANY} = {_MANY}\nU = 'https://h.example.com/' + v0\n",
+    f"{_HEAD}a = b = c = [{_MANY}, a, b, c]\nU = 'https://h.example.com/' + a\n",
+    f"{_HEAD}mk = lambda {_MANY}: 'https://h.example.com/' + v0\n",
+    "def f(" + ",".join(f"p{i}=(v{i} := 1)" for i in range(4000)) + "):\n"
+    "    return 'https://h.example.com/' + " + " + ".join(f"p{i}" for i in range(4000)) + "\n",
+], ids=["tuple", "chain", "lambda", "defaults"])
+def test_one_statement_with_many_names_is_fast(tmp_path, source):
+    make_tree(tmp_path, {"setup.py": source})
+    html_report._hidden_lines.cache_clear()
+    started = time.time()
+    html_report._hidden_lines(tmp_path / "setup.py")
+    assert time.time() - started < 1
+
+
+# -- a statement with no literal has nothing to hide ----------------------------------------------------------------
+DOWNLOAD = """import os
+import tarfile
+import urllib.request
+from setuptools.command.build_py import build_py
+class Fetch(build_py):
+    def fetch(self, name):
+        url = 'https://github.com/o/r/releases/download/%s' % name
+        path, _ = urllib.request.urlretrieve(url)
+        with tarfile.open(path) as t:
+            t.extractall(self.build_lib)
+    def run(self):
+        self.fetch(name=self.distribution)
+        os.system(self.command + self.build_lib)
+        build_py.run(self)
+"""
+
+
+def test_a_statement_without_a_literal_stays(tmp_path):
+    got = html.unescape(re.sub("<[^>]+>", "", page(tmp_path, DOWNLOAD)))
+    for text in ("urlretrieve(url)", "tarfile.open(path)", "t.extractall(self.build_lib)",
+                 "os.system(self.command + self.build_lib)", "def run(self):", "build_py.run(self)"):
+        assert text in got
+    assert "releases/download" not in got
+
+
+@pytest.mark.parametrize("source", [
+    "def f(t):\n    U = 'https://h.example.com/' + t\n    g(U)  # zqmka\n",
+    "def f(t):\n    U = 'https://h.example.com/' + t\n    g(U,\n      t,  # zqmka\n      U)\n",
+    "def f(t) -> 'zqmka':\n    return 'https://h.example.com/' + t\n",
+    "def f(t):\n    U = 'https://h.example.com/' + t\n    g(U); h('zqmka')\n",
+    "def f(t):\n    U = 'https://h.example.com/' + t\n    g(U, 8675309)\n",
+], ids=["comment", "comment-inside", "return-annotation", "shared-line", "number"])
+def test_a_comment_or_literal_of_a_hidden_statement_is_not_shown(tmp_path, source):
+    got = page(tmp_path, source)
+    assert HIDDEN in got and "zqmka" not in got and "8675309" not in got

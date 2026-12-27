@@ -2,8 +2,9 @@
 
 A setup.py names package indexes and download locations, where the user part, the path or the query is often a token.
 Its lines are shown only when the file can be read and nothing on them is part of such a URL: a URL with more than a
-scheme and a host, a piece of a URL, or a value that goes into one, followed through the names of the file. Anything
-that cannot be told is hidden. In any other Python file only a URL with credentials is looked for.
+scheme and a host, a piece of a URL, or a value that goes into one, followed through the names of the file. A
+statement with no string or number in it holds nothing to hide, so only its lines with a comment are hidden.
+Anything that cannot be told is hidden. In any other Python file only a URL with credentials is looked for.
 
 Nothing is executed or imported, and every pass is linear in the file.
 """
@@ -85,6 +86,7 @@ class _Unit:
         self.receivers: set = set()
         self.params: set = set()
         self.namespace = False
+        self.literal = False              # holds a string, bytes or number
         builder = False
         strings = []
         if name:
@@ -96,6 +98,8 @@ class _Unit:
                 if line is not None:
                     self.first = min(self.first or line, line)
                     self.last = max(self.last, node.end_lineno or line)
+                if isinstance(node, ast.Constant) and type(node.value) in (int, float, complex, str, bytes):
+                    self.literal = True
                 if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
                     value = node.value if isinstance(node.value, str) else node.value.decode("latin-1")
                     strings.append((node.lineno, node.col_offset, value))
@@ -216,7 +220,7 @@ def _hidden_units(units: list) -> set:
     loading: dict = {}                    # name -> units that read it
     mentioning: dict = {}                 # name -> units that hold it at all
     returning: dict = {}                  # function -> its return and yield units
-    parameter_of: dict = {}               # parameter -> functions that have it
+    parameter_of: dict = {}               # parameter -> units that have it
     functions: set = set()
     classes: set = set()
     for i, unit in enumerate(units):
@@ -230,7 +234,7 @@ def _hidden_units(units: list) -> set:
         if unit.returns and unit.owner:
             returning.setdefault(unit.owner, []).append(i)
         for name in unit.params:
-            parameter_of.setdefault(name, set()).update(unit.binds - unit.params)
+            parameter_of.setdefault(name, []).append(i)
 
     # which units work with a URL: those that hold one, and those that read a name that holds one
     url = {i for i, unit in enumerate(units) if unit.url}
@@ -254,7 +258,8 @@ def _hidden_units(units: list) -> set:
             hidden.add(i)
             todo.append(i)
 
-    everything = False
+    # the binds of a unit are followed once, whatever number of names lead to it
+    everything, passed, filled = False, set(), set()
     while todo:
         unit = units[todo.pop()]
         if unit.namespace and not everything:              # any name may be read through it
@@ -271,9 +276,13 @@ def _hidden_units(units: list) -> set:
             for i in (*mentioning.get(name, ()), *returning.get(name, ())):
                 hide(i)
                 other = units[i]
-                if name in other.loads and (other.alias or name in functions):
+                if i not in passed and name in other.loads and (other.alias or name in functions):
+                    passed.add(i)
                     names += other.binds & bound
-            names += parameter_of.get(name, ())
+            for i in parameter_of.get(name, ()):            # what else the function with this parameter binds
+                if i not in filled:
+                    filled.add(i)
+                    names += units[i].binds - units[i].params
             if name in ("__init__", "__new__"):            # called by the name of the class
                 names += classes
     return hidden
@@ -288,11 +297,18 @@ def setup_py_hidden(text: str) -> set | None:
         with warnings.catch_warnings():                    # Python's own warnings quote the source line
             warnings.simplefilter("ignore")
             tree = ast.parse(text)
-            lines = {token.start[0] for token in tokenize.generate_tokens(io.StringIO(text).readline)
-                     if token.type == tokenize.COMMENT and _holds_url(token.string)}
+            lines: set = set()
+            written: set = set()                           # lines with a comment or a literal
+            for token in tokenize.generate_tokens(io.StringIO(text).readline):
+                kind = tokenize.tok_name[token.type]
+                if kind == "COMMENT" or kind == "NUMBER" or "STRING" in kind:
+                    written.update(range(token.start[0], token.end[0] + 1))
+                    if kind == "COMMENT" and _holds_url(token.string):
+                        lines.add(token.start[0])
         units = list(_units(tree))
         for i in _hidden_units(units):
-            lines.update(range(units[i].first, units[i].last + 1))
+            span = range(units[i].first, units[i].last + 1)
+            lines.update(span if units[i].literal else written.intersection(span))
     except (SyntaxError, ValueError, RecursionError, MemoryError, tokenize.TokenError):
         return None
     return lines
