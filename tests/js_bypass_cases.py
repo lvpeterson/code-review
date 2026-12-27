@@ -574,6 +574,11 @@ def _c8():  # listed URLs, registrations and passport internals the model did no
         internal(f"pp_write_through_{name}", "require('./x.mjs');",
                  {"p.mjs": f"import passport from 'passport'\n{export}\n", "x.mjs": f"{take}\np._strategies.jwt = 1\n"})
     internal("pp_write_on_dynamic_import", "(async () => { (await import('passport')).default._strategies.jwt = 1 })();")
+    for name, code, call in (("bound", "const a = passport.authenticate.bind(passport);", "a('anonymous')"),
+                             ("by_key", "", "passport['authenticate']('anonymous')"),
+                             ("aliased", "const a = passport.authenticate;", "a('jwt')"),
+                             ("destructured", "const { authenticate: a } = require('passport');", "a('jwt')")):
+        add(f"pp_authenticate_{name}", {"app.js": EXP + PJ + H + USE + code + f"\napp.get('/x', {call}, h);\n"})
     add("pp_passed_to_setup", {"app.js": EXP + PJ + H + USE + "require('./config/passport')(passport);\n" + ROUTE,
         "config/passport.js": "module.exports = (p) => { p._strategies.jwt = 1 };\n"})
 

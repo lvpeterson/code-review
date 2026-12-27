@@ -159,7 +159,10 @@ def _weak_auth(model, origin) -> str | None:
         if why:
             return why
     callee = site.get("callee") or {}
-    if callee.get("k") == "member" and callee.get("prop") == "authenticate":
+    direct = _prop_of(callee) == "authenticate"
+    if pkg in _PASSPORT_PKGS and origin.key.endswith("authenticate") and not direct:
+        return "passport.authenticate is called through another name, so its strategy is not read"
+    if direct:
         if any(a.get("k") == "func" for a in args):
             return "passport.authenticate with a callback: the callback decides whether to deny"
         if pkg in _PASSPORT_PKGS and fn is not None:
