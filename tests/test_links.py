@@ -21,10 +21,11 @@ NETWORK = [
     rf"\\.\UNC\{MARK}\share",
     rf"\\?\unc\{MARK}\share",
     rf"\\?\GLOBALROOT\Device\Mup\{MARK}\share",
-    rf"\Device\Mup\{MARK}\share",
-    rf"\GLOBAL??\UNC\{MARK}\share",
-    rf"\DosDevices\UNC\{MARK}\share",
 ]
+# Windows only: an absolute link may be stored as a name in the kernel's own root, which holds several ways to a
+# host. The link text does not tell such a name from a folder in the root of the drive, so all are refused.
+ROOTED = [rf"\Device\Mup\{MARK}\share", rf"\GLOBAL??\UNC\{MARK}\share", rf"\DosDevices\UNC\{MARK}\share",
+          rf"\Dfs\{MARK}\share", rf"/{MARK}/share"]
 
 
 @pytest.fixture
@@ -60,10 +61,69 @@ def test_link_to_a_host_is_found_without_touching_it(root, fake_links, guard, te
     assert links.network_links(root) == [(os.path.join("src", "l"), text)]
 
 
-@pytest.mark.parametrize("text", ["a.py", "./a.py", r"..\src\a.py", "missing", "/usr/share/x", "l"])
+@pytest.mark.parametrize("text", ["a.py", "./a.py", r"..\src\a.py", "missing", "l"])
 def test_local_link_is_allowed(root, fake_links, text):
     fake_links({root / "src" / "l": text})
     assert links.network_links(root) == []
+
+
+@pytest.mark.parametrize("text", ROOTED)
+@pytest.mark.parametrize("windows", [True, False])
+def test_rooted_link_is_refused_on_windows_only(monkeypatch, text, windows):
+    monkeypatch.setattr(links, "_WINDOWS", windows)
+    assert links._is_network(text) is windows
+
+
+def _long(p: Path) -> str:
+    return "\\\\?\\" + str(p) if os.name == "nt" else str(p)
+
+
+@pytest.mark.parametrize("name", ["evil.", "evil ", "d" * 200 + os.sep + "e" * 200])
+def test_folder_windows_programs_cannot_name_is_still_checked(root, monkeypatch, name):
+    """A trailing dot or space, or a path over 260 characters, needs the \\\\?\\ form to be opened as written."""
+    out = Path(os.path.realpath(root.parent)) / "lib"
+    deep = str(out) + os.sep + name
+    os.makedirs(_long(out) + os.sep + name)
+    with open(_long(out) + os.sep + name + os.sep + "n", "w"):
+        pass
+    top = Path(os.path.realpath(root))
+    (top / "j").write_text("")
+    real, table = links._link_text, {str(top / "j"): deep, deep + os.sep + "n": rf"\\{MARK}\share"}
+    monkeypatch.setattr(links, "_link_text", lambda p, st: table.get(p) or real(p, st))
+    seen = []
+    for fn in ("scandir", "lstat"):
+        monkeypatch.setattr(links.os, fn, lambda p, _f=getattr(os, fn): (seen.append(str(p)), _f(p))[1])
+    assert links.network_links(root) == [(deep + os.sep + "n", rf"\\{MARK}\share")]
+    if os.name == "nt":
+        assert seen and all(p.startswith("\\\\?\\") for p in seen)
+
+
+def test_folders_that_differ_only_in_case_are_both_checked(root, monkeypatch):
+    """Windows folders can be case-sensitive; here two links name one folder in two spellings."""
+    listed = []
+    real = os.scandir
+    monkeypatch.setattr(links.os, "scandir", lambda p: (listed.append(str(p)), real(p))[1])
+    top = Path(os.path.realpath(root))
+    for n in ("Lib", "lib"):
+        (root.parent / n).mkdir(exist_ok=True)
+        (top / f"to_{ord(n[0])}").write_text("")
+    real_text = links._link_text
+    table = {str(top / f"to_{ord(n[0])}"): f"../{n}" for n in ("Lib", "lib")}
+    monkeypatch.setattr(links, "_link_text", lambda p, st: table.get(p) or real_text(p, st))
+    assert links.network_links(root) == []
+    assert {os.path.basename(p) for p in listed} >= {"Lib", "lib"}
+
+
+@pytest.mark.parametrize("error,stops", [(FileNotFoundError, False), (PermissionError, False), (OSError, True)])
+def test_folder_that_cannot_be_listed(root, monkeypatch, error, stops):
+    real = os.scandir
+
+    def scandir(p):
+        if str(p).endswith("src"):
+            raise error("x")
+        return real(p)
+    monkeypatch.setattr(links.os, "scandir", scandir)
+    assert bool(links.network_links(root)) is stops
 
 
 def test_scan_stops_before_anything_reads_the_tree(root, fake_links, monkeypatch):

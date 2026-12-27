@@ -62,6 +62,11 @@ def test_version_3_extended_entry_and_optional_extension_are_read(tmp_path):
     assert "not tracked by git" in found["id_rsa"].description
 
 
+def test_name_that_is_not_utf8_is_not_dropped():
+    entry = _entry("x").replace(b"x\0", b"\xff\0")
+    assert len(repo_files._index_names(_index(entries=[entry])).pop()) == 1
+
+
 def _flip(data: bytes) -> bytes:
     return data[:70] + bytes([data[70] ^ 1]) + data[71:]
 

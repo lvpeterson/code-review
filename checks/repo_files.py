@@ -51,7 +51,7 @@ def _index_names(data: bytes) -> set[str] | None:
         stop = data.find(b"\0", start, end)
         if stop <= start:
             return None
-        names.add(data[start:stop].decode("utf-8", "ignore"))
+        names.add(data[start:stop].decode("utf-8", "surrogateescape"))
         pos += (stop - pos) // 8 * 8 + 8  # NUL-padded to a multiple of 8
     while pos < end:
         # An extension whose name starts with a capital letter may be skipped; any other may not.
