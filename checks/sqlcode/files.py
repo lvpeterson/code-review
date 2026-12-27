@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Iterator
 
+from core.fsutil import walk_files
+
 # ── Constants ─────────────────────────────────────────────────────────────────
 IGNORE_DIRS = {
     ".git", ".svn", ".idea", "__pycache__",
@@ -105,7 +107,7 @@ def iter_sql_files(root: Path) -> Iterator[Path]:
     checked against the path *relative to root* so a target that itself
     lives under e.g. a "build" folder isn't skipped wholesale. A .txt is
     yielded only if looks_like_sql()."""
-    for path in root.rglob("*"):
+    for path in walk_files(root, IGNORE_DIRS):
         if any(part in IGNORE_DIRS for part in path.relative_to(root).parts):
             continue
         suffix = path.suffix.lower()

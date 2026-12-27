@@ -3,7 +3,7 @@ every finding is project-wide and lands in the HTML report's Infrastructure
 tab (see core/html_report.py), SARIF, JSON and --fail-on like any other."""
 from __future__ import annotations
 
-from checks import gitlab_ci, iam_policy, repo_files, shell, terraform
+from checks import gitlab_ci, iam_policy, repo_files, shell, terraform, tf_graph
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route
 from core.registry import register
@@ -25,6 +25,11 @@ class _FindingsOnly(BaseFrameworkAnalyzer):
 class TerraformAnalyzer(_FindingsOnly):
     def scan(self):
         return terraform.scan_project(self.target_path)
+
+    def analyze(self):
+        result = super().analyze()
+        result.notes += tf_graph.load(self.target_path).notes
+        return result
 
 
 @register("infra", "gitlab_ci")

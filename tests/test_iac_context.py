@@ -315,6 +315,6 @@ def test_sca_parse_osv_json(tmp_path):
 
 
 def test_sca_without_binary_explains_itself(tmp_path, monkeypatch):
-    monkeypatch.setattr(sca.shutil, "which", lambda _: None)
+    monkeypatch.setenv("PATH", "")
     r = sca.run(tmp_path)
     assert r.findings == [] and "osv-scanner isn't on PATH" in r.notes[0]

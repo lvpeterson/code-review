@@ -30,7 +30,7 @@ from typing import Optional
 from checks import iam_policy
 from checks.hcl import Block, expr_to_py, load_policy_value, parse_hcl
 from checks.tf_resolve import Resolver, resolve_project
-from core.fsutil import _SKIP_DIRS, read_text_safe
+from core.fsutil import _SKIP_DIRS, names_other_root, read_text_safe, walk_files
 
 TF_EXTENSIONS = (".tf", ".tfvars", ".hcl")
 
@@ -101,6 +101,17 @@ class TfProject:
     policy_file_links: dict = field(default_factory=lambda: defaultdict(list))  # Path -> [desc]
     lambdas: list = field(default_factory=list)
     gitlab_trusts: list = field(default_factory=list)
+    notes: list = field(default_factory=list)              # paths that were not read
+
+    def refuses(self, path: str, d: Path) -> bool:
+        """True (and noted) for a path that must not reach a filesystem call: see names_other_root."""
+        if not names_other_root(path):
+            return False
+        note = (f"Terraform in {_rel(d, self.root.resolve())}: {path} was not read (absolute or network path); "
+                "what it holds was not analyzed")
+        if note not in self.notes:
+            self.notes.append(note)
+        return True
 
     def role_by_name(self, name: str) -> Optional[RoleInfo]:
         for r in self.roles.values():
@@ -122,7 +133,7 @@ _CACHE: dict[Path, TfProject] = {}
 
 
 def iter_tf_files(root: Path):
-    for path in root.rglob("*"):
+    for path in walk_files(root, _SKIP_DIRS | {".terraform"}):
         if not path.is_file() or any(p in _SKIP_DIRS or p == ".terraform" for p in path.parts):
             continue
         if path.suffix in TF_EXTENSIONS or path.name.endswith(".tfvars.json"):
@@ -218,13 +229,13 @@ def policy_doc_from_data(b: Block) -> tuple[Optional[dict], list[int]]:
 _FILE_CALL = re.compile(r'^\s*(file|templatefile)\s*\(\s*"([^"]+)"')
 
 
-def _file_path(expr: str, d: Path) -> Optional[Path]:
+def _file_path(proj: TfProject, expr: str, d: Path) -> Optional[Path]:
     m = _FILE_CALL.match(expr)
     if not m:
         return None
     p = m.group(2)
     p = re.sub(r"\$\{\s*path\.(?:module|root|cwd)\s*\}", ".", p)
-    if "${" in p:
+    if proj.refuses(p, d) or "${" in p:
         return None
     return (d / p).resolve()
 
@@ -241,7 +252,7 @@ def policy_doc(proj: TfProject, value: str, d: Path, depth: int = 0, link_desc: 
     m = re.search(r"data\.aws_iam_policy_document\.([\w-]+)\.(?:json|minified_json)", v)
     if m and m.group(1) in proj.data_docs:
         return proj.data_docs[m.group(1)][0], f"data.aws_iam_policy_document.{m.group(1)}"
-    fp = _file_path(v, d)
+    fp = _file_path(proj, v, d)
     if fp is not None and fp.is_file():
         if link_desc:
             proj.policy_file_links[fp].append(link_desc)
@@ -397,12 +408,12 @@ def _build_gitlab_trusts(proj: TfProject) -> None:
 
 # ── Lambda ─────────────────────────────────────────────────────────────────
 
-def _expand_path(expr: Optional[str], d: Path) -> Optional[Path]:
+def _expand_path(proj: TfProject, expr: Optional[str], d: Path) -> Optional[Path]:
     if not expr:
         return None
     s = expr.strip().strip('"')
     s = re.sub(r"\$\{\s*path\.(?:module|root|cwd)\s*\}", ".", s)
-    if "${" in s or not s:
+    if proj.refuses(s, d) or "${" in s or not s:
         return None
     return (d / s).resolve()
 
@@ -427,18 +438,18 @@ def _build_lambdas(proj: TfProject) -> None:
             for ab in proj.by_type.get("data.archive_file", []):
                 if len(ab.labels) > 1 and ab.labels[1] == am.group(1):
                     ad = ab.file.parent.resolve()
-                    src_dir = _expand_path(ab.attr("source_dir").value if ab.attr("source_dir") else None, ad)
-                    src_file = _expand_path(ab.attr("source_file").value if ab.attr("source_file") else None, ad)
+                    src_dir = _expand_path(proj, ab.attr("source_dir").value if ab.attr("source_dir") else None, ad)
+                    src_file = _expand_path(proj, ab.attr("source_file").value if ab.attr("source_file") else None, ad)
         if handler and "." in handler:
             mod_path = handler.rsplit(".", 1)[0].replace(".", "/") + ".py"
             if src_file and src_file.suffix == ".py":
                 code = [src_file]
-            elif src_dir and (src_dir / mod_path).is_file():
+            elif src_dir and not proj.refuses(mod_path, b.file.parent.resolve()) and (src_dir / mod_path).is_file():
                 code = [(src_dir / mod_path).resolve()]
             else:
                 if py_files is None:
-                    py_files = [p.resolve() for p in proj.root.rglob("*.py")
-                                if not any(x in _SKIP_DIRS for x in p.parts)]
+                    py_files = [p.resolve() for p in walk_files(proj.root, _SKIP_DIRS)
+                                if p.suffix == ".py" and not any(x in _SKIP_DIRS for x in p.parts)]
                 matches = [p for p in py_files if p.as_posix().endswith("/" + mod_path)]
                 if src_dir:
                     matches = [p for p in matches if str(p).startswith(str(src_dir))] or matches
@@ -469,7 +480,7 @@ def _build(proj: TfProject) -> None:
         for b in proj.by_type.get(rtype, []):
             a = b.attr("policy")
             if a:
-                fp = _file_path(a.value, b.file.parent.resolve())
+                fp = _file_path(proj, a.value, b.file.parent.resolve())
                 if fp is not None:
                     desc = f"{rtype}.{b.labels[1] if len(b.labels) > 1 else ''} ({_rel(b.file, proj.root)}:{b.line})"
                     if desc not in proj.policy_file_links[fp]:

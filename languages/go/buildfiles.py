@@ -9,11 +9,11 @@ settle (``$VAR``, ``${{ ... }}``, a command substitution) is a low REVIEW findin
 from __future__ import annotations
 
 import bisect
-import os
 import re
 from pathlib import Path
 from typing import Iterator
 
+from core.fsutil import walk
 from core.models import Finding
 from languages.go.files import iter_go_mods
 from languages.go.gomod import _inside
@@ -41,7 +41,7 @@ def iter_build_files(root: Path) -> Iterator[Path]:
     """Build and CI files under root, sorted. Directories that start with a dot are walked (``.github``), except
     ``.git``; ``vendor``, ``node_modules`` and ``testdata`` never are. Symlinks are not followed."""
     root = Path(root)
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in _NEVER)
         parts = Path(dirpath).relative_to(root).parts
         for fn in sorted(filenames):

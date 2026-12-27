@@ -675,7 +675,7 @@ def _subnet(ctx: _Ctx, b: Block) -> None:
                 "Everything launched here gets a public IP by default.", _line(b, "map_public_ip_on_launch"))
 
 
-def _container_defs(b: Block) -> list[dict]:
+def _container_defs(proj, b: Block) -> list[dict]:
     a = b.attr("container_definitions")
     if not a:
         return []
@@ -687,7 +687,7 @@ def _container_defs(b: Block) -> list[dict]:
         if body is not None:
             data = iam_policy._parse_jsonish(body)
     if data is None:
-        fp = tf_graph._file_path(v, b.file.parent.resolve())
+        fp = tf_graph._file_path(proj, v, b.file.parent.resolve())
         if fp is not None and fp.is_file():
             data = iam_policy._parse_jsonish(fp.read_text(encoding="utf-8", errors="replace"))
     return [c for c in data if isinstance(c, dict)] if isinstance(data, list) else []
@@ -695,7 +695,7 @@ def _container_defs(b: Block) -> list[dict]:
 
 def _ecs_task(ctx: _Ctx, b: Block) -> None:
     line = _line(b, "container_definitions")
-    for c in _container_defs(b):
+    for c in _container_defs(ctx.proj, b):
         cname = c.get("name", "?")
         if c.get("privileged") is True:
             ctx.add(b, "TF-ECS-001", "high", f"ECS container '{cname}' runs privileged",
