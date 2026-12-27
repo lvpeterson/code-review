@@ -5,7 +5,6 @@ the scan root (the root module's dir is the empty string).
 """
 from __future__ import annotations
 
-import os
 import posixpath
 import re
 import tomllib
@@ -14,7 +13,7 @@ from bisect import bisect_left
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from core.fsutil import _SKIP_DIRS, read_text_safe
+from core.fsutil import _SKIP_DIRS, read_text_safe, walk
 
 from checks.javaengine import frontend, gradle, ts
 from checks.javaengine.config import Config, load_config
@@ -456,10 +455,11 @@ def _is_test_path(rel_in_module: str) -> bool:
 
 
 def _walk(root: Path) -> list[str]:
-    """All files under root as POSIX relative paths, with build output pruned."""
+    """All files under root as POSIX relative paths, with build output pruned. core.fsutil.walk reads each real
+    folder once, so linked workspace folders cannot make the scan run without end."""
     skip = _SKIP_DIRS - _BUILD_OUT
     found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in skip)
         base = Path(dirpath).relative_to(root).as_posix()
         for name in sorted(filenames):

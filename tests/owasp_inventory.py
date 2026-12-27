@@ -209,24 +209,12 @@ def _lang_of(rel: str) -> str | None:
     return parts[1] if parts[0] == "languages" and len(parts) > 2 else None
 
 
-def module_key(rel: str) -> str | None:
-    """`checks/<pkg>/<file>.py` -> `<pkg>`; `checks/<file>.py` -> file stem; else None."""
-    parts = rel.split("/")
-    if parts[0] != "checks" or len(parts) < 2:
-        return None
-    if len(parts) > 2:
-        return parts[1]
-    return Path(parts[1]).stem
-
-
 def _module_families(module: str, seen: frozenset[str] = frozenset()) -> set[str]:
     _, imports, _ = _scan()
     fams: set[str] = set()
     for rel, imps in imports.items():
         if module not in imps or (module_key(rel), module) in EXCLUDED_EDGES:
             continue
-        if module_key(rel) == module:
-            continue  # import between files of the same package
         if _lang_of(rel):
             fams.add(_lang_of(rel))
         elif rel == "main.py":
