@@ -2581,7 +2581,8 @@ def _route_loads(project: PyProject, route, framework: str, sites: _Sites, hit) 
                               | frozenset(route.extra_param_names)):
             continue
         unread = route.meta.get("auth_unread", ())
-        if (route.meta.get("auth_state") == pyauth.UNPROTECTED or unread) and run.login_lookup(site):
+        login = (route.meta.get("auth_state") == pyauth.UNPROTECTED or bool(unread)) and run.login_lookup(site)
+        if login and route.meta.get("auth_state") == pyauth.UNPROTECTED:
             continue  # AUTH-001 covers the open route; there is no user to own the row yet
         reached |= site.param_names
         verdict = run.ownership(site)
@@ -2595,6 +2596,8 @@ def _route_loads(project: PyProject, route, framework: str, sites: _Sites, hit) 
         elif any({s.lower() for s in pyauth._NAME_SEGMENT.findall(n.rpartition(".")[2])}
                  & {"own", "owns", "owner", "ownership", "access", "permission", "permissions"} for n in unread):
             review.append("an access check is in a file that could not be parsed")
+        if login and unread:  # it may be the sign-in itself, or a route that only its users reach
+            review.append("this looks like a login lookup, and the route's guard could not be read")
         if _role_guarded(project, route, guards):
             review.append("the route requires a role or scope, so its users may reach every object")
         if route.meta.get("auth_state") == pyauth.UNPROTECTED:

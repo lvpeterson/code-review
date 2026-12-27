@@ -304,3 +304,28 @@ def test_role_test_everybody_passes_stays_certain(tmp_path, test):
         "eq_false", "has_role", "either"])
 def test_privileged_role_test_is_review(tmp_path, test):
     _one(_authz(tmp_path, _roles(test)), "REVIEW")
+
+
+# -- R4: a login lookup behind an unread guard -------------------------------------------
+
+_LOOKUP = ("from fastapi import Depends, FastAPI\n"
+           "from app.db import get_db\n"
+           "from app.deps import get_current_user\n"
+           "from app.models import User\n"
+           "app = FastAPI()\n"
+           "@app.post('/users/{user_id}/x')\n"
+           "def h(user_id: int, email: str, password: str = '', u=Depends(get_current_user), session=Depends(get_db)):\n"
+           "    user = session.query(User).filter(User.email == email).first()\n")
+
+
+@pytest.mark.parametrize("rest", [
+    "    return user\n",
+    "    if not verify_password(password, user.password):\n        return None\n    return user\n",
+], ids=["returned", "password_checked"])
+def test_login_lookup_behind_an_unread_guard_is_review(tmp_path, rest):
+    _one(_authz(tmp_path, {**_BROKEN, "app/main.py": _LOOKUP + rest}), "REVIEW")
+
+
+def test_login_lookup_on_an_open_route_is_left_to_auth(tmp_path):
+    main = _LOOKUP.replace("u=Depends(get_current_user), ", "") + "    return user\n"
+    assert _authz(tmp_path, {**_BROKEN, "app/main.py": main}) == []
