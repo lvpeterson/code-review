@@ -746,7 +746,7 @@ def _abs_pos(model, ev: RouterEvent):
     None when that cannot be established."""
     if ev.fn.id == model.ir[ev.fn_file].top:
         return ev.order
-    if is_generator(model, ev.fn_file, ev.fn) or not classes.calls_complete(model, ev.fn_file, ev.fn):
+    if is_generator(ev.fn) or not classes.calls_complete(model, ev.fn_file, ev.fn):
         return None  # it may run when, or where, the calls that can be counted do not say
     sites = call_sites(model, ev.fn_file, ev.fn.id)
     if len(sites) != 1:

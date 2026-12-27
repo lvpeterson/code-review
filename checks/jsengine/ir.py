@@ -37,6 +37,12 @@ class FunctionIR:
     body: list[dict] = field(default_factory=list)
     # Schema key "class" (also a keyword): name of the owning class, or None.
     class_: str | None = None
+    # None: the frontend did not say
+    generator: bool | None = None
+    arrow: bool | None = None
+    static: bool | None = None  # these three: class members only
+    accessor: bool | None = None
+    computed: bool | None = None
 
 
 @dataclass
@@ -48,7 +54,8 @@ class ClassIR:
     extends: dict | None = None
     decorators: list[dict] = field(default_factory=list)
     methods: list[str] = field(default_factory=list)
-    fields: list[dict] = field(default_factory=list)
+    fields: list[dict] = field(default_factory=list)  # each with `static`, `accessor`, `computed`
+    static_block: bool | None = None
 
 
 @dataclass
@@ -96,6 +103,8 @@ def _function(d: dict) -> FunctionIR:
         id=d.get("id", ""), name=d.get("name"), line=d.get("line", 0), end_line=d.get("end_line", 0),
         is_async=bool(d.get("async")), params=[_param(p) for p in d.get("params") or []],
         decorators=d.get("decorators") or [], body=d.get("body") or [], class_=d.get("class"),
+        generator=d.get("generator"), arrow=d.get("arrow"), static=d.get("static"), accessor=d.get("accessor"),
+        computed=d.get("computed"),
     )
 
 
@@ -103,7 +112,7 @@ def _class(d: dict) -> ClassIR:
     return ClassIR(
         name=d.get("name"), sym=d.get("sym"), line=d.get("line", 0), end_line=d.get("end_line", 0),
         extends=d.get("extends"), decorators=d.get("decorators") or [],
-        methods=list(d.get("methods") or []), fields=d.get("fields") or [],
+        methods=list(d.get("methods") or []), fields=d.get("fields") or [], static_block=d.get("static_block"),
     )
 
 

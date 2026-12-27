@@ -13,10 +13,14 @@ Import    {"spec": str, "resolved": rel|null, "line": n,
 Export    {"name": "default"|name, "sym": Sym|null, "line": n,            -- module.exports = x is "default"
            "value": Expr|null, "local": str|null}
 Function  {"id": fid, "name": str|null, "line": n, "end_line": n, "async": bool,
-           "params": [Param], "decorators": [Decorator], "body": [Stmt], "class": str|null}
+           "params": [Param], "decorators": [Decorator], "body": [Stmt], "class": str|null,
+           "generator": bool, "arrow": bool,
+           "static": bool, "accessor": bool, "computed": bool}   -- these three on class members only
 Param     {"name": str|null, "pattern": Expr|null, "type": str|null, "decorators": [Decorator]}
 Class     {"name": str|null, "sym": Sym|null, "line": n, "end_line": n, "extends": Expr|null,
-           "decorators": [Decorator], "methods": [fid], "fields": [{"name": str, "init": Expr|null, "decorators": [Decorator]}]}
+           "decorators": [Decorator], "methods": [fid], "static_block": bool,
+           "fields": [{"name": str, "init": Expr|null, "decorators": [Decorator],
+                       "static": bool, "accessor": bool, "computed": bool}]}
 Decorator {"callee": Expr, "args": [Expr], "line": n}
 Stmt      var    {"k":"var","line","name":str|null,"pattern":Expr|null,"init":Expr|null,"sym":Sym|null}
           assign {"k":"assign","line","target":Expr,"value":Expr,"op":"="|"+="|...}
@@ -31,8 +35,8 @@ Stmt      var    {"k":"var","line","name":str|null,"pattern":Expr|null,"init":Ex
           jump   {"k":"jump","line","label":str}              -- a labelled `break` or `continue`
 Expr      name   {"k":"name","line","id":str,"sym":Sym|null,"type":str|null}
           member {"k":"member","line","obj":Expr,"prop":str|null,"computed":Expr|null,"type":str|null,"optional":bool}
-          call   {"k":"call","line","callee":Expr,"args":[Expr],"sym":Sym|null,"type":str|null}
-          new    {"k":"new","line","callee":Expr,"args":[Expr],"sym":Sym|null}
+          call   {"k":"call","line","col","callee":Expr,"args":[Expr],"sym":Sym|null,"type":str|null}
+          new    {"k":"new","line","col","callee":Expr,"args":[Expr],"sym":Sym|null}
           str    {"k":"str","line","v":str}
           tpl    {"k":"tpl","line","parts":[str|Expr],"tag":Expr|null}
           num | bool | null | regex  {"k":..., "line", "v": ...}
@@ -48,6 +52,7 @@ Expr      name   {"k":"name","line","id":str,"sym":Sym|null,"type":str|null}
           await  {"k":"await","line","e":Expr}
           spread {"k":"spread","line","e":Expr}
           seq    {"k":"seq","line","items":[Expr]}
+          meta   {"k":"meta","line","name":"new.target"|"import.meta"}
           unknown{"k":"unknown","line","text":str}             -- anything not lowered; text capped at 200 chars
 Sym       "<rel>#<name>@<line>"   first-party declaration (a variable, function, class, or parameter)
           "npm:<spec>#<export>"   import from a package, e.g. "npm:express#default", "npm:express#Router",
@@ -56,6 +61,13 @@ Sym       "<rel>#<name>@<line>"   first-party declaration (a variable, function,
 fid       "<rel>#f<n>"  numbered in source order per file; "<rel>#f0" is the module body
 
 `too_deep` is true when something in the file was nested too deeply to lower and is `unknown` in the IR: a write there is not visible, so rules must not take anything it could change as proven. Optional, false when absent.
+
+`col` is the 1-based column of a call, in UTF-16 units; it may be absent from a call recovered around a
+syntax error. `for await` puts an `await` around the iterated value in the loop's `head`.
+
+`static`, `accessor` (a getter, a setter or an `accessor` field) and `computed` (a computed name) are
+left out when the member's head has a part the frontend does not know. The engine reads a missing one as
+unknown and lets the class prove nothing. A field name is given unquoted, with escapes decoded.
 
 Rules both frontends follow: `require('x')` and dynamic `import('x')` with a literal spec produce an `Import`; a destructured require (`const {Router} = require('express')`) produces names `Router -> Router`. Member access on an npm namespace keeps the namespace sym on the object (`express.Router` is `member(obj=name(sym="npm:express#default"), prop="Router")`). Declaration ids use the line of the declaring identifier.
 

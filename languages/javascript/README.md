@@ -42,16 +42,21 @@ detected but have no analyzer yet.
   `app.use('/p', router)` / `app.route('/p', sub)` compose across files and across
   workspace packages. A router made in a class is one router only when there is one `new`
   of the class (subclasses included), at module level; one made by a function, only when the
-  function is not called more than once. Otherwise its routes are listed once, without the
-  mount prefix, as `unknown`.
+  function cannot run more than once: one direct call, no other use of it than imports and exports,
+  and no call from a class field or (when it returns something) a constructor. A plain function
+  that registers everything on its router itself and only returns it, or mounts it on another such
+  router, may be called any number of times: each mount is listed with its own prefix. Otherwise the
+  routes are listed once, without the mount prefix, as `unknown`, and a scan note says how many. A
+  base controller with several subclasses that registers routes on its own router is such a case.
 - **Class members** prove authentication only for a plain class used in ways that can be
   followed: `new C()`, member reads and calls, `extends C`, export and import; no accessor,
-  static block, decorator or computed member; `this` only as `this.name`; a method that reads
+  static block, decorator, computed member or `new.target`; `this` only as `this.name`; a method that reads
   `this` only called on its own object or bound to it. Anything else is `unknown`, and so is
   `.bind` with a spread argument or on a function whose `.bind` the project assigns.
 - **Test files** (`.test.`, `.spec.`, `__tests__`, `__mocks__`) are left out unless the app may
-  load them: an import, `package.json`, a workspace entry, an unresolved path alias or a
-  computed `require`.
+  load them: an import, `package.json` (`main`, `module`, `exports`, `bin`, `imports`, or a name or
+  `*` pattern in a script that is not a linter, formatter or test runner), a workspace entry, an
+  unresolved path alias, a computed `require`, or `require` used as anything but a direct call.
 - **Auth resolution** is three-state per route: `protected`, `unprotected` or
   `unknown`. Middleware is classified from a table of well-known auth packages, a table
   of known non-auth packages, and the middleware's own body (does any path deny the
@@ -124,7 +129,8 @@ A route may still be reported `protected` when it is not in these cases:
   of an object literal is changed by a library helper such as `_.set`;
 - a getter of an object literal looks like a login check;
 - a file re-exports a check and also writes `exports.<name>`;
-- a member is changed through an `export import` alias.
+- a member is changed through an `export import` alias;
+- code run from a string (`eval`, `new Function`) changes something a proof rests on.
 
 ## Rules emitted
 

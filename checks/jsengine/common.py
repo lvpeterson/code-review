@@ -5,8 +5,9 @@ from __future__ import annotations
 import fnmatch
 import posixpath
 import re
+from typing import Iterator
 
-from checks.jsengine.exprs import hidden_writes, nodes
+from checks.jsengine.exprs import default_values, hidden_writes, is_name, prop_of
 from checks.jsengine.exprs import is_test_file as exprs_is_test_file
 from checks.jsengine.ir import iter_calls
 from checks.jsengine.project import read_jsonc
@@ -129,7 +130,7 @@ def _manifest_names(model) -> tuple[set[str], list[str]]:
     patterns: list[str] = []
     for pkg in model.packages:
         m = pkg.manifest
-        for key in ("main", "module", "exports", "bin"):
+        for key in ("main", "module", "exports", "bin", "imports"):
             for text in _strings(m.get(key)):
                 if "*" in text:
                     patterns.append(posixpath.join(pkg.rel, text.removeprefix("./")))
@@ -137,6 +138,7 @@ def _manifest_names(model) -> tuple[set[str], list[str]]:
                     names.add(_last(text))
         for text in _strings(m.get("scripts")):
             names.update(_last(t) for t in re.split(r"[\s=\"'`;&|()<>:,]+", text) if t and "*" not in t)
+            patterns += [posixpath.normpath(posixpath.join(pkg.rel, g)) for g in _script_globs(text)]
     for path in model.tsconfigs:
         options = read_jsonc(path).get("compilerOptions")
         paths = options.get("paths") if isinstance(options, dict) else None
@@ -144,17 +146,67 @@ def _manifest_names(model) -> tuple[set[str], list[str]]:
     return names, patterns
 
 
-def _dynamic_load(f) -> bool:
-    """Does the file `require` or `import()` something that is not a literal?"""
-    for fn in f.functions:
-        for n in nodes(fn.body):
-            callee = n.get("callee") if n.get("k") == "call" else None
-            if not callee or callee.get("k") != "name" or callee.get("id") not in ("require", "import"):
-                continue
-            a = (n.get("args") or [{}])[0]
-            if not (a.get("k") == "str" or a.get("k") == "tpl" and not a.get("tag")
-                    and all(isinstance(p, str) for p in a.get("parts") or [])):
+# tools that read, check or delete the files a glob names, or run them as tests: none starts the app
+_NOT_THE_APP = {"eslint", "prettier", "stylelint", "tsc", "jest", "vitest", "mocha", "ava", "nyc", "c8", "jasmine",
+                "rimraf", "rm", "del", "cp", "copyfiles", "standard", "xo", "biome"}
+_PREFIXES = {"npx", "cross-env", "env", "yarn", "pnpm", "exec"}
+_REQUIRE_READS = {"main", "cache", "resolve", "extensions"}
+
+
+def _script_globs(text: str) -> Iterator[str]:
+    """The `*` patterns of the commands of a package script that may run what they match."""
+    for command in re.split(r"&&|\|\||[;|&]", text):
+        head = re.match(r"\s*(?:(?:[A-Za-z_]\w*=\S*|" + "|".join(_PREFIXES) + r")\s+)*(\S+)", command)
+        program = posixpath.basename(head.group(1).strip("\"'")) if head else ""
+        if program in _NOT_THE_APP:
+            continue
+        for w in (w.strip("\"'") for w in re.split(r"[\s=]+", command)):
+            if "*" in w:
+                yield re.sub(r"\{[^{}]*\}", "*", w)
+
+
+def _code_of(model, rel: str):
+    """Every (node, its parent) of the code of a file: function bodies, parameter defaults, class
+    fields, base classes and decorators."""
+    from checks.jsengine import objuse  # both import this module
+    from checks.jsengine.options import walk_parents
+
+    f = model.ir[rel]
+    roots = [fn.body for fn in f.functions]
+    roots += [v for fn in f.functions for p in fn.params for v in default_values(p.pattern)]
+    roots += [x.get("init") for c in f.classes for x in c.fields]
+    roots += [c.extends for c in f.classes]
+    roots += [e for e in objuse.class_expressions(model, rel)]
+    for root in roots:
+        for n, parent, _ in walk_parents(root):
+            yield n, parent
+
+
+def _literal(a) -> bool:
+    return a.get("k") == "str" or a.get("k") == "tpl" and not a.get("tag") \
+        and all(isinstance(p, str) for p in a.get("parts") or [])
+
+
+def _dynamic_load(model, rel: str) -> bool:
+    """May the file load something it does not name? `require` or `import()` of what is not a literal,
+    or `require` used as anything but a direct call: passed on, `module.require(x)`, `createRequire`."""
+    for n, parent in _code_of(model, rel):
+        k = n.get("k")
+        called = isinstance(parent, dict) and parent.get("k") == "call" and parent.get("callee") is n
+        if k == "name" and (n.get("id") == "createRequire" or str(n.get("sym") or "").endswith("#createRequire")):
+            return True
+        if k == "member" and prop_of(n) == "createRequire":
+            return True
+        if k == "name" and n.get("id") == "require" and not called:
+            if not (isinstance(parent, dict) and parent.get("k") == "member" and prop_of(parent) in _REQUIRE_READS):
                 return True
+        if k != "call":
+            continue
+        callee = n.get("callee") or {}
+        loads = callee.get("k") == "name" and callee.get("id") in ("require", "import") \
+            or prop_of(callee) == "require" and is_name(callee.get("obj"), "module")
+        if loads and not _literal((n.get("args") or [{}])[0]):
+            return True
     return False
 
 
@@ -165,14 +217,13 @@ def _loads_of(model, rel: str) -> tuple[set, set]:
     unresolved = {_last(i.spec) for i in f.imports
                   if not i.resolved and (i.spec.startswith((".", "/", "#", "@", "~")) or "/" in i.spec)}
     named: set[str] = set()
-    for fn in f.functions:
-        for n in nodes(fn.body):
-            if n.get("k") != "call":
-                continue
-            for a in n.get("args") or []:
-                v = a.get("v") if a.get("k") == "str" else None
-                if isinstance(v, str) and v.startswith(("./", "../")):
-                    named.add(posixpath.normpath(posixpath.join(posixpath.dirname(rel), v)))
+    for n, _ in _code_of(model, rel):
+        if n.get("k") != "call":
+            continue
+        for a in n.get("args") or []:
+            v = a.get("v") if a.get("k") == "str" else None
+            if isinstance(v, str) and v.startswith(("./", "../")):
+                named.add(posixpath.normpath(posixpath.join(posixpath.dirname(rel), v)))
     if named:
         for r in model.ir:
             stem = posixpath.splitext(r)[0]
@@ -215,7 +266,7 @@ def _load_kinds(model) -> dict[str, str]:
         for n in unresolved:
             for t in by_name.get(n, []):
                 load(t, "doubt")
-        if not anything and _dynamic_load(model.ir[r]):  # a computed name may reach any file
+        if not anything and _dynamic_load(model, r):  # a computed name may reach any file
             anything = True
             for t in model.ir:
                 load(t, "doubt")
@@ -228,10 +279,6 @@ def unrun(model, rel: str, named_as_test=None) -> bool:
     return (named_as_test or exprs_is_test_file)(rel) and not is_loaded(model, rel)
 
 
-def is_generator(model, rel: str, fn) -> bool:
-    """Read from the source text: the IR does not say."""
-    lines = read_lines(model, rel)
-    if not 0 < fn.line <= len(lines):
-        return False
-    name = rf"|\*\s*#?{re.escape(fn.name)}\s*[(<]" if fn.name else ""
-    return re.search(r"\bfunction\s*\*" + name, lines[fn.line - 1]) is not None
+def is_generator(fn) -> bool:
+    """A frontend that does not say is read as yes."""
+    return fn.generator is not False

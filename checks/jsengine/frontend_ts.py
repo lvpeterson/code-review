@@ -717,6 +717,13 @@ class _File:
                     add("default", self._value_sym(e), n, value=e)
 
 
+# what may stand before a class member's name, and the words that do so
+_MEMBER_HEAD = frozenset({"decorator", "comment", "static", "static get", "async", "*", "get", "set", "accessor",
+                          "accessibility_modifier", "override_modifier", "readonly", "declare", "abstract"})
+_MEMBER_WORDS = frozenset({"static", "get", "set", "async", "accessor", "public", "private", "protected",
+                           "readonly", "override", "declare", "abstract"})
+
+
 class _Lower:
     def __init__(self, f: _File):
         self.f = f
@@ -734,6 +741,15 @@ class _Lower:
 
     def unk(self, n: Node) -> dict:
         return {"k": "unknown", "line": self.line(n), "text": self.f.text(n)[:200]}
+
+    def column(self, n: Node) -> int:
+        """1-based, in UTF-16 units, as TypeScript counts."""
+        before = self.f.src[self.f.starts[self.line(n) - 1]:n.start_byte].decode("utf-8", "replace")
+        return len(before.lstrip("\ufeff").encode("utf-16-le")) // 2 + 1
+
+    def x_meta_property(self, n):
+        first = n.children[0].type if n.children else ""
+        return {"k": "meta", "line": self.line(n), "name": "new.target" if first == "new" else "import.meta"}
 
     def name_expr(self, n: Node) -> dict:
         t = self.f.text(n)
@@ -842,12 +858,12 @@ class _Lower:
             return {"k": "tpl", "line": self.line(n), "parts": self.tpl_parts(a), "tag": self.ex(fn)}
         callee = ({"k": "name", "line": self.line(fn), "id": "import", "sym": None, "type": None}
                   if fn.type == "import" else self.ex(fn))
-        return {"k": "call", "line": self.line(n), "callee": callee, "args": self.args(a),
+        return {"k": "call", "line": self.line(n), "col": self.column(n), "callee": callee, "args": self.args(a),
                 "sym": self.callee_sym(fn), "type": None}
 
     def x_new_expression(self, n):
         c = n.child_by_field_name("constructor")
-        return {"k": "new", "line": self.line(n), "callee": self.ex(c), "args": self.args(n.child_by_field_name("arguments")),
+        return {"k": "new", "line": self.line(n), "col": self.column(n), "callee": self.ex(c), "args": self.args(n.child_by_field_name("arguments")),
                 "sym": self.callee_sym(c)}
 
     def x_string(self, n):
@@ -1108,17 +1124,42 @@ class _Lower:
             return "<static>"
         if n.type == "method_definition":
             nm = n.child_by_field_name("name")
-            if nm is None or self.f.text(nm) == "constructor" and nm.type == "property_identifier":
+            if nm is None or self.member_name(nm) == "constructor" and nm.type in ("property_identifier", "string"):
                 return None
-            if nm.type in ("property_identifier", "identifier"):
-                return self.f.text(nm)
-            if nm.type == "string":
-                return self.f.str_value(nm)
-            return self.f.text(nm)
+            return self.member_name(nm)
         nm = n.child_by_field_name("name")
         if nm is not None:
             return self.f.text(nm)
         return self._assigned_name(n)
+
+    def member_name(self, nm: Node) -> str | None:
+        """The name of a class member as the language reads it: unquoted, escapes decoded."""
+        if nm.type == "string":
+            return self.f.str_value(nm)
+        if nm.type == "computed_property_name":
+            return self.f.text(nm)
+        return self.f.name_of(self.f.text(nm))
+
+    def member_facts(self, m: Node) -> dict:
+        """What a class member's head says. Nothing when it has a part that is not known here: the
+        engine then refuses the class."""
+        if m.type == "class_static_block":
+            return {"static": True, "accessor": False, "computed": False}
+        name = m.child_by_field_name("name") or m.child_by_field_name("property")
+        words: set[str] = set()
+        for c in m.children:
+            if name is None or c.start_byte >= name.start_byte:
+                break
+            if c.type not in _MEMBER_HEAD:
+                return {}
+            words.update(self.f.text(c).split() if not c.is_named else [c.type])
+        # `static` or `get` alone, with the member on the next line, is read as two members
+        if (m.type in ("public_field_definition", "field_definition") and name is not None and not words
+                and m.child_by_field_name("value") is None and self.f.text(name) in _MEMBER_WORDS
+                and (m.next_sibling is None or m.next_sibling.type != ";")):
+            return {}
+        return {"static": "static" in words, "accessor": bool(words & {"get", "set", "accessor"}),
+                "computed": name is not None and name.type == "computed_property_name"}
 
     def _assigned_name(self, n: Node) -> str | None:
         """The name a function is stored under: a variable, an assignment target, a property or a
@@ -1184,7 +1225,11 @@ class _Lower:
         decos = decos + list(n.children_by_field_name("decorator"))
         fn = {"id": fid, "name": self.fn_name(n), "line": f.dline(n), "end_line": f.line_at(n.end_byte),
               "async": any(c.type == "async" for c in n.children), "params": [],
-              "decorators": self.decorators(decos), "body": [], "class": class_name}
+              "decorators": self.decorators(decos), "body": [], "class": class_name,
+              "generator": "generator" in n.type or any(c.type == "*" for c in n.children),
+              "arrow": n.type == "arrow_function"}
+        if n.parent is not None and n.parent.type == "class_body":
+            fn.update(self.member_facts(n))
         self.functions.append(fn)
         prev = self.push_scope()
         try:
@@ -1242,7 +1287,7 @@ class _Lower:
             decos = list(n.parent.children_by_field_name("decorator")) + decos
         c = {"name": name, "sym": f.decl_sym(nm) if nm is not None else None, "line": f.dline(n),
              "end_line": f.line_at(n.end_byte), "extends": None, "decorators": self.decorators(decos),
-             "methods": [], "fields": []}
+             "methods": [], "fields": [], "static_block": False}
         self.classes.append(c)
         her = next((x for x in _kids(n) if x.type == "class_heritage"), None)
         if her is not None:
@@ -1264,12 +1309,15 @@ class _Lower:
                 nmn = m.child_by_field_name("name") or m.child_by_field_name("property")
                 if nmn is not None and nmn.type == "computed_property_name" and _first(nmn) is not None:
                     # the key expression runs at class definition time; keep its calls visible
-                    c["fields"].append({"name": "<computed>", "init": self.ex(_first(nmn)), "decorators": []})
+                    c["fields"].append({"name": "<computed>", "init": self.ex(_first(nmn)), "decorators": [],
+                                        **self.member_facts(m)})
+            if t == "class_static_block":
+                c["static_block"] = True
             if t in ("method_definition", "class_static_block"):
                 c["methods"].append(self.lower_function(m, key))
             elif t in ("public_field_definition", "field_definition"):
                 val = m.child_by_field_name("value")
-                c["fields"].append({"name": f.text(nmn) if nmn is not None else "",
+                c["fields"].append({"name": self.member_name(nmn) if nmn is not None else "", **self.member_facts(m),
                                     "init": self.ex(val) if val is not None else None,
                                     "decorators": self.decorators(pending + list(m.children_by_field_name("decorator")))})
             elif t not in CLASS_SIGNATURES or n.has_error:
@@ -1486,7 +1534,10 @@ class _Lower:
                           "sym": self.f.decl_sym(left) if is_id else None}]
             else:
                 bound = [{"k": "assign", "line": self.line(left), "target": self._target(left), "value": it, "op": "="}]
-            return [{"k": "loop", "line": self.line(n), "head": [it],
+            # `for await` lets the caller go on, like any `await`
+            awaited = any(c.type == "await" for c in n.children)
+            head = {"k": "await", "line": self.line(n), "e": it} if awaited else it
+            return [{"k": "loop", "line": self.line(n), "head": [head],
                      "body": bound + self.body(n.child_by_field_name("body"))}]
         finally:
             self.scope = prev
@@ -1586,7 +1637,7 @@ def _fallback(f: _File) -> dict:
     unread = lambda n: {"k": "unknown", "line": f.line(n), "text": f.text(n)[:200]}
     return {"path": f.rel, "lang": "", "approx": True, "imports": f.imports, "exports": _exports(f, unread),
             "functions": [{"id": top, "name": None, "line": 1, "end_line": f.line_at(len(f.src)), "async": False,
-                           "params": [], "decorators": [],
+                           "params": [], "decorators": [], "generator": False, "arrow": False,
                            "body": [{"k": "expr", "line": 1, "e": {"k": "unknown", "line": 1, "text": text[:200]}}],
                            "class": None}],
             "classes": [], "top": top}
@@ -1777,7 +1828,8 @@ def _lower_one(f: _File, safety_net: bool = True) -> FileIR:
         top_body = lw.stmts(_kids(f.root))
         d = {"path": f.rel, "imports": f.imports, "classes": lw.classes, "top": f"{f.rel}#f0"}
         top = {"id": d["top"], "name": None, "line": 1, "end_line": f.line_at(len(f.src)), "async": False,
-               "params": [], "decorators": [], "body": top_body, "class": None}
+               "params": [], "decorators": [], "body": top_body, "class": None,
+               "generator": False, "arrow": False}
         funcs = lw.functions + [top]
         if safety_net:
             _safety_net(f, lw, funcs)

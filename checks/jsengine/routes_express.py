@@ -37,6 +37,7 @@ VERBS = {
 }
 _DYNAMIC = "<dynamic>"
 _TEST_NOTE = "route registrations in test files are not listed"
+_PATHLESS_NOTE = "routes on a router used more than once are listed without their full path"
 
 
 @dataclass
@@ -324,12 +325,42 @@ def _handler_shaped(ctx, rel, fn, e) -> bool:
                for o in origins(ctx.model, rel, e, fn))
 
 
-def _identity(ctx, origin) -> str:
-    """`object_identity`, noting the routers that may be more than one object."""
+def _on_its_line(ctx, origin) -> str:
+    """`object_identity`, with a column added for a second router made on one line."""
     key = object_identity(origin)
+    if origin.kind == "method" and origin.base is not None:
+        key = _on_its_line(ctx, origin.base) + key[len(object_identity(origin.base)):]
+    col = (origin.site or {}).get("col")
+    first = ctx.model.cache.setdefault("js_identity_columns", {}).setdefault(key, col)
+    return key if col == first else f"{key}@{col}"
+
+
+def _identity(ctx, origin) -> str:
+    """The identity of the router, noting those that may be more than one object."""
+    key = _on_its_line(ctx, origin)
     if once.shared(ctx.model, origin):
-        ctx.model.cache.setdefault("js_shared_routers", set()).add(key)
+        ctx.model.cache.setdefault("js_shared_routers", {})[key] = origin
     return key
+
+
+def _same_for_every_call(ctx, events) -> bool:
+    """Is what a factory's router is given by `events` the same whatever the factory is called with?
+    No when a prefix or a mounted router comes from a parameter. (A middleware that is a parameter
+    proves nothing anyway.)"""
+    for ev in events:
+        if ev.kind == "route":
+            continue
+        args = (ev.site or {}).get("args") or []
+        if ev.path is not None and args and not _is_path_like(args[0]):
+            return False
+        for a in args:
+            items = a.get("items") or [] if a.get("k") == "arr" else [a]
+            for x in items:
+                if (x.get("k") in ("name", "member")
+                        and any(o.kind == "param" for o in origins(ctx.model, ev.file, x, ev.fn))
+                        and _router_origins(ctx, ev.file, x, ev.fn)[0]):
+                    return False
+    return True
 
 
 def _maker(ctx, rel, fn, line, order, site=None):
@@ -569,7 +600,10 @@ def discover_routes(model, spec: FrameworkSpec) -> tuple[list[Route], dict[str, 
                     parents.setdefault(child, []).append((ev.router, ev))
     route_events = sorted((e for evs in events.values() for e in evs if e.kind == "route"),
                           key=lambda e: e.order)
-    shared = model.cache.get("js_shared_routers", set())
+    found = model.cache.get("js_shared_routers", {})
+    ctx = _Ctx(model, spec)
+    shared = set(found) - once.own_copies(model, found, events, lambda evs: _same_for_every_call(ctx, evs))
+    pathless = model.cache.setdefault("js_pathless_routes", set())
     routes: list[Route] = []
     listed: set = set()
     for ev in route_events:
@@ -581,6 +615,7 @@ def discover_routes(model, spec: FrameworkSpec) -> tuple[list[Route], dict[str, 
                     r = _build_route(model, spec, ev, ev.path, prefixes, {}, False)
                     r.meta["router_shared"] = True
                     routes.append(r)
+                    pathless.add((id(ev), path))
                 continue
             unverified = root in unresolved_ids and root != ev.router
             unmounted = root not in app_ids and root not in unresolved_ids
@@ -588,4 +623,7 @@ def discover_routes(model, spec: FrameworkSpec) -> tuple[list[Route], dict[str, 
             if unverified:
                 r.meta["prefix_unverified"] = True
             routes.append(r)
+    if pathless:  # one note per scan
+        model.notes[:] = [n for n in model.notes if not n.endswith(_PATHLESS_NOTE)]
+        model.notes.append(f"{len(pathless)} {_PATHLESS_NOTE}")
     return routes, events

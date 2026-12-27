@@ -8,6 +8,7 @@ export function lowerFile(ts, S, entry, rel) {
   const K = ts.SyntaxKind;
   const line = (n) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
   const endLine = (n) => sf.getLineAndCharacterOfPosition(n.getEnd()).line + 1;
+  const column = (n) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).character + 1;
 
   const functions = [];
   const classes = [];
@@ -223,12 +224,12 @@ export function lowerFile(ts, S, entry, rel) {
       }
       case K.CallExpression:
         return {
-          k: "call", line: line(n),
+          k: "call", line: line(n), col: column(n),
           callee: n.expression.kind === K.ImportKeyword ? { k: "name", line: line(n.expression), id: "import", sym: null, type: null } : ex(n.expression),
           args: n.arguments.map(ex), sym: calleeSym(n.expression), type: typeOf(n),
         };
       case K.NewExpression:
-        return { k: "new", line: line(n), callee: ex(n.expression), args: (n.arguments || []).map(ex), sym: calleeSym(n.expression) };
+        return { k: "new", line: line(n), col: column(n), callee: ex(n.expression), args: (n.arguments || []).map(ex), sym: calleeSym(n.expression) };
       case K.StringLiteral: case K.NoSubstitutionTemplateLiteral:
         return { k: "str", line: line(n), v: n.text };
       case K.TemplateExpression:
@@ -267,13 +268,15 @@ export function lowerFile(ts, S, entry, rel) {
         return { k: "cond", line: line(n), test: ex(n.condition), then: ex(n.whenTrue), else: ex(n.whenFalse) };
       case K.AwaitExpression:
         return { k: "await", line: line(n), e: ex(n.expression) };
+      case K.MetaProperty: // `new.target`, `import.meta`
+        return { k: "meta", line: line(n), name: `${n.keywordToken === K.NewKeyword ? "new" : "import"}.${n.name.text}` };
       case K.OmittedExpression:
         return unk(n);
       case K.JsxElement: return lowerJsx(n, n.openingElement, n.children);
       case K.JsxSelfClosingElement: return lowerJsx(n, n, []);
       case K.JsxFragment: return lowerJsx(n, null, n.children);
       default:
-        return unk(n); // import.meta, ... : not lowered
+        return unk(n); // not lowered
     }
   }
 
@@ -377,6 +380,8 @@ export function lowerFile(ts, S, entry, rel) {
       id, name: inferredName(n), line: line(n), end_line: endLine(n),
       async: !!(ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Async),
       params: [], decorators: decoratorsOf(n), body: [], class: className,
+      generator: !!n.asteriskToken, arrow: n.kind === K.ArrowFunction,
+      ...(className !== null && ts.isClassLike(n.parent) ? memberFacts(n) : {}),
     };
     functions.push(fn);
     for (const p of n.parameters || []) {
@@ -391,6 +396,23 @@ export function lowerFile(ts, S, entry, rel) {
     return id;
   }
 
+  // What a class member's head says. Nothing when it carries a modifier that is not known here:
+  // the engine then refuses the class.
+  const KNOWN_MODIFIERS = new Set([K.StaticKeyword, K.PublicKeyword, K.PrivateKeyword, K.ProtectedKeyword,
+    K.ReadonlyKeyword, K.OverrideKeyword, K.DeclareKeyword, K.AbstractKeyword, K.AsyncKeyword, K.AccessorKeyword,
+    K.ExportKeyword, K.Decorator]);
+
+  function memberFacts(m) {
+    const mods = m.modifiers || [];
+    if (mods.some((x) => !KNOWN_MODIFIERS.has(x.kind))) return {};
+    const has = (kind) => mods.some((x) => x.kind === kind);
+    return {
+      static: has(K.StaticKeyword) || m.kind === K.ClassStaticBlockDeclaration,
+      accessor: m.kind === K.GetAccessor || m.kind === K.SetAccessor || has(K.AccessorKeyword),
+      computed: !!m.name && ts.isComputedPropertyName(m.name),
+    };
+  }
+
   function lowerClass(n) {
     if (classKeys.has(n)) return classKeys.get(n);
     const name = n.name ? n.name.text : null;
@@ -399,16 +421,17 @@ export function lowerFile(ts, S, entry, rel) {
     const c = {
       name, sym: name ? S.declSym(n) : null, line: line(n), end_line: endLine(n), extends: null,
       decorators: decoratorsOf(n), methods: [], fields: [],
+      static_block: n.members.some((x) => x.kind === K.ClassStaticBlockDeclaration),
     };
     classes.push(c);
     const ext = (n.heritageClauses || []).find((h) => h.token === K.ExtendsKeyword);
     if (ext && ext.types[0]) c.extends = ex(ext.types[0].expression);
     for (const m of n.members) {
       // the key expression runs when the class is defined; keep it visible
-      if (m.name && ts.isComputedPropertyName(m.name)) c.fields.push({ name: "<computed>", init: ex(m.name.expression), decorators: [] });
+      if (m.name && ts.isComputedPropertyName(m.name)) c.fields.push({ name: "<computed>", init: ex(m.name.expression), decorators: [], ...memberFacts(m) });
       if (isFnLike(m)) c.methods.push(lowerFunction(m, key));
       else if (ts.isPropertyDeclaration(m)) {
-        c.fields.push({ name: propName(m.name) ?? m.name.getText(sf), init: m.initializer ? ex(m.initializer) : null, decorators: decoratorsOf(m) });
+        c.fields.push({ name: propName(m.name) ?? m.name.getText(sf), init: m.initializer ? ex(m.initializer) : null, decorators: decoratorsOf(m), ...memberFacts(m) });
       }
     }
     return key;
@@ -471,7 +494,9 @@ export function lowerFile(ts, S, entry, rel) {
             sym: ts.isIdentifier(d.name) ? S.declSym(d) : null,
           }))
           : [{ k: "assign", line: line(n.initializer), target: ex(n.initializer), value: iter, op: "=" }];
-        return [{ k: "loop", line: line(n), head: [iter], body: [...bound, ...body(n.statement)] }];
+        // `for await` lets the caller go on, like any `await`
+        const head = n.awaitModifier ? { k: "await", line: line(n), e: iter } : iter;
+        return [{ k: "loop", line: line(n), head: [head], body: [...bound, ...body(n.statement)] }];
       }
       case K.SwitchStatement:
         return [{
@@ -594,7 +619,7 @@ export function lowerFile(ts, S, entry, rel) {
   const top = `${rel}#f0`;
   functions.push({
     id: top, name: null, line: 1, end_line: sf.getLineAndCharacterOfPosition(sf.end).line + 1, async: false,
-    params: [], decorators: [], body: moduleBody, class: null,
+    params: [], decorators: [], body: moduleBody, class: null, generator: false, arrow: false,
   });
   const num = (f) => Number(f.id.slice(f.id.lastIndexOf("#f") + 2));
   functions.sort((a, b) => num(a) - num(b));

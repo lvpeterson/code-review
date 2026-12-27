@@ -21,11 +21,10 @@ To prove something, the class must also be plain and used only in ways that can 
 """
 from __future__ import annotations
 
-import re
 from typing import Iterator
 
 from checks.jsengine import objuse
-from checks.jsengine.common import is_generator, read_lines, unrun
+from checks.jsengine.common import is_generator, unrun
 from checks.jsengine.exprs import (binds_own, chain, default_values, hidden_writes, is_name, nodes, prop_of)
 from checks.jsengine.ir import ClassIR, FunctionIR
 
@@ -33,9 +32,6 @@ MAX_BASES = 5
 _PROTOTYPE = {"prototype", "__proto__", "constructor"}
 _EVERY = None  # any name may be assigned
 _DESTRUCTURED = "<destructured>"  # `const { a } = this`
-_ACCESSOR = r"(?<![\w$.#])(?:(?:get|set)(?:\s|/\*.*?\*/)+[\w$#'\"\[][^\n(=;,{}]*\(|accessor\s+[\w$#])"
-_STATIC = (r"(?m)(?:^|[;{{}}])\s*(?:(?:public|private|protected)\s+)?static\s+"
-           r"(?:(?:readonly|override|declare|async)\s+|\*\s*)*['\"]?{}(?![\w$])")
 
 
 def classes_of(model) -> Iterator[tuple[str, ClassIR]]:
@@ -186,16 +182,50 @@ def _subclasses(model, rel: str, cls: ClassIR) -> list:
     return out
 
 
-def _text(model, rel: str, c: ClassIR) -> str:
-    return "\n".join(read_lines(model, rel)[max(c.line - 1, 0):c.end_line or c.line])
-
-
-def _written(model, rel: str, c: ClassIR, pattern: str) -> bool:
-    return re.search(pattern, _text(model, rel, c)) is not None
+def _members(model, rel: str, c: ClassIR) -> list:
+    """[(name, static, accessor, computed, decorators)] of the methods and fields of `c`, as the
+    frontend describes them; None where it does not."""
+    f = model.ir[rel]
+    out = [(m.name, m.static, m.accessor, m.computed, m.decorators)
+           for m in (f.function(x) for x in c.methods) if m is not None]
+    return out + [(x.get("name"), x.get("static"), x.get("accessor"), x.get("computed"), x.get("decorators"))
+                  for x in c.fields]
 
 
 def _is_static(model, rel: str, c: ClassIR, name: str) -> bool:
-    return _written(model, rel, c, _STATIC.format(re.escape(name)))
+    return any(n == name and static for n, static, *_ in _members(model, rel, c))
+
+
+def _code(model, rel: str, c: ClassIR):
+    """Every node of the code written in the class `c`, what is nested in it included."""
+    f = model.ir[rel]
+    fns, roots, done = [f.function(x) for x in c.methods], [x.get("init") for x in c.fields], set()
+    while fns or roots:
+        if fns:
+            fn = fns.pop()
+            if fn is None or fn.id in done:
+                continue
+            done.add(fn.id)
+            roots += [fn.body, *(v for p in fn.params for v in default_values(p.pattern))]
+            continue
+        for n in nodes(roots.pop()):
+            yield n
+            if n.get("k") == "func":
+                fns.append(f.function(n.get("ref")))
+            elif n.get("k") == "class":
+                for inner in f.classes:
+                    if inner is not c and n.get("ref") in (inner.name, f"<anon>@{inner.line}") and id(inner) not in done:
+                        done.add(id(inner))
+                        fns += [f.function(x) for x in inner.methods]
+                        roots += [x.get("init") for x in inner.fields]
+
+
+def _new_target(model, rel: str, c: ClassIR) -> bool:
+    """Does the class use `new.target`, which is the class, or a subclass, by another way?"""
+    cache = model.cache.setdefault("jscls_target", {})
+    if id(c) not in cache:
+        cache[id(c)] = any(n.get("k") == "meta" and n.get("name") == "new.target" for n in _code(model, rel, c))
+    return cache[id(c)]
 
 
 def _refusal(model, rel: str, c: ClassIR, name: str) -> str | None:
@@ -203,11 +233,10 @@ def _refusal(model, rel: str, c: ClassIR, name: str) -> str | None:
     if c.decorators:
         return f"the class {c.name} has a decorator"
     methods = [m for m in (f.function(x) for x in c.methods) if m is not None]
-    names = [m.name for m in methods] + [x.get("name") for x in c.fields]
-    if any(n and n.startswith(("[", "<computed>", "<error>")) for n in names):
+    members = _members(model, rel, c)
+    if any(computed or n and n.startswith(("[", "<computed>", "<error>")) for n, _, _, computed, _ in members):
         return f"the class {c.name} has a member whose name cannot be read"
-    if any(m.name == name and m.decorators for m in methods) or any(
-            x.get("name") == name and x.get("decorators") for x in c.fields):
+    if any(n == name and decorators for n, *_, decorators in members):
         return f"{name} has a decorator"
     for m in methods:
         if m.name is None:  # the constructor
@@ -215,8 +244,7 @@ def _refusal(model, rel: str, c: ClassIR, name: str) -> str | None:
                 return f"{name} is also a constructor parameter, which may set it"
             if any(n.get("k") == "return" and n.get("e") for n in nodes(m.body)):
                 return "the constructor returns a value"
-    quoted = re.escape(name)
-    if _written(model, rel, c, rf"(?<![\w$.])(get|set)(\s|/\*.*?\*/)+['\"]?{quoted}['\"]?\s*\("):
+    if any(n == name and accessor for n, _, accessor, _, _ in members):
         return f"{name} is a getter or a setter"
     assigned = _self_writes(model, rel, c)
     if _EVERY in assigned or name in assigned:
@@ -231,10 +259,15 @@ def _proof_refusal(model, rel: str, c: ClassIR) -> str | None:
     """What else keeps a member of `c` from proving anything."""
     if c.extends is not None and c.extends.get("k") != "name":
         return f"the base class of {c.name} is not a plain name"
-    if "<static>" in [m.name for m in (model.ir[rel].function(x) for x in c.methods) if m is not None]:
+    members = _members(model, rel, c)
+    if any(None in (static, accessor, computed) for _, static, accessor, computed, _ in members):
+        return f"the class {c.name} has a member the frontend does not describe"
+    if c.static_block is not False:
         return f"the class {c.name} has a static block"
-    if _written(model, rel, c, _ACCESSOR):
+    if any(accessor for _, _, accessor, _, _ in members):
         return f"the class {c.name} has a getter or a setter"
+    if _new_target(model, rel, c):
+        return f"the class {c.name} uses new.target"
     if _DESTRUCTURED in _self_writes(model, rel, c):
         return f"the class {c.name} takes `this` apart"
     if not _intact(model, rel, c, strict=True):
@@ -400,7 +433,8 @@ def made_once(model, rel: str, cls: ClassIR) -> bool:
         sites = _sites_of(model, family)
         cache[id(cls)] = (len(sites) == 1 and sites[0][1] is not None
                           and sites[0][1].id == model.ir[sites[0][0]].top and not sites[0][5]
-                          and all(_class_kept(model, r, x, strict=True) for r, x in family))
+                          and all(_class_kept(model, r, x, strict=True) and not _new_target(model, r, x)
+                                  for r, x in family))
     return cache[id(cls)]
 
 
@@ -507,6 +541,14 @@ def method_calls(model, rel: str, cls: ClassIR, name: str) -> list:
                               if (ref[4] or {}).get("k") == "call" and ref[4].get("callee") is ref[3]], family)
 
 
+def only_called(model, rel: str, cls: ClassIR, fn: FunctionIR) -> bool:
+    """Is every call of the method `fn` known: every reference to it a direct call?"""
+    family = _family(model, rel, cls)
+    return calls_complete(model, rel, fn) and all(
+        (ref[4] or {}).get("k") == "call" and ref[4].get("callee") is ref[3]
+        for ref in _on_family(model, _member_refs(model)[0].get(fn.name, []), family))
+
+
 def _bound_to_owner(ref) -> bool:
     """`x.name.bind(x)`."""
     node, parent, grand = ref[3], ref[4] or {}, ref[5] or {}
@@ -536,14 +578,25 @@ def _refs_ok(model, rel: str, cls: ClassIR, name: str) -> bool:
 def _needs_this(model, rel: str, kind: str, value) -> bool:
     """Does the member run code that reads the `this` it is called with? An arrow function keeps the
     `this` it was made with."""
+    f = model.ir[rel]
     if kind != "method":
         if value.get("k") != "func":
             return False
-        value = model.ir[rel].function(value.get("ref"))
-        if value is None or not re.search(r"\bfunction\b", "".join(read_lines(model, rel)[value.line - 1:value.line])):
+        value = f.function(value.get("ref"))
+        if value is None or value.arrow:
             return False
-    lines = read_lines(model, rel)[max(value.line - 1, 0):value.end_line or value.line]
-    return re.search(r"\bthis\b", "\n".join(lines)) is not None
+    fns, done = [value], set()
+    while fns:
+        fn = fns.pop()
+        if fn is None or fn.id in done:
+            continue
+        done.add(fn.id)
+        for n in nodes([fn.body, *(v for p in fn.params for v in default_values(p.pattern))]):
+            if n.get("k") == "name" and n.get("id") in ("this", "super") or n.get("k") == "unknown":
+                return True
+            if n.get("k") == "func":
+                fns.append(f.function(n.get("ref")))
+    return False
 
 
 def calls_complete(model, rel: str, fn: FunctionIR) -> bool:
@@ -552,7 +605,7 @@ def calls_complete(model, rel: str, fn: FunctionIR) -> bool:
     if cls is None or fn.name is None:
         return True
     lineage = _lineage(model, rel, cls)
-    if lineage is None or is_generator(model, rel, fn) or any(_proof_refusal(model, r, c) for r, c in lineage):
+    if lineage is None or is_generator(fn) or any(_proof_refusal(model, r, c) for r, c in lineage):
         return False
     family = _family(model, rel, cls)
     by_name, computed = _member_refs(model)
