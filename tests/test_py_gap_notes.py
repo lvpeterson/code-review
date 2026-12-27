@@ -144,7 +144,8 @@ _APPS = {
     "fastapi": "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/x')\ndef x():\n    return 'ok'\n",
     "django": "from django.http import HttpResponse\ndef x(request):\n    return HttpResponse('ok')\n",
 }
-_ANY_WEB = ("shown as protected when it is not", "import path", "started from", "from another module", "role",
+_ANY_WEB = ("shown as protected when it is not", "import path", "started from", "from another module", "inside a function",
+            "role",
             "is_active", "ownership")
 _CLOSED = ("optional=True", "method_decorators", "MethodView", "dispatch_request", "main folder", "defined twice")
 

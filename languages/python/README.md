@@ -649,13 +649,14 @@ two.
 
 Login and ownership: an open route shown as protected
 
-A guard with more than one definition or file is for review, never protected: a name bound twice at module level (also in `if` / `else` / `try` branches, by `del`, a loop or `global`), a re-export or star import with two sources, or several files an import may load. The same holds where its denial rests on such a function, class or dependency, and a helper like that does not clear an object access.
+A guard with more than one definition or file is for review, never protected: a name bound twice at module level (also in `if` / `else` / `try` branches, by `del`, a loop or `global`, or two different imports anywhere in the module), a re-export or star import with two sources, or several files an import may load. The same holds where its denial rests on such a function, class or dependency, and a helper like that does not clear an object access.
 
 Each of these errs on the unsafe side. A scan note on every Flask, FastAPI and Django project repeats them, except the
 GraphQL one, which has its own note.
 
 - Flask, FastAPI and Django: an import is looked up only from the project roots that hold the importing file (the scanned folder, and each folder with a `pyproject.toml`, `setup.py`, `setup.cfg` or `manage.py`, with its `src`) and from the file's own folder. A file of the same name in another folder of the run-time import path (`PYTHONPATH`, `sys.path`, or the folder the app is started from) is not seen, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a login check replaced from another module after it is defined (`auth.login_required = ...`, `setattr`) is read as written, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: a function defined inside another function under the name of a library check (`def login_required` in an app factory) is read as the library's, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a comparison of roles (`user.role != doc.role`), or a check of the user alone beside an owner check (`doc.owner_id != user.id and not user.is_active`), can count as an ownership check, so access to another user's object may go unreported.
 - GraphQL, any framework: resolvers and mutations are not listed as routes, and the scanner does not check whether they verify login or ownership. A scan note says so when a file that is not a test imports a known GraphQL library (graphene, Strawberry, Ariadne, Tartiflette, graphql-core or their framework packages); with another library nothing is said.
 

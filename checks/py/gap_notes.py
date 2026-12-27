@@ -151,7 +151,9 @@ def _login_note(project: PyProject, running) -> list:
     parts = ["an import is looked up only from the project folders that hold the importing file and from its own "
              "folder, so a file of the same name in another folder of the import path (PYTHONPATH, sys.path, or the "
              "folder the app is started from) is not seen",
-             "a check replaced from another module after it is defined (`auth.login_required = ...`) is read as written"]
+             "a check replaced from another module after it is defined (`auth.login_required = ...`) is read as written",
+             "a function defined inside a function under the name of a library check (`def login_required` in an app "
+             "factory) is read as the library's"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
             "A comparison of roles, or a check such as `is_active` beside an owner check, can count as an ownership "
             "check, so access to another user's data can go unreported. Check these by hand."]

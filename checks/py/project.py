@@ -537,6 +537,7 @@ class PyProject:
         self._bindings[mod.name] = binds
         self._stars[mod.name] = stars
         from_star: dict[str, str] = {}  # names bound from _LIBRARY_STARS
+        sources: dict[str, set] = {}  # name -> every target an import anywhere in the module gives it
 
         def bind(node: ast.AST, top: bool) -> None:
             def put(k: str, v: str) -> None:
@@ -547,6 +548,7 @@ class PyProject:
 
             for local, target in _imported(node, pkg):
                 if local != "*":
+                    sources.setdefault(local, set()).add(target)
                     put(local, target)
                     continue
                 stars.append(target)
@@ -579,6 +581,10 @@ class PyProject:
         for node in ast.walk(tree):
             if isinstance(node, (ast.Import, ast.ImportFrom)) and id(node) not in top_nodes:
                 bind(node, False)
+        # Imports inside functions (an app factory's `if` / `else`) count as well: the first one is kept above.
+        for name, targets in sources.items():
+            if len(targets) > 1 and name not in syms and name not in self._rebound[mod.name]:
+                self._rebound[mod.name][name] = {("i", t): ("import", t) for t in sorted(targets)}
         if from_star:
             self._library_stars[mod.name] = from_star
 

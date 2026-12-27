@@ -405,3 +405,11 @@ _GUARDED_VIEW = ("from flask_login import login_required\n@login_required\ndef p
 ], ids=["flask", "django"])
 def test_a_view_from_one_of_two_files_is_for_review(tmp_path, framework, files):
     _review(tmp_path, files, framework, "login_required")
+
+
+@pytest.mark.parametrize("first,second", [("real", "noauth"), ("noauth", "real")])
+def test_a_guard_imported_two_ways_inside_a_factory_is_for_review(tmp_path, first, second):
+    app = (f"{_FLASK}import os\ndef create_app():\n    if os.environ.get('X'):\n        from {first} import guard\n"
+           f"    else:\n        from {second} import guard\n    @app.route('/p')\n    @guard\n"
+           "    def p(): return 'x'\n")
+    _review(tmp_path, {"real.py": _WRAP + _STRICT, "noauth.py": _OPEN, "app.py": app}, "flask")
