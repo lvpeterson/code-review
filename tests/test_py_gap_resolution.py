@@ -387,3 +387,21 @@ def test_fastapi_instance_of_a_class_defined_twice(tmp_path):
     g = (_FAST + "import os\n" + cls + _DEV + "    class Checker:\n        def __call__(self):\n            return 1\n"
          "guard = Checker()\n")
     _review(tmp_path, {"g.py": g, "app.py": _fast_app()}, "fastapi")
+
+
+# -- the view itself may be another one ---------------------------------------------------------
+
+_GUARDED_VIEW = ("from flask_login import login_required\n@login_required\ndef plain():\n    return 'x'\n")
+
+
+@pytest.mark.parametrize("framework,files", [
+    ("flask", {"views.py": _GUARDED_VIEW, "svc/views.py": "def plain():\n    return 'x'\n",
+               "svc/app.py": _FLASK + "from views import plain\napp.add_url_rule('/p', view_func=plain)\n"}),
+    # svc/views.py is the one read here (its service root names it `views`), the root file the other
+    ("django", {"views.py": "def d(request): pass\n", "svc/manage.py": "import django\n",
+                "svc/views.py": "from django.contrib.auth.decorators import login_required\n@login_required\n"
+                                "def d(request): pass\n",
+                "svc/urls.py": "from django.urls import path\nimport views\nurlpatterns = [path('p', views.d)]\n"}),
+], ids=["flask", "django"])
+def test_a_view_from_one_of_two_files_is_for_review(tmp_path, framework, files):
+    _review(tmp_path, files, framework, "login_required")

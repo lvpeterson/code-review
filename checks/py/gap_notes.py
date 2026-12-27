@@ -148,9 +148,10 @@ def _login_note(project: PyProject, running) -> list:
     """The known ways an open route can read as protected, or an object access as checked."""
     if not _WEB & set(running):
         return []
-    parts = ["when two files share a name, one in the main folder and one beside the app that imports it, the one in "
-             "the main folder can be read",
-             "a login check defined twice, for example with a development version, can be read as the strict one"]
+    parts = ["an import is looked up only from the project folders that hold the importing file and from its own "
+             "folder, so a file of the same name in another folder of the import path (PYTHONPATH, sys.path, or the "
+             "folder the app is started from) is not seen",
+             "a check replaced from another module after it is defined (`auth.login_required = ...`) is read as written"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
             "A comparison of roles, or a check such as `is_active` beside an owner check, can count as an ownership "
             "check, so access to another user's data can go unreported. Check these by hand."]

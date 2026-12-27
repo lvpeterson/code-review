@@ -139,6 +139,19 @@ def _catches_import_error(handler: ast.ExceptHandler) -> bool:
     return any(isinstance(t, ast.Name) and t.id in ("ImportError", "ModuleNotFoundError") for t in types)
 
 
+def _value_key(node: ast.AST) -> tuple:
+    """A flat key of an expression, equal for equal source. No recursion: `ast.dump` fails on deep input."""
+    out: list = []
+    for n in ast.walk(node):
+        out.append(type(n).__name__)
+        for _name, value in ast.iter_fields(n):
+            if isinstance(value, list):
+                out.append(len(value))
+            elif not isinstance(value, ast.AST):
+                out.append(repr(value) if not isinstance(value, int) else hex(value))
+    return tuple(out)
+
+
 def _is_stub_def(node: ast.AST) -> bool:
     """A property setter or an `@overload` signature: no second definition of the name."""
     for d in node.decorator_list:
@@ -166,7 +179,7 @@ def _rebound(tree: ast.Module, pkg: str) -> dict:
         if not isinstance(target, ast.Name):
             other(target, st)
         elif not (target.id in optional and isinstance(value, ast.Constant) and value.value is None):
-            add(target.id, ("a", ast.dump(value)), "assign", st)  # not `except ImportError: name = None`
+            add(target.id, ("a", _value_key(value)), "assign", st)  # not `except ImportError: name = None`
 
     def walk(body: list, prefix: str, optional: set) -> None:
         for st in body:
