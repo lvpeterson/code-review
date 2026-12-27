@@ -187,11 +187,27 @@ class _Session:
         target = self._relative(spec, from_rel)
         return ("first", target, False) if target else ("none", None, False)
 
-    def export_sym(self, rel: str, imported: str) -> str | None:
-        if imported == "*" or rel not in self.files:
+    def export_sym(self, rel: str, imported: str, seen: set | None = None) -> str | None:
+        """A name that comes only through `export * from` has a sym when exactly one first-party
+        target gives one."""
+        seen = set() if seen is None else seen
+        if imported == "*" or rel not in self.files or rel in seen:
             return None
+        seen.add(rel)
         f = self.file(rel)
-        return f.export_targets().get(imported) if f else None
+        if f is None:
+            return None
+        targets = f.export_targets()
+        if imported in targets or imported == "default":
+            return targets.get(imported)
+        found = set()
+        for imp in f.imports:
+            if any(n.get("exported") == "*" for n in imp["names"]):
+                kind, target, exact = self.resolve(imp["spec"], rel)
+                if kind == "first" or (kind == "ws" and exact):
+                    found.add(self.export_sym(target, imported, seen))
+        found.discard(None)
+        return found.pop() if len(found) == 1 else None
 
     def import_sym(self, from_rel: str, spec: str, imported: str) -> str | None:
         kind, target, exact = self.resolve(spec, from_rel)
@@ -291,7 +307,7 @@ class _File:
                 src = n.child_by_field_name("source")
                 spec = self.str_value(src)
                 if spec is not None:
-                    self.add_import(n, spec, [])
+                    self.add_import(n, spec, self._reexport_names(n))
             elif t == "call_expression":
                 self._call_import(n)
             stack.extend(reversed(n.children))
@@ -299,6 +315,35 @@ class _File:
     def add_import(self, node: Node, spec: str, names: list[dict]) -> None:
         _, resolved, _ = self.session.resolve(spec, self.rel)
         self.imports.append({"spec": spec, "resolved": resolved, "line": self.line(node), "names": names})
+
+    def _export_name(self, n: Node) -> str:
+        return (self.str_value(n) if n.type == "string" else None) or self.text(n)
+
+    def _type_only(self, n: Node) -> bool:
+        return any(c.type == "type" or (c.type == "ERROR" and self.text(c) == "type") for c in n.children)
+
+    def _reexport_names(self, n: Node) -> list[dict]:
+        """The names of `export .. from`; a type-only one carries no runtime value."""
+        def record(imported: str, exported: str) -> dict:
+            return {"imported": imported, "local": None, "exported": exported}
+
+        if self._type_only(n):
+            return []
+        clause = next((c for c in _kids(n) if c.type == "export_clause"), None)
+        if clause is not None:
+            out = []
+            for spec in _kids(clause):
+                nm = spec.child_by_field_name("name") if spec.type == "export_specifier" else None
+                if nm is None or self._type_only(spec):
+                    continue
+                al = spec.child_by_field_name("alias")
+                out.append(record(self._export_name(nm), self._export_name(al or nm)))
+            return out
+        ns = next((c for c in _kids(n) if c.type == "namespace_export"), None)
+        if ns is not None:
+            ident = _first(ns)
+            return [record("*", self._export_name(ident))] if ident is not None else []
+        return [record("*", "*")] if any(c.type == "*" for c in n.children) else []
 
     def _import_statement(self, n: Node) -> None:
         names: list[dict] = []
@@ -504,8 +549,9 @@ class _File:
         out: list[dict] = []
         targets: dict[str, str | None] = {}
 
-        def add(name: str, sym, node: Node, target=None) -> None:
-            out.append({"name": name, "sym": sym, "line": self.line(node)})
+        def add(name: str, sym, node: Node, target=None, value: Node | None = None) -> None:
+            # `value` is the node of a default export that is not a plain identifier; _Lower lowers it
+            out.append({"name": name, "sym": sym, "line": self.line(node), "value": value})
             if targets.get(name) is None:
                 targets[name] = sym or target
 
@@ -592,16 +638,25 @@ class _File:
                 is_default = any(c.type == "default" for c in n.children)
                 name = "default" if is_default or nm is None else self.text(nm)
                 add(name, self.decl_sym(nm) if nm is not None else None, n,
-                    f"{self.rel}#default@{self.line(n)}" if nm is None else None)
+                    f"{self.rel}#default@{self.line(n)}" if nm is None else None,
+                    decl if nm is None and is_default else None)
         elif value is not None:
             if value.type in ANON_DEFAULTS and not value.child_by_field_name("name"):
-                add("default", None, n, f"{self.rel}#default@{self.line(n)}")
+                add("default", None, n, f"{self.rel}#default@{self.line(n)}", value)
             else:
-                add("default", self._value_sym(value), n)
+                inner = value
+                while inner is not None and inner.type in WRAPPERS:
+                    inner = _first(inner)
+                plain = inner is None or inner.type in ("identifier", "undefined")
+                add("default", self._value_sym(value), n, value=None if plain else value)
         elif src is None:
             ident = next((c for c in _kids(n) if c.type == "identifier"), None)
             if ident is not None:
                 add("default", self._value_sym(ident), n)
+            else:  # `export = <expression>`
+                e = next((c for c in _kids(n) if c.type != "decorator"), None)
+                if e is not None and any(c.type == "=" for c in n.children):
+                    add("default", self._value_sym(e), n, value=e)
 
 
 class _Lower:
@@ -872,6 +927,85 @@ class _Lower:
         flat(n)
         return {"k": "seq", "line": self.line(n), "items": items}
 
+    # -- JSX ------------------------------------------------------------------------
+    # {"k":"arr","items":[tag, attrs, ...children]}; text and empty containers are skipped
+    def _jsx_tag(self, opening: Node):
+        name = opening.child_by_field_name("name")
+        if name is None:
+            return ""  # a fragment
+        text = self.f.text(name)
+        # the JavaScript grammar reads `<this.x>` as an error followed by `x`
+        if any(c.type == "ERROR" and self.f.text(c).startswith("this") for c in opening.children):
+            at = self.line(name)
+            return {"k": "member", "line": at, "obj": {"k": "name", "line": at, "id": "this", "sym": None,
+                    "type": None}, "prop": text, "computed": None, "type": None, "optional": False}
+        if name.type == "jsx_namespace_name" or (name.type == "identifier" and (text[:1].islower() or "-" in text)):
+            return text
+        return self._jsx_name(name)
+
+    def _jsx_name(self, n: Node) -> dict:
+        if n.type in ("identifier", "property_identifier"):
+            return self.name_expr(n)
+        if n.type == "this":
+            return self.x_this(n)
+        if n.type in ("member_expression", "nested_identifier"):
+            k = _kids(n)
+            if len(k) >= 2:
+                return {"k": "member", "line": self.line(n), "obj": self._jsx_name(k[0]), "prop": self.f.text(k[-1]),
+                        "computed": None, "type": None, "optional": False}
+        return self.unk(n)
+
+    def _jsx_expr(self, n: Node) -> dict | None:
+        """The expression of a `{..}` container; None when it is empty."""
+        inner = _first(n)
+        return self.ex(inner) if inner is not None else None
+
+    def _jsx_prop(self, a: Node) -> dict:
+        if a.type == "jsx_expression":  # `{...x}`
+            inner = _first(a)
+            if inner is not None and inner.type == "spread_element":
+                return {"key": None, "computed": None, "value": self._inner(inner), "spread": True}
+            return {"key": None, "computed": None, "value": self.unk(a), "spread": False}
+        k = _kids(a)
+        if a.type != "jsx_attribute" or not k:
+            return {"key": None, "computed": None, "value": self.unk(a), "spread": False}
+        v = k[1] if len(k) > 1 else None
+        if v is None:
+            value = {"k": "bool", "line": self.line(a), "v": True}
+        elif v.type == "string":  # an attribute string has no escapes: the text between the quotes
+            value = {"k": "str", "line": self.line(v), "v": self.f.text(v)[1:-1]}
+        elif v.type == "jsx_expression":
+            value = self._jsx_expr(v) or self.unk(v)
+        else:
+            value = self.ex(v)
+        return {"key": self.f.text(k[0]), "computed": None, "value": value, "spread": False}
+
+    def x_jsx_element(self, n):
+        opening = n if n.type == "jsx_self_closing_element" else n.child_by_field_name("open_tag")
+        at = self.line(n)
+        if opening is None:
+            return self.unk(n)
+        name = opening.child_by_field_name("name")
+        attrs = [] if name is None else [c for c in _kids(opening) if c.type in ("jsx_attribute", "jsx_expression")]
+        tag = self._jsx_tag(opening)
+        items = [tag, {"k": "obj", "line": at, "props": [self._jsx_prop(a) for a in attrs]}]
+        for c in ([] if opening is n else _kids(n)):
+            if c.type in ("jsx_opening_element", "jsx_closing_element", "jsx_text", "html_character_reference"):
+                continue
+            if c.type != "jsx_expression":
+                items.append(self.ex(c))
+                continue
+            inner = _first(c)
+            if inner is None:
+                continue
+            if inner.type == "spread_element":
+                items.append({"k": "spread", "line": self.line(c), "e": self._inner(inner)})
+            else:
+                items.append(self.ex(inner))
+        return {"k": "arr", "line": at, "items": items}
+
+    x_jsx_self_closing_element = x_jsx_element
+
     # -- patterns -------------------------------------------------------------------
     def pat(self, n: Node) -> dict:
         t = n.type
@@ -926,11 +1060,50 @@ class _Lower:
         nm = n.child_by_field_name("name")
         if nm is not None:
             return self.f.text(nm)
-        p = n.parent
-        if p is not None and p.type == "variable_declarator":
-            v, vn = p.child_by_field_name("value"), p.child_by_field_name("name")
-            if v is not None and v.id == n.id and vn is not None and vn.type == "identifier":
-                return self.f.text(vn)
+        return self._assigned_name(n)
+
+    def _assigned_name(self, n: Node) -> str | None:
+        """The name a function is stored under: a variable, an assignment target, a property or a
+        class field. For display and lookup only."""
+        v, p = n, n.parent
+        while p is not None and p.type in WRAPPERS:
+            v, p = p, p.parent
+        if p is None:
+            return None
+
+        def holds(field: str) -> bool:
+            c = p.child_by_field_name(field)
+            return c is not None and c.id == v.id
+
+        def static(k: Node | None) -> str | None:
+            if k is None or k.type == "computed_property_name":
+                return None
+            return self.f.str_value(k) if k.type == "string" else self.f.text(k)
+
+        if p.type == "variable_declarator":
+            vn = p.child_by_field_name("name")
+            return self.f.text(vn) if holds("value") and vn is not None and vn.type == "identifier" else None
+        if p.type == "pair":
+            return static(p.child_by_field_name("key")) if holds("value") else None
+        if p.type in ("public_field_definition", "field_definition"):
+            return static(p.child_by_field_name("name") or p.child_by_field_name("property")) \
+                if holds("value") else None
+        if p.type not in ("assignment_expression", "augmented_assignment_expression") or not holds("right"):
+            return None
+        t = p.child_by_field_name("left")
+        if t is None:
+            return None
+        if t.type == "identifier":
+            name = self.f.text(t)
+            return None if name == "exports" else name
+        if t.type == "member_expression":
+            obj, prop = t.child_by_field_name("object"), t.child_by_field_name("property")
+            if obj is None or prop is None:
+                return None
+            name = self.f.text(prop)
+            return None if name == "exports" and self.f.text(obj) == "module" else name
+        if t.type == "subscript_expression":
+            return self.f.str_value(t.child_by_field_name("index"))
         return None
 
     def param_parts(self, p: Node):
@@ -1341,12 +1514,18 @@ class _Lower:
                  "body": ([head] if head else []) + self.body(n.child_by_field_name("body"))}]
 
 
+def _exports(f: _File, lower) -> list[dict]:
+    """The export records, default-export value nodes lowered by `lower`."""
+    return [{**e, "value": lower(e["value"]) if e["value"] is not None else None} for e in f.exports()]
+
+
 def _fallback(f: _File) -> dict:
     """Used when lowering a file overflows the recursion limit: keep imports/exports and
     surface the whole body as one unknown rather than losing it."""
     text = f.src.decode("utf-8", "replace")
     top = f"{f.rel}#f0"
-    return {"path": f.rel, "lang": "", "approx": True, "imports": f.imports, "exports": f.exports(),
+    unread = lambda n: {"k": "unknown", "line": f.line(n), "text": f.text(n)[:200]}
+    return {"path": f.rel, "lang": "", "approx": True, "imports": f.imports, "exports": _exports(f, unread),
             "functions": [{"id": top, "name": None, "line": 1, "end_line": f.line_at(len(f.src)), "async": False,
                            "params": [], "decorators": [],
                            "body": [{"k": "expr", "line": 1, "e": {"k": "unknown", "line": 1, "text": text[:200]}}],
@@ -1518,12 +1697,16 @@ def _lower_one(f: _File, safety_net: bool = True) -> FileIR:
     lw = _Lower(f)
     try:
         top_body = lw.stmts(_kids(f.root))
-        d = {"path": f.rel, "imports": f.imports, "exports": f.exports(), "classes": lw.classes, "top": f"{f.rel}#f0"}
+        d = {"path": f.rel, "imports": f.imports, "classes": lw.classes, "top": f"{f.rel}#f0"}
         top = {"id": d["top"], "name": None, "line": 1, "end_line": f.line_at(len(f.src)), "async": False,
                "params": [], "decorators": [], "body": top_body, "class": None}
         funcs = lw.functions + [top]
         if safety_net:
             _safety_net(f, lw, funcs)
+        lw.scope = f.top_scope
+        d["exports"] = _exports(f, lw.ex)  # after the body: functions in a value are already lowered
+        listed = {fn["id"] for fn in funcs}
+        funcs += [fn for fn in lw.functions if fn["id"] not in listed]
         funcs.sort(key=lambda x: int(x["id"][x["id"].rindex("#f") + 2:]))
         d["functions"] = funcs
     except RecursionError:

@@ -207,14 +207,32 @@ export function createSession(ts, request) {
     return declSym(d);
   }
 
-  /** Sym of export `imported` of first-party file `rel` (null when unknown). */
-  function exportSym(rel, imported) {
-    if (!groupOfRel.has(rel) || imported === "*") return null;
+  /** Sym of export `imported` of first-party file `rel` (null when unknown). A name that comes only
+   * through `export * from` has a sym when exactly one first-party target gives one. */
+  function exportSym(rel, imported, seen = new Set()) {
+    if (!groupOfRel.has(rel) || imported === "*" || seen.has(rel)) return null;
+    seen.add(rel);
     const e = entry(rel);
     if (!e) return null;
     const mod = e.checker.getSymbolAtLocation(e.sf);
     if (!mod) return null;
     const names = imported === "default" ? ["default", "export="] : [imported];
+    const stars = e.sf.statements.filter((s) => ts.isExportDeclaration(s) && !s.exportClause && !s.isTypeOnly &&
+      s.moduleSpecifier && ts.isStringLiteral(s.moduleSpecifier));
+    const own = (n) => mod.exports && mod.exports.get(ts.escapeLeadingUnderscores(n));
+    const explicit = names.map(own).find(Boolean);
+    if (explicit && (explicit.declarations || []).some(ts.isNamespaceExport)) return null;
+    if (!explicit && stars.length && imported !== "default") {
+      const found = new Set();
+      for (const s of stars) {
+        const info = resolveSpec(e.group, s.moduleSpecifier.text, rel);
+        if (info.kind === "first" || (info.kind === "ws" && info.exact)) {
+          const sym = exportSym(info.resolved, imported, seen);
+          if (sym) found.add(sym);
+        }
+      }
+      return found.size === 1 ? [...found][0] : null;
+    }
     const exports = e.checker.getExportsOfModule(mod);
     for (const n of names) {
       const s = exports.find((x) => x.escapedName === n);

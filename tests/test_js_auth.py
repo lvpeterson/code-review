@@ -2626,3 +2626,93 @@ def test_a_hidden_write_also_stops_a_table_state_reader(tmp_path, js_mode, monke
     src = ("const express = require('express');\nconst app = express();\nconst h = (req, res) => res.json({});\n"
            "const { ensureLoggedIn } = require('connect-ensure-login');\napp.get('/a', ensureLoggedIn(), h);\n")
     assert _states(tmp_path, {"app.js": src, "vendor/guest.js": _GUEST}) == {"/a": "unknown"}
+
+
+# -- guards assigned to exports, and guards reached through re-exports --------------------------
+
+_LOGIN_GUARD = ("exports.isAuthenticated = (req, res, next) => {\n"
+                "  if (req.isAuthenticated()) return next();\n  res.redirect('/login') }\n")
+
+
+def _cfg_app(use="cfg.isAuthenticated", head="const cfg = require('./cfg/passport');\n"):
+    return _EXP + head + _H + f"app.get('/a', {use}, h);\n"
+
+
+def test_guard_assigned_to_exports_is_recognised(tmp_path, js_mode, monkeypatch):
+    files = {"cfg/passport.js": _LOGIN_GUARD, "app.js": _cfg_app()}
+    assert _states(tmp_path, files) == {"/a": "unknown"}  # login state is set by the server
+    monkeypatch.setattr(assumptions, "TRUST_SERVER_STATE", True)
+    project.reset_cache()
+    auths, _, _ = _run(tmp_path, files)
+    assert auths["/a"]["state"] == "protected"
+    assert "isAuthenticated (cfg/passport.js" in str(auths["/a"])
+
+
+def test_token_guard_assigned_to_exports_is_protected(tmp_path, js_mode):
+    guard = ("const jwt = require('jsonwebtoken');\n"
+             "exports.isAuthenticated = (req, res, next) => {\n"
+             "  try { jwt.verify(req.headers.authorization, 'literal-key') }\n"
+             "  catch (e) { return res.status(401).end() }\n  next() }\n")
+    assert _states(tmp_path, {"cfg/passport.js": guard, "app.js": _cfg_app()}) == {"/a": "protected"}
+
+
+_GUARD = ("const jwt = require('jsonwebtoken');\n"
+          "export function guard(req, res, next) {\n"
+          "  try { jwt.verify(req.headers.authorization, 'literal-key') }\n"
+          "  catch (e) { return res.status(401).end() }\n  next() }\n")
+
+
+@pytest.mark.parametrize("barrel,head,use", [
+    ("export * from './guard'\n", "const b = require('./barrel');\n", "b.guard"),
+    ("export * as auth from './guard'\n", "const b = require('./barrel');\n", "b.auth.guard"),
+    ("export { guard as check } from './guard'\n", "const { check } = require('./barrel');\n", "check"),
+])
+def test_guard_through_a_barrel_is_protected(tmp_path, js_mode, barrel, head, use):
+    files = {"guard.js": _GUARD, "barrel.js": barrel, "app.js": _cfg_app(use, head)}
+    assert _states(tmp_path, files) == {"/a": "protected"}
+
+
+def test_default_export_guard_factory_is_protected(tmp_path, js_mode):
+    mw = ("const { expressjwt } = require('express-jwt');\n"
+          "export default expressjwt({ secret: 'k', algorithms: ['HS256'] })\n")
+    files = {"mw.js": mw, "app.js": _cfg_app("mw", "const mw = require('./mw');\n")}
+    assert _states(tmp_path, files) == {"/a": "protected"}
+
+
+@pytest.mark.parametrize("writer", [
+    None,
+    "import { opts } from './barrel'\nopts.credentialsRequired = false\n",
+    "import * as all from './barrel'\nall.opts.credentialsRequired = false\n",
+])
+def test_options_changed_through_a_barrel_are_unknown(tmp_path, js_mode, writer):
+    files = {"opts.js": "export const opts = { secret: 'k', algorithms: ['HS256'] }\n",
+             "barrel.js": "export * from './opts'\n",
+             "app.js": _EXP + "const { expressjwt } = require('express-jwt');\n"
+                              "import { opts } from './barrel';\n" + _H
+                              + "app.get('/a', expressjwt(opts), h);\n"}
+    if writer:
+        files["w.js"] = writer
+    assert _states(tmp_path, files) == {"/a": "unknown" if writer else "protected"}
+
+
+def test_unless_of_a_reexported_middleware_is_unknown(tmp_path, js_mode):
+    mw = ("const { expressjwt } = require('express-jwt');\n"
+          "export const mw = expressjwt({ secret: 'k', algorithms: ['HS256'] })\n")
+    files = {"mw.js": mw, "barrel.js": "export * from './mw'\n",
+             "app.js": _EXP + "const b = require('./barrel');\n" + _H
+                       + "app.get('/a', b.mw.unless({ path: ['/x'] }), h);\n"}
+    assert _states(tmp_path, files) == {"/a": "unknown"}
+
+
+@pytest.mark.parametrize("barrel", ["export * as pp from 'passport'\n", "export { default as pp } from 'passport'\n"])
+def test_reexported_passport_object_is_not_followed(tmp_path, js_mode, barrel):
+    app = _EXP + _JWT_STRATEGY + _H + "app.get('/a', require('passport').authenticate('jwt', { session: false }), h);\n"
+    assert _states(tmp_path, {"app.js": app}) == {"/a": "protected"}
+    project.reset_cache()
+    assert _states(tmp_path, {"app.js": app, "barrel.js": barrel}) == {"/a": "unknown"}
+
+
+def test_reexport_of_a_left_out_file_counts_as_unread_source(tmp_path, js_mode):
+    app = _EXP + _JWT_STRATEGY + _H + "app.get('/a', require('passport').authenticate('jwt', { session: false }), h);\n"
+    files = {"app.js": app, "barrel.js": "export * from './dist/x'\n", "dist/x.js": "export const a = 1\n"}
+    assert _states(tmp_path, files) == {"/a": "unknown"}

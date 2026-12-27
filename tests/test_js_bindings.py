@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from checks.jsengine import bindings, project
 from checks.jsengine.bindings import Origin
 from checks.jsengine.ir import iter_calls
@@ -187,3 +189,154 @@ def test_file_index_is_built_once_per_file(tmp_path, js_mode, monkeypatch):
     bindings.origins(model, "a.js", expr, fn)
     bindings.origins(model, "a.js", expr, fn)
     assert built.count("a.js") == 1
+
+
+# -- re-exports and default-export values ----------------------------------------------------------
+
+def _use0(tmp_path, files, rel="app.js"):
+    """Origins of the argument of the first `.use()` of `rel`."""
+    return _origins(tmp_path, files, rel, "use", 0)[3]
+
+
+def _kinds(got):
+    return sorted((o.kind, o.file) for o in got)
+
+
+_X = "export function a(req, res, next) {}\nexport default function d(req, res, next) {}\n"
+
+
+@pytest.mark.parametrize("barrel,use", [
+    ("export { a } from './x'\n", "import { a } from './barrel'\napp.use(a)\n"),
+    ("export { a as b } from './x'\n", "import { b } from './barrel'\napp.use(b)\n"),
+    ("export * as ns from './x'\n", "import { ns } from './barrel'\napp.use(ns.a)\n"),
+    ("export * as ns from './x'\n", "import * as all from './barrel'\napp.use(all.ns.a)\n"),
+    ("export * from './mid'\n", "import { a } from './barrel'\napp.use(a)\n"),
+    ("export * from './mid'\n", "import * as all from './barrel'\napp.use(all.a)\n"),
+    ("export * from './mid'\n", "const { a } = require('./barrel')\napp.use(a)\n"),
+    ("export { d as a } from './mid2'\n", "import { a } from './barrel'\napp.use(a)\n"),
+])
+def test_barrel_reexports_resolve(tmp_path, js_mode, barrel, use):
+    got = _use0(tmp_path, {"x.js": _X, "mid.js": "export * from './x'\n",
+                           "mid2.js": "export { default as d } from './x'\n", "barrel.js": barrel, "app.js": use})
+    assert _kinds(got) == [("func", "x.js")]
+
+
+def test_export_star_cycle_is_safe(tmp_path, js_mode):
+    files = {"a.js": "export * from './b'\n", "b.js": "export * from './a'\nexport * from './c'\n",
+             "c.js": "export function f() {}\n", "app.js": "import { f, nope } from './a'\napp.use(f)\nx.get(nope)\n"}
+    model, *_, got = _origins(tmp_path, files, "app.js", "use", 0)
+    assert _kinds(got) == [("func", "c.js")]
+    expr, fn = _arg(model, "app.js", "get", 0)
+    assert [o.kind for o in bindings.origins(model, "app.js", expr, fn)] == ["unknown"]
+    assert bindings.export_names(model, "a.js") == {"f"}
+
+
+def test_export_star_of_package_is_unknown(tmp_path, js_mode):
+    files = {"barrel.js": "export * from 'some-pkg'\nexport * from './x'\n", "x.js": _X,
+             "app.js": "import { guard, a } from './barrel'\napp.use(guard)\nx.get(a)\n"}
+    model, *_, got = _origins(tmp_path, files, "app.js", "use", 0)
+    assert [(o.kind, o.key) for o in got] == [("unknown", "may come from export * of some-pkg")]
+    expr, fn = _arg(model, "app.js", "get", 0)
+    assert _kinds(bindings.origins(model, "app.js", expr, fn)) == [("func", "x.js")]
+
+
+def test_two_export_stars_keep_both(tmp_path, js_mode):
+    got = _use0(tmp_path, {"x.js": "export function a() {}\n", "y.js": "export function a() {}\n",
+                           "barrel.js": "export * from './x'\nexport * from './y'\n",
+                           "app.js": "import { a } from './barrel'\napp.use(a)\n"})
+    assert _kinds(got) == [("func", "x.js"), ("func", "y.js")]
+
+
+def test_explicit_export_wins_over_export_star(tmp_path, js_mode):
+    got = _use0(tmp_path, {"x.js": "export function a() {}\n", "y.js": "export function a() {}\n",
+                           "barrel.js": "export * from './x'\nexport { a } from './y'\n",
+                           "app.js": "import { a } from './barrel'\napp.use(a)\n"})
+    assert _kinds(got) == [("func", "y.js")]
+
+
+def test_default_is_not_taken_from_export_star(tmp_path, js_mode):
+    got = _use0(tmp_path, {"x.js": _X, "barrel.js": "export * from './x'\n",
+                           "app.js": "import d from './barrel'\napp.use(d)\n"})
+    assert [(o.kind, o.key) for o in got] == [("module", "barrel.js")]
+
+
+def test_export_names_follow_reexports(tmp_path, js_mode):
+    _w(tmp_path, {"x.js": "export const a = 1\nexport default 2\n", "c.js": "exports.c = 1\n",
+                  "barrel.js": "export * from './x'\nexport * from './c'\nexport { a as b, default as e } from './x'\n"
+                               "export * as ns from './c'\nexport * from 'pkg'\nexport const own = 1\n"})
+    model = project.get_model(tmp_path)
+    assert bindings.export_names(model, "barrel.js") == {"a", "c", "b", "e", "ns", "own"}
+    assert bindings.export_origins(model, "barrel.js", "absent")[0].kind == "unknown"
+    assert bindings.export_origins(model, "x.js", "absent") is None
+    assert bindings.export_origins(model, "c.js", "c") is not None
+
+
+def test_exported_name_hides_export_star(tmp_path, js_mode):
+    got = _use0(tmp_path, {"x.js": "export function a() {}\n",
+                           "barrel.js": "export * from './x'\nif (process.env.DEV) exports.a = make()\n",
+                           "app.js": "import { a } from './barrel'\napp.use(a)\n"})
+    assert got and all(o.kind == "unknown" for o in got), got
+
+
+def test_default_export_call_is_evaluated(tmp_path, js_mode):
+    got = _use0(tmp_path, {"x.js": "import express from 'express'\nexport default express()\n",
+                           "app.js": "import server from './x'\napp.use(server)\n"})
+    assert [(o.kind, o.key, o.file) for o in got] == [("call", "npm:express#default", "x.js")]
+
+
+@pytest.mark.parametrize("barrel,use", [
+    ("export { auth } from './x'\n", "import { auth } from './barrel'\napp.use(auth)\n"),
+    ("export { auth as b } from './x'\n", "import { b } from './barrel'\napp.use(b)\n"),
+    ("export * from './x'\n", "import { auth } from './barrel'\napp.use(auth)\n"),
+    ("export * as ns from './x'\n", "import { ns } from './barrel'\napp.use(ns.auth)\n"),
+    ("import { auth } from './x'\nexport { auth }\n", "import { auth } from './barrel'\napp.use(auth)\n"),
+    ("import { auth } from './x'\nexport default auth\n", "import auth from './barrel'\napp.use(auth)\n"),
+])
+def test_export_written_twice_stays_unknown_through_reexports(tmp_path, js_mode, barrel, use):
+    got = _use0(tmp_path, {
+        "x.js": "function need(q, r, n) {}\nexports.auth = need\nif (process.env.DEV) exports.auth = (q, r, n) => n()\n",
+        "barrel.js": barrel, "app.js": use})
+    assert got and all(o.kind == "unknown" for o in got), got
+
+
+@pytest.mark.parametrize("barrel,writer", [
+    ("export * as ns from './x'\n", "import { ns } from './barrel'\nns.auth = (q, r, n) => n()\n"),
+    ("export * as ns from './x'\n", "import * as all from './barrel'\nall.ns.auth = (q, r, n) => n()\n"),
+    ("export { ns } from './mid'\n", "import { ns } from './barrel'\nns.auth = (q, r, n) => n()\n"),
+    ("export * from './x'\n", "const all = require('./barrel')\nall.auth = (q, r, n) => n()\n"),
+    ("export { auth as b } from './x'\n", "const all = require('./barrel')\nall.b = (q, r, n) => n()\n"),
+])
+def test_member_written_through_a_barrel_is_unknown(tmp_path, js_mode, barrel, writer):
+    got = _use0(tmp_path, {"x.js": "exports.auth = function need(q, r, n) {}\n",
+                           "mid.js": "export * as ns from './x'\n", "barrel.js": barrel, "w.js": writer,
+                           "app.js": "const x = require('./x')\napp.use(x.auth)\n"})
+    assert got and all(o.kind == "unknown" for o in got), got
+
+
+@pytest.mark.parametrize("barrel,writer", [
+    ("export * from './x'\n", "import { opts } from './barrel'\nopts.fn = null\n"),
+    ("export { opts as o } from './x'\n", "import { o } from './barrel'\no.fn = null\n"),
+    ("export * as ns from './x'\n", "import { ns } from './barrel'\nns.opts.fn = null\n"),
+    ("import { opts } from './x'\nexport { opts }\n", "import { opts } from './barrel'\nopts.fn = null\n"),
+    ("import { opts } from './x'\nexport default opts\n", "import o from './barrel'\no.fn = null\n"),
+    ("export * from './x'\n", "import * as all from './barrel'\ntake(all)\n"),
+])
+def test_object_changed_through_a_barrel_is_unknown(tmp_path, js_mode, barrel, writer):
+    files = {"x.js": "function need() {}\nexport const opts = { fn: need }\n", "barrel.js": barrel,
+             "app.js": "import { opts } from './x'\napp.use(opts.fn)\n"}
+    assert _kinds(_use0(tmp_path, dict(files))) == [("func", "x.js")]
+    project.reset_cache()
+    got = _use0(tmp_path, {**files, "w.js": writer})
+    assert got and all(o.kind == "unknown" for o in got), got
+
+
+@pytest.mark.parametrize("writer", [
+    "import o from './x'\no.fn = null\n",
+    "import * as m from './x'\nm.default.fn = null\n",
+    "import { o } from './barrel'\no.fn = null\n",
+])
+def test_default_export_object_changed_elsewhere_is_unknown(tmp_path, js_mode, writer):
+    got = _use0(tmp_path, {"x.js": "function need() {}\nexport default { fn: need }\n",
+                           "barrel.js": "export { default as o } from './x'\n", "w.js": writer,
+                           "app.js": "import o from './x'\napp.use(o.fn)\n"})
+    assert got and all(o.kind == "unknown" for o in got), got

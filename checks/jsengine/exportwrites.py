@@ -169,6 +169,43 @@ def rewritten(model, rel: str, name: str) -> bool:
 
 
 def _rewritten(model, rel: str, name: str) -> bool:
+    """`rel` and every file that hands the export on with `export .. from`."""
+    handed_on, spaces = objuse.aliases(model, rel, {name})
+    if any(_rewritten_here(model, r, n) for r, n in handed_on):
+        return True
+    return any(_written_in_namespace(model, r, ns, name) for r, ns in spaces)
+
+
+def _written_in_namespace(model, rel: str, ns: str, name: str) -> bool:
+    """The module is the export `ns` of `rel`: may an importer of `rel` change its member `name`?"""
+    for irel, imp in objuse.importers(model, rel):
+        if irel not in model.ir:
+            continue
+        for bound in imp.names:
+            local, imported = bound.get("local"), bound.get("imported")
+            if not local:
+                continue
+            if imported == ns:
+                if _changed_by(model, irel, name, local, {(irel, local)}):
+                    return True
+            elif imported in ("*", "default"):  # `local.<ns>` is the module
+                for _, n, anc in objuse.refs(model, irel).get(local, []):
+                    parent = anc[-1] if anc else {}
+                    if parent.get("k") == "expr":
+                        continue
+                    if not (parent.get("k") == "member" and parent.get("obj") is n):
+                        return True  # the object that holds it is handed on
+                    if _key(parent) not in (ns, _EVERY):
+                        continue
+                    above = anc[-2] if len(anc) > 1 else {}
+                    if not (above.get("k") == "member" and above.get("obj") is parent):
+                        return True
+                    if _is_target(anc[:-2], above) and _key(above) in (name, _EVERY):
+                        return True
+    return False
+
+
+def _rewritten_here(model, rel: str, name: str) -> bool:
     whole, names, every = _own_writes(model, rel)
     if every or whole > 1 or names.get(name, 0) > 1:
         return True

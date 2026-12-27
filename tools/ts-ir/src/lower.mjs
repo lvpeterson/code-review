@@ -50,6 +50,16 @@ export function lowerFile(ts, S, entry, rel) {
     return names;
   }
 
+  function reexportNames(n) {
+    if (n.isTypeOnly) return [];
+    const record = (imported, exported) => ({ imported, local: null, exported });
+    const c = n.exportClause;
+    if (!c) return [record("*", "*")];
+    if (ts.isNamespaceExport(c)) return [record("*", c.name.text)];
+    return c.elements.filter((el) => !el.isTypeOnly)
+      .map((el) => record((el.propertyName || el.name).text, el.name.text));
+  }
+
   function collect(n) {
     if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
       const spec = n.moduleSpecifier.text;
@@ -79,7 +89,7 @@ export function lowerFile(ts, S, entry, rel) {
       bindings.set(n, { spec, imported: "default" });
       addImport(n, spec, [{ imported: "default", local: n.name.text }]);
     } else if (ts.isExportDeclaration(n) && n.moduleSpecifier && ts.isStringLiteral(n.moduleSpecifier)) {
-      addImport(n, n.moduleSpecifier.text, []);
+      addImport(n, n.moduleSpecifier.text, reexportNames(n));
     } else if (ts.isCallExpression(n) && n.arguments.length >= 1 && ts.isStringLiteralLike(n.arguments[0])) {
       const isRequire = ts.isIdentifier(n.expression) && n.expression.text === "require";
       const isDynamic = n.expression.kind === K.ImportKeyword;
@@ -259,9 +269,48 @@ export function lowerFile(ts, S, entry, rel) {
         return { k: "await", line: line(n), e: ex(n.expression) };
       case K.OmittedExpression:
         return unk(n);
+      case K.JsxElement: return lowerJsx(n, n.openingElement, n.children);
+      case K.JsxSelfClosingElement: return lowerJsx(n, n, []);
+      case K.JsxFragment: return lowerJsx(n, null, n.children);
       default:
-        return unk(n); // JSX, import.meta, ... : not lowered
+        return unk(n); // import.meta, ... : not lowered
     }
+  }
+
+  // JSX: {"k":"arr","items":[tag, attrs, ...children]}; text and empty containers are skipped
+  function jsxTag(t) {
+    if (ts.isJsxNamespacedName(t)) return `${t.namespace.text}:${t.name.text}`;
+    if (ts.isIdentifier(t) && (/^[a-z]/.test(t.text) || t.text.includes("-"))) return t.text;
+    return ex(t);
+  }
+
+  function jsxValue(a) {
+    const v = a.initializer;
+    if (!v) return { k: "bool", line: line(a), v: true };
+    // an attribute string has no escapes: the text between the quotes
+    if (ts.isStringLiteral(v)) return { k: "str", line: line(v), v: v.getText(sf).slice(1, -1) };
+    if (ts.isJsxExpression(v)) return v.expression ? ex(v.expression) : unk(v);
+    return ex(v);
+  }
+
+  function lowerJsx(n, opening, children) {
+    const at = line(n);
+    const tag = opening ? jsxTag(opening.tagName) : "";
+    const props = (opening ? [...opening.attributes.properties] : []).map((a) => (ts.isJsxSpreadAttribute(a)
+      ? { key: null, computed: null, value: ex(a.expression), spread: true }
+      : {
+        key: ts.isJsxNamespacedName(a.name) ? `${a.name.namespace.text}:${a.name.name.text}` : a.name.text,
+        computed: null, value: jsxValue(a), spread: false,
+      }));
+    const items = [tag, { k: "obj", line: at, props }];
+    for (const c of children) {
+      if (ts.isJsxText(c)) continue;
+      if (!ts.isJsxExpression(c)) items.push(ex(c));
+      else if (c.expression) {
+        items.push(c.dotDotDotToken ? { k: "spread", line: line(c), e: ex(c.expression) } : ex(c.expression));
+      }
+    }
+    return { k: "arr", line: at, items };
   }
 
   function lowerBinary(n) {
@@ -292,9 +341,31 @@ export function lowerFile(ts, S, entry, rel) {
     if (n.kind === K.ClassStaticBlockDeclaration) return "<static>";
     if (n.name && (ts.isIdentifier(n.name) || ts.isStringLiteral(n.name))) return n.name.text;
     if (n.name && n.kind !== K.FunctionExpression && n.kind !== K.ArrowFunction) return n.name.getText(sf);
-    const p = n.parent;
-    if (p && ts.isVariableDeclaration(p) && p.initializer === n && ts.isIdentifier(p.name)) return p.name.text;
-    return null;
+    return assignedName(n);
+  }
+
+  // The name a function is stored under: a variable, an assignment target, a property or a class
+  // field. For display and lookup only.
+  function assignedName(n) {
+    let v = n;
+    let p = v.parent;
+    while (p && (ts.isParenthesizedExpression(p) || ts.isAsExpression(p) || ts.isSatisfiesExpression(p) ||
+      ts.isNonNullExpression(p))) {
+      v = p;
+      p = v.parent;
+    }
+    if (!p) return null;
+    if (ts.isVariableDeclaration(p)) return p.initializer === v && ts.isIdentifier(p.name) ? p.name.text : null;
+    if (ts.isPropertyAssignment(p) || ts.isPropertyDeclaration(p)) return p.initializer === v ? propName(p.name) : null;
+    if (!ts.isBinaryExpression(p) || p.right !== v || p.operatorToken.kind < K.FirstAssignment ||
+      p.operatorToken.kind > K.LastAssignment) return null;
+    const t = p.left;
+    if (ts.isIdentifier(t)) return t.text === "exports" ? null : t.text;
+    if (ts.isPropertyAccessExpression(t)) {
+      const moduleExports = ts.isIdentifier(t.expression) && t.expression.text === "module" && t.name.text === "exports";
+      return moduleExports ? null : t.name.text;
+    }
+    return ts.isElementAccessExpression(t) ? strOrNull(t.argumentExpression) : null;
   }
 
   function lowerFunction(n, className) {
@@ -446,7 +517,12 @@ export function lowerFile(ts, S, entry, rel) {
   const exports = [];
   const isExported = (n) => !!(ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Export);
   const isDefault = (n) => !!(ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Default);
-  const addExport = (name, sym, node) => exports.push({ name, sym, line: line(node) });
+  const addExport = (name, sym, node, value = null) => exports.push({ name, sym, line: line(node), value });
+  const unwrapped = (e) => {
+    while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) ||
+      ts.isNonNullExpression(e)) e = e.expression;
+    return e;
+  };
 
   function cjsTarget(l) {
     if (!ts.isPropertyAccessExpression(l)) return null;
@@ -457,12 +533,23 @@ export function lowerFile(ts, S, entry, rel) {
     return null;
   }
   const valueSym = (e) => {
-    while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+    e = unwrapped(e);
     return ts.isIdentifier(e) ? symOfNode(e) : null;
+  };
+  // the module body is lowered first: exports only refer to it
+  const moduleBody = stmts(sf.statements);
+  // an anonymous `export default function () {}` / `class {}`
+  const anonValue = (n) => {
+    if (n.name || !isDefault(n)) return null;
+    if (ts.isFunctionDeclaration(n)) return n.body ? { k: "func", line: line(n), ref: lowerFunction(n, null) } : null;
+    return ts.isClassDeclaration(n) ? { k: "class", line: line(n), ref: lowerClass(n) } : null;
   };
 
   for (const n of sf.statements) {
-    if (ts.isExportAssignment(n)) addExport("default", valueSym(n.expression), n);
+    if (ts.isExportAssignment(n)) {
+      const plain = ts.isIdentifier(unwrapped(n.expression));
+      addExport("default", valueSym(n.expression), n, plain ? null : ex(n.expression));
+    }
     else if (ts.isExportDeclaration(n)) {
       if (n.exportClause && ts.isNamedExports(n.exportClause)) {
         for (const el of n.exportClause.elements) {
@@ -481,7 +568,7 @@ export function lowerFile(ts, S, entry, rel) {
         })(d.name);
       }
     } else if ((ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n) || ts.isEnumDeclaration(n)) && isExported(n)) {
-      addExport(isDefault(n) ? "default" : n.name ? n.name.text : "default", n.name ? S.declSym(n) : null, n);
+      addExport(isDefault(n) ? "default" : n.name ? n.name.text : "default", n.name ? S.declSym(n) : null, n, anonValue(n));
     } else if (ts.isExpressionStatement(n) && ts.isBinaryExpression(n.expression) && n.expression.operatorToken.kind === K.EqualsToken) {
       const name = cjsTarget(n.expression.left);
       if (name === null) continue;
@@ -499,7 +586,7 @@ export function lowerFile(ts, S, entry, rel) {
   const top = `${rel}#f0`;
   functions.push({
     id: top, name: null, line: 1, end_line: sf.getLineAndCharacterOfPosition(sf.end).line + 1, async: false,
-    params: [], decorators: [], body: stmts(sf.statements), class: null,
+    params: [], decorators: [], body: moduleBody, class: null,
   });
   const num = (f) => Number(f.id.slice(f.id.lastIndexOf("#f") + 2));
   functions.sort((a, b) => num(a) - num(b));

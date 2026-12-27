@@ -485,40 +485,130 @@ def _find_export(rel, name, ctx, depth):
         return _unk(f"export {name} of {rel} is written more than once or open to change", rel, 0)
     ctx.active.add(key)
     try:
-        for ex in f.exports:
-            if ex.name != name or not ex.sym:
-                continue
-            ps = _parse_sym(ex.sym)
-            if ps is None:
-                continue
-            if ps[0] == "npm":
-                return [(Origin("npm", ex.sym, rel, ex.line), None)]
-            r = _eval_decl(ps, ctx, depth + 1)
-            return r if r is not None else _unk(f"declaration {ex.sym} not found", rel, ex.line)
-        direct, whole = [], []
-        top = f.function(f.top)
-        for s in _stmts(top.body if top else []):
-            if s.get("k") != "assign" or s.get("op") != "=":
-                continue
-            t = s["target"]
-            if t.get("k") != "member":
-                continue
-            if _is_module_exports(t):
-                whole += _held(_eval(s["value"], rel, top, ctx, depth + 1), ("export", rel, "default"))
-            elif _is_exports_obj(t["obj"]) and _prop_name(t) == name:
-                direct += _held(_eval(s["value"], rel, top, ctx, depth + 1), ("export", rel, name))
-        if direct:
-            return _dedupe(direct)
-        if whole:
-            if name == "default":
-                return _dedupe(whole)
-            out = []
-            for o, p in whole:
-                out += _member_of(o, p, name, rel, 0, ctx, depth + 1)
-            return _dedupe(out)
-        return None
+        found = _own_export(rel, name, ctx, depth)
+        if found is None and name != "default":
+            found = _star_export(rel, name, ctx, depth)
+        return found
     finally:
         ctx.active.discard(key)
+
+
+def _reexports(f: FileIR, name: str):
+    """(Import, imported) for the `export .. from` entries that export `name`."""
+    return [(imp, n.get("imported")) for imp in f.imports for n in imp.names
+            if n.get("local") is None and n.get("exported") == name]
+
+
+def _rewritten_binding(f: FileIR, ctx) -> bool:
+    """Is any name that `f` imports written more than once, or open to change, where it is defined?"""
+    return any(n.get("local") and n.get("imported") != "*" and imp.resolved in ctx.model.ir
+               and exportwrites.rewritten(ctx.model, imp.resolved, n["imported"])
+               for imp in f.imports for n in imp.names)
+
+
+def _own_export(rel, name, ctx, depth):
+    """Origins of an export `rel` itself names (`export *` not followed); None when it has none."""
+    f = ctx.model.ir[rel]
+    top = f.function(f.top)
+    # a re-export goes through the target's own export, so what is refused there stays refused
+    reexports = _reexports(f, name)
+    if reexports:
+        out = []
+        for imp, imported in reexports:
+            out += _from_import(imp, imported, rel, imp.line, ctx, depth + 1)
+        return _dedupe(out)
+    for ex in f.exports:
+        if ex.name != name or not ex.sym:
+            continue
+        ps = _parse_sym(ex.sym)
+        if ps is None:
+            continue
+        if ps[0] == "npm":
+            return [(Origin("npm", ex.sym, rel, ex.line), None)]
+        # `import { a } from './x'; export { a }`: the sym is the declaration, past x's export
+        if ps[1] != rel and _rewritten_binding(f, ctx):
+            return _unk(f"export {name} of {rel} hands on an import that is written more than once or open "
+                        f"to change", rel, ex.line)
+        r = _eval_decl(ps, ctx, depth + 1)
+        return r if r is not None else _unk(f"declaration {ex.sym} not found", rel, ex.line)
+    for ex in f.exports:
+        if ex.name == name and ex.value is not None:
+            return _dedupe(_held(_eval(ex.value, rel, top, ctx, depth + 1), ("export", rel, name)))
+    found = _commonjs_export(rel, name, ctx, depth)
+    if found is None and any(ex.name == name for ex in f.exports):
+        # named here, so it hides `export *` and is never taken for the module object
+        return _unk(f"export {name} of {rel} cannot be followed", rel, 0)
+    return found
+
+
+def _commonjs_export(rel, name, ctx, depth):
+    f = ctx.model.ir[rel]
+    direct, whole = [], []
+    top = f.function(f.top)
+    for s in _stmts(top.body if top else []):
+        if s.get("k") != "assign" or s.get("op") != "=":
+            continue
+        t = s["target"]
+        if t.get("k") != "member":
+            continue
+        if _is_module_exports(t):
+            whole += _held(_eval(s["value"], rel, top, ctx, depth + 1), ("export", rel, "default"))
+        elif _is_exports_obj(t["obj"]) and _prop_name(t) == name:
+            direct += _held(_eval(s["value"], rel, top, ctx, depth + 1), ("export", rel, name))
+    if direct:
+        return _dedupe(direct)
+    if whole:
+        if name == "default":
+            return _dedupe(whole)
+        out = []
+        for o, p in whole:
+            out += _member_of(o, p, name, rel, 0, ctx, depth + 1)
+        return _dedupe(out)
+    return None
+
+
+def _star_targets(model, rel):
+    """(Import, resolved or None) for every `export * from` of `rel`."""
+    for imp in model.ir[rel].imports:
+        if any(n.get("local") is None and n.get("exported") == "*" for n in imp.names):
+            yield imp, imp.resolved if imp.resolved in model.ir else None
+
+
+def _star_export(rel, name, ctx, depth):
+    """`name` through `export * from`: the union over every file reached, a file that names it
+    itself hiding what it re-exports with `*`. When none does and some target cannot be read,
+    unknown; else None. Cycles are walked once."""
+    out, unread, seen, todo = [], [], {rel}, [rel]
+    while todo:
+        cur = todo.pop(0)
+        for imp, target in _star_targets(ctx.model, cur):
+            if target is None:
+                unread.append((imp.spec, cur, imp.line))
+                continue
+            if target in seen:
+                continue
+            seen.add(target)
+            if exportwrites.rewritten(ctx.model, target, name):
+                out += _unk(f"export {name} of {target} is written more than once or open to change", target, 0)
+                continue
+            key = ("export", target, name)
+            if key in ctx.active:
+                continue
+            ctx.active.add(key)
+            try:
+                found = _own_export(target, name, ctx, depth + 1)
+            finally:
+                ctx.active.discard(key)
+            if found is None:
+                todo.append(target)
+            else:
+                out += found
+    if out:
+        return _dedupe(out)
+    if unread:
+        spec, file, line = unread[0]
+        return _unk(f"may come from export * of {spec}", file, line)
+    return None
 
 
 # -- public API -----------------------------------------------------------------
@@ -536,6 +626,32 @@ def resolve_objects(model, file: str, expr: dict, fn: FunctionIR) -> list[tuple[
     if file not in model.ir:
         return [(Origin("unknown", f"{file} not analysed", file, expr.get("line", 0)), None)]
     return _eval(expr, file, fn, _Ctx(model), 0)
+
+
+def export_origins(model, rel: str, name: str) -> list[Origin] | None:
+    """The origins of `rel`'s export `name`; None when the file has no such export."""
+    if rel not in model.ir:
+        return [Origin("unknown", f"{rel} not analysed", rel, 0)]
+    found = _find_export(rel, name, _Ctx(model), 0)
+    return None if found is None else [o for o, _ in found]
+
+
+def export_names(model, rel: str) -> set[str]:
+    """Every name `rel` exports: its own, the re-exported ones and those of the first-party files it
+    reaches through `export * from` (never their `default`)."""
+    out: set[str] = set()
+    seen, todo = set(), [(rel, False)]
+    while todo:
+        cur, starred = todo.pop()
+        if cur in seen or cur not in model.ir:
+            continue
+        seen.add(cur)
+        names = {ex.name for ex in model.ir[cur].exports}
+        names |= {n["exported"] for imp in model.ir[cur].imports for n in imp.names
+                  if n.get("local") is None and n.get("exported") not in (None, "*")}
+        out |= names - {"default"} if starred else names
+        todo += [(target, True) for _, target in _star_targets(model, cur) if target]
+    return out
 
 
 def resolve_value(model, file: str, expr: dict, fn: FunctionIR):

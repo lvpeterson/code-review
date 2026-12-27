@@ -194,6 +194,8 @@ def _escapes(model, rel) -> bool:
     refs = objuse.refs(model, rel)
     names = set()
     for imp in model.ir[rel].imports:
+        if imp.spec in _PASSPORT_PKGS and any(n.get("exported") for n in imp.names):
+            return True  # `export .. from 'passport'` hands the object on
         for n in imp.names:
             local, imported = n.get("local"), n.get("imported")
             if not local:

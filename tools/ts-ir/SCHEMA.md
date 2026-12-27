@@ -9,7 +9,9 @@ File      {"path": rel, "lang": "js"|"jsx"|"ts"|"tsx", "approx": bool,
            "top": fid}                                  -- fid of the synthetic module-body function
 Import    {"spec": str, "resolved": rel|null, "line": n,
            "names": [{"imported": "default"|"*"|name, "local": name}]}   -- require() is an Import too
-Export    {"name": "default"|name, "sym": Sym|null, "line": n}            -- module.exports = x is "default"
+          re-export entries: {"imported": "*"|name, "local": null, "exported": "*"|name}
+Export    {"name": "default"|name, "sym": Sym|null, "line": n,            -- module.exports = x is "default"
+           "value": Expr|null}
 Function  {"id": fid, "name": str|null, "line": n, "end_line": n, "async": bool,
            "params": [Param], "decorators": [Decorator], "body": [Stmt], "class": str|null}
 Param     {"name": str|null, "pattern": Expr|null, "type": str|null, "decorators": [Decorator]}
@@ -53,3 +55,11 @@ Sym       "<rel>#<name>@<line>"   first-party declaration (a variable, function,
 fid       "<rel>#f<n>"  numbered in source order per file; "<rel>#f0" is the module body
 
 Rules both frontends follow: `require('x')` and dynamic `import('x')` with a literal spec produce an `Import`; a destructured require (`const {Router} = require('express')`) produces names `Router -> Router`. Member access on an npm namespace keeps the namespace sym on the object (`express.Router` is `member(obj=name(sym="npm:express#default"), prop="Router")`). Declaration ids use the line of the declaring identifier.
+
+Re-exports: `export { a as b } from './x'` is `{"imported":"a","local":null,"exported":"b"}`, `export * as ns from` is `{"imported":"*","local":null,"exported":"ns"}` and `export * from` is `{"imported":"*","local":null,"exported":"*"}`. Type-only re-exports have no entry.
+
+`Export.value` is the expression of a default export that is not a plain identifier (`export default withAuth(h)`, an anonymous function or class), else null.
+
+JSX is `{"k":"arr","line","items":[tag, attrs, ...children]}`: `tag` is a str (a lowercase, dashed or namespaced tag; `""` for a fragment) or the component expression; `attrs` is an `obj` (a bare attribute has the value `bool` true, `{...x}` is a spread prop, a quoted value is the text between the quotes); `children` are the expressions of `{..}` containers and the nested elements. Text and empty containers are skipped.
+
+`Function.name` is also taken from where the function is stored, looking through parentheses, `as`, `satisfies` and `!`: an assignment target (`exports.foo = fn`, `a.b = fn`, `x = fn`; never `exports` for `module.exports = fn`), an object property or a class field. It is for display and lookup only.

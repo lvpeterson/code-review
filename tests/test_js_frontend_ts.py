@@ -336,3 +336,140 @@ def test_frontend_source_has_no_literal_separator_characters():
     from checks.jsengine import frontend_ts
     src = Path(frontend_ts.__file__).read_text(encoding="utf-8")
     assert not any(c in src for c in "\u2028\u2029\ufffd")
+
+
+# -- facts both frontends give: assigned function names, JSX, re-exports, default-export values --
+
+def _ir_of(root: Path, files: dict) -> dict:
+    for rel, text in files.items():
+        _w(root, rel, text)
+    return project.get_model(root).ir
+
+
+def _named(fir) -> list:
+    return sorted(f.name for f in fir.functions if f.name)
+
+
+@pytest.mark.parametrize("src,names", [
+    ("exports.isAuth = (q, r, n) => {}\n", ["isAuth"]),
+    ("module.exports.b = function () {}\n", ["b"]),
+    ("const o = { verify: () => {} }\n", ["verify"]),
+    ("class C { run = async () => {} }\n", ["run"]),
+    ("const f = ((a) => a) as Handler\n", ["f"]),
+    ("const g = (((a) => a) satisfies Handler)!\n", ["g"]),
+    ("a.b = (() => {})\nx = function () {}\nq['r'] = () => {}\n", ["b", "r", "x"]),
+    ("const o = { 'a-b': function () {} }\n", ["a-b"]),
+    ("exports.a = function own() {}\n", ["own"]),
+    ("module.exports = () => {}\n", []),
+    ("module.exports = exports.handler = () => {}\n", ["handler"]),
+    ("exports = () => {}\n", []),
+    ("o[key] = () => {}\nconst p = { [key]: () => {} }\nuse(() => {})\nexport default () => {}\n", []),
+])
+def test_assigned_functions_are_named(tmp_path, js_mode, src, names):
+    assert _named(_ir_of(tmp_path, {"a.ts": src})["a.ts"]) == names
+
+
+def _exprs(fir):
+    for fn in fir.functions:
+        yield from ir.iter_exprs(fn.body)
+
+
+def test_jsx_functions_and_calls_are_lowered(tmp_path, js_mode):
+    f = _ir_of(tmp_path, {"a.tsx":
+        "export const P = () => <form action={async () => { 'use server'; await save() }}>\n"
+        "  {items.map(i => <Row key={i.id} {...i} />)}\n"
+        "</form>\n"})["a.tsx"]
+    inline = next(e for e in _exprs(f) if e["k"] == "func" and f.function(e["ref"]).is_async)
+    assert f.function(inline["ref"]).body[0]["e"] == {"k": "str", "line": 1, "v": "use server"}
+    callees = [e["callee"] for e in _exprs(f) if e["k"] == "call"]
+    assert {c.get("id") or c.get("prop") for c in callees} == {"save", "map"}
+    form = next(e for e in _exprs(f) if e["k"] == "arr")
+    tag, attrs, child = form["items"]
+    assert tag == "form" and attrs["props"][0]["key"] == "action" and child["k"] == "call"
+    row = next(e for e in _exprs(f) if e["k"] == "arr" and e is not form)
+    assert row["items"][0]["k"] == "name" and row["items"][0]["id"] == "Row"
+    key, spread = row["items"][1]["props"]
+    assert key["key"] == "key" and not key["spread"]
+    assert spread["spread"] and spread["key"] is None and spread["value"]["id"] == "i"
+
+
+def test_jsx_shapes(tmp_path, js_mode):
+    f = _ir_of(tmp_path, {"a.tsx":
+        "x = <><a.b c d='e&amp;\\n' e={<i/>} xlink:href={g}>text &amp; {/* no */} {} {...rest}"
+        "<this.y/><my-el/><svg:path/></a.b></>\n"})["a.tsx"]
+
+    def strip(v):
+        if isinstance(v, dict):
+            return {k: strip(x) for k, x in v.items() if k not in ("line", "sym", "type", "optional", "computed")}
+        return [strip(x) for x in v] if isinstance(v, list) else v
+
+    name = lambda i: {"k": "name", "id": i}
+    el = lambda tag, props=(), *kids: {"k": "arr", "items": [tag, {"k": "obj", "props": list(props)}, *kids]}
+    prop = lambda key, value: {"key": key, "value": value, "spread": False}
+    assert strip(_top(f)[0]["value"]) == el("", (), el(
+        {"k": "member", "obj": name("a"), "prop": "b"},
+        [prop("c", {"k": "bool", "v": True}), prop("d", {"k": "str", "v": "e&amp;\\n"}),
+         prop("e", el("i")), prop("xlink:href", name("g"))],
+        {"k": "spread", "e": name("rest")},
+        el({"k": "member", "obj": name("this"), "prop": "y"}), el("my-el"), el("svg:path")))
+
+
+def test_long_jsx_expression_keeps_its_last_call(tmp_path, js_mode):
+    rows = "".join(f"<li>{{item{i}}}</li>" for i in range(40))
+    f = _ir_of(tmp_path, {"a.jsx": f"const v = <ul>{rows}<li>{{last()}}</li></ul>\n"})["a.jsx"]
+    assert [e["callee"]["id"] for e in _exprs(f) if e["k"] == "call"] == ["last"]
+
+
+def test_reexport_records(tmp_path, js_mode):
+    f = _ir_of(tmp_path, {
+        "x.ts": "export const a = 1\n",
+        "b.ts": "export { a as b } from './x'\nexport * as ns from './x'\nexport * from './x'\n"
+                "export { a, default as d } from './x'\nexport type { T } from './x'\n"
+                "export { type U, a as c } from './x'\nexport type * from './x'\n"})["b.ts"]
+    r = lambda imported, exported: {"imported": imported, "local": None, "exported": exported}
+    assert [i.names for i in f.imports] == [
+        [r("a", "b")], [r("*", "ns")], [r("*", "*")], [r("a", "a"), r("default", "d")], [], [r("a", "c")], []]
+    assert {i.resolved for i in f.imports} == {"x.ts"}
+
+
+@pytest.mark.parametrize("src,kind", [
+    ("export default withAuth(h)\n", "call"),
+    ("export default () => 1\n", "func"),
+    ("export default function () {}\n", "func"),
+    ("export default class {}\n", "class"),
+    ("export default { a: 1 }\n", "obj"),
+    ("export default app.router\n", "member"),
+    ("export default handler\n", None),
+    ("export default (handler as Handler) satisfies Handler\n", None),
+    ("export default function handler() {}\n", None),
+    ("export default class H {}\n", None),
+    ("module.exports = withAuth(h)\n", None),
+    ("export = withAuth(h)\n", "call"),
+    ("export = handler\n", None),
+])
+def test_default_export_value(tmp_path, js_mode, src, kind):
+    f = _ir_of(tmp_path, {"a.ts": "const handler = 1, h = 2\n" + src})["a.ts"]
+    value = next(x for x in f.exports if x.name == "default").value
+    assert (value and value["k"]) == kind
+    if kind == "func":
+        assert f.function(value["ref"]) is not None
+
+
+def test_rest_parameters_are_the_same(tmp_path, js_mode):
+    f = _ir_of(tmp_path, {"a.ts": "const a = (...args) => {}\nconst b = (q, ...[x, y]) => {}\n"
+                                  "function c(...rest: any[]) {}\n"})["a.ts"]
+    got = {fn.name: [(p.name, p.pattern and p.pattern["k"]) for p in fn.params] for fn in f.functions if fn.name}
+    assert got == {"a": [("args", None)], "b": [("q", None), (None, "arr")], "c": [("rest", None)]}
+
+
+def test_safety_net_adds_nothing_for_jsx(tmp_path):
+    _w(tmp_path, "a.tsx", "export default wrap(() => (\n  <Layout title={t('x')} {...props()}>\n"
+                          "    <>{items.map(i => <Row key={id(i)} on={() => pick(i)} />)}</>\n"
+                          "    <this.panel.Body data={new Store()}>{...all()}</this.panel.Body>\n  </Layout>\n))\n")
+    model = project.discover(tmp_path)
+    f = frontend_ts._Session(model).file("a.tsx")
+    with_net = frontend_ts._lower_one(f)
+    without = frontend_ts._lower_one(f, safety_net=False)
+    to_json = lambda x: json.dumps([vars(fn) for fn in x.functions], default=str, sort_keys=True)
+    assert to_json(with_net) == to_json(without)
+    assert len([e for e in _exprs(without) if e["k"] in ("call", "new")]) == 8

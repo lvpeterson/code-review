@@ -78,6 +78,49 @@ def importers(model, rel: str) -> list:
     return idx.get(rel, [])
 
 
+def aliases(model, rel: str, names) -> tuple[set, set]:
+    """Where re-export entries (`export .. from`) hand on the exports `names` of `rel`:
+    ({(file, export name)} including the given ones, {(file, export name)} under which a whole module
+    that holds one of them is reached, from `export * as ns`)."""
+    plain_names = {(rel, n) for n in names}
+    spaces: set = set()
+    todo = [(rel, n, False) for n in names]
+    while todo:
+        cur, name, space = todo.pop()
+        for irel, imp in importers(model, cur):
+            for nm in imp.names:
+                imported, exported = nm.get("imported"), nm.get("exported")
+                if nm.get("local") is not None or not exported:
+                    continue
+                if exported == "*":
+                    new, inside = (None if name == "default" else name), space
+                elif imported == name:
+                    new, inside = exported, space
+                elif imported == "*":
+                    new, inside = exported, True
+                else:
+                    continue
+                if new is None:
+                    continue
+                into = spaces if inside else plain_names
+                if (irel, new) not in into:
+                    into.add((irel, new))
+                    todo.append((irel, new, inside))
+    return plain_names, spaces
+
+
+def _sym_exports(model, sym: str) -> list:
+    """[(file, name)] for every export record that carries `sym` (`import {a} ..; export {a}` too)."""
+    idx = model.cache.get("jsobj_sym_exports")
+    if idx is None:
+        idx = model.cache["jsobj_sym_exports"] = {}
+        for r, f in model.ir.items():
+            for ex in f.exports:
+                if ex.sym:
+                    idx.setdefault(ex.sym, []).append((r, ex.name))
+    return idx.get(sym, [])
+
+
 def _is_export_target(e) -> bool:
     """`module.exports`, `exports.x`, `module.exports.x`."""
     base, props = chain(e)
@@ -178,9 +221,28 @@ def _changed(model, holder) -> bool:
             if n.get("sym") == sym and not plain(model, rel, g, n, anc):
                 return True
         exposed = _var_exports(model, rel, name, sym)
+        handed_on = [(r, n) for r, n in _sym_exports(model, sym) if r != rel]
     else:
         _, rel, exp = holder
-        exposed = {exp}
+        exposed, handed_on = {exp}, []
+    by_file: dict = {rel: set(exposed)}
+    spaces: set = set()
+    for start, names in [(rel, exposed)] + [(r, {n}) for r, n in handed_on]:
+        got, inside = aliases(model, start, names)
+        spaces |= inside
+        for r, n in got:
+            by_file.setdefault(r, set()).add(n)
+    # a namespace re-export puts the object one level down: any importer that takes it is a doubt
+    for brel, ns in spaces:
+        for irel, imp in importers(model, brel):
+            if not is_test_file(irel) and any(nm.get("local") and nm.get("imported") in (ns, "*", "default")
+                                              for nm in imp.names):
+                return True
+    return any(_changed_through(model, r, names) for r, names in by_file.items())
+
+
+def _changed_through(model, rel: str, exposed: set) -> bool:
+    """May a file that imports `rel` change the object it exports under one of `exposed`?"""
     for irel, imp in importers(model, rel):
         if is_test_file(irel) or irel not in model.ir:
             continue
@@ -194,7 +256,8 @@ def _changed(model, holder) -> bool:
                         return True
                 elif imported in ("default", "*"):  # the module: `local.<export>` is the object
                     parent = anc[-1] if anc else None
-                    named = exposed - {"default"}
+                    # a namespace import reaches the default export as `.default`
+                    named = exposed if imported == "*" else exposed - {"default"}
                     if not named:
                         continue
                     if isinstance(parent, dict) and parent.get("k") == "member" and parent.get("obj") is n:
