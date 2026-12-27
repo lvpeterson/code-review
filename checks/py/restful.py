@@ -138,7 +138,7 @@ def is_data(project: PyProject, fn: Symbol, expr) -> bool:
 def may_be_response(project: PyProject, fn: Symbol, expr, seen: Optional[set] = None, depth: int = 0) -> bool:
     """The returned expression may be a response object, which is sent as it is."""
     if depth > _MAX_DEPTH:
-        return True
+        return False  # not followed further: no proof of a response, and `is_data` has to prove data
     seen = set() if seen is None else seen
     expr = _awaited(expr)
     if isinstance(expr, ast.Tuple) and expr.elts:

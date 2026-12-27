@@ -554,3 +554,16 @@ def test_a_name_bound_many_times_is_read_once(tmp_path, monkeypatch, body):
     got, spent = _time_in_unread_user_test(tmp_path, monkeypatch, body + "return item")
     _one(got, None)
     assert spent < 3, spent
+
+
+def test_a_call_chain_too_deep_to_follow_is_for_review(tmp_path):
+    """Giving up on what a returned value is shows nothing: not that it is a response, nor that it is data."""
+    steps = "".join(f"def s{i}(x):\n    return s{i + 1}(x)\n" for i in range(9)) + "def s9(x):\n    return x\n"
+    found = [f for f in run(tmp_path, {
+        "requirements.txt": "flask==3.1.0\nflask-restful==0.3.10\n",
+        "app.py": ("from flask import Flask, request\nfrom flask_restful import Api, Resource\n"
+                   "app = Flask(__name__)\napi = Api(app)\n" + steps +
+                   "class A(Resource):\n    def post(self):\n        v = s0(request.get_json()['name'])\n"
+                   "        return '<p>' + v if v else s0(v)\n"
+                   "api.add_resource(A, '/a')\n")}, "flask") if f.check_id == "PY-XSS-003"]
+    assert found and {f.confidence for f in found} == {"REVIEW"}
