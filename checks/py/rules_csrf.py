@@ -16,6 +16,7 @@ from checks.py import env as pyenv
 from checks.py import templates
 from checks.py.callgraph import callees, class_bases, enclosing_class, resolve_call
 from checks.py.entry import handler_functions, handler_symbol
+from checks.py.registrars import scan as scan_registrars
 from checks.py.project import PyProject, Symbol
 from checks.py.rulebase import any_api, app_modules, call_sites, py_finding
 from checks.py.parse import quiet_parse
@@ -918,6 +919,7 @@ class _Exemptions:
         self.unread: list = []  # (module, line, owner key or None) of exempt() calls with an unread target
         self.inline: dict = {}  # (file, line) of `add_url_rule(view_func=csrf.exempt(f))`
         wrapped: dict = {}  # exempt() call inside add_url_rule -> (file, line) of the outer call
+        followed = self._registrars(project)
         for site in call_sites(project):
             call = site.call
             if isinstance(call.func, ast.Attribute) and call.func.attr in ("add_url_rule", "add_resource"):
@@ -931,9 +933,33 @@ class _Exemptions:
             if not (isinstance(call.func, ast.Attribute) and call.func.attr == "exempt" and call.args):
                 continue
             got = _csrf_object(project, site.module, call.func.value)
-            if got is False:
+            if got is False or id(call) in followed:
                 continue
             self._target(site.module, call, got is True, wrapped.get(id(call)))
+
+    def _registrars(self, project: PyProject) -> set:
+        """Exemptions a registrar applies, at the line of each call of it. Returns the ids of the
+        calls inside followed registrars that are accounted for here."""
+        scan = scan_registrars(project)
+        for module, registrations in scan.registrations.items():
+            rel = project.module(module).pf.rel.replace("\\", "/")
+            for r in registrations:
+                found = []
+                for n in ast.walk(r.call):
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "exempt":
+                        got = _csrf_object(project, module, n.func.value)
+                        if got is not False:
+                            found.append(got is True)
+                for where, name, always in r.wraps:
+                    head, _, last = (name or "").rpartition(".")
+                    if last == "exempt" and head:
+                        got = _csrf_object(project, where, ast.parse(head, mode="eval").body)
+                        if got is not False:
+                            found.append(got is True and always)
+                if found:
+                    at = (rel, r.site.lineno)
+                    self.inline[at] = self.inline.get(at, False) or any(found)
+        return scan.exempts
 
     def _target(self, module: str, call: ast.Call, certain: bool, outer: Optional[tuple]) -> None:
         project = self.project

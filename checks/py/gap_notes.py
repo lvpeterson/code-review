@@ -7,6 +7,7 @@ import re
 
 from checks.py import aws_clients, dynamo_schema
 from checks.py.project import PyProject, Symbol
+from checks.py.registrars import scan
 
 _DYNAMO = frozenset({"dynamodb", "resource:dynamodb"})
 _BULK = frozenset({"batch_get_item", "batch_write_item", "transact_get_items", "transact_write_items"})
@@ -121,5 +122,18 @@ def _lambda_note(project: PyProject, running) -> list:
             "event data that a class keeps between its methods can go unreported."]
 
 
+def _route_note(project: PyProject, running) -> list:
+    if not {"flask", "fastapi"} & set(running):
+        return []
+    unread = sorted(scan(project).unread)
+    if not unread:
+        return []
+    one = len(unread) == 1
+    shown = ", ".join(f"{file}:{line}" for file, line, _col in unread[:5])
+    return [f"{len(unread)} route registration {'call' if one else 'calls'} could not be read (a view that is not a "
+            f"project function or class, a loop or computed name, or a wrapper that is not followed), so "
+            f"{'its routes were' if one else 'their routes were'} not checked: {shown}{', ...' if len(unread) > 5 else ''}."]
+
+
 def gap_notes(project: PyProject, running) -> list:
-    return _dynamo_note(project, running) + _lambda_note(project, running)
+    return _dynamo_note(project, running) + _lambda_note(project, running) + _route_note(project, running)

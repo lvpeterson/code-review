@@ -78,6 +78,21 @@ ever treating it as a route.
 - **Routes**: `@app.route(path, methods=[...])` (default `["GET"]`) and the
   2.x shortcuts `@app.get`/`@app.post`/`@app.put`/`@app.patch`/`@app.delete`
   (fixed method, ignores any `methods=`). Blueprint routes work the same way.
+- **Registrars (followed)**: a project function or method whose own body hands
+  one of its parameters to `add_url_rule` / `add_resource` (or to another
+  registrar, at most 3 deep) as the view or resource. Each call of it is a route,
+  with the url, methods and endpoint given at that call. A method is matched by
+  the receiver's class (or a subclass), or by name when the receiver cannot be
+  told and every registrar of that name reads the same. A decorator the registrar
+  puts around the view protects only when it is proven to and always runs;
+  otherwise the route is REVIEW. When the registrar rewrites the url, the literal
+  given at the call is shown and no path exemption clears or exposes the route.
+- **Registrations only counted**: one scan note gives the number and up to 5
+  places for registrations whose routes are not checked: a view that is not a
+  project function or class (a loop, a computed name, a local variable), a
+  registrar handed on as a value, a mapping that cannot be read, `.route()` used
+  other than as a decorator, and FastAPI `add_api_route` / Starlette `add_route`
+  inside a wrapper or with an endpoint that cannot be resolved.
 - **Blueprint prefix**: `Blueprint(..., url_prefix=...)` and/or
   `app.register_blueprint(bp, url_prefix=...)` -- the `register_blueprint`
   kwarg wins if both are present, matching real Flask precedence.

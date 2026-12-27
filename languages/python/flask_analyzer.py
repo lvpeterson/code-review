@@ -23,6 +23,7 @@ from checks.py.owner import append_project_level
 from checks.py.rules import framework_findings
 from checks.py.rules_taint import route_findings
 from checks.py.project import Symbol, get_project
+from checks.py.registrars import DIRECT, scan as scan_registrars, view_target as _view_target
 from checks.py.surface import HTTP_METHODS, return_kind
 from core.registry import register
 from languages.python._app_index import AppIndex
@@ -214,25 +215,6 @@ def _prefixes(reg: _Registry, key, seen: tuple = ()) -> Optional[list[str]]:
     return unique[:_MAX_PREFIXES]
 
 
-def _view_target(project, module: str, expr: Optional[ast.AST], depth: int = 0):
-    """(handler Symbol or None, display name) for a view_func / resource argument."""
-    if expr is None or depth > 3:
-        return None, "?"
-    if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
-            and expr.func.attr == "as_view"):
-        return _view_target(project, module, expr.func.value, depth + 1)
-    name = dotted_name(expr)
-    if not name:
-        return None, "<lambda>" if isinstance(expr, ast.Lambda) else "?"
-    sym = project.resolve(module, name)
-    if sym is not None and sym.kind == "assign":
-        value = getattr(sym.node, "value", None)
-        if isinstance(value, ast.Call):
-            return _view_target(project, sym.module, value, depth + 1)
-        return None, name.rsplit(".", 1)[-1]
-    return sym, (sym.qualname.rsplit(".", 1)[-1] if sym else name.rsplit(".", 1)[-1])
-
-
 def _is_restful_resource(project, cls) -> bool:
     for c in [cls, *class_bases(project, cls)]:
         for b in getattr(c.node, "bases", []):
@@ -277,7 +259,7 @@ class _RouteInfo:
     endpoints: list = field(default_factory=list)
     endpoint_certain: bool = False
     chains: list = field(default_factory=list)
-
+    path_guess: bool = False  # a wrapper rewrote the url: a path exemption decides nothing
 
 
 @dataclass
@@ -440,6 +422,25 @@ def _make_info(project, reg, module, owner_key, guard_names, all_names, sym, met
     found += _obj_guards(project, reg, chains, methods)
     eps, certain = _endpoints(reg, owner_key, chains, base)
     return _RouteInfo(found, public, eps, certain, chains)
+
+
+def _wrapper_guards(project, info: _RouteInfo, wraps: list) -> None:
+    """What a registrar puts around the view. It protects only when the decorator is proven to and
+    always runs; otherwise it may protect."""
+    for module, name, always in wraps:
+        if name is None:
+            info.guards.append(pyauth.Guard("<wrapper>", "unknown"))
+            continue
+        if name.rpartition(".")[2] == "exempt":
+            continue  # a CSRF exemption, read by the CSRF rules
+        found, public = _classify(project, module, [name])
+        # A decorator that cannot be read may protect.
+        found = [pyauth.Guard(g.name, "unknown") if g.verdict == "not_guard" and g.symbol is None else g
+                 for g in found]
+        if not always:
+            found = [pyauth.Guard(g.name, "unknown", g.symbol) if g.verdict != "not_guard" else g for g in found]
+        info.guards += found
+        info.public = info.public or (public and always)
 
 
 def _as_view_name(project, module: str, expr, depth: int = 0):
@@ -637,8 +638,11 @@ def _hook_effect(reg, hook: _Hook, route: Route, info: Optional[_RouteInfo]) -> 
             results.append("yes")
         elif not (info and info.endpoint_certain):
             results.append("maybe")
-    results += [guards.path_match(route.path, p) for p in ex.paths]
-    results += [guards.prefix_match(route.path, p) for p in ex.path_prefixes]
+    if info is not None and info.path_guess:
+        results += ["maybe"] if ex.paths or ex.path_prefixes else []
+    else:
+        results += [guards.path_match(route.path, p) for p in ex.paths]
+        results += [guards.prefix_match(route.path, p) for p in ex.path_prefixes]
     if "yes" in results:
         return "no"
     if ex.unresolved or "maybe" in results or scope == "maybe" or not hook.confident:
@@ -696,6 +700,8 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
         ctx.update(project=project, reg=reg, route_mods={})
     app_index = AppIndex(project)
     routes: list[Route] = []
+    wrapped = scan_registrars(project)
+    listed_routes: set = set()  # (path, methods, handler, owner, what wraps it) of every route listed
 
     for mod in project.iter_modules(include_tests=True):
         tree = mod.pf.tree
@@ -711,6 +717,64 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
 
         def add(route: Route) -> None:
             found.append((route.line, len(found), route))
+
+        def register_call(node, attr, owner_module, owner_dotted, line, via=None) -> None:
+            """A direct `add_url_rule` / `add_resource` call, or the one a registrar call stands for."""
+            owner_key = _key(project, owner_module, owner_dotted)
+            prefixes = _prefixes(reg, owner_key) or [""]
+            given = None
+            if attr == "add_url_rule":
+                rule = _literal_of(_arg_or_kw(node, 0, "rule"))
+                subs = [rule if isinstance(rule, str) else "?"]
+                sym, name = _view_target(project, mod.name, _arg_or_kw(node, 2, "view_func"))
+                given = _literal_of(_arg_or_kw(node, 99, "methods"))
+            else:
+                subs = [v for v in (literal(a) for a in node.args[1:]) if isinstance(v, str)] or ["?"]
+                sym, name = _view_target(project, mod.name, node.args[0] if node.args else None)
+            guard_module, guard_names = mod.name, []
+            if sym is not None and sym.kind == "class":
+                methods = _class_methods(project, sym)
+            else:
+                listed = [m.upper() for m in given if isinstance(m, str)] if isinstance(given, (list, tuple)) else []
+                methods = listed or ["GET"]
+                if via is not None and _kw_node(node, "methods") is not None and not listed \
+                        and not isinstance(given, (list, tuple)) \
+                        and not (isinstance(_kw_node(node, "methods"), ast.Constant)):
+                    methods = ["GET", "POST"]  # the wrapper's methods cannot be read
+                if sym is not None and hasattr(sym.node, "decorator_list"):
+                    guard_module = sym.module
+                    guard_names = [d.dotted for d in parse_decorators(sym.node)
+                                   if not (d.name in _ROUTE_DECORATOR_METHODS and "." in d.dotted)]
+            if ctx is not None:
+                ctx["route_mods"].setdefault(owner_key, set()).add(mod.name)
+                if owner_module != mod.name:
+                    ctx["route_mods"][owner_key].add(owner_module)
+            if attr == "add_url_rule":
+                explicit = _explicit_endpoint(_arg_or_kw(node, 1, "endpoint"))
+                if explicit is None:
+                    explicit = _as_view_name(project, mod.name, _arg_or_kw(node, 2, "view_func"))
+                base = explicit or name
+            else:
+                explicit = _explicit_endpoint(_kw_node(node, "endpoint"))
+                base = explicit or name.lower()
+            info = _make_info(project, reg, guard_module, owner_key, guard_names, guard_names,
+                              sym, methods, base)
+            if via is not None:
+                info.path_guess = via.path_guess
+                _wrapper_guards(project, info, via.wraps)
+            shown = owner_dotted or "?"
+            for sub in subs:
+                for prefix in prefixes:
+                    path = _join(prefix, sub) if sub != "?" else sub
+                    same = (path, tuple(methods), sym, owner_key,
+                            tuple(sorted(str(w) for w in via.wraps)) if via is not None else ())
+                    if via is not None and not via.path_guess and sym is not None and same in listed_routes:
+                        continue  # registered twice: listed once
+                    listed_routes.add(same)
+                    add(_route_for(
+                        project, reg, mod, path=path, methods=list(methods), sym=sym, name=name,
+                        line=line, owner_key=owner_key, info=info, infos=infos,
+                        snippet=f"{shown}.{attr}({sub!r}, {name})"))
 
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -769,48 +833,15 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 attr = node.func.attr
                 owner_dotted = dotted_name(node.func.value)
-                if attr not in ("add_url_rule", "add_resource") or not owner_dotted or skip(owner_dotted):
+                if attr not in DIRECT or not owner_dotted or skip(owner_dotted) or id(node) in wrapped.forwarders:
                     continue
-                owner_key = _key(project, mod.name, owner_dotted)
-                prefixes = _prefixes(reg, owner_key) or [""]
-                given = None
-                if attr == "add_url_rule":
-                    rule = _literal_of(_arg_or_kw(node, 0, "rule"))
-                    subs = [rule if isinstance(rule, str) else "?"]
-                    sym, name = _view_target(project, mod.name, _arg_or_kw(node, 2, "view_func"))
-                    given = _literal_of(_arg_or_kw(node, 99, "methods"))
-                else:
-                    subs = [v for v in (literal(a) for a in node.args[1:]) if isinstance(v, str)] or ["?"]
-                    sym, name = _view_target(project, mod.name, node.args[0] if node.args else None)
-                guard_module, guard_names = mod.name, []
-                if sym is not None and sym.kind == "class":
-                    methods = _class_methods(project, sym)
-                else:
-                    listed = [m.upper() for m in given if isinstance(m, str)] if isinstance(given, (list, tuple)) else []
-                    methods = listed or ["GET"]
-                    if sym is not None and hasattr(sym.node, "decorator_list"):
-                        guard_module = sym.module
-                        guard_names = [d.dotted for d in parse_decorators(sym.node)
-                                       if not (d.name in _ROUTE_DECORATOR_METHODS and "." in d.dotted)]
-                if ctx is not None:
-                    ctx["route_mods"].setdefault(owner_key, set()).add(mod.name)
-                if attr == "add_url_rule":
-                    explicit = _explicit_endpoint(_arg_or_kw(node, 1, "endpoint"))
-                    if explicit is None:
-                        explicit = _as_view_name(project, mod.name, _arg_or_kw(node, 2, "view_func"))
-                    base = explicit or name
-                else:
-                    explicit = _explicit_endpoint(_kw_node(node, "endpoint"))
-                    base = explicit or name.lower()
-                info = _make_info(project, reg, guard_module, owner_key, guard_names, guard_names,
-                                  sym, methods, base)
-                for sub in subs:
-                    for prefix in prefixes:
-                        path = _join(prefix, sub) if sub != "?" else sub
-                        add(_route_for(
-                            project, reg, mod, path=path, methods=list(methods), sym=sym, name=name,
-                            line=node.lineno, owner_key=owner_key, info=info, infos=infos,
-                            snippet=f"{owner_dotted}.{attr}({sub!r}, {name})"))
+                register_call(node, attr, mod.name, owner_dotted, node.lineno)
+
+        for reg_call in wrapped.registrations.get(mod.name, ()):
+            if reg_call.owner and app_index.foreign(reg_call.owner_module, reg_call.owner, "flask"):
+                continue
+            register_call(reg_call.call, reg_call.attr, reg_call.owner_module, reg_call.owner,
+                          reg_call.site.lineno, reg_call)
 
         routes.extend(r for _, _, r in sorted(found, key=lambda t: (t[0], t[1])))
     return routes
