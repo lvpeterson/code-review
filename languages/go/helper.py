@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Mapping
 
 from checks.dnl.helper import PreflightError
+from core.fsutil import walk
 from languages.go.gomod import network_paths
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -235,7 +236,7 @@ def _go_mod_required(text: str) -> tuple[tuple[int, int, int], str] | None:
 
 def modules_needing_newer_go(target: Path, installed: tuple[int, int, int]) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
-    for dirpath, dirnames, filenames in os.walk(target):
+    for dirpath, dirnames, filenames in walk(target):
         dirnames[:] = sorted(d for d in dirnames if d.lower() not in _SKIP_DIRS)
         if "go.mod" not in filenames:
             continue
