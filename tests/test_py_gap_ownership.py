@@ -173,10 +173,10 @@ def test_bypass_that_is_not_a_privilege_is_review(tmp_path, fw, bypass):
 @pytest.mark.parametrize("bypass", [
     "not cu.is_admin", "not cu.is_superuser", "not cu.is_staff", "cu.role != 'admin'",
     "cu.role not in ('admin', 'support')", "'admin' not in cu.roles", "cu.role != ADMIN_ROLE",
-    "cu.role != Role.ADMIN", "not cu.has_role('admin')", "not cu.has_perm('docs.view_all')", "not cu.is_owner",
+    "cu.role != Role.ADMIN", "not cu.has_role('admin')", "not cu.has_perm('docs.view_all')", "not cu.is_support",
     "not (cu.is_admin or cu.is_staff)", "not (cu.is_active and cu.is_admin)", "cu.is_admin is False",
 ], ids=["admin", "superuser", "staff", "role", "role_list", "in_roles", "constant", "enum", "has_role", "has_perm",
-        "owner_flag", "either", "active_admin", "is_false"])
+        "support_flag", "either", "active_admin", "is_false"])
 @pytest.mark.parametrize("fw", _FRAMEWORKS)
 def test_privilege_beside_an_owner_check_is_clean(tmp_path, fw, bypass):
     assert _guard(tmp_path, fw, f"{_OWNER} and {bypass}") == []
@@ -221,3 +221,240 @@ def test_denying_the_owner_stays_certain(tmp_path, fw):
 def test_long_chains_of_names_end(tmp_path, step):
     before = "v0 = cu.id\n" + "".join(f"v{n} = {step.format(p=n - 1)}\n" for n in range(1, 120))
     assert _guard(tmp_path, "flask", "o.owner_id != v119", before=before) in ([], ["REVIEW"])
+
+
+# -- a call identifies only by what is read or proven -----------------------------------
+
+
+def _with(tmp_path, fw, body, pre="", models=None):
+    files = _app(fw, body)
+    name = "views.py" if fw == "django" else "app.py"
+    files[name] = pre + files[name]
+    if models is not None:
+        files["models.py"] = models
+    return [f.confidence for f in run(tmp_path, files, fw) if f.check_id == "PY-AUTHZ-001"]
+
+
+def _denies(fw, test, before=""):
+    return f"{before}{_LOAD[fw]}\nif {test}:\n    DENY\n{_RETURN[fw]}"
+
+
+_IMPORTS = ("import json\nimport unicodedata\nfrom slugify import slugify\n"
+            "from svc import get_department, norm, ctx, get_level\nRANK = {'a': 1}\n")
+
+
+@pytest.mark.parametrize("test,before", [
+    ("o.department != get_department(cu)", ""), ("o.dept != slugify(cu.department)", ""),
+    ("o.role != norm(cu.role)", ""), ("o.role != r", "r = norm(cu.role)\n"), ("o.rank != RANK.get(cu.role)", ""),
+    ("o.r not in sorted(cu.roles)", ""), ("o.d != json.dumps(cu.department)", ""),
+    ("o.d != '{}'.format(cu.department)", ""), ("o.d != '%s' % cu.department", ""),
+    ("o.shard != cu.id % 4", ""), ("o.level != get_level(cu)", ""), ("o.x != v.id", "v = Box(id=cu.role)\n"),
+    ("o.x != v['id']", "v = {'id': cu.role}\n"), ("o.x != v['r']", "v = {'r': cu.role}\n"),
+    ("o.level_id != c.id", "c = Level.query.filter_by(role=cu.role).first()\n"),
+    ("o.city_id != c.id", "c = City.query.get(cu.city)\n"),
+], ids=["unread_on_user", "slugify", "norm", "norm_local", "table_get", "sorted", "dumps", "format", "percent",
+        "modulo", "get_level", "constructed", "dict_id", "dict_role", "lookup_by_role", "lookup_by_city"])
+@pytest.mark.parametrize("fw", _FRAMEWORKS)
+def test_a_call_that_is_not_read_does_not_identify(tmp_path, fw, test, before):
+    assert _with(tmp_path, fw, _denies(fw, test, before), _IMPORTS) == ["REVIEW"]
+
+
+@pytest.mark.parametrize("fw", _FRAMEWORKS)
+def test_a_cast_of_identity_is_clean(tmp_path, fw):
+    test = "o.a != str(cu.id) or o.b != uuid.UUID(cu.id) or o.c != ObjectId(cu.id) or o.d != 'u-{}'.format(cu.id)"
+    assert _with(tmp_path, fw, _denies(fw, test), "import uuid\nfrom bson import ObjectId\n") == []
+
+
+@pytest.mark.parametrize("fw", _FRAMEWORKS)
+def test_a_read_helper_that_returns_identity_is_clean(tmp_path, fw):
+    pre = "def uid_of(u):\n    return str(u.id)\n"
+    assert _with(tmp_path, fw, _denies(fw, "o.owner_id != uid_of(cu)"), pre) == []
+
+
+# -- only a user word or a tenant word makes `<word>_id` an identity --------------------
+
+
+@pytest.mark.parametrize("field", [
+    "manager_id", "parent_id", "invited_by_id", "city_id", "country_id", "theme_id", "job_title_id", "grade_id",
+    "privilege_id", "department_id", "subscription_id", "access_group_id", "client_id", "event_id",
+    "follower_ids", "friend_ids", "last_viewed_user_id", "last_viewed_user", "assigned_user",
+])
+@pytest.mark.parametrize("fw", _FRAMEWORKS)
+def test_an_id_of_something_else_is_review(tmp_path, fw, field):
+    assert _guard(tmp_path, fw, f"o.owner_id != cu.{field}") == ["REVIEW"]
+
+
+@pytest.mark.parametrize("field", [
+    "user_id", "owner_id", "account_id", "customer_id", "member_id", "author_id", "creator_id", "employee_id",
+    "person_id", "profile_id", "org_id", "organisation_id", "tenant_id", "company_id", "workspace_id", "team_id",
+    "school_id", "business_id", "user_uuid", "public_id", "current_user_id",
+])
+@pytest.mark.parametrize("fw", _FRAMEWORKS)
+def test_an_id_of_the_user_or_tenant_is_clean(tmp_path, fw, field):
+    assert _guard(tmp_path, fw, f"o.owner_id != cu.{field}") == []
+
+
+# -- every step of a query that starts at the user --------------------------------------
+
+
+@pytest.mark.parametrize("chain", [
+    "cu.manager.documents", "cu.department.documents", "cu.manager.team.documents", "cu.country.documents",
+    "cu.group_set.documents", "cu.assigned_role.documents",
+])
+def test_a_relation_of_someone_else_is_review(tmp_path, chain):
+    assert _got(tmp_path, "django", f"o = {chain}.get(pk=i)\n{_RETURN['django']}") == ["REVIEW"]
+
+
+@pytest.mark.parametrize("chain", ["cu.documents", "cu.organization.documents", "cu.profile.documents",
+                                   "cu.team.documents"])
+def test_a_relation_of_the_user_or_tenant_is_clean(tmp_path, chain):
+    assert _got(tmp_path, "django", f"o = {chain}.get(pk=i)\n{_RETURN['django']}") == []
+
+
+# -- the whole name and the whole literal show a privilege ------------------------------
+
+
+@pytest.mark.parametrize("bypass", [
+    "not cu.requested_admin", "not cu.is_admin_pending", "not cu.was_admin", "not cu.created_by_admin",
+    "not cu.admin_notifications", "not cu.staff_discount", "not cu.is_support_subscriber",
+    "not cu.is_account_owner", "cu.role != 'property_manager'", "cu.role != 'store-owner'",
+    "cu.type != 'premium_support'", "not cu.has_permission('user')", "not cu.has_permission(USER_ROLE)",
+    "not cu.has_perm('docs.view_own_doc')", "not cu.has_permission('owner')", "cu.role != 'owner'",
+    "not cu.is_owner", "not cu.has_role('owner')", "cu.role not in ('owner', 'manager')",
+    "not cu.is_org_admin", "not cu.is_manager", "not cu.is_supervisor", "cu.role != 'org_admin'",
+])
+@pytest.mark.parametrize("fw", _FRAMEWORKS)
+def test_a_word_inside_a_longer_name_is_not_a_privilege(tmp_path, fw, bypass):
+    assert _guard(tmp_path, fw, f"{_OWNER} and {bypass}") == ["REVIEW"]
+
+
+@pytest.mark.parametrize("bypass", [
+    "not cu.is_super_admin", "not cu.isAdmin", "not cu.is_admin_user", "not cu.has_admin_role",
+    "not cu.is_moderator", "cu.role != 'super_admin'", "cu.role != 'ROLE_ADMIN'", "cu.role != 'sysadmin'",
+    "not cu.has_permission('admin')", "not cu.has_perm('docs.view_doc')", "not cu.has_permission('view_reports')",
+])
+@pytest.mark.parametrize("fw", _FRAMEWORKS)
+def test_a_whole_privilege_name_is_clean(tmp_path, fw, bypass):
+    assert _guard(tmp_path, fw, f"{_OWNER} and {bypass}") == []
+
+
+# -- correct code -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("lookup", [
+    "User.query.filter_by(email=get_jwt_identity()).first()", "User.query.filter_by(id=get_jwt_identity()).one()",
+    "User.query.filter(User.id == get_jwt_identity()).first()",
+    "User.query.filter_by(username=get_jwt_identity()).first_or_404()",
+    "db.session.execute(select(User).where(User.id == get_jwt_identity())).scalar_one()",
+    "db.session.scalar(select(User).filter_by(email=get_jwt_identity()))", "User.query.get(get_jwt_identity())",
+    "db.session.get(User, get_jwt_identity())",
+])
+def test_the_user_looked_up_by_identity_is_clean(tmp_path, lookup):
+    pre = "from sqlalchemy import select\nfrom models import User, db\n"
+    assert _with(tmp_path, "flask", _denies("flask", "o.owner_id != u.id", f"u = {lookup}\n"), pre) == []
+
+
+def test_the_user_looked_up_by_a_role_is_review(tmp_path):
+    before = "u = User.query.filter_by(role=cu.role).first()\n"
+    assert _with(tmp_path, "flask", _denies("flask", "o.owner_id != u.id", before),
+                 "from models import User\n") == ["REVIEW"]
+
+
+@pytest.mark.parametrize("fw", ["flask", "django"])
+def test_a_statement_kept_in_a_local_is_clean(tmp_path, fw):
+    before = "q = select(User).where(User.id == cu.id)\nu = db.session.execute(q).scalar_one()\n"
+    assert _with(tmp_path, fw, _denies(fw, "o.owner_id != u.id", before),
+                 "from sqlalchemy import select\nfrom models import User\n") == []
+
+
+_DICT_USER = ("def who(t=Depends(s)):\n    p = jwt.decode(t, KEY, algorithms=['HS256'])\n"
+              "    return {'username': p.get('sub'), 'id': p.get('id'), 'role': p.get('role')}\n")
+
+
+@pytest.mark.parametrize("test,expected", [
+    ("o.owner_id != me.get('id')", []), ("o.owner_id != me['id']", []),
+    ("o.owner_id != me['id'] and me['role'] != 'admin'", []), ("o.role != me.get('role')", ["REVIEW"]),
+    ("o.role != me['role']", ["REVIEW"]),
+], ids=["get", "item", "or_admin", "role_get", "role_item"])
+def test_a_current_user_returned_as_a_dict(tmp_path, test, expected):
+    files = _app("fastapi", _denies("fastapi", test))
+    files["app.py"] = files["app.py"].replace("@app.get", _DICT_USER + "@app.get").replace(
+        "cu: User = Depends(user)", "me: dict = Depends(who)")
+    assert [f.confidence for f in run(tmp_path, files, "fastapi") if f.check_id == "PY-AUTHZ-001"] == expected
+
+
+def _one_to_one(field):
+    return ("from django.db import models\nfrom django.contrib.auth.models import User\n"
+            f"class Customer(models.Model):\n    user = models.{field}(User, on_delete=models.CASCADE)\n"
+            "class Doc(models.Model):\n    customer = models.ForeignKey(Customer, on_delete=models.CASCADE)\n")
+
+
+_RECORD = ["o.customer != cu.customer", "o.customer_id != cu.customer.id"]
+
+
+@pytest.mark.parametrize("test", _RECORD, ids=["object", "id"])
+def test_the_users_one_to_one_record_is_clean(tmp_path, test):
+    assert _with(tmp_path, "django", _denies("django", test), models=_one_to_one("OneToOneField")) == []
+
+
+def test_a_query_on_the_users_one_to_one_record_is_clean(tmp_path):
+    body = f"o = Doc.objects.get(pk=i, customer=cu.customer)\n{_RETURN['django']}"
+    assert _with(tmp_path, "django", body, models=_one_to_one("OneToOneField")) == []
+
+
+@pytest.mark.parametrize("test", _RECORD, ids=["object", "id"])
+def test_a_record_shared_by_many_users_is_review(tmp_path, test):
+    assert _with(tmp_path, "django", _denies("django", test), models=_one_to_one("ForeignKey")) == ["REVIEW"]
+
+
+@pytest.mark.parametrize("test", [
+    "o.org_id not in [m.org_id for m in cu.memberships]",
+    "o.org_id not in {m.organization_id for m in cu.memberships}",
+    "o.team not in cu.team_set.all()", "o.org_id not in cu.memberships.values_list('org_id', flat=True)",
+    "o.org_id != cu.memberships.first().org_id",
+], ids=["list", "set", "team_set", "values_list", "first"])
+@pytest.mark.parametrize("fw", _FRAMEWORKS)
+def test_tenants_through_a_membership_are_clean(tmp_path, fw, test):
+    assert _guard(tmp_path, fw, test) == []
+
+
+@pytest.mark.parametrize("returned", ["u.clearance", "u.role"])
+@pytest.mark.parametrize("fw", _FRAMEWORKS)
+def test_a_read_helper_that_returns_no_identity_is_review(tmp_path, fw, returned):
+    pre = f"def lvl(u):\n    return {returned}\ndef ok(d, u):\n    return d.level == lvl(u)\n"
+    assert _with(tmp_path, fw, _denies(fw, "not ok(o, cu)"), pre) == ["REVIEW"]
+
+
+@pytest.mark.parametrize("test,lookup", [
+    ("o.team_id != c.id", "Team.objects.exclude(owner=cu).first()"),
+    ("o.team_id != c.id", "Team.query.filter(Team.owner_id != cu.id).first()"),
+    ("o.role != c", "db.session.query(User.role).filter(User.id == cu.id).scalar()"),
+    ("o.role != c", "db.session.execute(select(User.role).where(User.id == cu.id)).scalar_one()"),
+    ("o.role != c", "User.objects.filter(pk=cu.pk).values_list('role', flat=True).first()"),
+    ("o.role != c", "User.query.with_entities(User.role).filter_by(id=cu.id).scalar()"),
+    ("o.rank != c", "RANK.get(cu, Role.MEMBER)"),
+    ("o.role != c", "cu.get(field)"),
+], ids=["exclude", "not_equal", "column", "select_column", "values_list", "entities", "table", "own_get"])
+@pytest.mark.parametrize("fw", _FRAMEWORKS)
+def test_a_lookup_that_does_not_give_the_users_own_is_review(tmp_path, fw, test, lookup):
+    pre = "from sqlalchemy import select\nfrom models import Team, User, db\nRANK = {}\n"
+    assert _with(tmp_path, fw, _denies(fw, test, f"c = {lookup}\n"), pre) in (["REVIEW"], [None])  # reported either way
+
+
+@pytest.mark.parametrize("fw", ["flask", "django"])
+def test_a_lookup_of_an_identity_column_is_clean(tmp_path, fw):
+    before = "c = db.session.query(User.org_id).filter(User.id == cu.id).scalar()\n"
+    assert _with(tmp_path, fw, _denies(fw, "o.org_id != c", before), "from models import User, db\n") == []
+
+
+@pytest.mark.parametrize("query", [
+    "cu.documents.get(pk=i).data", "cu.documents.active().get(pk=i)", "cu.documents.select_related('a').get(pk=i).b.c",
+    "cu.profile.documents.filter(a=1).first().parent",
+])
+def test_what_is_read_from_the_result_is_not_a_step_from_the_user(tmp_path, query):
+    assert _got(tmp_path, "django", f"o = {query}\nreturn HttpResponse(o)") == []
+
+
+@pytest.mark.parametrize("query", ["cu.get_manager().documents.get(pk=i)", "cu.manager.active().documents.get(pk=i)"])
+def test_a_method_step_to_someone_else_is_review(tmp_path, query):
+    assert _got(tmp_path, "django", f"o = {query}\nreturn HttpResponse(o)") == ["REVIEW"]
