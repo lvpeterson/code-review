@@ -7,9 +7,10 @@ helpers here work on Linux too, so nothing relies on filesystem case folding.
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Iterator
+
+from core.fsutil import walk
 
 # Build output, NuGet restore, VCS / VS state and JS deps. Deliberately not the
 # shared core/fsutil set: `Vendor`, `Build`, `Dist` and `Target` are ordinary
@@ -27,7 +28,7 @@ def _skip(dirname: str) -> bool:
 def iter_dnl_files(root: Path, extensions: tuple[str, ...]) -> Iterator[Path]:
     """Yield files under root whose suffix (case-insensitive) is in
     extensions (lowercase, with dot), pruning skip dirs during the walk."""
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in walk(root):
         dirnames[:] = sorted(d for d in dirnames if not _skip(d))
         for name in sorted(filenames):
             if Path(name).suffix.lower() in extensions:

@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 
 from checks import secrets
-from core.fsutil import _SKIP_DIRS, read_text_safe
+from core.fsutil import _SKIP_DIRS, read_text_safe, walk_files
 from core.models import Finding
 from core.rulescan import LineRule, make_finding, mask_comments, rel, scan_text
 
@@ -109,7 +109,7 @@ _SECRET_RULES = secrets.secret_rules(bare_assignments=True)
 
 
 def iter_shell_files(root: Path):
-    for path in root.rglob("*"):
+    for path in walk_files(root, _SKIP_DIRS):
         if not path.is_file() or any(p in _SKIP_DIRS for p in path.parts):
             continue
         if path.suffix in SHELL_EXTENSIONS:

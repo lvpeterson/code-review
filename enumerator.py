@@ -10,7 +10,7 @@ from checks.jsengine import project as jsproject
 from checks.dnl.helper import PreflightError
 import languages  # noqa: F401  (import triggers analyzer registration)
 from languages.go import model as go_model
-from core.coverage import not_analysed
+from core.coverage import linked_folders, not_analysed
 from core.links import network_links, refusal
 from core.models import ScanResult
 from core.owasp_web import tag_results
@@ -56,7 +56,11 @@ def enumerate_target(
     if links:
         raise PreflightError(refusal(links))
     with scan_run():
-        return _enumerate(target_path, force_language, force_framework, allow_degraded)
+        results = _enumerate(target_path, force_language, force_framework, allow_degraded)
+    note = linked_folders(target_path)
+    if note and results:
+        results[0].notes.append(note)
+    return results
 
 
 def _enumerate(target_path, force_language, force_framework, allow_degraded) -> list[ScanResult]:

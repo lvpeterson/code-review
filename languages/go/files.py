@@ -6,9 +6,10 @@ files, and package directories such as internal/build are still scanned.
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Iterator
+
+from core.fsutil import walk
 
 _SKIP_NAMES = {"vendor", "testdata", "node_modules"}
 
@@ -23,7 +24,7 @@ def is_skipped(rel: Path) -> bool:
 
 
 def _walk(root: Path, suffix: str | None, name: str | None) -> Iterator[Path]:
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in walk(root):
         dirnames[:] = sorted(d for d in dirnames if not _skip_part(d))
         for fn in sorted(filenames):
             if (name is not None and fn == name) or (suffix and fn.endswith(suffix)):

@@ -17,7 +17,7 @@ import stat
 import struct
 from pathlib import Path
 
-from core.fsutil import _SKIP_DIRS, is_link, read_text_safe
+from core.fsutil import _SKIP_DIRS, is_link, read_text_safe, walk_files
 from core.models import Finding
 from core.rulescan import make_finding, rel
 
@@ -92,7 +92,7 @@ def scan_project(root: Path) -> list[Finding]:
             return high, "tracked in git -- it's in every clone and stays in history after deletion"
         return low, "present on disk but not tracked by git -- check it doesn't ship in artifacts or images"
 
-    for path in root.rglob("*"):
+    for path in walk_files(root, _SKIP_DIRS | {".terraform"}):
         parts = path.parts
         if any(p in _SKIP_DIRS for p in parts):
             continue
