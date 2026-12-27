@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from core.models import Finding, Route
 from languages.go.auth import NON_DENYING, AuthVerdict, classify
-from languages.go.facts import MiddlewareRef, RouteFact
+from languages.go.facts import ONE_ERROR_REASON, MiddlewareRef, RouteFact
 from languages.go.model import GoModel
 from languages.go.tables import load_tables
 
@@ -150,6 +150,19 @@ def _fail_open_findings(model: GoModel, frameworks: set | None, own_unknown: boo
             continue
         seen.add(key)
         proven = ref.fail_open is True
+        if ref.reason == ONE_ERROR_REASON:
+            out.append(Finding(
+                check_id="GO-ERR-004", severity="low",
+                title=f"Auth middleware {ref.name} rejects only one kind of credential error",
+                description=(
+                    f"{ref.name} rejects one specific error (an errors.Is or errors.As test, or a comparison with a "
+                    "named error such as ErrNotFound) and goes on to next on every other error of the same call, such "
+                    "as a database that is down or a failure added later. Check what else that call can return, and "
+                    "reject every error that is not expected."
+                ),
+                file=file, line=line, confidence="REVIEW",
+            ))
+            continue
         if proven:
             severity, confidence = "high", _review(model, ref.resolution == "name")
             detail = (

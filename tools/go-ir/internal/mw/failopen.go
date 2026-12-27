@@ -10,24 +10,10 @@ import (
 // isLookupCall reports whether call resolves, by type, to a token parse or session lookup (a row of the identity
 // table with verified_by, or of auth_lookups). A call the types do not resolve is not one: the proof needs them.
 func (a *analyzer) isLookupCall(call *ast.CallExpr) bool {
-	if a.info == nil {
+	fn := a.calledFunc(call)
+	if fn == nil {
 		return false
 	}
-	var fn *types.Func
-	switch f := unparenExpr(call.Fun).(type) {
-	case *ast.SelectorExpr:
-		if sel := a.info.Selections[f]; sel != nil {
-			fn, _ = sel.Obj().(*types.Func)
-		} else {
-			fn, _ = a.info.Uses[f.Sel].(*types.Func)
-		}
-	case *ast.Ident:
-		fn, _ = a.info.Uses[f].(*types.Func)
-	}
-	if fn == nil || fn.Pkg() == nil {
-		return false
-	}
-	fn = fn.Origin()
 	recv := ""
 	if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil {
 		rt := sig.Recv().Type()
@@ -108,4 +94,33 @@ func (a *analyzer) rowHolds(name string, test *ast.IfStmt) bool {
 		}
 	}
 	return true
+}
+
+func (a *analyzer) lookupPkg(call *ast.CallExpr) string {
+	if fn := a.calledFunc(call); fn != nil {
+		return fn.Pkg().Path()
+	}
+	return ""
+}
+
+// calledFunc is the declared function a call names, nil when it does not resolve.
+func (a *analyzer) calledFunc(call *ast.CallExpr) *types.Func {
+	if a.info == nil {
+		return nil
+	}
+	var fn *types.Func
+	switch f := unparenExpr(call.Fun).(type) {
+	case *ast.SelectorExpr:
+		if sel := a.info.Selections[f]; sel != nil {
+			fn, _ = sel.Obj().(*types.Func)
+		} else {
+			fn, _ = a.info.Uses[f.Sel].(*types.Func)
+		}
+	case *ast.Ident:
+		fn, _ = a.info.Uses[f].(*types.Func)
+	}
+	if fn == nil || fn.Pkg() == nil {
+		return nil
+	}
+	return fn.Origin()
 }
