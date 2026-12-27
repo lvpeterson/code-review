@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from checks.jsengine import objuse
 from checks.jsengine.bindings import origins, resolve_objects
+from checks.jsengine.exprs import hidden_writes
 from checks.jsengine.ir import FunctionIR
 
 MAX_DEPTH = 3
@@ -73,7 +74,9 @@ def option_sets(model, file, expr, fn, depth=0):
     """Possible key -> value-expr maps of an options expression, spreads followed and the
     last definition of a key winning; None for a map that could not be read in full. A
     variable that is not plainly used yields the marker key `__unreadable__`."""
-    if expr.get("k") == "name" and not plain_value(model, file, expr):
+    # options held anywhere but in a literal written in place may be changed where the engine did not look
+    if (expr.get("k") != "obj" and hidden_writes(model)) or (
+            expr.get("k") == "name" and not plain_value(model, file, expr)):
         return [{UNREADABLE: expr}]
     out = []
     for origin, lit in resolve_objects(model, file, expr, fn):

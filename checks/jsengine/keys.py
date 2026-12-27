@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from checks.jsengine import assumptions, objuse
 from checks.jsengine.bindings import origins, resolve_objects, resolve_value
-from checks.jsengine.exprs import chain, is_name, is_null, is_undefined, literal_bool, prop_of
+from checks.jsengine.exprs import chain, hidden_writes, is_name, is_null, is_undefined, literal_bool, prop_of
 
 # calls that build key material from their argument, not functions that look a key up
 _KEY_MAKERS = {"encode", "from", "createSecretKey", "createPublicKey", "String"}
@@ -56,6 +56,8 @@ def _from_changed_object(model, rel, fn, a) -> bool:
     if a.get("k") != "member":
         return False
     base, _ = chain(a)
+    if is_name(base) and base.get("id") != "process" and hidden_writes(model):
+        return True
     return is_name(base) and any(o.holder is not None and objuse.changed(model, o.holder)
                                  for o, _ in resolve_objects(model, rel, base, fn))
 

@@ -21,6 +21,7 @@ from checks.jsengine import assumptions, casing, flow, objuse, table_options, un
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, STATE_READERS, key_in, table_class
 from checks.jsengine.bindings import origins, resolve_value
 from checks.jsengine.exprs import callee_name as _callee_name
+from checks.jsengine.exprs import hidden_writes, proving
 from checks.jsengine.exprs import nodes as _nodes
 from checks.jsengine.exprs import prop_of as _prop_of
 from checks.jsengine.ir import FunctionIR, iter_calls
@@ -295,7 +296,7 @@ def _next_names(f: FunctionIR) -> set[str]:
 
 def _analyze_fn(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
     memo = _memo(model, "jsauth_fn")
-    key = (rel, f.id)
+    key = (rel, f.id, hidden_writes(model))
     if key in memo:
         return memo[key]
     memo[key] = _Cls("unknown", "recursive middleware", files=[rel])  # cycle guard
@@ -353,6 +354,9 @@ def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
     hinted = bool((f.name and AUTH_NAME_HINT.search(f.name)) or AUTH_NAME_HINT.search(base))
     names = [p.name for p in f.params if p.name]
     nexts = _next_names(f)
+    if hidden_writes(model, rel):
+        return _Cls("unknown", f"{where}: {rel} is nested too deeply to read in full, so the function or what "
+                               f"it uses may be changed", files=[rel])
     if len(f.params) == 4:
         return _Cls("not_auth", f"{where} is an error-handling middleware (4 parameters); "
                                 f"it only runs after an error, so it cannot protect a route",
@@ -525,7 +529,7 @@ def _classify_origin(model, o, depth: int, path: str | None = None) -> _Cls:
 def _classify(model, file: str, expr: dict, fn: FunctionIR, path: str | None = None) -> _Cls:
     """`path` is the full path of the route being resolved, when it is known."""
     memo = _memo(model, "jsauth_expr")
-    key = (file, id(expr), path)
+    key = (file, id(expr), path, hidden_writes(model))
     if key in memo:
         return memo[key]
     k = expr.get("k")
@@ -739,7 +743,7 @@ def _order(model, u: RouterEvent, anchor: RouterEvent) -> str:
         pu, pa = _abs_pos(model, u), _abs_pos(model, anchor)
         if pu is not None and pa is not None and pu[0] == pa[0] and pu > pa:
             return "after"
-    if u.site is None or not _unconditional(u.fn, u.site):
+    if u.site is None or hidden_writes(model, u.fn_file) or not _unconditional(u.fn, u.site):
         return "unprovable"  # conditional, in a callback or loop: it may not run
     if u.fn_file == anchor.fn_file and u.fn.id == anchor.fn.id:
         return "before"
@@ -832,7 +836,8 @@ def too_deep(model, file: str, line: int) -> str:
 def resolve(model, route: Route, events: dict[str, list[RouterEvent]]) -> AuthState:
     """Resolve `route`'s auth state; stores `route.meta["auth"]` and `route.auth_decorators`."""
     try:
-        state = _resolve(model, route, events)
+        with proving(model):
+            state = _resolve(model, route, events)
     except RecursionError:  # evaluating deeply nested code: no verdict, and the other routes go on
         route.auth_decorators = []
         why = too_deep(model, route.file, route.line)

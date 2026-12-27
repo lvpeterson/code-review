@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from checks.jsengine.exprs import is_name, is_test_file, nodes
+from checks.jsengine.exprs import hidden_writes, is_name, is_test_file, nodes
 
 MAX_ROUNDS = 8
 # objects whose properties are request state: `req`, `req.session`, `res.locals`, `ctx.state`, ...
@@ -122,7 +122,8 @@ def unread_writes(model) -> bool:
     """May state be written where the index does not look: a file left out of the model, or a test-named
     file with a write to a state name? (Test-named code can still be loaded by the app.)"""
     if "jsflow_unread" not in model.cache:
-        model.cache["jsflow_unread"] = model.first_party_excluded or _test_files_write_state(model)
+        model.cache["jsflow_unread"] = (model.first_party_excluded or hidden_writes(model)
+                                        or _test_files_write_state(model))
     return model.cache["jsflow_unread"]
 
 

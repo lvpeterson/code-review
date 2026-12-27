@@ -19,7 +19,8 @@ for anything is a change. Test files are ignored.
 """
 from __future__ import annotations
 
-from checks.jsengine.exprs import chain, is_name, is_test_file, nodes, pattern_names, prop_of
+from checks.jsengine.exprs import (chain, default_values, hidden_writes, is_name, is_test_file, nodes, pattern_names,
+                                   prop_of)
 
 _EXPORT_ROOTS = {"module", "exports"}
 _FN = "<function>"  # ends a path: what is there is a function picked out of the object, not the object
@@ -58,21 +59,24 @@ def _walk(body, g, out: dict) -> None:
 def _loaded(node) -> str | None:
     """The spec of a `require('x')` or `import('x')` call, else None."""
     callee = node.get("callee")
-    if node.get("k") != "call" or not (is_name(callee, "require") or is_name(callee, "import")) \
-            or callee.get("sym"):
+    if node.get("k") != "call" or not (is_name(callee, "require") or is_name(callee, "import")):
         return None
     args = node.get("args") or []
     return args[0].get("v") if args and args[0].get("k") == "str" else None
 
 
 def refs(model, rel: str) -> dict:
-    """{identifier: [(function, name node, ancestors)]} for every function of the file, built once;
-    under ("require", spec) the calls that load `spec`."""
+    """{identifier: [(function, name node, ancestors)]} for every function, parameter default and class
+    field of the file, built once; under ("require", spec) the calls that load `spec`."""
     cache = model.cache.setdefault("jsobj_refs", {})
     if rel not in cache:
         out: dict = {}
         for g in model.ir[rel].functions:
             _walk(g.body, g, out)
+            _walk([{"k": "field", "init": v} for x in g.params for v in default_values(x.pattern)], g, out)
+        top = model.ir[rel].function(model.ir[rel].top)
+        for c in model.ir[rel].classes:
+            _walk([{"k": "field", "init": f.get("init")} for f in c.fields], top, out)
         cache[rel] = out
     return cache[rel]
 
@@ -81,6 +85,8 @@ def private(model, rel: str, name: dict):
     """(initial value, [(function, name node, ancestors)] references) of the variable a name expression
     stands for, when it is declared once in `rel` and not exported; else None."""
     sym = name.get("sym")
+    if hidden_writes(model, rel):
+        return None
     if name.get("k") != "name" or not sym or not sym.startswith(rel + "#"):
         return None
     if any(x.sym == sym for x in model.ir[rel].exports):
@@ -406,6 +412,8 @@ def _follow(model, rel: str, name: str, path: tuple, seen: set) -> bool:
 
 def changed(model, holder, is_function=None) -> bool:
     """May the object held by `holder` be changed, or handed to code that may change it?"""
+    if hidden_writes(model):
+        return True
     cache = model.cache.setdefault("jsobj_changed", {})
     if holder in cache:
         return cache[holder]

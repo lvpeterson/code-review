@@ -646,7 +646,7 @@ class Flow:
         runs = []
         for o in found:
             target = self.model.ir.get(o.file)
-            h = target.function(o.key) if target else None
+            h = target.function(o.key) if target and not target.too_deep else None
             res = self._run_helper(o.file, h, call) if h is not None else None
             if res is None:
                 return None

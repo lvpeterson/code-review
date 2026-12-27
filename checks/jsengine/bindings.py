@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 
 from core.fsutil import names_other_root
 from checks.jsengine import exportwrites, objuse
-from checks.jsengine.exprs import pattern_names
+from checks.jsengine.exprs import default_values, hidden_writes, pattern_names, shadowed
 from checks.jsengine.ir import FileIR, FunctionIR, _walk
 
 MAX_DEPTH = 12
@@ -109,7 +109,9 @@ class _Index:
         # declarations written by something other than a plain statement `x = v`
         self.opaque_writes: set[tuple[str, int]] = set()
         for fn in f.functions:
-            self._scan_writes(fn)
+            self._scan_writes(fn.body)
+            for p in fn.params:
+                self._scan_writes(list(default_values(p.pattern)))
             for p in fn.params:
                 if p.name:
                     self.params.setdefault(p.name, []).append(fn)
@@ -130,10 +132,11 @@ class _Index:
                     ps = _parse_sym(s["target"].get("sym"))
                     if ps and ps[0] == "src":
                         self.assigns.setdefault((ps[2], ps[3]), []).append((fn, s["value"]))
+        for c in f.classes:
+            self._scan_writes([{"k": "field", "init": x.get("init")} for x in c.fields])
 
-
-    def _scan_writes(self, fn: FunctionIR) -> None:
-        for d in _walk(fn.body):
+    def _scan_writes(self, body: list) -> None:
+        for d in _walk(body):
             k = d.get("k")
             if k not in ("assign", "assignx"):
                 continue
@@ -277,6 +280,8 @@ def _eval_decl(ps, ctx, depth):
         ctx.active.add(key)
         try:
             dfn, stmt, path = rec
+            if hidden_writes(ctx.model, drel):
+                return _unk(f"{drel} is nested too deeply to read, so {name} may be changed", drel, dline)
             reassigned = (name, dline) in idx.opaque_writes
             if reassigned:
                 return _unk("reassigned by an expression the engine cannot follow", drel, dline)
@@ -363,12 +368,16 @@ def _function_members(obj, orel, ctx):
 
 def _obj_member(obj, orel, prop, rel, line, ctx, depth):
     out, found = [], False
+    if shadowed(obj.get("props"), prop):
+        return _unk(f"member {prop} may be replaced by a later computed key or spread", rel, line)
     for pr in obj.get("props") or []:
+        computed = pr.get("computed")
+        literal = computed.get("v") if isinstance(computed, dict) and computed.get("k") == "str" else None
         if pr.get("spread"):
             for o, p in _eval(pr["value"], orel, None, ctx, depth):
                 out += _member_of(o, p, prop, rel, line, ctx, depth)
                 found = True
-        elif pr.get("key") == prop and pr.get("computed") is None:
+        elif (literal if computed is not None else pr.get("key")) == prop:
             out = _eval(pr["value"], orel, None, ctx, depth)  # last definition wins
             found = True
     return _dedupe(out) if found else _unk(f"property {prop} not found", rel, line)
@@ -522,6 +531,8 @@ def _own_export(rel, name, ctx, depth):
         for imp, imported in reexports:
             out += _from_import(imp, imported, rel, imp.line, ctx, depth + 1)
         return _dedupe(out)
+    if name != "default" and exportwrites.replaced_by_key(ctx.model, rel, name):
+        return _unk(f"export {name} of {rel} may be replaced by a later computed key or spread", rel, 0)
     for ex in f.exports:
         if ex.name != name or not ex.sym:
             continue
@@ -697,10 +708,14 @@ def resolve_value(model, file: str, expr: dict, fn: FunctionIR):
     """(expr, file, fn) of the value behind `expr`, following names through plain
     single-initializer declarations; None when a name cannot be followed that way."""
     ctx = _Ctx(model)
+    followed = False
     for _ in range(MAX_DEPTH):
         if not isinstance(expr, dict):
             return None
         if expr.get("k") != "name":
+            # an object a variable holds may be changed where the engine did not look
+            if followed and expr.get("k") in ("obj", "arr", "new", "call") and hidden_writes(model):
+                return None
             return expr, file, fn
         ps = _parse_sym(expr.get("sym"))
         if not ps or ps[0] != "src" or ps[1] not in model.ir:
@@ -712,7 +727,9 @@ def resolve_value(model, file: str, expr: dict, fn: FunctionIR):
             return None
         if key in idx.opaque_writes or idx.assigns.get(key):
             return None  # more than one definition
-        fn, expr, file = rec[0], rec[1]["init"], ps[1]
+        if hidden_writes(model, ps[1]):
+            return None
+        fn, expr, file, followed = rec[0], rec[1]["init"], ps[1], True
     return None
 
 

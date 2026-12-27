@@ -599,5 +599,6 @@ export function lowerFile(ts, S, entry, rel) {
 
   const ext = rel.slice(rel.lastIndexOf(".") + 1).toLowerCase();
   const lang = ext === "tsx" ? "tsx" : ext === "jsx" ? "jsx" : ext === "ts" || ext === "mts" || ext === "cts" ? "ts" : "js";
-  return { path: rel, lang, approx: false, imports, exports, functions, classes, top };
+  // too_deep: a file the compiler cannot walk fails instead, and is redone by the fallback
+  return { path: rel, lang, approx: false, too_deep: false, imports, exports, functions, classes, top };
 }

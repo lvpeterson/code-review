@@ -13,7 +13,7 @@ library. Every doubt is a change.
 from __future__ import annotations
 
 from checks.jsengine import objuse
-from checks.jsengine.exprs import chain, is_name, nodes, prop_of
+from checks.jsengine.exprs import chain, hidden_writes, is_name, nodes, prop_of, shadowed
 
 _ASSIGN = ("assign", "assignx")
 _EVERY = None  # a write that may set any name
@@ -133,6 +133,22 @@ def default_overwritten(model, rel: str) -> bool:
                 and all(is_name(v) and v.get("sym") in syms for v in written))
 
 
+def replaced_by_key(model, rel: str, name: str) -> bool:
+    """Is `name` a member of the literal `module.exports = {..}` that a later computed key or spread
+    may replace?"""
+    for fn in model.ir[rel].functions:
+        for n in nodes(fn.body):
+            if n.get("k") not in _ASSIGN or (n.get("value") or {}).get("k") != "obj":
+                continue
+            base, props = chain(n.get("target"))
+            if is_name(base, "module") and props == ("exports",):
+                given = n["value"].get("props")
+                # the export records name plain keys only, so `['name']: other` counts as a replacement
+                if shadowed(given, name) or any((pr.get("computed") or {}).get("v") == name for pr in given or []):
+                    return True
+    return False
+
+
 def member_rewritten(model, rel: str, prop: str) -> bool:
     """May the member `prop` of an object literal in `rel` be replaced through the exports object
     (`module.exports = {..}; module.exports.x = ..`) or through `this`?"""
@@ -193,6 +209,9 @@ def _writes_through_require(model, irel, spec: str, name: str) -> bool:
 
 def rewritten(model, rel: str, name: str) -> bool:
     """May the export `name` of `rel` have a value other than the one its definition gives it?"""
+    # an importer cannot replace a default export, only what its own file writes can
+    if hidden_writes(model) and (name != "default" or hidden_writes(model, rel)):
+        return True
     cache = model.cache.setdefault("jsexp_rewritten", {})
     if (rel, name) in cache:
         return cache[(rel, name)]

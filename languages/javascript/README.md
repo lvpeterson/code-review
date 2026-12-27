@@ -106,9 +106,15 @@ A route may still be reported `protected` when it is not in these cases:
   outside that function, so the route is live first;
 - a source file the engine left out replaces a passport strategy, and is loaded through a tsconfig
   path alias, a package `#import`, `createRequire`, `module.require` or a renamed `require`;
-- the strategy, the passport object or the `.unless` middleware is changed through a parameter
-  default, a class field or a chained `passport.use(...)` call, or the `authenticate` method of a
-  named strategy or its class is replaced.
+- a strategy is registered by a `passport.use(...)` call made in a class field or chained onto
+  another one, or the `authenticate` method of a strategy class is replaced;
+- the project replaces a library function a check relies on, such as `jwt.verify = ...`;
+- a member of an exported object is changed through `module.require`, or by a library helper such as
+  `_.set`;
+- a getter looks like a login check;
+- a check is bound to a made-up request with `.bind`;
+- a file re-exports a check and also writes `exports.<name>`;
+- a member is changed through an `export import` alias.
 
 ## Rules emitted
 

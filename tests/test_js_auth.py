@@ -3156,3 +3156,170 @@ def test_a_registration_too_deep_to_lower_is_still_listed(tmp_path, js_mode):
              "app.js": _app("import need from './m';\n", "need")}
     assert _states(tmp_path, files) == {"/a": "protected", "/deep": "unknown"}
     assert any("nested too deeply" in n for n in project.get_model(tmp_path).notes)
+
+
+# -- changes made where the engine did not look: class fields, parameter defaults, a `require` of the file's own
+
+_SET_A = f"a.auth = {_OPEN}"
+_OTHER_WRITERS = {
+    "static_field": "class K { static z = (%s) }\n" % _SET_A,
+    "instance_field": "class K { z = (%s) }\nnew K();\n" % _SET_A,
+    "field_holds_it": "class K { m = a; off() { this.m.auth = %s } }\nnew K().off();\n" % _OPEN,
+    "default_write": "function f(z = (%s)) {}\nf();\n" % _SET_A,
+    "default_holds_it": "function f(z = a) { z.auth = %s }\nf();\n" % _OPEN,
+    "pattern_default": "function f({ z = a } = {}) { z.auth = %s }\nf();\n" % _OPEN,
+}
+_HOLDERS = {"members": _GUARD_HAND + "exports.auth = need;\n",
+            "object": _GUARD_HAND + "const o = { auth: need };\nmodule.exports = o;\n"}
+
+
+def _guarded_by_a(writer, holder):
+    return {"a.js": holder, "m.js": writer,
+            "app.js": "const express = require('express');\nconst app = express();\nconst h = (q, r) => r.json({});\n"
+                      "require('./m');\nconst a = require('./a');\napp.get('/a', a.auth, h);\n"}
+
+
+@pytest.mark.parametrize("holder", list(_HOLDERS), ids=list(_HOLDERS))
+@pytest.mark.parametrize("writer", list(_OTHER_WRITERS), ids=list(_OTHER_WRITERS))
+def test_a_change_from_a_field_or_a_parameter_default_is_seen(tmp_path, js_mode, writer, holder):
+    files = _guarded_by_a("const a = require('./a');\n" + _OTHER_WRITERS[writer], _HOLDERS[holder])
+    assert _states(tmp_path, files) == {"/a": "unknown"}
+
+
+@pytest.mark.parametrize("holder", list(_HOLDERS), ids=list(_HOLDERS))
+def test_a_change_through_a_declared_require_is_seen(tmp_path, js_mode, holder):
+    writer = ("import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\n"
+              "const a = require('./a');\n%s;\n" % _SET_A)
+    assert _states(tmp_path, _guarded_by_a(writer, _HOLDERS[holder])) == {"/a": "unknown"}
+
+
+@pytest.mark.parametrize("reader", [
+    "class K { z = a.auth }\n", "function f(z = a.auth) {}\n", "function f({ z = a.auth } = {}) {}\n",
+], ids=["field", "default", "pattern_default"])
+def test_reading_a_member_in_a_field_or_default_is_no_change(tmp_path, js_mode, reader):
+    files = _guarded_by_a("const a = require('./a');\n" + reader, _HOLDERS["object"])
+    assert _states(tmp_path, files) == {"/a": "protected"}
+
+
+@pytest.mark.parametrize("writer", [
+    "class K { z = (auth = %s) }\nnew K();\n" % _OPEN,
+    "class K { static z = (auth = %s) }\n" % _OPEN,
+    "function f(z = (auth = %s)) {}\nf();\n" % _OPEN,
+    "function f({ z = (auth = %s) } = {}) {}\nf();\n" % _OPEN,
+], ids=["field", "static_field", "default", "pattern_default"])
+def test_a_reassignment_in_a_field_or_default_is_one(tmp_path, js_mode, writer):
+    src = _DEEP_HEAD + _GUARD_HAND + "let auth = need;\n" + writer + "app.get('/a', auth, h);\n"
+    assert _states(tmp_path, {"app.js": src}) == {"/a": "unknown"}
+
+
+# -- code too deep to read ---------------------------------------------------------------------------
+
+_SHAPES = {"if": ("if (q) {", "}"), "blocks": ("{", "}"), "objects": ("({a:", "})"), "arrays": ("[", "]"),
+           "jsx": ("<a>{", "}</a>"), "calls": ("f(", ")"), "arrow": ("(() =>", ")"),
+           "functions": ("(function () {", "})();")}
+
+
+def _hidden(shape, inside):
+    """`inside`, too deep to be read."""
+    if shape == "chain":
+        return "const d = z(" + inside + ")" + "\n.b()" * _DEEP + ";\n"
+    opening, closing = _SHAPES[shape]
+    if shape in ("if", "blocks", "functions"):
+        return _nest(opening, closing, inside) + ";\n"
+    return "const d = " + _nest(opening, closing, "(" + inside + ")") + ";\n"
+
+
+_ALL_SHAPES = [*_SHAPES, "chain"]
+_APP_A = "const express = require('express');\nconst app = express();\nconst h = (q, r) => r.json({});\n"
+_EXPORTS_OBJ = _GUARD_HAND + "module.exports = { auth: need };\n"
+
+
+@pytest.mark.parametrize("shape", _ALL_SHAPES)
+def test_a_write_too_deep_to_read_in_another_file_leaves_no_proof(tmp_path, js_mode, shape):
+    files = {"g.js": _EXPORTS_OBJ, "mut.js": "const g = require('./g');\n" + _hidden(shape, "g.auth = " + _OPEN),
+             "app.js": _APP_A + "require('./mut');\nconst g = require('./g');\napp.get('/a', g.auth, h);\n"}
+    assert _states(tmp_path, files) == {"/a": "unknown"}
+
+
+@pytest.mark.parametrize("shape", _ALL_SHAPES)
+@pytest.mark.parametrize("holder, target, use", [
+    ("const m = { auth: need };\n", "m.auth", "m.auth"), ("let auth = need;\n", "auth", "auth"),
+], ids=["object", "variable"])
+def test_a_write_too_deep_to_read_in_the_same_file_leaves_no_proof(tmp_path, js_mode, shape, holder, target, use):
+    src = _APP_A + _GUARD_HAND + holder + _hidden(shape, f"{target} = {_OPEN}") + f"app.get('/a', {use}, h);\n"
+    assert _states(tmp_path, {"app.js": src}) == {"/a": "unknown"}
+
+
+@pytest.mark.parametrize("app, extra", [
+    (_APP_A + "const g = require('./g');\napp.get('/a', g.auth, h);\n", {"g.js": _GUARD_HAND + "exports.auth = need;\n"}),
+    (_APP_A + _GUARD_HAND + "app.get('/a', need, h);\n" + "%DEEP%", {}),
+    (_APP_A + "const jwt = require('jsonwebtoken');\nconst { check } = require('./c');\n"
+     "function need(req, res, next) {\n  try { check(req) } catch (e) { return res.status(401).end() }\n  next() }\n"
+     "app.get('/a', need, h);\n",
+     {"c.js": "const jwt = require('jsonwebtoken');\nexports.check = (req) => jwt.verify(req.headers.authorization, 'k');\n"}),
+    (_APP_A + "const passport = require('passport');\n" + _JWT_STRATEGY + "app.get('/a', passport.authenticate('jwt'), h);\n", {}),
+    (_APP_A + "const { expressjwt } = require('express-jwt');\nconst o = require('./o');\napp.get('/a', expressjwt(o), h);\n",
+     {"o.js": "module.exports = { secret: 'k', algorithms: ['HS256'] };\n"}),
+], ids=["export", "own_guard", "helper", "passport", "options"])
+def test_what_a_hidden_write_could_change_is_unknown(tmp_path, js_mode, app, extra):
+    plain = dict(extra, **{"app.js": app.replace("%DEEP%", "")})
+    assert _states(tmp_path / "plain", plain) == {"/a": "protected"}
+    deep = _hidden("if", "1")
+    hidden = dict(plain, **({"app.js": app.replace("%DEEP%", deep)} if "%DEEP%" in app else {"deep.js": deep}))
+    assert _states(tmp_path / "hidden", hidden) == {"/a": "unknown"}
+    assert any("nested too deeply" in n for n in project.get_model(tmp_path / "hidden").notes)
+
+
+def test_a_use_in_code_too_deep_to_read_is_not_proven_to_run(tmp_path, js_mode):
+    src = _APP_A + _GUARD_HAND + _hidden("if", "app.use(need)") + "app.get('/a', h);\n"
+    assert _states(tmp_path, {"app.js": src}) != {"/a": "protected"}
+
+
+# -- a computed key or a spread after a member ---------------------------------------------------------
+
+@pytest.mark.parametrize("after", ["[process.env.K]: (q, r, n) => n()", "['au' + 'th']: (q, r, n) => n()",
+                                   "['auth']: (q, r, n) => n()", "...require('./other')"],
+                         ids=["computed", "expression", "literal_same_name", "spread"])
+@pytest.mark.parametrize("form", ["const", "module_exports", "destructured", "export_default"])
+def test_a_key_that_may_replace_a_member_leaves_it_unknown(tmp_path, js_mode, after, form):
+    obj = "{ auth: need, %s }" % after
+    files = {"other.js": "module.exports = {};\n"}
+    if form == "const":
+        files["app.js"] = _APP_A + _GUARD_HAND + f"const m = {obj};\napp.get('/a', m.auth, h);\n"
+    elif form == "export_default":
+        files["g.js"] = _GUARD_HAND + f"export default {obj};\n"
+        files["app.js"] = _app("import g from './g';\n", "g.auth")
+    else:
+        files["g.js"] = _GUARD_HAND + f"module.exports = {obj};\n"
+        bind = "const { auth } = require('./g');\n" if form == "destructured" else "const g = require('./g');\n"
+        files["app.js"] = _APP_A + bind + f"app.get('/a', {'auth' if form == 'destructured' else 'g.auth'}, h);\n"
+    # a literal computed key of the same name is that member: the open function it holds, where it is read
+    got = _states(tmp_path, files)["/a"]
+    assert got == "unknown" or (after.startswith("['auth']") and got == "unprotected")
+
+
+@pytest.mark.parametrize("obj", [
+    "{ [process.env.K]: 1, auth: need }", "{ auth: need, ['other']: 1 }", "{ auth: need, [`x`]: 1, y: 2 }",
+    "{ ['auth']: need }",
+], ids=["computed_before", "other_literal", "other_template", "literal_key"])
+def test_a_key_that_cannot_replace_a_member_leaves_it(tmp_path, js_mode, obj):
+    files = {"g.js": _GUARD_HAND + f"module.exports = {obj};\n",
+             "app.js": _APP_A + "const g = require('./g');\napp.get('/a', g.auth, h);\n"}
+    assert _states(tmp_path / "exported", files) == {"/a": "protected"}
+    src = _APP_A + _GUARD_HAND + f"const m = {obj};\napp.get('/a', m.auth, h);\n"
+    assert _states(tmp_path / "local", {"app.js": src}) == {"/a": "protected"}
+
+
+def test_a_file_too_deep_to_read_hides_no_route_and_no_finding(tmp_path, js_mode):
+    """What a hidden write could change is unknown for proof only: routes, mounts and the report of a
+    check that never denies are read as written."""
+    files = {
+        "r.js": "const { Router } = require('express');\nconst r = Router();\n"
+                "r.get('/x', (q, s) => s.json({}));\nmodule.exports = { api: r };\n",
+        "app.js": _APP_A + "const { api } = require('./r');\nfunction requireAuth(q, r, n) { n() }\n"
+                  "app.use('/api', api);\napp.get('/a', requireAuth, h);\n",
+        "deep.js": _APP_A + _hidden("if", "1") + "app.get('/d', h);\n",
+    }
+    got, findings, _ = _run(tmp_path, files)
+    assert set(got) == {"/api/x", "/a", "/d"}
+    assert [f.file for f in findings if f.check_id == "JS-AUTHZ-002"] == ["app.js"]

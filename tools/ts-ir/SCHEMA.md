@@ -4,7 +4,7 @@ Both frontends (the TypeScript-compiler helper and the tree-sitter fallback) mus
 
 ```
 Response  {"schema": 1, "files": [File], "failed": [{"file": rel, "reason": str}], "not_done": [rel], "approx": bool}
-File      {"path": rel, "lang": "js"|"jsx"|"ts"|"tsx", "approx": bool,
+File      {"path": rel, "lang": "js"|"jsx"|"ts"|"tsx", "approx": bool, "too_deep": bool,
            "imports": [Import], "exports": [Export], "functions": [Function], "classes": [Class],
            "top": fid}                                  -- fid of the synthetic module-body function
 Import    {"spec": str, "resolved": rel|null, "line": n,
@@ -54,6 +54,8 @@ Sym       "<rel>#<name>@<line>"   first-party declaration (a variable, function,
                                   "npm:hono/jwt#jwt"; <export> is "*" for a namespace import
           null                    unresolved
 fid       "<rel>#f<n>"  numbered in source order per file; "<rel>#f0" is the module body
+
+`too_deep` is true when something in the file was nested too deeply to lower and is `unknown` in the IR: a write there is not visible, so rules must not take anything it could change as proven. Optional, false when absent.
 
 Rules both frontends follow: `require('x')` and dynamic `import('x')` with a literal spec produce an `Import`; a destructured require (`const {Router} = require('express')`) produces names `Router -> Router`. Member access on an npm namespace keeps the namespace sym on the object (`express.Router` is `member(obj=name(sym="npm:express#default"), prop="Router")`). Declaration ids use the line of the declaring identifier.
 

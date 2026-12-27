@@ -1,6 +1,8 @@
 """Small helpers over IR expressions, shared by flow.py and the proofs it uses."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 _FALSY_NAMES = {"undefined"}
 _TEST_DIRS = {"__tests__", "__mocks__", "test", "tests", "spec", "specs", "e2e", "cypress"}
 
@@ -10,6 +12,65 @@ def is_test_file(rel: str) -> bool:
     parts = rel.split("/")
     name = parts[-1]
     return any(p in _TEST_DIRS for p in parts[:-1]) or ".test." in name or ".spec." in name
+
+
+@contextmanager
+def proving(model):
+    """While authentication is being proven, what a write the engine did not see could change is unknown.
+    Route discovery is not proof and reads the code as written, so that no route or mount is lost."""
+    before = model.cache.get("js_proving", False)
+    model.cache["js_proving"] = True
+    try:
+        yield
+    finally:
+        model.cache["js_proving"] = before
+
+
+def hidden_writes(model, rel: str | None = None) -> bool:
+    """While proving: is some product file (or the file `rel`) nested too deeply to be read in full?"""
+    if not model.cache.get("js_proving"):
+        return False
+    if rel is not None:
+        f = model.ir.get(rel)
+        return bool(f and f.too_deep)
+    if "js_hidden_writes" not in model.cache:
+        model.cache["js_hidden_writes"] = any(f.too_deep for rel, f in model.ir.items() if not is_test_file(rel))
+    return model.cache["js_hidden_writes"]
+
+
+def default_values(pattern):
+    """The expressions a parameter pattern evaluates: its default values and computed keys."""
+    stack = [pattern]
+    while stack:
+        p = stack.pop()
+        if not isinstance(p, dict):
+            continue
+        k = p.get("k")
+        if k == "assignx":
+            yield p.get("value")
+            stack.append(p.get("target"))
+        elif k == "obj":
+            for pr in p.get("props") or []:
+                yield pr.get("computed")
+                stack.append(pr.get("value"))
+        elif k == "arr":
+            stack.extend(p.get("items") or [])
+        elif k == "spread":
+            stack.append(p.get("e"))
+
+
+def shadowed(props, prop: str) -> bool:
+    """May a computed key or a spread that follows the last member `prop` of an object literal replace
+    it? A literal computed key is just that key."""
+    after = False
+    for pr in props or []:
+        computed = pr.get("computed")
+        literal = computed.get("v") if isinstance(computed, dict) and computed.get("k") == "str" else None
+        if literal == prop or computed is None and not pr.get("spread") and pr.get("key") == prop:
+            after = False
+        elif pr.get("spread") or computed is not None and literal is None:
+            after = True
+    return after
 
 
 def nodes(node):

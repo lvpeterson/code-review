@@ -1795,6 +1795,7 @@ def _lower_one(f: _File, safety_net: bool = True) -> FileIR:
     ext = f.ext
     d["lang"] = "tsx" if ext == ".tsx" else "jsx" if ext == ".jsx" else "ts" if ext in (".ts", ".mts", ".cts") else "js"
     d["approx"] = True
+    d["too_deep"] = f.too_deep
     return load_file(d)
 
 

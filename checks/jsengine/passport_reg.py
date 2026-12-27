@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from checks.jsengine import keys, objuse
 from checks.jsengine.auth_tables import _variants
 from checks.jsengine.bindings import origins, resolve_objects, resolve_value
-from checks.jsengine.exprs import is_name, literal_bool, nodes, prop_of
+from checks.jsengine.exprs import hidden_writes, is_name, literal_bool, nodes, prop_of
 from checks.jsengine.ir import iter_calls
 from checks.jsengine.options import UNREADABLE, option_sets
 from checks.jsengine.project import SOURCE_EXTS
@@ -333,6 +333,7 @@ def registrations(model) -> Registrations:
     if reg is not None:
         return reg
     reg = model.cache["jsauth_passport_reg"] = Registrations()
+    reg.bad_all = hidden_writes(model)
     try:
         for rel, f in model.ir.items():
             if _escapes(model, rel) or _loads_unread(model, rel):
