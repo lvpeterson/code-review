@@ -652,8 +652,6 @@ Login and ownership: an open route shown as protected
 Each of these errs on the unsafe side. A scan note on every Flask, FastAPI and Django project repeats them, except the
 GraphQL one, which has its own note.
 
-- Flask: an optional login (`jwt_required(optional=True)`, or `login_required(optional=True)` of Flask-HTTPAuth) counts as a login, so a route that anonymous callers can use may be shown as protected.
-- Flask: `method_decorators` on a plain `MethodView`, which Flask ignores, or on a flask-restful resource whose own `dispatch_request` does not call the library's, counts as a login check, so the route may be shown as protected when it is not.
 - Flask, FastAPI and Django: when two files share a name, one in the main folder and one beside the app that imports it, the scanner can read the one in the main folder while the app runs the one beside it. If the first has a real login check and the second does not, the route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a login check defined twice in another module, for example with a development version that lets everybody in, can be read as the strict one, so the route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a comparison of roles (`user.role != doc.role`), or a check of the user alone beside an owner check (`doc.owner_id != user.id and not user.is_active`), can count as an ownership check, so access to another user's object may go unreported.

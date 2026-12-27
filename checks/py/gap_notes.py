@@ -151,10 +151,6 @@ def _login_note(project: PyProject, running) -> list:
     parts = ["when two files share a name, one in the main folder and one beside the app that imports it, the one in "
              "the main folder can be read",
              "a login check defined twice, for example with a development version, can be read as the strict one"]
-    if "flask" in running:
-        parts[:0] = ["an optional login (`optional=True`) counts as a login",
-                     "`method_decorators` counts as a login check on a plain `MethodView`, where Flask ignores it, and on "
-                     "a flask-restful resource whose own `dispatch_request` does not call the library's"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
             "A comparison of roles, or a check such as `is_active` beside an owner check, can count as an ownership "
             "check, so access to another user's data can go unreported. Check these by hand."]

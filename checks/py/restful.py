@@ -19,6 +19,9 @@ PLAIN, REVIEW, HTML = "plain", "review", "html"
 
 _PACKAGES = ("flask_restful", "flask_restx")
 _RESOURCES = frozenset(f"{p}.{n}" for p in _PACKAGES for n in ("Resource", "resource.Resource"))
+# The classes whose `as_view` wraps the view in the `decorators` list.
+_VIEWS = _RESOURCES | {"flask.views.View", "flask.views.MethodView", "flask_restplus.Resource",
+                       "flask_restplus.resource.Resource"}
 _APIS = frozenset(f"{p}.{n}" for p in _PACKAGES for n in ("Api", "api.Api"))
 _SETTINGS = frozenset({"representation", "representations", "default_mediatype"})
 _OVERRIDES = _SETTINGS | {"dispatch_request", "make_response", "output"}  # how a response is built
@@ -285,8 +288,39 @@ def _on_library_api(project: PyProject, route) -> bool:
     return bool(found) and all(_library_object(project, mod.name, name, scopes) for name, scopes in found)
 
 
-def _is_resource(project: PyProject, chain: list) -> bool:
-    """Every base is a project class, `object` or Resource, and one of them is Resource."""
+def list_runs(project: PyProject, cls: Symbol, attr: str) -> bool:
+    """Something proven runs the class list `attr`. `decorators` is applied by `as_view` of Flask's views;
+    `method_decorators` only by the `dispatch_request` of a flask-restful / flask-restx Resource."""
+    by_resource = attr == "method_decorators"
+    chain = [cls, *class_bases(project, cls)]
+    if not _is_resource(project, chain, _RESOURCES if by_resource else _VIEWS):
+        return False
+    for c in chain:
+        held = _bindings(c.node)
+        if "as_view" in held:
+            return False
+        if by_resource and "dispatch_request" in held:
+            own = [st for st in c.node.body if isinstance(st, _FUNC) and st.name == "dispatch_request"]
+            if len(held["dispatch_request"]) != 1 or len(own) != 1 or not _calls_super_dispatch(own[0]):
+                return False
+    return True
+
+
+def _calls_super_dispatch(fn: ast.AST) -> bool:
+    """A top-level statement of `fn` is `super().dispatch_request(..)`, and no return comes before it."""
+    for st in fn.body:
+        value = st.value if isinstance(st, (ast.Return, ast.Assign, ast.AnnAssign, ast.Expr)) else None
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) \
+                and value.func.attr == "dispatch_request" and isinstance(value.func.value, ast.Call) \
+                and dotted(value.func.value.func) == "super":
+            return True
+        if any(isinstance(n, ast.Return) for n in ast.walk(st)):
+            return False
+    return False
+
+
+def _is_resource(project: PyProject, chain: list, roots: frozenset = _RESOURCES) -> bool:
+    """Every base is a project class, `object` or one of `roots`, and one of them is in `roots`."""
     found = False
     for c in chain:
         for b in c.node.bases:
@@ -296,7 +330,7 @@ def _is_resource(project: PyProject, chain: list) -> bool:
             base = project.resolve(c.module, name)
             if base is not None and base.kind == "class":
                 continue
-            if _external(project, c.module, name) in _RESOURCES:
+            if _external(project, c.module, name) in roots:
                 found = True
             elif name != "object":
                 return False

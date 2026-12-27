@@ -264,6 +264,15 @@ def verifier_call(project, module: str, call: ast.Call, prof: Profile) -> bool:
                 or q.startswith(prof.verifier_prefixes))
 
 
+def _gates_caller(project, module: str, call: ast.Call, prof: Profile) -> bool:
+    """A verifier call that, written as a statement, stops an anonymous caller. flask_jwt_extended's
+    getters give None after an optional check, so only its verifiers count."""
+    if not verifier_call(project, module, call, prof) or pyauth._is_unverified(call):
+        return False
+    q = project.qualify(module, dotted_name(call.func) or "")
+    return not q.startswith("flask_jwt_extended.") or bool(pyauth._VERIFY_LEAF.match(q.rpartition(".")[2]))
+
+
 def _bindings(fn: ast.AST):
     """(name, value or None) for every binding of a local name in `fn`: assignments (value given only
     for a plain `name = value`), augmented/walrus/annotated assignments, tuple unpacking, for/with/
@@ -371,6 +380,8 @@ def _tools(project, sym: Symbol, prof: Profile):
         if pyauth._call_strength(project, sym, call) is not None:
             return True
         callee = resolve_call(project, sym, call)
+        if pyauth.optional_login(project, sym.module, call) != "no":
+            return False
         return callee is not None and callee.kind != "assign" and pyauth.deny_strength(project, callee, 2) == "strong"
 
     def denyish(n: ast.AST, in_handler: bool) -> bool:
@@ -1147,8 +1158,8 @@ def _guard_flow_ok(project, sym: Symbol, prof: Profile, ev: "_Ev", denyish, swal
 
     def gate_call(v: ast.AST) -> bool:
         for n in ast.walk(v):
-            if isinstance(n, ast.Call):
-                if verifier_call(project, module, n, prof) and not pyauth._is_unverified(n):
+            if isinstance(n, ast.Call) and pyauth.optional_login(project, module, n) == "no":
+                if _gates_caller(project, module, n, prof):
                     return True
                 callee = resolve_call(project, sym, n)
                 if (callee is not None and callee.kind in ("function", "method")
@@ -1217,8 +1228,8 @@ def _guard_gates(project, sym: Symbol, prof: Profile, core: ast.AST) -> bool:
         if not isinstance(st, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Return, ast.Try)):
             continue
         for n in ast.walk(st):
-            if isinstance(n, ast.Call):
-                if verifier_call(project, module, n, prof) and not pyauth._is_unverified(n):
+            if isinstance(n, ast.Call) and pyauth.optional_login(project, module, n) == "no":
+                if _gates_caller(project, module, n, prof):
                     return True
                 callee = resolve_call(project, sym, n)
                 if (callee is not None and callee.kind in ("function", "method")
@@ -1338,7 +1349,8 @@ def real_auth(project, module: str, sym: Symbol, prof: Profile, depth: int = 2, 
     fn = sym.node
     svars = _server_vars(project, module, fn, prof)
     for n in ast.walk(fn):
-        if isinstance(n, ast.Call) and verifier_call(project, module, n, prof):
+        if isinstance(n, ast.Call) and verifier_call(project, module, n, prof) \
+                and pyauth.optional_login(project, module, n) == "no":
             return True
         if prof.server_leaf(project, module, n, svars):
             return True
@@ -1456,6 +1468,8 @@ def predicate_sound(project, module: str, node: ast.AST, prof: Profile, owner: O
         return neg_auth(t)
 
     def gating_call(call: ast.Call) -> bool:
+        if pyauth.optional_login(project, module, call) != "no":
+            return False
         if verifier_call(project, module, call, prof):
             return True
         callee = resolve_call(project, owner, call) if owner is not None else None

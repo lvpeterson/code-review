@@ -78,6 +78,8 @@ _CLASS_ENTRY_METHODS = _PERMISSION_METHODS | frozenset({
     "dispatch", "__call__", "test_func", "process_request", "process_view", "authenticate",
 })
 _DENY_CODES = (401, 403)
+# flask_jwt_extended: `optional` is the first parameter of both.
+_OPTIONAL_FIRST = frozenset({"jwt_required", "verify_jwt_in_request"})
 _RANK = {None: 0, "weak": 1, "strong": 2}
 
 
@@ -156,6 +158,68 @@ def _is_unverified(call: ast.Call) -> bool:
     return False
 
 
+def optional_login(project: PyProject, module: str, call: ast.Call, guard: bool = False) -> str:
+    """Whether the guard `call` stands for may let an anonymous request pass: "no", "yes" (written as
+    optional) or "maybe" (not readable). Only a literal False, or no `optional` at all, is "no".
+    `guard`: the call is written as a guard, so any `**kwargs` may carry `optional`."""
+    def state(value: ast.AST) -> str:
+        if not isinstance(value, ast.Constant):
+            return "maybe"
+        return "no" if value.value is False else "yes" if value.value else "maybe"
+
+    for kw in call.keywords:
+        if kw.arg == "optional" and state(kw.value) != "no":
+            return state(kw.value)
+    written = _dotted_name(call.func)
+    if not written:
+        return "no"
+    qualified = project.qualify(module, written)
+    leaf = _leaf(qualified)
+    library = project.resolve(module, written) is None
+    position = None
+    if library and leaf in _OPTIONAL_FIRST and not qualified.startswith("flask_jwt."):
+        position = 0  # old Flask-JWT takes a realm here
+    elif library and leaf == "login_required":
+        position = 2  # flask_httpauth: (f, role, optional)
+    if position is not None and len(call.args) > position and state(call.args[position]) != "no":
+        return state(call.args[position])
+    if (guard or position == 0) and any(kw.arg is None for kw in call.keywords):
+        return "maybe"
+    return "no"
+
+
+def _demanded(project: PyProject, sym: Symbol) -> list:
+    """The project callees of `sym` that at least one call asks to enforce the login."""
+    cache = project.__dict__.setdefault("_demanded_cache", {})
+    hit = cache.get(sym)
+    if hit is None:
+        hit = callees(project, sym)
+        calls = [n for n in ast.walk(sym.node) if isinstance(n, ast.Call)]
+        if any(k.arg == "optional" for c in calls for k in c.keywords):
+            asked = {resolve_call(project, sym, c) for c in calls if optional_login(project, sym.module, c) == "no"}
+            hit = [c for c in hit if c in asked]
+        cache[sym] = hit
+    return hit
+
+
+def optional_unread(project: PyProject, sym: Symbol, depth: int = 3, _seen: Optional[set] = None) -> bool:
+    """`sym` calls a verifier, or a project check that denies, with an `optional` that cannot be read: it
+    may deny, so it is for review rather than a guard that never does."""
+    seen = _seen if _seen is not None else set()
+    if depth <= 0 or sym in seen or sym.kind == "assign":
+        return False
+    seen.add(sym)
+    for n in ast.walk(sym.node):
+        if isinstance(n, ast.Call) and optional_login(project, sym.module, n) == "maybe":
+            target = resolve_call(project, sym, n)
+            if target is None:
+                if _VERIFY_LEAF.match(_leaf(call_name(project, sym, n))):
+                    return True
+            elif target.kind != "assign" and deny_strength(project, target, depth - 1) == "strong":
+                return True
+    return any(optional_unread(project, c, depth - 1, seen) for c in callees(project, sym))
+
+
 def _call_strength(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[str]:
     if resolve_call(project, sym, call) is not None:
         return None  # project code is judged by its body (callee recursion), never by name
@@ -176,7 +240,9 @@ def _call_strength(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[
     if leaf in ("abort", "HTTPException"):
         return "strong" if _first_arg_deny_code(call) else "weak"
     if name in _VERIFY_QUALIFIED or _VERIFY_LEAF.match(leaf):
-        return None if _is_unverified(call) else "strong"
+        if _is_unverified(call) or optional_login(project, sym.module, call) != "no":
+            return None
+        return "strong"
     if leaf == "HttpResponseNotAllowed":
         return "weak"
     return None
@@ -242,7 +308,7 @@ def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
     best = _own_strength(project, sym)
     if best == "strong":
         return best
-    for callee in callees(project, sym):
+    for callee in _demanded(project, sym):
         # Only strong evidence propagates up from callees; a callee's bare raise/abort
         # says nothing about this symbol being a guard.
         if callee.kind != "assign" and deny_strength(project, callee, depth - 1, seen) == "strong":
@@ -374,6 +440,8 @@ def classify_guard(project: PyProject, module: str, dotted: str, known: set[str]
             return Guard(dotted, "protects", sym)
         if rests_on_unparsed(project, sym):
             return unread_guard(dotted, sym)
+        if optional_unread(project, sym):
+            return Guard(dotted, "unknown", sym)
         return Guard(dotted, "never" if _is_strict_auth_name(_leaf(sym.qualname)) else "not_guard", sym)
     if project.unparsed_origin(module, dotted):
         return unread_guard(dotted, sym)

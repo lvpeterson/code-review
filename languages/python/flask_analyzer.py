@@ -24,6 +24,7 @@ from checks.py.rules import framework_findings
 from checks.py.rules_taint import route_findings
 from checks.py.project import Symbol, get_project
 from checks.py.registrars import DIRECT, scan as scan_registrars, view_target as _view_target, wrapper_calls
+from checks.py.restful import list_runs
 from checks.py.surface import HTTP_METHODS, return_kind
 from core.registry import register
 from languages.python._app_index import AppIndex
@@ -331,27 +332,32 @@ def _expr_dotted(node: ast.AST) -> Optional[str]:
     return dotted_name(node.func if isinstance(node, ast.Call) else node)
 
 
-def _classify(project, module: str, dotted_names: list) -> tuple:
+def _classify(project, module: str, exprs: list) -> tuple:
+    """(guards, a public marker is among them) for decorator or list-element expressions."""
     found: list = []
     public = False
-    for d in dotted_names:
+    for e in exprs:
+        d = _expr_dotted(e)
         if d.rpartition(".")[2] in _PUBLIC_LEAVES:
             public = True
             continue
-        found.append(guards.gate(project, pyauth.classify_guard(project, module, d, KNOWN_AUTH_INDICATORS), _PROFILE))
+        g = guards.gate(project, pyauth.classify_guard(project, module, d, KNOWN_AUTH_INDICATORS), _PROFILE)
+        if g.verdict == "protects" and isinstance(e, ast.Call) \
+                and pyauth.optional_login(project, module, e, guard=True) != "no":
+            g = pyauth.Guard(g.name, "unknown", g.symbol)  # an optional login lets everybody in
+        found.append(g)
     return found, public
 
 
 def _exprs_guards(project, module: str, elts: list) -> tuple:
-    names: list = []
+    named: list = []
     unknown: list = []
     for e in elts:
-        d = _expr_dotted(e)
-        if d is None:
+        if _expr_dotted(e) is None:
             unknown.append(pyauth.Guard("<expression>", "unknown"))
         else:
-            names.append(d)
-    found, public = _classify(project, module, names)
+            named.append(e)
+    found, public = _classify(project, module, named)
     return found + unknown, public
 
 
@@ -402,6 +408,8 @@ def _class_guards(project, cls, methods: list) -> tuple:
         hit = _class_attr(project, cls, attr)
         if hit is not None:
             g, p = _attr_guards(project, hit[1].module, hit[0], methods)
+            if g and not list_runs(project, cls, attr):
+                g = _downgrade(g)
             found += g
             public = public or p
     return found, public
@@ -444,8 +452,8 @@ def _endpoints(reg, owner_key, chains: list, base) -> tuple:
     return list(dict.fromkeys(cands)), certain
 
 
-def _make_info(project, reg, module, owner_key, guard_names, all_names, sym, methods, base) -> _RouteInfo:
-    found, public = _classify(project, module, guard_names)
+def _make_info(project, reg, module, owner_key, guard_exprs, all_names, sym, methods, base) -> _RouteInfo:
+    found, public = _classify(project, module, guard_exprs)
     public = public or any(n.rpartition(".")[2] in _PUBLIC_LEAVES for n in all_names)
     if sym is not None and sym.kind == "class":
         g, p = _class_guards(project, sym, methods)
@@ -588,7 +596,7 @@ def _collect_hooks(project, reg, route_mods: dict) -> list:
             return  # hooks in test modules never count
         sym = sym or Symbol(mod.name, f"{fn.name}@{fn.lineno}", "function", fn)
         unread = not pyauth.body_denies(project, sym)
-        if unread and not pyauth.rests_on_unparsed(project, sym):
+        if unread and not pyauth.rests_on_unparsed(project, sym) and not pyauth.optional_unread(project, sym):
             return
         register(mod, fn.name, fn.lineno, owner_dotted, attr, unconditional,
                  guards.Exempt(unresolved=True) if unread else guards.scan_exempt(project, mod.name, sym, _PROFILE))
@@ -809,7 +817,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                 sym, name = _view_target(project, view_module, node.args[0] if node.args else None)
             if leftover:
                 sym = None  # its view is a parameter, not what the module calls by that name
-            guard_module, guard_names = view_module, []
+            guard_module, decos = view_module, []
             hidden = via is not None and attr == "add_url_rule" and _methods_hidden(node, via)
             if sym is not None and sym.kind == "class":
                 methods = _class_methods(project, sym)
@@ -826,7 +834,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                 hidden = hidden or unread_methods
                 if sym is not None and hasattr(sym.node, "decorator_list"):
                     guard_module = sym.module
-                    guard_names = [d.dotted for d in parse_decorators(sym.node)
+                    decos = [d for d in parse_decorators(sym.node)
                                    if not (d.name in _ROUTE_DECORATOR_METHODS and "." in d.dotted)]
             if ctx is not None:
                 ctx["route_mods"].setdefault(owner_key, set()).add(mod.name)
@@ -841,8 +849,8 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                 explicit = _explicit_endpoint(_kw_node(node, "endpoint"))
                 base = explicit or name.lower()
             decided = [] if hidden else methods  # a dict of decorators cannot cover methods that are not known
-            info = _make_info(project, reg, guard_module, owner_key, guard_names, guard_names,
-                              sym, decided, base)
+            info = _make_info(project, reg, guard_module, owner_key, [d.node for d in decos],
+                              [d.dotted for d in decos], sym, decided, base)
             expr = _arg_or_kw(node, 2, "view_func") if attr == "add_url_rule" else (node.args or [None])[0]
             view = _expr_dotted(expr) if sym is None and expr is not None else None
             if view and project.unparsed_origin(view_module, view):
@@ -892,7 +900,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                               and not (d.name in _ROUTE_DECORATOR_METHODS and "." in d.dotted)]
                     if is_cls:
                         methods = _class_methods(project, sym)
-                        guard_names: list[str] = []
+                        guard_exprs: list = []
                     else:
                         fixed = _ROUTE_DECORATOR_METHODS[deco.name]
                         given = deco.kwargs.get("methods")
@@ -900,7 +908,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                         methods = fixed or listed or ["GET"]
                         # Only decorators applied before the route registers (below it) guard the view.
                         pos = next(j for j, d in enumerate(decorators) if d is deco)
-                        guard_names = [d.dotted for j, d in enumerate(decorators)
+                        guard_exprs = [d.node for j, d in enumerate(decorators)
                                        if j > pos and id(d.node) not in route_nodes
                                        and not (d.name in _ROUTE_DECORATOR_METHODS and "." in d.dotted)]
                     ep_node = None
@@ -909,7 +917,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                     if ctx is not None:
                         ctx["route_mods"].setdefault(owner_key, set()).add(mod.name)
                     explicit = _explicit_endpoint(ep_node)
-                    info = _make_info(project, reg, mod.name, owner_key, guard_names,
+                    info = _make_info(project, reg, mod.name, owner_key, guard_exprs,
                                       [d.dotted for d in others], sym, methods,
                                       explicit if explicit is not None else node.name)
                     if project.unparsed_origin(mod.name, owner_dotted):
