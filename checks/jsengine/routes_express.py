@@ -18,7 +18,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable
 
-from checks.jsengine.bindings import Origin, object_identity, origins, resolve_function
+from checks.jsengine.bindings import Origin, object_identity, origins
+from checks.jsengine.common import call_sites, is_loaded, is_test_file, read_lines, text_of
+from checks.jsengine.handlers import resolve_handler
 from checks.jsengine.ir import FunctionIR, iter_calls
 from core.bodyscan import extract_request_field_names
 from core.models import Route
@@ -33,7 +35,7 @@ VERBS = {
     "all": ["GET", "POST", "PUT", "PATCH", "DELETE"],
 }
 _DYNAMIC = "<dynamic>"
-_LINE_SPLIT = re.compile(r"\r\n|\r|\n")
+_TEST_NOTE = "route registrations in test files are not listed"
 
 
 @dataclass
@@ -81,27 +83,6 @@ def _express_is_router(o) -> bool:
 
 # -- expression helpers ---------------------------------------------------------
 
-def _text(e) -> str:
-    if not isinstance(e, dict):
-        return "?"
-    k = e.get("k")
-    if k == "name":
-        return e.get("id", "?")
-    if k == "member":
-        if e.get("prop") is not None:
-            return f"{_text(e['obj'])}.{e['prop']}"
-        return f"{_text(e['obj'])}[...]"
-    if k == "call":
-        return f"{_text(e['callee'])}(...)"
-    if k == "func":
-        return "<inline handler>"
-    if k == "str":
-        return repr(e.get("v", ""))
-    if k == "unknown":
-        return e.get("text", "?")
-    return str(k)
-
-
 def _path_one(e) -> tuple[str, dict]:
     k = e.get("k")
     if k == "str":
@@ -127,28 +108,12 @@ def _paths(e) -> list[tuple[str, dict]]:
 
 # -- receivers ------------------------------------------------------------------
 
+@dataclass
 class _Ctx:
-    """Per-discover state: the framework spec and a lazily built index of
-    first-party call sites."""
+    """Per-discover state."""
 
-    def __init__(self, model, spec: FrameworkSpec):
-        self.model = model
-        self.spec = spec
-        self._sites = None
-
-    def call_sites(self, frel, fid):
-        if self._sites is None:
-            self._sites = {}
-            for rel in sorted(self.model.ir):
-                for fn in self.model.ir[rel].functions:
-                    for c in iter_calls(fn):
-                        callee = c.get("callee") or {}
-                        if c["k"] != "call" or callee.get("k") not in ("name", "member"):
-                            continue
-                        hit = resolve_function(self.model, rel, callee, fn)
-                        if hit:
-                            self._sites.setdefault((hit[0], hit[1].id), []).append((rel, fn, c))
-        return self._sites.get((frel, fid), [])
+    model: object
+    spec: FrameworkSpec
 
 
 def _param_args(ctx, o):
@@ -162,7 +127,7 @@ def _param_args(ctx, o):
     if idx is None:
         return []
     out = []
-    for rel, fn, c in ctx.call_sites(o.file, fid):
+    for rel, fn, c in call_sites(ctx.model, o.file, fid):
         args = c.get("args") or []
         if idx < len(args):
             out.append((rel, fn, args[idx]))
@@ -266,7 +231,10 @@ def _collect_events(model, spec):
     ctx = _Ctx(model, spec)
     events: dict[str, list[RouterEvent]] = {}
     app_ids: set[str] = set()
+    skipped = model.cache.setdefault("js_test_routes", set())
     for rel in sorted(model.ir):
+        # a test file that no scanned file loads is not part of the app
+        unrun = is_test_file(rel) and not is_loaded(model, rel)
         counter = 0
         for fn in model.ir[rel].functions:
             pos = _post_order(fn)
@@ -283,9 +251,16 @@ def _collect_events(model, spec):
                     continue
                 order = (rel, c.get("line", 0), base + pos.get(id(c), 0))
                 for ev, is_app in _events_for_call(ctx, rel, fn, c, prop, order):
+                    if unrun:
+                        if ev.kind == "route":
+                            skipped.add((rel, order))
+                        continue
                     events.setdefault(ev.router, []).append(ev)
                     if is_app:
                         app_ids.add(ev.router)
+    if skipped:  # one note per scan, whatever the number of frameworks
+        model.notes[:] = [n for n in model.notes if not n.endswith(_TEST_NOTE)]
+        model.notes.append(f"{len(skipped)} {_TEST_NOTE}")
     for lst in events.values():
         lst.sort(key=lambda e: e.order)
     return events, app_ids
@@ -344,7 +319,7 @@ def _handler_shaped(ctx, rel, fn, e) -> bool:
         return True
     if e.get("k") not in ("name", "member", "call", "cond", "bin", "await"):
         return False
-    return any(o.kind in ("func", "npm", "param", "unknown", "method")
+    return any(o.kind in ("func", "npm", "param", "unknown", "method", "prop")
                for o in origins(ctx.model, rel, e, fn))
 
 
@@ -390,6 +365,14 @@ def _derive_events(ctx, rel, fn, c, prop, make):
     return out
 
 
+def _middleware_list(ctx, rel, fn, args) -> bool:
+    """`use([a, b])`: the only argument is a list with no path in it, and no router to mount."""
+    items = args[0].get("items") or [] if len(args) == 1 and args[0].get("k") == "arr" else []
+    if not items or any(i.get("k") in ("str", "tpl", "regex") for i in items):
+        return False
+    return not any(_router_origins(ctx, rel, i, fn)[0] for i in items)
+
+
 def _use_events(ctx, rel, fn, c, prop, make):
     """`use` calls (middleware, or a mount when the spec lets `use` mount) and the
     spec's always-a-mount method."""
@@ -402,7 +385,7 @@ def _use_events(ctx, rel, fn, c, prop, make):
     if not routers and not unres:
         return []
     alts = [(None, {}, args)]
-    if args and _is_path_like(args[0]):
+    if args and _is_path_like(args[0]) and not _middleware_list(ctx, rel, fn, args):
         alts = [(t, f, args[1:]) for t, f in _paths(args[0])]
     child_ids, child_mixed = [], False
     if args and (spec.use_mounts or must_mount):
@@ -491,20 +474,6 @@ def _chains(router, parents, seen=()):
     return out
 
 
-def _read_lines(model, rel, cache):
-    if rel not in cache:
-        try:
-            raw = (model.root / rel).read_bytes()
-        except OSError:
-            raw = b""
-        try:
-            text = raw.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = raw.decode("cp1252", errors="replace")
-        cache[rel] = _LINE_SPLIT.split(text)
-    return cache[rel]
-
-
 def _api_surface(f: FunctionIR) -> bool:
     if len(f.params) < 2 or not f.params[1].name:
         return False
@@ -531,9 +500,10 @@ def _api_surface(f: FunctionIR) -> bool:
     return surface
 
 
-def _build_route(model, spec, ev: RouterEvent, sub_path, prefixes, flags, unmounted, cache):
+def _build_route(model, spec, ev: RouterEvent, sub_path, prefixes, flags, unmounted):
     handler = ev.args[-1]
-    resolved = resolve_function(model, ev.fn_file, handler, ev.fn)
+    # for what the report shows only: auth never reads it, so a wrapper protects nothing
+    resolved = resolve_handler(model, ev.fn_file, handler, ev.fn)
     meta = {"framework": spec.framework, "api_surface": False, "handler_fid": None, "router": ev.router}
     meta.update({k: True for k, v in {**ev.meta, **flags}.items() if v})
     for _, pf in prefixes:
@@ -543,21 +513,21 @@ def _build_route(model, spec, ev: RouterEvent, sub_path, prefixes, flags, unmoun
     source_file = start = end = None
     extra: list[str] = []
     if resolved is not None:
-        source_file, f = resolved
+        source_file, f = resolved.file, resolved.fn
         start, end = f.line, f.end_line or f.line
         meta["handler_fid"] = f.id
         meta["api_surface"] = spec.api_surface(f)
-        lines = _read_lines(model, source_file, cache)
+        lines = read_lines(model, source_file)
         extra = extract_request_field_names("\n".join(lines[start - 1:end]))
     else:
         meta["handler_unresolved"] = True
     mw = []
     for a in ev.args[:-1]:
-        mw += [_text(i) for i in a["items"]] if a.get("k") == "arr" else [_text(a)]
+        mw += [text_of(i) for i in a["items"]] if a.get("k") == "arr" else [text_of(a)]
     path = join_path_segments(*[p for p, _ in prefixes], sub_path or "/")
     verb_label = ev.verb if ev.verb else "route"
     return Route(
-        path=path, methods=list(ev.methods or VERBS[ev.verb]), handler_name=_text(handler), file=ev.file,
+        path=path, methods=list(ev.methods or VERBS[ev.verb]), handler_name=text_of(handler), file=ev.file,
         line=ev.line, auth_decorators=mw, raw_snippet=f"{verb_label}({sub_path!r}, ...)"[:120],
         source_file=source_file, source_start_line=start, source_end_line=end,
         extra_param_names=extra, meta=meta,
@@ -590,12 +560,11 @@ def discover_routes(model, spec: FrameworkSpec) -> tuple[list[Route], dict[str, 
     route_events = sorted((e for evs in events.values() for e in evs if e.kind == "route"),
                           key=lambda e: e.order)
     routes: list[Route] = []
-    cache: dict = {}
     for ev in route_events:
         for prefixes, root in _chains(ev.router, parents):
             unverified = root in unresolved_ids and root != ev.router
             unmounted = root not in app_ids and root not in unresolved_ids
-            r = _build_route(model, spec, ev, ev.path, prefixes, {}, unmounted, cache)
+            r = _build_route(model, spec, ev, ev.path, prefixes, {}, unmounted)
             if unverified:
                 r.meta["prefix_unverified"] = True
             routes.append(r)

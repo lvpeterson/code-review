@@ -3323,3 +3323,71 @@ def test_a_file_too_deep_to_read_hides_no_route_and_no_finding(tmp_path, js_mode
     got, findings, _ = _run(tmp_path, files)
     assert set(got) == {"/api/x", "/a", "/d"}
     assert [f.file for f in findings if f.check_id == "JS-AUTHZ-002"] == ["app.js"]
+
+
+# -- library properties, lists, factories and the pluggable resolvers ----------------------------------
+
+_APP_H = "const express = require('express');\nconst app = express();\nconst h = (q, r) => r.json({});\n"
+
+
+@pytest.mark.parametrize("use", [
+    "guard", "(req, res, next) => guard(req, res, next)", "guard()",
+], ids=["prop", "wrapped", "called"])
+def test_prop_middleware_is_unknown(tmp_path, js_mode, use):
+    src = _APP_H + "const createAuth = require('some-auth');\nconst { guard } = createAuth();\n" \
+        + f"app.get('/a', {use}, h);\n"
+    assert _states(tmp_path, {"app.js": src}) == {"/a": "unknown"}
+
+
+def test_an_unbound_verifier_read_off_an_instance_proves_nothing(tmp_path, js_mode):
+    head = _APP_H + "const { getAuth } = require('firebase-admin/auth');\n"
+    guard = ("async function need(req, res, next) {\n  try { await %s(req.headers.authorization) }\n"
+             "  catch (e) { return res.status(401).end() }\n  next() }\napp.get('/a', need, h);\n")
+    direct = head + "const auth = getAuth();\n" + guard % "auth.verifyIdToken"
+    assert _states(tmp_path / "direct", {"app.js": direct}) == {"/a": "protected"}
+    loose = head + "const { verifyIdToken } = getAuth();\n" + guard % "verifyIdToken"
+    assert _states(tmp_path / "loose", {"app.js": loose}) == {"/a": "unknown"}
+
+
+@pytest.mark.parametrize("use, state", [
+    ("app.use([cors, requireAuth]);\n", "protected"), ("app.use([cors]);\n", "unprotected"),
+    ("app.use(requireAuth.bind(null));\n", "protected"), ("app.use(requireAuth.bind(this));\n", "protected"),
+    ("app.use(requireAuth.bind(null, fake));\n", "unknown"), ("app.use(fns[process.env.K]);\n", "unknown"),
+])
+def test_middleware_forms(tmp_path, js_mode, use, state):
+    src = _APP_H + _GUARD_HAND + "const requireAuth = need;\nfunction cors(q, r, n) { n() }\n" \
+        "const fns = { a: need };\nconst fake = {};\n" + use + "app.get('/a', h);\n"
+    assert _states(tmp_path, {"app.js": src}) == {"/a": state}
+
+
+def test_hono_create_middleware_is_the_function_it_is_given(tmp_path, js_mode):
+    src = ("import { Hono } from 'hono'\nimport { createMiddleware } from 'hono/factory'\n"
+           "import jwt from 'jsonwebtoken'\nconst app = new Hono()\n"
+           "const need = createMiddleware(async (c, next) => {\n"
+           "  try { jwt.verify(c.req.header('authorization'), 'k') } catch (e) { return c.json({}, 401) }\n"
+           "  await next()\n})\nconst idle = createMiddleware(async (c, next) => { await next() })\n"
+           "app.get('/a', need, (c) => c.json({}))\napp.get('/b', idle, (c) => c.json({}))\n")
+    assert _states(tmp_path, {"app.ts": src}, hono=True) == {"/a": "protected", "/b": "unprotected"}
+
+
+def test_check_takes_the_framework_resolvers(tmp_path, js_mode):
+    _w(tmp_path, {"app.js": _APP_H + "app.get('/a', h);\napp.get('/b', h);\napp.get('/c', h);\n"})
+    model = project.get_model(tmp_path)
+    routes, _ = routes_express.discover(model)
+    routes[0].explicit_access = "PermitAll"
+    routes[1].meta["auth_severity"] = "high"
+
+    def resolve(model, route, context):
+        assert context == "mine"
+        state = "protected" if route.path == "/c" else "unprotected"
+        return auth.record(route, auth.AuthState(state, "by hand", ["because"]), [state])
+
+    def never(model, context):
+        return [("app.js", 2, "requireAuth", "app.js#f9")]
+
+    found = rules_auth.check(model, routes, "mine", resolve=resolve, never=never)
+    assert [(f.check_id, f.line, f.severity) for f in found] == [("JS-AUTHZ-001", 5, "high"),
+                                                                ("JS-AUTHZ-002", 2, "high")]
+    assert routes[2].auth_decorators == ["protected"]
+    assert routes[2].meta["auth"] == {"state": "protected", "source": "by hand", "reasons": ["because"]}
+    assert [n for n in model.notes if "Known gaps" in n] and len(model.notes) == 1

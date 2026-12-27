@@ -16,30 +16,34 @@ _GAPS_NOTE = (
     "\"Known gaps with both switches off\".")
 
 
-def _route_findings(model, route: Route, events) -> list[Finding]:
-    state = auth.resolve(model, route, events)
+def _route_findings(model, route: Route, context, resolve) -> list[Finding]:
+    state = resolve(model, route, context)
     api = bool(route.meta.get("api_surface"))
     # A finding is REVIEW when any file whose code was considered is approximate or degraded.
     review = "REVIEW" if any(project.is_review(model, f) for f in state.files) else None
     where = f"{'/'.join(route.methods)} {route.path}"
+    if state.state == "protected":
+        if _GAPS_NOTE not in model.notes:
+            model.notes.append(_GAPS_NOTE)
+        return []
+    if route.explicit_access == "PermitAll":  # declared public
+        return []
+    severity = route.meta.get("auth_severity", "medium")
     if state.state == "unprotected":
         return [js_finding(
-            "JS-AUTHZ-001", "medium", "Route has no authentication",
+            "JS-AUTHZ-001", severity, "Route has no authentication",
             f"{where} has no authentication middleware before its handler.",
             route.file, route.line, model=model, route=route, api_surface=api, confidence=review)]
-    if state.state == "unknown":
-        why = "\n".join(f"- {r}" for r in state.reasons)
-        return [js_finding(
-            "JS-AUTHZ-001", "medium", "Route authentication could not be resolved",
-            f"{where}: the engine could not prove whether authentication runs before this "
-            f"handler. Verify manually. Considered:\n{why}",
-            route.file, route.line, model=model, route=route, api_surface=api, confidence="REVIEW")]
-    if _GAPS_NOTE not in model.notes:
-        model.notes.append(_GAPS_NOTE)
-    return []
+    why = "\n".join(f"- {r}" for r in state.reasons)
+    return [js_finding(
+        "JS-AUTHZ-001", severity, "Route authentication could not be resolved",
+        f"{where}: the engine could not prove whether authentication runs before this "
+        f"handler. Verify manually. Considered:\n{why}",
+        route.file, route.line, model=model, route=route, api_surface=api, confidence="REVIEW")]
 
 
-def _never_denies(model, events: dict[str, list[RouterEvent]]) -> list[Finding]:
+def event_never_denies(model, events: dict[str, list[RouterEvent]]) -> list[tuple[str, int, str, str]]:
+    """(file, line, name, fid) of the middleware of the events that looks like auth and never denies."""
     seen: dict[tuple, str] = {}
     for evs in events.values():
         for ev in evs:
@@ -52,8 +56,12 @@ def _never_denies(model, events: dict[str, list[RouterEvent]]) -> list[Finding]:
                     continue
                 for rel, line, name, fid in c.never:
                     seen.setdefault((rel, fid), (line, name))
+    return [(rel, line, name, fid) for (rel, fid), (line, name) in seen.items()]
+
+
+def _never_findings(model, found) -> list[Finding]:
     out = []
-    for (rel, _), (line, name) in sorted(seen.items(), key=lambda kv: (kv[0][0], kv[1][0])):
+    for rel, line, name, _ in sorted(found, key=lambda x: (x[0], x[1])):
         out.append(js_finding(
             "JS-AUTHZ-002", "high", "Auth middleware never denies a request",
             f"{name} looks like authentication middleware but no path denies the request "
@@ -63,9 +71,12 @@ def _never_denies(model, events: dict[str, list[RouterEvent]]) -> list[Finding]:
     return out
 
 
-def check(model, routes: list[Route], events: dict[str, list[RouterEvent]]) -> list[Finding]:
+def check(model, routes: list[Route], context, *, resolve=None, never=event_never_denies) -> list[Finding]:
+    """`resolve(model, route, context) -> AuthState` (default `auth.resolve`) and
+    `never(model, context)` are the framework's; `context` is whatever they read, router events here."""
+    resolve = resolve or auth.resolve
     findings: list[Finding] = []
     for route in routes:
-        findings += _route_findings(model, route, events)
-    findings += _never_denies(model, events)
+        findings += _route_findings(model, route, context, resolve)
+    findings += _never_findings(model, never(model, context))
     return findings

@@ -16,24 +16,28 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 
 from core.fsutil import names_other_root
-from checks.jsengine import exportwrites, objuse
-from checks.jsengine.exprs import default_values, hidden_writes, pattern_names, shadowed
+from checks.jsengine import classes, exportwrites, objuse
+from checks.jsengine.exprs import chain, default_values, hidden_writes, is_null, is_undefined, pattern_names, shadowed
 from checks.jsengine.ir import FileIR, FunctionIR, _walk
 
 MAX_DEPTH = 12
+_CREATE_MIDDLEWARE = "npm:hono/factory#createMiddleware"  # hands its argument back as the middleware
+_INLINE = ("inline",)  # holder of `new C().m`: nothing else has the instance
+_FROM_PROP = ("prop",)  # holder of a `method` made by calling a property read from a library instance
 
 
 @dataclass(frozen=True)
 class Origin:
-    kind: str  # npm | call | new | func | class | obj | module | param | method | unknown
+    kind: str  # npm | call | new | func | class | obj | module | param | method | prop | unknown
     key: str
     file: str = ""
     line: int = 0
     # `method`: the result of calling method `key` on a library instance or param `base`
     # (`new Hono().basePath('/x')`); `arg` is the first argument when a string literal.
+    # `prop`: property `key` (dotted when nested) read from the library instance `base`, never proof
     base: "Origin | None" = None
     arg: str = ""
-    site: dict | None = field(default=None, compare=False)  # the call expr
+    site: dict | None = field(default=None, compare=False)  # the call or `new` expr
     # `obj`: what holds the object literal (see objuse.py); a member read from an object that may be
     # changed after it is created is unknown
     holder: tuple | None = field(default=None, compare=False)
@@ -168,9 +172,11 @@ class _Ctx:
         return self._index[rel]
 
 
-def _held(items, holder):
-    """Tag object literals that nothing else holds (`exports.x = {...}`) with their export."""
-    return [(replace(o, holder=holder) if o.kind == "obj" and o.holder is None else o, p) for o, p in items]
+def _held(items, holder, value):
+    """Tag object literals that nothing else holds (`exports.x = {...}`), and the instance that the
+    value `new C()` makes, with `holder`."""
+    return [(replace(o, holder=holder) if o.holder is None
+             and (o.kind == "obj" or o.kind == "new" and o.site is value) else o, p) for o, p in items]
 
 
 def _unk(reason: str, file: str, line: int):
@@ -205,7 +211,7 @@ def _eval(e, rel: str, fn, ctx: _Ctx, depth: int):
         out = []
         for o, _ in _eval(e["callee"], rel, fn, ctx, d):
             if o.kind in ("npm", "class", "func"):
-                out.append((Origin("new", o.key, rel, line), None))
+                out.append((Origin("new", o.key, rel, line, site=e), None))
             else:
                 out.append((o, None))
         return _dedupe(out)
@@ -300,8 +306,10 @@ def _eval_decl(ps, ctx, depth):
                 out += _eval(stmt["init"], drel, dfn, ctx, depth)
             for afn, val in idx.assigns.get((name, dline), []):
                 out += _eval(val, drel, afn, ctx, depth)
-            held = ("var", drel, name, dline)
-            out = [(replace(o, holder=held), p) if o.kind == "obj" and o.holder is None else (o, p) for o, p in out]
+            made = stmt.get("init")
+            while isinstance(made, dict) and made.get("k") == "await":
+                made = made.get("e")
+            out = _held(out, ("var", drel, name, dline), made)
             return _dedupe(out) if out else _unk("no initializer", drel, dline)
         finally:
             ctx.active.discard(key)
@@ -333,6 +341,12 @@ def _from_import(imp, imported, file, line, ctx, depth):
 def _member_of(o, payload, prop, rel, line, ctx, depth):
     if prop is None:
         return _unk("computed member", rel, line)
+    if o.kind == "prop":
+        return [(Origin("prop", f"{o.key}.{prop}", rel, line, o.base), None)]
+    if o.kind in ("call", "new") and o.key.startswith("npm:"):
+        return [(Origin("prop", prop, rel, line, o), None)]
+    if o.kind in ("class", "new") and classes.find_class(ctx.model, o):
+        return _class_member(o, prop, rel, line, ctx, depth)
     if o.kind == "npm":
         spec, _, exp = o.key[4:].rpartition("#")
         new = prop if exp in ("default", "*") else f"{exp}.{prop}"
@@ -351,6 +365,44 @@ def _member_of(o, payload, prop, rel, line, ctx, depth):
     if o.kind == "unknown":
         return [(o, None)]
     return _unk(f"member {prop} of {o.kind}", rel, line)
+
+
+def _class_member(o, prop, rel, line, ctx, depth):
+    """A member of a first-party class, or of an instance of one."""
+    if o.kind == "new":
+        if o.holder is None:
+            return _unk(f"the instance is not held where its uses can be checked, so {prop} may be changed", rel, line)
+        if o.holder != _INLINE and objuse.changed(ctx.model, o.holder):
+            return _unk("the instance is changed after it is created or handed to other code", rel, line)
+    crel, cls = classes.find_class(ctx.model, o)
+    return _member_found(classes.member(ctx.model, crel, cls, prop), prop, rel, line, ctx, depth)
+
+
+def _member_found(found, prop, rel, line, ctx, depth):
+    """Origins of what `classes.member` returned."""
+    if found[0] == "unknown":
+        return _unk(found[1], rel, line)
+    kind, frel, value = found
+    if kind == "method":
+        return [(Origin("func", value.id, frel, value.line), None)]
+    key = ("field", frel, id(value))
+    if key in ctx.active:
+        return _unk("cycle", rel, line)
+    ctx.active.add(key)
+    try:
+        out = _eval(value, frel, ctx.model.ir[frel].function(ctx.model.ir[frel].top), ctx, depth + 1)
+    finally:
+        ctx.active.discard(key)
+    if any(o.kind in ("obj", "new") and o.holder is None for o, _ in out):
+        return _unk(f"the object in the field {prop} may be changed", rel, line)
+    return out
+
+
+def _own_class(model, rel, fn):
+    """The class whose method `fn` is, or None."""
+    if fn is None or fn.class_ is None:
+        return None
+    return next((c for c in model.ir[rel].classes if fn.id in c.methods), None)
 
 
 def _function_members(obj, orel, ctx):
@@ -398,7 +450,15 @@ def _eval_member(e, rel, fn, ctx, depth):
         return [(Origin("module", rel, rel, line), None)]
     prop = _prop_name(e)
     out = []
-    for o, p in _eval(e["obj"], rel, fn, ctx, depth):
+    owner = e.get("obj") or {}
+    if owner.get("k") == "name" and owner.get("id") == "this":
+        cls = _own_class(ctx.model, rel, fn)
+        if cls is not None and prop is not None:
+            return _member_found(classes.this_member(ctx.model, rel, cls, prop), prop, rel, line, ctx, depth)
+    found = _eval(owner, rel, fn, ctx, depth)
+    if owner.get("k") == "new":
+        found = [(replace(o, holder=_INLINE) if o.kind == "new" and o.site is owner else o, p) for o, p in found]
+    for o, p in found:
         out += _member_of(o, p, prop, rel, line, ctx, depth)
     return _dedupe(out)
 
@@ -415,11 +475,17 @@ def _eval_call(e, rel, fn, ctx, depth):
         if args and args[0].get("k") == "str":
             return _eval_require(args[0]["v"], rel, line, ctx, depth)
     if callee.get("k") == "member" and _prop_name(callee) == "bind":
-        return _eval(callee["obj"], rel, fn, ctx, depth)
+        return _eval_bind(e, callee["obj"], rel, fn, ctx, depth)
     out = []
+    args = e.get("args") or []
     for o, _ in _callee_origins(e, callee, rel, fn, ctx, depth):
         if o.kind == "method":
             out.append((o, None))
+        elif o.kind == "prop":
+            arg = args[0].get("v", "") if args and args[0].get("k") == "str" else ""
+            out.append((Origin("method", o.key, rel, line, o.base, str(arg), e, _FROM_PROP), None))
+        elif o.kind == "npm" and o.key == _CREATE_MIDDLEWARE and len(args) == 1:
+            out += _eval(args[0], rel, fn, ctx, depth)
         elif o.kind == "npm":
             out.append((Origin("call", o.key, rel, line, site=e), None))
         elif o.kind == "func":
@@ -431,6 +497,29 @@ def _eval_call(e, rel, fn, ctx, depth):
     return _dedupe(out)
 
 
+def _eval_bind(e, target, rel, fn, ctx, depth):
+    """`target.bind(x)`. Arguments bound beyond the receiver may replace what the function checks, and
+    a class method must keep the object it is a member of as its receiver."""
+    args = e.get("args") or []
+    line = e.get("line", 0)
+    if len(args) > 1:
+        return _unk("bound with arguments", rel, line)
+    out = _eval(target, rel, fn, ctx, depth)
+    receiver = args[0] if args else None
+    if receiver is None or is_null(receiver) or is_undefined(receiver):
+        return out
+    for o, _ in out:
+        owner = ctx.model.ir[o.file].function(o.key) if o.kind == "func" else None
+        if owner is None or owner.class_ is None:
+            continue
+        base, props = chain(receiver)
+        of, of_props = chain((target.get("obj") if target.get("k") == "member" else None) or {})
+        if not (base.get("k") == "name" == of.get("k") and base.get("id") == of.get("id")
+                and base.get("sym") == of.get("sym") and props == of_props):
+            return _unk("a method bound to another object", rel, line)
+    return out
+
+
 def _is_instance(o: Origin) -> bool:
     return (o.kind in ("new", "call") and o.key.startswith("npm:")) or o.kind in ("method", "param")
 
@@ -440,7 +529,8 @@ def _callee_origins(e, callee, rel, fn, ctx, depth):
     `method` origin (so chains like `new Hono().basePath(p)` keep their receiver);
     every other callee is evaluated as an expression."""
     prop = _prop_name(callee) if callee.get("k") == "member" else None
-    if prop is None or _is_module_exports(callee):
+    if prop is None or _is_module_exports(callee) or (callee["obj"].get("k") == "name"
+                                                      and callee["obj"].get("id") == "this"):
         return _eval(callee, rel, fn, ctx, depth)
     args = e.get("args") or []
     arg = args[0].get("v", "") if args and args[0].get("k") == "str" else ""
@@ -448,6 +538,9 @@ def _callee_origins(e, callee, rel, fn, ctx, depth):
     for o, p in _eval(callee["obj"], rel, fn, ctx, depth):
         if _is_instance(o):
             out.append((Origin("method", prop, rel, e.get("line", 0), o, str(arg), e), None))
+        elif o.kind == "prop":
+            out.append((Origin("method", f"{o.key}.{prop}", rel, e.get("line", 0), o.base, str(arg), e,
+                               _FROM_PROP), None))
         else:
             out += _member_of(o, p, prop, rel, callee.get("line", 0), ctx, depth)
     return _dedupe(out)
@@ -549,7 +642,7 @@ def _own_export(rel, name, ctx, depth):
         return r if r is not None else _unk(f"declaration {ex.sym} not found", rel, ex.line)
     for ex in f.exports:
         if ex.name == name and ex.value is not None:
-            return _dedupe(_held(_eval(ex.value, rel, top, ctx, depth + 1), ("export", rel, name)))
+            return _dedupe(_held(_eval(ex.value, rel, top, ctx, depth + 1), ("export", rel, name), ex.value))
     found = _commonjs_export(rel, name, ctx, depth)
     if found is None and any(ex.name == name for ex in f.exports):
         # named here, so it hides `export *` and is never taken for the module object
@@ -568,9 +661,9 @@ def _commonjs_export(rel, name, ctx, depth):
         if t.get("k") != "member":
             continue
         if _is_module_exports(t):
-            whole += _held(_eval(s["value"], rel, top, ctx, depth + 1), ("export", rel, "default"))
+            whole += _held(_eval(s["value"], rel, top, ctx, depth + 1), ("export", rel, "default"), s["value"])
         elif _is_exports_obj(t["obj"]) and _prop_name(t) == name:
-            direct += _held(_eval(s["value"], rel, top, ctx, depth + 1), ("export", rel, name))
+            direct += _held(_eval(s["value"], rel, top, ctx, depth + 1), ("export", rel, name), s["value"])
     if direct:
         return _dedupe(direct)
     if whole:
@@ -704,10 +797,16 @@ def export_names(model, rel: str) -> set[str]:
     return out
 
 
-def resolve_value(model, file: str, expr: dict, fn: FunctionIR):
+def resolve_value(model, file: str, expr: dict, fn: FunctionIR, *, deep: bool = False):
     """(expr, file, fn) of the value behind `expr`, following names through plain
-    single-initializer declarations; None when a name cannot be followed that way."""
+    single-initializer declarations; None when a name cannot be followed that way.
+
+    `deep` also follows members, imports and exports to the one expression that defines the value:
+    None when there are several definitions, a reassignment, a parameter or no definition. It is for
+    finding code, not for proof: a member read of an options object stays unread otherwise."""
     ctx = _Ctx(model)
+    if deep:
+        return _defining(file, expr, fn, ctx, 0) if file in model.ir else None
     followed = False
     for _ in range(MAX_DEPTH):
         if not isinstance(expr, dict):
@@ -731,6 +830,127 @@ def resolve_value(model, file: str, expr: dict, fn: FunctionIR):
             return None
         fn, expr, file, followed = rec[0], rec[1]["init"], ps[1], True
     return None
+
+
+# -- the defining expression (`resolve_value(deep=True)`) ----------------------------------------
+
+def _defining(rel, e, fn, ctx, depth):
+    if depth > MAX_DEPTH or not isinstance(e, dict):
+        return None
+    k = e.get("k")
+    if k == "name":
+        return _defining_name(rel, e, ctx, depth)
+    if k == "member":
+        return _defining_member(rel, e, fn, ctx, depth)
+    if k == "call":
+        callee, args = e.get("callee") or {}, e.get("args") or []
+        if callee.get("k") == "name" and callee.get("id") == "require" and not callee.get("sym") and args \
+                and args[0].get("k") == "str":
+            imp = next((i for i in ctx.model.ir[rel].imports if i.spec == args[0]["v"]), None)
+            return _defining_import(imp, "default", ctx, depth) if imp else None
+    return e, rel, fn
+
+
+def _defining_name(rel, e, ctx, depth):
+    model = ctx.model
+    ps = _parse_sym(e.get("sym"))
+    hit = _find_import(model.ir[rel], e.get("id", ""))
+    if ps and ps[0] == "src" and ps[1] in model.ir and (ps[1] == rel or not hit):
+        _, drel, name, line = ps
+        idx = ctx.index(drel)
+        rec = idx.vars.get((name, line))
+        if rec is not None:
+            dfn, stmt, path = rec
+            value = stmt.get("init")
+            if value is None or None in path or (name, line) in idx.opaque_writes or idx.assigns.get((name, line)):
+                return None
+            for prop in path:
+                value = {"k": "member", "line": line, "obj": value, "prop": prop, "computed": None}
+            return _defining(drel, value, dfn, ctx, depth + 1)
+    return _defining_import(*hit, ctx, depth) if hit else None
+
+
+def _defining_import(imp, imported, ctx, depth):
+    if imp.resolved not in ctx.model.ir or imported == "*":
+        return None
+    return _defining_export(imp.resolved, imported, ctx, depth + 1)
+
+
+def _defining_export(rel, name, ctx, depth):
+    model = ctx.model
+    f = model.ir[rel]
+    if depth > MAX_DEPTH or exportwrites.rewritten(model, rel, name) or (
+            name == "default" and exportwrites.default_overwritten(model, rel)) or (
+            name != "default" and exportwrites.replaced_by_key(model, rel, name)):
+        return None
+    top = f.function(f.top)
+    reexports = _reexports(f, name)
+    if reexports:
+        return _defining_import(*reexports[0], ctx, depth) if len(reexports) == 1 else None
+    for ex in f.exports:
+        ps = _parse_sym(ex.sym) if ex.name == name else None
+        if ps and ps[0] == "src":
+            return _defining_name(rel, {"k": "name", "id": ps[2], "sym": ex.sym}, ctx, depth + 1)
+    for ex in f.exports:
+        if ex.name == name and ex.value is not None:
+            return _defining(rel, ex.value, top, ctx, depth + 1)
+    direct, whole = [], []
+    for s in _stmts(top.body if top else []):
+        if s.get("k") == "assign" and s.get("op") == "=" and s["target"].get("k") == "member":
+            if _is_module_exports(s["target"]):
+                whole.append(s["value"])
+            elif _is_exports_obj(s["target"]["obj"]) and _prop_name(s["target"]) == name:
+                direct.append(s["value"])
+    if direct:
+        return _defining(rel, direct[0], top, ctx, depth + 1) if len(direct) == 1 else None
+    if len(whole) != 1:
+        return None
+    value = whole[0] if name == "default" else {"k": "member", "line": 0, "obj": whole[0], "prop": name,
+                                                "computed": None}
+    return _defining(rel, value, top, ctx, depth + 1)
+
+
+def _defining_member(rel, e, fn, ctx, depth):
+    prop, owner = _prop_name(e), e.get("obj") or {}
+    if prop is None:
+        return None
+    model = ctx.model
+    if owner.get("k") == "name" and owner.get("id") == "this":
+        cls = _own_class(model, rel, fn)
+        return _defining_class(classes.this_member(model, rel, cls, prop), ctx, depth) if cls else None
+    found = _eval(owner, rel, fn, ctx, 0)
+    if owner.get("k") == "new":
+        found = [(replace(o, holder=_INLINE) if o.kind == "new" and o.site is owner else o, p) for o, p in found]
+    if len(found) != 1:
+        return None
+    o, payload = found[0]
+    if o.kind == "module":
+        return _defining_export(o.key, prop, ctx, depth + 1) if o.key in model.ir else None
+    if o.kind == "obj" and payload is not None:
+        if exportwrites.member_rewritten(model, o.file, prop) or shadowed(payload.get("props"), prop) or (
+                o.holder is not None
+                and objuse.changed(model, o.holder, _function_members(payload, o.file, ctx))):
+            return None
+        value = None
+        for pr in payload.get("props") or []:
+            if pr.get("spread"):
+                value = None
+            elif pr.get("key") == prop and pr.get("computed") is None:
+                value = pr.get("value")
+        top = model.ir[o.file].function(model.ir[o.file].top)
+        return _defining(o.file, value, top, ctx, depth + 1) if value else None
+    hit = classes.find_class(model, o) if o.kind in ("class", "new") else None
+    return _defining_class(classes.member(model, *hit, prop), ctx, depth) if hit else None
+
+
+def _defining_class(found, ctx, depth):
+    if found[0] == "unknown":
+        return None
+    kind, rel, value = found
+    top = ctx.model.ir[rel].function(ctx.model.ir[rel].top)
+    if kind == "method":
+        return {"k": "func", "line": value.line, "ref": value.id}, rel, top
+    return _defining(rel, value, top, ctx, depth + 1)
 
 
 def resolve_function(model, file: str, expr: dict, fn: FunctionIR):

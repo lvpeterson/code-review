@@ -78,7 +78,8 @@ def spec_of(model, rel, fn, call) -> Spec | None:
         spec = None
         if o.kind == "call" and o.key.startswith("npm:"):
             spec = _lookup(_FUNCS, o.key)
-        elif o.kind == "method" and o.base is not None and o.base.key.startswith("npm:"):
+        # `holder`: a method bound to a name read off the instance proves nothing
+        elif o.kind == "method" and o.base is not None and o.base.key.startswith("npm:") and o.holder is None:
             for v in _variants(o.base.key):
                 spec = spec or _METHODS.get((v, o.key))
         if spec is None:

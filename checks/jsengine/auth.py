@@ -25,10 +25,11 @@ from checks.jsengine.exprs import hidden_writes, proving
 from checks.jsengine.exprs import nodes as _nodes
 from checks.jsengine.exprs import prop_of as _prop_of
 from checks.jsengine.ir import FunctionIR, iter_calls
+from checks.jsengine.common import call_sites, text_of as _text
 from checks.jsengine.passport_reg import registrations
 from checks.jsengine.options import MAX_DEPTH as _MAX_DEPTH
 from checks.jsengine.options import plain_value as _plain_value
-from checks.jsengine.routes_express import RouterEvent, _text
+from checks.jsengine.routes_express import RouterEvent
 from core.models import Route
 from core.paths import join_path_segments
 
@@ -430,7 +431,7 @@ def _verdict(model, rel, f, depth, style, res, where, hinted, reqs, nexts) -> _C
                     files += sub.files
                     if sub.cls == "unknown":
                         unknown_call = f"calls {_text(callee)}: {sub.reason}"
-                elif o.kind in ("unknown", "method", "param"):
+                elif o.kind in ("unknown", "method", "param", "prop"):
                     unknown_call = f"calls {_text(callee)} with the request ({o.kind}: {o.key})"
     files = list(dict.fromkeys(files))
     if unknown_call:
@@ -518,6 +519,9 @@ def _classify_origin(model, o, depth: int, path: str | None = None) -> _Cls:
     if o.kind == "method":
         return _Cls("unknown", f"middleware is the result of calling .{o.key}() on a library "
                                f"instance or parameter; its origin cannot be proven")
+    if o.kind == "prop":
+        return _Cls("unknown", f"middleware is the property {o.key} of a library instance ({o.base.key}); "
+                               f"what it does cannot be proven")
     if o.kind == "param":
         return _Cls("unknown", f"middleware is the parameter {o.key.rpartition(':')[2]}; "
                                f"its value depends on the caller")
@@ -718,14 +722,9 @@ def _abs_pos(model, ev: RouterEvent):
     """Where `ev` takes effect in source order: its own position when it sits in the module
     body, else the position of the single unconditional top-level call of its function;
     None when that cannot be established."""
-    from checks.jsengine.routes_express import _Ctx
-
     if ev.fn.id == model.ir[ev.fn_file].top:
         return ev.order
-    ctx = model.cache.get("jsauth_ctx")
-    if ctx is None:
-        ctx = model.cache["jsauth_ctx"] = _Ctx(model, None)
-    sites = ctx.call_sites(ev.fn_file, ev.fn.id)
+    sites = call_sites(model, ev.fn_file, ev.fn.id)
     if len(sites) != 1:
         return None
     rel, sfn, c = sites[0]
@@ -833,25 +832,29 @@ def too_deep(model, file: str, line: int) -> str:
     return note
 
 
-def resolve(model, route: Route, events: dict[str, list[RouterEvent]]) -> AuthState:
-    """Resolve `route`'s auth state; stores `route.meta["auth"]` and `route.auth_decorators`."""
-    try:
-        with proving(model):
-            state = _resolve(model, route, events)
-    except RecursionError:  # evaluating deeply nested code: no verdict, and the other routes go on
-        route.auth_decorators = []
-        why = too_deep(model, route.file, route.line)
-        state = AuthState("unknown", why, [why], [route.file])
+def record(route: Route, state: AuthState, texts: list[str]) -> AuthState:
+    """Store a resolution on its route: `meta["auth"]` and, in `auth_decorators`, `texts`."""
+    route.auth_decorators = texts
     route.meta["auth"] = {"state": state.state, "source": state.source, "reasons": state.reasons}
     return state
 
 
-def _resolve(model, route: Route, events) -> AuthState:
+def resolve(model, route: Route, events: dict[str, list[RouterEvent]]) -> AuthState:
+    """Resolve `route`'s auth state and record it on the route."""
+    try:
+        with proving(model):
+            state, texts = _resolve(model, route, events)
+    except RecursionError:  # evaluating deeply nested code: no verdict, and the other routes go on
+        why = too_deep(model, route.file, route.line)
+        state, texts = AuthState("unknown", why, [why], [route.file]), []
+    return record(route, state, texts)
+
+
+def _resolve(model, route: Route, events) -> tuple[AuthState, list[str]]:
     ev = _find_route_event(route, events)
     if ev is None:
-        route.auth_decorators = []
         return AuthState("unknown", "route registration not found",
-                         ["the route's registration event could not be located"])
+                         ["the route's registration event could not be located"]), []
     chains = _chains(ev.router, _parents(events))
     exact = [c for c in chains
              if join_path_segments(*[(x.path or "/") for x in c], ev.path or "/") == route.path]
@@ -867,15 +870,11 @@ def _resolve(model, route: Route, events) -> AuthState:
         # Not provably reached through the mounts the engine saw: protected only by
         # the route's own middleware, otherwise at best unknown.
         if all(w.route_level for w in walks):
-            route.auth_decorators = texts
-            return AuthState("protected", walks[0].route_level[0], reasons, files)
-        route.auth_decorators = []
-        return AuthState("unknown", caps[0], reasons + [u for u in unknown if u not in reasons], files)
+            return AuthState("protected", walks[0].route_level[0], reasons, files), texts
+        return AuthState("unknown", caps[0], reasons + [u for u in unknown if u not in reasons], files), []
     if all(w.protective for w in walks):
-        route.auth_decorators = texts
-        return AuthState("protected", walks[0].protective[0][1], reasons, files)
-    route.auth_decorators = []
+        return AuthState("protected", walks[0].protective[0][1], reasons, files), texts
     if unknown or any(w.protective for w in walks):
         why = unknown[0] if unknown else "protected on some mount paths but not all"
-        return AuthState("unknown", why, reasons + [u for u in unknown if u not in reasons], files)
-    return AuthState("unprotected", "no authentication middleware found", reasons, files)
+        return AuthState("unknown", why, reasons + [u for u in unknown if u not in reasons], files), []
+    return AuthState("unprotected", "no authentication middleware found", reasons, files), []

@@ -165,7 +165,8 @@ def _library_call(model, rel, g, call) -> bool:
     found = origins(model, rel, callee, g)
     return bool(found) and all(
         (o.kind in ("npm", "call", "new") and o.key.startswith("npm:"))
-        or (o.kind == "method" and o.base is not None and o.base.key.startswith("npm:")) for o in found)
+        or (o.kind == "method" and o.base is not None and o.base.key.startswith("npm:") and o.holder is None)
+        for o in found)
 
 
 def _changed_by(model, rel, name: str, local: str, seen: set) -> bool:

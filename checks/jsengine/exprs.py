@@ -73,6 +73,16 @@ def shadowed(props, prop: str) -> bool:
     return after
 
 
+def binds_own(call, n) -> bool:
+    """`n.m.bind(n)`: the object `n` is only made the receiver of its own member."""
+    args = call.get("args") or []
+    callee = call.get("callee") or {}
+    if len(args) != 1 or args[0] is not n or prop_of(callee) != "bind":
+        return False
+    base, props = chain(callee.get("obj"))
+    return len(props) == 1 and is_name(base, n.get("id")) and base.get("sym") == n.get("sym")
+
+
 def nodes(node):
     """Every dict under `node` (statements and expressions); nested function literals are
     references (`func`), so their bodies are not entered."""

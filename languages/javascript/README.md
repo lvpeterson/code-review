@@ -109,10 +109,9 @@ A route may still be reported `protected` when it is not in these cases:
 - a strategy is registered by a `passport.use(...)` call made in a class field or chained onto
   another one, or the `authenticate` method of a strategy class is replaced;
 - the project replaces a library function a check relies on, such as `jwt.verify = ...`;
-- a member of an exported object is changed through `module.require`, or by a library helper such as
-  `_.set`;
-- a getter looks like a login check;
-- a check is bound to a made-up request with `.bind`;
+- a member of an exported object is changed through `module.require`, or a member of an object or a
+  class instance is changed by a library helper such as `_.set`;
+- a getter of an object literal looks like a login check;
 - a file re-exports a check and also writes `exports.<name>`;
 - a member is changed through an `export import` alias.
 

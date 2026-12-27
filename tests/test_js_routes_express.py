@@ -1,6 +1,8 @@
 """Express route discovery on the JS IR; every test runs on both frontends (js_mode)."""
 from pathlib import Path
 
+import pytest
+
 from checks.jsengine import project
 from checks.jsengine.routes_express import discover
 
@@ -264,3 +266,51 @@ def test_param_register_with_imported_handler_is_a_route(tmp_path, js_mode):
     })
     assert [r.path for r in routes] == ["/x"]
     assert routes[0].meta["router_unresolved"] is True
+
+
+# -- test files ----------------------------------------------------------------------------------------
+
+_APP = ("const express = require('express');\nconst app = express();\nconst h = (q, r) => r.json({});\n"
+        "app.get('/a', h);\nmodule.exports = app;\n")
+_IN_TEST = ("const app = require('../app');\nconst requireAuth = require('../auth');\n"
+            "app.use(requireAuth);\napp.get('/only-test', (q, r) => r.end());\n")
+_NOTE = "route registrations in test files are not listed"
+
+
+@pytest.mark.parametrize("name", ["test/app.test.js", "src/app.spec.js", "__tests__/app.js", "__mocks__/app.js"])
+def test_registrations_in_test_files_are_not_listed(tmp_path, js_mode, name):
+    files = {"app.js": _APP, "auth.js": "module.exports = (req, res, next) => next();\n",
+             name: _IN_TEST.replace("'../", "'../" if "/" in name else "'./")}
+    _w(tmp_path, files)
+    model = project.get_model(tmp_path)
+    routes, events = discover(model)
+    assert [r.path for r in routes] == ["/a"]
+    assert not any(e.file == name for evs in events.values() for e in evs)
+    discover(model)
+    assert [n for n in model.notes if _NOTE in n] == [f"1 {_NOTE}"]
+
+
+@pytest.mark.parametrize("load", [
+    "require('./routes.test');\n", "import './routes.test';\n", "export * from './routes.test';\n",
+    "async function f() { await import('./routes.test') }\n", "module.require('./routes.test');\n",
+], ids=["require", "import", "reexport", "dynamic", "module_require"])
+def test_a_test_named_file_the_app_loads_keeps_its_routes(tmp_path, js_mode, load):
+    files = {"routes.test.js": "const express = require('express');\nconst r = express.Router();\n"
+                               "r.get('/x', (q, s) => s.end());\nmodule.exports = r;\n",
+             "app.js": load + _APP}
+    _w(tmp_path, files)
+    model = project.get_model(tmp_path)
+    assert {r.path for r in discover(model)[0]} == {"/x", "/a"}
+    assert not any(_NOTE in n for n in model.notes)
+
+
+@pytest.mark.parametrize("use", ["app.use([a, b]);", "const c = new C();\napp.use(c.a.bind(c));"],
+                         ids=["list", "bound_method"])
+def test_middleware_forms_are_events(tmp_path, js_mode, use):
+    src = ("const express = require('express');\nconst app = express();\n"
+           "function a(q, r, n) { n() }\nfunction b(q, r, n) { n() }\nclass C { a(q, r, n) { n() } }\n"
+           + use + "\napp.get('/x', (q, r) => r.end());\n")
+    _w(tmp_path, {"app.js": src})
+    events = discover(project.get_model(tmp_path))[1]
+    used = [e for evs in events.values() for e in evs if e.kind == "use"]
+    assert len(used) == 1 and used[0].path is None and len(used[0].args) == 1

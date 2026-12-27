@@ -341,3 +341,60 @@ def test_default_export_object_changed_elsewhere_is_unknown(tmp_path, js_mode, w
                            "barrel.js": "export { default as o } from './x'\n", "w.js": writer,
                            "app.js": "import o from './x'\napp.use(o.fn)\n"})
     assert got and all(o.kind == "unknown" for o in got), got
+
+
+# -- properties of library instances, and the expression that defines a value --------------------------
+
+def test_destructured_library_property_is_prop(tmp_path, js_mode):
+    files = {"auth.ts": "import NextAuth from 'next-auth';\nexport const { auth, handlers } = NextAuth({});\n",
+             "app.ts": "import { auth, handlers } from './auth';\nr.use(auth);\nr.use(auth());\nr.use(handlers.GET);\n"
+                       "r.use(auth.bind(a, b));\n"}
+    _w(tmp_path, files)
+    model = project.get_model(tmp_path)
+    fn = model.ir["app.ts"].function(model.ir["app.ts"].top)
+    uses = [c["args"][0] for c in iter_calls(fn) if c["callee"].get("prop") == "use"]
+    got = [bindings.origins(model, "app.ts", e, fn) for e in uses]
+    assert [[(o.kind, o.key) for o in g] for g in got[:3]] == [
+        [("prop", "auth")], [("method", "auth")], [("prop", "handlers.GET")]]
+    assert {g[0].base.key for g in got[:3]} == {"npm:next-auth#default"}
+    assert got[3][0].kind == "unknown"
+
+
+def test_nested_library_member_is_dotted(tmp_path, js_mode):
+    _, _, _, got = _origins(tmp_path, {
+        "app.ts": "import { betterAuth } from 'better-auth';\nconst auth = betterAuth({});\n"
+                  "r.use(auth.api.getSession());\n",
+    }, "app.ts", "use", 0)
+    assert [(o.kind, o.key, o.base.key) for o in got] == [("method", "api.getSession", "npm:better-auth#betterAuth")]
+
+
+def _deep(tmp_path, files):
+    _w(tmp_path, files)
+    model = project.get_model(tmp_path)
+    expr, fn = _arg(model, "app.js", "use", 0)
+    got = bindings.resolve_value(model, "app.js", expr, fn, deep=True)
+    return got and (got[0]["k"], got[1])
+
+
+@pytest.mark.parametrize("files", [
+    {"app.js": "const f = () => 1;\nconst g = f;\nr.use(g);\n"},
+    {"app.js": "const o = { a: { b: () => 1 } };\nr.use(o.a.b);\n"},
+    {"m.js": "module.exports = () => 1;\n", "app.js": "const f = require('./m');\nr.use(f);\n"},
+    {"m.js": "exports.f = () => 1;\n", "app.js": "const { f } = require('./m');\nr.use(f);\n"},
+    {"m.js": "export default () => 1;\n", "i.js": "export { default as f } from './m';\n",
+     "app.js": "import { f } from './i';\nr.use(f);\n"},
+    {"m.js": "export const f = () => 1;\n", "app.js": "import * as m from './m';\nr.use(m.f);\n"},
+], ids=["name", "member", "require", "destructured", "barrel", "namespace"])
+def test_resolve_value_follows_to_the_defining_expression(tmp_path, js_mode, files):
+    assert _deep(tmp_path, files)[0] == "func"
+
+
+@pytest.mark.parametrize("files", [
+    {"app.js": "let f = () => 1;\nif (x) f = () => 2;\nr.use(f);\n"},
+    {"app.js": "function g(f) { r.use(f) }\n"},
+    {"app.js": "r.use(missing);\n"},
+    {"m.js": "exports.f = () => 1;\nif (x) exports.f = () => 2;\n", "app.js": "const { f } = require('./m');\nr.use(f);\n"},
+    {"app.js": "const o = { a: () => 1 };\no.a = () => 2;\nr.use(o.a);\n"},
+], ids=["reassigned", "parameter", "undefined", "export_twice", "member_written"])
+def test_resolve_value_gives_up(tmp_path, js_mode, files):
+    assert _deep(tmp_path, files) is None

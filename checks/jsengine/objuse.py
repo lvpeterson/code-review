@@ -19,10 +19,11 @@ for anything is a change. Test files are ignored.
 """
 from __future__ import annotations
 
-from checks.jsengine.exprs import (chain, default_values, hidden_writes, is_name, is_test_file, nodes, pattern_names,
+from checks.jsengine.exprs import (binds_own, chain, default_values, hidden_writes, is_name, is_test_file, nodes, pattern_names,
                                    prop_of)
 
 _EXPORT_ROOTS = {"module", "exports"}
+_PROTOTYPE = {"prototype", "__proto__", "constructor"}
 _FN = "<function>"  # ends a path: what is there is a function picked out of the object, not the object
 
 
@@ -192,7 +193,8 @@ def plain(model, rel, g, n, anc) -> bool:
     if not isinstance(parent, dict):
         return False
     if cur is not n:  # a member chain `m.a.b`: a read, unless it is written, deleted or incremented
-        if _writes(anc, cur):
+        # what hangs on a prototype is shared: a reference to it can change the object itself
+        if _writes(anc, cur) or _PROTOTYPE & set(chain(cur)[1]):
             return False
         return not (parent.get("k") == "unary" and parent.get("op") in ("delete", "++", "--"))
     pk = parent.get("k")
@@ -213,7 +215,13 @@ def plain(model, rel, g, n, anc) -> bool:
     if pk == "spread":
         grand = anc[i - 1] if i >= 1 else None
         return isinstance(grand, dict) and grand.get("k") == "arr"
+    if pk == "new" and parent.get("callee") is n:
+        return True  # an instance is made of a class
+    if pk == "bin" and parent.get("op") == "instanceof" and parent.get("r") is n:
+        return True
     if pk == "call" and any(a is n for a in parent.get("args") or []):
+        if binds_own(parent, n):
+            return True
         from checks.jsengine.bindings import origins  # bindings imports this module
 
         found = origins(model, rel, parent.get("callee") or {}, g)
