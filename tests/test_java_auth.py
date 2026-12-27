@@ -482,9 +482,11 @@ def test_security_of_one_app_does_not_cover_an_independent_app(tmp_path):
 def test_chain_in_a_dependency_module_applies_to_the_app(tmp_path):
     files = {
         "pom.xml": "<project><modules><module>lib</module><module>app</module></modules></project>",
-        "lib/pom.xml": _APP_POM.format(name="sec-lib", deps=_DEP.format("spring-boot-starter-security")),
+        "lib/pom.xml": _APP_POM.format(name="sec-lib", deps=_DEP.format("spring-boot-starter-security")).replace(
+            "<project>", "<project><groupId>com.example</groupId>"),
         "lib/src/main/java/com/x/Sec.java": _CHAIN,
-        "app/pom.xml": _APP_POM.format(name="app", deps=_DEP.format("sec-lib")),
+        "app/pom.xml": _APP_POM.format(name="app", deps=_DEP.format("sec-lib").replace(
+            "org.springframework.boot", "com.example")),
         "app/src/main/java/com/x/C.java": _CTRL_ONE,
         "other/pom.xml": _APP_POM.format(name="other", deps=_DEP.format("spring-boot-starter-web")),
         "other/src/main/java/com/x/C3.java": _CTRL_ONE.replace("class C ", "class C3 "),

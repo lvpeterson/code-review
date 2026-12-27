@@ -13,6 +13,7 @@ from functools import lru_cache
 
 from core.fsutil import read_text_safe
 
+from checks.javaengine import units
 from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types
 
 UNRESOLVED_PATH = "<unresolved>"
@@ -124,60 +125,141 @@ def build(model) -> SecurityModel:
 
 # -- module scoping ------------------------------------------------------------
 
-def _ancestors(model, mod) -> list:
-    """Modules whose directory contains `mod`'s (a parent build file's dependencies are
-    inherited by its children)."""
-    return [m for m in model.modules
-            if m is not mod and (m.dir == "" or mod.dir.startswith(m.dir + "/"))]
+_STARTERS = {"spring-boot-starter-security", "spring-security-config"}
+_BOOT = "org.springframework.boot"
+_SPRING_SECURITY = "org.springframework.security"
 
 
-def visible_dirs(model, module_dir: str) -> list[str]:
-    """Module dirs whose security configuration applies to code in `module_dir`: the module
-    itself, the modules it depends on (transitively, matched by artifact id or Gradle
-    project path), and the root module when the module has no build file of its own."""
-    by_dir = {m.dir: m for m in model.modules}
-    start = by_dir.get(module_dir)
-    if start is None:
-        return [m.dir for m in model.modules]
-    seen = [start.dir]
-    if start.build_file is None and start.dir != "" and "" in by_dir:
-        seen.append("")
-    todo = list(seen)
-    while todo:
-        mod = by_dir[todo.pop()]
-        wanted = {dep[1] for dep in mod.dependencies}
-        for other in model.modules:
-            if other.dir in seen:
+def _removes_security(e) -> bool:
+    """The exclusion can match the security starter or a Spring Security artifact."""
+    if e.artifact is None:
+        return e.group in (None, _BOOT, _SPRING_SECURITY)
+    if e.group == _SPRING_SECURITY:
+        return True
+    if e.artifact.startswith("spring-security-"):
+        return e.group is None
+    return e.group in (None, _BOOT) and (e.artifact == "spring-boot-starter-security"
+                                         or e.artifact.startswith("spring-boot-starter-oauth2-"))
+
+
+def _starter_reach(model, reached, unit: str) -> tuple[str, str]:
+    """('present' | 'maybe' | 'dropped' | 'none', reason) for the security starter in a unit."""
+    by_dir = units.modules_by_dir(model)
+    maven = (by_dir[unit].build_file or "").endswith("pom.xml")
+    state, why = "none", ""
+    for d, paths in reached.paths.items():
+        mod = by_dir[d]
+        for group, artifact, _ in mod.effective_dependencies:
+            if artifact not in _STARTERS:
                 continue
-            by_artifact = bool(other.artifact_id) and other.artifact_id in wanted
-            by_project = any(p == other.dir or p.rsplit("/", 1)[-1] == other.artifact_id
-                             for p in mod.project_deps)
-            if by_artifact or by_project:
-                seen.append(other.dir)
-                todo.append(other.dir)
-    return seen
+            if d != unit and units.is_optional(mod, group, artifact):
+                state = "dropped" if state == "none" else state
+                continue
+            own = [*mod.global_exclusions, *mod.edge_exclusions.get(f"{group}:{artifact}", [])]
+            results, lines = [], []
+            for path in paths:
+                hits = [e for e in [*path, *own] if _removes_security(e)]
+                results.append("no" if not hits else "yes" if any(e.certain for e in hits) else "maybe")
+                lines += [e.line for e in hits]
+            if all(r == "yes" for r in results):
+                state = "dropped" if state == "none" else state
+            elif all(r == "no" for r in results) or (not maven and "no" in results):
+                return "present", ""
+            else:
+                state = "maybe"
+                why = (f"the security starter may be excluded by the exclusion at line {min(lines)} of the "
+                       f"build of module {units.label(d)}")
+    return state, why
+
+
+def _autoconfigure_excluded(model, reached) -> str:
+    by_dir = units.modules_by_dir(model)
+    for d in reached.paths:
+        mod = by_dir[d]
+        for e in [*mod.global_exclusions, *(x for v in mod.edge_exclusions.values() for x in v)]:
+            if e.artifact == "spring-boot-autoconfigure" and e.group in (None, _BOOT):
+                return (f"spring-boot-autoconfigure is excluded at line {e.line} of the build of module "
+                        f"{units.label(d)}; Spring Boot default security may not apply")
+    return ""
+
+
+def _unread_build(mod) -> str:
+    return f"build of module {units.label(mod.dir)} could not be fully read ({mod.build_unreadable})"
+
+
+def _unknown_parent(mod) -> str:
+    if mod.external_parent in (None, f"{_BOOT}:spring-boot-dependencies"):
+        return ""
+    return f"parent {mod.external_parent} is not in the scan and may add or exclude the security starter"
+
+
+def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
+    view = sec._views.get(unit)
+    if view is not None:
+        return view
+    by_dir = units.modules_by_dir(model)
+    reached = units.reach(model, unit)
+    visible = list(reached.paths)
+    sigs = [sec.modules[d] for d in visible if d in sec.modules]
+    ms = _merge_method_security([s.method_security for s in sigs])
+    externals = [p for s in sigs if s.external_config for p in s.external_config.split("; ")]
+    hidden = [s.hidden_config for s in sigs if s.hidden_config]
+    hidden += [_unread_build(by_dir[d]) for d in visible if by_dir[d].build_unreadable]
+    externals += [x for x in (_unknown_parent(by_dir[d]) for d in visible) if x]
+    chains = [c for c in sec.chains if c.module in reached.paths]
+    ignoring = [r for r in sec.ignoring if r.module in reached.paths]
+    starter, why = _starter_reach(model, reached, unit)
+    if starter == "maybe":
+        externals.append(why)
+    elif starter == "dropped" and chains:
+        hidden.append(f"the security dependency does not reach {units.label(unit)}; "
+                      "its filter chains may not apply")
+    auto = _autoconfigure_excluded(model, reached)
+    if auto:
+        externals.append(auto)
+    maybe = []
+    for mod in model.modules:
+        if mod.dir not in reached.uncertain:
+            continue
+        sig = sec.modules.get(mod.dir)
+        if mod.build_unreadable:
+            maybe.append(_unread_build(mod))
+        if mod.build_unreadable or _unknown_parent(mod) or (sig and (
+                sig.starter or sig.external_config or sig.hidden_config or sig.method_security.source)) or any(
+                c.module == mod.dir for c in sec.chains) or any(r.module == mod.dir for r in sec.ignoring):
+            maybe.append(f"module {units.label(mod.dir)} may provide security configuration "
+                         f"({reached.uncertain[mod.dir]})")
+    if maybe:
+        ms.unresolved_flags |= {k for k in ("pre_post", "secured", "jsr250") if not getattr(ms, k)}
+        ms.resolved = not ms.unresolved_flags
+        hidden += maybe
+    view = sec._views[unit] = SecurityModel(
+        chains, ignoring, starter == "present", "; ".join(dict.fromkeys(externals)) or None,
+        ms, {}, "; ".join(dict.fromkeys(hidden)) or None, True)
+    return view
+
+
+def views(model, sec: SecurityModel, rel: str) -> list[tuple[str, SecurityModel]]:
+    """One (unit dir, view) per deployment unit of the source file at `rel`."""
+    if sec.scoped_view or not sec.modules:
+        return [(model.module_of(rel).dir, sec)]
+    return [(u, _view(model, sec, u)) for u in units.units_for(model, rel)]
+
+
+def possible_views(model, sec: SecurityModel, rel: str) -> list[tuple[str, str, SecurityModel]]:
+    """(unit dir, reason, view) for modules that may also deploy the source file at `rel`."""
+    if sec.scoped_view or not sec.modules:
+        return []
+    return [(u, why, _view(model, sec, u)) for u, why in units.possible_units(model, rel)]
 
 
 def scoped(model, sec: SecurityModel, rel: str) -> SecurityModel:
-    """The part of `sec` that applies to a source file at `rel`, by its module."""
+    """The one view of `sec` for a source file at `rel`: its unit's, or its own module's when
+    several units deploy it."""
     if sec.scoped_view or not sec.modules:
         return sec
-    module_dir = model.module_of(rel).dir
-    view = sec._views.get(module_dir)
-    if view is None:
-        visible = visible_dirs(model, module_dir)
-        sigs = [sec.modules[d] for d in visible if d in sec.modules]
-        ms = _merge_method_security([s.method_security for s in sigs])
-        externals = [s.external_config for s in sigs if s.external_config]
-        hidden = [s.hidden_config for s in sigs if s.hidden_config]
-        view = SecurityModel(
-            [c for c in sec.chains if c.module in visible],
-            [r for r in sec.ignoring if r.module in visible],
-            any(s.starter for s in sigs),
-            "; ".join(dict.fromkeys(p for e in externals for p in e.split("; "))) or None,
-            ms, {}, "; ".join(dict.fromkeys(hidden)) or None, True)
-        sec._views[module_dir] = view
-    return view
+    found = units.units_for(model, rel)
+    return _view(model, sec, found[0] if len(found) == 1 else model.module_of(rel).dir)
 
 
 # -- Ant / regex matching ----------------------------------------------------
@@ -1122,13 +1204,8 @@ class _Builder:
 
     # -- signals
 
-    def _chain_of_modules(self, mod) -> list:
-        """`mod` and its ancestors: a parent build file's dependencies are inherited."""
-        return [mod] + _ancestors(self.model, mod)
-
     def _starter(self, mod) -> bool:
-        wanted = {"spring-boot-starter-security", "spring-security-config"}
-        return any(dep[1] in wanted for m in self._chain_of_modules(mod) for dep in m.dependencies)
+        return any(dep[1] in _STARTERS for dep in mod.effective_dependencies)
 
     def _external_config(self, files: list[FileIR], mod) -> str | None:
         reasons: list[str] = []
@@ -1145,14 +1222,18 @@ class _Builder:
                             if "Security" in _simple(ty) and self.index.resolve_type(ty, f) is None:
                                 reasons.append(f"@Import of {ty}, which is not in the repository, "
                                                f"may configure security ({f.path}:{a.line})")
-        for owner in self._chain_of_modules(mod):
-            for group, artifact, _ in owner.dependencies:
-                if "security" in artifact.lower() and group not in (
-                        "org.springframework.security", "org.springframework.boot"):
-                    dep = f"{group}:{artifact}" if group else artifact
-                    msg = f"build dependency {dep} may provide security configuration"
-                    if msg not in reasons:
-                        reasons.append(msg)
+        for group, artifact, _ in mod.effective_dependencies:
+            if "security" in artifact.lower() and group not in (_SPRING_SECURITY, _BOOT):
+                dep = f"{group}:{artifact}" if group else artifact
+                msg = f"build dependency {dep} may provide security configuration"
+                if msg not in reasons:
+                    reasons.append(msg)
+        for group, artifact, _ in mod.uncertain_dependencies:
+            if "security" in artifact.lower() or group == _SPRING_SECURITY:
+                dep = f"{group}:{artifact}" if group else artifact
+                msg = f"build dependency {dep} is declared conditionally and may provide security"
+                if msg not in reasons:
+                    reasons.append(msg)
         return "; ".join(reasons) or None
 
     def _method_security(self, files: list[FileIR]) -> MethodSecurity:

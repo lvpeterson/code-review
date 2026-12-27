@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from checks.javaengine import security_spring
+from checks.javaengine import security_spring, units
 from checks.javaengine.ir import Annotation, FileIR, Method, TypeDecl, iter_types
 from checks.javaengine.security_spring import simple, spel_verdict
 
@@ -327,8 +327,7 @@ def _undecided(u: AuthVerdict) -> str:
     return f"URL-level verdict undecidable: {u.reason}" if u.state == "unknown" and u.reason else ""
 
 
-def resolve(model, sec, route) -> AuthVerdict:
-    sec = security_spring.scoped(model, sec, route.file)  # the route's module (and its deps)
+def _resolve_view(model, sec, route) -> AuthVerdict:
     mstate, msource, mreason = _method_verdict(model, sec, route)
     unresolved_path = bool(route.meta.get("path_unresolved")) or route.path == "<unresolved>"
     if mstate == "protected":
@@ -352,8 +351,35 @@ def resolve(model, sec, route) -> AuthVerdict:
                                   u.ignored)
         else:
             verdict = u
+    return verdict
+
+
+def resolve(model, sec, route) -> AuthVerdict:
+    """The least protected verdict over every unit that deploys the route."""
+    got = [(u, _resolve_view(model, view, route)) for u, view in security_spring.views(model, sec, route.file)]
+    unit, worst = min(got, key=lambda p: _RANK[p[1].state])  # ties: the first unit
+    verdict = AuthVerdict(worst.state, worst.source, worst.reason, any(v.ignored for _, v in got))
+    if len(got) > 1:
+        tag = f" [deployed by {units.label(unit)}]"
+        if verdict.source:
+            verdict.source += tag
+        else:
+            verdict.reason += tag
+    if _RANK[verdict.state] > _RANK["unknown"]:
+        # A unit that only may deploy the code can lower a verdict to unknown, never below.
+        for other, why, view in security_spring.possible_views(model, sec, route.file):
+            v = _resolve_view(model, view, route)
+            if _RANK[v.state] < _RANK[worst.state]:
+                reason = f"module {units.label(other)} may deploy this code ({why})"
+                if v.reason:
+                    reason += f": {v.reason}"
+                verdict = AuthVerdict("unknown", "", reason, verdict.ignored)
+                break
     route.meta["auth"] = {"state": verdict.state, "source": verdict.source,
                           "reason": verdict.reason, "ignored": verdict.ignored}
+    if len(got) > 1:
+        route.meta["auth"]["units"] = [{"unit": u, "state": v.state, "source": v.source, "reason": v.reason}
+                                       for u, v in got]
     route.auth_matcher_verdict = (verdict.source if verdict.source.startswith("SecurityFilterChain ")
                                   else None)
     return verdict

@@ -3,7 +3,7 @@ security annotation that is not enabled), JAVA-AUTHZ-008 (route excluded from Sp
 """
 from __future__ import annotations
 
-from checks.javaengine import auth, security_spring
+from checks.javaengine import auth, security_spring, units
 from checks.javaengine.findings import java_finding
 from checks.javaengine.ir import iter_methods, iter_types
 
@@ -101,15 +101,14 @@ def _route_findings(route, v) -> list:
 
 
 def _method_security_findings(model, sec) -> list:
-    # Enabling is per module (a module sees its own @Enable* and its dependencies'), so
-    # the first use and the annotation names are tracked per (module, flag).
+    # Enabling is per deployment unit (a unit sees the @Enable* of what reaches it), so the
+    # first use, the annotation names and the units with the flag off are kept per (module, flag).
     first: dict[tuple[str, str], tuple[str, int]] = {}
     seen: dict[tuple[str, str], list[str]] = {}
-    scopes: dict[str, object] = {}
+    off: dict[tuple[str, str], tuple[list, list]] = {}  # (units where off, units where unreadable)
     for f in model.files:
         mod = model.module_of(f.path).dir
-        ms = scopes[mod] = security_spring.scoped(model, sec, f.path).method_security
-        enabled = {"pre_post": ms.pre_post, "secured": ms.secured, "jsr250": ms.jsr250}
+        scopes = None
         for t in iter_types(f):
             if t.kind == "annotation":
                 continue  # a meta-annotation declaration counts where it is used
@@ -120,28 +119,43 @@ def _method_security_findings(model, sec) -> list:
                 names = {n.rsplit(".", 1)[-1] for n in model.index.annotation_names(a, f)}
                 for flag, anns, _ in _GROUPS:
                     for name in anns:
-                        if name in names and not enabled[flag]:
+                        if name not in names:
+                            continue
+                        if scopes is None:
+                            scopes = security_spring.views(model, sec, f.path)
+                            maybe = security_spring.possible_views(model, sec, f.path)
+                        bad, unread = [], []
+                        for u, view in scopes:
+                            ms = view.method_security
+                            if not getattr(ms, flag):
+                                (unread if flag in ms.unresolved_flags else bad).append(u)
+                        unread += [u for u, _, view in maybe if not getattr(view.method_security, flag)]
+                        if bad or unread:
+                            off[(mod, flag)] = (bad, unread)
                             first.setdefault((mod, flag), (f.path, a.line))
                             if name not in seen.setdefault((mod, flag), []):
                                 seen[(mod, flag)].append(name)
     out = []
     for mod in dict.fromkeys(m for m, _ in first):
-        ms = scopes[mod]
         for flag, anns, enable in _GROUPS:
             if (mod, flag) not in first:
                 continue
             file, line = first[(mod, flag)]
             listed = ", ".join(f"@{n}" for n in seen[(mod, flag)])
-            if flag in ms.unresolved_flags:  # the flag could not be read: possibly not enforced
+            bad, unread = off[(mod, flag)]
+            where = ""
+            if len(units.units_for(model, file)) > 1 or (bad or unread) != units.units_for(model, file):
+                where = " in " + ", ".join(units.label(u) for u in dict.fromkeys(bad or unread))
+            if not bad:  # the flag could not be read: possibly not enforced
                 out.append(java_finding(
                     "JAVA-AUTHZ-003", "high", "Method security annotation may not be enabled",
-                    f"{listed} is used but its enabling flag could not be read, so the annotation "
+                    f"{listed} is used but its enabling flag could not be read{where}, so the annotation "
                     f"may be silently not enforced. Verify {enable}.",
                     file, line, confidence="REVIEW"))
                 continue
             out.append(java_finding(
                 "JAVA-AUTHZ-003", "high", "Method security annotation is not enabled",
-                f"{listed} is used but its enabling flag is off, so the annotation is silently not "
+                f"{listed} is used but its enabling flag is off{where}, so the annotation is silently not "
                 f"enforced. Add {enable}.",
                 file, line))
     return out

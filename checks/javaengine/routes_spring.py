@@ -135,10 +135,10 @@ class _Discovery:
         if module.build_file is None:  # no build file: any module's dependencies count
             key = "*"
             if key not in self._arts:
-                self._arts[key] = {d[1] for m in self.model.modules for d in m.dependencies}
+                self._arts[key] = {d[1] for m in self.model.modules for d in m.effective_dependencies}
             return self._arts[key]
         if module.dir not in self._arts:
-            self._arts[module.dir] = {d[1] for d in module.dependencies}
+            self._arts[module.dir] = {d[1] for d in module.effective_dependencies}
         return self._arts[module.dir]
 
     def _kind(self, rel: str) -> str:
