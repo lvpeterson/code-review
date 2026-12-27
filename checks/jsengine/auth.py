@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from checks.jsengine import assumptions, casing, flow, table_options, unless
+from checks.jsengine import assumptions, casing, flow, table_options, unless, writes
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, STATE_READERS, key_in, table_class
 from checks.jsengine.bindings import origins, resolve_value
 from checks.jsengine.exprs import callee_name as _callee_name
@@ -144,8 +144,11 @@ def _weak_auth(model, origin) -> str | None:
     if not site or site.get("k") != "call":
         return None
     pkg = _pkg(origin.key) if origin.key.startswith("npm:") else ""
-    if key_in(STATE_READERS, origin.key) and not assumptions.server_state_trusted():
-        return assumptions.STATE_REASON
+    if key_in(STATE_READERS, origin.key):
+        if not assumptions.server_state_trusted():
+            return assumptions.STATE_REASON
+        if writes.unread_writes(model):
+            return "server state may be written in a file the engine does not analyse, or in a test file"
     fn = _top_fn(model, origin.file)
     args = site.get("args") or []
     if fn is None:

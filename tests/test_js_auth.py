@@ -1199,10 +1199,10 @@ def test_state_filled_from_request_data_in_another_file_is_not_proof(tmp_path, j
     assert _states(tmp_path, files)["/a"] in _NOT_PROTECTED_SET
 
 
-def test_state_filled_in_a_test_file_is_ignored(tmp_path, js_mode):
+def test_state_filled_in_a_test_file_is_not_ignored(tmp_path, js_mode):
     files = {"app.js": _GUARD_APP,
              "session.test.js": "const express = require('express');\nconst app = express();\n" + _POISON_FILES["decode"]}
-    assert _states(tmp_path, files) == {"/a": "protected"}
+    assert _states(tmp_path, files) == {"/a": "unknown"}
 
 
 def test_context_state_filled_from_request_data_is_not_proof(tmp_path, js_mode):
@@ -1329,8 +1329,6 @@ _R4_TRUSTED = {
     "other_name": ("user", "module.exports = (req, res, next) => { req.profile = JSON.parse(req.headers.x); res.locals.theme = req.query.t; next(); };\n", None),
     "below_the_state": ("user", "module.exports = (req, res, next) => { req.user.role = req.body.role; next(); };\n", None),
     "plain_local_object": ("user", "module.exports = (req, res, next) => { const o = {}; o.user = JSON.parse(req.headers.x); next(); };\n", None),
-    "write_in_test_file": ("user", "module.exports = 1;\n", {"__tests__/set.js": "module.exports = (req) => { req.user = req.headers['x-user']; };\n",
-                                                           "set.test.js": "module.exports = (req) => { req.user = {}; };\n"}),
     "verified_through_local": ("user", "module.exports = (req, res, next) => { const p = jwt.verify(req.headers.authorization, k); req.user = p; next(); };\n", None),
     "ternary_verified_or_null": ("user", "module.exports = (req, res, next) => { req.user = req.query.a ? jwt.verify(req.headers.authorization, k) : null; next(); };\n", None),
 }
@@ -1386,6 +1384,9 @@ _R4_LOGIN_HEAD = ("module.exports = async (req, res) => {\n"
                   "  const user = await User.findOne({ email: req.body.email });\n")
 # (guard, other.js, extra files): a write that is not trusted: the guard must not be `protected`
 _R4_UNTRUSTED = {
+    # a test-named file can still be loaded by the app, so its writes count
+    "write_in_test_file": ("user", "module.exports = 1;\n", {"__tests__/set.js": "module.exports = (req) => { req.user = req.headers['x-user']; };\n",
+                                                           "set.test.js": "module.exports = (req) => { req.user = {}; };\n"}),
     # the reviewer's cases p3, p4, p5, p13, p19, p29-p31, p35, p41, p42, p48
     "p3_helper_param": ("user", "function attach(r, v) { r.user = v }\nmodule.exports = (req, res, next) => { attach(req, req.headers['x-user']); next(); };\n", None),
     "p4_multidef": ("user", "module.exports = (req, res, next) => { let u = null; if (req.headers['x-user']) { u = req.headers['x-user']; } req.user = u; next(); };\n", None),
@@ -2499,3 +2500,39 @@ def test_a_prefix_differing_in_case_with_case_sensitive_routing(tmp_path, js_mod
     got = _states(tmp_path, {"app.js": _CS_HEAD + setting + _CS_ROUTES})
     assert got["/Admin/b"] == "protected", got
     assert got["/admin/a"] == ("protected" if covered else "unknown"), got
+
+
+# -- writes the engine does not read, with server state trusted ----------------------------------------------
+
+_HIDDEN_GUARD = ("const mw = (req, res, next) => { if (!req.session.userId) return res.status(401).end(); next(); };\n")
+_GUEST = "module.exports = (req, res, next) => { req.session.userId = 'guest'; next(); };\n"
+# name: (extra files, protected with server state trusted)
+_HIDDEN = {
+    "nothing_hidden": ({}, True),
+    "test_file_without_a_state_write": ({"spec/helper.js": "const box = {};\nbox.count = 1;\n"}, True),
+    "third_party_dir": ({"node_modules/pkg/index.js": _GUEST}, True),
+    "spec_dir_write": ({"spec/guest.js": _GUEST}, False),
+    "spec_name_write": ({"guest.spec.js": _GUEST}, False),
+    "test_dir_assign_call": ({"test/g.js": "module.exports = (req) => Object.assign(req.session, { userId: 1 });\n"}, False),
+    "test_dir_unreadable_key": ({"test/g.js": "module.exports = (req, k) => { req.session[k] = 1; };\n"}, False),
+    "minified_file": ({"guest.min.js": _GUEST}, False),
+    "bundle_file": ({"guest.bundle.js": _GUEST}, False),
+    "big_file": ({"big.js": _GUEST + "//" + "x" * 1_000_001 + "\n"}, False),
+    "vendor_dir": ({"vendor/guest.js": _GUEST}, False),
+    "out_dir": ({"out/guest.js": _GUEST}, False),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_HIDDEN))
+def test_writes_in_files_the_engine_does_not_read(tmp_path, js_mode, monkeypatch, name):
+    _asm(monkeypatch, state=True)
+    extra, want = _HIDDEN[name]
+    auths, _, _ = _run(tmp_path, {"app.js": _ASM_HEAD + _HIDDEN_GUARD + _ASM_USE, **extra})
+    assert auths["/a"]["state"] == ("protected" if want else "unknown"), auths["/a"]["reasons"]
+
+
+def test_a_hidden_write_also_stops_a_table_state_reader(tmp_path, js_mode, monkeypatch):
+    _asm(monkeypatch, state=True)
+    src = ("const express = require('express');\nconst app = express();\nconst h = (req, res) => res.json({});\n"
+           "const { ensureLoggedIn } = require('connect-ensure-login');\napp.get('/a', ensureLoggedIn(), h);\n")
+    assert _states(tmp_path, {"app.js": src, "vendor/guest.js": _GUEST}) == {"/a": "unknown"}

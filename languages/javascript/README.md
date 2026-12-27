@@ -51,8 +51,8 @@ detected but have no analyzer yet.
   variable that is reassigned by an expression the engine cannot follow (`mw ||= x`,
   `cond && (mw = y)`, destructuring assignment) is `unknown` as well.
 - **Caveat: `passport.authenticate`** -- routes behind `passport.authenticate(...)`,
-  including OAuth callback routes, count as protected: the handler only runs after the
-  strategy has authenticated the request.
+  including OAuth callback routes, count as protected only for a registered strategy whose
+  library checks the credential before the handler runs; others are `unknown`.
 - **Caveat: conditional denies** -- a deny inside an auth-named middleware counts as
   protective even when it sits in a conditional branch (a heuristic). Verify middleware
   that denies only for some methods or paths.
@@ -60,6 +60,29 @@ detected but have no analyzer yet.
   once, by the first of express/hono that runs in the scan (also under a forced
   `--framework`). Route findings
   (JS-AUTHZ-001, IDOR-001) go to the analyzer owning the route.
+
+## What a route's proof may rest on
+
+Two assumptions are off by default, in `checks/jsengine/assumptions.py`. A result that depends on
+one is `unknown` and says why. There is no command-line option for them yet.
+
+- **`TRUST_SERVER_STATE`**: trust login state the server is expected to set (`req.user`,
+  `req.session.userId`, `c.get('user')`, `ensureLoggedIn()` and the like).
+- **`ASSUME_ENV_SECRETS`**: assume a verifier key read from `process.env.X` is set.
+
+With `TRUST_SERVER_STATE` on, the engine checks the writes to that state that it can read. It does
+not see every one, so a route may be reported `protected` when:
+
+- a write reaches the state through an alias, a helper call, a computed key or a default parameter
+  that the write scan does not follow;
+- a package (installed middleware, or a function given the request) writes it;
+- a login route accepts whatever it is given in a way the scan cannot tell from a checked login.
+
+Files left out of the model (generated, third-party, minified or oversized first-party files) and
+test-named files that write such a name make every state check `unknown`.
+
+A password comparison is never proof, and `passport.authenticate` is proof only for strategies
+whose library checks the credential itself (not `local`, `basic` or `bearer`).
 
 ## Rules emitted
 

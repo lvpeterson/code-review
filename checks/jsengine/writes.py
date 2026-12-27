@@ -118,10 +118,40 @@ def _run_rounds(model) -> Index:
     return Index(bad, everything)
 
 
+def unread_writes(model) -> bool:
+    """May state be written where the index does not look: a file left out of the model, or a test-named
+    file with a write to a state name? (Test-named code can still be loaded by the app.)"""
+    if "jsflow_unread" not in model.cache:
+        model.cache["jsflow_unread"] = model.first_party_excluded or _test_files_write_state(model)
+    return model.cache["jsflow_unread"]
+
+
+def _test_files_write_state(model) -> bool:
+    from checks.jsengine import flow
+    from checks.jsengine.proof import AUTH_KEYS, CONTEXT_KEYS, SESSION_KEYS
+
+    state = SESSION_KEYS | AUTH_KEYS | CONTEXT_KEYS | STATE_HOLDERS | {"auth", "passport"}
+    for rel, f in model.ir.items():
+        if not is_test_file(rel) or not any(_has_write(fn) for fn in f.functions):
+            continue
+        top = f.function(f.top)
+        if top is None:
+            return True
+        env = flow.Env(style="any", req=frozenset(), res=frozenset(), poison=False, collect=True,
+                       bad=frozenset(), bad_all=True)
+        res = flow.run(model, rel, top, sinks=frozenset(), env=env)
+        if any(w.names is None or w.names & state for w in res.writes):
+            return True
+    return False
+
+
 def index(model) -> Index:
     idx = model.cache.get("jsflow_writes")
     if idx is None:
-        idx = model.cache["jsflow_writes"] = _run_rounds(model)
+        idx = _run_rounds(model)
+        if unread_writes(model):
+            idx = Index(idx.bad, True)
+        model.cache["jsflow_writes"] = idx
     return idx
 
 

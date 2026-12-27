@@ -20,6 +20,7 @@ EXCLUDED_DIRS = {
     ".output", ".turbo", ".vercel", "coverage", "bower_components", ".git",
 } | set(_SKIP_DIRS)
 
+THIRD_PARTY_DIRS = {"node_modules", "bower_components", ".git"}
 R_DIR = "generated or third-party dir"
 R_MIN = "minified or bundled"
 R_BIG = "too large"
@@ -48,6 +49,7 @@ class ProjectModel:
     tsconfigs: list[Path] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
     excluded: dict[str, int] = field(default_factory=dict)
+    first_party_excluded: bool = False  # some excluded source file is not an installed package
     workspace_entries: dict[str, str] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     ir: dict[str, FileIR] = field(default_factory=dict)
@@ -135,6 +137,8 @@ def _walk(root: Path, model: ProjectModel) -> tuple[list[Path], list[Path]]:
         for d in sorted(dirnames):
             if d in EXCLUDED_DIRS:
                 n = _count_sources(Path(dirpath) / d)
+                if n and d not in THIRD_PARTY_DIRS:
+                    model.first_party_excluded = True
                 if n:
                     model.excluded[R_DIR] = model.excluded.get(R_DIR, 0) + n
             else:
@@ -146,6 +150,7 @@ def _walk(root: Path, model: ProjectModel) -> tuple[list[Path], list[Path]]:
                 reason = _exclusion_reason(p)
                 if reason:
                     model.excluded[reason] = model.excluded.get(reason, 0) + 1
+                    model.first_party_excluded = True
                 else:
                     sources.append(p)
             elif f in ("package.json", "jsconfig.json") or (
