@@ -32,7 +32,6 @@ PY-XSS-002 (autoescape disabled) is a code-level scan, `env_findings`.
 from __future__ import annotations
 
 import ast
-import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,7 +41,7 @@ from checks.py import taint_tables as T
 from checks.py.localpath import MAX_TEXT, local_path, outward, refuse, root_spellings, safe_name
 from checks.py.project import PyProject
 from checks.py.taint import NO_TAINT, unsanitize
-from core.fsutil import read_text_safe
+from core.fsutil import read_text_safe, walk
 from core.models import Finding
 
 TEMPLATE_EXTS = (".html", ".htm", ".jinja", ".jinja2", ".j2", ".djhtml", ".txt.j2")
@@ -133,7 +132,8 @@ def template_roots(project: PyProject) -> list:
 
     written = root_spellings(project)
 
-    for dirpath, dirnames, _files in os.walk(root):
+    not_read: list[tuple[str, str | None]] = []
+    for dirpath, dirnames, _files in walk(root, not_read):
         rel_parts = Path(dirpath).relative_to(root).parts
         keep = []
         for d in sorted(dirnames):
@@ -144,6 +144,9 @@ def template_roots(project: PyProject) -> list:
         dirnames[:] = keep
         if rel_parts and rel_parts[-1] == "templates":
             add(Path(dirpath))
+    for link, real in not_read:                             # read elsewhere, but the link's name makes it a root
+        if real is not None and Path(link).name == "templates":
+            add(Path(link))
     for mod in project.iter_modules(include_tests=True):
         tree = mod.pf.tree
         if tree is None:
@@ -214,7 +217,7 @@ def all_templates(project: PyProject) -> list:
     out: list = []
     seen: set = set()
     for r in template_roots(project):
-        for dirpath, dirnames, files in os.walk(r):
+        for dirpath, dirnames, files in walk(r):
             dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_WALK)
             for f in sorted(files):
                 if f.lower().endswith(TEMPLATE_EXTS):

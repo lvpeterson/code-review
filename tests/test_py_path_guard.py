@@ -42,6 +42,16 @@ def test_standin_lets_only_lstat_through_above_the_root(standin, tmp_path):
     assert len(standin.calls) == 4
 
 
+@pytest.mark.skipif(os.name != "nt", reason="the exact form of a path is a Windows one")
+def test_standin_judges_the_exact_form_of_a_local_path_by_the_path(standin, tmp_path):
+    """Text only."""
+    inside = "\\\\?\\" + str(tmp_path / "scan" / "a")
+    assert not standin.outside(inside)
+    for text in ("\\\\?\\" + str(tmp_path / "beside"), inside + "\\..\\..\\beside", r"\\?\UNC\h\s",
+                 r"\\?\C:\..\UNC\h\s", r"\\.\C:\x", r"\\h\s"):
+        assert standin.outside(text), text
+
+
 # -- config files a Flask app reads --------------------------------------------------------------------------------
 OUT = ["//h/s", "\\\\h\\s", "/\\h/s", "\\/h/s", "\\\\?\\C:\\x", "\\\\.\\pipe\\x", "//?/UNC/h/s", "\\??\\C:\\x",
        "C:x", "Q:/x", "file://h/s", "a:b", "NUL", "../../outside", "/", "C:/"]

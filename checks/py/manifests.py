@@ -25,7 +25,7 @@ from checks.py.localpath import DEVICE, NEVER_OPENED, spellings, under
 from checks.py.parse import quiet_parse
 from checks.py.pep440 import lowest_allowed, parse_specifier, parse_version
 from checks.py.project import _EXTRA_SKIP, _VENV_NAMES, PyProject, _is_venv_dir
-from core.fsutil import _SKIP_DIRS
+from core.fsutil import _SKIP_DIRS, walk
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_LINE = 200_000          # a longer line is not read
@@ -2013,10 +2013,11 @@ def _discover(scan: _Scan) -> list[tuple[Path, str]]:
             rel = "."
         scan.unread(rel, 1, f"directory could not be listed ({type(ex).__name__})")
 
-    for dirpath, dirnames, filenames in os.walk(root, onerror=failed):
+    not_read: list[tuple[str, str | None]] = []
+    for dirpath, dirnames, filenames in walk(root, not_read, onerror=failed):
         here = Path(dirpath)
         parts = here.relative_to(root).parts
-        walk = []
+        keep = []
         for d in sorted(dirnames):
             rel = "/".join(parts + (d,))
             try:
@@ -2027,13 +2028,17 @@ def _discover(scan: _Scan) -> list[tuple[Path, str]]:
                 if real is None:
                     scan.unread(rel, 1, "a link to a place outside the scan root; not read")
                 elif real == here.resolve() / d:
-                    walk.append(d)
+                    keep.append(d)
                 elif d.lower() == "requirements":
                     found += [(p, f"{rel}/{p.name}") for p in sorted(path.iterdir()) if p.is_file()]
             except (OSError, RuntimeError, ValueError) as ex:
                 scan.unread(rel, 1, f"directory could not be listed ({type(ex).__name__})")
-        dirnames[:] = walk
+        dirnames[:] = keep
         found += [(here / name, "/".join(parts + (name,))) for name in sorted(filenames)]
+    # links to a folder read under its own path need nothing more
+    for link, real in not_read:
+        if real is None or scan.inside(Path(real)) is None:
+            scan.unread(Path(link).relative_to(root).as_posix(), 1, "a link whose folder cannot be read; not read")
     return found
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import stat
 from pathlib import Path
-from typing import Container, Iterator
+from typing import Callable, Container, Iterator
 
 # Directories not worth walking into -- keeps detection/analysis fast on
 # real-world repos with vendored deps, build output, VCS metadata, etc.
@@ -23,13 +23,15 @@ def _is_junction(entry: os.DirEntry) -> bool:
         return False
 
 
-def walk(root: Path | str, not_read: list[tuple[str, str | None]] | None = None) -> Iterator[tuple[str, list[str], list[str]]]:
+def walk(root: Path | str, not_read: list[tuple[str, str | None]] | None = None,
+         onerror: Callable[[OSError], None] | None = None) -> Iterator[tuple[str, list[str], list[str]]]:
     """Use this, not os.walk or rglob, on a scanned project: npm and pnpm link the packages of a workspace to each
     other with junctions, and those two follow every round trip.
 
     Like os.walk (change the folder list in place to leave folders out; symlinks to folders are never entered), but
     each real folder comes once. Junctions are entered last, and only where that shows a folder not seen so far. One
-    not entered goes to not_read as (link, its real folder), with None when that cannot be told."""
+    not entered goes to not_read as (link, its real folder), with None when that cannot be told. A folder that
+    cannot be listed goes to onerror, as with os.walk."""
     not_read = [] if not_read is None else not_read
     top = os.fspath(root)
     real_top = os.path.realpath(top)
@@ -45,7 +47,9 @@ def walk(root: Path | str, not_read: list[tuple[str, str | None]] | None = None)
             try:
                 with os.scandir(folder) as it:
                     entries = list(it)
-            except OSError:
+            except OSError as ex:
+                if onerror is not None:
+                    onerror(ex)
                 continue
             seen.add(real)
             dirs: list[str] = []

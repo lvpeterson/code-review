@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import ast
 import builtins
+import os
 import sys
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Iterator, Optional
 
 from checks.py import env
 from checks.py.parse import ParsedFile, parse_file
-from core.fsutil import _SKIP_DIRS, iter_files, iter_named_files
+from core.fsutil import _SKIP_DIRS, iter_files, iter_named_files, walk
 
 _EXTRA_SKIP = {"site-packages", "__pypackages__", ".tox", ".nox", ".eggs"}
 _VENV_NAMES = frozenset({"env", ".env"})
@@ -268,19 +270,45 @@ class PyProject:
         build output): their module names are unresolved and their directories are
         reported once in a note."""
         root = self.root
-        for path in root.rglob("*.py"):
-            if path in scanned or not path.is_file():
+        for parts in self._all_py(candidate_names):
+            if root.joinpath(*parts) in scanned:
                 continue
-            parts = path.relative_to(root).parts
-            top = None
-            for i in range(len(parts) - 1):
-                if parts[i] in _SKIP_DIRS or self._skip_part(parts, i):
-                    top = "/".join(parts[:i + 1])
-                    break
+            top = self._skipped_top(parts[:-1])
             if top is None:
                 continue
             self.skipped_dirs[top] = self.skipped_dirs.get(top, 0) + 1
             self._unresolved_mods.update(candidate_names(parts, parts[-1] == "__init__.py"))
+
+    def _skipped_top(self, dirs: tuple[str, ...]) -> Optional[str]:
+        """The outermost folder on this path that is skipped, or None."""
+        for i in range(len(dirs)):
+            if dirs[i] in _SKIP_DIRS or self._skip_part(dirs, i):
+                return "/".join(dirs[:i + 1])
+        return None
+
+    def _all_py(self, candidate_names) -> list:
+        """The path parts of every .py file, skipped folders included. A file is listed once, and once more for
+        each link in a skipped folder that leads to it: its names there are imports of skipped code."""
+        root = self.root
+        found: list[tuple[str, ...]] = []
+        not_read: list[tuple[str, str | None]] = []
+        for folder, _dirs, names in walk(root, not_read):
+            here = Path(folder)
+            found += [(here / n).relative_to(root).parts for n in names
+                      if fnmatch(n, "*.py") and (here / n).is_file()]
+        links = [(parts, real) for link, real in not_read
+                 if self._skipped_top(parts := Path(link).relative_to(root).parts)]
+        if not links:
+            return found
+        reals = [(os.path.realpath(root.joinpath(*p[:-1])), p[-1]) for p in found]
+        for link, real in links:
+            if real is None:                                # its files cannot be listed
+                self._unresolved_mods.update(candidate_names(link + ("__init__.py",), True))
+                continue
+            below = os.path.join(real, "")
+            found += [link + Path(os.path.relpath(os.path.join(d, n), real)).parts
+                      for d, n in reals if os.path.join(d, "").startswith(below)]
+        return found
 
     def skipped_note(self) -> Optional[str]:
         if not self.skipped_dirs:

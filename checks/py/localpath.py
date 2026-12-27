@@ -11,8 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 # Never handed to the filesystem: UNC and device paths, drive-relative paths and file: URLs.
-NEVER_OPENED = re.compile(r"[\\/]{2}|\\\?\?\\|file:|[A-Za-z]:(?![\\/])", re.IGNORECASE)
-_NT_OBJECT = re.compile(r"[\\/]\?\?[\\/]")                  # \??\ in any mix of separators
+NEVER_OPENED = re.compile(r"[\\/]{2}|[\\/]\?\?[\\/]|file:|[A-Za-z]:(?![\\/])", re.IGNORECASE)
 DEVICE = re.compile("(?:con|prn|aux|nul|conin\\$|conout\\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3]) *(?:[.:].*)?",
                     re.IGNORECASE)
 MAX_TEXT = 1000
@@ -24,7 +23,7 @@ _SHOWN = 5
 
 def outward(text: str) -> bool:
     """A spelling that can name a network, a device, another drive or a stream."""
-    return ":" in text or "\0" in text or bool(NEVER_OPENED.match(text) or _NT_OBJECT.match(text))
+    return ":" in text or "\0" in text or bool(NEVER_OPENED.match(text))
 
 
 def safe_name(part: str) -> bool:
@@ -84,7 +83,7 @@ def local_path(root: Path, base: Path, text: str, written: Optional[tuple] = Non
     A network path is refused, except on Windows an absolute one inside a scan root that is itself on a share."""
     if not text or len(text) > MAX_TEXT or "\0" in text:
         return None
-    if NEVER_OPENED.match(text) or _NT_OBJECT.match(text):
+    if NEVER_OPENED.match(text):
         if os.name != "nt" or not _UNC.match(text):
             return None
         shares = tuple(s for s in written or _written(root) if _UNC.match(s))
