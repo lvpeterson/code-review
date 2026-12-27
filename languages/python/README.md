@@ -97,19 +97,34 @@ ever treating it as a route.
   (fixed method, ignores any `methods=`). Blueprint routes work the same way.
 - **Registrars (followed)**: a project function or method whose own body hands
   one of its parameters to `add_url_rule` / `add_resource` (or to another
-  registrar, at most 3 deep) as the view or resource. Each call of it is a route,
-  with the url, methods and endpoint given at that call. A method is matched by
-  the receiver's class (or a subclass), or by name when the receiver cannot be
-  told and every registrar of that name reads the same. A decorator the registrar
-  puts around the view protects only when it is proven to and always runs;
-  otherwise the route is REVIEW. When the registrar rewrites the url, the literal
-  given at the call is shown and no path exemption clears or exposes the route.
+  registrar, at most 3 deep) as the view or resource. Each call of it is a route.
+  A function is matched by the resolved name, a method by the class of the
+  object, found from its constructor call. On any other object (a parameter, an
+  annotation, an attribute) the method name counts only with a literal url
+  starting with `/` and a view that is a project function or class.
+- **Only a plain wrapper keeps a protection.** Plain means: no decorator on the
+  wrapper (`staticmethod` / `classmethod` aside), the view handed on bare (or as
+  `view.as_view(...)`), and nothing else done with it -- not rebound, stored into,
+  passed to another call or aliased -- at every level. Any other wrapper,
+  including one that adds `login_required`, gives the route an unknown
+  authentication (REVIEW): neither a decorator nor a hook settles it.
+- **Values are not guessed.** A url, endpoint or method list is known when it is
+  a literal or the wrapper's own parameter passed on unchanged (`**kwargs`
+  untouched). Otherwise the literal given at the call is shown, a hook exemption
+  that depends on the path or endpoint gives REVIEW, and unknown methods are
+  listed as GET and POST. The object registered on is known when it is `self`, or
+  a parameter passed on bare, whose constructor call is found. With any other
+  object (a module global, a default, an attribute, a local) the prefix is not
+  applied and every `before_request` hook gives REVIEW.
 - **Registrations only counted**: one scan note gives the number and up to 5
   places for registrations whose routes are not checked: a view that is not a
   project function or class (a loop, a computed name, a local variable), a
-  registrar handed on as a value, a mapping that cannot be read, `.route()` used
-  other than as a decorator, and FastAPI `add_api_route` / Starlette `add_route`
-  inside a wrapper or with an endpoint that cannot be resolved.
+  registrar handed on as a value, a wrapper that cannot be followed (more than 3
+  levels, a cycle, more than 1000 forwarding calls in one call or 20000 in a
+  scan), a method name that may be a registration on an unknown object, `.route()`
+  used other than as a decorator, and FastAPI `add_api_route` / Starlette
+  `add_route` inside a wrapper or with an endpoint that cannot be resolved. A
+  method name on an unknown object with no url argument is ignored.
 - **Blueprint prefix**: `Blueprint(..., url_prefix=...)` and/or
   `app.register_blueprint(bp, url_prefix=...)` -- the `register_blueprint`
   kwarg wins if both are present, matching real Flask precedence.

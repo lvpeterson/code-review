@@ -950,9 +950,9 @@ class _Exemptions:
                         got = _csrf_object(project, module, n.func.value)
                         if got is not False:
                             found.append(got is True)
-                for where, name, always in r.wraps:
-                    head, _, last = (name or "").rpartition(".")
-                    if last == "exempt" and head:
+                for where, name, always in r.exempts:
+                    head = (name or "").rpartition(".")[0]
+                    if head:
                         got = _csrf_object(project, where, ast.parse(head, mode="eval").body)
                         if got is not False:
                             found.append(got is True and always)

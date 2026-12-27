@@ -162,9 +162,10 @@ def _auth(result):
     return [(f.confidence, f.severity) for f in result.findings if f.check_id == "AUTH-001"]
 
 
-def test_wrapper_that_always_decorates_protects(tmp_path):
+def test_wrapper_that_always_decorates_is_review(tmp_path):
+    """A decorator inside a wrapper is never proof of protection."""
     got = _routes(tmp_path, _wrapped_view("    app.add_url_rule(rule, view_func=login_required(view))\n"))
-    assert len(got.routes) == 1 and not _auth(got), _auth(got)
+    assert len(got.routes) == 1 and [c for c, _ in _auth(got)] == ["REVIEW"], _auth(got)
 
 
 @pytest.mark.parametrize("body", [
@@ -183,9 +184,10 @@ def test_wrapper_that_might_protect_is_review(tmp_path, body):
     assert [c for c, _ in _auth(got)] == ["REVIEW"], (_auth(got), _table(got))
 
 
-def test_wrapper_that_passes_on_only_is_certain(tmp_path):
-    got = _routes(tmp_path, _wrapped_view("    log(view)\n    app.add_url_rule(rule, view_func=view)\n"))
-    assert [c for c, _ in _auth(got)] == [None], _auth(got)
+@pytest.mark.parametrize("body,confidence", [("", None), ("    log(view)\n", "REVIEW")], ids=["plain", "handed-on"])
+def test_only_a_plain_wrapper_is_certain(tmp_path, body, confidence):
+    got = _routes(tmp_path, _wrapped_view(body + "    app.add_url_rule(rule, view_func=view)\n"))
+    assert [c for c, _ in _auth(got)] == [confidence], _auth(got)
 
 
 def test_rewritten_url_is_not_cleared_by_a_path_exemption(tmp_path):

@@ -259,7 +259,9 @@ class _RouteInfo:
     endpoints: list = field(default_factory=list)
     endpoint_certain: bool = False
     chains: list = field(default_factory=list)
-    path_guess: bool = False  # a wrapper rewrote the url: a path exemption decides nothing
+    path_guess: bool = False  # url or prefix undecided: a hook exemption decides nothing
+    owner_unknown: bool = False  # registered through a wrapper on an unknown object
+    opaque: bool = False  # through a wrapper that is not plain: authentication is unknown
 
 
 @dataclass
@@ -429,23 +431,19 @@ def _make_info(project, reg, module, owner_key, guard_names, all_names, sym, met
     return _RouteInfo(found, public, eps, certain, chains)
 
 
-def _wrapper_guards(project, info: _RouteInfo, wraps: list) -> None:
-    """What a registrar puts around the view. It protects only when the decorator is proven to and
-    always runs; otherwise it may protect."""
-    for module, name, always in wraps:
-        if name is None:
-            info.guards.append(pyauth.Guard("<wrapper>", "unknown"))
-            continue
-        if name.rpartition(".")[2] == "exempt":
-            continue  # a CSRF exemption, read by the CSRF rules
-        found, public = _classify(project, module, [name])
-        # A decorator that cannot be read may protect.
-        found = [pyauth.Guard(g.name, "unknown") if g.verdict == "not_guard" and g.symbol is None else g
-                 for g in found]
-        if not always:
-            found = [pyauth.Guard(g.name, "unknown", g.symbol) if g.verdict != "not_guard" else g for g in found]
-        info.guards += found
-        info.public = info.public or (public and always)
+def _wrapper_info(project, reg, info: _RouteInfo, via, methods: list) -> None:
+    """What a registration through a wrapper leaves undecided."""
+    info.path_guess = via.path_guess
+    info.owner_unknown = not via.owner_known
+    if info.owner_unknown:  # it may be any Api or Namespace with `decorators=`
+        for obj in reg.objs.values():
+            if obj.decorators is not None:
+                info.guards += _downgrade(_attr_guards(project, obj.module, obj.decorators, methods)[0])
+    if via.held:
+        info.guards.append(pyauth.Guard("<object held by the wrapper's instance>", "unknown"))
+    if via.opaque:  # nothing proves the registered view is the one that was passed in
+        info.opaque, info.public = True, False
+        info.guards = _downgrade(info.guards) + [pyauth.Guard(f"wrapper '{via.opaque}'", "unknown")]
 
 
 def _as_view_name(project, module: str, expr, depth: int = 0):
@@ -639,20 +637,23 @@ def _scope_applies(reg, hook: _Hook, chains: list) -> str:
 
 def _hook_effect(reg, hook: _Hook, route: Route, info: Optional[_RouteInfo]) -> str:
     """"yes": the hook certainly runs for this route; "no": certainly not; "maybe"."""
+    if info is not None and info.owner_unknown:
+        return "maybe"  # which app's or blueprint's hooks run is not known
     scope = _scope_applies(reg, hook, info.chains if info else [(None,)])
     if scope == "no":
         return "no"
     ex = hook.exempt
     results: list = []
-    if ex.endpoints or ex.endpoint_prefixes:
+    if info is not None and info.path_guess:
+        if ex.paths or ex.path_prefixes or ex.endpoints or ex.endpoint_prefixes:
+            results.append("maybe")
+    elif ex.endpoints or ex.endpoint_prefixes:
         cands = info.endpoints if info else []
         if any(c in ex.endpoints or any(c.startswith(p) for p in ex.endpoint_prefixes) for c in cands):
             results.append("yes")
         elif not (info and info.endpoint_certain):
             results.append("maybe")
-    if info is not None and info.path_guess:
-        results += ["maybe"] if ex.paths or ex.path_prefixes else []
-    else:
+    if info is None or not info.path_guess:
         results += [guards.path_match(route.path, p) for p in ex.paths]
         results += [guards.prefix_match(route.path, p) for p in ex.path_prefixes]
     if "yes" in results:
@@ -730,20 +731,28 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
         def add(route: Route) -> None:
             found.append((route.line, len(found), route))
 
-        def register_call(node, attr, owner_module, owner_dotted, line, via=None) -> None:
-            """A direct `add_url_rule` / `add_resource` call, or the one a registrar call stands for."""
-            owner_key = _key(project, owner_module, owner_dotted)
+        def register_call(node, attr, owner_module, owner_dotted, line, via=None, leftover=False) -> None:
+            """A direct `add_url_rule` / `add_resource` call, or the one a registrar call stands for.
+            `leftover`: a registrar's own call, listed because not every use of the registrar was."""
+            view_module = via.view_module if via is not None else mod.name
+            owner_key = _key(project, owner_module, owner_dotted if via is None or via.owner_known else "?")
             prefixes = _prefixes(reg, owner_key) or [""]
             given = None
             if attr == "add_url_rule":
                 rule = _literal_of(_arg_or_kw(node, 0, "rule"))
                 subs = [rule if isinstance(rule, str) else "?"]
-                sym, name = _view_target(project, mod.name, _arg_or_kw(node, 2, "view_func"))
+                sym, name = _view_target(project, view_module, _arg_or_kw(node, 2, "view_func"))
                 given = _literal_of(_arg_or_kw(node, 99, "methods"))
             else:
-                subs = [v for v in (literal(a) for a in node.args[1:]) if isinstance(v, str)] or ["?"]
-                sym, name = _view_target(project, mod.name, node.args[0] if node.args else None)
-            guard_module, guard_names = mod.name, []
+                found_subs = [literal(a) for a in node.args[1:]]
+                if via is None:
+                    subs = [v for v in found_subs if isinstance(v, str)] or ["?"]
+                else:  # every url the call hands on, read or not
+                    subs = list(dict.fromkeys(v if isinstance(v, str) else "?" for v in found_subs)) or ["?"]
+                sym, name = _view_target(project, view_module, node.args[0] if node.args else None)
+            if leftover:
+                sym = None  # its view is a parameter, not what the module calls by that name
+            guard_module, guard_names = view_module, []
             if sym is not None and sym.kind == "class":
                 methods = _class_methods(project, sym)
             else:
@@ -764,7 +773,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
             if attr == "add_url_rule":
                 explicit = _explicit_endpoint(_arg_or_kw(node, 1, "endpoint"))
                 if explicit is None:
-                    explicit = _as_view_name(project, mod.name, _arg_or_kw(node, 2, "view_func"))
+                    explicit = _as_view_name(project, view_module, _arg_or_kw(node, 2, "view_func"))
                 base = explicit or name
             else:
                 explicit = _explicit_endpoint(_kw_node(node, "endpoint"))
@@ -773,19 +782,17 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                               sym, methods, base)
             expr = _arg_or_kw(node, 2, "view_func") if attr == "add_url_rule" else (node.args or [None])[0]
             view = _expr_dotted(expr) if sym is None and expr is not None else None
-            if view and project.unparsed_origin(mod.name, view):
+            if view and project.unparsed_origin(view_module, view):
                 info.guards.append(pyauth.unread_guard(view))
             if owner_dotted and project.unparsed_origin(owner_module, owner_dotted):
                 info.guards.append(pyauth.unread_guard(owner_dotted))
             if via is not None:
-                info.path_guess = via.path_guess
-                _wrapper_guards(project, info, via.wraps)
+                _wrapper_info(project, reg, info, via, methods)
             shown = owner_dotted or "?"
             for sub in subs:
                 for prefix in prefixes:
                     path = _join(prefix, sub) if sub != "?" else sub
-                    same = (path, tuple(methods), sym, owner_key,
-                            tuple(sorted(str(w) for w in via.wraps)) if via is not None else ())
+                    same = (path, tuple(methods), sym, owner_key, via.opaque if via is not None else "")
                     if via is not None and not via.path_guess and sym is not None and same in listed_routes:
                         continue  # registered twice: listed once
                     listed_routes.add(same)
@@ -855,7 +862,8 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                 owner_dotted = dotted_name(node.func.value)
                 if attr not in DIRECT or not owner_dotted or skip(owner_dotted) or id(node) in wrapped.forwarders:
                     continue
-                register_call(node, attr, mod.name, owner_dotted, node.lineno)
+                left = wrapped.leftover.get(id(node))
+                register_call(node, attr, mod.name, owner_dotted, node.lineno, left, left is not None)
 
         for reg_call in wrapped.registrations.get(mod.name, ()):
             if reg_call.owner and app_index.foreign(reg_call.owner_module, reg_call.owner, "flask"):
@@ -900,6 +908,8 @@ class FlaskAnalyzer(BaseFrameworkAnalyzer):
                 mods = [project.module_for_rel(f) for f in (route.file, route.source_file) if f]
                 globals_ += [("unknown", s) for s in guards.unread_sources(
                     project, {m.name for m in mods if m is not None}, _UNREAD_WIRING)]
+            if info is not None and info.opaque:  # a hook does not settle what the wrapper registered
+                globals_ = [("unknown", source) for _, source in globals_]
             result = pyauth.decide(info.guards if info else [], globals_)
             pyauth.apply(route, result)
             seen_guards += result.guards
