@@ -11,6 +11,10 @@ file, test-named ones included (the app can load them).
 passport-jwt is judged by its options: a `secretOrKey` that keys.py accepts, a `jwtFromRequest` made
 by `ExtractJwt`, no `secretOrKeyProvider`, expiry not ignored, and no other option that widens it.
 
+A one-argument `passport.use(x)` registers `x.name`, so the package's default name is taken only
+when `x` is `new X(..)` written there (or a const holding one that is used nowhere else) whose options
+are readable and set no `name`.
+
 Every name is unknown when some registration cannot be followed: one whose name cannot be read, `use`
 reached any other way (alias, bind, call, apply, destructuring), or the passport object handed to
 first-party code. So is it when an analysed file loads source that was left out of the model, which may
@@ -23,7 +27,7 @@ from dataclasses import dataclass, field
 
 from checks.jsengine import keys, objuse
 from checks.jsengine.auth_tables import _variants
-from checks.jsengine.bindings import origins, resolve_value
+from checks.jsengine.bindings import origins, resolve_objects, resolve_value
 from checks.jsengine.exprs import is_name, literal_bool, nodes, prop_of
 from checks.jsengine.ir import iter_calls
 from checks.jsengine.options import UNREADABLE, option_sets
@@ -236,12 +240,50 @@ def _name(model, rel, fn, expr):
     return r[0].get("v", "") if r is not None and r[0].get("k") == "str" else None
 
 
+def _instance(model, rel, fn, e) -> dict | None:
+    """The `new X(..)` that `e` is, when nothing but this use of it can have touched the object: written
+    in place, or a variable initialised with it whose one reference is `e` and which is not exported."""
+    if e.get("k") == "new":
+        return e
+    sym = e.get("sym")
+    if e.get("k") != "name" or not sym or not sym.startswith(rel + "#"):
+        return None
+    refs = [n for _, n, _ in objuse.refs(model, rel).get(e.get("id"), []) if n.get("sym") == sym]
+    if len(refs) != 1 or any(x.sym == sym for x in model.ir[rel].exports):
+        return None
+    inits = [n.get("init") or {} for g in model.ir[rel].functions for n in nodes(g.body)
+             if n.get("k") == "var" and n.get("sym") == sym]
+    return inits[0] if len(inits) == 1 and inits[0].get("k") == "new" else None
+
+
+def _is_function(model, rel, fn, e) -> bool:
+    found = origins(model, rel, e, fn)
+    return bool(found) and all(o.kind == "func" for o in found)
+
+
+def _keeps_default_name(model, rel, fn, expr) -> bool:
+    new = _instance(model, rel, fn, expr)
+    if new is None:
+        return False
+    args = new.get("args") or []
+    if not args or len(args) == 1 and _is_function(model, rel, fn, args[0]):
+        return True
+    sets = option_sets(model, rel, args[0], fn)
+    if not sets or any(o is None or UNREADABLE in o or "name" in o for o in sets):
+        return False
+    return not any(p.get("spread") for _, lit in resolve_objects(model, rel, args[0], fn)
+                   for p in lit.get("props") or [])
+
+
 def _register(model, rel, fn, args, reg: Registrations) -> None:
     if not 1 <= len(args) <= 2 or any(a.get("k") == "spread" for a in args):
         reg.bad_all = True
         return
     why, default = _strategy_refusal(model, rel, fn, args[-1])
-    name = _name(model, rel, fn, args[0]) if len(args) == 2 else default
+    if len(args) == 2:
+        name = _name(model, rel, fn, args[0])
+    else:
+        name = default if _keeps_default_name(model, rel, fn, args[0]) else None
     if name is None:
         reg.bad_all = True
     elif why:

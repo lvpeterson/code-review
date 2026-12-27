@@ -2314,6 +2314,20 @@ _PPS = {
     "google": ("passport.use(new GoogleStrategy({ clientID: 'c', clientSecret: 's', callbackURL: '/cb' }, cb));\n",
                "google", True),
     "google_named": ("passport.use('g', new GoogleStrategy({}, cb));\n", "g", True),
+    "google_held_in_a_const": ("const s = new GoogleStrategy({ clientID: 'c' }, cb);\npassport.use(s);\n", "google", True),
+    "google_options_from_a_module_object": ("const config = { google: { clientID: process.env.ID } };\n"
+                                            "passport.use(new GoogleStrategy(config.google, cb));\n", "google", True),
+    "beside_a_local_strategy": (_pps_jwt(_PPS_JWT_OK) + "passport.use(new LocalStrategy({ usernameField: 'e' }, cb));\n"
+                                "passport.use(new LocalStrategy(cb));\n", "jwt", True),
+    "explicit_name_with_any_options": (_pps_jwt(_PPS_JWT_OK) + "passport.use('g', new GoogleStrategy({ ...pick() }, cb));\n",
+                                       "jwt", True),
+    "beside_an_unnamed_first_party_class": (_pps_jwt(_PPS_JWT_OK) + "class M {}\npassport.use(new M());\n", "jwt", False),
+    "beside_an_unnamed_subclass": (_pps_jwt(_PPS_JWT_OK) + "class M extends JwtStrategy {}\npassport.use(new M({}, cb));\n",
+                                   "jwt", False),
+    "beside_an_unnamed_unlisted_package": (_pps_jwt(_PPS_JWT_OK) + "const S = require('some-strategy');\n"
+                                           "passport.use(new S());\n", "jwt", False),
+    "beside_an_exported_instance": (_pps_jwt(_PPS_JWT_OK) + "const s = new GoogleStrategy({}, cb);\npassport.use(s);\n"
+                                    "module.exports = { s };\n", "jwt", False),
     "jwt_no_registration": ("", "jwt", False),
     "google_no_registration": ("", "google", False),
     "jwt_key_provider": (_pps_jwt("{ jwtFromRequest: from, secretOrKeyProvider: (req, t, done) => done(null, req.query.k) }"),

@@ -534,6 +534,26 @@ def _c8():  # listed URLs, registrations and passport internals the model did no
     loads("pp_dynamic_import_left_out", "import('./vendor/reg.js');", {"vendor/reg.js": ANON})
     loads("pp_computed_require_left_out", "require('./vendor/' + process.env.REG);", {"vendor/reg.js": ANON})
     loads("pp_template_require_left_out", "require(`./vendor/reg`);", {"vendor/reg.js": ANON})
+    GOOGLE = ("const passport = require('passport');\n"
+              "const { Strategy } = require('passport-google-oauth20');\n"
+              "const Anon = require('passport-anonymous').Strategy;\n"
+              "const Custom = require('passport-custom').Strategy;\n"
+              "const cb = (a, r, p, done) => done(null, p);\n")
+
+    def named(name, regs, asks="google"):
+        add(name, {"app.js": EXP + GOOGLE + H + regs + f"app.get('/x', passport.authenticate('{asks}'), h);\n"})
+
+    CHECKED = "passport.use(new Strategy({ clientID: 'a', clientSecret: 'b' }, cb));\n"
+    named("pp_renamed_anonymous", CHECKED + "const a = new Anon();\na.name = 'google';\npassport.use(a);\n")
+    named("pp_renamed_custom", CHECKED + "const c = new Custom(cb);\nc.name = 'google';\npassport.use(c);\n")
+    named("pp_renamed_through_alias", CHECKED + "const a = new Anon();\nconst b = a;\nb.name = 'google';\npassport.use(a);\n")
+    named("pp_renamed_by_factory", CHECKED + "function mk() { const a = new Anon(); a.name = 'google'; return a }\npassport.use(mk());\n")
+    named("pp_name_option", CHECKED + "passport.use(new Strategy({ name: 'jwt', clientID: 'a' }, cb));\n")
+    named("pp_spread_options", CHECKED + "const o = { name: 'x' };\npassport.use(new Strategy({ ...o }, cb));\n")
+    named("pp_computed_option", CHECKED + "passport.use(new Strategy({ [process.env.K]: 'google' }, cb));\n")
+    named("pp_unreadable_options", CHECKED + "passport.use(new Strategy(makeOptions(), cb));\n")
+    named("pp_instance_used_again", "const s = new Strategy({ clientID: 'a' }, cb);\npassport.use(s);\ns.name = 'other';\n"
+          "const a = new Anon();\npassport.use('other', a);\n", "google")
     add("pp_esm_vendor_override", {"app.mjs": "import express from 'express'\nimport passport from 'passport'\n"
         "import { Strategy as JwtStrategy, ExtractJwt } from 'passport-jwt'\nimport './vendor/reg.js'\n"
         "const app = express()\n" + H + USE + ROUTE, "vendor/reg.js": ANON})
