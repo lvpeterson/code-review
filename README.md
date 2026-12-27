@@ -56,7 +56,8 @@ patterns (REVIEW only) instead.
 
 A symlink or junction in the target that leads to a network host (`\\host\share`, a mapped drive) stops the
 scan with exit 2 before any file is read, since opening one can send your Windows login to that host. The message
-names the link; remove it and scan again. Links to local folders are followed as before. git is never run in the
+names the link; remove it and scan again. On Windows a link that starts with a single backslash is refused too, as it
+cannot be told from a device name. Links to local folders are followed as before. git is never run in the
 target: tracked files are read from `.git/index`.
 
 `--sca` runs osv-scanner over the target's lockfiles/manifests and adds an
