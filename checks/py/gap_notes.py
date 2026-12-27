@@ -50,7 +50,7 @@ def _a_table(project: PyProject, sym: Symbol, node) -> bool:
         got = dynamo_schema.bound(project, sym, node)
         if got is None:
             return False
-        sym, node = got
+        node, sym = got
     return False
 
 

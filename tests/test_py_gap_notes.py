@@ -121,3 +121,17 @@ def test_column_note_says_the_definition_was_not_tied(tmp_path):
                                      "table.get_item(Key={'order_id': oid, 'user_id': sub})"),
                    ["lambda"], "DynamoDB calls taken as the caller's own")
     assert len(notes) == 1 and "no table definition could be tied to these calls" in notes[0], notes
+
+
+@pytest.mark.parametrize("body,count", [
+    ("users = dynamodb.Table('users')\nusers.scan()", 1),
+    ("users = dynamodb.Table('users')\npeople = users\npeople.scan()", 1),
+    ("scanner = Scanner()\nscanner.scan('10.0.0.0/8')", 0),
+], ids=["named-otherwise", "second-name", "no-table"])
+def test_a_scan_receiver_is_followed_to_its_binding(tmp_path, body, count):
+    results = run_results(tmp_path, _lambda(body), ["lambda"])
+    notes = [n for r in results for n in r.notes]
+    assert not [n for n in notes if "failed" in n], notes
+    assert len([n for n in notes if n.startswith(_LAM)]) == 1, notes
+    found = [n for n in notes if n.startswith(_DYN)]
+    assert len(found) == count and all("1 DynamoDB call " in n for n in found), notes

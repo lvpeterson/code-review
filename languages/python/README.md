@@ -426,8 +426,9 @@ packaging puts a module at another name.
   Lambda code passes the function around.
 
   Not followed, so a helper that logs the event is silent:
-  - a dispatch table or router in a folder beside the handler's folder (neither
-    the root nor `src/` or a layer), even when it is imported plainly;
+  - a dispatch table or router outside the handler's own folder, `src/` and
+    layers (the root too, when the handler is in a subfolder), even when it is
+    imported plainly;
   - `for event in event['Records']`, then the record logged in the helper;
   - `event = dict(event)`, `event = event.copy()`, a call named like a mask
     (`redact_none(event)`), or the event passed straight through a function that
