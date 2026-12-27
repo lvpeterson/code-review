@@ -84,6 +84,7 @@ class _Obj:
 @dataclass
 class _Registry:
     objs: dict = field(default_factory=dict)
+    vague: set = field(default_factory=set)  # keys whose prefix is not a literal somewhere
     # child key -> [(parent key, prefix override or None)]
     mounts: dict = field(default_factory=dict)
 
@@ -130,6 +131,25 @@ def _join(prefix: str, sub: str) -> str:
     return joined
 
 
+def _vague_prefix(call: ast.Call, mounting: str = "") -> bool:
+    """The constructor or mounting call may set a prefix that is not written as a literal."""
+    given = [k.value for k in call.keywords if k.arg in ("url_prefix", "prefix", "path")]
+    if mounting == "add_namespace":
+        given += call.args[1:2]
+    if any(k.arg is None for k in call.keywords) or any(isinstance(a, ast.Starred) for a in call.args):
+        return True
+    return any(not (isinstance(v, ast.Constant) and (v.value is None or isinstance(v.value, str))) for v in given)
+
+
+def _path_unknown(reg, via, owner_key, chains: list) -> bool:
+    """A wrapper's route: the url, or a prefix it may get, is not known."""
+    if via.path_guess or not via.owner_known or owner_key not in reg.objs:
+        return True
+    keys = [k for chain in chains for k in chain]
+    return any(k in reg.vague or k in reg.objs and reg.objs[k].kind == "blueprint" and k not in reg.mounts
+               for k in keys)
+
+
 def _collect(project) -> _Registry:
     reg = _Registry()
     for mod in project.iter_modules(include_tests=True):
@@ -143,6 +163,8 @@ def _collect(project) -> _Registry:
                     if obj is not None:
                         for n in names:
                             reg.objs[_key(project, mod.name, n)] = obj
+                            if _vague_prefix(node.value):
+                                reg.vague.add(_key(project, mod.name, n))
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
                 attr = node.func.attr
                 if attr not in ("register_blueprint", "add_namespace"):
@@ -156,6 +178,8 @@ def _collect(project) -> _Registry:
                 else:
                     p = _literal_of(_arg_or_kw(node, 1, "path"))
                     prefix = p if isinstance(p, str) else None
+                if _vague_prefix(node, mounting=attr):
+                    reg.vague.add(_key(project, mod.name, child))
                 reg.mounts.setdefault(_key(project, mod.name, child), []).append(
                     (_key(project, mod.name, parent), prefix or None))
     return reg
@@ -264,9 +288,7 @@ class _RouteInfo:
     endpoints: list = field(default_factory=list)
     endpoint_certain: bool = False
     chains: list = field(default_factory=list)
-    path_guess: bool = False  # url or prefix undecided: a hook exemption decides nothing
-    owner_unknown: bool = False  # registered through a wrapper on an unknown object
-    opaque: bool = False  # through a wrapper that is not plain: authentication is unknown
+    wrapped: bool = False  # through a wrapper: no hook settles its authentication
 
 
 @dataclass
@@ -436,19 +458,14 @@ def _make_info(project, reg, module, owner_key, guard_names, all_names, sym, met
     return _RouteInfo(found, public, eps, certain, chains)
 
 
-def _wrapper_info(project, reg, info: _RouteInfo, via, methods: list) -> None:
-    """What a registration through a wrapper leaves undecided."""
-    info.path_guess = via.path_guess
-    info.owner_unknown = not via.owner_known
-    if info.owner_unknown:  # it may be any Api or Namespace with `decorators=`
-        for obj in reg.objs.values():
-            if obj.decorators is not None:
-                info.guards += _downgrade(_attr_guards(project, obj.module, obj.decorators, methods)[0])
-    if via.held:
-        info.guards.append(pyauth.Guard("<object held by the wrapper's instance>", "unknown"))
-    if via.opaque:  # nothing proves the registered view is the one that was passed in
-        info.opaque, info.public = True, False
-        info.guards = _downgrade(info.guards) + [pyauth.Guard(f"wrapper '{via.opaque}'", "unknown")]
+def _wrapper_info(info: _RouteInfo, via, guard: str) -> None:
+    """A route registered through a wrapper is protected only by the view's own guard, with the
+    wrapper plain, the view proven and no check on an app, blueprint or Api anywhere."""
+    info.wrapped = True
+    why = f"wrapper '{via.opaque}'" if via.opaque else via.unproven or guard
+    if why:
+        info.public = False
+        info.guards = _downgrade(info.guards) + [pyauth.Guard(why, "unknown")]
 
 
 def _as_view_name(project, module: str, expr, depth: int = 0):
@@ -642,30 +659,45 @@ def _scope_applies(reg, hook: _Hook, chains: list) -> str:
 
 def _hook_effect(reg, hook: _Hook, route: Route, info: Optional[_RouteInfo]) -> str:
     """"yes": the hook certainly runs for this route; "no": certainly not; "maybe"."""
-    if info is not None and info.owner_unknown:
-        return "maybe"  # which app's or blueprint's hooks run is not known
     scope = _scope_applies(reg, hook, info.chains if info else [(None,)])
     if scope == "no":
         return "no"
     ex = hook.exempt
     results: list = []
-    if info is not None and info.path_guess:
-        if ex.paths or ex.path_prefixes or ex.endpoints or ex.endpoint_prefixes:
-            results.append("maybe")
-    elif ex.endpoints or ex.endpoint_prefixes:
+    if ex.endpoints or ex.endpoint_prefixes:
         cands = info.endpoints if info else []
         if any(c in ex.endpoints or any(c.startswith(p) for p in ex.endpoint_prefixes) for c in cands):
             results.append("yes")
         elif not (info and info.endpoint_certain):
             results.append("maybe")
-    if info is None or not info.path_guess:
-        results += [guards.path_match(route.path, p) for p in ex.paths]
-        results += [guards.prefix_match(route.path, p) for p in ex.path_prefixes]
+    results += [guards.path_match(route.path, p) for p in ex.paths]
+    results += [guards.prefix_match(route.path, p) for p in ex.path_prefixes]
     if "yes" in results:
         return "no"
     if ex.unresolved or "maybe" in results or scope == "maybe" or not hook.confident:
         return "maybe"
     return "yes"
+
+
+def _bound_once(project, module: str, name: str):
+    """The literal list a module binds to `name` once and only reads; else None."""
+    cache = project.__dict__.setdefault("_bound_once", {})
+    if (module, name) not in cache:
+        cache[module, name] = _literal_bound(project, module, name)
+    return cache[module, name]
+
+
+def _literal_bound(project, module: str, name: str):
+    sym = project.resolve(module, name)
+    if sym is None or sym.kind != "assign":
+        return None
+    uses = []
+    for where in {module, sym.module}:
+        tree = project.module(where).pf.tree
+        uses += [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id in (name, sym.qualname)
+                 and not isinstance(n.ctx, ast.Load) or isinstance(n, ast.arg) and n.arg == name
+                 or isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == name]
+    return _literal_of(getattr(sym.node, "value", None)) if len(uses) == 1 else None
 
 
 def _methods_hidden(node: ast.Call, via) -> bool:
@@ -762,11 +794,18 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
             owner_key = _key(project, owner_module, owner_dotted if via is None or via.owner_known else "?")
             prefixes = _prefixes(reg, owner_key) or [""]
             given = None
+            unread_methods = False  # a direct `methods=` that is not a literal list
             if attr == "add_url_rule":
                 rule = _literal_of(_arg_or_kw(node, 0, "rule"))
                 subs = [rule if isinstance(rule, str) else "?"]
                 sym, name = _view_target(project, view_module, _arg_or_kw(node, 2, "view_func"))
                 given = _literal_of(_arg_or_kw(node, 99, "methods"))
+                expr = _kw_node(node, "methods")
+                if via is None and expr is not None and not (isinstance(expr, ast.Constant) and expr.value is None):
+                    if isinstance(expr, ast.Name):
+                        given = _bound_once(project, mod.name, expr.id)
+                    unread_methods = not (isinstance(given, (list, tuple))
+                                          and all(isinstance(m, str) for m in given))
             else:
                 found_subs = [literal(a) for a in node.args[1:]]
                 if via is None:
@@ -790,6 +829,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                     methods = ["GET", "POST"]  # the wrapper's methods cannot be read
                 if hidden:
                     methods = list(dict.fromkeys(["GET", "POST", *listed]))
+                hidden = hidden or unread_methods
                 if sym is not None and hasattr(sym.node, "decorator_list"):
                     guard_module = sym.module
                     guard_names = [d.dotted for d in parse_decorators(sym.node)
@@ -816,7 +856,8 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
             if owner_dotted and project.unparsed_origin(owner_module, owner_dotted):
                 info.guards.append(pyauth.unread_guard(owner_dotted))
             if via is not None:
-                _wrapper_info(project, reg, info, via, decided)
+                _wrapper_info(info, via, wrapped.guard)
+            unsure_path = via is not None and _path_unknown(reg, via, owner_key, info.chains)
             shown = owner_dotted or "?"
             for sub in subs:
                 for prefix in prefixes:
@@ -828,7 +869,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                     add(_route_for(
                         project, reg, mod, path=path, methods=list(methods), sym=sym, name=name,
                         line=line, owner_key=owner_key, info=info, infos=infos, resource_view=attr == "add_resource",
-                        methods_unknown=hidden, path_unknown=via is not None and via.path_guess,
+                        methods_unknown=hidden, path_unknown=unsure_path,
                         snippet=f"{shown}.{attr}({sub!r}, {name})"))
 
         for node in ast.walk(tree):
@@ -939,7 +980,7 @@ class FlaskAnalyzer(BaseFrameworkAnalyzer):
                 mods = [project.module_for_rel(f) for f in (route.file, route.source_file) if f]
                 globals_ += [("unknown", s) for s in guards.unread_sources(
                     project, {m.name for m in mods if m is not None}, _UNREAD_WIRING)]
-            if info is not None and info.opaque:  # a hook does not settle what the wrapper registered
+            if info is not None and info.wrapped:  # a hook does not settle what a wrapper registered
                 globals_ = [("unknown", source) for _, source in globals_]
             result = pyauth.decide(info.guards if info else [], globals_)
             pyauth.apply(route, result)

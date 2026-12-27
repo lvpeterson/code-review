@@ -125,14 +125,20 @@ def _lambda_note(project: PyProject, running) -> list:
 def _route_note(project: PyProject, running) -> list:
     if not {"flask", "fastapi"} & set(running):
         return []
-    unread = sorted(scan(project).unread)
+    got = scan(project)
+    if got.failed:
+        return ["Routes registered through project wrappers were not read (the scanner failed on this project); "
+                "only direct route registrations were checked."]
+    unread = sorted(got.unread)
     if not unread:
         return []
     one = len(unread) == 1
     shown = ", ".join(f"{file}:{line}" for file, line, _col in unread[:5])
     return [f"{len(unread)} route registration {'call' if one else 'calls'} could not be read (a view that is not a "
             f"project function or class, a loop or computed name, or a wrapper that is not followed), so "
-            f"{'its routes were' if one else 'their routes were'} not checked: {shown}{', ...' if len(unread) > 5 else ''}."]
+            f"{'its routes were' if one else 'their routes were'} not checked: {shown}{', ...' if len(unread) > 5 else ''}."
+            + (f" The step budget for wrapped registrations was spent: {got.spent} of these were not read."
+               if got.spent else "")]
 
 
 def gap_notes(project: PyProject, running) -> list:

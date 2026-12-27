@@ -138,3 +138,24 @@ def test_a_class_with_no_method_of_its_own_is_marked(tmp_path):
            "reg('/r', Item.as_view('item'))\n")
     [route] = _scan(tmp_path, app).routes
     assert route.meta.get("methods_unknown")
+
+
+def _direct_methods(tmp_path, decl, expr):
+    from test_py_registrars import _files, _routes
+    app = ("from flask import Flask, jsonify\nfrom models import Report\napp = Flask(__name__)\n"
+           "def kill(report_id):\n    return ''\n" + decl +
+           f"app.add_url_rule('/r/<report_id>', view_func=kill, methods={expr})\n")
+    return _routes(tmp_path, _files(app)).routes[0]
+
+
+def test_a_direct_registration_with_hidden_delete_is_marked(tmp_path):
+    for i, (decl, expr) in enumerate([("METHODS = pick('DELETE')\n", "METHODS"), ("", "[VERB]"),
+                                      ("METHODS = ['GET']\nMETHODS.append('DELETE')\n", "METHODS"),
+                                      ("METHODS = ['GET']\nif X:\n    METHODS = ['DELETE']\n", "METHODS")]):
+        route = _direct_methods(tmp_path / str(i), decl, expr)
+        assert route.meta.get("methods_unknown"), (decl, expr, route.methods)
+
+
+def test_a_direct_registration_with_a_literal_list_bound_once_is_read(tmp_path):
+    route = _direct_methods(tmp_path, "METHODS = ['DELETE']\n", "METHODS")
+    assert route.methods == ["DELETE"] and not route.meta.get("methods_unknown"), (route.methods, route.meta)

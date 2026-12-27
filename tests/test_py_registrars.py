@@ -98,7 +98,11 @@ def test_api_object_defined_elsewhere_and_receiver_unknown(tmp_path):
     routes = ("from views import ReportResource, OpenResource\n"
               "def init(api):\n" + "".join("    " + line + "\n" for line in _WRAP_CALLS.splitlines()) )
     app = _HEAD + "from ext import ApiExt\nfrom routes import init\ninit(ApiExt(app))\n"
-    _same_as_direct(tmp_path, _files(app, ext=_API_EXT, routes=routes), _direct())
+    got = _routes(tmp_path / "w", _files(app, ext=_API_EXT, routes=routes))
+    direct = _routes(tmp_path / "d", _direct())
+    # matched by the method name alone: the same routes, for review
+    assert [r[:3] for r in _table(got)] == [r[:3] for r in _table(direct)] and not _note(got)
+    assert {r[3] for r in _table(got)} == {"unknown"}
 
 
 def test_subclass_and_two_levels(tmp_path):
@@ -283,12 +287,12 @@ def test_a_registrar_handed_on_is_counted(tmp_path, use):
     assert len(_note(_routes(tmp_path, _files(app, helpers=helpers)))) == 1
 
 
-def test_object_held_by_the_instance_is_not_certain(tmp_path):
+def test_object_held_by_the_instance_only_gives_the_prefix(tmp_path):
     app = (_HEAD + "from views import plain\nclass Router:\n    def __init__(self, bp):\n        self.bp = bp\n"
            "    def add(self, rule, view):\n        self.bp.add_url_rule(rule, view_func=view)\n"
            "Router(app).add('/a', plain)\n")
-    got = _routes(tmp_path, _files(app))
-    assert [c for c, _ in _auth(got)] == ["REVIEW"], (_auth(got), _table(got))
+    got = _routes(tmp_path, _files(app))  # no check anywhere in the project: certain, the address marked
+    assert [c for c, _ in _auth(got)] == [None] and got.routes[0].meta.get("path_unknown"), (_auth(got), _table(got))
 
 
 def test_cycle_does_not_hang(tmp_path):

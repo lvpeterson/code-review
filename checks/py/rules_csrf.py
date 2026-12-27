@@ -1014,6 +1014,8 @@ class _Exemptions:
             found.append(self.inline[at])
         owners = [tuple(k) for k in route.meta.get("flask_owners") or ()]
         found += [self.owners[k] for k in owners if k in self.owners]
+        if route.meta.get("path_unknown") and not found and self.owners:
+            found.append(False)  # the object a wrapper registered it on may be an exempted one
         return any(found) if found else None
 
 

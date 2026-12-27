@@ -102,29 +102,43 @@ ever treating it as a route.
   object, found from its constructor call. On any other object (a parameter, an
   annotation, an attribute) the method name counts only with a literal url
   starting with `/` and a view that is a project function or class.
-- **Only a plain wrapper keeps a protection.** Plain means: no decorator on the
-  wrapper (`staticmethod` / `classmethod` aside), the view handed on bare (or as
-  `view.as_view(...)`), and nothing else done with it -- not rebound, stored into,
-  passed to another call or aliased -- at every level. Any other wrapper,
-  including one that adds `login_required`, gives the route an unknown
-  authentication (REVIEW): neither a decorator nor a hook settles it.
+- **A wrapped route is protected only by the view's own guard**, and only when
+  all of this holds; otherwise its authentication is unknown (REVIEW).
+  - The wrapper is *plain*: no decorator on it (`staticmethod` / `classmethod`
+    aside), the view handed on bare (or as `view.as_view(...)`), nothing else
+    done with it, its own name bound once and never assigned as an attribute --
+    at every level.
+  - The view is *proven*: every name from the call to its definition has one
+    binding (no second `def`, loop target, `if` / `try` definition, `global`,
+    star import after it, lambda, comprehension or class-body name), nothing
+    stores into the function, class or base classes, and a resource's guard
+    lists are set once.
+  - No `before_request` hook, `decorators=` on a constructor, change of a
+    `decorators` list, `view_functions` use or WSGI middleware (werkzeug's own
+    aside) exists anywhere outside tests. With one, no wrapped route is shown as
+    protected or as certainly unprotected.
+  - The object's class is known. A method matched by its name alone (on a
+    parameter, an annotation, an attribute) is always unknown.
+- **The object registered on only gives the shown prefix.** It is applied when the
+  object is a Flask / flask-restful object, passed on bare, whose name is bound
+  once. Otherwise (a project subclass, a computed prefix, a second object of that
+  name) the address is marked as possibly lacking a prefix.
 - **Values are not guessed.** A url, endpoint or method list is known when it is
   a literal or the wrapper's own parameter passed on unchanged (`**kwargs`
-  untouched). Otherwise the literal given at the call is shown, a hook exemption
-  that depends on the path or endpoint gives REVIEW, and unknown methods are
-  listed as GET and POST. The object registered on is known when it is `self`, or
-  a parameter passed on bare, whose constructor call is found. With any other
-  object (a module global, a default, an attribute, a local) the prefix is not
-  applied and every `before_request` hook gives REVIEW.
+  untouched). Otherwise the url literals written at the call are shown, and
+  unknown methods are listed as GET and POST.
+- **Direct `methods=`** that is not a literal list (or a name bound once to one)
+  marks the route's methods as incomplete.
 - **Registrations only counted**: one scan note gives the number and up to 5
   places for registrations whose routes are not checked: a view that is not a
   project function or class (a loop, a computed name, a local variable), a
   registrar handed on as a value, a wrapper that cannot be followed (more than 3
-  levels, a cycle, more than 1000 forwarding calls in one call or 20000 in a
-  scan), a method name that may be a registration on an unknown object, `.route()`
+  levels, a cycle, more than 1000 forwarding calls in one call or 5000 in a
+  scan; the note says when the budget was spent), a method name that may be a registration on an unknown object, `.route()`
   used other than as a decorator, and FastAPI `add_api_route` / Starlette
   `add_route` inside a wrapper or with an endpoint that cannot be resolved. A
-  method name on an unknown object with no url argument is ignored.
+  method name on an unknown object with no url argument is ignored. If reading
+  wrappers fails, the scan goes on with direct registrations and says so.
 - **Blueprint prefix**: `Blueprint(..., url_prefix=...)` and/or
   `app.register_blueprint(bp, url_prefix=...)` -- the `register_blueprint`
   kwarg wins if both are present, matching real Flask precedence.

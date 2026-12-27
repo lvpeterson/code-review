@@ -158,9 +158,9 @@ def test_rewritten_urls_through_loops_and_levels(tmp_path, app):
     _unknown(_routes(tmp_path, _files(_APP + _PATH_HOOK + _PUB + _given_app(app))))
 
 
-def test_a_hook_without_exemption_still_counts_on_a_rewritten_url(tmp_path):
+def test_a_hook_does_not_protect_a_wrapped_route(tmp_path):
     got = _routes(tmp_path, _files(_HOOKED + _given_app(f"def reg(rule, view):\n{_REWRITES['concat']}{_CALL}")))
-    assert _states(got) == ["protected"], _table(got)
+    _unknown(got)
 
 
 @pytest.mark.parametrize("app", [
@@ -194,7 +194,7 @@ def test_urls_and_methods_passed_on_bare_are_known(tmp_path):
     src = _given_app(f"def reg(rule, view, **o):\n{body}reg('/public/x', plain, methods=['PUT'])\n")
     got = _routes(tmp_path, _files(_APP + _PATH_HOOK + src))
     assert [(r.path, r.methods, r.meta["auth_state"]) for r in got.routes] == \
-        [("/public/x", ["PUT"], "unprotected")], _table(got)
+        [("/public/x", ["PUT"], "unknown")], _table(got)  # the hook is a guard in the project
 
 
 @pytest.mark.parametrize("wrap", ["str(rule)", "checked(rule)"])
@@ -239,7 +239,7 @@ def test_guarded_blueprint_of_the_caller_through_two_levels(tmp_path):
            "adm = Blueprint('a', __name__, url_prefix='/adm')\n@adm.before_request\ndef g():\n" + _DENY +
            "app.register_blueprint(adm)\nreg1(adm, '/r/<report_id>', plain)\n")
     got = _routes(tmp_path, _files(app, helpers=_PASS))
-    assert [(r.path, r.meta["auth_state"]) for r in got.routes] == [("/adm/r/<report_id>", "protected")]
+    assert [(r.path, r.meta["auth_state"]) for r in got.routes] == [("/adm/r/<report_id>", "unknown")]
 
 
 @pytest.mark.parametrize("helper", [
