@@ -20,6 +20,12 @@ NETWORK = [
     rf"\??\UNC\{MARK}\share\x",
     rf"\\.\UNC\{MARK}\share",
     rf"\\?\unc\{MARK}\share",
+    # Windows retries a link it cannot open with `C:\..` folded away, which leaves \\.\UNC\host
+    rf"\\.\C:\..\UNC\{MARK}\share",
+    rf"//?/C:/../UNC/{MARK}/share",
+    rf"\\?\C:\..\UNC\{MARK}\share",
+    rf"\\?\C:\a\.. \..\UNC\{MARK}\share",
+    rf"\??\Volume{{1}}\..\UNC\{MARK}\share",
     rf"\\?\GLOBALROOT\Device\Mup\{MARK}\share",
 ]
 # Windows only: an absolute link may be stored as a name in the kernel's own root, which holds several ways to a

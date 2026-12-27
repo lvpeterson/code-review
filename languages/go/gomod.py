@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from core.fsutil import names_other_root
-from core.links import drive_is_network
+from core.links import drive_is_network, exact, folders
 
 from .files import _walk, iter_go_mods
 
@@ -264,23 +264,32 @@ _HOST = re.compile(r"[\\/]{2}|[\\/]\?\?")
 def network_paths(root: Path) -> list[str]:
     """`file:line` of each go.mod / go.work line that may name a network host. The Go toolchain opens the folders in
     `use` and `replace` itself, so it must not be started on such a project. Every line of every such file counts,
-    whatever its verb, and so does a quoted text with character escapes, which could spell a slash."""
+    whatever its verb, and so does a quoted text with character escapes, which could spell a slash. A file or folder
+    that cannot be read counts too: Go may be able to."""
     out: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
-        for name in ("go.mod", "go.work"):
-            if name not in filenames:
+    top = os.path.realpath(root)
+    unlisted: dict[str, str] = {}
+    for folder, names in folders(Path(top), unlisted):
+        for name in names:
+            if name.lower() not in ("go.mod", "go.work"):   # Windows opens GO.WORK as go.work
                 continue
-            path = Path(dirpath) / name
-            for no, raw in enumerate((_read(path, name, []) or "").split("\n"), 1):
+            path = os.path.join(folder, name)
+            rel = (path[len(top):] if path.startswith(top) else path).replace(os.sep, "/").lstrip("/")
+            try:
+                with open(exact(path), "rb") as fh:
+                    text = fh.read().decode("utf-8-sig", errors="replace")
+            except OSError:
+                out.append(f"{rel} (cannot be read)")
+                continue
+            for no, raw in enumerate(text.split("\n"), 1):
                 try:
                     toks, _comment = _tokens(raw)
                 except _BadLine:
                     continue    # Go refuses the whole file
                 if _ESCAPE.search(raw) or any(
                         _HOST.search(t) or any(map(drive_is_network, re.findall(r"([A-Za-z]):", t))) for t in toks):
-                    out.append(f"{path.relative_to(root).as_posix()}:{no}")
-    return out
+                    out.append(f"{rel}:{no}")
+    return sorted(out) + sorted(f"{p} (cannot be read)" for p in unlisted)
 
 
 def read_modules(root: Path) -> tuple[list[GoModule], list[str]]:

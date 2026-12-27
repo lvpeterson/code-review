@@ -11,6 +11,7 @@ import os
 import re
 import stat
 from pathlib import Path
+from typing import Iterator
 
 from core.fsutil import is_link
 
@@ -23,7 +24,7 @@ _WINDOWS = os.name == "nt"
 _NT_PREFIX = re.compile(r"\\\\[?.]\\|\\\?\?\\")
 
 
-def _exact(path: str) -> str:
+def exact(path: str) -> str:
     """The form of a full Windows path that is opened exactly as written: otherwise Windows drops a trailing dot or
     space, which names a different folder, and may refuse more than 260 characters."""
     if os.name != "nt" or path.startswith("\\\\?\\"):
@@ -36,7 +37,7 @@ def _link_text(path: str, st: os.stat_result) -> str | None:
     if not is_link(st):
         return None
     try:
-        return os.readlink(_exact(path)) or UNREADABLE
+        return os.readlink(exact(path)) or UNREADABLE
     except (OSError, ValueError):
         return UNREADABLE
 
@@ -68,10 +69,14 @@ def _is_network(text: str) -> bool:
     text does not tell that from a folder in the root of the drive."""
     if text == UNREADABLE:
         return True
-    text = text.replace("/", "\\")
+    written, text = text, text.replace("/", "\\")
     prefix = _NT_PREFIX.match(text)
     if prefix:
         text = text[prefix.end():]
+        # Windows may retry a link in one of these forms with its `..` parts folded away, past the drive.
+        if not written.startswith(("\\\\?\\", "\\??\\")) or any(
+                part and not part.strip(" .") for part in text.split("\\")):
+            return True
         if text[1:2] != ":":
             return not text.lower().startswith("volume{")
     elif text.startswith("\\\\" if not _WINDOWS else "\\"):
@@ -100,7 +105,7 @@ def _follow(path: str, found: dict[str, str]) -> str | None:
             continue
         step = cur.rstrip(os.sep) + os.sep + part
         try:
-            text = _link_text(step, os.lstat(_exact(step)))
+            text = _link_text(step, os.lstat(exact(step)))
         except _ABSENT:
             return None
         except (OSError, ValueError):
@@ -148,15 +153,26 @@ def network_links(root: Path) -> list[tuple[str, str]]:
     on_the_way = target_links(root)
     if on_the_way:
         return on_the_way
-    top = os.path.realpath(root)
     found: dict[str, str] = {}
+    for _ in folders(root, found):
+        pass
+    top = os.path.realpath(root)
+    cut = len(top.rstrip(os.sep)) + 1
+    return sorted((p[cut:] if _inside(p, top) and p != top else p, t) for p, t in found.items())
+
+
+def folders(root: Path, found: dict[str, str] | None = None) -> Iterator[tuple[str, list[str]]]:
+    """(folder, names in it) for root and every folder below it or reached by a local link, each once even when links
+    form a circle. What must not or cannot be opened goes to found. Open a file in it with exact()."""
+    found = {} if found is None else found
+    top = os.path.realpath(root)
     seen = {top}  # as spelled: a Windows folder can hold both `Lib` and `lib`
     todo = [top]
     outside = 0
     while todo:
         folder = todo.pop()
         try:
-            with os.scandir(_exact(folder)) as it:
+            with os.scandir(exact(folder)) as it:
                 entries = list(it)
         except _ABSENT:
             continue
@@ -168,13 +184,14 @@ def network_links(root: Path) -> list[tuple[str, str]]:
             if outside > _MAX_OUTSIDE:
                 found[folder] = "(a link leads to this folder outside the project; too many files to check)"
                 break
+        yield folder, sorted(e.name for e in entries)
         for entry in entries:
             try:
                 st = entry.stat(follow_symlinks=False)
                 path: str | None = folder.rstrip(os.sep) + os.sep + entry.name
                 if _link_text(path, st) is not None:
                     path = _follow(path, found)
-                    st = os.lstat(_exact(path)) if path else st
+                    st = os.lstat(exact(path)) if path else st
             except _ABSENT:
                 continue
             except OSError:
@@ -183,8 +200,6 @@ def network_links(root: Path) -> list[tuple[str, str]]:
             if path and (stat.S_ISDIR(st.st_mode) or is_link(st)) and path not in seen:
                 seen.add(path)
                 todo.append(path)
-    cut = len(top.rstrip(os.sep)) + 1
-    return sorted((p[cut:] if _inside(p, top) and p != top else p, t) for p, t in found.items())
 
 
 def refusal(links: list[tuple[str, str]]) -> str:

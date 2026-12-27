@@ -27,6 +27,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
+from core.links import folders
 from core.models import Finding, ScanResult
 from core.rulescan import make_finding, rel
 
@@ -127,6 +128,12 @@ def parse(data: dict, root: Path) -> list[Finding]:
     return findings
 
 
+def _ignored_settings(root: Path) -> list[str]:
+    """Every osv-scanner.toml in the project, for the note that says they were not applied."""
+    return sorted(rel(Path(folder) / n, root).replace("\\", "/") for folder, names in folders(root)
+                  for n in names if n.lower() == "osv-scanner.toml")
+
+
 def run(root: Path, offline: bool = False) -> ScanResult:
     result = ScanResult(language="infra", framework="dependencies")
     root = root.resolve()
@@ -148,7 +155,7 @@ def run(root: Path, offline: bool = False) -> ScanResult:
                         f"{len(result.findings)} vulnerable package(s). Indirect dependencies that only a pom.xml or "
                         "requirements.txt implies were not looked up, because that can contact servers the project "
                         "names.")
-    ignored = sorted(rel(p, root).replace("\\", "/") for p in root.rglob("osv-scanner.toml"))
+    ignored = _ignored_settings(root)
     if ignored:
         result.notes.append(f"osv-scanner settings in the project were not applied, so nothing they ignore is hidden: "
                             f"{', '.join(ignored[:5])}" + (f" (+{len(ignored) - 5} more)" if len(ignored) > 5 else ""))

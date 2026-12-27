@@ -291,7 +291,7 @@ def preflight(target: Path, allow_degraded: bool) -> PreflightOutcome:
     hostile = network_paths(target)
     if hostile:
         where = ", ".join(hostile[:5]) + (f" (+{len(hostile) - 5} more)" if len(hostile) > 5 else "")
-        what = f"the Go toolchain was not started, because it would open a network path named in {where}"
+        what = f"the Go toolchain was not started, because it could open a network path: see {where}"
         if not allow_degraded:
             raise PreflightError(f"error: {what}.\nRemove the path and scan again, or rerun with --allow-degraded.")
         return _degrade(PreflightOutcome(None, go, [], f"{DEGRADED_REASON[:-1]} ({what})."))

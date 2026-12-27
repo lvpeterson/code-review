@@ -1,10 +1,12 @@
 """No path in a scanned Go project reaches a network host: not through the scanner's own reads, and not through
 the Go toolchain, which opens `use` and `replace` folders itself. See test_scanned_paths for the guard."""
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from checks import sca
 from languages.go import gomod, helper, rules_inventory
 from test_scanned_paths import MARK, OTHER_ROOT, guard  # noqa: F401  (guard is a fixture)
 
@@ -99,3 +101,50 @@ def test_the_go_toolchain_is_not_started_on_a_hostile_project(tmp_path, go_ready
 def test_the_go_toolchain_still_runs_on_an_ordinary_project(tmp_path, go_ready):
     _w(tmp_path, "go.mod", "module a\nreplace x.y/z => ./z\n")
     assert helper.preflight(tmp_path, False).binary == Path("go-ir")
+
+
+@pytest.mark.parametrize("name", ["GO.WORK", "Go.Mod"])
+def test_file_name_case_does_not_matter(tmp_path, name):
+    """On Windows go opens GO.WORK when it looks for go.work."""
+    _w(tmp_path, name, f'use "//{MARK}/share"\n')
+    assert gomod.network_paths(tmp_path) == [f"{name}:1"]
+
+
+def test_go_mod_that_cannot_be_read_counts(tmp_path):
+    """Go may still be able to read it."""
+    (tmp_path / "a" / "go.mod").mkdir(parents=True)     # reading a folder fails
+    assert gomod.network_paths(tmp_path) == ["a/go.mod (cannot be read)"]
+
+
+def test_go_mod_below_a_very_long_path_is_read(tmp_path):
+    from core.links import exact
+    deep = exact(str(tmp_path.resolve())) + os.sep + "d" * 200 + os.sep + "e" * 200
+    os.makedirs(deep)
+    with open(deep + os.sep + "go.mod", "w") as f:
+        f.write(f"replace a.b/c => \\\\{MARK}\\share\n")
+    opened = []
+    real = open
+    import builtins
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(builtins, "open", lambda p, *a, **k: (opened.append(str(p)), real(p, *a, **k))[1])
+        [hit] = gomod.network_paths(tmp_path)
+    assert hit.endswith("/go.mod:1")
+    if os.name == "nt":
+        assert all(p.startswith("\\\\?\\") for p in opened if p.endswith("go.mod"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are a Windows feature")
+def test_folders_linked_to_each_other_are_each_visited_once(tmp_path):
+    """npm and pnpm workspaces link packages to each other with junctions."""
+    import _winapi
+    from core import links
+    names = "abcde"
+    for a in names:
+        (tmp_path / a / "node_modules").mkdir(parents=True)
+    for a in names:
+        for b in names:
+            if a != b:
+                _winapi.CreateJunction(str(tmp_path / b), str(tmp_path / a / "node_modules" / b))
+    assert len(list(links.folders(tmp_path))) == 1 + 2 * len(names)
+    assert gomod.network_paths(tmp_path) == []
+    assert sca._ignored_settings(tmp_path) == []
