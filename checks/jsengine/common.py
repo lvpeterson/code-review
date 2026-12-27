@@ -7,7 +7,7 @@ import posixpath
 import re
 from typing import Iterator
 
-from checks.jsengine.exprs import default_values, hidden_writes, prop_of
+from checks.jsengine.exprs import default_values, hidden_writes, is_name, prop_of
 from checks.jsengine.exprs import is_test_file as exprs_is_test_file
 from checks.jsengine.ir import iter_calls
 from checks.jsengine.project import read_jsonc
@@ -150,7 +150,9 @@ def _manifest_names(model) -> tuple[set[str], list[str]]:
 _NOT_THE_APP = {"eslint", "prettier", "stylelint", "tsc", "jest", "vitest", "mocha", "ava", "jasmine",
                 "rimraf", "rm", "del", "cp", "copyfiles", "standard", "xo", "biome"}
 _PREFIXES = {"npx", "cross-env", "env", "yarn", "pnpm", "exec"}
+_COVERAGE = r"(?:nyc|c8)(?:\s+-\S+)*"  # runs the program named after it
 _REQUIRE_READS = {"cache", "resolve", "extensions"}
+_COMPARE = {"===", "!==", "==", "!="}
 # packages that load whole directories or patterns of files
 _LOADER_PACKAGES = {"require-dir", "require-all", "require-directory", "require-glob"}
 
@@ -158,7 +160,7 @@ _LOADER_PACKAGES = {"require-dir", "require-all", "require-directory", "require-
 def _script_globs(text: str) -> Iterator[str]:
     """The `*` patterns of the commands of a package script that may run what they match."""
     for command in re.split(r"&&|\|\||[;|&]", text):
-        head = re.match(r"\s*(?:(?:[A-Za-z_]\w*=\S*|" + "|".join(_PREFIXES) + r")\s+)*(\S+)", command)
+        head = re.match(r"\s*(?:(?:[A-Za-z_]\w*=\S*|" + "|".join(_PREFIXES) + "|" + _COVERAGE + r")\s+)*(\S+)", command)
         program = posixpath.basename(head.group(1).strip("\"'")) if head else ""
         if program in _NOT_THE_APP:
             continue
@@ -189,20 +191,31 @@ def _literal(a) -> bool:
         and all(isinstance(p, str) for p in a.get("parts") or [])
 
 
+def _main_reads(n: dict) -> list[dict]:
+    """The `require` names in `n` that only ask which file was started: `require.main === module`,
+    `require.main.filename`."""
+    reads = [n.get("l"), n.get("r")] if n.get("k") == "bin" and n.get("op") in _COMPARE \
+        else [n.get("obj")] if n.get("k") == "member" and prop_of(n) in ("filename", "path") else []
+    return [m["obj"] for m in reads if isinstance(m, dict) and m.get("k") == "member" and prop_of(m) == "main"
+            and is_name(m.get("obj"), "require")]
+
+
 def _dynamic_load(model, rel: str) -> bool:
     """May the file load something it does not name? `require`, `import()` or a `.require` method of
     what is not a literal, `._load`, `import.meta.glob`, a package that loads directories, or
-    `require` used as anything but a direct call: passed on, `require.main`, `createRequire`."""
+    `require` used as anything but a direct call: passed on, `require.main.require`, `createRequire`."""
     if any(i.spec in _LOADER_PACKAGES for i in model.ir[rel].imports):
         return True
+    harmless: set[int] = set()  # a parent comes before its children
     for n, parent in _code_of(model, rel):
+        harmless.update(id(m) for m in _main_reads(n))
         k = n.get("k")
         called = isinstance(parent, dict) and parent.get("k") == "call" and parent.get("callee") is n
         if k == "name" and (n.get("id") == "createRequire" or str(n.get("sym") or "").endswith("#createRequire")):
             return True
         if k == "member" and prop_of(n) == "createRequire":
             return True
-        if k == "name" and n.get("id") == "require" and not called:
+        if k == "name" and n.get("id") == "require" and not called and id(n) not in harmless:
             if not (isinstance(parent, dict) and parent.get("k") == "member" and prop_of(parent) in _REQUIRE_READS):
                 return True
         if k != "call":

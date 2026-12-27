@@ -66,11 +66,11 @@ detected but have no analyzer yet.
   `.bind` with a spread argument or on a function whose `.bind` the project assigns.
 - **Test files** (`.test.`, `.spec.`, `__tests__`, `__mocks__`) are left out unless the app may
   load them: an import, `package.json` (`main`, `module`, `exports`, `bin`, `imports`, or a name or
-  `*` pattern in a script that is not a linter, formatter or test runner; `nyc` and `c8` count, as
-  they run what they are given), a workspace entry, an unresolved path alias, a computed `require`,
+  `*` pattern in a script that is not a linter, formatter or test runner; `nyc` and `c8` count as
+  the program they run), a workspace entry, an unresolved path alias, a computed `require`,
   `import()` or `.require(...)`, a `._load(...)` call, `import.meta.glob`, `require-dir`,
   `require-all`, `require-directory` or `require-glob`, or `require` used as anything but a direct
-  call (`require.main` included).
+  call (comparing `require.main` or reading its `filename` is fine).
 - **Auth resolution** is three-state per route: `protected`, `unprotected` or
   `unknown`. Middleware is classified from a table of well-known auth packages, a table
   of known non-auth packages, and the middleware's own body (does any path deny the

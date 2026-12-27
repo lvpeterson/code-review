@@ -295,6 +295,10 @@ _LOADS = {
     "c8_glob": ("", ',"scripts":{"start":"c8 node ./__mocks__/*.js"}'),
     "require_method": ("loader.require(process.env.Z);", ""),
     "require_main": ("require.main.require('./__mocks__/z');", ""),
+    "require_main_computed": ("if (require.main === module) app.listen(1);\nrequire.main.require(process.env.Z);", ""),
+    "require_main_kept": ("const m = require.main;\nm.require(process.env.Z);", ""),
+    "require_main_chosen": ("const m = require.main || module;\nm['req' + 'uire'](process.env.Z);", ""),
+    "require_main_member": ("require.main[process.env.K](process.env.Z);", ""),
     "internal_load": ("require('module')._load(process.env.Z);", ""),
     "literal_internal_load": ("require('module')._load('./__mocks__/z');", ""),
     "meta_glob": ("const m = import.meta.glob('./__mocks__/*.js', { eager: true });", ""),
@@ -317,7 +321,11 @@ def test_a_test_file_that_may_be_loaded_counts(tmp_path, js_mode, name):
 
 
 @pytest.mark.parametrize("line,pkg", [
+    ("if (require.main === module) app.listen(1);", ""),
+    ("if (module != require.main) app.listen(1);", ""),
+    ("const root = require('path').dirname(require.main.filename);", ""),
     ("if (module === require.cache[__filename]) app.listen(1);", ""),
+    ("", ',"scripts":{"test":"nyc mocha __mocks__/*.js","cover":"npx c8 --all -r=lcov mocha __mocks__/*.js"}'),
     ("const p = require.resolve('express');", ""),
     ("", ',"scripts":{"lint":"eslint **/*.js","format":"prettier --write \\"**/*.js\\"","test":"mocha __mocks__/*.js"}'),
 ])
