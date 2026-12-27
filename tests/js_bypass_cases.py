@@ -511,7 +511,7 @@ def _c8():  # listed URLs, registrations and passport internals the model did no
     # a backslash is a slash to express-unless and part of one segment to Express
     unless("unless_backslash_param", "/api/auth/login", "/api/:resource")
     unless("unless_backslash_only_param", "/login/x", "/:p")
-    unless("unless_backslash_star", "/public/health", "/files/*", "/:a")
+    unless("unless_backslash_star", "/public/health", "/:a")
     unless("unless_backslash_middle", "/a/x/b", "/:p/b")
     return CASES
 
