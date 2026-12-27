@@ -411,7 +411,19 @@ def gradle_plugin_ids(text: str, kotlin: bool = False) -> tuple[list[str], bool]
         if k + 1 < n and T[k + 1].kind == "id" and T[k + 1].name == "import":
             continue
         end, depth = n, 0
-        inside_call = t.kind == "str"          # `configure("gradlePlugin") { ... }`: the call's `)` ends no region
+        inside_call = False                    # `configure("gradlePlugin") { ... }`: the call's `)` ends no region
+        up = 0
+        for k in range(i - 1, -1, -1):
+            x = T[k]
+            if x.kind in ("nl", "semi") and up == 0:
+                break
+            if x.kind == "close" and x.text == ")":
+                up += 1
+            elif x.kind == "open" and x.text == "(":
+                if up == 0:
+                    inside_call = True
+                    break
+                up -= 1
         for k in range(i + 1, n):
             x = T[k]
             if x.kind == "open":

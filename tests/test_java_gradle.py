@@ -573,3 +573,14 @@ def test_fuzz_balanced_builds_record_every_plain_exclusion_and_never_raise():
         assert exclusion_problems(text, s, lexed) == [], text
         checked += 1
     assert checked == 600
+
+
+def test_class_typed_configure_reads_literal_ids_and_flags_non_literal_ones():
+    lit = '{ plugins { create("p") { id = "com.example.p" } } }'
+    var = '{ plugins { create("p") { id = pid } } }'
+    for head, kt in (("configure(GradlePluginDevelopmentExtension::class.java) ", True),
+                     ("extensions.configure(GradlePluginDevelopmentExtension::class.java) ", True),
+                     ("configure(GradlePluginDevelopmentExtension) ", False),
+                     ("extensions.configure(GradlePluginDevelopmentExtension) ", False)):
+        assert gradle.gradle_plugin_ids(head + lit, kt) == (["com.example.p"], False), head
+        assert gradle.gradle_plugin_ids(head + var, kt) == ([], True), head
