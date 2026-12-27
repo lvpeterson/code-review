@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from checks.jsengine import assumptions, flow, table_options, unless
+from checks.jsengine import assumptions, casing, flow, table_options, unless
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, STATE_READERS, key_in, table_class
 from checks.jsengine.bindings import origins, resolve_value
 from checks.jsengine.exprs import callee_name as _callee_name
@@ -534,7 +534,8 @@ def _segs(p: str | None) -> list[str]:
 _SPECIAL = re.compile(r"[*?+()\[\]{}]")
 
 
-def _match_express(P: list[str], S: list[str]) -> str:
+def _match_express(P: list[str], S: list[str], cased: bool = False) -> str:
+    """`cased`: the project may route case-sensitively, so a difference in case alone proves nothing."""
     if len(S) < len(P):
         return "no"
     out = "yes"
@@ -545,6 +546,8 @@ def _match_express(P: list[str], S: list[str]) -> str:
             out = "maybe"
         elif p.lower() != s.lower():
             return "no"
+        elif cased and p != s:
+            out = "maybe"
     return out
 
 
@@ -568,7 +571,7 @@ def _match_hono(P: list[str], S: list[str]) -> str:
     return out if len(S) == len(P) else "no"
 
 
-def _match(framework: str, ev: RouterEvent, path: str, dynamic: bool) -> str:
+def _match(framework: str, ev: RouterEvent, path: str, dynamic: bool, cased: bool = False) -> str:
     """Does `use` event `ev` cover `path`? "yes" | "no" | "maybe"."""
     if ev.path is None:
         return "yes"
@@ -578,7 +581,7 @@ def _match(framework: str, ev: RouterEvent, path: str, dynamic: bool) -> str:
     if ev.meta.get("path_dynamic") or ev.meta.get("path_regex") or dynamic:
         return "maybe"
     S = _segs(path)
-    return _match_hono(P, S) if framework == "hono" else _match_express(P, S)
+    return _match_hono(P, S) if framework == "hono" else _match_express(P, S, cased)
 
 
 # -- resolution -----------------------------------------------------------------
@@ -737,7 +740,7 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
         for u in events.get(router, []):
             if u.kind != "use":
                 continue
-            m = _match(framework, u, remaining, dynamic)
+            m = _match(framework, u, remaining, dynamic, casing.case_sensitive(model))
             where = f"use({u.path!r}) at {u.file}:{u.line}" if u.path is not None else f"use at {u.file}:{u.line}"
             if m == "no":
                 for e in _mw_exprs(u.args):

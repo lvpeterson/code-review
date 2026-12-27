@@ -2472,3 +2472,30 @@ def test_an_export_with_a_second_write_is_unknown(tmp_path, js_mode, name):
     lib, app, extra, want = _XW[name]
     auths, _, _ = _run(tmp_path, {"lib/m.js": _XW_LIB + lib, "app.js": _XW_HEAD + app.replace("'./", "'./lib/", 1), **extra})
     assert (auths["/a"]["state"] == "protected") == want, auths["/a"]["reasons"]
+
+
+# -- case-sensitive routing --------------------------------------------------------------------------------
+
+_CS_HEAD = ("const express = require('express');\nconst app = express();\nconst h = (req, res) => res.json({});\n"
+            "const { expressjwt } = require('express-jwt');\nconst mw = expressjwt({ secret: 'k', algorithms: ['HS256'] });\n")
+_CS_ROUTES = "app.use('/Admin', mw);\napp.get('/admin/a', h);\napp.get('/Admin/b', h);\n"
+_CS = {
+    "not_set": ("", True),
+    "set_false": ("app.set('case sensitive routing', false);\n", True),
+    "router_option_false": ("express.Router({ caseSensitive: false });\n", True),
+    "set_true": ("app.set('case sensitive routing', true);\n", False),
+    "set_from_env": ("app.set('case sensitive routing', process.env.CS);\n", False),
+    "enable": ("app.enable('case sensitive routing');\n", False),
+    "router_option": ("express.Router({ caseSensitive: true });\n", False),
+    "router_option_imported": ("const { Router } = require('express');\nRouter({ caseSensitive: true });\n", False),
+    "router_options_unreadable": ("express.Router(require('./opts'));\n", False),
+    "router_options_spread": ("express.Router({ ...require('./opts') });\n", False),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_CS))
+def test_a_prefix_differing_in_case_with_case_sensitive_routing(tmp_path, js_mode, name):
+    setting, covered = _CS[name]
+    got = _states(tmp_path, {"app.js": _CS_HEAD + setting + _CS_ROUTES})
+    assert got["/Admin/b"] == "protected", got
+    assert got["/admin/a"] == ("protected" if covered else "unknown"), got
