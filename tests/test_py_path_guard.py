@@ -31,6 +31,17 @@ def test_standin_blocks_a_local_path_outside_the_allowed_folders(standin, tmp_pa
     assert all(path == str(outside) for _name, path in standin.calls)
 
 
+def test_standin_lets_only_lstat_through_above_the_root(standin, tmp_path):
+    (tmp_path / "scan").mkdir()
+    (tmp_path / "scan").resolve()                          # on POSIX this looks at every folder above
+    assert standin.calls == []
+    for call in (lambda: os.stat(tmp_path), lambda: os.scandir(tmp_path), lambda: os.lstat(tmp_path / "beside"),
+                 lambda: os.lstat("/")):
+        with pytest.raises(PermissionError):
+            call()
+    assert len(standin.calls) == 4
+
+
 # -- config files a Flask app reads --------------------------------------------------------------------------------
 OUT = ["//h/s", "\\\\h\\s", "/\\h/s", "\\/h/s", "\\\\?\\C:\\x", "\\\\.\\pipe\\x", "//?/UNC/h/s", "\\??\\C:\\x",
        "C:x", "Q:/x", "file://h/s", "a:b", "NUL", "../../outside", "/", "C:/"]

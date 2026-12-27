@@ -25,6 +25,9 @@ class Standin:
     def __init__(self, monkeypatch, tmp_path: Path):
         roots = [tmp_path, _REPO, Path(sys.prefix), Path(sys.base_prefix)]
         self.allowed = [os.path.normcase(os.path.abspath(r)) for r in roots]
+        # On POSIX, realpath calls lstat on every folder above the path it is given, the scan root included. Only that
+        # call, and only on the folders that lead to the allowed ones, is let through; "/" itself is not.
+        self.above = {str(p) for r in self.allowed for p in list(Path(r).parents)[:-1]} if os.name == "posix" else set()
         self.calls: list[tuple[str, str]] = []
         for module, names in ((os, _OS_CALLS), (os.path, _PATH_CALLS)):
             for name in names:
@@ -50,7 +53,7 @@ class Standin:
 
         def guarded(*args, **kwargs):
             path = args[position] if len(args) > position else kwargs.get("path", kwargs.get("file", "."))
-            if self.outside(path):
+            if self.outside(path) and not (name == "lstat" and os.fsdecode(os.fspath(path)) in self.above):
                 self.calls.append((name, os.fsdecode(os.fspath(path))))
                 raise PermissionError(f"stand-in: {name} refused")
             return real(*args, **kwargs)
