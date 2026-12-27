@@ -5,13 +5,15 @@ Model building only; helper/IR wiring happens elsewhere (`ir`, `degraded` and
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
+import posixpath
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from core.fsutil import _SKIP_DIRS, names_other_root
+from core.fsutil import _SKIP_DIRS, is_link, names_other_root, walk
 from checks.jsengine.ir import FileIR
 
 SOURCE_EXTS = (".js", ".cjs", ".mjs", ".jsx", ".ts", ".cts", ".mts", ".tsx")
@@ -106,9 +108,24 @@ def _is_source(name: str) -> bool:
     return name.endswith(SOURCE_EXTS) and not name.endswith(".d.ts")
 
 
+def _links(folder: str, names: list[str]) -> list[str]:
+    """The folders of `names` that are a symlink or junction."""
+    out = []
+    for d in names:
+        try:
+            if is_link(os.lstat(os.path.join(folder, d))):
+                out.append(d)
+        except OSError:
+            pass
+    return out
+
+
 def _count_sources(path: Path) -> int:
+    """Links are not entered: a node_modules folder links to the workspace's own packages."""
     n = 0
-    for _, _, names in os.walk(path):
+    for folder, dirs, names in walk(path):
+        linked = set(_links(folder, dirs))
+        dirs[:] = [d for d in dirs if d not in linked]
         n += sum(1 for f in names if _is_source(f))
     return n
 
@@ -128,11 +145,15 @@ def _exclusion_reason(path: Path) -> str | None:
     return None
 
 
-def _walk(root: Path, model: ProjectModel) -> tuple[list[Path], list[Path]]:
-    """Return (source files, manifest/tsconfig files) outside excluded dirs."""
+def _walk(root: Path, model: ProjectModel) -> tuple[list[Path], list[Path], list[tuple[Path, str]]]:
+    """Return (source files, manifest/tsconfig files, folder links as (link, real folder)) outside excluded
+    dirs. Each real folder is read once, however many links lead to it."""
     sources: list[Path] = []
     configs: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    links: list[tuple[Path, str]] = []
+    read: set[str] = set()
+    for dirpath, dirnames, filenames in walk(root):
+        read.add(os.path.realpath(dirpath))
         keep = []
         for d in sorted(dirnames):
             if d in EXCLUDED_DIRS:
@@ -144,6 +165,7 @@ def _walk(root: Path, model: ProjectModel) -> tuple[list[Path], list[Path]]:
             else:
                 keep.append(d)
         dirnames[:] = keep
+        links += [(Path(dirpath) / d, os.path.realpath(os.path.join(dirpath, d))) for d in _links(dirpath, keep)]
         for f in sorted(filenames):
             p = Path(dirpath) / f
             if _is_source(f):
@@ -156,7 +178,12 @@ def _walk(root: Path, model: ProjectModel) -> tuple[list[Path], list[Path]]:
             elif f in ("package.json", "jsconfig.json") or (
                     f.startswith("tsconfig") and f.endswith(".json")):
                 configs.append(p)
-    return sources, configs
+    unread = [_rel(root, link) for link, real in links if real not in read]
+    if unread:
+        model.first_party_excluded = True
+        more = f" and {len(unread) - 10} more" if len(unread) > 10 else ""
+        model.notes.append(f"folder links not followed, their files were not read: {', '.join(unread[:10])}{more}")
+    return sources, configs, links
 
 
 def _rel(root: Path, p: Path) -> str:
@@ -207,21 +234,42 @@ def _workspace_globs(root: Path, manifest: dict, notes: list[str]) -> list[str]:
     return globs
 
 
-def _expand(root: Path, globs: list[str]) -> set[Path]:
-    include: set[Path] = set()
-    exclude: set[Path] = set()
+def _matches(parts: list[str], pattern: list[str]) -> bool:
+    if not pattern:
+        return not parts
+    if pattern[0] == "**":
+        return any(_matches(parts[i:], pattern[1:]) for i in range(len(parts) + 1))
+    return bool(parts) and fnmatch.fnmatch(parts[0], pattern[0]) and _matches(parts[1:], pattern[1:])
+
+
+def _expand(root: Path, globs: list[str], dirs: list[Path], links: list[tuple[Path, str]]) -> set[Path]:
+    """The folders of `dirs` (those with a package.json) that the workspace patterns name, by their own path or
+    through a link. Matched as text: a search on disk would follow links between packages without end."""
+    top = os.path.realpath(root)
+    names: dict[Path, list[list[str]]] = {}
+    for d in dirs:
+        real = d.resolve()
+        paths = [_rel(root, d)]
+        paths += [posixpath.join(_rel(root, link), Path(os.path.relpath(real, target)).as_posix())
+                  for link, target in links if real.is_relative_to(target)]
+        names.setdefault(real, []).extend([x for x in posixpath.normpath(p).split("/") if x != "."] for p in paths)
+    found: set[Path] = set()
+    left_out: set[Path] = set()
     for g in globs:
         neg = g.startswith("!")
-        pat = g[1:] if neg else g
-        pat = pat.strip()
+        pat = (g[1:] if neg else g).strip()
         if pat.startswith("./"):
             pat = pat[2:]
-        pat = pat.rstrip("/")
         if not pat or names_other_root(pat):
             continue
-        hits = {p.resolve() for p in root.glob(pat) if p.is_dir()}
-        (exclude if neg else include).update(hits)
-    return include - exclude
+        pat = posixpath.normpath(posixpath.join(Path(top).name, pat))
+        first, _, rest = pat.partition("/")
+        if first != Path(top).name:
+            continue  # outside the scanned folder
+        pattern = re.sub(r"(\*\*/)+", "**/", rest).split("/") if rest else []
+        hits = {real for real, paths in names.items() if any(_matches(p, pattern) for p in paths)}
+        (left_out if neg else found).update(hits)
+    return found - left_out
 
 
 def _first_str(v) -> str | None:
@@ -279,7 +327,7 @@ def _entry_for(pkg: Package) -> Path | None:
 def discover(root: Path) -> ProjectModel:
     root = Path(root)
     model = ProjectModel(root=root)
-    sources, configs = _walk(root, model)
+    sources, configs, links = _walk(root, model)
 
     manifests = [p for p in configs if p.name == "package.json"]
     model.tsconfigs = [p for p in configs if p.name != "package.json"]
@@ -291,7 +339,7 @@ def discover(root: Path) -> ProjectModel:
     ws_dirs: set[Path] = set()
     globs = _workspace_globs(root, parsed.get(root, {}), model.notes)
     if globs:
-        ws_dirs = _expand(root, globs)
+        ws_dirs = _expand(root, globs, list(parsed), links)
 
     resolved_root = root.resolve()
     for pdir, manifest in sorted(parsed.items(), key=lambda kv: _rel(root, kv[0])):
