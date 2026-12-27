@@ -54,6 +54,11 @@ the SDK, copy a prebuilt binary to `tools/roslyn-ir/bin/` or set
 install steps; `--allow-degraded` parses C# with tree-sitter (no semantic symbols) and scans VB with
 patterns (REVIEW only) instead.
 
+A symlink or junction in the target that leads to a network host (`\\host\share`, a mapped drive) stops the
+scan with exit 2 before any file is read, since opening one can send your Windows login to that host. The message
+names the link; remove it and scan again. Links to local folders are followed as before. git is never run in the
+target: tracked files are read from `.git/index`.
+
 `--sca` runs osv-scanner over the target's lockfiles/manifests and adds an
 SCA-001 finding per vulnerable package. It queries api.osv.dev with package
 names/versions; `--sca-offline` downloads the databases and matches locally.
