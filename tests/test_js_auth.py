@@ -876,6 +876,7 @@ def _case_files(pre, post, bodies, hono=False):
     ext = "ts" if hono else "js"
     files = {f"f{i}.{ext}": pre + src + post for i, src in enumerate(bodies.values())}
     files["config.js"] = "module.exports = {};\n"
+    files["user.js"] = "module.exports = {};\n"  # a require of a missing file hides passport registrations
     return files, {n: f"f{i}.{ext}" for i, n in enumerate(bodies)}
 
 
@@ -1595,7 +1596,7 @@ _SRC_REG = {
     "unnamed_first_party": ("class Mine { constructor() { this.name = 'jwt'; } authenticate() { this.pass(); } }\npassport.use(new Mine());\n", "jwt", False),
     "unnamed_package": ("const { Strategy } = require('passport-jwt');\npassport.use(new Strategy({ secretOrKey: 'k', jwtFromRequest: require('passport-jwt').ExtractJwt.fromAuthHeaderAsBearerToken() }, () => {}));\n", "jwt", True),
     "unresolved_value": ("passport.use('mine', makeStrategy());\n", "mine", False),
-    "registration_in_test_file": ("const { Strategy } = require('passport-jwt');\npassport.use(new Strategy({ secretOrKey: 'k', jwtFromRequest: require('passport-jwt').ExtractJwt.fromAuthHeaderAsBearerToken() }, () => {}));\n", "jwt", True),
+    "registration_in_test_file": ("const { Strategy } = require('passport-jwt');\npassport.use(new Strategy({ secretOrKey: 'k', jwtFromRequest: require('passport-jwt').ExtractJwt.fromAuthHeaderAsBearerToken() }, () => {}));\n", "jwt", False),  # a test file can be loaded
 }
 
 
@@ -2360,6 +2361,39 @@ def test_passport_jwt_env_key_with_the_env_switch_on(js_mode, tmp_path_factory, 
     _asm(monkeypatch, env=True)
     state, reasons = _src(js_mode, tmp_path_factory, "pps_env_on", _pps_files("jwt_env_key"))
     assert state == "protected", (state, reasons)
+
+
+_PPS_APP = (_PPS_HEAD + _pps_jwt(_PPS_JWT_OK) + "LOAD\n"
+            "app.get('/a', passport.authenticate('jwt', { session: false }), h);\n")
+# name: (what app.js loads, other files); none of them hides a registration
+_PPS_UNHIDDEN = {
+    "left_out_but_not_loaded": ("", {"dist/bundle.js": "x = 1;\n", "vendor/lib.js": "x = 1;\n", "a.min.js": "x=1\n"}),
+    "json_and_assets": ("require('./config.json'); require('./settings'); require('./logo.svg'); require('./a.css');",
+                        {"config.json": "{}", "settings.json": "{}", "vendor/lib.js": "x = 1;\n"}),
+    "computed_require_with_nothing_left_out": ("require('./plugins/' + process.env.P);", {}),
+    "analysed_file_loaded": ("require('./other');", {"other.js": "module.exports = 1;\n", "vendor/lib.js": "x\n"}),
+    "package_loaded": ("require('lodash');", {"vendor/lib.js": "x = 1;\n"}),
+    "test_file_registers_a_checked_strategy": ("", {"auth.test.js": (
+        "const passport = require('passport');\nconst { Strategy } = require('passport-github2');\n"
+        "passport.use(new Strategy({}, () => {}));\n")}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_PPS_UNHIDDEN))
+def test_passport_left_out_files_that_hide_nothing(tmp_path, js_mode, name):
+    load, files = _PPS_UNHIDDEN[name]
+    auths, _, _ = _run(tmp_path, {"app.js": _PPS_APP.replace("LOAD", load), **files})
+    assert auths["/a"]["state"] == "protected", auths["/a"]["reasons"]
+
+
+def test_passport_type_declaration_import_hides_nothing(tmp_path, js_mode):
+    src = ("import express from 'express'\nimport passport from 'passport'\n"
+           "import { Strategy as GitHub } from 'passport-github2'\nimport { User } from './types'\n"
+           "const app = express()\npassport.use(new GitHub({}, () => {}))\n"
+           "app.get('/a', passport.authenticate('github'), (req: any, res: any) => res.json({}))\n")
+    files = {"app.ts": src, "types.d.ts": "export interface User { id: string }\n", "vendor/lib.js": "x = 1;\n"}
+    auths, _, _ = _run(tmp_path, files)
+    assert auths["/a"]["state"] == "protected", auths["/a"]["reasons"]
 
 
 # -- express-jwt `.unless({ path: [...] })` ---------------------------------------------------------------

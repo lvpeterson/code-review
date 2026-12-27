@@ -5,26 +5,29 @@ check the credential itself?
 `passport.use(...)` of a strategy whose library verifies a signature or an identity provider's answer
 before the app's verify callback runs. For every other strategy (local, basic, bearer, API keys,
 session, anonymous, custom, first-party, unknown) the verify callback decides, and it is not analysed.
-A name with no visible registration is unknown too. The scan runs once per model over the non-test
-files.
+A name with no visible registration is unknown too. The scan runs once per model over every analysed
+file, test-named ones included (the app can load them).
 
 passport-jwt is judged by its options: a `secretOrKey` that keys.py accepts, a `jwtFromRequest` made
 by `ExtractJwt`, no `secretOrKeyProvider`, expiry not ignored, and no other option that widens it.
 
 Every name is unknown when some registration cannot be followed: one whose name cannot be read, `use`
 reached any other way (alias, bind, call, apply, destructuring), or the passport object handed to
-first-party code.
+first-party code. So is it when an analysed file loads source that was left out of the model, which may
+register anything.
 """
 from __future__ import annotations
 
+import posixpath
 from dataclasses import dataclass, field
 
 from checks.jsengine import keys, objuse
 from checks.jsengine.auth_tables import _variants
 from checks.jsengine.bindings import origins, resolve_value
-from checks.jsengine.exprs import is_name, is_test_file, literal_bool, nodes, prop_of
+from checks.jsengine.exprs import is_name, literal_bool, nodes, prop_of
 from checks.jsengine.ir import iter_calls
 from checks.jsengine.options import UNREADABLE, option_sets
+from checks.jsengine.project import SOURCE_EXTS
 
 _USE = {"npm:passport#use", "npm:koa-passport#use"}
 _PASSPORT_PKGS = {"passport", "koa-passport"}
@@ -45,6 +48,9 @@ _DECIDING = {
 }
 _JWT_OPTIONS = {"secretOrKey", "jwtFromRequest", "issuer", "audience", "algorithms", "passReqToCallback",
                 "ignoreExpiration"}
+# imports of these run no code of the project
+_NOT_CODE = (".d.ts", ".json", ".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif",
+             ".webp", ".ico", ".html", ".txt", ".md", ".yml", ".yaml", ".woff", ".woff2", ".ttf", ".graphql")
 
 
 @dataclass
@@ -178,6 +184,43 @@ def _escapes(model, rel) -> bool:
     return False
 
 
+# -- is there code that cannot be read? ----------------------------------------------------------
+
+def _hidden_source(model, rel, spec, resolved) -> bool:
+    """Does `rel` loading `spec` by a relative path run source that is not in the model?"""
+    if resolved in model.ir or resolved is None and not spec.startswith((".", "/")):
+        return False
+    if (resolved or spec).lower().endswith(_NOT_CODE):
+        return False
+    if resolved is not None:
+        return True
+    base = model.root / posixpath.dirname(rel) / spec
+    sources = [base] + [p for e in SOURCE_EXTS for p in (base.parent / (base.name + e), base / f"index{e}")]
+    if any(p.is_file() and p.name.endswith(SOURCE_EXTS) for p in sources):
+        return True
+    data = (base.parent / (base.name + ".json"), base.parent / (base.name + ".d.ts"), base / "index.d.ts")
+    return not any(p.is_file() for p in data)  # a path that leads nowhere could be anything
+
+
+def _loads_unread(model, rel) -> bool:
+    f = model.ir[rel]
+    if any(_hidden_source(model, rel, i.spec, i.resolved) for i in f.imports):
+        return True
+    recorded = {i.spec for i in f.imports}
+    for fn in f.functions:
+        for n in nodes(fn.body):
+            callee = n.get("callee") or {}
+            if n.get("k") != "call" or not (is_name(callee, "require") or is_name(callee, "import")):
+                continue
+            arg = (n.get("args") or [{}])[0]
+            if arg.get("k") != "str":
+                if model.first_party_excluded:
+                    return True
+            elif arg.get("v") not in recorded and _hidden_source(model, rel, arg.get("v", ""), None):
+                return True
+    return False
+
+
 # -- the registrations -------------------------------------------------------------------------
 
 def _is_use(model, rel, fn, call) -> bool:
@@ -213,9 +256,7 @@ def registrations(model) -> Registrations:
         return reg
     reg = model.cache["jsauth_passport_reg"] = Registrations()
     for rel, f in model.ir.items():
-        if is_test_file(rel):
-            continue
-        if _escapes(model, rel):
+        if _escapes(model, rel) or _loads_unread(model, rel):
             reg.bad_all = True
         for fn in f.functions:
             for c in iter_calls(fn):

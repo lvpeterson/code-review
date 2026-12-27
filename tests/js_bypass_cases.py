@@ -513,6 +513,30 @@ def _c8():  # listed URLs, registrations and passport internals the model did no
     unless("unless_backslash_only_param", "/login/x", "/:p")
     unless("unless_backslash_star", "/public/health", "/:a")
     unless("unless_backslash_middle", "/a/x/b", "/:p/b")
+
+    PJ = ("const passport = require('passport');\n"
+          "const { Strategy: JwtStrategy, ExtractJwt } = require('passport-jwt');\n")
+    USE = ("passport.use(new JwtStrategy({ secretOrKey: 'k', jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken() }, "
+           "(p, done) => done(null, p)));\n")
+    ROUTE = "app.get('/x', passport.authenticate('jwt', { session: false }), h);\n"
+    ANON = ("const passport = require('passport');\nconst Anon = require('passport-anonymous').Strategy;\n"
+            "passport.use('jwt', new Anon());\n")
+
+    def loads(name, load, files):
+        add(name, {"app.js": EXP + PJ + H + USE + load + "\n" + ROUTE, **files})
+
+    loads("pp_spec_dir_override", "require('./spec/setup');", {"spec/setup.js": ANON})
+    loads("pp_test_named_override", "require('./auth.test');", {"auth.test.js": ANON})
+    loads("pp_minified_override", "require('./reg.min');", {"reg.min.js": ANON})
+    loads("pp_vendor_override", "require('./vendor/reg');", {"vendor/reg.js": ANON})
+    loads("pp_missing_file_loaded", "require('./strategies');", {})
+    loads("pp_built_index_override", "require('./dist');", {"dist/index.js": ANON})
+    loads("pp_dynamic_import_left_out", "import('./vendor/reg.js');", {"vendor/reg.js": ANON})
+    loads("pp_computed_require_left_out", "require('./vendor/' + process.env.REG);", {"vendor/reg.js": ANON})
+    loads("pp_template_require_left_out", "require(`./vendor/reg`);", {"vendor/reg.js": ANON})
+    add("pp_esm_vendor_override", {"app.mjs": "import express from 'express'\nimport passport from 'passport'\n"
+        "import { Strategy as JwtStrategy, ExtractJwt } from 'passport-jwt'\nimport './vendor/reg.js'\n"
+        "const app = express()\n" + H + USE + ROUTE, "vendor/reg.js": ANON})
     return CASES
 
 
