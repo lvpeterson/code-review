@@ -3,13 +3,16 @@
 A closure follows the dependency edges of a module. Build exclusions apply along every path,
 so each reached module keeps the exclusion sets of the paths that lead to it. An exclusion on
 an edge applies only beyond that edge's target, and a module's wildcard exclusion
-(`transitive = false`) only beyond its direct dependencies. An edge that cannot be decided never counts as reached: its target is listed as uncertain, with a reason.
+(`transitive = false`) only beyond its direct dependencies.
+Whether a module's own module-wide exclusions reach the consumers of that module is not known,
+so they are certain only when resolving from that module. An edge that cannot be decided never counts as reached: its target is listed as uncertain, with a reason.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from checks.javaengine.ir import iter_types
+from checks.javaengine.project import Exclusion
 
 _SAME_GROUP = {"", "${project.groupId}", "${groupId}", "${pom.groupId}"}
 _BOOT = "org.springframework.boot"
@@ -30,6 +33,24 @@ class Closure:
 class Reach:
     paths: dict          # dir -> exclusion sets (frozensets), one per certain path
     uncertain: dict      # dir -> reason
+
+
+@dataclass(frozen=True)
+class _Declared(Exclusion):
+    """An exclusion and the module whose build declares it."""
+    module: str = ""
+
+
+def global_exclusions(mod, start: str) -> list:
+    """The module-wide exclusions of `mod` as they act on a path from `start`: as declared when
+    `mod` is `start`, else uncertain, as they may not reach the module's consumers."""
+    return [_Declared(e.group, e.artifact, e.certain and mod.dir == start, e.line, mod.dir)
+            for e in mod.global_exclusions]
+
+
+def cited(e, fallback: str) -> str:
+    """Where an exclusion is, for a reason."""
+    return f"line {e.line} of the build of module {label(getattr(e, 'module', fallback))}"
 
 
 def label(module_dir: str) -> str:
@@ -162,8 +183,9 @@ def reach(model, start: str, root_edge: bool = True) -> Reach:
     while todo:
         cur, ctx, sure, why = todo.pop(0)
         mod = by_dir[cur]
-        out_ctx = _extend(model, ctx, mod.global_exclusions)
-        direct_ctx = _extend(model, ctx, [e for e in mod.global_exclusions if not _wildcard(e)])
+        own = global_exclusions(mod, start)
+        out_ctx = _extend(model, ctx, own)
+        direct_ctx = _extend(model, ctx, [a for e, a in zip(mod.global_exclusions, own) if not _wildcard(e)])
         edges = edge_cache.get((cur, root_edge))
         if edges is None:
             edges = edge_cache[(cur, root_edge)] = list(_edges(model, mod, root_edge))
@@ -178,12 +200,13 @@ def reach(model, start: str, root_edge: bool = True) -> Reach:
                 continue
             if hit == "maybe":
                 edge_sure = False
-                edge_why = f"it may be excluded by the exclusion at line {exclusion.line} of a build file"
+                edge_why = f"it may be excluded by the exclusion at {cited(exclusion, cur)}"
             now = sure and edge_sure
             reason = why or edge_why
             if not now:
                 reasons.setdefault(target, reason)
-            ectx = _extend(model, out_ctx, [e for k in keys for e in mod.edge_exclusions.get(k, [])])
+            ectx = _extend(model, out_ctx, [_Declared(e.group, e.artifact, e.certain, e.line, cur)
+                                            for k in keys for e in mod.edge_exclusions.get(k, [])])
             paths_key = frozenset(ectx.values())
             seen = states.setdefault(target, [])
             if any(now == s and ectx.keys() == {_effect(model, e) for e in c} for c, s in seen):

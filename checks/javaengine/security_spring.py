@@ -144,21 +144,21 @@ def _starter_reach(model, reached, unit: str) -> tuple[str, str]:
                 state = "dropped" if state == "none" else state
                 continue
             # an exclusion naming the dependency itself does nothing on its own edge
-            own = [*mod.global_exclusions, *(e for e in mod.edge_exclusions.get(f"{group}:{artifact}", [])
+            own = [*units.global_exclusions(mod, unit), *(e for e in mod.edge_exclusions.get(f"{group}:{artifact}", [])
                                              if e.artifact != artifact)]
-            results, lines = [], []
+            results, found = [], []
             for path in paths:
                 hits = [e for e in [*path, *own] if units.removes_security(e)]
                 results.append("no" if not hits else "yes" if any(e.certain for e in hits) else "maybe")
-                lines += [e.line for e in hits]
+                found += [e for e in hits if not e.certain] or hits
             if all(r == "yes" for r in results):
                 state = "dropped" if state == "none" else state
             elif all(r == "no" for r in results) or (not maven and "no" in results):
                 return "present", ""
             else:
                 state = "maybe"
-                why = (f"the security starter may be excluded by the exclusion at line {min(lines)} of the "
-                       f"build of module {units.label(d)}")
+                first = min(found, key=lambda e: (e.line, getattr(e, "module", d), e.group or "", e.artifact or ""))
+                why = f"the security starter may be excluded by the exclusion at {units.cited(first, d)}"
     return state, why
 
 

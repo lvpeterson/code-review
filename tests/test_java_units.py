@@ -325,3 +325,68 @@ def test_many_distinct_edge_exclusions_stay_fast(tmp_path):
     m = fresh_model(tmp_path)
     rules_auth.check(m, routes_spring.discover(m))
     assert time.monotonic() - started < 20
+
+
+# -- a module-wide exclusion of an intermediate module is uncertain for its consumers --
+
+_LIB_DEP = "dependencies { implementation project(':lib') }"
+
+
+def _through(lib_config, app_starter=True, lib_edge="implementation project(':M')"):
+    """app -> lib -> M -> D, D holds a permitAll chain."""
+    return {"settings.gradle": "include 'app', 'lib', 'M', 'D'",
+            "app/build.gradle": f"dependencies {{ {STARTER if app_starter else ''}\n implementation project(':lib') }}",
+            "lib/build.gradle": f"{lib_config}\ndependencies {{ {lib_edge} }}",
+            "M/build.gradle": "dependencies { implementation project(':D') }", "D/build.gradle": "",
+            "app/src/main/java/x/C.java": CTL, "D/src/main/java/com/example/Sec.java": chain("com.example", "permitAll")}
+
+
+@pytest.mark.parametrize("config", [
+    "configurations.all { transitive = false }",
+    "configurations.all { exclude group: 'com.example' }",
+])
+def test_intermediate_module_wide_exclusion_is_not_a_certain_cut(tmp_path, config):
+    write_tree(tmp_path, _through(config))
+    auth, _ = auth_of(tmp_path)
+    assert auth["state"] == "unknown", auth
+    assert "line 1 of the build of module lib" in auth["reason"], auth
+
+
+def test_intermediate_module_wide_exclusion_of_the_starter_is_uncertain(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'app', 'lib', 'starter-lib'",
+        "app/build.gradle": _LIB_DEP,
+        "lib/build.gradle": f"configurations.all {{ {_SEC_EXCL} }}\n"
+                            "dependencies { implementation project(':starter-lib') }",
+        "starter-lib/build.gradle": f"dependencies {{ {STARTER} }}",
+        "app/src/main/java/x/C.java": CTL})
+    auth, _ = auth_of(tmp_path)
+    assert auth["state"] == "unknown", auth
+    assert "line 1 of the build of module lib" in auth["reason"], auth
+
+
+@pytest.mark.parametrize("config", [f"configurations.all {{ {_SEC_EXCL} }}",
+                                    "configurations.all { exclude module: 'starter-lib' }"])
+def test_own_module_wide_exclusion_still_applies(tmp_path, config):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'lib', 'starter-lib'",
+        "lib/build.gradle": f"{config}\ndependencies {{ implementation project(':starter-lib') }}",
+        "starter-lib/build.gradle": f"dependencies {{ {STARTER} }}",
+        "lib/src/main/java/x/C.java": CTL, "lib/src/main/java/a/App.java": MAIN % "a"})
+    assert auth_of(tmp_path)[0]["state"] == "unprotected"
+
+
+def test_own_non_transitive_configuration_still_cuts_beyond(tmp_path):
+    files = _through("configurations.all { transitive = false }")
+    files["lib/build.gradle"] = ("configurations.all { transitive = false }\n"
+                                 f"dependencies {{ {STARTER}\n implementation project(':M') }}")
+    del files["app/build.gradle"], files["app/src/main/java/x/C.java"]
+    files["settings.gradle"] = "include 'lib', 'M', 'D'"
+    files["lib/src/main/java/x/C.java"] = CTL
+    write_tree(tmp_path, files)
+    assert units.closure(fresh_model(tmp_path), "lib").dirs == ["lib", "M"]
+
+
+def test_intermediate_edge_non_transitive_still_cuts(tmp_path):
+    write_tree(tmp_path, _through("", lib_edge="implementation(project(':M')) { transitive = false }"))
+    assert auth_of(tmp_path)[0]["state"] == "protected"
