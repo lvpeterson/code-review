@@ -276,7 +276,7 @@ def _ret_hits(project: PyProject, route: Route, fn: Symbol, res: FunctionResult)
     for expr, labels in res.ret_strs:
         spec = _RET_SPEC
         if how != restful.HTML and not restful.may_be_response(project, fn, expr):
-            if how == restful.PLAIN:
+            if how == restful.PLAIN and not restful.may_be_library_object(project, fn, expr):
                 continue
             spec = _RET_REVIEW_SPEC
         out.append(SinkHit(spec, expr, fn.module, fn.qualname, labels, False))

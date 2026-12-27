@@ -329,3 +329,95 @@ def test_login_lookup_behind_an_unread_guard_is_review(tmp_path, rest):
 def test_login_lookup_on_an_open_route_is_left_to_auth(tmp_path):
     main = _LOOKUP.replace("u=Depends(get_current_user), ", "") + "    return user\n"
     assert _authz(tmp_path, {**_BROKEN, "app/main.py": main}) == []
+
+
+# -- R1 again: a decorator that is not read, or a library object, may build the response itself ---------
+
+_PASS = ("def keep(f):\n    @functools.wraps(f)\n    def inner(*a, **k):\n        return f(*a, **k)\n    return inner\n")
+
+_UNREAD_DECO = {
+    "class_based": ("class html:\n    def __init__(self, f):\n        self.f = f\n"
+                    "    def __call__(self, *a):\n        return make_response(self.f(*a))\n", "    @html\n", ""),
+    "third_party": ("from somelib import as_html\n", "    @as_html\n", ""),
+    "third_party_call": ("import somelib\n", "    @somelib.render('page')\n", ""),
+    "bound_name": ("from somelib import factory\nas_html = factory()\n", "    @as_html\n", ""),
+    "method_decorators": ("from somelib import as_html\n", "", "    method_decorators = [as_html]\n"),
+    "method_decorators_by_verb": ("from somelib import as_html\n", "", "    method_decorators = {'post': [as_html]}\n"),
+    "method_decorators_name": ("from somelib import COMMON\n", "", "    method_decorators = COMMON\n"),
+    "decorators": ("from somelib import as_html\n", "", "    decorators = [as_html]\n"),
+    "api_decorators": ("from somelib import as_html\napi = Api(app, decorators=[as_html])\n", "", ""),
+    "set_later": ("from somelib import as_html\nResource.method_decorators = [as_html]\n", "", ""),
+    "replaces_the_view": ("def html(f):\n    def inner(*a):\n        return page()\n    return inner\n",
+                          "    @html\n", ""),
+    "rebinds_the_view": ("import somelib\ndef html(f):\n    f = somelib.wrap(f)\n    return f\n", "    @html\n", ""),
+    "rebinds_the_wrapper": ("import somelib\ndef html(f):\n    def inner(*a):\n        return f(*a)\n"
+                            "    inner = somelib.wrap(inner)\n    return inner\n", "    @html\n", ""),
+    "returns_third_party": ("import somelib\ndef html(f):\n    return somelib.render(f)\n", "    @html\n", ""),
+}
+
+
+@pytest.mark.parametrize("case", _UNREAD_DECO.values(), ids=_UNREAD_DECO)
+def test_a_decorator_that_is_not_read_is_review(tmp_path, case):
+    extra, deco, classbody = case
+    got = _xss(tmp_path, _resource(_PLAIN, extra=extra, deco=deco, classbody=classbody))
+    assert got and not _certain(got), got
+
+
+_PASSING = {
+    "project_wraps": (_PASS, "    @keep\n", ""),
+    "project_factory": ("def role(name):\n    def deco(f):\n        def inner(*a):\n            if not name:\n"
+                        "                abort(403)\n            return f(*a)\n        return inner\n    return deco\n",
+                        "    @role('admin')\n", ""),
+    "wraps_call_form": ("def keep(f):\n    def inner(*a):\n        return f(*a)\n"
+                        "    return functools.wraps(f)(inner)\n", "    @keep\n", ""),
+    "ensure_sync": ("def keep(f):\n    def inner(*a):\n        return current_app.ensure_sync(f)(*a)\n"
+                    "    return inner\n", "    @keep\n", ""),
+    "registers_only": ("SEEN = []\ndef note(f):\n    SEEN.append(f)\n    return f\n", "    @note\n", ""),
+    "login_required": ("from flask_login import login_required\n", "    @login_required\n", ""),
+    "jwt_required": ("from flask_jwt_extended import jwt_required\n", "    @jwt_required()\n", ""),
+    "marshal_with": ("from flask_restful import marshal_with\n", "    @marshal_with({})\n", ""),
+    "namespace_docs": ("from flask_restx import Namespace\nns = Namespace('n')\n",
+                       "    @ns.doc('x')\n    @ns.expect(None)\n", ""),
+    "method_decorators": ("from flask_login import login_required\n" + _PASS, "",
+                          "    method_decorators = [keep, login_required]\n"),
+    "listed_elsewhere": ("from flask_login import login_required\nCOMMON = [login_required]\n", "",
+                         "    method_decorators = COMMON\n"),
+    "static": ("", "    @staticmethod\n", ""),
+}
+
+
+@pytest.mark.parametrize("case", _PASSING.values(), ids=_PASSING)
+def test_a_decorator_that_passes_the_value_on_stays_clean(tmp_path, case):
+    extra, deco, classbody = case
+    extra = "import functools\nfrom flask import abort\n" + extra
+    assert _xss(tmp_path, _resource(_PLAIN, extra=extra, deco=deco, classbody=classbody)) == []
+
+
+@pytest.mark.parametrize("src", [
+    _resource("return build(request.args['q'])", extra="from somelib import build\n"),
+    _resource("return somelib.output_html(request.args['q'])", extra="import somelib\n"),
+    _resource("r = build(request.args['q'])\nreturn r", extra="from somelib import build\n"),
+    _resource("return made.render(request.args['q'])", extra="from somelib import Builder\nmade = Builder()\n"),
+    _resource("b = Builder()\nreturn b.render(request.args['q'])", extra="from somelib import Builder\n"),
+    _resource("return Builder().render(request.args['q'])", extra="from somelib import Builder\n"),
+    _resource("return page(request.args['q'])", extra="from somelib import build\ndef page(x):\n    return build(x)\n"),
+    _resource("return make(request.args['q'])", extra="import somelib\nmake = somelib.build\n"),
+    _resource("make = somelib.build\nreturn make(request.args['q'])", extra="import somelib\n"),
+    _resource("r, code = build(request.args['q'])\nreturn r", extra="from somelib import build\n"),
+], ids=["imported", "module", "bound", "module_object", "local_object", "chained", "through_helper",
+        "module_alias", "local_alias", "unpacked"])
+def test_a_library_object_is_review(tmp_path, src):
+    got = _xss(tmp_path, src)
+    assert got and not _certain(got), got
+
+
+@pytest.mark.parametrize("src", [
+    _resource("return json.dumps(request.args['q'])", extra="import json\n"),
+    _resource("return request.args.get('q')"),
+    _resource("data = request.get_json()\nreturn data.get('q')"),
+    _resource("return '<b>{}</b>'.format(request.args['q']).strip()"),
+    _resource("return str(build(request.args['q']))", extra="from somelib import build\n"),
+    _resource("return marshal(request.args['q'], {})", extra="from flask_restful import marshal\n"),
+], ids=["stdlib", "request_get", "json_get", "str_methods", "str_of", "marshal"])
+def test_plain_data_from_a_call_stays_clean(tmp_path, src):
+    assert _xss(tmp_path, src) == []
