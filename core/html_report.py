@@ -512,6 +512,9 @@ def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_pa
     meta = route.meta or {}
     if meta.get("methods_unknown"):
         methods_badges += '<span class="badge" title="Allowed methods could not be resolved">methods unknown</span>'
+    if meta.get("path_unknown"):
+        methods_badges += ('<span class="badge" title="A wrapper builds the address: the prefix could not be read">'
+                           'address may lack a prefix</span>')
     if meta.get("unreached"):
         methods_badges += '<span class="badge" title="No include() chain from the root URLconf reaches this route">not reached from ROOT_URLCONF</span>'
     auth_state = meta.get("auth_state")

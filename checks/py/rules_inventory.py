@@ -330,7 +330,9 @@ def _route_versions(project: PyProject, routes: list) -> list:
         weaker = []
         for resource, r in groups[version]:
             newer = [o for v, rows in groups.items() if v > version for res, o in rows if res == resource]
-            newer = [o for o in newer if set(o.methods) & set(r.methods)] or newer
+            if not r.meta.get("methods_unknown"):     # hidden methods may be any: compare with every newer one
+                newer = [o for o in newer
+                         if o.meta.get("methods_unknown") or set(o.methods) & set(r.methods)] or newer
             if newer and _RANK[_auth(r)] < max(_RANK[_auth(o)] for o in newer):
                 weaker.append(r.path)
         old = sorted({_auth(r) for _res, r in groups[version]})

@@ -448,7 +448,8 @@ def missing_auth_findings(routes: list[Route]) -> list[Finding]:
         state = route.meta.get("auth_state")
         if state not in (UNPROTECTED, UNKNOWN):
             continue
-        severity = "medium" if _SENSITIVE_METHODS & {m.upper() for m in route.methods} else "low"
+        severity = "medium" if route.meta.get("methods_unknown") \
+            or _SENSITIVE_METHODS & {m.upper() for m in route.methods} else "low"
         if state == UNKNOWN:
             unresolved = route.meta.get("auth_unresolved", "")
             out.append(Finding(

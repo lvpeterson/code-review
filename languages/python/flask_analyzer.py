@@ -225,6 +225,11 @@ def _is_restful_resource(project, cls) -> bool:
 
 
 def _class_methods(project, cls) -> list[str]:
+    return _own_methods(project, cls) or ["GET"]
+
+
+def _own_methods(project, cls) -> list[str]:
+    """The methods the class itself shows: its verb functions, else a literal `methods`."""
     defined = sorted(m.upper() for m in HTTP_METHODS if find_method(project, cls, m) is not None)
     if defined:
         return defined
@@ -236,7 +241,7 @@ def _class_methods(project, cls) -> list[str]:
                     got = [v.upper() for v in val if isinstance(v, str)]
                     if got:
                         return got
-    return ["GET"]
+    return []
 
 
 # -- auth resolution -------------------------------------------------------
@@ -663,10 +668,26 @@ def _hook_effect(reg, hook: _Hook, route: Route, info: Optional[_RouteInfo]) -> 
     return "yes"
 
 
+def _methods_hidden(node: ast.Call, via) -> bool:
+    """The registration a wrapper stands for does not show which methods the route takes."""
+    if via.methods_unknown or any(k.arg is None for k in node.keywords):
+        return True
+    expr = _kw_node(node, "methods")
+    if expr is None or (isinstance(expr, ast.Constant) and expr.value is None):
+        return False
+    value = literal(expr)
+    return not (isinstance(value, (list, tuple)) and all(isinstance(m, str) for m in value))
+
+
 def _route_for(project, reg, mod, *, path, methods, sym, name, line, owner_key, snippet, info, infos,
-               resource_view=False):
+               resource_view=False, methods_unknown=False, path_unknown=False):
     """Build a Route; `sym` is the resolved handler (None when unresolved)."""
     meta: dict = {"kind": "http"}
+    if methods_unknown:  # `methods` is what could be seen: no rule may take it for all of them
+        meta["methods_unknown"] = True
+        meta["methods_seen"] = list(methods)
+    if path_unknown:
+        meta["path_unknown"] = True
     owner = reg.objs.get(owner_key)
     if resource_view:  # mounted by an Api or Namespace, which serialises what a Resource returns
         meta["resource_view"] = True
@@ -756,8 +777,10 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
             if leftover:
                 sym = None  # its view is a parameter, not what the module calls by that name
             guard_module, guard_names = view_module, []
+            hidden = via is not None and attr == "add_url_rule" and _methods_hidden(node, via)
             if sym is not None and sym.kind == "class":
                 methods = _class_methods(project, sym)
+                hidden = hidden and not _own_methods(project, sym)
             else:
                 listed = [m.upper() for m in given if isinstance(m, str)] if isinstance(given, (list, tuple)) else []
                 methods = listed or ["GET"]
@@ -765,6 +788,8 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                         and not isinstance(given, (list, tuple)) \
                         and not (isinstance(_kw_node(node, "methods"), ast.Constant)):
                     methods = ["GET", "POST"]  # the wrapper's methods cannot be read
+                if hidden:
+                    methods = list(dict.fromkeys(["GET", "POST", *listed]))
                 if sym is not None and hasattr(sym.node, "decorator_list"):
                     guard_module = sym.module
                     guard_names = [d.dotted for d in parse_decorators(sym.node)
@@ -781,8 +806,9 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
             else:
                 explicit = _explicit_endpoint(_kw_node(node, "endpoint"))
                 base = explicit or name.lower()
+            decided = [] if hidden else methods  # a dict of decorators cannot cover methods that are not known
             info = _make_info(project, reg, guard_module, owner_key, guard_names, guard_names,
-                              sym, methods, base)
+                              sym, decided, base)
             expr = _arg_or_kw(node, 2, "view_func") if attr == "add_url_rule" else (node.args or [None])[0]
             view = _expr_dotted(expr) if sym is None and expr is not None else None
             if view and project.unparsed_origin(view_module, view):
@@ -790,18 +816,19 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
             if owner_dotted and project.unparsed_origin(owner_module, owner_dotted):
                 info.guards.append(pyauth.unread_guard(owner_dotted))
             if via is not None:
-                _wrapper_info(project, reg, info, via, methods)
+                _wrapper_info(project, reg, info, via, decided)
             shown = owner_dotted or "?"
             for sub in subs:
                 for prefix in prefixes:
                     path = _join(prefix, sub) if sub != "?" else sub
-                    same = (path, tuple(methods), sym, owner_key, via.opaque if via is not None else "")
+                    same = (path, tuple(methods), hidden, sym, owner_key, via.opaque if via is not None else "")
                     if via is not None and not via.path_guess and sym is not None and same in listed_routes:
                         continue  # registered twice: listed once
                     listed_routes.add(same)
                     add(_route_for(
                         project, reg, mod, path=path, methods=list(methods), sym=sym, name=name,
                         line=line, owner_key=owner_key, info=info, infos=infos, resource_view=attr == "add_resource",
+                        methods_unknown=hidden, path_unknown=via is not None and via.path_guess,
                         snippet=f"{shown}.{attr}({sub!r}, {name})"))
 
         for node in ast.walk(tree):

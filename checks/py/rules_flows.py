@@ -1234,8 +1234,15 @@ def business_flows(project: PyProject, routes: list, framework: str) -> list:
         if not verbs or not flows or dev_route(project, route):
             continue
         project.__dict__.setdefault(_FLOW_KEY, set()).update(flows)
-        uncovered = [(f, st) for f in flows
-                     if (st := _route_status(project, route, framework, f, verbs)) != CLEAR]
+        uncovered = []
+        for f in flows:
+            st = _route_status(project, route, framework, f, verbs)
+            # a flask wrapper hides the methods: a control for named methods only may miss the one in use
+            if st == CLEAR and framework == "flask" and route.meta.get("methods_unknown") \
+                    and _route_status(project, route, framework, f, [*verbs, "OTHER"]) != CLEAR:
+                st = REVIEW
+            if st != CLEAR:
+                uncovered.append((f, st))
         if uncovered:
             out.append(_finding(uncovered, f"Route {'/'.join(verbs)} {route.path}", route.file, route.line, route,
                                 route.meta.get("api_surface")))

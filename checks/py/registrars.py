@@ -194,6 +194,7 @@ class Registration:
     opaque: str  # name of the registrar that is not plain, else ""
     exempts: list  # (module, `csrf.exempt` dotted, unconditional) applied by the registrars
     site: ast.Call = None
+    methods_unknown: bool = False  # `call` lists a stand-in for methods the registrar does not show
 
 
 @dataclass
@@ -780,6 +781,7 @@ class _Scanner:
             node = endpoint[0].node if endpoint[0].known else _unread_node()
             keywords.append(ast.keyword("endpoint", node))
         methods = keyword("methods", None) if attr == "add_url_rule" else None
+        hidden = bool(methods) and not methods[0].known
         if methods:
             node = methods[0].node if methods[0].known else ast.List(
                 [ast.Constant(m) for m in dict.fromkeys(["GET", "POST", *_strings(methods)])], ast.Load())
@@ -796,7 +798,8 @@ class _Scanner:
             else:
                 calls = [ast.Call(call.func, [node, *url_nodes], list(keywords))]
             out += [Registration(site.module, attr, c, v.module, owner.module if owner else fn.module,
-                                 owner_dotted, known, held, path_guess or not known, "", reg.exempts, site.call)
+                                 owner_dotted, known, held, path_guess or not known, "", reg.exempts, site.call,
+                                 hidden)
                     for c in calls]
         read = [r for r, v in zip(out, [v for v in views for _ in (url_nodes if attr == "add_url_rule" else [0])])
                 if self._resolved(v)]
