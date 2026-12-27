@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from checks.jsengine.common import unrun
 from checks.jsengine.exprs import hidden_writes, is_name, is_test_file, nodes
 
 MAX_ROUNDS = 8
@@ -74,7 +75,7 @@ def _candidates(model) -> list:
     """Files that contain something that may write request state (cheap syntactic filter)."""
     out = []
     for rel, f in model.ir.items():
-        if not is_test_file(rel) and any(_has_write(fn) for fn in f.functions):
+        if not unrun(model, rel) and any(_has_write(fn) for fn in f.functions):
             out.append(rel)
     return out
 
@@ -185,7 +186,7 @@ def _call_sites(model) -> dict:
     if idx is None:
         idx = model.cache["jsflow_call_sites"] = {}
         for rel, f in model.ir.items():
-            if is_test_file(rel):
+            if unrun(model, rel):
                 continue
             for g in f.functions:
                 for n in nodes(g.body):

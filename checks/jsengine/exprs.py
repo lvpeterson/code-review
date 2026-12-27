@@ -34,7 +34,9 @@ def hidden_writes(model, rel: str | None = None) -> bool:
         f = model.ir.get(rel)
         return bool(f and f.too_deep)
     if "js_hidden_writes" not in model.cache:
-        model.cache["js_hidden_writes"] = any(f.too_deep for rel, f in model.ir.items() if not is_test_file(rel))
+        from checks.jsengine.common import unrun  # common imports this module
+
+        model.cache["js_hidden_writes"] = any(f.too_deep and not unrun(model, rel) for rel, f in model.ir.items())
     return model.cache["js_hidden_writes"]
 
 

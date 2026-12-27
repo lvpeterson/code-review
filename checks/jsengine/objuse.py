@@ -15,11 +15,16 @@ spread, or being passed whole to a library (npm) call. Anything else (an alias, 
 it changed, and a member read from it unknown. A file that exports the object again (`export {m}`,
 `export default {m}`, `exports.x = m`, `module.exports = require('./m')`) is followed to its own
 importers, and so is a `require('./m')` written without a binding. An `import('./m')` that is used
-for anything is a change. Test files are ignored.
+for anything is a change. Test files that the app does not load are ignored.
+
+`strict` asks more, of a class whose members are to prove something ("class": only `new C()`, a member
+read, export and import) or of an instance of one ("instance": only a member read or call, being bound
+to its own member, export and import): nothing else may hold it, a library call included.
 """
 from __future__ import annotations
 
-from checks.jsengine.exprs import (binds_own, chain, default_values, hidden_writes, is_name, is_test_file, nodes, pattern_names,
+from checks.jsengine.common import unrun
+from checks.jsengine.exprs import (binds_own, chain, default_values, hidden_writes, is_name, nodes, pattern_names,
                                    prop_of)
 
 _EXPORT_ROOTS = {"module", "exports"}
@@ -31,9 +36,10 @@ class _Seen(set):
     """The (file, export, path) already walked in one query, and `is_function(prop)`: is the member
     `prop` of the object asked about a function?"""
 
-    def __init__(self, is_function=None):
+    def __init__(self, is_function=None, strict=None):
         super().__init__()
         self.is_function = is_function or (lambda prop: False)
+        self.strict = strict
 
 
 def _walk(body, g, out: dict) -> None:
@@ -66,9 +72,12 @@ def _loaded(node) -> str | None:
     return args[0].get("v") if args and args[0].get("k") == "str" else None
 
 
-def refs(model, rel: str) -> dict:
+def refs(model, rel: str, *, outside: bool = True) -> dict:
     """{identifier: [(function, name node, ancestors)]} for every function, parameter default and class
     field of the file, built once; under ("require", spec) the calls that load `spec`."""
+    if not outside:  # without base class expressions and decorators
+        return {k: kept for k, v in refs(model, rel).items()
+                if (kept := [r for r in v if not (r[2] and r[2][0].get("outside"))])}
     cache = model.cache.setdefault("jsobj_refs", {})
     if rel not in cache:
         out: dict = {}
@@ -78,8 +87,26 @@ def refs(model, rel: str) -> dict:
         top = model.ir[rel].function(model.ir[rel].top)
         for c in model.ir[rel].classes:
             _walk([{"k": "field", "init": f.get("init")} for f in c.fields], top, out)
+        for expr in class_expressions(model, rel):
+            _walk([expr], top, out)
         cache[rel] = out
     return cache[rel]
+
+
+def class_expressions(model, rel: str):
+    """What a file evaluates outside function bodies and field initialisers: a base class that is not
+    just a name, and the decorators (as calls of what they name)."""
+    f = model.ir[rel]
+    found = [d for c in f.classes for d in c.decorators]
+    found += [d for c in f.classes for x in c.fields for d in x.get("decorators") or []]
+    for g in f.functions:
+        found += g.decorators + [d for x in g.params for d in x.decorators]
+    for c in f.classes:
+        if c.extends is not None and c.extends.get("k") != "name":
+            yield {"k": "extends", "e": c.extends, "outside": True}
+    for d in found:
+        yield {"k": "call", "line": d.get("line", 0), "callee": d.get("callee") or {}, "args": d.get("args") or [],
+               "outside": True}
 
 
 def private(model, rel: str, name: dict):
@@ -183,9 +210,10 @@ def _writes(anc, n) -> bool:
     return False
 
 
-def plain(model, rel, g, n, anc) -> bool:
+def plain(model, rel, g, n, anc, strict=None) -> bool:
     """Is this reference to the object (a name, or a member of a module namespace) only a read, a
     call of a member, an export, a spread, or an argument of a library call?"""
+    strict = None if strict == "code" else strict
     cur, i = n, len(anc) - 1
     while i >= 0 and anc[i].get("k") == "member" and anc[i].get("obj") is cur:
         cur, i = anc[i], i - 1
@@ -196,6 +224,8 @@ def plain(model, rel, g, n, anc) -> bool:
         # what hangs on a prototype is shared: a reference to it can change the object itself
         if _writes(anc, cur) or _PROTOTYPE & set(chain(cur)[1]):
             return False
+        if strict == "class" and chain(cur)[1][:1] in (("bind",), ("call",), ("apply",)):
+            return False
         return not (parent.get("k") == "unary" and parent.get("op") in ("delete", "++", "--"))
     pk = parent.get("k")
     if pk == "expr":
@@ -205,13 +235,17 @@ def plain(model, rel, g, n, anc) -> bool:
     if pk is None:  # a property of an object literal: `{ m }` or `{ ...m }`
         obj = anc[i - 1] if i >= 1 else None
         if parent.get("spread"):
-            return True
+            return not strict
         if isinstance(obj, dict) and obj.get("k") == "obj" and i >= 2:
             owner = anc[i - 2]
             if owner.get("k") == "expr":
                 return True  # `export default { m }`
             return owner.get("k") == "assign" and owner.get("value") is obj and _is_export_target(owner.get("target"))
         return False
+    if strict:
+        if pk == "new" and parent.get("callee") is n:
+            return strict == "class"
+        return pk == "call" and any(a is n for a in parent.get("args") or []) and binds_own(parent, n)
     if pk == "spread":
         grand = anc[i - 1] if i >= 1 else None
         return isinstance(grand, dict) and grand.get("k") == "arr"
@@ -287,16 +321,16 @@ def _use(model, rel: str, g, n, anc, path: tuple, seen: set) -> bool:
     if cur.get("k") == "call" and parent.get("k") == "call" and parent.get("callee") is cur:
         return False  # `require('./routes')(app)`
     if not path:
-        return not plain(model, rel, g, cur, anc) or _handed_on(model, rel, cur, anc, (), seen)
+        return not plain(model, rel, g, cur, anc, seen.strict) or _handed_on(model, rel, cur, anc, (), seen)
     if path == (_FN,):
-        return not _function_use(model, rel, g, cur, anc) or _handed_on(model, rel, cur, anc, path, seen)
+        return not _function_use(model, rel, g, cur, anc, seen.strict) or _handed_on(model, rel, cur, anc, path, seen)
     if _landing(model, rel, cur, anc):
         return _handed_on(model, rel, cur, anc, path, seen)
     # what holds the object is itself aliased or handed on
     return parent.get("k") not in ("var", "expr")
 
 
-def _function_use(model, rel: str, g, n, anc) -> bool:
+def _function_use(model, rel: str, g, n, anc, strict=None) -> bool:
     """Is this use of a picked function one that leaves it as it is: a call, what `plain` allows, or
     an argument of a method of a library object (`app.get(path, auth)`)?"""
     from checks.jsengine.bindings import origins  # bindings imports this module
@@ -312,7 +346,7 @@ def _function_use(model, rel: str, g, n, anc) -> bool:
             found = origins(model, rel, owner, g)
             if found and all(o.kind in ("npm", "call", "new") and o.key.startswith("npm:") for o in found):
                 return True
-    return plain(model, rel, g, n, anc)
+    return plain(model, rel, g, n, anc, strict)
 
 
 def _takes_default(pattern) -> bool:
@@ -339,7 +373,7 @@ def _through_dot_default(model, rel: str, imported: str, local: str, path: tuple
     """`local` is the module object (`require`, `import * as`) or a default import: may `local.default`
     be used to change the object at `path` inside the default export?"""
     keys = ("default", None) if imported == "*" else ("default",)
-    for g, n, anc in refs(model, rel).get(local, []):
+    for g, n, anc in refs(model, rel, outside=seen.strict != "code").get(local, []):
         parent = anc[-1] if anc else {}
         if parent.get("k") == "member" and parent.get("obj") is n:
             if prop_of(parent) in keys and _use(model, rel, g, parent, anc[:-1], path, seen):
@@ -372,7 +406,7 @@ def _paths(imported: str, name: str, path: tuple) -> list:
 def _changed_through(model, rel: str, name: str, path: tuple, seen: set) -> bool:
     """May a file that imports `rel` change the object at `path` inside its export `name`?"""
     for irel, imp in importers(model, rel):
-        if is_test_file(irel) or irel not in model.ir:
+        if irel not in model.ir or unrun(model, irel):
             continue
         for nm in imp.names:
             local = nm.get("local")
@@ -383,11 +417,11 @@ def _changed_through(model, rel: str, name: str, path: tuple, seen: set) -> bool
                     and _through_dot_default(model, irel, imported, local, path, seen):
                 return True
             for p in _paths(imported, name, path):
-                if any(_use(model, irel, g, n, anc, p, seen) for g, n, anc in refs(model, irel).get(local, [])):
+                if any(_use(model, irel, g, n, anc, p, seen) for g, n, anc in refs(model, irel, outside=seen.strict != "code").get(local, [])):
                     return True
                 if any(ex.local == local and _follow(model, irel, ex.name, p, seen) for ex in model.ir[irel].exports):
                     return True
-        for g, n, anc in refs(model, irel).get(("require", imp.spec), []):
+        for g, n, anc in refs(model, irel, outside=seen.strict != "code").get(("require", imp.spec), []):
             parent = anc[-1] if anc else {}
             if is_name(n.get("callee"), "import"):
                 if parent.get("k") != "expr":
@@ -412,21 +446,22 @@ def _follow(model, rel: str, name: str, path: tuple, seen: set) -> bool:
     # a namespace re-export puts the object one level down: any importer that takes it is a doubt
     for brel, ns in spaces:
         for irel, imp in importers(model, brel):
-            if not is_test_file(irel) and any(nm.get("local") and nm.get("imported") in (ns, "*", "default")
+            if not unrun(model, irel) and any(nm.get("local") and nm.get("imported") in (ns, "*", "default")
                                               for nm in imp.names):
                 return True
     return any(_changed_through(model, r, n, path, seen) for r, n in got)
 
 
-def changed(model, holder, is_function=None) -> bool:
+def changed(model, holder, is_function=None, strict=None) -> bool:
     """May the object held by `holder` be changed, or handed to code that may change it?"""
     if hidden_writes(model):
         return True
     cache = model.cache.setdefault("jsobj_changed", {})
-    if holder in cache:
-        return cache[holder]
-    cache[holder] = True  # a cycle through this holder is not proof of anything
-    cache[holder] = res = _changed(model, holder, _Seen(is_function))
+    key = (holder, strict)
+    if key in cache:
+        return cache[key]
+    cache[key] = True  # a cycle through this holder is not proof of anything
+    cache[key] = res = _changed(model, holder, _Seen(is_function, strict))
     return res
 
 
@@ -436,8 +471,8 @@ def _changed(model, holder, seen: _Seen) -> bool:
         return _follow(model, rel, exp, (), seen)
     _, rel, name, line = holder
     sym = f"{rel}#{name}@{line}"
-    for g, n, anc in refs(model, rel).get(name, []):
-        if n.get("sym") == sym and (not plain(model, rel, g, n, anc) or _handed_on(model, rel, n, anc, (), seen)):
+    for g, n, anc in refs(model, rel, outside=seen.strict != "code").get(name, []):
+        if n.get("sym") == sym and (not plain(model, rel, g, n, anc, seen.strict) or _handed_on(model, rel, n, anc, (), seen)):
             return True
     exported = [(rel, x.name) for x in model.ir[rel].exports
                 if x.sym == sym or (x.local == name and x.sym is None)]

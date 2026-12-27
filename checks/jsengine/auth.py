@@ -17,15 +17,15 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from checks.jsengine import assumptions, casing, flow, objuse, table_options, unless, writes
+from checks.jsengine import assumptions, casing, classes, flow, objuse, table_options, unless, writes
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, STATE_READERS, key_in, table_class
 from checks.jsengine.bindings import origins, resolve_value
 from checks.jsengine.exprs import callee_name as _callee_name
-from checks.jsengine.exprs import hidden_writes, proving
+from checks.jsengine.exprs import hidden_writes, is_test_file as _is_test_file, proving
 from checks.jsengine.exprs import nodes as _nodes
 from checks.jsengine.exprs import prop_of as _prop_of
 from checks.jsengine.ir import FunctionIR, iter_calls
-from checks.jsengine.common import call_sites, text_of as _text
+from checks.jsengine.common import call_sites, is_generator, load_kind, text_of as _text
 from checks.jsengine.passport_reg import registrations
 from checks.jsengine.options import MAX_DEPTH as _MAX_DEPTH
 from checks.jsengine.options import plain_value as _plain_value
@@ -681,13 +681,23 @@ class _Walk:
         self.files: list[str] = []
 
 
-def _consider(model, w: _Walk, ev: RouterEvent, exprs, label: str, path, *, route_level=False):
-    for e in exprs:
+def _doubtful(model, file: str, route: Route) -> str | None:
+    """Why what a test file registers cannot protect a route of another file."""
+    if file != route.file and _is_test_file(file) and load_kind(model, file) == "doubt":
+        return f"it is not certain that the app loads the test file {file}"
+    return None
+
+
+def _consider(model, w: _Walk, ev: RouterEvent, exprs_, label: str, path, route: Route, *, route_level=False):
+    for e in exprs_:
         c = _classify(model, ev.file, e, ev.fn, path)
         text = _text(e)
         w.files += [ev.file, *c.files]
         w.reasons.append(f"{label}: {text} is {c.cls} ({c.reason})")
-        if c.cls == "protective":
+        doubt = _doubtful(model, ev.file, route)
+        if c.cls == "protective" and doubt:
+            w.unknown.append(f"{label}: {text}: {doubt}")
+        elif c.cls == "protective":
             w.protective.append((text, f"{text} ({label})"))
             if route_level:
                 w.route_level.append(text)
@@ -718,12 +728,26 @@ def _unconditional(fn: FunctionIR, c: dict) -> bool:
     return False
 
 
+def _may_be_skipped(fn: FunctionIR, c: dict) -> bool:
+    """May `fn` return or throw before it reaches the top-level statement of call `c`? In a method,
+    an `await` before it also lets the caller go on without it."""
+    leaves = ("return", "throw", "await") if fn.class_ else ("return", "throw")
+    for st in fn.body:
+        if st.get("k") == "expr" and any(n is c for n in _nodes(st)):
+            return False
+        if any(n.get("k") in leaves for n in _nodes(st)):
+            return True
+    return False
+
+
 def _abs_pos(model, ev: RouterEvent):
     """Where `ev` takes effect in source order: its own position when it sits in the module
     body, else the position of the single unconditional top-level call of its function;
     None when that cannot be established."""
     if ev.fn.id == model.ir[ev.fn_file].top:
         return ev.order
+    if is_generator(model, ev.fn_file, ev.fn) or not classes.calls_complete(model, ev.fn_file, ev.fn):
+        return None  # it may run when, or where, the calls that can be counted do not say
     sites = call_sites(model, ev.fn_file, ev.fn.id)
     if len(sites) != 1:
         return None
@@ -746,6 +770,8 @@ def _order(model, u: RouterEvent, anchor: RouterEvent) -> str:
         return "unprovable"  # conditional, in a callback or loop: it may not run
     if u.fn_file == anchor.fn_file and u.fn.id == anchor.fn.id:
         return "before"
+    if u.fn.id != model.ir[u.fn_file].top and _may_be_skipped(u.fn, u.site):
+        return "unprovable"
     pu, pa = _abs_pos(model, u), _abs_pos(model, anchor)
     if pu is None or pa is None:
         return "unprovable"
@@ -787,7 +813,9 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
                     continue
                 w.reasons.append(f"{where}: {text} is {c.cls} ({c.reason})")
                 if c.cls == "protective":
-                    if order == "cross_file":
+                    if _doubtful(model, u.file, route):
+                        w.unknown.append(f"{where}: {text}: {_doubtful(model, u.file, route)}")
+                    elif order == "cross_file":
                         w.unknown.append(f"auth registered in {u.file} but call order versus "
                                          f"{anchor.file} is unknown")
                     elif order == "unprovable":
@@ -803,10 +831,10 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
                     w.unknown.append(f"{where}: {text}: {c.reason}")
         if anchor.kind == "mount":
             _consider(model, w, anchor, _mw_exprs(anchor.args[:-1]),
-                      f"mount middleware at {anchor.file}:{anchor.line}", full)
+                      f"mount middleware at {anchor.file}:{anchor.line}", full, route)
         else:
             _consider(model, w, anchor, _mw_exprs(anchor.args[:-1]),
-                      f"route middleware at {anchor.file}:{anchor.line}", full, route_level=True)
+                      f"route middleware at {anchor.file}:{anchor.line}", full, route, route_level=True)
     return w
 
 
@@ -865,6 +893,10 @@ def _resolve(model, route: Route, events) -> tuple[AuthState, list[str]]:
     reasons += [c for c in caps if c not in reasons]
     texts = list(dict.fromkeys(t for w in walks for t, _ in w.protective))
     files = list(dict.fromkeys([route.file] + [f for w in walks for f in w.files]))
+
+    if route.meta.get("router_shared"):
+        why = "the router may be created more than once, so what it is given cannot be told apart"
+        return AuthState("unknown", why, reasons + [why], files), []
 
     if caps:
         # Not provably reached through the mounts the engine saw: protected only by

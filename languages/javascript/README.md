@@ -40,7 +40,18 @@ detected but have no analyzer yet.
   (`express()`, `express.Router()`, `new Hono()`, factory functions that return a
   router, routers passed as arguments), not by variable name. Mount prefixes from
   `app.use('/p', router)` / `app.route('/p', sub)` compose across files and across
-  workspace packages.
+  workspace packages. A router made in a class is one router only when there is one `new`
+  of the class (subclasses included), at module level; one made by a function, only when the
+  function is not called more than once. Otherwise its routes are listed once, without the
+  mount prefix, as `unknown`.
+- **Class members** prove authentication only for a plain class used in ways that can be
+  followed: `new C()`, member reads and calls, `extends C`, export and import; no accessor,
+  static block, decorator or computed member; `this` only as `this.name`; a method that reads
+  `this` only called on its own object or bound to it. Anything else is `unknown`, and so is
+  `.bind` with a spread argument or on a function whose `.bind` the project assigns.
+- **Test files** (`.test.`, `.spec.`, `__tests__`, `__mocks__`) are left out unless the app may
+  load them: an import, `package.json`, a workspace entry, an unresolved path alias or a
+  computed `require`.
 - **Auth resolution** is three-state per route: `protected`, `unprotected` or
   `unknown`. Middleware is classified from a table of well-known auth packages, a table
   of known non-auth packages, and the middleware's own body (does any path deny the
@@ -109,8 +120,8 @@ A route may still be reported `protected` when it is not in these cases:
 - a strategy is registered by a `passport.use(...)` call made in a class field or chained onto
   another one, or the `authenticate` method of a strategy class is replaced;
 - the project replaces a library function a check relies on, such as `jwt.verify = ...`;
-- a member of an exported object is changed through `module.require`, or a member of an object or a
-  class instance is changed by a library helper such as `_.set`;
+- a member of an exported object or class instance is changed through `module.require`, or a member
+  of an object literal is changed by a library helper such as `_.set`;
 - a getter of an object literal looks like a login check;
 - a file re-exports a check and also writes `exports.<name>`;
 - a member is changed through an `export import` alias.

@@ -198,13 +198,22 @@ def test_a_subclass_override_leaves_this_unknown_in_the_base(tmp_path, js_mode):
     assert all(r.meta["auth"]["state"] != "protected" for r in got.values())
 
 
-def test_bind_to_another_object_is_unknown(tmp_path, js_mode):
-    src = ("class C {\n  ok(q) { return jwt.verify(q.headers.authorization, 'k') }\n"
-           "  guard(req, res, next) { try { this.ok(req) } catch (e) { return res.status(401).end() } next() }\n}\n"
-           "const c = new C();\napp.get('/a', c.guard.bind({ ok: () => 1 }), h);\n"
-           "app.get('/b', c.guard.bind(c), h);\n")
-    got = _routes(tmp_path, {"app.js": _HEAD + src})
-    assert {p: r.meta["auth"]["state"] for p, r in got.items()} == {"/a": "unknown", "/b": "protected"}
+_BINDS = ("class C {\n  ok(q) { return jwt.verify(q.headers.authorization, 'k') }\n"
+          "  guard(req, res, next) { try { this.ok(req) } catch (e) { return res.status(401).end() } next() }\n}\n"
+          "const c = new C();\n")
+_TO_ANOTHER = "app.get('/a', c.guard.bind({ ok: () => 1 }), h);\n"
+_TO_ITSELF = "app.get('/b', c.guard.bind(c), h);\n"
+
+
+@pytest.mark.parametrize("use, expected", [
+    (_TO_ANOTHER, {"/a": "unknown"}),
+    (_TO_ITSELF, {"/b": "protected"}),
+    # the method reads `this` and one reference gives it another object: it proves nothing anywhere
+    (_TO_ANOTHER + _TO_ITSELF, {"/a": "unknown", "/b": "unknown"}),
+], ids=["another", "itself", "both"])
+def test_bind_to_another_object_is_unknown(tmp_path, js_mode, use, expected):
+    got = _routes(tmp_path, {"app.js": _HEAD + _BINDS + use})
+    assert {p: r.meta["auth"]["state"] for p, r in got.items()} == expected
 
 
 def test_an_object_held_by_a_field_is_unknown(tmp_path, js_mode):

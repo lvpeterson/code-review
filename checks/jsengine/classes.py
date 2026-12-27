@@ -1,7 +1,8 @@
 """First-party classes: which function or field a member of a class or an instance is.
 
-A member is followed only when nothing can put something else there. Everything that leaves an
-object member unknown does so here too, for the class and every class it extends:
+Two questions are asked. Which code does this member name (to find routers, routes and handlers), and
+may it prove something (while authentication is proven, `exprs.proving`). The first refuses what can
+put something else there:
 
 * the class is aliased, handed to other code, or written (`C.x =`, `C.prototype.x =`, `Object.assign`),
 * an instance made anywhere in the project is changed or handed to other code,
@@ -9,6 +10,14 @@ object member unknown does so here too, for the class and every class it extends
 * a getter or setter, a decorator, a computed member name, a constructor that returns a value or has
   a parameter of the name (a TypeScript parameter property sets it),
 * a base class that is not a first-party class, or more than MAX_BASES of them.
+
+To prove something, the class must also be plain and used only in ways that can be followed:
+
+* every base is a plain name of another such class; no getter, setter or static block at all;
+* the class itself is only used by `new C()`, a member read, `extends C`, export and import;
+* an instance is only used by a member read or call, export and import; `this` only as `this.name` or
+  `this.name.bind(this)`; no subclass overrides the member;
+* a method that reads `this` is only called on its own object or bound to it.
 """
 from __future__ import annotations
 
@@ -16,14 +25,17 @@ import re
 from typing import Iterator
 
 from checks.jsengine import objuse
-from checks.jsengine.common import read_lines
-from checks.jsengine.exprs import (binds_own, chain, hidden_writes, is_name, is_test_file, nodes,
-                                   prop_of)
+from checks.jsengine.common import is_generator, read_lines, unrun
+from checks.jsengine.exprs import (binds_own, chain, default_values, hidden_writes, is_name, nodes, prop_of)
 from checks.jsengine.ir import ClassIR, FunctionIR
 
 MAX_BASES = 5
 _PROTOTYPE = {"prototype", "__proto__", "constructor"}
 _EVERY = None  # any name may be assigned
+_DESTRUCTURED = "<destructured>"  # `const { a } = this`
+_ACCESSOR = r"(?<![\w$.#])(?:(?:get|set)(?:\s|/\*.*?\*/)+[\w$#'\"\[][^\n(=;,{}]*\(|accessor\s+[\w$#])"
+_STATIC = (r"(?m)(?:^|[;{{}}])\s*(?:(?:public|private|protected)\s+)?static\s+"
+           r"(?:(?:readonly|override|declare|async)\s+|\*\s*)*['\"]?{}(?![\w$])")
 
 
 def classes_of(model) -> Iterator[tuple[str, ClassIR]]:
@@ -37,15 +49,14 @@ def _keys(rel: str, c: ClassIR) -> set:
 
 
 def find_class(model, origin) -> tuple[str, ClassIR] | None:
-    """The class of a `class` origin, or of a `new` of a first-party class."""
+    """The class of a `class` origin, or of a `new` of a first-party class. None when two
+    declarations answer to the origin."""
     if origin.kind not in ("class", "new") or origin.key.startswith("npm:"):
         return None
     rel = origin.key.partition("#")[0]
     f = model.ir.get(rel)
-    for c in f.classes if f else []:
-        if origin.key in _keys(rel, c):
-            return rel, c
-    return None
+    hits = [c for c in f.classes if origin.key in _keys(rel, c)] if f else []
+    return (rel, hits[0]) if len(hits) == 1 else None
 
 
 def base_origins(model, rel: str, cls: ClassIR) -> list:
@@ -56,29 +67,27 @@ def base_origins(model, rel: str, cls: ClassIR) -> list:
     return origins(model, rel, cls.extends, model.ir[rel].function(model.ir[rel].top))
 
 
+def _direct_base(model, rel: str, cls: ClassIR) -> tuple | None:
+    """(file, class) of the one first-party class `cls` extends, worked out once."""
+    cache = model.cache.setdefault("jscls_base", {})
+    key = (id(cls), hidden_writes(model))
+    if key not in cache:
+        cache[key] = None  # `class A extends B.x`, `class B extends A.x`
+        found = base_origins(model, rel, cls)
+        cache[key] = find_class(model, found[0]) if len(found) == 1 and found[0].kind == "class" else None
+    return cache[key]
+
+
 def _lineage(model, rel: str, cls: ClassIR) -> list | None:
     """[(file, class)] from `cls` up to its last base; None when a base is not a first-party class,
     there are too many, or they form a cycle."""
-    busy = model.cache.setdefault("jscls_busy", set())  # `class A extends B.x`, `class B extends A.x`
-    key = (rel, cls.line, cls.name)
-    if key in busy:
-        return None
-    busy.add(key)
-    try:
-        return _walk_bases(model, rel, cls)
-    finally:
-        busy.discard(key)
-
-
-def _walk_bases(model, rel: str, cls: ClassIR) -> list | None:
-    out, seen = [(rel, cls)], {(rel, cls.line, cls.name)}
+    out, seen = [(rel, cls)], {id(cls)}
     while cls.extends is not None:
-        found = base_origins(model, rel, cls)
-        hit = find_class(model, found[0]) if len(found) == 1 and found[0].kind == "class" else None
-        if hit is None or (hit[0], hit[1].line, hit[1].name) in seen or len(out) > MAX_BASES:
+        hit = _direct_base(model, rel, cls)
+        if hit is None or id(hit[1]) in seen or len(out) > MAX_BASES:
             return None
         rel, cls = hit
-        seen.add((rel, cls.line, cls.name))
+        seen.add(id(cls))
         out.append(hit)
     return out
 
@@ -89,15 +98,17 @@ def method(model, rel: str, cls: ClassIR, name: str) -> tuple[str, FunctionIR] |
     return (found[1], found[2]) if found[0] == "method" else None
 
 
-def member(model, rel: str, cls: ClassIR, name: str) -> tuple:
-    """("method", file, function) | ("field", file, initialiser) | ("unknown", reason)."""
+def member(model, rel: str, cls: ClassIR, name: str, static: bool | None = None) -> tuple:
+    """("method", file, function) | ("field", file, initialiser) | ("unknown", reason). With `static`,
+    only static members (True: read from the class) or instance members (False) are found."""
     lineage = _lineage(model, rel, cls)
     if lineage is None:
         return "unknown", f"a base class of {cls.name or 'the class'} cannot be followed"
+    proof = model.cache.get("js_proving")
     defs: list = []  # (level, kind, file, value)
-    static = False
+    has_static = False
     for level, (r, c) in enumerate(lineage):
-        why = _refusal(model, r, c, name)
+        why = _refusal(model, r, c, name) or (proof and _proof_refusal(model, r, c))
         if why:
             return "unknown", why
         f = model.ir[r]
@@ -106,65 +117,85 @@ def member(model, rel: str, cls: ClassIR, name: str) -> tuple:
         here += [(level, "field", r, x.get("init")) for x in c.fields if x.get("name") == name]
         if len(here) > 1:
             return "unknown", f"{name} is defined more than once"
-        static = static or bool(here) and _written(model, r, c, rf"\bstatic\b[^;{{}}()=]*?(?<![\w$]){re.escape(name)}")
-        defs += here
+        if here:
+            is_static = _is_static(model, r, c, name)
+            if static is not None and is_static != static:
+                continue
+            has_static = has_static or is_static
+            defs += here
     if not defs:
         return "unknown", f"member {name} not found"
     _, kind, r, value = defs[0]
-    if len(defs) > 1 and (static or kind == "method" and any(d[1] == "field" for d in defs[1:])):
+    if len(defs) > 1 and (has_static or kind == "method" and any(d[1] == "field" for d in defs[1:])):
         return "unknown", f"{name} is defined by the class and a base in a way that is not followed"
     if value is None:
         return "unknown", f"{name} has no value where it is declared"
+    if proof:
+        why = _overridden(model, rel, cls, name)
+        if why:
+            return "unknown", why
+        if _needs_this(model, r, kind, value) and not _refs_ok(model, rel, cls, name):
+            return "unknown", f"{name} reads `this` and is not only called on its own object or bound to it"
     return kind, r, value
 
 
-def this_member(model, rel: str, cls: ClassIR, name: str) -> tuple:
-    """`member` for `this.<name>` inside a method of `cls`: the object may be of a subclass, which
-    must not define or assign the name."""
-    found = member(model, rel, cls, name)
+def this_member(model, rel: str, cls: ClassIR, name: str, fn: FunctionIR) -> tuple:
+    """`member` for `this.<name>` inside the method `fn` of `cls`: the object may be of a subclass,
+    which must not define or assign the name."""
+    static = bool(fn.name) and _is_static(model, rel, cls, fn.name)
+    found = member(model, rel, cls, name, static)
     if found[0] == "unknown":
         return found
-    for r, c in _subclasses(model, rel, cls):
-        written = _self_writes(model, r, c)
-        names = [model.ir[r].function(x).name for x in c.methods if model.ir[r].function(x) is not None]
-        if name in names or any(x.get("name") == name for x in c.fields) or name in written or _EVERY in written:
-            return "unknown", f"{name} may be replaced by the subclass {c.name}"
-        if _refusal(model, r, c, name):
-            return "unknown", f"{name} may be replaced by the subclass {c.name}"
-    if _mixed_in(model, rel, cls):
-        return "unknown", f"the class {cls.name} is used in a base class expression that is not followed"
+    why = _overridden(model, rel, cls, name)
+    if why:
+        return "unknown", why
+    if model.cache.get("js_proving") and fn.name and not _refs_ok(model, rel, cls, fn.name):
+        return "unknown", f"{fn.name} may run with another object as `this`"
     return found
 
 
+def _overridden(model, rel: str, cls: ClassIR, name: str) -> str | None:
+    """Why a subclass may hold something else under `name`."""
+    for r, c in _subclasses(model, rel, cls):
+        written = _self_writes(model, r, c)
+        names = [model.ir[r].function(x).name for x in c.methods if model.ir[r].function(x) is not None]
+        if (name in names or any(x.get("name") == name for x in c.fields) or name in written or _EVERY in written
+                or _refusal(model, r, c, name) or model.cache.get("js_proving") and _proof_refusal(model, r, c)):
+            return f"{name} may be replaced by the subclass {c.name}"
+    return None
+
+
 def _subclasses(model, rel: str, cls: ClassIR) -> list:
-    cache = model.cache.setdefault("jscls_sub", {})
-    key = (rel, cls.line, cls.name)
-    if key not in cache:
-        cache[key] = []  # a cycle of `extends` has no lineage
-        cache[key] = [(r, c) for r, c in classes_of(model)
-                      if c is not cls and c.extends is not None and not is_test_file(r)
-                      and any(x is cls for _, x in (_lineage(model, r, c) or []))]
-    return cache[key]
+    """Every class of the product that extends `cls`, directly or not."""
+    key = ("jscls_sub", hidden_writes(model))
+    direct = model.cache.get(key)
+    if direct is None:
+        direct = model.cache[key] = {}
+        for r, c in classes_of(model):
+            if c.extends is not None and not unrun(model, r):
+                hit = _direct_base(model, r, c)
+                if hit:
+                    direct.setdefault(id(hit[1]), []).append((r, c))
+    out, seen, todo = [], {id(cls)}, [cls]
+    while todo:
+        for r, c in direct.get(id(todo.pop()), []):
+            if id(c) not in seen:
+                seen.add(id(c))
+                out.append((r, c))
+                todo.append(c)
+    return out
 
 
-def _mixed_in(model, rel: str, cls: ClassIR) -> bool:
-    """Is `cls` named inside a base class expression that is not just a class (`extends mix(C)`)?"""
-    from checks.jsengine.bindings import origins
-
-    keys = _keys(rel, cls)
-    for r, c in classes_of(model):
-        if c.extends is None or c.extends.get("k") != "call":
-            continue
-        top = model.ir[r].function(model.ir[r].top)
-        if any(n.get("k") == "name" and any(o.key in keys for o in origins(model, r, n, top))
-               for n in nodes(c.extends)):
-            return True
-    return False
+def _text(model, rel: str, c: ClassIR) -> str:
+    return "\n".join(read_lines(model, rel)[max(c.line - 1, 0):c.end_line or c.line])
 
 
 def _written(model, rel: str, c: ClassIR, pattern: str) -> bool:
-    text = "\n".join(read_lines(model, rel)[max(c.line - 1, 0):c.end_line or c.line])
-    return re.search(pattern, text) is not None
+    return re.search(pattern, _text(model, rel, c)) is not None
+
+
+def _is_static(model, rel: str, c: ClassIR, name: str) -> bool:
+    return _written(model, rel, c, _STATIC.format(re.escape(name)))
 
 
 def _refusal(model, rel: str, c: ClassIR, name: str) -> str | None:
@@ -190,9 +221,24 @@ def _refusal(model, rel: str, c: ClassIR, name: str) -> str | None:
     assigned = _self_writes(model, rel, c)
     if _EVERY in assigned or name in assigned:
         return f"{name} is reassigned"
-    if not _intact(model, rel, c):
+    if not _intact(model, rel, c, strict=False):
         return (f"the class {c.name} or an instance of it is changed after it is created or handed to "
                 f"other code")
+    return None
+
+
+def _proof_refusal(model, rel: str, c: ClassIR) -> str | None:
+    """What else keeps a member of `c` from proving anything."""
+    if c.extends is not None and c.extends.get("k") != "name":
+        return f"the base class of {c.name} is not a plain name"
+    if "<static>" in [m.name for m in (model.ir[rel].function(x) for x in c.methods) if m is not None]:
+        return f"the class {c.name} has a static block"
+    if _written(model, rel, c, _ACCESSOR):
+        return f"the class {c.name} has a getter or a setter"
+    if _DESTRUCTURED in _self_writes(model, rel, c):
+        return f"the class {c.name} takes `this` apart"
+    if not _intact(model, rel, c, strict=True):
+        return f"the class {c.name} or an instance of it is used in a way that is not followed"
     return None
 
 
@@ -200,13 +246,16 @@ def _self_writes(model, rel: str, c: ClassIR) -> set:
     """The names the code of the class assigns through `this` or `super`; holds None when any name
     may be set (a computed key, or `this` handed on)."""
     cache = model.cache.setdefault("jscls_self", {})
-    key = (rel, c.line, c.name)
+    key = id(c)
     if key in cache:
         return cache[key]
     out: set = set()
     end = c.end_line or c.line
-    bodies = [fn.body for fn in model.ir[rel].functions
-              if fn.id != model.ir[rel].top and c.line <= fn.line <= end]
+    bodies = []
+    for fn in model.ir[rel].functions:
+        if fn.id != model.ir[rel].top and c.line <= fn.line <= end:
+            bodies.append(fn.body)
+            bodies.append([{"k": "field", "init": v} for p in fn.params for v in default_values(p.pattern)])
     bodies.append([{"k": "field", "init": x.get("init")} for x in c.fields])
     for body in bodies:
         stack = [(body, ())]
@@ -245,7 +294,8 @@ def _self_use(n, anc, out: set) -> None:
         return
     if k == "var" and parent.get("init") is n and (parent.get("pattern") or {}).get("k") == "obj" \
             and not any(p.get("spread") for p in parent["pattern"].get("props") or []):
-        return  # `const { a } = this` reads members
+        out.add(_DESTRUCTURED)
+        return
     out.add(_EVERY)
 
 
@@ -266,63 +316,97 @@ def _is_target(anc, node) -> bool:
     return False
 
 
-def _intact(model, rel: str, c: ClassIR) -> bool:
-    """Is the class itself, and every instance the project makes of it, left as written?"""
+def _intact(model, rel: str, c: ClassIR, *, strict: bool) -> bool:
+    """Is the class itself, and every instance the project makes of it, left as written? `strict`:
+    is nothing else done with them than what can be followed?"""
     cache = model.cache.setdefault("jscls_intact", {})
-    key = (rel, c.line, c.name, hidden_writes(model))
+    key = (id(c), hidden_writes(model), strict)
     if key not in cache:
         cache[key] = False  # a cycle proves nothing
-        cache[key] = (_class_kept(model, rel, c) and all(_class_kept(model, r, x) for r, x in _subclasses(model, rel, c))
-                      and _instances_kept(model, rel, c))
+        family = [(rel, c), *_subclasses(model, rel, c)]
+        cache[key] = (all(_class_kept(model, r, x, strict=strict) for r, x in family)
+                      and (not strict or all(_lineage(model, r, x) is not None for r, x in family))
+                      and _instances_kept(model, family, strict))
     return cache[key]
 
 
-def _class_kept(model, rel: str, c: ClassIR) -> bool:
+def _class_kept(model, rel: str, c: ClassIR, *, strict: bool) -> bool:
     """Only a declared class can be followed: its name is what every use of it goes through."""
     head, _, line = (c.sym or "").rpartition("@")
     if head != f"{rel}#{c.name}" or not line.isdigit():
         return False
     declared = any(n.get("k") == "var" and n.get("sym") == c.sym and (n.get("init") or {}).get("k") == "class"
                    for fn in model.ir[rel].functions for n in nodes(fn.body))
-    return declared and not objuse.changed(model, ("var", rel, c.name, int(line)))
+    return declared and not objuse.changed(model, ("var", rel, c.name, int(line)),
+                                           strict="class" if strict else "code")
 
 
-def _new_sites(model) -> list:
-    """[(file, function, `new` expr, parent, grandparent)] of the product files."""
-    sites = model.cache.get("jscls_new")
+def _in_loops(body) -> set:
+    """The ids of the nodes of `body` that sit in a loop."""
+    return {id(n) for loop in nodes(body) if loop.get("k") == "loop" for n in nodes(loop)}
+
+
+def _new_sites(model) -> dict:
+    """{class key: [(file, function, `new` expr, parent, grandparent, in a loop)]} of the product."""
+    key = ("jscls_new", hidden_writes(model))
+    sites = model.cache.get(key)
     if sites is None:
+        from checks.jsengine.bindings import origins  # bindings imports this module
         from checks.jsengine.options import walk_parents  # options imports bindings
 
-        sites = model.cache["jscls_new"] = []
+        sites = model.cache[key] = {}
         for rel in sorted(model.ir):
-            if is_test_file(rel):
+            if unrun(model, rel):
                 continue
             f = model.ir[rel]
             top = f.function(f.top)
             roots = [(fn, fn.body) for fn in f.functions]
-            roots += [(top, [{"k": "field", "init": x.get("init")}]) for c in f.classes for x in c.fields]
+            roots += [(None, [{"k": "field", "init": x.get("init")}]) for c in f.classes for x in c.fields]
+            # an instance made in a default value, a base class expression or a decorator is held there
+            roots += [(fn, [{"k": "field", "init": v} for p in fn.params for v in default_values(p.pattern)])
+                      for fn in f.functions]
+            roots += [(None, [e]) for e in objuse.class_expressions(model, rel)]
             for fn, body in roots:
-                sites += [(rel, fn, n, p, g) for n, p, g in walk_parents(body) if n.get("k") == "new"]
+                looped = _in_loops(body)
+                for n, p, g in walk_parents(body):
+                    if n.get("k") != "new":
+                        continue
+                    for o in origins(model, rel, n.get("callee") or {}, fn or top):
+                        if o.kind == "class":
+                            sites.setdefault(o.key, []).append((rel, fn, n, p, g, id(n) in looped))
     return sites
 
 
-def _instances_kept(model, rel: str, c: ClassIR) -> bool:
-    from checks.jsengine.bindings import origins
-
-    keys = _keys(rel, c)
-    for r, x in _subclasses(model, rel, c):
-        keys |= _keys(r, x)
-    for r, fn, n, parent, grand in _new_sites(model):
-        found = origins(model, r, n.get("callee") or {}, fn)
-        if not any(o.kind == "class" and o.key in keys for o in found):
-            continue
-        if not _instance_kept(model, r, fn, n, parent, grand):
-            return False
-    return True
+def _sites_of(model, family: list) -> list:
+    index, out = _new_sites(model), {}
+    for r, x in family:
+        for key in _keys(r, x):
+            out.update((id(s[2]), s) for s in index.get(key, []))
+    return list(out.values())
 
 
-def _instance_kept(model, rel, fn, n, parent, grand) -> bool:
+def _instances_kept(model, family: list, strict: bool) -> bool:
+    top = {rel: model.ir[rel].function(model.ir[rel].top) for rel in model.ir}
+    return all(_instance_kept(model, r, fn or top[r], n, parent, grand, strict)
+               for r, fn, n, parent, grand, _ in _sites_of(model, family))
+
+
+def made_once(model, rel: str, cls: ClassIR) -> bool:
+    """Is there provably one instance of `cls`, its subclasses included: one `new` in the project, at
+    module level and not in a loop?"""
+    cache = model.cache.setdefault("jscls_once", {})
+    if id(cls) not in cache:
+        family = [(rel, cls), *_subclasses(model, rel, cls)]
+        sites = _sites_of(model, family)
+        cache[id(cls)] = (len(sites) == 1 and sites[0][1] is not None
+                          and sites[0][1].id == model.ir[sites[0][0]].top and not sites[0][5]
+                          and all(_class_kept(model, r, x, strict=True) for r, x in family))
+    return cache[id(cls)]
+
+
+def _instance_kept(model, rel, fn, n, parent, grand, strict) -> bool:
     """Is the instance made by `n` held where its uses can be checked, and left as made?"""
+    mode = "instance" if strict else None
     if not isinstance(parent, dict):
         return False
     k = parent.get("k")
@@ -332,14 +416,147 @@ def _instance_kept(model, rel, fn, n, parent, grand) -> bool:
             and not (above.get("k") in ("assign", "assignx") and above.get("target") is parent)
     if k == "var" and parent.get("init") is n and parent.get("sym"):
         line = parent["sym"].rpartition("@")[2]
-        return not objuse.changed(model, ("var", rel, parent.get("name"), int(line)))
+        return not objuse.changed(model, ("var", rel, parent.get("name"), int(line)), strict=mode)
     if k in ("assign",) and parent.get("value") is n:
         base, props = chain(parent.get("target"))
         if is_name(base, "module") and props[:1] == ("exports",):
-            return not objuse.changed(model, ("export", rel, props[1] if len(props) > 1 else "default"))
+            return not objuse.changed(model, ("export", rel, props[1] if len(props) > 1 else "default"), strict=mode)
         if is_name(base, "exports") and len(props) == 1:
-            return not objuse.changed(model, ("export", rel, props[0]))
+            return not objuse.changed(model, ("export", rel, props[0]), strict=mode)
         return False
     if k == "expr" and any(x.name == "default" and x.value is not None for x in model.ir[rel].exports):
-        return not objuse.changed(model, ("export", rel, "default"))
-    return objuse.plain(model, rel, fn, n, (parent,))  # handed to a library call
+        return not objuse.changed(model, ("export", rel, "default"), strict=mode)
+    return objuse.plain(model, rel, fn, n, (parent,), mode)
+
+
+# -- methods: who calls them, and with what `this` ----------------------------------------------------
+
+def _enclosing(model, rel: str, fn: FunctionIR) -> ClassIR | None:
+    """The innermost class whose code holds `fn`."""
+    held = [c for c in model.ir[rel].classes if c.line <= fn.line <= (c.end_line or c.line)]
+    return max(held, key=lambda c: c.line) if held and fn.id != model.ir[rel].top else None
+
+
+def _member_refs(model) -> tuple[dict, list]:
+    """({property: [(file, function, class, member expr, parent, grandparent, in a loop)]}, the same
+    for the accesses by a computed key) over the product."""
+    found = model.cache.get("jscls_refs")
+    if found is None:
+        from checks.jsengine.options import walk_parents  # options imports bindings
+
+        by_name: dict = {}
+        computed: list = []
+        for rel in sorted(model.ir):
+            if unrun(model, rel):
+                continue
+            f = model.ir[rel]
+            top = f.function(f.top)
+            roots = [(fn, _enclosing(model, rel, fn), fn.body) for fn in f.functions]
+            roots += [(fn, _enclosing(model, rel, fn), [{"k": "field", "init": v} for p in fn.params
+                                                        for v in default_values(p.pattern)]) for fn in f.functions]
+            roots += [(top, c, [{"k": "field", "init": x.get("init")}]) for c in f.classes for x in c.fields]
+            for fn, cls, body in roots:
+                looped = _in_loops(body)
+                for n, p, g in walk_parents(body):
+                    if n.get("k") != "member":
+                        continue
+                    ref = (rel, fn, cls, n, p, g, id(n) in looped)
+                    name = prop_of(n)
+                    (computed if name is None else by_name.setdefault(name, [])).append(ref)
+        found = model.cache["jscls_refs"] = (by_name, computed)
+    return found
+
+
+def _owner_keys(model, ref) -> frozenset:
+    """The classes the object a member is read from may be, or be an instance of; worked out once."""
+    from checks.jsengine.bindings import origins  # bindings imports this module
+
+    cache = model.cache.setdefault("jscls_owner", {})
+    key = (id(ref[3]), bool(model.cache.get("js_proving")), hidden_writes(model))
+    if key not in cache:
+        rel, fn, _, node = ref[:4]
+        cache[key] = frozenset(o.key for o in origins(model, rel, node.get("obj") or {}, fn)
+                               if o.kind in ("new", "class"))
+    return cache[key]
+
+
+def _on_family(model, refs: list, family: list) -> list:
+    """Those of `refs` whose object may be a class of the family or an instance of one."""
+    keys = frozenset().union(*(_keys(r, c) for r, c in family))
+    classes_ = {id(c) for _, c in family}
+    out = []
+    for ref in refs:
+        owner = ref[3].get("obj") or {}
+        if owner.get("k") == "name" and owner.get("id") in ("this", "super"):
+            if id(ref[2]) in classes_:
+                out.append(ref)
+        elif not keys.isdisjoint(_owner_keys(model, ref)):
+            out.append(ref)
+    return out
+
+
+def _family(model, rel: str, cls: ClassIR) -> list:
+    return [*(_lineage(model, rel, cls) or [(rel, cls)]), *_subclasses(model, rel, cls)]
+
+
+def method_calls(model, rel: str, cls: ClassIR, name: str) -> list:
+    """The direct calls `x.name()` on the class or its instances: (file, function, class, member,
+    parent, grandparent, in a loop)."""
+    family = _family(model, rel, cls)
+    return _on_family(model, [ref for ref in _member_refs(model)[0].get(name, [])
+                              if (ref[4] or {}).get("k") == "call" and ref[4].get("callee") is ref[3]], family)
+
+
+def _bound_to_owner(ref) -> bool:
+    """`x.name.bind(x)`."""
+    node, parent, grand = ref[3], ref[4] or {}, ref[5] or {}
+    args = grand.get("args") or []
+    if not (parent.get("k") == "member" and parent.get("obj") is node and prop_of(parent) == "bind"
+            and grand.get("k") == "call" and grand.get("callee") is parent and len(args) == 1):
+        return False
+    base, props = chain(args[0])
+    of, of_props = chain(node.get("obj") or {})
+    return (is_name(base) and is_name(of) and base.get("id") == of.get("id") and base.get("sym") == of.get("sym")
+            and props == of_props)
+
+
+def _refs_ok(model, rel: str, cls: ClassIR, name: str) -> bool:
+    """Is every reference to the method a direct call on its own object, or bound to that object?"""
+    cache = model.cache.setdefault("jscls_refs_ok", {})
+    key = (id(cls), name)
+    if key not in cache:
+        cache[key] = False  # asked again while it is worked out: nothing is proven
+        family = _family(model, rel, cls)
+        cache[key] = all(
+            (ref[4] or {}).get("k") == "call" and ref[4].get("callee") is ref[3] or _bound_to_owner(ref)
+            for ref in _on_family(model, _member_refs(model)[0].get(name, []), family))
+    return cache[key]
+
+
+def _needs_this(model, rel: str, kind: str, value) -> bool:
+    """Does the member run code that reads the `this` it is called with? An arrow function keeps the
+    `this` it was made with."""
+    if kind != "method":
+        if value.get("k") != "func":
+            return False
+        value = model.ir[rel].function(value.get("ref"))
+        if value is None or not re.search(r"\bfunction\b", "".join(read_lines(model, rel)[value.line - 1:value.line])):
+            return False
+    lines = read_lines(model, rel)[max(value.line - 1, 0):value.end_line or value.line]
+    return re.search(r"\bthis\b", "\n".join(lines)) is not None
+
+
+def calls_complete(model, rel: str, fn: FunctionIR) -> bool:
+    """Can every call of the method `fn` be counted? True for what is not a method."""
+    cls = next((c for c in model.ir[rel].classes if fn.id in c.methods), None)
+    if cls is None or fn.name is None:
+        return True
+    lineage = _lineage(model, rel, cls)
+    if lineage is None or is_generator(model, rel, fn) or any(_proof_refusal(model, r, c) for r, c in lineage):
+        return False
+    family = _family(model, rel, cls)
+    by_name, computed = _member_refs(model)
+    if any((ref[3].get("obj") or {}).get("id") == "super"
+           for ref in _on_family(model, by_name.get(fn.name, []), family)):
+        return False
+    return _refs_ok(model, rel, cls, fn.name) and not _on_family(model, computed, family)

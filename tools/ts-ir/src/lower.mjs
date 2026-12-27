@@ -404,6 +404,8 @@ export function lowerFile(ts, S, entry, rel) {
     const ext = (n.heritageClauses || []).find((h) => h.token === K.ExtendsKeyword);
     if (ext && ext.types[0]) c.extends = ex(ext.types[0].expression);
     for (const m of n.members) {
+      // the key expression runs when the class is defined; keep it visible
+      if (m.name && ts.isComputedPropertyName(m.name)) c.fields.push({ name: "<computed>", init: ex(m.name.expression), decorators: [] });
       if (isFnLike(m)) c.methods.push(lowerFunction(m, key));
       else if (ts.isPropertyDeclaration(m)) {
         c.fields.push({ name: propName(m.name) ?? m.name.getText(sf), init: m.initializer ? ex(m.initializer) : null, decorators: decoratorsOf(m) });

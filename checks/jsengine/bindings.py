@@ -138,6 +138,7 @@ class _Index:
                         self.assigns.setdefault((ps[2], ps[3]), []).append((fn, s["value"]))
         for c in f.classes:
             self._scan_writes([{"k": "field", "init": x.get("init")} for x in c.fields])
+            self._scan_writes([c.extends])
 
     def _scan_writes(self, body: list) -> None:
         for d in _walk(body):
@@ -232,9 +233,13 @@ def _eval(e, rel: str, fn, ctx: _Ctx, depth: int):
         return [(Origin("obj", f"{rel}#{line}", rel, line), e)]
     if k == "class":
         ref = e.get("ref", "")
-        for c in ctx.model.ir[rel].classes:
-            if c.name == ref or ref == f"<anon>@{c.line}":
-                return [(Origin("class", c.sym or f"{rel}#{ref}", rel, c.line), None)]
+        found = [c for c in ctx.model.ir[rel].classes if c.name == ref or ref == f"<anon>@{c.line}"]
+        if len(found) > 1:  # two classes of one name: only the line tells them apart
+            found = [c for c in found if c.line == line]
+            if len(found) != 1:
+                return _unk(f"two classes are named {ref}", rel, line)
+        for c in found:
+            return [(Origin("class", c.sym or f"{rel}#{ref}", rel, c.line), None)]
         return [(Origin("class", f"{rel}#{ref}", rel, line), None)]
     return _unk(f"{k} expression", rel, line)
 
@@ -375,7 +380,7 @@ def _class_member(o, prop, rel, line, ctx, depth):
         if o.holder != _INLINE and objuse.changed(ctx.model, o.holder):
             return _unk("the instance is changed after it is created or handed to other code", rel, line)
     crel, cls = classes.find_class(ctx.model, o)
-    return _member_found(classes.member(ctx.model, crel, cls, prop), prop, rel, line, ctx, depth)
+    return _member_found(classes.member(ctx.model, crel, cls, prop, o.kind == "class"), prop, rel, line, ctx, depth)
 
 
 def _member_found(found, prop, rel, line, ctx, depth):
@@ -454,7 +459,7 @@ def _eval_member(e, rel, fn, ctx, depth):
     if owner.get("k") == "name" and owner.get("id") == "this":
         cls = _own_class(ctx.model, rel, fn)
         if cls is not None and prop is not None:
-            return _member_found(classes.this_member(ctx.model, rel, cls, prop), prop, rel, line, ctx, depth)
+            return _member_found(classes.this_member(ctx.model, rel, cls, prop, fn), prop, rel, line, ctx, depth)
     found = _eval(owner, rel, fn, ctx, depth)
     if owner.get("k") == "new":
         found = [(replace(o, holder=_INLINE) if o.kind == "new" and o.site is owner else o, p) for o, p in found]
@@ -504,7 +509,11 @@ def _eval_bind(e, target, rel, fn, ctx, depth):
     line = e.get("line", 0)
     if len(args) > 1:
         return _unk("bound with arguments", rel, line)
+    if args and args[0].get("k") == "spread":
+        return _unk("bound with arguments", rel, line)
     out = _eval(target, rel, fn, ctx, depth)
+    if _bind_replaced(ctx, out):
+        return _unk("`.bind` is replaced on the function", rel, line)
     receiver = args[0] if args else None
     if receiver is None or is_null(receiver) or is_undefined(receiver):
         return out
@@ -518,6 +527,38 @@ def _eval_bind(e, target, rel, fn, ctx, depth):
                 and base.get("sym") == of.get("sym") and props == of_props):
             return _unk("a method bound to another object", rel, line)
     return out
+
+
+def _bind_writes(model) -> list:
+    """[(file, function, expr)] for what the project gives a `bind` of its own."""
+    found = model.cache.get("jsbind_writes")
+    if found is None:
+        found = model.cache["jsbind_writes"] = []
+        for rel, f in model.ir.items():
+            for g in f.functions:
+                for d in _walk(g.body):
+                    if d.get("k") in ("assign", "assignx"):
+                        t = d.get("target") or {}
+                        if t.get("k") == "member" and _prop_name(t) == "bind":
+                            found.append((rel, g, t["obj"]))
+                    elif d.get("k") == "call":
+                        args = d.get("args") or []
+                        base, props = chain(d.get("callee"))
+                        if base and base.get("id") in ("Object", "Reflect") and len(args) > 1 and (
+                                args[1].get("v") == "bind" or any(p.get("key") == "bind" for p in
+                                                                 args[1].get("props") or [])):
+                            found.append((rel, g, args[0]))
+    return found
+
+
+def _bind_replaced(ctx, targets) -> bool:
+    keys = {o.key for o, _ in targets if o.kind == "func"}
+    for rel, fn, owner in _bind_writes(ctx.model) if keys else []:
+        if (chain(owner)[0] or {}).get("id") == "Function":
+            return True
+        if any(o.key in keys for o, _ in _eval(owner, rel, fn, ctx, 0)):
+            return True
+    return False
 
 
 def _is_instance(o: Origin) -> bool:
@@ -917,7 +958,7 @@ def _defining_member(rel, e, fn, ctx, depth):
     model = ctx.model
     if owner.get("k") == "name" and owner.get("id") == "this":
         cls = _own_class(model, rel, fn)
-        return _defining_class(classes.this_member(model, rel, cls, prop), ctx, depth) if cls else None
+        return _defining_class(classes.this_member(model, rel, cls, prop, fn), ctx, depth) if cls else None
     found = _eval(owner, rel, fn, ctx, 0)
     if owner.get("k") == "new":
         found = [(replace(o, holder=_INLINE) if o.kind == "new" and o.site is owner else o, p) for o, p in found]
@@ -940,7 +981,7 @@ def _defining_member(rel, e, fn, ctx, depth):
         top = model.ir[o.file].function(model.ir[o.file].top)
         return _defining(o.file, value, top, ctx, depth + 1) if value else None
     hit = classes.find_class(model, o) if o.kind in ("class", "new") else None
-    return _defining_class(classes.member(model, *hit, prop), ctx, depth) if hit else None
+    return _defining_class(classes.member(model, *hit, prop, o.kind == "class"), ctx, depth) if hit else None
 
 
 def _defining_class(found, ctx, depth):

@@ -18,8 +18,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable
 
+from checks.jsengine import once
 from checks.jsengine.bindings import Origin, object_identity, origins
-from checks.jsengine.common import call_sites, is_loaded, is_test_file, read_lines, text_of
+from checks.jsengine.common import call_sites, is_test_file, read_lines, text_of, unrun
 from checks.jsengine.handlers import resolve_handler
 from checks.jsengine.ir import FunctionIR, iter_calls
 from core.bodyscan import extract_request_field_names
@@ -234,7 +235,7 @@ def _collect_events(model, spec):
     skipped = model.cache.setdefault("js_test_routes", set())
     for rel in sorted(model.ir):
         # a test file that no scanned file loads is not part of the app
-        unrun = is_test_file(rel) and not is_loaded(model, rel)
+        unloaded = unrun(model, rel, is_test_file)
         counter = 0
         for fn in model.ir[rel].functions:
             pos = _post_order(fn)
@@ -251,7 +252,7 @@ def _collect_events(model, spec):
                     continue
                 order = (rel, c.get("line", 0), base + pos.get(id(c), 0))
                 for ev, is_app in _events_for_call(ctx, rel, fn, c, prop, order):
-                    if unrun:
+                    if unloaded:
                         if ev.kind == "route":
                             skipped.add((rel, order))
                         continue
@@ -323,6 +324,14 @@ def _handler_shaped(ctx, rel, fn, e) -> bool:
                for o in origins(ctx.model, rel, e, fn))
 
 
+def _identity(ctx, origin) -> str:
+    """`object_identity`, noting the routers that may be more than one object."""
+    key = object_identity(origin)
+    if once.shared(ctx.model, origin):
+        ctx.model.cache.setdefault("js_shared_routers", set()).add(key)
+    return key
+
+
 def _maker(ctx, rel, fn, line, order, site=None):
     def make(origin, ambiguous, kind, path, flags, ev_args, verb="", children=None,
              unresolved=False, methods=None):
@@ -331,7 +340,7 @@ def _maker(ctx, rel, fn, line, order, site=None):
             meta["router_ambiguous"] = True
         if unresolved:
             meta["router_unresolved"] = True
-        ev = RouterEvent(object_identity(origin), order, kind, path, ev_args, rel, line, rel, fn,
+        ev = RouterEvent(_identity(ctx, origin), order, kind, path, ev_args, rel, line, rel, fn,
                          verb=verb, methods=methods, children=children or [], meta=meta, site=site)
         return ev, ctx.spec.is_app(origin)
     return make
@@ -360,7 +369,7 @@ def _derive_events(ctx, rel, fn, c, prop, make):
     for origin in routers or unres:
         child = Origin("method", prop, rel, c.get("line", 0), origin, str(arg), c)
         for text, flags in _prefix_texts(ctx, rel, fn, args[0]):
-            out.append(make(origin, mixed, "mount", text, flags, [], children=[object_identity(child)],
+            out.append(make(origin, mixed, "mount", text, flags, [], children=[_identity(ctx, child)],
                             unresolved=unresolved))
     return out
 
@@ -390,7 +399,7 @@ def _use_events(ctx, rel, fn, c, prop, make):
     child_ids, child_mixed = [], False
     if args and (spec.use_mounts or must_mount):
         kids, child_mixed, _ = _router_origins(ctx, rel, args[-1], fn)
-        child_ids = [object_identity(o) for o in kids]
+        child_ids = [_identity(ctx, o) for o in kids]
         if child_ids and len(args) >= 2 and not _is_path_like(args[0]):
             pa = _prefix_alts(ctx, rel, fn, args[0])
             if pa:
@@ -462,14 +471,15 @@ def _route_events(ctx, rel, fn, c, prop, make):
 
 # -- composition ----------------------------------------------------------------
 
-def _chains(router, parents, seen=()):
-    """[(prefix entries [(text, flags)], root identity)] from root down."""
+def _chains(router, parents, shared, seen=()):
+    """[(prefix entries [(text, flags)], root identity)] from root down. Where a router may be more
+    than one object, its mounts are not followed: it is the root."""
     ups = parents.get(router)
-    if not ups or router in seen:
+    if not ups or router in seen or router in shared:
         return [([], router)]
     out = []
     for parent, ev in ups:
-        for pre, root in _chains(parent, parents, seen + (router,)):
+        for pre, root in _chains(parent, parents, shared, seen + (router,)):
             out.append((pre + [(ev.path or "/", ev.meta)], root))
     return out
 
@@ -559,9 +569,19 @@ def discover_routes(model, spec: FrameworkSpec) -> tuple[list[Route], dict[str, 
                     parents.setdefault(child, []).append((ev.router, ev))
     route_events = sorted((e for evs in events.values() for e in evs if e.kind == "route"),
                           key=lambda e: e.order)
+    shared = model.cache.get("js_shared_routers", set())
     routes: list[Route] = []
+    listed: set = set()
     for ev in route_events:
-        for prefixes, root in _chains(ev.router, parents):
+        for prefixes, root in _chains(ev.router, parents, shared):
+            if root in shared:  # listed once, whatever the number of mounts
+                path = join_path_segments(*[p for p, _ in prefixes], ev.path or "/")
+                if (id(ev), path) not in listed:
+                    listed.add((id(ev), path))
+                    r = _build_route(model, spec, ev, ev.path, prefixes, {}, False)
+                    r.meta["router_shared"] = True
+                    routes.append(r)
+                continue
             unverified = root in unresolved_ids and root != ev.router
             unmounted = root not in app_ids and root not in unresolved_ids
             r = _build_route(model, spec, ev, ev.path, prefixes, {}, unmounted)

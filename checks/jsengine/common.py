@@ -2,11 +2,14 @@
 sites and which files are tests."""
 from __future__ import annotations
 
+import fnmatch
 import posixpath
 import re
 
 from checks.jsengine.exprs import hidden_writes, nodes
+from checks.jsengine.exprs import is_test_file as exprs_is_test_file
 from checks.jsengine.ir import iter_calls
+from checks.jsengine.project import read_jsonc
 
 _LINE_SPLIT = re.compile(r"\r\n|\r|\n")
 _TEST_DIRS = {"__tests__", "__mocks__"}
@@ -55,7 +58,7 @@ def call_sites(model, rel: str, fid: str) -> list:
     from checks.jsengine.bindings import resolve_function
 
     # what resolves while proving is less than what resolves while reading routes
-    key = "js_call_sites_proving" if hidden_writes(model) else "js_call_sites"
+    key = ("js_call_sites", bool(model.cache.get("js_proving")), hidden_writes(model))
     idx = model.cache.get(key)
     if idx is None:
         idx = {}
@@ -80,24 +83,155 @@ def is_test_file(rel: str) -> bool:
 
 
 def is_loaded(model, rel: str) -> bool:
-    """Does another scanned file load `rel`: an import, require, re-export or dynamic import, or any
-    call that names it by a relative path (`module.require`)?"""
-    loaded = model.cache.get("js_loaded")
-    if loaded is None:
-        loaded = model.cache["js_loaded"] = set()
-        named: set[str] = set()
-        for r, f in model.ir.items():
-            loaded.update(i.resolved for i in f.imports if i.resolved and i.resolved != r)
-            for fn in f.functions:
-                for n in nodes(fn.body):
-                    if n.get("k") != "call":
-                        continue
-                    for a in n.get("args") or []:
-                        v = a.get("v") if a.get("k") == "str" else None
-                        if isinstance(v, str) and v.startswith(("./", "../")):
-                            named.add(posixpath.normpath(posixpath.join(posixpath.dirname(r), v)))
+    """May the app load `rel`? Yes when in doubt."""
+    return load_kind(model, rel) is not None
+
+
+def load_kind(model, rel: str) -> str | None:
+    """"named" when a scanned file loads `rel` by an import, require, re-export or dynamic import that
+    resolves (or by a call that names it by a relative path, `module.require`); "doubt" when it only
+    may be loaded; else None."""
+    kinds = model.cache.get("js_loaded")
+    if kinds is None:
+        kinds = model.cache["js_loaded"] = _load_kinds(model)
+    return kinds.get(rel)
+
+
+def _names_of(rel: str) -> set[str]:
+    """The last segments a specifier or a command may name `rel` by."""
+    base = posixpath.basename(rel)
+    stem = posixpath.splitext(base)[0]
+    out = {base, stem, stem + ".js", stem + ".mjs", stem + ".cjs", stem + ".ts"}
+    if stem == "index":
+        out.add(posixpath.basename(posixpath.dirname(rel)))
+    return out - {""}
+
+
+def _strings(value):
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, str):
+            yield v
+        elif isinstance(v, dict):
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+
+
+def _last(spec: str) -> str:
+    return spec.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+
+
+def _manifest_names(model) -> tuple[set[str], list[str]]:
+    """(last segments, `*` patterns) of what the package.json files and tsconfig paths point at."""
+    names: set[str] = set()
+    patterns: list[str] = []
+    for pkg in model.packages:
+        m = pkg.manifest
+        for key in ("main", "module", "exports", "bin"):
+            for text in _strings(m.get(key)):
+                if "*" in text:
+                    patterns.append(posixpath.join(pkg.rel, text.removeprefix("./")))
+                else:
+                    names.add(_last(text))
+        for text in _strings(m.get("scripts")):
+            names.update(_last(t) for t in re.split(r"[\s=\"'`;&|()<>:,]+", text) if t and "*" not in t)
+    for path in model.tsconfigs:
+        options = read_jsonc(path).get("compilerOptions")
+        paths = options.get("paths") if isinstance(options, dict) else None
+        names.update(_last(t) for t in _strings(paths) if "*" not in t)
+    return names, patterns
+
+
+def _dynamic_load(f) -> bool:
+    """Does the file `require` or `import()` something that is not a literal?"""
+    for fn in f.functions:
+        for n in nodes(fn.body):
+            callee = n.get("callee") if n.get("k") == "call" else None
+            if not callee or callee.get("k") != "name" or callee.get("id") not in ("require", "import"):
+                continue
+            a = (n.get("args") or [{}])[0]
+            if not (a.get("k") == "str" or a.get("k") == "tpl" and not a.get("tag")
+                    and all(isinstance(p, str) for p in a.get("parts") or [])):
+                return True
+    return False
+
+
+def _loads_of(model, rel: str) -> tuple[set, set]:
+    """(the files `rel` loads, the last segments of the specifiers it loads that did not resolve)."""
+    f = model.ir[rel]
+    targets = {i.resolved for i in f.imports if i.resolved}
+    unresolved = {_last(i.spec) for i in f.imports
+                  if not i.resolved and (i.spec.startswith((".", "/", "#", "@", "~")) or "/" in i.spec)}
+    named: set[str] = set()
+    for fn in f.functions:
+        for n in nodes(fn.body):
+            if n.get("k") != "call":
+                continue
+            for a in n.get("args") or []:
+                v = a.get("v") if a.get("k") == "str" else None
+                if isinstance(v, str) and v.startswith(("./", "../")):
+                    named.add(posixpath.normpath(posixpath.join(posixpath.dirname(rel), v)))
+    if named:
         for r in model.ir:
             stem = posixpath.splitext(r)[0]
             if {r, stem, posixpath.dirname(r) if posixpath.basename(stem) == "index" else r} & named:
-                loaded.add(r)
-    return rel in loaded
+                targets.add(r)
+    return {t for t in targets if t != rel and t in model.ir}, unresolved
+
+
+def _load_kinds(model) -> dict[str, str]:
+    """Only what is written in a file the app may run counts: not a test file, or one that is itself
+    loaded. A test helper that only tests load is not part of the app."""
+    names, patterns = _manifest_names(model)
+    entries = set(model.workspace_entries.values())
+    by_name: dict[str, list] = {}
+    for r in model.ir:
+        for n in _names_of(r):
+            by_name.setdefault(n, []).append(r)
+    kinds: dict[str, str] = {}
+    todo = [r for r in model.ir if not exprs_is_test_file(r)]
+
+    def load(rel, kind):
+        if rel not in kinds:
+            todo.append(rel)
+        if kinds.get(rel) != "named":
+            kinds[rel] = kind
+
+    for r in model.ir:
+        if r in entries or _names_of(r) & names or any(fnmatch.fnmatch(r, p) for p in patterns):
+            load(r, "doubt")
+    done: set[str] = set()
+    anything = False
+    while todo:
+        r = todo.pop()
+        if r in done:
+            continue
+        done.add(r)
+        targets, unresolved = _loads_of(model, r)
+        for t in targets:
+            load(t, "named")
+        for n in unresolved:
+            for t in by_name.get(n, []):
+                load(t, "doubt")
+        if not anything and _dynamic_load(model.ir[r]):  # a computed name may reach any file
+            anything = True
+            for t in model.ir:
+                load(t, "doubt")
+    return kinds
+
+
+def unrun(model, rel: str, named_as_test=None) -> bool:
+    """Is `rel` a test file that the app does not load? `named_as_test` is the naming rule that
+    applies, by default the wide one of `exprs.is_test_file`."""
+    return (named_as_test or exprs_is_test_file)(rel) and not is_loaded(model, rel)
+
+
+def is_generator(model, rel: str, fn) -> bool:
+    """Read from the source text: the IR does not say."""
+    lines = read_lines(model, rel)
+    if not 0 < fn.line <= len(lines):
+        return False
+    name = rf"|\*\s*#?{re.escape(fn.name)}\s*[(<]" if fn.name else ""
+    return re.search(r"\bfunction\s*\*" + name, lines[fn.line - 1]) is not None
