@@ -544,8 +544,8 @@ partition key the client has no say in. Without one:
   comparisons only, also clears.
 - `update_item` and `put_item` can create an item under a partition the client
   chose: with an owner-named column they are REVIEW low. A `put_item` with a
-  client-chosen `id` or `pk` stays medium, since it replaces whatever item holds
-  that key.
+  client-chosen `id` or `pk`, or with a part that cannot be read (`**body`),
+  stays medium, since it can replace whatever item holds the client's key.
 
 A `ConditionExpression` or a comparison of the loaded object that only repeats a
 value the key already gave the user clears nothing. A condition string with an

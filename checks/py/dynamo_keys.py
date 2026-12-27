@@ -20,6 +20,7 @@ _PURE = frozenset({"dict", "len", "str", "repr", "print", "isinstance", "bool", 
 _LOGS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "critical", "log"})
 _CALL_KEYWORDS = frozenset({"Item", "Key", "ExpressionAttributeValues", "ExpressionAttributeNames"})
 _DYNAMO_CALLS = frozenset({"get_item", "put_item", "delete_item", "update_item", "query"})
+_NAMESPACE = frozenset({"locals", "vars", "eval", "exec"})  # reach any local without naming it
 _LOOPS = (ast.For, ast.AsyncFor, ast.While, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _NESTED = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
@@ -181,7 +182,7 @@ class Reader:
     def _named(self, name: str, depth: int) -> Optional[Doc]:
         uses, nested, rebound = self._index()
         binds = self.shape.bindings.get(name, ())
-        if len(binds) != 1 or binds[0][1] is None or name in rebound:
+        if len(binds) != 1 or binds[0][1] is None or name in rebound or _NAMESPACE & uses.keys():
             return None
         statement, value = binds[0]
         if isinstance(statement, ast.AugAssign):

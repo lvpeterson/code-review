@@ -183,3 +183,12 @@ def test_no_note_when_a_schema_cleared_the_call(tmp_path):
     call = ("boto3.resource('dynamodb').Table('orders').delete_item("
             "Key={'order_id': oid, 'user_id': sub})")
     assert _notes(tmp_path, call, ["lambda"], {"main.tf": main}) == []
+
+
+@pytest.mark.parametrize("call", [
+    "item = json.loads(event['body'])\nitem['owner'] = sub\ntable.put_item(Item=item)",
+    "table.put_item(Item={**event['queryStringParameters'], 'user_id': sub})",
+    "table.put_item(Item={'id': oid, 'user_id': sub})",
+], ids=["client_item", "spread", "client_id"])
+def test_a_put_that_can_replace_under_a_client_key_stays_medium(tmp_path, call):
+    assert _probe(tmp_path, "import json\n" + call) == _REVIEW

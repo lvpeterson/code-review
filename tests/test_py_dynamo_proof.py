@@ -252,6 +252,8 @@ _SHARED = {
                    "    table.put_item(Item=item)",
     "other_call_item_keyword": "item = {'customer': sub, 'order_id': oid}\nfill(Item=item, data=body)\n"
                                "table.put_item(Item=item)",
+    "locals": "key = {'customer': sub, 'order_id': oid}\nlocals()['key']['customer'] = body['c']\n"
+              "table.delete_item(Key=key)",
     "two_returns": "table.delete_item(Key=mk(body, sub, oid))",
 }
 

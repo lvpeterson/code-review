@@ -1594,7 +1594,7 @@ class _Run:
                 return ""
         if self._condition_scoped(frame, call) or self._new_item_only(frame, call, item):
             return ""
-        if doc is None or schema:
+        if doc is None or schema or not doc.closed:  # an unread part may supply the key
             return "medium"
         owned = any(n.replace("_", "").lower() in _OWNER_KEY_COLUMNS and user(n) for n in doc.values)
         # A client-chosen `id` or `pk` is likely the whole key: the put then replaces another's item.
