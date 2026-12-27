@@ -6,9 +6,6 @@ Value kinds:
   KEY    a signing key or secret (keys.py); an array or object of them is checked element by element
   ALGS   PLAIN that does not name the `none` algorithm
   TRUE / FALSE  the literal that keeps the check on
-
-express-jwt throws when it is built with a missing or empty `secret`, so for that option alone a
-plain `process.env.X` is accepted without the env switch: unset, the app does not start.
 """
 from __future__ import annotations
 
@@ -48,8 +45,6 @@ OPTIONS: dict[str, dict] = {
     "npm:hono/basic-auth#basicAuth": {"username": PLAIN, "password": KEY, "realm": PLAIN},
     "npm:hono/bearer-auth#bearerAuth": {"token": KEY, "realm": PLAIN, "prefix": PLAIN, "headerName": PLAIN},
 }
-# the option a library refuses to be built without (checked in its source)
-_REQUIRED_KEY = {"npm:express-jwt#expressjwt": "secret", "npm:express-jwt#default": "secret"}
 _EVERY_ARGUMENT = {"npm:hono/basic-auth#basicAuth"}  # basicAuth(user, ...moreUsers)
 _STRING_ARGUMENT = {"npm:connect-ensure-login#ensureLoggedIn"}  # ensureLoggedIn('/login')
 _WEAK_WHEN = {"credentialsRequired": False, "passthrough": True, "authRequired": False, "allow_anon": True}
@@ -84,18 +79,6 @@ def _data(model, file, fn, e, depth=0) -> bool:
         r = resolve_value(model, file, e, fn)
         return r is not None and r[0] is not e and _data(model, r[1], r[2], r[0], depth + 1)
     return False
-
-
-def _plain_env(model, file, fn, e) -> bool:
-    """`process.env.X` itself, or a const holding exactly that."""
-    r = resolve_value(model, file, e, fn)
-    if r is None:
-        return False
-    base, props = chain(r[0])
-    # the helper leaves the sym of a first-party require null, so the imports are checked too
-    shadowed = any(n.get("local") == "process" for i in model.ir[r[1]].imports for n in i.names)
-    return (is_name(base, "process") and not base.get("sym") and not shadowed
-            and len(props) == 2 and props[0] == "env" and bool(props[1]))
 
 
 def _key_refusal(model, file, fn, e, depth=0) -> str | None:
@@ -153,8 +136,6 @@ def refusal(model, origin, fn) -> str | None:
                     return f"{name} is {str(literal_bool(value)).lower()}, so requests without credentials pass"
                 if name not in allowed:
                     return f"the option {name} is not one the engine reads"
-                if _REQUIRED_KEY.get(entry) == name and _plain_env(model, origin.file, fn, value):
-                    continue
                 why = _value_refusal(model, origin.file, fn, name, allowed[name], value)
                 if why:
                     return why
