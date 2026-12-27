@@ -1295,18 +1295,10 @@ class _Engine:
     def _seed_params(self, frame: Frame) -> None:
         fn = frame.fn
         for name, ann, default in pyentry._params(fn):
-            base, meta = pyentry._ann_parts(ann)
-            calls = pyentry._depends_calls(default) + [c for m in meta for c in pyentry._depends_calls(m)]
-            if ann is not None and not calls:
-                # Depends carried by a module-level alias: `CurrentUser = Annotated[User, Depends(x)]`
-                sym = self.project.resolve(fn.module, dotted(ann) or "?")
-                if sym is not None and sym.kind == "assign":
-                    b, m = pyentry._ann_parts(getattr(sym.node, "value", None))
-                    calls = [c for x in m for c in pyentry._depends_calls(x)]
-                    if calls:
-                        base = b
-            if calls:
-                self.seed(frame, name, _union(self._dependency(frame, c, base, name) for c in calls))
+            deps = [(fn.module, pyentry._ann_parts(ann)[0], c) for c in pyentry._depends_calls(default)]
+            deps += _annotation_depends(self.project, fn.module, ann)
+            if deps:
+                self.seed(frame, name, _union(self._dependency(frame, m, c, base, name) for m, base, c in deps))
                 continue
             members = pyentry._members(ann)
             kinds = [pyentry._framework_kind(self.project, fn.module, m) for m in members]
@@ -1322,9 +1314,8 @@ class _Engine:
                     if cls is not None and cls.kind == "class":
                         self.seed(frame, name, _Val(paths=frozenset({("inst", cls), _DATA})))
 
-    def _dependency(self, frame: Frame, call: ast.Call, ann, param: str) -> _Val:
-        """What `param = Depends(x)` receives."""
-        module = frame.fn.module
+    def _dependency(self, frame: Frame, module: str, call: ast.Call, ann, param: str) -> _Val:
+        """What `param = Depends(x)` receives. `module` is where `call` is written."""
         node = call.args[0] if call.args else next(
             (k.value for k in call.keywords if k.arg == "dependency"), None)
         if node is None:
@@ -1368,6 +1359,22 @@ class _Engine:
         if verdict == "unknown" and not targets:
             return _data({USER_UNSURE})
         return out
+
+
+def _annotation_depends(project: PyProject, module: str, ann, depth: int = 0) -> list:
+    """[(module, type annotation, Depends/Security call)] carried by `Annotated[T, Depends(x)]`,
+    written in place or behind module-level aliases. Each call is paired with the module it is
+    written in, where its names are resolved."""
+    if ann is None or depth > 4:
+        return []
+    base, meta = pyentry._ann_parts(ann)
+    if base is not ann:  # Annotated[...] or a string annotation
+        inner = _annotation_depends(project, module, base, depth + 1)
+        return inner + [(module, base, c) for m in meta for c in pyentry._depends_calls(m)]
+    sym = project.resolve(module, dotted(ann) or "?")
+    if sym is None or sym.kind != "assign":
+        return []
+    return _annotation_depends(project, sym.module, getattr(sym.node, "value", None), depth + 1)
 
 
 # -- public API -------------------------------------------------------------------

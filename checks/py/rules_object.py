@@ -332,6 +332,49 @@ class _Ctx:
             return self.is_user(node)
         return False
 
+    def unsure_user_only(self, node) -> bool:
+        """Built from the current user and constants alone, where who the user is could not be
+        established. Read on the parts: a negation takes the marks off the whole."""
+        parts: list = []
+        return self._user_parts(node, parts, 0) and any(UNSURE in m for m in parts)
+
+    def _user_parts(self, node, parts: list, depth: int) -> bool:
+        """True when every leaf of `node` is the user or a constant; the user leaves' marks go to
+        `parts`."""
+        node = _strip_await(node)
+        if isinstance(node, ast.Constant) or self._constant_name(node):
+            return True
+        if depth > 6:
+            return False
+        if isinstance(node, ast.BoolOp):
+            inner = node.values
+        elif isinstance(node, ast.UnaryOp):
+            inner = [node.operand]
+        elif isinstance(node, ast.Compare):
+            inner = [node.left, *node.comparators]
+        elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            inner = node.elts
+        elif isinstance(node, ast.Subscript):
+            inner = [node.value, node.slice]
+        elif isinstance(node, ast.Attribute):
+            inner = [node.value]
+        elif isinstance(node, ast.Call):
+            inner = [*node.args, *(k.value for k in node.keywords)]
+            if isinstance(node.func, ast.Attribute):
+                inner = [node.func.value, *inner]  # only a method of the user, not of anything else
+            elif not inner:
+                return False
+        elif isinstance(node, ast.Name):
+            binds = _bindings_of(self.shape, node.id)
+            if len(binds) == 1 and isinstance(binds[0][1], (ast.Compare, ast.BoolOp, ast.UnaryOp, ast.Call)):
+                return self._user_parts(binds[0][1], parts, depth + 1)
+            m = self.marks(node)
+            parts.append(m)
+            return bool(m & {USER, UNSURE}) and REQ not in m and OBJ not in m
+        else:
+            return False
+        return all(self._user_parts(v, parts, depth + 1) for v in inner)
+
     def implies(self, test, polarity: bool, depth: int = 0) -> Optional[str]:
         """YES when `test` evaluating to `polarity` shows that the user owns the object."""
         if depth > 4:
@@ -359,7 +402,7 @@ class _Ctx:
             got = [self.implies(v, polarity, depth) for v in test.values]
             return YES if YES in got else (MAYBE if MAYBE in got else None)
         # "one of them holds": each must show ownership, or be a bypass only the user decides.
-        found = unsure = False
+        found = unsure = bypass = False
         for v in test.values:
             fixed = self.const(v)
             if fixed is not None:
@@ -374,8 +417,12 @@ class _Ctx:
             elif got == MAYBE:
                 unsure = True
             elif not self.user_only(v):
-                return MAYBE if UNSURE in self.marks(v) else None
-        if unsure:
+                if UNSURE in self.marks(v):
+                    return MAYBE
+                if not self.unsure_user_only(v):
+                    return None
+                bypass = True  # only the user decides it, but who that is was not established
+        if unsure or (bypass and found):
             return MAYBE
         return YES if found else None
 
