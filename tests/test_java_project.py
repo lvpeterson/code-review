@@ -4332,3 +4332,62 @@ def test_ordinary_packaging_blocks_add_nothing(tmp_path, build):
 def test_a_call_after_a_string_or_a_bracket_adds_the_wildcard(tmp_path, body):
     assert _wd(tmp_path, body) is True, body
     assert _wd(tmp_path / "o", body, outside=True) is True, body
+
+
+# -- C: smaller items --------------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("pid", [
+    "org.jetbrains.kotlin.plugin.allopen", "org.jetbrains.kotlin.plugin.noarg", "org.jetbrains.kotlin.plugin.serialization",
+    "org.jetbrains.kotlin.plugin.lombok", "org.jetbrains.kotlin.plugin.compose", "org.jetbrains.kotlin.multiplatform",
+    "io.freefair.aspectj.post-compile-weaving",
+])
+def test_more_published_plugins_are_not_flagged_by_a_wild_id(tmp_path, pid):
+    _, mods = _conv(tmp_path, "plugins { id '%s' }" % pid, _WILD)
+    assert mods["app"].build_unreadable is None, pid
+
+
+@pytest.mark.parametrize("path,src,flag", [
+    ("java/p/A.java", "package p; public class A implements Plugin<Project> {}", True),
+    ("java/p/A.java", "package p; public class A implements Plugin {}", True),
+    ("java/p/A.java", "package p; public class A implements org.gradle.api.Plugin<Object> {}", True),
+    ("java/p/A.java", "package p; public class A implements Plugin<ExtensionAware> {}", True),
+    ("java/p/A.java", "package p; public class A implements java.io.Serializable, Plugin<PluginAware> {}", True),
+    ("java/p/A.java", "package p; public interface A extends Plugin<Project> {}", True),
+    ("java/p/A.java", "package p; public abstract class A<T extends Project> implements Plugin<T> {}", True),
+    ("kotlin/p/A.kt", "package p\nclass A : Plugin<Any> {}", True),
+    ("kotlin/p/A.kt", "package p\nclass A @Inject constructor(val x: Factory) : Base(), org.gradle.api.Plugin<Project>", True),
+    ("groovy/p/A.groovy", "package p\nclass A implements Plugin {}", True),
+    ("java/p/A.java", "package p; public class A implements Plugin<Settings> {}", False),
+    ("java/p/A.java", "package p; public class A implements Plugin<org.gradle.api.invocation.Gradle> {}", False),
+    ("java/p/A.java", "package p; import org.gradle.api.Plugin; public class A {}", False),
+    ("java/p/A.java", "package p; public class A extends PluginBase {}", False),
+])
+def test_every_plugin_type_but_settings_and_gradle_counts(tmp_path, path, src, flag):
+    scripts = {f"buildSrc/src/main/{path}": src, "buildSrc/src/main/groovy/conv.gradle": ""}
+    _, mods = _conv(tmp_path, "plugins { id 'com.external.thing' }", scripts)
+    assert bool(mods["app"].build_unreadable) is flag, src
+
+
+@pytest.mark.parametrize("head", [
+    "compileJava", "compileTestJava", "compileKotlin", "compileGroovy", "compileIntegrationTestJava", "compileFooKotlin",
+    "compileFooGroovy", "checkstyleMain", "pmdTest", "spotbugsMain", "jacocoFooReport",
+])
+def test_compile_and_analysis_tasks_are_file_specs(tmp_path, head):
+    for k, b in enumerate(["%s { exclude '**/Gen*.java' }", "tasks.%s { exclude '**/Gen*.java' }", "%s.exclude '**/Gen*.java'"]):
+        assert _edge_of(tmp_path / str(k), b % head).global_exclusions == [], (head, b)
+    assert _edge_of(tmp_path / "n", "tasks.named('%s') { exclude '**/Gen*.java' }" % head).global_exclusions == [], head
+
+
+@pytest.mark.parametrize("head", ["compileOnly", "compilefooJava", "compileJavaX", "xcompileJava", "checkstylemain", "pmdfoo"])
+def test_a_name_that_only_looks_like_such_a_task_is_not_a_file_spec(tmp_path, head):
+    assert _edge_of(tmp_path, "%s { exclude 'a.txt' }" % head).global_exclusions, head
+
+
+@pytest.mark.parametrize("build,name", [
+    ("dependencies { implementation('k:art:1') { exclude 'g', foo } }", "build.gradle"),
+    ('dependencies { implementation("k:art:1") { exclude("g", foo) } }', "build.gradle.kts"),
+])
+def test_an_unread_module_beside_a_group_widens_to_any_module_on_the_edge_and_globally(tmp_path, build, name):
+    assert _edge_of(tmp_path, build, name).edge_exclusions == {"k:art": [_x("g", None, False)]}
+    glob = _edge_of(tmp_path / "g", "configurations.all { exclude 'g', foo }")
+    assert _gx(glob) == [("g", None, False)]

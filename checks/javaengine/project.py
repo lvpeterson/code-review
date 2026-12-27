@@ -40,7 +40,13 @@ _KNOWN_PLUGIN_IDS = frozenset({
     "org.jetbrains.kotlin.plugin.spring", "org.jetbrains.kotlin.plugin.jpa", "org.jetbrains.kotlin.kapt", "com.google.devtools.ksp",
     "com.github.johnrengelman.shadow", "com.gradleup.shadow", "com.diffplug.spotless", "io.freefair.lombok",
     "org.graalvm.buildtools.native", "com.google.protobuf", "com.google.cloud.tools.jib", "io.quarkus", "org.sonarqube",
-    "org.owasp.dependencycheck"})
+    "org.owasp.dependencycheck", "org.jetbrains.kotlin.plugin.allopen", "org.jetbrains.kotlin.plugin.noarg",
+    "org.jetbrains.kotlin.plugin.serialization", "org.jetbrains.kotlin.plugin.lombok", "org.jetbrains.kotlin.plugin.compose",
+    "org.jetbrains.kotlin.multiplatform", "io.freefair.aspectj.post-compile-weaving"})
+# a type that implements or extends Gradle's `Plugin` (raw, or of anything but Settings or Gradle), or names Plugin<Project>
+_PLUGIN_TYPE = re.compile(
+    r"\b(?:class|interface|object)\b[^{;]*?(?:\bimplements\b|\bextends\b|:)[^{;]*?(?<![\w.])(?:org\.gradle\.api\.)?Plugin\b"
+    r"(?!\s*<\s*(?:[\w.]*\.)?(?:Settings|Gradle)\s*>)|\bPlugin\s*<\s*(?:org\.gradle\.api\.)?Project\s*>")
 _CORE_PLUGIN_CLASSES = frozenset({
     "JavaPlugin", "JavaLibraryPlugin", "ApplicationPlugin", "WarPlugin", "EarPlugin", "GroovyPlugin", "ScalaPlugin",
     "MavenPublishPlugin", "PublishingPlugin", "IdeaPlugin", "EclipsePlugin", "JacocoPlugin", "CheckstylePlugin",
@@ -1075,7 +1081,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     conv_capped: list[bool] = []
     wild_roots: list[str] = []             # plugin builds (buildSrc, included) with an id that is not a literal
     ids_roots: set[str] = set()            # plugin builds with at least one readable (literal) id
-    plugin_class_roots: set[str] = set()   # plugin builds with a class that implements Plugin<Project>
+    plugin_class_roots: set[str] = set()   # plugin builds with a class that is a Gradle Plugin (not of Settings or Gradle)
     class_reads: list[str] = []
     binary_ids: set[str] = set()
     binary_classes: set[str] = set()
@@ -1106,7 +1112,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 if len(class_reads) < _MAX_SCRIPT_READS:
                     class_reads.append(rel)
                     src = _read_build_file(root / rel) or ""
-                    if re.search(r"\bPlugin\s*<\s*(?:org\.gradle\.api\.)?Project\s*>", src):
+                    if _PLUGIN_TYPE.search(src):
                         plugin_class_roots.add(croot)
     for croot in conv_roots:
         for bname in _GRADLE_BUILD_NAMES:

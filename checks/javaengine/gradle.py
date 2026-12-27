@@ -732,10 +732,13 @@ _FILE_SPEC_HEADS = frozenset({
     # nested in them
     "main", "java", "kotlin", "groovy", "resources", "from", "into", "format", "target", "classDirectories"})
 _FILE_SPEC_TYPES = r"(?:Jar|War|Copy|Sync|Zip|Tar|Test|Javadoc|ProcessResources|BootJar|BootWar|ShadowJar|Checkstyle|Pmd)"
+# `compileJava`, `compile<Name>Kotlin`, `checkstyle<Name>` and the like: the whole name of a compile or analysis task
+_NAMED_SPEC_TASK = r"(?:compile(?:[A-Z]\w*)?(?:Java|Kotlin|Groovy)|(?:checkstyle|pmd|spotbugs|jacoco)[A-Z]\w*)"
+_FILE_SPEC_TASK = re.compile(_NAMED_SPEC_TASK)
 _FILE_SPEC_TYPED = re.compile(
     r"^(?:project\.)?tasks\.(?:withType|named|register|create|getByName)\b.*?(?:\b" + _FILE_SPEC_TYPES
     + r"\b|[\"'](?:jar|bootJar|war|bootWar|shadowJar|test|integrationTest|processResources|processTestResources|copy|sync"
-    r"|zip|tar|javadoc)[\"'])|^task\w*\(.*?\btype\s*[:=]\s*" + _FILE_SPEC_TYPES + r"\b")
+    r"|zip|tar|javadoc|" + _NAMED_SPEC_TASK + r")[\"'])|^task\w*\(.*?\btype\s*[:=]\s*" + _FILE_SPEC_TYPES + r"\b")
 _DEP_HEADS = ("dependencies", "configurations", "resolutionStrategy")
 
 
@@ -744,7 +747,7 @@ def _file_spec_head(h: str) -> bool:
         return False            # a block inside the head: the statement is something longer than `name { }`
     base = h.split("(")[0].split("<")[0].split("{")[0].strip()
     last = base.split(".")[-1]
-    return last in _FILE_SPEC_HEADS or bool(_FILE_SPEC_TYPED.match(h))
+    return last in _FILE_SPEC_HEADS or bool(_FILE_SPEC_TASK.fullmatch(last) or _FILE_SPEC_TYPED.match(h))
 
 
 _DECL_KEYWORDS = frozenset({"def", "val", "var", "final"})
@@ -2190,7 +2193,8 @@ class _Analyzer:
             names = prefix[1:] if prefix[0] == "project" and len(prefix) > 1 else prefix
             if names[0] in ("sourceSets", "tasks"):
                 return not self._declared(names[0])
-            return len(names) == 1 and names[0] in _OWN_TASKS and not self._declared(names[0])
+            return len(names) == 1 and (names[0] in _OWN_TASKS or bool(_FILE_SPEC_TASK.fullmatch(names[0]))) \
+                and not self._declared(names[0])
         if not heads or not _file_spec_head(heads[-1]):
             return False
         base = heads[-1].split("(")[0].split("{")[0].strip()
