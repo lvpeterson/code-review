@@ -1322,44 +1322,51 @@ class _Run:
         return any(isinstance(n, ast.Call) and _is_check_name(dotted(n.func))
                    and self.project.unparsed_origin(module, dotted(n.func)) for n in ast.walk(frame.fn.node))
 
-    def _unread_user(self, frame, node, seen: Optional[set] = None) -> bool:
+    def _unread_user(self, frame, node, followed: Optional[set] = None) -> bool:
         """`node` may be the user, coming from a file that could not be parsed: nothing says what it is, only
-        what it is called. It keeps its request mark, as it may as well be a body the client sent."""
-        node = _strip_await(node)
-        seen = set() if seen is None else seen
-        module = frame.fn.module
-        name = dotted(node)
-        words = _segments(name)
-        if "current" in words and words & _USER_WORDS and self.project.unparsed_origin(module, name):
-            return True
-        if isinstance(node, (ast.Attribute, ast.Subscript)):
-            return self._unread_user(frame, node.value, seen)
-        if isinstance(node, ast.Call):
-            func = dotted(node.func)
-            leaf = func.rpartition(".")[2]
-            named = _segments(leaf)
-            given = [x for a in [*node.args, *(k.value for k in node.keywords)] for x in ast.walk(a)
-                     if isinstance(x, ast.Name)]
-            if leaf[:1].islower() and named & _USER_WORDS and self.project.unparsed_origin(module, func) \
-                    and ("current" in named or not any(_is_id(x.id) for x in given)):  # not someone looked up
+        what it is called. It keeps its request mark, as it may as well be a body the client sent.
+        `followed` holds the names already read; calls that share it read each name once between them, so
+        it must be shared only while none of them has answered True."""
+        followed = set() if followed is None else followed
+        todo = [(frame, node)]  # any one of these being the user is enough
+        while todo:
+            frame, node = todo.pop()
+            node = _strip_await(node)
+            module = frame.fn.module
+            name = dotted(node)
+            words = _segments(name)
+            if "current" in words and words & _USER_WORDS and self.project.unparsed_origin(module, name):
                 return True
-            return isinstance(node.func, ast.Attribute) and self._unread_user(frame, node.func.value, seen)
-        if not isinstance(node, ast.Name) or (id(frame), node.id) in seen or len(seen) > 32:
-            return False
-        seen.add((id(frame), node.id))  # each name is followed once
-        shape = _shape(self.project, frame.fn.node)
-        if any(v is not None and self._unread_user(frame, v, seen) for _s, v in _bindings_of(shape, node.id)):
-            return True
-        args = frame.fn.node.args
-        param = next((a for a in [*args.posonlyargs, *args.args, *args.kwonlyargs] if a.arg == node.id), None)
-        if param is None:
-            return False
-        if frame.caller is not None:
-            return any(self._unread_user(frame.caller, v, seen) for v in _passed(frame, node.id))
-        types = [dotted(m) for m in pyentry._members(param.annotation)] if param.annotation is not None else []
-        words = set().union(_segments(node.id), *(_segments(t.rpartition(".")[2]) for t in types))
-        return bool(words & _USER_WORDS) and not words & _BODY_WORDS \
-            and any(t and self.project.unparsed_origin(module, t) for t in types)
+            if isinstance(node, (ast.Attribute, ast.Subscript)):
+                todo.append((frame, node.value))
+            elif isinstance(node, ast.Call):
+                func = dotted(node.func)
+                leaf = func.rpartition(".")[2]
+                named = _segments(leaf)
+                if leaf[:1].islower() and named & _USER_WORDS and self.project.unparsed_origin(module, func) \
+                        and ("current" in named or not any(  # not someone looked up
+                            isinstance(x, ast.Name) and _is_id(x.id)
+                            for a in [*node.args, *(k.value for k in node.keywords)] for x in ast.walk(a))):
+                    return True
+                if isinstance(node.func, ast.Attribute):
+                    todo.append((frame, node.func.value))
+            elif isinstance(node, ast.Name) and (id(frame), node.id) not in followed:
+                followed.add((id(frame), node.id))
+                shape = _shape(self.project, frame.fn.node)
+                todo += [(frame, v) for _s, v in _bindings_of(shape, node.id) if v is not None]
+                args = frame.fn.node.args
+                param = next((a for a in [*args.posonlyargs, *args.args, *args.kwonlyargs] if a.arg == node.id), None)
+                if param is None:
+                    continue
+                if frame.caller is not None:
+                    todo += [(frame.caller, v) for v in _passed(frame, node.id)]
+                    continue
+                types = [dotted(m) for m in pyentry._members(param.annotation)] if param.annotation is not None else []
+                words = set().union(_segments(node.id), *(_segments(t.rpartition(".")[2]) for t in types))
+                if words & _USER_WORDS and not words & _BODY_WORDS \
+                        and any(t and self.project.unparsed_origin(module, t) for t in types):
+                    return True
+        return False
 
     def _unread_user_test(self, frame, site) -> bool:
         """The object is compared with what may be the user, or that user's privileged role is tested."""
@@ -1376,24 +1383,34 @@ class _Run:
                 or bool(model) and isinstance(x, ast.Attribute) and dotted(x.value).rpartition(".")[2] == model
 
         tests: list = []
+        followed: set = set()  # shared: the first True ends this function
         for n in ast.walk(frame.fn.node):
             if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], _COMPARISONS):
                 sides = [n.left, n.comparators[0]]
-                if any(of_object(a) and self._unread_user(frame, b) for a, b in (sides, sides[::-1])):
+                if any(of_object(a) and self._unread_user(frame, b, followed) for a, b in (sides, sides[::-1])):
                     return True
             elif isinstance(n, (ast.If, ast.IfExp, ast.While, ast.Assert)):
                 tests.append(n.test)
             elif isinstance(n, ast.Call) and id(n) in chain and _leaf(n) == "filter_by":
-                if any(self._unread_user(frame, k.value) for k in n.keywords):
+                if any(self._unread_user(frame, k.value, followed) for k in n.keywords):
                     return True
-        for name in [x for t in tests for x in ast.walk(t) if isinstance(x, ast.Name)]:
-            tests += [v for _s, v in _bindings_of(ctx.shape, name.id) if v is not None]
-        for n in (x for t in tests for x in ast.walk(t)):
-            if isinstance(n, ast.Attribute) and _privileged(n.attr) and self._unread_user(frame, n.value):
+        # The tests, and what the names in them are bound to: each node and each name is read once.
+        names = {x.id for t in tests for x in ast.walk(t) if isinstance(x, ast.Name)}
+        todo = tests + [v for name in names for _s, v in _bindings_of(ctx.shape, name) if v is not None]
+        read: set = set()
+        followed = set()  # the comparisons above found nothing; these are different questions
+        while todo:
+            n = todo.pop()
+            if n in read:
+                continue
+            read.add(n)
+            todo += ast.iter_child_nodes(n)
+            if isinstance(n, ast.Attribute) and _privileged(n.attr) and self._unread_user(frame, n.value, followed):
                 return True
             if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], _COMPARISONS):
                 sides = [n.left, n.comparators[0]]
-                if any(_names_only_privileged(a) and self._unread_user(frame, b) for a, b in (sides, sides[::-1])):
+                if any(_names_only_privileged(a) and self._unread_user(frame, b, followed)
+                       for a, b in (sides, sides[::-1])):
                     return True
         return False
 

@@ -1,7 +1,10 @@
 """Trial fixes: what a flask-restful resource returns is serialised, a user from an unparsed file,
 role tests everybody passes, and login lookups behind an unread guard."""
+import time
+
 import pytest
 
+from checks.py import rules_object
 from pytaint import run
 
 # -- R1: a resource method's plain return value ------------------------------------------
@@ -521,3 +524,33 @@ def test_five_ordinary_resources_give_no_certain_finding(tmp_path):
 def test_a_very_long_concatenation_does_not_stop_the_scan(tmp_path):
     assert _xss(tmp_path, _resource("return request.args['q']" + " + 'a'" * 1500)) == []
 
+
+
+# -- the unread-user test is linear in the size of the function -------------------------------------
+
+
+def _time_in_unread_user_test(tmp_path, monkeypatch, body):
+    spent = []
+    real = rules_object._Run._unread_user_test
+
+    def timed(self, frame, site):
+        start = time.perf_counter()
+        try:
+            return real(self, frame, site)
+        finally:
+            spent.append(time.perf_counter() - start)
+
+    monkeypatch.setattr(rules_object._Run, "_unread_user_test", timed)
+    got = _authz(tmp_path, _fast(body))
+    assert spent, "not reached"
+    return got, sum(spent)
+
+
+@pytest.mark.parametrize("body", [
+    "x = current_user\n" + "".join(f"x = x or current_user\nif x.a{i}:\n    pass\n" for i in range(1500)),
+    "".join(f"x = item\ny{i} = x\nif item.a{i} == y{i}:\n    pass\n" for i in range(1500)),
+], ids=["names_in_tests", "names_compared"])
+def test_a_name_bound_many_times_is_read_once(tmp_path, monkeypatch, body):
+    got, spent = _time_in_unread_user_test(tmp_path, monkeypatch, body + "return item")
+    _one(got, None)
+    assert spent < 3, spent
