@@ -60,7 +60,7 @@ def _own_writes(model, rel) -> tuple[int, dict, bool]:
 
     for _, n, anc in objuse.refs(model, rel).get("module", []):
         parent = anc[-1] if anc else {}
-        if parent.get("k") in ("var", "obj", "arr", "return", "call", "new") or (
+        if parent.get("k") in ("var", "obj", "arr", "jsx", "return", "call", "new") or (
                 parent.get("k") in _ASSIGN and parent.get("value") is n):
             every = True  # `module` itself is handed on, and `.exports` with it
     for node, anc in _export_refs(model, rel):
@@ -98,6 +98,39 @@ def _own_writes(model, rel) -> tuple[int, dict, bool]:
                     names[key] = names.get(key, 0) + 2  # on top of whatever defined it
     cache[rel] = whole, names, every
     return cache[rel]
+
+
+def writes_name(model, rel: str, name: str) -> bool:
+    """Does `rel` write its exports object in a way that may set `name`?"""
+    whole, names, every = _own_writes(model, rel)
+    return bool(every or whole or names.get(name))
+
+
+def default_overwritten(model, rel: str) -> bool:
+    """An ESM default export beside a `module.exports = ..` or `exports.default = ..` that may put
+    something else there. Writing the very same variable is not a different value."""
+    whole, names, _ = _own_writes(model, rel)
+    if not (whole or names.get("default")):
+        return False
+    records = [x for x in model.ir[rel].exports if x.name == "default"]
+    top = model.ir[rel].function(model.ir[rel].top)
+    direct = {id(s) for s in (top.body if top else [])}
+    written, statements = [], 0  # the values of every such write; how many are plain statements
+    for fn in model.ir[rel].functions:
+        for n in nodes(fn.body):
+            if n.get("k") not in _ASSIGN:
+                continue
+            base, props = chain(n.get("target"))
+            if (is_name(base, "module") and props in (("exports",), ("exports", "default"))) \
+                    or (is_name(base, "exports") and props == ("default",)):
+                written.append(n.get("value") or {})
+                statements += id(n) in direct
+    # each plain statement has an export record of its own; any other record is ESM syntax
+    if len(records) <= statements and not any(x.value for x in records):
+        return False
+    syms = {x.sym for x in records}
+    return not (len(syms) == 1 and None not in syms and not any(x.value for x in records)
+                and all(is_name(v) and v.get("sym") in syms for v in written))
 
 
 def member_rewritten(model, rel: str, prop: str) -> bool:

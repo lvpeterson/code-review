@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
+from core.fsutil import names_other_root
 from checks.jsengine import exportwrites, objuse
 from checks.jsengine.ir import FileIR, FunctionIR, _walk
 
@@ -510,6 +511,8 @@ def _own_export(rel, name, ctx, depth):
     """Origins of an export `rel` itself names (`export *` not followed); None when it has none."""
     f = ctx.model.ir[rel]
     top = f.function(f.top)
+    if name == "default" and exportwrites.default_overwritten(ctx.model, rel):
+        return _unk(f"{rel} has an `export default` and also writes module.exports or exports.default", rel, 0)
     # a re-export goes through the target's own export, so what is refused there stays refused
     reexports = _reexports(f, name)
     if reexports:
@@ -574,24 +577,57 @@ def _star_targets(model, rel):
             yield imp, imp.resolved if imp.resolved in model.ir else None
 
 
+def _may_name(model, rel: str, name: str) -> bool:
+    """Does `rel` export `name` itself, or write its exports object in a way that may set it?"""
+    cache = model.cache.setdefault("jsbind_named", {})
+    if rel not in cache:
+        cache[rel] = {x.name for x in model.ir[rel].exports} | {
+            n.get("exported") for imp in model.ir[rel].imports for n in imp.names if n.get("local") is None}
+    return name in cache[rel] or exportwrites.writes_name(model, rel, name)
+
+
+def _unread_star(model, rel: str, imp) -> str | None:
+    """What an `export * from` whose target is not in the model stands for: "package", "source" (the
+    project's own code that was not read) or None (declarations or data: no runtime names)."""
+    from checks.jsengine import passport_reg  # passport_reg imports this module
+
+    if imp.resolved is None and not imp.spec.startswith((".", "/")) and not names_other_root(imp.spec):
+        return "source" if imp.spec.startswith(("#", "~", "@/")) else "package"
+    return "source" if passport_reg._hidden_source(model, rel, imp.spec, imp.resolved) else None
+
+
 def _star_export(rel, name, ctx, depth):
-    """`name` through `export * from`: the union over every file reached, a file that names it
-    itself hiding what it re-exports with `*`. When none does and some target cannot be read,
-    unknown; else None. Cycles are walked once."""
-    out, unread, seen, todo = [], [], {rel}, [rel]
+    """`name` through `export * from`: the union over every file reached, a file that names it itself
+    hiding what it re-exports with `*`. Unknown is added when the project's own code among the targets
+    was not read or writes the name in a way not followed, and when a package is starred before the
+    first hit: compiled CommonJS keeps the first star that has a name (native ESM refuses the clash), so
+    a package starred after the hit cannot replace it. Files are walked once, in source order."""
+    out, unread, package, seen = [], [], [], {rel}
+
+    def unfollowed(cur):
+        unread.append((f"{cur}, which writes {name} in a way that is not followed", cur, 0))
+
+    if exportwrites.writes_name(ctx.model, rel, name):
+        unfollowed(rel)
+    todo = [(rel, t) for t in _star_targets(ctx.model, rel)][::-1]
     while todo:
-        cur = todo.pop(0)
-        for imp, target in _star_targets(ctx.model, cur):
-            if target is None:
+        cur, (imp, target) = todo.pop()
+        if target is None:
+            what = _unread_star(ctx.model, cur, imp)
+            if what == "source":
                 unread.append((imp.spec, cur, imp.line))
-                continue
-            if target in seen:
-                continue
-            seen.add(target)
+            elif what == "package" and not out:
+                package.append((imp.spec, cur, imp.line))
+            continue
+        if target in seen:
+            continue
+        seen.add(target)
+        key = ("export", target, name)
+        found = None
+        if _may_name(ctx.model, target, name):
             if exportwrites.rewritten(ctx.model, target, name):
                 out += _unk(f"export {name} of {target} is written more than once or open to change", target, 0)
                 continue
-            key = ("export", target, name)
             if key in ctx.active:
                 continue
             ctx.active.add(key)
@@ -599,16 +635,17 @@ def _star_export(rel, name, ctx, depth):
                 found = _own_export(target, name, ctx, depth + 1)
             finally:
                 ctx.active.discard(key)
-            if found is None:
-                todo.append(target)
-            else:
-                out += found
-    if out:
-        return _dedupe(out)
-    if unread:
-        spec, file, line = unread[0]
-        return _unk(f"may come from export * of {spec}", file, line)
-    return None
+            if found is None and exportwrites.writes_name(ctx.model, target, name):
+                unfollowed(target)
+        if found is None:
+            todo += [(target, t) for t in _star_targets(ctx.model, target)][::-1]
+        else:
+            out += found
+    doubts = unread + package
+    if doubts:
+        spec, file, line = doubts[0]
+        out += _unk(f"may come from export * of {spec}", file, line)
+    return _dedupe(out) if out else None
 
 
 # -- public API -----------------------------------------------------------------

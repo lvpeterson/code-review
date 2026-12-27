@@ -12,8 +12,10 @@ The object counts as UNCHANGED only when every use of it, in its own file and in
 imports it, is one of: a member read (also `m.a.b`), a call of a member, being exported, being
 spread, or being passed whole to a library (npm) call. Anything else (an alias, a member write,
 `delete`, `Object.assign(m, ...)`, handing it to first-party or unresolved code, returning it) makes
-it changed, and a member read from it unknown. Test files are ignored. Limits: re-exports through a
-barrel file and `require('./x').opts.y = z` written without a binding are not seen.
+it changed, and a member read from it unknown. A file that exports the object again (`export {m}`,
+`export default {m}`, `exports.x = m`, `module.exports = require('./m')`) is followed to its own
+importers, and so is a `require('./m')` written without a binding. An `import('./m')` that is used
+for anything is a change. Test files are ignored.
 """
 from __future__ import annotations
 
@@ -34,14 +36,28 @@ def _walk(body, g, out: dict) -> None:
                 declared.update(id(nm) for nm, _, _ in pattern_names(node["pattern"]))
             if node.get("k") == "name" and node.get("id") and id(node) not in declared:
                 out.setdefault(node["id"], []).append((g, node, anc))
+            spec = _loaded(node)
+            if spec is not None:
+                out.setdefault(("require", spec), []).append((g, node, anc))
             sub = anc + (node,)
             stack.extend((v, sub) for v in node.values() if isinstance(v, (dict, list)))
         elif isinstance(node, list):
             stack.extend((v, anc) for v in node)
 
 
+def _loaded(node) -> str | None:
+    """The spec of a `require('x')` or `import('x')` call, else None."""
+    callee = node.get("callee")
+    if node.get("k") != "call" or not (is_name(callee, "require") or is_name(callee, "import")) \
+            or callee.get("sym"):
+        return None
+    args = node.get("args") or []
+    return args[0].get("v") if args and args[0].get("k") == "str" else None
+
+
 def refs(model, rel: str) -> dict:
-    """{identifier: [(function, name node, ancestors)]} for every function of the file, built once."""
+    """{identifier: [(function, name node, ancestors)]} for every function of the file, built once;
+    under ("require", spec) the calls that load `spec`."""
     cache = model.cache.setdefault("jsobj_refs", {})
     if rel not in cache:
         out: dict = {}
@@ -79,34 +95,45 @@ def importers(model, rel: str) -> list:
 
 
 def aliases(model, rel: str, names) -> tuple[set, set]:
-    """Where re-export entries (`export .. from`) hand on the exports `names` of `rel`:
-    ({(file, export name)} including the given ones, {(file, export name)} under which a whole module
-    that holds one of them is reached, from `export * as ns`)."""
+    """Where re-export entries (`export .. from`, `module.exports = require(..)`) hand on the exports
+    `names` of `rel`: ({(file, export name)} including the given ones, {(file, export name)} under which
+    a whole module that holds one of them is reached, from `export * as ns`)."""
     plain_names = {(rel, n) for n in names}
     spaces: set = set()
     todo = [(rel, n, False) for n in names]
     while todo:
         cur, name, space = todo.pop()
         for irel, imp in importers(model, cur):
+            found = []  # (name it has in irel, is it inside a module object there)
             for nm in imp.names:
                 imported, exported = nm.get("imported"), nm.get("exported")
                 if nm.get("local") is not None or not exported:
                     continue
                 if exported == "*":
-                    new, inside = (None if name == "default" else name), space
+                    if name != "default":
+                        found.append((name, space))
                 elif imported == name:
-                    new, inside = exported, space
+                    found.append((exported, space))
                 elif imported == "*":
-                    new, inside = exported, True
-                else:
-                    continue
-                if new is None:
-                    continue
+                    found.append((exported, True))
+            if irel in model.ir and any(_whole_module(node, anc) for _, node, anc in
+                                        refs(model, irel).get(("require", imp.spec), [])):
+                found.append((name, space))
+            for new, inside in found:
                 into = spaces if inside else plain_names
                 if (irel, new) not in into:
                     into.add((irel, new))
                     todo.append((irel, new, inside))
     return plain_names, spaces
+
+
+def _whole_module(node, anc) -> bool:
+    """Is this the value of `module.exports = require(..)`?"""
+    parent = anc[-1] if anc else {}
+    if parent.get("k") not in ("assign", "assignx") or parent.get("value") is not node:
+        return False
+    base, props = chain(parent.get("target"))
+    return is_name(base, "module") and props == ("exports",)
 
 
 def _sym_exports(model, sym: str) -> list:
@@ -178,29 +205,124 @@ def plain(model, rel, g, n, anc) -> bool:
     return False
 
 
-def _var_exports(model, rel: str, name: str, sym: str) -> set:
-    """The names a variable is exported under: `export const m`, `export { m }`, `module.exports = m`,
-    `exports.x = m`, `module.exports = { x: m }`."""
-    out = {ex.name for ex in model.ir[rel].exports if ex.sym == sym}
-    for g, n, anc in refs(model, rel).get(name, []):
-        if n.get("sym") != sym or not anc:
-            continue
-        parent = anc[-1]
-        if parent.get("k") == "assign" and parent.get("value") is n:
+def _landing(model, rel: str, n, anc) -> list:
+    """Where the file `rel` exports the value `n`: [(export name, keys from that export down to it)]; a
+    None name is one that cannot be told. Empty when the value is not exported."""
+    cur, i, path = n, len(anc) - 1, ()
+    while i >= 0:
+        parent = anc[i]
+        k = parent.get("k")
+        if k == "member" and parent.get("obj") is cur and not path:
+            cur, i = parent, i - 1  # an object inside it
+        elif k is None and parent.get("value") is cur and i >= 1 and anc[i - 1].get("k") == "obj":
+            if not parent.get("spread"):
+                path = (parent.get("key") if parent.get("computed") is None else None,) + path
+            cur, i = anc[i - 1], i - 2
+        elif k == "arr":
+            path, cur, i = (None,) + path, parent, i - 1
+        elif k == "spread":
+            cur, i = parent, i - 1
+        elif k == "expr":  # `export default m` is lowered to a bare expression
+            return [("default", path)] if any(x.name == "default" for x in model.ir[rel].exports) else []
+        elif k in ("assign", "assignx") and parent.get("value") is cur:
+            if not _is_export_target(parent.get("target")):
+                if k == "assign":
+                    return []
+                cur, i = parent, i - 1
+                continue
             base, props = chain(parent.get("target"))
-            if is_name(base, "module") and props == ("exports",):
-                out.add("default")
-            elif is_name(base, "exports") and len(props) == 1 and props[0]:
-                out.add(props[0])
-            elif is_name(base, "module") and len(props) == 2 and props[0] == "exports" and props[1]:
-                out.add(props[1])
-        elif parent.get("k") is None and len(anc) >= 3 and anc[-2].get("k") == "obj":
-            owner = anc[-3]
-            exported = owner.get("k") == "assign" and owner.get("value") is anc[-2] \
-                and _is_export_target(owner.get("target"))
-            if exported and parent.get("key"):
-                out.add(parent["key"])
-    return out
+            keys = props[1:] if is_name(base, "module") else props
+            if not keys:  # `module.exports = ..`: a key of the literal is also a named export
+                named = [(path[0], path[1:])] if path and path[0] else []
+                return [("default", path)] + named
+            return [(keys[0], keys[1:] + path)]
+        else:
+            return []
+    return []
+
+
+def _handed_on(model, rel: str, n, anc, rest: tuple, seen: set) -> bool:
+    """`n` holds the object at the keys `rest`: may an importer of `rel` change it through an export?"""
+    return any(name is None or _follow(model, rel, name, path + rest, seen)
+               for name, path in _landing(model, rel, n, anc))
+
+
+def _use(model, rel: str, g, n, anc, path: tuple, seen: set) -> bool:
+    """May this reference change the object that is at the keys `path` inside the value `n`?"""
+    cur, i = n, len(anc) - 1
+    while path and i >= 0 and anc[i].get("k") == "member" and anc[i].get("obj") is cur:
+        key = prop_of(anc[i])
+        if key is not None and path[0] is not None and key != path[0]:
+            return False  # another member
+        cur, i, path = anc[i], i - 1, path[1:]
+    anc = anc[:i + 1]
+    parent = anc[-1] if anc else {}
+    if cur.get("k") == "call" and parent.get("k") == "call" and parent.get("callee") is cur:
+        return False  # `require('./routes')(app)`
+    if not path:
+        return not plain(model, rel, g, cur, anc) or _handed_on(model, rel, cur, anc, (), seen)
+    if _landing(model, rel, cur, anc):
+        return _handed_on(model, rel, cur, anc, path, seen)
+    # what holds the object is itself aliased or handed on
+    return parent.get("k") not in ("var", "expr")
+
+
+def _paths(imported: str, name: str, path: tuple) -> list:
+    """Where the object, at `path` inside the export `name` of a file, is inside what an importer of
+    `imported` gets; "require" is the value of the call itself."""
+    if imported == "require":
+        return [path, ("default",) + path] if name == "default" else [(name,) + path]
+    if imported == "*":
+        return [(name,) + path]
+    if imported == name:
+        return [path, ("default",) + path] if name == "default" and path else [path]
+    if imported == "default":  # an interop default import is the module object
+        return [(name,) + path]
+    if name == "default" and path and path[0] == imported:  # a key of `module.exports`, imported by name
+        return [path[1:]]
+    return []
+
+
+def _changed_through(model, rel: str, name: str, path: tuple, seen: set) -> bool:
+    """May a file that imports `rel` change the object at `path` inside its export `name`?"""
+    for irel, imp in importers(model, rel):
+        if is_test_file(irel) or irel not in model.ir:
+            continue
+        for nm in imp.names:
+            local = nm.get("local")
+            if not local:
+                continue
+            for p in _paths(nm.get("imported"), name, path):
+                if any(_use(model, irel, g, n, anc, p, seen) for g, n, anc in refs(model, irel).get(local, [])):
+                    return True
+                if any(ex.local == local and _follow(model, irel, ex.name, p, seen) for ex in model.ir[irel].exports):
+                    return True
+        for g, n, anc in refs(model, irel).get(("require", imp.spec), []):
+            parent = anc[-1] if anc else {}
+            if is_name(n.get("callee"), "import"):
+                if parent.get("k") != "expr":
+                    return True
+            elif not (parent.get("k") == "var" and parent.get("init") is n):  # a binding is read above
+                if any(_use(model, irel, g, n, anc, p, seen) for p in _paths("require", name, path)):
+                    return True
+    return False
+
+
+def _follow(model, rel: str, name: str, path: tuple, seen: set) -> bool:
+    """May the object at `path` inside the export `name` of `rel` be changed by a file that reaches it?"""
+    if (rel, name, path) in seen:
+        return False
+    seen.add((rel, name, path))
+    if len(path) > 8:
+        return True
+    got, spaces = aliases(model, rel, {name})
+    # a namespace re-export puts the object one level down: any importer that takes it is a doubt
+    for brel, ns in spaces:
+        for irel, imp in importers(model, brel):
+            if not is_test_file(irel) and any(nm.get("local") and nm.get("imported") in (ns, "*", "default")
+                                              for nm in imp.names):
+                return True
+    return any(_changed_through(model, r, n, path, seen) for r, n in got)
 
 
 def changed(model, holder) -> bool:
@@ -214,56 +336,16 @@ def changed(model, holder) -> bool:
 
 
 def _changed(model, holder) -> bool:
-    if holder[0] == "var":
-        _, rel, name, line = holder
-        sym = f"{rel}#{name}@{line}"
-        for g, n, anc in refs(model, rel).get(name, []):
-            if n.get("sym") == sym and not plain(model, rel, g, n, anc):
-                return True
-        exposed = _var_exports(model, rel, name, sym)
-        handed_on = [(r, n) for r, n in _sym_exports(model, sym) if r != rel]
-    else:
+    seen: set = set()
+    if holder[0] != "var":
         _, rel, exp = holder
-        exposed, handed_on = {exp}, []
-    by_file: dict = {rel: set(exposed)}
-    spaces: set = set()
-    for start, names in [(rel, exposed)] + [(r, {n}) for r, n in handed_on]:
-        got, inside = aliases(model, start, names)
-        spaces |= inside
-        for r, n in got:
-            by_file.setdefault(r, set()).add(n)
-    # a namespace re-export puts the object one level down: any importer that takes it is a doubt
-    for brel, ns in spaces:
-        for irel, imp in importers(model, brel):
-            if not is_test_file(irel) and any(nm.get("local") and nm.get("imported") in (ns, "*", "default")
-                                              for nm in imp.names):
-                return True
-    return any(_changed_through(model, r, names) for r, names in by_file.items())
-
-
-def _changed_through(model, rel: str, exposed: set) -> bool:
-    """May a file that imports `rel` change the object it exports under one of `exposed`?"""
-    for irel, imp in importers(model, rel):
-        if is_test_file(irel) or irel not in model.ir:
-            continue
-        for nm in imp.names:
-            imported, local = nm.get("imported"), nm.get("local")
-            if not local:
-                continue
-            for g, n, anc in refs(model, irel).get(local, []):
-                if imported in exposed:  # the object itself is bound to `local`
-                    if not plain(model, irel, g, n, anc):
-                        return True
-                elif imported in ("default", "*"):  # the module: `local.<export>` is the object
-                    parent = anc[-1] if anc else None
-                    # a namespace import reaches the default export as `.default`
-                    named = exposed if imported == "*" else exposed - {"default"}
-                    if not named:
-                        continue
-                    if isinstance(parent, dict) and parent.get("k") == "member" and parent.get("obj") is n:
-                        if prop_of(parent) in named or prop_of(parent) is None:
-                            if not plain(model, irel, g, parent, anc[:-1]):
-                                return True
-                    elif not (isinstance(parent, dict) and parent.get("k") == "var"):
-                        return True  # the module object itself is aliased or handed on
-    return False
+        return _follow(model, rel, exp, (), seen)
+    _, rel, name, line = holder
+    sym = f"{rel}#{name}@{line}"
+    for g, n, anc in refs(model, rel).get(name, []):
+        if n.get("sym") == sym and (not plain(model, rel, g, n, anc) or _handed_on(model, rel, n, anc, (), seen)):
+            return True
+    exported = [(rel, x.name) for x in model.ir[rel].exports
+                if x.sym == sym or (x.local == name and x.sym is None)]
+    exported += [(r, x) for r, x in _sym_exports(model, sym) if r != rel]
+    return any(_follow(model, r, x, (), seen) for r, x in exported)

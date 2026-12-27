@@ -167,3 +167,39 @@ def test_ordinary_configs_still_work(tmp_path, js_mode, ts_helper):
     assert model.workspace_entries == {"lib": "packages/lib/src/index.ts"}
     if js_mode == "helper":
         assert [i.resolved for i in model.ir["src/x.ts"].imports] == ["src/b.ts"]
+
+
+# A mapped drive spelled so that a stripped or appended part turns it into one: `dist/Q:x` without `dist/`,
+# `./Q:x` with an extension added next to it.
+_AFTER_JOIN = [f"Q:/{MARK}/x", f"Q:{MARK}/x", f"Q:{MARK}"]
+
+
+@pytest.mark.parametrize("prefix", ["dist/", "./dist/", "dist/./", "x/", ""])
+@pytest.mark.parametrize("ref", [*_AFTER_JOIN, "Q:"], ids=["slash", "relative", "bare", "letter"])
+def test_package_entry_behind_dist(tmp_path, calls, prefix, ref):
+    model = _model(tmp_path, {
+        "package.json": {"name": "root", "workspaces": ["packages/*"]},
+        "packages/lib/package.json": {"name": "lib", "main": prefix + ref + (".js" if MARK in ref else "")},
+        "packages/lib/index.js": "exports.a = 1;\n", "app.js": _APP})
+    assert calls() == [] and "app.js" in model.ir
+
+
+@pytest.mark.parametrize("spec", [f"./Q:{MARK}", f"./a/Q:{MARK}", f"../Q:{MARK}/x", f".\\Q:{MARK}"],
+                         ids=["here", "below", "above", "backslash"])
+def test_hidden_source_behind_a_relative_spec(tmp_path, calls, spec):
+    from checks.jsengine import auth, routes_express
+    s = json.dumps(spec)
+    model = _model(tmp_path, {
+        "package.json": {"name": "root", "dependencies": {"passport": "1", "passport-jwt": "4"}},
+        "app.js": (_APP.replace("app.get('/x',", "app.get('/x', passport.authenticate('jwt'),").replace(
+            "const app", "const passport = require('passport');\n"
+            "const { Strategy, ExtractJwt } = require('passport-jwt');\n"
+            "passport.use(new Strategy({ secretOrKey: 'k', jwtFromRequest: "
+            "ExtractJwt.fromAuthHeaderAsBearerToken() }, (p, done) => done(null, p)));\n"
+            f"require({s});\nconst app", 1)),
+        "b.js": f"export * from {s};\nexport * from './x';\n", "x.js": "export const a = 1;\n",
+        "c.js": "const { a } = require('./b');\nconst express = require('express');\n"
+                "express().get('/c', a, (q, r) => r.json({}));\n"})
+    routes, events = routes_express.discover(model)
+    assert {auth.resolve(model, r, events).state for r in routes} == {"unknown"}
+    assert calls() == []

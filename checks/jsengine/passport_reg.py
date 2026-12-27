@@ -194,8 +194,10 @@ def _escapes(model, rel) -> bool:
     refs = objuse.refs(model, rel)
     names = set()
     for imp in model.ir[rel].imports:
-        if imp.spec in _PASSPORT_PKGS and any(n.get("exported") for n in imp.names):
-            return True  # `export .. from 'passport'` hands the object on
+        # `export .. from 'passport'` hands the object on; another named export is not the object
+        if imp.spec in _PASSPORT_PKGS and any(n.get("exported") and n.get("imported") in ("default", "*")
+                                              for n in imp.names):
+            return True
         for n in imp.names:
             local, imported = n.get("local"), n.get("imported")
             if not local:
@@ -234,6 +236,8 @@ def _hidden_source(model, rel, spec, resolved) -> bool:
     if (resolved or spec).lower().endswith(_NOT_CODE):
         return False
     if resolved is not None:
+        return True
+    if ":" in spec:  # joined on its own below, a segment such as `Q:x` would name a drive
         return True
     base = model.root / posixpath.dirname(rel) / spec
     sources = [base] + [p for e in SOURCE_EXTS for p in (base.parent / (base.name + e), base / f"index{e}")]

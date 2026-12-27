@@ -232,7 +232,8 @@ def test_export_star_cycle_is_safe(tmp_path, js_mode):
 
 
 def test_export_star_of_package_is_unknown(tmp_path, js_mode):
-    files = {"barrel.js": "export * from 'some-pkg'\nexport * from './x'\n", "x.js": _X,
+    # a package starred after the hit cannot replace it (one starred before can: test_js_auth.py)
+    files = {"barrel.js": "export * from './x'\nexport * from 'some-pkg'\n", "x.js": _X,
              "app.js": "import { guard, a } from './barrel'\napp.use(guard)\nx.get(a)\n"}
     model, *_, got = _origins(tmp_path, files, "app.js", "use", 0)
     assert [(o.kind, o.key) for o in got] == [("unknown", "may come from export * of some-pkg")]

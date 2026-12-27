@@ -11,7 +11,7 @@ Import    {"spec": str, "resolved": rel|null, "line": n,
            "names": [{"imported": "default"|"*"|name, "local": name}]}   -- require() is an Import too
           re-export entries: {"imported": "*"|name, "local": null, "exported": "*"|name}
 Export    {"name": "default"|name, "sym": Sym|null, "line": n,            -- module.exports = x is "default"
-           "value": Expr|null}
+           "value": Expr|null, "local": str|null}
 Function  {"id": fid, "name": str|null, "line": n, "end_line": n, "async": bool,
            "params": [Param], "decorators": [Decorator], "body": [Stmt], "class": str|null}
 Param     {"name": str|null, "pattern": Expr|null, "type": str|null, "decorators": [Decorator]}
@@ -38,6 +38,7 @@ Expr      name   {"k":"name","line","id":str,"sym":Sym|null,"type":str|null}
           num | bool | null | regex  {"k":..., "line", "v": ...}
           obj    {"k":"obj","line","props":[{"key":str|null,"computed":Expr|null,"value":Expr,"spread":bool}]}
           arr    {"k":"arr","line","items":[Expr]}            -- spread items are {"k":"spread","e":Expr}
+          jsx    {"k":"jsx","line","items":[Expr]}            -- see below
           func   {"k":"func","line","ref":fid}                 -- arrow/function/method literal; body is in File.functions
           class  {"k":"class","line","ref":str}                -- class expression; index into File.classes by name or "<anon>@line"
           bin    {"k":"bin","line","op":str,"l":Expr,"r":Expr}  -- includes && || ?? and comparison operators
@@ -58,8 +59,8 @@ Rules both frontends follow: `require('x')` and dynamic `import('x')` with a lit
 
 Re-exports: `export { a as b } from './x'` is `{"imported":"a","local":null,"exported":"b"}`, `export * as ns from` is `{"imported":"*","local":null,"exported":"ns"}` and `export * from` is `{"imported":"*","local":null,"exported":"*"}`. Type-only re-exports have no entry.
 
-`Export.value` is the expression of a default export that is not a plain identifier (`export default withAuth(h)`, an anonymous function or class), else null.
+`Export.value` is the expression of a default export that is not a plain identifier (`export default withAuth(h)`, an anonymous function or class), else null. `Export.local` is the name on the left of an `export {a as b}` clause without `from` (`a`), else null or absent.
 
-JSX is `{"k":"arr","line","items":[tag, attrs, ...children]}`: `tag` is a str (a lowercase, dashed or namespaced tag; `""` for a fragment) or the component expression; `attrs` is an `obj` (a bare attribute has the value `bool` true, `{...x}` is a spread prop, a quoted value is the text between the quotes); `children` are the expressions of `{..}` containers and the nested elements. Text and empty containers are skipped.
+JSX is `{"k":"jsx","line","items":[tag, attrs, ...children]}`, a value of its own and never a list: `tag` is always an expression, a `str` (a lowercase, dashed or namespaced tag; `""` for a fragment) or the component expression; `attrs` is an `obj` (a bare attribute has the value `bool` true, `{...x}` is a spread prop, a quoted value is the text between the quotes); `children` are the expressions of `{..}` containers and the nested elements. Text and empty containers are skipped.
 
 `Function.name` is also taken from where the function is stored, looking through parentheses, `as`, `satisfies` and `!`: an assignment target (`exports.foo = fn`, `a.b = fn`, `x = fn`; never `exports` for `module.exports = fn`), an object property or a class field. It is for display and lookup only.

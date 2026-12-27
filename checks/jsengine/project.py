@@ -241,6 +241,8 @@ def _resolve_entry(pdir: Path, candidate: str) -> Path | None:
         return None
     if cand.endswith(".d.ts"):
         cand = cand[:-5] + ".ts"
+    if ":" in cand:  # no file name holds one, and `Q:x` joined on its own (after `dist/`) names a drive
+        return None
     parts = Path(cand).parts
     if len(parts) > 1 and parts[0] == "dist":
         stem = Path(*parts[1:]).with_suffix("").as_posix()

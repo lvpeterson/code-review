@@ -40,6 +40,8 @@ KNOWN_EMPTY = frozenset({
 CLASS_SIGNATURES = frozenset({"abstract_method_signature", "method_signature", "index_signature",
                                 "function_signature", ";"})
 ANON_DEFAULTS = frozenset({"function_expression", "function", "generator_function", "class"})
+_CLAUSE_WORD = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|,|[^\s,{}'"/]+""", re.S)
+_ABSTRACT_DEFAULT = re.compile(rb"\b(export\s+default\s+)abstract(\s+class\b\s*(?:\{|extends\b|implements\b))")
 WRAPPERS = frozenset({"parenthesized_expression", "as_expression", "non_null_expression", "satisfies_expression"})
 
 
@@ -235,6 +237,8 @@ class _File:
         self.starts = starts
         self.ext = posixpath.splitext(rel)[1].lower()
         _, lang = _language(self.ext)
+        # the grammar cannot read an anonymous `export default abstract class`; blanking keeps the offsets
+        self.src = _ABSTRACT_DEFAULT.sub(lambda m: m[1] + b" " * 8 + m[2], self.src)
         self.root = Parser(lang).parse(self.src).root_node
         self.imports: list[dict] = []
         self.bindings: dict[int, tuple[str, str]] = {}
@@ -319,6 +323,29 @@ class _File:
     def _export_name(self, n: Node) -> str:
         return (self.str_value(n) if n.type == "string" else None) or self.text(n)
 
+    def _export_specs(self, clause: Node) -> list[tuple[str, str, Node]]:
+        """(local, exported, node) of the value names of an `export {..}` clause."""
+        out = []
+        if clause.has_error:  # the grammar cannot read a name called `type`, so read the words
+            words = [w for w in _CLAUSE_WORD.findall(self.text(clause)) if not w.startswith(("//", "/*"))]
+            item: list[str] = []
+            for w in words + [","]:
+                if w != ",":
+                    item.append(w[1:-1] if w[0] in "'\"" else w)
+                    continue
+                type_only = len(item) > 1 and item[0] == "type" and not (len(item) == 3 and item[1] == "as")
+                if item and not type_only:
+                    out.append((item[0], item[-1], clause))
+                item = []
+            return out
+        for spec in _kids(clause):
+            nm = spec.child_by_field_name("name") if spec.type == "export_specifier" else None
+            if nm is None or self._type_only(spec):
+                continue
+            al = spec.child_by_field_name("alias")
+            out.append((self._export_name(nm), self._export_name(al or nm), spec))
+        return out
+
     def _type_only(self, n: Node) -> bool:
         return any(c.type == "type" or (c.type == "ERROR" and self.text(c) == "type") for c in n.children)
 
@@ -331,14 +358,7 @@ class _File:
             return []
         clause = next((c for c in _kids(n) if c.type == "export_clause"), None)
         if clause is not None:
-            out = []
-            for spec in _kids(clause):
-                nm = spec.child_by_field_name("name") if spec.type == "export_specifier" else None
-                if nm is None or self._type_only(spec):
-                    continue
-                al = spec.child_by_field_name("alias")
-                out.append(record(self._export_name(nm), self._export_name(al or nm)))
-            return out
+            return [record(local, exported) for local, exported, _ in self._export_specs(clause)]
         ns = next((c for c in _kids(n) if c.type == "namespace_export"), None)
         if ns is not None:
             ident = _first(ns)
@@ -549,9 +569,9 @@ class _File:
         out: list[dict] = []
         targets: dict[str, str | None] = {}
 
-        def add(name: str, sym, node: Node, target=None, value: Node | None = None) -> None:
+        def add(name: str, sym, node: Node, target=None, value: Node | None = None, local=None) -> None:
             # `value` is the node of a default export that is not a plain identifier; _Lower lowers it
-            out.append({"name": name, "sym": sym, "line": self.line(node), "value": value})
+            out.append({"name": name, "sym": sym, "line": self.line(node), "value": value, "local": local})
             if targets.get(name) is None:
                 targets[name] = sym or target
 
@@ -610,22 +630,14 @@ class _File:
         clause = next((c for c in _kids(n) if c.type == "export_clause"), None)
         ns = next((c for c in _kids(n) if c.type == "namespace_export"), None)
         if clause is not None:
-            for spec in _kids(clause):
-                if spec.type != "export_specifier":
-                    continue
-                nm = spec.child_by_field_name("name")
-                al = spec.child_by_field_name("alias")
-                if nm is None:
-                    continue
-                local = self.str_value(nm) if nm.type == "string" else self.text(nm)
-                exported = local if al is None else (self.str_value(al) if al.type == "string" else self.text(al))
+            for local, exported, spec in [] if self._type_only(n) else self._export_specs(clause):  # no value
                 sym = self.session.import_sym(self.rel, src, local) if src is not None \
                     else self.sym_of_name(self.top_scope, local)
-                add(exported, sym, spec)
+                add(exported, sym, spec, local=local if src is None else None)
         elif ns is not None:
             ident = _first(ns)
             if ident is not None:
-                add(self.text(ident), None, n)
+                add(self._export_name(ident), None, n)
         elif decl is not None:
             t = decl.type
             if t in ("lexical_declaration", "variable_declaration"):
@@ -928,11 +940,11 @@ class _Lower:
         return {"k": "seq", "line": self.line(n), "items": items}
 
     # -- JSX ------------------------------------------------------------------------
-    # {"k":"arr","items":[tag, attrs, ...children]}; text and empty containers are skipped
+    # {"k":"jsx","items":[tag, attrs, ...children]}; text and empty containers are skipped
     def _jsx_tag(self, opening: Node):
         name = opening.child_by_field_name("name")
         if name is None:
-            return ""  # a fragment
+            return {"k": "str", "line": self.line(opening), "v": ""}  # a fragment
         text = self.f.text(name)
         # the JavaScript grammar reads `<this.x>` as an error followed by `x`
         if any(c.type == "ERROR" and self.f.text(c).startswith("this") for c in opening.children):
@@ -940,7 +952,7 @@ class _Lower:
             return {"k": "member", "line": at, "obj": {"k": "name", "line": at, "id": "this", "sym": None,
                     "type": None}, "prop": text, "computed": None, "type": None, "optional": False}
         if name.type == "jsx_namespace_name" or (name.type == "identifier" and (text[:1].islower() or "-" in text)):
-            return text
+            return {"k": "str", "line": self.line(name), "v": text}
         return self._jsx_name(name)
 
     def _jsx_name(self, n: Node) -> dict:
@@ -1002,7 +1014,7 @@ class _Lower:
                 items.append({"k": "spread", "line": self.line(c), "e": self._inner(inner)})
             else:
                 items.append(self.ex(inner))
-        return {"k": "arr", "line": at, "items": items}
+        return {"k": "jsx", "line": at, "items": items}
 
     x_jsx_self_closing_element = x_jsx_element
 

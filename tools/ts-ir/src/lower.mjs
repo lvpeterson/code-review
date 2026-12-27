@@ -277,10 +277,11 @@ export function lowerFile(ts, S, entry, rel) {
     }
   }
 
-  // JSX: {"k":"arr","items":[tag, attrs, ...children]}; text and empty containers are skipped
+  // JSX: {"k":"jsx","items":[tag, attrs, ...children]}; text and empty containers are skipped
   function jsxTag(t) {
-    if (ts.isJsxNamespacedName(t)) return `${t.namespace.text}:${t.name.text}`;
-    if (ts.isIdentifier(t) && (/^[a-z]/.test(t.text) || t.text.includes("-"))) return t.text;
+    const str = (v) => ({ k: "str", line: line(t), v });
+    if (ts.isJsxNamespacedName(t)) return str(`${t.namespace.text}:${t.name.text}`);
+    if (ts.isIdentifier(t) && (/^[a-z]/.test(t.text) || t.text.includes("-"))) return str(t.text);
     return ex(t);
   }
 
@@ -295,7 +296,7 @@ export function lowerFile(ts, S, entry, rel) {
 
   function lowerJsx(n, opening, children) {
     const at = line(n);
-    const tag = opening ? jsxTag(opening.tagName) : "";
+    const tag = opening ? jsxTag(opening.tagName) : { k: "str", line: at, v: "" };
     const props = (opening ? [...opening.attributes.properties] : []).map((a) => (ts.isJsxSpreadAttribute(a)
       ? { key: null, computed: null, value: ex(a.expression), spread: true }
       : {
@@ -310,7 +311,7 @@ export function lowerFile(ts, S, entry, rel) {
         items.push(c.dotDotDotToken ? { k: "spread", line: line(c), e: ex(c.expression) } : ex(c.expression));
       }
     }
-    return { k: "arr", line: at, items };
+    return { k: "jsx", line: at, items };
   }
 
   function lowerBinary(n) {
@@ -517,7 +518,8 @@ export function lowerFile(ts, S, entry, rel) {
   const exports = [];
   const isExported = (n) => !!(ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Export);
   const isDefault = (n) => !!(ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Default);
-  const addExport = (name, sym, node, value = null) => exports.push({ name, sym, line: line(node), value });
+  const addExport = (name, sym, node, value = null, local = null) =>
+    exports.push({ name, sym, line: line(node), value, local });
   const unwrapped = (e) => {
     while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) ||
       ts.isNonNullExpression(e)) e = e.expression;
@@ -553,11 +555,13 @@ export function lowerFile(ts, S, entry, rel) {
     else if (ts.isExportDeclaration(n)) {
       if (n.exportClause && ts.isNamedExports(n.exportClause)) {
         for (const el of n.exportClause.elements) {
+          if (n.isTypeOnly || el.isTypeOnly) continue; // no runtime value
           const local = (el.propertyName || el.name).text;
           const sym = n.moduleSpecifier && ts.isStringLiteral(n.moduleSpecifier)
             ? S.importSym(group, rel, n.moduleSpecifier.text, local)
             : symOfSymbol(checker.getExportSpecifierLocalTargetSymbol(el));
-          addExport(el.name.text, sym, el);
+          // `export { a as b }` of this file records the local name `a`
+          addExport(el.name.text, sym, el, null, n.moduleSpecifier ? null : local);
         }
       } else if (n.exportClause && ts.isNamespaceExport(n.exportClause)) addExport(n.exportClause.name.text, null, n);
     } else if (ts.isVariableStatement(n) && isExported(n)) {

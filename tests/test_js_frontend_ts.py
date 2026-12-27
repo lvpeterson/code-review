@@ -383,10 +383,10 @@ def test_jsx_functions_and_calls_are_lowered(tmp_path, js_mode):
     assert f.function(inline["ref"]).body[0]["e"] == {"k": "str", "line": 1, "v": "use server"}
     callees = [e["callee"] for e in _exprs(f) if e["k"] == "call"]
     assert {c.get("id") or c.get("prop") for c in callees} == {"save", "map"}
-    form = next(e for e in _exprs(f) if e["k"] == "arr")
+    form = next(e for e in _exprs(f) if e["k"] == "jsx")
     tag, attrs, child = form["items"]
-    assert tag == "form" and attrs["props"][0]["key"] == "action" and child["k"] == "call"
-    row = next(e for e in _exprs(f) if e["k"] == "arr" and e is not form)
+    assert tag["k"] == "str" and tag["v"] == "form" and attrs["props"][0]["key"] == "action" and child["k"] == "call"
+    row = next(e for e in _exprs(f) if e["k"] == "jsx" and e is not form)
     assert row["items"][0]["k"] == "name" and row["items"][0]["id"] == "Row"
     key, spread = row["items"][1]["props"]
     assert key["key"] == "key" and not key["spread"]
@@ -404,7 +404,8 @@ def test_jsx_shapes(tmp_path, js_mode):
         return [strip(x) for x in v] if isinstance(v, list) else v
 
     name = lambda i: {"k": "name", "id": i}
-    el = lambda tag, props=(), *kids: {"k": "arr", "items": [tag, {"k": "obj", "props": list(props)}, *kids]}
+    tg = lambda tag: {"k": "str", "v": tag} if isinstance(tag, str) else tag
+    el = lambda tag, props=(), *kids: {"k": "jsx", "items": [tg(tag), {"k": "obj", "props": list(props)}, *kids]}
     prop = lambda key, value: {"key": key, "value": value, "spread": False}
     assert strip(_top(f)[0]["value"]) == el("", (), el(
         {"k": "member", "obj": name("a"), "prop": "b"},
@@ -473,3 +474,31 @@ def test_safety_net_adds_nothing_for_jsx(tmp_path):
     to_json = lambda x: json.dumps([vars(fn) for fn in x.functions], default=str, sort_keys=True)
     assert to_json(with_net) == to_json(without)
     assert len([e for e in _exprs(without) if e["k"] in ("call", "new")]) == 8
+
+
+@pytest.mark.parametrize("src,names", [
+    ("export { type } from './x'\n", [("type", None, "type")]),
+    ("export { type as a } from './x'\n", [("type", None, "a")]),
+    ("export { type, a } from './x'\n", [("type", None, "type"), ("a", None, "a")]),
+    ("export { a, type } from './x'\n", [("a", None, "a"), ("type", None, "type")]),
+    ("export { type a, b } from './x'\n", [("b", None, "b")]),
+    ("import { type } from './x'\n", [("type", "type", None)]),
+])
+def test_a_name_called_type_is_a_name(tmp_path, js_mode, src, names):
+    f = _ir_of(tmp_path, {"x.ts": "export const a = 1\n", "b.ts": src})["b.ts"]
+    assert [(n["imported"], n.get("local"), n.get("exported")) for i in f.imports for n in i.names] == names
+
+
+def test_export_clause_records_the_local_name(tmp_path, js_mode):
+    f = _ir_of(tmp_path, {"x.ts": "export const a = 1\n",
+                          "b.ts": "import o from './x'\nconst c = 2\nexport { o, c as d, o as default }\n"
+                                  "export { a } from './x'\n"})["b.ts"]
+    assert [(e.name, e.local) for e in f.exports] == [("o", "o"), ("d", "c"), ("default", "o"), ("a", None)]
+
+
+def test_quoted_namespace_export_and_anonymous_abstract_default(tmp_path, js_mode):
+    ir = _ir_of(tmp_path, {"x.ts": "export const a = 1\n", "b.ts": "export * as 's' from './x'\n",
+                           "c.ts": "export default abstract class { m() {} }\n"})
+    assert [e.name for e in ir["b.ts"].exports] == ["s"]
+    (default,) = ir["c.ts"].exports
+    assert default.name == "default" and default.value["k"] == "class"
