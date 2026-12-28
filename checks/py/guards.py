@@ -1876,7 +1876,7 @@ def predicate_sound(project, module: str, node: ast.AST, prof: Profile, owner: O
 
     def walk(stmts: list, gated: bool) -> bool:
         for st in stmts:
-            if isinstance(st, (ast.Raise, ast.Expr)) and deny_stmt(st):
+            if isinstance(st, ast.Raise):
                 gated = True  # an unconditional deny: whatever follows is unreachable
             if isinstance(st, ast.Return):
                 if not ret_ok(st.value, gated):

@@ -602,3 +602,41 @@ def test_inner_functions_that_call_each_other_are_judged_once(tmp_path, framewor
     start = time.monotonic()
     _not_protected(tmp_path, framework, _files(framework, checks, "@require_login()\n"))
     assert time.monotonic() - start < 4
+
+
+# -- N-2: a permission class with a docstring, a raise or a plain call ---------------------------
+
+_AUTHED = "return bool(request.user and request.user.is_authenticated)"
+_RAISES = "if not request.user.is_authenticated:\n    raise NotAuthenticated()\n"
+
+
+def _drf(body, method="has_permission"):
+    args = "self, request, view" + (", obj" if method == "has_object_permission" else "")
+    views = ("from rest_framework.views import APIView\nfrom rest_framework.response import Response\n"
+             "from rest_framework.permissions import BasePermission\n"
+             "from rest_framework.exceptions import NotAuthenticated\nclass Perm(BasePermission):\n"
+             f"    def {method}({args}):\n" + "".join(f"        {line}\n" for line in body.split("\n"))
+             + "class P(APIView):\n    permission_classes = [Perm]\n    def post(self, request):\n"
+             "        return Response({})\n")
+    return {"svc/manage.py": "import django\n", "svc/settings.py": "ROOT_URLCONF = 'urls'\nMIDDLEWARE = []\n",
+            "svc/urls.py": "from django.urls import path\nimport views\nurlpatterns = [path('p', views.P.as_view())]\n",
+            "svc/views.py": views}
+
+
+@pytest.mark.parametrize("body", ['"""Only users."""\n' + _AUTHED, _RAISES + "return True", "print('x')\n" + _AUTHED],
+                         ids=["docstring", "raise", "call"])
+def test_a_permission_class_that_is_read_stays_protected(tmp_path, body):
+    _protected(tmp_path, "django", _drf(body))
+
+
+@pytest.mark.parametrize("body", ['"""Only the owner."""\nreturn obj.owner == request.user',
+                                  _RAISES + "return True", "print('x')\nreturn True"],
+                         ids=["docstring", "raise", "call"])
+def test_a_scan_finishes_on_an_object_permission(tmp_path, body):
+    _result(tmp_path, "django", _drf(body, "has_object_permission"))
+
+
+def test_a_permission_that_swallows_its_own_raise_is_for_review(tmp_path):
+    body = ("try:\n    if not request.user.is_authenticated:\n        raise NotAuthenticated()\n"
+            "except Exception:\n    pass\nreturn True")
+    _not_protected(tmp_path, "django", _drf(body))
