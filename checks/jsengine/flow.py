@@ -78,6 +78,7 @@ class Env:
     bad_all: bool = False
     guard: object = None  # guards.py: what else is a sink, a term or the end of a path
     client: frozenset = frozenset()  # with `guard`: parameters that received only what the client sent
+    credentials: frozenset = frozenset()  # names that are a credential themselves (basic auth `validate`)
     koa: bool = False  # `ctx.throw(..)` ends the path and `ctx.assert(x, ..)` requires `x` (req: `ctx`)
 
 

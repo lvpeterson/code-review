@@ -103,3 +103,17 @@ def table_class(key: str) -> str | None:
     if any(v in NON_AUTH_MIDDLEWARE for v in variants):
         return "not_auth"
     return None
+
+
+# Fastify packages, by name. Registering these adds no hook that decides who is let through.
+FASTIFY_PLAIN_PLUGINS: frozenset[str] = frozenset(
+    f"@fastify/{n}" for n in (
+        "cors", "helmet", "cookie", "session", "secure-session", "formbody", "multipart", "static", "view",
+        "rate-limit", "sensible", "swagger", "swagger-ui", "compress", "websocket", "env", "postgres", "redis",
+        "mongodb", "under-pressure"))
+# ... and these are read where the check they provide is used
+FASTIFY_AUTH_PLUGINS: frozenset[str] = frozenset(
+    {"@fastify/auth", "@fastify/basic-auth", "@fastify/bearer-auth", "@fastify/jwt"})
+# these act on what is sent, so a reply sent without `return` may let the handler start
+FASTIFY_SEND_CHANGERS: frozenset[str] = frozenset(
+    {"@fastify/compress", "@fastify/session", "@fastify/secure-session"})

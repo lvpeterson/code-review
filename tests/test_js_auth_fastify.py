@@ -1,0 +1,570 @@
+"""Fastify auth with plugin encapsulation; every test runs on both frontends (js_mode).
+
+A case is (source, {route path: expected state}). `app.js` is the source behind the prelude."""
+from pathlib import Path
+
+import pytest
+
+from checks.jsengine import assumptions, project
+from checks.jsengine.auth_fastify import never, resolve
+from checks.jsengine.routes_fastify import discover
+
+PRE = """const Fastify = require('fastify');
+const fp = require('fastify-plugin');
+const app = Fastify();
+const h = async (request, reply) => ({});
+app.register(require('@fastify/jwt'), { secret: 'k3y' });
+const auth = async (request, reply) => { await request.jwtVerify() };
+const anonymous = async (request, reply) => {};
+"""
+ADD = "app.addHook('onRequest', auth);\n"
+GET = "app.get('/a', h);\n"
+P, U, K = "protected", "unprotected", "unknown"
+
+
+def _states(tmp_path: Path, src: str, files: dict | None = None):
+    for rel, text in {"app.js": PRE + src, **(files or {})}.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    project.reset_cache()
+    model = project.get_model(tmp_path)
+    routes, ctx = discover(model)
+    return {r.path: resolve(model, r, ctx).state for r in routes}
+
+
+def _switches(monkeypatch, src):
+    """A session check or a comparison with `process.env` proves only with its assumption switched on."""
+    monkeypatch.setattr(assumptions, "TRUST_SERVER_STATE", "session" in src)
+    monkeypatch.setattr(assumptions, "ASSUME_ENV_SECRETS", "API_KEY" in src)
+
+
+def _hook(body, sig="async (request, reply)", kind="onRequest"):
+    return f"app.addHook('{kind}', {sig} => {{ {body} }});\n" + GET
+
+
+def _get(opts):
+    return f"app.get('/a', {{ {opts} }}, h);\n"
+
+
+ONE = {"/a": P}, {"/a": U}, {"/a": K}
+YES, NO, DUNNO = ONE
+
+# -- encapsulation ---------------------------------------------------------------
+CONTEXT = {
+    "plain plugin covers neither parent nor sibling": (
+        "app.register(async (a) => { a.addHook('onRequest', auth); a.get('/in', h); });\n"
+        "app.register(async (b) => { b.get('/sib', h); });\napp.get('/up', h);\n",
+        {"/in": P, "/sib": U, "/up": U}),
+    "fp plugin first covers the sibling": (
+        "app.register(fp(async (a) => { a.addHook('onRequest', auth); }));\n"
+        "app.register(async (b) => { b.get('/sib', h); });\napp.get('/up', h);\n", {"/sib": P, "/up": P}),
+    "skip-override is the same context": (
+        "const p = async (a) => { a.addHook('onRequest', auth); };\np[Symbol.for('skip-override')] = true;\n"
+        "app.register(p);\n" + GET, YES),
+    "fp with encapsulate": (
+        "app.register(fp(async (a) => { a.addHook('onRequest', auth); }, { encapsulate: true }));\n" + GET, NO),
+    "fp with unreadable options": (
+        "app.register(fp(async (a) => { a.addHook('onRequest', auth); }, opts));\n" + GET, DUNNO),
+    "hook after the route of its context": (GET + ADD, YES),
+    "parent hook before register": (ADD + "app.register(async (a) => { a.get('/a', h); });\n", YES),
+    "parent hook after register": ("app.register(async (a) => { a.get('/a', h); });\n" + ADD, DUNNO),
+    "grandparent hook after register": (
+        "app.register(async (a) => { a.register(async (b) => { b.get('/a', h); }); });\n" + ADD, DUNNO),
+    "conditional hook": ("if (x) { app.addHook('onRequest', auth); }\n" + GET, DUNNO),
+    "hook after an early return": (
+        "app.register(async (a) => { if (x) return; a.addHook('onRequest', auth); });\n"
+        "function f() { if (x) return; app.addHook('onRequest', auth); }\nf();\n" + GET, DUNNO),
+    "conditional registration of an fp plugin": (
+        "if (x) app.register(fp(async (a) => { a.addHook('onRequest', auth); }));\n" + GET, DUNNO),
+    "conditional registration keeps inherited hooks": (
+        ADD + "if (x) app.register(async (a) => { a.get('/a', h); });\n", YES),
+    "conditionally registered plugin covers only itself": (
+        "if (x) app.register(async (a) => { a.addHook('onRequest', auth); a.get('/in', h); });\n" + GET,
+        {"/in": P, "/a": U}),
+    "hook in a loop": ("for (const x of xs) { app.addHook('onRequest', auth); }\n" + GET, DUNNO),
+    "onSend never protects": ("app.addHook('onSend', auth);\n" + GET, NO),
+    "helper adds to the same context": (
+        "function secure(f) { f.addHook('onRequest', auth); }\nsecure(app);\n" + GET, YES),
+    "unknown helper": ("require('some-lib').setup(app);\n" + GET, DUNNO),
+    "unknown plugin": ("app.register(require('some-auth'));\n" + GET, DUNNO),
+    "unknown plugin in a child": (
+        "app.register(async (a) => { a.register(require('some-auth')); a.get('/in', h); });\n" + GET,
+        {"/in": K, "/a": U}),
+    "unknown plugin and a real hook": ("app.register(require('some-auth'));\n" + ADD + GET, YES),
+    "plain plugins that add no hooks": (
+        "app.register(require('@fastify/cors'), { origin: true });\napp.register(require('@fastify/helmet'));\n"
+        + GET, NO),
+    "onRoute that touches hooks": (
+        "app.addHook('onRoute', (o) => { o.preHandler = []; });\n" + _get("preHandler: auth"), DUNNO),
+    "dynamic hook name": ("app.addHook(name, auth);\n" + GET, DUNNO),
+}
+
+# -- route options ---------------------------------------------------------------
+DOC = ("app.decorate('authenticate', async function (request, reply) {\n"
+       "  try { await request.jwtVerify() } catch (err) { reply.send(err) }\n});\n")
+OPTIONS = {
+    "documented decorator": (DOC + _get("onRequest: [app.authenticate]"), YES),
+    "decorator in an fp plugin, used in another": (
+        "app.register(fp(async (a) => { a.decorate('authenticate', auth); }));\n"
+        "app.register(async (b) => { b.get('/a', { preHandler: b.authenticate }, h); });\n", YES),
+    "decorator of a sibling": (
+        "app.register(async (a) => { a.decorate('authenticate', auth); });\n" + _get("onRequest: app.authenticate"),
+        DUNNO),
+    "decorator defined twice": (
+        "app.decorate('authenticate', auth);\napp.register(async (a) => { a.decorate('authenticate', anonymous);\n"
+        "  a.get('/a', { onRequest: a.authenticate }, h); });\n", DUNNO),
+    "decorator replaced": (
+        "app.decorate('authenticate', auth);\napp.authenticate = anonymous;\n" + _get("onRequest: app.authenticate"),
+        DUNNO),
+    "decorator defined conditionally": (
+        "if (x) app.decorate('authenticate', auth);\n" + _get("onRequest: app.authenticate"), DUNNO),
+    "route preValidation": (_get("preValidation: auth"), YES),
+    "route preParsing": (_get("preParsing: [auth]"), YES),
+    "route onSend": (_get("onSend: auth"), NO),
+    "route options held in a variable": ("const o = { preHandler: [auth] };\napp.get('/a', o, h);\n", YES),
+    "route object": ("app.route({ method: 'GET', url: '/a', preHandler: auth, handler: h });\n", YES),
+    "spread after the hook": ("app.get('/a', { preHandler: auth, ...extra }, h);\n", DUNNO),
+    "hook after the spread": ("app.get('/a', { ...extra, preHandler: auth }, h);\n", YES),
+    "spread in options": ("app.get('/a', { ...extra }, h);\n", DUNNO),
+    "options unreadable": ("app.get('/a', opts, h);\n", DUNNO),
+    "options unreadable with a context hook": (ADD + "app.get('/a', opts, h);\n", YES),
+}
+
+# -- what denies -----------------------------------------------------------------
+HOOKS = {
+    "await jwtVerify": (_hook("await request.jwtVerify()"), YES),
+    "return jwtVerify": (_hook("return request.jwtVerify()"), YES),
+    "arrow jwtVerify": ("app.addHook('onRequest', async (request) => request.jwtVerify());\n" + GET, YES),
+    "jwtVerify not awaited": (_hook("request.jwtVerify()"), DUNNO),
+    "jwtVerify swallowed": (_hook("try { await request.jwtVerify() } catch (e) {}"), DUNNO),
+    "jwtVerify logged": (_hook("try { await request.jwtVerify() } catch (e) { request.log.info(e) }"), DUNNO),
+    "jwtVerify .catch": (_hook("await request.jwtVerify().catch(() => {})"), DUNNO),
+    "catch throws": (_hook("try { await request.jwtVerify() } catch (e) { throw e }"), YES),
+    "catch returns send": (_hook("try { await request.jwtVerify() } catch (e) { return reply.send(e) }"), YES),
+    "catch awaits send": (
+        _hook("try { await request.jwtVerify() } catch (e) { await reply.code(401).send() }"), YES),
+    "conditional verify": (_hook("if (request.query.x) return; await request.jwtVerify()"), DUNNO),
+    "verify only some urls": (_hook("if (request.url.startsWith('/a')) await request.jwtVerify()"), DUNNO),
+    "public flag": (_hook("if (request.routeOptions.config.open) return; await request.jwtVerify()"), DUNNO),
+    "jwtDecode verifies nothing": (_hook("await request.jwtDecode()"), NO),
+    "callback jwtVerify": (
+        _hook("request.jwtVerify((err) => done(err))", "(request, reply, done)"), YES),
+    "callback jwtVerify swallowing": (
+        _hook("request.jwtVerify((err) => done())", "(request, reply, done)"), DUNNO),
+    "callback jwtVerify checked": (
+        _hook("request.jwtVerify((err) => { if (err) { reply.send(err); return } done() })",
+              "(request, reply, done)"), YES),
+    "code without send": (_hook("if (!request.session.userId) reply.code(401)"), DUNNO),
+    "return send": (_hook("if (!request.session.userId) return reply.code(401).send()"), YES),
+    "bare send at the end": (_hook("if (!request.session.userId) reply.code(401).send()"), YES),
+    "bare send then return reply": (
+        _hook("if (!request.session.userId) { reply.status(401).send(); return reply }"), YES),
+    "bare send then more": (
+        _hook("if (!request.session.userId) { reply.code(401).send() } await log(request)"), DUNNO),
+    "bare send with onSend": (
+        "app.addHook('onSend', async () => {});\n" + _hook("if (!request.session.userId) reply.code(401).send()"),
+        DUNNO),
+    "bare send with compress": (
+        "app.register(require('@fastify/compress'));\n"
+        + _hook("if (!request.session.userId) reply.code(401).send()"), DUNNO),
+    "documented catch send with session": (
+        "app.register(require('@fastify/session'), { secret: s });\n"
+        + _hook("try { await request.jwtVerify() } catch (e) { reply.send(e) }"), DUNNO),
+    "return send with compress": (
+        "app.register(require('@fastify/compress'));\n"
+        + _hook("if (!request.session.userId) return reply.code(401).send()"), YES),
+    "async with done": (_hook("await request.jwtVerify(); done()", "async (request, reply, done)"), DUNNO),
+    "promise and done": (
+        _hook("return request.jwtVerify().then(() => done())", "(request, reply, done)"), DUNNO),
+    "callback done error": (
+        _hook("if (!request.session.userId) return done(new Error('no')); done()", "(request, reply, done)"), YES),
+    "callback done error without proof": (
+        _hook("if (!request.headers.x) return done(new Error('no')); done()", "(request, reply, done)"), DUNNO),
+    "sensible reply": (
+        "app.register(require('@fastify/sensible'));\n"
+        + _hook("if (!request.session.userId) return reply.unauthorized()"), YES),
+    "callback send and no done": (
+        _hook("if (!request.session.userId) { reply.code(401).send(); return } done()",
+              "(request, reply, done)"), YES),
+    "callback done after send": (
+        _hook("if (!request.session.userId) { reply.code(401).send() } done()", "(request, reply, done)"), DUNNO),
+    "callback done always": (_hook("done()", "(request, reply, done)"), NO),
+    "preParsing callback": (
+        _hook("if (!request.session.userId) return done(new Error('no')); done(null, payload)",
+              "(request, reply, payload, done)", "preParsing"), YES),
+    "preParsing async": (_hook("await request.jwtVerify()", "async (request, reply, payload)", "preParsing"), YES),
+    "env api key": (
+        _hook("if (request.headers['x-api-key'] !== process.env.API_KEY) throw new Error('no')"), YES),
+    "presence only": (_hook("if (!request.headers['x-api-key']) throw new Error('Unauthorized')"), DUNNO),
+    "logging hook": (_hook("request.log.info('x')"), NO),
+    "unknown checker": (_hook("await request.server.verifier.check(request)"), DUNNO),
+    "first-party helper": (
+        "async function check(req) { await req.jwtVerify() }\n" + _hook("await check(request)"), YES),
+    "first-party helper not awaited": (
+        "async function check(req) { await req.jwtVerify() }\n" + _hook("check(request)"), NO),
+    "hook factory": (
+        "const need = () => async (req) => { await req.jwtVerify() };\n" + _get("preHandler: need()"), YES),
+}
+
+# -- @fastify/auth, bearer-auth, basic-auth, jwt ---------------------------------
+FA = "app.register(require('@fastify/auth'));\n"
+FAUTH = "const deny = async (request) => { await request.jwtVerify() };\n"
+PLUGINS = {
+    "auth or with anonymous": (FA + _get("preHandler: app.auth([auth, anonymous])"), DUNNO),
+    "auth or all protective": (FA + _get("preHandler: app.auth([auth, auth])"), YES),
+    "auth and": (FA + _get("preHandler: app.auth([anonymous, auth], { relation: 'and' })"), YES),
+    "auth unreadable relation": (FA + _get("preHandler: app.auth([auth], { relation: r })"), DUNNO),
+    "auth unreadable list": (FA + _get("preHandler: app.auth(list)"), DUNNO),
+    "auth default relation and": (
+        "app.register(require('@fastify/auth'), { defaultRelation: 'and' });\n"
+        + _get("preHandler: app.auth([anonymous, auth])"), YES),
+    "auth nested opposite": (FA + _get("preHandler: app.auth([[anonymous, auth], auth])"), YES),
+    "auth nested too deep": (FA + _get("preHandler: app.auth([[[auth]]])"), DUNNO),
+    "auth run all": (FA + _get("preHandler: app.auth([auth, anonymous], { run: 'all' })"), DUNNO),
+    "auth function that resolves false": (
+        FA + _get("preHandler: app.auth([async (req) => { if (!req.session.userId) return false }])"), NO),
+    "auth function that only sends": (
+        FA + _get("preHandler: app.auth([async (req, reply) => "
+                  "{ if (!req.session.userId) return reply.code(401).send() }])"), DUNNO),
+    "auth callback function": (
+        FA + _get("preHandler: app.auth([(req, reply, done) => "
+                  "{ if (!req.session.userId) return done(new Error('x')); done() }])"), YES),
+    "bearer global": ("app.register(require('@fastify/bearer-auth'), { keys: new Set(['sk_9f8a7b6c']) });\n" + GET, YES),
+    "bearer before the registration in source": (
+        GET + "app.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'] });\n", YES),
+    "bearer scoped": (
+        "app.register(async (a) => { a.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'] });\n"
+        "  a.get('/in', h); });\n" + GET, {"/in": P, "/a": U}),
+    "bearer addHook false": (
+        "app.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'], addHook: false });\n" + GET, NO),
+    "bearer verify by hand": (
+        "app.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'], addHook: false });\n"
+        + _get("preHandler: app.verifyBearerAuth"), YES),
+    "bearer preParsing": (
+        "app.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'], addHook: 'preParsing' });\n" + GET,
+        YES),
+    "bearer custom auth": (
+        "app.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'], auth: () => true });\n" + GET, DUNNO),
+    "bearer empty key": ("app.register(require('@fastify/bearer-auth'), { keys: [''] });\n" + GET, DUNNO),
+    "bearer env key": ("app.register(require('@fastify/bearer-auth'), { keys: [process.env.K] });\n" + GET, DUNNO),
+    "bearer unreadable options": ("app.register(require('@fastify/bearer-auth'), opts);\n" + GET, DUNNO),
+    "basic auth proven": (
+        "app.register(require('@fastify/basic-auth'), { validate: async (u, p) => "
+        "{ if (u !== 'admin' || p !== process.env.API_KEY) return new Error('no') } });\n"
+        + "app.after(() => { app.addHook('onRequest', app.basicAuth); });\n" + GET, YES),
+    "basic auth accepts all": (
+        "app.register(require('@fastify/basic-auth'), { validate: async (u, p) => {} });\n"
+        + _get("onRequest: app.basicAuth"), DUNNO),
+    "basic auth not added": (
+        "app.register(require('@fastify/basic-auth'), { validate: async (u, p) => {} });\n" + GET, NO),
+}
+JWT = {
+    "namespace": (
+        "app.register(require('@fastify/jwt'), { secret: 'k', namespace: 'admin' });\n"
+        + _hook("await request.adminJwtVerify()"), YES),
+}
+# a fallback credential written into the request
+FILLS = ["request.headers.authorization = 'Bearer abc'", "request.raw.headers.authorization = 'Bearer abc'",
+         "request.headers['authorization'] ||= 'Bearer abc'"]
+
+CASES = {**CONTEXT, **OPTIONS, **HOOKS, **PLUGINS, **JWT}
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_case(tmp_path, js_mode, monkeypatch, name):
+    src, expected = CASES[name]
+    _switches(monkeypatch, src)
+    assert _states(tmp_path, src) == expected
+
+
+@pytest.mark.parametrize("fill", FILLS)
+@pytest.mark.parametrize("check", [
+    ADD, "app.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'] });\n",
+    "app.addHook('onRequest', async (request) => { if (request.headers.authorization !== process.env.API_KEY) "
+    "throw new Error('no') });\n"])
+def test_fallback_credential(tmp_path, js_mode, monkeypatch, fill, check):
+    _switches(monkeypatch, check)
+    src = f"app.addHook('onRequest', async (request, reply) => {{ {fill} }});\n" + check + GET
+    assert _states(tmp_path, src) == {"/a": K}
+
+
+def test_outgoing_header_has_no_effect(tmp_path, js_mode):
+    src = ("app.addHook('onRequest', async (request) => { const o = { headers: {} };\n"
+           "  o.headers.authorization = 'Bearer abc'; await fetch(url, o) });\n" + ADD + GET)
+    assert _states(tmp_path, src) == {"/a": P}
+
+
+@pytest.mark.parametrize("jwt,state", [
+    ("", K), ("app.register(require('@fastify/jwt'), { secret: (r, t) => k });\n", K),
+    ("app.register(require('@fastify/jwt'), opts);\n", K),
+    ("app.register(require('@fastify/jwt'), { secret: 'k', verify: { ignoreExpiration: true } });\n", K),
+    ("app.register(require('@fastify/jwt'), { secret: 'k', verify: { algorithms: ['RS256'] } });\n", P),
+    ("app.register(async (s) => { s.register(require('@fastify/jwt'), { secret: 'k' }); });\n", K),
+])
+def test_jwt_secret(tmp_path, js_mode, jwt, state):
+    src = "const Fastify = require('fastify');\nconst app = Fastify();\n" + jwt + (
+        "app.addHook('onRequest', async (req) => { await req.jwtVerify() });\napp.get('/a', async () => 1);\n")
+    for p in (tmp_path / "app.js",):
+        p.write_text(src, encoding="utf-8")
+    project.reset_cache()
+    model = project.get_model(tmp_path)
+    routes, ctx = discover(model)
+    assert [resolve(model, r, ctx).state for r in routes] == [state]
+
+
+def test_autoload_hooks(tmp_path, js_mode):
+    hook = "module.exports = async (f) => { f.addHook('onRequest', async (r) => { await r.jwtVerify() }) };\n"
+    route = "module.exports = async (f) => {{ f.get('{}', async () => 1) }};\n"
+    files = {"r/a/_autohooks.js": hook, "r/a/x.js": route.format("/x"), "r/a/deep/y.js": route.format("/y"),
+             "r/b/z.js": route.format("/z")}
+    reg = ("const path = require('path');\napp.register(require('@fastify/autoload'), "
+           "{{ dir: path.join(__dirname, 'r'){} }});\n")
+    assert _states(tmp_path / "1", reg.format(", autoHooks: true"), files) == {"/a/x": P, "/a/deep/y": U, "/b/z": U}
+    assert _states(tmp_path / "2", reg.format(", autoHooks: true, cascadeHooks: true"), files) == {
+        "/a/x": P, "/a/deep/y": P, "/b/z": U}
+    assert _states(tmp_path / "3", reg.format(""), files) == {"/a/x": U, "/a/deep/y": U, "/b/z": U}
+
+
+def test_factory_shared_instance_and_cross_file(tmp_path, js_mode, monkeypatch):
+    monkeypatch.setattr(assumptions, "TRUST_SERVER_STATE", True)
+    build = ("const Fastify = require('fastify');\nfunction build() {\n  const f = Fastify();\n"
+             "  f.get('/in', async () => 1);\n  return f;\n}\nmodule.exports = build;\n")
+    add = "const build = require('./build');\nconst a = build();\n"
+    hook = "a.addHook('onRequest', async (r) => { if (!r.session.userId) throw new Error('no') });\n"
+    assert _states(tmp_path / "1", "", {"m.js": add + hook, "build.js": build}) == {"/in": K}
+    made = "const Fastify = require('fastify');\nmodule.exports = Fastify();\n"
+    other = "const a = require('./made');\n" + hook + "a.get('/x', async () => 1);\n"
+    assert _states(tmp_path / "2", "", {"m.js": other, "made.js": made}) == {"/x": K}
+
+
+def test_dead_function_adds_no_proof(tmp_path, js_mode):
+    assert _states(tmp_path, "function never_called() { app.addHook('onRequest', auth); }\n" + GET) == {"/a": K}
+
+
+def test_unreached_plugin_counts_only_its_own_route_hooks(tmp_path, js_mode, monkeypatch):
+    monkeypatch.setattr(assumptions, "TRUST_SERVER_STATE", True)
+    plugin = ("module.exports = async function (fastify) {\n"
+              "  fastify.addHook('onRequest', async (r) => { if (!r.session.userId) throw new Error('no') });\n"
+              "  fastify.get('/ctx', async () => 1);\n"
+              "  fastify.get('/own', { preHandler: async (r) => { if (!r.session.userId) throw new Error('no') } },"
+              " async () => 1);\n};\n")
+    got = _states(tmp_path, "", {"package.json": '{"dependencies": {"fastify": "^5"}}', "routes/p.js": plugin})
+    assert got == {"/ctx": K, "/own": P}
+
+
+def test_never_denies(tmp_path, js_mode):
+    (tmp_path / "app.js").write_text(
+        PRE + "const requireLogin = async (request) => { request.log.info('x') };\n"
+        "app.addHook('onRequest', requireLogin);\n" + GET, encoding="utf-8")
+    model = project.get_model(tmp_path)
+    _, ctx = discover(model)
+    assert [n[2] for n in never(model, ctx)] == ["requireLogin"]
+
+
+# -- shapes that look protected and are not -----------------------------------------------------
+_G = "if (!request.session.userId) "
+_DENY = f"async (request, reply) => {{ {_G}throw new Error('x') }}"
+_BEARER = "require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'] }"
+_V = "await request.jwtVerify()"
+NOT_PROTECTED = {
+    "reply.unauthorized replaced": "app.decorateReply('unauthorized', anonymous);\n"
+                                   + _hook("if (!request.session.userId) return reply.unauthorized()"),
+    "hook on a sibling": f"app.register(async (a) => {{ a.addHook('onRequest', auth) }});\n" + GET,
+    "hook in a child, route in the parent": "app.register(async function (app) { app.addHook('onRequest', auth) });\n" + GET,
+    "hook on another instance": "const other = Fastify();\nother.addHook('onRequest', auth);\n" + GET,
+    "param shadows the app": "function f(app) { app.addHook('onRequest', auth) }\nf(somethingElse);\n" + GET,
+    "local shadows the app": "function f() { const app = make(); app.addHook('onRequest', auth) }\nf();\n" + GET,
+    "helper never called": "function f() { app.addHook('onRequest', auth) }\n" + GET,
+    "helper exported only": "exports.f = (app) => { app.addHook('onRequest', auth) };\n" + GET,
+    "helper called conditionally": "function f() { app.addHook('onRequest', auth) }\nif (x) f();\n" + GET,
+    "helper behind &&": "function f(a) { a.addHook('onRequest', auth) }\nx && f(app);\n" + GET,
+    "helper in ternary": "function f(a) { a.addHook('onRequest', auth) }\nx ? f(app) : null;\n" + GET,
+    "hook in forEach": "[].forEach(() => app.addHook('onRequest', auth));\n" + GET,
+    "hook in a timer": "setTimeout(() => app.addHook('onRequest', auth), 1);\n" + GET,
+    "hook in a then": "load().then(() => app.addHook('onRequest', auth));\n" + GET,
+    "hook in ready": "app.ready(() => app.addHook('onRequest', auth));\n" + GET,
+    "hook in try": "try { risky(); app.addHook('onRequest', auth) } catch (e) {}\n" + GET,
+    "hook in switch": "switch (x) { case 1: app.addHook('onRequest', auth) }\n" + GET,
+    "hook behind ||": "x || app.addHook('onRequest', auth);\n" + GET,
+    "if creates then adds to outer": "if (x) { const b = Fastify(); app.addHook('onRequest', auth) }\n" + GET,
+    "hook inside a route handler": "app.get('/setup', async () => { app.addHook('onRequest', auth) });\n" + GET,
+    "hook in a conditional plugin of fp": "app.register(fp(async (a) => { if (x) a.addHook('onRequest', auth) }));\n" + GET,
+    "fp registered through a condition": "const p = x ? fp(async (a) => { a.addHook('onRequest', auth) }) : other;\n"
+                                         "app.register(p);\n" + GET,
+    "unmounted plugin": "const p = fp(async (a) => { a.addHook('onRequest', auth) });\n" + GET,
+    "onResponse": "app.addHook('onResponse', auth);\n" + GET,
+    "preSerialization": "app.addHook('preSerialization', auth);\n" + GET,
+    "onError": "app.addHook('onError', auth);\n" + GET,
+    "setNotFoundHandler hook": "app.setNotFoundHandler({ preHandler: auth }, h);\n" + GET,
+    "error handler is not auth": "app.setErrorHandler(auth);\n" + GET,
+    "decorate only": "app.decorate('authenticate', auth);\n" + GET,
+    "decorator name on request": "app.decorateRequest('authenticate', auth);\n" + _get("onRequest: app.authenticate"),
+    "undefined decorator": _get("onRequest: app.authenticate"),
+    "computed decorate name": "app.decorate('authenticate', auth);\napp.decorate(name, anonymous);\n"
+                              + _get("onRequest: app.authenticate"),
+    "decorator by index write": "app.decorate('authenticate', auth);\napp['authenticate'] = anonymous;\n"
+                                + _get("onRequest: app.authenticate"),
+    "decorator that never denies": "app.decorate('authenticate', anonymous);\n" + _get("onRequest: app.authenticate"),
+    "code then nothing": _hook(_G + "reply.code(401)"),
+    "status then return": _hook(_G + "{ reply.status(401); return }"),
+    "returns reply code": _hook(_G + "return reply.code(401)"),
+    "bare send in the middle": _hook(_G + "{ reply.code(401).send(); request.log.info('x') }"),
+    "bare send in try with more after": _hook("try { " + _V + " } catch (e) { reply.send(e) } await more()"),
+    "bare send with unknown plugin": "app.register(require('p'));\n" + _hook(_G + "reply.code(401).send()"),
+    "send only on one branch": _hook(_G + "{ if (x) return reply.code(401).send() }"),
+    "deny only for some methods": _hook("if (request.method === 'POST') { " + _V + " }"),
+    "skips options": _hook("if (request.method === 'OPTIONS') return; " + _V),
+    "skips a path list": _hook("if (['/a'].includes(request.url)) return; " + _V),
+    "skips by routerPath": _hook("if (request.routeOptions.url === '/a') return; " + _V),
+    "skips on a header": _hook("if (request.headers['x-internal']) return; " + _V),
+    "verify behind &&": _hook("request.headers.authorization && " + _V),
+    "verify in a loop": _hook("for (const x of request.body) { " + _V + " }"),
+    "verify then swallowed by finally": _hook("try { " + _V + " } finally { return }"),
+    "verify with allSettled": _hook("await Promise.allSettled([request.jwtVerify()])"),
+    "verify with race": _hook("await Promise.race([request.jwtVerify(), sleep()])"),
+    "verify returned in array": _hook("return [request.jwtVerify()]"),
+    "verify in a nested function": _hook("const v = async () => { " + _V + " }; v()"),
+    "verify in a timer": _hook("setTimeout(() => request.jwtVerify(), 0)"),
+    "verify on the reply": _hook("await reply.jwtVerify()"),
+    "verify on another object": _hook("await other.jwtVerify()"),
+    "verify ignoring expiry": _hook("await request.jwtVerify({ ignoreExpiration: true })"),
+    "verify unreadable options": _hook("await request.jwtVerify(opts)"),
+    "verify replaced": "app.addHook('onRequest', async (request) => { request.jwtVerify = async () => {} });\n"
+                       + ADD + GET,
+    "verify replaced by decorateRequest": "app.decorateRequest('jwtVerify', anonymous);\n" + ADD + GET,
+    "callback verify ignoring error": _hook("request.jwtVerify((e, d) => { done() })", "(request, reply, done)"),
+    "callback verify and done beside it": _hook("request.jwtVerify((e) => done(e)); done()", "(request, reply, done)"),
+    "done handed on": _hook("later(done)", "(request, reply, done)"),
+    "done in finally": _hook("try { check(request) } finally { done() }", "(request, reply, done)"),
+    "catch calls done empty": _hook("try { jwt.verify(1) } catch (e) { done() }", "(request, reply, done)"),
+    "async done": _hook(_G + "return done(new Error('x')); done()", "async (request, reply, done)"),
+    "no done, not async": _hook(_G + "reply.code(401).send()", "(request, reply)"),
+    "four params": _hook(_V, "async (request, reply, a, b)"),
+    "generator": "app.addHook('onRequest', function* (request) { yield request.jwtVerify() });\n" + GET,
+    "hook factory flag off": "const need = (on) => async (req) => { if (on) await req.jwtVerify() };\n"
+                             + _get("preHandler: need(false)"),
+    "one of two hooks": "app.addHook('onRequest', x ? auth : anonymous);\n" + GET,
+    "hook from a parameter": "function f(a, hook) { a.addHook('onRequest', hook) }\nf(app, auth);\nf(app, anonymous);\n" + GET,
+    "hook list reassigned": "let hooks = [auth];\nhooks = [];\napp.get('/a', { preHandler: hooks }, h);\n",
+    "hook list emptied": "const hooks = [auth];\nhooks.pop();\napp.get('/a', { preHandler: hooks }, h);\n",
+    "options changed later": "const o = { preHandler: auth };\no.preHandler = anonymous;\napp.get('/a', o, h);\n",
+    "options overwritten by spread": "app.get('/a', { preHandler: auth, ...{ preHandler: anonymous } }, h);\n",
+    "computed key may replace": "app.get('/a', { preHandler: auth, [k]: v }, h);\n",
+    "preHandler given twice": "app.get('/a', { preHandler: auth, preHandler: anonymous }, h);\n",
+    "hooks on the handler object": "app.get('/a', Object.assign(h, { preHandler: auth }));\n",
+    "auth without the plugin": _get("preHandler: app.auth([auth])"),
+    "auth or with empty list": "app.register(require('@fastify/auth'));\n" + _get("preHandler: app.auth([])"),
+    "auth and of nothing": "app.register(require('@fastify/auth'));\n"
+                           + _get("preHandler: app.auth([anonymous], { relation: 'and' })"),
+    "auth nested or inside": "app.register(require('@fastify/auth'));\n"
+                             + _get("preHandler: app.auth([[auth, anonymous]], { relation: 'or' })").replace(
+                                 "[[auth, anonymous]]", "[[auth], anonymous]"),
+    "bearer in a sibling": f"app.register(async (a) => {{ a.register({_BEARER}) }});\n" + GET,
+    "bearer conditional": f"if (x) app.register({_BEARER});\n" + GET,
+    "bearer after the plugin of the route": f"app.register(async (a) => {{ a.get('/a', h) }});\napp.register({_BEARER});\n",
+    "bearer addHook unreadable": "app.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'], addHook: y });\n" + GET,
+    "bearer spread options": "app.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'], ...rest });\n" + GET,
+    "verifyBearerAuth without plugin": _get("preHandler: app.verifyBearerAuth"),
+    "basicAuth without plugin": _get("preHandler: app.basicAuth"),
+    "cors is not auth": "app.register(require('@fastify/cors'));\n" + GET,
+    "rate limit hook": _get("onRequest: app.rateLimit()"),
+    "session alone": "app.register(require('@fastify/session'), { secret: 'x' });\n" + GET,
+    "express style middleware through use": "app.register(require('@fastify/express'));\napp.use(passport.authenticate('jwt'));\n" + GET,
+    "plugin from a variable": "app.register(plugins[x]);\n" + GET,
+    "plugin that takes apart": "app.register(async ({ addHook }) => { addHook('onRequest', auth) });\n" + GET,
+}
+
+
+@pytest.mark.parametrize("name", list(NOT_PROTECTED))
+def test_not_protected(tmp_path, js_mode, monkeypatch, name):
+    _switches(monkeypatch, NOT_PROTECTED[name])
+    states = _states(tmp_path, NOT_PROTECTED[name])
+    assert states.get("/a") in (U, K), states
+
+
+# -- common layouts over several files ------------------------------------------------------------
+_DECO = ("export default fp(async function (fastify) {\n"
+         "  fastify.register(jwt, { secret: 'k3y' });\n"
+         "  fastify.decorate('authenticate', async function (request, reply) {\n"
+         "    try { await request.jwtVerify() } catch (err) { reply.send(err) }\n  });\n});\n")
+_HEAD = "import fp from 'fastify-plugin';\nimport jwt from '@fastify/jwt';\n"
+_ROUTES = ("export default async function (fastify) {\n"
+           "  fastify.get('/me', { onRequest: [fastify.authenticate] }, async () => 1);\n"
+           "  fastify.get('/open', async () => 1);\n}\n")
+
+
+@pytest.mark.parametrize("app", [
+    "import Fastify from 'fastify';\nimport auth from './auth';\nimport routes from './routes';\n"
+    "const app = Fastify();\napp.register(auth);\napp.register(routes);\n",
+    "import Fastify from 'fastify';\nimport auth from './auth';\nimport routes from './routes';\n"
+    "export async function build() {\n  const app = Fastify();\n  await app.register(auth);\n"
+    "  await app.register(routes);\n  return app;\n}\n",
+    "import Fastify from 'fastify';\nimport auth from './auth';\nimport routes from './routes';\n"
+    "class Server {\n  app = Fastify();\n  start() { this.app.register(auth); this.app.register(routes); }\n}\n"
+    "new Server().start();\n",
+])
+def test_documented_decorator_layout(tmp_path, js_mode, app):
+    got = _states(tmp_path, "", {"app.ts": app, "app.js": "", "auth.ts": _HEAD + _DECO, "routes.ts": _ROUTES})
+    assert got == {"/me": P, "/open": U}
+
+
+@pytest.mark.parametrize("dirs", [("path.join(__dirname, 'plugins')", "path.join(__dirname, 'routes')"),
+                                  ("join(import.meta.dirname, 'plugins')", "join(import.meta.dirname, 'routes')")])
+def test_documented_autoload_layout(tmp_path, js_mode, dirs):
+    app = ("import Fastify from 'fastify';\nimport autoload from '@fastify/autoload';\nimport path from 'node:path';\n"
+           "import { join } from 'node:path';\nconst app = Fastify();\n"
+           f"app.register(autoload, {{ dir: {dirs[0]} }});\napp.register(autoload, {{ dir: {dirs[1]} }});\n")
+    got = _states(tmp_path, "", {"app.ts": app, "app.js": "", "plugins/auth.ts": _HEAD + _DECO,
+                                 "routes/users.ts": _ROUTES})
+    assert got == {"/me": P, "/open": U}
+
+
+def test_hook_and_instance_from_other_files(tmp_path, js_mode):
+    got = _states(tmp_path, "", {
+        "app.js": "const app = require('./server');\nrequire('./routes');\n",
+        "server.js": "const Fastify = require('fastify');\nconst app = Fastify();\n"
+                     "app.register(require('@fastify/jwt'), { secret: 'k3y' });\n"
+                     "app.addHook('onRequest', require('./auth'));\nmodule.exports = app;\n",
+        "auth.js": "module.exports = async (request) => { await request.jwtVerify() };\n",
+        "routes.js": "const app = require('./server');\napp.get('/x', async () => 1);\n"})
+    assert got == {"/x": P}
+
+
+def test_one_of_two_instances_proves_nothing(tmp_path, js_mode):
+    got = _states(tmp_path, "const b = Fastify();\nconst either = x ? app : b;\n"
+                            "either.addHook('onRequest', auth);\neither.get('/e', h);\n" + GET)
+    assert got == {"/a": K, "/e": K} or got == {"/a": U, "/e": K}
+
+
+@pytest.mark.parametrize("keys,state", [
+    ("const keys = new Set(['sk_9f8a7b6c']);\n", P),
+    ("const list = ['sk_9f8a7b6c'];\nconst keys = new Set(list);\n", P),
+    ("const keys = new Set(['sk_9f8a7b6c']);\nkeys.add('');\n", K),
+    ("const keys = ['sk_9f8a7b6c'];\nkeys.push(undefined);\n", K),
+    ("const list = ['sk_9f8a7b6c'];\nlist.push('');\nconst keys = new Set(list);\n", K),
+])
+def test_bearer_keys_in_a_variable(tmp_path, js_mode, keys, state):
+    src = keys + "app.register(require('@fastify/bearer-auth'), { keys });\n" + GET
+    assert _states(tmp_path, src) == {"/a": state}
+
+
+@pytest.mark.parametrize("body,state", [
+    ("class S {\n  app = Fastify();\n  start() { this.app.addHook('onRequest', auth); this.app.get('/c', h) }\n}\n"
+     "new S().start();\n", P),
+    ("class S {\n  constructor() { this.app = Fastify(); this.hooks(); this.app.get('/c', h) }\n"
+     "  hooks() { this.app.addHook('onRequest', auth) }\n}\nnew S();\n", K),
+    ("class S {\n  app = Fastify();\n  secure() { this.app.addHook('onRequest', auth) }\n"
+     "  start() { this.app.get('/c', h) }\n}\nnew S().start();\n", K),
+    ("class S {\n  app = Fastify();\n  start(on) { if (on) this.app.addHook('onRequest', auth); this.app.get('/c', h) }\n}\n"
+     "new S().start();\n", K),
+])
+def test_instance_held_by_a_class(tmp_path, js_mode, body, state):
+    jwt = "app.register(require('@fastify/jwt'), { secret: 'k3y' });\n"
+    src = "const Fastify = require('fastify');\nconst auth = async (request) => { await request.jwtVerify() };\n"
+    body = body.replace("this.app.get", jwt.replace("app.", "this.app.").strip() + " this.app.get")
+    (tmp_path / "app.js").write_text(src + body, encoding="utf-8")
+    project.reset_cache()
+    model = project.get_model(tmp_path)
+    routes, ctx = discover(model)
+    assert [resolve(model, r, ctx).state for r in routes] == [state]

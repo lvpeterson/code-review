@@ -438,9 +438,40 @@ def _fallback_credential(model) -> bool:
             found = {"ctx"} | {fn.params[0].name for fn in f.functions
                                if fn.params and fn.params[0].name and _is_middleware(fn, calls)}
             names[rel] = (found, set(found))
+        requests = _fastify_requests(model)
+        for rel, found in requests.items():
+            names[rel][0].update(found)
+            names[rel][1].update(found)
         _passed_contexts(model, names)
-        model.cache["jsauth_fallback"] = credential_writes.written(model, {r: n[0] for r, n in names.items()})
+        model.cache["jsauth_fallback"] = credential_writes.written(
+            model, {r: n[0] for r, n in names.items()}, raw=requests)
     return model.cache["jsauth_fallback"]
+
+
+def _fastify_requests(model) -> dict:
+    """{file: the names of the request parameter of what may be a Fastify hook}, in a project that
+    uses Fastify: a hook is `(request, reply)`, so `next` and `res` do not name one."""
+    if not any(i.spec in ("fastify", "fastify-plugin") or i.spec.startswith("@fastify/")
+               for f in model.ir.values() for i in f.imports):
+        return {}
+    out: dict = {}
+    hooks = ("onRequest", "preParsing", "preValidation", "preHandler")
+    for rel, f in model.ir.items():
+        for fn in f.functions:
+            if len(fn.params) > 1 and fn.params[1].name == "reply" and fn.params[0].name:
+                out.setdefault(rel, set()).add(fn.params[0].name)
+            for n in _nodes(fn.body):
+                given = []
+                if n.get("k") == "call" and (n.get("callee") or {}).get("prop") in ("addHook", "decorate"):
+                    given = (n.get("args") or [])[1:]
+                elif n.get("k") == "obj":
+                    given = [p.get("value") for p in n.get("props") or [] if p.get("key") in hooks]
+                for e in given:
+                    for item in (e.get("items") or []) if e.get("k") == "arr" else [e]:
+                        hit = resolve_function(model, rel, item, fn)
+                        if hit and hit[1].params and hit[1].params[0].name:
+                            out.setdefault(hit[0], set()).add(hit[1].params[0].name)
+    return out
 
 
 _FILLED = "the project fills in the request's `authorization` header, so a request without one may pass it"

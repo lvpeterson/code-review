@@ -339,6 +339,8 @@ class Prover:
             return False
         k = e.get("k")
         if k == "name":
+            if e.get("id") in self.f.env.credentials and e.get("id") in self.scope.derived:
+                return True
             d = self.f.locals.definition(e)
             sym = e.get("sym")
             return d is not None and sym not in seen and self.credential(d, seen + (sym,))

@@ -20,8 +20,8 @@ def _lower(p) -> str:
 
 
 class _File:
-    def __init__(self, model, rel, contexts: set):
-        self.model, self.rel, self.contexts = model, rel, contexts
+    def __init__(self, model, rel, contexts: set, raw: set = frozenset()):
+        self.model, self.rel, self.contexts, self.raw = model, rel, contexts, raw
         self._defs = None
 
     def path(self, e, fn) -> list | None:
@@ -170,6 +170,8 @@ class _File:
     def _fills(self, path: list, value, fn) -> bool:
         """Does writing `value` at `path` of the request give it a credential it was not sent with?"""
         p = _strip(path)
+        if self.raw and p[:1] == ["raw"]:  # `request.raw.headers` of Fastify
+            p = p[1:]
         if not p:
             return False
         if p[0] not in _HEADERS:
@@ -186,6 +188,8 @@ class _File:
         args = call.get("args") or []
         base = self.path(args[0], fn) if name in _ASSIGN and len(args) > 1 else None
         p = _strip(base or [])
+        if self.raw and p[:1] == ["raw"]:
+            p = p[1:]
         return len(p) == 1 and p[0] in _HEADERS and not all(self.client_headers(a, fn) for a in args[1:])
 
     def fills(self) -> bool:
@@ -209,10 +213,12 @@ def _strip(path: list) -> list:
     return path[i:]
 
 
-def written(model, contexts: dict) -> bool:
+def written(model, contexts: dict, raw: dict | None = None) -> bool:
     """Does the project fill in the `authorization` header of an incoming request? `contexts`:
-    {file: the names that are taken for a request or context there}."""
-    return any(_File(model, rel, contexts[rel]).fills() for rel in model.ir if not unrun(model, rel))
+    {file: the names that are taken for a request or context there}; `raw`: {file: ..} of the files
+    where the request also has a `raw` request."""
+    return any(_File(model, rel, contexts[rel], (raw or {}).get(rel, frozenset())).fills()
+               for rel in model.ir if not unrun(model, rel))
 
 
 def reads(model, files) -> bool:
