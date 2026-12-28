@@ -502,3 +502,78 @@ def test_quoted_namespace_export_and_anonymous_abstract_default(tmp_path, js_mod
     assert [e.name for e in ir["b.ts"].exports] == ["s"]
     (default,) = ir["c.ts"].exports
     assert default.name == "default" and default.value["k"] == "class"
+
+
+def _expr(tmp_path, src):
+    f = _lower(tmp_path, {"a.ts": src})["a.ts"]
+    s = _top(f)[-1]
+    return s.get("e") or s.get("init") or s.get("value")
+
+
+def _shape(e):
+    """The expression as one line: operators around calls and members."""
+    k = e["k"]
+    if k == "name":
+        return e["id"]
+    if k == "member":
+        return f"{_shape(e['obj'])}.{e['prop']}"
+    if k == "call":
+        return f"{_shape(e['callee'])}({','.join(_shape(a) for a in e['args'])})"
+    if k == "await":
+        return f"await[{_shape(e['e'])}]"
+    if k == "unary":
+        return f"{e['op']}[{_shape(e['e'])}]"
+    if k == "bin":
+        return f"[{_shape(e['l'])} {e['op']} {_shape(e['r'])}]"
+    if k == "tpl":
+        return f"{_shape(e['tag'])}`"
+    return str(e.get("v", k))
+
+
+@pytest.mark.parametrize("src,want", [
+    ("await a.f<T>(1);", "await[a.f(1)]"),
+    ("!a.f<T>(1);", "![a.f(1)]"),
+    ("await a.b.c<T>(1).d();", "await[a.b.c(1).d()]"),
+    ("!await a.f<T>(1);", "![await[a.f(1)]]"),
+    ("await !a.f<T>(1);", "await[![a.f(1)]]"),
+    ("typeof a.f<T>(1);", "typeof[a.f(1)]"),
+    ("void a.f<T>(1);", "void[a.f(1)]"),
+    ("delete a.f<T>(1).x;", "delete[a.f(1).x]"),
+    ("-a.f<T>(1);", "-[a.f(1)]"),
+    ("++a.f<T>(1).x;", "++[a.f(1).x]"),
+    ("x + a.f<T>(1);", "[x + a.f(1)]"),
+    ("x + y * !a.f<T>(1).g();", "[x + [y * ![a.f(1).g()]]]"),
+    ("await a.f<T>(1)['k']!.g;", "await[a.f(1).k.g]"),
+    ("await a.f<T>(1)`t`;", "await[a.f(1)`]"),
+    ("(await a.f)<T>(1);", "await[a.f](1)"),
+    ("await a.f(1);", "await[a.f(1)]"),
+    ("(!x).f<T>();", "![x].f()"),
+])
+def test_type_arguments_after_a_prefix_operator(tmp_path, src, want):
+    assert _shape(_expr(tmp_path, src + "\n")) == want
+
+
+def test_turned_call_keeps_sym_line_and_column_and_is_lowered_once(tmp_path):
+    src = "import {a} from 'pkg';\nawait\n  a<T>(1);\nx = y +\n  !a<T>(2).b();\n"
+    f = _lower(tmp_path, {"a.ts": src})["a.ts"]
+    calls = [c for c in ir.iter_calls(f.function(f.top)) if c["callee"]["k"] == "name"]
+    assert [(c["line"], c["col"], c["sym"]) for c in calls] == [(3, 3, "npm:pkg#a"), (5, 4, "npm:pkg#a")]
+    assert len(list(ir.iter_calls(f.function(f.top)))) == 3
+
+
+def test_awaited_require_with_type_arguments_binds_no_import_name(tmp_path):
+    f = _lower(tmp_path, {"a.ts": "const x = await require<T>('pkg');\n"})["a.ts"]
+    assert [(i.spec, i.names) for i in f.imports] == [("pkg", [])]
+    assert _top(f)[0]["init"]["k"] == "await"
+
+
+@pytest.mark.parametrize("src", [
+    "tag<T>`x`;", "await tag<T>`x`;", "!a.f<T>`x`;", "tag<T, U>`x`;", "x && a.f<T>`x`;",
+    "y = tag<T>`${g()}`;",
+])
+def test_tagged_template_with_type_arguments_is_unknown(tmp_path, src):
+    e = _expr(tmp_path, src + "\n")
+    found = list(ir.iter_exprs(e))
+    assert any(x["k"] == "unknown" for x in found)
+    assert not any(x["k"] == "bin" and x["op"] in ("<", ">") for x in found)
+    assert ("g()" in src) == any(x["k"] == "call" for x in found)

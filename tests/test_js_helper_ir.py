@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from checks.jsengine import helper, ir, project
+from checks.jsengine import frontend_ts, helper, ir, project
 
 pytestmark = pytest.mark.requires_node
 
@@ -168,3 +168,51 @@ def test_long_bodies_keep_trailing_calls(ts_helper, tmp_path):
     f = files["a.ts"]
     seen = {c["args"][0]["id"] for fn in f.functions for c in ir.iter_calls(fn) if c["callee"]["id"] == "exec"}
     assert seen == {"nsq", "stq", "wq"}
+
+
+_PARITY = [
+    "await a.f<T>(1)", "!a.f<T>(1)", "await a.b.c<T>(1).d()", "!await a.f<T>(1)", "await !a.f<T>(1)",
+    "await await a.f<T>(1)", "typeof a.f<T>(1)", "void a.f<T>(1)", "delete a.f<T>(1).x", "-a.f<T>(1)",
+    "+a.f<T>(1)", "~a.f<T>(1)", "++a.f<T>(1).x", "--a.f<T>(1).x", "yield a.f<T>(1)", "x && a.f<T>()",
+    "x ?? a.f<T>()", "x || !a.f<T>()", "x + a.f<T>()", "x - a.f<T>()", "x * a.f<T>()", "x / a.f<T>()",
+    "x % a.f<T>()", "x ** a.f<T>()", "x << a.f<T>()", "x >> a.f<T>()", "x >>> a.f<T>()", "x == a.f<T>()",
+    "x + y * a.f<T>(1)", "await x + a.f<T>(1)", "x + await a.f<T>(1)", "a ? b : !c.f<T>()",
+    "a = !b.f<T>()", "a += y + b.f<T>()", "new a.F<T>()", "await new a.F<T>()", "await new a.F<T>().g<U>()",
+    "await import<T>('x')", "await a?.f<T>()", "await a.f?.<T>()", "await a['f']<T>(1)",
+    "await a.f<T>(1)[0].g", "await a.f<T>(1)!.g()", "await a.f<T>(1)?.g()", "await a!.f<T>(1)",
+    "await a.f<T>(x)<U>(y)", "!a.f<T>(1).g<U>(2)", "await a.b<T>(1).c<U>(2).d(3)", "[...await a.f<T>(1)]",
+    "f(await a.f<T>(1), !b.g<U>(2))", "(await a.f)<T>(1)", "(!x).f<T>()", "(x + a).f<T>(1)",
+    "await a.f(1)", "await a.f<T>(1) as X", "await a.f<T>(1) && b", "!q<T>(1)",
+    "await q<T>(\n  1\n)", "await\n  a.f<T>(1)", "x +\n  a.f<T>(1)\n  .g()", "await q<T>(r => !r.f<U>())",
+]
+
+
+def _plain(x):
+    if isinstance(x, dict):
+        return {k: _plain(v) for k, v in x.items() if k != "type"}
+    return [_plain(v) for v in x] if isinstance(x, list) else x
+
+
+def test_type_arguments_lower_alike_on_both_frontends(ts_helper, tmp_path):
+    files = {f"c{i}.ts": f"import {{q}} from 'pkg';\nexport async function* h(a, b, c, x, y) {{\n{src};\n}}\n"
+             for i, src in enumerate(_PARITY)}
+    _, (got, failed, _nd) = _run(ts_helper, tmp_path, files)
+    assert not failed
+    other = frontend_ts.lower_files(project.discover(tmp_path), list(files))
+    differ = [src for i, src in enumerate(_PARITY)
+              if [_plain(fn.body) for fn in got[f"c{i}.ts"].functions]
+              != [_plain(fn.body) for fn in other[f"c{i}.ts"].functions]]
+    assert differ == []
+
+
+def test_enum_lowers_alike_on_both_frontends(ts_helper, tmp_path):
+    files = {"a.ts": "export enum E { A = 'x', 'B' = f(), ['C'] = 1, D, F = G, G = A, H = -2, I, J = g(A) }\n"
+                     "const enum K { L, M = 0x10, N }\n"
+                     "namespace P { export enum Q { R } }\n"
+                     "enum S { T }\nenum S { U }\n"
+                     "declare enum V { W }\n"}
+    _, (got, failed, _nd) = _run(ts_helper, tmp_path, files)
+    assert not failed
+    other = frontend_ts.lower_files(project.discover(tmp_path), list(files))
+    a, b = _plain(_top_stmts(got["a.ts"])), _plain(_top_stmts(other["a.ts"]))
+    assert a == b

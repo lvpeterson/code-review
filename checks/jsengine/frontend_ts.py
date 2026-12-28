@@ -52,6 +52,43 @@ _UNREADABLE_EXPORTS = {"spec": "#unreadable-name", "resolved": None, "line": 1,
 WRAPPERS = frozenset({"parenthesized_expression", "as_expression", "non_null_expression", "satisfies_expression"})
 
 
+# The grammar reads `await a.f<T>(1)` as a call of `await a.f`: the prefix operator, or the left side of
+# a binary operator, belongs around the whole chain of calls and members that the call is part of.
+_CHAIN = frozenset({"call_expression", "member_expression", "subscript_expression", "non_null_expression"})
+_TURNING = frozenset({"await_expression", "unary_expression", "update_expression", "binary_expression"})
+
+
+def _chain_down(n: Node) -> Node | None:
+    """The next node of the left spine of a chain."""
+    if n.type == "non_null_expression":
+        return _first(n)
+    return n.child_by_field_name("function" if n.type == "call_expression" else "object")
+
+
+def _peel(call: Node):
+    """(what is really called, [operator nodes, outermost first]) of a call with type arguments whose
+    function the grammar turned round; None for any other call."""
+    if call.child_by_field_name("type_arguments") is None:
+        return None
+    fn = call.child_by_field_name("function")
+    ops: list[Node] = []
+    while fn is not None and fn.type in _TURNING:
+        if fn.type == "await_expression":
+            inner = _first(fn)
+        else:
+            inner = fn.child_by_field_name("right" if fn.type == "binary_expression" else "argument")
+            if fn.type == "update_expression" and inner is not None and inner.start_byte == fn.start_byte:
+                inner = None  # postfix
+        if inner is None:
+            break
+        ops.append(fn)
+        fn = inner
+    return (fn, ops) if ops else None
+
+
+_JS_EXTS = frozenset({".js", ".jsx", ".mjs", ".cjs"})
+
+
 def _language(ext: str) -> tuple[str, Language]:
     kind = "tsx" if ext == ".tsx" else "ts" if ext in (".ts", ".mts", ".cts") else "js"
     if kind not in _LANGS:
@@ -249,6 +286,9 @@ class _File:
         self.root = Parser(lang).parse(self.src).root_node
         self.imports: list[dict] = []
         self.bindings: dict[int, tuple[str, str]] = {}
+        self.turned: dict = {}  # chain node id -> what `_peel` found on its left spine
+        self.inside_turned: set[int] = set()  # those that a longer such chain goes on from
+        self._merged: set[str] | None = None
         self.unreadable_name = False  # an identifier escape that cannot be decoded
         self.too_deep = False  # something here overflowed the recursion limit and was lowered as unknown
         self.fids: dict[int, str] = {}
@@ -322,6 +362,7 @@ class _File:
     # -- pre-pass: fids, imports, import bindings ------------------------------------
     def _prepass(self) -> None:
         count = 0
+        turned_at: list[int] = []  # where the calls the grammar turned round start
         stack = [self.root]
         while stack:
             n = stack.pop()
@@ -339,8 +380,63 @@ class _File:
                     self.add_import(n, spec, self._reexport_names(n))
                 self._export_require(n)
             elif t == "call_expression":
-                self._call_import(n)
+                if self._call_import(n):
+                    turned_at.append(n.start_byte)
             stack.extend(reversed(n.children))
+        if turned_at:
+            self._mark_turned(sorted(turned_at))
+
+    def _mark_turned(self, at: list[int]) -> None:
+        """Note what `_peel` found on every chain node from a turned call upwards, and which of them
+        are inside a longer chain. Only what holds a turned call (they start at `at`) is walked, each node
+        once, and never upwards: `parent` is slow."""
+        walked: set[int] = set()
+        stack = [self.root]
+        while stack:
+            n = stack.pop()
+            for c in reversed(n.children):  # a chain is met at its top first
+                i = bisect.bisect_left(at, c.start_byte)
+                if i < len(at) and at[i] < c.end_byte:
+                    stack.append(c)
+            if n.type not in _CHAIN or n.id in walked:
+                continue
+            path: list[int] = []
+            found = None
+            x: Node | None = n
+            while x is not None and x.type in _CHAIN:
+                walked.add(x.id)
+                path.append(x.id)
+                if x.type == "call_expression":
+                    found = _peel(x)
+                    if found is not None:
+                        break
+                x = _chain_down(x)
+            if found is not None:
+                for i in path:
+                    self.turned[i] = found
+                self.inside_turned.update(path[1:])
+
+    def starts_at(self, n: Node) -> Node:
+        """The node whose start is the start of `n` once the operators are put around its chain."""
+        found = self.turned.get(n.id) if self.turned else None
+        return found[0] if found is not None else n
+
+    def merged_names(self) -> set[str]:
+        """Names that several enums or namespaces of this file declare: one object at run time."""
+        if self._merged is None:
+            seen: Counter = Counter()
+            stack = [self.root]
+            while stack:
+                n = stack.pop()
+                if n.type == "ambient_declaration":
+                    continue
+                if n.type in ("enum_declaration", "internal_module", "module"):
+                    nm = n.child_by_field_name("name")
+                    if nm is not None:
+                        seen.update(self.text(nm).replace(" ", "").split("."))
+                stack.extend(n.named_children)
+            self._merged = {name for name, count in seen.items() if count > 1}
+        return self._merged
 
     def add_import(self, node: Node, spec: str, names: list[dict]) -> None:
         _, resolved, _ = self.session.resolve(spec, self.rel)
@@ -471,19 +567,26 @@ class _File:
                     self._bind(local, spec, key, names)
         return names
 
-    def _call_import(self, n: Node) -> None:
+    def _call_import(self, n: Node) -> bool:
+        """Note the import a `require()` or `import()` call is; True when the grammar turned it round."""
         fn = n.child_by_field_name("function")
+        peeled = _peel(n) if fn is not None and fn.type in _TURNING else None
         args = n.child_by_field_name("arguments")
         if fn is None or args is None or args.type != "arguments":
-            return
+            return peeled is not None
         a0 = _first(args)
         spec = self.str_value(a0)
         if spec is None:
-            return
+            return peeled is not None
+        if peeled is not None:
+            fn = peeled[0]
         is_require = fn.type == "identifier" and self.text(fn) == "require"
         is_dyn = fn.type == "import"
         if not (is_require or is_dyn):
-            return
+            return peeled is not None
+        if peeled is not None:  # `await require<T>('x')`: what the operator gives is not the module
+            self.add_import(fn, spec, [])
+            return True
         names: list[dict] = []
         p = n.parent
 
@@ -505,6 +608,7 @@ class _File:
             elif is_dyn and p.type == "await_expression" and init_of(p.parent, p):
                 names = self._bind_decl(p.parent.child_by_field_name("name"), spec, "*")
         self.add_import(n, spec, names)
+        return peeled is not None
 
     # -- scopes ---------------------------------------------------------------------
     def decl_entry(self, ident: Node):
@@ -734,16 +838,22 @@ class _Lower:
         self.class_keys: dict[int, str] = {}
         self.done: set[str] = set()
         self._next_fid = len(f.fids)
+        if f.turned:  # only such a file pays for putting the operators back
+            self.line, self.ex = self._line_turned, self._ex_turned
 
     # -- helpers --------------------------------------------------------------------
     def line(self, n: Node) -> int:
         return self.f.line(n)
+
+    def _line_turned(self, n: Node) -> int:
+        return self.f.line(self.f.starts_at(n))
 
     def unk(self, n: Node) -> dict:
         return {"k": "unknown", "line": self.line(n), "text": self.f.text(n)[:200]}
 
     def column(self, n: Node) -> int:
         """1-based, in UTF-16 units, as TypeScript counts."""
+        n = self.f.starts_at(n)
         before = self.f.src[self.f.starts[self.line(n) - 1]:n.start_byte].decode("utf-8", "replace")
         return len(before.lstrip("\ufeff").encode("utf-16-le")) // 2 + 1
 
@@ -802,6 +912,24 @@ class _Lower:
         fn = getattr(self, "x_" + n.type, None)
         return fn(n) if fn else self.unk(n)
 
+    def _ex_turned(self, n: Node) -> dict:
+        turned = self.f.turned.get(n.id)
+        fn = getattr(self, "x_" + n.type, None)
+        if turned is None or n.id in self.f.inside_turned:
+            return fn(n) if fn else self.unk(n)
+        ops = turned[1]
+        lefts = [self.ex(o.child_by_field_name("left")) if o.type == "binary_expression" else None for o in ops]
+        e = fn(n)
+        for op, left in zip(reversed(ops), reversed(lefts)):
+            if op.type == "await_expression":
+                e = {"k": "await", "line": self.line(op), "e": e}
+            elif op.type == "binary_expression":
+                e = {"k": "bin", "line": self.line(op), "op": self.f.text(op.child_by_field_name("operator")),
+                     "l": left, "r": e}
+            else:
+                e = {"k": "unary", "line": self.line(op), "op": self.f.text(op.child_by_field_name("operator")), "e": e}
+        return e
+
     def _inner(self, n: Node) -> dict:
         e = _first(n)
         return self.ex(e) if e is not None else self.unk(n)
@@ -854,6 +982,9 @@ class _Lower:
     def x_call_expression(self, n):
         fn = n.child_by_field_name("function")
         a = n.child_by_field_name("arguments")
+        turned = self.f.turned.get(n.id)
+        if turned is not None and turned[1][0].id == fn.id:
+            fn = turned[0]
         if a is not None and a.type == "template_string":
             return {"k": "tpl", "line": self.line(n), "parts": self.tpl_parts(a), "tag": self.ex(fn)}
         callee = ({"k": "name", "line": self.line(fn), "id": "import", "sym": None, "type": None}
@@ -959,9 +1090,24 @@ class _Lower:
     def x_class(self, n):
         return {"k": "class", "line": self.line(n), "ref": self.lower_class(n)}
 
+    def _op(self, n: Node) -> str | None:
+        return self.f.text(n.child_by_field_name("operator")) if n.type == "binary_expression" else None
+
+    def _angle_close(self, n: Node) -> bool:
+        """``U>`x` ``: what the TypeScript grammars make of the end of a tag's type arguments."""
+        right = n.child_by_field_name("right")
+        return self.f.ext not in _JS_EXTS and self._op(n) == ">" \
+            and right is not None and right.type == "template_string"
+
     def x_binary_expression(self, n):
-        return {"k": "bin", "line": self.line(n), "op": self.f.text(n.child_by_field_name("operator")),
-                "l": self.ex(n.child_by_field_name("left")), "r": self.ex(n.child_by_field_name("right"))}
+        left = n.child_by_field_name("left")
+        op = self.f.text(n.child_by_field_name("operator"))
+        if op == ">" and self._angle_close(n) and self._op(left) == "<":
+            # ``tag<T>`x` `` read as two comparisons: keep what runs, and say that the value is not read
+            return {"k": "seq", "line": self.line(n), "items": [
+                self.ex(left.child_by_field_name("left")), self.ex(n.child_by_field_name("right")), self.unk(n)]}
+        return {"k": "bin", "line": self.line(n), "op": op,
+                "l": self.ex(left), "r": self.ex(n.child_by_field_name("right"))}
 
     def x_unary_expression(self, n):
         return {"k": "unary", "line": self.line(n), "op": self.f.text(n.child_by_field_name("operator")),
@@ -1001,7 +1147,23 @@ class _Lower:
                     flat(c)
             else:
                 items.append(self.ex(e))
-        flat(n)
+        def walk(e: Node):
+            if e.type == "sequence_expression":
+                for c in _kids(e):
+                    yield from walk(c)
+            else:
+                yield e
+
+        parts = list(walk(n))
+        low = next((i for i, e in enumerate(parts) if self._op(e) == "<"), None)
+        high = next((i for i, e in enumerate(parts) if low is not None and i > low and self._angle_close(e)), None)
+        if high is None:
+            flat(n)
+        else:  # ``tag<T, U>`x` ``
+            items = [self.ex(e) for e in parts[:low]]
+            items += [self.ex(parts[low].child_by_field_name("left")),
+                      self.ex(parts[high].child_by_field_name("right")), self.unk(n)]
+            items += [self.ex(e) for e in parts[high + 1:]]
         return {"k": "seq", "line": self.line(n), "items": items}
 
     # -- JSX ------------------------------------------------------------------------
@@ -1440,6 +1602,8 @@ class _Lower:
         e = _first(n)
         if e is None:
             return []
+        if e.type == "internal_module":  # how the grammar reads a `namespace` that is not exported
+            return self.s_internal_module(e)
         if e.type in ("assignment_expression", "augmented_assignment_expression"):
             op = "=" if e.type == "assignment_expression" else self.f.text(e.child_by_field_name("operator"))
             return [{"k": "assign", "line": self.line(n), "target": self._target(e.child_by_field_name("left")),
@@ -1612,16 +1776,63 @@ class _Lower:
     s_module = s_internal_module
 
     def s_enum_declaration(self, n):
+        """An enum is an object with one property per member. What may not be read right ends with a
+        spread of an unknown, so that no member is read from it."""
+        nm = n.child_by_field_name("name")
         body = n.child_by_field_name("body")
-        exprs = []
+        if nm is None:
+            return [{"k": "expr", "line": self.line(n), "e": self.unk(n)}]
+        members = []  # (member, name node or None for a part that is not a member, value node)
         for m in (_kids(body) if body is not None else []):
-            v = m.child_by_field_name("value") if m.type == "enum_assignment" else None
-            if v is not None:
-                exprs.append({"k": "expr", "line": self.line(m), "e": self.ex(v)})
-            elif m.type not in ("enum_assignment", "property_identifier", "string", "number", "computed_property_name"):
-                exprs.append({"k": "expr", "line": self.line(m), "e": self.unk(m)})
-                exprs.extend({"k": "expr", "line": self.line(k), "e": self.ex(k)} for k in _kids(m))
-        return [{"k": "block", "line": self.line(n), "body": exprs}]
+            if m.type == "enum_assignment":
+                members.append((m, m.child_by_field_name("name"), m.child_by_field_name("value")))
+            elif m.type in ("property_identifier", "string", "number", "computed_property_name"):
+                members.append((m, m, None))
+            else:
+                members.append((m, None, None))
+        named = {}
+        for _, key, _ in members:
+            if key is not None and key.type != "computed_property_name":
+                named[self.f.str_value(key) if key.type == "string" else self.f.text(key)] = key
+
+        def lost(x: Node, value: dict) -> dict:
+            return {"key": None, "computed": None, "value": value, "spread": True}
+
+        props: list[dict] = []
+        seen: set = set()
+        doubt = n.has_error or self.f.text(nm) in self.f.merged_names()
+        previous = -1  # the number of the member before, when it can be counted
+        prev = self.push_scope()
+        try:
+            for name, key in named.items():  # a bare name in an initialiser is the member
+                self.scope.declare(name, f"{self.rel}#{name}@{self.f.line(key)}")
+            for m, key_node, value_node in members:
+                if key_node is None:
+                    doubt = True
+                    props.append(lost(m, self.unk(m)))
+                    props.extend(lost(k, self.ex(k)) for k in _kids(m))
+                    continue
+                key, computed = self.prop_key(key_node)
+                effective = key if computed is None else computed.get("v") if computed["k"] == "str" else None
+                doubt = doubt or (effective is not None and effective in seen)
+                seen.add(effective)
+                if value_node is None:
+                    value = self.unk(m) if previous is None else {"k": "num", "line": self.line(m), "v": previous + 1}
+                else:
+                    value = self.ex(value_node)
+                    if value["k"] == "name" and value["id"] in named:
+                        value = self.unk(m)
+                    elif _names_any(value, named):
+                        value = {"k": "seq", "line": self.line(m), "items": [value, self.unk(m)]}
+                previous = _counted(value)
+                props.append({"key": key, "computed": computed, "value": value, "spread": False})
+        finally:
+            self.scope = prev
+        if doubt:
+            props.append(lost(nm, self.unk(nm)))
+        line = self.f.dline(n)
+        return [{"k": "var", "line": line, "name": self.f.text(nm), "pattern": None, "sym": self.f.decl_sym(nm),
+                 "init": {"k": "obj", "line": line, "col": self.column(nm), "props": props}}]
 
     def s_with_statement(self, n):
         obj = n.child_by_field_name("object")
@@ -1629,6 +1840,28 @@ class _Lower:
         head = {"k": "expr", "line": self.line(inner), "e": self.ex(inner)} if inner is not None else None
         return [{"k": "block", "line": self.line(n),
                  "body": ([head] if head else []) + self.body(n.child_by_field_name("body"))}]
+
+
+def _names_any(value: dict, names) -> bool:
+    """Is one of `names` used as a name anywhere in the expression?"""
+    stack = [value]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, dict):
+            if x.get("k") == "name" and x.get("id") in names:
+                return True
+            stack.extend(v for v in x.values() if isinstance(v, (dict, list)))
+        elif isinstance(x, list):
+            stack.extend(x)
+    return False
+
+
+def _counted(value: dict):
+    """The number a literal enum value is (`1`, `-2`), else None."""
+    sign = 1
+    if value["k"] == "unary" and value["op"] == "-":
+        sign, value = -1, value["e"]
+    return sign * value["v"] if value["k"] == "num" and value["v"] is not None else None
 
 
 def _exports(f: _File, lower) -> list[dict]:
@@ -1652,6 +1885,12 @@ def _fallback(f: _File) -> dict:
 
 def _tree_call_key(f: _File, n: Node):
     fn = n.child_by_field_name("function" if n.type == "call_expression" else "constructor")
+    start = n
+    turned = f.turned.get(n.id) if f.turned and n.type == "call_expression" else None
+    if turned is not None:
+        start = turned[0]
+        if turned[1][0].id == fn.id:
+            fn = turned[0]
     while fn is not None and fn.type in ("parenthesized_expression", "non_null_expression", "as_expression"):
         fn = _first(fn)
     name = ""
@@ -1663,7 +1902,7 @@ def _tree_call_key(f: _File, n: Node):
             name = f.text(prop) if prop is not None else ""
         elif fn.type == "subscript_expression":
             name = f.str_value(fn.child_by_field_name("index")) or ""
-    return (f.line(n), name)
+    return (f.line(start), name)
 
 
 def _ir_call_key(e: dict):
@@ -1699,7 +1938,8 @@ def _call_by_parts(lw: _Lower, n: Node) -> dict:
             return lw.unk(x)
 
     fn, args = n.child_by_field_name("function"), n.child_by_field_name("arguments")
-    if n.type != "call_expression" or fn is None or args is None or args.type != "arguments":
+    if n.type != "call_expression" or fn is None or args is None or args.type != "arguments" \
+            or n.id in lw.f.turned:
         return lw.unk(n)
     return {"k": "call", "line": lw.line(n), "callee": part(fn), "args": [part(a) for a in _kids(args)],
             "sym": None, "type": None}
@@ -1750,7 +1990,7 @@ def _safety_net(f: _File, lw: _Lower, funcs: list[dict]) -> None:
                 target = by_id[fid]
                 break
             p = p.parent
-        stmt = {"k": "expr", "line": f.line(n), "e": e}
+        stmt = {"k": "expr", "line": lw.line(n), "e": e}
         target["body"].append(stmt)
         counts: Counter = Counter()
         _count_calls(e, counts)

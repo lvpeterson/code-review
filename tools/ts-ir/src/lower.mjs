@@ -440,6 +440,81 @@ export function lowerFile(ts, S, entry, rel) {
     return key;
   }
 
+  // ---- enums ----------------------------------------------------------------------------
+  const ambient = (n) => !!(ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Ambient);
+  let merged = null; // names that several enums or namespaces of this file declare
+  function mergedNames() {
+    if (merged) return merged;
+    const seen = new Set();
+    merged = new Set();
+    const stack = [sf];
+    while (stack.length) {
+      const n = stack.pop();
+      const declares = ts.isEnumDeclaration(n) || ts.isModuleDeclaration(n);
+      if (declares && ambient(n)) continue;
+      if (declares) (seen.has(n.name.text) ? merged : seen).add(n.name.text);
+      ts.forEachChild(n, (c) => { stack.push(c); });
+    }
+    return merged;
+  }
+
+  // one object at run time, though the file may only show one of its declarations
+  function isMerged(n) {
+    if (mergedNames().has(n.name.text)) return true;
+    const sym = checker.getSymbolAtLocation(n.name);
+    return ((sym && sym.declarations) || []).filter((d) =>
+      (ts.isEnumDeclaration(d) || ts.isModuleDeclaration(d)) && !ambient(d)).length > 1;
+  }
+
+  function namesAny(value, names) {
+    const stack = [value];
+    while (stack.length) {
+      const x = stack.pop();
+      if (!x || typeof x !== "object") continue;
+      if (x.k === "name" && names.has(x.id)) return true;
+      stack.push(...Object.values(x));
+    }
+    return false;
+  }
+
+  // the number a literal enum value is (`1`, `-2`), else null
+  function counted(value) {
+    const minus = value.k === "unary" && value.op === "-";
+    const v = minus ? value.e : value;
+    return v.k === "num" && Number.isFinite(v.v) ? (minus ? -v.v : v.v) : null;
+  }
+
+  // An enum is an object with one property per member. What may not be read right ends with a
+  // spread of an unknown, so that no member is read from it.
+  function lowerEnum(n) {
+    const named = new Set(n.members.map((m) => propName(m.name)).filter((x) => x !== null));
+    const lost = (x) => ({ key: null, computed: null, value: unk(x), spread: true });
+    let doubt = isMerged(n) || (sf.parseDiagnostics || []).some((d) => d.start >= n.pos && d.start <= n.end);
+    const seen = new Set();
+    let previous = -1; // the number of the member before, when it can be counted
+    const props = n.members.map((m) => {
+      const computed = ts.isComputedPropertyName(m.name) ? ex(m.name.expression) : null;
+      const key = computed ? null : propName(m.name);
+      const effective = computed ? (computed.k === "str" ? computed.v : null) : key;
+      if (effective !== null) {
+        if (seen.has(effective)) doubt = true;
+        seen.add(effective);
+      }
+      let value;
+      if (!m.initializer) {
+        value = previous === null ? unk(m) : { k: "num", line: line(m), v: previous + 1 };
+      } else {
+        value = ex(m.initializer);
+        if (value.k === "name" && named.has(value.id)) value = unk(m); // a bare name is the member
+        else if (namesAny(value, named)) value = { k: "seq", line: line(m), items: [value, unk(m)] };
+      }
+      previous = counted(value);
+      return { key, computed, value, spread: false };
+    });
+    if (doubt) props.push(lost(n.name));
+    return { k: "obj", line: line(n), col: column(n.name), props };
+  }
+
   // ---- statements -----------------------------------------------------------------------
   const stmts = (list) => [...list].flatMap(st);
   const body = (n) => (ts.isBlock(n) ? stmts(n.statements) : st(n));
@@ -536,10 +611,7 @@ export function lowerFile(ts, S, entry, rel) {
       }
       case K.EnumDeclaration:
         if (ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Ambient) return [];
-        return [{
-          k: "block", line: line(n),
-          body: n.members.filter((m) => m.initializer).map((m) => ({ k: "expr", line: line(m), e: ex(m.initializer) })),
-        }];
+        return [{ k: "var", line: line(n), name: n.name.text, pattern: null, init: lowerEnum(n), sym: S.declSym(n) }];
       case K.WithStatement:
         return [{ k: "block", line: line(n), body: [{ k: "expr", line: line(n.expression), e: ex(n.expression) }, ...body(n.statement)] }];
       default: // namespace/enum bodies, `with`, ...: never dropped silently

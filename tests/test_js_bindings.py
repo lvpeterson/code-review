@@ -398,3 +398,89 @@ def test_resolve_value_follows_to_the_defining_expression(tmp_path, js_mode, fil
 ], ids=["reassigned", "parameter", "undefined", "export_twice", "member_written"])
 def test_resolve_value_gives_up(tmp_path, js_mode, files):
     assert _deep(tmp_path, files) is None
+
+
+# -- enums are objects ------------------------------------------------------------------------
+
+_CONST = "const E = { A: 'x', B: 'y' };\n"
+_ENUM = "enum E { A = 'x', 'B' = 'y' }\n"
+
+# (files with {decl} standing for the declaration of E; the value `.get(<value>)` of r.ts must read)
+_ENUM_READS = [
+    ({"r.ts": "{decl}r.get(E.A);\n"}, "x"),
+    ({"r.ts": "{decl}r.get(E['B']);\n"}, "y"),
+    ({"e.ts": "export {decl}", "r.ts": "import { E } from './e';\nr.get(E.A);\n"}, "x"),
+    ({"e.ts": "{decl}export { E };\n", "r.ts": "import { E } from './e';\nr.get(E.A);\n"}, "x"),
+    ({"e.ts": "export {decl}", "i.ts": "export { E as F } from './e';\n",
+      "r.ts": "import { F } from './i';\nr.get(F.A);\n"}, "x"),
+    ({"e.ts": "export {decl}", "i.ts": "export * from './e';\n",
+      "r.ts": "import { E } from './i';\nr.get(E.A);\n"}, "x"),
+    ({"e.ts": "export {decl}", "r.ts": "import * as ns from './e';\nr.get(ns.E.A);\n"}, "x"),
+    ({"r.ts": "{decl}Object.assign(E, other);\nr.get(E.A);\n"}, None),
+    ({"r.ts": "{decl}E.A = 'z';\nr.get(E.A);\n"}, None),
+    ({"r.ts": "{decl}E['A'] = 'z';\nr.get(E.A);\n"}, None),
+    ({"r.ts": "{decl}change(E);\nr.get(E.A);\n"}, None),
+    ({"e.ts": "export {decl}", "w.ts": "import { E } from './e';\nE.A = 'z';\n",
+      "r.ts": "import { E } from './e';\nimport './w';\nr.get(E.A);\n"}, None),
+]
+
+
+def _read(tmp_path, files):
+    _w(tmp_path, files)
+    model = project.get_model(tmp_path)
+    expr, fn = _arg(model, "r.ts", "get", 0)
+    found = bindings.resolve_value(model, "r.ts", expr, fn, deep=True)
+    return None if found is None or found[0].get("k") not in ("str", "num") else found[0]["v"]
+
+
+@pytest.mark.parametrize("decl", [_CONST, _ENUM, "const " + _ENUM], ids=["object", "enum", "const-enum"])
+@pytest.mark.parametrize("files,want", _ENUM_READS)
+def test_enum_member_reads_like_an_object_member(tmp_path, js_mode, decl, files, want):
+    assert _read(tmp_path, {k: v.replace("{decl}", decl) for k, v in files.items()}) == want
+
+
+@pytest.mark.parametrize("src", [
+    "enum E { A = 'x' }\nenum E { A = 'y' }\nr.get(E.A);\n",
+    "enum E { A = 'x' }\nr.get(E.A);\nenum E { B = 'y' }\n",
+    "enum E { A = 'x' }\nnamespace E { export function f() {} }\nr.get(E.A);\n",
+    "namespace N { export enum E { A = 'x' } r.get(E.A); }\nnamespace N { export enum E { A = 'y' } }\n",
+    "declare enum E { A = 'x' }\nr.get(E.A);\n",
+    "const A = 'outer';\nenum E { A = 'x', B = A }\nr.get(E.B);\n",
+    "const A = 'outer';\nenum E { A = 'x', B = A || 'z' }\nr.get(E.B);\n",
+    "enum E { A = 'x', ['A'] = f() }\nr.get(E.A);\n",
+    "enum E { A = 'x', [k] = 'y' }\nr.get(E.A);\n",
+    "enum E { A = 'x', @@ }\nr.get(E.A);\n",
+])
+def test_enum_member_that_stays_unread(tmp_path, js_mode, src):
+    assert _read(tmp_path, {"r.ts": src}) is None
+
+
+@pytest.mark.parametrize("member,want", [
+    ("A", 0), ("B", 1), ("C", 10), ("D", 11), ("F", None), ("G", None), ("H", -2), ("I", -1),
+    ("J", "s"), ("K", None),
+])
+def test_enum_numbers_are_counted_only_from_literals(tmp_path, js_mode, member, want):
+    src = f"enum E {{ A, B, C = 10, D, G = 1 << 2, F, H = -2, I, J = 's', K }}\nr.get(E.{member});\n"
+    if member not in ("H", "I"):
+        assert _read(tmp_path, {"r.ts": src}) == want
+        return
+    _w(tmp_path, {"r.ts": src})
+    f = project.get_model(tmp_path).ir["r.ts"]
+    value = next(p["value"] for p in f.function(f.top).body[0]["init"]["props"] if p["key"] == member)
+    got = -value["e"]["v"] if value["k"] == "unary" else value["v"]
+    assert got == want
+
+
+def test_enum_keeps_the_calls_of_its_initialisers(tmp_path, js_mode):
+    _w(tmp_path, {"r.ts": "export enum E { A = first(), B = second(A), [third()] = 1 }\n"
+                          "namespace N { export const enum F { C = fourth() } }\n"
+                          "declare enum G { D = 1 }\n"})
+    model = project.get_model(tmp_path)
+    f = model.ir["r.ts"]
+    calls = [c["callee"]["id"] for fn in f.functions for c in iter_calls(fn)]
+    assert sorted(calls) == ["first", "fourth", "second", "third"]
+    top = f.function(f.top).body
+    assert [s["name"] for s in top if s["k"] == "var"] == ["E"]
+    assert top[0]["sym"] == "r.ts#E@1" and top[0]["init"]["k"] == "obj"
+    assert [p["key"] for p in top[0]["init"]["props"]] == ["A", "B", None]
+    assert [(x.name, x.sym) for x in f.exports] == [("E", "r.ts#E@1")]

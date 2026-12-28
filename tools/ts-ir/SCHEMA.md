@@ -62,6 +62,8 @@ fid       "<rel>#f<n>"  numbered in source order per file; "<rel>#f0" is the mod
 
 `too_deep` is true when something in the file was nested too deeply to lower and is `unknown` in the IR: a write there is not visible, so rules must not take anything it could change as proven. Optional, false when absent.
 
+A non-ambient `enum` (also `const enum`) is a `var` of its name whose `init` is an `obj` with one prop per member; `col` is that of the name. A member without an initialiser has its number when it follows from a literal number (or it is the first), else an `unknown`; a value that is the bare name of a member is an `unknown`, and one that uses such a name is a `seq` that ends in an `unknown`. When the members may not be read right (the name is declared by another enum or namespace, two members have one name, a syntax error) the last prop is a spread of an `unknown`. A `declare enum` has no statement.
+
 A `catch` whose parameter is a pattern starts with a `var` of that pattern and no `init`.
 
 A call written `f?.()` has `"optional": true`; other calls have no `optional`.
