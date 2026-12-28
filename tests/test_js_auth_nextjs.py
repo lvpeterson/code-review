@@ -142,8 +142,7 @@ def test_first_party_wrapper_that_does_not_keep_the_handler_behind_the_check(tmp
 
 def test_options_from_the_call_site_are_unknown(tmp_path, js_mode):
     body = ("    if (options.optional) return handler(req, res);\n" + CHECK + "    return handler(req, res);\n")
-    assert _state(tmp_path, {ROUTE: USES.replace(");\n", ", { optional: true });\n") if False else
-                             USES.replace("findMany()));", "findMany()), { optional: true });"),
+    assert _state(tmp_path, {ROUTE: USES.replace("findMany()));", "findMany()), { optional: true });"),
                              "lib/with.ts": wrapper(body)}) == "unknown"
 
 
@@ -606,3 +605,322 @@ def test_an_outer_wrapper_with_work_of_its_own_voids_an_inner_guard(tmp_path, js
            f"export const GET = log(withAuth({INLINE}));\n")
     lib = wrapper(CHECK + "    return handler(req, res);\n")
     assert _state(tmp_path, {ROUTE: use, "lib/with.ts": lib, "lib/log.ts": log}) == "unknown"
+
+
+# -- a wrapper that hands on another request ----------------------------------------
+
+TOKEN_HEAD = "import { getToken } from 'next-auth/jwt';\nimport { db } from '@/lib/db';\n"
+TOKEN_INNER = ("async (req) => {\n  const token = await getToken({ req });\n"
+               "  if (!token) return new Response(null, { status: 401 });\n"
+               "  return Response.json(await db.item.findMany());\n}")
+LOGGED = "import { log } from '@/lib/log';\n" + TOKEN_HEAD + "export const GET = log(" + TOKEN_INNER + ");\n"
+
+
+def _logged(tmp_path, lib):
+    return _state(tmp_path, {ROUTE: LOGGED, "lib/log.ts": lib})
+
+
+@pytest.mark.parametrize("lib", [
+    "const FAKE = { cookies: { t: 'abc' }, headers: {} };\nexport const log = (h) => async (req) => h(FAKE);\n",
+    "export const log = (h) => async (req) => h({ headers: {}, cookies: { a: 'abc' } });\n",
+    "export const log = (h) => async (req) => h({ ...req, cookies: { a: 'abc' } });\n",
+    "export const log = (h) => async (req) => { const r = { headers: { a: 'b' } }; return h(r); };\n",
+    "export const log = (h) => async (req) => h(undefined);\n",
+    "function dress(req) { return { headers: { a: 'b' }, url: req.url }; }\n"
+    "export const log = (h) => async (req) => h(dress(req));\n",
+    "export const log = (h) => async (req, ctx) => h(ctx, req);\n",
+    "export const log = (h) => async (req) => { req = { headers: {}, cookies: { a: 'b' } }; return h(req); };\n",
+    "export const log = (h) => async (req) => { { const req = { cookies: { a: 'b' } }; return h(req); } };\n",
+    "export const log = (h) => async (req) => [{ cookies: {} }].map((req) => h(req))[0];\n",
+    "export const log = (h) => async (req) => { req.cookies['next-auth.session-token'] = 'abc'; return h(req); };\n",
+    "export const log = (h) => async (req) => { const c = req.cookies; c['t'] = 'abc'; return h(req); };\n",
+    "export const log = (h) => async (req) => { req.headers.set('authorization', 'x'); return h(req); };\n",
+    "export const log = (h) => async (req) => { Object.assign(req, { cookies: { a: 'b' } }); return h(req); };\n",
+    "function dress(r) { r.cookies.t = 'abc'; }\nexport const log = (h) => async (req) => { dress(req); return h(req); };\n",
+    "export const log = (h) => async (req) => { await h(req); return h({ cookies: {} }); };\n",
+    "export const log = (h) => async ({ headers }) => h(headers);\n",
+    "export const log = (h) => async (req) => { delete req.cookies.other; return h(req); };\n",
+])
+def test_a_wrapper_that_hands_on_another_request(tmp_path, js_mode, lib):
+    assert _logged(tmp_path, lib) != "protected"
+
+
+@pytest.mark.parametrize("lib", [
+    "export const log = (h) => async (req) => h(req);\n",
+    "export const log = (h) => async (req, ctx) => { console.log(req.url, req); return h(req, ctx); };\n",
+    "export const log = (h) => async (...args) => h(...args);\n",
+    "function note(r) { console.log(r.headers.get('x')); }\n"
+    "export const log = (h) => async (req) => { note(req); return h(req); };\n",
+])
+def test_a_wrapper_that_hands_on_the_same_request(tmp_path, js_mode, lib):
+    assert _logged(tmp_path, lib) == "protected"
+
+
+def test_the_outer_request_change_reaches_an_inner_wrapper(tmp_path, js_mode):
+    use = ("import { log } from '@/lib/log';\nimport { withToken } from '@/lib/with';\n"
+           "import { db } from '@/lib/db';\nexport const GET = log(withToken(%s));\n" % INLINE)
+    lib = ("import { getToken } from 'next-auth/jwt';\nexport const withToken = (h) => async (req) => {\n"
+           "  const t = await getToken({ req });\n  if (!t) return new Response(null, { status: 401 });\n"
+           "  return h(req);\n};\n")
+    fake = "export const log = (h) => async (req) => h({ headers: {}, cookies: { a: 'b' } });\n"
+    assert _state(tmp_path, {ROUTE: use, "lib/with.ts": lib, "lib/log.ts": fake}) != "protected"
+
+
+PROPS = ("import { getToken } from 'next-auth/jwt';\nimport { log } from '@/lib/log';\n"
+         "import { db } from '@/lib/db';\nexport const getServerSideProps = log(async (ctx) => {\n"
+         "  const t = await getToken({ req: ctx.req });\n  if (!t) return { notFound: true };\n"
+         "  return { props: { a: await db.item.findMany() } };\n});\nexport default function P() { return <p>x</p>; }\n")
+
+
+@pytest.mark.parametrize("lib,protected", [
+    ("export const log = (h) => async (ctx) => h(ctx);\n", True),
+    ("const FAKE = { cookies: { t: 'abc' }, headers: {} };\n"
+     "export const log = (h) => async (ctx) => h({ ...ctx, req: FAKE });\n", False),
+    ("export const log = (h) => async (ctx) => { ctx.req.cookies['t'] = 'abc'; return h(ctx); };\n", False),
+])
+def test_a_props_wrapper_and_the_request_it_hands_on(tmp_path, js_mode, lib, protected):
+    state = _state(tmp_path, {"pages/items.tsx": PROPS, "lib/log.ts": lib}, "/items")
+    assert (state == "protected") is protected
+
+
+# -- pages wrapped by withPageAuthRequired ------------------------------------------
+
+AUTH0 = "import { withPageAuthRequired } from '@auth0/nextjs-auth0';\nimport { db } from '@/lib/db';\n"
+SHOWN = "async () => <p>{(await db.item.findMany()).length}</p>"
+
+
+@pytest.mark.parametrize("name", ["generateMetadata", "generateViewport"])
+@pytest.mark.parametrize("page", [
+    "export default withPageAuthRequired(%s);\n" % SHOWN,
+    "const P = withPageAuthRequired(%s);\nexport default P;\n" % SHOWN,
+])
+def test_metadata_runs_without_the_check_of_the_page_wrapper(tmp_path, js_mode, name, page):
+    meta = "export async function %s() { return { title: (await db.item.findFirst()).n }; }\n" % name
+    assert _state(tmp_path, {"app/x/page.tsx": AUTH0 + meta + page}, "/x") == "unknown"
+
+
+def test_harmless_metadata_under_the_page_wrapper(tmp_path, js_mode):
+    page = (AUTH0 + "export function generateMetadata() { return { title: 'x' }; }\n"
+            "export default withPageAuthRequired(%s);\n" % SHOWN)
+    assert _state(tmp_path, {"app/x/page.tsx": page}, "/x") == "protected"
+
+
+@pytest.mark.parametrize("page", [
+    "export default withPageAuthRequired(function P() { return <p>x</p>; });\n",
+    "function P() { return <p>x</p>; }\nexport default withPageAuthRequired(P);\n",
+    "export default withPageAuthRequired();\n",
+    "export default withPageAuthRequired(function P() { return <p>x</p>; });\n"
+    "export async function getStaticProps() { return { props: { a: await db.item.findMany() } }; }\n",
+])
+def test_the_page_wrapper_in_the_pages_router_counts_only_around_server_props(tmp_path, js_mode, page):
+    assert _state(tmp_path, {"pages/items.tsx": AUTH0 + page}, "/items") == "unknown"
+
+
+def test_the_page_wrapper_around_static_props_does_not_count(tmp_path, js_mode):
+    page = "export const getStaticProps = withPageAuthRequired();\nexport default function P() { return <p>x</p>; }\n"
+    assert _state(tmp_path, {"pages/items.tsx": AUTH0 + page}, "/items") != "protected"
+
+
+def test_the_page_wrapper_around_server_props(tmp_path, js_mode):
+    page = (AUTH0 + "export const getServerSideProps = withPageAuthRequired({ getServerSideProps: async () => "
+            "({ props: {} }) });\nexport default function P() { return <p>x</p>; }\n")
+    assert _state(tmp_path, {"pages/items.tsx": page}, "/items") == "protected"
+
+
+# -- skipMiddlewareUrlNormalize -------------------------------------------------------
+
+PAGE_PROPS = ("import { db } from '@/lib/db';\nexport async function getServerSideProps() {\n"
+              "  return { props: { a: await db.item.findMany() } };\n}\n"
+              "export default function P() { return <p>x</p>; }\n")
+TOKEN_MW = ("import { NextResponse } from 'next/server';\nimport { getToken } from 'next-auth/jwt';\n"
+            "export async function middleware(req) {\n  const token = await getToken({ req });\n"
+            "  if (!token) return NextResponse.redirect(%s);\n  return NextResponse.next();\n}\n")
+PLAIN_MW = TOKEN_MW % "new URL('/login', req.url)"
+PATH_MW = TOKEN_MW % "new URL('/login?from=' + req.nextUrl.pathname, req.url)"
+
+
+@pytest.mark.parametrize("flag", ["skipMiddlewareUrlNormalize", "skipProxyUrlNormalize"])
+@pytest.mark.parametrize("value", ["true", "process.env.X === '1'"])
+@pytest.mark.parametrize("middleware", [NEXTAUTH, PATH_MW])
+def test_raw_data_urls_and_a_middleware_that_looks_at_paths(tmp_path, js_mode, flag, value, middleware):
+    assert _state(tmp_path, {"pages/dash.tsx": PAGE_PROPS, "middleware.ts": middleware,
+                             "next.config.js": "module.exports = { %s: %s };\n" % (flag, value)},
+                  "/dash") == "unknown"
+
+
+@pytest.mark.parametrize("files", [
+    {"next.config.js": "module.exports = { skipMiddlewareUrlNormalize: true };\n", "middleware.ts": PLAIN_MW},
+    {"next.config.js": "module.exports = { skipMiddlewareUrlNormalize: false };\n", "middleware.ts": NEXTAUTH},
+])
+def test_raw_data_urls_that_change_nothing(tmp_path, js_mode, files):
+    assert _state(tmp_path, {"pages/dash.tsx": PAGE_PROPS, **files}, "/dash") == "protected"
+
+
+def test_raw_data_urls_do_not_touch_the_app_router(tmp_path, js_mode):
+    assert _state(tmp_path, {ROUTE: OPEN, "middleware.ts": NEXTAUTH,
+                             "next.config.js": "module.exports = { skipMiddlewareUrlNormalize: true };\n"}) == "protected"
+
+
+# -- library wrappers that pass the request straight on -------------------------------
+
+SENTRY = "import { wrapRouteHandlerWithSentry, wrapApiHandlerWithSentry, wrapGetServerSidePropsWithSentry } from '@sentry/nextjs';\n"
+AXIOM = "import { withAxiom, withAxiomRouteHandler } from 'next-axiom';\n"
+ONE = "async (req) => {\n" + CHECK + "  return Response.json(await db.item.findMany());\n}"
+
+
+@pytest.mark.parametrize("call", [
+    "wrapRouteHandlerWithSentry(%s, { method: 'GET', parameterizedRoute: '/api/items' })" % ONE,
+    "wrapRouteHandlerWithSentry(%s)" % ONE,
+    "withAxiomRouteHandler(%s, { logRequestDetails: ['body'] })" % ONE,
+    "withAxiom(%s)" % ONE,
+    "withAxiom(async () => {\n" + CHECK + "  return Response.json(await db.item.findMany());\n})",
+])
+def test_a_transparent_library_wrapper(tmp_path, js_mode, call):
+    state = _one(tmp_path, {ROUTE: SENTRY + AXIOM + HEAD + "export const GET = " + call + ";\n"})[1]
+    assert state.state == "protected", state.reasons
+
+
+@pytest.mark.parametrize("call", [
+    "wrapRouteHandlerWithSentry(%s)" % INLINE,
+    "withAxiom(%s)" % INLINE,
+])
+def test_a_transparent_library_wrapper_never_protects(tmp_path, js_mode, call):
+    assert _state(tmp_path, {ROUTE: SENTRY + AXIOM + HEAD + "export const GET = " + call + ";\n"}) == "unprotected"
+
+
+@pytest.mark.parametrize("extra,call", [
+    ("", "wrapRouteHandlerWithSentry(%s, { onError: () => db.item.deleteMany() })" % ONE),
+    ("", "wrapRouteHandlerWithSentry(%s, options)" % ONE),
+    ("", "wrapRouteHandlerWithSentry(%s, { ...options })" % ONE),
+    ("", "wrapRouteHandlerWithSentry(%s, [onError])" % ONE),
+    ("", "wrapRouteHandlerWithSentry(options, %s)" % ONE),
+    ("", "withAxiom(async (req, ctx) => {\n" + CHECK + "  return Response.json(await db.item.findMany());\n})"),
+    ("", "withAxiom(async (...args) => {\n" + CHECK.replace("req", "args") + "  return Response.json(1);\n})"),
+    ("", "withAxiom(async (req = null) => {\n" + CHECK + "  return Response.json(await db.item.findMany());\n})"),
+    ("jest.mock('next-axiom');\n", "withAxiom(%s)" % ONE),
+])
+def test_a_library_wrapper_that_is_not_known_to_be_transparent(tmp_path, js_mode, extra, call):
+    assert _state(tmp_path, {ROUTE: SENTRY + AXIOM + HEAD + "export const GET = " + call + ";\n",
+                             "setup.ts": extra or "export {};\n"}) == "unknown"
+
+
+def test_a_sentry_api_route_and_server_props(tmp_path, js_mode):
+    api = SENTRY + HEAD + ("async function handler(req, res) {\n  const s = await getServerSession(req, res, {});\n"
+                           "  if (!s) return res.status(401).end();\n  res.json(await db.item.findMany());\n}\n"
+                           "export default wrapApiHandlerWithSentry(handler, '/api/items');\n")
+    assert _state(tmp_path, {"pages/api/items.ts": api}) == "protected"
+    page = SENTRY + HEAD + ("export const getServerSideProps = wrapGetServerSidePropsWithSentry(async (context) => {\n"
+                            "  const s = await getServerSession(context.req, context.res, {});\n"
+                            "  if (!s) return { notFound: true };\n"
+                            "  return { props: { a: await db.item.findMany() } };\n}, '/items');\n"
+                            "export default function P() { return <p>x</p>; }\n")
+    assert _state(tmp_path / "b", {"pages/items.tsx": page}, "/items") == "protected"
+
+
+def test_with_axiom_around_a_first_party_wrapper(tmp_path, js_mode):
+    use = (AXIOM + "import { withAuth } from '@/lib/with';\nimport { db } from '@/lib/db';\n"
+           "export const GET = withAxiom(withAuth(%s));\n" % INLINE)
+    one = HEAD + "export const withAuth = (h) => async (req) => {\n" + CHECK + "  return h(req);\n};\n"
+    assert _state(tmp_path, {ROUTE: use, "lib/with.ts": one}) == "protected"
+    two = one.replace("async (req) =>", "async (req, ctx) =>")
+    assert _state(tmp_path / "b", {ROUTE: use, "lib/with.ts": two}) == "unknown"
+
+
+# -- conditions that the cases above do not reach ------------------------------------
+
+def test_a_wrapper_closure_from_another_file(tmp_path, js_mode):
+    """The function served is another file's and never calls the handler: its check says nothing."""
+    lib = "import { inner } from './inner';\nexport function withAuth(handler) {\n  return inner;\n}\n"
+    inner = "export const inner = async (req) => new Response('ok');\n"
+    use = "import { withAuth } from '@/lib/with';\n" + HEAD + "export const GET = withAuth(%s);\n" % ONE
+    assert _state(tmp_path, {ROUTE: use, "lib/with.ts": lib, "lib/inner.ts": inner}) == "unknown"
+
+
+def test_a_wrapper_with_a_second_return(tmp_path, js_mode):
+    lib = wrapper(CHECK + "    return handler(req, res);\n",
+                  "  if (process.env.DEV) { return (req) => Response.json(db.item.findMany()); }\n")
+    assert _state(tmp_path, {ROUTE: USES, "lib/with.ts": lib}) == "unknown"
+
+
+def test_a_wrapper_that_reads_its_arguments(tmp_path, js_mode):
+    lib = (HEAD + "export function withAuth(handler) {\n  register(arguments);\n"
+           "  return async (req) => {\n" + CHECK + "    return handler(req);\n  };\n}\n")
+    assert _state(tmp_path, {ROUTE: USES, "lib/with.ts": lib}) == "unknown"
+
+
+@pytest.mark.parametrize("line", [
+    "Object.assign(context, { req: fake });\n",
+    "const c = context;\n  c.req = fake;\n",
+])
+def test_a_context_that_is_used_as_a_whole_is_not_the_request(tmp_path, js_mode, line):
+    page = ("import { getToken } from 'next-auth/jwt';\nimport { db } from '@/lib/db';\n"
+            "export async function getServerSideProps(context) {\n  const fake = { cookies: {} };\n  " + line +
+            "  const t = await getToken({ req: context.req });\n  if (!t) return { notFound: true };\n"
+            "  return { props: { a: await db.item.findMany() } };\n}\nexport default function P() { return <p>x</p>; }\n")
+    assert _state(tmp_path, {"pages/items.tsx": page}, "/items") != "protected"
+
+
+def test_app_and_src_app_both_present(tmp_path, js_mode):
+    assert _state(tmp_path, {ROUTE: OPEN, "src/app/other.ts": "export {};\n", "middleware.ts": NEXTAUTH}) == "unknown"
+
+
+def test_page_extensions_that_cannot_be_read(tmp_path, js_mode):
+    assert _state(tmp_path, {ROUTE: OPEN, "middleware.ts": NEXTAUTH,
+                             "next.config.js": "module.exports = { pageExtensions: list() };\n"}) == "unknown"
+
+
+def test_the_root_page_under_a_base_path(tmp_path, js_mode):
+    page = ("import { db } from '@/lib/db';\nexport default async function P() {\n"
+            "  return <p>{(await db.item.findMany()).length}</p>;\n}\n")
+    assert _state(tmp_path, {"app/page.tsx": page, "middleware.ts": matcher("['/((?!zz).*)']"),
+                             "next.config.js": "module.exports = { basePath: '/b' };\n"}, "/b") == "unknown"
+
+
+def test_get_initial_props_is_not_evaluated(tmp_path, js_mode):
+    page = ("import { db } from '@/lib/db';\nfunction P() { return <p>x</p>; }\n"
+            "P.getInitialProps = async () => ({ a: await db.item.findMany() });\nexport default P;\n")
+    assert _state(tmp_path, {"pages/items.tsx": page}, "/items") == "unknown"
+
+
+def test_a_reassigned_server_props_of_the_page_wrapper(tmp_path, js_mode):
+    page = (AUTH0 + "export const getServerSideProps = withPageAuthRequired();\n"
+            "Object.assign(module.exports, { getServerSideProps: async () => ({ props: { a: 1 } }) });\n"
+            "export default function P() { return <p>x</p>; }\n")
+    assert _state(tmp_path, {"pages/items.tsx": page}, "/items") != "protected"
+
+
+def test_a_first_party_wrapper_around_a_pages_component(tmp_path, js_mode):
+    lib = "export const keep = (C) => C;\n"
+    page = "import { keep } from '@/lib/keep';\nexport default keep(function P() { return <p>x</p>; });\n"
+    assert _state(tmp_path, {"pages/items.tsx": page, "lib/keep.ts": lib}, "/items") == "unknown"
+
+
+@pytest.mark.parametrize("path,file", [
+    ("/favicon.ico", "app/favicon.ico/route.ts"), ("/_nexthing", "pages/_nexthing.ts")])
+def test_next_auth_skips_paths_by_their_prefix(tmp_path, js_mode, path, file):
+    body = OPEN if file.startswith("app") else "export default function h(req, res) { res.json(db.all()); }\n"
+    assert _state(tmp_path, {file: body, "middleware.ts": NEXTAUTH}, path) == "unprotected"
+
+
+def test_a_star_export_that_may_carry_the_matcher(tmp_path, js_mode):
+    assert _state(tmp_path, {ROUTE: OPEN, "middleware.ts": NEXTAUTH + "export * from 'some-lib';\n"}) == "unknown"
+
+
+def test_a_config_that_is_exported_twice(tmp_path, js_mode):
+    mw = NEXTAUTH + "const config = { matcher: '/api/:path*' };\nexports.config = { matcher: '/x' };\n"
+    assert _state(tmp_path, {ROUTE: OPEN, "middleware.ts": mw}) == "unknown"
+
+
+@pytest.mark.parametrize("call", [
+    "withAuth(...parts, {})", "withAuth((req) => {}, {}, extra)"])
+def test_with_auth_arguments_that_cannot_be_read(tmp_path, js_mode, call):
+    mw = ("import { withAuth } from 'next-auth/middleware';\nimport { parts, extra } from 'x';\n"
+          "export default " + call + ";\n")
+    assert _state(tmp_path, {ROUTE: OPEN, "middleware.ts": mw}) == "unknown"
+
+
+def test_a_middleware_export_that_is_written_again(tmp_path, js_mode):
+    mw = ("import { withAuth } from 'next-auth/middleware';\nexport const middleware = withAuth();\n"
+          "export const config = { matcher: '/api/:path*' };\n"
+          "Object.assign(module.exports, { middleware: () => {} });\n")
+    assert _state(tmp_path, {ROUTE: OPEN, "middleware.ts": mw}) == "unknown"

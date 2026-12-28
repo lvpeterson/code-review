@@ -20,8 +20,8 @@ from checks.jsengine import guards, routes_nextjs as nx, session_tables as table
 from checks.jsengine.auth import AuthState, record, too_deep
 from checks.jsengine.auth_tables import _variants
 from checks.jsengine.bindings import export_origins, origins, resolve_function, resolve_value
-from checks.jsengine.common import unrun
-from checks.jsengine.exprs import assigned_names, is_name, nodes, pattern_names, prop_of, proving, text, unwrap_await
+from checks.jsengine.common import read_lines, unrun
+from checks.jsengine.exprs import chain, is_name, nodes, pattern_names, prop_of, proving, text, unwrap_await
 from checks.jsengine.flow import tree, tree_body
 from checks.jsengine.next_matcher import covers
 from checks.jsengine.options import UNREADABLE, option_sets
@@ -31,6 +31,11 @@ from core.models import Route
 _API_WRAPPER = "npm:@auth0/nextjs-auth0#withApiAuthRequired"
 _PAGE_WRAPPER = "npm:@auth0/nextjs-auth0#withPageAuthRequired"
 PROTECTIVE_WRAPPERS = {_API_WRAPPER: ("app_route", "pages_api"), _PAGE_WRAPPER: ("page",)}
+_AXIOM = "npm:next-axiom#withAxiom"  # with exactly two parameters the function is taken for a config
+# library wrappers that call the handler with the request they were given and keep no result
+_TRANSPARENT = {
+    "npm:@sentry/nextjs#wrapRouteHandlerWithSentry", "npm:@sentry/nextjs#wrapApiHandlerWithSentry",
+    "npm:@sentry/nextjs#wrapGetServerSidePropsWithSentry", "npm:next-axiom#withAxiomRouteHandler", _AXIOM}
 _NEXT_AUTH = ("npm:next-auth/middleware#default", "npm:next-auth/middleware#withAuth")
 _CLERK = "npm:@clerk/nextjs/server#clerkMiddleware"
 _NEXT_AUTH_OPTIONS = {"pages", "cookies", "secret"}
@@ -55,6 +60,7 @@ class _Middleware:
     files: list
     matchers: object = None
     skips: tuple = ()  # paths next-auth never checks: (path, is a prefix)
+    reads_paths: bool = False  # a first-party function that looks at the path of the request
 
 
 @dataclass
@@ -143,7 +149,7 @@ def _passes_on(model, w) -> tuple | None:
     if sum(n.get("k") == "return" for n in nodes(factory.body)) != 1:
         return None
     everything = list(tree_body(file, factory.body, {factory.id}))
-    if name in assigned_names(everything) or any(is_name(n, "arguments") for n in everything):
+    if any(is_name(n, "arguments") for n in everything):
         return None
     inside = list(tree(file, closure))
     mine = {id(n) for n in inside}
@@ -170,38 +176,153 @@ def _without_handler(model, rel, closure, name: str):
     return out
 
 
-def _wrapped(model, info, handler, out: _Verdict) -> bool:
-    """Judge the wrappers, outermost first. False when one of them lets a visitor do work before
-    anything inside it can check."""
-    for w in handler.wrappers:
+def _same_request(model, rel, closure, name: str) -> bool:
+    """Is every call of the handler `name` in `closure` given the closure's own first parameter
+    first, as it came in?"""
+    file = model.ir[rel]
+    every = list(tree(file, closure))
+    calls = [n for n in every if n.get("k") == "call" and is_name(n.get("callee"), name)]
+    first = closure.params[0].name if closure.params else None
+    if not first:
+        return False
+    for call in calls:
+        given = (call.get("args") or [{}])[0]
+        if given.get("k") == "spread":  # `...args` to `...args`
+            given = given.get("e") or {}
+        if not is_name(given, first):
+            return False
+    # no other binding of the same name
+    inner = [file.function(n.get("ref")) for n in every if n.get("k") == "func"]
+    declared = {q.name for g in inner if g for q in g.params} | {g.name for g in inner if g}
+    declared |= {nm.get("id") for g in inner if g for q in g.params for nm, _, _ in pattern_names(q.pattern)}
+    for n in every:
+        if n.get("k") == "var":
+            declared |= {n.get("name")} | {nm.get("id") for nm, _, _ in pattern_names(n.get("pattern"))}
+        elif n.get("k") == "try":
+            declared.add(n.get("param"))
+        elif n.get("k") in ("assign", "assignx"):
+            declared |= {nm.get("id") for nm, _, _ in pattern_names(n.get("target"))}
+    if first in declared:
+        return False
+    return not _changes(model, rel, closure, every, first, {id(c) for c in calls})
+
+
+def _changes(model, rel, closure, every: list, first: str, skip: set) -> bool:
+    """May `closure` change the request `first`, itself, through an alias or through what it calls?
+    The calls in `skip` are those of the handler."""
+    analysis = guards._Analysis(model, "handler", frozenset(), (rel, "", None))
+    names = frozenset({first})
+    held = analysis._held(rel, closure, every, names)
+
+    def holds(v) -> bool:
+        return analysis._holds(rel, closure, v, names, held)
+
+    def rooted(t) -> bool:
+        base = chain(t)[0]
+        return isinstance(t, dict) and t.get("k") == "member" and is_name(base) and holds(base)
+
+    for n in every:
+        k = n.get("k")
+        if k in ("assign", "assignx") and rooted(n.get("target")):
+            return True
+        if k == "unary" and n.get("op") in ("delete", "++", "--") and rooted(n.get("e")):
+            return True
+        if k in ("call", "new") and id(n) not in skip:
+            callee = n.get("callee") or {}
+            if callee.get("k") == "member" and prop_of(callee) in guards._WRITERS and holds(callee.get("obj")):
+                return True
+            if analysis._may_write(rel, closure, n, names, held, set()):
+                return True
+    return False
+
+
+def _plain(e) -> bool:
+    """A literal, or an object or array of literals."""
+    if not isinstance(e, dict):
+        return False
+    if e.get("k") in ("str", "num", "bool", "null", "regex") or _literal_text(e) is not None:
+        return True
+    if e.get("k") == "arr":
+        return all(map(_plain, e.get("items") or []))
+    if e.get("k") == "obj":
+        props = _plain_props(e)
+        return props is not None and all(_plain(v) for _, v in props)
+    return False
+
+
+def _one_parameter(model, rel: str, fn) -> bool:
+    """At most one parameter, without a rest or default one."""
+    if len(fn.params) > 1 or any((p.pattern or {}).get("k") == "assignx" for p in fn.params):
+        return False
+    if not fn.params:
+        return True
+    # the IR does not mark a rest parameter: look for `...name` or `...{` in the function's lines
+    named = re.escape(fn.params[0].name) + r"\b" if fn.params[0].name else r"[\[{]"
+    lines = read_lines(model, rel)[max(fn.line - 1, 0):fn.end_line]
+    return not re.search(r"\.\.\.\s*(?:" + named + ")", "\n".join(lines))
+
+
+def _transparent(model, handler, at: int) -> bool:
+    """Is the library wrapper `handler.wrappers[at]` known to hand the request straight on?"""
+    w = handler.wrappers[at]
+    key = _library(model, w.origins, _TRANSPARENT)
+    args = w.call.get("args") or []
+    if not key or not args or args[0].get("k") == "spread" or not all(map(_plain, args[1:])):
+        return False
+    if not _is(key, {_AXIOM}):
+        return True
+    if at + 1 == len(handler.wrappers):
+        return _one_parameter(model, handler.file, handler.fn)
+    inner = _passes_on(model, handler.wrappers[at + 1])
+    return inner is not None and _one_parameter(model, *inner)
+
+
+def _protects(model, info, router: str, found) -> str | None:
+    """The protective library wrapper that `found` is, where it counts for this export."""
+    key = _library(model, found, set(PROTECTIVE_WRAPPERS))
+    if not key or info.kind not in next(v for k, v in PROTECTIVE_WRAPPERS.items() if _is(key, {k})):
+        return None
+    if info.kind == "page" and router == "pages" and info.export != "getServerSideProps":
+        return None
+    return key
+
+
+def _wrapped(model, info, router: str, handler, out: _Verdict) -> tuple[bool, bool]:
+    """Judge the wrappers, outermost first. The first value is False when one of them lets a visitor
+    do work before anything inside it can check; the second, when what is inside them may be given
+    another request than the one that came in."""
+    same = True
+    for at, w in enumerate(handler.wrappers):
         name = text(w.call.get("callee"))
         out.files.append(w.file)
-        key = _library(model, w.origins, set(PROTECTIVE_WRAPPERS))
-        if key and info.kind in next(v for k, v in PROTECTIVE_WRAPPERS.items() if _is(key, {k})):
+        if _protects(model, info, router, w.origins):
             out.protected = f"{name} requires a session"
-            return True
+            return True, same
+        if _transparent(model, handler, at):
+            continue
         if w.origins and all(o.kind != "func" for o in w.origins):
             # it may answer by itself, or run the function it is given only for something else
             out.unknown.append(f"wrapped by {name}(), which is not read")
-            return False
+            return False, same
         passed = _passes_on(model, w)
         if passed is None:
             out.unknown.append(f"{name}() may use the handler it is given in another way than calling it")
-            return False
+            return False, same
         rel, closure = passed
-        request = _request(model, info, rel, closure)
+        request = _request(model, info, rel, closure) if same else frozenset()
         got = _analyze(model, rel, closure, request, out, sensitive=frozenset({w.param}))
         if got.state == "guarded":
             out.protected = f"{name}(): {got.reason}"
-            return True
+            return True, same
         rest = _without_handler(model, rel, closure, w.param)
         if not guards.only_harmless(model, rel, rest, request=request):
             out.unknown.append(f"{name}() does work of its own that no session check covers")
-            return False
+            return False, same
         # a wrapper that looks at no session at all adds nothing; one that might is unknown
         if got.state == "unknown" and guards.analyze(model, rel, rest, request=request).state != "none":
             out.unknown.append(f"{name}(): {got.reason}")
-    return True
+        same = same and _same_request(model, rel, closure, w.param)
+    return True, same
 
 
 # -- the handler ------------------------------------------------------------------
@@ -228,7 +349,7 @@ def _page_companions(model, route, info, out: _Verdict) -> None:
             out.unknown.append(f"{other} runs without the check of the page")
 
 
-def _library_export(model, info, route_file: str, out: _Verdict) -> None:
+def _library_export(model, info, route_file: str, router: str, out: _Verdict) -> None:
     """`export const getServerSideProps = withPageAuthRequired()`: the wrapper needs no handler."""
     if info.expr is None or info.export and nx.exportwrites.rewritten(model, route_file, info.export):
         return
@@ -238,8 +359,7 @@ def _library_export(model, info, route_file: str, out: _Verdict) -> None:
         expr, file, fn = got
     call, _ = unwrap_await(expr)
     if isinstance(call, dict) and call.get("k") == "call":
-        key = _library(model, origins(model, file, call.get("callee") or {}, fn), set(PROTECTIVE_WRAPPERS))
-        if key and info.kind in next(v for k, v in PROTECTIVE_WRAPPERS.items() if _is(key, {k})):
+        if _protects(model, info, router, origins(model, file, call.get("callee") or {}, fn)):
             out.protected = f"{text(call.get('callee'))} requires a session"
             out.files.append(file)
 
@@ -257,16 +377,25 @@ def _in_browser(model, rel: str) -> bool:
 
 
 def _handler(model, route: Route, info) -> _Verdict:
+    out = _own_code(model, route, info)
+    # whatever the page's check is, these run without it
+    if out.protected and info.kind == "page" and info.export == "default" and _router(route, info) == "app":
+        _page_companions(model, route, info, out)
+    return out
+
+
+def _own_code(model, route: Route, info) -> _Verdict:
     out = _Verdict(files=[route.file])
     page = info.kind == "page"
+    router = _router(route, info)
     # a component of the pages router runs in the browser too
-    component = page and info.export == "default" and _router(route, info) == "pages"
+    component = page and info.export == "default" and router == "pages"
     if page and info.export == "default" and not component and _in_browser(model, route.file):
         return out  # it runs in the browser: nothing in it protects
     if info.export and info.kind != "action" and _forwarded(model, route.file, info.export):
         out.unknown.append(f"{info.export} is a re-export of another module")
         return out
-    _library_export(model, info, route.file, out)
+    _library_export(model, info, route.file, router, out)
     if out.protected:
         return out
     handler = info.handler
@@ -277,22 +406,19 @@ def _handler(model, route: Route, info) -> _Verdict:
     if page and info.export == "default" and not component and _in_browser(model, handler.file):
         return out
     if component:
-        if handler.wrappers and _library(model, handler.wrappers[0].origins, {_PAGE_WRAPPER}):
-            out.protected = "withPageAuthRequired requires a session"
-        elif handler.wrappers:
+        if handler.wrappers:
             out.unknown.append("the page is wrapped by code that runs in the browser too")
         if nx._sets_initial_props(model, route.file) and not route.meta.get("static_page"):
             out.unknown.append("getInitialProps is not evaluated")
         return out
-    if _wrapped(model, info, handler, out) and not out.protected:
-        request = _request(model, info, handler.file, handler.fn)
+    judged, same = _wrapped(model, info, router, handler, out)
+    if judged and not out.protected:
+        request = _request(model, info, handler.file, handler.fn) if same else frozenset()
         got = _analyze(model, handler.file, handler.fn, request, out)
         if got.state == "guarded":
             out.protected = got.reason
         elif got.state == "unknown":
             out.unknown.append(got.reason)
-    if out.protected and page and info.export == "default":
-        _page_companions(model, route, info, out)
     return out
 
 
@@ -449,6 +575,27 @@ def _next_auth(named: tuple, files: list) -> _Middleware:
     return _Middleware("protects", "next-auth middleware requires a session", files, skips=skips)
 
 
+def _reads_paths(model, files) -> bool:
+    """Does any of `files` look at the path or the URL of a request?"""
+    for rel in files:
+        for fn in model.ir[rel].functions if rel in model.ir else ():
+            every = list(nodes(fn.body))
+            # `new URL('/login', req.url)` only gives the address to send to; an assignment sets it
+            plain = {id(a) for n in every if n.get("k") == "new" and is_name(n.get("callee"), "URL")
+                     for a in (n.get("args") or [])[1:]}
+            plain |= {id(n.get("target")) for n in every if n.get("k") in ("assign", "assignx")}
+            held = {id(n.get("obj")) for n in every if n.get("k") == "member"}
+            for n in every:
+                prop = prop_of(n)
+                if id(n) not in plain and (prop in ("pathname", "href", "url")
+                                           or prop == "nextUrl" and id(n) not in held):
+                    return True
+                pattern = n.get("pattern") if n.get("k") == "var" else None
+                if any({"pathname", "href", "url"} & set(path) for _, path, _ in pattern_names(pattern)):
+                    return True
+    return False
+
+
 def _function(model, rel: str, name: str) -> _Middleware:
     """What the exported middleware function does."""
     files = [rel]
@@ -494,7 +641,7 @@ def _function(model, rel: str, name: str) -> _Middleware:
     got = guards.analyze(model, o.file, h, mode="middleware", request=_params(h))
     files += [o.file, *got.files]
     state = {"guarded": "protects", "none": "none"}.get(got.state, "unknown")
-    return _Middleware(state, f"{rel}: {got.reason}", files)
+    return _Middleware(state, f"{rel}: {got.reason}", files, reads_paths=_reads_paths(model, files))
 
 
 def _middleware(model, ctx, root: str) -> _Middleware:
@@ -532,8 +679,6 @@ def _read_middleware(model, ctx, root: str) -> _Middleware:
         return unknown(f"which of {', '.join(files)} Next.js runs cannot be told")
     if len(places) > 1:
         return unknown(f"app/ or pages/ exist both with and without src/, so whether {rel} runs cannot be told")
-    if config.extensions_dynamic:
-        return unknown(f"pageExtensions cannot be read, so whether {rel} runs cannot be told")
     if rel not in model.ir:
         return unknown(f"{rel} was not read")
     if kind == "proxy" and not _next_16(model, root):
@@ -564,9 +709,7 @@ def _matched(mw: _Middleware, config, path: str, catch_all: bool) -> str:
         if pattern is None:
             answers.append("maybe")
             continue
-        got = covers(pattern, path, catch_all)
-        if config.i18n and got != covers("/:locale" + pattern.rstrip("/"), "/:locale" + path.rstrip("/"), catch_all):
-            got = "maybe"
+        got = covers(pattern, path, catch_all)  # i18n apps: every route path is in doubt already
         if config.base and path == "/" and pattern != "/" and got == "yes" \
                 and covers(config.base + pattern, config.base, False) != "yes":
             got = "maybe"  # with a base path, `/base` has no slash after it
@@ -603,7 +746,12 @@ def _coverage(model, ctx, route: Route, info, mw: _Middleware) -> str:
         skipped = _skipped(mw, p)
         got = "no" if skipped == "yes" else _matched(mw, config, p, catch_all and ":" in p)
         answers.add("maybe" if skipped == "maybe" and got == "yes" else got)
-    return answers.pop() if len(answers) == 1 else "maybe"
+    got = answers.pop() if len(answers) == 1 else "maybe"
+    # with URLs left as they are, `/_next/data/..` of a page reaches the middleware under that name
+    if got == "yes" and config.raw_data_urls and (mw.skips or mw.reads_paths) \
+            and info.kind == "page" and _router(route, info) == "pages":
+        return "maybe"
+    return got
 
 
 # -- layouts ----------------------------------------------------------------------

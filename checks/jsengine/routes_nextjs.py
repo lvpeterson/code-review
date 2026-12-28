@@ -28,7 +28,8 @@ _METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 _ANY_METHOD = _METHODS[:5]
 _DEFAULT_EXTS = ["tsx", "ts", "jsx", "js"]
 _CONFIG = re.compile(r"^next\.config\.(js|mjs|cjs|ts|mts|cts)$")
-_CONFIG_KEYS = ("basePath", "pageExtensions", "rewrites", "i18n")
+_SKIP_NORMALIZE = ("skipMiddlewareUrlNormalize", "skipProxyUrlNormalize")
+_CONFIG_KEYS = ("basePath", "pageExtensions", "rewrites", "i18n", *_SKIP_NORMALIZE)
 _PAGE_SPECIALS = {"_app", "_document", "_error", "_middleware", "404", "500"}
 _METADATA = re.compile(r"^(sitemap|robots|manifest|(icon|apple-icon|opengraph-image|twitter-image)\d*)$")
 _INTERCEPT = re.compile(r"^(\(\.{1,3}\))+")
@@ -98,6 +99,7 @@ class _Config:
     rewrites: tuple = ()               # destinations of the literal rewrites
     rewrites_unread: bool = False      # there are rewrites that could not be read
     static_export: bool = False        # `output: 'export'`: no server runs, so no middleware
+    raw_data_urls: bool = False        # middleware may see `/_next/data/..` paths as they are
 
 
 class _Notes:
@@ -515,6 +517,11 @@ def _read_config(model, files: list[str], notes: _Notes) -> _Config:
             notes.add("not_source", files[0])
 
     cfg.i18n = any(not (is_null(v) or is_undefined(v)) for v, _, _ in values.get("i18n", []))
+    # anything but a literal `false` may turn it on, and so may a part of the config that is not read
+    cfg.raw_data_urls = not complete or any(
+        key in changed or any(not (is_null(v) or is_undefined(v) or v.get("k") == "bool" and not v.get("v"))
+                              for v, _, _ in values.get(key, []))
+        for key in _SKIP_NORMALIZE)
 
     if "rewrites" in changed or "*" in changed and values.get("rewrites"):
         notes.add("rewrites", files[0])
