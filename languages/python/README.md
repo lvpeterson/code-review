@@ -36,10 +36,12 @@ project-level findings when nothing else does.
   value inside it) makes it unknown. A decorator with a setting that can hand
   back more than one function protects only if each of them runs the check.
 - **A denial that may be ended** is not proof. A handler ends what is denied
-  inside its `try`, whatever it catches, unless every path through it raises or
-  answers with an error. Where such a handler is narrow, has no `raise` and
-  guards no `raise`, `assert` or project call, a real check that follows the
-  `try` still counts (an optional login, then a check). A context manager hands
+  inside its `try`, at any depth, whatever it catches, unless every path through
+  it raises or answers with an error, and a denial in another handler of that
+  `try` is then no proof either. Where such a handler is narrow, has no `raise`
+  and guards no `raise`, `assert` or project call, a real check that follows the
+  `try` still counts (an optional login, then a check). A hook or middleware gets
+  nothing from a helper that swallows its own check. A context manager hands
   the exception on only when it is a library's and not `suppress`, or a project's
   own that is read and proven to. One that cannot be traced to either (a
   parameter, a loop or `with` target, something on `self`, a method of a project
@@ -47,7 +49,17 @@ project-level findings when nothing else does.
   not run does not count, nor does one too many calls deep to judge. Not
   followed, so read as a check that runs: one in a `match` case, a comprehension
   or generator, a call of an `async def` without `await`, under a decorator that
-  swallows, or in an `except*` block.
+  swallows, or in an `except*` block. Also read as a check that runs: an error
+  answer (`return JSONResponse(..., status_code=401)`) that a FastAPI dependency
+  returns or a helper's caller drops; `partial(suppress, ...)` around a check in
+  a helper, hook or middleware; a helper that calls an object whose `__call__`
+  swallows; a handler that calls a function which denies only under a setting;
+  in a hook, an optional login inside a `try` whose outer handler denies; and in
+  a hook or middleware, a helper that reaches a swallowing check only under a
+  setting.
+  The other way round, a token loader hook followed by a second hook that tests
+  `getattr(g, "user", None)` or `g.get("user")`, or by a check inside the view,
+  is listed for review.
 - **PY-AUTHZ-004** flags a guard that is auth-named but never denies.
 - **Unparsed files** (Python 2, syntax newer than the running interpreter) get
   `REVIEW` pattern checks and one note listing them; they are never analyzed

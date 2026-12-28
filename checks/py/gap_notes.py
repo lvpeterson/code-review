@@ -164,11 +164,19 @@ def _login_note(project: PyProject, running) -> list:
              "under a decorator that swallows, or an except* block is read as one that runs",
              "max or min of a list option and a default is taken for a read, so a change made through it is not seen",
              "in a hook or middleware, a check in a helper that loops over an empty list counts as a check",
-             "helpers that call each other can be read as denying when one of them does not"]
+             "helpers that call each other can be read as denying when one of them does not",
+             "an error answer (`return JSONResponse(..., status_code=401)`) that a FastAPI dependency returns, or that "
+             "a helper's caller drops, counts as a check",
+             "`partial(suppress, ...)`, a helper that calls an object whose `__call__` swallows, a handler that calls a "
+             "function which denies only under a setting, and in a hook an optional login inside a `try` whose outer "
+             "handler denies can each leave a check counted that does not run",
+             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
             "A match on the user's organization, team or tenant counts as ownership, so a colleague's private record in the "
             "same organization can be open without a finding. So can a route whose ownership helper matches two files by the "
-            "ending of their path alone. Check these by hand."]
+            "ending of their path alone. Check these by hand. The other way round, a token loader hook followed by a "
+            "second hook that tests `getattr(g, \"user\", None)` or `g.get(\"user\")`, or by a check inside the view, is "
+            "listed for review."]
 
 
 def _imports_graphql(project: PyProject) -> bool:
