@@ -2053,6 +2053,7 @@ class _Anonymous:
             t = todo.pop()
             if any(_simple(n) == _ANON_FILTER for n in t.extends):
                 self.doubt(f.path)
+            self.component(f, t)
             bodies = [(m, m.body) for m in t.methods]
             bodies += [(None, x.init) for x in t.fields]
             for m, body in bodies:
@@ -2067,12 +2068,6 @@ class _Anonymous:
                             for n in nodes if isinstance(n, dict)):
                         self.doubt(f"{f.path}:{m.line}")
                     self.dsl_bean(m, f, t, env)
-                if m is not None and m.name == "customize" and len(m.params) == 1 and _simple(
-                        m.params[0].type) in ("AnonymousConfigurer", "AnonymousSpec") and any(
-                        _simple(x) == "Customizer" for x in t.implements):
-                    # a component that is itself the bean: its method is read as the lambda
-                    self.customizer({"k": "lambda", "params": [m.params[0].name], "body": m.body},
-                                    f, t, m, env, f"{f.path}:{m.line}")
                 names = {p.name for p in (m.params if m is not None else ())
                          if _simple(p.type) in ("AnonymousConfigurer", "AnonymousSpec")}
                 for n in nodes:
@@ -2085,6 +2080,29 @@ class _Anonymous:
                         todo.append(n)
                     else:
                         self.node(n, f, t, m, env, names, http)
+
+    def component(self, f, t) -> None:
+        """A class that is itself a Customizer, directly or through a supertype: its own typed
+        `customize` is read as the lambda of a bean. Without one, what an inherited method does to
+        an anonymous configurer is not read."""
+        if t.kind == "interface" or "abstract" in t.modifiers:
+            return
+        index = self.b.index
+        clauses = [(x, c) for c in (t, *index.supertypes(t)) for x in (*c.extends, *c.implements)]
+        if not any(_simple(x) == "Customizer" for x, _ in clauses):
+            return
+        typed = [m for m in t.methods if m.name == "customize" and len(m.params) == 1
+                 and _simple(m.params[0].type) in ("AnonymousConfigurer", "AnonymousSpec")]
+        for m in typed:
+            self.customizer({"k": "lambda", "params": [m.params[0].name], "body": m.body},
+                            f, t, m, _local_env(m), f"{f.path}:{m.line}")
+        if typed:
+            return
+        if any("AnonymousConfigurer" in x or "AnonymousSpec" in x for x, _ in clauses):
+            self.doubt(f"{f.path}:{t.line}")
+        elif any(_simple(x) == "Customizer" and self._untyped_customizer(x, index.file_of(c))
+                 for x, c in clauses):
+            self.untyped = self.untyped or f"{f.path}:{t.line}"
 
     def dsl_bean(self, m: Method, f, t, env) -> None:
         """Spring Security 7 applies a `@Bean Customizer<T>` to the `HttpSecurity` method that

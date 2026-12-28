@@ -397,3 +397,36 @@ def test_component_that_is_the_anonymous_customizer(tmp_path):
            "public void customize(AnonymousConfigurer<HttpSecurity> c) { helper.set(c); } }")
     got = _bean_states(tmp_path, "", extra={J + "K.java": src})
     assert got["guest"] == "unknown"
+
+
+ANON_BASE = ("package com.example; class Base<C> implements Customizer<C> { private final Customizer<C> d; "
+             "Base(Customizer<C> d) { this.d = d; } public void customize(C c) { d.customize(c); } }")
+
+
+@pytest.mark.parametrize("files", [
+    # the lambda is handed to a generic base, so no `customize` of the component says what it does
+    {J + "Base.java": ANON_BASE,
+     J + "K.java": "package com.example; @Component class K extends Base<AnonymousConfigurer<HttpSecurity>> "
+                   '{ K() { super(a -> a.authorities("ROLE_GUEST")); } }'},
+    {J + "I.java": f"package com.example; interface AnonC extends {ANON_TYPE} {{}}",
+     J + "K.java": "package com.example; @Component class K implements AnonC "
+                   "{ public void customize(AnonymousConfigurer<HttpSecurity> c) { Helper.set(c); } }"},
+    {J + "I.java": f"package com.example; abstract class Mid implements {ANON_TYPE} {{}}",
+     J + "K.java": "package com.example; @Component class K extends Mid {}"},
+])
+def test_component_reaching_customizer_through_a_supertype(tmp_path, files):
+    got = _bean_states(tmp_path, "", extra=files)
+    assert got["guest"] == "unknown" and got["authority"] == "unknown"
+
+
+def test_typed_customize_through_an_interface_is_read(tmp_path):
+    got = _bean_states(tmp_path, "", extra={
+        J + "I.java": f"package com.example; interface AnonC extends {ANON_TYPE} {{}}",
+        J + "K.java": "package com.example; @Component class K implements AnonC "
+                      '{ public void customize(AnonymousConfigurer<HttpSecurity> c) { c.authorities("ROLE_GUEST"); } }'})
+    assert got == ANON_HELD
+
+
+def test_generic_customizer_base_without_anything_anonymous(tmp_path):
+    got = _bean_states(tmp_path, "", extra={J + "Base.java": ANON_BASE})
+    assert set(got.values()) == {"protected"}
