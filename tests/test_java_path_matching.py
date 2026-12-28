@@ -152,3 +152,36 @@ def test_a_spring_version_behind_its_property_is_read(tmp_path):
         "<dependency><groupId>org.springframework</groupId><artifactId>spring-webmvc</artifactId>"
         "<version>${spring.version}</version></dependency></dependencies></project>")}
     assert run(tmp_path, both(), spring="5.3.30", extra=files)["state"] == "protected"
+
+
+# -- review of the suffix rule ------------------------------------------------------
+
+OLD = "5.2.25.RELEASE"
+
+
+@pytest.mark.parametrize("rule", [
+    rules('authorizeRequests().mvcMatchers("/admin/**").hasRole("ADMIN")'),
+    'mvcMatcher("/admin/**").authorizeRequests().anyRequest().hasRole("ADMIN")',
+])
+def test_an_open_ended_mvc_pattern_does_not_take_the_suffixed_form(tmp_path, rule):
+    # `/admin/**` matches `/admin`, but neither it nor `/admin/**.*` matches `/admin.json`
+    got = run(tmp_path, rule, spring=OLD)
+    assert got["state"] != "protected"
+
+
+def test_a_multi_dot_extension_named_in_a_rule_is_tried(tmp_path):
+    ignoring = '  @Bean WebSecurityCustomizer w() { return web -> web.ignoring().antMatchers("/**/*.min.js"); }\n'
+    got = run(tmp_path, "authorizeRequests().anyRequest().authenticated()", spring=OLD, ignoring=ignoring)
+    assert got["state"] != "protected"
+
+
+def test_a_dot_in_an_earlier_segment_gets_no_suffix_variant(tmp_path):
+    rule = rules('authorizeRequests().antMatchers("/v1.0/admin", "/v1.0/admin/").hasRole("ADMIN")')
+    assert run(tmp_path, rule, spring=OLD, path="/v1.0/admin")["state"] == "protected"
+
+
+def test_mvc_pattern_under_a_prefix_still_takes_the_suffixed_path(tmp_path):
+    # `/api/**` matches `/api/admin.json`
+    got = run(tmp_path, rules('authorizeRequests().mvcMatchers("/api/**").hasRole("ADMIN")'), spring=OLD,
+              path="/api/admin")
+    assert got["state"] == "protected"

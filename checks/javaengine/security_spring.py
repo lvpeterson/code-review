@@ -502,7 +502,9 @@ def _patterns_match(patterns: list[str], regex: bool, path: str, exact: bool = F
     best = _NO
     for p in patterns:
         if suffix:
-            seen = path + suffix if exact or "." in p else path
+            # an MVC pattern takes the suffix only where `p + ".*"` can match it: not after `/**`
+            open_end = p.endswith("/**") or bool(re.search(r"/\{\*[^}]*\}$", p))
+            seen = path + suffix if exact or "." in p or open_end else path
             got = (_regex_exact if exact else _regex)(p, seen) if regex else _ant(p, seen)
         elif slash and exact:
             got = _regex_exact(p, path) if regex else _ant_exact(p, path)
@@ -560,7 +562,8 @@ def slash_variant(sec: SecurityModel, path: str) -> bool:
 def suffix_variants(sec: SecurityModel, path: str) -> list[str]:
     """The suffixes of `path` to judge too: any one (`.json`, one nothing names), and each the
     servlet URL rules name, such as the `.css` of a static-resource opening."""
-    if path == UNRESOLVED_PATH or path.endswith("/") or "." in path.rpartition("/")[2] \
+    # Spring adds no suffix to a mapping that has a dot anywhere
+    if path == UNRESOLVED_PATH or path.endswith("/") or "." in path \
             or not sec.suffix_possible:
         return []
     chains = [c for c in sec.chains if not c.reactive]
@@ -570,7 +573,9 @@ def suffix_variants(sec: SecurityModel, path: str) -> list[str]:
     for patterns, regex in groups:
         for p in patterns or []:
             if regex or "." in p:
-                named += re.findall(r"[A-Za-z0-9_]+", p)
+                q = p.replace("\\.", ".").replace("[.]", ".")
+                named += re.findall(r"[A-Za-z0-9_]+", q)
+                named += re.findall(r"(?<=\.)[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+", q)  # `.min.js`
     return ["." + s for s in dict.fromkeys(["json", "anyother", *named])]
 
 
