@@ -56,11 +56,20 @@ def _local_type(node: dict) -> str | None:
 
 def _collect_block(node, out: dict[str, str | None]) -> None:
     """Variables declared below the top level of a body (nested blocks, loops, catch
-    params, foreach vars, instanceof binds). Lambdas and local classes have own scopes."""
-    if isinstance(node, dict):
+    params, foreach vars, instanceof binds). Lambdas and local classes have own scopes.
+
+    Pre-order over an explicit stack: expressions such as concatenations can be very deep."""
+    stack = [node]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(reversed(node))
+            continue
+        if not isinstance(node, dict):
+            continue
         k = node.get("k")
         if k in ("lambda", "local_class"):
-            return
+            continue
         if k == "local" and "name" in node:
             _declare(out, node["name"], _local_type(node))
         elif k == "foreach" and "name" in node:
@@ -73,12 +82,8 @@ def _collect_block(node, out: dict[str, str | None]) -> None:
         elif k is None and "types" in node and "name" in node:
             types = node["types"]
             _declare(out, node["name"], types[0] if len(types) == 1 else None)
-        for key, v in node.items():
-            if key != "anon" and isinstance(v, (dict, list)):
-                _collect_block(v, out)
-    elif isinstance(node, list):
-        for v in node:
-            _collect_block(v, out)
+        stack.extend(reversed([v for key, v in node.items()
+                               if key != "anon" and isinstance(v, (dict, list))]))
 
 
 def _own_vars(m: Method) -> dict[str, str | None]:
@@ -103,27 +108,30 @@ def _own_vars(m: Method) -> dict[str, str | None]:
 
 def _find_anon_and_lambdas(body, t: TypeDecl, cur: Method, by_name: dict,
                            lam_parent: dict, class_encl: dict) -> None:
-    """Map each lambda, anonymous class and local class to the method whose body holds it."""
-    if isinstance(body, list):
-        for v in body:
-            _find_anon_and_lambdas(v, t, cur, by_name, lam_parent, class_encl)
-        return
-    if not isinstance(body, dict):
-        return
-    k = body.get("k")
-    if k == "lambda":
-        lam = by_name.get(body.get("method"))
-        if lam is not None:
-            lam_parent[(id(t), lam.name)] = cur
-            _find_anon_and_lambdas(body.get("body"), t, lam, by_name, lam_parent, class_encl)
-        return
-    if k == "local_class":
-        _note_class(class_encl, f"{t.qualified}.{body.get('type')}", (t, cur))
-    if k == "new" and body.get("anon"):
-        _note_class(class_encl, body["anon"], (t, cur))
-    for key, v in body.items():
-        if key != "anon" and isinstance(v, (dict, list)):
-            _find_anon_and_lambdas(v, t, cur, by_name, lam_parent, class_encl)
+    """Map each lambda, anonymous class and local class to the method whose body holds it.
+
+    Pre-order over an explicit stack of (node, method that holds it)."""
+    stack = [(body, cur)]
+    while stack:
+        body, cur = stack.pop()
+        if isinstance(body, list):
+            stack.extend((v, cur) for v in reversed(body))
+            continue
+        if not isinstance(body, dict):
+            continue
+        k = body.get("k")
+        if k == "lambda":
+            lam = by_name.get(body.get("method"))
+            if lam is not None:
+                lam_parent[(id(t), lam.name)] = cur
+                stack.append((body.get("body"), lam))
+            continue
+        if k == "local_class":
+            _note_class(class_encl, f"{t.qualified}.{body.get('type')}", (t, cur))
+        if k == "new" and body.get("anon"):
+            _note_class(class_encl, body["anon"], (t, cur))
+        stack.extend((v, cur) for v in reversed([v for key, v in body.items()
+                                                 if key != "anon" and isinstance(v, (dict, list))]))
 
 
 def _note_class(class_encl: dict, qualified: str, owner) -> None:
@@ -147,6 +155,7 @@ class Index:
         self._supers: dict[int, list[TypeDecl]] = {}
         self._impls: dict[int, list[TypeDecl]] | None = None
         self._encl: tuple[dict, dict] | None = None
+        self._encl_failed = False
         self._vars: dict[tuple[int, int], dict[str, str | None]] = {}
 
     # -- types ---------------------------------------------------------
@@ -347,11 +356,15 @@ class Index:
         if self._encl is None:
             lam_parent: dict = {}
             class_encl: dict = {}
-            for t in self._all:
-                by_name = {x.name: x for x in t.methods if x.name.startswith("lambda$")}
-                for root in t.methods:
-                    if not root.name.startswith("lambda$"):
-                        _find_anon_and_lambdas(root.body, t, root, by_name, lam_parent, class_encl)
+            try:
+                for t in self._all:
+                    by_name = {x.name: x for x in t.methods if x.name.startswith("lambda$")}
+                    for root in t.methods:
+                        if not root.name.startswith("lambda$"):
+                            _find_anon_and_lambdas(root.body, t, root, by_name, lam_parent, class_encl)
+            except Exception:  # noqa: BLE001 -- fail once, not on every lookup
+                lam_parent, class_encl = {}, {}
+                self._encl_failed = True
             self._encl = (lam_parent, class_encl)
         return self._encl
 
@@ -393,6 +406,9 @@ class Index:
                     return "local", None, self.file_of(t)  # ambiguous local class
                 t, m = enc
                 continue
+            if self._encl_failed and t.outer:
+                # Without the maps a nested class may capture a local: unknown, not an outer field.
+                return "local", None, self.file_of(t)
             t = self._qualified.get(t.outer) if t.outer else None
         return None, None, f
 

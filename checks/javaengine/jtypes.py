@@ -160,6 +160,7 @@ _returns("java.nio.file.Files", "java.io.BufferedReader", "newBufferedReader")
 _returns("java.nio.file.Files", "java.io.BufferedWriter", "newBufferedWriter")
 _returns("java.nio.file.Files", _STR, "readString")
 _returns("java.io.File", _PATH, "toPath")
+_returns("java.io.File", "java.io.File[]", "listFiles")
 _returns("java.io.File", "java.io.File", "getParentFile getAbsoluteFile getCanonicalFile")
 _returns("java.io.File", _URI, "toURI")
 _returns("java.io.File", _STR, "getName getPath getAbsolutePath getCanonicalPath getParent")
@@ -173,6 +174,7 @@ _returns("org.springframework.core.io.Resource", "java.io.File", "getFile")
 # URLs and HTTP clients
 _returns(_URI, _URI, "create resolve normalize")
 _returns(_URI, "java.net.URL", "toURL")
+_returns("java.net.URLConnection", _IN, "getInputStream")
 _returns("java.net.URL", _URI, "toURI")
 _returns("java.net.URL", "java.net.URLConnection", "openConnection")
 _returns("java.net.URL", _IN, "openStream")
@@ -238,6 +240,8 @@ LIB_SUPERS: dict[str, list[str]] = {
     _SQL + "PreparedStatement": [_SQL + "Statement"],
     _SQL + "CallableStatement": [_SQL + "PreparedStatement"],
     _JH + "HttpServletRequest": [_J + "ServletRequest"],
+    _JH + "HttpServlet": [_J + "GenericServlet"],
+    _J + "GenericServlet": [_J + "ServletConfig"],
     _JH + "HttpServletRequestWrapper": [_JH + "HttpServletRequest"],
     _WEB + "multipart.MultipartHttpServletRequest": [_JH + "HttpServletRequest"],
     _NAMED + "NamedParameterJdbcTemplate": [],
@@ -279,6 +283,9 @@ LIB_SUPERS["java.util.jar.JarInputStream"] = ["java.util.zip.ZipInputStream"]
 for _name in ("java.util.zip.ZipOutputStream", "java.util.zip.GZIPOutputStream"):
     LIB_SUPERS[_name] = ["java.io.FilterOutputStream"]
 
+# Types whose single generic argument is the type of an element.
+_ITERABLES = ("java.lang.Iterable", "java.util.Collection", "java.util.List", "java.util.Set")
+
 _JAVA_LANG = frozenset(
     "AutoCloseable Boolean Byte CharSequence Character Class ClassLoader Cloneable Comparable Double Enum Error"
     " Exception Float IllegalArgumentException IllegalStateException Integer Iterable Long Math"
@@ -294,6 +301,7 @@ def _known_types() -> frozenset[str]:
     out += [type_q for type_q, _ in LIB_RETURNS] + [r.replace("[]", "") for r in LIB_RETURNS.values()]
     for name, supers in LIB_SUPERS.items():
         out += [name, *supers]
+    out += _ITERABLES
     return frozenset(t for t in out if "." in t)
 
 
@@ -335,6 +343,7 @@ class TypeEnv:
         self.f = f
         self.t = t
         self.m = m
+        self._type_vars = (*t.type_vars, *m.type_vars)
         self._scopes: list[dict[str, str | None]] = [{}]
         for p in m.params:
             text = p.type + "[]" if p.varargs and p.type and not p.type.endswith(("]", "...")) else p.type
@@ -354,13 +363,41 @@ class TypeEnv:
         if type_text == "var":
             ty = self.type_of(init)
         else:
-            ty = self._qualify(type_text, self.f, self.t)
+            ty = self._own(type_text)
         self._scopes[-1][name] = ty
+
+    def element_type(self, type_q: str | None) -> str | None:
+        """The type of one element: `T[]` gives `T`; `List<T>` and other known iterables, written
+        with their argument, give `T`. Anything else is unknown."""
+        text = (type_q or "").strip()
+        if text.endswith("[]"):
+            return text[:-2]
+        head, _, rest = text.partition("<")
+        if not rest.endswith(">") or self._own(head) not in _ITERABLES:
+            return None
+        argument, depth = rest[:-1].strip(), 0
+        for ch in argument:
+            depth += (ch == "<") - (ch == ">")
+            if ch == "," and depth == 0:
+                return None
+        argument = _TYPE_ANNOTATION.sub("", argument)
+        if argument.startswith("?"):
+            bound = argument[1:].split(None, 1)
+            if len(bound) != 2 or bound[0] != "extends":
+                return None
+            argument = bound[1]
+        return self._own(argument)
 
     # -- type names ----------------------------------------------------
 
-    def _qualify(self, text: str | None, f: FileIR, cls: TypeDecl | None) -> str | None:
-        """The type written as `text` in file `f`, inside class `cls`."""
+    def _own(self, text: str | None) -> str | None:
+        """The type written as `text` in the method being typed."""
+        return self._qualify(text, self.f, self.t, self._type_vars)
+
+    def _qualify(self, text: str | None, f: FileIR, cls: TypeDecl | None,
+                 type_vars: tuple[str, ...] | None = None) -> str | None:
+        """The type written as `text` in file `f`, inside class `cls`. A type variable (of
+        `type_vars`, by default those of `cls`) is unknown."""
         if not text:
             return None
         text = _TYPE_ANNOTATION.sub("", text)
@@ -376,6 +413,10 @@ class TypeEnv:
         dims = base.count("[]") + base.count("...")
         base = "".join(base.replace("[]", "").replace("...", "").split())
         if not base or base == "var" or "&" in base or "|" in base:
+            return None
+        if type_vars is None:
+            type_vars = cls.type_vars if cls is not None else ()
+        if base.partition(".")[0] in type_vars:
             return None
         name = base if base in _PRIMITIVES else self._qualify_name(base, f, cls)
         return name + "[]" * dims
@@ -502,15 +543,15 @@ class TypeEnv:
         if k == "field":
             return self._field(e, of("obj"))
         if k == "new":
-            return e.get("anon") or self._qualify(e.get("type"), self.f, self.t)
+            return e.get("anon") or self._own(e.get("type"))
         if k == "newarray":
-            element = self._qualify(e.get("type"), self.f, self.t)
+            element = self._own(e.get("type"))
             return element + "[]" * max(1, len(e.get("dims") or [])) if element else None
         if k == "index":
             obj = of("obj")
             return obj[:-2] if obj and obj.endswith("[]") else None
         if k == "cast":
-            return self._qualify(e.get("type"), self.f, self.t)
+            return self._own(e.get("type"))
         if k == "bin":
             if e.get("op") in _BOOLEAN_OPS:
                 return "boolean"
@@ -533,7 +574,7 @@ class TypeEnv:
         if k == "this":
             return self.t.qualified
         if k == "super":
-            return self._qualify(self.t.extends[0], self.f, self.t) if self.t.extends else None
+            return self._own(self.t.extends[0]) if self.t.extends else None
         return None
 
     def _variable(self, name: str) -> tuple[bool, str | None]:
@@ -546,7 +587,7 @@ class TypeEnv:
             return True, self._field_type(found)
         kind, text, tf = self.index._lookup_var(name, self.f, self.t, None)
         if kind:
-            return True, self._qualify(text, tf, None)
+            return True, self._qualify(text, tf, None, self._type_vars)
         for owner in self.index._static_import_types(name, self.f):
             found = self.index._find_field(owner, name)
             if found is not None:
@@ -566,6 +607,12 @@ class TypeEnv:
 
     def _field(self, e: dict, obj_type: str | None) -> str | None:
         name, obj = e.get("name") or "", e.get("obj")
+        if name == "this":  # `X.this`: an enclosing class
+            written = obj
+            while isinstance(written, dict) and written.get("k") == "field":
+                written = {"id": written.get("name")}
+            ident = written.get("id") if isinstance(written, dict) else None
+            return next((c.qualified for c in self.index._enclosing(self.t) if c.name == ident), None)
         if isinstance(obj, dict) and obj.get("k") == "this":
             obj_type = self.t.qualified
         if obj_type:
@@ -605,10 +652,23 @@ class TypeEnv:
         """The one return type of the in-repo candidates, else None."""
         found = []
         for owner, meth in targets:
-            ty = self._qualify(meth.return_type, self.index.file_of(owner), owner)
+            ty = self._qualify(meth.return_type, self.index.file_of(owner), owner,
+                               (*owner.type_vars, *meth.type_vars))
             if ty not in found:
                 found.append(ty)
         return found[0] if len(found) == 1 else None
+
+    def _outward(self, name: str, n: int) -> str | None:
+        """An unqualified library call: the class itself, then the enclosing classes. It stops at a
+        class with a supertype nothing is known about, which may declare the method."""
+        for scope in self.index._enclosing(self.t):
+            result = self._library(scope.qualified, name, n)
+            if result is not None:
+                return result
+            if any(s not in _KNOWN and not s.startswith("java.lang.") and s not in self.index._qualified
+                   for s in self.supers(scope.qualified)):
+                break
+        return None
 
     def _call(self, e: dict, recv: str | None) -> str | None:
         name, obj, n = e.get("name") or "", e.get("obj"), len(e.get("args") or [])
@@ -616,7 +676,10 @@ class TypeEnv:
             targets = self.index.resolve_call(self.f, self.t, self.m, e)
             if targets:
                 return self._declared(targets)
-            result = self._library(self.t.qualified, name, n)
+            if obj is None:
+                result = self._outward(name, n)
+            else:
+                result = self._library(self.t.qualified, name, n)
             if result is None and obj is None:
                 for imp in self.f.static_imports:
                     owner, _, member = imp.rpartition(".")

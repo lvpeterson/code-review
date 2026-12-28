@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from checks.javaengine import taint_tables
+from checks.javaengine import names, taint_tables
 from checks.javaengine.ir import iter_types
 from checks.javaengine.jtypes import LIB_RETURNS, LIB_SUPERS, TypeEnv
 from tests.javaengine_util import fresh_model, write_tree
@@ -193,10 +193,11 @@ def test_deep_chain_does_not_recurse(tmp_path):
     assert env.type_of(expr) == "java.lang.String"
 
 
-def test_deep_chain_from_source(tmp_path):
-    chain = "new StringBuilder()" + ".append(a)" * 500
-    result = types_of(tmp_path, chain + ";", params="String a")
-    assert result in ([], [None], ["java.lang.StringBuilder"])
+# The frontend lowers call chains recursively and gives up near 490 calls: the longer chain is unknown.
+@pytest.mark.parametrize("calls,expected", [(300, "java.lang.StringBuilder"), (600, None)])
+def test_deep_chain_from_source(tmp_path, calls, expected):
+    chain = "new StringBuilder()" + ".append(a)" * calls
+    assert types_of(tmp_path, chain + ";", params="String a") == [expected]
 
 
 @pytest.mark.parametrize("type_q,method", [
@@ -216,3 +217,104 @@ def test_lib_supers_point_at_lists():
     assert LIB_SUPERS["java.sql.PreparedStatement"] == ["java.sql.Statement"]
     assert taint_tables.lookup_sinks("java.sql.PreparedStatement", "execute",
                                      LIB_SUPERS["java.sql.PreparedStatement"])
+
+
+def test_long_concatenation_elsewhere_keeps_static_receivers(tmp_path):
+    big = ("package com.example;\npublic class Big { void f() { String s = "
+           + " + ".join(['"x"'] * 3000) + "; } }\n")
+    env, m = env_for(tmp_path, {"App.java": app("Runtime.getRuntime().exec(q);", params="String q"),
+                                "Big.java": big})
+    receiver = m.body[0]["e"]["obj"]
+    assert env.type_of(receiver) == "java.lang.Runtime"
+    assert env.type_of(receiver) == "java.lang.Runtime"
+
+
+def test_failed_maps_are_cached_and_nested_classes_stay_unknown(tmp_path, monkeypatch):
+    env, _ = env_for(tmp_path, {"App.java": app("Runnable r = new Runnable() { public void run() {} };",
+                                                members="private String v;")})
+    calls = []
+
+    def boom(*args):
+        calls.append(1)
+        raise RecursionError
+
+    monkeypatch.setattr(names, "_find_anon_and_lambdas", boom)
+    assert env.type_of(name("Runtime")) == "java.lang.Runtime"
+    assert env.type_of(name("Files")) == "Files"
+    assert len(calls) == 1
+    anon = env.t.inner[0]
+    assert env.index._lookup_var("v2", env.f, anon, None)[:2] == ("local", None)
+
+
+def test_type_variables_are_unknown(tmp_path):
+    box = ("package com.example;\npublic class Box<V> { V value; V get() { return value; }\n"
+           "  V[] all() { return null; } }\n")
+    env, m = env_for(tmp_path, {"App.java": (
+        "package com.example;\nimport java.sql.Statement;\npublic class App<E> {\n  E item;\n"
+        "  <T> T id(T t) { return t; }\n"
+        "  <T, S extends Statement> void run(T q, S st, T[] many, Box<String> box) {\n"
+        "    return q; return st; return many; return many[0]; return item; return id(q);\n"
+        "    return box.value; return box.get(); return box.all(); return (T) q;\n  }\n}\n"),
+        "Box.java": box})
+    assert walk(env, m) == [None] * 10
+
+
+def test_type_variables_reach_local_anonymous_and_lambda_scopes(tmp_path):
+    env, _ = env_for(tmp_path, {"App.java": (
+        "package com.example;\npublic class App {\n  <T> void run(T q) {\n"
+        "    class Local { T f; void in(T a) {} }\n"
+        "    Runnable r = new Runnable() { public void run() { String s = null; } };\n"
+        "    Runnable l = () -> {};\n  }\n}\n")})
+    local, anon = env.t.inner
+    assert local.type_vars == anon.type_vars == ("T",)
+    assert [x.type_vars for x in env.t.methods if x.name.startswith("lambda$")] == [("T",)]
+    assert [x.type_vars for x in local.methods] == [("T",)]
+
+
+def test_qualified_this(tmp_path):
+    assert types_of(tmp_path, "return App.this; App.this.jdbc.execute(a); return App.this.jdbc; return Other.this;",
+                    "import org.springframework.jdbc.core.JdbcTemplate;", "String a",
+                    "private JdbcTemplate jdbc;") \
+        == ["com.example.App", None, "org.springframework.jdbc.core.JdbcTemplate", None]
+
+
+@pytest.mark.parametrize("inner_extends,expected", [
+    ("", "org.springframework.jdbc.core.JdbcTemplate"),
+    (" implements Runnable", "org.springframework.jdbc.core.JdbcTemplate"),
+    (" extends com.vendor.Base", None),
+])
+def test_unqualified_call_is_looked_up_outward(tmp_path, inner_extends, expected):
+    text = ("package com.example;\nimport org.springframework.jdbc.core.support.JdbcDaoSupport;\n"
+            "public class App extends JdbcDaoSupport {\n"
+            f"  class Inner{inner_extends} {{ void run() {{ return getJdbcTemplate(); }} }}\n}}\n")
+    env, m = env_for(tmp_path, {"App.java": text}, cls="Inner")
+    assert walk(env, m) == [expected]
+
+
+def test_library_table_gaps(tmp_path):
+    assert types_of(tmp_path, "return dir.listFiles(); return conn.getInputStream(); return http.getInputStream();",
+                    "import java.io.File;\nimport java.net.URLConnection;\nimport java.net.HttpURLConnection;",
+                    "File dir, URLConnection conn, HttpURLConnection http") \
+        == ["java.io.File[]", "java.io.InputStream", "java.io.InputStream"]
+
+
+@pytest.mark.parametrize("base", ["HttpServlet", "GenericServlet"])
+def test_servlet_context_in_servlet_subclass(tmp_path, base):
+    package = "jakarta.servlet.http" if base == "HttpServlet" else "jakarta.servlet"
+    text = (f"package com.example;\nimport {package}.{base};\n"
+            f"public class App extends {base} {{ void run() {{ return getServletContext(); }} }}\n")
+    env, m = env_for(tmp_path, {"App.java": text})
+    assert walk(env, m) == ["jakarta.servlet.ServletContext"]
+
+
+def test_element_type(tmp_path):
+    env, _ = env_for(tmp_path, {"App.java": app("", "import java.util.*;\nimport java.io.File;")})
+    assert env.element_type("java.io.File[]") == "java.io.File"
+    assert env.element_type("java.lang.String[][]") == "java.lang.String[]"
+    assert env.element_type("List<String>") == "java.lang.String"
+    assert env.element_type("java.util.Set<? extends File>") == "java.io.File"
+    assert env.element_type("Collection<Map<String, File>>") == "Map"
+    assert env.element_type("Iterable<String[]>") == "java.lang.String[]"
+    for unknown in (None, "", "java.util.List", "List<?>", "List<? super File>", "Map<String, File>",
+                    "Optional<String>", "java.lang.String"):
+        assert env.element_type(unknown) is None
