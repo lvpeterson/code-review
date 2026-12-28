@@ -20,7 +20,7 @@ from typing import Optional
 
 from checks import idor as idor_checks
 from checks.py import auth as pyauth
-from checks.py import dynamo_bulk, dynamo_escape, dynamo_keys, dynamo_schema, dynamo_user
+from checks.py import dynamo_bulk, dynamo_escape, dynamo_keys, dynamo_object, dynamo_schema, dynamo_user
 from checks.py import entry as pyentry
 from checks.py import rulebase
 from checks.py import valueflow as vf
@@ -2459,8 +2459,19 @@ class _Run:
                     dicts += inner.values
             elif k.arg in ("ExpressionAttributeValues", "ExpressionAttributeNames"):
                 dicts.append(k.value)
-        return any(w.client and w.hidden for d in dicts for w in self.writes.of(frame, d, self._anchor(call))) \
+        return any(self._sent_writes(frame, call, d) for d in dicts) \
             or any(self._overwritten(frame, n) for d in dicts for n in ast.walk(d))
+
+    def _sent_writes(self, frame, call: ast.Call, node) -> bool:
+        """Something else wrote client data into the dict `node` that the call sends. Of an item
+        that comes from an object, a name that no key has does not count."""
+        anchor = self._anchor(call)
+        made, writes = dynamo_object.Objects(self.writes).of(frame, node, anchor)
+        writes = [w for w in [*writes, *self.writes.of(frame, node, anchor)] if w.client and w.hidden]
+        if made and _leaf(call) == "put_item" and writes:
+            schema = self._schema(frame, call) or ()
+            writes = [w for w in writes if w.name is None or w.name in schema or _key_like(w.name)]
+        return bool(writes)
 
     def _params_written(self, frame, call: ast.Call) -> bool:
         """The client may write into a dict inside `**params`: `params['Key'].update(body)`."""

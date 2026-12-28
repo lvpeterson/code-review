@@ -1281,3 +1281,143 @@ _OWNROW = {
 @pytest.mark.parametrize("step", _OWNROW.values(), ids=_OWNROW)
 def test_the_callers_own_row_updated_in_named_fields_stays_clean(tmp_path, step, extra):
     assert _found(tmp_path, _LOAD + step, _ROWPRE, extra) == []
+
+# -- fix round 2: an item that comes from an object -------------------------------------------
+
+_OBJECTS = """
+from dataclasses import dataclass, asdict
+from pydantic import BaseModel
+from gone import Missing
+
+class Builder:
+    def __init__(self, u):
+        self.d = {'user_id': u, 'order_id': str(uuid.uuid4())}
+
+    def with_fields(self, b):
+        self.d.update(b)
+        return self
+
+    def with_title(self, t):
+        self.d['title'] = t
+        return self
+
+    def build(self):
+        return self.d
+
+class Model(BaseModel):
+    user_id: str
+    order_id: str
+    title: str = None
+
+@dataclass
+class Data:
+    user_id: str
+    order_id: str
+    title: str = None
+
+class Plain:
+    def __init__(self, u, o):
+        self.user_id = u
+        self.order_id = o
+        self.title = None
+
+    def to_item(self):
+        return {'user_id': self.user_id, 'order_id': self.order_id, 'title': self.title}
+
+    def save(self):
+        table.put_item(Item=self.to_item())
+
+class Short:
+    def __init__(self, u):
+        self.u = u
+
+    def to_item(self):
+        return {'user_id': self.u, 'order_id': str(uuid.uuid4())}
+
+class Rec:
+    def __init__(self, u):
+        self.item = {'user_id': u, 'order_id': str(uuid.uuid4())}
+
+    def get_data(self):
+        return self.item
+
+    @property
+    def data(self):
+        return self.item
+
+    def __setitem__(self, k, v):
+        self.item[k] = v
+
+    def set_title(self, t):
+        self.item['title'] = t
+
+    def save(self):
+        table.put_item(Item=self.item)
+
+class Lost(Missing):
+    def __init__(self, u):
+        self.item = {'user_id': u}
+"""
+_FED = {
+    "builder": "item = Builder(sub).with_fields(body).build()\ntable.put_item(Item=item)",
+    "builder_steps": "b = Builder(sub)\nb.with_fields(body)\ntable.put_item(Item=b.build())",
+    "model_dump": "o = Model(user_id=sub, order_id=oid)\no.user_id = body['user_id']\ntable.put_item(Item=o.model_dump())",
+    "model_old_dump": "o = Model(user_id=sub, order_id=oid)\no.user_id = body['user_id']\ntable.put_item(Item=o.dict())",
+    "dunder_dict": "o = Model(user_id=sub, order_id=oid)\no.user_id = body['user_id']\ntable.put_item(Item=o.__dict__)",
+    "model_built": "o = Model(user_id=body['u'], order_id=oid)\ntable.put_item(Item=o.model_dump())",
+    "model_spread": "o = Model(**body)\ntable.put_item(Item=o.model_dump())",
+    "as_dict": "o = Data(sub, oid)\no.user_id = body['u']\ntable.put_item(Item=asdict(o))",
+    "to_item": "o = Plain(sub, oid)\no.user_id = body['u']\ntable.put_item(Item=o.to_item())",
+    "save": "o = Plain(sub, oid)\no.user_id = body['u']\no.save()",
+    "renamed_attribute": "o = Short(sub)\no.u = body['u']\ntable.put_item(Item=o.to_item())",
+    "getter": "r = Rec(sub)\nr.get_data().update(body)\ntable.put_item(Item=r.item)",
+    "getter_put": "r = Rec(sub)\nr.get_data().update(body)\ntable.put_item(Item=r.get_data())",
+    "property": "r = Rec(sub)\nr.data.update(body)\ntable.put_item(Item=r.data)",
+    "setitem": "r = Rec(sub)\nr.__setitem__(body['f'], body['v'])\ntable.put_item(Item=r.item)",
+    "getattr": "r = Rec(sub)\ngetattr(r, 'item').update(body)\nr.save()",
+    "lost_base": "r = Lost(sub)\nr.apply(body)\ntable.put_item(Item=r.item)",
+}
+
+
+@pytest.mark.parametrize("step", _FED.values(), ids=_FED)
+def test_an_item_from_an_object_given_client_data_is_reported(tmp_path, step):
+    assert _found(tmp_path, step, _OBJECTS)
+
+
+_UNFED = {
+    "builder_title": "item = Builder(sub).with_title(body['title']).build()\ntable.put_item(Item=item)",
+    "title_then_dump": "o = Model(user_id=sub, order_id=str(uuid.uuid4()))\no.title = body['title']\n"
+                       "table.put_item(Item=o.model_dump())",
+    "as_dict": "o = Data(sub, str(uuid.uuid4()))\no.title = body['title']\ntable.put_item(Item=asdict(o))",
+    "to_item": "o = Plain(sub, str(uuid.uuid4()))\no.title = body['title']\ntable.put_item(Item=o.to_item())",
+    "method_title": "r = Rec(sub)\nr.set_title(body['title'])\ntable.put_item(Item=r.item)",
+    "method_save": "r = Rec(sub)\nr.set_title(body['title'])\nr.save()",
+}
+
+
+@pytest.mark.parametrize("extra", [{}, _SCHEMA], ids=["no_schema", "schema"])
+@pytest.mark.parametrize("step", _UNFED.values(), ids=_UNFED)
+def test_an_item_from_an_object_given_only_other_fields_stays_clean(tmp_path, step, extra):
+    assert _found(tmp_path, step, _OBJECTS, extra) == []
+
+
+_TX = """
+class Tx:
+    def __init__(self, u):
+        self.u = u
+        self.ops = []
+
+    def add(self, i):
+        self.ops.append({'Delete': {'TableName': 'orders', 'Key': {'user_id': self.u, 'order_id': i}}})
+
+    def add_for(self, u, i):
+        self.ops.append({'Delete': {'TableName': 'orders', 'Key': {'user_id': u, 'order_id': i}}})
+
+    def commit(self):
+        client.transact_write_items(TransactItems=self.ops)
+"""
+
+
+def test_a_unit_of_work_of_the_users_own_rows_stays_clean(tmp_path):
+    assert _found(tmp_path, "t = Tx(sub)\nfor i in body['ids']:\n    t.add(i)\nt.commit()", _TX) == []
+    assert _found(tmp_path / "bad", "t = Tx(sub)\nt.add_for(body['u'], oid)\nt.commit()", _TX)

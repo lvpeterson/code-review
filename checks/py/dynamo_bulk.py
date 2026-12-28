@@ -147,7 +147,8 @@ class Requests:
             out = read(node, depth + 1)
             for row in out:
                 for n in row if isinstance(row, tuple) else (row,):
-                    self.home.setdefault(id(n), (frame, call))
+                    for part in ast.walk(n) if n is not None else ():
+                        self.home.setdefault(id(part), (frame, call))
         finally:
             self.frame, self.sym, self.shape, self.call = kept
         return out
@@ -227,8 +228,44 @@ class Requests:
                 return self._list(node.args[0], depth + 1)
             if isinstance(node, ast.Name):
                 return self._built(node, depth)
+            if isinstance(node, ast.Attribute) and getattr(node.value, "id", "") == "self":
+                return self._collected(node, depth)
         self._unreadable(node)
         return []
+
+    def _collected(self, node: ast.Attribute, depth: int) -> list:
+        """A list kept on the object, a unit of work: what the methods of the flow start it with and
+        append to it. Anything else done with it, or a flow that shows none of that, is unread."""
+        out: list = []
+        done: set = set()
+        other = False
+        for frame in [self.frame, *self.writes.run.flow.frames]:
+            fn = frame.fn.node
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or id(fn) in done:
+                continue
+            done.add(id(fn))
+            shape = self.shape_of(fn)
+            for n in ast.walk(fn):
+                if not (isinstance(n, ast.Attribute) and n.attr == node.attr) or n is node:
+                    continue
+                up = shape.parent.get(id(n))
+                if isinstance(n.ctx, ast.Store) and isinstance(up, ast.Assign):
+                    out += self._there(frame, up, up.value, self._list, depth)
+                    continue
+                call = shape.parent.get(id(up))
+                if isinstance(up, ast.Attribute) and isinstance(call, ast.Call) and call.func is up \
+                        and up.attr in ("append", "extend") and len(call.args) == 1:
+                    if up.attr == "extend":
+                        out += self._there(frame, call, call.args[0], self._list, depth)
+                    else:
+                        out.append(call.args[0])
+                        for part in ast.walk(call.args[0]):
+                            self.home.setdefault(id(part), (frame, call))
+                elif not (isinstance(up, ast.keyword) or isinstance(up, ast.Call) and dynamo_keys.pure(up.func)):
+                    other = True
+        if other or not out:
+            self._unreadable(node)
+        return out
 
     def _looped(self, node: ast.Name, iterable, depth: int) -> list:
         """The list a loop variable is: a part of what the loop goes over."""
