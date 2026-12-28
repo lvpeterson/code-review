@@ -382,6 +382,8 @@ class Writes:
                 if out:
                     return out
             n, up = up, parent.get(id(up))
+        if isinstance(up, ast.withitem) and up.context_expr is n:
+            return self._entered(frame, up, until, seen, 0, made)
         if isinstance(up, ast.Subscript) and up.value is n:
             if not isinstance(up.ctx, ast.Store):
                 return []
@@ -397,7 +399,7 @@ class Writes:
             return [write, *keys]
         if isinstance(up, ast.Attribute) and up.value is n:
             call = parent.get(id(up))
-            if up.attr in dynamo_keys.DICT_READS or up.attr in _DROPS:
+            if up.attr in dynamo_keys.DICT_READS or up.attr in _DROPS or up.attr in dynamo_keys._LOGS:
                 return []
             if not (isinstance(call, ast.Call) and call.func is up):
                 return [UNREAD]
@@ -405,6 +407,9 @@ class Writes:
                 return self._entries(frame, call.args, call.keywords, until, seen)
             if up.attr in ("setdefault", "__setitem__") and call.args:
                 return [self._item(frame, call.args[0], call.args[1] if len(call.args) > 1 else None, True)]
+            if not isinstance(n, ast.Name) and not any(
+                    self.client(frame, a) for a in [*call.args, *(k.value for k in call.keywords)]):
+                return []  # a method of what a library returned: `dumps(d).decode()`
             return [UNREAD]
         if isinstance(up, ast.keyword):
             call = parent.get(id(up))
@@ -432,6 +437,27 @@ class Writes:
             return []
         return [UNREAD]
 
+    def _entered(self, frame, item: ast.withitem, until, seen: set, depth: int, made) -> list:
+        """`with <holder> as w`: `w` may be the same."""
+        target = item.optional_vars
+        if target is None:
+            return []
+        if not isinstance(target, ast.Name):
+            return [UNREAD]
+        return [w._replace(hidden=True)
+                for w in self._name(frame, target.id, until, seen, False, depth=depth, made=made)]
+
+    def _returned_attribute(self, frame, attr: str) -> bool:
+        """A method hands out what is kept under `attr`, perhaps to a caller that is not followed:
+        `__enter__`, a property."""
+        cls = frame.fn.qualname.rpartition(".")[0]
+        nodes = [f.fn.node for f in self.run.flow.frames]
+        if cls:
+            nodes += [s.node for name, s in self.project.symbols(frame.fn.module).items()
+                      if name.startswith(cls + ".")]
+        return any(isinstance(n, (ast.Return, ast.Yield)) and isinstance(n.value, ast.Attribute)
+                   and n.value.attr == attr for node in nodes if isinstance(node, _FUNC) for n in ast.walk(node))
+
     def _stored(self, frame, statement, until, seen: set, depth: int, made) -> list:
         """The value, `depth` containers around the dict, is assigned."""
         out: list = []
@@ -449,7 +475,8 @@ class Writes:
             elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
                 out += self._name(frame, t.value.id, until, seen, False, depth=depth + 1, made=made)
             elif isinstance(t, ast.Attribute):
-                out += self._attribute(frame, t.attr, None, seen, depth) + [UNREAD] * self.unfound_code()
+                out += self._attribute(frame, t.attr, None, seen, depth)
+                out += [UNREAD] * (self.unfound_code() or self._returned_attribute(frame, t.attr))
             else:
                 return [UNREAD]
         return [w._replace(hidden=True) for w in out]
@@ -460,6 +487,8 @@ class Writes:
         shape = self.shape_of(frame.fn.node)
         parent = shape.parent
         up = parent.get(id(n))
+        if isinstance(up, ast.withitem) and up.context_expr is n:
+            return self._entered(frame, up, until, seen, depth, made)
         if isinstance(up, ast.Attribute) and up.value is n:
             call = parent.get(id(up))
             if not (isinstance(call, ast.Call) and call.func is up):
@@ -613,9 +642,8 @@ class Writes:
                 return self._name(frame, func.value.id, until, seen, False, depth=1)
             if self._project_code(frame, call) or self.carries(frame, call, n):
                 return [UNREAD]
-            # A library given only this adds nothing. What is written into its result, which may
-            # be the same dict, is still seen.
-            return [w for w in self._at(frame, call, until, seen, False, depth) if not w.unread]
+            # A library given only this adds nothing. Its result may be the same dict.
+            return self._at(frame, call, until, seen, False, depth)
         out: list = []
         for child in kids:
             args = child.fn.node.args
@@ -644,14 +672,16 @@ class Writes:
         """A call of the project's own code that was not followed: missing, unparsed, past the
         value flow's limits, a method the class does not show, or a callable held in a local."""
         func = call.func
-        if self._missing(frame, func):
-            return True
+        if not isinstance(func, (ast.Name, ast.Attribute)) or self._missing(frame, func):
+            return True  # also a lambda, a table of functions, what a call returned
         if isinstance(func, ast.Name):
             if self._data(frame, func.id):
                 return True
         elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "self":
             return True
         symbol = resolve_call(self.project, frame.fn, call)
+        if symbol is not None and symbol.kind == "class":  # its own constructor can keep the dict
+            return f"{symbol.qualname}.__init__" in self.project.symbols(symbol.module)
         return symbol is not None and symbol.kind in ("function", "method")
 
     def _is(self, node, name: str) -> bool:

@@ -2,12 +2,21 @@
 and keys that must not be a sure finding."""
 import pytest
 
+from checks.py import rulebase
 from tests.test_py_object_authz import _authz, run
 
 _HEAD = ("import os, json, uuid, copy, logging\nimport boto3\nfrom boto3.dynamodb.conditions import Key, Attr\n"
          "logger = logging.getLogger()\n"
          "dynamodb = boto3.resource('dynamodb')\ntable = dynamodb.Table('orders')\n"
          "client = boto3.client('dynamodb')\n")
+
+
+@pytest.fixture(autouse=True)
+def _no_rule_fails(monkeypatch):
+    """A rule that raises is skipped, which would pass every test that expects no finding."""
+    def strict(project, funcs, *args):
+        return [f for fn in funcs for f in fn(project, *args)]
+    monkeypatch.setattr(rulebase, "run", strict)
 
 
 def _found(tmp_path, call, pre="", extra=None):
@@ -948,3 +957,28 @@ def test_an_element_that_was_written_is_reported(tmp_path, call):
                                   "write(rows)"], ids=["indexed", "appended"])
 def test_an_element_nobody_wrote_stays_clean(tmp_path, call):
     assert _found(tmp_path, call, _WRITER, _SCHEMA) == []
+
+
+# -- fix round: callables and results that are not read --------------------------------------------
+
+_CTX = ("import contextlib, orjson\n"
+        "class ctx:\n    def __init__(self, d):\n        self.d = d\n    def __enter__(self):\n        return self.d\n"
+        "    def __exit__(self, *a):\n        pass\n")
+_HANDED_OUT = {
+    "lambda": "(lambda z: z.update(body['x']))(key)",
+    "project_context": "with ctx(key) as w:\n    w['user_id'] = body['c']",
+    "library_context": "with contextlib.nullcontext(key) as w:\n    w['user_id'] = body['c']",
+    "library_result": "same = contextlib.nullcontext(key)\nwith same as w:\n    w.update(body)",
+}
+
+
+@pytest.mark.parametrize("step", _HANDED_OUT.values(), ids=_HANDED_OUT)
+def test_a_dict_handed_out_by_a_callable_or_a_result_is_reported(tmp_path, step):
+    _review(_found(tmp_path, "key = {'user_id': sub}\n" + step + "\ntable.delete_item(Key=key)", _CTX))
+
+
+@pytest.mark.parametrize("step", ["logger.info(orjson.dumps(key).decode())",
+                                  "with contextlib.nullcontext(key) as w:\n    logger.info(w['user_id'])"],
+                         ids=["result_method", "context_read"])
+def test_a_library_result_that_is_only_read_stays_clean(tmp_path, step):
+    assert _found(tmp_path, "key = {'user_id': sub}\n" + step + "\ntable.delete_item(Key=key)", _CTX) == []
