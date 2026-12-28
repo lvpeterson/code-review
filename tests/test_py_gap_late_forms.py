@@ -488,6 +488,7 @@ _CONF = {"legacy/common/conf.py": f"MW = {_LRM}\nMIDDLEWARE = {_LRM}\n"
                                   "PERMS = ['rest_framework.permissions.IsAuthenticated']\n"
                                   "REST_FRAMEWORK = {'DEFAULT_PERMISSION_CLASSES': PERMS}\n"}
 _BY_NAME = {
+    "add-to-itself": "from common import conf\nMIDDLEWARE = []\nMIDDLEWARE = MIDDLEWARE + conf.MW\n",
     "add-assign": "from common.conf import MW\nMIDDLEWARE = []\nMIDDLEWARE += MW\n",
     "add": "from common.conf import MW\nMIDDLEWARE = [] + MW\n",
     "attribute": "import common.conf\nMIDDLEWARE = common.conf.MIDDLEWARE\n",
@@ -572,6 +573,12 @@ def test_a_swallowed_check_two_helpers_down_is_not_proof(tmp_path):
     helpers = ("def low():\n    try:\n    " + _DENY + "    except Exception:\n        pass\n"
                "def chk():\n    if M:\n        low()\n        return\n" + _DENY + "def top():\n    chk()\n")
     _not_protected(tmp_path, "flask", _chain(helpers, "top()"))
+
+
+def test_a_check_beside_a_call_three_helpers_down_stays_protected(tmp_path):
+    helpers = ("def mid():\n" + _DENY + "def chk():\n    if M:\n        mid()\n        return\n" + _DENY
+               + "def top():\n    chk()\n")
+    _protected(tmp_path, "flask", _chain(helpers, "top()"))
 
 
 @pytest.mark.parametrize("deep", [1, 2])
