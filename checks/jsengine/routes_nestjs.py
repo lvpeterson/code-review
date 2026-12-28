@@ -465,6 +465,9 @@ def _params_kept(model, rel: str, f: FunctionIR, names: set, depth=0) -> bool:
     return True
 
 
+_READS = {"join", "includes", "toUpperCase", "toLowerCase"}
+
+
 def _use_keeps(model, rel: str, g: FunctionIR, name: dict, above: tuple, depth: int) -> bool:
     """Does the use `name` of a parameter, inside the nodes `above`, leave its value as it is?"""
     child, literal = name, False
@@ -472,7 +475,8 @@ def _use_keeps(model, rel: str, g: FunctionIR, name: dict, above: tuple, depth: 
         k = p.get("k")
         if k in ("call", "new"):
             if p.get("callee") is child:
-                return child is name  # the parameter is called; a method of it may change it
+                # the parameter is called, or gives a text; another method of it may change it
+                return child is name or child.get("obj") is name and child.get("prop") in _READS
             return _takes(model, rel, g, p, child, literal, depth)
         if k in ("arr", "obj"):
             literal = True

@@ -1442,3 +1442,60 @@ def test_credential_search_speed(tmp_path, js_mode):
 def test_middleware_that_takes_its_request_apart(tmp_path, js_mode):
     more = "@Injectable() class M { use({ headers }, b, c) { headers.authorization = 'x'; c(); } }\n"
     _is(tmp_path, _app(more=more, method=USE).replace(_APPLY[0], _APPLY[1] % "M"), K)
+
+
+# -- credentials written where the request is not followed directly --------------------
+
+_PUT = "h.authorization = 'x';"
+
+
+@pytest.mark.parametrize("ctor, call, more, provider, other", [
+    ("constructor(@Inject('X') private x) {}", "this.x.fill(r0);", "import { X } from './x';\n",
+     "{ provide: 'X', useClass: X }", {"x.ts": f"export class X {{ fill(r) {{ {_WRITE} }} }}\n"}),
+    ("constructor(@Inject('X') private x) {}", "this.x.fill(r0.headers);", "import { X } from './x';\n",
+     "{ provide: 'X', useClass: X }", {"x.ts": f"export class X {{ fill(h) {{ {_PUT} }} }}\n"}),
+    ("constructor(private x: AX) {}", "this.x.fill(r0);", "import { AX } from './ax';\nimport { X } from './x';\n",
+     "{ provide: AX, useClass: X }",
+     {"ax.ts": "export abstract class AX { abstract fill(r); }\n",
+      "x.ts": f"import {{ AX }} from './ax';\nexport class X extends AX {{ fill(r) {{ {_WRITE} }} }}\n"}),
+], ids=["token", "headers", "abstract"])
+def test_credential_written_in_a_file_without_nestjs(tmp_path, js_mode, ctor, call, more, provider, other):
+    src = _earlier(_REQ0 + call, more=more, ctor=ctor, providers=provider)
+    _is(tmp_path, {"main.ts": src, **other}, K)
+
+
+def test_request_read_in_a_file_without_nestjs(tmp_path, js_mode):
+    src = _earlier("const r = reqOf(context);" + _WRITE, more="import { reqOf } from './u';\n")
+    _is(tmp_path, {"main.ts": src, "u.ts": "export const reqOf = (c) => c.switchToHttp().getRequest();\n"}, K)
+
+
+@pytest.mark.parametrize("base", ["", " extends X"])
+def test_provider_that_replaces_the_declared_class(tmp_path, js_mode, base):
+    more = ("@Injectable() class X { fill(r) { r.seen = 1; } }\n"
+            f"@Injectable() class Y{base} {{ fill(r) {{ {_WRITE} }} }}\n")
+    _is(tmp_path, _earlier(_REQ0 + "this.x.fill(r0);", more=more, ctor="constructor(private x: X) {}",
+                           providers="{ provide: X, useClass: Y }"), K)
+
+
+def test_request_handed_on_many_times(tmp_path, js_mode):
+    steps = [f"function f{i}(r) {{ f{i + 1}(r); }}\n" for i in range(9)] + [f"function f9(r) {{ {_WRITE} }}\n"]
+    _is(tmp_path / "a", _earlier(_REQ0 + "f0(r0);", more="".join(steps)), K)
+    _is(tmp_path / "b", _earlier(_REQ0 + "f0(r0);", more="".join(reversed(steps))), K)
+
+
+@pytest.mark.parametrize("owner", ["this", "super"])
+def test_passport_guard_that_fills_its_own_request(tmp_path, js_mode, owner):
+    guard = "@Injectable() class G extends AuthGuard('jwt') { canActivate(context) { %s return super.canActivate(context); } }\n"
+    write = f"const r = {owner}.getRequest(context); {_WRITE}"
+    _is(tmp_path / "p", _app(more=STRATEGY + guard % "", method="@UseGuards(G)", providers="JwtStrategy"), P)
+    _is(tmp_path / "w", _app(more=STRATEGY + guard % write, method="@UseGuards(G)", providers="JwtStrategy"), K)
+
+
+@pytest.mark.parametrize("text, want", [
+    ("roles.join(', ')", P), ("roles.includes('x') ? 'a' : 'b'", P), ("roles.reverse().join()", K),
+    ("roles.map((r, i, all) => all.pop()).join()", K)])
+def test_factory_that_shows_its_parameters(tmp_path, js_mode, text, want):
+    more = ("import { ApiOperation } from '@nestjs/swagger';\nconst Auth = (...roles) => applyDecorators("
+            f"ApiOperation({{ description: 'Roles: ' + ({text}) }}), SetMetadata('roles', roles), "
+            "UseGuards(TokenGuard));\n")
+    _is(tmp_path, _app(more=more, method="@Auth('admin')"), want)

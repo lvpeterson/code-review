@@ -61,11 +61,11 @@ class _Project:
                       for rel in model.ir if not unrun(model, rel)}
 
     def by_name(self, name: str) -> list:
-        """(file, function) of every function called `name` in the files of NestJS."""
+        """(file, function) of every function called `name`: a provider needs no import of NestJS."""
         if self._by_name is None:
             self._by_name = {}
             for rel, f in self.files.items():
-                for g in f.model.ir[rel].functions if f.nest else ():
+                for g in f.model.ir[rel].functions:
                     if g.name:
                         self._by_name.setdefault(g.name, []).append((rel, g))
         return self._by_name.get(name, [])
@@ -80,7 +80,7 @@ class _Project:
     def run(self) -> bool:
         for f in self.files.values():
             f.seed_servers()
-        for _ in range(5):  # a value handed on again
+        for _ in range(25):  # a value handed on again; it ends when nothing is new
             self.changed = False
             for f in self.files.values():
                 f.flow()
@@ -410,10 +410,12 @@ class _File:
 
     def _unfollowed(self, call, hit) -> str | None:
         """The name of the method call `call` of a NestJS file when what it runs is not known, or has
-        no body: any method of that name may be the one."""
+        no body: any method of that name may be the one. So it is for a method of a field: a provider
+        may put another class in place of the declared one."""
         callee = call.get("callee") or {}
         name = callee.get("prop")
-        if not self.nest or call.get("k") != "call" or not name or hit and hit[1].body:
+        injected = ((callee.get("obj") or {}).get("obj") or {}).get("id") == "this"
+        if not self.nest or call.get("k") != "call" or not name or hit and hit[1].body and not injected:
             return None
         root = _root(callee)
         sym = root.get("sym") or ""
@@ -638,7 +640,7 @@ class _File:
             return found
         if k == "call":
             callee, args = e.get("callee") or {}, e.get("args") or []
-            if self.nest and self._of_context(callee, args, fn):
+            if self.project.nest and self._of_context(callee, args, fn):
                 return {_REQUEST}
             if self.nest and callee.get("prop") == "getArgs" and not args:
                 return {(("0",), ())}
@@ -864,7 +866,8 @@ class _File:
         of a resolver that holds it?"""
         prop = callee.get("prop") or callee.get("id")
         if prop == "getRequest":  # however the HTTP host is held or taken apart
-            return not args
+            # a guard of passport gives it for the context it is handed
+            return not args or (callee.get("obj") or {}).get("id") in ("this", "super")
         if callee.get("k") != "member":
             return False
         if prop == "getArgByIndex":
