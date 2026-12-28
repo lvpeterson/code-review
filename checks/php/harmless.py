@@ -121,7 +121,9 @@ class Settled:
         self.facts: dict = {}
         self.shared: dict = {}          # a page -> the files that run in its scope
         self._constants: dict | None = None
-        self._written: set | None = None
+        self._written: dict | None = None
+        self._including: dict | None = None     # file -> [(file, the function or top that includes it)]
+        self._functions: dict = {}      # file -> [(file, function)] that include it, itself or through files
         self.asked_top = 0              # answers that depend on the page
 
     def of(self, file: PhpFile, root: Node) -> Facts:
@@ -280,7 +282,46 @@ class Settled:
         files = [self.project.files[rel] for rel in self._files(page)]
         if file.rel not in self._files(page):
             files += [self.project.files[rel] for rel in self._files(file.rel)]
-        return self._merged([self.of(f, f.tree.root) for f in files], name)
+        facts = [self.of(f, f.tree.root) for f in files]
+        # a file that a function includes has the variables of that function
+        for other, where in self._including_functions(file.rel):
+            body = where.node.child_by_field_name("body")
+            if body is None or any(p.name == name for p in where.params) or len(facts) > 200:
+                return [], False, False
+            facts.append(self.of(other, body))
+            facts += [self.of(self.project.files[t], self.project.files[t].tree.root) for t in facts[-1].includes]
+        return self._merged(facts, name)
+
+    def _including_functions(self, rel: str) -> list:
+        if rel not in self._functions:
+            found: dict = {}
+            todo, seen = [rel], {rel}
+            for target in todo:
+                for other, where in self.included_by(target):
+                    if where is not other.top:
+                        found[other.rel, where.node.start_byte] = other, where
+                    elif other.rel not in seen:
+                        seen.add(other.rel)
+                        todo.append(other.rel)
+            self._functions[rel] = list(found.values())[:201]
+        return self._functions[rel]
+
+    def included_by(self, rel: str) -> list:
+        """[(file, function or top)] of every include that reads this file."""
+        if self._including is None:
+            self._including, entries = {}, set()
+            for file in self.project.files.values():
+                lower = file.tree.text.lower()
+                if b"include" not in lower and b"require" not in lower:
+                    continue
+                for node, _ in _preorder(file.tree.root):
+                    if node.type in _INCLUDES:
+                        target = self.project.include_target(node, file)
+                        scope = self.project.scope_at(file, node)
+                        if (target, file.rel, scope.node.start_byte) not in entries:
+                            entries.add((target, file.rel, scope.node.start_byte))
+                            self._including.setdefault(target, []).append((file, scope))
+        return self._including.get(rel, [])
 
     def _merged(self, facts: list, name: str) -> tuple:
         values: list = []
@@ -294,22 +335,73 @@ class Settled:
 
     def superglobals_written(self) -> set:
         """The superglobals that the program itself puts something into: they hold more than the client sent."""
+        return set(self.written())
+
+    def written(self) -> dict:
+        """Superglobal -> the keys that the program may set in it; None among them: any key. Every form of target
+        counts: what is not clearly a read."""
         if self._written is None:
-            self._written = set()
+            self._written = {}
             for file in self.project.files.values():
-                if b"$_" not in file.tree.text:
+                if b"$_" not in file.tree.text and b"GLOBALS" not in file.tree.text \
+                        and b"HTTP_" not in file.tree.text:
                     continue
-                for node, _ in _preorder(file.tree.root):
-                    if node.type in ("assignment_expression", "augmented_assignment_expression",
-                                     "reference_assignment_expression"):
-                        left = node.child_by_field_name("left")
-                        while left is not None and left.type == "subscript_expression" and left.named_children:
-                            left = left.named_children[0]
-                        if left is not None and left.type == "variable_name":
-                            found = node_text(file.tree, left)[1:]
-                            if found in SUPERGLOBALS:
-                                self._written.add(found)
+                tree = file.tree
+                path: list = []
+                for node, depth in _preorder(tree.root):
+                    del path[depth:]
+                    path.append(node)
+                    if node.type != "variable_name":
+                        continue
+                    name = node_text(tree, node)[1:]
+                    if name not in SUPERGLOBALS:
+                        continue
+                    if self._to_unread(file, path) or self._only_trimmed(file, path):
+                        continue
+                    facts = Facts()
+                    self._use(file, path, facts)
+                    if not (facts.values or facts.bad or facts.built):
+                        continue
+                    key, around = None, path[-2]
+                    if around.type == "subscript_expression" and around.named_children[0] == node:
+                        key = _literal(tree, around.named_children[-1]) if around.named_child_count > 1 else None
+                    if name != "GLOBALS":
+                        self._written.setdefault(name, set()).add(key)
+                        continue
+                    for found in SUPERGLOBALS if key is None else {key} & SUPERGLOBALS:
+                        self._written.setdefault(found, set()).add(None)
         return self._written
+
+    def _only_trimmed(self, file: PhpFile, path: list) -> bool:
+        """`$_POST = array_map('trim', $_POST);` and `$_POST['p'] = trim($_POST['p']);`: what was sent, trimmed."""
+        at = len(path) - 1
+        while at and path[at - 1].type == "subscript_expression" and path[at - 1].named_children[0] == path[at]:
+            at -= 1
+        current, parent, tree = path[at], path[at - 1], file.tree
+        if parent.type != "assignment_expression" or parent.child_by_field_name("left") != current:
+            return False
+        right = parent.child_by_field_name("right")
+        if right is None or right.type != "function_call_expression":
+            return False
+        function = right.child_by_field_name("function")
+        name = node_text(tree, function).lstrip("\\").lower()
+        given = [node_text(tree, a) for a in _arguments(right)]
+        if self.project.function(name) is not None:
+            return False
+        same = node_text(tree, current)
+        return name == "trim" and given == [same] \
+            or name == "array_map" and given in (["'trim'", same], ['"trim"', same])
+
+    def _to_unread(self, file: PhpFile, path: list) -> bool:
+        """Whether the variable is given to a function of code that was not read: taken to be given by value."""
+        for at in range(len(path) - 1, max(0, len(path) - 8), -1):
+            if path[at].type == "argument" and at > 1 and path[at - 2].type == "function_call_expression":
+                function = path[at - 2].child_by_field_name("function")
+                if function.type not in ("name", "qualified_name"):
+                    return False
+                short = node_text(file.tree, function).rpartition("\\")[2].lower()
+                return self.project.function(short) is None and not self.project.is_php_function(short)
+        return False
 
     def constant(self, name: str) -> list | None:
         """[(value, file)] of every definition of a constant of this name; [] for one of PHP's own, None when it is
@@ -317,6 +409,17 @@ class Settled:
         name = name.rpartition("\\")[2].rpartition("::")[2]
         if name.lower() in ("true", "false", "null", "class") or name.startswith(_BUILTIN_CONSTANTS):
             return []
+        self._definitions()
+        if None in self._constants:
+            return None
+        return self._constants.get(name)
+
+    def defined(self, name: str) -> list:
+        """[(value, file)] of every definition that may be of this constant, those by a computed name included."""
+        self._definitions()
+        return self._constants.get(name.rpartition("\\")[2], []) + self._constants.get(None, [])
+
+    def _definitions(self) -> None:
         if self._constants is None:
             self._constants = {}
             for file in self.project.files.values():
@@ -335,6 +438,3 @@ class Settled:
                         defined = _literal(file.tree, given[0]) if len(given) > 1 else None
                         key = defined.rpartition("\\")[2] if defined is not None else None
                         self._constants.setdefault(key, []).append((given[1] if len(given) > 1 else None, file))
-        if None in self._constants:
-            return None
-        return self._constants.get(name)

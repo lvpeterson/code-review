@@ -672,7 +672,7 @@ def test_no_question_takes_long(tmp_path, name):
     started = time.monotonic()
     result = scan(tmp_path, SLOW[name])
     assert time.monotonic() - started < 20
-    assert state(result) == ("unknown" if name.startswith(("a chain", "variables")) else "protected")
+    assert state(result) == ("unknown" if name.startswith("variables") else "protected")
 
 
 # 9 and 10: pages that only run something
@@ -709,3 +709,246 @@ def test_every_kind_of_code_is_placed():
 ])
 def test_a_call_that_is_not_in_the_table_is_never_protected(tmp_path, call):
     assert state(scan(tmp_path, before(call + "\n"))) == "unknown"
+
+
+# ------------------------------------------------------------ round 3: what surely comes from the client, and what may
+
+LIB = ("<?php\nsession_start();\nfunction login($n, $p) {\n    global $pdo;\n    $u = find($n);\n"
+       "    if (!$u || !password_verify($p, $u['hash'])) return false;\n    $_SESSION['uid'] = $u['id'];\n"
+       "    return true;\n}\n")
+FORM = "<?php\nrequire 'lib.php';\nif (login($_POST['n'], $_POST['p'])) { header('Location: p.php'); exit; }\n"
+
+
+def signed_in(extra="", lib=LIB):
+    """A sound page whose key is written by a function that a login form calls, and a third file."""
+    return {**page(CHECKED), "lib.php": lib, "form.php": FORM,
+            "x.php": "<?php\nrequire 'lib.php';\n" + extra + "\necho 1;\n"}
+
+
+def by_hash(before_, row="$u"):
+    """A login whose stored hash is what `before_` leaves in `$u`."""
+    return keyed(before_ + f"if (password_verify($_POST['p'], {row}['hash'])) {{ $_SESSION['uid'] = 1; }}\n")
+
+
+def printed(code, **files):
+    """A page that runs `code`, which may send a header, and then has a sound check."""
+    return before("require 'db.php';\n" + code, **files)
+
+
+HOLDER = "class D { public $h = 'l'; function go() { $q = new PDO('mysql:host=' . $this->h); } }\n"
+
+ROUND3 = {
+    # 1: the password surely comes from the client, at every call and on every way
+    "a login called with words": (signed_in("login('demo', 'demo');"), signed_in("login('demo', $_POST['p']);")),
+    "called with a constant": (signed_in("define('DP', 'demo'); login('demo', DP);"),
+                               signed_in("$p = trim($_POST['p']); login('demo', $p);")),
+    "called with a setting": (signed_in("$c = ['p' => 'demo']; login('demo', $c['p']);"),
+                              signed_in("$p = $_POST['p'] ?? ''; login('demo', (string) $p);")),
+    "called with a row": (signed_in("$u = find(1); login($u['name'], $u['plain']);"),
+                          signed_in("login(find(1), filter_input(INPUT_POST, 'p'));")),
+    "a default password": (signed_in("login('demo');", LIB.replace("$n, $p", "$n, $p = 'demo'")),
+                           signed_in("", LIB.replace("$n, $p", "$n, $p = ''"))),
+    "a password from a loop": (keyed("foreach (['a', 'b'] as $p) { " + HASHED.replace("$_POST['p']", "$p") + "}\n"),
+                               keyed("foreach ([1] as $i) { " + HASHED + "}\n")),
+    "a password of the environment": (keyed(HASHED.replace("$_POST['p']", "getenv('DEMO')")),
+                                      keyed(HASHED.replace("$_POST['p']", "$_SERVER['PHP_AUTH_PW']"))),
+    "a password that is replaced": (keyed("$p = $_POST['p'];\nif ($_GET['demo']) $p = 'demo';\n" + HASHED.replace("$_POST['p']", "$p")),
+                                    keyed("$p = $_POST['p'];\n$p = trim($p);\n" + HASHED.replace("$_POST['p']", "$p"))),
+    "a password set by the includer": (
+        {**keyed("require 'try.php';\n"), "try.php": "<?php\nif (!isset($p)) { $p = $_POST['p']; }\n" + HASHED.replace("$_POST['p']", "$p"),
+         "demo.php": "<?php\n$p = 'demo';\nrequire 'try.php';\n"},
+        {**keyed("require 'try.php';\n"), "try.php": "<?php\n$p = $_POST['p'];\n" + HASHED.replace("$_POST['p']", "$p")}),
+    "a request that the program fills": (keyed("$_POST['p'] = 'demo';\n" + HASHED),
+                                         keyed("$_POST['n'] = trim($_POST['n']);\n" + HASHED)),
+    "called by name": (signed_in("call_user_func('login', 'demo', 'demo');"), signed_in("$t = 'Please login';")),
+    "a request that the program changes": (keyed("$_POST = array_merge(['p' => 'x'], $_POST);\n" + HASHED),
+                                           keyed("$_POST = array_map('trim', $_POST);\n$_POST['p'] = trim($_POST['p']);\n" + HASHED)),
+    "a character set": (keyed("$p = $_POST['p'];\n$p[0] = 'x';\n" + HASHED.replace("$_POST['p']", "$p")),
+                        keyed("$p = $_POST['p'];\nif (!$p) { echo 'x'; }\n" + HASHED.replace("$_POST['p']", "$p"))),
+    "a name joined": (signed_in("$f = 'log' . 'in'; $f('demo', 'demo');"), signed_in("$f = 'str' . 'len'; $f('demo');")),
+    "a copy by a method": (by_hash("$u = (new ArrayObject($_POST))->getArrayCopy();\n"),
+                           by_hash("$u = (new ArrayObject(find(1)))->getArrayCopy();\n")),
+    "password_verify with names": (
+        keyed("if (password_verify(hash: $_POST['p'], password: $_POST['x'])) { $_SESSION['uid'] = 1; }\n"),
+        keyed(HASHED)),
+    # 2: what may come from the client reaches no call that sets up or looks up
+    "a value from another file": (
+        printed("$name = $_GET['db'];\nrequire 'c.php';\n", c="mysqli_select_db($db, $name);\n"),
+        printed("$name = 'shop';\nrequire 'c.php';\n", c="mysqli_select_db($db, $name);\n")),
+    "a global from another file": (
+        printed("$name = $_GET['db'];\nrequire 'g.php';\nconn();\n", g="function conn() { global $name; $q = new PDO('mysql:host=' . $name); }\n"),
+        printed("$name = 'db';\nrequire 'g.php';\nconn();\n", g="function conn() { global $name; $q = new PDO('mysql:host=' . $name); }\n")),
+    "a constant of the client": (before("define('H', $_GET['h']);\n$q = new PDO('mysql:host=' . H);\n"),
+                                 before("define('H', 'db');\n$q = new PDO('mysql:host=' . H);\n")),
+    "a key and a value from another file": (
+        printed("$k = $_GET['k'];\n$v = $_GET['v'];\nrequire 'c.php';\n", c="ini_set($k, $v);\n"),
+        printed("$k = 'display_errors';\n$v = '0';\nrequire 'c.php';\n", c="ini_set($k, $v);\n")),
+    "through basename": (before("$q = new PDO('mysql:host=' . basename($_GET['h']));\n"),
+                         before("$q = new PDO('mysql:host=' . basename(__DIR__));\n")),
+    "through max": (before("ini_set('memory_limit', max($_GET['m'], 1));\n"), before("ini_set('memory_limit', max(64, 1));\n")),
+    "through the session": (before("$_SESSION['h'] = $_GET['h'];\n$q = new PDO('mysql:host=' . $_SESSION['h']);\n"),
+                            before("$q = new PDO('mysql:host=db');\n")),
+    "a property set from another file": (
+        printed("require 'D.php';\nrequire 's.php';\n(new D)->go();\n", D=HOLDER, s="function fill(D $d) { $d->h = $_GET['h']; }\n"),
+        printed("require 'D.php';\nrequire 's.php';\n(new D)->go();\n", D=HOLDER, s="function fill(D $d) { $d->h = 'db'; }\n")),
+    "a static property": (before("require 'c.php';\nC::$h = $_GET['h'];\n$q = new PDO('mysql:host=' . C::$h);\n", c="class C { static $h = 'l'; }\n"),
+                          before("require 'c.php';\n$q = new PDO('mysql:host=' . C::$h);\n", c="class C { static $h = 'l'; }\n")),
+    # 3: a hash that may come from the client
+    "array_intersect_key": (by_hash("$u = array_intersect_key($_POST, ['hash' => 1]);\n"),
+                            by_hash("$u = array_intersect_key(find(1), ['hash' => 1]);\n")),
+    "array_replace": (by_hash("$u = array_replace(find(1), $_POST);\n"), by_hash("$u = array_replace(find(1), ['a' => 1]);\n")),
+    "filter_var_array": (by_hash("$u = filter_var_array($_POST);\n"),
+                         by_hash("$r = mysqli_query($c, 'select * from u where n=' . $_POST['n']);\n$u = mysqli_fetch_assoc($r);\n")),
+    "the raw body": (by_hash("$u = json_decode(stream_get_contents(fopen('php://input', 'r')), true);\n"),
+                     by_hash("$u = json_decode(file_get_contents('users.json'), true);\n")),
+    "a hash from the session": (by_hash("$u = $_SESSION['pending'];\n"), by_hash("$u = find($_SESSION['pending']);\n")),
+    "an object of the client": (keyed("$u = new ArrayObject($_POST);\n" + HASHED.replace("$hash", "$u['hash']")),
+                                keyed("$u = new ArrayObject(find(1));\n" + HASHED.replace("$hash", "$u['hash']"))),
+    # 4: a header that may send a variable of a function
+    "a file included by a function": (
+        printed("require 'c.php';\nfunction show($title) { include 'v.php'; }\n$title = 'x';\nif (isset($_GET['a'])) show($conf['key']);\n",
+                c=CFG[6:], v="header('X-Title: ' . $title);\n"),
+        printed("$title = 'x';\ninclude 'v.php';\n", v="header('X-Title: ' . $title);\n")),
+    "a local of that function": (
+        printed("function show() { global $conf; $t = $conf['key']; include 'v.php'; }\nif (isset($_GET['a'])) show();\n",
+                v="header('X-Title: ' . $t);\n"),
+        printed("function show() { $t = 'a'; include 'v.php'; }\nif (isset($_GET['a'])) show();\n", v="header('X-Title: ' . $t);\n")),
+    "a list into the request": (printed("require 'c.php';\n[$_GET['z']] = [$conf['key']];\nheader('X-Z: ' . $_GET['z']);\n", c=CFG[6:]),
+                                printed("[$a] = ['x'];\nheader('X-Z: ' . $_GET['z']);\n")),
+    "a loop into the request": (printed("require 'c.php';\nforeach ($conf as $_GET['z']) {}\nheader('X-Z: ' . $_GET['z']);\n", c=CFG[6:]),
+                                printed("foreach ($_GET as $v) {}\nheader('X-Z: ' . $_GET['z']);\n")),
+    "a reference to the request": (printed("require 'c.php';\n$g = &$_GET;\n$g['z'] = $conf['key'];\nheader('X-Z: ' . $_GET['z']);\n", c=CFG[6:]),
+                                   printed("$g = $_GET;\nheader('X-Z: ' . $_GET['z']);\n")),
+    "the request by reference": (
+        printed("require 'c.php';\nfunction put(&$a) { global $conf; $a['z'] = $conf['key']; }\nput($_GET);\nheader('X-Z: ' . $_GET['z']);\n", c=CFG[6:]),
+        printed("function put($a) { return 1; }\nput($_GET);\nheader('X-Z: ' . $_GET['z']);\n")),
+    # 5: code that runs unseen
+    "a default that is made": (before("class H { function __construct() { echo 'x'; } }\nfunction f($a = new H) {}\nf();\n"),
+                               before("class H { function __construct() { $this->a = 1; } }\nfunction f($a = new H) {}\nf();\n")),
+    "a constant that is made": (before("class H { function __construct() { echo 'x'; } }\nconst Q = new H;\n"),
+                                before("class H {}\nconst Q = new H;\nconst R = [1, 2];\n")),
+    "an exception that carries a secret": (
+        printed("require 'c.php';\nclass E extends Exception { function __construct() { $this->message = getenv('K'); } }\ntry { if (isset($_GET['a'])) throw new E(); } catch (E $e) { die($e->getMessage()); }\n", c=CFG[6:]),
+        printed("class A { function __construct() { $this->name = 'a'; } }\ntry { if (isset($_GET['a'])) throw new RuntimeException('closed'); } catch (RuntimeException $e) { die($e->getMessage()); }\n")),
+}
+
+
+@pytest.mark.parametrize("name", ROUND3)
+def test_round_3(tmp_path, name):
+    open_page, sound = ROUND3[name]
+    assert state(scan(tmp_path / "a", open_page)) != "protected"
+    result = scan(tmp_path / "b", sound)
+    assert state(result) == "protected", why(result)
+
+
+# (the code before `probe(...)`, whether its argument may come from the client, whether it surely does)
+ASKED = {
+    "a field": ("probe($_POST['p']);", True, True),
+    "a query field": ("probe($_GET['p']);", True, True),
+    "basic auth": ("probe($_SERVER['PHP_AUTH_PW']);", True, True),
+    "filter_input": ("probe(filter_input(INPUT_POST, 'p'));", True, True),
+    "trim, a cast and a default": ("$p = trim($_POST['p'] ?? ''); probe((string) $p);", True, True),
+    "through a parameter": ("function f($x) { probe($x); }\nf($_POST['p']);", True, True),
+    "a word": ("probe('demo');", False, False),
+    "a setting": ("probe(getenv('DEMO'));", False, False),
+    "a row": ("$u = find(1); probe($u['pw']);", False, False),
+    "a default word": ("probe($_POST['p'] ?? 'demo');", True, False),
+    "one of two ways": ("$p = 'demo'; if ($x) $p = $_POST['p']; probe($p);", True, False),
+    "one of two calls": ("function f($x) { probe($x); }\nf($_POST['p']);\nf('demo');", True, False),
+    "never called": ("function f($x) { probe($x); }", True, False),
+    "a changed value": ("probe(substr($_POST['p'], 0, 0));", True, False),
+    "a filter with a default": ("probe(filter_input(INPUT_POST, 'p', FILTER_DEFAULT, ['options' => ['default' => 'x']]));", True, False),
+    "the whole request": ("probe($_POST);", True, False),
+    "another key of the server": ("probe($_SERVER['DOCUMENT_ROOT']);", False, False),
+    "a field the program sets": ("$_POST['p'] = 'demo'; probe($_POST['p']);", True, False),
+    "pure functions": ("probe(mb_strtolower($_GET['h']));", True, False),
+    "a list of settings": ("probe(array_replace(['a' => 1], $_POST));", True, False),
+    "parse_url": ("probe(parse_url($_GET['u'], PHP_URL_HOST));", True, False),
+    "a database row": ("$r = mysqli_query($c, 'select 1 from t where n=' . $_GET['n']); probe(mysqli_fetch_assoc($r));", False, False),
+    "a constant": ("define('H', $_GET['h']); probe(H);", True, False),
+    "a constant of the program": ("define('H', 'x'); probe(H . PHP_EOL);", False, False),
+    "the session": ("probe($_SESSION['h']);", True, False),
+    "a property from outside": ("$o = new stdClass; $o->h = $_GET['h']; probe($o->h);", True, False),
+    "an object made from the request": ("probe(new ArrayObject($_POST));", True, False),
+    "the body": ("probe(stream_get_contents(fopen('php://input', 'r')));", True, False),
+    "a header by name": ("probe(getenv('HTTP_X_HASH'));", True, False),
+    "a method of unread code": ("probe($db->find($_GET['n']));", False, False),
+}
+
+
+def asked(tmp_path, code):
+    from checks.php.parse import _preorder, node_text
+    from checks.php.project import build
+    from checks.php.session_writes import SessionWrites
+    (tmp_path / "p.php").write_text("<?php\n" + code + "\nfunction probe($v) {}\n", encoding="utf-8")
+    project = build(tmp_path)
+    sent = SessionWrites(project).sent
+    file = project.files["p.php"]
+    for node, _ in _preorder(file.tree.root):
+        if node.type == "function_call_expression" and node_text(file.tree, node.child_by_field_name("function")) == "probe":
+            value = node.child_by_field_name("arguments").named_children[0].named_children[-1]
+            return sent, file, project.scope_at(file, node), value
+    raise AssertionError("no probe")
+
+
+@pytest.mark.parametrize("name", ASKED)
+def test_may_come_from_the_client(tmp_path, name):
+    sent, file, scope, value = asked(tmp_path, ASKED[name][0])
+    assert sent.by_client(file, scope, value) is ASKED[name][1]
+
+
+@pytest.mark.parametrize("name", ASKED)
+def test_surely_comes_from_the_client(tmp_path, name):
+    sent, file, scope, value = asked(tmp_path, ASKED[name][0])
+    assert sent.surely_sent(file, scope, value) is ASKED[name][2]
+
+
+@pytest.mark.parametrize("body", [
+    "if (getenv('REMOTE_USER') === 'bob') { mysql_query('delete from t'); }\n",
+    "if (apache_getenv('REMOTE_USER')) { mysql_query('delete from t'); }\n",
+    "if ($_ENV['REMOTE_USER']) { mysql_query('delete from t'); }\n",
+    "if (@ldap_bind($c, $_POST['u'], $_POST['p'])) { mysql_query('delete from t'); }\n",
+    "if (imap_open('{h}', $_POST['u'], $_POST['p'])) { mysql_query('delete from t'); }\n",
+    "$keys = ['a1b2' => 1];\nif (isset($keys[$_GET['k']])) { mysql_query('delete from t'); }\n",
+    "$keys = ['a1b2' => 1];\nif (!isset($keys[$_GET['k']])) exit;\nmysql_query('delete from t');\n",
+    "$keys = ['a1b2' => 1];\n$who = $keys[$_GET['k']] ?? null;\nif ($who) { mysql_query('delete from t'); }\n",
+    "$keys = ['a1b2' => 1];\nif ($keys[$_GET['k']]) { mysql_query('delete from t'); }\n",
+])
+def test_other_logins_are_never_unprotected(tmp_path, body):
+    result = scan(tmp_path, page(body))
+    assert state(result) == "unknown", why(result)
+
+
+@pytest.mark.parametrize("body", [
+    "$h = getenv('DB_HOST');\nmysql_query('delete from t');\n",
+    "$titles = ['a' => 'A'];\nif (isset($titles[$_GET['page']])) { echo $titles[$_GET['page']]; }\n",
+    "if (isset($_GET['id'])) { mysql_query('delete from t'); }\n",
+])
+def test_no_other_login_leaves_a_page_open(tmp_path, body):
+    result = scan(tmp_path, page(body))
+    assert state(result) == "unprotected", why(result)
+
+
+def test_authz_004_is_review_below_a_prepended_file(tmp_path):
+    files = {**page("require 'db.php';\nif (!isset($_SESSION['uid'])) { header('Location: login.php'); }\necho 'x';\n"),
+             "pre.php": "<?php\n" + TEST, ".user.ini": "auto_prepend_file = pre.php\n"}
+    assert [f.confidence for f in scan(tmp_path, files).findings if f.check_id == "PHP-AUTHZ-004"] == ["REVIEW"]
+
+
+def test_the_reason_names_the_effect_first(tmp_path):
+    result = scan(tmp_path, before("error_log('x');\n"))
+    assert state(result) == "unknown" and why(result).startswith("error_log() at p.php:3 comes before"), why(result)
+
+
+def test_property_hooks_are_named_as_not_followed(tmp_path):
+    note = next(n for n in scan(tmp_path, page("echo 1;\n")).notes if n.startswith("Login of plain PHP pages"))
+    assert "__isset, __unset, property hooks" in note
+
+
+def test_a_long_chain_asked_many_times_ends(tmp_path):
+    chain_ = "$h0 = 'a';\n" + "".join(f"$h{i} = $h{i - 1} . $h{i - 1};\n" for i in range(1, 31))
+    site = page("session_start();\n" + chain_ + "function f($x) {}\n" + "f($h30);\n" * 800 + TEST)
+    started = time.monotonic()
+    result = scan(tmp_path, site)
+    assert time.monotonic() - started < 10
+    assert state(result) == "protected", why(result)

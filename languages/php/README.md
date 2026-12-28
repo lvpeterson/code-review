@@ -189,7 +189,9 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
   what is in one table may stand (`checks/php/harmless.py`): code that only
   computes and assigns, the listed functions of PHP (those that look up or set
   up something, such as `file_exists` or `new PDO`, only with values that are
-  not the client's), and project code of the same kind. An `exit`, `die` or
+  not the client's, where the session, anything an object is made from and what
+  most functions of PHP give back count as possibly the client's), and project
+  code of the same kind. An `exit`, `die` or
   thrown exception may say only constants and why the database failed (`->error`
   of a database object, `getMessage()` of a caught exception), a header may
   carry only constants and what the client sent, and a function given to
@@ -209,9 +211,20 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
   of a function whose name is not known from constants and that is given an
   argument, giving the session to a call whose target cannot be named,
   `global $$name`, and `$$name` outside a function count as writes of every key.
-  Assigning `null` or an empty array does not. A project that sets its own
-  session handler proves nothing. `password_verify` counts only when the
-  password is not written in the code and the hash is not the client's.
+  Assigning `null` does not, nor does assigning an empty array to the whole
+  session. A project that sets its own session handler proves nothing.
+- **The password** given to `password_verify` must surely be what the client
+  sent, on every way and at every call of the function it is in: a field of
+  `$_POST`, `$_GET`, `$_REQUEST`, `$_SERVER['PHP_AUTH_PW']` or `filter_input`
+  of them, at most passed through parameters, plain assignments, `trim`,
+  `(string)` and `?? ''`. So a ternary with `isset`, a copy of the whole request
+  in another variable, a JSON request body, a program that fills the field
+  itself (trimming it is allowed), a function that is named in a string and a
+  call by a computed method name give unknown.
+- **The hash** must not be one that may come from the client: from the request,
+  the session, `php://input`, a constant or property that holds such a value, an
+  object made from one, or any function of PHP given one, database functions
+  apart. Arguments by name are not accepted.
 - **Unknown**, not protected: any other test (`$_SESSION['role'] != 'admin'`
   joined with `||`, `!isset($_SESSION['user']['id'])`, `is_logged_in()`), a
   login that compares `md5()` or calls a helper to write the session, a check
@@ -221,8 +234,12 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
   class that is not one piece of the project's code.
 - **Unprotected** only when nothing on the way could be a check: the session, a
   cookie, a header, `session_id()` or a password or key taken from the request
-  is at most printed or written, never tested, kept or handed on; no condition
-  compares what the client sent with anything but a word that picks what to do;
+  is at most printed or written, never tested, kept or handed on; no call that
+  may log someone in by other means (`ldap_bind`, `imap_open`, `ftp_login`,
+  `getenv('REMOTE_USER')` and the like); no condition asks for an element of an
+  array by a name the client chose (unless the name is a word such as `page`);
+  no condition compares what the client sent with anything but a word that picks
+  what to do;
   no record is looked up by a column such as `token` or `api_key`; no exit on a
   condition (but for one that says why the database failed), no call on a
   condition of a function that always exits, nothing unread, no login or
@@ -234,20 +251,23 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
   or has another finding, in the page or in what it runs. Other open pages are
   listed and counted in the scan note. PHP-AUTHZ-004 for a login check that
   sends `Location` and goes on: certain when the key it asks for is written
-  after a `password_verify`, something is printed or done after it and nothing
-  else in the file, what includes it or what it includes reads the session,
+  after a `password_verify`, something is printed or done after it, nothing
+  else in the file, what includes it or what it includes reads the session and
+  no file runs before each page,
   otherwise REVIEW, and nothing when the branch sets that key itself.
 - **Missed:** a session key written by code in `vendor` or outside the project.
   A session key written by an unknown method that takes one element of the
   session by reference. A session key written by PHP in an included file with
   another extension (the scan note counts these includes). What `__toString`,
-  `__get`, `__set`, `ArrayAccess` and iterators run. What a `__destruct` does, and what
+  `__get`, `__set`, `__isset`, `__unset`, property hooks, `ArrayAccess` and
+  iterators run. What a `__destruct` does, and what
   the files an autoloader reads do when loaded. A login set up in the web
   server's configuration. Code that writes the session file directly.
   `session_id()` set from the client is accepted: a login is still required, but
   the session can be fixed. A method with a harmless name, such as `format`, on
-  an object that is not known. A `password_verify` hash that comes from an
-  unknown method, a constructor argument, a closure or the session. The value
+  an object that is not known. A `password_verify` hash that comes from a
+  function that was not read or a method of an object that is not known is
+  accepted. The value
   an `ob_start` callback returns. A branch that turns away someone who is not
   logged in and prints a secret. Changes of data are recognised from the SQL text, file
   functions and method names such as `save` and `delete`.

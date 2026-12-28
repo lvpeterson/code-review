@@ -19,6 +19,7 @@ _ERRORS = frozenset({"mysqli_error", "mysqli_connect_error", "mysqli_errno", "my
 # the same as members, of a database object or of a caught exception
 _ERROR_MEMBERS = frozenset({"connect_error", "connect_errno", "error", "errno", "getmessage", "getcode"})
 _DATABASES = frozenset({"pdo", "mysqli", "sqlite3"})
+_MESSAGES = frozenset({"message", "code", "error", "errno"})
 _CONNECTS = frozenset({"mysqli_connect", "mysqli_init"})
 # these give back only what they are given, or the time
 _WORDS = frozenset({"json_encode", "htmlspecialchars", "htmlentities", "sprintf", "implode", "nl2br", "strip_tags",
@@ -58,6 +59,7 @@ class Says:
     def __init__(self, settled: Settled):
         self.settled = settled
         self.project = settled.project
+        self._messages: bool | None = None
 
     def database_error(self, here: Here, node: Node) -> bool:
         """Whether what an exit says is why the database failed."""
@@ -82,6 +84,8 @@ class Says:
         values, known, caught = self.settled.lookup(here.file, here.scope, here.page, node_text(tree, holder)[1:])
         if not known or not (values or caught):
             return False
+        if caught and self._own_messages():
+            return False
         for value, file in values:
             if value.type == "object_creation_expression" and value.named_children:
                 if node_text(file.tree, value.named_children[0]).lstrip("\\").lower() not in _DATABASES:
@@ -89,6 +93,39 @@ class Says:
             elif value.type != "function_call_expression" or _function(file.tree, value) not in _CONNECTS:
                 return False
         return True
+
+    def _own_messages(self) -> bool:
+        """Whether a class or trait of the project may put something of its own into the message, code or error of an
+        exception."""
+        if self._messages is None:
+            self._messages = any(self._sets_message(file) for file in self.project.files.values()
+                                 if b"class" in file.tree.text.lower() or b"trait" in file.tree.text.lower())
+        return self._messages
+
+    def _sets_message(self, file: PhpFile) -> bool:
+        tree = file.tree
+        for node, _ in _preorder(tree.root):
+            if node.type not in ("class_declaration", "trait_declaration", "anonymous_class"):
+                continue
+            extends = node.type == "trait_declaration" or any(c.type == "base_clause" for c in node.named_children)
+            for part, _ in _preorder(node):
+                if part.type in ("assignment_expression", "augmented_assignment_expression",
+                                 "reference_assignment_expression"):
+                    left = part.child_by_field_name("left")
+                    if left is not None and left.type == "member_access_expression" \
+                            and node_text(tree, left.child_by_field_name("object")) == "$this":
+                        written = left.child_by_field_name("name")
+                        if written.type != "name" or node_text(tree, written) in _MESSAGES:
+                            return True
+                elif part.type == "property_promotion_parameter":
+                    if node_text(tree, part.child_by_field_name("name")).lstrip("&$") in _MESSAGES:
+                        return True
+                elif extends and part.type == "scoped_call_expression" \
+                        and node_text(tree, part).lower().startswith("parent::__construct"):
+                    given = [a.named_children[-1] for a in _arguments(part) if a.named_children]
+                    if any(_literal(tree, g) is None and g.type not in ("integer", "null") for g in given):
+                        return True
+        return False
 
     def only(self, here: Here, node: Node | None) -> bool:
         """Whether an output, or an argument of one, is of nothing but constants and why the database failed."""
@@ -130,7 +167,8 @@ class Says:
                 if not known or not values:
                     return False
                 for value, file in values:
-                    at = where if file is where.file else Here(file, file.top, where.page)
+                    scope = None if value is None else self.project.scope_at(file, value)
+                    at = where if scope is where.scope else Here(file, scope or file.top, where.page)
                     if value is None or not self._walk(at, value, variable_of(at), _ADDRESS, constant):
                         return False
                 return True

@@ -419,7 +419,10 @@ A `throw` counts only when no `try` surrounds the check, the include or the
 call, and the project sets no exception handler that returns to the page.
 
 Every write of that session key in the project must come after a passed
-`password_verify` in the same function or page. A write with a key that is not
+`password_verify` in the same function or page. The password given to it must
+surely be what the client sent, on every way and at every call, and the hash
+must not be one that may come from the client; when in doubt the state is
+unknown. A write with a key that is not
 constant, of the whole `$_SESSION` array (`array_merge`, assignment), through a
 reference, or by `session_decode` or `extract` counts as a write of this key.
 If a write
@@ -640,8 +643,8 @@ first places) and in the README:
   are read (Part 4)
 - a session key written by `vendor` or outside code, by an unknown method that
   takes one element of the session by reference, or by PHP in an included file
-  with another extension; what `__toString`, `__get`, `__set`, `ArrayAccess` and
-  iterators run
+  with another extension; what `__toString`, `__get`, `__set`, `__isset`,
+  `__unset`, property hooks, `ArrayAccess` and iterators run
 - CSRF protection, settings, sessions, error handling and Composer are not
   checked yet (Parts 5 and 6)
 

@@ -69,10 +69,12 @@ _PREPEND = re.compile(r"^(?![ \t]*[;#])[^\n]*?\bauto_prepend_file\b[ \t]*=?[ \t]
 _TAKERS = frozenset({"ob_start", "set_error_handler", "register_shutdown_function", "spl_autoload_register"})
 _HEADERS = frozenset({"header", "setcookie", "setrawcookie"})
 # what may say who asks
-_KNOWS_WHO = frozenset({"_SESSION", "_COOKIE", "_SERVER", "_GET", "_POST", "_REQUEST", "GLOBALS", "HTTP_SESSION_VARS",
+_KNOWS_WHO = frozenset({"_SESSION", "_COOKIE", "_SERVER", "_ENV", "_GET", "_POST", "_REQUEST", "GLOBALS", "HTTP_SESSION_VARS",
                         "HTTP_COOKIE_VARS", "HTTP_GET_VARS", "HTTP_POST_VARS"})
 _KNOWS_WHO_CALLS = frozenset({"session_id", "session_is_registered", "getallheaders", "apache_request_headers",
-                              "password_verify", "hash_equals", "openssl_verify"})
+                              "password_verify", "hash_equals", "openssl_verify", "ldap_bind", "ldap_bind_ext",
+                              "ldap_sasl_bind", "ldap_compare", "imap_open", "ftp_login", "ssh2_auth_password",
+                              "ssh2_auth_pubkey_file", "pam_auth"})
 _PLAIN_SERVER = frozenset({"REQUEST_METHOD", "HTTPS", "HTTP_HOST", "SERVER_NAME", "SERVER_PORT", "SERVER_PROTOCOL",
                            "REQUEST_URI", "QUERY_STRING", "PHP_SELF", "SCRIPT_NAME", "SCRIPT_FILENAME", "PATH_INFO",
                            "DOCUMENT_ROOT", "REQUEST_TIME", "HTTP_USER_AGENT", "HTTP_ACCEPT", "HTTP_ACCEPT_LANGUAGE"})
@@ -93,7 +95,8 @@ _ESCAPES = frozenset({"htmlspecialchars", "htmlentities", "strip_tags", "nl2br",
 _PASSES = frozenset({"parenthesized_expression", "encapsed_string", "heredoc_body", "heredoc", "argument", "arguments",
                      "cast_expression", "array_element_initializer", "array_creation_expression",
                      "sequence_expression"})
-_CONDITIONS = frozenset({"binary_expression", "function_call_expression", "switch_statement", "match_expression"})
+_CONDITIONS = frozenset({"binary_expression", "function_call_expression", "switch_statement", "match_expression",
+                         "if_statement", "else_if_clause", "conditional_expression"})
 
 
 def _error_object(tree, node: Node | None) -> bool:
@@ -168,6 +171,20 @@ def _tainted(tree, root: Node, params):
             if name not in bad and len(values) < 50 and any(direct(v, bad) for v in values):
                 bad.add(name)
     return lambda node: direct(node, bad)
+
+
+def _chosen(tree, node: Node | None, tainted) -> bool:
+    """`$keys[$_GET['k']]`: an element that the client names, of an array of the program, with no word that says it
+    only picks what to do."""
+    if node is None or node.type != "subscript_expression" or len(_children(node)) != 2:
+        return False
+    array, index = _children(node)
+    root = array
+    while root.type == "subscript_expression" and root.named_children:
+        root = root.named_children[0]
+    if root.type != "variable_name" or node_text(tree, root)[1:] in CLIENT | {"_SESSION", "_SERVER"}:
+        return False
+    return not _SELECTOR.search(node_text(tree, index)) and tainted(index)
 
 
 def _operator(tree, node: Node) -> str:
@@ -451,6 +468,13 @@ class _Proof(_Walk):
         tree = at.file.tree
         if kind == "php_tag" and node_text(tree, node) == "<?=":
             return "effect", f"the output at {at.file.rel}:{node.start_point[0] + 1}"
+        if kind == "const_declaration":      # `const Q = new H;` runs a constructor
+            for element in _children(node):
+                if element.type == "const_element":
+                    found = self.inside(_children(element)[-1], at)
+                    if found:
+                        return found
+            return None
         if kind in _SKIPPED:
             return None
         found = self.spent()
@@ -761,6 +785,11 @@ class _Proof(_Walk):
         literal, shown, own = self.bound(func, call, at)
         modes = at.mode | {mode} if mode else at.mode
         inner = _At(file, func, "function", (*at.stack, mark), at.calls + 1, literal, shown, modes, own)
+        for param in func.params:       # `$a = new H` runs a constructor
+            if param.default is not None:
+                found = self.inside(param.default, inner)
+                if found is not None and found[0] != "exit":
+                    return found
         if body.type not in _BLOCKS:        # an arrow function: one expression
             found = self.inside(body, inner)
         else:
@@ -836,6 +865,11 @@ class _Reach(_Walk):
         redirect_only = self.redirects_without_exit(file, root)
         tainted = _tainted(tree, root, scope.params if scope is not file.top else ())
         skip = 0
+        if scope is not file.top:
+            for param in scope.params:
+                for part, _ in _preorder(param.default) if param.default is not None else ():
+                    if part.type in _CALLS:
+                        self.called(part, file, scope, client, out)
         path: list = []     # the node and all around it; asking the tree for a parent is slow in wide code
         for node, depth in _preorder(root):
             del path[depth:]
@@ -938,6 +972,10 @@ class _Reach(_Walk):
         if name in _FILE_CHANGE or name in _FILE_READ and client or method in _CHANGE_METHODS:
             out.changes = True
         arguments = _arguments(node)
+        if name in ("getenv", "apache_getenv"):
+            first = _literal(tree, _value(arguments[0])) if arguments else None
+            if first is None or _AUTH_SERVER.search(first) or first.startswith("HTTP_"):
+                out.doubts.append(f"the login of the web server may be read ({file.rel}:{node.start_point[0] + 1})")
         if name in _KNOWS_WHO_CALLS or name == "filter_input" and arguments \
                 and (node_text(tree, arguments[0]) in ("INPUT_COOKIE", "INPUT_SERVER", "INPUT_SESSION")
                      or len(arguments) > 1 and _SECRET_KEY.search(node_text(tree, arguments[1])[:60])):
@@ -965,7 +1003,11 @@ class _Reach(_Walk):
             current, at = path[at - 1], at - 1
             index = _children(current)
             keys.append(_literal(tree, index[-1]) if len(index) > 1 else None)
-        if name == "_SERVER":
+        if name == "_ENV":
+            if keys and keys[0] is not None and not _AUTH_SERVER.search(keys[0]) and not keys[0].startswith("HTTP_"):
+                return None
+            why = "the login of the web server may be read"
+        elif name == "_SERVER":
             key = keys[0] if keys else None
             if key is not None and key in _PLAIN_SERVER:
                 return None
@@ -1011,6 +1053,15 @@ class _Reach(_Walk):
         """Whether a condition may let through only who knows something: it compares what the client sent, or what may
         be it, with anything but a word that picks what to do."""
         kind = node.type
+        if kind in ("if_statement", "else_if_clause", "conditional_expression"):
+            condition = node.child_by_field_name("condition")
+            if condition is None or condition.end_byte - condition.start_byte > 1000:
+                return False
+            return any(_chosen(tree, part, tainted) for part, _ in _preorder(condition))
+        if kind == "function_call_expression" and _named_call(tree, node) in ("isset", "empty"):
+            return any(_chosen(tree, _bare(_value(a)), tainted) for a in _arguments(node) if a.type == "argument")
+        if kind == "binary_expression" and _operator(tree, node) == "??":
+            return _chosen(tree, _bare(node.child_by_field_name("left")), tainted)
         if kind == "binary_expression":
             if _operator(tree, node) not in ("==", "===", "!=", "!==", "<>"):
                 return False
@@ -1268,6 +1319,9 @@ def _read_elsewhere(project: Project, follows: "_Follows", file: PhpFile, check:
             if other.rel not in files:
                 files[other.rel] = other
                 todo.append(other)
+    cache: dict = {}
+    if any(_server_files(project, rel, cache)[1] for rel in project.files):
+        return True         # a file that runs before a page may hold the check, or read the session
     for found in files.values():
         if b"_SESSION" not in found.tree.text:
             continue
@@ -1389,6 +1443,10 @@ def judged(project: Project) -> list[_Judged]:
     proof = _Proof(project, SessionWrites(project, budget))
     reach = _Reach(project, proof.says)
     guards, out = {}, []
+    for rel in project.files:
+        for _, value in _server_files(project, rel, guards)[1]:
+            tail = value.replace("\\", "/").removeprefix("./")
+            proof.writes.sent.before |= {r for r in project.files if r == tail or r.endswith("/" + tail)}
     for page in found:
         if budget.spent():
             out.append(_Judged(page, Login("unknown", "the time for the scan was spent"), [], []))
@@ -1410,6 +1468,9 @@ def judged(project: Project) -> list[_Judged]:
             elif result is not None and result[0] == "effect":
                 steps.append(Step(EFFECT, result[1]))
             steps += [Step(UNKNOWN, why) for u in units for why in u.doubts][:3]
+            if result is not None and result[0] == "effect" \
+                    and (login or prepended or not complete or any(s.kind == UNKNOWN for s in steps)):
+                steps.insert(0, Step(UNKNOWN, f"{result[1]} comes before any login check that is understood"))
             if login:
                 steps.append(Step(UNKNOWN, login))
             steps += [Step(UNKNOWN, f"{where} runs code before each page") for where, _ in prepended[:1]]
@@ -1485,8 +1546,8 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
         if found:
             notes[-1] += (" Not seen: a session key written by vendor or outside code. A session key written by an "
                           "unknown method that takes one element of the session by reference. A session key written "
-                          "by PHP in an included file with another extension. What __toString, __get, __set, ArrayAccess "
-                          "and iterators run.")
+                          "by PHP in an included file with another extension. What __toString, __get, __set, __isset, "
+                          "__unset, property hooks, ArrayAccess and iterators run.")
         if skipped:
             notes[-1] += (f" Files that boot Laravel or Symfony are not judged ({len(skipped)}): "
                           f"{', '.join(skipped[:5])}.")

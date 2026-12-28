@@ -89,6 +89,7 @@ class SessionWrites:
         self.project = project
         self.sent = ClientValues(project, budget)
         self.settled = Settled(project, self)
+        self.sent.settled = self.settled
         self._assigned: dict = {}           # (file, start of the scope) -> name -> what is put into it
         self.writes: list[Write] = []
         self._guards: dict = {}             # block -> where its first password guard starts
@@ -548,18 +549,14 @@ class SessionWrites:
         scope = self.project.scope_at(file, condition)
         if self.project.resolve_call(condition, scope).kind != "builtin":
             return False
-        values = [a.named_children[-1] for a in _arguments(condition) if a.type == "argument" and a.named_children]
-        # a password written in the code is anyone's, and so is a hash that the client hands in
-        return len(values) == 2 and _fold(tree, values[0]) is None \
-            and not self._written_out(file, scope, values[0]) \
+        arguments = _arguments(condition)
+        if len(arguments) != 2 or any(a.type != "argument" or a.child_by_field_name("name") is not None
+                                      for a in arguments):
+            return False        # by name, the two may stand the other way round
+        values = [a.named_children[-1] for a in arguments if a.named_children]
+        # a password that is not surely the client's may be anyone's, and so may a hash that the client hands in
+        return len(values) == 2 and self.sent.surely_sent(file, scope, values[0]) \
             and not self.sent.by_client(file, scope, values[1])
-
-    def _written_out(self, file: PhpFile, scope: Func, password: Node) -> bool:
-        """Whether a variable holds nothing but a text of the code."""
-        if password.type != "variable_name":
-            return False
-        values, known, _ = self.settled.lookup(file, scope, file.rel, node_text(file.tree, password)[1:])
-        return known and bool(values) and all(v is not None and _fold(f.tree, v) is not None for v, f in values)
 
     def _goes(self, file: PhpFile, body: Node | None) -> bool:
         """Whether a branch never goes on to the statement after its `if`."""
