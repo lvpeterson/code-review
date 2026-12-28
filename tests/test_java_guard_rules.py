@@ -211,3 +211,32 @@ def test_never_denying_check_and_annotations_up_the_hierarchy(tmp_path):
     for name, (files, ctl, want) in cases.items():
         got, ids = one(tmp_path / name, {**NEVER_BEAN, **files}, ctl)
         assert got["state"] == want and "JAVA-AUTHZ-002" in ids, (name, got, ids)
+
+
+DENY = ("protected void doFilterInternal(HttpServletRequest a, HttpServletResponse b, FilterChain c) "
+        "{ if (a.getUserPrincipal() == null) { b.sendError(401); return; } c.doFilter(a, b); }")
+PASS = ("protected void doFilterInternal(HttpServletRequest a, HttpServletResponse b, FilterChain c) "
+        "{ c.doFilter(a, b); }")
+ADDED = ("class S { @Bean SecurityFilterChain c(HttpSecurity h) { h.addFilterBefore(new AuthFilter(), "
+         "UsernamePasswordAuthenticationFilter.class); h.authorizeHttpRequests(a -> a.anyRequest().%s); "
+         "return h.build(); } }")
+AUTHF = "class AuthFilter extends OncePerRequestFilter { %s }"
+ALWAYS = "access((x, y) -> new AuthorizationDecision(true))"
+
+
+def test_public_url_verdict_behind_a_denying_filter_is_unknown(tmp_path, monkeypatch):
+    for on in (False, True):
+        monkeypatch.setattr(auth, "TRUST_AUTHZ_MAY_DENY", on)
+        for name, rule in (("manager", ALWAYS), ("permit", "permitAll()")):
+            got, f2 = run(tmp_path / f"{name}{on}", {"F": AUTHF % DENY, "S": ADDED % rule})
+            assert got["/open"]["state"] == "unknown" and "AuthFilter" in got["/open"]["reason"], (name, on, got)
+        got, f2 = run(tmp_path / f"never{on}", {"F": AUTHF % PASS, "S": ADDED % "permitAll()"})
+        assert got["/open"]["state"] == "public" and len(f2) == 1, got
+
+
+def test_public_annotation_with_no_matching_chain_behind_a_denying_filter(tmp_path):
+    chain = ('class S { @Bean SecurityFilterChain c(HttpSecurity h) { h.securityMatcher("/other/**")'
+             ".authorizeHttpRequests(a -> a.anyRequest().authenticated()); return h.build(); } }")
+    got, _ = one(tmp_path, {"S": chain, "F": "@Component " + AUTHF % DENY},
+                 meth('@PermitAll'))
+    assert got["state"] == "unknown" and "AuthFilter" in got["reason"], got

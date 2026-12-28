@@ -508,8 +508,9 @@ def _annotated_stacks(sec, reactive: bool) -> tuple[str, ...]:
     return security_spring.STACKS
 
 
-def _guarded(model, sec, route, reactive: bool) -> AuthVerdict:
-    """The verdict when Spring Security decides nothing: the filters and interceptors in the way."""
+def _guarded(model, sec, route, reactive: bool, public: bool = False) -> AuthVerdict:
+    """The verdict of the filters and interceptors in the way. With `public` (something else reads
+    public), one that sets the security context counts too: it may still turn a request away."""
     kinds = {"web_filter"} if reactive else {"servlet_filter", "interceptor"}
     try:
         found = guards.applying(model, route, sec.dirs, kinds)
@@ -517,7 +518,7 @@ def _guarded(model, sec, route, reactive: bool) -> AuthVerdict:
         return AuthVerdict("unknown", "", _guard_failed(model, exc), guarded=True)
     why = [f"{g.kind} {g.name} ({g.file}:{g.line}) may enforce auth: {g.reason}"
            for g in (r.guard for r, _ in found)
-           if g.auth_related and not g.populates_context and g.verdict != guards.NEVER]
+           if g.auth_related and (public or not g.populates_context) and g.verdict != guards.NEVER]
     if why:
         return AuthVerdict("unknown", "", "; ".join(dict.fromkeys(why)), guarded=True)
     return AuthVerdict("unprotected", "", "no Spring Security and no auth annotation")
@@ -631,6 +632,11 @@ def _resolve_view(model, sec, route) -> AuthVerdict:
                                   u.ignored)
         else:
             verdict = u
+    if verdict.state == "public":
+        # whatever made it public, a filter or interceptor on the path still runs
+        g = _guarded(model, sec, route, route.meta.get("kind") == "webflux", public=True)
+        if g.state == "unknown":
+            verdict = AuthVerdict("unknown", "", g.reason, verdict.ignored, True)
     return verdict
 
 
