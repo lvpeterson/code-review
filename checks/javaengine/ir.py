@@ -1,4 +1,7 @@
-"""Intermediate representation for lowered Java sources."""
+"""Intermediate representation for lowered Java sources.
+
+A lambda expression (`{"k": "lambda", "body": ...}`) and its synthetic method (`lambda$...` in
+`TypeDecl.methods`) share the same body dicts, so a walker visits one or the other, never both."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -29,6 +32,8 @@ class Field:
     annotations: list[Annotation]
     init: dict | None
     line: int
+    partial: bool = False      # the declaration shares a line with a syntax error
+    end_line: int = 0
 
 
 @dataclass
@@ -45,6 +50,7 @@ class Method:
     is_constructor: bool = False
     synthetic: str | None = None
     partial: bool = False
+    default: dict | None = None    # annotation elements: the lowered default value
 
 
 @dataclass

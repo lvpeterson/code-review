@@ -20,8 +20,8 @@ _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "\n": "",
 
 class _Ctx:
     """Per-type lowering state: the enclosing type (receives synthetic lambdas and anonymous
-    classes) and the counters that name them. `owner=None` means a detached context (annotation
-    values), where nothing synthetic is materialised."""
+    classes) and the counters that name them. `owner=None` means a detached context, where nothing
+    synthetic is materialised."""
 
     def __init__(self, owner: TypeDecl | None = None, path: str = "", package: str = ""):
         self.owner = owner
@@ -149,7 +149,7 @@ def _lambda(node, src: bytes, ctx, ln: int) -> dict:
         elif pn.type == "inferred_parameters":
             params = [Param(ts.text(c, src), "", [], ts.line(c)) for c in _kids(pn)]
         else:
-            params = _params(pn, src)
+            params = _params(pn, src, ctx)
     bn = node.child_by_field_name("body")
     if bn is not None and bn.type == "block":
         body: list | dict = lower_block(bn, src, ctx)
@@ -265,12 +265,12 @@ def _switch(node, src: bytes, ctx, ln: int) -> dict:
             "cases": cases, "line": ln}
 
 
-def lower_expr(node, src: bytes, ctx=None) -> dict:
+def lower_expr(node, src: bytes, ctx) -> dict:
     """Lower an expression node. Never raises: anything unmapped (or any failure) is `unknown`."""
     if node is None:
         return _unknown(None, src)
     try:
-        return _lower_expr(node, src, ctx if ctx is not None else _Ctx())
+        return _lower_expr(node, src, ctx)
     except Exception:  # noqa: BLE001 -- lowering must never fail a scan
         return _unknown(node, src)
 
@@ -367,13 +367,18 @@ def _local(node, src: bytes, ctx) -> list[dict]:
     ttext = ts.text(node.child_by_field_name("type"), src)
     out = []
     for d in node.children_by_field_name("declarator"):
-        dims = d.child_by_field_name("dimensions")
         v = d.child_by_field_name("value")
-        out.append({"k": "local", "type": ttext + (ts.text(dims, src) if dims is not None else ""),
+        out.append({"k": "local", "type": ttext + _dims(d, src),
                     "name": ts.text(d.child_by_field_name("name"), src),
                     "init": lower_expr(v, src, ctx) if v is not None else None,
                     "line": ts.line(d)})
     return out
+
+
+def _dims(node, src: bytes) -> str:
+    """C-style array dimensions written after a name (`String a[]`), as part of the type."""
+    dims = node.child_by_field_name("dimensions")
+    return "".join(ts.text(dims, src).split()) if dims is not None else ""
 
 
 def _resource(node, src: bytes, ctx) -> list[dict]:
@@ -381,7 +386,7 @@ def _resource(node, src: bytes, ctx) -> list[dict]:
     nm = node.child_by_field_name("name")
     if tn is not None and nm is not None:
         v = node.child_by_field_name("value")
-        return [{"k": "local", "type": ts.text(tn, src), "name": ts.text(nm, src),
+        return [{"k": "local", "type": ts.text(tn, src) + _dims(node, src), "name": ts.text(nm, src),
                  "init": lower_expr(v, src, ctx) if v is not None else None, "line": ts.line(node)}]
     ek = _kids(node)
     return [{"k": "expr", "e": lower_expr(ek[0], src, ctx), "line": ts.line(node)}] if ek else []
@@ -468,7 +473,7 @@ def _stmt(node, src: bytes, ctx) -> list[dict]:
     if t == "for_statement":
         return [_for(node, src, ctx, ln)]
     if t == "enhanced_for_statement":
-        return [{"k": "foreach", "type": ts.text(node.child_by_field_name("type"), src),
+        return [{"k": "foreach", "type": ts.text(node.child_by_field_name("type"), src) + _dims(node, src),
                  "name": ts.text(node.child_by_field_name("name"), src),
                  "iter": lower_expr(node.child_by_field_name("value"), src, ctx),
                  "body": lower_block(node.child_by_field_name("body"), src, ctx), "line": ln}]
@@ -515,7 +520,7 @@ def _simple_type(node, src: bytes) -> str:
     return s.rsplit(".", 1)[-1]
 
 
-def _annotation(node, src: bytes) -> Annotation:  # values are constants: detached ctx
+def _annotation(node, src: bytes, ctx: _Ctx) -> Annotation:
     name = ts.text(node.child_by_field_name("name"), src).rsplit(".", 1)[-1]
     args: dict[str, dict] = {}
     al = node.child_by_field_name("arguments")
@@ -523,27 +528,27 @@ def _annotation(node, src: bytes) -> Annotation:  # values are constants: detach
         for c in al.named_children:
             if c.type == "element_value_pair":
                 args[ts.text(c.child_by_field_name("key"), src)] = lower_expr(
-                    c.child_by_field_name("value"), src)
+                    c.child_by_field_name("value"), src, ctx)
             elif c.type not in _COMMENTS:
-                args["value"] = lower_expr(c, src)
+                args["value"] = lower_expr(c, src, ctx)
     return Annotation(name, args, ts.line(node))
 
 
-def _modifiers(node, src: bytes) -> tuple[set[str], list[Annotation]]:
+def _modifiers(node, src: bytes, ctx: _Ctx) -> tuple[set[str], list[Annotation]]:
     mods: set[str] = set()
     anns: list[Annotation] = []
     for c in node.children:
         if c.type == "modifiers":
             for m in c.children:
                 if m.type in ("annotation", "marker_annotation"):
-                    anns.append(_annotation(m, src))
+                    anns.append(_annotation(m, src, ctx))
                 elif m.type not in _COMMENTS:
                     mods.add(ts.text(m, src))
     return mods, anns
 
 
-def _param(node, src: bytes) -> Param:
-    _, anns = _modifiers(node, src)
+def _param(node, src: bytes, ctx: _Ctx) -> Param:
+    _, anns = _modifiers(node, src, ctx)
     if node.type == "spread_parameter":
         tnode = next(c for c in node.named_children
                      if c.type not in ("modifiers", "variable_declarator") and c.type not in _COMMENTS)
@@ -551,42 +556,56 @@ def _param(node, src: bytes) -> Param:
         name = ts.text(decl.child_by_field_name("name"), src)
         return Param(name, ts.text(tnode, src), anns, ts.line(node), True)
     tnode = node.child_by_field_name("type")
-    return Param(ts.text(node.child_by_field_name("name"), src), ts.text(tnode, src),
+    return Param(ts.text(node.child_by_field_name("name"), src), ts.text(tnode, src) + _dims(node, src),
                  anns, ts.line(node))
 
 
-def _params(node, src: bytes) -> list[Param]:
+def _params(node, src: bytes, ctx: _Ctx) -> list[Param]:
     if node is None:
         return []
-    return [_param(c, src) for c in node.named_children
+    return [_param(c, src, ctx) for c in node.named_children
             if c.type in ("formal_parameter", "spread_parameter")]
 
 
 def _method(node, src: bytes, ctx: _Ctx) -> Method:
-    mods, anns = _modifiers(node, src)
+    mods, anns = _modifiers(node, src, ctx)
     ctor = node.type in ("constructor_declaration", "compact_constructor_declaration")
     rt = node.child_by_field_name("type")
     body = node.child_by_field_name("body")
     nm = node.child_by_field_name("name")
     return Method(
         name=ts.text(nm, src),
-        params=_params(node.child_by_field_name("parameters"), src),
-        return_type=None if ctor or rt is None else ts.text(rt, src),
+        params=_params(node.child_by_field_name("parameters"), src, ctx),
+        return_type=None if ctor or rt is None else ts.text(rt, src) + _dims(node, src),
         annotations=anns, modifiers=mods,
         body=lower_block(body, src, ctx) if body is not None else None,
         line=ts.line(nm), start_line=ts.line(node), end_line=ts.end_line(node),
         is_constructor=ctor)
 
 
+def _element(node, src: bytes, ctx: _Ctx) -> Method:
+    """An annotation element (`String[] path() default {};`)."""
+    mods, anns = _modifiers(node, src, ctx)
+    nm = node.child_by_field_name("name")
+    dv = node.child_by_field_name("value")
+    default = None
+    if dv is not None:
+        default = lower_expr(dv, src, ctx)
+    return Method(name=ts.text(nm, src), params=[],
+                  return_type=ts.text(node.child_by_field_name("type"), src) + _dims(node, src),
+                  annotations=anns, modifiers=mods, body=None, line=ts.line(nm),
+                  start_line=ts.line(node), end_line=ts.end_line(node), synthetic="element", default=default)
+
+
 def _fields(node, src: bytes, ctx: _Ctx) -> list[Field]:
-    mods, anns = _modifiers(node, src)
+    mods, anns = _modifiers(node, src, ctx)
     ttext = ts.text(node.child_by_field_name("type"), src)
     out = []
     for d in node.children_by_field_name("declarator"):
         v = d.child_by_field_name("value")
-        out.append(Field(ts.text(d.child_by_field_name("name"), src), ttext, set(mods),
+        out.append(Field(ts.text(d.child_by_field_name("name"), src), ttext + _dims(d, src), set(mods),
                          list(anns), lower_expr(v, src, ctx) if v is not None else None,
-                         ts.line(d)))
+                         ts.line(d), end_line=ts.end_line(node)))
     return out
 
 
@@ -601,9 +620,10 @@ def _type_names(node) -> list:
     return out
 
 
-def _lower_members(t: TypeDecl, members: list, src: bytes, path: str, package: str) -> None:
+def _lower_members(t: TypeDecl, members: list, src: bytes, path: str, package: str,
+                   ctx: _Ctx | None = None) -> None:
     implicit = {"public", "static", "final"} if t.kind in ("interface", "annotation") else set()
-    ctx = _Ctx(t, path, package)
+    ctx = ctx if ctx is not None else _Ctx(t, path, package)
     for c in members:
         if c.type in _TYPE_KINDS:
             t.inner.append(_lower_type(c, src, path, package, t))
@@ -628,7 +648,7 @@ def _lower_members(t: TypeDecl, members: list, src: bytes, path: str, package: s
                 cinit = {"k": "new", "type": t.name, "args": _args(cargs, src, ctx), "anon": None,
                          "line": ts.line(c)}
             t.fields.append(Field(ts.text(nm, src), t.name, {"public", "static", "final"},
-                                  _modifiers(c, src)[1], cinit, ts.line(c)))
+                                  _modifiers(c, src, ctx)[1], cinit, ts.line(c), end_line=ts.end_line(c)))
             cb = c.child_by_field_name("body")
             if cb is not None:
                 sub = TypeDecl(name=ts.text(nm, src), kind="class", package=package,
@@ -638,6 +658,10 @@ def _lower_members(t: TypeDecl, members: list, src: bytes, path: str, package: s
                                line=ts.line(c), end_line=ts.end_line(c), outer=t.qualified)
                 _lower_members(sub, list(cb.named_children), src, path, package)
                 t.inner.append(sub)
+        elif c.type == "annotation_type_element_declaration":
+            nm = c.child_by_field_name("name")
+            if nm is not None and ts.text(nm, src).strip():
+                t.methods.append(_element(c, src, ctx))
         elif c.type in ("method_declaration", "constructor_declaration",
                         "compact_constructor_declaration"):
             nm = c.child_by_field_name("name")
@@ -650,7 +674,6 @@ def _lower_type(node, src: bytes, path: str, package: str, outer: TypeDecl | Non
     kind = _TYPE_KINDS[node.type]
     name = ts.text(node.child_by_field_name("name"), src)
     prefix = outer.qualified if outer else package
-    mods, anns = _modifiers(node, src)
     extends: list[str] = []
     implements: list[str] = []
     for c in node.children:
@@ -660,11 +683,13 @@ def _lower_type(node, src: bytes, path: str, package: str, outer: TypeDecl | Non
             implements += [_simple_type(x, src) for x in _type_names(c)]
     t = TypeDecl(name=name, kind=kind, package=package,
                  qualified=f"{prefix}.{name}" if prefix else name,
-                 annotations=anns, modifiers=mods, extends=extends, implements=implements,
+                 annotations=[], modifiers=set(), extends=extends, implements=implements,
                  fields=[], methods=[], inner=[], file=path, line=ts.line(node),
                  end_line=ts.end_line(node), outer=outer.qualified if outer else None)
+    ctx = _Ctx(t, path, package)     # one per type: anonymous classes and lambdas are numbered once
+    t.modifiers, t.annotations = _modifiers(node, src, ctx)
     if kind == "record":
-        t.record_components = _params(node.child_by_field_name("parameters"), src)
+        t.record_components = _params(node.child_by_field_name("parameters"), src, ctx)
     body = node.child_by_field_name("body")
     if body is not None:
         members = []
@@ -673,12 +698,12 @@ def _lower_type(node, src: bytes, path: str, package: str, outer: TypeDecl | Non
                 members.extend(c.named_children)
             else:
                 members.append(c)
-        _lower_members(t, members, src, path, package)
+        _lower_members(t, members, src, path, package, ctx)
     if kind == "record":
         declared = {m.name for m in t.methods if not m.is_constructor}
         for p in t.record_components:
             t.fields.append(Field(p.name, p.type, {"private", "final"}, list(p.annotations),
-                                  None, p.line))
+                                  None, p.line, end_line=p.line))
             if p.name not in declared:
                 t.methods.append(Method(p.name, [], p.type, [], {"public"}, [], p.line,
                                         p.line, p.line, synthetic="accessor"))
@@ -753,3 +778,5 @@ def _lower_into(ir: FileIR, text: str) -> None:
         for t in iter_types(ir):
             for m in t.methods:
                 m.partial = overlaps(ir.error_regions, m.start_line, m.end_line)
+            for fl in t.fields:
+                fl.partial = overlaps(ir.error_regions, fl.line, max(fl.line, fl.end_line))

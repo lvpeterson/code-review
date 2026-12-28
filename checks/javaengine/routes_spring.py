@@ -177,7 +177,7 @@ class _Discovery:
         if not f.error_regions:
             return False
         start = min([t.line] + [a.line for a in t.annotations])
-        member_lines = ([m.start_line for m in t.methods if not m.synthetic]
+        member_lines = ([m.start_line for m in t.methods if m.synthetic in (None, "element")]
                         + [fl.line for fl in t.fields] + [i.line for i in t.inner])
         end = (min(member_lines) - 1) if member_lines else t.end_line
         return overlaps(f.error_regions, start, max(start, end))
@@ -278,20 +278,119 @@ class _Discovery:
 
     def _paths(self, ann: Annotation, owner: TypeDecl, m: Method | None) -> list[str] | None:
         f = self.index.file_of(owner)
-        use, uf, ut, um = ann, f, owner, m
-        if _short(ann.name) not in _MAPPINGS and not ({"value", "path"} & set(ann.args)):
-            meta = self._meta_mapping(ann, f)  # the path lives on the meta-annotation
-            if meta is not None:
-                use, ut, uf = meta
-                um = None
+        sources = self._path_sources(ann.name, {k: (e, f, owner, m) for k, e in ann.args.items()}, f)
+        if sources is None:
+            return None
         vals: list[str] = []
-        for k in ("value", "path"):
-            if k in use.args:
-                got = self.index.string_values(use.args[k], uf, ut, um)
-                if got is None:
-                    return None
-                vals.extend(got)
+        for e, ef, et, em in sources:
+            got = self.index.string_values(e, ef, et, em)
+            if got is None:
+                return None
+            vals.extend(got)
         return list(dict.fromkeys(vals)) or [""]
+
+    def _path_sources(self, name: str, args: dict, f: FileIR, depth: int = 0) -> list | None:
+        """The (expression, file, type, method) sources of the path of a mapping annotation used with
+        `args`, or None when they cannot be told.
+
+        Of a composed annotation, only an element with `@AliasFor` for the mapping's `value`/`path`
+        overrides the meta-annotation's path. A `path` element without it is a convention override,
+        which depends on the Spring version."""
+        if _short(name) in _MAPPINGS:
+            return [args[k] for k in ("value", "path") if k in args]
+        decl = self.index.resolve_type(name, f)
+        if decl is None or decl.kind != "annotation" or depth > 3:
+            return None
+        df = self.index.file_of(decl)
+        start = min([decl.line] + [a.line for a in decl.annotations])
+        if overlaps(df.error_regions, start, decl.end_line):
+            return None
+        meta = next((a for a in decl.annotations if _short(a.name) in _MAPPINGS), None) or \
+            next((a for a in decl.annotations if self._meta_mapping(a, df) is not None), None)
+        if meta is None:
+            return None
+        elements = {m.name: m for m in decl.methods if m.synthetic == "element"}
+        margs = {k: (e, df, decl, None) for k, e in meta.args.items()}
+        overrides: dict[str, list] = {}
+        for key, source in args.items():
+            element = elements.get(key)
+            if element is None:
+                return None
+            target = self._alias_target(element, elements, df, decl)
+            if target is None:
+                return None
+            if target:
+                overrides.setdefault(target, []).append(source)
+            elif key == "path":
+                return None
+        defaults: dict[str, list] = {}
+        for key, element in elements.items():
+            if key in args:
+                continue
+            target = self._alias_target(element, elements, df, decl)
+            if target is None:
+                return None
+            if target and element.default is not None:
+                defaults.setdefault(target, []).append((element.default, df, decl, None))
+            elif not target and key == "path" and element.default is not None and \
+                    (self._non_empty(element.default) or {"value", "path"} & set(meta.args)):
+                return None  # a convention override by the element's default
+        for attr in ("value", "path"):
+            if attr not in overrides and attr in defaults:
+                # mirrored attributes: a default does not add to what the use site set on the other one
+                if {"value", "path"} & set(overrides):
+                    continue
+                found = [s for s in defaults[attr] if self._non_empty(s[0])] or defaults[attr]
+                overrides[attr] = found
+        for attr in [a for a in defaults if a not in ("value", "path") and a not in overrides]:
+            overrides[attr] = defaults[attr]
+        if {"value", "path"} & set(overrides):
+            margs.pop("value", None)
+            margs.pop("path", None)
+        for attr, sources in overrides.items():
+            margs[attr] = sources[0]
+        extra = [s for attr in ("value", "path") for s in overrides.get(attr, [])[1:]]
+        got = self._path_sources(meta.name, margs, df, depth + 1)
+        if got is None:
+            return None
+        return got + extra
+
+    def _alias_target(self, element: Method, elements: dict, f: FileIR, decl: TypeDecl,
+                      seen: tuple = ()) -> str | None:
+        """The meta-annotation attribute the element is an `@AliasFor` of, "" when it aliases none
+        (no `@AliasFor`, or only a mirror), None when that cannot be told."""
+        if element.partial:
+            return None
+        ann = next((a for a in element.annotations if _short(a.name) == "AliasFor"), None)
+        if ann is None:
+            return ""
+        attr = element.name
+        given = ann.args.get("attribute") or ann.args.get("value")
+        if given is not None:
+            got = self.index.string_values(given, f, decl)
+            if not got or len(got) != 1:
+                return None
+            attr = got[0]
+        target = ann.args.get("annotation")
+        if target is not None:
+            if target.get("k") != "class_lit":
+                return None
+            short = _short(target["type"])
+            if short in _MAPPINGS:
+                return attr
+            other = self.index.resolve_type(target["type"], f)  # a composed annotation: pass it down
+            if other is None:
+                return ""  # an annotation outside the repository that is no mapping
+            return attr if any(self._mapping_kind(a, self.index.file_of(other)) for a in other.annotations) else ""
+        partner = elements.get(attr)
+        if partner is None or partner.name in seen or partner is element:
+            return "" if partner is not None else None
+        got = self._alias_target(partner, elements, f, decl, (*seen, element.name))
+        return None if got == "" and partner.name == "path" else got  # mirrors a convention override
+
+    @staticmethod
+    def _non_empty(e: dict) -> bool:
+        return any(not (x.get("k") == "lit" and x.get("v") == "") for x in _items(e))
 
     def _verbs(self, h: "_Handler", class_ann: Annotation | None) -> tuple[list[str], bool]:
         """(verbs, method attribute present but not fully resolvable)."""
@@ -303,6 +402,8 @@ class _Discovery:
             if meta is None:
                 return list(_HTTP), True
             first = meta[0]
+        if h.composed and "method" in h.mapping.args:  # a use-site override of the meta-annotation's verbs
+            return list(_HTTP), True
         for a in (first, class_ann):
             if a is None or "method" not in a.args:
                 continue

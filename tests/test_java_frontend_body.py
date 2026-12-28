@@ -1,5 +1,5 @@
 from checks.javaengine import ts
-from checks.javaengine.frontend import lower_expr, lower_file
+from checks.javaengine.frontend import _Ctx, lower_expr, lower_file
 
 
 def body_of(src, name="f"):
@@ -52,8 +52,9 @@ def test_method_reference_and_unknown_fallback():
     assert mref == {"k": "mref", "obj": {"k": "this", "line": 1}, "type": None, "name": "handle", "line": 1}
     src = b"class A { void f() { int[] a; } }"
     blk = ts.parse(src).root_node.named_children[0]
-    assert lower_expr(blk, src) == {"k": "unknown", "line": 1, "text": src.decode()}
-    assert lower_expr(None, src)["k"] == "unknown"
+    ctx = _Ctx()  # plan 2 task 4: lower_expr requires a context
+    assert lower_expr(blk, src, ctx) == {"k": "unknown", "line": 1, "text": src.decode()}
+    assert lower_expr(None, src, ctx)["k"] == "unknown"
 
 
 def test_switch_cases_guards_and_old_style_groups():

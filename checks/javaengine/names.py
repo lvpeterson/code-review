@@ -260,7 +260,7 @@ class Index:
         if found is None:
             return None
         fld, owner = found
-        if not {"static", "final"} <= fld.modifiers or fld.init is None:
+        if fld.partial or not {"static", "final"} <= fld.modifiers or fld.init is None:
             return None
         return self._sv(fld.init, self.file_of(owner), owner, depth + 1, None, top)
 
@@ -339,6 +339,7 @@ class Index:
     def _methods_named(self, t: TypeDecl, name: str, n: int, bodies_only: bool = False):
         return [(t, m) for m in t.methods
                 if m.name == name and not m.is_constructor and not m.name.startswith("lambda$")
+                and m.synthetic != "element"
                 and _arity_ok(m, n) and (m.body is not None or not bodies_only)]
 
     def _enclosing_maps(self) -> tuple[dict, dict]:
@@ -390,6 +391,21 @@ class Index:
             t = self._qualified.get(t.outer) if t.outer else None
         return None, None, f
 
+    def _inherited(self, supers: list[TypeDecl], name: str, n: int):
+        """Candidates among `supers` (nearest first) for an unqualified or `super.` call. A class wins
+        over an interface, as in Java; interface declarations are used only when no body exists."""
+        for s in supers:
+            if s.kind != "interface":
+                hit = self._methods_named(s, name, n)
+                if hit:
+                    return hit
+        interfaces = [s for s in supers if s.kind == "interface"]
+        for s in interfaces:
+            hit = self._methods_named(s, name, n, bodies_only=True)
+            if hit:
+                return hit
+        return [x for s in interfaces for x in self._methods_named(s, name, n)]
+
     def _targets(self, owner: TypeDecl, name: str, n: int):
         if owner.kind == "interface" or "abstract" in owner.modifiers:
             out = []
@@ -432,9 +448,10 @@ class Index:
         if obj is None or (isinstance(obj, dict) and obj.get("k") == "this"):
             for scope in self._enclosing(t):
                 hit = self._methods_named(scope, name, n)
-                if not hit:
-                    hit = [x for s in self.supertypes(scope)
-                           for x in self._methods_named(s, name, n)]
+                if not hit or (scope.kind == "interface" and all(x.body is None for _, x in hit)):
+                    inherited = self._inherited(self.supertypes(scope), name, n)
+                    if not hit or any(x.body is not None for _, x in inherited):
+                        hit = inherited
                 if hit:
                     return hit
             if obj is None:
@@ -444,7 +461,7 @@ class Index:
                         return hit
             return []
         if isinstance(obj, dict) and obj.get("k") == "super":
-            return [x for s in self.supertypes(t) for x in self._methods_named(s, name, n)]
+            return self._inherited(self.supertypes(t), name, n)
         owner = self._receiver_type(obj, f, t, m)
         return self._targets(owner, name, n) if owner is not None else []
 

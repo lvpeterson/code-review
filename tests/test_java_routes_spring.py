@@ -171,9 +171,10 @@ def test_partial_from_supertype_mapping_header(tmp_path):
 
 def test_composed_mapping_annotation(tmp_path):
     rs = _routes(tmp_path, {
-        "src/main/java/com/x/AG.java": "package com.x; @GetMapping @interface AG { String value() default \"\"; }",
-        "src/main/java/com/x/AR.java": "package com.x; @RequestMapping(method = Consts.V) @interface AR {}",
-        "src/main/java/com/x/AP.java": "package com.x; @RequestMapping(method = RequestMethod.POST) @interface AP {}",
+        # plan 2 task 4: a use-site value counts only through @AliasFor
+        "src/main/java/com/x/AG.java": "package com.x; @GetMapping @interface AG { @AliasFor(annotation = GetMapping.class, attribute = \"path\") String value() default \"\"; }",
+        "src/main/java/com/x/AR.java": "package com.x; @RequestMapping(method = Consts.V) @interface AR { @AliasFor(annotation = RequestMapping.class, attribute = \"path\") String value() default \"\"; }",
+        "src/main/java/com/x/AP.java": "package com.x; @RequestMapping(method = RequestMethod.POST) @interface AP { @AliasFor(annotation = RequestMapping.class, attribute = \"path\") String value() default \"\"; }",
         "src/main/java/com/x/C.java": 'package com.x; @RestController class C { @AG("/z") String z() { return null; } @AR("/y") String y() { return null; } @AP("/p") String p() { return null; } }',
     })
     by = {r.handler_name: r for r in rs}

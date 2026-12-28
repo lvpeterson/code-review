@@ -196,7 +196,14 @@ def check_self_invocation(model) -> list:
                     if obj is not None and not (isinstance(obj, dict) and obj.get("k") == "this"):
                         continue  # through a reference: an injected self reference is proxied
                     found: set[str] = set()
-                    for owner, target in idx.resolve_call(f, t, m, call):
+                    targets = idx.resolve_call(f, t, m, call)
+                    # Spring also reads the annotations of the declarations an inherited body implements
+                    if targets and not any(owner is t for owner, _ in targets):
+                        targets = targets + [(s, d) for s in chain[1:] for d in s.methods
+                                             if d.name == call["name"] and d.synthetic != "element"
+                                             and len(d.params) == len(targets[0][1].params)
+                                             and not any(d is x for _, x in targets)]
+                    for owner, target in targets:
                         if not any(owner is c for c in chain) or "static" in target.modifiers:
                             continue
                         of = idx.file_of(owner) or f

@@ -62,10 +62,10 @@ class Config:
         """Effective production items of a list setting, or None when absent.
 
         Works for YAML block/flow lists (`key[0]`, `key[1]`...) and for comma-separated
-        scalars. As in Spring, the highest-precedence source replaces the whole list.
+        scalars; an item that is a mapping gives its first scalar. As in Spring, the highest-precedence source replaces the whole list.
         `plain` leaves out every value that belongs to a profile."""
         norm = normalize_key(key)
-        item = re.compile(re.escape(norm) + r"\[(\d+)\]")
+        item = re.compile(re.escape(norm) + r"\[(\d+)\](?:[.\[].*)?")
         winner = None
         for nk, cv, applies, src in self._entries:
             if applies and not (plain and cv.profile is not None) and (nk == norm or item.fullmatch(nk)):
@@ -76,9 +76,12 @@ class Config:
         if nk == norm:
             return [ConfigValue(part.strip(), cv.file, cv.line, cv.profile)
                     for part in cv.value.split(",") if part.strip()]
-        indexed = [(int(item.fullmatch(k).group(1)), v) for k, v, ap, sid in self._entries
-                   if ap and sid == src and item.fullmatch(k)]
-        return [v for _, v in sorted(indexed, key=lambda t: t[0])]
+        indexed: dict[int, ConfigValue] = {}
+        for k, v, ap, sid in self._entries:  # document order: the first scalar of each item
+            match = item.fullmatch(k) if ap and sid == src else None
+            if match:
+                indexed.setdefault(int(match.group(1)), v)
+        return [indexed[i] for i in sorted(indexed)]
 
     def all_values(self, key: str) -> list[ConfigValue]:
         """Every value of the key, in every file and profile, in precedence order."""
