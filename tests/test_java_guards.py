@@ -21,7 +21,7 @@ def guard(root, body, *, head="class AuthFilter extends OncePerRequestFilter",
     ("loop(); chain.doFilter(req, res);", "unknown"),
 ])
 def test_filter_paths(tmp_path, body, want):
-    g = guard(tmp_path, body, extra="void helper() { int x = 1; } void strict() { if (x) throw new RuntimeException(); } void loop() { loop(); }")
+    g = guard(tmp_path, body, extra="boolean bad; void helper() { int x = 1; } void strict() { if (x) throw new RuntimeException(); } void loop() { loop(); }")
     assert g.verdict == want, g.reason
 
 def test_catch_that_continues_is_never_denies(tmp_path):
@@ -50,7 +50,9 @@ def test_context_population_is_recorded(tmp_path):
     ("class P implements PermissionEvaluator", "public boolean hasPermission(Authentication a, Object o, Object p)", "return false;", "may_deny"),
 ])
 def test_other_kinds(tmp_path, head, sig, body, want):
-    extra = "boolean ok;" if "(ok)" in body else ""
+    extra = {"return user != null;": "Object user;", "return new AuthorizationDecision(ok);": "boolean ok;",
+             "if (u == null) c.abortWith(r);": "Object u, r;",
+             "if (x) return Mono.error(y); return chain.filter(e);": "boolean x; Throwable y;"}.get(body, "")
     assert guard(tmp_path, body, head=head, sig=sig, extra=extra).verdict == want
 
 def test_partial_method_is_unknown_and_abstract_base_is_found(tmp_path):
@@ -84,7 +86,7 @@ def test_partial_method_is_unknown_and_abstract_base_is_found(tmp_path):
     ("boolean off = false; if (off) return; chain.doFilter(req, res);", "never_denies"),
 ])
 def test_filter_shapes(tmp_path, body, want):
-    g = guard(tmp_path, body, extra="void pass(Object a, Object b, FilterChain c) { c.doFilter(a, b); }")
+    g = guard(tmp_path, body, extra="boolean x; void pass(Object a, Object b, FilterChain c) { c.doFilter(a, b); }")
     assert g.verdict == want, g.reason
 
 
@@ -172,7 +174,7 @@ def test_a_name_with_two_meanings_is_unknown(tmp_path, kind, field, body):
 
 
 def test_a_field_assigned_in_one_branch_is_not_a_constant(tmp_path):
-    g = guard(tmp_path, "if (x) off = false; if (off) return; " + _PASS_ON, extra="boolean off = true;")
+    g = guard(tmp_path, "if (x) off = false; if (off) return; " + _PASS_ON, extra="boolean x; boolean off = true;")
     assert g.verdict == "may_deny", g.reason
 
 
@@ -211,13 +213,13 @@ def test_an_undeclared_name_is_unknown(tmp_path, head, body):
     ("for (;;) { try { res.sendError(401); return; } finally { break; } } " + _PASS_ON, "unknown"),
 ])
 def test_try_shapes(tmp_path, body, want):
-    g = guard(tmp_path, body)
+    g = guard(tmp_path, body, extra="boolean x;")
     assert g.verdict == want, g.reason
 
 
 def test_an_in_repo_exception_hierarchy_is_followed(tmp_path):
     g = files_guard(tmp_path, {
-        "G": f"{_F[0]} {{ {_F[1]} {{ try {{ if (x) throw new Child(); }} catch (Base e) {{ res.sendError(401); "
+        "G": f"{_F[0]} {{ boolean x; {_F[1]} {{ try {{ if (x) throw new Child(); }} catch (Base e) {{ res.sendError(401); "
              f"return; }} {_PASS_ON} }} }}",
         "Base": "class Base extends RuntimeException { }",
         "Child": "class Child extends Base { }"})
@@ -379,3 +381,54 @@ def test_a_return_after_a_conditional_pass_is_not_a_denial(tmp_path):
 def test_a_field_written_elsewhere_is_unknown(tmp_path, extra):
     g = guard(tmp_path, "return ok;", head=_I[0], sig=_I[1], extra=extra)
     assert g.verdict == "unknown", g.reason
+
+
+# -- fix round 2: every name in a value must be one the walk can place -------------------------
+
+_LIB_A = _A[0] + ", LibConstants"
+
+
+@pytest.mark.parametrize("expr,field", [
+    ("!(user == null)", "Object user;"),
+    ("!(USER == null)", "Object USER;"),
+    ("Objects.nonNull(USER)", "Object USER;"),
+    ('"admin".equals(ADMIN)', "String ADMIN;"),
+    ("((Object) USER) != null", "Object USER;"),
+    ("LibConfig.USER != null", ""),
+])
+def test_a_name_from_outside_the_repo_is_unknown(tmp_path, expr, field):
+    body = f"return new AuthorizationDecision({expr});"
+    g = guard(tmp_path / "a", body, head=_LIB_A, sig=_A[1])
+    assert g.verdict == "unknown", g.reason
+    files = {"G": f"{_LIB_A} {{ {field} {_A[1]} {{ {body} }} }}"}
+    if "LibConfig" in expr:
+        files["LibConfig"] = "class LibConfig { static Object USER; }"
+    g = files_guard(tmp_path / "b", files)
+    assert g.verdict == "may_deny", g.reason
+
+
+@pytest.mark.parametrize("body", [
+    "return user != null;",
+    "if (LibConfig.OFF) { return false; } return true;",
+    "Object u = USER; return u != null;",
+])
+def test_an_undeclared_name_anywhere_is_unknown(tmp_path, body):
+    g = guard(tmp_path, body, head=_I[0], sig=_I[1])
+    assert g.verdict == "unknown", g.reason
+
+
+def test_a_private_field_of_a_base_class_is_not_visible(tmp_path):
+    g = files_guard(tmp_path, {
+        "G": f"class G extends Base implements HandlerInterceptor, LibConstants {{ {_I[1]} {{ return user != null; }} }}",
+        "Base": "class Base { private Object user; }"})
+    assert g.verdict == "unknown", g.reason
+
+
+@pytest.mark.parametrize("expr,want", [
+    ("!(1 == 2)", "never_denies"),
+    ("!(null != null)", "never_denies"),
+    ("!(1 == 1)", "may_deny"),
+])
+def test_a_negated_constant_comparison_folds(tmp_path, expr, want):
+    g = guard(tmp_path, f"return {expr};", head=_I[0], sig=_I[1])
+    assert g.verdict == want, g.reason

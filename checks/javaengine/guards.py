@@ -5,6 +5,7 @@ every path passes and everything on the way is on a short list of forms. All els
 The walk is path-insensitive: both branches of a condition are possible unless it is a constant."""
 from __future__ import annotations
 
+import operator
 import re
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -82,11 +83,20 @@ _JDK_THROWABLES = {
     "ConcurrentModificationException": "RuntimeException",
     "NumberFormatException": "IllegalArgumentException", "AssertionError": "Error",
 }
+_COMPARE = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, ">": operator.gt,
+            "<=": operator.le, ">=": operator.ge}
 _CHAIN_CALL = {"servlet_filter": ("doFilter", 2), "web_filter": ("filter", 1)}
 _CHAIN_POSITION = {"servlet_filter": 2, "web_filter": 1}
 
 _AUTH_RE = re.compile(r"(?i)auth|token|jwt|login|session|principal|permission|role|credential"
                       r"|api[-_]?key|secur")
+
+# Names a value may use without the repo declaring them, and only before a `.`.
+_JDK_QUALIFIERS = ("Objects", "String", "Boolean", "Optional", "Collections", "Map", "List", "Set",
+                   "Arrays", "Math")
+_FRAMEWORK_QUALIFIERS = ("SecurityContextHolder", "Authentication", "AuthorizationDecision",
+                         "AccessDecisionVoter", "Mono", "HandlerMethod")
+_VOTES = ("ACCESS_GRANTED", "ACCESS_DENIED", "ACCESS_ABSTAIN")
 
 # Request and response accessors that do not deny. Only honoured on a chain rooted at a web object.
 _WEB_TYPES = ("HttpServletRequest", "ServletRequest", "HttpServletResponse", "ServletResponse",
@@ -157,6 +167,36 @@ def _walk(node):
             stack.extend(reversed(n))
 
 
+def _values(body):
+    """Every condition, returned value and value kept for later, outside lambda bodies."""
+    keys = {"if": "c", "while": "c", "do": "c", "for": "c", "switch": "e", "return": "e",
+            "yield": "e", "local": "init", "assign": "value", "foreach": "iter"}
+    stack = [body]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, list):
+            stack.extend(reversed(n))
+        elif isinstance(n, dict) and n.get("k") != "lambda":
+            key = keys.get(n.get("k"))
+            if key is not None and n.get(key) is not None:
+                yield n[key]
+            stack.extend(reversed([v for v in n.values() if isinstance(v, (dict, list))]))
+
+
+def _case_values(case: dict) -> list:
+    body = case.get("body")
+    return [case.get("guard")] + (list(_values(body)) if isinstance(body, list) else [body])
+
+
+def _dotted(e) -> str | None:
+    if _name(e) is not None:
+        return e["id"]
+    if isinstance(e, dict) and e.get("k") == "field":
+        base = _dotted(e.get("obj"))
+        return f"{base}.{e['name']}" if base else None
+    return None
+
+
 def _strip(ty: str | None) -> str:
     return (ty or "").split("<", 1)[0].replace("[]", "").replace("...", "").strip().rsplit(".", 1)[-1]
 
@@ -211,8 +251,11 @@ class _Method:
         self.locals: dict[str, str] = {}
         self.assigned: dict[str, list] = {}
         declared: list[str] = []
+        self.declared_at: dict[str, int] = {}
         for d in _walk(body or []):
             k = d.get("k")
+            if k == "local":
+                self.declared_at.setdefault(d["name"], d.get("line") or 0)
             names: list = []
             if k == "local":
                 names = [d["name"]]
@@ -289,10 +332,6 @@ class _Method:
                 if name in (target.get("id"), target.get("name")):
                     return True
         return False
-
-    def _undeclared(self, name: str) -> bool:
-        return name not in self.declared and name not in self.params and self._field(name) is None \
-            and self._scope(name) is None
 
     def _value_names(self):
         """Every name read by a condition, a returned value or a value kept for later."""
@@ -398,6 +437,11 @@ class _Method:
                 for a, b in ((e["l"], e["r"]), (e["r"], e["l"])):
                     if _lit(a) and a.get("t") == "null" and self._auth_like(b):
                         return op == "!="
+            if op in _COMPARE:
+                a, b = self._constant(e["l"]), self._constant(e["r"])
+                if a is not None and b is not None and a[0] == b[0] \
+                        and (op in ("==", "!=") or a[0] in ("int", "char")):
+                    return _COMPARE[op](a[1], b[1])
             return None
         if k == "call" and e.get("name") == "isAuthenticated" and not e.get("args"):
             self.saw.append(True)
@@ -411,12 +455,168 @@ class _Method:
                               for v in values):
                 return values[0]["v"]
             return None
-        if k == "name" and e["id"] not in self.params and self._scope(e["id"]) == "field":
+        if k == "name" and e["id"] not in self.params and self._scope(e["id"]) == "field" \
+                and self._declared_field(e["id"]):
             found = self._field(e["id"])
             if found is not None:
                 fld = found[0]
                 if {"static", "final"} <= fld.modifiers and _lit(fld.init) and fld.init.get("t") == "bool":
                     return fld.init["v"]
+        return None
+
+    def _constant(self, e) -> tuple[str, object] | None:
+        """(type, value) of a literal, or of a `static final` field holding one."""
+        if _name(e) is not None and e["id"] not in self.declared and e["id"] not in self.params \
+                and self._declared_field(e["id"]):
+            found = self._field(e["id"])
+            if found is None or not {"static", "final"} <= found[0].modifiers \
+                    or _strip(found[0].type) not in ("boolean", "int", "long", "char"):
+                return None
+            e = found[0].init
+        if _lit(e) and e.get("t") in ("bool", "int", "char", "null"):
+            return e["t"], e["v"]
+        value = self._const(e)
+        return None if value is None else ("bool", value)
+
+    # -- what a name can be ------------------------------------------------
+
+    def _external_parent(self, t: TypeDecl) -> bool:
+        """Whether `t` inherits from a type the repo does not have and may get names from it."""
+        known = {n for names in _KIND_TYPES.values() for n in names}
+        for c in [t] + self.index.supertypes(t):
+            cf = self.index.file_of(c)
+            if any(_strip(n) not in known and self.index.resolve_type(n, cf) is None
+                   for n in list(c.extends) + list(c.implements)):
+                return True
+        return False
+
+    def _enclosing_scope(self, t: TypeDecl, m: Method | None):
+        """(class, method) lexically around a lambda method or a local or anonymous class."""
+        lambdas, classes = self.index._enclosing_maps()
+        if m is not None and m.name.startswith("lambda$"):
+            return t, lambdas.get((id(t), m.name))
+        if t.qualified in classes:
+            return classes[t.qualified] or (None, None)
+        return next(iter(self.index._enclosing(t)[1:]), None), None
+
+    def _declared_field(self, name: str) -> bool:
+        """Whether `name` is surely a field the repo declares, seen from the code being walked."""
+        t, m, seen = self.owner, self.m, set()
+        while t is not None and (id(t), id(m)) not in seen:
+            seen.add((id(t), id(m)))
+            if m is None or not m.name.startswith("lambda$"):
+                if any(x.name == name for x in t.fields + t.record_components) or any(
+                        x.name == name and "private" not in x.modifiers
+                        for s in self.index.supertypes(t) for x in s.fields):
+                    return True
+                if self._external_parent(t):
+                    return False      # the name may be inherited from outside the repo
+            t, m = self._enclosing_scope(t, m)
+        return False
+
+    def _outer_local(self, name: str, line: int) -> bool:
+        """Whether `name` is surely a parameter or local of a method around this one."""
+        t, m, seen = self.owner, self.m, set()
+        while m is not None and (id(t), id(m)) not in seen:
+            seen.add((id(t), id(m)))
+            t, m = self._enclosing_scope(t, m)
+            if m is None:
+                break
+            if any(p.name == name for p in m.params):
+                return True
+            declared = [d for d in _walk(m.body or [])
+                        if d.get("k") in ("local", "foreach") and d.get("name") == name]
+            if declared:
+                return len(declared) == 1 and declared[0] in (m.body or []) \
+                    and declared[0].get("line", 0) <= (line or 0)
+        return False
+
+    def _placed(self, name: str, line: int, bound: frozenset, qualifier: bool) -> bool:
+        if name in bound or name in self.params:
+            return True
+        if name in self.declared:
+            return name in self.ambiguous or line >= self.declared_at.get(name, 0)
+        if self._outer_local(name, line) or self._declared_field(name):
+            return True
+        if name in _VOTES and self.kind == "voter":
+            return True
+        if not qualifier:
+            return False
+        if self.index.resolve_type(name, self.f) is not None:
+            return True
+        return name in _JDK_QUALIFIERS + _FRAMEWORK_QUALIFIERS + _WEB_TYPES and not any(
+            i.endswith("." + name) and not i.startswith(("java.", "javax.", "jakarta.",
+                                                         "org.springframework.", "reactor."))
+            for i in self.f.imports)
+
+    def _member(self, path: str, name: str) -> bool | None:
+        """Whether `path.name` is something the repo declares; None when `path` is not its type."""
+        owner = self.index.resolve_type(path, self.f)
+        if owner is None:
+            return None
+        return self.index._find_field(owner, name) is not None \
+            or self.index.resolve_type(f"{path}.{name}", self.f) is not None
+
+    def _foreign(self, value) -> str | None:
+        """The first name or qualifier in `value` that this walk cannot place, else None."""
+        stack = [(value, frozenset(), False)]
+        while stack:
+            e, bound, qualifier = stack.pop()
+            if isinstance(e, list):
+                stack.extend((x, bound, False) for x in reversed(e))
+                continue
+            if not isinstance(e, dict):
+                continue
+            k, line = e.get("k"), e.get("line") or 0
+            if k == "name":
+                if not self._placed(e["id"], line, bound, qualifier):
+                    return e["id"]
+                continue
+            if k == "field":
+                obj, name = e.get("obj") or {}, e.get("name")
+                if obj.get("k") in ("this", "super"):
+                    if not self._declared_field(name):
+                        return name
+                    continue
+                path = _dotted(obj)
+                root = (path or "").split(".", 1)[0]
+                if path and root not in bound and root not in self.params \
+                        and root not in self.declared and not self._declared_field(root):
+                    member = self._member(path, name)
+                    if member is False:
+                        return f"{path}.{name}"
+                    if member:
+                        continue
+                stack.append((obj, bound, True))
+                continue
+            if k == "class_lit":
+                ty = _strip(e.get("type"))
+                if ty not in _JDK_QUALIFIERS and self.index.resolve_type(ty, self.f) is None:
+                    return ty
+                continue
+            if k == "new" and e.get("anon"):
+                return "an anonymous class"
+            if k == "lambda":
+                bound = bound | frozenset(e.get("params") or [])
+                body = e.get("body")
+                if isinstance(body, list):
+                    bound = bound | frozenset(d.get("name") for d in _walk(body)
+                                              if d.get("k") in ("local", "foreach"))
+                    stack.extend((v, bound, False) for v in _values(body))
+                else:
+                    stack.append((body, bound, False))
+                continue
+            if k == "mref":
+                stack.append((e.get("obj"), bound, True))
+                continue
+            receiver = k == "call"
+            for key, v in reversed(list(e.items())):
+                if key != "labels" and isinstance(v, (dict, list)):
+                    # a `case` of a switch expression holds statements, not values
+                    if key == "cases":
+                        stack.extend((x, bound, False) for c in v for x in _case_values(c))
+                    else:
+                        stack.append((v, bound, receiver and key == "obj"))
         return None
 
     # -- calls -------------------------------------------------------------
@@ -1019,8 +1219,11 @@ class _Method:
             return self._either(self._truth(e["a"], seen), self._truth(e["b"], seen))
         if k == "unary" and e.get("op") == "!":
             inner = e.get("e")
-            if inner.get("k") == "instanceof" or (inner.get("k") == "bin" and inner.get("op") in ("==", "!=")):
+            if inner.get("k") == "instanceof":
                 return _DENY
+            if inner.get("k") == "bin" and inner.get("op") in ("==", "!="):
+                # a comparison that can be either way; a fixed one was folded above
+                return _DENY if self._truth(inner, seen) == _DENY else _UNK
             return _UNK
         if k == "instanceof":
             return _DENY
@@ -1030,10 +1233,6 @@ class _Method:
                 left, right = e["l"], e["r"]
                 if (_lit(left) and _lit(right)) or left == right:
                     return _UNK
-                for a in (left, right):
-                    n = _name(a)
-                    if n is not None and self._undeclared(n) and (n.isupper() or self._external()):
-                        return _UNK
                 for a, b in ((left, right), (right, left)):
                     if _lit(a) and a.get("t") == "null" and _name(b) in self.params:
                         return _UNK
@@ -1181,6 +1380,9 @@ class _Method:
         if self.kind in _CHAIN_CALL and self.chain is None:
             return UNKNOWN, "no chain parameter"
         unsure = next((n for n in self._value_names() if n in self.ambiguous), None)
+        foreign = next(filter(None, map(self._foreign, _values(self.body))), None)
+        if foreign is not None:
+            self.doubt.append(f"a value reads {foreign!r}, which is not declared where it can be seen")
         self.statements = {id(d.get("e")) for d in _walk(self.body) if d.get("k") == "expr"}
         if unsure is not None:
             self.doubt.append(f"which {unsure!r} a value reads is not certain")
