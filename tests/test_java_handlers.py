@@ -467,3 +467,39 @@ def test_qualified_superclass_wins_over_a_same_named_neighbour(tmp_path):
     assert ("/admin/d", "protected") in _auth_of(routes) and "/admin/other" not in paths
 
 
+# -- a type-level @RequestMapping without @Controller (a handler on Spring 5) ----
+
+_BOOT2 = ("<parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent"
+          "</artifactId><version>2.7.18</version></parent>")
+_OLD = "a handler only before Spring 6 (type-level @RequestMapping without @Controller)"
+
+
+@pytest.mark.parametrize("src", [
+    '@Component @RequestMapping("/admin") class C { @GetMapping("/x") public void x() {} }',
+    '@RequestMapping("/admin") abstract class B { @GetMapping("/x") public void x() {} } '
+    "@Component class C extends B {}",
+    '@RequestMapping("/admin") class C { @GetMapping("/x") public void x() {} } '
+    "@Configuration class K { @Bean C c() { return new C(); } }",
+    '@RequestMapping("/admin") @interface Api {} @Service @Api class C { @GetMapping("/x") public void x() {} }',
+    '@RequestMapping("/admin") interface I {} @Component class C implements I { @GetMapping("/x") public void x() {} }',
+])
+def test_type_level_mapping_without_controller_is_unknown(tmp_path, src):
+    routes = _project(tmp_path, {"src/main/java/x/C.java": "package x; " + src}, pom=_BOOT2)
+    assert [(r.path, r.meta["auth"]["state"]) for r in routes] == [("/admin/x", "unknown")]
+    assert _OLD in routes[0].meta["auth"]["reason"]
+
+
+def test_type_level_mapping_with_controller_is_decided(tmp_path):
+    src = '@Component @Controller @RequestMapping("/admin") class C { @GetMapping("/x") public void x() {} }'
+    routes = _project(tmp_path, {"src/main/java/x/C.java": "package x; " + src}, pom=_BOOT2)
+    assert _auth_of(routes) == [("/admin/x", "protected")]
+
+
+@pytest.mark.parametrize("src", [
+    '@FeignClient("s") @RequestMapping("/admin") interface C { @GetMapping("/x") void x(); }',
+    '@Component @RequestMapping("/admin") interface C { @GetMapping("/x") void x(); }',
+    '@RequestMapping("/admin") class C { @GetMapping("/x") public void x() {} }',
+    '@Component class C { @GetMapping("/x") public void x() {} }',
+])
+def test_type_level_mapping_near_misses_have_no_routes(tmp_path, src):
+    assert _project(tmp_path, {"src/main/java/x/C.java": "package x; " + src}, pom=_BOOT2) == []

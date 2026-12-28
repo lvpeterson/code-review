@@ -34,6 +34,7 @@ _STEREOTYPES = _CONTROLLERS | {"Component", "Service", "Repository", "Configurat
                                "Named", "ManagedBean"}
 _NO_SUBCLASS = "abstract controller; served under subclasses outside the scan"
 _UNREGISTERED = "controller registration not found"
+_SPRING5_ONLY = "a handler only before Spring 6 (type-level @RequestMapping without @Controller)"
 # parameter types that are never a type variable
 _FIXED_TYPES = {"boolean", "byte", "short", "char", "int", "long", "float", "double", "Boolean", "Byte",
                 "Short", "Character", "Integer", "Long", "Float", "Double", "String", "Object",
@@ -244,15 +245,21 @@ class _Discovery:
         unlinked = self._unlinked_superclasses()
         for f in self.model.files:
             for t in iter_types(f):
-                if t.kind != "class" or not _CONTROLLERS & self._hierarchy_names(t):
+                if t.kind != "class":
                     continue
+                registered = bool(_STEREOTYPES & self._names(self._type_pairs(t))) or id(t) in beans
                 why = ""
-                if "abstract" in t.modifiers:  # never a bean: its concrete subclasses serve its routes
+                if not _CONTROLLERS & self._hierarchy_names(t):
+                    # Spring 5 also takes a bean with a type-level @RequestMapping as a handler
+                    if "abstract" in t.modifiers or not registered or self._class_mapping(t)[0] is None:
+                        continue
+                    why = _SPRING5_ONLY
+                elif "abstract" in t.modifiers:  # never a bean: its concrete subclasses serve its routes
                     if t.name not in unlinked and any(s.kind == "class" and "abstract" not in s.modifiers
                                                       for s in self.index.implementations(t)):
                         continue
                     why = _NO_SUBCLASS
-                elif not (_STEREOTYPES & self._names(self._type_pairs(t)) or id(t) in beans):
+                elif not registered:
                     why = _UNREGISTERED
                 found = self._controller(f, t)
                 if why:
