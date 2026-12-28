@@ -254,3 +254,39 @@ def test_never_deny_finding_resolves_the_bean_in_its_own_units(tmp_path):
     m = fresh_model(tmp_path)
     fs = rules_auth.check(m, routes_spring.discover(m))
     assert [f.file for f in fs if f.check_id == "JAVA-AUTHZ-002"] == ["a/src/main/java/a/A.java"]
+
+
+LAMBDA = "class S { @Bean %s f() { return %s; } }"
+
+
+def test_lambda_filter_beans_are_guards(tmp_path):
+    deny = "(q, s, c) -> { if (((HttpServletRequest) q).getUserPrincipal() == null) return; c.doFilter(q, s); }"
+    web = "(e, c) -> e.getPrincipal() == null ? Mono.empty() : c.filter(e)"
+    reg = ("class S { @Bean FilterRegistrationBean<Filter> r() { var b = new FilterRegistrationBean<Filter>(); "
+           'b.setFilter(%s); b.addUrlPatterns("/admin/*"); return b; } }')
+    mref = ("class S { @Bean Filter f() { return S::check; } static void check(ServletRequest q, ServletResponse s, "
+            "FilterChain c) { if (((HttpServletRequest) q).getUserPrincipal() == null) return; c.doFilter(q, s); } }")
+    cases = {"deny": (LAMBDA % ("Filter", deny), ("unknown", "unknown"), 0),
+             "never": (LAMBDA % ("Filter", "(q, s, c) -> c.doFilter(q, s)"), ("unprotected", "unprotected"), 1),
+             "web": (LAMBDA % ("WebFilter", web), ("unknown", "unknown"), 0),
+             "web-never": (LAMBDA % ("WebFilter", "(e, c) -> c.filter(e)"), ("unprotected", "unprotected"), 1),
+             "mref": (mref, ("unknown", "unknown"), 0),
+             "patterns": (reg % deny, ("unknown", "unprotected"), 0),
+             "added": ("class S { @Bean SecurityFilterChain c(HttpSecurity h) { h.addFilterBefore(%s, X.class); "
+                       "h.authorizeHttpRequests(a -> a.anyRequest().permitAll()); return h.build(); } }" % deny,
+                       ("unknown", "unknown"), 0),
+             "headers": (LAMBDA % ("Filter", '(q, s, c) -> { ((HttpServletResponse) s).setHeader("X-A", "b"); c.doFilter(q, s); }'),
+                         ("unprotected", "unprotected"), 0)}
+    for name, (config, want, findings) in cases.items():
+        got, f2 = run(tmp_path / name, {"S": config})
+        assert (got["/admin/x"]["state"], got["/open"]["state"]) == want, (name, got)
+        assert len(f2) == findings, (name, f2)
+
+
+def test_anonymous_interceptor_is_named_by_its_class(tmp_path):
+    cfg = ("class W implements WebMvcConfigurer { public void addInterceptors(InterceptorRegistry r) { r.addInterceptor("
+           "new HandlerInterceptor() { public boolean preHandle(HttpServletRequest q, HttpServletResponse s, Object h) "
+           "{ return q.getUserPrincipal() != null; } }); } }")
+    got, _ = run(tmp_path, {"W": cfg})
+    reason = got["/open"]["reason"]
+    assert "anonymous" in reason and "W" in reason and "$1" not in reason, reason

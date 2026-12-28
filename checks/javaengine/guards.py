@@ -2183,7 +2183,10 @@ def check_lambda(model, f: FileIR, t: TypeDecl, m: Method, lam: dict, kind: str)
         closure = next((x for x in t.methods if x.name == lam.get("method")), None)
         if closure is None:
             return UNKNOWN, "the lambda was not lowered"
-        return _analyse(model, f, t, t, closure, kind, closure.body,
+        body = closure.body
+        if kind == "servlet_filter" and not isinstance(lam.get("body"), list) and body:
+            body = [{**body[0], "k": "expr"}]     # `Filter` is void: the expression returns nothing
+        return _analyse(model, f, t, t, closure, kind, body,
                         [(p.name, _strip(p.type)) for p in closure.params])
     except Exception as exc:  # noqa: BLE001
         return _failed(exc)
@@ -2270,7 +2273,11 @@ def classify(model, f: FileIR, t: TypeDecl, kind: str) -> Guard | None:
         verdict, reason = UNKNOWN, "shouldNotFilter can let requests past the filter"
     owners = [owner for _, owner, _ in results]
     auth, populates = _facts([t] + [o for o in owners if o is not t])
-    return Guard(kind, t.name, t.qualified, m.name, owner.file, m.line, verdict, auth, populates,
+    name = t.name
+    if name.startswith("$"):
+        outer = [x for x in (t.outer or "").split(".") if x and not x.startswith("$")]
+        name = f"{outer[-1]} anonymous" if outer else "anonymous"
+    return Guard(kind, name, t.qualified, m.name, owner.file, m.line, verdict, auth, populates,
                  reason)
 
 
@@ -2579,7 +2586,7 @@ def _registration_beans(model) -> list[dict]:
         off = [a for a in enabled if _lit(a) and a.get("v") is False]
         # several beans in one method, or a condition around a call, cannot be told apart
         branches = any(d.get("k") in ("if", "for", "foreach", "while", "do", "switch", "try", "cond")
-                       for d in nodes)
+                       for d in _own(m.body))   # a filter lambda may branch
         sure = len(news) <= 1 and not branches and not _conditional(model, t, m)
         by_name = any(n in calls for n in ("addServletNames", "setServletNames",
                                            "addServletRegistrationBeans",
@@ -2591,14 +2598,115 @@ def _registration_beans(model) -> list[dict]:
     return out
 
 
+# -- filters written as a lambda or a method reference
+
+def _closure_value(model, e, m: Method) -> dict | None:
+    """The lambda or method reference `e` stands for in `m`."""
+    if isinstance(e, dict) and e.get("k") == "cast":
+        e = e.get("e")
+    if isinstance(e, dict) and e.get("k") == "name":
+        e = next((d.get("init") for d in _walk(m.body or [])
+                  if d.get("k") == "local" and d.get("name") == e.get("id")), None)
+    return e if isinstance(e, dict) and e.get("k") in ("lambda", "mref") else None
+
+
+def _passes_only(method: Method, kind: str) -> bool:
+    """Whether the whole body hands the request on: a filter with no other purpose."""
+    body, pos = method.body or [], _CHAIN_POSITION[kind]
+    if len(body) != 1 or len(method.params) <= pos or body[0].get("k") not in ("expr", "return"):
+        return False
+    e = body[0].get("e") or {}
+    return e.get("k") == "call" and e.get("name") == _CHAIN_CALL[kind][0] \
+        and _name(e.get("obj")) == method.params[pos].name \
+        and [_name(a) for a in e.get("args") or []] == [x.name for x in method.params[:pos]]
+
+
+def _closure_guard(model, f: FileIR, t: TypeDecl, m: Method, e: dict, kind: str) -> Guard:
+    line = e.get("line") or m.line
+    run, verdict, reason = None, UNKNOWN, "its code is not in the scan"
+    if e["k"] == "lambda":
+        run = next((x for x in t.methods if x.name == e.get("method")), None)
+        verdict, reason = check_lambda(model, f, t, m, e, kind)
+    else:
+        obj = e.get("obj")
+        target = t if isinstance(obj, dict) and obj.get("k") == "this" else None
+        if target is None:
+            written = e.get("type") or _dotted(obj)
+            target = model.index.resolve_type(written, f) if written else None
+        if target is None and obj is not None:
+            target = _written_type(model, obj, f, t, m)[1]
+        if target is not None:
+            hits = [x for c in [target] + model.index.supertypes(target) for x in c.methods
+                    if x.name == e.get("name") and x.body is not None
+                    and len(x.params) == _CHAIN_POSITION[kind] + 1]
+            if len(hits) == 1:
+                run = hits[0]
+                verdict, reason = check_method(model, model.index.file_of(target), target, run, kind)
+    # the facts of the written code and of the name it is declared under
+    seen = TypeDecl(name=m.name, kind="class", package=t.package, qualified=t.qualified,
+                    annotations=[], modifiers=set(), extends=[], implements=[], fields=[],
+                    methods=[run] if run else [], inner=[], file=t.file, line=line, end_line=line)
+    auth, populates = _facts([seen])
+    auth = auth or (run is not None and _passes_only(run, kind))
+    return Guard(kind, m.name, f"{t.qualified}#{m.name}:{line}", m.name, t.file, line, verdict,
+                 auth, populates, reason)
+
+
+def _closure_kind(model, ty: str | None, f: FileIR) -> str | None:
+    name = _strip(ty)
+    if not name or model.index.resolve_type(name, f) is not None:
+        return None
+    short = name.rsplit(".", 1)[-1]
+    return next((k for k in _FILTER_KINDS if short in _KIND_TYPES[k]), None)
+
+
+def _closure_beans(model) -> list:
+    """(guard, type, method) for every `@Bean` filter written as a lambda or method reference."""
+    out = []
+    for f, t, m in _bean_methods(model):
+        kind = _closure_kind(model, m.return_type, f)
+        if kind is None:
+            continue
+        for value in _returns(m.body):
+            e = _closure_value(model, value, m)
+            if e is not None:
+                out.append((_closure_guard(model, f, t, m, e, kind), t, m))
+    return out
+
+
+def _closure_target(model, e, f: FileIR, t: TypeDecl, m: Method, beans: list,
+                    kind: str = "servlet_filter") -> tuple[list[Guard], bool]:
+    """(the closure guards `e` hands to a registration, whether they are beans of their own)."""
+    value = _closure_value(model, e, m)
+    if value is not None:
+        return [_closure_guard(model, f, t, m, value, kind)], False
+    name = None
+    if isinstance(e, dict) and e.get("k") == "call" and (e.get("obj") is None or e["obj"].get("k") == "this"):
+        name = e.get("name")
+        return [g for g, x, y in beans if x is t and y.name == name], True
+    if isinstance(e, dict) and e.get("k") == "name":
+        name = e.get("id")
+    return [g for g, _, y in beans if y.name == name], True
+
+
 def _filter_registrations(model) -> list[Registration]:
     from checks.javaengine import security_spring      # imports this module in turn
 
     found = [g for g in discover(model) if g.kind in _FILTER_KINDS]
     built: dict[str, list] = {}
     external: list = []
+    beans = _closure_beans(model)
+    inline: list = []
     for b in _registration_beans(model):
         for target in b["targets"]:
+            closures, own_bean = _closure_target(model, target, b["f"], b["t"], b["m"], beans)
+            for g in closures:
+                if own_bean:
+                    built.setdefault(g.qualified, []).append(b)
+                else:
+                    inline.append((g, b))
+            if closures:
+                continue
             name, t = _written_type(model, target, b["f"], b["t"], b["m"])
             if t is not None:
                 built.setdefault(t.qualified, []).append(b)
@@ -2633,6 +2741,15 @@ def _filter_registrations(model) -> list[Registration]:
             values = [model.index.string_values(e, f, t) for e in exprs]
             ok = bool(exprs) and all(v is not None for v in values)
             add(g, [p for v in values for p in v] if ok else None, ok, "@WebFilter", t.file)
+    for g, _, m in beans:
+        if g.qualified not in built:
+            add(g, None, True, "a filter bean", g.file)
+        for b in built.get(g.qualified, []):
+            if not b["disabled"]:
+                from_bean(g, b)
+    for g, b in inline:
+        if not b["disabled"]:
+            from_bean(g, b)
     for b, name, t in external:
         if not b["disabled"]:
             for g in _guards_of(model, ("servlet_filter",), name, t, b["f"], b["m"].line):
@@ -2647,7 +2764,8 @@ def _filter_registrations(model) -> list[Registration]:
             line = d.get("line") or m.line
             anything = any(c.file == f.path and c.line == m.line and c.matchers is None
                            and c.matchers_resolved for c in chains)
-            for g in _guards_of(model, _FILTER_KINDS, name, target, f, line):
+            closures = _closure_target(model, d["args"][0], f, t, m, beans)[0]
+            for g in closures or _guards_of(model, _FILTER_KINDS, name, target, f, line):
                 add(g, None, anything, f"{d['name']} in {t.name}.{m.name} ({f.path}:{line})", f.path)
     return out
 

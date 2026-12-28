@@ -512,6 +512,8 @@ def _guarded(model, sec, route, reactive: bool, public: bool = False) -> AuthVer
     """The verdict of the filters and interceptors in the way. With `public` (something else reads
     public), one that sets the security context counts too: it may still turn a request away."""
     kinds = {"web_filter"} if reactive else {"servlet_filter", "interceptor"}
+    if sec.stack != "servlet":
+        kinds.add("web_filter")  # a handler that returns no publisher may still be served reactively
     try:
         found = guards.applying(model, route, sec.dirs, kinds)
     except Exception as exc:  # noqa: BLE001
