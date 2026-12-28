@@ -205,3 +205,75 @@ def test_anonymous_config_in_tests_is_ignored(tmp_path):
     got = _run(tmp_path, {J + "App.java": APP, J + "C.java": METHOD_CTL,
                           "src/test/java/com/example/T.java": _cfg('http.anonymous(a -> a.authorities(x));')})
     assert got["pre"]["state"] == "protected"
+
+
+# -- launch detection ----------------------------------------------------------
+
+LCTL = _ctl('@Secured("ROLE_A") @PostMapping("/p") public void a() {}')
+LAUNCHER = ("package com.example.other; public class L { public static void main(String[] a) "
+            "{ SpringApplication.run(Other.class, a); } }")
+OTHER = {"src/main/java/com/example/other/Other.java": "package com.example.other; public class Other {}"}
+
+
+def _boot(main, extends=""):
+    return (f"package com.example; @SpringBootApplication @EnableMethodSecurity(securedEnabled = true) "
+            f"public class App {extends} {{ {main} }}")
+
+
+def _main(body):
+    return "public static void main(String[] a) { " + body + " }"
+
+
+def _launch(tmp_path, app, extra=None):
+    return _run(tmp_path, {J + "C.java": LCTL, J + "App.java": app, **OTHER, **(extra or {})})["a"]["state"]
+
+
+@pytest.mark.parametrize("body", [
+    "new SpringApplicationBuilder(App.class).sources(com.example.other.Other.class).run(a);",
+    "new SpringApplicationBuilder(com.example.other.Other.class).sources(App.class).run(a);",
+    "new SpringApplicationBuilder(com.example.other.Other.class).bannerMode(x).child(App.class).run(a);",
+    "new SpringApplicationBuilder().parent(App.class).run(a);",
+    "SpringApplicationBuilder b = new SpringApplicationBuilder(); b.sources(App.class); b.run(a);",
+    "var b = new SpringApplicationBuilder().web(x); b.sources(App.class); b.run(a);",
+])
+def test_builder_chain_names_its_sources(tmp_path, body):
+    assert _launch(tmp_path, _boot(_main(body))) == "protected"
+
+
+@pytest.mark.parametrize("body", [
+    "Registry r = new Registry(); r.sources(App.class);",
+    "registry.child(App.class);",
+    "tree().parent(App.class);",
+    "SpringApplicationBuilder b = make(); b.sources(App.class); b.run(a);",
+    "SpringApplicationBuilder b = new SpringApplicationBuilder(); b = make(); b.sources(App.class); b.run(a);",
+])
+def test_other_sources_calls_name_no_class(tmp_path, body):
+    launcher = {"src/main/java/com/example/other/L.java": LAUNCHER}
+    assert _launch(tmp_path / "with", _boot(_main(body)), launcher) == "unknown"
+    assert _launch(tmp_path / "alone", _boot(_main(body))) == "unknown"
+
+
+def test_war_initializer_parameter_is_a_builder(tmp_path):
+    app = _boot("@Override protected SpringApplicationBuilder configure(SpringApplicationBuilder b) "
+                "{ return b.sources(App.class); }", "extends SpringBootServletInitializer")
+    assert _launch(tmp_path, app) == "protected"
+
+
+def test_dead_boot_class_of_a_library_does_not_enable_for_the_app(tmp_path):
+    def pom(artifact, deps=""):
+        return (f"<project><groupId>com.example</groupId><artifactId>{artifact}</artifactId><version>1</version>"
+                f"<dependencies>{deps}</dependencies></project>")
+    lib = "lib/src/main/java/com/example/lib/"
+    got = _run(tmp_path, {
+        "pom.xml": "<project><groupId>com.example</groupId><artifactId>root</artifactId><version>1</version>"
+                   "<packaging>pom</packaging><modules><module>lib</module><module>app</module></modules></project>",
+        "lib/pom.xml": pom("lib"),
+        "app/pom.xml": pom("app", "<dependency><groupId>com.example</groupId><artifactId>lib</artifactId>"
+                                  "<version>1</version></dependency>"),
+        lib + "Dead.java": "package com.example.lib; @SpringBootApplication "
+                           "@EnableMethodSecurity(securedEnabled = true) public class Dead {}",
+        lib + "C.java": "package com.example.lib; @RestController class C "
+                        '{ @Secured("ROLE_A") @PostMapping("/p") public void a() {} }',
+        "app/src/main/java/com/example/App.java": "package com.example; @SpringBootApplication public class App "
+                                                  "{ " + _main("SpringApplication.run(App.class, a);") + " }"})
+    assert got["a"]["state"] == "unknown"

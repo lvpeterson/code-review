@@ -1630,14 +1630,15 @@ class _Builder:
             todo = list(iter_types(f))
             while todo:
                 t = todo.pop()
-                bodies = [(m.name, m.body) for m in t.methods]
-                bodies += [("", x.init) for x in t.fields]
-                for where, body in bodies:
+                bodies = [(m.name, m.body, m) for m in t.methods]
+                bodies += [("", x.init, None) for x in t.fields]
+                for where, body, m in bodies:
+                    builders = _builders(m)
                     for n in _nodes(body):
                         if isinstance(n, TypeDecl):  # an anonymous class
                             todo.append(n)
                             continue
-                        found = _launch_classes(n, static)
+                        found = _launch_classes(n, static, builders)
                         if found is None:
                             continue
                         launched = True
@@ -1863,7 +1864,43 @@ def _nodes(body):
             yield n
 
 
-def _launch_classes(n: dict, static: bool) -> list[str] | None:
+_BUILDER = "SpringApplicationBuilder"
+
+
+def _on_builder(e, builders: set[str]) -> bool:
+    """`e` is a chain rooted at `new SpringApplicationBuilder(...)` or at a variable of one."""
+    root, _calls = _unwind(e)
+    if not isinstance(root, dict):
+        return False
+    if root.get("k") == "new":
+        return _simple(root.get("type")) == _BUILDER and not root.get("anon")
+    return root.get("k") == "name" and root["id"] in builders
+
+
+def _builders(m: Method | None) -> set[str]:
+    """The names in `m` that hold a `SpringApplicationBuilder`: a local whose only assignment is a
+    chain from `new SpringApplicationBuilder(...)`, and the one a war's `configure` is handed."""
+    if m is None:
+        return set()
+    out: set[str] = set()
+    given = {p.name for p in m.params if m.name == "configure" and _simple(p.type) == _BUILDER}
+    decls: dict[str, list] = {}
+    assigned: set[str] = set()
+    for n in _nodes(m.body):
+        if not isinstance(n, dict):
+            continue
+        if n.get("k") == "local" and "name" in n:
+            decls.setdefault(n["name"], []).append(n.get("init"))
+        elif n.get("k") == "assign":
+            assigned.add(_dotted(n.get("target")) or "")
+    out |= given - assigned - set(decls)
+    for name, inits in decls.items():
+        if len(inits) == 1 and name not in assigned and _on_builder(inits[0], out):
+            out.add(name)
+    return out
+
+
+def _launch_classes(n: dict, static: bool, builders: set[str]) -> list[str] | None:
     """The classes `n` names literally when it launches a `SpringApplication` (empty when it
     names none that can be read); None when it is not a launch."""
     k = n.get("k")
@@ -1877,6 +1914,8 @@ def _launch_classes(n: dict, static: bool) -> list[str] | None:
             return None
         elif not any(isinstance(a, dict) and a.get("k") == "class_lit" for a in args):
             return None
+        elif not _on_builder(n.get("obj"), builders):
+            return []  # not known to be a builder: it names no class
     elif k == "new":
         if _simple(n.get("type")) not in ("SpringApplication", "SpringApplicationBuilder"):
             return None
