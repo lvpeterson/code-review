@@ -147,7 +147,9 @@ class Writes:
                 return []
             statement = shape.statement(up)
             value = getattr(statement, "value", None) or getattr(statement, "iter", None)
-            return [self._item(frame, up.slice, value, not root)]
+            # A tuple, annotated, augmented or loop-target write is one the key check does not see.
+            plain = isinstance(statement, ast.Assign) and up in statement.targets
+            return [self._item(frame, up.slice, value, not (root and plain))]
         if isinstance(up, ast.Attribute) and up.value is n:
             call = parent.get(id(up))
             if up.attr in dynamo_keys.DICT_READS or up.attr in _DROPS:

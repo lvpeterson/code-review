@@ -67,6 +67,8 @@ _WRITES = {
     "in_place_or": "D |= body",
     "alias": "other = D\nother.update(body)",
     "alias_store": "other = D\nother[body['f']] = body['v']",
+    "tuple_target": "D['user_id'], extra = body['u'], 1",
+    "loop_target": "for D['user_id'] in body['l']:\n    pass",
     "unread_code": "enrich(D)",
     "stored_in_an_object": "Repo().pending = D\nenrich()",
 }
