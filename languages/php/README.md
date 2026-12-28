@@ -219,12 +219,12 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
   of them, at most passed through parameters, plain assignments, `trim`,
   `(string)` and `?? ''`. So a ternary with `isset`, a copy of the whole request
   in another variable, a JSON request body, a program that fills the field
-  itself (trimming it is allowed), a function that is named in a string and a
+  itself (trimming it is allowed; see the known faults), a function that is named in a string and a
   call by a computed method name give unknown.
 - **The hash** must not be one that may come from the client: from the request,
   the session, `php://input`, a constant or property that holds such a value, an
-  object made from one, or any function of PHP given one, database functions
-  apart. Arguments by name are not accepted.
+  object made from one, or most functions of PHP given one, database functions
+  apart; what is not caught is under the known faults. Arguments by name are not accepted.
 - **Unknown**, not protected: any other test (`$_SESSION['role'] != 'admin'`
   joined with `||`, `!isset($_SESSION['user']['id'])`, `is_logged_in()`), a
   login that compares `md5()` or calls a helper to write the session, a check
@@ -255,6 +255,17 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
   else in the file, what includes it or what it includes reads the session and
   no file runs before each page,
   otherwise REVIEW, and nothing when the branch sets that key itself.
+- **Known faults.** A page reads protected although it may not be when: the
+  check stands in a file with the short tag `<?` and the server has
+  `short_open_tag` off; `auto_append_file` prints something after a denial that
+  ends in `return`; the password is checked against a made-up hash for unknown
+  users and the code writes the session for them too; the hash comes from the
+  client through an object that was filled from the request, `preg_match` or
+  `sscanf`, a closure by reference, a generator or a file; or the program fills
+  the password field through `${'_POST'}`. PHP-AUTHZ-004 at REVIEW may say that
+  a page goes on although its check ends in `return`. Code written to break the
+  scanner (hundreds of properties or password variables that name each other in
+  a chain) can stop the whole scan without a report.
 - **Missed:** a session key written by code in `vendor` or outside the project.
   A session key written by an unknown method that takes one element of the
   session by reference. A session key written by PHP in an included file with
