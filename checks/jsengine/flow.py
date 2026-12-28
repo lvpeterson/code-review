@@ -826,7 +826,7 @@ class Flow:
 
     def on_assign(self, target, value, p, line, op="=") -> None:
         if self.env.guard is not None:
-            self.env.guard.write(self, target, p, line)
+            self.env.guard.write(self, target, p, line, value)
         if not self.env.collect:
             return
         for t in self._member_targets(target):
