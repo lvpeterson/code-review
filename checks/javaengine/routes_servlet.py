@@ -52,6 +52,9 @@ _EDITS = ("add", "addAll", "remove", "removeAll", "removeIf", "retainAll", "clea
 # registration beans that do not register a servlet
 _OTHER_BEANS = ("FilterRegistrationBean", "DelegatingFilterProxyRegistrationBean",
                 "ServletListenerRegistrationBean")
+# servlet names a registration cannot take: the container's own, and Boot's dispatcher
+_TAKEN_NAMES = ("dispatcherServlet", *_CONTAINER_NAMES)
+_XML_BEAN = re.compile(r"<(?:\w+:)?bean\b[^>]*?\s(?:id|name)\s*=\s*[\"']([^\"']+)[\"']")
 # types outside the repository that are known not to register a servlet; any other may
 _UNRELATED = frozenset(_OTHER_BEANS + (
     "String", "Boolean", "Integer", "Long", "Double", "Runnable", "List", "Set", "Map",
@@ -216,6 +219,7 @@ class _Reg:
     unit: str
     reason: str = ""                # why the mapping may not be the one that serves
     doubtful_path: bool = False     # a literal pattern that still cannot be relied on
+    origin: int = 0                 # the `new` node of a registration bean, else 0
 
 
 @dataclass
@@ -272,6 +276,8 @@ class _Discovery:
         self.changes: list[tuple[str, str, bool]] = []
         # (class, method, servlet argument, registrations) of each plainly built registration bean
         self.wraps: list[tuple] = []
+        # origin -> (class, `@Bean` method or None, the name it sets or None) of a registration bean
+        self.built: dict[int, tuple] = {}
 
     # -- units -------------------------------------------------------------
 
@@ -802,7 +808,7 @@ class _Discovery:
             elif name in _EDITS and _is_call(obj, "getUrlMappings"):
                 hit = other(obj.get("obj")) and self.receiver(obj["obj"], t, m, f, nodes) is not False
             elif name == "getUrlMappings" or not (name.startswith(("get", "is")) or name in _READS
-                                                  or name in _SAFE_SETTERS):
+                                                  or (name in _SAFE_SETTERS and name != "setName")):
                 hit = self.receiver(obj, t, m, f, nodes) is True
             if hit:
                 replaced = name == "setServlet"
@@ -873,6 +879,8 @@ class _Discovery:
             calls = [x for x in nodes if var is not None and _is_call(x) and _var(x.get("obj")) == var
                      and x["name"] in (*_MAPPERS, "setServlet", "setEnabled")]
             used.update(id(x) for x in calls)
+            names = [self.literal((x.get("args") or [None])[0], f, t, m) for x in nodes
+                     if var is not None and _is_call(x, "setName") and _var(x.get("obj")) == var]
             followed = m is not None and not n.get("anon") and self.straight(body, nodes, n, var)
             servlets = args[:1]
             disabled = any(x["name"] == "setEnabled" for x in calls)
@@ -905,6 +913,10 @@ class _Discovery:
             for servlet in servlets or [None]:
                 self.code_reg(self.target(servlet, t, f, env), patterns, "ServletRegistrationBean",
                               t, n["line"], reason, not followed, scan=True)
+            for r in self.regs[first:]:
+                r.origin = id(n)
+            bean = m if m is not None and self.has_annotation(m, "Bean", f) else None
+            self.built[id(n)] = (t, bean, names)
             if followed and m is not None and servlets:
                 self.wraps.append((t, m, servlets[-1], self.regs[first:]))
         for n in nodes:
@@ -1171,6 +1183,76 @@ class _Discovery:
                 if reg.unit in units_ and not reg.source.startswith(("web.xml", "web-fragment.xml")):
                     reg.reason = reg.reason or f"the app may not start a web server ({rel})"
 
+    def bean_names(self, t: TypeDecl, m) -> list[str | None]:
+        """The names of the bean a `@Bean` method declares; None for one that cannot be read."""
+        f = self.index.file_of(t)
+        ann = next(a for a in m.annotations if _simple(a.name) == "Bean")
+        given = [e for key in ("name", "value") if key in ann.args
+                 for e in routes_spring._items(ann.args[key])]
+        return [self.literal(e, f, t) for e in given] or [m.name]
+
+    def declared_names(self, unit: str) -> list[tuple]:
+        """(name, declaring node, the class it is declared on or in) of every bean of a unit."""
+        dirs = {m.dir for m in _closure(self.model, unit)}
+        out: list[tuple] = []
+        for t in self.types:
+            module = self.model.module_of(t.file).dir
+            if module not in dirs or _is_test_path(t.file[len(module) + 1:] if module else t.file):
+                continue
+            f = self.index.file_of(t)
+            for a in t.annotations:
+                if _simple(a.name) in _COMPONENTS and self.index.resolve_type(a.name, f) is None:
+                    name = t.name if t.name[:2].isupper() else t.name[:1].lower() + t.name[1:]
+                    if "value" in a.args:
+                        name = self.literal(a.args["value"], f, t)
+                    out.append((name, t, t))
+            for m in t.methods:
+                if any(_simple(a.name) == "Bean" for a in m.annotations):
+                    out += [(name, m, t) for name in self.bean_names(t, m)]
+        for rel, text in self.production(".xml"):
+            if unit in self.units_of(rel):
+                out += [(name, rel, None) for name in _XML_BEAN.findall(text)]
+        return out
+
+    def collisions(self) -> None:
+        """A registration that shares a bean name, a servlet name or a url-pattern with another may
+        be the one that is dropped: every registration involved is unknown."""
+        hit: set[int] = set()
+        for unit in dict.fromkeys(r.unit for r in self.regs if r.origin):
+            regs = [r for r in self.regs if r.unit == unit]
+            beans = {r.origin: self.built[r.origin] for r in regs if r.origin}
+            declared = self.declared_names(unit)
+            servlet_names: dict[int, list] = {}
+            for origin, (t, m, set_names) in beans.items():
+                own = self.bean_names(t, m) if m is not None else []
+                servlet_names[origin] = set_names[-1:] or own[:1]
+                if m is None:
+                    continue
+                overloads = [x for c in (t, *self.index.supertypes(t)) for x in c.methods
+                             if x.name == m.name and x.synthetic is None]
+                clash = any(n is None or (n in own and node is not m and not (node is t and owner is t))
+                            for n, node, owner in declared)
+                taken = any(n is None or n in _TAKEN_NAMES for n in servlet_names[origin])
+                if len(overloads) > 1 or clash or None in own or taken:
+                    hit |= {id(r) for r in regs if r.origin == origin}
+            for a, names in servlet_names.items():
+                if any(b != a and set(names) & set(other) for b, other in servlet_names.items()):
+                    hit |= {id(r) for r in regs if r.origin == a}
+            by_pattern: dict = {}
+            for r in regs:
+                by_pattern.setdefault(r.pattern, []).append(r)
+            for pattern, same in by_pattern.items():
+                if len({r.origin or (r.file, r.line) for r in same}) < 2 or not any(r.origin for r in same):
+                    continue
+                if pattern is not None:
+                    hit |= {id(r) for r in same}
+            unread = {r.origin for r in by_pattern.get(None, []) if r.origin}
+            if unread:   # a pattern that cannot be read may be any of the others
+                hit |= {id(r) for r in regs if r.origin and unread - {r.origin}}
+        for r in self.regs:
+            if id(r) in hit:
+                r.reason = r.reason or "registrations collide: a bean name, servlet name or url-pattern is shared"
+
     # -- servlet classes ---------------------------------------------------
 
     def chain(self, t: TypeDecl) -> tuple[list[TypeDecl], str | None]:
@@ -1316,6 +1398,7 @@ class _Discovery:
         self.other_registrations()
         self.unlisted_changes()
         self.no_web_server()
+        self.collisions()
         self.unmapped()
         return self.routes()
 

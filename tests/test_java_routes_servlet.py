@@ -672,3 +672,21 @@ def test_r5_no_web_server_leaves_registrations_unknown(tmp_path):
         rs = boot(tmp_path / name, {**w, **files})
         assert not certain(rs) and not certain(rs, "/w"), name
         assert "may not start a web server" in next(r for r in rs if r.path == "/a").meta["auth_unresolved"], name
+
+
+def test_r5_colliding_registrations_are_unknown(tmp_path):
+    all_unknown(tmp_path, {
+        "overload": bean(reg() + '@Bean ServletRegistrationBean r(Foo f) { return new ServletRegistrationBean(new S(), "/b"); }'),
+        "two configs": {**bean(reg()), **other(reg("/b"))},
+        "bean name": {**bean(reg()), **other(reg("/b", "o", '@Bean(name="r")'))},
+        "bean of another type": {**bean(reg()), **other('@Bean String r() { return ""; }')},
+        "component name": {**bean(reg()), **z("", '@Component("r")')},
+        "xml bean id": {**bean(reg()), "src/main/resources/app.xml": '<beans><bean id="r" class="x.S"/></beans>'},
+        "set name twice": bean(named("a", "/a", "n") + named("b", "/b", "n")),
+        "set name of a bean": bean(named("a", "/a", "b") + reg("/b", "b")),
+        "dispatcher": bean(named("a", "/a", "dispatcherServlet")),
+        "unread name": bean('@Bean ServletRegistrationBean a() { ServletRegistrationBean x = '
+                            'new ServletRegistrationBean(new S(), "/a"); x.setName(Ext.N); return x; }'),
+        "same pattern": bean(reg() + '@Bean ServletRegistrationBean q() { return new ServletRegistrationBean(new T(), "/a"); }'),
+        "same servlet and pattern": bean(reg() + reg("/a", "q")),
+    })
