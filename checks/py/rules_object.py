@@ -20,7 +20,7 @@ from typing import Optional
 
 from checks import idor as idor_checks
 from checks.py import auth as pyauth
-from checks.py import dynamo_bulk, dynamo_escape, dynamo_keys, dynamo_schema
+from checks.py import dynamo_bulk, dynamo_escape, dynamo_keys, dynamo_schema, dynamo_user
 from checks.py import entry as pyentry
 from checks.py import rulebase
 from checks.py import valueflow as vf
@@ -1683,7 +1683,7 @@ class _Run:
         self._keys: dict = {}  # load mark -> `load_keys`
         self.guarded: dict = {}  # load site number -> frame id -> nodes behind a check on it
         self.restated: dict = {}  # load mark -> columns its DynamoDB key was given the user in
-        self.writes = None  # what other code writes into a dict; set for Lambda handlers
+        self.writes = self.identity = None  # for DynamoDB keys; set for Lambda handlers
         self._rewritten: dict = {}
         self._anchors: dict = {}  # id of a call a batch stands for -> (that call, the batch)
         self.read_open = self.perm_unsure = False  # a permission that lets every object be read
@@ -2506,10 +2506,27 @@ class _Run:
         return name in got or None in got
 
     def _user(self, frame, node) -> Optional[str]:
-        """`user_value`, for a DynamoDB key: what the client can write over is not the user."""
+        """`user_value`, for a DynamoDB key: what the client can write over is not the user, and a
+        claim the handler verified itself is."""
         if any(self._overwritten(frame, n) for n in ast.walk(node)):
             return None
+        if self.identity is not None and self.identity.verified(frame, node):
+            return YES
         return self.user_value(frame, node)
+
+    def _claim_names(self, frame, nodes) -> frozenset:
+        """The claims the values are read from; empty outside a Lambda handler."""
+        if self.identity is None:
+            return frozenset()
+        return frozenset().union(*(self.identity.claims(frame, v) for v in nodes))
+
+    def _part(self, frame, name: str, nodes, proven: bool = True, client: Optional[bool] = None,
+              op: str = "eq") -> dynamo_keys.Part:
+        user = proven and self._is_the_user(frame, nodes)
+        if client is None:
+            client = not proven or any(self._client_chosen(frame, v) for v in nodes)
+        claims = self._claim_names(frame, nodes) if user else frozenset()
+        return dynamo_keys.Part(name, user, client, proven, op, claims)
 
     def _open_partition(self, frame, call: ast.Call, item) -> bool:
         """The item is copied from elsewhere and a sort key is written over it, but not always a
@@ -2631,8 +2648,12 @@ class _Run:
         restated = self._restated(frame, call)
         if "*" in restated:
             return False
+        key = kw.get("Item" if _leaf(call) == "put_item" else "Key")
+        doc = None if key is None else self._reader(frame, call).doc(key)
+        # A tenant's condition says nothing of which person's row a client-chosen key reaches.
+        chosen = [] if doc is None else [p for p in self._parts(frame, doc) if p.client]
         if not isinstance(condition, (ast.Constant, ast.JoinedStr)):
-            return self._key_condition(frame, condition, restated)
+            return self._key_condition(frame, condition, restated, chosen)
         if not (isinstance(condition, ast.Constant) and isinstance(condition.value, str)
                 and "ExpressionAttributeValues" in kw) or re.search(r"(?i)\b(or|not)\b", condition.value):
             return False
@@ -2640,7 +2661,8 @@ class _Run:
         if values is None or any(p not in values.values or p in values.unsure
                                  for p in re.findall(r":\w+", condition.value)):
             return False
-        users = {n for n, nodes in values.values.items() if self._is_the_user(frame, nodes.values())}
+        users = {n for n, nodes in values.values.items() if self._is_the_user(frame, nodes.values())
+                 and not dynamo_keys.foreign([self._part(frame, n, list(nodes.values())), *chosen])}
         for m in re.finditer(r"([#\w.]+)\s*(?<![<>!=])=\s*(:\w+)|(:\w+)\s*=\s*([#\w.]+)", condition.value):
             column, value = (m.group(1), m.group(2)) if m.group(1) else (m.group(4), m.group(3))
             column = self._column(frame, call, column)
@@ -2696,13 +2718,15 @@ class _Run:
                 and (_is_id(n) or n.lower().endswith(("key", "pk", "hash", "partition"))) for v in nodes.values()]
 
     def _parts(self, frame, doc: dynamo_keys.Doc) -> list:
-        out = []
-        for name, nodes in doc.values.items():
-            proven = name not in doc.unsure
-            user = proven and self._is_the_user(frame, nodes.values())
-            client = not proven or any(self._client_chosen(frame, v) for v in nodes.values())
-            out.append(dynamo_keys.Part(name, user, client, proven))
-        return out
+        return [self._part(frame, name, list(nodes.values()), name not in doc.unsure)
+                for name, nodes in doc.values.items()]
+
+    def _loose(self, frame, doc: dynamo_keys.Doc) -> bool:
+        """The client has a say in a part of the key whose names are not read."""
+        return not doc.closed and any(self._client_chosen(frame, v) for v in doc.opaque.values())
+
+    def _foreign(self, frame, doc: Optional[dynamo_keys.Doc]) -> bool:
+        return doc is not None and dynamo_keys.foreign(self._parts(frame, doc), self._loose(frame, doc))
 
     def _key_pins(self, frame, call: ast.Call, node) -> tuple:
         """(why the key `node` reaches only the user's items or None, whether the user is in it)."""
@@ -2711,7 +2735,7 @@ class _Run:
             held = bool(self.marks(frame, node) & {USER, UNSURE}) or self._holds_user(frame, self._bound(frame, node))
             return None, held
         why = dynamo_keys.pins(self._parts(frame, doc), not doc.closed, self._schema(frame, call),
-                               _OWNER_KEY_COLUMNS)
+                               _OWNER_KEY_COLUMNS, self._loose(frame, doc))
         return why, any(self._holds_user(frame, v) for v in doc.every.values())
 
     def _get_item(self, frame, call: ast.Call) -> tuple:
@@ -2752,15 +2776,20 @@ class _Run:
             else self._query_entries(frame, call, condition)
         if entries is None:
             return None
-        parts = [dynamo_keys.Part(name, self._is_the_user(frame, nodes),
-                                  any(self._client_chosen(frame, v) for v in nodes), True, op)
+        parts = [self._part(frame, name, nodes, True, any(self._client_chosen(frame, v) for v in nodes), op)
                  for name, nodes, op in entries]
+        filtered = () if "FilterExpression" not in kw \
+            else self._string_entries(frame, call, kw["FilterExpression"], values) or ()
+        chosen = [self._part(frame, name, nodes, op=op) for name, nodes, op in filtered]
+        if dynamo_keys.foreign(parts + [p for p in chosen if p.client]):
+            return None
         why = dynamo_keys.pins(parts, False, schema, _OWNER_KEY_COLUMNS)
-        if why or schema or not text or "FilterExpression" not in kw:
+        if why or schema or not text:
             return why
         # A filter on the owner's column returns only the rows that name the user.
-        for name, nodes, op in self._string_entries(frame, call, kw["FilterExpression"], values) or ():
-            if op == "eq" and name.replace("_", "").lower() in _OWNER_KEY_COLUMNS and self._is_the_user(frame, nodes):
+        for p in chosen:
+            if p.op == "eq" and p.user and (p.name.replace("_", "").lower() in _OWNER_KEY_COLUMNS
+                                            or dynamo_user.claimed(p.name, p.claims)):
                 return "column"
         return None
 
@@ -2777,11 +2806,12 @@ class _Run:
         def client(name: str) -> bool:
             return name in doc.unsure or any(self._client_chosen(frame, v) for v in doc.values[name].values())
 
-        if doc is not None and schema:
+        foreign = self._foreign(frame, doc)  # a tenant's partition, a person the client chooses
+        if doc is not None and schema and not foreign:
             partition, sort = schema
             if user(partition) or partition in doc.values and not client(partition) and sort and user(sort):
                 return ""
-        elif doc is not None:
+        elif doc is not None and not foreign:
             names = {n.lower(): n for n in doc.values}
             if "pk" in names and user(names["pk"]) or "id" in names and user(names["id"]) \
                     and not ("pk" in names and client(names["pk"])):
@@ -2794,7 +2824,10 @@ class _Run:
             return ""
         if doc is None or schema or not doc.closed:  # an unread part may supply the key
             return "medium"
-        owned = any(n.replace("_", "").lower() in _OWNER_KEY_COLUMNS and user(n) for n in doc.values)
+        owned = not foreign and any(
+            user(n) and (n.replace("_", "").lower() in _OWNER_KEY_COLUMNS
+                         or dynamo_user.claimed(n, self._claim_names(frame, doc.values[n].values())))
+            for n in doc.values)
         # A client-chosen `id` or `pk` is likely the whole key: the put then replaces another's item.
         whole = any(n.lower() in ("id", "pk") and client(n) for n in doc.values)
         return "low" if owned and not whole else "medium"
@@ -2830,7 +2863,7 @@ class _Run:
         """The client has, or may have, a say in the value: not shown to be the user's or the server's."""
         if any(self._overwritten(frame, n) for n in ast.walk(node)):
             return True
-        return bool(self.marks(frame, node) & {REQ, UNSURE}) and self.user_value(frame, node) != YES
+        return bool(self.marks(frame, node) & {REQ, UNSURE}) and self._user(frame, node) != YES
 
     def sort_keyed_load(self, site) -> bool:
         """A `get_item` whose key holds the user and does not pin the item."""
@@ -2840,14 +2873,15 @@ class _Run:
         pinned, held = self._get_item(site.frame, site.node)
         return not pinned and held
 
-    def _key_condition(self, frame, node, restated: frozenset = frozenset()) -> bool:
+    def _key_condition(self, frame, node, restated: frozenset = frozenset(), chosen: list = ()) -> bool:
         node = self._bound(frame, node)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
-            return self._key_condition(frame, node.left, restated) \
-                or self._key_condition(frame, node.right, restated)
+            return self._key_condition(frame, node.left, restated, chosen) \
+                or self._key_condition(frame, node.right, restated, chosen)
         return isinstance(node, ast.Call) and _leaf(node) == "eq" and len(node.args) == 1 \
             and isinstance(node.func, ast.Attribute) and self._owner_column(_attr_name(node.func.value)) \
-            and _attr_name(node.func.value) not in restated and self.user_value(frame, node.args[0]) == YES
+            and _attr_name(node.func.value) not in restated and self._user(frame, node.args[0]) == YES \
+            and not dynamo_keys.foreign([self._part(frame, _attr_name(node.func.value), [node.args[0]]), *chosen])
 
     def _sql_scoped(self, frame, statement, parameters) -> bool:
         """A literal statement whose `column = <user>` is in its WHERE clause, or an INSERT of the user."""
@@ -3772,6 +3806,8 @@ def lambda_object_authz(project: PyProject, entry_points: list) -> list[Finding]
         flow = vf.lambda_flow(project, ep)
         run = _Run(project, flow)
         run.writes = dynamo_escape.Writes(run, lambda fn: _shape(project, fn), run._client_chosen)
+        run.identity = dynamo_user.Identity(run, lambda fn: _shape(project, fn),
+                                            lambda f, v: run._user(f, v) == YES, _passed)
         verdicts: dict = {}
         file = str(ep.file).replace("\\", "/")
         caller = f"Lambda handler {ep.handler_name} ({file}:{ep.line})"

@@ -1,0 +1,171 @@
+"""Whose id a value of the user's is, for a DynamoDB key in a Lambda handler.
+
+The claim a value is read from says whether it names one user or a tenant that many users share,
+and whether it may stand in a column such as `email`. A token the handler verifies itself with
+`jwt.decode`, a key and algorithms is the user too.
+"""
+from __future__ import annotations
+
+import ast
+
+from checks.py import auth as pyauth
+from checks.py import dynamo_schema
+
+_FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
+_TENANT = frozenset({"tenant", "tenants", "account", "accounts", "org", "orgs", "organization", "organisation",
+                     "company", "workspace", "team", "teams", "group", "groups"})
+# Columns that name the owner only when the value is the matching claim.
+_CLAIMED = {"username": frozenset({"username"}), "email": frozenset({"email"}), "uid": frozenset({"uid", "sub"}),
+            "usersub": frozenset({"usersub", "sub"}), "cognitosub": frozenset({"cognitosub", "sub"})}
+# Columns that say which person of a tenant a row is for.
+PERSON_COLUMNS = frozenset(_CLAIMED) | {"owner", "ownerid", "user", "userid", "createdby", "customerid",
+                                        "memberid", "sub"}
+_DECODE = frozenset({"jwt.decode", "jose.jwt.decode", "authlib.jose.jwt.decode"})
+_SAME = frozenset({"str", "lower", "upper", "strip"})
+_UNNAMED = "?"
+
+
+def column(name: str) -> str:
+    return name.replace("_", "").lower()
+
+
+def shared(claims: frozenset) -> bool:
+    """Every id in the value is a tenant's or an account's, so many users have it."""
+    return bool(claims) and all(
+        any(w.lower() in _TENANT for w in pyauth._NAME_SEGMENT.findall(c.replace("_", " "))) for c in claims)
+
+
+def claimed(name: str, claims: frozenset) -> bool:
+    """A column such as `email` holds the owner: the value is the matching claim."""
+    allowed = _CLAIMED.get(column(name))
+    return bool(allowed and claims) and all(column(c) in allowed for c in claims)
+
+
+class Identity:
+    """`run` is the value flow; `user(frame, node)` says the value is the user's."""
+
+    def __init__(self, run, shape_of, user, passed):
+        self.run, self.project, self.shape_of = run, run.project, shape_of
+        self.user, self.passed = user, passed
+
+    def _kids(self, frame, call) -> list:
+        return [k for k in self.run.children.get((id(frame), id(call)), ()) if isinstance(k.fn.node, _FUNC)]
+
+    def _sources(self, frame, name: str) -> list:
+        """(frame, value) for everything the name can hold; a None value is one that is not read."""
+        fn = frame.fn.node
+        binds = [(frame, v) for _s, v in self.shape_of(fn).bindings.get(name, ())
+                 if not (isinstance(v, ast.Constant) and v.value in (None, ""))]
+        args = getattr(fn, "args", None)
+        if args is not None and name in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}:
+            given = self.passed(frame, name) if frame.call is not None and frame.caller is not None else []
+            binds += [(frame.caller, v) for v in given] or [(frame, None)]
+        return binds
+
+    def _returns(self, frame) -> list:
+        shape = self.shape_of(frame.fn.node)
+        return [n.value for n in ast.walk(frame.fn.node) if isinstance(n, ast.Return) and shape.own(n)
+                and n.value is not None and not (isinstance(n.value, ast.Constant) and n.value.value in (None, ""))]
+
+    def claims(self, frame, node, seen: frozenset = frozenset()) -> frozenset:
+        """The names of the claims (or fields) the user's part of `node` is read from."""
+        unnamed = frozenset({_UNNAMED})
+        if isinstance(node, ast.Constant):
+            return frozenset()
+        if isinstance(node, ast.Name):
+            if (id(frame), node.id) in seen:
+                return frozenset()
+            seen |= {(id(frame), node.id)}
+            got = self._sources(frame, node.id)
+            if not got or any(v is None for _f, v in got):
+                return unnamed
+            return frozenset().union(*(self.claims(f, v, seen) for f, v in got))
+        if isinstance(node, ast.Attribute):
+            return frozenset({node.attr})
+        if isinstance(node, ast.Subscript):
+            key = dynamo_schema.literal(self.project, frame.fn, node.slice)
+            return frozenset({key}) if key else unnamed
+        parts: list = []
+        if isinstance(node, ast.JoinedStr):
+            parts = [v.value for v in node.values if isinstance(v, ast.FormattedValue)]
+        elif isinstance(node, ast.BinOp):
+            parts = [node.left, node.right]
+        elif isinstance(node, ast.IfExp):
+            parts = [node.body, node.orelse]
+        elif isinstance(node, ast.BoolOp):
+            parts = node.values
+        elif isinstance(node, ast.Dict):
+            parts = node.values
+        elif isinstance(node, (ast.NamedExpr, ast.Await)):
+            parts = [node.value]
+        elif isinstance(node, ast.Call):
+            func = node.func
+            method = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            kids = self._kids(frame, node)
+            if method == "get" and isinstance(func, ast.Attribute) and node.args:
+                key = dynamo_schema.literal(self.project, frame.fn, node.args[0])
+                return frozenset({key}) if key else unnamed
+            if kids:
+                got = [self.claims(k, v, seen) for k in kids for v in self._returns(k)]
+                return frozenset().union(*got) if got else unnamed
+            if method not in _SAME:
+                return unnamed
+            parts = [func.value] if isinstance(func, ast.Attribute) and not node.args else node.args
+        else:
+            return unnamed
+        # What is not the user's says nothing about whose id the value is.
+        return frozenset().union(*(self.claims(frame, p, seen) for p in parts
+                                   if not isinstance(p, ast.Constant) and self.user(frame, p)))
+
+    # -- a token the handler verifies itself ----------------------------------------------
+
+    def verified(self, frame, node, seen: frozenset = frozenset()) -> bool:
+        """`node` is what `jwt.decode` with a key and algorithms returned, or is read from it."""
+        if isinstance(node, ast.Await):
+            node = node.value
+        if isinstance(node, ast.Name):
+            if (id(frame), node.id) in seen:
+                return False
+            seen |= {(id(frame), node.id)}
+            got = self._sources(frame, node.id)
+            return bool(got) and all(v is not None and self.verified(f, v, seen) for f, v in got)
+        if isinstance(node, ast.Subscript):
+            return isinstance(node.slice, ast.Constant) and self.verified(frame, node.value, seen)
+        if not isinstance(node, ast.Call):
+            return False
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "get" and node.args:
+            return isinstance(node.args[0], ast.Constant) and self.verified(frame, func.value, seen) \
+                and all(isinstance(a, ast.Constant) or self.verified(frame, a, seen) for a in node.args[1:])
+        if isinstance(func, ast.Name) and func.id == "str" and len(node.args) == 1:
+            return self.verified(frame, node.args[0], seen)
+        parts: list = []
+        while isinstance(func, ast.Attribute):
+            parts.append(func.attr)
+            func = func.value
+        name = self.project.qualify(frame.fn.module, ".".join([func.id, *reversed(parts)])) \
+            if isinstance(func, ast.Name) else ""
+        if name in _DECODE:
+            return self._checks(frame, node)
+        kids = self._kids(frame, node)
+        if not kids or all((id(k), None) in seen for k in kids):
+            return False
+        returns = [(k, v) for k in kids for v in self._returns(k)]
+        return bool(returns) and all(self.verified(k, v, seen | {(id(k), None)}) for k, v in returns)
+
+    def _checks(self, frame, call: ast.Call) -> bool:
+        """The `decode` call checks the signature with a key the client does not choose."""
+        kw = {k.arg: k.value for k in call.keywords}
+        if None in kw or pyauth._is_unverified(call):
+            return False
+        for name in ("verify", "verify_signature", "options"):
+            value = kw.get(name)
+            if value is not None and not isinstance(value, ast.Dict if name == "options" else ast.Constant):
+                return False
+        key = call.args[1] if len(call.args) > 1 else kw.get("key")
+        algorithms = call.args[2] if len(call.args) > 2 else kw.get("algorithms")
+        if key is None or algorithms is None or isinstance(key, ast.Constant) and not key.value:
+            return False
+        if any(isinstance(n, ast.Constant) and str(n.value).lower() == "none" for n in ast.walk(algorithms)):
+            return False
+        return "request" not in self.run.marks(frame, key)

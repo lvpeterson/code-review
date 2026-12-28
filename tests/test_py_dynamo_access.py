@@ -283,3 +283,58 @@ def test_the_note_no_longer_lists_batch_and_transact_as_unchecked(tmp_path):
     notes = [n for r in run_results(tmp_path, {"fn.py": code}, ["lambda"]) for n in r.notes]
     note = next(n for n in notes if n.startswith("DynamoDB limits"))
     assert "1 DynamoDB call (PartiQL, scan or paginator)" in note, note
+
+
+# -- 3: a tenant or account claim is many users' ----------------------------------------------
+
+_T = "tenant = claims['custom:tenant_id']\n"
+_SHARED = {
+    "get": "return table.get_item(Key={'tenant_id': tenant, 'user_id': body['user_id']})",
+    "delete": "table.delete_item(Key={'tenant_id': tenant, 'user_id': body['user_id']})",
+    "update": "table.update_item(Key={'tenant_id': tenant, 'owner_id': body['o']}, UpdateExpression='x')",
+    "put": "table.put_item(Item={'tenant_id': tenant, 'user_id': body['user_id']})",
+    "pk": "table.delete_item(Key={'pk': tenant, 'user_id': body['user_id']})",
+    "fstring": "table.delete_item(Key={'tenant_id': f'T#{tenant}', 'userId': oid})",
+    "inline": "table.delete_item(Key={'org': claims.get('org_id'), 'email': body['email']})",
+    "account_query": "return table.query(KeyConditionExpression='account_id = :a AND user_id = :u', "
+                     "ExpressionAttributeValues={':a': claims['account_id'], ':u': body['u']})",
+    "query_objects": "return table.query(KeyConditionExpression=Key('account_id').eq(tenant) "
+                     "& Key('user_id').eq(body['u']))",
+    "query_filter": "return table.query(KeyConditionExpression='tenant_id = :t', FilterExpression='user_id = :u', "
+                    "ExpressionAttributeValues={':t': tenant, ':u': body['u']})",
+    "condition": "table.delete_item(Key={'user_id': body['u']}, "
+                 "ConditionExpression=Attr('tenant_id').eq(tenant))",
+    "condition_text": "table.delete_item(Key={'user_id': body['u']}, ConditionExpression='tenant_id = :t', "
+                      "ExpressionAttributeValues={':t': tenant})",
+    "spread": "table.delete_item(Key={**event['pathParameters'], 'tenant_id': tenant})",
+    "batch": "dynamodb.batch_get_item(RequestItems={'orders': "
+             "{'Keys': [{'tenant_id': tenant, 'user_id': u} for u in body['users']]}})",
+}
+
+
+@pytest.mark.parametrize("call", _SHARED.values(), ids=_SHARED)
+def test_a_tenant_claim_beside_a_client_chosen_user_is_for_review(tmp_path, call):
+    _review(_found(tmp_path, _T + call))
+
+
+@pytest.mark.parametrize("call", ["get", "delete", "put", "pk"])
+def test_a_schema_with_the_tenant_as_partition_does_not_clear_a_client_user(tmp_path, call):
+    name = "pk" if call == "pk" else "tenant_id"
+    _review(_found(tmp_path, _T + _SHARED[call], extra={"main.tf": _tf(name, "user_id")}))
+
+
+_SHARED_CLEAN = {
+    "ordinary_id": "table.delete_item(Key={'tenant_id': tenant, 'order_id': oid})",
+    "ordinary_id_get": "return table.get_item(Key={'tenant_id': tenant, 'order_id': oid})",
+    "own_user": "table.delete_item(Key={'tenant_id': tenant, 'user_id': sub})",
+    "both_in_one": "table.delete_item(Key={'pk': f'{tenant}#{sub}', 'user_id': body['u']})",
+    "account_is_sub": "table.delete_item(Key={'account_id': sub, 'user_id': body['u']})",
+    "own_filter": "return table.query(KeyConditionExpression='tenant_id = :t', FilterExpression='user_id = :u', "
+                  "ExpressionAttributeValues={':t': tenant, ':u': sub})",
+    "tenant_alone": "return table.query(KeyConditionExpression=Key('tenant_id').eq(tenant))",
+}
+
+
+@pytest.mark.parametrize("call", _SHARED_CLEAN.values(), ids=_SHARED_CLEAN)
+def test_tenant_isolation_and_the_users_own_id_stay_clean(tmp_path, call):
+    assert _found(tmp_path, _T + call) == []

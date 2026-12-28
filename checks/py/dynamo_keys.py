@@ -10,7 +10,7 @@ import ast
 import re
 from typing import Optional
 
-from checks.py import dynamo_schema
+from checks.py import dynamo_schema, dynamo_user
 
 _MAX_SPREAD = 6
 DICT_READS = frozenset({"get", "keys", "values", "items", "copy"})
@@ -318,16 +318,27 @@ def atoms(text: str) -> Optional[list]:
 
 
 class Part:
-    def __init__(self, name: str, user: bool, client: bool, proven: bool, op: str = "eq"):
+    def __init__(self, name: str, user: bool, client: bool, proven: bool, op: str = "eq",
+                 claims: frozenset = frozenset()):
         self.name, self.user, self.client, self.proven, self.op = name, user, client, proven, op
+        self.claims = claims  # the claims the user's value is read from, where that is known
 
 
-def pins(parts: list, open_: bool, schema, owner_names: frozenset) -> Optional[str]:
+def foreign(parts: list, loose: bool = False) -> bool:
+    """The user is here only as a tenant or account, which many users share, and the client chooses
+    which person's row: in a column that names one, or (`loose`) in names that are not read."""
+    users = [p for p in parts if p.user and p.op == "eq"]
+    return bool(users) and all(dynamo_user.shared(p.claims) for p in users) \
+        and (loose or any(p.client and dynamo_user.column(p.name) in dynamo_user.PERSON_COLUMNS
+                          and not dynamo_user.shared(frozenset({p.name})) for p in parts))
+
+
+def pins(parts: list, open_: bool, schema, owner_names: frozenset, loose: bool = False) -> Optional[str]:
     """Why the key reaches only the caller's own items: "proven" by the key's shape or the declared
     keys, "column" by a column that says it holds the owner, or None. `open_` says that names not in
     `parts` may be there."""
     users = [p for p in parts if p.user and p.op == "eq"]
-    if not users:
+    if not users or foreign(parts, loose):
         return None
     if schema:
         partition, sort = schema
@@ -348,6 +359,7 @@ def pins(parts: list, open_: bool, schema, owner_names: frozenset) -> Optional[s
         # A query takes anything but equality on the sort key only, so the user's is the partition.
         if all(p.op == "range" and p.name.lower() != "pk" for p in clients):
             return "proven"
-    if any(p.name.replace("_", "").lower() in owner_names for p in users):
+    if any(p.name.replace("_", "").lower() in owner_names or dynamo_user.claimed(p.name, p.claims)
+           for p in users):
         return "column"
     return None
