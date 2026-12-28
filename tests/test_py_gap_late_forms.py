@@ -578,3 +578,20 @@ def test_a_swallowed_check_two_helpers_down_is_not_proof(tmp_path):
 def test_a_plain_chain_of_helpers_stays_protected(tmp_path, deep):
     helpers = "def h1():\n" + _DENY + "".join(f"def h{i}():\n    h{i - 1}()\n" for i in range(2, deep + 1))
     _protected(tmp_path, "flask", _chain(helpers, f"h{deep}()"))
+
+
+# -- B-6: each inner function is judged once ---------------------------------------------------------
+
+@pytest.mark.parametrize("framework", ["flask", "django"])
+def test_inner_functions_that_call_each_other_are_judged_once(tmp_path, framework):
+    arg, user, deny = ("", "session.get('user_id')", "abort(401)") if framework == "flask" \
+        else ("request, ", "request.user.is_authenticated", "raise PermissionDenied")
+    inner = f"        def w0({arg}*a, **k): return f({arg}*a, **k)\n" + "".join(
+        f"        def w{i}({arg}*a, **k):\n" + "".join(f"            w{j}({arg}*a, **k)\n" for j in range(i))
+        + "            return 1\n" for i in range(1, 19))
+    checks = ((_F if framework == "flask" else _DJ) + "def require_login(strict=True):\n    def d(f):\n" + inner
+              + f"        def ok({arg}*a, **k):\n            if strict and not {user}: {deny}\n"
+              + f"            return f({arg}*a, **k)\n        return w18 if settings.DEBUG else ok\n    return d\n")
+    start = time.monotonic()
+    _not_protected(tmp_path, framework, _files(framework, checks, "@require_login()\n"))
+    assert time.monotonic() - start < 4

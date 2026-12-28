@@ -1468,9 +1468,17 @@ def _hands_back_checks(project, sym: Symbol, prof: Profile, depth: int) -> bool:
         if len({ast.dump(v) for v in values}) == 1 and made_from(values[0], seen):
             return all(every(d, seen, trail + (d,)) for d in made_from(values[0], seen) if d not in trail)
         return all(again(v) or bool(made_from(v, seen)) and all(
-            runs(d, seen, trail + (d,)) for d in made_from(v, seen) if d not in trail) for v in values)
+            runs(d, seen, trail + (d,)) for d in made_from(v, seen)) for v in values)
+
+    known: dict = {}  # id of a function -> `runs`, False while it is being judged (functions may call each other)
 
     def runs(fn: ast.AST, seen: dict, trail: tuple) -> bool:
+        if id(fn) not in known:
+            known[id(fn)] = False
+            known[id(fn)] = judge(fn, seen, trail)
+        return known[id(fn)]
+
+    def judge(fn: ast.AST, seen: dict, trail: tuple) -> bool:
         defs, values = _handed(fn)
         if decorates(defs, {**seen, **defs}, values):
             return every(fn, seen, trail)
@@ -1481,8 +1489,7 @@ def _hands_back_checks(project, sym: Symbol, prof: Profile, depth: int) -> bool:
         if strength == "strong" or strength == "weak" and strict:
             return True
         return any(runs(seen[n.func.id], seen, trail + (seen[n.func.id],)) for n in ast.walk(fn)
-                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in seen
-                   and seen[n.func.id] not in trail)
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in seen)
 
     return every(sym.node, {}, (sym.node,))
 
