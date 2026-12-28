@@ -99,6 +99,19 @@ def test_forced_scans(tmp_path):
     assert len(_cov(enumerate_target(empty, force_language="php"))) == 1
 
 
+def test_finding_does_not_claim_crypto_rules_that_did_not_run(tmp_path):
+    """--language php runs php / code only, so the finding may point to the crypto section but not say that it ran."""
+    _write(tmp_path, "a.php", "<?php\n$h = md5($password);\n")
+    forced = enumerate_target(tmp_path, force_language="php")
+    full = enumerate_target(tmp_path)
+    ids = [{f.check_id for r in results for f in r.findings} for results in (forced, full)]
+    assert "PHP-006" not in ids[0] and "PHP-006" in ids[1]
+    for results in (forced, full):
+        ((_, f),) = _cov(results)
+        assert "cryptography" not in f.title
+        assert "in a full scan the cryptography rules (section crypto / php)" in f.description
+
+
 def test_fail_on_medium_fails(tmp_path):
     _laravel(tmp_path)
     run = subprocess.run([sys.executable, "main.py", str(tmp_path), "--fail-on", "medium"], cwd=ROOT,
