@@ -605,3 +605,57 @@ def test_constant_comparisons_of_literals(tmp_path, expr, field, want):
 def test_a_constant_condition_in_a_filter(tmp_path, cond, want):
     g = guard(tmp_path, f"if ({cond}) return; {_PASS_ON}")
     assert g.verdict == want, g.reason
+
+
+# -- fix round 3: one guard's failure does not stop the others --------------------------------
+
+def test_an_error_in_one_guard_leaves_the_others(tmp_path, monkeypatch):
+    write_tree(tmp_path, {"src/main/java/x/G.java":
+        f"package x; {_I[0]} {{ {_I[1]} {{ return false; }} }} "
+        f"class H implements HandlerInterceptor {{ {_I[1]} {{ return false; }} }}"})
+    real = guards._Method.run
+
+    def run(self):
+        if self.t.name == "G":
+            raise KeyError("boom")
+        return real(self)
+
+    monkeypatch.setattr(guards._Method, "run", run)
+    model = fresh_model(tmp_path)
+    got = {g.name: (g.verdict, g.reason) for g in guards.discover(model)}
+    assert got["G"] == ("unknown", "analysis error: KeyError") and got["H"][0] == "may_deny"
+    f = model.files[0]
+    t = f.types[0]
+    m = t.methods[0]
+    assert guards.check_method(model, f, t, m, "interceptor") == ("unknown", "analysis error: KeyError")
+
+
+def test_an_error_outside_the_walk_leaves_the_others(tmp_path, monkeypatch):
+    write_tree(tmp_path, {"src/main/java/x/G.java":
+        f"package x; {_I[0]} {{ {_I[1]} {{ return false; }} }} "
+        f"class H implements HandlerInterceptor {{ {_I[1]} {{ return false; }} }}"})
+    real = guards._find
+
+    def find(model, t, kind):
+        if t.name == "G":
+            raise TypeError("boom")
+        return real(model, t, kind)
+
+    monkeypatch.setattr(guards, "_find", find)
+    got = {g.name: (g.verdict, g.reason) for g in guards.discover(fresh_model(tmp_path))}
+    assert got["G"] == ("unknown", "analysis error: TypeError") and got["H"][0] == "may_deny"
+
+
+def test_an_error_in_a_lambda_check_is_unknown(tmp_path, monkeypatch):
+    write_tree(tmp_path, {"src/main/java/x/G.java": "package x; class C { void f() { a(() -> false); } }"})
+    model = fresh_model(tmp_path)
+    f = model.files[0]
+    t = f.types[0]
+    m = next(x for x in t.methods if x.name == "f")
+    lam = m.body[0]["e"]["args"][0]
+
+    def run(self):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(guards._Method, "run", run)
+    assert guards.check_lambda(model, f, t, m, lam, "boolean") == ("unknown", "analysis error: ValueError")

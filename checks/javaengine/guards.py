@@ -1602,6 +1602,10 @@ def _skips_requests(model, t: TypeDecl) -> bool:
     return False
 
 
+def _failed(exc: Exception) -> tuple[str, str]:
+    return UNKNOWN, f"analysis error: {type(exc).__name__}"
+
+
 def _analyse(model, f: FileIR, t: TypeDecl, owner: TypeDecl, m: Method, kind: str,
              body: list | None, params: list[tuple[str, str]]) -> tuple[str, str]:
     saw: list = []
@@ -1620,6 +1624,8 @@ def _analyse(model, f: FileIR, t: TypeDecl, owner: TypeDecl, m: Method, kind: st
                 return UNKNOWN, "the only denial depends on isAuthenticated(), true for anonymous users"
     except (_TooDeep, RecursionError):
         return UNKNOWN, "too deep or too large to analyse"
+    except Exception as exc:  # noqa: BLE001 -- one guard must never fail a scan
+        return _failed(exc)
     if doubt and result[0] == MAY:
         # a denial that rests on a value this walk cannot read is not proof of one
         return UNKNOWN, doubt[0]
@@ -1635,18 +1641,24 @@ def _owner_of(model, t: TypeDecl, m: Method) -> TypeDecl:
 
 def check_method(model, f: FileIR, t: TypeDecl, m: Method, kind: str) -> tuple[str, str]:
     """(verdict, reason) for method `m`, run on an instance of `t`, as a guard of `kind`."""
-    owner = _owner_of(model, t, m)
-    return _analyse(model, model.index.file_of(owner), t, owner, m, kind, m.body,
-                    [(p.name, _strip(p.type)) for p in m.params])
+    try:
+        owner = _owner_of(model, t, m)
+        return _analyse(model, model.index.file_of(owner), t, owner, m, kind, m.body,
+                        [(p.name, _strip(p.type)) for p in m.params])
+    except Exception as exc:  # noqa: BLE001
+        return _failed(exc)
 
 
 def check_lambda(model, f: FileIR, t: TypeDecl, m: Method, lam: dict, kind: str) -> tuple[str, str]:
     """(verdict, reason) for the lambda `lam`, written in method `m` of `t`."""
-    closure = next((x for x in t.methods if x.name == lam.get("method")), None)
-    if closure is None:
-        return UNKNOWN, "the lambda was not lowered"
-    return _analyse(model, f, t, t, closure, kind, closure.body,
-                    [(p.name, _strip(p.type)) for p in closure.params])
+    try:
+        closure = next((x for x in t.methods if x.name == lam.get("method")), None)
+        if closure is None:
+            return UNKNOWN, "the lambda was not lowered"
+        return _analyse(model, f, t, t, closure, kind, closure.body,
+                        [(p.name, _strip(p.type)) for p in closure.params])
+    except Exception as exc:  # noqa: BLE001
+        return _failed(exc)
 
 
 def _find(model, t: TypeDecl, kind: str) -> list[tuple[TypeDecl, Method]]:
@@ -1746,7 +1758,12 @@ def discover(model) -> list[Guard]:
                 names = _type_names(model, t)
                 for kind, types in _KIND_TYPES.items():
                     if names.intersection(types):
-                        guard = classify(model, f, t, kind)
+                        try:
+                            guard = classify(model, f, t, kind)
+                        except Exception as exc:  # noqa: BLE001 -- the other guards are still reported
+                            # whether it concerns access cannot be read, so it is taken that it does
+                            guard = Guard(kind, t.name, t.qualified, _KIND_METHODS[kind][0][0], t.file,
+                                          t.line, _failed(exc)[0], True, False, _failed(exc)[1])
                         if guard is not None:
                             cached.append(guard)
         cached.sort(key=lambda g: (g.file, g.line, g.qualified, g.kind))
