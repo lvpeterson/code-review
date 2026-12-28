@@ -34,6 +34,10 @@ _ANSWERS = frozenset({"len", "str", "repr", "print", "isinstance", "bool", "type
 _TEXT_READS = frozenset({"lower", "upper", "strip", "lstrip", "rstrip", "split", "rsplit", "partition", "startswith",
                          "endswith", "replace", "format", "encode", "decode", "isoformat", "isdigit", "casefold",
                          "title", "zfill", "removeprefix", "removesuffix"})
+# Their result is a number or a text, whatever they are given.
+_GIVES_DATA = frozenset({"str", "int", "float", "bool", "len", "repr", "hash", "isinstance", "json.dumps"})
+# They can hand out anything the project has, whatever they are given.
+_REACHES = frozenset({"functools.partial", "getattr", "globals", "__import__", "importlib.import_module"}) | _NAMESPACE
 _DEEP = 5
 _HOPS = 80  # names followed one from another; past it the dict is unread, and the stack is not spent
 _OWN = object()  # the name's own binding says which loops make it afresh
@@ -65,6 +69,8 @@ class Writes:
         self._trail: list = []  # (frame, name, containers around the dict) of the uses being walked
         self._listed = None  # the request names already read, while what replaces an entry counts
         self._packaged = None
+        self._mixed = 0  # walking an object that was given client data beside the dict
+        self._data_calls: dict = {}  # (id(frame), id(call)) -> it hands back no code of the project
         self._upward = False  # walking a value the dict holds: only what is done to it counts
         self._row = None  # reading a loaded row that is sent back: (settled(names), kept(frame, value))
         self._back: dict = {}  # id(helper's frame) -> (caller, call, until, made) it hands back to
@@ -78,12 +84,12 @@ class Writes:
 
     def _ask(self, walk, row=None, listed=None) -> list:
         """One question, with nothing of a question it is asked inside."""
-        kept = self._row, self._listed, self._upward, self._trail, self._back
-        self._row, self._listed, self._upward, self._trail, self._back = row, listed, False, [], {}
+        kept = self._row, self._listed, self._upward, self._trail, self._back, self._mixed
+        self._row, self._listed, self._upward, self._trail, self._back, self._mixed = row, listed, False, [], {}, 0
         try:
             return walk()
         finally:
-            self._row, self._listed, self._upward, self._trail, self._back = kept
+            self._row, self._listed, self._upward, self._trail, self._back, self._mixed = kept
 
     def of_use(self, frame, use, until) -> list:
         """The writes that handing the dict over at `use` can lead to."""
@@ -433,7 +439,8 @@ class Writes:
 
     def _name(self, frame, name: str, until, seen: set, root: bool, callers: bool = True, depth: int = 0,
               made=_OWN) -> list:
-        visit = (id(frame), name, depth, self._upward)
+        # An object with client data is looked at again past the call it was first followed up to.
+        visit = (id(frame), name, depth, self._upward, self._mixed and (1 if until is None else id(until)))
         if visit in seen:
             return []
         if self._hops >= _HOPS:
@@ -528,6 +535,10 @@ class Writes:
         if isinstance(func, ast.Attribute) and self._fed(frame, call, func.value, own):
             return False
         given = [*call.args, *(k.value for k in call.keywords)]
+        holders = {name for at, name, depth in self._trail if at == id(frame) and depth}
+        if self._mixed or any(isinstance(x, ast.Name) and x.id in holders and self._is_object(frame, x.id)
+                              and self._object_given(frame, x.id, call, own) for a in given for x in ast.walk(a)):
+            return False
         return not any(self._callable(frame, a) or self._carries(frame, a, own) for a in given)
 
     def _carries(self, frame, node, own: set) -> bool:
@@ -554,36 +565,318 @@ class Writes:
                 return True
         return False
 
-    def _is_code(self, frame, name: str) -> bool:
-        shape = self.shape_of(frame.fn.node)
-        nested = shape.__dict__.get("_nested_defs")
-        if nested is None:
-            nested = shape.__dict__["_nested_defs"] = {
+    def _nested(self, shape) -> set:
+        got = shape.__dict__.get("_nested_defs")
+        if got is None:
+            got = shape.__dict__["_nested_defs"] = {
                 n.name for n in ast.walk(shape.fn) if isinstance(n, _FUNC) and n is not shape.fn}
-        if name in nested:
-            return True
-        binds = shape.bindings.get(name, ())
-        if binds:
-            return any(isinstance(v, ast.Lambda) or isinstance(v, ast.Call)
-                       and (self._called(frame, v.func) == "functools.partial" or self._callable_method(frame, v)
-                            or self._makes_code(frame, v))
-                       for _s, v in binds)
-        symbol = self.project.resolve(frame.fn.module, name)
-        if symbol is not None:
-            return symbol.kind in ("function", "method")
-        target = self.project.binding(frame.fn.module, name)
-        return target is not None and "." in target and self._projects(target)
+        return got
 
-    def _makes_code(self, frame, call: ast.Call) -> bool:
-        """`call` of a project function hands back a lambda or a function defined in it: `merger(body)`."""
-        for child in self._kids(frame, call):
-            shape = self.shape_of(child.fn.node)
-            nested = {d.name for d in ast.walk(child.fn.node) if isinstance(d, _FUNC) and d is not child.fn.node}
-            for n in ast.walk(child.fn.node):
-                if isinstance(n, ast.Return) and shape.own(n) and (
-                        isinstance(n.value, ast.Lambda) or isinstance(n.value, ast.Name) and n.value.id in nested):
+    def _sources(self, shape, name: str) -> list:
+        """Every expression whose value `name`, or what it holds, can be: what it is bound to, what
+        a loop takes it from, and what is put into it."""
+        got = shape.__dict__.get("_sources")
+        if got is None:
+            got = shape.__dict__["_sources"] = {}
+            for bound, rows in shape.bindings.items():
+                for statement, value in rows:
+                    value = value if value is not None else getattr(statement, "value", None)
+                    if value is not None:
+                        got.setdefault(bound, []).append(value)
+            for n in ast.walk(shape.fn):
+                target, values = None, []
+                if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
+                    for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                        if isinstance(t, (ast.Attribute, ast.Subscript)):
+                            while isinstance(t, (ast.Attribute, ast.Subscript)):
+                                t = t.value
+                            if isinstance(t, ast.Name):
+                                got.setdefault(t.id, []).append(n.value)
+                elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                        and n.func.attr in _ADDS | {"setdefault", "update"}:
+                    target, values = n.func.value, [*n.args, *(k.value for k in n.keywords)]
+                elif isinstance(n, ast.Call) and getattr(n.func, "id", "") == "setattr" and len(n.args) == 3:
+                    target, values = n.args[0], n.args[2:]
+                while isinstance(target, (ast.Attribute, ast.Subscript)):
+                    target = target.value
+                if isinstance(target, ast.Name):
+                    got.setdefault(target.id, []).extend(values)
+        return got.get(name, []) + self._iterated(shape, name)
+
+    def _is_code(self, frame, name: str) -> bool:
+        return self._holds_code(frame, ast.Name(id=name, ctx=ast.Load()))
+
+    def _holds_code(self, frame, value) -> bool:
+        """Code of the project is `value`, or is reached through a name, a list, a dict or a loop
+        variable in it."""
+        shape = self.shape_of(frame.fn.node)
+        todo, seen = [value], set()
+        while todo:
+            v = todo.pop()
+            if isinstance(v, ast.Lambda):
+                return True
+            if isinstance(v, ast.Name):
+                if v.id in seen:
+                    continue
+                seen.add(v.id)
+                if v.id in self._nested(shape):
+                    return True
+                sources = self._sources(shape, v.id)
+                todo += sources
+                if sources or v.id in shape.bindings:
+                    continue
+                symbol = self.project.resolve(frame.fn.module, v.id)
+                if symbol is not None:
+                    if symbol.kind in ("function", "method") or symbol.kind == "assign" \
+                            and self._module_code(symbol):
+                        return True
+                    continue
+                target = self.project.binding(frame.fn.module, v.id)
+                if target is not None and "." in target and self._projects(target):
+                    return True
+            elif isinstance(v, ast.Attribute):
+                if self._is_method(frame, v):
+                    return True
+            elif isinstance(v, ast.Call):
+                name = self._called(frame, v.func)
+                if name == "functools.partial" or self._callable_method(frame, v) or self._makes_code(frame, v):
+                    return True
+                if name in _REHOLDS or name == "next":
+                    todo += [*v.args, *(k.value for k in v.keywords)]
+                elif isinstance(v.func, ast.Attribute) and v.func.attr in _TAKES:
+                    todo.append(v.func.value)
+                elif not (self._boto(v.func) or name in _GIVES_DATA or self._kids(frame, v)):
+                    todo += v.args  # a library may hand back what it was given: `lru_cache(f)`
+            elif isinstance(v, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+                todo.append(v.elt)
+            elif isinstance(v, ast.DictComp):
+                todo.append(v.value)
+            elif isinstance(v, ast.IfExp):
+                todo += [v.body, v.orelse]
+            elif isinstance(v, ast.Dict):
+                todo += v.values
+            elif isinstance(v, (ast.List, ast.Tuple, ast.Set, ast.BoolOp, ast.BinOp, ast.NamedExpr, ast.Await,
+                                ast.Starred, ast.Subscript)):
+                todo += [c for c in ast.iter_child_nodes(v) if isinstance(c, ast.expr)
+                         and not (isinstance(v, ast.Subscript) and c is v.slice)]
+        return False
+
+    def _module_code(self, symbol) -> bool:
+        """A module-level value holds a function of the project: a table of functions."""
+        value = getattr(symbol.node, "value", None)
+        if value is None:
+            return False
+        called = {id(n.func) for n in ast.walk(value) if isinstance(n, ast.Call)}
+        for n in ast.walk(value):
+            if isinstance(n, ast.Lambda):
+                return True
+            if isinstance(n, ast.Name) and id(n) not in called:
+                found = self.project.resolve(symbol.module, n.id)
+                if found is not None and found.kind in ("function", "method"):
                     return True
         return False
+
+    def _makes_code(self, frame, call: ast.Call) -> bool:
+        """`call` of a project function counts as handing over project code unless everything it
+        can return is proven to hold none: `merger(body)`."""
+        key = (id(frame), id(call))
+        got = self._data_calls.get(key)
+        if got is None:
+            if self._kids(frame, call):
+                got = self._data_only(frame, call)
+            else:
+                symbol = resolve_call(self.project, frame.fn, call) \
+                    if isinstance(call.func, (ast.Name, ast.Attribute)) else None
+                got = symbol is None or symbol.kind not in ("function", "method")
+            self._data_calls[key] = got
+        return not got
+
+    def _data_only(self, frame, node) -> bool:
+        """`node` is proven to hold no code of the project. Every part must be, so a name or a
+        helper met a second time needs no second look."""
+        todo, seen = [(frame, node)], set()
+        while todo:
+            f, n = todo.pop()
+            if isinstance(n, (ast.Constant, ast.JoinedStr, ast.Compare, ast.UnaryOp)):
+                continue
+            if isinstance(n, ast.Name):
+                if (id(f), n.id) in seen:
+                    continue
+                seen.add((id(f), n.id))
+                parts = self._data_name(f, n.id)
+            elif isinstance(n, ast.Call):
+                if (id(f), id(n)) in seen:
+                    continue
+                seen.add((id(f), id(n)))
+                parts = self._data_call(f, n)
+            elif isinstance(n, (ast.List, ast.Tuple, ast.Set, ast.BoolOp)):
+                parts = [(f, x) for x in (n.values if isinstance(n, ast.BoolOp) else n.elts)]
+            elif isinstance(n, ast.Dict):
+                parts = [(f, x) for x in (*n.keys, *n.values) if x is not None]
+            elif isinstance(n, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+                parts = [(f, n.elt)]
+            elif isinstance(n, ast.DictComp):
+                parts = [(f, n.key), (f, n.value)]
+            elif isinstance(n, ast.IfExp):
+                parts = [(f, n.body), (f, n.orelse)]
+            elif isinstance(n, ast.BinOp):
+                parts = [(f, n.left), (f, n.right)]
+            elif isinstance(n, (ast.NamedExpr, ast.Await, ast.Starred, ast.Subscript, ast.Attribute)):
+                parts = [(f, n.value)]  # what is in data, or asked of it, is data
+            else:
+                parts = None
+            if parts is None:
+                return False
+            todo += parts
+        return True
+
+    def _data_name(self, frame, name: str) -> Optional[list]:
+        """What must hold no code for the name to hold none; None when that cannot be told."""
+        shape, (uses, _nested, _rebound) = self._index(frame)
+        if name in self._nested(shape):
+            return None
+        parts = [(frame, v) for v in self._sources(shape, name)]
+        if any(isinstance(v, (ast.List, ast.Dict, ast.Set)) for _f, v in parts):
+            others = self._other_names(frame, name)  # it can be filled under another name
+            if others is None:
+                return None
+            parts += others
+        args = getattr(frame.fn.node, "args", None)
+        if args is not None and name in {a.arg for a in ast.walk(args) if isinstance(a, ast.arg)}:
+            positional = args.posonlyargs + args.args
+            if name in {a.arg for a in (args.vararg, args.kwarg) if a is not None} \
+                    or frame.fn.kind == "method" and positional and positional[0].arg == name:
+                return None
+            if frame.call is None or frame.caller is None:
+                return parts if self.run.marks(frame, ast.Name(id=name, ctx=ast.Load())) & {"request", "user"} \
+                    else None
+            passed = _passed(frame, name)
+            if passed:
+                return parts + [(frame.caller, v) for v in passed]
+            if any(isinstance(a, ast.Starred) for a in frame.call.args) \
+                    or any(k.arg is None for k in frame.call.keywords):
+                return None
+            defaults = dict(zip([a.arg for a in positional][::-1], args.defaults[::-1]))
+            defaults.update({a.arg: d for a, d in zip(args.kwonlyargs, args.kw_defaults) if d is not None})
+            return parts + [(frame, defaults[name])] if name in defaults else None
+        if parts or name in shape.bindings:
+            return parts or None
+        return [] if self._data_module(frame.fn.module, name, set()) else None
+
+    def _other_names(self, frame, name: str) -> Optional[list]:
+        """The names a list or dict goes on to: a second name, a parameter of a project function."""
+        shape, (uses, _nested, _rebound) = self._index(frame)
+        out: list = []
+        for n in uses.get(name, ()):
+            up = shape.parent.get(id(n))
+            if isinstance(up, ast.Assign) and up.value is n:
+                if not all(isinstance(t, ast.Name) for t in up.targets):
+                    return None
+                out += [(frame, ast.Name(id=t.id, ctx=ast.Load())) for t in up.targets]
+                continue
+            keyword = None
+            if isinstance(up, ast.keyword):
+                keyword, up = up.arg, shape.parent.get(id(up))
+            if not isinstance(up, ast.Call) or up.func is n:
+                continue
+            for child in self._kids(frame, up):
+                args = child.fn.node.args
+                positional = [a.arg for a in args.posonlyargs + args.args]
+                if child.fn.kind == "method":
+                    positional = positional[1:]
+                if keyword is None:
+                    i = next((i for i, a in enumerate(up.args) if a is n), len(positional))
+                    keyword = positional[i] if i < len(positional) else None
+                if keyword is None:
+                    return None
+                out.append((child, ast.Name(id=keyword, ctx=ast.Load())))
+        return out
+
+    def _data_call(self, frame, call: ast.Call) -> Optional[list]:
+        kids = self._kids(frame, call)
+        if kids:
+            parts: list = []
+            for child in kids:
+                if self._redecorated(child):
+                    return None
+                shape = self.shape_of(child.fn.node)
+                parts += [(child, n.value) for n in ast.walk(child.fn.node)
+                          if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom))
+                          and n.value is not None and shape.own(n)]
+            return parts
+        if self._boto(call.func):
+            return []
+        name = self._called(frame, call.func)
+        if name in _REACHES:
+            return None
+        if name in _GIVES_DATA:
+            return []
+        symbol = resolve_call(self.project, frame.fn, call) \
+            if isinstance(call.func, (ast.Name, ast.Attribute)) else None
+        if symbol is not None and symbol.kind == "class":  # an instance of it carries what it defines
+            return [(frame, a) for a in [*call.args, *(k.value for k in call.keywords)]] \
+                if self._bare(symbol) else None
+        if self._project_code(frame, call):
+            return None
+        given = [*call.args, *(k.value for k in call.keywords)]
+        if isinstance(call.func, ast.Attribute):
+            given.append(call.func.value)
+        return [(frame, a) for a in given]
+
+    def _bare(self, symbol, seen: tuple = ()) -> bool:
+        """A class of the project that defines no code: no method or lambda in it or its bases."""
+        if symbol.node.decorator_list and any(
+                self.project.resolve(symbol.module, self._dotted(d.func if isinstance(d, ast.Call) else d))
+                for d in symbol.node.decorator_list) or symbol.node.keywords:
+            return False
+        if any(isinstance(n, (*_FUNC, ast.Lambda)) for st in symbol.node.body for n in ast.walk(st)) \
+                or not self._bases_found(symbol):
+            return False
+        for base in symbol.node.bases:
+            while isinstance(base, ast.Subscript):
+                base = base.value
+            found = self.project.resolve(symbol.module, self._dotted(base))
+            if found is not None and (found in seen or not self._bare(found, (*seen, symbol))):
+                return False
+        return True
+
+    def _redecorated(self, frame) -> bool:
+        """A decorator of the project may hand back something else than the body does."""
+        for d in frame.fn.node.decorator_list:
+            d = d.func if isinstance(d, ast.Call) else d
+            dotted = self._dotted(d)
+            if not dotted or self.project.resolve(frame.fn.module, dotted) is not None:
+                return True
+        return False
+
+    def _data_module(self, module: str, name: str, seen: set) -> bool:
+        """A name the function does not bind holds no code of the project: a builtin, something of
+        a library, a module-level constant, or an object a library made from constants."""
+        target = self.project.binding(module, name)
+        symbol = self.project.symbols(module).get(name)
+        if symbol is None:
+            if target is not None:
+                return not self._projects(target)
+            return hasattr(builtins, name) and name not in _REACHES
+        if symbol.kind != "assign" or (module, name) in seen or len(seen) >= _HOPS:
+            return False
+        seen.add((module, name))
+        value = getattr(symbol.node, "value", None)
+        if isinstance(value, ast.Constant):
+            return True
+        if not isinstance(value, ast.Call):
+            return False
+        todo = [value]
+        while todo:
+            n = todo.pop()
+            if isinstance(n, ast.Name):
+                if not self._data_module(module, n.id, seen):
+                    return False
+            elif isinstance(n, ast.Lambda):
+                return False
+            else:
+                todo += [c for c in ast.iter_child_nodes(n) if isinstance(c, (ast.expr, ast.keyword))]
+        return True
 
     def _callable_method(self, frame, call: ast.Call) -> bool:
         return isinstance(call.func, ast.Name) and call.func.id == "getattr"
@@ -856,6 +1149,11 @@ class Writes:
             if up.attr in dynamo_keys.DICT_READS or up.attr in _DROPS or up.attr in dynamo_keys._LOGS \
                     or up.attr in _TEXT_READS:
                 return []
+        if depth and isinstance(n, ast.Name) and not up.attr.startswith("__") and self._is_object(frame, n.id):
+            if not called or self._kids(frame, call):
+                return []  # an attribute is followed by its name, a method of the project is read
+            own = {name for at, name, level in self._trail if at == id(frame) and not level}
+            return [UNREAD] if self._mixed or self._object_given(frame, n.id, call, own) else []
         if not called:
             return [UNREAD]
         if depth:
@@ -898,6 +1196,111 @@ class Writes:
         return any(isinstance(n, (ast.Return, ast.Yield)) and isinstance(n.value, ast.Attribute)
                    and n.value.attr == attr for node in nodes if isinstance(node, _FUNC) for n in ast.walk(node))
 
+    def _is_object(self, frame, name: str) -> bool:
+        """An attribute is set on the name: it is an object, not a list or a dict."""
+        shape, (uses, _nested, _rebound) = self._index(frame)
+        for n in uses.get(name, ()):
+            up = shape.parent.get(id(n))
+            if isinstance(up, ast.Attribute) and up.value is n and isinstance(up.ctx, ast.Store) \
+                    or isinstance(up, ast.Call) and getattr(up.func, "id", "") == "setattr" and up.args[:1] == [n]:
+                return True
+        return False
+
+    def _given_client(self, frame, name: str) -> bool:
+        """The object `name` was given client data, here or by the caller that passed it in."""
+        own = {n for at, n, depth in self._trail if at == id(frame) and not depth}
+        if name in ("self", "cls"):
+            return any(isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)
+                       and getattr(n.value, "id", "") == name
+                       and self._told(f, n.value, None, own)
+                       for f in self.run.flow.frames if isinstance(f.fn.node, _FUNC) for n in ast.walk(f.fn.node))
+        if self._object_given(frame, name, None, own):
+            return True
+        args = getattr(frame.fn.node, "args", None)
+        if args is None or frame.call is None or frame.caller is None \
+                or name not in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}:
+            return False
+        return any(self.client(frame.caller, v) or isinstance(v, ast.Name) and self._given_client(frame.caller, v.id)
+                   for v in _passed(frame, name))
+
+    def _object_given(self, frame, name: str, call, own: set) -> bool:
+        """The object `name`, under any of its names, was given client data other than the dict:
+        bound to it, stored at any depth on it, or passed to what is called on it or with it."""
+        shape, (uses, _nested, _rebound) = self._index(frame)
+        names, todo = set(), [name]
+        while todo:
+            current = todo.pop()
+            if current in names:
+                continue
+            names.add(current)
+            for _s, v in shape.bindings.get(current, ()):
+                if isinstance(v, ast.Name):
+                    todo.append(v.id)
+                elif v is not None and self.client(frame, v):
+                    return True
+            if current not in own and self.client(frame, ast.Name(id=current, ctx=ast.Load())):
+                return True
+            for n in uses.get(current, ()):
+                up = shape.parent.get(id(n))
+                if isinstance(up, ast.Assign) and up.value is n:
+                    todo += [t.id for t in up.targets if isinstance(t, ast.Name)]
+                node = n
+                while isinstance(up, (ast.Attribute, ast.Subscript)) and up.value is node:
+                    node, up = up, shape.parent.get(id(up))
+                if node is not n and isinstance(node.ctx, ast.Store):
+                    value = getattr(shape.statement(node), "value", None)
+                    if value is not None and self._carries(frame, value, own):
+                        return True
+                elif node is not n and isinstance(up, ast.Call) and up.func is node:
+                    if up is not call and any(self._carries(frame, a, own)
+                                              for a in [*up.args, *(k.value for k in up.keywords)]):
+                        return True
+                elif self._told(frame, n, call, own):
+                    return True
+        return False
+
+    def _kept_on(self, frame, target, until, seen: set, depth: int) -> list:
+        """The dict, or a holder of it, is set as an attribute of `target`: the object holds it as a
+        list or a dict does."""
+        root, levels = target, 1
+        while isinstance(root, (ast.Attribute, ast.Subscript)):
+            root, levels = root.value, levels + 1
+        if not isinstance(root, ast.Name):
+            return []  # what a call returned: only the attribute's name says where it goes
+        name, shape = root.id, self.shape_of(frame.fn.node)
+        args = getattr(frame.fn.node, "args", None)
+        passed = args is not None and name in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}
+        if not passed and not self._data(frame, name):
+            return []  # a module: followed by the attribute's name
+        mixed = self._given_client(frame, name)
+        if name in ("self", "cls"):  # handed whole by any method of the class
+            cls = frame.fn.qualname.rpartition(".")[0]
+            return [UNREAD] if mixed and any(
+                self._handed_whole(f, name) for f in self.run.flow.frames
+                if isinstance(f.fn.node, _FUNC) and f.fn.qualname.rpartition(".")[0] == cls) else []
+        self._mixed += mixed
+        try:
+            out = self._name(frame, name, until, seen, False, depth=depth + levels)
+            if passed and name not in shape.bindings and frame.call is not None and frame.caller is not None:
+                for v in _passed(frame, name):  # the caller's object holds it from here on
+                    if isinstance(v, ast.Name):
+                        out += self._name(frame.caller, v.id, None, seen, False, depth=depth + levels)
+        finally:
+            self._mixed -= mixed
+        return out
+
+    def _handed_whole(self, frame, name: str) -> bool:
+        """`tool.run(self)`: the object itself goes to code that is not read."""
+        shape, (uses, _nested, _rebound) = self._index(frame)
+        for n in uses.get(name, ()):
+            up = shape.parent.get(id(n))
+            if isinstance(up, ast.keyword):
+                up = shape.parent.get(id(up))
+            if isinstance(up, ast.Call) and up.func is not n and not self._kids(frame, up) \
+                    and not self._boto(up.func) and self._called(frame, up.func) not in _ANSWERS | {"super", "setattr"}:
+                return True
+        return False
+
     def _stored(self, frame, statement, until, seen: set, depth: int, made) -> list:
         """The value, `depth` containers around the dict, is assigned."""
         out: list = []
@@ -917,6 +1320,7 @@ class Writes:
             elif isinstance(t, ast.Attribute):
                 out += self._attribute(frame, t.attr, None, seen, depth)
                 out += [UNREAD] * (self.unfound_code() or self._returned_attribute(frame, t.attr))
+                out += self._kept_on(frame, t.value, until, seen, depth)
             else:
                 return [UNREAD]
         return [w._replace(hidden=True) for w in out]
@@ -1025,6 +1429,13 @@ class Writes:
             return []
         kids = self._kids(frame, call)
         if not kids:
+            if getattr(func, "id", "") == "setattr" and len(call.args) == 3 and call.args[2] is n:
+                attr = call.args[1]
+                if not (isinstance(attr, ast.Constant) and isinstance(attr.value, str)):
+                    return [UNREAD]
+                return [w._replace(hidden=True)
+                        for w in self._attribute(frame, attr.value, None, seen, depth)
+                        + self._kept_on(frame, call.args[0], until, seen, depth)]
             if dynamo_keys.pure(func):
                 return []
             if not depth and self._called(frame, func) == "dict.update" and call.args and call.args[0] is n:

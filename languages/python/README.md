@@ -601,9 +601,11 @@ transaction however they are put into the request. A write of client data found 
 the handler made it, and a use that is not known to be a pure read is REVIEW.
 Code that is not followed adds nothing only when all of these hold: nothing
 else in the whole call is client data, no argument is code of the project (a
-nested or imported function, a method, a `partial`, a lambda, or a call that hands
-back one of these), and the receiver is a module or was never given client data. A
-list or dict that holds the item beside client data counts as client data. Otherwise it is REVIEW. So library
+nested or imported function, a method, a `partial`, a lambda, a name, list or dict
+that holds one, or a call of a project function that is not proven to hand back
+only data), and the receiver is a module or was never given client data. A list,
+dict or object that holds the item beside client data counts as client data.
+Otherwise it is REVIEW. So library
 code that keeps the request somewhere itself and is then given only the item is
 not seen. An import is a library's only when its first package name is not one
 the project has. Project code that is missing is REVIEW: a relative import, a

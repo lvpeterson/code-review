@@ -1611,3 +1611,115 @@ def test_a_model_changed_and_then_handed_to_a_helper_elsewhere_is_reported(tmp_p
 def test_a_model_changed_only_after_the_helper_sent_it_stays_clean(tmp_path):
     assert _found(tmp_path, "o = Order(user_id=sub, order_id=str(uuid.uuid4()))\nsave(o)\no.user_id = body['user_id']",
                   pre=_MODEL + _SAVE) == []
+
+
+# -- code of the project handed back by a call, and objects that hold the dict ---------------
+
+_SINK = ("import tool\nfrom functools import lru_cache, partial\nfrom types import SimpleNamespace\n"
+         "def same(f):\n    return f\n"
+         "def apply(i):\n    i['user_id'] = 'x'\n"
+         "def merger(b):\n    def f(i):\n        i.update(b)\n    return f\n")
+_HANDED = "list(map(%s, [item]))"
+_MADE = {
+    "alias": ("def mk(b):\n    def f(i):\n        i.update(b)\n    g = f\n    return g\n", _HANDED % "mk(body)"),
+    "conditional": ("def mk(b):\n    def f(i):\n        i.update(b)\n    return f if b else None\n",
+                    _HANDED % "mk(body)"),
+    "lambda_by_name": ("def mk(b):\n    f = lambda i: i.update(b)\n    return f\n", _HANDED % "mk(body)"),
+    "wrapped": ("def mk(b):\n    return same(merger(b))\n", _HANDED % "mk(body)"),
+    "cached": ("def mk(b):\n    def f(i):\n        i.update(b)\n    return lru_cache(f)\n", _HANDED % "mk(body)"),
+    "another_maker": ("def mk(b):\n    return merger(b)\n", _HANDED % "mk(body)"),
+    "bound_method": ("class K:\n    def __init__(self, b):\n        self.b = b\n    def ap(self, i):\n"
+                     "        i.update(self.b)\n    def get(self):\n        return self.ap\n",
+                     _HANDED % "K(body).get()"),
+    "module_function": ("def mk(b):\n    return apply\n", _HANDED % "mk(body)"),
+    "dict_of_functions": ("def mk(b):\n    return {'f': merger(b)}\n", _HANDED % "mk(body)['f']"),
+    "dict_by_name": ("def mk(b):\n    fs = {}\n    fs['f'] = merger(b)\n    return fs\n",
+                     "fs = mk(body)\n" + _HANDED % "fs['f']"),
+    "list_and_loop": ("", "fs = [merger(body)]\nfor f in fs:\n    tool.run(f, item)"),
+    "appended": ("", "fs = []\nfs.append(merger(body))\ntool.run(fs[0], item)"),
+    "tuple": ("def pair(b):\n    return merger(b), 1\n", "f, _ = pair(body)\n" + _HANDED % "f"),
+    "object": ("class K:\n    def __init__(self, b):\n        self.b = b\n    def __call__(self, i):\n"
+               "        i.update(self.b)\ndef mk(b):\n    return K(b)\n", _HANDED % "mk(body)"),
+    "walrus": ("def mk(b):\n    if (f := merger(b)):\n        return f\n", _HANDED % "mk(body)"),
+    "parameter": ("def pick(f):\n    return f\n", _HANDED % "pick(merger(body))"),
+    "cached_in_a_name": ("", "def f(i):\n    i.update(body)\ng = lru_cache(f)\n" + _HANDED % "g"),
+    "filled_by_a_helper": ("def put(d, b):\n    d['f'] = merger(b)\ndef mk(b):\n    d = {}\n    put(d, b)\n"
+                           "    return d\n", _HANDED % "mk(body)['f']"),
+    "global_registry": ("HOOKS = {'f': apply}\ndef mk(b):\n    return HOOKS['f']\n", _HANDED % "mk(body)"),
+}
+
+
+@pytest.mark.parametrize("pre,step", _MADE.values(), ids=_MADE)
+def test_project_code_a_call_hands_back_is_for_review(tmp_path, pre, step):
+    _review(_found(tmp_path, _PLAIN % step, _SINK + pre))
+
+
+_DATA = {
+    "literal": ("def mk():\n    return 'a'\n", "tool.check(item, mk())"),
+    "built_dict": ("def key(u):\n    return {'user_id': u, 'at': str(uuid.uuid4()), 'n': [1, 2]}\n",
+                   "tool.check(item, key(sub))"),
+    "row": ("def load(u):\n    resp = table.get_item(Key={'user_id': u, 'order_id': '1'})\n"
+            "    return resp.get('Item', {})\n", "tool.check(item, load(sub))"),
+    "pair": ("def check(u):\n    if not u:\n        return False, 'no user'\n    return True, None\n",
+             "ok, why = check(sub)\ntool.audit(ok, why, item)"),
+    "schema_of_library": ("ser = tool.Serializer()\ndef dump():\n    return ser.dump({'u': 'x'})\n",
+                          "tool.check(item, dump())"),
+    "appended_data": ("def names():\n    out = []\n    out.append('a'.upper())\n    return out\n",
+                      "tool.check(item, names())"),
+    "bare_object": ("class Tag:\n    pass\ndef tag():\n    t = Tag()\n    t.name = 'x'\n    return t\n",
+                    "tool.check(item, tag())"),
+    "passed_on": ("def fill(d):\n    d['n'] = 1\ndef row():\n    d = {}\n    fill(d)\n    return d\n",
+                  "tool.check(item, row())"),
+    "powertools": ("from aws_lambda_powertools import Logger\nplog = Logger()\ndef who(u):\n"
+                   "    return {'who': u.lower()}\n", "plog.info(item, extra=who(sub))"),
+    "validator": ("from datetime import datetime, timezone\ndef now():\n"
+                  "    return datetime.now(timezone.utc).isoformat()\n", "tool.validate(item, at=now())"),
+}
+
+
+@pytest.mark.parametrize("pre,step", _DATA.values(), ids=_DATA)
+def test_a_call_that_hands_back_only_data_stays_clean(tmp_path, pre, step):
+    assert _found(tmp_path, _PLAIN % step, _SINK + pre) == []
+
+
+_OBJECT = "class Ctx:\n    pass\n"
+_HELD_ON = {
+    "library": "ctx = tool.Context()\nctx.item = item\nctx.body = body\ntool.run(ctx)",
+    "namespace": "ctx = SimpleNamespace()\nctx.item = item\nctx.body = body\ntool.run(ctx)",
+    "own_class": "ctx = Ctx()\nctx.item = item\nctx.body = body\ntool.run(ctx)",
+    "client_first": "ctx = Ctx()\nctx.body = body\nctx.item = item\ntool.run(ctx=ctx)",
+    "constructor": "ctx = tool.Context(body)\nctx.item = item\ntool.run(ctx)",
+    "namespace_built": "tool.run(SimpleNamespace(item=item, body=body))",
+    "setattr": "ctx = Ctx()\nsetattr(ctx, 'item', item)\nsetattr(ctx, 'body', body)\ntool.run(ctx)",
+    "second_name": "ctx = Ctx()\nctx.item = item\nctx.body = body\nother = ctx\ntool.run(other)",
+    "in_a_list": "ctx = Ctx()\nctx.item = item\nctx.body = body\ntool.run_all([ctx])",
+    "one_level_down": "ctx = Ctx()\nctx.data = SimpleNamespace()\nctx.data.item = item\nctx.body = body\ntool.run(ctx)",
+    "a_list_on_it": "ctx = Ctx()\nctx.items = [item]\nctx.body = body\ntool.run(ctx)",
+    "method_call": "ctx = tool.Context()\nctx.item = item\nctx.load(body)\ntool.run(ctx)",
+    "filled_under_a_second_name": "ctx = Ctx()\nother = ctx\nother.body = body\nctx.item = item\ntool.run(ctx)",
+    "client_one_level_down": "ctx = Ctx()\nctx.data = SimpleNamespace()\nctx.data.body = body\nctx.item = item\ntool.run(ctx)",
+    "client_in_a_list_on_it": "ctx = Ctx()\nctx.parts = []\nctx.parts.append(body)\nctx.item = item\ntool.run(ctx)",
+    "handed_to_helper": "ctx = Ctx()\nctx.item = item\nctx.body = body\ngo(ctx)",
+    "filled_by_helper": "ctx = Ctx()\nfill(ctx, item)\nctx.body = body\ntool.run(ctx)",
+    "returned_by_helper": "tool.run(build(item, body))",
+}
+_HELD_HELPERS = (_SINK + _OBJECT + "def go(c):\n    tool.run(c)\ndef fill(c, i):\n    c.item = i\n"
+                 "def build(i, b):\n    c = Ctx()\n    c.item = i\n    c.body = b\n    return c\n")
+
+
+@pytest.mark.parametrize("step", _HELD_ON.values(), ids=_HELD_ON)
+def test_an_object_that_holds_the_dict_and_client_data_is_for_review(tmp_path, step):
+    _review(_found(tmp_path, _PLAIN % step, _HELD_HELPERS))
+
+
+@pytest.mark.parametrize("step", [
+    "ctx = tool.Context()\nctx.item = item\ntool.run(ctx)",
+    "ctx = Ctx()\nctx.item = item\nctx.user = sub\ntool.run(ctx)",
+    "ctx = SimpleNamespace()\nctx.item = item\nlogger.info(body)\ntool.run(ctx)",
+    "ctx = Ctx()\nctx.item = item\nctx.body = body\nlogger.info(ctx.body)",
+    "ctx = Ctx()\nsetattr(ctx, 'item', item)\ntool.run(ctx)",
+    "ctx = Ctx()\nctx.item = item\ngo(ctx)",
+    "tool.run(build(item, sub))"],
+    ids=["library", "own_class", "client_elsewhere", "not_handed_on", "setattr", "helper", "returned"])
+def test_an_object_given_nothing_of_the_clients_stays_clean(tmp_path, step):
+    assert _found(tmp_path, _PLAIN % step, _HELD_HELPERS) == []
