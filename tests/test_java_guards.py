@@ -365,7 +365,9 @@ def test_analysis_time_is_bounded(tmp_path, kind, body):
 
 
 def test_a_return_after_a_conditional_pass_is_not_a_denial(tmp_path):
-    g = guard(tmp_path, "if (a) " + _PASS_ON + " if (a) return; " + _PASS_ON)
+    g = guard(tmp_path / "a", "if (a) " + _PASS_ON + " if (a) return; " + _PASS_ON)
+    assert g.verdict == "unknown", g.reason
+    g = guard(tmp_path / "b", "if (a) " + _PASS_ON + " if (!a) return;")
     assert g.verdict == "unknown", g.reason
 
 

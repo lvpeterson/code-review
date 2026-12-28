@@ -736,6 +736,9 @@ class _Method:
             elif state.half and any(self._is_pass_call(d) for d in _walk([s["then"], s["else"]])
                                     if d.get("k") == "call"):
                 out = {x._replace(escaped=True) for x in out}
+            elif state.half and any(d.get("k") == "return" for d in _walk([s["then"], s["else"]])):
+                # the way past this `if` may be the one that had already passed
+                out = {x if x.passed or x.flagged else x._replace(escaped=True) for x in out}
             return out
         if k in ("block", "sync"):
             if k == "sync":
