@@ -147,6 +147,7 @@ class Index:
         self._supers: dict[int, list[TypeDecl]] = {}
         self._impls: dict[int, list[TypeDecl]] | None = None
         self._encl: tuple[dict, dict] | None = None
+        self._vars: dict[tuple[int, int], dict[str, str | None]] = {}
 
     # -- types ---------------------------------------------------------
 
@@ -356,12 +357,16 @@ class Index:
 
     def _scope_vars(self, t: TypeDecl, m: Method) -> dict[str, str | None]:
         """Locals and params visible in `m`; a lambda also sees its enclosing method's."""
+        cached = self._vars.get((id(t), id(m)))
+        if cached is not None:
+            return cached
         out: dict[str, str | None] = {}
         if m.name.startswith("lambda$"):
             parent = self._enclosing_maps()[0].get((id(t), m.name))
             if parent is not None:
                 out.update(self._scope_vars(t, parent))
         out.update(_own_vars(m))
+        self._vars[(id(t), id(m))] = out
         return out
 
     def _lookup_var(self, name: str, f: FileIR, t: TypeDecl,

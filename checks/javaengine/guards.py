@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import operator
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -217,6 +218,17 @@ class _TooDeep(Exception):
     """The method is too large or too deeply nested to walk."""
 
 
+def _memo(fn):
+    """Cache a fact about the class being walked for the whole analysis."""
+    def wrapper(self, *args):
+        key = (fn.__name__, id(self.t), id(self.owner), id(self.m),
+               *(a if isinstance(a, str) else id(a) for a in args))
+        if key not in self.memo:
+            self.memo[key] = fn(self, *args)
+        return self.memo[key]
+    return wrapper
+
+
 def _capped(fn):
     def wrapper(self, *args):
         self.level += 1
@@ -241,7 +253,7 @@ class _Method:
         self.f, self.t, self.owner, self.m, self.kind = f, t, owner, m, kind
         self.body, self.depth, self.stack = body, depth, stack
         self.anon, self.saw, self.doubt = anon, saw, doubt
-        self.memo = memo                    # helper walks, shared by the whole analysis
+        self.memo = memo                    # helper walks and facts, shared by the whole analysis
         self.consts: dict[int, bool | None] = {}
         self.truths: dict[int, str] = {}
         self.level = self.nesting = 0
@@ -303,12 +315,14 @@ class _Method:
             return frozenset()
         top = {s.get("name") for s in self.body if s.get("k") == "local"}
         outside = self._external()
+        counts = Counter(declared)
         return frozenset(
             n for n in declared
-            if declared.count(n) > 1 or self._field(n) is not None
+            if counts[n] > 1 or self._field(n) is not None
             or self.index._lookup_var(n, self.f, self.t, None)[0] is not None
             or (outside and n not in top))
 
+    @_memo
     def _external(self) -> bool:
         """Whether a name could come from somewhere the repo does not have."""
         if self.f.static_imports:
@@ -325,13 +339,27 @@ class _Method:
 
     def _written(self, name: str, declaring: TypeDecl) -> bool:
         """Whether any method or constructor around the guard assigns the field."""
-        family = [declaring, self.t, self.owner] + self.index.supertypes(self.t)
-        for d in _walk([x.body for c in family for x in c.methods]):
-            if d.get("k") == "assign":
-                target = d.get("target") or {}
-                if name in (target.get("id"), target.get("name")):
-                    return True
-        return False
+        return name in self._writes(declaring)
+
+    def _writes(self, declaring: TypeDecl) -> frozenset:
+        """Every name assigned in the classes around the guard, their nested ones included."""
+        key = ("writes", id(declaring), id(self.t), id(self.owner))
+        if key not in self.memo:
+            family = [declaring, self.t, self.owner] + self.index.supertypes(self.t)
+            todo = [self.index._enclosing(c)[-1] for c in family] + family
+            seen: dict[int, TypeDecl] = {}
+            while todo:
+                c = todo.pop()
+                if id(c) not in seen:
+                    seen[id(c)] = c
+                    todo += c.inner
+            names: set = set()
+            for d in _walk([x.body for c in seen.values() for x in c.methods]):
+                if d.get("k") == "assign":
+                    target = d.get("target") or {}
+                    names.update(filter(None, (target.get("id"), target.get("name"))))
+            self.memo[key] = frozenset(names)
+        return self.memo[key]
 
     def _value_names(self):
         """Every name read by a condition, a returned value or a value kept for later."""
@@ -371,6 +399,7 @@ class _Method:
                 return False
         return False
 
+    @_memo
     def _field(self, name: str):
         for t in [self.t, self.owner]:
             found = self.index._find_field(t, name)
@@ -394,11 +423,15 @@ class _Method:
             return _strip(found[0].type) if found else ""
         return ""
 
+    @_memo
+    def _scope_outside(self, name: str) -> str | None:
+        return self.index._lookup_var(name, self.f, self.t, self.m)[0]
+
     def _scope(self, name: str) -> str | None:
         """"local", "field" or None; a lambda or local class also sees the enclosing scopes."""
         if name in self.locals or name in self.params:
             return "local"
-        return self.index._lookup_var(name, self.f, self.t, self.m)[0]
+        return self._scope_outside(name)
 
     def _auth_like(self, e) -> bool:
         if not isinstance(e, dict):
@@ -480,6 +513,7 @@ class _Method:
 
     # -- what a name can be ------------------------------------------------
 
+    @_memo
     def _external_parent(self, t: TypeDecl) -> bool:
         """Whether `t` inherits from a type the repo does not have and may get names from it."""
         known = {n for names in _KIND_TYPES.values() for n in names}
@@ -499,6 +533,7 @@ class _Method:
             return classes[t.qualified] or (None, None)
         return next(iter(self.index._enclosing(t)[1:]), None), None
 
+    @_memo
     def _declared_field(self, name: str) -> bool:
         """Whether `name` is surely a field the repo declares, seen from the code being walked."""
         t, m, seen = self.owner, self.m, set()
@@ -1414,7 +1449,8 @@ class _Method:
                 elif got == _UNK:
                     unknowns.append(f"{o.reason}; whether that passes is not known")
         # walking a returned value can add entries
-        unknowns += [o.reason for o in self.out if o.kind in ("risk", "unk") and o.reason not in unknowns]
+        known = set(unknowns)
+        unknowns += [o.reason for o in self.out if o.kind in ("risk", "unk") and o.reason not in known]
         if denies:
             return MAY, denies[0]
         if unknowns:

@@ -451,3 +451,27 @@ def test_an_in_repo_interface_with_a_named_implementation_is_decided(tmp_path):
         "Checker": "interface Checker { void run(); }",
         "Noop": "class Noop implements Checker { public void run() { } }"})
     assert g.verdict == "never_denies", g.reason
+
+
+# -- fix round 2: time, and writes from inner classes ----------------------------------------
+
+@pytest.mark.parametrize("head,body,field", [
+    (_I[0], " ".join(f'if (req.getHeader("{i}") != null) return open;' for i in range(1000)) + " return true;",
+     "boolean open;"),
+    (_I[0] + ", LibConstants", " ".join("return u != null;" for _ in range(2000)), ""),
+], ids=["field-returns", "comparisons"])
+def test_many_returns_are_analysed_quickly(tmp_path, head, body, field):
+    write_tree(tmp_path, {"src/main/java/x/G.java": f"package x; {head} {{ {field} {_I[1]} {{ {body} }} }}"})
+    model = fresh_model(tmp_path)
+    start = time.monotonic()
+    [g] = guards.discover(model)
+    assert time.monotonic() - start < 5, g.reason
+
+
+@pytest.mark.parametrize("extra", [
+    "boolean ok; class Opener { void open() { ok = true; } }",
+    "boolean ok; static class Opener { void open(G g) { g.ok = true; } }",
+])
+def test_a_field_written_from_an_inner_class_is_unknown(tmp_path, extra):
+    g = guard(tmp_path, "return ok;", head=_I[0], sig=_I[1], extra=extra)
+    assert g.verdict == "unknown", g.reason
