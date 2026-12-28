@@ -746,6 +746,13 @@ def test_a_request_dependent_value_may_deny(tmp_path, body, extra):
     ("return pick(auth) != null;",
      'String pick(Authentication a) { if (a.isAuthenticated()) return "a"; return "b"; }'),
     ("return auth.get().isAuthenticated();", ""),
+    ("return auth.equals(auth);", ""),
+    ("return Objects.equals(auth, auth);", ""),
+    ("return auth.getName().equals(auth.getName());", ""),
+    ('return auth.getName().startsWith("");', ""),
+    ('return auth.getName().contains("");', ""),
+    ('return Optional.ofNullable(auth.getName()).orElse("a") != null;', ""),
+    ("return auth.getName().length() > -1;", ""),
 ])
 def test_a_value_without_request_evidence_is_unknown(tmp_path, body, extra):
     others = {"Sec": "class Sec extends LibBase { }"} if "Sec." in body else None

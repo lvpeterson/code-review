@@ -250,6 +250,17 @@ def _combine(origins) -> str:
     return _REQUEST if _REQUEST in got else _CONSTANT
 
 
+def _trivial_call(e: dict) -> bool:
+    """A test that ends the same way whatever the value is: `x.equals(x)`, `s.startsWith("")`."""
+    obj, name, args = e.get("obj"), e.get("name"), e.get("args") or []
+    if name == "equals" and _name(obj) == "Objects" and len(args) == 2:
+        return _same(args[0], args[1])
+    if obj is None or len(args) != 1 or name not in _STRING_TESTS:
+        return False
+    a = args[0]
+    return _same(obj, a) or (_lit(a) and (a.get("t") == "null" or a.get("v") == ""))
+
+
 def _same(a, b) -> bool:
     """Whether two expressions are written alike, lines apart."""
     if isinstance(a, dict) and isinstance(b, dict):
@@ -873,11 +884,14 @@ class _Method:
         for a, b, trivial in ((left, right, ("<=", ">")), (right, left, (">=", "<"))):
             if op in ("==", "!=") and _lit(a) and a.get("t") == "null" and (
                     b.get("k") in ("new", "lit") or (b.get("k") == "bin" and b.get("op") == "+")
-                    or (b.get("k") == "call" and b.get("name") in _NEVER_NULL)):
+                    or (b.get("k") == "call" and (b.get("name") in _NEVER_NULL or (
+                        b.get("name") == "orElse"
+                        and not any(_lit(x) and x.get("t") == "null" for x in b.get("args") or []))))):
                 return _OTHER
             # a size is never below zero
-            if _lit(a) and a.get("t") == "int" and a.get("v") == 0 and op in trivial \
-                    and b.get("k") == "call" and b.get("name") in _SIZES:
+            if b.get("k") == "call" and b.get("name") in _SIZES and (
+                    (_lit(a) and a.get("t") == "int" and a.get("v") == 0 and op in trivial)
+                    or (a.get("k") == "unary" and a.get("op") == "-")):
                 return _OTHER
         return got
 
@@ -939,6 +953,8 @@ class _Method:
 
     def _call_origin(self, e: dict, bound: frozenset) -> str:
         obj, name, args = e.get("obj"), e.get("name"), e.get("args") or []
+        if _trivial_call(e):
+            return _OTHER
         targets = self._targets(e)
         if obj is None or obj.get("k") in ("this", "super"):
             if not targets:
