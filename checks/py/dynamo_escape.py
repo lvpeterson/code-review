@@ -25,7 +25,8 @@ _ASKS = frozenset({"append", "insert", "extend", "add", "clear", "remove", "disc
 _TAKES = frozenset({"get", "values", "items", "pop", "popitem", "copy", "setdefault", "__getitem__"})
 # The result holds what the argument holds.
 _REHOLDS = frozenset({"list", "tuple", "sorted", "set", "frozenset", "iter", "enumerate", "reversed", "dict", "zip",
-                      "filter", "copy.copy", "itertools.chain", "itertools.batched", "itertools.zip_longest"})
+                      "filter", "copy.copy", "itertools.chain", "itertools.batched", "itertools.zip_longest",
+                      "dict.fromkeys"})
 _PAIRS = frozenset({"enumerate", "zip", "items", "zip_longest"})  # iterating gives the holder of the element
 _ANSWERS = frozenset({"len", "str", "repr", "print", "isinstance", "bool", "type", "any", "all", "json.dumps",
                       "json.dump", "copy.deepcopy"})  # gives out nothing that is held
@@ -575,10 +576,8 @@ class Writes:
         if self._boto(func):
             return []
         name = self._called(frame, func)
-        if name == "next":
-            return self._at(frame, call, until, seen, False, max(depth - 2, 0), made)
         if name in _REHOLDS:
-            more = 1 if name in ("enumerate", "zip", "itertools.zip_longest") else 0
+            more = 1 if name in ("enumerate", "zip", "itertools.zip_longest", "dict.fromkeys") else 0
             parent = self.shape_of(frame.fn.node).parent
             if more and isinstance(parent.get(id(call)), (ast.For, ast.AsyncFor, ast.comprehension)):
                 more = 0  # `_looped` reads pairs
@@ -586,10 +585,20 @@ class Writes:
         if not self._kids(frame, call):
             if name in _ANSWERS or isinstance(func, ast.Attribute) and func.attr in dynamo_keys._LOGS:
                 return []
-            if isinstance(func, ast.Attribute) and func.attr in _ADDS and isinstance(func.value, ast.Name):
-                held = depth if func.attr == "extend" else depth + 1
-                return self._name(frame, func.value.id, until, seen, False, depth=held, made=made)
+            if isinstance(func, ast.Attribute) and func.attr in _ADDS:
+                return self._put_into(frame, func.value, until, seen, depth - (func.attr == "extend"), made)
         return self._handed(frame, call, n, keyword, until, seen, depth)
+
+    def _put_into(self, frame, receiver, until, seen: set, depth: int, made=None) -> list:
+        """A value `depth` containers around the dict is appended to `receiver`."""
+        depth += 1
+        while isinstance(receiver, ast.Subscript):
+            receiver, depth = receiver.value, depth + 1
+        if isinstance(receiver, ast.Name):
+            return self._name(frame, receiver.id, until, seen, False, depth=depth, made=made)
+        if isinstance(receiver, ast.Attribute):
+            return self._attribute(frame, receiver.attr, None, seen, depth) + [UNREAD] * self.unfound_code()
+        return [UNREAD]
 
     def _boto(self, func) -> bool:
         return isinstance(func, ast.Attribute) and func.attr in BOTO_CALLS
@@ -637,13 +646,15 @@ class Writes:
                 return []
             if not depth and self._called(frame, func) == "dict.update" and call.args and call.args[0] is n:
                 return self._entries(frame, call.args[1:], call.keywords, until, seen)
-            if not depth and isinstance(func, ast.Attribute) and func.attr in _ADDS \
-                    and isinstance(func.value, ast.Name):
-                return self._name(frame, func.value.id, until, seen, False, depth=1)
+            if self._called(frame, func) == "dict.fromkeys":  # the value under every key
+                return self._at(frame, call, until, seen, False, depth + 1)
+            if not depth and isinstance(func, ast.Attribute) and func.attr in _ADDS:
+                return self._put_into(frame, func.value, until, seen, 0)
             if self._project_code(frame, call) or self.carries(frame, call, n):
                 return [UNREAD]
-            # A library given only this adds nothing. Its result may be the same dict.
-            return self._at(frame, call, until, seen, False, depth)
+            # A library given only this adds nothing. Its result may be the same, or an element.
+            return self._at(frame, call, until, seen, False, depth) \
+                + (self._at(frame, call, until, seen, False, depth - 1) if depth else [])
         out: list = []
         for child in kids:
             args = child.fn.node.args
@@ -663,9 +674,13 @@ class Writes:
             out += [w._replace(hidden=True)
                     for w in self._name(child, name, None, seen, False, callers=False, depth=depth)]
             shape = self.shape_of(child.fn.node)
-            if any(isinstance(r, ast.Return) and r.value is not None and shape.own(r)
-                   and self._is(r.value, name) for r in ast.walk(child.fn.node)):
-                out += self._at(frame, call, until, seen, False, depth)  # the result is the same
+            levels: dict = {}  # how many containers around it the helper hands back
+            for r in ast.walk(child.fn.node):
+                if isinstance(r, (ast.Return, ast.Yield, ast.YieldFrom)) and r.value is not None and shape.own(r):
+                    for level in self._levels(r.value, name, depth):
+                        levels[level + isinstance(r, ast.Yield)] = None
+            for level in levels:
+                out += self._at(frame, call, until, seen, False, level)
         return out
 
     def _project_code(self, frame, call: ast.Call) -> bool:
@@ -684,18 +699,29 @@ class Writes:
             return f"{symbol.qualname}.__init__" in self.project.symbols(symbol.module)
         return symbol is not None and symbol.kind in ("function", "method")
 
-    def _is(self, node, name: str) -> bool:
-        """The value `node` is, or holds, the dict `name` itself."""
+    def _levels(self, node, name: str, depth: int) -> list:
+        """How many containers around the dict the value `node` is, when it is `name`, or an element
+        or a holder of it; `name` itself is `depth` containers around."""
         if isinstance(node, ast.Name):
-            return node.id == name
-        if isinstance(node, (ast.Tuple, ast.List)):
-            return any(self._is(e, name) for e in node.elts)
+            return [depth] if node.id == name else []
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            return [x + (not isinstance(e, ast.Starred)) for e in node.elts
+                    for x in self._levels(e.value if isinstance(e, ast.Starred) else e, name, depth)]
+        if isinstance(node, ast.Dict):
+            return [x + (k is not None) for k, v in zip(node.keys, node.values)
+                    for x in self._levels(v, name, depth)]
         if isinstance(node, ast.IfExp):
-            return self._is(node.body, name) or self._is(node.orelse, name)
+            return self._levels(node.body, name, depth) + self._levels(node.orelse, name, depth)
         if isinstance(node, ast.BoolOp):
-            return any(self._is(v, name) for v in node.values)
-        return False
-
+            return [x for v in node.values for x in self._levels(v, name, depth)]
+        taken = None
+        if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice):
+            taken = node.value
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _TAKES:
+            taken = node.func.value
+        if taken is None:
+            return []
+        return [x - 1 for x in self._levels(taken, name, depth) if x > 0]
 
 def _tail(func) -> str:
     return func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")

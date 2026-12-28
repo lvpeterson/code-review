@@ -982,3 +982,31 @@ def test_a_dict_handed_out_by_a_callable_or_a_result_is_reported(tmp_path, step)
                          ids=["result_method", "context_read"])
 def test_a_library_result_that_is_only_read_stays_clean(tmp_path, step):
     assert _found(tmp_path, "key = {'user_id': sub}\n" + step + "\ntable.delete_item(Key=key)", _CTX) == []
+
+
+# -- fix round: other ways out of a container ----------------------------------------------------
+
+_WAYS = {
+    "helper_returns_element": "first([order]).update(body)",
+    "helper_returns_holder": "keep(order)[0].update(body)",
+    "class_attribute_list": "Held.put(order)\nfor r in Held.rows:\n    r.update(body)",
+    "fromkeys": "m = dict.fromkeys(['a'], order)\nm['a'].update(body)",
+    "max": "max([order], key=str).update(body)",
+    "deque": "q = deque([order])\nq.popleft().update(body)",
+    "while_pop": "q = [order]\nwhile q:\n    x = q.pop()\n    x.update(body)",
+    "lambda_map": "list(map(lambda r: r.update(body), [order]))",
+}
+_WAY_HELPERS = ("from collections import deque\ndef first(rows):\n    return rows[0]\ndef keep(d):\n    return [d]\n"
+                "class Held:\n    rows = []\n    @staticmethod\n    def put(d):\n        Held.rows.append(d)\n")
+
+
+@pytest.mark.parametrize("step", _WAYS.values(), ids=_WAYS)
+def test_another_way_out_of_a_container_is_followed(tmp_path, step):
+    _review(_found(tmp_path, _ROWS + step + "\ntable.put_item(Item=order)", _WAY_HELPERS, _SCHEMA))
+
+
+@pytest.mark.parametrize("step", ["first([order])", "logger.info(keep(order)[0]['title'])",
+                                  "Held.put(order)\nfor r in Held.rows:\n    logger.info(r['title'])"],
+                         ids=["element", "holder", "class_attribute"])
+def test_a_helper_that_only_hands_the_dict_back_stays_clean(tmp_path, step):
+    assert _found(tmp_path, _ROWS + step + "\ntable.put_item(Item=order)", _WAY_HELPERS, _SCHEMA) == []
