@@ -218,8 +218,22 @@ export function createSession(ts, request) {
     return r;
   }
 
+  const implementations = new Map(); // statement list -> {name: function declaration with a body}
+  function implementationOf(d) {
+    const list = d.parent && d.parent.statements;
+    if (!list) return null;
+    if (!implementations.has(list)) {
+      const found = new Map();
+      for (const x of list) if (ts.isFunctionDeclaration(x) && x.body) found.set(x.name ? x.name.text : "", x);
+      implementations.set(list, found);
+    }
+    return implementations.get(list).get(d.name ? d.name.text : "") || null;
+  }
+
   /** "<rel>#<name>@<line>" for a declaration node, null outside the request files. */
   function declSym(d) {
+    // an overload signature stands for the implementation: that is the function that runs
+    if (ts.isFunctionDeclaration(d) && !d.body) d = implementationOf(d) || d;
     const sf = d.getSourceFile();
     const rel = relOfFile(sf.fileName);
     if (!rel) return null;

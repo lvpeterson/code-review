@@ -607,7 +607,11 @@ export function lowerFile(ts, S, entry, rel) {
     } else if (ts.isImportEqualsDeclaration(n) && isExported(n) && !n.isTypeOnly) {
       addExport(n.name.text, null, n, null, n.name.text); // `export import a = ..`: named here, never followed
     } else if ((ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n) || ts.isEnumDeclaration(n)) && isExported(n)) {
-      addExport(isDefault(n) ? "default" : n.name ? n.name.text : "default", n.name ? S.declSym(n) : null, n, anonValue(n));
+      const exported = isDefault(n) ? "default" : n.name ? n.name.text : "default";
+      // an overload signature is not a definition of its own when the implementation is here
+      if (ts.isFunctionDeclaration(n) && !n.body && sf.statements.some((x) => ts.isFunctionDeclaration(x) && x.body &&
+        (x.name ? x.name.text : "") === (n.name ? n.name.text : ""))) continue;
+      addExport(exported, n.name ? S.declSym(n) : null, n, anonValue(n));
     } else if (ts.isExpressionStatement(n) && ts.isBinaryExpression(n.expression) && n.expression.operatorToken.kind === K.EqualsToken) {
       const name = cjsTarget(n.expression.left);
       if (name === null) continue;

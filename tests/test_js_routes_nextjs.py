@@ -523,3 +523,332 @@ def test_page_extensions_the_scan_does_not_read_are_noted(tmp_path, js_mode):
     _, _, model = _run(tmp_path, {**NEXT, "next.config.js": "module.exports = { pageExtensions: ['tsx', 'mdx'] };\n",
                                   "app/a/page.tsx": PAGE})
     assert "next.config.js:1" in _notes(model, ".mdx")[0]
+
+
+# -- methods of a Pages API handler -----------------------------------------------------
+
+def _pages_handler(body, head=""):
+    return head + "export default async function handler(req, res) {\n" + body + "\n}\n"
+
+
+def _methods_of(tmp_path, sources):
+    files = {f"pages/api/{name}.js": text for name, text in sources.items()}
+    return {r.path[5:]: ",".join(r.methods) for r in _routes(tmp_path, files)}
+
+
+def test_plain_method_branches_stay_narrow(tmp_path, js_mode):
+    got = _methods_of(tmp_path, {
+        "a": _pages_handler("  if (req.method === 'GET') { res.json(await read()); }\n"
+                            "  else if (req.method === 'POST') { await write(req.body); res.end(); }\n"
+                            "  else { res.setHeader('Allow', ['GET', 'POST']); res.status(405).end(); }"),
+        "b": _pages_handler("  const { id } = req.query;\n  switch (req.method) {\n"
+                            "    case 'GET': return res.json(await read(id));\n"
+                            "    case 'POST':\n      await write(id);\n      break;\n"
+                            "    default:\n      return res.status(405).end(`no ${req.method}`);\n  }"),
+        "c": _pages_handler("  if (req.method === 'GET' || req.method === 'POST') { return run(req); }\n"
+                            "  res.status(405).end();"),
+        "d": _pages_handler("  if (req.method == 'GET') {\n    return res.json(await read());\n  }\n"
+                            "  return res.status(405).json({ error: 'Method not allowed' });"),
+        "e": _pages_handler("  switch (req.method) {\n    case 'GET': res.json(await read()); break;\n"
+                            "    case 'POST': await write(); res.end(); break;\n  }"),
+    })
+    assert got == {name: "GET,POST" if name != "d" else "GET" for name in "abcde"}
+
+
+def test_work_outside_the_method_branches_keeps_every_method(tmp_path, js_mode):
+    every, with_head, with_options = ",".join(ALL), ",".join(ALL + ["HEAD"]), ",".join(ALL + ["OPTIONS"])
+    got = _methods_of(tmp_path, {
+        "options": _pages_handler("  if (req.method === 'OPTIONS') return res.status(200).end();\n"
+                                  "  await db.remove(req.body);\n  res.end();"),
+        "head": _pages_handler("  if (req.method === 'HEAD') return res.end();\n  await db.remove(req.body);"),
+        "get": _pages_handler("  if (req.method === 'GET') return res.json(1);\n  await db.remove(req.body.id);"),
+        "else": _pages_handler("  if (req.method === 'GET') { res.end(); } else { await db.remove(); res.end(); }"),
+        "default": _pages_handler("  switch (req.method) {\n    case 'GET': return res.end();\n"
+                                  "    default: await db.remove(); res.end();\n  }"),
+        "falls": _pages_handler("  switch (req.method) {\n    default:\n    case 'GET': res.json(await read());\n  }"),
+        "ternary": _pages_handler("  const x = req.method === 'GET' ? await read() : await write(req.body);\n"
+                                  "  res.json(x);"),
+        "and": _pages_handler("  if (req.method === 'GET' && req.query.x) return res.end();\n"
+                              "  res.status(405).end();"),
+        "run": _pages_handler("  if (req.method === 'GET') return res.end();\n  return run(req, res);"),
+        "argument": _pages_handler("  if (req.method === 'GET') return res.end();\n  res.json(await db.all());"),
+        "declared": _pages_handler("  const done = await db.remove(req.body);\n"
+                                   "  if (req.method === 'GET') return res.json(done);"),
+        "finish": _pages_handler("  res.on('finish', () => db.log(req.body));\n"
+                                 "  if (req.method === 'GET') return res.end();"),
+        "revalidate": _pages_handler("  res.revalidate('/a');\n  if (req.method === 'GET') return res.end();"),
+        "callback": _pages_handler("  res.end(() => db.remove(req.body));\n"
+                                   "  if (req.method === 'GET') return;"),
+        "unlisted": _pages_handler("  if (req.method === 'PROPFIND') { await db.all(); }\n"
+                                   "  else if (req.method === 'GET') { res.end(); }"),
+        "assigned": _pages_handler("  cache.body = req.body;\n  if (req.method === 'GET') return res.end();"),
+        "tried": _pages_handler("  try {\n    if (req.method === 'GET') return res.end();\n  } finally {\n"
+                                "    await db.remove();\n  }"),
+        "test": _pages_handler("  if (await check(req)) return res.end();\n"
+                               "  if (req.method === 'GET') return res.end();"),
+        "default_param": "export default function handler(req, res, x = db.remove()) {\n"
+                         "  if (req.method === 'GET') return res.end();\n}\n",
+        "pattern": "export default function handler({ method, body }, res) {\n"
+                   "  if (method === 'OPTIONS') return res.end();\n  db.remove(body);\n}\n",
+        "wrapped": "import cors from 'x';\nasync function handler(req, res) {\n"
+                   "  if (req.method === 'GET') return res.end();\n}\nexport default cors(handler);\n",
+    })
+    assert got == {name: {"head": with_head, "options": with_options, "pattern": with_options}.get(name, every)
+                   for name in got}
+    assert len(got) == 21
+
+
+# -- pages/api.ts ------------------------------------------------------------------------
+
+def test_api_file_at_the_pages_root_is_an_api_route(tmp_path, js_mode):
+    for i, name in enumerate(["pages/api.ts", "src/pages/api.tsx"]):
+        routes = _routes(tmp_path / str(i), {**NEXT, name: API})
+        assert [(r.path, r.meta["kind"], r.methods) for r in routes] == [("/api", "pages_api", ALL)], name
+    routes = _routes(tmp_path / "outside", {"package.json": '{"name": "a"}',
+                                            "web/package.json": NEXT["package.json"], "other/pages/api.ts": API})
+    assert [(r.path, r.meta["kind"], r.meta["app_root_unverified"]) for r in routes] == [("/api", "pages_api", True)]
+
+
+# -- a config that is changed after it is written -----------------------------------------
+
+def test_config_changed_by_a_call_is_not_literal(tmp_path, js_mode):
+    for i, text in enumerate([
+        "const c = {};\nconst d = patch(c);\nmodule.exports = c;\n",
+        "const c = {};\nc.set('basePath', '/b');\nmodule.exports = c;\n",
+        "const c = { basePath: '/a' };\ntweak(c.basePath);\nmodule.exports = c;\n",
+        "const c = {};\nconst d = patch({ config: c });\nmodule.exports = c;\n",
+        "module.exports = {};\npatch(module.exports);\n",
+    ]):
+        routes = _routes(tmp_path / str(i), {"next.config.js": text, "app/a/route.ts": GET})
+        assert [r.meta.get("prefix_unverified") for r in routes] == [True], text
+
+
+def test_page_extensions_changed_by_a_call_are_not_literal(tmp_path, js_mode):
+    for i, text in enumerate([
+        "const c = { pageExtensions: ['ts'] };\nc.pageExtensions.push('dev.ts');\nmodule.exports = c;\n",
+        "const c = { pageExtensions: ['ts'] };\nconst n = c.pageExtensions.push('dev.ts');\nmodule.exports = c;\n",
+        "const c = { pageExtensions: ['ts'] };\nadd(c.pageExtensions);\nmodule.exports = c;\n",
+        "const c = { pageExtensions: ['ts'] };\nconst { pageExtensions } = c;\npageExtensions.push('dev.ts');\n"
+        "module.exports = c;\n",
+        "const c = { pageExtensions: ['ts'] };\nconst exts = c.pageExtensions;\nexts.push('dev.ts');\n"
+        "module.exports = c;\n",
+        "const exts = ['ts'];\nexts.push('dev.ts');\nmodule.exports = { pageExtensions: exts };\n",
+    ]):
+        routes, _, model = _run(tmp_path / str(i), {"next.config.js": text, "app/a/route.ts": GET,
+                                                    "app/b/route.dev.ts": GET})
+        assert {r.path: r.meta.get("app_root_unverified") for r in routes}.get("/b") is True, text
+        assert _notes(model, "pageExtensions"), text
+        assert not any("prefix_unverified" in r.meta for r in routes), text
+
+
+def test_rewrites_changed_by_a_call_are_noted(tmp_path, js_mode):
+    text = "const c = { rewrites: () => [] };\nadd(c.rewrites);\nmodule.exports = c;\n"
+    _, _, model = _run(tmp_path, {"next.config.js": text, "app/a/route.ts": GET})
+    assert len(_notes(model, "rewrites")) == 1
+
+
+def test_config_handed_to_its_wrapper_stays_literal(tmp_path, js_mode):
+    for i, text in enumerate([
+        "const c = { basePath: '/docs' };\nconst d = withA(c);\nmodule.exports = d;\n",
+        "const c = { basePath: '/docs' };\nmodule.exports = withA(withB(c, { x: 1 }), { y: 2 });\n",
+        "require('dotenv').config();\nconst c = { basePath: '/docs' };\nconsole.log('built');\nmodule.exports = c;\n",
+    ]):
+        routes, _, model = _run(tmp_path / str(i), {"next.config.js": text, "app/a/route.ts": GET})
+        assert [(r.path, "prefix_unverified" in r.meta) for r in routes] == [("/docs/a", False)], text
+        assert not _notes(model, "pageExtensions") and not _notes(model, "rewrites"), text
+
+
+def test_object_assign_on_another_object_leaves_the_config_literal(tmp_path, js_mode):
+    text = "const env = load();\nObject.assign(env, { a: 1 });\nmodule.exports = { basePath: '/docs' };\n"
+    routes = _routes(tmp_path, {"next.config.js": text, "app/a/route.ts": GET})
+    assert [(r.path, "prefix_unverified" in r.meta) for r in routes] == [("/docs/a", False)]
+
+
+# -- pages with exports that cannot be listed -----------------------------------------------
+
+def test_page_with_an_unreadable_export_is_not_static(tmp_path, js_mode):
+    for i, name in enumerate(["pages/a.tsx", "app/a/page.tsx"]):
+        for j, head in enumerate(["export * from 'pkg';\n", "'use client';\nexport * from 'pkg';\n"]):
+            routes, _, model = _run(tmp_path / f"{i}{j}", {name: head + PAGE})
+            assert [r.meta.get("static_page") for r in routes] == [None], (name, head)
+            assert _notes(model, "page files with exports")[0].endswith(f"{name}:{j + 1})")
+
+
+# -- overloads ------------------------------------------------------------------------------
+
+def test_overload_declarations_are_not_the_handler(tmp_path, js_mode):
+    routes = _by_path(_routes(tmp_path, {
+        "app/a/route.ts": "export function GET(a: string): Response;\n"
+                          "export function GET(a: any) { return Response.json({}); }\n",
+        "app/b/route.ts": "import { h } from '../../lib/h';\nexport const GET = h;\n",
+        "lib/h.ts": "export function h(a: string): Response;\nexport function h(a: number): Response;\n"
+                    "export function h(a: any) { return Response.json({}); }\n",
+        "pages/api/c.ts": "export default function handler(req: A, res: B): void;\n"
+                          "export default function handler(req: any, res: any) {\n"
+                          "  if (req.method === 'PUT') res.end();\n}\n",
+        "actions.ts": "'use server';\nexport async function save(a: string): Promise<void>;\n"
+                      "export async function save(a: any) {}\n",
+    }))
+    assert not any("handler_unresolved" in r.meta for r in routes.values())
+    assert {p: r.source_start_line for p, r in routes.items()} == \
+        {"/a": 2, "/b": 3, "/api/c": 2, "/@action/save": 3}
+    assert routes["/api/c"].methods == ["PUT"]
+
+
+# -- slots and unread action files ------------------------------------------------------------
+
+def test_slot_default_that_makes_calls_is_noted(tmp_path, js_mode):
+    data = "export default async function D() {\n  const d = await db.all();\n  return <p/>;\n}\n"
+    routes, _, model = _run(tmp_path, {
+        "app/x/page.tsx": PAGE, "app/x/@s/default.tsx": data, "app/x/@t/y/default.tsx": data,
+        "app/x/@u/default.tsx": PAGE, "app/z/default.tsx": data, "app/_p/@s/default.tsx": data,
+    })
+    assert [r.path for r in routes] == ["/x"]
+    notes = _notes(model, "parallel route")
+    assert len(notes) == 1 and notes[0].startswith("2 ") and "app/x/@s/default.tsx:1" in notes[0]
+
+
+def test_unread_use_server_file_is_noted(tmp_path, js_mode):
+    _, _, model = _run(tmp_path, {
+        **NEXT,
+        "lib/build/a.ts": "// generated\n'use server';\nexport async function f() {}\n",
+        "app/out/actions.ts": "\"use server\"\nexport async function g() {}\n",
+        "lib/build/plain.ts": "export const x = 'use server';\n",
+    })
+    notes = _notes(model, "'use server' files that were not read")
+    assert len(notes) == 1 and notes[0].startswith("2 ") and "app/out/actions.ts:1" in notes[0]
+
+
+# -- names ------------------------------------------------------------------------------------
+
+def test_computed_method_name_is_dynamic(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "a.ts": "export const o = {\n  async ['f' + x](a) {\n    'use server';\n  },\n};\n",
+        "b.ts": "export class A {\n  static async ['g'](a) {\n    'use server';\n  }\n}\n",
+    })
+    assert [r.path for r in routes] == ["/@action/<dynamic>"] * 2
+    assert [r.handler_name for r in routes] == ["<dynamic>"] * 2
+
+
+# -- speed --------------------------------------------------------------------------------------
+
+class _Counted(list):
+    """A list that adds up how many items were asked of it."""
+
+    def __init__(self, items, seen):
+        super().__init__(items)
+        self.seen = seen
+
+    def __iter__(self):
+        self.seen[0] += len(self)
+        return super().__iter__()
+
+
+def _action_items(tmp_path, n, kind):
+    body = {
+        "declared": lambda i: f"export async function f{i}(x) {{ await db.x(x); }}\n",
+        "listed": lambda i: f"async function f{i}(x) {{}}\nexport {{ f{i} }};\n",
+        "commonjs": lambda i: f"exports.f{i} = async function (x) {{}};\n",
+        "from": lambda i: f"export {{ f{i} }} from './impl';\n",
+        "star": lambda i: "export * from './impl';\n" if not i else "",
+    }[kind]
+    files = {"a.js": "'use server';\n" + "".join(body(i) for i in range(n))}
+    if kind in ("from", "star"):
+        files["impl.js"] = "".join(f"export async function f{i}(x) {{}}\n" for i in range(n))
+    project.reset_cache()
+    tmp_path.mkdir()
+    for rel, text in files.items():
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    model = project.get_model(tmp_path)
+    seen = [0]
+    for f in model.ir.values():
+        f.imports, f.exports = _Counted(f.imports, seen), _Counted(f.exports, seen)
+        f.functions = _Counted(f.functions, seen)
+        top = f.function(f.top)
+        top.body = _Counted(top.body, seen)
+    routes, _ = discover(model)
+    assert len(routes) == n
+    return seen[0]
+
+
+def test_server_action_discovery_is_linear_in_the_exports(tmp_path, js_mode):
+    for kind in ("declared", "listed", "commonjs", "from", "star"):
+        small = _action_items(tmp_path / (kind + "1"), 40, kind)
+        large = _action_items(tmp_path / (kind + "2"), 160, kind)
+        assert large <= 6 * small, (kind, small, large)
+
+
+# -- further conditions -----------------------------------------------------------------------
+
+def test_initial_props_of_a_re_exported_page(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "pages/a.tsx": "export { default } from '../lib/P';\n",
+        "lib/P.tsx": "function P() { return <b/>; }\nP.getInitialProps = async () => db.all();\nexport default P;\n",
+    })
+    assert [r.meta.get("static_page") for r in routes] == [None]
+
+
+def test_viewport_that_does_work_is_not_static(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "app/page.tsx": "export async function generateViewport() { await db.user.deleteMany(); return {}; }\n" + PAGE})
+    assert [r.meta.get("static_page") for r in routes] == [None]
+
+
+def test_rewrite_destination_with_parameters(tmp_path, js_mode):
+    for i, (destination, flagged) in enumerate([
+        ("/api/:x", {"/api/a", "/api/:id"}), ("/api/a", {"/api/a", "/api/:id"}), ("/b/a", set()),
+    ]):
+        text = f"module.exports = {{ rewrites() {{ return [{{ source: '/s', destination: '{destination}' }}]; }} }};\n"
+        routes = _routes(tmp_path / str(i), {"next.config.js": text, "app/api/a/route.ts": GET,
+                                             "app/api/[id]/route.ts": GET})
+        assert {r.path for r in routes if "prefix_unverified" in r.meta} == flagged, destination
+
+
+def test_base_path_that_is_off_is_not_flagged(tmp_path, js_mode):
+    for i, value in enumerate(["false", "null", "undefined"]):
+        routes = _routes(tmp_path / str(i), {"next.config.js": f"module.exports = {{ basePath: {value} }};\n",
+                                             "app/a/route.ts": GET})
+        assert [(r.path, "prefix_unverified" in r.meta) for r in routes] == [("/a", False)], value
+
+
+def test_export_that_is_open_to_change_is_unresolved(tmp_path, js_mode):
+    routes = _routes(tmp_path, {"app/a/route.js": "exports.GET = async () => 1;\npatch(exports);\n"})
+    assert [r.meta.get("handler_unresolved") for r in routes] == [True]
+
+
+def test_escaped_or_late_directive_is_not_one(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "a.ts": "'use\\x20server';\nexport async function f() {}\n",
+        "b.ts": "import x from 'x';\n'use server';\nexport async function f() {}\n",
+    })
+    assert routes == []
+
+
+def test_exported_action_with_its_own_directive_is_listed_once(tmp_path, js_mode):
+    routes = _routes(tmp_path, {"a.ts": "'use server';\nexport async function f() {\n  'use server';\n}\n"})
+    assert [r.path for r in routes] == ["/@action/f"]
+
+
+def test_named_function_in_a_jsx_attribute_is_inline(tmp_path, js_mode):
+    routes = _routes(tmp_path, {"app/x/page.tsx":
+                                "export default function P() {\n"
+                                "  return <form action={async function save() {\n    'use server';\n  }}></form>;\n}\n"})
+    assert sorted(r.path for r in routes) == ["/@action/inline-L2", "/x"]
+
+
+def test_method_compared_in_an_inner_function_is_listed(tmp_path, js_mode):
+    got = _methods_of(tmp_path, {"a": _pages_handler(
+        "  const preflight = () => req.method === 'OPTIONS';\n  if (preflight()) return res.end();\n"
+        "  await db.remove(req.body);")})
+    assert got == {"a": ",".join(ALL + ["OPTIONS"])}
+
+
+def test_file_nested_too_deeply_is_noted(tmp_path, js_mode):
+    _, _, model = _run(tmp_path, {**NEXT, "lib/a.js": "const x = " + "[" * 3000 + "]" * 3000 + ";\n"})
+    assert "lib/a.js:1" in _notes(model, "server actions in them")[0]
+
+
+def test_config_in_a_test_directory_makes_no_app(tmp_path, js_mode):
+    _, context, _ = _run(tmp_path, {**NEXT, "__tests__/next.config.js": "module.exports = {};\n",
+                                    "build/next.config.js": "module.exports = {};\n", "app/a/route.ts": GET})
+    assert context.roots == [""]

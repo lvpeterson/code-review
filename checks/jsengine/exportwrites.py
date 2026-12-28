@@ -258,6 +258,15 @@ def _written_in_namespace(model, rel: str, ns: str, name: str) -> bool:
     return False
 
 
+def _esm_default(model, rel: str) -> bool:
+    """An `export default` and no use of the exports object; asked once per file, not once per name."""
+    cache = model.cache.setdefault("jsexp_esm_default", {})
+    if rel not in cache:
+        cache[rel] = next(_export_refs(model, rel), None) is None \
+            and any(x.name == "default" for x in model.ir[rel].exports)
+    return cache[rel]
+
+
 def _rewritten_here(model, rel: str, name: str) -> bool:
     whole, names, every = _own_writes(model, rel)
     if every or whole > 1 or names.get(name, 0) > 1:
@@ -267,8 +276,7 @@ def _rewritten_here(model, rel: str, name: str) -> bool:
     if whole and names.get(name):
         return True
     # beside an `export default`, a default import is that value and not the module object
-    esm = next(_export_refs(model, rel), None) is None and any(x.name == "default" for x in model.ir[rel].exports)
-    module_objects = ("*",) if esm else ("default", "*")
+    module_objects = ("*",) if _esm_default(model, rel) else ("default", "*")
     for irel, imp in objuse.importers(model, rel):
         if irel not in model.ir:
             continue

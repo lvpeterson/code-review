@@ -7,6 +7,7 @@ This lists routes only: it says nothing about authentication.
 """
 from __future__ import annotations
 
+import os
 import posixpath
 import re
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ from checks.jsengine.handlers import Handler, resolve_handler
 from checks.jsengine.ir import FunctionIR
 from checks.jsengine.options import walk_parents
 from checks.jsengine.project import EXCLUDED_DIRS, SOURCE_EXTS
+from core.fsutil import is_link
 from core.models import Route
 from core.paths import join_path_segments
 
@@ -35,6 +37,14 @@ _CATCH_ALL = re.compile(r"^\[\[\.\.\.([^\]]+)\]\]$|^\[\.\.\.([^\]]+)\]$")
 _DYNAMIC = re.compile(r"^\[([^\]]+)\]$")
 _DIRECTIVE_LINE = re.compile(r"""(?:^|\{)\s*(['"])use server\1\s*(?:;|\}|//|/\*|$)""")
 _MAX_DEPTH = 10
+# what may stand before a file's `'use server'`: space, comments, a shebang and other directives
+_HEAD_DIRECTIVE = re.compile(
+    r"""\A\ufeff?(?:\s|//[^\n]*(?![^\n])|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|\#![^\n]*(?![^\n])"""
+    r"""|(['"])use (?:strict|client)\1|;)*(['"])use server\2""")
+_HEAD_BYTES = 65536
+# the `res` methods that only write the response
+_WRITERS = {"status", "send", "json", "end", "write", "writeHead", "setHeader", "getHeader", "removeHeader",
+            "appendHeader", "redirect"}
 
 # (note key) -> text after the count; one note per key and scan
 _NOTES = {
@@ -45,6 +55,10 @@ _NOTES = {
               "unreadable), so their routes are not listed",
     "deep": "files in a Next.js app are nested too deeply to read in full; server actions in them may not be listed",
     "directive": "places with a 'use server' line gave no server action",
+    "unread_actions": "'use server' files that were not read (generated-folder name, minified, too large or "
+                      "unreadable), so their server actions are not listed",
+    "page_exports": "page files with exports that could not all be read, so they are not marked static",
+    "slot": "parallel route default files make calls that are not listed (a slot has no path of its own)",
     "outside": "files that look like pages lie outside every Next.js app and are not listed",
     "metadata": "Next.js metadata files (sitemap, robots, icons) are served but not listed",
     "not_source": "Next.js apps name files in pageExtensions that the scan does not read (such as .mdx); "
@@ -113,20 +127,55 @@ def _stem(name: str, extensions) -> str | None:
     return None
 
 
-def _names(model, rel: str) -> set[str]:
-    """The export names of `rel`, with those of CommonJS writes below the top level (`if (x) exports.GET = ..`)."""
-    out = export_names(model, rel)
-    for fn in model.ir[rel].functions:
+@dataclass
+class _Exports:
+    """The exports of one file by name, read once: a file of server actions has many."""
+    names: set         # with CommonJS writes below the top level (`if (x) exports.GET = ..`)
+    forwards: dict     # name -> [(Import, imported)] of `export .. from`
+    stars: list        # the `export * from` Imports
+    records: dict      # name -> [Export]
+    cjs: dict          # name -> [(value, function, line)] of `module.exports` / `exports` writes
+    statements: dict   # line -> the statements of the module body that are a bare name
+
+
+def _exports_of(model, rel: str) -> _Exports:
+    cache = model.cache.setdefault("jsnext_exports", {})
+    if rel in cache:
+        return cache[rel]
+    f = model.ir[rel]
+    out = cache[rel] = _Exports(set(export_names(model, rel)), {}, [], {}, {}, {})
+    for imp in f.imports:
+        for n in imp.names:
+            if n.get("local") is None:
+                if n.get("exported") == "*":
+                    out.stars.append(imp)
+                out.forwards.setdefault(n.get("exported"), []).append((imp, n.get("imported")))
+    for ex in f.exports:
+        out.records.setdefault(ex.name, []).append(ex)
+    for fn in f.functions:
         for n in nodes(fn.body):
             if n.get("k") not in ("assign", "assignx"):
                 continue
             base, props = chain(n.get("target"))
+            value, line = n.get("value") or {}, n.get("line", 1)
             if is_name(base, "module") and props[:1] == ("exports",):
                 props = props[1:]
             elif not is_name(base, "exports"):
                 continue
             if len(props) == 1 and props[0]:
-                out.add(props[0])
+                out.names.add(props[0])
+                out.cjs.setdefault(props[0], []).append((value, fn, line))
+            elif props == ():
+                out.cjs.setdefault("default", []).append((value, fn, line))
+                if value.get("k") == "obj":
+                    for pr in value.get("props") or []:
+                        if not pr.get("spread") and pr.get("key") != "default":
+                            out.cjs.setdefault(pr.get("key"), []).append(
+                                (pr.get("value") or {}, fn, pr.get("value", {}).get("line", line)))
+    top = f.function(f.top)
+    for st in (top.body if top else []):
+        if st.get("k") == "expr" and is_name(st.get("e")):
+            out.statements.setdefault(st.get("line"), []).append(st)
     return out
 
 
@@ -146,6 +195,7 @@ class _ConfigReader:
         self.complete = True
         self.branched = False
         self.seen: set = set()
+        self.calls: set = set()  # the calls that make the config: wrappers, factories, `require`
 
     def read(self, e, rel, fn, depth=0) -> None:
         while isinstance(e, dict) and e.get("k") == "await":
@@ -202,6 +252,7 @@ class _ConfigReader:
             self.read(r, rel, f, depth + 1)
 
     def _call(self, e, rel, fn, depth) -> None:
+        self.calls.add(id(e))
         callee, args = e.get("callee") or {}, e.get("args") or []
         if is_name(callee, "require"):
             r = resolve_value(self.model, rel, e, fn, deep=True)
@@ -242,22 +293,98 @@ def _literal_str(model, v, rel, fn) -> str | None:
     return None
 
 
-def _later_writes(model, rel: str, reader: _ConfigReader, values: dict) -> None:
-    """What the config file does to an object after it is made."""
+def _props(obj: dict):
+    """(key or None, property) of the plain properties of an object literal."""
+    for pr in obj.get("props") or []:
+        if pr.get("spread"):
+            continue
+        key, computed = pr.get("key"), pr.get("computed")
+        if computed is not None:
+            key = computed.get("v") if computed.get("k") == "str" else None
+        yield key, pr
+
+
+def _config_parts(model, reader: _ConfigReader) -> dict:
+    """{id of a value: "*" for a config object, the key for the value of one of its keys}."""
+    out = {}
+    for obj, rel, fn in reader.objects:
+        for key, pr in _props(obj):
+            if key in _CONFIG_KEYS:
+                value = pr.get("value") or {}
+                if value.get("k") == "name":
+                    r = resolve_value(model, rel, value, fn, deep=True)
+                    value = r[0] if r else value
+                out[id(value)] = key
+    out.update((id(obj), "*") for obj, _, _ in reader.objects)
+    return out
+
+
+def _part_of_config(model, rel: str, e: dict, fn, parts: dict, unpacked: dict, depth=0) -> str | None:
+    """What of the config the name or member `e` stands for: "*" the object, a key, or None."""
+    base, props = chain(e)
+    if is_name(base, "module") and props[:1] == ("exports",):
+        held, props = "*", props[1:]
+    elif is_name(base, "exports"):
+        held = "*"
+    elif is_name(base) and base.get("sym") in unpacked:
+        held = unpacked[base["sym"]]
+    elif is_name(base) and depth <= _MAX_DEPTH:
+        r = resolve_value(model, rel, base, fn, deep=True) or resolve_value(model, rel, base, fn)
+        if r is None:
+            return None
+        held = parts.get(id(r[0]))
+        if held is None and r[0].get("k") == "member":  # `const exts = c.pageExtensions`
+            held = _part_of_config(model, r[1], r[0], r[2], parts, unpacked, depth + 1)
+    else:
+        return None
+    if held != "*" or not props:
+        return held
+    return props[0] if props[0] in _CONFIG_KEYS else None
+
+
+def _unpacked(model, rel: str, parts: dict) -> dict:
+    """{sym: key} of the names that take a key out of the config (`const { pageExtensions } = c`)."""
+    out: dict = {}
+    for fn in model.ir[rel].functions:
+        for n in nodes(fn.body):
+            if n.get("k") == "var" and n.get("pattern") and n.get("init") \
+                    and _part_of_config(model, rel, n["init"], fn, parts, out) == "*":
+                out.update((name.get("sym"), path[0]) for name, path, _ in pattern_names(n["pattern"])
+                           if path and path[0] in _CONFIG_KEYS and name.get("sym"))
+    return out
+
+
+def _handed(e):
+    """The names and members written in a call argument; a call inside it is looked at by itself."""
+    todo = [e]
+    while todo:
+        e = todo.pop()
+        if isinstance(e, list):
+            todo += e
+        elif isinstance(e, dict):
+            if e.get("k") in ("name", "member"):
+                yield e
+            elif e.get("k") not in ("call", "new"):
+                todo += [v for v in e.values() if isinstance(v, (dict, list))]
+
+
+def _later_writes(model, rel: str, reader: _ConfigReader, values: dict, parts: dict) -> set[str]:
+    """What the config file does to the config after it is made. Writes are added to `values`; the
+    result names the keys a call may have changed ("*": any of them)."""
     f = model.ir[rel]
     top = f.function(f.top)
     plain = {id(s) for s in (top.body if top else [])}  # statements that always run
-    made = {id(obj) for obj, _, _ in reader.objects}
+    changed = set()
+    unpacked = _unpacked(model, rel, parts)
     for fn in f.functions:
         for n in nodes(fn.body):
             k = n.get("k")
-            if k == "expr" and (n.get("e") or {}).get("k") == "call":  # a call for its effect
-                call = n["e"]
-                for i, a in enumerate(call.get("args") or []):
-                    r = resolve_value(model, rel, a, fn) if a.get("k") == "name" else None
-                    assigned = i == 0 and a.get("k") == "name" and prop_of(call.get("callee") or {}) == "assign"
-                    if assigned or r is not None and id(r[0]) in made:
-                        reader.complete = False
+            if k in ("call", "new") and id(n) not in reader.calls:
+                callee = n.get("callee") or {}
+                touched = list(_handed(n.get("args") or []))
+                if callee.get("k") == "member":  # a method call on the config, or on a part of it
+                    touched.append(callee.get("obj") or {})
+                changed.update(_part_of_config(model, rel, e, fn, parts, unpacked) for e in touched)
             if k not in ("assign", "assignx"):
                 continue
             target = n.get("target") or {}
@@ -271,12 +398,16 @@ def _later_writes(model, rel: str, reader: _ConfigReader, values: dict) -> None:
                     reader.branched = True
             elif key is None:
                 reader.complete = False
+    changed.discard(None)
+    return changed
 
 
 def _config_values(model, files: list[str]):
-    """({key: [(value, file, function)]}, complete, branched) of the config files of one app."""
+    """({key: [(value, file, function)]}, complete, branched, keys a call may have changed) of the
+    config files of one app."""
     reader = _ConfigReader(model)
     values: dict[str, list] = {}
+    read = []
     for rel in files:
         f = model.ir.get(rel)
         if f is None or f.too_deep:
@@ -289,19 +420,20 @@ def _config_values(model, files: list[str]):
             reader.branched = True
         for erel, expr, efn, _ in exported:
             reader.read(expr, erel, efn) if expr is not None else setattr(reader, "complete", False)
-        _later_writes(model, rel, reader, values)
+        read.append(rel)
+    parts = _config_parts(model, reader)
+    changed = set()
+    for rel in read:
+        changed |= _later_writes(model, rel, reader, values, parts)
+    if "*" in changed:
+        reader.complete = False
     for obj, rel, fn in reader.objects:
-        for pr in obj.get("props") or []:
-            if pr.get("spread"):
-                continue
-            key, computed = pr.get("key"), pr.get("computed")
-            if computed is not None:
-                key = computed.get("v") if computed.get("k") == "str" else None
-                if key is None:
-                    reader.complete = False
+        for key, pr in _props(obj):
+            if key is None and pr.get("computed") is not None:
+                reader.complete = False
             if key in _CONFIG_KEYS:
                 values.setdefault(key, []).append((pr.get("value") or {}, rel, fn))
-    return values, reader.complete, reader.branched
+    return values, reader.complete, reader.branched, changed
 
 
 def _rewrite_destinations(model, value, rel, fn) -> list[str] | None:
@@ -337,7 +469,7 @@ def _read_config(model, files: list[str], notes: _Notes) -> _Config:
     cfg = _Config()
     if not files:
         return cfg
-    values, complete, branched = _config_values(model, files)
+    values, complete, branched, changed = _config_values(model, files)
     cfg.extensions_doubt = not complete
 
     found, dynamic = set(), False
@@ -351,7 +483,8 @@ def _read_config(model, files: list[str], notes: _Notes) -> _Config:
             found.add(text)
     if len(found) == 1 and not dynamic:
         cfg.base = next(iter(found))
-    cfg.base_unverified = dynamic or len(found) > 1 or not complete or (branched and bool(found))
+    cfg.base_unverified = dynamic or len(found) > 1 or not complete or "basePath" in changed \
+        or (branched and bool(found))
 
     listed: list[str] = []
     for v, rel, fn in values.get("pageExtensions", []):
@@ -363,8 +496,8 @@ def _read_config(model, files: list[str], notes: _Notes) -> _Config:
         if not items or None in texts:
             cfg.extensions_dynamic = True
         listed += [t.lstrip(".") for t in texts if t]
-    if values.get("pageExtensions"):
-        if branched:
+    if values.get("pageExtensions") or "pageExtensions" in changed:
+        if branched or "pageExtensions" in changed:
             cfg.extensions_dynamic = True
         if cfg.extensions_dynamic:
             listed += _DEFAULT_EXTS
@@ -377,6 +510,8 @@ def _read_config(model, files: list[str], notes: _Notes) -> _Config:
 
     cfg.i18n = any(not (is_null(v) or is_undefined(v)) for v, _, _ in values.get("i18n", []))
 
+    if "rewrites" in changed or "*" in changed and values.get("rewrites"):
+        notes.add("rewrites", files[0])
     destinations: list[str] = []
     for v, rel, fn in values.get("rewrites", []):
         d = _rewrite_destinations(model, v, rel, fn)
@@ -410,31 +545,6 @@ def _rewritten_to(destination: str, path: str, catch_all: bool) -> bool:
 
 # -- exports --------------------------------------------------------------------
 
-def _cjs_values(model, rel: str, name: str) -> list:
-    """(expr, function, line) of every write of `module.exports` / `exports` that gives `name`."""
-    out = []
-    for fn in model.ir[rel].functions:
-        for n in nodes(fn.body):
-            if n.get("k") not in ("assign", "assignx"):
-                continue
-            base, props = chain(n.get("target"))
-            value, line = n.get("value") or {}, n.get("line", 1)
-            if is_name(base, "module") and props[:1] == ("exports",):
-                props = props[1:]
-            elif not is_name(base, "exports"):
-                continue
-            if props == (name,):
-                out.append((value, fn, line))
-            elif props == ():
-                if name == "default":
-                    out.append((value, fn, line))
-                elif value.get("k") == "obj":
-                    out += [(pr.get("value") or {}, fn, pr.get("value", {}).get("line", line))
-                            for pr in value.get("props") or []
-                            if not pr.get("spread") and pr.get("key") == name]
-    return out
-
-
 def _exported(model, rel: str, name: str, seen: set):
     """[(file, expression or None, function, line)] for the export `name` of `rel`; the line is in
     `rel`. More than one entry means more than one definition."""
@@ -443,20 +553,19 @@ def _exported(model, rel: str, name: str, seen: set):
     seen.add((rel, name))
     f = model.ir[rel]
     top = f.function(f.top)
+    index = _exports_of(model, rel)
     out = []
-    for imp in f.imports:
-        for n in imp.names:
-            if n.get("local") is None and n.get("exported") == name:
-                inner = None
-                if imp.resolved in model.ir and n.get("imported") != "*":
-                    inner = _exported(model, imp.resolved, n["imported"], seen)
-                out += [(a, b, c, imp.line) for a, b, c, _ in inner] if inner else [(rel, None, top, imp.line)]
+    for imp, imported in index.forwards.get(name, ()):
+        inner = None
+        if imp.resolved in model.ir and imported != "*":
+            inner = _exported(model, imp.resolved, imported, seen)
+        out += [(a, b, c, imp.line) for a, b, c, _ in inner] if inner else [(rel, None, top, imp.line)]
     if out:
         return out
-    cjs = _cjs_values(model, rel, name)
+    cjs = index.cjs.get(name)
     if cjs:
         return [(rel, value, fn, line) for value, fn, line in cjs]
-    records = [x for x in f.exports if x.name == name]
+    records = index.records.get(name, [])
     for ex in records:
         if ex.value is not None:
             out.append((rel, ex.value, top, ex.line))
@@ -471,15 +580,12 @@ def _exported(model, rel: str, name: str, seen: set):
                 out.append((home, {"k": "name", "line": ex.line, "id": ident, "sym": ex.sym},
                             target.function(target.top), ex.line))
     if records and not out:  # tree-sitter: no symbol for `export default x`, the statement names `x`
-        out = [(rel, st["e"], top, ex.line) for ex in records for st in (top.body if top else [])
-               if st.get("k") == "expr" and st.get("line") == ex.line and is_name(st.get("e"))]
+        out = [(rel, st["e"], top, ex.line) for ex in records for st in index.statements.get(ex.line, ())]
     if records:
         return out or [(rel, None, top, records[0].line)]
     if name != "default":
-        for imp in f.imports:
-            if imp.resolved in model.ir and any(
-                    n.get("local") is None and n.get("exported") == "*" for n in imp.names) \
-                    and name in export_names(model, imp.resolved):
+        for imp in index.stars:
+            if imp.resolved in model.ir and name in _exports_of(model, imp.resolved).names:
                 out += [(a, b, c, imp.line) for a, b, c, _ in _exported(model, imp.resolved, name, seen)]
     return out
 
@@ -555,47 +661,157 @@ def _file_directive(model, rel: str, text: str) -> int | None:
     return line
 
 
+def _is_action_file(model, rel: str) -> bool:
+    """Does a file that was not read begin with `'use server'`? Only its head is read, and no link."""
+    try:
+        path = model.root / rel
+        if is_link(os.lstat(path)):
+            return False
+        with open(path, "rb") as fh:
+            head = fh.read(_HEAD_BYTES)
+    except OSError:
+        return False
+    return _HEAD_DIRECTIVE.match(head.decode("utf-8", errors="replace")) is not None
+
+
 # -- handlers ---------------------------------------------------------------------
 
-def _methods(model, file: str, fn: FunctionIR) -> list[str]:
-    """The methods `fn` compares `req.method` with; every one when there is no comparison, or when
-    `req.method` is also used in a way that does not tell which methods are handled."""
-    req = fn.params[0].name if fn.params else None
-    if not req:
-        return list(_ANY_METHOD)
+def _quiet(e) -> bool:
+    """Nothing is called or changed when `e` is evaluated (a function written in it is not run)."""
+    return not any(n.get("k") in ("call", "new", "assign", "assignx", "jsx", "class", "unknown")
+                   or n.get("k") == "tpl" and n.get("tag")
+                   or n.get("k") == "unary" and n.get("op") in ("++", "--", "delete")
+                   for n in nodes(e))
+
+
+def _responds(e: dict, res: str | None) -> bool:
+    """A chain of calls on `res` that only write the response, with nothing else run."""
+    while e.get("k") == "await":
+        e = e.get("e") or {}
+    ran = False
+    while res and e.get("k") == "call":
+        callee = e.get("callee") or {}
+        args = e.get("args") or []
+        if prop_of(callee) not in _WRITERS or not _quiet(args) or any(n.get("k") == "func" for n in nodes(args)):
+            return False
+        e, ran = callee.get("obj") or {}, True
+    return ran and is_name(e, res)
+
+
+def _rejects(stmts: list, res: str | None) -> bool:
+    """Only answers: `res.*` calls and `return`."""
+    for s in stmts:
+        k, e = s.get("k"), s.get("e")
+        if k == "block":
+            if not _rejects(s.get("body") or [], res):
+                return False
+        elif k not in ("expr", "return") or e and not (
+                _responds(e, res) or _quiet(e) and (k == "return" or e.get("k") == "str")):
+            return False
+    return True
+
+
+class _Branches:
+    """Reads a handler whose work is all inside branches on `req.method`."""
+
+    def __init__(self, req: str, res: str | None):
+        self.req, self.res = req, res
+        self.found: set = set()
+
+    def method(self, e) -> bool:
+        return isinstance(e, dict) and prop_of(e) == "method" and is_name(e.get("obj"), self.req)
+
+    def test(self, e) -> bool:
+        """`req.method === 'X'`, or several of them joined by `||`."""
+        if e.get("k") != "bin":
+            return False
+        if e.get("op") == "||":
+            return self.test(e.get("l") or {}) and self.test(e.get("r") or {})
+        for side, other in ((e.get("l"), e.get("r")), (e.get("r"), e.get("l"))):
+            if e.get("op") in ("===", "==") and self.method(side) and (other or {}).get("k") == "str":
+                self.found.add(other["v"].upper())
+                return True
+        return False
+
+    def switch(self, s: dict) -> bool:
+        cases = s.get("cases") or []
+        if not self.method(s.get("e")):
+            return False
+        for i, case in enumerate(cases):
+            test, body = case.get("test"), case.get("body") or []
+            if test is None:
+                # a default that does not end falls into the cases below it
+                ends = i == len(cases) - 1 or bool(body) and body[-1].get("k") == "return"
+                if not ends or not _rejects(body, self.res):
+                    return False
+            elif test.get("k") != "str":
+                return False
+            else:
+                self.found.add(test["v"].upper())
+        return True
+
+    def only(self, stmts: list) -> bool:
+        """Is there no work outside the branches?"""
+        todo = list(stmts)
+        while todo:
+            s = todo.pop()
+            k, e = s.get("k"), s.get("e")
+            if k == "if":
+                other = s.get("else") or []
+                if not self.test(s.get("cond") or {}):
+                    return False
+                if len(other) == 1 and other[0].get("k") == "if":
+                    todo.append(other[0])
+                elif not _rejects(other, self.res):
+                    return False
+            elif k == "switch":
+                if not self.switch(s):
+                    return False
+            elif k == "var":
+                pattern = nodes(s.get("pattern"))
+                if not _quiet(s.get("init")) or any(n.get("k") in ("call", "new") for n in pattern):
+                    return False
+            elif k == "block":
+                todo += s.get("body") or []
+            elif k == "expr":
+                if not (_responds(e or {}, self.res) or (e or {}).get("k") == "str"):
+                    return False
+            elif k != "return" or e and not (_quiet(e) or _responds(e, self.res)):
+                return False
+        return True
+
+
+def _compared(model, file: str, fn: FunctionIR) -> set[str]:
+    """Every string that `fn`, or a function written in it, compares something with."""
     f = model.ir[file]
-    scopes, found, other = [fn], set(), False
+    scopes, out = [fn], []
     while scopes:
-        g = scopes.pop()
-        for n, parent, grand in walk_parents(g.body):
-            if n.get("k") == "func":
+        for n in nodes(scopes.pop().body):
+            k = n.get("k")
+            if k == "func":
                 inner = f.function(n.get("ref"))
                 if inner:
                     scopes.append(inner)
-            if n.get("k") == "var" and is_name(n.get("init"), req) and any(
-                    "method" in path for _, path, _ in pattern_names(n.get("pattern"))):
-                other = True
-            if n.get("k") != "member" or prop_of(n) != "method" or not is_name(n.get("obj"), req):
-                continue
-            p = parent if isinstance(parent, dict) else {}
-            if p.get("k") == "bin" and p.get("op") in ("===", "=="):
-                against = p.get("r") if p.get("l") is n else p.get("l")
-                if (against or {}).get("k") == "str":
-                    found.add(against["v"].upper())
-                else:
-                    other = True
-            elif p.get("k") == "switch" and p.get("e") is n:
-                tests = [c.get("test") for c in p.get("cases") or [] if c.get("test") is not None]
-                if all(t.get("k") == "str" for t in tests):
-                    found.update(t["v"].upper() for t in tests)
-                else:
-                    other = True
-            elif p.get("k") == "tpl" or p.get("k") == "bin" and p.get("op") == "+" or "k" not in p:
-                continue  # part of a message
-            else:
-                other = True
-    methods = [m for m in _METHODS if m in found]
-    return methods if methods and not other else list(_ANY_METHOD)
+            elif k == "bin" and n.get("op") in ("===", "==", "!==", "!="):
+                out += [n.get("l"), n.get("r")]
+            elif k == "switch":
+                out += [c.get("test") for c in n.get("cases") or []]
+            elif k == "call" and prop_of(n.get("callee")) == "includes":
+                owner = (n.get("callee") or {}).get("obj") or {}
+                out += owner.get("items") or []
+    return {e["v"].upper() for e in out if (e or {}).get("k") == "str"}
+
+
+def _methods(model, handler: Handler) -> list[str]:
+    """The methods the handler branches on, when no work can run for another method. Else every
+    method, with the HEAD / OPTIONS it compares with."""
+    fn = handler.fn
+    if not handler.wrappers and fn.params and not any(p.pattern for p in fn.params):
+        branches = _Branches(fn.params[0].name, fn.params[1].name if len(fn.params) > 1 else None)
+        if branches.only(fn.body) and branches.found and not branches.found - set(_METHODS):
+            return [m for m in _METHODS if m in branches.found]
+    compared = _compared(model, handler.file, fn)
+    return _ANY_METHOD + [m for m in ("HEAD", "OPTIONS") if m in compared]
 
 
 def _sets_initial_props(model, rel: str) -> bool:
@@ -617,6 +833,11 @@ def _param_names(fn: FunctionIR) -> list[str]:
         else:
             out += [n["id"] for n, _, _ in pattern_names(p.pattern)]
     return out
+
+
+def _shown(name: str) -> str:
+    """A function name for an action path: a computed method name is source text, not a name."""
+    return "<dynamic>" if name.startswith("[") else name
 
 
 # -- paths --------------------------------------------------------------------------
@@ -707,7 +928,7 @@ class _Discovery:
         if top == "pages":
             dirs = below[:-1]
             url = dirs if stem == "index" else [*dirs, stem]
-            if below[0] == "api" and len(below) > 1:
+            if url[:1] == ["api"]:
                 return "pages_api", url, sure
             if not dirs and stem in _PAGE_SPECIALS:
                 return None
@@ -717,7 +938,7 @@ class _Discovery:
             at = next((i for i, p in enumerate(dirs) if p == "app" and i and dirs[i - 1] == "src"), dirs.index("app"))
             return "app_route", dirs[at + 1:], False
         for i in range(len(dirs)):
-            if dirs[i] == "pages" and (parts[i + 1:i + 2] == ["api"]):
+            if dirs[i] == "pages" and (dirs[i + 1:] + [stem])[0] == "api":
                 url = dirs[i + 1:] + ([] if stem == "index" else [stem])
                 return "pages_api", url, False
         looks = stem == "page" and "app" in dirs or "pages" in dirs
@@ -753,6 +974,10 @@ class _Discovery:
             stem = _stem(posixpath.basename(rel), config.extensions)
             if stem and _METADATA.match(stem):
                 self.notes.add("metadata", rel)
+            folders = self.place(rel)[2][:-1]
+            if stem == "default" and any(x.startswith("@") for x in folders) \
+                    and not any(x.startswith("_") for x in folders):
+                self.slot_default(rel)
         where = self.locate(rel, config)
         if where is None:
             return
@@ -775,7 +1000,7 @@ class _Discovery:
             self.page(rel, root, path, meta, top)
 
     def app_route(self, rel, root, path, meta) -> None:
-        names = _names(self.model, rel)
+        names = _exports_of(self.model, rel).names
         listed = [m for m in _METHODS if m in names]
         for method in listed:
             line, handler, expr = _resolve_export(self.model, rel, method)
@@ -785,30 +1010,50 @@ class _Discovery:
             self.notes.add("methods", rel, bad or 1)
 
     def pages_api(self, rel, root, path, meta) -> None:
-        if "default" not in _names(self.model, rel) and not _cjs_values(self.model, rel, "default"):
+        if "default" not in _exports_of(self.model, rel).names \
+                and "default" not in _exports_of(self.model, rel).cjs:
             self.notes.add("no_default", rel)
             return
         line, handler, expr = _resolve_export(self.model, rel, "default")
-        methods = _methods(self.model, handler.file, handler.fn) if handler else list(_ANY_METHOD)
+        methods = _methods(self.model, handler) if handler else list(_ANY_METHOD)
         name = handler.fn.name if handler and handler.fn.name else "default"
         self.add(rel, "pages_api", root, path, methods, name, line, handler, expr, meta)
 
     def page(self, rel, root, path, meta, top) -> None:
-        names = _names(self.model, rel)
+        index = _exports_of(self.model, rel)
+        names = index.names
         wanted = "getServerSideProps" if top == "pages" and "getServerSideProps" in names else "default"
-        if wanted == "default" and "default" not in names and not _cjs_values(self.model, rel, "default"):
+        bad = _unreadable_export(self.model, rel)
+        if bad is not None:
+            self.notes.add("page_exports", rel, bad)
+        if wanted == "default" and "default" not in names and "default" not in index.cjs:
             self.notes.add("no_default", rel)
             return
         line, handler, expr = _resolve_export(self.model, rel, wanted)
-        client = top == "app" and _file_directive(self.model, rel, "use client") is not None
-        static = client
-        if not static and _harmless(self.model, handler) and not _sets_initial_props(self.model, rel) \
-                and not (handler.file != rel and _sets_initial_props(self.model, handler.file)):
-            static = all(_harmless(self.model, _resolve_export(self.model, rel, other)[1])
-                         for other in ("generateMetadata", "generateViewport") if other in names)
+        static = bad is None and self.static(rel, top, handler)
         name = handler.fn.name if wanted == "default" and handler and handler.fn.name else wanted
         self.add(rel, "page", root, path, ["GET"], name, line, handler, expr,
                  {**meta, "page": True, "static_page": static})
+
+    def static(self, rel, top, handler) -> bool:
+        """Does showing the page `rel` run no sensitive operation on the server?"""
+        if top == "app" and _file_directive(self.model, rel, "use client") is not None:
+            return True
+        if not _harmless(self.model, handler) or _sets_initial_props(self.model, rel) \
+                or handler.file != rel and _sets_initial_props(self.model, handler.file):
+            return False
+        return all(_harmless(self.model, _resolve_export(self.model, rel, other)[1])
+                   for other in ("generateMetadata", "generateViewport")
+                   if other in _exports_of(self.model, rel).names)
+
+    def slot_default(self, rel) -> None:
+        """`default` of a parallel route slot: no path of its own, but its calls run."""
+        names = _exports_of(self.model, rel).names
+        if "default" not in names and _unreadable_export(self.model, rel) is None:
+            return
+        line, handler, _ = _resolve_export(self.model, rel, "default")
+        if not self.static(rel, "app", handler):
+            self.notes.add("slot", rel, line)
 
     # -- server actions -------------------------------------------------------------
 
@@ -821,12 +1066,12 @@ class _Discovery:
         if at is None:
             return
         self.directives.add((rel, at))
-        for export in sorted(_names(self.model, rel)):
+        for export in sorted(_exports_of(self.model, rel).names):
             line, handler, expr = _resolve_export(self.model, rel, export)
             name = export
             if export == "default":
                 at = handler.fn.line if handler else line
-                name = handler.fn.name if handler and handler.fn.name else f"inline-L{at}"
+                name = _shown(handler.fn.name) if handler and handler.fn.name else f"inline-L{at}"
             if handler:
                 self.handled.add((handler.file, handler.fn.id))
                 body = _directive(self.model, handler.file, handler.fn.body, "use server")
@@ -849,7 +1094,7 @@ class _Discovery:
                 continue
             if attributes is None:
                 attributes = _jsx_attribute_functions(self.model, rel)
-            name = fn.name if fn.name and fn.id not in attributes else f"inline-L{fn.line}"
+            name = _shown(fn.name) if fn.name and fn.id not in attributes else f"inline-L{fn.line}"
             self.action(rel, name, fn.line, Handler(rel, fn, []), None)
 
     def run(self) -> None:
@@ -880,6 +1125,8 @@ class _Discovery:
             if (top == "pages" or top == "app" and stem.split(".")[0] in ("route", "page")) \
                     and not is_test_file(rel):
                 self.notes.add("unread", rel)
+            if rel.endswith(tuple(SOURCE_EXTS)) and not is_test_file(rel) and _is_action_file(model, rel):
+                self.notes.add("unread_actions", rel)
         for rel, f in model.ir.items():
             if unrun(model, rel, is_test_file):
                 continue
