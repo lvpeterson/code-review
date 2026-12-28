@@ -35,10 +35,11 @@ project-level findings when nothing else does.
   is a known read; a second name, a hand-over, or a change in place (also of a
   value inside it) makes it unknown. A decorator with a setting that can hand
   back more than one function protects only if each of them runs the check.
-- **A denial that may be ended** is not proof. A handler ends it unless every
-  path through the handler raises or answers with an error; so does a project
-  context manager that is not proven to hand the exception on; and a check
-  inside a loop that may not run does not count.
+- **A denial that may be ended** is not proof. A handler that is broad, that
+  has a `raise` on some path only, or that guards a `raise`, `assert` or project
+  call, ends it unless every path through the handler raises or answers with an
+  error. So does a project context manager that is not proven to hand the
+  exception on. A check inside a loop that may not run does not count.
 - **PY-AUTHZ-004** flags a guard that is auth-named but never denies.
 - **Unparsed files** (Python 2, syntax newer than the running interpreter) get
   `REVIEW` pattern checks and one note listing them; they are never analyzed
@@ -805,7 +806,7 @@ Routes and frameworks
 
 ### Known limits: what may be reported more than needed
 
-- A login check inside a `try` whose handler does not itself raise or answer with an error, inside a project context manager the scan cannot read through, or inside a loop that may not run, is REVIEW; so is a list option handed to a helper.
+- A login check inside a `try` whose handler may swallow it (see above), inside a project context manager the scan cannot read through, or inside a loop that may not run, is REVIEW; so is a list option handed to a helper.
 - A check called with arguments is REVIEW when its login test rests on a setting: a helper or lookup that reads one, a comparison with a setting beside another test (`role and ...` is fine, `request.path == only and ...` is not), a role test beside a switch whose value is not a literal, both branches of a setting denying with nothing after them, and a hook or middleware whose helper a setting changes and whose soundness cannot be shown.
 - A branch on `DEBUG` or a list edit that cannot be read makes the value unknown (REVIEW), including `if "test" in sys.argv` edits; nested `DEBUG=True` fallbacks are REVIEW low.
 - One write that cannot be linked to an app can mark views or apps incomplete (REVIEW on missing settings).
