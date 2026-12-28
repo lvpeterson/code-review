@@ -109,6 +109,11 @@ class MethodSecurity:
     # Subset of {"pre_post", "secured", "jsr250"} whose enabling flag could not be read
     # (and that no other enabling annotation turns on); `resolved` is `not unresolved_flags`.
     unresolved_flags: set[str] = field(default_factory=set)
+    # How it is enabled: "new" (@EnableMethodSecurity, reactive) and/or "legacy"
+    # (@EnableGlobalMethodSecurity); the two combine annotation kinds differently.
+    modes: frozenset = frozenset()
+    conditional: bool = False  # an enabling type is @Profile/@Conditional*
+    opaque: str = ""  # XML that can replace what the annotations say
 
 
 @dataclass
@@ -1077,7 +1082,7 @@ class _Builder:
     def _signals(self, mod) -> ModuleSignals:
         files = [f for f in self.model.files if self.model.module_of(f.path).dir == mod.dir]
         others = boot_default.other_files(self.model, mod)
-        xml = self._xml_security(others)
+        xml, xml_ms = self._xml_security(others)
         unread, mentioned = self._unread_sources(others)
         hidden = "; ".join(x for x in (self._hidden_config(files), *xml, *unread) if x) or None
         external = self._external_config(files, mod)
@@ -1085,7 +1090,7 @@ class _Builder:
         external = "; ".join(dict.fromkeys(x for x in (external, *mentioned, *undecided) if x)) or None
         if hidden:
             external = "; ".join(x for x in (external, hidden) if x)
-        ms = self._method_security(files)
+        ms = _merge_method_security([self._method_security(files), *xml_ms])
         if hidden:  # a swallowed @Enable*MethodSecurity could have turned a flag on
             ms.unresolved_flags |= {k for k in ("pre_post", "secured", "jsr250")
                                     if not getattr(ms, k)}
@@ -1403,8 +1408,9 @@ class _Builder:
 
     # -- files other than the parsed Java sources
 
-    def _xml_security(self, files: list[str]) -> list[str]:
-        out = []
+    def _xml_security(self, files: list[str]) -> tuple[list[str], list[MethodSecurity]]:
+        """(XML that is not modelled, the method security that XML enables)."""
+        out, enabling = [], []
         for rel in files:
             if not rel.lower().endswith(".xml"):
                 continue
@@ -1416,13 +1422,19 @@ class _Builder:
             at = plain.find(_SECURITY_NS.encode())
             line = _security_element_line(data, plain.count(b"\n", 0, at) + 1) if at >= 0 else 0
             if line:
-                out.append(f"Spring Security XML configuration in {rel}:{line} is not modelled")
-                continue
+                ms, modelled = _xml_method_security(data, rel)
+                if ms is not None and "test" not in rel.split("/")[:-1]:
+                    enabling.append(ms)
+                else:
+                    modelled = False
+                if not modelled:
+                    out.append(f"Spring Security XML configuration in {rel}:{line} is not modelled")
+                    continue
             named = _SECURITY_CLASS.search(plain)
             if named:
                 line = plain.count(b"\n", 0, named.start()) + 1
                 out.append(f"XML in {rel}:{line} names a Spring Security class, which is not modelled")
-        return out
+        return out, enabling
 
     def _unread_sources(self, files: list[str]) -> tuple[list[str], list[str]]:
         """(configuration that may hide chains, mentions of the default auto-configurations)
@@ -1471,6 +1483,8 @@ class _Builder:
         pre = sec = jsr = False
         self._ms_unres: set[str] = set()
         source: tuple[str, int] | None = None
+        modes: set[str] = set()
+        conditional = False
         wanted = ("EnableMethodSecurity", "EnableGlobalMethodSecurity", "EnableReactiveMethodSecurity")
         for f in files:
             for t in iter_types(f):
@@ -1484,9 +1498,11 @@ class _Builder:
                     p, s, j = self._flags(ann, af, t)
                     pre, sec, jsr = pre or p, sec or s, jsr or j
                     source = source or (f.path, a.line)
+                    modes.add("legacy" if _an(ann) == "EnableGlobalMethodSecurity" else "new")
+                    conditional = conditional or bool(self._conditional(f, t, None))
         enabled = {"pre_post": pre, "secured": sec, "jsr250": jsr}
         unres = {k for k in self._ms_unres if not enabled[k]}
-        return MethodSecurity(pre, sec, jsr, source, not unres, unres)
+        return MethodSecurity(pre, sec, jsr, source, not unres, unres, frozenset(modes), conditional)
 
     def _enable_ann(self, a, f, wanted, seen: set | None = None):
         seen = set() if seen is None else seen
@@ -1544,13 +1560,62 @@ def _security_element_line(data: bytes, fallback: int) -> int:
     return found[0] if found else 0
 
 
+_XML_FLAGS = (("pre_post", "pre-post-annotations"), ("secured", "secured-annotations"),
+              ("jsr250", "jsr250-annotations"))
+# attributes of <global-method-security> that replace how access is decided
+_XML_OPAQUE = ("metadata-source-ref", "access-decision-manager-ref", "run-as-manager-ref", "mode")
+
+
+def _xml_method_security(data: bytes, rel: str) -> tuple[MethodSecurity | None, bool]:
+    """(what `<global-method-security>` in this document enables, or None without one; whether
+    the document uses nothing else of the Spring Security namespace)."""
+    parser = expat.ParserCreate(namespace_separator="}")
+    prefix = _SECURITY_NS + "}"
+    stack: list[str] = []
+    found: list[tuple[dict, int]] = []
+    other, opaque, profile = [], [], []
+
+    def start(name, attrs) -> None:
+        local = name[len(prefix):] if name.startswith(prefix) else ""
+        if "profile" in attrs:
+            profile.append(name)
+        if stack and stack[-1] == "global-method-security" and local != "expression-handler":
+            opaque.append(local or name)
+        if local == "global-method-security":
+            found.append((attrs, parser.CurrentLineNumber))
+            opaque.extend(k for k in _XML_OPAQUE if k in attrs)
+        elif local and not (local == "expression-handler" and stack[-1:] == ["global-method-security"]):
+            other.append(local)
+        if any(a.startswith(prefix) for a in attrs):
+            other.append(name)
+        stack.append(local)
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = lambda _: stack.pop()
+    try:
+        parser.Parse(data, True)
+    except Exception:  # noqa: BLE001 -- malformed or in an unknown encoding
+        return None, False
+    if not found:
+        return None, False
+    flags = {k: any(a.get(x) == "enabled" for a, _ in found) for k, x in _XML_FLAGS}
+    unread = {k for k, x in _XML_FLAGS if not flags[k]
+              and any(a.get(x) not in (None, "enabled", "disabled") for a, _ in found)}
+    why = (f"<global-method-security> in {rel}:{found[0][1]} uses {opaque[0]}, "
+           "which can replace what the annotations say") if opaque else ""
+    return MethodSecurity(flags["pre_post"], flags["secured"], flags["jsr250"], (rel, found[0][1]),
+                          not unread, unread, frozenset({"legacy"}), bool(profile), why), not other
+
+
 def _merge_method_security(parts: list[MethodSecurity]) -> MethodSecurity:
     enabled = {"pre_post": any(p.pre_post for p in parts), "secured": any(p.secured for p in parts),
                "jsr250": any(p.jsr250 for p in parts)}
     unres = {k for p in parts for k in p.unresolved_flags if not enabled[k]}
     source = next((p.source for p in parts if p.source), None)
     return MethodSecurity(enabled["pre_post"], enabled["secured"], enabled["jsr250"], source,
-                          not unres, unres)
+                          not unres, unres, frozenset().union(*(p.modes for p in parts)),
+                          any(p.conditional for p in parts),
+                          next((p.opaque for p in parts if p.opaque), ""))
 
 
 def _order_ann(m: Method, t: TypeDecl, adapter_fallback: bool = False):

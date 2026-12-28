@@ -14,9 +14,12 @@ from checks.javaengine.security_spring import simple, spel_verdict
 
 _FLAG_OF = {"PreAuthorize": "pre_post", "PostAuthorize": "pre_post",
             "Secured": "secured", "RolesAllowed": "jsr250"}
-# annotations of one slot replace each other (method over class); different slots combine
-_SLOT_OF = {"PreAuthorize": "pre", "PostAuthorize": "post", "Secured": "secured",
-            "RolesAllowed": "jsr250", "PermitAll": "jsr250", "DenyAll": "jsr250"}
+# Annotations of one slot replace each other (method over class). The kinds are in the order
+# legacy method security consults them; "filter" only ever shadows a later kind there.
+_SLOT_OF = {"PreAuthorize": "pre", "PostAuthorize": "post", "PreFilter": "filter",
+            "PostFilter": "filter", "Secured": "secured", "RolesAllowed": "jsr250",
+            "PermitAll": "jsr250", "DenyAll": "jsr250"}
+_KINDS = (("pre", "post", "filter"), ("secured",), ("jsr250",))
 _PUBLIC_VERDICTS = {"permitAll", "anonymous", "access_permit"}
 _PROTECTED_VERDICTS = {"denyAll", "authenticated", "role"}
 _FALLBACK_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
@@ -186,14 +189,23 @@ def _flag_state(ms, flag: str) -> str:
 
 
 def _level(model, sec, anns: list[tuple[Annotation, FileIR]], t: TypeDecl | None,
-           m: Method | None, label: str) -> tuple[str, str, str]:
-    """(state, source, reason) for one level; state is protected|public|unknown|none."""
+           m: Method | None, label: str, slot: str) -> tuple[str, str, str]:
+    """(state, source, reason) of one slot at one level; state is protected|public|unknown|none."""
     ms = sec.method_security
     protected = public = unknown = False
     source = reason = ""
     for a, f in anns:
         for name, inner, inner_f in _effective(model, a, f):
-            if name in _FLAG_OF:
+            if _SLOT_OF.get(name) != slot:
+                continue
+            if slot == "filter":
+                state = _flag_state(ms, "pre_post")
+                if state == "on":
+                    public, source = True, f"@{name} on {label}"
+                elif state == "unreadable":
+                    unknown = True
+                    reason = reason or f"@{name} on {label}: the method-security enabling flag could not be read"
+            elif name in _FLAG_OF:
                 state = _flag_state(ms, _FLAG_OF[name])
                 custom = _custom_handler(model, sec.dirs) \
                     if state == "on" and _FLAG_OF[name] == "pre_post" else ""
@@ -275,7 +287,7 @@ def _declared(model, refs) -> list | None:
     return out
 
 
-def _hierarchy_verdict(model, sec, route) -> tuple[str, str, str] | None:
+def _hierarchy_verdict(model, sec, route, slot: str) -> tuple[str, str, str] | None:
     """The method-security verdict of a controller route, from every declaration of its handler;
     None when the declarations cannot be located."""
     decls = _declared(model, route.meta.get("declarations") or ())
@@ -295,7 +307,7 @@ def _hierarchy_verdict(model, sec, route) -> tuple[str, str, str] | None:
 
     def of_type(x: TypeDecl) -> tuple[str, str, str]:
         f = idx.file_of(x)
-        return _level(model, sec, [(a, f) for a in x.annotations], x, None, x.name)
+        return _level(model, sec, [(a, f) for a in x.annotations], x, None, x.name, slot)
 
     def agreed(types) -> tuple[str, str, str]:
         got = [v for v in map(of_type, types) if v[0] != "none"]
@@ -305,7 +317,7 @@ def _hierarchy_verdict(model, sec, route) -> tuple[str, str, str] | None:
 
     def method_level(group) -> tuple[str, str, str]:  # the nearest annotated declaration wins
         for m, t, f in group:
-            v = _level(model, sec, [(a, f) for a in m.annotations], t, None, name)
+            v = _level(model, sec, [(a, f) for a in m.annotations], t, None, name, slot)
             if v[0] != "none":
                 return v
         return none
@@ -347,21 +359,19 @@ def _hierarchy_verdict(model, sec, route) -> tuple[str, str, str] | None:
     return res
 
 
-def _slotted(model, anns: list[tuple[Annotation, FileIR]]) -> list[tuple[str, Annotation, FileIR]]:
-    """(slot, annotation, its file) for every security annotation in `anns`, composed ones included."""
-    return [(_SLOT_OF[name], inner, inner_f) for a, f in anns
-            for name, inner, inner_f in _effective(model, a, f) if name in _SLOT_OF]
+def _slotted(model, anns: list[tuple[Annotation, FileIR]]) -> set[str]:
+    """The slots of the security annotations in `anns`, composed ones included."""
+    return {_SLOT_OF[name] for a, f in anns for name, _, _ in _effective(model, a, f) if name in _SLOT_OF}
 
 
-def _also_enforced(model, sec, route) -> tuple[str, str, str] | None:
-    """What the annotations that a method-level one does not replace say about the handler:
-    ('protected' | 'unknown', source, reason), or None when none of them enforces anything."""
-    decls = _declared(model, route.meta.get("declarations") or ())
-    maybes = _declared(model, route.meta.get("maybe_declarations") or ()) or []
+def _class_disagrees(model, sec, route, slots) -> str:
+    """Why class-level annotations up the hierarchy, for a slot no method declaration takes,
+    do not agree with a 'public'; '' when they do."""
+    decls = _declared(model, route.meta.get("declarations") or ()) or []
     if not decls:
         found = _locate(model, route)
         if found is None:
-            return None
+            return ""
         t, f, own = found
         chain = [(t, f)] + [(x, model.index.file_of(x)) for x in model.index.supertypes(t)]
         decls = [(m, x, xf) for x, xf in chain for m in x.methods
@@ -373,67 +383,68 @@ def _also_enforced(model, sec, route) -> tuple[str, str, str] | None:
         if x is not None:
             for c in [x] + model.index.supertypes(x):
                 classes.setdefault(id(c), c)
-    name = route.handler_name
-    protected: list[str] = []
-    unknown: list[str] = []
+    taken = {s for m, _, f in decls for s in _slotted(model, [(a, f) for a in m.annotations])}
+    for slot in slots:
+        if slot in taken or slot == "filter":
+            continue
+        states = [_level(model, sec, [(a, model.index.file_of(c)) for a in c.annotations], c, None,
+                         c.name, slot) for c in classes.values()]
+        kinds = {v[0] for v in states} - {"none"}
+        if kinds - {"public"}:
+            return next((v[2] for v in states if v[0] == "unknown"), "") \
+                or f"class-level security of {route.handler_name}() disagrees up the hierarchy"
+    return ""
 
-    def judge(a, f, t, label) -> str:
-        state, source, reason = _level(model, sec, [(a, f)], t, None, label)
-        if state == "protected":
-            protected.append(source)
-        elif state == "unknown":
-            unknown.append(reason)
-        return state
 
-    claimed: set[str] = set()
-    for m, t, f in decls:  # the nearest declaration of a slot wins
-        got = _slotted(model, [(a, f) for a in m.annotations])
-        for slot, a, af in got:
-            if slot not in claimed:
-                judge(a, af, t, name)
-        claimed |= {slot for slot, _, _ in got}
-    for m, t, f in maybes:
-        for _, a, af in _slotted(model, [(a, f) for a in m.annotations]):
-            if _level(model, sec, [(a, af)], t, None, name)[0] in ("protected", "unknown"):
-                unknown.append(f"an overload of {name}() that may be the handler is secured")
-    by_slot: dict[str, list] = {}
-    for c in classes.values():
-        for slot, a, af in _slotted(model, [(a, model.index.file_of(c)) for a in c.annotations]):
-            if slot not in claimed:
-                by_slot.setdefault(slot, []).append((a, af, c))
-    for slot, group in by_slot.items():
-        states = [_level(model, sec, [(a, af)], c, None, c.name) for a, af, c in group]
-        kinds = {v[0] for v in states}
-        if kinds == {"protected"}:
-            protected.append(states[0][1])
-        elif kinds - {"public", "none"}:
-            unknown.append(next((v[2] for v in states if v[0] == "unknown"), "")
-                           or f"class-level security of {name}() disagrees up the hierarchy")
-    if protected:
-        return "protected", protected[0], ""
-    if unknown:
-        return "unknown", "", unknown[0]
-    return None
+def _combined(model, sec, route, got: dict, slots) -> tuple[str, str, str]:
+    """The verdict of annotations that all apply: every one of them has to pass."""
+    states = [got[s] for s in slots if s != "filter" or got[s][0] == "unknown"]
+    for want in ("protected", "unknown"):
+        hit = next((v for v in states if v[0] == want), None)
+        if hit:
+            return hit
+    public = [v for v in states if v[0] == "public"]
+    if not public:
+        return "none", "", ""
+    hollow = next((v for v in public if v[1].endswith(_NEVER_DENIES)), None)
+    if hollow:  # nothing is declared but a check that never denies
+        why = _class_disagrees(model, sec, route, slots)
+        if why:
+            return "unknown", "", why
+    return hollow or public[0]
 
 
 def _method_verdict(model, sec, route) -> tuple[str, str, str]:
-    """(M state in protected|public|unknown|none, source, reason). A 'public' that rests on a
-    check which never denies gives way to any other annotation that still applies."""
-    got = _nearest_verdict(model, sec, route)
-    if got[0] == "public" and got[1].endswith(_NEVER_DENIES):
-        return _also_enforced(model, sec, route) or got
-    return got
+    """(M state in protected|public|unknown|none, source, reason). Each slot has its own
+    method-over-class lookup. @EnableMethodSecurity applies all of them; legacy global method
+    security applies only the first kind that has an annotation."""
+    got = {s: _nearest_verdict(model, sec, route, s) for kind in _KINDS for s in kind}
+
+    def under(mode: str) -> tuple[str, str, str]:
+        if mode == "legacy":
+            kind = next((k for k in _KINDS if any(got[s][0] != "none" for s in k)), ())
+            return _combined(model, sec, route, got, kind)
+        return _combined(model, sec, route, got, [s for k in _KINDS for s in k])
+
+    ms = sec.method_security
+    if len(ms.modes) == 1 and not (ms.conditional or sec.hidden_config or sec.external_config):
+        return under(next(iter(ms.modes)))
+    new, legacy = under("new"), under("legacy")
+    if new[0] == legacy[0]:
+        return new
+    return "unknown", "", ("it cannot be told whether @EnableMethodSecurity or legacy global method "
+                           "security applies, and they combine these annotations differently")
 
 
-def _nearest_verdict(model, sec, route) -> tuple[str, str, str]:
-    """The verdict of the nearest annotated level; method beats class."""
+def _nearest_verdict(model, sec, route, slot: str) -> tuple[str, str, str]:
+    """The verdict of one slot at its nearest annotated level; method beats class."""
     if route.meta.get("declarations"):
-        got = _hierarchy_verdict(model, sec, route)
+        got = _hierarchy_verdict(model, sec, route, slot)
         if got is not None:
             return got
     found = _locate(model, route)
     if found is None:
-        return _recorded_verdict(sec, route)
+        return ("none", "", "") if slot == "filter" else _recorded_verdict(sec, route)
     t, f, own = found
     idx = model.index
     chain = [(t, f)] + [(s, idx.file_of(s)) for s in idx.supertypes(t)]
@@ -452,11 +463,11 @@ def _nearest_verdict(model, sec, route) -> tuple[str, str, str]:
     def verdict(group) -> tuple[str, str, str]:
         pairs = [(a, of) for m, ot, of in group for a in m.annotations]
         mine = own if own is not None and any(m is own for m, _, _ in group) else None
-        state = _level(model, sec, pairs, t, mine, route.handler_name)
+        state = _level(model, sec, pairs, t, mine, route.handler_name, slot)
         if state[0] != "none":
             return state
         class_pairs = [(a, cf) for ct, cf in chain for a in ct.annotations]
-        return _level(model, sec, class_pairs, t, None, t.name)
+        return _level(model, sec, class_pairs, t, None, t.name, slot)
 
     if own is not None:
         sig = _signature(own)
@@ -627,23 +638,29 @@ def _undecided(u: AuthVerdict) -> str:
     return f"URL-level verdict undecidable: {u.reason}" if u.state == "unknown" and u.reason else ""
 
 
-def _own_method_manager(model) -> str:
-    """The class that replaces the AccessDecisionManager of method security, if any."""
+def _replaced_in_config(model, method: str) -> str:
+    """The GlobalMethodSecurityConfiguration subclass that overrides `method`, if any."""
     for f in model.files:
         for t in iter_types(f):
             chain = [t, *model.index.supertypes(t)]
             if any(simple(n) == "GlobalMethodSecurityConfiguration" for c in chain for n in c.extends) \
-                    and any(x.name == "accessDecisionManager" for c in chain for x in c.methods):
+                    and any(x.name == method for c in chain for x in c.methods):
                 return t.name
     return ""
 
 
 def _resolve_view(model, sec, route) -> AuthVerdict:
     mstate, msource, mreason = _method_verdict(model, sec, route)
-    own = _own_method_manager(model) if mstate in ("protected", "public") else ""
+    own = _replaced_in_config(model, "accessDecisionManager") if mstate in ("protected", "public") else ""
     if own:
         mstate, mreason = "unknown", (f"{own} replaces the AccessDecisionManager of method security; "
                                       "its voters are not evaluated")
+    custom = _replaced_in_config(model, "customMethodSecurityMetadataSource")
+    if custom:  # it is consulted before every annotation, and may secure what has none
+        mstate, mreason = "unknown", (f"{custom} adds a custom method-security metadata source, "
+                                      "which is not evaluated")
+    elif sec.method_security.opaque:
+        mstate, mreason = "unknown", sec.method_security.opaque
     unresolved_path = bool(route.meta.get("path_unresolved")) or route.path == "<unresolved>"
     if route.meta.get("auth_unresolved"):  # it cannot be told under what this handler is served
         ignored = False if unresolved_path else _url_verdict(model, sec, route).ignored

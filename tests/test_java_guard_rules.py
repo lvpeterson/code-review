@@ -327,3 +327,100 @@ def test_custom_expression_handler_makes_annotations_unknown(tmp_path):
     for name, (files, extra, want) in cases.items():
         got, _ = one(tmp_path / name, files, meth(AUTHN, extra=extra))
         assert got["state"] == want, (name, got)
+
+
+LEGACY = "@EnableGlobalMethodSecurity(prePostEnabled = true, securedEnabled = true, jsr250Enabled = true)"
+NEW = "@EnableMethodSecurity(securedEnabled = true, jsr250Enabled = true)"
+NEVER_PRE = '@PreAuthorize("@authz.ok()")'
+SECURED = '@Secured("ROLE_A")'
+# name -> (method annotation, class annotation, extra type text, under legacy, under the new enabler)
+PRECEDENCE = {
+    "L1": (NEVER_PRE, SECURED, "", "public", "protected"),
+    "L2": (NEVER_PRE, '@RolesAllowed("A")', "", "public", "protected"),
+    "L3": ('@PostAuthorize("@authz.ok()")', "", "implements I", "public", "protected"),
+    "c2": ("@PermitAll", SECURED, "", "protected", "protected"),
+    "c2b": ('@PreAuthorize("permitAll()")', SECURED, "", "public", "protected"),
+    "post": ('@PostAuthorize("permitAll()")', "@PreAuthorize(\"hasRole('A')\")", "", "protected", "protected"),
+    "secured-over-jsr": ('@Secured("IS_AUTHENTICATED_ANONYMOUSLY")', '@RolesAllowed("A")', "", "public", "protected"),
+}
+
+
+def precedence(root, name, extra, files=None):
+    ann, cls, tail = PRECEDENCE[name][:3]
+    files = {**NEVER_BEAN, "I": '@Secured("ROLE_A") interface I {}', **(files or {})}
+    return one(root, files, meth(ann, cls, extra=extra, tail=tail))
+
+
+def test_method_security_precedence_follows_the_enabler(tmp_path):
+    for name, row in PRECEDENCE.items():
+        for enabler, want in ((LEGACY, row[3]), (NEW, row[4])):
+            got, ids = precedence(tmp_path / f"{name}-{enabler[7:12]}", name, enabler)
+            assert got["state"] == want, (name, enabler, got)
+            assert ("JAVA-AUTHZ-002" in ids) == name.startswith("L"), (name, ids)
+
+
+def test_method_security_precedence_unknown_when_the_enabler_cannot_be_told(tmp_path):
+    xml = '<beans xmlns="http://www.springframework.org/schema/beans" xmlns:s="http://www.springframework.org/schema/security"><s:global-method-security secured-annotations="enabled"/></beans>'
+    cases = {"both": (NEW, {"G": LEGACY + " class G {}"}),
+             "conditional": ("", {"G": '@Profile("x") ' + LEGACY + " class G {}"}),
+             "xml": (NEW, {})}
+    for case, (extra, files) in cases.items():
+        for name, row in PRECEDENCE.items():
+            root = tmp_path / f"{case}-{name}"
+            if case == "xml":
+                write_tree(root, {"src/main/resources/security.xml": xml})
+            got, _ = precedence(root, name, extra, files)
+            want = row[3] if row[3] == row[4] else "unknown"
+            assert got["state"] == want, (case, name, got)
+
+
+def test_legacy_filter_annotations_shadow_lower_kinds(tmp_path):
+    for extra, want in ((LEGACY, "unprotected"), (NEW, "protected")):
+        got, _ = one(tmp_path / want, {}, meth('@PostFilter("true")', SECURED, extra=extra))
+        assert got["state"] == want, got
+
+
+ROLE = '@Secured("ROLE_ADMIN")'
+PERMIT = '@PreAuthorize("permitAll()")'
+
+
+def test_legacy_pre_post_annotations_alone_shadow_secured(tmp_path):
+    cases = {"prefilter": ('@PreFilter("true") ' + ROLE, "", "unprotected"),
+             "postfilter": ('@PostFilter("true") ' + ROLE, "", "unprotected"),
+             "postauthorize": ('@PostAuthorize("permitAll()") ' + ROLE, "", "public"),
+             "class-filter": (ROLE, '@PostFilter("true")', "unprotected"),
+             # kind comes before specificity
+             "class-permit": (ROLE, PERMIT, "public")}
+    for name, (ann, cls, want) in cases.items():
+        got, _ = one(tmp_path / name, {}, meth(ann, cls, extra=LEGACY))
+        assert got["state"] == want, (name, got)
+        got, _ = one(tmp_path / f"new-{name}", {}, meth(ann, cls, extra=NEW))
+        assert got["state"] == "protected", (name, got)
+
+
+def test_custom_metadata_source_makes_methods_unknown(tmp_path):
+    config = ("class G extends GlobalMethodSecurityConfiguration { protected MethodSecurityMetadataSource "
+              "customMethodSecurityMetadataSource() { return new M(); } }")
+    for name, ann in (("secured", ROLE), ("permit", PERMIT), ("none", "")):
+        got, _ = one(tmp_path / name, {"G": LEGACY + " " + config}, meth(ann, extra=""))
+        assert got["state"] == "unknown" and "metadata source" in got["reason"], (name, got)
+
+
+XML = ('<beans xmlns="http://www.springframework.org/schema/beans" '
+       'xmlns:s="http://www.springframework.org/schema/security">%s</beans>')
+GMS = '<s:global-method-security pre-post-annotations="enabled" secured-annotations="enabled" %s>%s</s:global-method-security>'
+
+
+def test_xml_global_method_security_is_the_legacy_enabler(tmp_path):
+    cases = {"secured": (GMS % ("", ""), ROLE, "", "protected"),
+             "kind-first": (GMS % ("", ""), ROLE, PERMIT, "public"),
+             "source": (GMS % ('metadata-source-ref="m"', ""), ROLE, "", "unknown"),
+             "pointcut": (GMS % ("", '<s:protect-pointcut expression="e" access="ROLE_A"/>'), "", "", "unknown"),
+             "voters": (GMS % ('access-decision-manager-ref="m"', ""), ROLE, "", "unknown"),
+             "with-http": ('<s:http/>' + GMS % ("", ""), "", "", "unknown")}
+    for name, (body, ann, cls, want) in cases.items():
+        root = tmp_path / name
+        write_tree(root, {"src/main/resources/security.xml": XML % body})
+        got, ids = one(root, {}, meth(ann, cls, extra=""))
+        assert got["state"] == want, (name, got)
+        assert "JAVA-AUTHZ-003" not in ids, (name, ids)

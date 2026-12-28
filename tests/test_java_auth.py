@@ -123,7 +123,8 @@ def test_class_level_annotation_and_method_override(tmp_path):
            '  @PermitAll @GetMapping("/b") public String b() { return ""; }\n}\n')
     rs, _ = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": ENABLE})
     assert rs["a"].meta["auth"]["state"] == "protected"
-    assert rs["b"].meta["auth"]["state"] == "public"
+    # Task 6: jsr250 is off here, so Spring never reads @PermitAll; the class rule still applies
+    assert rs["b"].meta["auth"]["state"] == "protected"
 
 
 def test_unresolved_path_is_unknown(tmp_path):
