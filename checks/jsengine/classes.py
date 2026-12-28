@@ -438,6 +438,11 @@ def made_once(model, rel: str, cls: ClassIR) -> bool:
     return cache[id(cls)]
 
 
+def made_at_one_site(model, rel: str, cls: ClassIR) -> bool:
+    """Is `cls`, its subclasses included, made by exactly one `new` in the project?"""
+    return len(_sites_of(model, [(rel, cls), *_subclasses(model, rel, cls)])) == 1
+
+
 def _instance_kept(model, rel, fn, n, parent, grand, strict) -> bool:
     """Is the instance made by `n` held where its uses can be checked, and left as made?"""
     mode = "instance" if strict else None

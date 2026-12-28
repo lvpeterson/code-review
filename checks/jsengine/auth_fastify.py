@@ -16,20 +16,19 @@ the proof model of `flow.py`:
 """
 from __future__ import annotations
 
-from checks.jsengine import auth, credential_writes, flow, keys, verifiers
+from checks.jsengine import assumptions, auth, credential_writes, flow, keys, verifiers
 from checks.jsengine.auth import AuthState, _Cls, _combine, _sequence
 from checks.jsengine.auth_tables import AUTH_NAME_HINT
 from checks.jsengine.bindings import origins, resolve_value
-from checks.jsengine.exprs import (chain, hidden_writes, is_name, literal_bool, nodes, proving, text,
-                                   unwrap_await)
+from checks.jsengine.exprs import (assigned_names, chain, declared_names, hidden_writes, is_name, literal_bool,
+                                   nodes, pattern_names, proving, text, unwrap_await)
 from checks.jsengine.ir import FunctionIR, iter_calls
 from checks.jsengine.options import UNREADABLE, option_sets, walk_parents
 from checks.jsengine.routes_express import _literal_items
-from checks.jsengine.routes_fastify import PROTECTING, FastifyContext, Hook
+from checks.jsengine.routes_fastify import (_SENDS, PROTECTING, FastifyContext, Hook, before, plain_payload,
+                                            send_call)
 from core.models import Route
 
-_SEND_CHAIN = {"code", "status", "header", "headers", "type", "serializer"}
-_SENDS = {"send", "redirect"}
 _SENSIBLE = {"unauthorized", "forbidden"}  # `@fastify/sensible`: they send; without it they throw
 _BEARER_KEYS = {"keys", "addHook", "errorResponse", "contentType", "bearerType", "specCompliance",
                 "verifyErrorLogLevel", "auth"}
@@ -87,12 +86,55 @@ def _replaced_methods(model) -> set:
                 for n in nodes(fn.body):
                     if n.get("k") in ("assign", "assignx"):
                         out.add((n.get("target") or {}).get("prop"))
-                    args = n.get("args") or []
-                    if n.get("k") == "call" and (n.get("callee") or {}).get("prop") in ("decorateRequest",
-                                                                                        "decorateReply") \
-                            and args and args[0].get("k") == "str":
+                        computed = (n.get("target") or {}).get("computed") or {}
+                        if computed.get("k") == "str":
+                            out.add(computed.get("v"))
+                    if n.get("k") != "call":
+                        continue
+                    args, callee = n.get("args") or [], n.get("callee") or {}
+                    prop, base = callee.get("prop"), callee.get("obj") or {}
+                    named = args[1:] if is_name(base, "Object") and prop in ("assign", "defineProperties") else []
+                    if prop in ("decorateRequest", "decorateReply") and args and args[0].get("k") == "str":
                         out.add(args[0]["v"])
+                    if (is_name(base, "Object") or is_name(base, "Reflect")) and prop in ("defineProperty", "set") \
+                            and len(args) > 1 and args[1].get("k") == "str":
+                        out.add(args[1]["v"])
+                    for a in named:
+                        out.update(p.get("key") for p in a.get("props") or [])
     return model.cache["jsauth_fastify_replaced"]
+
+
+def _tainted(model) -> set:
+    """The request properties that hold something whether or not a check set them: decorated with a
+    getter or a truthy default, or set by `setDecorator`. "*": any property."""
+    if "jsauth_fastify_tainted" not in model.cache:
+        out = model.cache["jsauth_fastify_tainted"] = set()
+        for f in model.ir.values():
+            for fn in f.functions:
+                for c in iter_calls(fn):
+                    args, prop = c.get("args") or [], (c.get("callee") or {}).get("prop")
+                    if prop not in ("decorateRequest", "setDecorator") or not args:
+                        continue
+                    value = args[1] if len(args) > 1 else None
+                    empty = value is None or value.get("k") == "null" or is_name(value, "undefined") \
+                        or value.get("k") in ("bool", "num", "str") and value.get("v") in (False, 0, "0", "", "false")
+                    if prop == "setDecorator" or not empty:
+                        out.add(args[0].get("v") if args[0].get("k") == "str" else "*")
+    return model.cache["jsauth_fastify_tainted"]
+
+
+def _reads_tainted(model, files, req: set) -> str | None:
+    """A request property the code of `files` reads that is filled without a check."""
+    tainted = _tainted(model)
+    for rel in files if tainted else ():
+        for fn in model.ir[rel].functions if rel in model.ir else ():
+            for n in nodes([fn.body, [p.pattern for p in fn.params]]):
+                prop = n.get("prop") if n.get("k") == "member" else n.get("key")
+                if n.get("k") == "call" and (n.get("callee") or {}).get("prop") == "getDecorator" and n.get("args"):
+                    prop = n["args"][0].get("v")
+                if prop and (prop in tainted or "*" in tainted and is_name(n.get("obj")) and n["obj"].get("id") in req):
+                    return prop
+    return None
 
 
 def _jwt_methods(model, ctx: FastifyContext, cid: str) -> dict:
@@ -108,7 +150,19 @@ def _jwt_methods(model, ctx: FastifyContext, cid: str) -> dict:
                 continue  # the method has a name that is not known
             method = name["v"] if name else f"{space['v']}JwtVerify" if space else "jwtVerify"
             why = None
-            if "secret" not in opts:
+            for key, plain in (("jwtDecode", "JwtDecode"), ("jwtSign", "JwtSign")):
+                other = opts.get(key)
+                if other is not None and other.get("k") != "str":
+                    why = f"the @fastify/jwt option {key} cannot be read"
+                    continue
+                taken = other["v"] if other else f"{space['v']}{plain}" if space else key[:3] + key[3:]
+                if taken == method:
+                    why = f"the @fastify/jwt options give {method} to two methods"
+                elif other and taken.lower().endswith("verify"):
+                    out[taken] = f"request.{taken} is the {key} method, which verifies nothing"
+            if why:
+                pass
+            elif "secret" not in opts:
                 why = "@fastify/jwt is given no secret"
             else:
                 why = _secret_refusal(model, reg.file, reg.fn, opts["secret"])
@@ -122,20 +176,6 @@ def _jwt_methods(model, ctx: FastifyContext, cid: str) -> dict:
 
 # -- one function ------------------------------------------------------------------
 
-def _send_call(e, reply: set, sends=frozenset(_SENDS)):
-    """The call `e` when it is `[await] reply.[code(..).]send(..)`."""
-    call, _ = unwrap_await(e)
-    if not isinstance(call, dict) or call.get("k") != "call":
-        return None
-    callee = call.get("callee") or {}
-    if callee.get("k") != "member" or callee.get("prop") not in sends:
-        return None
-    base = callee.get("obj") or {}
-    while base.get("k") == "call" and (base.get("callee") or {}).get("prop") in _SEND_CHAIN:
-        base = base["callee"].get("obj") or {}
-    return call if base.get("k") == "name" and base.get("id") in reply else None
-
-
 def _send_places(body, reply: set, sends, tail: bool, out: dict) -> None:
     """For each statement that only sends a reply: "returned" when `return reply` or `return` follows,
     "tail" when nothing runs after it, else absent."""
@@ -144,7 +184,7 @@ def _send_places(body, reply: set, sends, tail: bool, out: dict) -> None:
         last = tail and i == len(body) - 1
         following = body[i + 1] if i + 1 < len(body) else None
         k = s.get("k")
-        if k == "expr" and _send_call(s.get("e"), reply, sends):
+        if k == "expr" and send_call(s.get("e"), reply, sends):
             back = (following or {}).get("e")
             if following and following.get("k") == "return" and back and back.get("k") == "name" \
                     and back.get("id") in reply:
@@ -224,7 +264,7 @@ class _Guard:
         callee = e.get("callee") or {}
         if f.is_sink(callee) and len(args) == 1:  # `done(err)`: the route is not reached
             a = args[0]
-            if a.get("k") == "new" or f.is_error_arg(a) or a.get("k") == "name" and a.get("id") in self.errors:
+            if a.get("k") == "new" or f.is_error_arg(a) or id(a) in self.errors:
                 f.ev(args, p)
                 return True
         if self._verify_call(f, e) and args and args[-1].get("k") == "func":
@@ -236,13 +276,17 @@ class _Guard:
     def ends(self, f, e) -> bool:
         if f.top_fn is not self.hook or f.scope.fn is not self.hook or self.done or self.mode != "hook":
             return False
-        if not _send_call(e, self.reply, self.sends):
+        if not send_call(e, self.reply, self.sends):
             return False
         place = self.places.get(id(e))
         if e.get("k") == "await" or place == "returned":
             return True
         if place == "tail" and not self.delayed:
-            return True
+            call = send_call(e, self.reply, self.sends)
+            args = call.get("args") or []
+            if call["callee"].get("prop") != "send" or not args \
+                    or plain_payload(f.model, f.rel, f.scope.fn, args[0], self.errors):
+                return True
         self.bare = e.get("line", 0)
         return False
 
@@ -253,7 +297,7 @@ class _Guard:
             return True  # only calling `done` lets the request go on
         if e is None and self.mode == "hook" and not self.hook.is_async:
             self.hangs = True
-        if e is not None and self.mode == "hook" and _send_call(e, self.reply, self.sends):
+        if e is not None and self.mode == "hook" and send_call(e, self.reply, self.sends):
             return True
         if e is not None and self.mode == "validate":
             value = unwrap_await(e)[0]
@@ -272,7 +316,74 @@ class _Guard:
         return True
 
 
-def _deny_like(model, rel, f: FunctionIR, done: str | None) -> str | None:
+def _no_promise(e: dict, done: str, reply: set, sends) -> bool:
+    """Is what a hook that takes `done` returns surely nothing that lets the request go on by itself?"""
+    k = e.get("k")
+    if k == "cond":
+        return all(_no_promise(e.get(x) or {}, done, reply, sends) for x in ("then", "else"))
+    if k == "bin" and e.get("op") in ("&&", "||", "??"):
+        return all(_no_promise(e.get(x) or {}, done, reply, sends) for x in ("l", "r"))
+    if k == "name":
+        return e.get("id") in reply or e.get("id") == "undefined"
+    e = unwrap_await(e)[0]
+    return bool(send_call(e, reply, sends)) or e.get("k") == "call" and is_name(e.get("callee"), done)
+
+
+def _truthy_names(cond: dict) -> set:
+    """The names that hold something when `cond` is true."""
+    k = cond.get("k")
+    if k == "name":
+        return {cond.get("id")}
+    if k == "bin":
+        op, left, right = cond.get("op"), cond.get("l") or {}, cond.get("r") or {}
+        if op == "&&":
+            return _truthy_names(left) | _truthy_names(right)
+        if op == "instanceof":
+            return _truthy_names(left)
+        if op == "!=" and right.get("k") == "null":
+            return _truthy_names(left)
+    return set()
+
+
+def _bound_uses(file, stmts, name: str) -> list:
+    """The reads of `name` in `stmts` that are of the binding in force where `stmts` begin; none when
+    it is assigned or declared again there."""
+    out, todo = [], [stmts]
+    while todo:
+        for n in nodes(todo.pop()):
+            k = n.get("k")
+            if k == "func":
+                g = file.function(n.get("ref"))
+                own = {p.name for p in g.params} | declared_names(g.body) | {
+                    m.get("id") for p in g.params for m, _, _ in pattern_names(p.pattern)} if g else {name}
+                if g and name in assigned_names(flow.tree(file, g)):
+                    return []
+                if name not in own:
+                    todo.append(g.body)
+            elif k == "name" and n.get("id") == name:
+                out.append(n)
+    if name in assigned_names(nodes(stmts)) or name in declared_names(stmts):
+        return []
+    return out
+
+
+def _error_uses(file, hook: FunctionIR) -> set:
+    """The ids of the name reads that surely hold an error: a `catch` binding inside its block, or a
+    value read where it was just tested."""
+    out: set = set()
+    bodies = [hook.body, *(g.body for n in flow.tree(file, hook)
+                           if n.get("k") == "func" and (g := file.function(n.get("ref"))))]
+    for body in bodies:
+        for n in nodes(body):
+            if n.get("k") == "try" and n.get("param") and n.get("catch") is not None:
+                out.update(map(id, _bound_uses(file, n["catch"], n["param"])))
+            elif n.get("k") == "if":
+                for name in _truthy_names(n.get("cond") or {}):
+                    out.update(map(id, _bound_uses(file, n.get("then"), name)))
+    return out
+
+
+def _deny_like(model, rel, f: FunctionIR, done: str | None, jwt: dict) -> str | None:
     """Does `f` do anything that looks like refusing a request, without it being proof?"""
     for n in flow.tree(model.ir[rel], f):
         if n.get("k") != "call":
@@ -281,7 +392,7 @@ def _deny_like(model, rel, f: FunctionIR, done: str | None) -> str | None:
         if done and is_name(n.get("callee"), done) and args and args[0].get("k") == "new":
             return "passes an error to done on some path"
         prop = (n.get("callee") or {}).get("prop") or ""
-        if prop.lower().endswith("verify") or prop.endswith("BearerAuth") or prop == "authenticate":
+        if jwt.get(prop) or prop.lower().endswith("verify") or prop.endswith("BearerAuth") or prop == "authenticate":
             return f"calls {text(n.get('callee'))}, which proves nothing as written"
         if prop == "code" and n.get("args") and auth._is_deny_status(n["args"][0]):
             return "sets a 401/403 status, which does not stop the request by itself"
@@ -294,7 +405,7 @@ def _analyze(model, ctx: FastifyContext, cid: str, rel: str, f: FunctionIR, hook
     if (id(ctx), cid) not in jwt:
         jwt[id(ctx), cid] = _jwt_methods(model, ctx, cid)
     jwt = jwt[id(ctx), cid]
-    delayed = ctx.changes_send
+    delayed = ctx.changes_send or ctx.delayed_now
     memo = model.cache.setdefault("jsauth_fastify", {})
     key = (id(ctx), rel, f.id, hook == "preParsing", mode, tuple(sorted(jwt.items())), delayed, hidden_writes(model))
     if key not in memo:
@@ -328,11 +439,9 @@ def _analyze_body(model, rel, f: FunctionIR, hook, mode, jwt, delayed) -> _Cls:
     found = list(flow.tree(model.ir[rel], f))
     if done and mode == "hook":
         for n in nodes(f.body):
-            e = unwrap_await(n.get("e"))[0] if n.get("k") == "return" and n.get("e") else None
-            if isinstance(e, dict) and e.get("k") in ("call", "new") and not _send_call(e, reply, sends) \
-                    and not is_name(e.get("callee"), done):
-                return _Cls("unknown", f"{where} returns a promise and also takes `done`", files=[rel])
-    errors = {n["param"] for n in found if n.get("k") == "try" and n.get("param")}
+            if n.get("k") == "return" and n.get("e") and not _no_promise(n["e"], done, reply, sends):
+                return _Cls("unknown", f"{where} can return a promise and also takes `done`", files=[rel])
+    errors = _error_uses(model.ir[rel], f)
     places: dict = {}
     _send_places(f.body, reply, sends, True, places)
     guard = _Guard(f, reply, done, jwt, mode, delayed, places, errors, sends)
@@ -350,6 +459,11 @@ def _analyze_body(model, rel, f: FunctionIR, hook, mode, jwt, delayed) -> _Cls:
         why = ", ".join(dict.fromkeys(res_.proofs)) or "proof on every path"
         out = _Cls("protective", f"{where}: the request goes on only with {why}", files=files)
         # `jwtVerify()` reads the header itself
+        spoiled = assumptions.TRUST_SERVER_STATE and not any("Verify()" in p for p in res_.proofs) \
+            and _reads_tainted(model, dict.fromkeys([rel, *files]), set(req))
+        if spoiled:
+            out = _Cls("unknown", f"{where}: request.{spoiled} is filled by a decorator, so reading it proves "
+                                  f"nothing", files=files)
         if auth._fallback_credential(model) and (any("Verify()" in p for p in res_.proofs)
                                                  or credential_writes.reads(model, dict.fromkeys([rel, *files]))):
             out = _Cls("unknown", f"{where}: {auth._FILLED}", files=files)
@@ -360,7 +474,7 @@ def _analyze_body(model, rel, f: FunctionIR, hook, mode, jwt, delayed) -> _Cls:
                                f"return the reply", files=files)
     if jumps:
         return _Cls("unknown", f"{where}: a labelled break or continue can skip a check", files=files)
-    deny = _deny_like(model, rel, f, done)
+    deny = _deny_like(model, rel, f, done, jwt)
     if deny:
         return _Cls("unknown", "; ".join([f"{where}: {deny}", *refused]), files=files)
     for c in iter_calls(f):
@@ -476,7 +590,18 @@ def _decorator(model, ctx, owner: str, name: str) -> list:
     return list(found.values())
 
 
-def _member(model, ctx, cid, owner: str, prop: str, hook, mode, depth) -> _Cls:
+def _loaded_by(ctx, owner: str, name: str, at) -> bool:
+    """Was a definition of the decorator `name` surely run by `at`?"""
+    seen = {c.id for c in _chain(ctx, owner)}
+    return any(before(d.stamp, at) for c, d in ctx.decorators.get(name, []) if c in seen)
+
+
+def _not_yet(name: str) -> _Cls:
+    return _unknown(f"the decorator {name} may not exist yet where the route is added, and a hook that "
+                    f"is undefined is left out")
+
+
+def _member(model, ctx, cid, owner: str, prop: str, hook, mode, depth, need=None) -> _Cls:
     """`instance.<prop>` used as a hook."""
     defs = _decorator(model, ctx, owner, prop)
     if _decorator(model, ctx, owner, None):
@@ -485,6 +610,8 @@ def _member(model, ctx, cid, owner: str, prop: str, hook, mode, depth) -> _Cls:
         for spec, names in (("@fastify/bearer-auth", "verifyBearerAuth"), ("@fastify/basic-auth", "basicAuth")):
             regs = _registered(ctx, owner, spec)
             if prop == names and regs:
+                if need and not any(before(r.stamp, need[0]) for r in regs):
+                    return _not_yet(prop)
                 return _bearer(model, regs) if prop == "verifyBearerAuth" else _basic(model, ctx, cid, regs)
         return _unknown(f"no definition of the decorator {prop} is visible here")
     if len(defs) > 1:
@@ -492,10 +619,14 @@ def _member(model, ctx, cid, owner: str, prop: str, hook, mode, depth) -> _Cls:
     d = defs[0]
     if not d.provable or d.expr is None:
         return _unknown(f"the decorator {prop} may not be defined")
-    return _classify(model, ctx, cid, d.expr, d.file, d.fn, hook, d.inst, mode, depth + 1)
+    if need and not _loaded_by(ctx, owner, prop, need[0]):
+        return _not_yet(prop)
+    # what the decorator is made of is read where it is defined
+    return _classify(model, ctx, cid, d.expr, d.file, d.fn, hook, d.inst, mode, depth + 1,
+                     None if d.expr.get("k") == "arr" or not need else (d.stamp,))
 
 
-def _composite(model, ctx, cid, owner, e, rel, fn, hook, inst, depth) -> _Cls:
+def _composite(model, ctx, cid, owner, e, rel, fn, hook, inst, depth, need) -> _Cls:
     """`fastify.auth([a, b], { relation })` of `@fastify/auth`."""
     regs = _registered(ctx, owner, "@fastify/auth")
     args = e.get("args") or []
@@ -526,7 +657,7 @@ def _composite(model, ctx, cid, owner, e, rel, fn, hook, inst, depth) -> _Cls:
             if item.get("k") == "arr":
                 out.append(combine(item.get("items") or [], "or" if how == "and" else "and", level + 1))
             else:
-                out.append(_classify(model, ctx, cid, item, rel, fn, hook, inst, "auth", depth + 1))
+                out.append(_classify(model, ctx, cid, item, rel, fn, hook, inst, "auth", depth + 1, need))
         if how == "and":
             return _sequence(out)
         return _combine(out)
@@ -535,8 +666,9 @@ def _composite(model, ctx, cid, owner, e, rel, fn, hook, inst, depth) -> _Cls:
     return combine(items or [], relation, 0)
 
 
-def _classify(model, ctx, cid, e, rel, fn, hook, inst, mode="hook", depth=0) -> _Cls:
-    """The class of the hook expression `e`, for a route of the context `cid`."""
+def _classify(model, ctx, cid, e, rel, fn, hook, inst, mode="hook", depth=0, need=None) -> _Cls:
+    """The class of the hook expression `e`, for a route of the context `cid`. `need`: (when `e` is
+    read,) if it is left out without an error when it does not exist yet."""
     if depth > _MAX or not isinstance(e, dict):
         return _unknown("the hook cannot be followed")
     k = e.get("k")
@@ -548,12 +680,12 @@ def _classify(model, ctx, cid, e, rel, fn, hook, inst, mode="hook", depth=0) -> 
     if k == "member":
         owner = _instance(model, ctx, rel, fn, e.get("obj"), inst)
         if owner is not None and e.get("prop"):
-            return _member(model, ctx, cid, owner, e["prop"], hook, mode, depth)
+            return _member(model, ctx, cid, owner, e["prop"], hook, mode, depth, need)
     if k == "call" and (e.get("callee") or {}).get("k") == "member":
         owner = _instance(model, ctx, rel, fn, e["callee"].get("obj"), inst)
         if owner is not None:
             if e["callee"].get("prop") == "auth" and not _decorator(model, ctx, owner, "auth"):
-                return _composite(model, ctx, cid, owner, e, rel, fn, hook, inst, depth)
+                return _composite(model, ctx, cid, owner, e, rel, fn, hook, inst, depth, need)
             return _unknown(f"what {text(e)} returns is not analysed")
     if k == "name" and e.get("id") not in inst:
         items = _literal_items(model, rel, e)
@@ -574,7 +706,7 @@ def _classify(model, ctx, cid, e, rel, fn, hook, inst, mode="hook", depth=0) -> 
 def classify_hook(model, ctx: FastifyContext, cid: str, h: Hook) -> _Cls:
     if h.bearer is not None:
         return _bearer(model, [h.bearer])
-    return _classify(model, ctx, cid, h.expr, h.file, h.fn, h.name, h.inst)
+    return _classify(model, ctx, cid, h.expr, h.file, h.fn, h.name, h.inst, need=(h.at,) if h.bare else None)
 
 
 # -- routes ------------------------------------------------------------------------
@@ -607,6 +739,7 @@ def _resolve(model, route: Route, ctx: FastifyContext) -> tuple[AuthState, list]
     if info is None:
         return AuthState("unknown", "route registration not found", ["the route could not be located"]), []
     cid = info.context
+    ctx.delayed_now = info.delays
     rewrites = [w for c in _chain(ctx, cid) for w in c.rewrites]
     reasons, unknown, protective = [], [], []
     files = [route.file]
@@ -659,6 +792,7 @@ def resolve(model, route: Route, ctx: FastifyContext) -> AuthState:
 
 def never(model, ctx: FastifyContext) -> list:
     """(file, line, name, fid) of the hooks that look like auth and never deny."""
+    ctx.delayed_now = False
     seen: dict = {}
     hooks = [(c.id, h) for c in ctx.contexts.values() for h in c.hooks]
     hooks += [(r.context, h) for r in ctx.routes.values() for h in r.hooks]

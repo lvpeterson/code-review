@@ -240,7 +240,10 @@ PLUGINS = {
         "app.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'], addHook: false });\n" + GET, NO),
     "bearer verify by hand": (
         "app.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'], addHook: false });\n"
-        + _get("preHandler: app.verifyBearerAuth"), YES),
+        + _get("preHandler: app.verifyBearerAuth"), DUNNO),
+    "bearer verify by hand once loaded": (
+        "app.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'], addHook: false });\n"
+        "app.after(() => { app.get('/a', { preHandler: app.verifyBearerAuth }, h); });\n", YES),
     "bearer preParsing": (
         "app.register(require('@fastify/bearer-auth'), { keys: ['sk_9f8a7b6c'], addHook: 'preParsing' });\n" + GET,
         YES),
@@ -568,3 +571,232 @@ def test_instance_held_by_a_class(tmp_path, js_mode, body, state):
     model = project.get_model(tmp_path)
     routes, ctx = discover(model)
     assert [resolve(model, r, ctx).state for r in routes] == [state]
+
+
+# -- a decorator that may not exist yet where the route is added ------------------------------------
+_FPD = "app.register(fp(async (a) => { a.decorate('authenticate', auth); }));\n"
+_USE = "app.get('/a', { preHandler: app.authenticate }, h);\n"
+ORDER = {
+    "queued plugin, route in the same body": (_FPD + _USE, DUNNO),
+    "decorated after the route": (_USE + "app.decorate('authenticate', auth);\n", DUNNO),
+    "decorated before the route": ("app.decorate('authenticate', auth);\n" + _USE, YES),
+    "awaited register": ("async function m() { await app.register(fp(async (a) => { a.decorate('authenticate', auth) }));\n"
+                         + _USE + "}\nm();\n", YES),
+    "awaited after": ("async function m() { app.register(fp(async (a) => { a.decorate('authenticate', auth) }));\n"
+                      "await app.after();\n" + _USE + "}\nm();\n", YES),
+    "after without await": (_FPD + "app.after();\n" + _USE, DUNNO),
+    "inside a later after": (_FPD + "app.after(() => { " + _USE + " });\n", YES),
+    "conditional await": ("async function m() { app.register(fp(async (a) => { a.decorate('authenticate', auth) }));\n"
+                          "if (x) await app.after();\n" + _USE + "}\nm();\n", DUNNO),
+    "await in a helper not awaited": (
+        "app.register(fp(async (a) => { a.decorate('authenticate', auth) }));\n"
+        "async function w() { await app.after() }\nw();\n" + _USE, DUNNO),
+    "route in a later plugin": (_FPD + "app.register(async (a) => { a.get('/a', { onRequest: a.authenticate }, h) });\n", YES),
+    "route in an earlier plugin": (
+        "app.register(async (a) => { a.get('/a', { onRequest: a.authenticate }, h) });\n" + _FPD, DUNNO),
+    "later sibling inside one plugin": (
+        "app.register(async (b) => { b.register(fp(async (a) => { a.decorate('authenticate', auth) }));\n"
+        "b.get('/a', { preHandler: b.authenticate }, h) });\n", DUNNO),
+    "in a route object": (_FPD + "app.route({ method: 'GET', url: '/a', onRequest: app.authenticate, handler: h });\n",
+                          DUNNO),
+    "in options written before the decorator": (
+        "const o = { preHandler: app.authenticate };\napp.decorate('authenticate', auth);\napp.get('/a', o, h);\n",
+        DUNNO),
+    "in options written after the decorator": (
+        "app.decorate('authenticate', auth);\nconst o = { preHandler: app.authenticate };\napp.get('/a', o, h);\n",
+        YES),
+    "decorator taken from another before it exists": (
+        "app.decorate('authenticate', app.later);\napp.decorate('later', auth);\n" + _USE, DUNNO),
+    "decorated in one after, used in the next": (
+        "app.after(() => { app.register(fp(async (a) => { a.decorate('authenticate', auth) })) });\n"
+        "app.after(() => { " + _USE + " });\n", YES),
+    "helper called before the decorator": (
+        "function add() { " + _USE + "}\nadd();\napp.decorate('authenticate', auth);\n", DUNNO),
+    "decorated in ready": ("app.ready(() => app.decorate('authenticate', auth));\n" + _USE, DUNNO),
+    "basicAuth before load": (
+        "app.register(require('@fastify/basic-auth'), { validate: async (u, p) => "
+        "{ if (p !== process.env.API_KEY) throw new Error('x') } });\n"
+        "app.get('/a', { onRequest: app.basicAuth }, h);\n", DUNNO),
+}
+
+# -- a bare send that something may delay ----------------------------------------------------------
+_BARE = "app.get('/a', { onRequest: [app.authenticate] }, h);\n"
+_SEND = "if (!request.session.userId) reply.code(401).send({ e: 1 })"
+DELAY = {
+    "sync error handler": (
+        DOC + "app.setErrorHandler((err, req, reply) => { reply.code(401).send({ m: 'x' }) });\n" + _BARE, YES),
+    "async error handler": (
+        DOC + "app.setErrorHandler(async (err, req, reply) => { await report(err); return reply.send('x') });\n" + _BARE,
+        DUNNO),
+    "error handler that sends later": (
+        DOC + "app.setErrorHandler((err, req, reply) => { report(err).then(() => reply.send('x')) });\n" + _BARE, DUNNO),
+    "unread error handler": (DOC + "app.setErrorHandler(handlers.error);\n" + _BARE, DUNNO),
+    "async onError": (DOC + "app.addHook('onError', async (req, reply, err) => { await report(err) });\n" + _BARE, DUNNO),
+    "async preSerialization": (
+        "app.addHook('preSerialization', async (r, p, x) => { await z(); return x });\n" + _hook(_SEND), DUNNO),
+    "unread hook name": ("for (const [n, f] of list) app.addHook(n, f);\n" + DOC + _BARE, DUNNO),
+    "route errorHandler": (
+        DOC + _get("onRequest: [app.authenticate], errorHandler: async (e, r, p) => { await z(); p.send('x') }"), DUNNO),
+    "route onError": (DOC + _get("onRequest: [app.authenticate], onError: async (r, p, e) => { await z() }"), DUNNO),
+    "route preSerialization": (
+        "app.get('/a', { onRequest: async (request, reply) => { " + _SEND + " }, "
+        "preSerialization: async (r, p, x) => { await z(); return x } }, h);\n", DUNNO),
+    "spread that may hold onSend": (DOC + _get("...extra, onRequest: [app.authenticate]"), DUNNO),
+    "onRoute that adds onSend": ("app.addHook('onRoute', (r) => { r.onSend = async () => {} });\n" + DOC + _BARE,
+                                 DUNNO),
+    "stream payload": (
+        "const fs = require('fs');\n" + _hook("if (!request.session.userId) reply.code(401).send(fs.createReadStream('x'))"),
+        DUNNO),
+    "unread payload": (_hook("if (!request.session.userId) reply.code(401).send(page)"), DUNNO),
+    "returned stream": (_hook("if (!request.session.userId) return reply.code(401).send(page)"), YES),
+    "literal payload": (_hook(_SEND), YES),
+}
+
+# -- callback hooks ---------------------------------------------------------------------------------
+_D = "(request, reply, done)"
+_NO = "if (!request.session.userId) "
+CALLBACKS = {
+    "error name reused by a callback": (
+        _hook("try { parse(request) } catch (err) { return done(err) }\n if (request.session.userId) return done();\n"
+              " legacyCheck(request, (err) => done(err));", _D), DUNNO),
+    "error variable that may be empty": (
+        _hook("let err; try { check(request) } catch (err) { request.log.error(err) } "
+              + _NO + "return done(err); done()", _D), DUNNO),
+    "error replaced in the catch": (
+        _hook("try { check(request) } catch (e) { e = null; return done(e) } "
+              + _NO + "return done(new Error('x')); done()", _D), DUNNO),
+    "error guarded by if": (
+        _hook("legacyCheck(request, (err) => { if (err) return done(err); if (!request.session.userId) "
+              "return done(new Error('x')); done() })", _D), YES),
+    "error guard the wrong way round": (
+        _hook("legacyCheck(request, (err) => { if (!err) return done(err); done() })", _D), DUNNO),
+    "returns a promise variable": (_hook("const p = audit(request); " + _NO + "return p; done()", _D), DUNNO),
+    "returns a ternary with a promise": (_hook("return request.session.userId ? done() : audit(request)", _D), DUNNO),
+    "returns a logical with a promise": (
+        _hook(_NO + "return cond && audit(request); done()", _D), DUNNO),
+    "returns a ternary of done": (
+        _hook("return request.session.userId ? done() : done(new Error('x'))", _D), YES),
+}
+
+# -- state and methods replaced ---------------------------------------------------------------------
+_USER = _hook("if (!request.user) throw new Error('x')", kind="preHandler")
+_JWT = ADD + GET
+REPLACED = {
+    "user with a getter": ("app.decorateRequest('user', { getter() { return this.headers['x-user'] } });\n"
+                           "// session\n" + _USER, DUNNO),
+    "user with a truthy default": ("app.decorateRequest('user', 'guest'); // session\n" + _USER, DUNNO),
+    "user with a null default": ("app.decorateRequest('user', null); // session\n" + _USER, YES),
+    "user set by setDecorator": (
+        "app.addHook('onRequest', async (request) => { request.setDecorator('user', { a: request.query.x }) });\n"
+        "// session\n" + _USER, DUNNO),
+    "onRoute deletes": ("function strip(o) { delete o.x }\napp.addHook('onRoute', (r) => { strip(r) });\n"
+                        + _get("preHandler: auth"), DUNNO),
+    "onRoute computed delete": (
+        "app.addHook('onRoute', (r) => { for (const k of Object.keys(r)) delete r[k] });\n" + _get("preHandler: auth"),
+        DUNNO),
+    "onRoute assigns": ("app.addHook('onRoute', (r) => { Object.assign(r, overrides[r.url]) });\n"
+                        + _get("preHandler: auth"), DUNNO),
+    "onRoute through another name": (
+        "app.addHook('onRoute', (r) => { const o = r; delete o.x });\n" + _get("preHandler: auth"), DUNNO),
+    "onRoute that reads": ("app.addHook('onRoute', (r) => { console.log(r.url) });\n" + _get("preHandler: auth"), YES),
+    "verify assigned over": (
+        "app.addHook('onRequest', async (request) => { Object.assign(request, { jwtVerify: async () => {} }) });\n" + _JWT,
+        DUNNO),
+    "verify redefined": (
+        "app.addHook('onRequest', async (request) => { Object.defineProperty(request, 'jwtVerify', "
+        "{ value: async () => {} }) });\n" + _JWT, DUNNO),
+}
+_REG = "const j = Fastify();\nj.register(require('@fastify/jwt'), { secret: 'k', %s });\n"
+_JHOOK = "j.addHook('onRequest', async (request) => { await request.jwtVerify() });\nj.get('/a', h);\n"
+RENAMED = {
+    "decode renamed to verify": (_REG % "jwtDecode: 'jwtVerify'" + _JHOOK, DUNNO),
+    "two names alike": (_REG % "jwtVerify: 'v', jwtDecode: 'v'" + _JHOOK.replace("jwtVerify()", "v()"), DUNNO),
+}
+ORDERED = {**ORDER, **DELAY, **CALLBACKS, **REPLACED, **RENAMED}
+
+
+@pytest.mark.parametrize("name", list(ORDERED))
+def test_order_delay_and_replacement(tmp_path, js_mode, monkeypatch, name):
+    src, expected = ORDERED[name]
+    _switches(monkeypatch, src)
+    assert _states(tmp_path, src) == expected
+
+
+# -- autoload options that leave a file out ---------------------------------------------------------
+_FPHOOK = ("const fp = require('fastify-plugin');\nmodule.exports = fp(async (f) => { "
+           "f.addHook('onRequest', async (r) => { await r.jwtVerify() }) });\n")
+_HOOKFILE = "module.exports = async (f) => { f.addHook('onRequest', async (r) => { await r.jwtVerify() }) };\n"
+_LOGFILE = "module.exports = async (f) => { f.addHook('onRequest', async (r) => { r.log.info(1) }) };\n"
+_RT = "module.exports = async (f) => {{ f.get('{}', async () => 1) }};\n"
+_AL = ("const path = require('path');\napp.register(require('@fastify/autoload'), "
+       "{{ dir: path.join(__dirname, 'r'){} }});\n")
+
+
+def _autoload(tmp_path, opts, files, tail=GET):
+    return _states(tmp_path, _AL.format(opts) + tail, files)
+
+
+@pytest.mark.parametrize("opts,files", [
+    (", ignorePattern: /auth/", {"r/auth.js": _FPHOOK}),
+    (", ignorePattern: 'auth'", {"r/auth.js": _FPHOOK}),
+    (", ignorePattern: pattern", {"r/auth.js": _FPHOOK}),
+    (", ignoreFilter: (p) => p.endsWith('auth.js')", {"r/auth.js": _FPHOOK}),
+    (", matchFilter: (p) => p.endsWith('.route.js')", {"r/auth.js": _FPHOOK}),
+    (", scriptPattern: /\\.mjs$/", {"r/auth.js": _FPHOOK}),
+    (", indexPattern: /^main\\.js$/", {"r/main.js": _RT.format("/m"), "r/auth.js": _FPHOOK}),
+    (", maxDepth: 1", {"r/a1/b/auth.js": _FPHOOK}),
+    (", maxDepth: depth", {"r/auth.js": _FPHOOK}),
+])
+def test_autoload_left_out_hook_file(tmp_path, js_mode, opts, files):
+    assert _autoload(tmp_path, opts, files)["/a"] != P
+
+
+@pytest.mark.parametrize("opts,files,route", [
+    (", autoHooks: true, cascadeHooks: true, overwriteHooks: true",
+     {"r/_autohooks.js": _HOOKFILE, "r/pub/_autohooks.js": _LOGFILE, "r/pub/x.js": _RT.format("/x")}, "/pub/x"),
+    (", autoHooks: true, autoHooksPattern: /^guard\\.js$/",
+     {"r/_autohooks.js": _HOOKFILE, "r/x.js": _RT.format("/x")}, "/x"),
+    (", autoHooks: true, ignorePattern: /_autohooks/",
+     {"r/_autohooks.js": _HOOKFILE, "r/x.js": _RT.format("/x")}, "/x"),
+    (", autoHooks: true, maxDepth: 1",
+     {"r/a/b/_autohooks.js": _HOOKFILE, "r/a/b/x.js": _RT.format("/x")}, None),
+])
+def test_autoload_left_out_autohooks(tmp_path, js_mode, opts, files, route):
+    got = _autoload(tmp_path, opts, files, "")
+    assert P not in got.values() and (route is None or route in got)
+
+
+def test_autoload_exact_options_keep_the_rest(tmp_path, js_mode):
+    files = {"r/auth.js": _FPHOOK, "r/skip.test.js": _RT.format("/t"), "r/x.js": _RT.format("/x")}
+    got = _autoload(tmp_path, ", ignorePattern: /.*\\.spec\\.js$/, maxDepth: 3", files)
+    assert got["/a"] == P and got["/x"] != U
+    own = {"r/x.js": "module.exports = async (f) => { f.addHook('onRequest', async (r) => { await r.jwtVerify() });\n"
+                     "  f.get('/x', async () => 1) };\n"}
+    assert _autoload(tmp_path / "2", ", matchFilter: m", own, "") == {"/x": P}
+
+
+# -- an autoloaded file whose export cannot be read --------------------------------------------------
+@pytest.mark.parametrize("text", ["module.exports = make(1);\n", "module.exports = require('some-auth');\n"])
+def test_autoload_unread_export(tmp_path, js_mode, text):
+    (tmp_path / "r").mkdir()
+    (tmp_path / "r" / "x.js").write_text(text, encoding="utf-8")
+    (tmp_path / "app.js").write_text(PRE + _AL.format("") + GET, encoding="utf-8")
+    model = project.get_model(tmp_path)
+    routes, ctx = discover(model)
+    assert [resolve(model, r, ctx).state for r in routes] == [K]
+    assert any("r/x.js" in n for n in model.notes)
+
+
+_SYNC = "  fastify.setErrorHandler((err, request, reply) => { reply.code(err.statusCode || 500).send(err) });\n"
+
+
+@pytest.mark.parametrize("hook", ["[fastify.authenticate]", "fastify.authenticate"])
+def test_usual_project_stays_protected(tmp_path, js_mode, hook):
+    app = ("import Fastify from 'fastify';\nimport autoload from '@fastify/autoload';\nimport { join } from 'node:path';\n"
+           "const app = Fastify();\napp.register(autoload, { dir: join(__dirname, 'plugins') });\n"
+           "app.register(autoload, { dir: join(__dirname, 'routes') });\n")
+    routes = ("export default async function (fastify) {\n" + _SYNC
+              + f"  fastify.get('/me', {{ onRequest: {hook} }}, async () => 1);\n}}\n")
+    got = _states(tmp_path, "", {"app.ts": app, "app.js": "", "plugins/auth.ts": _HEAD + _DECO,
+                                 "routes/users.ts": routes})
+    assert got == {"/me": P}

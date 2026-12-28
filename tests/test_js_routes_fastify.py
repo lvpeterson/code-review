@@ -212,3 +212,71 @@ def test_many_routes_are_fast(tmp_path, js_mode):
     routes, ctx = discover(model)
     states = {resolve(model, r, ctx).state for r in routes}
     assert len(routes) == 2000 and states == {"protected"} and time.perf_counter() - start < 10
+
+
+# -- instances handed on ----------------------------------------------------------------------------
+_TS = "import Fastify from 'fastify';\nconst app = Fastify();\n"
+
+
+@pytest.mark.parametrize("ext,src", [
+    ("ts", "import { FastifyInstance } from 'fastify';\nclass R { constructor(private app: FastifyInstance) {}\n"
+           "  routes() { this.app.get('/x', async () => 1) } }\n" + _TS + "new R(app).routes();\n"),
+    ("js", _IMP + "class R { constructor(app) { this.server = app }\n"
+           "  routes() { this.server.get('/x', async () => 1) } }\nconst r = new R(app);\nr.routes();\n"),
+    ("js", _IMP + "class R { constructor({ app }) { this.app = app }\n"
+           "  routes() { this.app.get('/x', async () => 1) } }\nnew R({ app }).routes();\n"),
+    ("js", _IMP + "class R { constructor(deps) { this.deps = deps }\n"
+           "  routes() { this.deps.app.get('/x', async () => 1) } }\nnew R({ app }).routes();\n"),
+    ("js", _IMP + "function routes({ app }) { app.get('/x', h) }\nroutes({ app });\n"),
+    ("js", _IMP + "function routes({ server: s }) { s.get('/x', h) }\nroutes({ server: app });\n"),
+    ("js", _IMP + "function routes(deps) { deps.app.get('/x', h) }\nroutes({ app });\n"),
+    ("js", _IMP + "function routes(deps) { const { app } = deps; app.get('/x', h) }\nconst d = { app };\nroutes(d);\n"),
+])
+def test_instance_handed_on_is_followed(tmp_path, js_mode, ext, src):
+    model = _model(tmp_path, {f"app.{ext}": src})
+    routes = discover(model)[0]
+    assert [(r.path, bool(r.meta.get("router_unresolved"))) for r in routes] == [("/x", False)]
+
+
+def test_route_of_a_followed_instance_keeps_its_hooks(tmp_path, js_mode):
+    from checks.jsengine.auth_fastify import resolve
+
+    model = _model(tmp_path, {"app.js": _IMP + "app.register(require('@fastify/jwt'), { secret: 'k3y' });\n"
+                              "app.addHook('onRequest', async (req) => { await req.jwtVerify() });\n"
+                              "function routes({ app }) { app.get('/x', h) }\nroutes({ app });\n"})
+    routes, ctx = discover(model)
+    assert [resolve(model, r, ctx).state for r in routes] == ["protected"]
+
+
+@pytest.mark.parametrize("line", [
+    "const { get } = app; get('/a', h);",
+    "for (const m of ['get']) app[m]('/a', h);",
+    "app.register(async ({ get }) => { get('/a', h) });",
+    "new (require('some-lib'))(app);",
+    "lib.routes({ app });",
+])
+def test_instance_that_cannot_be_followed_is_noted(tmp_path, js_mode, line):
+    model = _model(tmp_path, {"app.js": _IMP + "app.get('/other', h);\n" + line + "\n"})
+    discover(model)
+    assert any("app.js:5" in n or "app.js:4" in n for n in model.notes), model.notes
+
+
+def test_unreached_plugin_beside_express_is_noted(tmp_path, js_mode):
+    model = _model(tmp_path, {"package.json": '{"dependencies": {"fastify": "^5", "express": "^4"}}',
+                              "app.js": _IMP + "app.get('/b', h);\n",
+                              "r.js": "module.exports = async (f) => { f.get('/a', async () => 1) };\n"})
+    discover(model)
+    assert any("r.js" in n for n in model.notes), model.notes
+
+
+def test_reply_parameter_elsewhere_changes_no_express_result(tmp_path, js_mode):
+    from checks.jsengine import auth
+
+    express = ("const express = require('express');\nconst app = express();\n"
+               "function audit(o, reply) { o.headers.authorization = 'Bearer a'; return reply }\n")
+    model = _model(tmp_path, {"web/app.js": express, "api/app.js": _IMP})
+    assert not auth._fallback_credential(model)
+    model = _model(tmp_path / "2", {"app.js": _IMP + "app.addHook('onRequest', require('./fill'));\n",
+                                    "fill.js": "module.exports = async (request, reply) => "
+                                               "{ request.headers.authorization = 'Bearer a' };\n"})
+    assert auth._fallback_credential(model)

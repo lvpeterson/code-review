@@ -451,15 +451,15 @@ def _fallback_credential(model) -> bool:
 def _fastify_requests(model) -> dict:
     """{file: the names of the request parameter of what may be a Fastify hook}, in a project that
     uses Fastify: a hook is `(request, reply)`, so `next` and `res` do not name one."""
-    if not any(i.spec in ("fastify", "fastify-plugin") or i.spec.startswith("@fastify/")
-               for f in model.ir.values() for i in f.imports):
+    if not any(_fastify_spec(i.spec) for f in model.ir.values() for i in f.imports):
         return {}
     out: dict = {}
     hooks = ("onRequest", "preParsing", "preValidation", "preHandler")
+    # the files Fastify code is in: they import it, or a plugin or hook leads there
+    own = {rel for rel, f in model.ir.items() if any(_fastify_spec(i.spec) for i in f.imports)}
+    reached = set(own)
     for rel, f in model.ir.items():
         for fn in f.functions:
-            if len(fn.params) > 1 and fn.params[1].name == "reply" and fn.params[0].name:
-                out.setdefault(rel, set()).add(fn.params[0].name)
             for n in _nodes(fn.body):
                 given = []
                 if n.get("k") == "call" and (n.get("callee") or {}).get("prop") in ("addHook", "decorate"):
@@ -471,7 +471,26 @@ def _fastify_requests(model) -> dict:
                         hit = resolve_function(model, rel, item, fn)
                         if hit and hit[1].params and hit[1].params[0].name:
                             out.setdefault(hit[0], set()).add(hit[1].params[0].name)
+                            reached.add(hit[0])
+                if n.get("k") == "call" and (n.get("callee") or {}).get("prop") == "register" and n.get("args"):
+                    hit = resolve_function(model, rel, n["args"][0], fn)
+                    if hit:
+                        reached.add(hit[0])
+    todo = list(reached)
+    while todo:
+        for i in model.ir[todo.pop()].imports:
+            if i.resolved in model.ir and i.resolved not in reached:
+                reached.add(i.resolved)
+                todo.append(i.resolved)
+    for rel in reached:
+        for fn in model.ir[rel].functions:
+            if len(fn.params) > 1 and fn.params[1].name == "reply" and fn.params[0].name:
+                out.setdefault(rel, set()).add(fn.params[0].name)
     return out
+
+
+def _fastify_spec(spec: str) -> bool:
+    return spec in ("fastify", "fastify-plugin") or spec.startswith("@fastify/")
 
 
 _FILLED = "the project fills in the request's `authorization` header, so a request without one may pass it"
