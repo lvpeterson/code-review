@@ -1,8 +1,12 @@
 """The PHP grammar, checked: what it reads, and that whatever it cannot read is marked."""
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import threading
 import time
+import tracemalloc
 
 import pytest
 
@@ -406,3 +410,104 @@ def test_a_large_good_file_is_read():
     tree = parse(code)
     assert tree.unread == []
     assert time.monotonic() - started < 20
+
+
+def test_a_busy_machine_does_not_cut_off_a_small_file(monkeypatch):
+    now = [0.0]
+
+    def jumping():          # the clock runs on while this process gets no processor
+        now[0] += 100.0
+        return now[0]
+
+    monkeypatch.setattr(time, "monotonic", jumping)
+    tree = parse("<?php function f() { $a = ; }\n" + "function g() { h(); }\n" * 1000)
+    assert [s.owner for s in tree.unread] == ["f"]
+
+
+def test_a_slow_clock_does_not_cut_off_a_large_file(monkeypatch):
+    monkeypatch.setattr(php, "LARGE_SECONDS", 1.0)
+    monkeypatch.setattr(php, "_cpu_seconds", lambda pid: 0.0)      # the parser process got no processor yet
+    assert parse("<?php " + '"abc {$x ' * 6_000).unread[0].why.startswith("syntax error")
+
+
+def test_the_scanner_for_old_offsets_needs_little_memory():
+    source = b"<?php a{ /*" + b"x" * 500_000 + b"*/ //" + b"x" * 500_000 + b"\n'" + b"\\\\" * 250_000 + b"';"
+    tracemalloc.start()
+    try:
+        php._rewrite(source)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 20_000_000
+
+
+_SLOW = "<?php\n" + "$ ; " * 30_000      # seconds of parsing, in the parser process
+
+
+def _alive(pid: int) -> bool:
+    for _ in range(50):
+        if os.name == "nt":     # a process that has ended can still be asked its times, so ask for the list
+            listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
+            if str(pid) not in listed.stdout.split():
+                return False
+        else:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+        time.sleep(0.1)
+    return True
+
+
+def test_a_process_that_is_stopped_leaves_no_interpreter(monkeypatch):
+    monkeypatch.setattr(php, "LARGE_SECONDS", 0.3)
+    php._TRIAL.why_not(b"<?php f();", 5)
+    pid = php._TRIAL.pid        # not the launcher's, where there is one
+    assert "too long" in parse(_SLOW).unread[0].why
+    assert php._TRIAL.process is None and not _alive(pid)
+
+
+def test_an_interrupted_scan_stops_the_parser_process(monkeypatch):
+    php._TRIAL.why_not(b"<?php f();", 5)
+    process, pid, asked = php._TRIAL.process, php._TRIAL.pid, []
+
+    def interrupt(of):
+        asked.append(of)
+        if len(asked) > 1:
+            raise KeyboardInterrupt
+        return 0.0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(php, "_cpu_seconds", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            parse(_SLOW)
+    assert process.poll() is not None and php._TRIAL.process is None and not _alive(pid)
+
+
+def test_the_parser_process_ends_by_itself_when_its_parent_is_gone():
+    paths = [p for p in sys.path if os.path.isabs(p)]
+    process = subprocess.Popen([sys.executable, "-I", php._WORKER, "1", *paths], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        source = _SLOW.encode()
+        process.stdin.write(len(source).to_bytes(4, "little") + source)     # and no one stops it
+        process.stdin.flush()
+        process.wait(timeout=6)
+        assert process.stdout.read()[5:] == b""      # it was not done
+    finally:
+        process.kill()
+        process.stdin.close()
+        process.stdout.close()
+
+
+@pytest.mark.parametrize("name, value", [
+    ("_WORKER", "no-such-file.py"),
+    ("executable", "no-such-interpreter"),
+])
+def test_a_parser_process_that_cannot_start(monkeypatch, name, value):
+    php._TRIAL.stop()
+    monkeypatch.setattr(sys if name == "executable" else php, name, value)
+    tree = parse("<?php " + "f();" * 10_000)
+    (span,) = tree.unread
+    assert "parser process" in span.why and tree.is_unread(tree.root)
+    assert php._TRIAL.process is None

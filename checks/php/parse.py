@@ -7,6 +7,7 @@ is known to misread without an error, a check of its own marks the place.
 from __future__ import annotations
 
 import atexit
+import ctypes
 import os
 import queue
 import re
@@ -15,6 +16,7 @@ import sys
 import threading
 import time
 from bisect import bisect_right
+from ctypes import wintypes
 from dataclasses import dataclass, field
 
 import tree_sitter_php
@@ -25,10 +27,13 @@ from checks.php.rewrite import prepare as _rewrite
 _LANGUAGE = Language(tree_sitter_php.language_php())    # the grammar for PHP mixed with HTML
 # Some broken input takes the parser quadratic time. A small file is stopped from inside the parser. In a larger one
 # the parser can run for minutes between the moments when it can be stopped, so a process that can be killed tries first.
+# The limits are processor time, so that a busy machine does not cut off a sound file.
 PARSE_SECONDS = 5.0             # for a small file
-LARGE_SECONDS = 10.0            # for a larger one; 2 MB of sound PHP takes about 1
+LARGE_SECONDS = 8.0             # for a larger one, which is then parsed again here; 2 MB of sound PHP takes about 1
+HARD_SECONDS = 45.0             # on the clock: the larger one, when the machine gives it no processor
 _SMALL = 32 * 1024              # deeply nested broken strings overflow a normal stack in a larger file
 _STACK = 64 * 1024 * 1024
+_START_SECONDS = 15.0
 _STACK_LOCK = threading.Lock()  # the stack size for new threads is one setting for the whole process
 _WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "parse_worker.py")
 _TOO_LONG = "parsing took too long"
@@ -103,37 +108,75 @@ def _outermost(ranges) -> tuple:
     return starts, ends
 
 
+def _cpu_seconds(pid: int) -> float | None:
+    """The processor time a process has used, or None where that cannot be asked."""
+    try:
+        if os.name == "nt":
+            kernel = ctypes.WinDLL("kernel32")
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel.OpenProcess(0x1000, False, pid)     # to ask only
+            if not handle:
+                return None
+            times = [wintypes.FILETIME() for _ in range(4)]     # start, exit, kernel, user
+            asked = kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times))
+            kernel.CloseHandle(handle)
+            return sum(t.dwHighDateTime << 32 | t.dwLowDateTime for t in times[2:]) / 1e7 if asked else None
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            fields = f.read().rpartition(b")")[2].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 class _Trial:
     """The process of parse_worker.py, started for the first large file and kept until it has to be killed."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.process = self.answers = self.owner = None
+        self.pid = 0            # of the interpreter, which a launcher may have started
 
-    def why_not(self, source: bytes, seconds: float) -> str | None:
-        """None when the source parses within `seconds`, else why it is not to be parsed here."""
+    def why_not(self, source: bytes, seconds: float) -> tuple[str | None, float]:
+        """(None when the source parses within `seconds`, else why it is not to be parsed here; the time used)."""
         with self.lock:
+            used = 0.0
             try:
                 if self.process is None or self.owner != os.getpid() or self.process.poll() is not None:
                     self._start()
+                before, started = _cpu_seconds(self.pid), time.monotonic()
                 self.process.stdin.write(len(source).to_bytes(4, "little") + source)
                 self.process.stdin.flush()
-                answer = self.answers.get(timeout=max(0.0, seconds))
-            except queue.Empty:
-                self.stop()
-                return _TOO_LONG
+                while True:
+                    try:
+                        answer = self.answers.get(timeout=0.1)
+                    except queue.Empty:
+                        answer = None
+                    clock = time.monotonic() - started
+                    now = None if before is None else _cpu_seconds(self.pid)
+                    # without processor times, twice the allowance on the clock
+                    used = clock / 2 if now is None else now - before
+                    if answer is not None:
+                        break
+                    if used >= seconds or clock >= HARD_SECONDS:
+                        self.stop()
+                        return _TOO_LONG, used
             except OSError:
                 answer = b""
+            except BaseException:       # an interrupted scan leaves no process behind
+                self.stop()
+                raise
             if answer != b".":
                 self.stop()
-                return "the parser process failed"
-            return None
+                return "the parser process failed", used
+            return None, used
 
     def _start(self) -> None:
         self.stop()
         paths = [p for p in sys.path if os.path.isabs(p)]     # never the current folder, which may be the scanned one
-        self.process = subprocess.Popen([sys.executable, "-I", _WORKER, *paths], stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.process = subprocess.Popen([sys.executable or "", "-I", _WORKER, str(HARD_SECONDS), *paths],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.owner = os.getpid()
         self.answers = queue.Queue()
 
@@ -143,8 +186,13 @@ class _Trial:
             answers.put(b"")
 
         threading.Thread(target=listen, args=(self.process.stdout, self.answers), daemon=True).start()
-        if self.answers.get(timeout=60) != b"r":    # its start is not counted against the file
+        try:        # its start is not counted against the file
+            ready = b"".join(self.answers.get(timeout=_START_SECONDS) for _ in range(5))
+        except queue.Empty:
+            ready = b""
+        if len(ready) != 5 or ready[:1] != b"r":
             raise OSError("the parser process did not start")
+        self.pid = int.from_bytes(ready[1:], "little")
 
     def stop(self) -> None:
         process, self.process = self.process, None
@@ -162,12 +210,12 @@ atexit.register(_TRIAL.stop)
 
 
 def _run(source: bytes, stop: float | None):
-    """The grammar's tree, or None when `stop` (a time.monotonic) passed first."""
+    """The grammar's tree, or None when `stop` (a time.thread_time) passed first."""
     done: list = []
 
     def work():
         try:
-            until = {} if stop is None else {"progress_callback": lambda *a: time.monotonic() > stop}
+            until = {} if stop is None else {"progress_callback": lambda *a: time.thread_time() > stop}
             done.append(Parser(_LANGUAGE).parse(lambda at, point: source[at:at + 4096], **until))
         except ValueError:          # how a stopped parse ends
             done.append(None)
@@ -372,13 +420,12 @@ def parse(text: str) -> Tree:
     original = text.removeprefix("\ufeff").encode("utf-8", errors="replace")
     whole, halt = _rewrite(original)     # what the grammar gets; never longer, and no line moves
     # One allowance for the file, also when it has to be parsed twice.
-    left, stop = LARGE_SECONDS, time.monotonic() + PARSE_SECONDS
+    left, stop = LARGE_SECONDS, time.thread_time() + PARSE_SECONDS
     for end in (halt, None) if halt else (None,):
         source = whole[:end]
         if len(source) > _SMALL:
-            started = time.monotonic()
-            why = _TRIAL.why_not(source, left)
-            left -= time.monotonic() - started
+            why, used = _TRIAL.why_not(source, left)
+            left -= used
             tree = None if why else _run(source, None)
         else:
             why, tree = _TOO_LONG, _run(source, stop)

@@ -16,10 +16,9 @@ _CANDIDATE = re.compile(rb"[\w\x80-\xff\]\}]\{|__halt_compiler", re.I)   # witho
 _OPEN = re.compile(rb"<\?(?:php(?![\w\x80-\xff])|=)?", re.I)
 _CODE = re.compile(rb"""
       (?P<close>\?>)
-    | (?P<line>(?://|\#(?!\[))(?:[^\r\n?]|\?(?!>))*)
-    | (?P<block>/\*(?:[^*]|\*(?!/))*(?:\*/)?)
-    | (?P<single>'[^'\\]*(?:\\.[^'\\]*)*'?)
-    | (?P<quote>["`])
+    | (?P<line>(?://|\#(?!\[))[^\r\n?]*(?:\?(?!>)[^\r\n?]*)*)
+    | (?P<block>/\*.*?(?:\*/|\Z))
+    | (?P<quote>["'`])
     | (?P<doc><<<[ \t]*(?P<q>["']?)(?P<word>[A-Za-z_\x80-\xff][\w\x80-\xff]*)(?P=q)\r?\n)
     | (?P<var>\$[A-Za-z_\x80-\xff][\w\x80-\xff]*)
     | (?P<arrow>\??->|::)
@@ -29,6 +28,16 @@ _CODE = re.compile(rb"""
 """, re.S | re.X)
 _HALT_REST = re.compile(rb"\s*\(\s*\)\s*(?:;|\?>)")
 _INSIDE = rb"\\.|\{\$|\$\{"      # an escape, or where code starts inside a string
+_LABEL = rb"^[ \t]*(?P<label>[A-Za-z_\x80-\xff][\w\x80-\xff]*)"      # may be the end of a heredoc
+# What matters inside a string, by its opening mark; `<` is a heredoc and `>` a nowdoc.
+_STRINGS = {
+    b'"': re.compile(_INSIDE + rb'|(?P<end>")', re.S),
+    b"`": re.compile(_INSIDE + rb"|(?P<end>`)", re.S),
+    b"'": re.compile(rb"\\.|(?P<end>')", re.S),
+    b"<": re.compile(_INSIDE + rb"|" + _LABEL, re.S | re.M),
+    b">": re.compile(_LABEL, re.M),
+}
+_DEPTH = 10_000     # brackets; code nested deeper is left as it is
 
 
 def prepare(source: bytes) -> tuple[bytes, int | None]:
@@ -47,28 +56,19 @@ def prepare(source: bytes) -> tuple[bytes, int | None]:
 
 def _scan(source: bytes) -> tuple[list[tuple[int, int]], int | None]:
     braces: list[tuple[int, int]] = []
-    strings: dict[bytes, re.Pattern] = {}       # closing mark -> what matters inside that string
-
-    def pattern(end: bytes) -> re.Pattern:
-        if end not in strings:
-            if len(end) == 1:
-                strings[end] = re.compile(_INSIDE + rb"|(?P<end>" + end + rb")", re.S)
-            else:           # a heredoc word, after its kind
-                last = rb"(?P<end>^[ \t]*" + re.escape(end[1:]) + rb"(?![\w\x80-\xff]))"
-                strings[end] = re.compile(last if end[:1] == b"'" else _INSIDE + rb"|" + last, re.S | re.M)
-        return strings[end]
 
     # Each open bracket: (character, position, extra). '{' of an offset is 'o'; 'i' is code inside a string.
     stack: list[tuple[str, int, object]] = []
     spoiled = 0             # the brackets below this height cannot be offsets
     inside = 0              # how many strings the code is inside of
-    string: bytes | None = None
+    string: bytes | None = None     # the opening mark of the string the scan is in
+    word = b""                      # the label that ends it, for a heredoc or nowdoc
     offsettable = False     # the token just before ends something that an offset can follow
     member = False          # after `->` or `::`
     base = False            # what is before that `->` can take an offset
     pos = 0
     html = True
-    while True:
+    while len(stack) <= _DEPTH:
         if html:
             found = _OPEN.search(source, pos)
             if not found:
@@ -76,14 +76,14 @@ def _scan(source: bytes) -> tuple[list[tuple[int, int]], int | None]:
             pos, html, offsettable = found.end(), False, False
             continue
         if string is not None:
-            found = pattern(string).search(source, pos)
+            found = _STRINGS[string].search(source, pos)
             if not found:
                 break
             pos = found.end()
-            if found.lastgroup == "end":
+            if found.lastgroup == "end" or found.lastgroup == "label" and found["label"] == word:
                 string, offsettable = None, False
             elif found[0] in (b"{$", b"${"):
-                stack.append(("i", found.start(), string))
+                stack.append(("i", found.start(), (string, word)))
                 pos = found.start() + (1 if found[0] == b"{$" else 2)
                 string, offsettable = None, False
                 inside += 1
@@ -102,7 +102,7 @@ def _scan(source: bytes) -> tuple[list[tuple[int, int]], int | None]:
         elif kind == "quote":
             string = found[0]
         elif kind == "doc":
-            string = (b"'" if found["q"] == b"'" else b'"') + found["word"]
+            string, word = b">" if found["q"] == b"'" else b"<", found["word"]
         elif kind == "var":
             offsettable = True
         elif kind == "arrow":
@@ -139,7 +139,7 @@ def _scan(source: bytes) -> tuple[list[tuple[int, int]], int | None]:
                 if opened == "[":
                     offsettable = bool(extra)
                 elif opened == "i":
-                    string = extra
+                    string, word = extra
                     inside -= 1
                 elif opened == "o" and usable and not inside and source[at + 1:start].strip():
                     braces.append((at, start))

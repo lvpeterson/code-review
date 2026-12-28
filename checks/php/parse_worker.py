@@ -1,13 +1,18 @@
 """Run by checks/php/parse.py in a process of its own, which can be killed: does the grammar get through this file?
 
 Some broken input takes the parser quadratic time, partly in stretches where it cannot be stopped from inside.
-Each request on standard input is a length (4 bytes) and a source; the answer is one byte when the parse is done.
+It first says `r` and its process id (4 bytes). Each request on standard input is then a length (4 bytes) and a
+source; the answer is one byte when the parse is done. A parse that takes the seconds of the first argument ends the
+process, also when the parent is gone: faulthandler's timer needs no lock of the interpreter, which the parse holds.
 """
+import faulthandler
+import os
 import sys
 
 
 def main() -> None:
-    sys.path[:] = sys.argv[1:]      # the parent's
+    limit = float(sys.argv[1])
+    sys.path[:] = sys.argv[2:]      # the parent's
     import threading
 
     import tree_sitter_php
@@ -21,13 +26,15 @@ def main() -> None:
         answers.write(byte)
         answers.flush()
 
-    answer(b"r")
+    answer(b"r" + os.getpid().to_bytes(4, "little"))
     while len(head := requests.read(4)) == 4:
         source = requests.read(int.from_bytes(head, "little"))
+        faulthandler.dump_traceback_later(limit, exit=True)
         done: list = []
         thread = threading.Thread(target=lambda: done.append(Parser(language).parse(source)))
         thread.start()
         thread.join()
+        faulthandler.cancel_dump_traceback_later()
         answer(b"." if done else b"!")
         done.clear()
 
