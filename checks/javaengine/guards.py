@@ -1,0 +1,1108 @@
+"""Can a guard (filter, interceptor, voter or similar) ever deny a request?
+
+`may_deny` is claimed only for a plain denial written in the guard itself, `never_denies` only when
+every path passes and everything on the way is on a short list of forms. All else is `unknown`.
+The walk is path-insensitive: both branches of a condition are possible unless it is a constant."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import NamedTuple
+
+from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types, overlaps
+
+NEVER, MAY, UNKNOWN = "never_denies", "may_deny", "unknown"
+_PASS, _DENY, _UNK = "pass", "deny", "unknown"
+_MAX_CALL_DEPTH = 3
+_MAX_STATES = 8
+
+
+@dataclass
+class Guard:
+    kind: str
+    name: str
+    qualified: str
+    method: str
+    file: str
+    line: int
+    verdict: str
+    auth_related: bool
+    populates_context: bool
+    reason: str
+
+
+class _State(NamedTuple):
+    passed: bool = False     # the request was already handed on
+    flagged: bool = False    # an error status or redirect was written
+    escaped: bool = False    # something else may hand the request on, or end it
+    half: bool = False       # an earlier condition passed on one side only
+
+
+class _Out(NamedTuple):
+    kind: str                # ret, end, throw, deny, risk, unk
+    state: _State
+    reason: str
+    expr: dict | None = None
+
+
+_KIND_TYPES = {
+    "servlet_filter": ("Filter", "OncePerRequestFilter", "GenericFilterBean", "HttpFilter"),
+    "web_filter": ("WebFilter",),
+    "interceptor": ("HandlerInterceptor", "AsyncHandlerInterceptor", "HandlerInterceptorAdapter"),
+    "jaxrs_filter": ("ContainerRequestFilter",),
+    "authorization_manager": ("AuthorizationManager", "ReactiveAuthorizationManager"),
+    "voter": ("AccessDecisionVoter",),
+    "permission_evaluator": ("PermissionEvaluator",),
+}
+# method name -> accepted parameter counts
+_KIND_METHODS = {
+    "servlet_filter": (("doFilterInternal", (3,)), ("doFilter", (3,))),
+    "web_filter": (("filter", (2,)),),
+    "interceptor": (("preHandle", (3,)),),
+    "jaxrs_filter": (("filter", (1,)),),
+    "authorization_manager": (("authorize", (2,)), ("check", (2,))),
+    "voter": (("vote", (3,)),),
+    "permission_evaluator": (("hasPermission", (3, 4)),),
+}
+_ANON_KINDS = ("authorization_manager", "voter", "permission_evaluator", "boolean")
+_CHAIN_CALL = {"servlet_filter": ("doFilter", 2), "web_filter": ("filter", 1)}
+_CHAIN_POSITION = {"servlet_filter": 2, "web_filter": 1}
+
+_AUTH_RE = re.compile(r"(?i)auth|token|jwt|login|session|principal|permission|role|credential"
+                      r"|api[-_]?key|secur")
+
+# Request and response accessors that do not deny. Only honoured on a chain rooted at a web object.
+_WEB_TYPES = ("HttpServletRequest", "ServletRequest", "HttpServletResponse", "ServletResponse",
+              "ContainerRequestContext", "ContainerResponseContext", "ServerWebExchange",
+              "ServerHttpRequest", "ServerHttpResponse", "RequestAuthorizationContext", "Cookie")
+_READERS = frozenset((
+    "getHeader", "getHeaders", "getHeaderNames", "getHeaderString", "getParameter",
+    "getParameterMap", "getRequestURI", "getRequestURL", "getServletPath", "getPathInfo",
+    "getContextPath", "getQueryString", "getMethod", "getCookies", "getAttribute",
+    "getAttributes", "setAttribute", "getSession", "getRemoteAddr", "getRemoteUser",
+    "getUserPrincipal", "getDispatcherType", "getContentType", "getLocale", "getFirst", "getPath",
+    "value", "pathWithinApplication", "getURI", "getRequest", "getResponse", "getUriInfo",
+    "getProperty", "setProperty", "getSecurityContext", "setSecurityContext", "getName",
+    "getValue", "get"))
+_WRITERS = frozenset((
+    "getWriter", "getOutputStream", "write", "print", "println", "flush", "setContentType",
+    "setHeader", "addHeader", "setCharacterEncoding", "setContentLength", "addCookie",
+    "isCommitted", "getStatus", "getHeaders", "set", "add", "getResponse", "setStatus",
+    "setStatusCode", "setComplete", "writeWith", "bufferFactory", "wrap"))
+_STRING_READERS = frozenset((
+    "equals", "equalsIgnoreCase", "startsWith", "endsWith", "contains", "isEmpty", "isBlank",
+    "trim", "toLowerCase", "toUpperCase", "length", "hashCode"))
+_STRING_TESTS = frozenset(("equals", "equalsIgnoreCase", "startsWith", "endsWith", "contains",
+                           "isEmpty", "isBlank"))
+_OPTIONAL_READERS = frozenset(("isPresent", "isEmpty", "orElse"))
+_AUTH_READERS = frozenset(("getName", "getPrincipal", "getAuthorities", "getCredentials",
+                           "getDetails", "isAuthenticated"))
+_CONTEXT_STATICS = frozenset(("getContext", "clearContext", "createEmptyContext", "setContext",
+                              "getDeferredContext"))
+_CONTEXT_CALLS = frozenset(("getAuthentication", "setAuthentication"))
+_STATICS = {
+    "MDC": None,  # every method
+    "System": ("currentTimeMillis", "nanoTime"),
+    "Objects": ("equals", "nonNull", "isNull", "hash", "toString", "hashCode"),
+    "Optional": ("ofNullable", "empty"),
+    "List": ("of",), "Set": ("of",),
+    "Collections": ("emptyList", "emptySet", "emptyMap"),
+    "Mono": ("just", "empty", "error"),
+    "ReactiveSecurityContextHolder": ("withAuthentication", "withSecurityContext"),
+}
+_SAFE_NEW = frozenset((
+    "UsernamePasswordAuthenticationToken", "AnonymousAuthenticationToken", "SimpleGrantedAuthority",
+    "WebAuthenticationDetailsSource", "AuthorizationDecision", "ArrayList", "HashMap", "HashSet",
+    "StringBuilder", "Object", "ContentCachingRequestWrapper", "ContentCachingResponseWrapper",
+    "HttpServletRequestWrapper", "HttpServletResponseWrapper"))
+# Reactor operators that run the upstream chain.filter(...) no matter what.
+_OPERATORS = frozenset((
+    "then", "thenEmpty", "contextWrite", "subscriberContext", "doOnSuccess", "doOnError",
+    "doFinally", "doOnNext", "doOnTerminate", "doAfterTerminate", "onErrorResume", "onErrorMap",
+    "log", "name", "tag", "tap", "checkpoint", "publishOn", "subscribeOn"))
+_PLAIN_ANNOTATIONS = frozenset(("Override", "Deprecated", "SuppressWarnings", "Nullable",
+                                "NonNull", "Nonnull", "SafeVarargs"))
+_SECURITY_ANNOTATIONS = frozenset(("PreAuthorize", "PostAuthorize", "Secured", "RolesAllowed",
+                                   "DenyAll", "PreFilter", "PostFilter"))
+
+
+# ---------------------------------------------------------------- IR helpers
+
+def _walk(node):
+    """Every dict below `node`, in source order. A lambda body is visited through the lambda."""
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, dict):
+            yield n
+            stack.extend(reversed([v for v in n.values() if isinstance(v, (dict, list))]))
+        elif isinstance(n, list):
+            stack.extend(reversed(n))
+
+
+def _strip(ty: str | None) -> str:
+    return (ty or "").split("<", 1)[0].replace("[]", "").replace("...", "").strip().rsplit(".", 1)[-1]
+
+
+def _name(e) -> str | None:
+    return e.get("id") if isinstance(e, dict) and e.get("k") == "name" else None
+
+
+def _lit(e) -> bool:
+    return isinstance(e, dict) and e.get("k") == "lit"
+
+
+def _bool(v: bool) -> dict:
+    return {"k": "lit", "t": "bool", "v": v, "line": 0}
+
+
+# ---------------------------------------------------------------- one method
+
+class _Method:
+    """The walk of one method body as a guard of one kind (or as a helper it calls)."""
+
+    def __init__(self, model, f: FileIR, t: TypeDecl, owner: TypeDecl, m: Method, kind: str,
+                 body: list | None, params: list[tuple[str, str]], depth: int, stack: frozenset,
+                 anon: bool, saw: list) -> None:
+        self.model, self.index = model, model.index
+        self.f, self.t, self.owner, self.m, self.kind = f, t, owner, m, kind
+        self.body, self.depth, self.stack = body, depth, stack
+        self.anon, self.saw = anon, saw
+        self.out: list[_Out] = []
+        self.jumped: list[_State] = []      # states at `break` and `continue`
+        self.params = dict(params)
+        self.locals: dict[str, str] = {}
+        self.assigned: dict[str, list] = {}
+        for d in _walk(body or []):
+            k = d.get("k")
+            if k == "local":
+                self.locals[d["name"]] = _strip(d.get("type"))
+                self.assigned.setdefault(d["name"], []).append(d.get("init"))
+            elif k in ("foreach", "instanceof") and d.get("name", d.get("bind")):
+                self.assigned.setdefault(d.get("name", d.get("bind")), []).extend([None, None])
+            elif k == "assign" and _name(d.get("target")):
+                self.assigned.setdefault(d["target"]["id"], []).append(
+                    d.get("value") if d.get("op") == "=" else None)
+        self.chain = None
+        if kind in _CHAIN_CALL:
+            typed = [n for n, ty in params if ty.endswith("FilterChain")]
+            pos = _CHAIN_POSITION[kind]
+            self.chain = typed[0] if typed else (params[pos][0] if len(params) > pos else None)
+        self.ctx = params[0][0] if kind == "jaxrs_filter" and params else None
+        self.web = {n for n, ty in params if ty in _WEB_TYPES or (not ty and kind != "boolean")}
+        # Names through which the request can be ended or handed on.
+        self.sensitive = {n for n, ty in params
+                          if "Response" in ty or ty.endswith("FilterChain")
+                          or ty in ("ContainerRequestContext", "ServerWebExchange")}
+        self.sensitive |= {self.chain} if self.chain else set()
+        if kind in ("servlet_filter", "interceptor") and len(params) > 1 and not params[1][1]:
+            self.sensitive.add(params[1][0])
+        for name, inits in self.assigned.items():
+            for init in inits:
+                if self._web_rooted(init):
+                    self.web.add(name)
+                if self._alias_of_sensitive(init):
+                    self.sensitive.add(name)
+
+    # -- what an expression is -------------------------------------------
+
+    def _alias_of_sensitive(self, e) -> bool:
+        if not isinstance(e, dict):
+            return False
+        k = e.get("k")
+        if k == "name":
+            return e["id"] in self.sensitive
+        if k == "cast":
+            return self._alias_of_sensitive(e.get("e"))
+        if k == "call" and e.get("name") in ("getResponse", "getWriter", "getOutputStream"):
+            return self._alias_of_sensitive(e.get("obj"))
+        return False
+
+    def _web_rooted(self, e) -> bool:
+        while isinstance(e, dict):
+            k = e.get("k")
+            if k == "name":
+                return e["id"] in self.web
+            if k == "cast" and _strip(e.get("type")) in _WEB_TYPES:
+                e = e.get("e")
+            elif k == "call" and e.get("name") in _READERS | _WRITERS:
+                e = e.get("obj")
+            else:
+                return False
+        return False
+
+    def _field(self, name: str):
+        for t in [self.t, self.owner]:
+            found = self.index._find_field(t, name)
+            if found is not None:
+                return found
+        return None
+
+    def _type_of(self, e) -> str:
+        name = _name(e)
+        if name is not None:
+            if name in self.locals:
+                return self.locals[name]
+            if name in self.params:
+                return self.params[name]
+            found = self._field(name)
+            return _strip(found[0].type) if found else ""
+        if isinstance(e, dict) and e.get("k") == "field" and e["obj"].get("k") == "this":
+            found = self._field(e["name"])
+            return _strip(found[0].type) if found else ""
+        return ""
+
+    def _scope(self, name: str) -> str | None:
+        """"local", "field" or None; a lambda or local class also sees the enclosing scopes."""
+        if name in self.locals or name in self.params:
+            return "local"
+        return self.index._lookup_var(name, self.f, self.t, self.m)[0]
+
+    def _external_parent(self) -> bool:
+        """Whether a superclass the repo does not have could declare a name."""
+        return any(self.index.resolve_type(n, self.index.file_of(c)) is None
+                   for t in (self.t, self.owner) for c in [t] + self.index.supertypes(t)
+                   if c.kind != "interface" for n in c.extends)
+
+    def _auth_like(self, e) -> bool:
+        if not isinstance(e, dict):
+            return False
+        if "Authentication" in self._type_of(e):
+            return True
+        return e.get("k") == "call" and (e.get("name") == "getAuthentication" or (
+            e.get("name") == "get" and _name(e.get("obj")) in self.params))
+
+    def _const(self, e) -> bool | None:
+        """The value of a condition that is fixed, else None."""
+        if not isinstance(e, dict):
+            return None
+        k = e.get("k")
+        if k == "lit":
+            return e["v"] if e.get("t") == "bool" else None
+        if k == "unary" and e.get("op") == "!":
+            v = self._const(e.get("e"))
+            return None if v is None else not v
+        if k == "bin":
+            op = e.get("op")
+            if op in ("&&", "||"):
+                left, right = self._const(e["l"]), self._const(e["r"])
+                stop = op == "||"
+                if left is stop or right is stop:
+                    return stop
+                return (not stop) if left is not None and right is not None else None
+            if self.anon and op in ("==", "!="):
+                for a, b in ((e["l"], e["r"]), (e["r"], e["l"])):
+                    if _lit(a) and a.get("t") == "null" and self._auth_like(b):
+                        return op == "!="
+            return None
+        if k == "call" and e.get("name") == "isAuthenticated" and not e.get("args"):
+            self.saw.append(True)
+            return True if self.anon else None
+        if k == "name" and e["id"] not in self.params and self._scope(e["id"]) == "field":
+            found = self._field(e["id"])
+            if found is not None:
+                fld = found[0]
+                if {"static", "final"} <= fld.modifiers and _lit(fld.init) and fld.init.get("t") == "bool":
+                    return fld.init["v"]
+        return None
+
+    # -- calls -------------------------------------------------------------
+
+    def _targets(self, call: dict) -> list[tuple[TypeDecl, Method]]:
+        hits = self.index.resolve_call(self.f, self.t, self.m, call)
+        obj = call.get("obj")
+        if self.owner is not self.t and (obj is None or obj.get("k") == "this"):
+            hits = hits + self.index.resolve_call(self.index.file_of(self.owner), self.owner,
+                                                  self.m, call)
+        out, seen = [], set()
+        for owner, meth in hits:
+            more = [(owner, meth)]
+            if obj is None or obj.get("k") != "super":
+                for sub in self.index.implementations(owner):
+                    more += [(sub, x) for x in sub.methods
+                             if x.name == meth.name and len(x.params) == len(meth.params)]
+            for o, x in more:
+                if id(x) not in seen:
+                    seen.add(id(x))
+                    out.append((o, x))
+        return out
+
+    def _callee(self, owner: TypeDecl, meth: Method, kind: str) -> tuple[bool, str]:
+        """(it cannot deny, `_PASS`/`_DENY`/`_UNK` for what it returns) for an in-repo method."""
+        if (self.depth >= _MAX_CALL_DEPTH or id(meth) in self.stack or meth.body is None
+                or meth.partial
+                or any(a.name not in _PLAIN_ANNOTATIONS for a in meth.annotations)
+                or any(a.name in _SECURITY_ANNOTATIONS for a in owner.annotations)):
+            return False, _UNK
+        sub = _Method(self.model, self.index.file_of(owner), owner, owner, meth, kind, meth.body,
+                      [(p.name, _strip(p.type)) for p in meth.params], self.depth + 1,
+                      self.stack | {id(meth)}, self.anon, self.saw)
+        verdict, _ = sub.run()
+        if kind != "boolean":
+            return verdict == NEVER, _UNK
+        returns = [sub._judge(o) for o in sub.out if o.kind == "ret"]
+        if _DENY in returns:
+            return False, _DENY
+        return verdict == NEVER, _PASS if verdict == NEVER else _UNK
+
+    def _harmless(self, call: dict) -> bool:
+        obj, name, n = call.get("obj"), call.get("name"), len(call.get("args") or [])
+        if obj is None:
+            return False
+        recv = _name(obj)
+        if obj.get("k") == "field" and obj["obj"].get("k") == "this":
+            recv = obj["name"]
+        if recv is not None:
+            if recv.lower() in ("log", "logger"):
+                return True
+            declared = recv in self.locals or recv in self.params or self._field(recv) is not None
+            if not declared and self.index.resolve_type(recv, self.f) is None:
+                if recv in _STATICS and (_STATICS[recv] is None or name in _STATICS[recv]):
+                    return True
+                if recv == "SecurityContextHolder" and name in _CONTEXT_STATICS:
+                    return True
+        if name in _CONTEXT_CALLS:
+            if self._type_of(obj) == "SecurityContext":
+                return True
+            if (obj.get("k") == "call" and _name(obj.get("obj")) == "SecurityContextHolder"
+                    and obj.get("name") in ("getContext", "createEmptyContext")):
+                return True
+        if self._web_rooted(obj) and (name in _READERS or name in _WRITERS):
+            # `get` is a reader on headers and attributes, or on the authentication supplier
+            return True
+        if name == "buildDetails" and obj.get("k") == "new" and obj.get("type") == "WebAuthenticationDetailsSource":
+            return True
+        if self.kind in _ANON_KINDS:
+            if name == "get" and n == 0 and self._type_of(obj) == "Supplier":
+                return True
+            if name in _AUTH_READERS and n == 0 and self._auth_like(obj):
+                return True
+        if name in _STRING_READERS:
+            if _lit(obj) and obj.get("t") == "str":
+                return True
+            if self._type_of(obj) == "String":
+                return True
+            if obj.get("k") == "call" and self._web_rooted(obj):
+                return True
+        if name in _OPTIONAL_READERS:
+            if self._type_of(obj) == "Optional":
+                return True
+            if obj.get("k") == "call" and _name(obj.get("obj")) == "Optional" \
+                    and obj.get("name") in ("ofNullable", "empty"):
+                return True
+        return False
+
+    def _mentions_sensitive(self, args: list) -> bool:
+        return any(d.get("k") == "name" and d["id"] in self.sensitive for d in _walk(args))
+
+    def _risk(self, state: _State, reason: str) -> None:
+        if not state.passed:
+            self.out.append(_Out("risk", state, reason))
+
+    def _call(self, e: dict, state: _State) -> _State:
+        obj, name, args = e.get("obj"), e.get("name"), e.get("args") or []
+        line = e.get("line")
+        if obj is not None and _name(obj) != self.chain:
+            state = self._expr(obj, state)
+        for a in args:
+            state = self._expr(a, state)
+        if self.chain is not None and _name(obj) == self.chain:
+            self.out.append(_Out("unk", state, f"line {line}: the chain is used in an unusual way"))
+            return state._replace(escaped=True)
+        if name == "abortWith":
+            if _name(obj) == self.ctx and self.kind == "jaxrs_filter":
+                self.out.append(_Out("deny", state, f"line {line}: abortWith"))
+            else:
+                self.out.append(_Out("unk", state, f"line {line}: abortWith"))
+            return state
+        if name in ("sendError", "sendRedirect", "setStatus", "setStatusCode", "setRawStatusCode") \
+                and (self._web_rooted(obj) or self._alias_of_sensitive(obj)):
+            if name in ("sendError", "sendRedirect") or not self._success_status(args):
+                if self.kind == "helper":
+                    self.out.append(_Out("unk", state, f"line {line}: {name}"))
+                if not state.passed:
+                    state = state._replace(flagged=True)
+            if name in ("sendError", "sendRedirect"):
+                return state
+        if name in ("forward", "include", "getRequestDispatcher"):
+            self.out.append(_Out("unk", state, f"line {line}: the request is dispatched elsewhere"))
+            return state._replace(escaped=True)
+        targets = self._targets(e)
+        if targets:
+            safe = all([self._callee(o, x, "helper")[0] for o, x in targets])
+            if not safe:
+                self._risk(state, f"line {line}: {name}() may deny")
+        elif not self._harmless(e):
+            safe = False
+            self._risk(state, f"line {line}: {name}() is not resolved")
+        else:
+            safe = True
+        if any(a.get("k") in ("lambda", "mref") for a in args):
+            safe = False
+            self._risk(state, f"line {line}: a function is passed to {name}()")
+        if not safe and self._mentions_sensitive(args + ([obj] if obj is not None else [])):
+            # it holds the response or context: it may already have refused the request
+            return state if state.passed else state._replace(flagged=True)
+        return state
+
+    def _success_status(self, args: list) -> bool:
+        if len(args) != 1:
+            return False
+        a = args[0]
+        if _lit(a) and a.get("t") == "int":
+            return 200 <= a["v"] < 300 if isinstance(a["v"], int) else False
+        last = a.get("name") if a.get("k") == "field" else _name(a)
+        return last in ("OK", "SC_OK", "CREATED", "NO_CONTENT", "SC_NO_CONTENT", "ACCEPTED")
+
+    # -- expressions -------------------------------------------------------
+
+    def _expr(self, e, state: _State) -> _State:
+        """Walk an expression for calls and other ways to fail."""
+        if not isinstance(e, dict):
+            return state
+        k = e.get("k")
+        if k == "call":
+            return self._call(e, state)
+        if k == "name":
+            if e["id"] in self.sensitive and e["id"] == self.chain:
+                return state._replace(escaped=True)
+            return state
+        if k == "lambda":
+            if self._mentions_sensitive([e.get("body")]):
+                self.out.append(_Out("unk", state, f"line {e.get('line')}: a lambda holds the request"))
+                return state._replace(escaped=True)
+            return state
+        if k == "mref":
+            if _name(e.get("obj")) in self.sensitive:
+                return state._replace(escaped=True)
+            return state
+        if k == "new":
+            for a in (e.get("args") or []):
+                state = self._expr(a, state)
+            state = self._expr(e.get("outer"), state)
+            if e.get("anon"):
+                self.out.append(_Out("unk", state, f"line {e.get('line')}: anonymous class"))
+                return state._replace(escaped=True)
+            if not self._safe_new(e):
+                self._risk(state, f"line {e.get('line')}: new {e.get('type')} may throw")
+                if self._mentions_sensitive(e.get("args") or []):
+                    return state._replace(flagged=True)
+            return state
+        if k == "switch":
+            return self._switch(e, state)
+        if k == "index" or (k == "bin" and e.get("op") in ("/", "%")):
+            self._risk(state, f"line {e.get('line')}: may throw")
+        for v in e.values():
+            if isinstance(v, dict):
+                state = self._expr(v, state)
+            elif isinstance(v, list):
+                for item in v:
+                    state = self._expr(item, state)
+        return state
+
+    def _safe_new(self, e: dict) -> bool:
+        name = _strip(e.get("type"))
+        decl = self.index.resolve_type(e.get("type") or "", self.f)
+        if decl is None:
+            return name in _SAFE_NEW or name.endswith(("Exception", "Error"))
+        if self.depth >= _MAX_CALL_DEPTH:
+            return False
+        for t in [decl] + self.index.supertypes(decl):
+            if any(fl.partial or (fl.init is not None and "static" not in fl.modifiers
+                                  and any(d.get("k") in ("call", "new") for d in _walk(fl.init)))
+                   for fl in t.fields):
+                return False
+            for x in t.methods:
+                if (x.is_constructor or (x.name == "<init>" and x.synthetic == "init")) \
+                        and not self._callee(t, x, "helper")[0]:
+                    return False
+        return True
+
+    # -- statements --------------------------------------------------------
+
+    def _block(self, stmts: list, states: set) -> set:
+        for s in stmts:
+            if not states:
+                break
+            nxt: set = set()
+            for st in sorted(states):
+                nxt |= self._stmt(s, st)
+            states = set(sorted(nxt)[:_MAX_STATES])
+        return states
+
+    def _stmt(self, s: dict, state: _State) -> set:
+        k, line = s.get("k"), s.get("line")
+        if k == "expr":
+            e = s["e"]
+            if e.get("k") == "call" and self._is_pass_call(e):
+                for a in e["args"]:
+                    state = self._expr(a, state)
+                return {state._replace(passed=True)}
+            if e.get("k") == "assign" and _name(e.get("target")) == self.chain and self.chain:
+                state = state._replace(escaped=True)
+            return {self._expr(e, state)}
+        if k == "local":
+            return {self._expr(s.get("init"), state)}
+        if k == "return":
+            expr = s.get("e")
+            if not (self.kind == "web_filter" and expr is not None):
+                state = self._expr(expr, state)
+            self.out.append(_Out("ret", state, f"line {line}: returns", expr))
+            return set()
+        if k == "throw":
+            e = s["e"]
+            state = self._expr(e, state)
+            thrown = _strip(e.get("type")) if e.get("k") == "new" else None
+            self.out.append(_Out("throw", state, f"line {line}: throws", {"thrown": thrown}))
+            return set()
+        if k == "if":
+            state = self._expr(s["c"], state)
+            value = self._const(s["c"])
+            out: set = set()
+            if value is not False:
+                out |= self._block(s["then"], {state})
+            if value is not True:
+                out |= self._block(s["else"] or [], {state})
+            if not state.passed and any(x.passed for x in out):
+                # a second conditional pass may well be the complement of the first
+                out = {x if x.passed else x._replace(half=True, escaped=x.escaped or state.half)
+                       for x in out}
+            elif state.half and any(self._is_pass_call(d) for d in _walk([s["then"], s["else"]])
+                                    if d.get("k") == "call"):
+                out = {x._replace(escaped=True) for x in out}
+            return out
+        if k in ("block", "sync"):
+            if k == "sync":
+                state = self._expr(s.get("lock"), state)
+            return self._block(s["body"], {state})
+        if k == "try":
+            return self._try(s, state)
+        if k in ("while", "do", "for", "foreach"):
+            return self._loop(s, state)
+        if k == "switch":
+            return {self._switch(s, state)}
+        if k == "labeled":
+            mark = len(self.jumped)
+            return self._block(s["body"], {state}) | set(self.jumped[mark:])
+        if k in ("break", "continue"):
+            self.jumped.append(state)
+            return set()
+        if k == "yield":
+            return {self._expr(s["e"], state)}
+        if k == "assert":
+            return {self._expr(s.get("msg"), self._expr(s["c"], state))}
+        if k == "local_class":
+            self.out.append(_Out("unk", state, f"line {line}: local class"))
+            return {state._replace(escaped=True)}
+        self.out.append(_Out("unk", state, f"line {line}: statement not understood"))
+        return {state}
+
+    def _is_pass_call(self, e: dict) -> bool:
+        if self.kind != "servlet_filter" or self.chain is None:
+            return False
+        name, n = _CHAIN_CALL[self.kind]
+        return e.get("name") == name and len(e.get("args") or []) == n \
+            and _name(e.get("obj")) == self.chain
+
+    def _loop(self, s: dict, state: _State) -> set:
+        k = s["k"]
+        for d in s.get("init") or []:
+            state = next(iter(self._stmt(d, state)), state)
+        state = self._expr(s.get("iter"), state)
+        cond = s.get("c")
+        state = self._expr(cond, state)
+        value = self._const(cond) if cond is not None else (True if k == "for" else None)
+        if value is False and k != "do":
+            return {state}
+        body = s["body"]
+        mark = len(self.jumped)
+        first = self._block(body, {state})
+        again = self._block(body, first - {state}) if first - {state} else set()
+        for u in s.get("update") or []:
+            state = self._expr(u, state)
+        jumped = set(self.jumped[mark:])
+        del self.jumped[mark:]
+        kinds = {d.get("k") for d in _walk(body)}
+        if value is True:
+            if "break" not in kinds:
+                if not kinds & {"return", "throw"}:
+                    self.out.append(_Out("unk", state, f"line {s.get('line')}: loop may not end"))
+                return set()
+            out = jumped
+        else:
+            out = first | again | jumped
+            if k != "do":
+                out |= {state}
+        if any(self._is_pass_call(d) for d in _walk(body) if d.get("k") == "call") \
+                and any(x.passed for x in first | again | jumped):
+            # how often the chain ran is not known
+            out = {x._replace(escaped=True) for x in out}
+        return out
+
+    def _switch(self, s: dict, state: _State) -> _State:
+        state = self._expr(s.get("e"), state)
+        mark = len(self.out)
+        jumps = len(self.jumped)
+        ends: set = set()
+        for case in s["cases"]:
+            state = self._expr(case.get("guard"), state)
+            body = case["body"]
+            if isinstance(body, list):
+                ends |= self._block(body, {state})
+            else:
+                ends.add(self._expr(body, state))
+        ends |= set(self.jumped[jumps:])
+        del self.jumped[jumps:]
+        inner = self.out[mark:]
+        leaves = any(o.kind in ("ret", "end") for o in inner) or any(x.passed for x in ends if not state.passed)
+        for i, o in enumerate(inner, mark):
+            if o.kind in ("ret", "throw", "deny"):
+                self.out[i] = _Out("unk", o.state, f"line {s.get('line')}: a switch case decides")
+        flagged = state.flagged or any(x.flagged for x in ends)
+        escaped = state.escaped or leaves or any(x.escaped for x in ends)
+        return state._replace(flagged=flagged, escaped=escaped)
+
+    def _catch_type(self, types: list, thrown: str | None) -> str:
+        """How surely a catch of `types` takes the thrown type: "yes" or "maybe"."""
+        if "Throwable" in types or thrown in types:
+            return "yes"
+        if "Exception" in types and not (thrown or "").endswith("Error"):
+            return "yes"
+        return "maybe"
+
+    def _try(self, s: dict, state: _State) -> set:
+        mark = len(self.out)
+        entry = self._block(s.get("resources") or [], {state})
+        falls = self._block(s["body"], entry)
+        inner = self.out[mark:]
+        del self.out[mark:]
+        catches = s.get("catches") or []
+        broad = any(set(c["types"]) & {"Exception", "RuntimeException", "Throwable"} for c in catches)
+        caught: list[set] = [set() for _ in catches]
+        thrown_here: set = set()      # catches entered by a `throw` written in the guard
+        for o in inner:
+            if o.kind == "throw" and catches:
+                thrown = o.expr["thrown"]
+                sure = next((i for i, c in enumerate(catches)
+                             if self._catch_type(c["types"], thrown) == "yes"), None)
+                if sure is not None:
+                    caught[sure].add(o.state)
+                    thrown_here.add(sure)
+                    continue
+                thrown_here.update(range(len(catches)))
+                for c in caught:
+                    c.add(o.state)
+                self.out.append(_Out("unk", o.state, o.reason + " (a catch may take it)"))
+            elif o.kind == "risk" and broad:
+                for i, c in enumerate(catches):
+                    if set(c["types"]) & {"Exception", "RuntimeException", "Throwable"}:
+                        caught[i].add(o.state)
+                        break
+            else:
+                self.out.append(o)
+                if o.kind == "risk":
+                    for c in caught:
+                        c.add(o.state)
+        # A catch may also be reached from a call on the list above, which is not proof of anything.
+        weak = any(d.get("k") in ("call", "new") and not self._is_pass_call(d)
+                   for d in _walk([s.get("resources") or [], s["body"]]))
+        for i, c in enumerate(catches):
+            if caught[i]:
+                got = self._block(c["body"], caught[i])
+                if i not in thrown_here:
+                    # swallowing what an unread call may throw is not a denial written here
+                    got = {x if x.passed or x.flagged else x._replace(escaped=True) for x in got}
+                falls |= got
+            elif weak:
+                weak_mark = len(self.out)
+                got = self._block(c["body"], {state})
+                for j in range(weak_mark, len(self.out)):
+                    o = self.out[j]
+                    if o.kind in ("throw", "deny") or (o.kind == "ret" and self._judge(o) != _PASS):
+                        self.out[j] = _Out("unk", o.state, o.reason + " (in a catch)")
+                falls |= {x._replace(escaped=True) if x.flagged or not x.passed else x for x in got}
+        fin = s.get("fin")
+        if not fin:
+            return falls
+        # `finally` runs after every way out; what it does itself replaces that way out.
+        pending = self.out[mark:]
+        del self.out[mark:]
+        for o in pending:
+            after = self._block(fin, {o.state})
+            if after:
+                self.out.append(o._replace(state=_State(
+                    o.state.passed or all(a.passed for a in after),
+                    o.state.flagged or any(a.flagged for a in after),
+                    o.state.escaped or any(a.escaped for a in after))))
+            elif o.kind in ("deny", "unk"):
+                self.out.append(o)
+        out: set = set()
+        for st in sorted(falls):
+            out |= self._block(fin, {st})
+        return out
+
+    # -- verdicts ----------------------------------------------------------
+
+    def _judge(self, o: _Out) -> str:
+        """Whether one way out of the method passes the request."""
+        state, kind = o.state, self.kind
+        if o.kind == "throw":
+            if state.passed:
+                return _PASS
+            return _UNK if state.escaped else _DENY
+        if kind == "servlet_filter":
+            if state.passed:
+                # an error written before the request went on: neither a denial nor a clean pass
+                return _UNK if state.flagged else _PASS
+            return _UNK if state.escaped else _DENY
+        if kind in ("jaxrs_filter", "helper"):
+            return _UNK if state.flagged or state.escaped else _PASS
+        if o.kind == "end" or o.expr is None:
+            return _UNK
+        if kind == "web_filter":
+            got = self._mono(o.expr, state)
+        elif kind == "authorization_manager":
+            got = self._decision(o.expr)
+        elif kind == "voter":
+            got = self._vote(o.expr)
+        else:
+            got = self._truth(o.expr)
+        return _UNK if got == _PASS and state.flagged else got
+
+    @staticmethod
+    def _either(a: str, b: str) -> str:
+        """Two alternative results: a plain denial on either side stands."""
+        if _DENY in (a, b):
+            return _DENY
+        return _PASS if a == b == _PASS else _UNK
+
+    def _truth(self, e: dict, seen: frozenset = frozenset()) -> str:
+        """`_PASS` when always true, `_DENY` when plainly able to be false."""
+        value = self._const(e)
+        if value is not None:
+            return _PASS if value else _DENY
+        k = e.get("k")
+        if k == "cond":
+            fixed = self._const(e["c"])
+            if fixed is not None:
+                return self._truth(e["a" if fixed else "b"], seen)
+            return self._either(self._truth(e["a"], seen), self._truth(e["b"], seen))
+        if k == "unary" and e.get("op") == "!":
+            inner = e.get("e")
+            if inner.get("k") == "instanceof" or (inner.get("k") == "bin" and inner.get("op") in ("==", "!=")):
+                return _DENY
+            return _UNK
+        if k == "instanceof":
+            return _DENY
+        if k == "bin":
+            op = e.get("op")
+            if op in ("==", "!=", "<", ">", "<=", ">="):
+                left, right = e["l"], e["r"]
+                if (_lit(left) and _lit(right)) or left == right:
+                    return _UNK
+                for a, b in ((left, right), (right, left)):
+                    if _lit(a) and a.get("t") == "null" and _name(b) in self.params:
+                        return _UNK
+                return _DENY
+            if op == "&&":
+                a, b = self._truth(e["l"], seen), self._truth(e["r"], seen)
+                return self._either(a, b)
+            if op == "||":
+                a, b = self._truth(e["l"], seen), self._truth(e["r"], seen)
+                if _PASS in (a, b):
+                    return _PASS
+                return _DENY if a == b == _DENY else _UNK
+            return _UNK
+        if k == "field" and _name(e.get("obj")) == "Boolean":
+            return {"TRUE": _PASS, "FALSE": _DENY}.get(e.get("name"), _UNK)
+        if k == "name":
+            name = e["id"]
+            if name in self.params or (name not in self.assigned and self._scope(name) == "local"):
+                return _UNK
+            if name in self.assigned:
+                values = self.assigned[name]
+                if name in seen or any(v is None for v in values):
+                    return _UNK
+                got = [self._truth(v, seen | {name}) for v in values]
+                if all(g == _PASS for g in got):
+                    return _PASS
+                return got[0] if len(got) == 1 else _UNK
+            found = self._field(name)
+            if found is None and self._scope(name) is not None:
+                return _UNK
+            if found is not None:
+                fld = found[0]
+                if "final" in fld.modifiers and _lit(fld.init) and fld.init.get("v") is False:
+                    return _DENY
+                return _UNK
+            # a name declared nowhere in the repo; a constant's spelling says nothing
+            if name.isupper() or self.f.static_imports or self._external_parent():
+                return _UNK
+            return _DENY
+        if k == "call":
+            targets = self._targets(e)
+            if targets:
+                got = [self._callee(o, x, "boolean")[1] for o, x in targets]
+                if all(g == _DENY for g in got):
+                    return _DENY
+                return _PASS if all(g == _PASS for g in got) else _UNK
+            obj, name, args = e.get("obj"), e.get("name"), e.get("args") or []
+            if name in _STRING_TESTS and obj is not None and self._harmless(e) \
+                    and not (_lit(obj) and all(_lit(a) for a in args)):
+                return _DENY
+            if _name(obj) == "Objects" and name in ("equals", "nonNull", "isNull") \
+                    and self._harmless(e) and not all(_lit(a) for a in args):
+                return _DENY
+            return _UNK
+        return _UNK
+
+    def _vote(self, e: dict) -> str:
+        k = e.get("k")
+        if k == "cond":
+            fixed = self._const(e["c"])
+            if fixed is not None:
+                return self._vote(e["a" if fixed else "b"])
+            return self._either(self._vote(e["a"]), self._vote(e["b"]))
+        if k == "lit" and e.get("t") == "int":
+            return _PASS if e["v"] == 1 else _UNK
+        if k == "unary" and e.get("op") == "-" and _lit(e.get("e")) and e["e"].get("v") == 1:
+            return _DENY
+        name = e.get("name") if k == "field" else _name(e)
+        if name in ("ACCESS_GRANTED", "ACCESS_DENIED"):
+            found = self._field(name) if k == "name" else None
+            if found is not None or name in self.locals or name in self.params:
+                return _UNK
+            return _PASS if name == "ACCESS_GRANTED" else _DENY
+        return _UNK
+
+    def _decision(self, e: dict) -> str:
+        k = e.get("k")
+        if k == "cond":
+            fixed = self._const(e["c"])
+            if fixed is not None:
+                return self._decision(e["a" if fixed else "b"])
+            return self._either(self._decision(e["a"]), self._decision(e["b"]))
+        if k == "new" and not e.get("anon") and _strip(e.get("type")) == "AuthorizationDecision" \
+                and len(e.get("args") or []) == 1 \
+                and self.index.resolve_type("AuthorizationDecision", self.f) is None:
+            return self._truth(e["args"][0])
+        if k == "call" and _name(e.get("obj")) == "Mono":
+            name, args = e.get("name"), e.get("args") or []
+            if name == "just" and len(args) == 1:
+                return self._decision(args[0])
+            if name in ("error", "empty"):
+                return _DENY
+        return _UNK
+
+    def _mono(self, e: dict, state: _State) -> str:
+        """The return value of a `WebFilter.filter`; also walks it."""
+        if e.get("k") == "cond":
+            state = self._expr(e["c"], state)
+            fixed = self._const(e["c"])
+            if fixed is not None:
+                return self._mono(e["a" if fixed else "b"], state)
+            return self._either(self._mono(e["a"], state), self._mono(e["b"], state))
+        operators: list[dict] = []
+        cur = e
+        while cur.get("k") == "call" and cur.get("obj") is not None:
+            if _name(cur["obj"]) == self.chain and cur.get("name") == "filter" and len(cur["args"]) == 1:
+                after = state
+                for a in cur["args"]:
+                    after = self._expr(a, after)
+                for op in operators:
+                    for a in op["args"]:
+                        if a.get("k") != "lambda":
+                            after = self._expr(a, after)
+                return _PASS
+            if cur.get("name") not in _OPERATORS:
+                break
+            operators.append(cur)
+            cur = cur["obj"]
+        after = self._expr(e, state)
+        if after.escaped:
+            return _UNK
+        obj, name = e.get("obj"), e.get("name")
+        if e.get("k") == "call":
+            if _name(obj) == "Mono" and name in ("error", "empty"):
+                return _DENY
+            if name in ("setComplete", "writeWith") and self._web_rooted(obj):
+                return _DENY
+        if _lit(e) and e.get("t") == "null":
+            return _DENY
+        return _UNK
+
+    def run(self) -> tuple[str, str]:
+        if self.body is None:
+            return UNKNOWN, "the method has no body"
+        if self.m.partial:
+            return UNKNOWN, "the method has syntax errors"
+        if any(d.get("k") == "unknown" for d in _walk(self.body)):
+            return UNKNOWN, "the method has code that was not understood"
+        if self.kind in _CHAIN_CALL and self.chain is None:
+            return UNKNOWN, "no chain parameter"
+        for st in sorted(self._block(self.body, {_State()})):
+            self.out.append(_Out("end", st, "the end of the method is reached"))
+        denies, unknowns, ways = [], [], 0
+        for o in list(self.out):
+            if o.kind == "deny":
+                denies.append(o.reason)
+            elif o.kind in ("risk", "unk"):
+                unknowns.append(o.reason)
+            else:
+                ways += 1
+                got = self._judge(o)
+                if got == _DENY:
+                    denies.append(f"{o.reason} without passing the request on")
+                elif got == _UNK:
+                    unknowns.append(f"{o.reason}; whether that passes is not known")
+        # walking a returned value can add entries
+        unknowns += [o.reason for o in self.out if o.kind in ("risk", "unk") and o.reason not in unknowns]
+        if denies:
+            return MAY, denies[0]
+        if unknowns:
+            return UNKNOWN, unknowns[0]
+        if not ways:
+            return UNKNOWN, "no way out of the method was found"
+        return NEVER, "every path passes the request on"
+
+
+# ---------------------------------------------------------------- entry points
+
+def _analyse(model, f: FileIR, t: TypeDecl, owner: TypeDecl, m: Method, kind: str,
+             body: list | None, params: list[tuple[str, str]]) -> tuple[str, str]:
+    saw: list = []
+    result = _Method(model, f, t, owner, m, kind, body, params, 0, frozenset((id(m),)),
+                     False, saw).run()
+    if kind in _ANON_KINDS and saw:
+        # an anonymous token is "authenticated": judge again with that taken as true
+        result = _Method(model, f, t, owner, m, kind, body, params, 0, frozenset((id(m),)),
+                         True, saw).run()
+        if result[0] == NEVER:
+            return UNKNOWN, "the only denial depends on isAuthenticated(), true for anonymous users"
+    return result
+
+
+def _owner_of(model, t: TypeDecl, m: Method) -> TypeDecl:
+    for cand in [t] + model.index.supertypes(t):
+        if any(x is m for x in cand.methods):
+            return cand
+    return t
+
+
+def check_method(model, f: FileIR, t: TypeDecl, m: Method, kind: str) -> tuple[str, str]:
+    """(verdict, reason) for method `m`, run on an instance of `t`, as a guard of `kind`."""
+    owner = _owner_of(model, t, m)
+    return _analyse(model, model.index.file_of(owner), t, owner, m, kind, m.body,
+                    [(p.name, _strip(p.type)) for p in m.params])
+
+
+def check_lambda(model, f: FileIR, t: TypeDecl, m: Method, lam: dict, kind: str) -> tuple[str, str]:
+    """(verdict, reason) for the lambda `lam`, written in method `m` of `t`."""
+    closure = next((x for x in t.methods if x.name == lam.get("method")), None)
+    if closure is None:
+        return UNKNOWN, "the lambda was not lowered"
+    return _analyse(model, f, t, t, closure, kind, closure.body,
+                    [(p.name, _strip(p.type)) for p in closure.params])
+
+
+def _find(model, t: TypeDecl, kind: str) -> list[tuple[TypeDecl, Method]]:
+    """The implementations of the kind's method: the nearest one with a body."""
+    index = model.index
+    chain = [t] + index.supertypes(t)
+    chain = [c for c in chain if c.kind != "interface"] + [c for c in chain if c.kind == "interface"]
+    specs = _KIND_METHODS[kind]
+    if kind == "servlet_filter" and "OncePerRequestFilter" not in _type_names(model, t):
+        specs = tuple(reversed(specs))
+    for name, counts in specs:
+        groups = [(n,) for n in counts] if kind == "permission_evaluator" else [counts]
+        found: list[tuple[TypeDecl, Method]] = []
+        for group in groups:
+            for c in chain:
+                hits = [(c, x) for x in c.methods
+                        if x.name == name and len(x.params) in group and x.body is not None
+                        and not x.is_constructor and "static" not in x.modifiers]
+                if hits:
+                    found += hits
+                    break
+        if found:
+            return found
+    return []
+
+
+def _type_names(model, t: TypeDecl) -> set[str]:
+    """Framework type names among the supertypes of `t` (a name the repo declares is not one)."""
+    out: set[str] = set()
+    for c in [t] + model.index.supertypes(t):
+        cf = model.index.file_of(c)
+        for n in list(c.extends) + list(c.implements):
+            if model.index.resolve_type(n, cf) is None:
+                out.add(_strip(n))
+    return out
+
+
+def _facts(declarations: list[TypeDecl]) -> tuple[bool, bool]:
+    """(auth_related, populates_context) from the names and string literals of the types."""
+    auth = populates = False
+    for t in declarations:
+        texts = [t.name] + [fl.name for fl in t.fields] + [fl.type for fl in t.fields]
+        roots: list = [fl.init for fl in t.fields]
+        for m in t.methods:
+            texts += [p.type for p in m.params] + [p.name for p in m.params]
+            roots.append(m.body)
+        for d in _walk(roots):
+            texts += [v for key in ("id", "name", "type", "v") if isinstance(v := d.get(key), str)]
+            if d.get("k") == "call":
+                name = d.get("name")
+                if name in ("setAuthentication", "setContext", "setSecurityContext"):
+                    populates = True
+                elif name in ("withAuthentication", "withSecurityContext"):
+                    recv = d.get("obj") or {}
+                    populates = populates or "ContextHolder" in str(recv.get("id") or recv.get("name"))
+        auth = auth or any(_AUTH_RE.search(x) for x in texts)
+    return auth, populates
+
+
+def classify(model, f: FileIR, t: TypeDecl, kind: str) -> Guard | None:
+    """The guard `t` is as `kind`, or None when no type in its line declares the method."""
+    found = _find(model, t, kind)
+    line_of_types = [t] + model.index.supertypes(t)
+    if not found:
+        broken = any(overlaps(model.index.file_of(c).error_regions, c.line, c.end_line)
+                     for c in line_of_types)
+        if not broken:
+            return None
+        auth, populates = _facts(line_of_types)
+        return Guard(kind, t.name, t.qualified, _KIND_METHODS[kind][0][0], t.file, t.line, UNKNOWN,
+                     auth, populates, "the type has syntax errors and the method was not found")
+    results = [(check_method(model, f, t, m, kind), owner, m) for owner, m in found]
+    if kind == "permission_evaluator":
+        order = {NEVER: 0, UNKNOWN: 1, MAY: 2}
+        (verdict, reason), owner, m = min(results, key=lambda r: order[r[0][0]])
+    else:
+        (verdict, reason), owner, m = results[0]
+        if len(results) > 1:
+            verdict, reason = UNKNOWN, f"several {m.name} methods"
+    owners = [owner for _, owner, _ in results]
+    auth, populates = _facts([t] + [o for o in owners if o is not t])
+    return Guard(kind, t.name, t.qualified, m.name, owner.file, m.line, verdict, auth, populates,
+                 reason)
+
+
+def discover(model) -> list[Guard]:
+    """Every guard in the project, sorted by file and line."""
+    cached = model.cache.get("guards")
+    if cached is None:
+        cached = []
+        for f in model.files:
+            for t in iter_types(f):
+                if t.kind in ("interface", "annotation") or "abstract" in t.modifiers:
+                    continue
+                names = _type_names(model, t)
+                for kind, types in _KIND_TYPES.items():
+                    if names.intersection(types):
+                        guard = classify(model, f, t, kind)
+                        if guard is not None:
+                            cached.append(guard)
+        cached.sort(key=lambda g: (g.file, g.line, g.qualified, g.kind))
+        model.cache["guards"] = cached
+    return list(cached)
