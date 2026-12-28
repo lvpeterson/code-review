@@ -760,11 +760,26 @@ class _Discovery:
                     unknown = True
                 else:
                     found.extend(self.resource(root, x, inner, stack + [x], reached, count))
+            if len(types) > 1:
+                self.one_answer(found)
             out.extend(found)
             if unknown or (not found and not cycle):
                 lost = _Sub([None], locators, True, partial, chain)
                 out.extend(self.routes_for(root, t, res, lost, list(_FALLBACK), True))
         return out
+
+    def one_answer(self, found: list[Route]) -> None:
+        """Any of several classes may serve a locator: where their handlers disagree, none is certain."""
+        def key(r):
+            return r.path, tuple(r.methods), r.handler_name, r.meta["handler"][2]
+
+        said: dict[tuple, list] = {}
+        for r in found:
+            said.setdefault(key(r), []).append((r.auth_decorators, r.meta.get("auth_unresolved")))
+        mixed = {k for k, v in said.items() if any(x != v[0] for x in v)}
+        for r in found:
+            if key(r) in mixed and not r.meta.get("auth_unresolved"):
+                self.unknown(r, _DIFFERS)
 
     def returned(self, d: _Decl) -> tuple[list[TypeDecl], bool, bool]:
         """(types a locator can return, something else may be returned, which of them is unsure)."""
@@ -925,15 +940,22 @@ class _Discovery:
         return said(d.method.annotations) or said(d.owner.annotations)
 
     def differs(self, t: TypeDecl, res: _Res, located: bool) -> bool:
-        """A declaration that overrides, or is overridden by, the handler says something else.
-        The object a locator returns may be of any subclass of `t`."""
+        """Another declaration of the handler may mean other security than the running method's.
+        A declaration above it counts only when it says something; the object a locator returns may
+        be of any subclass of `t`, so one that may run instead counts whatever it says."""
         mine = [res.impl] + ([] if res.supplier is res.impl else [res.supplier])
+        runs = self.secured(res.impl)
+        above = self.index.supertypes(res.impl.owner)
         types = [t, *(self.index.implementations(t) if located else [])]
         for other in (d for x in types for d in self.declared(x)):
-            for d in mine:
-                if other.owner is not d.owner and self.may_override(d, other) \
-                        and self.secured(d) != self.secured(other):
-                    return True
+            if not any(other.owner is not d.owner and self.may_override(d, other) for d in mine):
+                continue
+            theirs = self.secured(other)
+            if theirs == runs:
+                continue
+            if theirs or (located and other.owner not in above
+                          and (other.owner.kind != "interface" or other.method.body is not None)):
+                return True
         return False
 
     # -- types outside the scan --------------------------------------------

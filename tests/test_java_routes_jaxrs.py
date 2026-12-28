@@ -1,3 +1,4 @@
+import pytest
 from javaengine_util import write_tree, fresh_model
 from checks.javaengine import routes_jaxrs
 
@@ -232,3 +233,62 @@ def test_no_path_note_is_not_emitted_for_a_listed_base(tmp_path):
     model = fresh_model(tmp_path)
     assert [r.path for r in routes_jaxrs.discover(model)] == ["/s"]
     assert not [n for n in model.notes if "no @Path" in n]
+
+
+CLASS_DIFF = "class-level security differs between the resource class and the declaring class"
+
+
+def auth(rs):
+    return [(r.auth_decorators, r.explicit_access, r.meta.get("auth_unresolved")) for r in rs]
+
+
+def test_n2_an_unannotated_interface_keeps_the_running_methods_security(tmp_path):
+    rs = java(tmp_path, '@Path("/pets") interface Api { @GET String get(); }\n'
+                        'class Impl implements Api { @RolesAllowed("a") public String get() { return ""; } }')
+    assert auth(rs) == [(["RolesAllowed"], None, None)]
+
+
+def test_n7_an_override_that_adds_security_to_an_unannotated_base_keeps_it(tmp_path):
+    rs = java(tmp_path, 'abstract class Base { @GET public void g() {} }\n'
+                        '@Path("/s") class R extends Base { @Override @DenyAll public void g() {} }')
+    assert auth(rs) == [(["DenyAll"], "DenyAll", None)]
+
+
+def test_n7b_an_override_of_other_security_stays_unknown(tmp_path):
+    rs = java(tmp_path / "m", 'abstract class Base { @GET @PermitAll public void g() {} }\n'
+                              '@Path("/s") class R extends Base { @Override @DenyAll public void g() {} }')
+    assert auth(rs) == [([], None, DIFF)]
+    rs = java(tmp_path / "c", '@PermitAll abstract class Base { @GET public void g() {} }\n'
+                              '@Path("/s") class R extends Base { @Override @DenyAll public void g() {} }')
+    assert auth(rs) == [([], None, DIFF)]
+
+
+def test_n9_an_unannotated_interface_keeps_the_class_security(tmp_path):
+    rs = java(tmp_path, 'interface I { @GET String g(); }\n'
+                        '@Path("/s") @RolesAllowed("a") class R implements I { public String g() { return ""; } }')
+    assert auth(rs) == [(["RolesAllowed"], None, None)]
+
+
+def test_a_located_subclass_that_differs_either_way_is_unknown(tmp_path):
+    src = '@Path("/r") class R { @Path("s") Base s() { return pick(); } }\n'
+    rs = java(tmp_path / "a", src + 'class Base { @GET public void g() {} }\n'
+                                    'class Sub extends Base { @Override @RolesAllowed("a") public void g() {} }')
+    assert rs and all(a == ([], None, DIFF) for a in auth(rs))
+    rs = java(tmp_path / "b", src + 'class Base { @GET @RolesAllowed("a") public void g() {} }\n'
+                                    'class Sub extends Base { @Override public void g() {} }')
+    assert rs and all(a == ([], None, DIFF) for a in auth(rs))
+
+
+def test_a_locator_with_siblings_of_other_security_is_unknown(tmp_path):
+    rs = java(tmp_path, '@Path("/r") class R { @Path("s") Base s() { return pick(); } }\n'
+                        'abstract class Base { @GET public void g() {} }\n'
+                        'class One extends Base { @Override @RolesAllowed("a") public void g() {} }\n'
+                        'class Two extends Base {}')
+    assert len(rs) == 2 and all(a == ([], None, DIFF) for a in auth(rs))
+
+
+def test_a_locator_of_one_known_class_keeps_its_security(tmp_path):
+    rs = java(tmp_path, '@Path("/r") class R { @Path("s") Sub s() { return new Sub(); } }\n'
+                        'interface Api { @GET void g(); }\n'
+                        'class Sub implements Api { @RolesAllowed("a") public void g() {} }')
+    assert auth(rs) == [(["RolesAllowed"], None, None)]
