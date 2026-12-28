@@ -1706,13 +1706,29 @@ def _softly(project, sym: Symbol, prof: Profile) -> bool:
     return not guard_sound(project, sym, prof) and sym in _soft(project)
 
 
+def _may_swallow(project, sym: Symbol, prof: Profile) -> bool:
+    """A `try` or `with` of `sym` may end a denial: one raised or called in its body."""
+    denyish, swallows, leaves = _tools(project, sym, prof)
+
+    def may_deny(x: ast.AST) -> bool:
+        return isinstance(x, (ast.Raise, ast.Assert)) or denyish(x, True) \
+            or isinstance(x, ast.Call) and resolve_call(project, sym, x) is not None
+
+    def may_end(n: ast.AST) -> bool:
+        if isinstance(n, ast.Try):
+            return any(swallows(h, n.body) for h in n.handlers) or leaves(n.finalbody)
+        return isinstance(n, (ast.With, ast.AsyncWith)) and _may_end(project, sym.module, n, sym=sym)
+
+    return any(may_end(n) and any(may_deny(x) for st in n.body for x in ast.walk(st)) for n in ast.walk(sym.node))
+
+
 def enforced(project, sym: Symbol, prof: Profile) -> bool:
     """A hook or middleware denies. A callee the arguments change, or one with a verifier, counts only when
     what it denies cannot be passed."""
     skip = frozenset(
         c for c in pyauth.reached(project, sym)[1:]
-        if (getattr(c.node, "_changed", False) or any(isinstance(n, ast.Call) and verifier_call(project, c.module, n, prof)
-                          for n in ast.walk(c.node)))
+        if (getattr(c.node, "_changed", False) or _may_swallow(project, c, prof)
+            or any(isinstance(n, ast.Call) and verifier_call(project, c.module, n, prof) for n in ast.walk(c.node)))
         and not guard_sound(project, c, prof) or _softly(project, c, prof))
     return pyauth.body_denies(project, sym, skip=skip)
 

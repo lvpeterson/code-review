@@ -744,9 +744,50 @@ def test_handlers_that_all_deny_stay_protected(tmp_path, framework, place, case)
     _protected(tmp_path, framework, _login(framework, place, _ALL_DENY[case], _DENY_FN[framework]))
 
 
+_OWN_SWALLOWED = {
+    "broad": "try:\n    if not {U}: {D}\nexcept Exception:\n    pass",
+    "narrow-raise": "try:\n    if not {U}: raise ValueError\nexcept ValueError:\n    pass",
+    "finally-returns": "try:\n    if not {U}: {D}\nfinally:\n    return",
+}
+
+
+@pytest.mark.parametrize("framework", _WEB3)
+@pytest.mark.parametrize("case", sorted(_OWN_SWALLOWED))
+def test_a_helper_that_swallows_its_check_gives_a_hook_nothing(tmp_path, framework, case):
+    _not_protected(tmp_path, framework, _login(framework, "help-hook", _OWN_SWALLOWED[case]))
+
+
+_HELPER_WITH_TRY = {
+    "handlers-deny": "try:\n    if not {U}: {D}\nexcept KeyError:\n    {D}",
+    "try-finally": "try:\n    if not {U}: {D}\nfinally:\n    log.info('x')",
+    "log-then-raise": "try:\n    if not {U}: {D}\nexcept Exception:\n    log.exception('x')\n    raise",
+    "unrelated-try": "try:\n    n = int('1')\nexcept ValueError:\n    n = 0\nif not {U}: {D}",
+    "unrelated-broad": "try:\n    log.info('x')\nexcept Exception:\n    pass\nif not {U}: {D}",
+}
+
+
+@pytest.mark.parametrize("framework", _WEB3)
+@pytest.mark.parametrize("case", sorted(_HELPER_WITH_TRY))
+def test_a_correct_helper_with_a_try_stays_protected_from_a_hook(tmp_path, framework, case):
+    _protected(tmp_path, framework, _login(framework, "help-hook", _HELPER_WITH_TRY[case]))
+
+
 @pytest.mark.parametrize("framework", _WEB3)
 def test_a_second_login_in_the_only_handler_is_still_heard(tmp_path, framework):
     fallback = "def key():\n    if not {U}: {D}\n"
     body = "try:\n    check_token()\nexcept jwt.InvalidTokenError:\n    key()"
     pre = "def check_token():\n    jwt.decode('t', 'k', algorithms=['HS256'])\n" + fallback
     _protected(tmp_path, framework, _login(framework, "help-guard", body, pre))
+
+
+@pytest.mark.parametrize("framework", _WEB3)
+def test_a_helper_that_suppresses_its_check_gives_a_hook_nothing(tmp_path, framework):
+    body = "with suppress(Exception):\n    if not {U}: {D}"
+    _not_protected(tmp_path, framework, _login(framework, "help-hook", body, "from contextlib import suppress\n"))
+
+
+@pytest.mark.parametrize("framework", _WEB3)
+def test_a_correct_helper_beside_a_suppressed_call_stays_protected(tmp_path, framework):
+    body = "with suppress(Exception):\n    note()\nif not {U}: {D}"
+    pre = "from contextlib import suppress\ndef note():\n    log.info('x')\n"
+    _protected(tmp_path, framework, _login(framework, "help-hook", body, pre))
