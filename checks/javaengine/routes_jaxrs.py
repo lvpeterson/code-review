@@ -84,6 +84,17 @@ _MAX_DEPTH = 6
 _MAX_PER_RESOURCE = 500
 
 
+def _jaxrs_artifact(group: str, artifact: str) -> bool:
+    """A dependency that brings JAX-RS."""
+    return (group in ("jakarta.ws.rs", "javax.ws.rs", "io.dropwizard")
+            or group.startswith(("org.glassfish.jersey", "com.sun.jersey", "org.jboss.resteasy",
+                                 "io.helidon.microprofile"))
+            or any(x in artifact for x in ("jaxrs", "jax-rs", "jersey", "resteasy"))
+            or group == "io.quarkus" and artifact.startswith("quarkus-rest")
+            or artifact in ("javaee-api", "javaee-web-api", "jakarta.jakartaee-api",
+                            "jakarta.jakartaee-web-api", "microprofile"))
+
+
 def discover(model) -> list[Route]:
     cached = model.cache.get("routes_jaxrs")
     if cached is None:
@@ -186,6 +197,7 @@ class _Discovery:
         self.index = model.index
         self.types = [t for f in model.files for t in iter_types(f)]
         self._apps: dict[str, list[TypeDecl]] = {}
+        self._jaxrs_modules: dict[str, bool] = {}
         self._code: dict[str, str] = {}
         self._prefixes: dict[tuple, list[_Prefix]] = {}
         self.other_language = bool(model.counts.get("kotlin") or model.counts.get("groovy")
@@ -690,6 +702,7 @@ class _Discovery:
                         r.meta["auth_unresolved"] = "no concrete implementation in the scan"
                 add(found)
         unlisted: list[tuple[TypeDecl, list]] = []
+        skipped: dict[str, list[TypeDecl]] = {}
         for t in pending:  # no `@Path` in sight
             if id(t) in reached:
                 continue
@@ -701,12 +714,19 @@ class _Discovery:
                 add(self.resource(t, t, sub, [t], reached, [0]))
             elif verbs:
                 unlisted.append((t, verbs))
+            elif "$" not in t.qualified and self.unread(t) and self.overrides(t):
+                skipped.setdefault(self.model.module_of(t.file).dir, []).append(t)
         listed = {x for r in routes for x in r.meta["declarations"]}
         for t, verbs in unlisted:
             if any((self.index.file_of(d.owner).path, d.owner.qualified, d.index) not in listed
                    for d in verbs):
                 self.note(f"{t.file}:{t.line}: {t.name} has resource methods but no @Path and no "
                           "locator returns it; not listed")
+        for module, found in skipped.items():
+            t = found[0]
+            self.note(f"{t.file}:{t.line}: {len(found)} class(es) of {units.label(module)}, {t.name} first, "
+                      "override methods of types not in the scan; no JAX-RS dependency or import there, "
+                      "so no endpoint is listed for them")
         return routes
 
     def header_partial(self, t: TypeDecl) -> bool:
@@ -962,14 +982,44 @@ class _Discovery:
 
     def outside(self, t: TypeDecl) -> list[str]:
         """Supertypes not in the scan that may declare endpoints of `t`."""
-        classes, interfaces, external = self.chain(t)
+        external = self.unread(t)
+        if not external:
+            return []
+        classes, interfaces, _ = self.chain(t)
         files = [self.index.file_of(x) for x in classes + interfaces]
-        if not (self.class_paths(t) or any(i.startswith(_JAXRS_IMPORTS)
-                                           for f in files for i in f.imports)):
+        if self.class_paths(t) or any(i.startswith(_JAXRS_IMPORTS) for f in files for i in f.imports):
+            return external
+        # no JAX-RS in sight here: a generated or library interface may still carry it all
+        return external if self.overrides(t) and self.jaxrs_module(t) else []
+
+    def unread(self, t: TypeDecl) -> list[str]:
+        """Supertypes of `t`, not of the JDK or a specification, that the scan cannot read."""
+        classes, interfaces, external = self.chain(t)
+        if not external or self.is_application(t) \
+                or (not self.class_paths(t) and "Provider" in self.type_names(t)):
             return []
-        if self.is_application(t) or (not self.class_paths(t) and "Provider" in self.type_names(t)):
-            return []
+        files = [self.index.file_of(x) for x in classes + interfaces]
         return [n for n in external if not self.spec_type(n, files)]
+
+    def overrides(self, t: TypeDecl) -> bool:
+        """A method marked `@Override`, other than those of `Object`."""
+        return any(d.owner.kind != "interface" and d.method.name not in ("toString", "hashCode", "equals")
+                   and any(_short(a.name) == "Override" for a in d.method.annotations)
+                   for d in self.declared(t))
+
+    def jaxrs_module(self, t: TypeDecl) -> bool:
+        """A module that deploys the type, or its own, depends on or imports JAX-RS."""
+        here = [self.model.module_of(t.file).dir, *units.units_for(self.model, t.file)]
+        for unit in here:
+            if unit not in self._jaxrs_modules:
+                dirs = self.dirs(unit)
+                self._jaxrs_modules[unit] = any(
+                    _jaxrs_artifact(g, a) for g, a in self.artifacts(unit)) or any(
+                    i.startswith(_JAXRS_IMPORTS) for f in self.model.files
+                    if self.model.module_of(f.path).dir in dirs for i in f.imports)
+            if self._jaxrs_modules[unit]:
+                return True
+        return False
 
     def spec_type(self, name: str, files: list) -> bool:
         """A supertype of the JDK or of a specification API."""

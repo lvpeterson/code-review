@@ -292,3 +292,27 @@ def test_a_locator_of_one_known_class_keeps_its_security(tmp_path):
                         'interface Api { @GET void g(); }\n'
                         'class Sub implements Api { @RolesAllowed("a") public void g() {} }')
     assert auth(rs) == [(["RolesAllowed"], None, None)]
+
+
+PETS = "package x;\npublic class PetsImpl implements gen.PetsApi { @Override public String list() { return \"\"; } }\n"
+IMPL = "src/main/java/x/PetsImpl.java"
+
+
+def pets(root, extra=None):
+    write_tree(root, {IMPL: PETS, **(extra or {})})
+    model = fresh_model(root)
+    return routes_jaxrs.discover(model), [n for n in model.notes if "PetsImpl" in n]
+
+
+def test_n2b_an_implementation_without_a_jaxrs_import_in_a_jaxrs_module_is_listed(tmp_path):
+    pom = ("<project><dependencies><dependency><groupId>io.quarkus</groupId>"
+           "<artifactId>quarkus-rest</artifactId></dependency></dependencies></project>")
+    rs, _ = pets(tmp_path / "a", {"pom.xml": pom})
+    assert outside(rs) == [("list", "<unresolved>", True, OUT)]
+    rs, _ = pets(tmp_path / "b", {"src/main/java/x/App.java": RS + "class App extends Application {}"})
+    assert outside(rs) == [("list", "<unresolved>", True, OUT)]
+
+
+def test_n2b_without_any_jaxrs_in_the_module_is_only_noted(tmp_path):
+    rs, notes = pets(tmp_path)
+    assert rs == [] and len(notes) == 1
