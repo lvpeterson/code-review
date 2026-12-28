@@ -181,3 +181,42 @@ def test_a_field_assigned_in_one_branch_is_not_a_constant(tmp_path):
 def test_an_undeclared_name_is_unknown(tmp_path, head, body):
     g = guard(tmp_path, body, head=head, sig=_A[1])
     assert g.verdict == "unknown", g.reason
+
+
+# -- fix round 1: try/catch/finally ----------------------------------------------------------
+
+@pytest.mark.parametrize("body,want", [
+    # a catch that only may take the exception is still reached
+    ("try { jwt.verify(req); } catch (JwtException e) { res.sendError(401); return; } "
+     "catch (Exception e) { log.warn(e); } " + _PASS_ON, "may_deny"),
+    ("try { if (x) throw err; } catch (RuntimeException e) { res.sendError(401); return; } "
+     "catch (Exception e) { } " + _PASS_ON, "unknown"),
+    ("try { if (x) throw new AuthException(); " + _PASS_ON + " } catch (LibException e) { " + _PASS_ON +
+     " } catch (Exception e) { res.sendError(401); }", "unknown"),
+    # neither type is known: the exception may also get past every catch
+    ("try { if (x) throw new AuthException(); } catch (LibException e) { } " + _PASS_ON, "unknown"),
+    # known JDK types: only the catch that really takes it counts
+    ("try { if (x) throw new NumberFormatException(); " + _PASS_ON + " } catch (IllegalArgumentException e) "
+     "{ " + _PASS_ON + " } catch (IllegalStateException e) { res.sendError(401); }", "unknown"),
+    ("try { if (x) throw new FileNotFoundException(); } catch (IOException e) { res.sendError(401); return; } "
+     + _PASS_ON, "may_deny"),
+    ("try { if (x) throw new IOException(); } catch (RuntimeException e) { " + _PASS_ON + " return; } "
+     + _PASS_ON, "may_deny"),
+    # `break` and `continue` through a `finally`
+    ("for (;;) { try { break; } finally { " + _PASS_ON + " return; } }", "unknown"),
+    ("for (String s : xs) { try { continue; } finally { " + _PASS_ON + " return; } } " + _PASS_ON,
+     "unknown"),
+    ("for (;;) { try { res.sendError(401); return; } finally { break; } } " + _PASS_ON, "unknown"),
+])
+def test_try_shapes(tmp_path, body, want):
+    g = guard(tmp_path, body)
+    assert g.verdict == want, g.reason
+
+
+def test_an_in_repo_exception_hierarchy_is_followed(tmp_path):
+    g = files_guard(tmp_path, {
+        "G": f"{_F[0]} {{ {_F[1]} {{ try {{ if (x) throw new Child(); }} catch (Base e) {{ res.sendError(401); "
+             f"return; }} {_PASS_ON} }} }}",
+        "Base": "class Base extends RuntimeException { }",
+        "Child": "class Child extends Base { }"})
+    assert g.verdict == "may_deny", g.reason

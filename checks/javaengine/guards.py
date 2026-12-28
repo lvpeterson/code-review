@@ -65,6 +65,20 @@ _KIND_METHODS = {
     "permission_evaluator": (("hasPermission", (3, 4)),),
 }
 _ANON_KINDS = ("authorization_manager", "voter", "permission_evaluator", "boolean")
+# JDK throwables whose place in the hierarchy is relied on: name -> superclass.
+_JDK_THROWABLES = {
+    "Throwable": None, "Exception": "Throwable", "Error": "Throwable",
+    "RuntimeException": "Exception", "IOException": "Exception", "SQLException": "Exception",
+    "InterruptedException": "Exception", "ReflectiveOperationException": "Exception",
+    "GeneralSecurityException": "Exception", "ClassNotFoundException": "ReflectiveOperationException",
+    "FileNotFoundException": "IOException", "UncheckedIOException": "RuntimeException",
+    "IllegalArgumentException": "RuntimeException", "IllegalStateException": "RuntimeException",
+    "NullPointerException": "RuntimeException", "SecurityException": "RuntimeException",
+    "UnsupportedOperationException": "RuntimeException", "ArithmeticException": "RuntimeException",
+    "ClassCastException": "RuntimeException", "IndexOutOfBoundsException": "RuntimeException",
+    "ConcurrentModificationException": "RuntimeException",
+    "NumberFormatException": "IllegalArgumentException", "AssertionError": "Error",
+}
 _CHAIN_CALL = {"servlet_filter": ("doFilter", 2), "web_filter": ("filter", 1)}
 _CHAIN_POSITION = {"servlet_filter": 2, "web_filter": 1}
 
@@ -611,7 +625,7 @@ class _Method:
         if k == "throw":
             e = s["e"]
             state = self._expr(e, state)
-            thrown = _strip(e.get("type")) if e.get("k") == "new" else None
+            thrown = e.get("type") if e.get("k") == "new" and not e.get("anon") else None
             self.out.append(_Out("throw", state, f"line {line}: throws", {"thrown": thrown}))
             return set()
         if k == "if":
@@ -721,13 +735,48 @@ class _Method:
         escaped = state.escaped or leaves or any(x.escaped for x in ends)
         return state._replace(flagged=flagged, escaped=escaped)
 
-    def _catch_type(self, types: list, thrown: str | None) -> str:
-        """How surely a catch of `types` takes the thrown type: "yes" or "maybe"."""
-        if "Throwable" in types or thrown in types:
-            return "yes"
-        if "Exception" in types and not (thrown or "").endswith("Error"):
-            return "yes"
-        return "maybe"
+    def _ancestors(self, name: str | None, f: FileIR) -> list[str] | None:
+        """The class and its superclasses up to `Throwable`, or None when a link is not known."""
+        out: list[str] = []
+        while name:
+            decl = self.index.resolve_type(name, f)
+            if decl is None:
+                break
+            if decl.qualified in out or not decl.extends:
+                return None
+            out.append(decl.qualified)
+            name, f = decl.extends[0], self.index.file_of(decl)
+        simple = _strip(name)
+        if simple not in _JDK_THROWABLES or ("." in name and not name.startswith("java.")) \
+                or any(i.endswith("." + simple) and not i.startswith("java.") for i in f.imports):
+            return None
+        while simple:
+            out.append(simple)
+            simple = _JDK_THROWABLES[simple]
+        return out
+
+    def _takes(self, types: list, thrown: list[str] | None) -> str:
+        """Whether a catch of `types` takes the thrown type: "yes", "no" or "maybe"."""
+        got = set()
+        for name in types:
+            anc = self._ancestors(name, self.f)
+            if anc is not None and anc[0] == "Throwable":
+                got.add("yes")
+            elif anc is None or thrown is None:
+                got.add("maybe")
+            else:
+                got.add("yes" if anc[0] in thrown else "no")
+        return "yes" if "yes" in got else "no" if got == {"no"} else "maybe"
+
+    def _doubtful(self, body: list, states: set) -> set:
+        """Walk a catch that may or may not be entered: nothing in it is a proven denial."""
+        mark = len(self.out)
+        got = self._block(body, states)
+        for j in range(mark, len(self.out)):
+            o = self.out[j]
+            if o.kind in ("throw", "deny") or (o.kind == "ret" and self._judge(o) != _PASS):
+                self.out[j] = _Out("unk", o.state, o.reason + " (in a catch)")
+        return {x._replace(escaped=True) if x.flagged or not x.passed else x for x in got}
 
     def _try(self, s: dict, state: _State) -> set:
         mark = len(self.out)
@@ -736,32 +785,40 @@ class _Method:
         inner = self.out[mark:]
         del self.out[mark:]
         catches = s.get("catches") or []
-        broad = any(set(c["types"]) & {"Exception", "RuntimeException", "Throwable"} for c in catches)
-        caught: list[set] = [set() for _ in catches]
+        caught: list[set] = [set() for _ in catches]      # entered for certain, or by an unread call
+        maybe: list[set] = [set() for _ in catches]       # entered by a throw, if the types fit
         thrown_here: set = set()      # catches entered by a `throw` written in the guard
         for o in inner:
             if o.kind == "throw" and catches:
-                thrown = o.expr["thrown"]
-                sure = next((i for i, c in enumerate(catches)
-                             if self._catch_type(c["types"], thrown) == "yes"), None)
-                if sure is not None:
-                    caught[sure].add(o.state)
-                    thrown_here.add(sure)
-                    continue
-                thrown_here.update(range(len(catches)))
-                for c in caught:
-                    c.add(o.state)
-                self.out.append(_Out("unk", o.state, o.reason + " (a catch may take it)"))
-            elif o.kind == "risk" and broad:
+                thrown = self._ancestors(o.expr["thrown"], self.f)
+                unsure = False
                 for i, c in enumerate(catches):
-                    if set(c["types"]) & {"Exception", "RuntimeException", "Throwable"}:
-                        caught[i].add(o.state)
+                    got = self._takes(c["types"], thrown)
+                    if got == "yes":
+                        if unsure:
+                            maybe[i].add(o.state)
+                        else:
+                            caught[i].add(o.state)
+                            thrown_here.add(i)
                         break
+                    if got == "maybe":
+                        unsure = True
+                        maybe[i].add(o.state)
+                else:
+                    self.out.append(_Out("unk", o.state, o.reason + " (a catch may take it)")
+                                    if unsure else o)
+            elif o.kind == "risk" and catches:
+                broad = False
+                for i, c in enumerate(catches):
+                    caught[i].add(o.state)
+                    types = set(c["types"])
+                    broad = broad or bool(types & {"Exception", "RuntimeException", "Throwable"})
+                    if types & {"Exception", "Throwable"}:
+                        break
+                if not broad:
+                    self.out.append(o)
             else:
                 self.out.append(o)
-                if o.kind == "risk":
-                    for c in caught:
-                        c.add(o.state)
         # A catch may also be reached from a call on the list above, which is not proof of anything.
         weak = any(d.get("k") in ("call", "new") and not self._is_pass_call(d)
                    for d in _walk([s.get("resources") or [], s["body"]]))
@@ -772,14 +829,15 @@ class _Method:
                     # swallowing what an unread call may throw is not a denial written here
                     got = {x if x.passed or x.flagged else x._replace(escaped=True) for x in got}
                 falls |= got
-            elif weak:
-                weak_mark = len(self.out)
-                got = self._block(c["body"], {state})
-                for j in range(weak_mark, len(self.out)):
-                    o = self.out[j]
-                    if o.kind in ("throw", "deny") or (o.kind == "ret" and self._judge(o) != _PASS):
-                        self.out[j] = _Out("unk", o.state, o.reason + " (in a catch)")
-                falls |= {x._replace(escaped=True) if x.flagged or not x.passed else x for x in got}
+            if maybe[i]:
+                falls |= self._doubtful(c["body"], maybe[i])
+            elif weak and not caught[i]:
+                falls |= self._doubtful(c["body"], {state})
+        if s.get("fin") and any(d.get("k") in ("break", "continue")
+                                for d in _walk([s["body"], catches, s["fin"]])):
+            reason = f"line {s.get('line')}: `break` or `continue` beside a `finally`"
+            self.doubt.append(reason)
+            self.out.append(_Out("unk", state, reason))
         fin = s.get("fin")
         if not fin:
             return falls
