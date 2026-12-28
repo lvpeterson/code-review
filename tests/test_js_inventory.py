@@ -301,3 +301,12 @@ def test_nest_adversarial_middleware(tmp_path, js_mode, main):
     routes = _found(_model(tmp_path, {"main.ts": src, "app.module.ts": module}), routes_nestjs.discover,
                     auth_nestjs.resolve)
     assert [(p, s) for p, _, s, _ in _inv(routes)] == [("/a", "unknown")]
+
+
+def test_nest_graphql_endpoint_is_not_added_beside_its_operations(tmp_path, js_mode):
+    resolver = "import { Resolver, Query } from '@nestjs/graphql';\n@Resolver()\nexport class R { @Query() q() {} }\n"
+    module = ("import { Module } from '@nestjs/common';\nimport { GraphQLModule } from '@nestjs/graphql';\n"
+              "import { R } from './r';\n@Module({ imports: [GraphQLModule.forRoot({})], providers: [R] })\n"
+              "export class AppModule {}\n")
+    routes = _nest(tmp_path, "", **{"src/app.module.ts": module, "src/r.ts": resolver})
+    assert [r.path for r in routes] == ["/graphql#q"]
