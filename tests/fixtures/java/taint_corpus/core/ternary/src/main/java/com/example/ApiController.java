@@ -20,7 +20,7 @@ public class ApiController {
     public void find(@RequestParam(required = false) String column) throws SQLException {
         String order = column == null ? "id" : column;
         try (Connection c = dataSource.getConnection(); Statement st = c.createStatement()) {
-            st.executeQuery("SELECT * FROM t ORDER BY " + order);
+            st.executeQuery("SELECT * FROM t WHERE kind = '" + order + "'");
         }
     }
 }

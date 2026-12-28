@@ -1,5 +1,6 @@
 package com.example;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import jakarta.servlet.annotation.WebServlet;
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
@@ -9,6 +10,7 @@ import java.sql.SQLException;
 
 @WebServlet("/session")
 public class ReportServlet extends HttpServlet {
+    @Autowired
     private QueryRunner runner;
 
     @Override

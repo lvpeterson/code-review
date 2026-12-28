@@ -19,7 +19,7 @@ public class ApiController {
     @GetMapping("/items")
     public void items(@RequestParam String sort, @RequestParam String owner) throws SQLException {
         try (Connection c = dataSource.getConnection();
-                PreparedStatement ps = c.prepareStatement("SELECT * FROM items WHERE owner = ? ORDER BY " + sort)) {
+                PreparedStatement ps = c.prepareStatement("SELECT * FROM items WHERE owner = ? AND kind = '" + sort + "'")) {
             ps.setString(1, owner);
             ps.executeQuery();
         }

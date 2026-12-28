@@ -1,5 +1,6 @@
 package com.example;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import jakarta.servlet.annotation.WebServlet;
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
@@ -12,6 +13,7 @@ import javax.sql.DataSource;
 
 @WebServlet("/report")
 public class ReportServlet extends HttpServlet {
+    @Autowired
     private DataSource dataSource;
 
     @Override

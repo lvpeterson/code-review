@@ -11,6 +11,7 @@ from tests.test_java_plan2_e2e import ALL
 
 CORPUS = Path(__file__).parent / "fixtures" / "java" / "taint_corpus"
 EXPECTED = json.loads((CORPUS / "expected.json").read_text(encoding="utf-8"))
+TAINT_RULES = ("JAVA-INJ-001", "JAVA-INJ-003", "JAVA-PATH-001", "JAVA-SSRF-001")
 STRICT = {"sql": False, "cmd": False, "path": False, "ssrf": False, "core": False}
 
 
@@ -24,7 +25,10 @@ def _param(case):
 def test_corpus_case(case):
     want = EXPECTED[case]
     project.clear_cache()
-    found = [f for c in ALL for f in c(CORPUS / case).analyze().findings if f.check_id == want["rule"]]
+    every = [f for c in ALL for f in c(CORPUS / case).analyze().findings if f.check_id in TAINT_RULES]
+    found = [f for f in every if f.check_id == want["rule"]]
+    other = [(f.check_id, f.file, f.line) for f in every if f.check_id != want["rule"]]
+    assert other == [], other
     got = [(f.file, f.line, f.confidence, f.severity) for f in found]
     if want["verdict"] == "none":
         assert got == []
@@ -36,8 +40,7 @@ def test_corpus_case(case):
         assert f.confidence == "REVIEW", got
     else:
         assert f.confidence is None, got
-        if want["severity"]:
-            assert f.severity == want["severity"], got
+        assert f.severity == want["severity"], got
 
 
 def test_corpus_is_well_formed():
@@ -53,7 +56,9 @@ def test_corpus_is_well_formed():
         assert verdicts.count("none") >= 4, family
     for case, want in EXPECTED.items():
         assert (CORPUS / case / "pom.xml").is_file(), case
-        assert want["rule"] in ("JAVA-INJ-001", "JAVA-INJ-003", "JAVA-PATH-001", "JAVA-SSRF-001"), case
+        assert want["rule"] in TAINT_RULES, case
+        assert want["verdict"] in ("certain", "review", "none"), case
+        assert (want["severity"] in ("high", "medium")) == (want["verdict"] == "certain"), case
         assert want["why"], case
         if want["verdict"] == "none":
             assert (want["file"], want["line"], want["severity"]) == (None, None, None), case

@@ -381,7 +381,7 @@
     "rule": "JAVA-PATH-001",
     "severity": "high",
     "verdict": "certain",
-    "why": "A path variable reaches Files.readAllBytes through an in-repo service."
+    "why": "A path variable reaches Files.readAllBytes through an in-repo service. (a query parameter, so it can carry ../)"
   },
   "path/servlet_reader": {
     "file": "src/main/java/com/example/ReportServlet.java",
@@ -417,11 +417,19 @@
   },
   "path/zip_slip": {
     "file": "src/main/java/com/example/ApiController.java",
-    "line": 20,
+    "line": 21,
     "rule": "JAVA-PATH-001",
     "severity": "high",
     "verdict": "certain",
-    "why": "A zip entry name from an uploaded archive is used as a path with no check."
+    "why": "A zip entry name from an uploaded archive names the file that is written; only the entry name reaches the path sink."
+  },
+  "path/zip_slip_guarded": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-PATH-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The entry path is normalized and checked with startsWith against the target folder before it is written."
   },
   "sql/bound_parameter": {
     "file": null,
@@ -513,7 +521,7 @@
   },
   "sql/servlet_parameter": {
     "file": "src/main/java/com/example/ReportServlet.java",
-    "line": 21,
+    "line": 23,
     "rule": "JAVA-INJ-001",
     "severity": "high",
     "verdict": "certain",
@@ -605,7 +613,7 @@
     "rule": "JAVA-SSRF-001",
     "severity": null,
     "verdict": "review",
-    "why": "The host is a fixed literal and only the path is tainted."
+    "why": "The host is a fixed literal and only the path is tainted. Concatenated into arg 0 under a fixed host, so the path can be steered but not the host: REVIEW."
   },
   "ssrf/review_fixed_host_query": {
     "file": "src/main/java/com/example/ApiController.java",
@@ -653,7 +661,7 @@
     "rule": "JAVA-SSRF-001",
     "severity": null,
     "verdict": "none",
-    "why": "The value is only a URI template variable of a constant URL."
+    "why": "The value is only a URI template variable of a constant URL. The value is a URI template variable (not arg 0), so per the arg-0-only sink row it is not a sink; the encoded variable cannot change the host."
   },
   "ssrf/url_open_stream": {
     "file": "src/main/java/com/example/ApiController.java",
