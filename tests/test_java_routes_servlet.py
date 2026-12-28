@@ -440,3 +440,51 @@ def test_n2_set_enabled_true_is_a_change_not_a_disable(tmp_path):
     body = 'ServletRegistrationBean b = new ServletRegistrationBean(new S(), "/a"); b.setEnabled(true); return b;'
     reason = boot(tmp_path, bean(srb(body)))[0].meta["auth_unresolved"]
     assert "registration changed in code" in reason and "disabled" not in reason
+
+
+UNREAD = "registration through a type the scan cannot read"
+
+
+def unread(rs):
+    return sorted((r.path, bool(r.meta.get("path_unresolved"))) for r in rs
+                  if r.meta.get("auth_unresolved") == UNREAD)
+
+
+def test_r3_registration_through_an_unreadable_type_is_listed(tmp_path):
+    cases = {
+        "library": ('@Bean Mapped mm() { return new Mapped(new S(), "/m"); }', ["/m"]),
+        "object": ('@Bean Object mm() { return new Mapped(new S(), "/m", "*.do", "x"); }', ["*.do", "/m"]),
+        "builder": ('@Bean Mapped mm() { return Mapped.of(new S()).at("/m").build(); }', ["/m"]),
+        "setters": ('@Bean Mapped mm() { Mapped m = new Mapped(); m.setServlet(new S()); return m; }', ["<unresolved>"]),
+        "param": ('@Bean Mapped mm(S s) { return new Mapped(s); }', ["<unresolved>"]),
+        "factory": ('@Bean ServletRegistrationBean mm() { return Regs.make(new S(), "/m"); }', ["/m"]),
+        "paths only": ('@Bean Mapped mm() { return new Mapped("com.example.Ext", "/m"); }', ["/m"]),
+    }
+    for name, (body, want) in cases.items():
+        rs = boot(tmp_path / name, bean(body))
+        assert [p for p, _ in unread(rs)] == want, name
+        assert all(unresolved for _, unresolved in unread(rs)), name
+
+
+def test_r3_in_repo_subclasses_of_a_registration_type_are_listed(tmp_path):
+    for name, base in {"srb": "ServletRegistrationBean", "rb": "RegistrationBean",
+                       "dyn": "DynamicRegistrationBean", "lib": "com.acme.Mapped"}.items():
+        sub = f"package x; class Sub extends {base} {{ Sub(Object s, String p) {{ }} }}"
+        rs = boot(tmp_path / name, {**bean('@Bean Sub mm() { return new Sub(new S(), "/m"); }'), J + "Sub.java": sub})
+        assert [p for p, _ in unread(rs)] == ["/m"], name
+
+
+def test_r3_known_unrelated_types_are_not_listed(tmp_path):
+    body = ('@Bean SecurityFilterChain c(HttpSecurity h) { h.requestMatchers("/a/**"); return h.build(); }\n'
+            '@Bean FilterRegistrationBean f() { FilterRegistrationBean b = new FilterRegistrationBean();\n'
+            ' b.addUrlPatterns("/*"); return b; }\n'
+            '@Bean String base() { return "/api"; }\n'
+            '@Bean ServletContextInitializer i() { return c -> c.addServlet("a", new S()).addMapping("/a"); }\n'
+            + srb('return new ServletRegistrationBean(new S(), "/b");'))
+    assert not unread(boot(tmp_path, bean(body)))
+
+
+def test_r3_component_web_servlet_reason_does_not_call_it_unknown(tmp_path):
+    code = 'package x; @WebServlet("/w") @Component class S extends HttpServlet { protected void doGet' + REQ + " {} }"
+    rs = boot(tmp_path, {J + "S.java": code})
+    assert not [r for r in rs if "not a known annotation" in r.meta.get("auth_unresolved", "")]

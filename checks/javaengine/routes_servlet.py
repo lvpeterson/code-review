@@ -52,6 +52,22 @@ _EDITS = ("add", "addAll", "remove", "removeAll", "removeIf", "retainAll", "clea
 # registration beans that do not register a servlet
 _OTHER_BEANS = ("FilterRegistrationBean", "DelegatingFilterProxyRegistrationBean",
                 "ServletListenerRegistrationBean")
+# types outside the repository that are known not to register a servlet; any other may
+_UNRELATED = frozenset(_OTHER_BEANS + (
+    "String", "Boolean", "Integer", "Long", "Double", "Runnable", "List", "Set", "Map",
+    "boolean", "int", "long", "double", "String[]", "Filter", "OncePerRequestFilter", "GenericFilterBean",
+    "SecurityFilterChain", "SecurityWebFilterChain", "WebSecurityCustomizer", "RequestMatcher",
+    "CorsConfiguration", "CorsConfigurationSource", "UrlBasedCorsConfigurationSource", "CorsFilter",
+    "RouterFunction", "RouteLocator", "ViewResolver", "WebMvcConfigurer", "WebFluxConfigurer",
+    "RestTemplate", "RestClient", "WebClient", "ObjectMapper", "DataSource", "JdbcTemplate",
+    "RedisTemplate", "CacheManager", "MessageSource", "Executor", "TaskExecutor",
+    "PasswordEncoder", "UserDetailsService", "InMemoryUserDetailsManager", "AuthenticationManager",
+    "AuthenticationProvider", "AuthenticationEntryPoint", "AccessDeniedHandler",
+    "AuthenticationSuccessHandler", "AuthenticationFailureHandler", "LogoutSuccessHandler",
+    "CommandLineRunner", "ApplicationRunner", "OpenAPI", "GroupedOpenApi", "Docket"))
+_UNRELATED_PACKAGES = ("java.", "javax.", "jakarta.", "org.springframework.", "org.springdoc.",
+                       "springfox.", "io.swagger.", "com.fasterxml.")
+_SERVLET_ANNOTATIONS = ("WebServlet", "WebFilter", "WebListener", "ServletComponentScan")
 _UNFOLLOWED_SOURCES = (".kt", ".groovy", ".scala")
 _COMPONENTS = frozenset(("Configuration", "Component", "Service", "Repository", "Controller",
                          "RestController", "SpringBootApplication", "SpringBootConfiguration"))
@@ -160,6 +176,18 @@ def _unit_doubt(model, unit: str) -> str:
 
 # -- model ---------------------------------------------------------------------
 
+class _Enablers(security_spring._Builder):
+    """The scan rule, for which the Servlet annotations are known ones."""
+
+    def _spring(self, a, f) -> bool:
+        if _simple(a.name) in _SERVLET_ANNOTATIONS and self.index.resolve_type(a.name, f) is None:
+            name = a.name if "." in a.name else next(
+                (i for i in f.imports if i.rsplit(".", 1)[-1] == a.name), "")
+            if not name or name.startswith(("javax.", "jakarta.", "org.springframework.")):
+                return True
+        return super()._spring(a, f)
+
+
 @dataclass
 class _Target:
     kind: str                       # "type", "ext", "jsp" or "unknown"
@@ -228,6 +256,7 @@ class _Discovery:
         self.annotated: dict[str, list[TypeDecl]] = {}   # servlet name -> @WebServlet classes
         self._facts: dict[str, tuple] = {}
         self._scans: dict[str, list[str]] = {}
+        self._mains: dict[str, list] = {}
         self.remapped = False   # url mappings are changed somewhere that is not followed
         # (file, where, the servlet may be replaced) for changes outside a bean's own method
         self.changes: list[tuple[str, str, bool]] = []
@@ -270,18 +299,26 @@ class _Discovery:
             self._scans[unit] = found
         return any(not p or package == p or package.startswith(p + ".") for p in self._scans[unit])
 
+    def mains(self, mod) -> list:
+        """The Boot main classes of a module, read with the Servlet annotations known."""
+        if mod.dir not in self._mains:
+            files = [f for f in self.model.files if self.model.module_of(f.path).dir == mod.dir]
+            self._mains[mod.dir] = _Enablers(self.model)._boot_mains(
+                mod, files, security_spring.boot_default.other_files(self.model, mod))
+        return self._mains[mod.dir]
+
     def unscanned(self, t: TypeDecl, unit: str) -> str:
         """Why the class `t` is not shown to be scanned by the Boot application(s) of a unit, or "".
 
         The rule is the one method security enablers are held to."""
         model = security_spring.build(self.model)
         sigs = [model.modules[m.dir] for m in _closure(self.model, unit) if m.dir in model.modules]
-        mains = [x for sig in sigs for x in sig.mains]
+        mains = [x for m in _closure(self.model, unit) for x in self.mains(m)]
         f = self.index.file_of(t)
         module = self.model.module_of(t.file).dir
         found = security_spring._Enabler(
             None, "", cls=id(t), package=t.package, name=t.name,
-            blocked=security_spring._Builder(self.model)._blocked(t),
+            blocked=_Enablers(self.model)._blocked(t),
             scanned=(t.outer is None or "static" in t.modifiers)
             and any(self.has_annotation(t, name, f) for name in _COMPONENTS))
         filtered = next((sig.scan_filtered for sig in sigs if sig.scan_filtered), "")
@@ -890,6 +927,83 @@ class _Discovery:
                 elif target.kind != "type":   # an in-repo class is listed by `unmapped`
                     self.code_reg(target, [None], "servlet bean", t, m.line, self.conditional(t, m))
 
+    # -- registrations through other types ------------------------------------
+
+    def may_register(self, name: str, f) -> bool:
+        """Whether a type is not shown to be unrelated to servlet registration."""
+        base = name.split("<", 1)[0].strip()
+        hit = self.index.resolve_type(base, f)
+        if hit is not None:
+            chain, top = self.chain(hit)
+            if top is None:
+                return False
+            base, f = chain[-1].extends[0].split("<", 1)[0].strip(), self.index.file_of(chain[-1])
+        full = self.external(base, f)
+        if full.startswith("java."):
+            return False
+        return _simple(base) not in _UNRELATED or ("." in full and not full.startswith(_UNRELATED_PACKAGES))
+
+    def servlet_value(self, e, t: TypeDecl, m, f, env: dict) -> bool:
+        """Whether an expression is a servlet, or the class of one."""
+        if not isinstance(e, dict):
+            return False
+        k = e.get("k")
+        if k in ("new", "class_lit"):
+            types = [(e.get("type"), f)]
+        elif _var(e) is not None:
+            type_name, init = env.get(_var(e), (None, None))
+            if type_name is None:
+                type_name = next((x.type for x in t.fields if x.name == _var(e)), None)
+            if type_name == "var" and isinstance(init, dict) and init.get("k") == "new":
+                type_name = init.get("type")
+            types = [(type_name, f)]
+        elif k == "call":
+            types = [(x.return_type, self.index.file_of(o)) for o, x in self.index.resolve_call(f, t, m, e)]
+        else:
+            return False
+        for name, where in types:
+            if not isinstance(name, str):
+                continue
+            base = name.split("<", 1)[0].strip()
+            hit = self.index.resolve_type(base, where)
+            if self.is_servlet(hit) if hit else _simple(base).endswith("Servlet"):
+                return True
+        return False
+
+    def other_registrations(self) -> None:
+        """A `@Bean` of a type that may register a servlet, given a servlet or a path: listed."""
+        for t, m, body in self.bodies():
+            f = self.index.file_of(t)
+            if (m is None or not m.return_type
+                    or not any(_simple(a.name) == "Bean" for a in m.annotations)):
+                continue
+            nodes = list(_walk(body))
+            env = {p.name: (p.type, None) for p in m.params}
+            env.update({n["name"]: (n["type"], n.get("init")) for n in nodes if n.get("k") == "local"})
+            returned = []
+            for x in nodes:
+                if x.get("k") == "return" and isinstance(x.get("e"), dict):
+                    e = x["e"]
+                    returned.append(env.get(_var(e), (None, None))[1] or e)
+            built = [e["type"] for e in returned if e.get("k") == "new"]
+            # beans() lists what is plainly a ServletRegistrationBean; a lambda is code read here
+            if returned and all(e.get("k") == "lambda" or (
+                    e.get("k") == "new" and _simple(e.get("type")) == "ServletRegistrationBean")
+                    for e in returned):
+                continue
+            declared = m.return_type.split("<", 1)[0].strip()
+            hit = self.index.resolve_type(declared, f)
+            if self.is_servlet(hit) if hit else _simple(declared).endswith("Servlet"):
+                continue   # a servlet bean, listed as one
+            if not any(self.may_register(x, f) for x in [m.return_type, *built]):
+                continue
+            args = [a for x in nodes if x.get("k") in ("new", "call") for a in x.get("args") or []]
+            paths = list(dict.fromkeys(
+                p for a in args for p in self.items(a, f, t, m) if p is not None and p.startswith(("/", "*"))))
+            if paths or any(self.servlet_value(a, t, m, f, env) for a in args):
+                self.code_reg(_Target("unknown", _simple(declared)), paths, "@Bean registration", t, m.line,
+                              "registration through a type the scan cannot read", True)
+
     # -- servlet classes ---------------------------------------------------
 
     def chain(self, t: TypeDecl) -> tuple[list[TypeDecl], str | None]:
@@ -1032,6 +1146,7 @@ class _Discovery:
         self.code()
         self.bean_servlets()
         self.registration_classes()
+        self.other_registrations()
         self.unmapped()
         return self.routes()
 
