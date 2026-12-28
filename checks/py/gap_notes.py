@@ -153,7 +153,12 @@ def _login_note(project: PyProject, running) -> list:
              "a check replaced by setattr or __dict__, or by assigning to a library's attribute "
              "(`flask_login.login_required = ...`), is read as written",
              "a name bound in a class body and used as a decorator in that class is read as the module's",
-             "a login decorator that passes its checked wrapper to a library call is taken to get that wrapper back",
+             "a login decorator that passes its checked wrapper to a library call, or puts a library decorator on it, is "
+             "taken to get that wrapper back",
+             "a login decorator whose wrapper is swapped later (nonlocal, `__code__`, a metaclass) or that runs the view "
+             "before it checks is read as written",
+             "a FastAPI dependency factory (`Depends(require('x'))`) that can hand back a do-nothing function on a "
+             "setting is read by the function that checks",
              "in a hook or middleware, options changed in place, a missing user replaced by a constant, a skip for a request "
              "header and a check that is defined but never called are not all seen",
              "an app object bound twice in the same words is read as one"]
