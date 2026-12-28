@@ -380,3 +380,214 @@ def test_a_spent_budget_is_noted(tmp_path, monkeypatch):
     monkeypatch.setattr(flow, "FUNCTION_STEPS", 50)
     findings, notes = scan(make(tmp_path, "function f() {\n" + "$a = 1;\n" * 200 + "system($_GET['a']);\n}\n"))
     assert any("not followed to the end" in n and "a.php" in n for n in notes)
+
+
+# ------------------------------------------------------------------ correct code and its unsafe twin
+
+S = "$s = $_GET['s'];\n"
+SYSTEM = "sys" + "tem"
+STRICT = "in_array($s, " + LIST + ", true)"
+ROWS = "$rows = [];\nforeach ($_POST['ids'] as $i) { $rows[] = ['id' => (int) $i, 'n' => $i]; }\n"
+MIXED = "$d = ['id' => (int) $_GET['id'], 'q' => $_GET['q']];\n"
+OWN = "$d = $_GET;\nif (!in_array($d['s'], " + LIST + ", true)) exit;\n"
+
+
+def guarded(leave, before=""):
+    return before + S + f"if (!{STRICT}) {{ {leave} }}\n" + q(ORDER)
+
+
+def switch(default, labels="case 'name': case 'age': break;\n"):
+    return S + "switch ($s) {\n" + labels + default + "}\n" + q(ORDER)
+
+
+def preg(test):
+    return S + f"if ({test}) die;\n" + q(ORDER)
+
+
+PREG = "preg_match('/^a+$/', $s)"
+
+# name -> (correct code, what it gives, the unsafe twin, which stays certain)
+TWINS = {
+    "abort": (guarded("abort(404);"), None, guarded("abort_log(404);")),
+    "abort_if": (S + f"abort_if(!{STRICT}, 404);\n" + q(ORDER), None, S + f"abort_if($d, 404);\n" + q(ORDER)),
+    "abort_unless": (S + f"abort_unless({STRICT}, 404);\n" + q(ORDER), None,
+                     S + f"abort_unless($d || {STRICT}, 404);\n" + q(ORDER)),
+    "wp_die": (guarded("wp_die('no');"), None, guarded("wp_log('no');")),
+    "redirect and exit": (guarded("redirect('/')->send(); exit;"), None, guarded("redirect('/')->send();")),
+    "one of two": (S + "if ($s === 'asc' || $s === 'desc') {\n" + q(ORDER) + "}\n", "R",
+                   S + "if ($s === 'asc' || $d) {\n" + q(ORDER) + "}\n"),
+    "replaced unless one of two": (S + "if ($s !== 'asc' && $s !== 'desc') { $s = 'asc'; }\n" + q(ORDER), "R",
+                                   S + "if ($s !== 'asc' && $d) { $s = 'asc'; }\n" + q(ORDER)),
+    "leaves unless one of two": (S + "if ($s != 'asc' && $s != 'desc') { exit; }\n" + q(ORDER), "R",
+                                 S + "if ($s != 'asc' && $d) { exit; }\n" + q(ORDER)),
+    "switch": (switch("default: die();\n"), "R", switch("default: echo 1;\n")),
+    "switch replaces": (switch("default: $s = 'name';\n"), "R", switch("")),
+    "switch of a computed label": (switch("default: die();\n"), "R",
+                                   switch("default: die();\n", "case $other: break;\n")),
+    "switch default falls in": (switch("default: die();\n"), "R",
+                                switch("", "default: case 'name': break;\n")),
+    "preg not one": (preg(PREG + " !== 1"), "R", preg(PREG + " === 1")),
+    "preg equals zero": (preg(PREG + " == 0"), "R", preg(PREG + " == 1")),
+    "preg identical zero": (preg(PREG + " === 0"), "R", preg(PREG + " > 0")),
+    "preg below one": (preg(PREG + " < 1"), "R", preg("1 <= " + PREG)),
+    "not preg": (preg("!" + PREG), "R", preg(PREG)),
+    "literal element": (MIXED + q(SEL + "\" . $d['id']"), None, MIXED + q(SEL + "\" . $d['q']")),
+    "element written": ("$d = [];\n$d['id'] = (int) $_GET['id'];\n$d['q'] = $_GET['q'];\n" + q(SEL + "\" . $d['id']"),
+                        None, "$d = [];\n$d['id'] = (int) $_GET['id'];\n$d['id'] = $_GET['q'];\n"
+                        + q(SEL + "\" . $d['id']")),
+    "element and a computed write": (MIXED + q(SEL + "\" . $d['id']"), None,
+                                     MIXED + "$d[$_GET['k']] = $_GET['v'];\n" + q(SEL + "\" . $d['id']")),
+    "element and a merge": (MIXED + "if ($c) { $d['id'] = 1; }\n" + q(SEL + "\" . $d['id']"), None,
+                            MIXED + "if ($c) { $d = $_GET; }\n" + q(SEL + "\" . $d['id']")),
+    "element and a whole merge": (MIXED + q(SEL + "\" . $d['id']"), None,
+                                  MIXED + "$d = array_merge($d, $_GET);\n" + q(SEL + "\" . $d['id']")),
+    "element by reference": (MIXED + q(SEL + "\" . $d['id']"), None,
+                             MIXED + "$r = &$d['id'];\n$r = $_GET['z'];\n" + q(SEL + "\" . $d['id']")),
+    "element parsed into": (MIXED + q(SEL + "\" . $d['id']"), None,
+                            MIXED + "parse_str($_GET['z'], $d);\n" + q(SEL + "\" . $d['id']")),
+    "rows": (ROWS + "foreach ($rows as $r) {\n" + q(SEL + "\" . $r['id']") + "}\n", None,
+             ROWS + "foreach ($rows as $r) {\n" + q(SEL + "\" . $r['n']") + "}\n"),
+    "rows and a raw one": (ROWS + "foreach ($rows as $r) {\n" + q(SEL + "\" . $r['id']") + "}\n", None,
+                           ROWS + "$rows[] = $_GET;\nforeach ($rows as $r) {\n" + q(SEL + "\" . $r['id']") + "}\n"),
+    "checked element": (OWN + q(SEL + "\" . $d['s']"), None, OWN + q(SEL + "\" . $d['q']")),
+    "checked element, then changed": (OWN + q(SEL + "\" . $d['s']"), None,
+                                      OWN + "$d['s'] = $_GET['s'];\n" + q(SEL + "\" . $d['s']")),
+    "superglobal cast, then replaced": (
+        "$_GET['a'] = (int) $_GET['a'];\n" + q(SEL + "\" . $_GET['a']"), None,
+        "$_GET['a'] = (int) $_GET['a'];\n$_GET = array_merge($_GET, $_POST);\n" + q(SEL + "\" . $_GET['a']")),
+    "superglobal assigned": (
+        "$_GET['a'] = (int) $_GET['a'];\n$_GET = array_map('intval', $_GET);\n" + q(SEL + "\" . $_GET['a']"), None,
+        "$_GET['a'] = (int) $_GET['a'];\n$_GET = $_POST;\n" + q(SEL + "\" . $_GET['a']")),
+    "superglobal parsed into": (
+        "$_GET['a'] = (int) $_GET['a'];\nparse_str($_POST['x'], $o);\n" + q(SEL + "\" . $_GET['a']"), None,
+        "$_GET['a'] = (int) $_GET['a'];\nparse_str($_POST['x'], $_GET);\n" + q(SEL + "\" . $_GET['a']")),
+    "superglobal copied over": (
+        "$_GET['a'] = (int) $_GET['a'];\nforeach ($_POST as $k => $v) { $o[$k] = $v; }\n" + q(SEL + "\" . $_GET['a']"),
+        None,
+        "$_GET['a'] = (int) $_GET['a'];\nforeach ($_POST as $k => $v) { $_GET[$k] = $v; }\n"
+        + q(SEL + "\" . $_GET['a']")),
+    "superglobal checked, then a computed key": (
+        "if (!in_array($_GET['a'], " + LIST + ", true)) exit;\n" + q(SEL + "\" . $_GET['a']"), None,
+        "if (!in_array($_GET['a'], " + LIST + ", true)) exit;\n$_GET[$k] = $_POST['v'];\n"
+        + q(SEL + "\" . $_GET['a']")),
+    "default for a superglobal": (
+        "if (empty($_GET['q'])) { $_GET['q'] = 'x'; }\n" + q(SEL + "\" . (int) $_GET['q']"), None,
+        "if (empty($_GET['q'])) { $_GET['q'] = 'x'; }\n$pdo->query($_GET['q']);\n"),
+    "connection": ("DB::connection('x')->select('SELECT ?', [$_GET['a']]);\n", None,
+                   "DB::connection('x')->select('SELECT ' . $_GET['a']);\n"),
+    "connection statement": ("DB::connection()->statement('SELECT ?', [$_GET['a']]);\n", None,
+                             "DB::connection()->statement('SELECT ' . $_GET['a']);\n"),
+    "connection unprepared": ("DB::connection()->unprepared('SELECT 1');\n", None,
+                              "DB::connection()->unprepared('SELECT ' . $_GET['a']);\n"),
+    "connection raw": ("DB::connection()->raw('1');\n", None, "DB::connection()->raw('a=' . $_GET['a']);\n"),
+    "connection from app": ("app('db')->connection()->select('SELECT 1');\n", None,
+                            "app('db')->connection()->select('SELECT ' . $_GET['a']);\n"),
+    "connection held": ("$q = DB::connection('x');\n$q->select('SELECT 1');\n", None,
+                        "$q = DB::connection('x');\n$q->select('SELECT ' . $_GET['a']);\n"),
+    "connection table": ("DB::connection()->table('t')->select('a', $_GET['a']);\n", None,
+                         "DB::connection()->table('t')->whereRaw('a=' . $_GET['a']);\n"),
+    "process timeout": ("Process::timeout(10)->run('ls');\n", None, "Process::timeout(10)->run('x ' . $_GET['f']);\n"),
+    "process path": ("Process::path('/a')->run(['ls', $_GET['f']]);\n", None,
+                     "Process::path('/a')->run('ls ' . $_GET['f']);\n"),
+    "process forever": ("Process::forever()->start('ls');\n", None,
+                        "Process::forever()->start('ls ' . $_GET['f']);\n"),
+    "process command": ("Process::command('ls')->run();\n", None, "Process::command('ls ' . $_GET['f'])->run();\n"),
+    "process chain": ("Process::timeout(1)->env([])->run('ls');\n", None,
+                      "Process::timeout(1)->env([])->run('ls ' . $_GET['f']);\n"),
+    "callable method": ("$db = new PDO('x');\ncall_user_func([$db, 'quote'], $_GET['a']);\n", None,
+                        "$db = new PDO('x');\ncall_user_func([$db, 'query'], $_GET['a']);\n"),
+    "callable static": ("call_user_func_array('DB::select', ['SELECT ?', [$_GET['a']]]);\n", None,
+                        "call_user_func_array('DB::select', ['SELECT ' . $_GET['a']]);\n"),
+    "callable pair": ("call_user_func([DB::class, 'table'], $_GET['a']);\n", None,
+                      "call_user_func([DB::class, 'unprepared'], $_GET['a']);\n"),
+    "callable function": ("call_user_func('" + SYSTEM + "', 'ls');\n", None,
+                          "call_user_func('" + SYSTEM + "', $_GET['a']);\n"),
+    "callable map": ("$db = new PDO('x');\narray_map([$db, 'query'], ['SELECT 1']);\n", None,
+                     "$db = new PDO('x');\narray_map([$db, 'query'], $_GET['a']);\n"),
+    "mb_ereg": ("$m = 'a';\nmb_ereg('x', $_GET['s'], $o);\n" + q(SEL + '$m"'), None,
+                "$m = 'a';\nmb_ereg('(.*)', $_GET['s'], $m);\n$m = $_GET['s'];\n" + q(SEL + '$m"')),
+}
+
+
+@pytest.mark.parametrize("code, expected, twin", TWINS.values(), ids=TWINS)
+def test_correct_code_and_its_twin(tmp_path, code, expected, twin):
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "bad").mkdir()
+    assert verdict(tmp_path / "ok", code) == expected
+    assert verdict(tmp_path / "bad", twin) == "C"
+
+
+NOT_SILENT = {
+    "mb_ereg": "$m = 'a';\nmb_ereg('(.*)', $_GET['s'], $m);\n" + q(SEL + '" . $m[1]'),
+    "ereg": "$m = 'a';\nereg('(.*)', $_GET['s'], $m);\n" + q(SEL + '" . $m[1]'),
+    "eregi": "$m = 'a';\neregi('(.*)', $_GET['s'], $m);\n" + q(SEL + '" . $m[1]'),
+    "socket": "$a = 'a';\nstream_socket_recvfrom($s, 9, 0, $a);\n" + q(SEL + '$a"'),
+    "unknown callable": "function f($cb) { array_map($cb, $_GET['a']); }\n",
+    "extract": "$_GET['a'] = (int) $_GET['a'];\nextract($_POST);\n" + q(SEL + "\" . $_GET['a']"),
+    "sorted": "$d = ['b' => 1, 'a' => $_GET['q']];\nsort($d);\n" + q(SEL + "\" . $d['b']"),
+    "shuffled": "$d = [0 => 1, 1 => $_GET['q']];\nshuffle($d);\n" + q(SEL + "\" . $d[0]"),
+    "shifted": "$d = [0 => 1, 1 => $_GET['q']];\narray_shift($d);\n" + q(SEL + "\" . $d[0]"),
+    "spliced": "$d = [0 => 1];\narray_splice($d, 0, 1, $_GET['q']);\n" + q(SEL + "\" . $d[0]"),
+}
+
+
+@pytest.mark.parametrize("code", NOT_SILENT.values(), ids=NOT_SILENT)
+def test_not_silent(tmp_path, code):
+    assert verdict(tmp_path, code) is not None
+
+
+# a function of the project that the branch calls: without a finding only when it certainly never returns
+LEAVERS = {
+    "exits": ("fail();", "function fail() { echo 1; exit; }", None),
+    "throws": ("fail();", "function fail() { throw new E(); }", None),
+    "exits through another": ("fail();", "function fail() { stop(); }\nfunction stop() { die(); }", None),
+    "static method": ("F::fail();", "class F { static function fail() { exit; } }", None),
+    "own abort": ("abort(404);", "function abort($c) { exit; }", None),
+    "may return": ("fail();", "function fail() { if (rand()) { return; } exit; }", "R"),
+    "returns": ("fail();", "function fail() { echo 1; }", "R"),
+    "own abort that returns": ("abort(404);", "function abort($c) { echo $c; }", "R"),
+    "calls itself": ("fail();", "function fail() { fail(); }", "R"),
+}
+
+
+@pytest.mark.parametrize("call, functions, expected", LEAVERS.values(), ids=LEAVERS)
+def test_a_guard_that_calls_a_function_of_the_project(tmp_path, call, functions, expected):
+    assert verdict(tmp_path, guarded(call, functions + "\n")) == expected
+
+
+@pytest.mark.parametrize("leave", ["abort(404);", "fail();"])
+def test_a_throw_inside_try_does_not_leave(tmp_path, leave):
+    code = S + f"try {{ if (!{STRICT}) {{ {leave} }} }} catch (E $e) {{}}\n" + q(ORDER)
+    assert verdict(tmp_path, "function fail() { throw new E(); }\n" + code if leave == "fail();" else code) == "C"
+
+
+EDGES = {
+    "connection from a branch": ("$q = null;\nif ($c) { $q = DB::connection('x'); }\n$q->select('SELECT ' . $_GET['a']);\n",
+                                 "C"),
+    "element of an object": ("$d = new ArrayObject();\n$d['id'] = 1;\n$d->offsetSet('id', $_GET['a']);\n"
+                             + q(SEL + "\" . $d['id']"), "R"),
+    "elements written at top level": ("$d['id'] = (int) $_GET['id'];\n$d['q'] = $_GET['q'];\n"
+                                      + q(SEL + "\" . $d['q']"), "C"),
+    "appends in a loop": ("$a = [];\nforeach ($_POST as $v) { $a[] = (int) $v; }\n"
+                          + q('"SELECT " . implode(",", $a)'), None),
+}
+
+
+@pytest.mark.parametrize("code, expected", EDGES.values(), ids=EDGES)
+def test_edges(tmp_path, code, expected):
+    assert verdict(tmp_path, code) == expected
+
+
+def test_a_superglobal_with_a_default_is_still_client_input(tmp_path):
+    code = "if (empty($_GET['q'])) { $_GET['q'] = 'x'; }\n$pdo->query($_GET['q']);\n"
+    (f,) = scan(make(tmp_path, code))[0]
+    assert f.description.startswith("Request data from $_GET['q']")
+
+
+def test_the_note_for_a_spent_scan_counts_the_files(tmp_path, monkeypatch):
+    from checks.php import rules_taint
+
+    monkeypatch.setattr(rules_taint, "SCAN_SECONDS", -1.0)
+    notes = scan(make(tmp_path, "$a = 1;\n", b="$b = 1;\n"))[1]
+    (note,) = [n for n in notes if "time for the scan" in n]
+    assert "(2)" in note and "follows" not in note

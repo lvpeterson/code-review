@@ -720,6 +720,21 @@ REBOUND = "<?php class A { function m() {} function run() { return function () {
     (REBOUND, "$this->m()", "App::bind('x', 'y');", "project"),
     (REBOUND, "$this->m()", "use Closure as C; C::bind($f, new B, B::class);", "unresolved"),
     (REBOUND, "$this->m()", "$c = 'Closure'; $c::bind($f, new B);", "unresolved"),
+    (REBOUND, "$this->m()", "call_user_func('Closure::bind', $f, new B, B::class);", "unresolved"),
+    (REBOUND, "$this->m()", "call_user_func([Closure::class, 'bind'], $f, new B);", "unresolved"),
+    (REBOUND, "$this->m()", "call_user_func(['Closure', 'bind'], $f, new B);", "unresolved"),
+    (REBOUND, "$this->m()", "call_user_func([$f, 'bindTo'], new B);", "unresolved"),
+    (REBOUND, "$this->m()", '$f = function () {}; $f->$m(new B);', "unresolved"),
+    (REBOUND, "$this->m()", 'function g(Closure $f, $m) { $f->$m(new B); }', "unresolved"),
+    (REBOUND, "$this->m()", "(new ReflectionMethod(Closure::class, 'bind'))->invoke(null, $f, new B);", "unresolved"),
+    (REBOUND, "$this->m()", "$this->app->bind('x', 'y');", "project"),
+    (REBOUND, "$this->m()", "app()->bind('x', fn () => 1);", "project"),
+    (REBOUND, "$this->m()", '$o->$m();', "project"),
+    (REBOUND, "$this->m()", "class R { function bindTo($x) {} function go() { return [$this, 'bindTo']; } }", "project"),
+    (REBOUND, "$this->m()", "class R { function bindTo($x) {} } $a = [$r, 'bindTo'];", "project"),
+    (OUTSIDE, "$this->db->q()", '$r = new ReflectionNamedType(); $r->x();', "unresolved"),
+    (OUTSIDE, "$this->db->q()", "new ReflectionMethod('A', 'go');", "unresolved"),
+    (OUTSIDE, "$this->db->q()", "$o = new \\ReflectionEnum('A');", "unresolved"),
 ])
 def test_writes_and_rebinding_from_outside(tmp_path, text, call, other, kind):
     project = make(tmp_path, {"a.php": text, "b.php": "<?php " + other})

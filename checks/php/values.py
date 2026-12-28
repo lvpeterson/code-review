@@ -36,6 +36,9 @@ class Value:
     marks: frozenset = _NONE        # "array", "num", "base", "lost", "quotes", "built", "callable", ("delim", c), ...
     keys: Value | None = None       # of an array
     items: tuple | None = None      # of an array that was written out, in order
+    # Of an array: ((constant key, its value), ...). An element named here has that value; any other is like the whole.
+    fields: tuple | None = None
+    each: tuple | None = None       # the same, for every element that is itself an array
     size: int = 1
     depth: int = 0
 
@@ -59,7 +62,7 @@ def _shared(values) -> dict:
     params, marks, source = _NONE, _NONE, None
     for value in values:
         params |= value.params
-        marks |= value.marks & {"lost", "quotes"}
+        marks |= value.marks & {"lost", "quotes", "dbconn", "process"}     # the last two: what it can be asked
         if source is None and value.state == TAINTED:
             source = value.source
     return {"params": params, "marks": marks, "source": source}
@@ -93,15 +96,48 @@ def _covers(wide: Value, narrow: Value) -> bool:
             and narrow.marks & {"lost", "array"} <= wide.marks)
 
 
+def _empty(value: Value) -> bool:
+    """Whether the value certainly has no elements."""
+    return value.const == "" or "array" in value.marks and value.items == ()
+
+
+def _common(a: Value, b: Value, name: str) -> tuple | None:
+    """The elements known in both of two values. One without any element takes nothing from the other."""
+    left, right = getattr(a, name), getattr(b, name)
+    if _empty(a):
+        return right
+    if _empty(b):
+        return left
+    if left is None or right is None:
+        return None
+    other = dict(right)
+    return tuple((k, join(v, other[k])) for k, v in left if k in other) or None
+
+
 def join(a: Value, b: Value) -> Value:
     """A value that is one of two."""
-    if a is b or a == b or _covers(a, b):
+    if a is b or a == b:
+        return a
+    out = _join(a, b)
+    if out.items is not None and a.items != b.items:
+        out = replace(out, items=None)
+    if a.fields is None and b.fields is None and a.each is None and b.each is None:
+        return out
+    fields, each = _common(a, b, "fields"), _common(a, b, "each")
+    return out if (out.fields, out.each) == (fields, each) else replace(out, fields=fields, each=each)
+
+
+def _join(a: Value, b: Value) -> Value:
+    if _covers(a, b):
         return a
     if _covers(b, a):
         return b
     choices: list[Value] = []
     for value in (a, b):
         for choice in value.parts if value.either else (value,):
+            if choice.fields is not None or choice.each is not None:
+                # only those of the whole value are read; kept on the choices they would make a loop grow for ever
+                choice = replace(choice, fields=None, each=None)
             if value.either and value.maybe:
                 choice = replace(choice, maybe=choice.maybe | value.maybe)
             if choice not in choices:
@@ -143,7 +179,8 @@ def collapse(value: Value) -> Value:
         marks |= {"sql"}
     built = not value.either or "built" in value.marks or any(c.parts and not c.either for c in value.parts)
     return Value(worst(rest), value.source, safe=safe_uses(value), params=value.params, maybe=maybe,
-                 marks=marks | {"folded"} | ({"built"} if built else set()), keys=value.keys)
+                 marks=marks | {"folded"} | ({"built"} if built else set()), keys=value.keys, fields=value.fields,
+                 each=value.each)
 
 
 def safe_uses(value: Value) -> frozenset:

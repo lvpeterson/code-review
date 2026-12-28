@@ -29,6 +29,8 @@ def level(hit: Hit) -> str | None:
     built = is_built(hit.value)
     if hit.kind == "callback":
         return "certain" if certain else "review" if soft else None
+    if hit.kind == "callback-input":     # what runs is not known, and it is given client input
+        return "certain" if certain else "review"
     if hit.kind == "assert":
         return "certain" if certain else "review" if soft or built else None
     if hit.kind == "unknown-class":
@@ -105,8 +107,8 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
         notes.append(f"Functions that were not followed to the end, their budget was spent ({len(cut)}): "
                      f"{_listed(cut)}.")
     if left:
-        notes.append(f"Files whose values were not followed, the time for the scan was spent ({len(left)} and what "
-                     f"follows them): {_listed(left)}.")
+        notes.append(f"Files whose values were not all followed, the time for the scan was spent ({len(left)}): "
+                     f"{_listed(left)}.")
     if counted:
         word = "SQL query gets its whole text" if len(counted) == 1 else "SQL queries get their whole text"
         notes.append(f"{len(counted)} {word} from somewhere that was not followed, and got no finding: "

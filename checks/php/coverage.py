@@ -40,8 +40,11 @@ def finding(root: Path, found: PhpFiles) -> Finding:
     used = frameworks(found)
     files = f"{n} PHP file{'' if n == 1 else 's'}{' (uses ' + ', '.join(used) + ')' if used else ''}"
     ran = ("the hardcoded-credential rules ran; SQL queries, shell commands, code that is run from text and includes "
-           "were followed inside one function only (not between functions or files); and in a full scan the "
-           "cryptography rules (section crypto / php) run" if n else "no PHP file was checked")
+           "were followed inside one function only (not between functions or files: what a called function does with "
+           "what it is given, reads from the request or writes is not followed); SQL and commands are looked for in "
+           "the database, PDO and process calls that the rules know, so other wrappers and query-builder methods are "
+           "missed; and in a full scan the cryptography rules (section crypto / php) run"
+           if n else "no PHP file was checked")
     where = (found.composer or found.sources or found.skipped or [root])[0]
     return Finding(
         check_id="LANG-COV-001",

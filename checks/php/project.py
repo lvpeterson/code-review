@@ -374,10 +374,20 @@ class Project:
         for file in self.files.values():    # by text: both can be reached through a variable or a callback
             self._include_path = self._include_path or _SETS_INCLUDE_PATH.search(file.tree.text) is not None
             self._writes_private = self._writes_private or _WRITES_PRIVATE.search(file.tree.text) is not None
+            self._rebinds = self._rebinds or self._binds_by_text(file.tree.text)
         if self._partial:
             self._bound_all = self._globals_dynamic = self._dynamic_define = True
             self._rebinds = self._include_path = self._writes_private = True
         self._globals_written()
+
+    def _binds_by_text(self, text: bytes) -> bool:
+        """Whether a closure may get another `$this` through a callable or a computed method."""
+        if _BINDS_BY_TEXT.search(text):
+            return True
+        if _BINDS_TO.search(text) and not any("bindto" in c.methods for group in self.classes.values() for c in group):
+            return True
+        called = {a or b for a, b in _BY_NAME_ON.findall(text)}
+        return bool(called) and not called.isdisjoint(a or b for a, b in _CLOSURE_VARIABLE.findall(text))
 
     def _through_link(self, rel: str, linked: dict[str, bool]) -> bool:
         path = ""
@@ -1796,7 +1806,16 @@ class Project:
 
 
 _SETS_INCLUDE_PATH = re.compile(rb"(?<!get_)include_path", re.I)
-_WRITES_PRIVATE = re.compile(rb"unserialize|\bReflection(?:Property|Class|Object)\b", re.I)
+_WRITES_PRIVATE = re.compile(rb"unserialize|\bReflection[A-Z]\w*", re.I)
+# `Closure::bind` written as a callable, or called through reflection
+_BINDS_BY_TEXT = re.compile(
+    rb"""["']\\{0,2}Closure::bind["']|(?:\bClosure::class|["']\\{0,2}Closure["'])\s*,\s*["']bind["']"""
+    rb"""|\bReflection[A-Z]\w*\s*\(\s*["']?\\{0,2}Closure\b""", re.I)
+# `[$f, 'bindTo']`, where the project has no method of that name
+_BINDS_TO = re.compile(rb"""\[\s*\$(?!this\b)\w+\s*,\s*["']bindTo["']\s*\]""", re.I)
+# `$f->$m()` and `[$f, 'call']` rebind when `$f` holds a closure; here, when the file gives it one
+_BY_NAME_ON = re.compile(rb"""(\$\w+)\s*->\s*[${]|\[\s*(\$\w+)\s*,\s*["']call["']""", re.I)
+_CLOSURE_VARIABLE = re.compile(rb"""(\$\w+)\s*=\s*(?:static\s+)?(?:function|fn)\b|\bClosure\s+(\$\w+)""", re.I)
 
 _LAST: list = []        # the root object of the last project, and the project
 

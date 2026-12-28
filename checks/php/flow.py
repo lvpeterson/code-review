@@ -18,6 +18,7 @@ from tree_sitter import Node
 
 from checks.php import tables
 from checks.php.parse import _preorder, node_text
+from checks.php.project import Target
 from checks.php.tables import ALL_USES, NUMBER_SAFE, Use
 from checks.php.values import (LOST, PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse, concat,
                                const_text, fold, is_built, is_number, join, judge, lit, safe_for, safe_uses, worst)
@@ -39,6 +40,14 @@ _SKIP = frozenset({"comment", "php_tag", "php_end_tag", "text", "text_interpolat
                    "attribute_list", "variadic_placeholder"})
 _EXITS = frozenset({"exit", "die"})
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "v": "\v", "e": "\x1b", "f": "\f"}
+_EQUALITY = frozenset({"===", "==", "!==", "!=", "<>"})
+_MIRRORED = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
+_NUMERIC = {"==": lambda a, b: a == b, "===": lambda a, b: a == b, "!=": lambda a, b: a != b,
+            "!==": lambda a, b: a != b, "<>": lambda a, b: a != b, "<": lambda a, b: a < b,
+            ">": lambda a, b: a > b, "<=": lambda a, b: a <= b, ">=": lambda a, b: a >= b}
+# written-out values that a comparison or a `case` label may name
+_CONSTANTS = frozenset({"string", "integer", "float", "class_constant_access_expression", "name"})
+CALLEE_DEPTH = 4        # functions that never return because of the functions they call
 _COMPARE = frozenset({"==", "===", "!=", "!==", "<>", "<", ">", "<=", ">=", "<=>", "&&", "||", "and", "or", "xor",
                       "instanceof"})
 _FORMAT = re.compile(r"%(?:(\d+)\$)?(?:[-+ 0]|'.)*\d*(?:\.\d+)?([bcdeEfFgGhHosuxX%])")
@@ -106,6 +115,7 @@ class _Env:
 
 
 _VARS, _PROPS = "\0vars", "\0props"     # counters: what was written before the last change of everything is stale
+_ELEMENT = "\0[]\0"       # starts the key of a check on one element of a local array: `\0[]\0name\0key`
 
 
 def _named(node: Node | None) -> list[Node]:
@@ -186,15 +196,42 @@ def escaped(value: Value, safe: set, maybe: set = frozenset()) -> Value:
                  marks=value.marks & {"lost"})
 
 
+MAX_FIELDS = 32         # constant keys whose values are kept apart, in one array
+
+
 def array_of(value: Value) -> Value:
     """An array with elements like this value."""
-    return replace(value, marks=value.marks | {"array"}, items=None, const=None)
+    return replace(value, marks=value.marks | {"array"}, items=None, const=None, fields=None, each=value.fields)
+
+
+def forget(value: Value) -> Value:
+    """The value, when single elements may have been changed or moved."""
+    if value.fields is None and value.each is None and value.items is None:
+        return value
+    return replace(value, fields=None, each=None, items=None)
+
+
+def field_of(value: Value, key: str | None) -> Value:
+    """The element with this key."""
+    if key is not None and value.fields is not None:
+        for name, found in value.fields:
+            if name == key:
+                return found
+    return element(value)
+
+
+def with_field(value: Value, key: str, new: Value | None) -> tuple | None:
+    """The fields of an array after `key` was given `new`; None: nothing is known of that element any more."""
+    out = [(k, v) for k, v in value.fields or () if k != key]
+    if new is not None and len(out) < MAX_FIELDS:
+        out.append((key, fold(new)))
+    return tuple(sorted(out, key=lambda x: x[0])) or None
 
 
 def element(value: Value) -> Value:
     """One element of an array, or one character of a text, which ends its safety."""
     if "array" in value.marks:
-        return replace(value, marks=value.marks - {"array"}, keys=None, items=None)
+        return replace(value, marks=value.marks - {"array"}, keys=None, items=None, fields=value.each, each=None)
     if value.either and value.parts:
         out = None
         for choice in value.parts:
@@ -209,9 +246,25 @@ def keys_of(value: Value) -> Value:
     return value.keys if value.keys is not None else element(value)
 
 
+def _both(a: list, b: list) -> list:
+    """The variables that two lists of facts both speak of."""
+    strengths = {key: strength for key, _, strength in b}
+    return [(key, node, "plain" if strength == strengths[key] == "plain" else "maybe")
+            for key, node, strength in a if key in strengths]
+
+
+def _integer(text: str) -> int:
+    for base in (0, 8):     # a leading zero means octal
+        try:
+            return int(text.replace("_", ""), base)
+        except ValueError:
+            pass
+    return 2        # not a number that 0 or 1 equals
+
+
 def _soft(value: Value) -> Value:
     """After a check that may or may not be enough: never certain, and no safer."""
-    return value if value.state == PLAIN else replace(value, maybe=ALL_USES)
+    return value if value.state == PLAIN else replace(value, maybe=ALL_USES, fields=None, each=None)
 
 
 class _Walker:
@@ -225,6 +278,7 @@ class _Walker:
         self.queue: deque = deque()         # closures still to walk
         self.captured: dict = {}            # start byte of a closure -> what it takes from outside
         self.steps = 0
+        self.threw = False                  # something leaves this function by an exception
         self.end = time.monotonic() + FUNCTION_SECONDS
         self._constants: dict = cache["constants"]
         self._leaves: dict = {}
@@ -242,6 +296,7 @@ class _Walker:
         self.loop_depth = self.try_depth = 0
         self.jumped, self.kept = False, {}      # after a break or continue, what a write would not have reached
         self.objects: set = set()               # variables whose properties were written here
+        self.elements: set = set()              # keys of superglobal elements that were written here
         self.aliased: set = set()
         self.unstructured = False       # goto: nothing is known about the order
         self._scan_names(func)
@@ -328,6 +383,8 @@ class _Walker:
     def write(self, key: str, value: Value) -> None:
         if self.jumped and key not in self.kept:
             self.kept[key] = self.env.data.get(key)
+        if key.startswith("\0") and key.count("\0") == 2:
+            self.elements.add(key)
         self.env.set(key, (value, self._epoch(key)))
 
     def touched(self, nodes: list) -> bool:
@@ -542,7 +599,11 @@ class _Walker:
         name = self.text(node)[1:]
         if name in tables.SUPERGLOBALS or name in tables.SERVER_ARRAYS:
             value = array_of(self.source(node))
-            return _soft(value) if f"\0{name}" in self.env.data else value
+            value = _soft(value) if f"\0{name}" in self.env.data else value
+            prefix = f"\0{name}\0"
+            for key in sorted(k for k in self.elements if k.startswith(prefix) and k in self.env.data):
+                value = replace(value, fields=with_field(value, key[len(prefix):], self.read(key)))
+            return value
         if name in tables.ENV_ARRAYS:
             return array_of(UNKNOWN)
         if name in ("_SESSION", "GLOBALS", "this"):
@@ -550,11 +611,28 @@ class _Walker:
         return self.read(name)
         yield
 
-    def rewrite(self, name: str, value: Value) -> None:
-        """A superglobal was given other values. When those are safer than raw input, what is read from it later is
-        no longer certain either way."""
+    def rewrite(self, name: str, value: Value, partial: bool = False, only: str | None = None) -> None:
+        """A superglobal was given other values: as a whole, or (`partial`) some of its elements. When those are safer
+        than raw input, what is read from it later is no longer certain either way. What this function had assigned or
+        checked of its elements may be replaced."""
         if value.state != TAINTED or safe_uses(value):
             self.write(f"\0{name}", PLAIN_VALUE)
+        prefix = f"\0{name}\0"
+        for key in sorted(k for k in self.elements if k.startswith(prefix) and k in self.env.data):
+            element_ = key[len(prefix):]
+            if only is not None and element_ != only:
+                continue
+            new = field_of(value, element_) if "array" in value.marks else element(value)
+            self.write(key, join(self.read(key), value if partial else new))
+
+    def unwritten(self, key: str) -> Value:
+        """An element of a superglobal on a path that did not assign or check it: what the request holds."""
+        _, name, first = key.split("\0")
+        if name in tables.SERVER_ARRAYS or name in tables.ENV_ARRAYS:
+            if not tables.REQUEST_KEY.fullmatch(first):
+                return PLAIN_VALUE if name in tables.ENV_ARRAYS else UNKNOWN
+        value = Value(TAINTED, f"${name}['{first[:40]}']")
+        return _soft(value) if f"\0{name}" in self.env.data else value
 
     def source(self, node: Node, label: str | None = None) -> Value:
         label = label or " ".join(self.text(node).split())
@@ -607,8 +685,8 @@ class _Walker:
         if found:
             return self.superglobal(node, *found)
         value = yield self.visit(base)
-        for _ in keys[:50]:
-            value = element(value)
+        for key in keys[:50]:
+            value = field_of(value, self._key(key))
         return value
 
     def superglobal(self, node: Node, name: str, keys: list) -> Value:
@@ -665,6 +743,7 @@ class _Walker:
 
     def on_array_creation_expression(self, node):
         values, keys, items, written = [], [], [], True
+        fields: dict | None = {}
         for entry in _named(node):
             parts = _named(entry)
             if not parts:
@@ -674,8 +753,13 @@ class _Walker:
                 key = yield self.visit(parts[0])
                 written = False
             value = yield self.visit(parts[-1])
+            if key is not None and fields is not None:
+                if key.const is None:
+                    fields = None       # it may replace any element
+                elif len(fields) < MAX_FIELDS or key.const in fields:
+                    fields[key.const] = fold(value)
             if parts[-1].type == "variadic_unpacking":
-                written = False
+                written, fields = False, None
             else:
                 keys.append(key if key is not None else lit("0"))
             values.append(value)
@@ -688,7 +772,8 @@ class _Walker:
         for i, key in enumerate(keys):
             keyed = key if i == 0 else join(keyed, key)
         out = array_of(fold(out))
-        return replace(out, keys=fold(keyed), items=tuple(items) if written and len(items) < 33 else None)
+        return replace(out, keys=fold(keyed), items=tuple(items) if written and len(items) < 33 else None,
+                       fields=tuple(sorted(fields.items())) if fields else None)
 
     def on_variadic_unpacking(self, node):
         value = yield self.visit(_first(node))
@@ -759,12 +844,11 @@ class _Walker:
         found = self._super(base, keys)
         if found:
             name, rest = found
-            first = self._key(rest[0]) if len(rest) == 1 else None
-            if first is not None:
+            first = self._key(rest[0]) if rest else None
+            if first is not None and len(rest) == 1:
                 self.write(f"\0{name}\0{first}", value)
-            else:
-                self.bump(_PROPS)       # what was known about its keys may no longer hold
-                self.rewrite(name, value)
+            else:       # a key that is not written out, or a part of an element
+                self.rewrite(name, value, partial=True, only=first)
             return
         if base is None:
             return
@@ -776,6 +860,13 @@ class _Walker:
             self.clobber()
             return
         old = self.read(name)
+        first = None if keys[0] is None else key_values[0].const
+        if first is not None:
+            fields = with_field(old, first, value if len(keys) == 1 else None)
+        else:       # `[]` never replaces an element; a computed key may replace any
+            fields = old.fields if keys[0] is None else None
+        if not (old.const == "" or old is UNKNOWN or "array" in old.marks):
+            fields = None       # it may be an object, whose methods change its elements unseen
         append = keys[-1] is None and len(keys) == 1
         empty = old.const == "" or "array" in old.marks and old.items == ()
         out = value if empty else join(element(old) if "array" in old.marks else old, value)
@@ -788,7 +879,7 @@ class _Walker:
             items = (fold(value),)
         elif append and old.items is not None and len(old.items) < 32:
             items = (*old.items, fold(value))
-        self.write(name, replace(array_of(out), keys=fold(keyed), items=items))
+        self.write(name, replace(array_of(out), keys=fold(keyed), items=items, fields=fields))
 
     def on_augmented_assignment_expression(self, node):
         left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
@@ -1003,11 +1094,26 @@ class _Walker:
     def on_expression_statement(self, node):
         child = _first(node)
         yield self.visit(child)
+        call = _bare(child)
+        if call is not None and call.type == "function_call_expression":
+            yield self.helper_guard(call)
         # `check($x) or die()` and `... || exit`
         if child is not None and child.type == "binary_expression" and _operator(child) in ("||", "or", "&&", "and"):
             if self.leaves(child.child_by_field_name("right")) == 2:
                 yes, no = yield self.facts(child.child_by_field_name("left"))
                 self.apply(yes if _operator(child) in ("||", "or") else no, True)
+
+    def helper_guard(self, node: Node):
+        """`abort_if($c, 403)` and `abort_unless($c, 403)`."""
+        function = node.child_by_field_name("function")
+        name = _short(self.text(function)) if function is not None and function.type in _NAMES else ""
+        if name not in ("abort_if", "abort_unless") or not self._helper(name):
+            return
+        found = node.child_by_field_name("arguments")
+        first = next((a for a in _named(found) if a.type == "argument" and _named(a)), None)
+        if first is not None:
+            yes, no = yield self.facts(_named(first)[-1])
+            self.apply(no if name == "abort_if" else yes, not self.try_depth)
 
     def on_echo_statement(self, node):
         yield self.other(node)
@@ -1061,18 +1167,73 @@ class _Walker:
         if kind in ("return_statement", "exit_statement"):
             return 2
         if kind == "throw_expression":
-            return 0 if self.try_depth else 2
+            return self._throws()
         if kind in ("break_statement", "continue_statement"):
             return 1        # the rest is skipped, but the function goes on
         if kind == "name":
             return 2 if self.text(node).lower() in _EXITS else 0
         if kind == "function_call_expression":
             function = node.child_by_field_name("function")
-            if function is not None and function.type in _NAMES and _short(self.text(function)) in _EXITS:
-                return 2
+            if function is not None and function.type in _NAMES:
+                name = _short(self.text(function))
+                if name in _EXITS or name == "wp_die" and self._helper(name):
+                    return 2
+                if name == "abort" and self._helper(name):
+                    return self._throws()
         if kind in ("function_call_expression", "member_call_expression", "scoped_call_expression"):
-            return 1 if self.project.resolve_call(node, self.func).kind == "project" else 0
+            target = self.project.resolve_call(node, self.func)
+            if target.kind != "project":
+                return 0
+            never = self._never_returns(target.func) if target.func is not None else 0
+            if never:
+                return 2 if never == 2 else self._throws() or 1
+            return 1
         return 0
+
+    def _throws(self) -> int:
+        """What an exception does here: it leaves the function, unless it is inside `try`."""
+        self.threw = True
+        return 0 if self.try_depth else 2
+
+    def _helper(self, name: str) -> bool:
+        """Whether a function of a framework is not defined by the project."""
+        names = self.project._flow.get("names")
+        if names is None:
+            names = self.project._flow["names"] = {n.rpartition("\\")[2] for n in self.project.functions}
+        return name not in names
+
+    def _never_returns(self, func) -> int:
+        """2 when a function certainly ends the request, 1 when it certainly does not return but may throw."""
+        cache = self.project._flow.setdefault("never", {})
+        if func in cache:
+            return cache[func]
+        depth = self.project._flow.get("depth", 0)
+        if depth >= CALLEE_DEPTH:
+            return 0
+        cache[func] = 0             # while it is worked out: it may call itself
+        file = self.project.files[func.file]
+        body = func.node.child_by_field_name("body")
+        if (func.unread or func.node.type not in ("function_definition", "method_declaration") or body is None
+                or file.tree.is_unread(body)):
+            return 0
+        throws, skip_to = False, 0
+        for node, _ in _preorder(body):
+            if node.start_byte < skip_to:
+                continue
+            if node.type in _SCOPES:
+                skip_to = node.end_byte
+            elif node.type in ("return_statement", "yield_expression", "goto_statement"):
+                return 0
+            elif node.type == "throw_expression":
+                throws = True
+        walker = _Walker(self.project, file)
+        walker.func, walker.try_depth = func, 0
+        self.project._flow["depth"] = depth + 1
+        leaves = walker.leaves(body)
+        self.project._flow["depth"] = depth
+        if leaves == 2:
+            cache[func] = 1 if throws or walker.threw else 2
+        return cache[func]
 
     def on_if_statement(self, node):
         clauses = [node]
@@ -1100,7 +1261,8 @@ class _Walker:
                 self.apply(no, leaves == 2)     # what holds on every path that goes on
         if other is None and len(clauses) == 1 and leaves != 2 and branches:
             # `if (!check($x)) { $x = 'a'; }`: where it did not run, the check had passed
-            self.apply([f for f in no if f[0] in branches[0]], False)
+            self.apply([f for f in no if (f[0].split("\0")[2] if f[0].startswith(_ELEMENT) else f[0])
+                        in branches[0]], False)
         if other is not None:
             mark = self.env.mark()
             yield self.visit(other.child_by_field_name("body"))
@@ -1133,13 +1295,19 @@ class _Walker:
             return None
         if a is None or b is None:
             there, epoch = a or b
-            missing = UNKNOWN if self.top or key.startswith(("->", "\0")) or self._epoch(key) else lit("")
+            if key.startswith("\0") and key.count("\0") == 2 and not key.startswith(_ELEMENT):
+                missing = self.unwritten(key)
+            else:
+                missing = UNKNOWN if self.top or key.startswith(("->", "\0")) or self._epoch(key) else lit("")
             return join(there, missing), epoch
         return join(a[0], b[0]), min(a[1], b[1])
 
     def on_switch_statement(self, node):
-        yield self.visit(node.child_by_field_name("condition"))
+        condition = node.child_by_field_name("condition")
+        yield self.visit(condition)
         branches, falls, default = [], None, False
+        # `case` compares loosely, so what a written-out label lets through is not certain either way
+        key, from_default = self._guard_key(condition), False
 
         def run(statements):
             for statement in statements:
@@ -1153,7 +1321,10 @@ class _Walker:
                     if joined is not None:
                         self.env.set(key, joined)
             default |= case.type == "default_statement"
+            from_default = case.type == "default_statement" or bool(falls) and from_default
             label = case.child_by_field_name("value")
+            if key and not from_default and self._is_constant(label):
+                self.apply([(key, condition, "maybe")], False)
             statements = [c for c in _named(case) if c != label]
             if label is not None:
                 yield self.visit(label)
@@ -1262,7 +1433,12 @@ class _Walker:
             name = _first(target)
             after = self.read(self.text(name)[1:]) if name is not None and name.type == "variable_name" else UNKNOWN
             safer = after.state != TAINTED or safe_uses(after)      # the elements were replaced by safer ones
-            yield self.assign(parts[0], _soft(source) if safer else join(source, array_of(UNKNOWN)))
+            if safer and source.state == PLAIN and after.state != PLAIN:
+                safer = False
+                after = join(source, array_of(after))
+            else:
+                after = join(source, array_of(UNKNOWN))
+            yield self.assign(parts[0], forget(_soft(source)) if safer else after)
 
     def loop(self, node: Node, parts: list, each: tuple | None):
         """Runs the parts until nothing changes any more."""
@@ -1349,11 +1525,22 @@ class _Walker:
             found = self._super(base, keys)
             if found and len(found[1]) == 1 and self._key(found[1][0]) is not None:
                 return f"\0{found[0]}\0{self._key(found[1][0])}"
+            if (not found and base is not None and base.type == "variable_name" and len(keys) == 1
+                    and self._key(keys[0]) is not None and self.text(base)[1:] not in ("this", "GLOBALS", "_SESSION")):
+                return f"{_ELEMENT}{self.text(base)[1:]}\0{self._key(keys[0])}"
         if node.type == "member_access_expression":
             holder, name = node.child_by_field_name("object"), node.child_by_field_name("name")
             if holder is not None and name is not None and self.text(holder) == "$this":
                 return f"->$this->{self.text(name)}"
         return None
+
+    def _is_constant(self, node: Node | None) -> bool:
+        node = _bare(node)
+        if node is None:
+            return False
+        if node.type == "encapsed_string":
+            return all(c.type in ("string_content", "escape_sequence") for c in node.named_children)
+        return node.type in _CONSTANTS
 
     def facts(self, condition: Node | None):
         """(what holds when the condition is true, what holds when it is false), each a list of
@@ -1368,7 +1555,9 @@ class _Walker:
                 continue
             if join_as is not None:
                 (yes_b, no_b), (yes_a, no_a) = results.pop(), results.pop()
-                results.append(([], no_a + no_b) if join_as == "or" else (yes_a + yes_b, []))
+                # `a || b` that is true says what both a and b say when they are true, and so for a false `a && b`
+                results.append((_both(yes_a, yes_b), no_a + no_b) if join_as == "or"
+                               else (yes_a + yes_b, _both(no_a, no_b)))
                 continue
             yes, no = [], []
             if node is not None and node.type == "unary_op_expression" and _operator(node) == "!":
@@ -1380,22 +1569,33 @@ class _Walker:
                 if operator in ("||", "or", "&&", "and"):
                     todo += [(None, "or" if operator in ("||", "or") else "and"), (right, None), (left, None)]
                     continue
-                if operator in ("===", "==", "!==", "!="):
-                    if left is not None and left.type in ("boolean", "string", "integer"):
-                        left, right = right, left
-                    literal = right is not None and right.type in ("string", "integer")
-                    if right is not None and right.type == "boolean" and left is not None \
-                            and left.type == "function_call_expression":
+                if operator in _NUMERIC:
+                    if left is not None and (left.type == "boolean" or self._is_constant(left)) \
+                            and not (right is not None and self._is_constant(right)):
+                        left, right, operator = right, left, _MIRRORED.get(operator, operator)
+                    call = left is not None and left.type == "function_call_expression"
+                    if call and right is not None and right.type == "boolean" and operator in _EQUALITY:
                         yes, no = yield self.call_facts(left)
-                        if (self.text(right).lower() == "false") != operator.startswith("!"):
+                        if (self.text(right).lower() == "false") != (operator in ("!=", "!==", "<>")):
                             yes, no = no, yes
-                    elif literal and self._guard_key(left):
+                    elif call and right is not None and right.type == "integer" and self._calls(left, "preg_match"):
+                        # what the comparison says for a match (1) and for none (0)
+                        matched, missed = (_NUMERIC[operator](n, _integer(self.text(right))) for n in (1, 0))
+                        if matched != missed:
+                            yes, no = yield self.call_facts(left)
+                            if missed:
+                                yes, no = no, yes
+                    elif operator in _EQUALITY and self._is_constant(right) and self._guard_key(left):
                         known = [(self._guard_key(left), left, "maybe")]
                         yes, no = (known, []) if operator.startswith("=") else ([], known)
             elif node is not None and node.type == "function_call_expression":
                 yes, no = yield self.call_facts(node)
             results.append((yes, no))
         return results[0]
+
+    def _calls(self, node: Node, name: str) -> bool:
+        function = node.child_by_field_name("function")
+        return function is not None and function.type in _NAMES and _short(self.text(function)) == name
 
     def call_facts(self, node: Node):
         function = node.child_by_field_name("function")
@@ -1434,6 +1634,12 @@ class _Walker:
     def apply(self, facts: list, counts: bool) -> None:
         """What a check says about a variable. It makes it harmless only when `counts`: the other way leaves."""
         for key, node, strength in facts:
+            if key.startswith(_ELEMENT):
+                name, element_ = key[len(_ELEMENT):].split("\0", 1)
+                old = self.read(name)
+                new = PLAIN_VALUE if counts and strength == "plain" else _soft(field_of(old, element_))
+                self.write(name, replace(old, fields=with_field(old, element_, new)))
+                continue
             if counts and strength == "plain":
                 self.write(key, PLAIN_VALUE)
                 continue
@@ -1497,6 +1703,7 @@ class _Walker:
                     rest = list(rest[0].items or (element(rest[0]),))
                 for callee_name in self.called_names(values[0]):
                     self.by_name(callee_name, node, rest, "function")
+                self.dispatch(node, nodes[0], values[0], rest)
         result = yield self.gives(node, name, target, values, nodes)
         if project_code or self.touched(nodes):
             self.bump(_PROPS)
@@ -1510,6 +1717,39 @@ class _Walker:
             if choice.const:
                 out.append(_short(choice.const.lstrip("\\")))
         return [n for n in out if self.project.function(n) is None]
+
+    def dispatch(self, node: Node, callee_node: Node | None, callee: Value, values: list) -> None:
+        """The dangerous uses of a method that a constant callable names: `[$db, 'query']`, `'DB::select'`."""
+        holder_node, holder, receiver = None, UNKNOWN, ""
+        if callee.items is not None and len(callee.items) == 2:
+            holder, named = callee.items
+            method = (named.const or "").lower()
+            written = holder.const
+            callee_node = _bare(callee_node)
+            if callee_node is not None and callee_node.type == "array_creation_expression":
+                first = _named(callee_node)
+                holder_node = _first(first[0]) if first else None
+        else:
+            written, separator, method = (callee.const or "").partition("::")
+            method = method.lower() if separator else ""
+        if not method or "::" in method:
+            return
+        static, cls = bool(written), None
+        if written:
+            written = written.lstrip("\\")
+            cls, receiver = self.project.resolve_name(written, self.func, "class"), written
+        elif holder_node is not None:
+            kind = self.project._type_of(self.tree, holder_node, self.func)
+            cls = kind.cls if kind is not None else None
+            if holder_node.end_byte - holder_node.start_byte < 80:
+                receiver = "".join(self.text(holder_node).split())
+        found = self.project.cls(cls) if cls else None
+        if found is not None:
+            if self.project._find(found, method)[0] != "none":
+                return          # a method of the project: what it does is not followed
+            cls = None
+        target = Target("builtin" if cls else "unresolved", method, cls)
+        self.method(node, method, target, receiver, holder, values, [], static=static)
 
     def call_value(self, node: Node, callee: Value, values: list) -> None:
         """`$f(...)`."""
@@ -1574,14 +1814,18 @@ class _Walker:
                     code = concat([code, element(values[2])])
                 self.hit(Use.CODE, node, "preg_replace() with /e", code)
         if name in tables.CALLBACKS:
-            value = arg(tables.CALLBACKS[name])
-            if value is not None:
-                self.run_hit(node, label, value, "" if name in tables.CALLERS else "callback")
-                if name not in tables.CALLERS:
-                    given = [element(v) for i, v in enumerate(values) if i != tables.CALLBACKS[name]]
-                    for callee_name in self.called_names(value):
-                        if callee_name not in tables.CALLBACKS:
-                            self.by_name(callee_name, node, given, how)
+            at = tables.CALLBACKS[name]
+            value = arg(at)
+            if value is not None and name in tables.CALLERS:
+                self.run_hit(node, label, value, "")
+            elif value is not None:
+                given = [element(v) for i, v in enumerate(values) if i != at]
+                unknown = value.state == UNKNOWN_STATE and any(v.state == TAINTED and not is_number(v) for v in given)
+                self.run_hit(node, label, value, "callback-input" if unknown else "callback")
+                for callee_name in self.called_names(value):
+                    if callee_name not in tables.CALLBACKS:
+                        self.by_name(callee_name, node, given, how)
+                self.dispatch(node, nodes[at] if at < len(nodes) else None, value, given)
 
     def changes_arguments(self, node: Node, name: str, target, values: list, nodes: list) -> None:
         """Variables that the call may give another value."""
@@ -1605,7 +1849,7 @@ class _Walker:
                 new = LOST
                 if name in ("parse_str", "mb_parse_str", "sscanf", "similar_text") and values[0].state == TAINTED:
                     new = array_of(element(values[0]))
-                elif name in ("preg_match", "preg_match_all") and len(values) > 1 and values[1].state == TAINTED:
+                elif name in tables.MATCHERS and len(values) > 1 and values[1].state == TAINTED:
                     new = array_of(_soft(element(values[1])))
                 elif name in ("array_push", "array_unshift"):
                     for value in values[1:]:
@@ -1615,22 +1859,48 @@ class _Walker:
         if name in ("settype", "array_walk", "array_walk_recursive") and nodes and target.kind == "builtin" \
                 and nodes[0].type == "variable_name":       # it rewrites the value, maybe into a harmless one
             var = self.text(nodes[0])[1:]
-            self.write(var, _soft(self.read(var)))
+            if var in tables.SUPERGLOBALS:
+                self.rewrite(var, _soft(array_of(self.source(nodes[0]))))
+                self.write(f"\0{var}", PLAIN_VALUE)
+            else:
+                self.write(var, _soft(self.read(var)))
             return
+        if name in tables.REORDERS and target.kind != "project":
+            self.moved(nodes if name == "array_multisort" else nodes[:1])
         for value_node in self.project._taken_by_ref(self.tree, node, self.func):
             given.setdefault(value_node.start_byte, LOST)
         for value_node in nodes:
             new = given.get(value_node.start_byte)
             if new is None:
                 continue
-            while value_node.type == "subscript_expression":
-                value_node = _first(value_node)
-            if value_node.type == "variable_name":
-                var = self.text(value_node)[1:]
+            base, keys = self._chain(value_node)
+            if base is not None and base.type == "variable_name":
+                var = self.text(base)[1:]
+                if var in tables.SUPERGLOBALS:
+                    only = self._key(keys[0]) if keys else None
+                    self.rewrite(var, new, partial=bool(keys), only=only)
+                    continue
                 old = self.read(var)
                 if old.const == "" or "array" in old.marks and old.items == ():
                     old = None
                 self.write(var, new if old is None and new is not LOST else join(old or lit(""), new))
+
+    def moved(self, nodes: list) -> None:
+        """Arrays whose elements a call may have moved or removed: nothing is known of single ones any more."""
+        for value_node in nodes:
+            base = self._chain(value_node)[0]
+            if base is None:
+                continue
+            if base.type == "variable_name":
+                var = self.text(base)[1:]
+                if var in tables.SUPERGLOBALS:
+                    self.rewrite(var, array_of(self.source(base)))
+                elif var in self.env.data:
+                    self.write(var, forget(self.read(var)))
+            elif base.type == "member_access_expression":
+                key = "->" + "".join(self.text(base).split())[:200].replace("?->", "->")
+                if key in self.env.data:
+                    self.write(key, forget(self.read(key)))
 
     def gives(self, node: Node, name: str, target, values: list, nodes: list):
         """What a function call gives back."""
@@ -1645,6 +1915,8 @@ class _Walker:
             return array_of(value)
         if name in tables.STREAM_READERS and (first.const or "").lower() == "php://input":
             return self.source(node, "php://input")
+        if name in ("app", "resolve") and (first.const or "").lower() == "db":
+            return Value(marks=frozenset({"dbconn"}))
         if name == "request" and trusted:
             return self.source(node, "request()")
         if name in tables.SQL_FUNCTIONS or name in tables.SQL_LAST or name in tables.COMMAND_FUNCTIONS:
@@ -1716,7 +1988,7 @@ class _Walker:
                     merged = join(merged, value)
             if name in ("array_pop", "array_shift", "current", "reset", "end", "next", "prev"):
                 return element(first)
-            return replace(merged, items=None)
+            return replace(merged, items=None, fields=None, each=None if name == "array_column" else merged.each)
         if name == "str_repeat" and first.state == PLAIN:     # however often, it is the same text
             return replace(PLAIN_VALUE, marks=first.marks & {"quotes"})
         if name == "array_fill" and len(values) > 2 and values[2].state == PLAIN:
@@ -1924,6 +2196,14 @@ class _Walker:
             return made(everything, True)
         first = values[0] if values else None
         label = f"{receiver}{'::' if static else '->'}{method}()" if receiver and len(receiver) < 40 else f"{method}()"
+        facade = cls in tables.SQL_FACADE_CLASSES
+        connection = "dbconn" in holder.marks
+        if method == "connection" and (static and facade or connection):
+            return Value(marks=frozenset({"dbconn"}))
+        if "process" in holder.marks or static and _short(cls) == "process" and method != "fromshellcommandline":
+            if first is not None and method in ("run", "start", "command"):
+                self.hit(Use.COMMAND, node, label, first)
+            return LOST if method in ("run", "start") else Value(marks=frozenset({"process"}))
         if first is not None and method:
             short = _short(cls)
             if short in tables.PROCESS_CLASSES or cls in tables.PROCESS_CLASSES:
@@ -1939,7 +2219,7 @@ class _Walker:
             elif method in tables.SQL_RAW_METHODS:
                 self.hit(Use.SQL, node, label, first)
                 return made(everything, True)
-            elif cls in tables.SQL_FACADE_CLASSES and method in tables.SQL_FACADE:
+            elif (facade or connection) and method in tables.SQL_FACADE:
                 self.hit(Use.SQL, node, label, first)
                 return LOST
             elif method in tables.SQL_EXPRESSION_METHODS and is_built(first) \

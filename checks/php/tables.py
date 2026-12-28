@@ -128,7 +128,21 @@ BY_REF = {
     "apcu_fetch": (1,), "apc_fetch": (1,), "stream_socket_client": (1, 2), "stream_socket_server": (1, 2),
     "stream_socket_accept": (2,), "pcntl_wait": (0,), "pcntl_waitpid": (1,), "ldap_get_option": (2,),
     "ldap_parse_result": (2, 3, 4, 5, 6), "oci_bind_by_name": (2,), "sqlsrv_prepare": (), "socket_recv": (1,),
-    "socket_recvfrom": (1, 4, 5)}
+    "socket_recvfrom": (1, 4, 5), "mb_ereg": (2,), "mb_eregi": (2,), "ereg": (2,), "eregi": (2,),
+    "stream_socket_recvfrom": (3,), "is_callable": (2,), "getopt": (2,), "socket_getpeername": (1, 2),
+    "socket_getsockname": (1, 2), "socket_create_pair": (3,), "socket_recvmsg": (1,), "pcntl_sigprocmask": (2,),
+    "pcntl_sigwaitinfo": (1,), "pcntl_sigtimedwait": (1,), "ldap_parse_exop": (2, 3), "ldap_exop": (3, 4),
+    "oci_fetch_all": (1,), "oci_define_by_name": (2,), "oci_bind_array_by_name": (2,), "odbc_fetch_into": (1,),
+    "msg_send": (5,), "apcu_inc": (2,), "apcu_dec": (2,), "yaml_parse": (2,), "yaml_parse_file": (2,),
+    "yaml_parse_url": (2,), "exif_thumbnail": (1, 2, 3), "openssl_csr_new": (1,), "openssl_pkcs7_read": (1,),
+    "openssl_cms_read": (1,), "openssl_pkcs12_export": (1,), "numfmt_parse": (3,), "numfmt_parse_currency": (2, 3),
+    "datefmt_parse": (2,), "datefmt_localtime": (2,), "grapheme_extract": (4,), "idn_to_ascii": (3,),
+    "idn_to_utf8": (3,), "sodium_memzero": (0,), "sodium_increment": (0,), "sodium_add": (0,)}
+MATCHERS = frozenset({"preg_match", "preg_match_all", "mb_ereg", "mb_eregi", "ereg", "eregi"})
+# these move or remove elements of the array given to them
+REORDERS = frozenset({"sort", "rsort", "usort", "uasort", "uksort", "asort", "arsort", "ksort", "krsort", "natsort",
+                      "natcasesort", "shuffle", "array_multisort", "array_shift", "array_pop", "array_unshift",
+                      "array_splice"})
 BY_REF_REST = frozenset({"sscanf", "fscanf", "bind_result", "mysqli_stmt_bind_result", "mb_convert_variables",
                          "array_push", "array_unshift"})       # every argument from the listed one on
 # these can change any variable of the function

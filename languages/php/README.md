@@ -6,6 +6,25 @@ values **inside one function only**, to four kinds of dangerous call: every scan
 of a project with PHP carries one `LANG-COV-001` finding (medium, `REVIEW`)
 that says what was not checked.
 
+## What "inside one function" means
+
+- Nothing is followed into a called function or method, or into another file.
+  A dangerous call that gets a parameter is `REVIEW` at most; the result of a
+  call that was given client input is taken to still hold it. Input that the
+  called function reads from the request itself, or writes to a property or a
+  variable of the caller, is not seen. The one thing read in a called function
+  of the project is whether it can return at all, for the branch of a check.
+- SQL and commands are looked for in the built-in database and process
+  functions, PDO, mysqli, the Laravel `DB` and `Process` facades, the `*Raw`
+  builder methods, and string conditions. A callable that is written out
+  (`[$db, 'query']`, `'DB::select'`) counts as the call. Other wrappers and
+  query-builder methods, and `Process::pool` and `Process::pipe`, are missed.
+- Single elements of an array are told apart by written-out keys, one level
+  deep. After a write with a computed key, a by-reference use, a sort or a
+  merge of two paths, only what holds for the whole array may be left.
+- A check that is not on the design's list of safe forms (a comparison, `switch`,
+  `preg_match`, a loose `in_array`) makes a finding `REVIEW`, not silent.
+
 ## What runs
 
 | Section | Rules |
