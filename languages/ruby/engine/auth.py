@@ -716,6 +716,10 @@ _IDENTITYISH_NAME_RE = re.compile(r"user|token|password|passwd|api_?key|bearer|j
                                   r"authenticat|authoriz|warden|session|cookie|role|admin|account|member", re.I)
 _DISPATCH = DYNAMIC_DISPATCH | {"__send__", "instance_variable_get", "method", "define_method"}
 _CONSTRAINT_DEPTH = 2
+# a header, env or cookie read: with a key that is not a literal it may be the identity, whatever the receiver is
+_KEYED_READS = frozenset({"[]", "fetch", "dig", "get_header", "fetch_header", "has_header?", "key?", "has_key?",
+                          "values_at", "fetch_values"})
+_LITERAL_KEYS = ("str", "sym", "int")
 
 
 def _ids(p: str) -> str:
@@ -723,7 +727,7 @@ def _ids(p: str) -> str:
 
 
 def _identity_reason(project: RubyProject, cls: str, m: MethodIR, singleton: bool, depth: int,
-                     seen: frozenset) -> str | None:
+                     seen: frozenset, has_args: bool = False) -> str | None:
     """Why this constraint method may inspect identity or is not understood (None when provably identity-free)."""
     if m.partial:
         return f"method {m.name} is partially analyzed"
@@ -745,6 +749,8 @@ def _identity_reason(project: RubyProject, cls: str, m: MethodIR, singleton: boo
                 handled.add(id(e.receiver))
     ivar_read = False
     for e in exprs:
+        if has_args and e.kind in ("ivar", "cvar", "gvar"):
+            return "reads state that the constructor arguments may have set"
         if e.kind == "ivar":
             ivar_read = True
         if e.kind in ("str", "sym") and isinstance(e.value, str) and _REQ_BAD_KEY_RE.search(e.value):
@@ -754,6 +760,10 @@ def _identity_reason(project: RubyProject, cls: str, m: MethodIR, singleton: boo
         if e.kind != "call":
             continue
         n = e.name
+        if n in _KEYED_READS and e.receiver is not None:
+            keys = e.args[:1] if n == "fetch" else e.args
+            if any(k.kind not in _LITERAL_KEYS for k in keys) or (n != "[]" and e.block_pass is not None):
+                return f"reads a key that is not a literal ({n})"
         if n in ("headers", "env") and id(e) not in handled:
             return f"reads {n} with a non-literal or identity key"
         if n in _DISPATCH:
@@ -762,7 +772,7 @@ def _identity_reason(project: RubyProject, cls: str, m: MethodIR, singleton: boo
                 or AUTHENTICATE_SCOPE_RE.match(n) or n in IDENTITY_SETTERS or n.startswith("current_")
                 or (_IDENTITYISH_NAME_RE.search(n) and n != "user_agent")):
             return f"inspects identity ({n})"
-        if e.receiver is None:
+        if e.receiver is None or (e.receiver.kind == "self" and n != "class"):
             if n in locals_ and not e.args:
                 continue
             callee = project.find_method(cls, n, singleton)
@@ -771,7 +781,7 @@ def _identity_reason(project: RubyProject, cls: str, m: MethodIR, singleton: boo
                     continue
                 if depth >= _CONSTRAINT_DEPTH:
                     return f"calls {n} beyond the analysis depth"
-                why = _identity_reason(project, cls, callee, singleton, depth + 1, seen | {n})
+                why = _identity_reason(project, cls, callee, singleton, depth + 1, seen | {n}, has_args)
                 if why:
                     return f"{m.name} -> {why}"
                 continue
@@ -787,7 +797,8 @@ def _identity_reason(project: RubyProject, cls: str, m: MethodIR, singleton: boo
     return None
 
 
-def _constraint_object_identity(project: RubyProject, const: str, instance: bool) -> str | None:
+def _constraint_object_identity(project: RubyProject, const: str, instance: bool,
+                                has_args: bool = False) -> str | None:
     """None when the constraint class provably does not look at identity; else why it stays unknown."""
     cls = project.resolve_const(const, [])
     if cls is None:
@@ -799,7 +810,7 @@ def _constraint_object_identity(project: RubyProject, const: str, instance: bool
     m = project.find_method(cls, "matches?", not instance)
     if m is None:
         return "has no matches? method the router would call in the project"
-    why = _identity_reason(project, cls, m, not instance, 0, frozenset({"matches?"}))
+    why = _identity_reason(project, cls, m, not instance, 0, frozenset({"matches?"}), has_args)
     return None if why is None else f"inspects identity or is not understood ({why})"
 
 
@@ -832,7 +843,8 @@ def _route_context(route, project: RubyProject | None = None) -> tuple[list[str]
         elif verdict == "absent":
             notes.append(f"route constraint lambda ({where}) serves only anonymous users: not an authenticator")
         elif c.get("const") and project is not None:
-            why = _constraint_object_identity(project, c["const"], bool(c.get("instance")))
+            why = _constraint_object_identity(project, c["const"], bool(c.get("instance")),
+                                              bool(c.get("has_args")))
             if why is None:
                 notes.append(f"route constraint {c['const']} ({where}) does not inspect identity: "
                              "ignored for authentication")

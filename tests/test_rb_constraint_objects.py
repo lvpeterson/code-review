@@ -2,7 +2,7 @@
 import pytest
 
 from languages.ruby.engine.auth import PROTECTED, UNKNOWN, UNPROTECTED, resolve_rails
-from languages.ruby.engine.project import reset_cache
+from languages.ruby.engine.project import get_project, reset_cache
 from languages.ruby.engine.rails_routes import rails_routes, resolve_action
 from tests.test_rb_auth_rails import IDX, setup
 
@@ -83,3 +83,50 @@ def test_unresolved_callback_with_nothing_auth_like_is_assumed_not_to_authentica
 
 def test_partial_class_unknown(tmp_path):
     assert run(tmp_path, klass('  def matches?(request)\n    request.subdomain == (\n  end')).state == UNKNOWN
+
+
+# -- reads with a key the engine cannot see, and constructor arguments ----------------------------------------------
+KEYED = '  KEY = "HTTP_AUTHORIZATION"\n  def matches?(r)\n    %s\n  end'
+
+
+@pytest.mark.parametrize("body", [
+    "r.get_header(KEY)", "r.env.fetch(KEY)", "r.headers[KEY]", "r.fetch_header(KEY)", "r.headers.dig(KEY)",
+    "r.has_header?(KEY)", "r.key?(KEY)", "h = r\n    h[KEY]", "r.get_header('HTTP_' + KEY)", "r.values_at(KEY)"])
+def test_header_read_with_non_literal_key_stays_unknown(tmp_path, body):
+    assert run(tmp_path, klass(KEYED % body)).state == UNKNOWN
+
+
+@pytest.mark.parametrize("body", [
+    'r.headers["X-Region"] == "eu"', 'r.get_header("HTTP_X_REGION") == "eu"'])
+def test_literal_harmless_header_still_follows_callbacks(tmp_path, body):
+    assert run(tmp_path, klass('  def matches?(r)\n    %s\n  end' % body)).state == UNPROTECTED
+
+
+ARGS = "constraints SubdomainConstraint.new(%s) do\n  resources :posts\nend"
+LAMBDA = "->(r) { r.session[:u] }"
+
+
+@pytest.mark.parametrize("body,arg", [
+    ('  def initialize(check)\n    @check = check\n  end\n  def matches?(r)\n    @check.call(r)\n  end', LAMBDA),
+    ('  def initialize(check:)\n    @check = check\n  end\n  def matches?(r)\n    ok?(r)\n  end\n'
+     '  def ok?(r)\n    @check.call(r)\n  end', "check: " + LAMBDA),
+    ('  attr_reader :check\n  def initialize(check)\n    @check = check\n  end\n'
+     '  def matches?(r)\n    self.check.call(r)\n  end', LAMBDA),
+    ('  def initialize(&check)\n    @@check = check\n  end\n  def matches?(r)\n    @@check.call(r)\n  end', "&CHECK"),
+])
+def test_lambda_passed_to_new_and_called_stays_unknown(tmp_path, body, arg):
+    a = run(tmp_path, klass(body), ARGS % arg)
+    assert a.state == UNKNOWN
+    assert any("route constraint SubdomainConstraint" in r for r in a.reasons), a.reasons
+    assert any("auth state unknown" in g.reason for g in get_project(tmp_path).gaps)
+
+
+def test_constraints_option_with_args_read_by_matches_stays_unknown(tmp_path):
+    body = '  def initialize(c)\n    @c = c\n  end\n  def matches?(r)\n    @c.call(r)\n  end'
+    routes = "scope constraints: SubdomainConstraint.new(%s) do\n  resources :posts\nend" % LAMBDA
+    assert run(tmp_path, klass(body), routes).state == UNKNOWN
+
+
+def test_new_with_args_not_read_by_matches_still_follows_callbacks(tmp_path):
+    body = '  def initialize(name)\n    @name = name\n  end\n' + API
+    assert run(tmp_path, klass(body), ARGS % '"api"').state == UNPROTECTED

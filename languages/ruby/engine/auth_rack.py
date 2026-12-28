@@ -520,6 +520,65 @@ def _mounted_by(project: RubyProject) -> dict[str, list[str]]:
     return hit
 
 
+def _mount_call(e: Expr) -> Expr | None:
+    """`e` as a `mount` call: written with any receiver, or through `send`."""
+    if e.kind != "call":
+        return None
+    if e.name == "mount":
+        return e
+    if (e.name in ("send", "__send__", "public_send") and e.args and e.args[0].kind in ("sym", "str")
+            and e.args[0].value in ("mount", ":mount")):
+        return Expr("call", e.line, name="mount", args=e.args[1:], kwargs=e.kwargs)
+    return None
+
+
+def _mounted_outside(project: RubyProject) -> dict[str, str]:
+    """Grape API -> "file:line" of a `mount` of it that neither the Grape walker (a statement of a Grape class body,
+    modules it includes counted) nor the Rails route walker follows: filters and a mount path we cannot see."""
+    hit = project.cache.get("grape_mounted_outside")
+    if hit is not None:
+        return hit
+    from languages.ruby.engine.grape_routes import _Walker, _deep_stmts, _mount_pairs
+    from languages.ruby.engine.rails_routes import rails_routes
+    w = _Walker(project, [])
+    apis = [n for n in sorted(project.classes) if w.is_api(n)]
+    seen: set[int] = set()
+    for n in apis:
+        for _owner, s, _file, _nest in w._located(n):
+            for x in _deep_stmts([s]):
+                if x.kind == "expr" and x.expr is not None and x.expr.kind == "call" and x.expr.receiver is None:
+                    seen.add(id(x.expr))
+    routes = project.cache.get("rb_rails_routes")      # the analyzers' cache: the walker records gaps once
+    if routes is None:
+        routes = project.cache["rb_rails_routes"] = rails_routes(project)
+    drawn = {(r.file, r.line) for r in routes if r.ctx.get("mount")}
+    hit = {}
+    for rel, fir in sorted(project.files.items()):
+        groups = [([], fir.top + [s for m in fir.top_methods for s in default_stmts(m) + m.body])]
+        for c in fir.classes:
+            stmts = c.body + c.concern_included
+            for m in c.methods + c.concern_class_methods:
+                stmts = stmts + default_stmts(m) + m.body
+            groups.append((c.nesting + [c.name], stmts))
+        for nesting, stmts in groups:
+            for s in walk_stmts(stmts):
+                for e in stmt_exprs(s):
+                    call = _mount_call(e)
+                    if call is None or id(e) in seen or (rel, e.line) in drawn:
+                        continue
+                    for target, _path in _mount_pairs(call):
+                        if target is None:
+                            continue
+                        full = project.resolve_const(target, nesting)
+                        # a name that does not resolve from here may still be any API ending in it
+                        for t in ([full] if full else [a for a in apis if a == target or a.endswith("::" + target)]):
+                            if t in apis and t not in hit:
+                                hit[t] = f"{rel}:{e.line}"
+                                project.gap(rel, e.line, f"API {t} is also mounted outside a Grape class")
+    project.cache["grape_mounted_outside"] = hit
+    return hit
+
+
 def _auth_dsl_authenticator(e: Expr, where: str, project: RubyProject) -> tuple[str | None, str | None]:
     """-> (authenticator source, unknown reason) for one scoped auth DSL call."""
     if e.name in ("http_basic", "http_digest"):
@@ -726,13 +785,15 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
     hit = _guard_behind_defaults(project, cls, route, helpers, unknowns, run)
     if hit is not None:
         auth_src.append(f"inline {route.file}:{hit}")
-    info = _finish(project, route, auth_src, reasons_auth, unknowns, notes, proven)
     apis, todo = [], [route.api]      # the API and every API that mounts it
     while todo:
         c = todo.pop()
         if c not in apis:
             apis.append(c)
             todo += _mounted_by(project).get(c, [])
+    outside = _mounted_outside(project)
+    unknowns += [f"API {a} is also mounted outside a Grape class ({outside[a]})" for a in apis if a in outside]
+    info = _finish(project, route, auth_src, reasons_auth, unknowns, notes, proven)
     return entry_gate(project, route, info, apis, "grape", helpers)
 
 

@@ -328,10 +328,14 @@ never denies by itself). A project-defined middleware does not decide a route
 (it is `unknown`).
 
 A route constraint object (`constraints Foo.new`, `constraints Foo do ... end`) whose `matches?` provably does not
-inspect identity (no session, cookies, warden, Authorization header, `current_*` / user / signed-in test, authenticator
-call, dynamic dispatch or unresolved receiver-less call, checked two calls deep) is ignored for authentication, since a
-constraint only narrows which requests match: the route follows its callbacks and the result carries a note. Anything
-else (identity referenced, class not in the project, partial or dynamic class, no matching `matches?`) stays `unknown`.
+inspect identity is ignored for authentication, since a constraint only narrows which requests match: the route follows
+its callbacks and the result carries a note. "Inspects identity" means: session, cookies, warden or the Authorization
+header; a `current_*` / user / signed-in test or an authenticator call; dynamic dispatch or an unresolved call with no
+receiver or on `self`; or a header, env or cookie read through any receiver (`[]`, `fetch`, `dig`, `get_header`,
+`fetch_header`, `has_header?`, `key?`, `has_key?`, `values_at`, `fetch_values`) whose key is not a literal, checked two
+calls deep. When `.new` has arguments (positional, keyword or block), a `matches?` that reads an instance, class or
+global variable is not understood either, because the argument may be the check itself. Such a constraint, a class not
+in the project, a partial or dynamic class, or one with no matching `matches?` leaves the route `unknown`.
 
 Authorization evidence is recorded separately in `meta["auth"]["authorization"]`:
 Pundit `authorize` / `policy_scope` / `after_action :verify_authorized`,
@@ -416,9 +420,12 @@ the first Ruby result. The engine records gaps for, among others:
   "needs review" costs less than a false "protected". The engine reports `unprotected` for an
   unresolved callback only under the callback rule above. The console prints a per-state route count (`auth states: ...`); the
   JSON, HTML and SARIF reports carry every analysis gap.
-- A Grape API class that is mounted only from outside any Grape class body (for example inside an engine initializer block)
-  is treated as a root: its routes get no mount path and none of the filters of the API it is really mounted into, and are
-  reported `unprotected`. Treat `unprotected` on such routes as unverified.
+- A Grape API mounted outside a Grape class body (an engine initializer, `class_eval`, `to_prepare`, a method or any
+  other block; a Rails `mount` in a routes file is followed and is not one) has filters and a mount path the engine
+  cannot see. Its routes, and those of every API mounted inside it, are never `unprotected`: without a trusted
+  authenticator of their own they are `unknown` with the reason `API <X> is also mounted outside a Grape class
+  (<file>:<line>)` and a gap. Their paths are still reported without the hidden mount path. A `mount` whose target is
+  not a constant naming the class (a variable, a loop element, a constant alias) is not traced.
 - Authentication enforced inside a delegate object (for example a Sinatra route that hands the request to an object taken
   from the Rack env) is not followed: the route is reported `unprotected` (RB-AUTHN-001) even if the delegate checks credentials.
 - A bare `redirect_to` / `raise` that does not depend on the caller (or a project method that only does that) is not an

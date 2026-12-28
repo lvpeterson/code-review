@@ -240,7 +240,7 @@ def test_grape_oauth2_needs_wine_bouncer_and_attaches_to_next_route(tmp_path):
     reset_cache()
     files = {"app/api.rb": "class API < Grape::API\n  use ::WineBouncer::OAuth2\n" + body,
              "Gemfile": "gem 'wine_bouncer'\n"}
-    _, r = grp(tmp_path, files)
+    _, r = grp(tmp_path, {"Gemfile": "gem 'grape'\ngem 'devise'\n", **files})
     assert r["/a"].state == UNKNOWN and r["/b"].state == UNPROTECTED
 
 
@@ -337,3 +337,54 @@ def test_conditional_middleware_forms_all_unknown(tmp_path):
     sub.mkdir()
     _, r = sin(sub, {"app.rb": BASE + APP_GET, "config.ru": "configure do\n  " + use_b + "end\nrun App\n"})
     assert r["/a"].state == PROTECTED
+
+
+# -- Grape APIs mounted outside a Grape class body -----------------------------------------------------------------
+def _api(name, body=""):
+    return (f"module API\n  class {name} < Grape::API\n{body}"
+            f"    get '/{name.lower()}' do\n      'x'\n    end\n  end\nend\n")
+
+
+EXT = {"app/api/root.rb": _api("Root"), "app/api/things.rb": _api("Things", "    mount API::Nested\n"),
+       "app/api/nested.rb": _api("Nested")}
+OUTSIDE = "is also mounted outside a Grape class"
+
+
+@pytest.mark.parametrize("wrap", [
+    "initializer 'x' do\n  add_api_endpoint 'API::Root' do\n    mount ::API::Things\n  end\nend\n",
+    "API::Root.class_eval do\n  mount API::Things\nend\n",
+    "Rails.application.config.to_prepare { API::Root.mount API::Things }\n",
+    "API::Root.mount(API::Things => '/t')\n",
+    "API::Root.send(:mount, API::Things)\n",
+    "module API\n  class Root\n    def self.wire!\n      mount Things\n    end\n  end\nend\n",
+    "module API\n  Root.class_eval do\n    mount Things\n  end\nend\n",
+])
+def test_grape_api_mounted_outside_a_class_body_is_unknown(tmp_path, wrap):
+    p, r = grp(tmp_path, {**EXT, "config/initializers/api.rb": wrap})
+    for path in ("/things", "/nested"):
+        hit = [v for k, v in r.items() if k.endswith(path)]
+        assert hit and all(v.state == UNKNOWN for v in hit), (path, r)
+        assert all(any("API API::Things " + OUTSIDE + " (config/initializers/api.rb:" in x for x in v.reasons)
+                   for v in hit), hit[0].reasons
+    assert [v.state for k, v in r.items() if k.endswith("/root")] == [UNPROTECTED]
+    assert any(OUTSIDE in g.reason and g.file == "config/initializers/api.rb" for g in p.gaps)
+
+
+def test_grape_api_mounted_only_in_classes_or_rails_routes_is_unchanged(tmp_path):
+    files = {**EXT, "app/api/root.rb": _api("Root", "    mount API::Things\n    mount API::Concerned\n"),
+             "app/api/concerned.rb": _api("Concerned"),
+             "app/api/mounts.rb": ("module API\n  module Mounts\n    extend ActiveSupport::Concern\n"
+                                   "    included do\n      mount API::Other\n    end\n  end\nend\n"),
+             "app/api/other.rb": _api("Other"),
+             "app/api/shell.rb": _api("Shell", "    include API::Mounts\n"),
+             "config/routes.rb": "Rails.application.routes.draw do\n  mount API::Root => '/api'\nend\n"}
+    p, r = grp(tmp_path, files, mounts={"API::Root": "/api"})
+    assert len(r) >= 6 and all(v.state == UNPROTECTED for v in r.values()), r
+    assert not any(OUTSIDE in g.reason for g in p.gaps)
+
+
+def test_own_authenticator_still_protects_an_externally_mounted_api(tmp_path):
+    files = {"app/api/things.rb": _api("Things", "    before { warden.authenticate! }\n"),
+             "config/initializers/api.rb": "API::Root.class_eval do\n  mount API::Things\nend\n"}
+    _, r = grp(tmp_path, {"Gemfile": "gem 'grape'\ngem 'devise'\n", **files})
+    assert [v.state for v in r.values()] == [PROTECTED]

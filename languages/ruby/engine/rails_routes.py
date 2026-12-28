@@ -199,6 +199,7 @@ class _Walker:
         elif (e.kind == "call" and e.name == "new" and e.receiver is not None and e.receiver.kind == "const"
               and isinstance(e.receiver.value, str) and e.block is None):
             entry["const"], entry["instance"] = e.receiver.value, True
+            entry["has_args"] = bool(e.args or e.kwargs or e.block_pass is not None)
         return [entry]
 
     def cvalue(self, e: Expr, env: dict):
