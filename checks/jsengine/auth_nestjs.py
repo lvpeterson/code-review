@@ -120,6 +120,10 @@ class _Facts:
                 key = names[held + 1] if len(names) > held + 1 else None
                 if names[held] != "headers" or key is None or _CREDENTIAL.search(str(key)):
                     self.filled = _FILLS
+            elif any(p in ("query", "body") and i + 1 < len(names) and _CREDENTIAL.search(str(names[i + 1]))
+                     for i, p in enumerate(names)) and not (is_name(base) and base.get("id") in ("res", "response",
+                                                                                                "reply")):
+                self.filled = _FILLS
             if prop_of(target) in _PROVIDER_KEYS:
                 self.rewritten_providers = True
             obj = target.get("obj") or {}

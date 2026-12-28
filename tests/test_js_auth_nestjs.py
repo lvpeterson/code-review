@@ -880,6 +880,8 @@ BAD = {
     "jwt method written": _guard(OK, module_more="const f = (j) => { j.verify = () => ({}); };"),
     "skip same line": _skip("v", "", body="const v = this.reflector.get('isPublic', context.getHandler()); "
                                           "if (x) { const v = t; if (!v) { return true; } } " + OK),
+    "query written": _guard(OK.replace("request.headers.authorization", "request.query.token"),
+                            module_more="const f = (req, res, next) => { req.query.token = v; next(); };"),
 }
 
 
