@@ -261,3 +261,21 @@ def test_suffix_and_trailing_slash_patterns_may_open_a_controller_route(tmp_path
 
 def test_an_exact_servlet_mapping_is_not_opened_by_an_extension(tmp_path):
     assert verdicts(tmp_path, SERVLET_GET % "", con("/") + con("*.json", ""))["GET"]["state"] == "protected"
+
+
+# -- minors -----------------------------------------------------------------------
+
+def test_a_default_http_constraint_creates_no_constraint(tmp_path):
+    ann = ('@ServletSecurity(value = @HttpConstraint(), httpMethodConstraints = '
+           '@HttpMethodConstraint(value = "POST", rolesAllowed = "r")) ' + ADMIN)
+    assert run(tmp_path / "a", "<deny-uncovered-http-methods/>", src=ann)[0]["GET"]["state"] == "protected"
+    assert run(tmp_path / "b", None, src=ann)[0]["GET"]["state"] == "unprotected"
+
+
+def test_two_constraints_on_one_line_both_report(tmp_path):
+    web = con("/admin/*", methods=GET_ONLY) + con("/admin/*", methods="<http-method>PUT</http-method>")
+    assert len(run(tmp_path, web)[1]) == 2
+
+
+def test_a_constraint_that_is_not_read_gives_no_007(tmp_path):
+    assert run(tmp_path, con("/admin/*", methods="<http-method>get</http-method>"))[1] == []

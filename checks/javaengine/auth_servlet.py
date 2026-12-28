@@ -29,7 +29,7 @@ _DISPATCHER = "org.springframework.web.servlet.DispatcherServlet"
 _HARMLESS = frozenset((
     "org.springframework.web.filter.CharacterEncodingFilter", "org.springframework.web.filter.CorsFilter",
     _HIDDEN_METHOD, "org.apache.catalina.filters.CorsFilter",
-    "org.apache.catalina.filters.SetCharacterEncodingFilter", "org.eclipse.jetty.servlets.CrossOriginFilter",
+    "org.apache.catalina.filters.SetCharacterEncodingFilter",
     "org.eclipse.jetty.servlets.GzipFilter", "org.eclipse.jetty.servlets.CrossOriginFilter",
     "net.sf.ehcache.constructs.web.filter.GzipFilter"))
 _INITIALIZERS = ("WebApplicationInitializer", "AbstractDispatcherServletInitializer",
@@ -249,7 +249,7 @@ def _parse_annotation(model, a, f, t) -> _Annotation | None:
     """The `@ServletSecurity` written on `t`, or None when any part cannot be read."""
     if set(a.args) - {"value", "httpMethodConstraints"}:
         return None
-    default = False
+    default = explicit = False
     if "value" in a.args:
         args = _nested(a.args["value"], "HttpConstraint")
         if args is None or set(args) - {"value", "rolesAllowed", "transportGuarantee"}:
@@ -257,6 +257,9 @@ def _parse_annotation(model, a, f, t) -> _Annotation | None:
         default = _restricts(model, args, "value", f, t)
         if default is None:
             return None
+        # the container makes no constraint of a class-level one that says nothing but the defaults
+        transport = args.get("transportGuarantee") or {}
+        explicit = default or bool(transport) and (transport.get("name") or transport.get("id")) != "NONE"
     methods: dict = {}
     given = a.args.get("httpMethodConstraints")
     if given is not None:
@@ -271,7 +274,7 @@ def _parse_annotation(model, a, f, t) -> _Annotation | None:
                     or names[0] in methods:
                 return None
             methods[names[0]] = got
-    return _Annotation(default, "value" in a.args, methods, f"@ServletSecurity on {t.name}", f.path, a.line)
+    return _Annotation(default, explicit, methods, f"@ServletSecurity on {t.name}", f.path, a.line)
 
 
 def _security_annotation(model, t):
@@ -635,13 +638,13 @@ def verb_findings(model) -> list[tuple]:
         for w, why in xmls:
             # a descriptor that may not be deployed does not cover what another one leaves out
             everything = [c for o, doubt in xmls if o is w or not doubt for c in o.constraints]
-            for c in w.constraints:
-                if c.roles is None or not (c.methods or c.omissions):
+            for i, c in enumerate(w.constraints):
+                if c.roles is None or not (c.methods or c.omissions) or not _plain(c):
                     continue
                 uncovered = [v for v in _CHECKED_VERBS if any(
                     not any(_applies(o, v) for o in everything if p in o.patterns) for p in c.patterns)]
                 if uncovered:
-                    out.setdefault((w.path, c.line, tuple(c.patterns)), _finding(
+                    out.setdefault((w.path, c.line, tuple(c.patterns), i), _finding(
                         uncovered, f"The security constraint on {', '.join(c.patterns)}", w.path, c.line,
                         not (why or unclear)))
     for t in _disc(model).types:
