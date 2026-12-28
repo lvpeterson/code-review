@@ -1402,20 +1402,25 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
         for u in events.get(router, []):
             if u.kind != "use":
                 continue
+            covering = _mw_exprs(u.args)
+            # an inventory route made from a `use` call: what stands before the mount there is the
+            # route's own, and what follows it does not run
+            if ev.stands_for and u.site is ev.site and any(a is ev.args[-1] for a in covering):
+                continue
             if framework == "koa":
                 m = _match_koa(model, u, remaining, dynamic, chain, ev, level)
             else:
                 m = _match(framework, u, remaining, dynamic, casing.case_sensitive(model))
             where = f"use({u.path!r}) at {u.file}:{u.line}" if u.path is not None else f"use at {u.file}:{u.line}"
             if m == "no":
-                for e in _mw_exprs(u.args):
+                for e in covering:
                     w.reasons.append(f"{where}: {_text(e)} does not cover {remaining}")
                 continue
             order = _order(model, u, anchor)
             for copy in copies:
                 order = _copy_order(model, u, copy, order)
             w.files.append(u.file)
-            for e in _mw_exprs(u.args):
+            for e in covering:
                 c = _classify(model, u.file, e, u.fn, full)
                 text = _text(e)
                 w.files += c.files

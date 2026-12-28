@@ -23,6 +23,7 @@ import posixpath
 import re
 from dataclasses import dataclass, field, replace
 
+from checks.jsengine import inventory
 from checks.jsengine import auth, classes, objuse, once
 from checks.jsengine.auth_tables import (FASTIFY_AUTH_PLUGINS, FASTIFY_PLAIN_PLUGINS, FASTIFY_SEND_CHANGERS)
 from checks.jsengine.bindings import export_names, export_origins, origins, resolve_function, resolve_objects, \
@@ -1402,6 +1403,8 @@ class _Walker:
             return
         if spec in FASTIFY_SEND_CHANGERS:
             self.out.changes_send = True
+        if spec in inventory.FASTIFY:
+            self.inventory_route(fr, e, cid, spec, opts, provable, order, line)
         if spec == "@fastify/static":
             self._note(f"static files served by @fastify/static are not listed (for example {fr.rel}:{line})")
         if spec in FASTIFY_AUTH_PLUGINS:
@@ -1417,6 +1420,47 @@ class _Walker:
             why = f"{fr.rel}:{line}: {spec} is registered; it may add hooks or routes"
             self._unresolved(cid, why)
             self._note(f"{why} that are not listed")
+
+    # -- documentation and GraphQL plugins --------------------------------------------------
+
+    def inventory_route(self, fr: _Frame, e, cid: str, spec: str, opts, provable, order, line) -> None:
+        """The route a documentation or GraphQL plugin adds in a context of its own."""
+        kind, key, default = inventory.FASTIFY[spec]
+        if opts is not None and all("routes" in s and literal_bool(s["routes"]) is False for s in opts) \
+                and spec == "mercurius":
+            return
+        if (id(e), cid, spec) in self.seen_routes:
+            return
+        self.seen_routes.add((id(e), cid, spec))
+        flags: dict = {}
+        texts = {self.text_value(fr.rel, fr.fn, s[key]) if key in s else default for s in opts or []}
+        text = texts.pop() if len(texts) == 1 else None
+        if text is None:
+            text, flags = _DYNAMIC, {"path_dynamic": True}
+        # options that cannot be read are one unknown path, not an unknown prefix in front of it
+        parent, prefix = self.out.contexts[cid], None if opts is None else self._prefix(fr, opts)
+        self.tick += 1
+        target = f"{cid}>{fr.rel}:{line}:{self.tick}"
+        ctx = self.out.contexts[target] = Context(
+            target, cid, parent.prefix + ([prefix] if prefix else []), order, provable and parent.provable,
+            orphan=parent.orphan)
+        self.used.add(cid)
+        meta = {"framework": "fastify", "inventory": kind, "api_surface": True, "handler_fid": None,
+                "handler_unresolved": True, "router": target, **flags}
+        for _, pf in ctx.prefix:
+            meta.update(pf)
+        if not ctx.provable:
+            meta["prefix_unverified"] = True
+        if ctx.orphan:
+            meta["router_unresolved"] = True
+        route = Route(
+            path=join_path_segments(*[p for p, _ in ctx.prefix], text), methods=list(inventory.METHODS[kind]),
+            handler_name=text_of((e.get("args") or [{}])[0]), file=fr.rel, line=line,
+            raw_snippet=f"register({spec!r}, ...)", meta=meta)
+        self.routes.append(route)
+        # hooks given in the options are not read: they never protect
+        unread = opts is None or any(k in s for s in opts for k in ("uiHooks", "additionalRouteOptions"))
+        self.out.routes[id(route)] = FastifyRoute(target, [], unread, False, fr.clock.branch)
 
     # -- autoload ---------------------------------------------------------------------------
 

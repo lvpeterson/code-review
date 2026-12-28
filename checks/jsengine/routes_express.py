@@ -15,10 +15,10 @@ agent named `app`, say) are never routes.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
-from checks.jsengine import objuse, once
+from checks.jsengine import inventory, objuse, once
 from checks.jsengine.bindings import CREATIONS, Origin, object_identity, origins
 from checks.jsengine.common import call_sites, is_test_file, request_fields, text_of, unrun
 from checks.jsengine.exprs import is_name, nodes
@@ -59,6 +59,8 @@ class RouterEvent:
     site: dict | None = field(default=None, compare=False, repr=False)  # the registering call expr
     koa: bool = False  # the event belongs to a framework whose middleware takes a context and `next`
     own: str = ""  # the prefix the router gives its own routes and what is mounted on it
+    inventory: str = ""  # route events: it serves documentation or GraphQL (see `inventory`)
+    stands_for: bool = False  # ... and was made from the `use` call that mounts that
 
 
 @dataclass(frozen=True)
@@ -276,7 +278,8 @@ def _collect_events(model, spec):
                 if prop not in spec.event_props:
                     continue
                 order = (rel, c.get("line", 0), base + pos.get(id(c), 0))
-                for ev, is_app in _events_for_call(ctx, rel, fn, c, prop, order):
+                made = _events_for_call(ctx, rel, fn, c, prop, order)
+                for ev, is_app in made + _inventory_events(ctx, rel, fn, c, prop, order, made):
                     if unloaded:
                         if ev.kind == "route":
                             skipped.add((rel, order))
@@ -707,6 +710,76 @@ def _route_events(ctx, rel, fn, c, prop, make):
     return out
 
 
+# -- documentation and GraphQL mounts -------------------------------------------
+
+def _flat(args):
+    for a in args:
+        yield from a.get("items") or [] if a.get("k") == "arr" else [a]
+
+
+def _inventory_in(ctx, rel, fn, args):
+    """(the arguments up to the first that serves documentation or GraphQL, that one, its kind)."""
+    before = []
+    for a in _flat(args):
+        kind = inventory.of(ctx.model, rel, a, fn)
+        if kind:
+            return before, a, kind
+        before.append(a)
+    return None
+
+
+def _own_middleware(ctx, rel, fn, before):
+    """What stands before the mount and before its files are served: a check behind them does not
+    keep the files, which hold the document, from anyone."""
+    out = []
+    for a in before:
+        if inventory.serves(ctx.model, rel, a, fn):
+            break
+        out.append(a)
+    return out
+
+
+def _inventory_events(ctx, rel, fn, c, prop, order, made):
+    """A route event for each `use` that mounts documentation or GraphQL, beside the `use` itself:
+    its own middleware is what stands before it in the call. A verb route that does so is only
+    marked."""
+    out = []
+    for ev, is_app in made:
+        found = _inventory_in(ctx, rel, fn, ev.args)
+        if found is None:
+            continue
+        before, served, kind = found
+        if ev.kind == "route":
+            ev.inventory = kind
+        elif prop == "use":
+            mw = _own_middleware(ctx, rel, fn, before)
+            out.append((replace(ev, kind="route", args=[*mw, served], verb="use", children=[], meta=dict(ev.meta),
+                                methods=inventory.METHODS[kind], inventory=kind, stands_for=True), is_app))
+    if made or prop != "use":
+        return out
+    # a function that is given an app nothing is seen to call: no `use` is recorded there
+    args = c.get("args") or []
+    found = _inventory_in(ctx, rel, fn, args)
+    if found is None:
+        return out
+    routers, mixed, unres = _router_origins(ctx, rel, c["callee"]["obj"], fn)
+    if routers or not unres:
+        return out
+    before, served, kind = found
+    paths = [(None, {})]
+    if before and _is_path_like(args[0]):
+        paths, before = _paths(args[0]), before[1:]
+    make = _maker(ctx, rel, fn, c.get("line", 0), order, c)
+    mw = _own_middleware(ctx, rel, fn, before)
+    for origin in unres:
+        for path, flags in paths:
+            ev, is_app = make(origin, mixed, "route", path, flags, [*mw, served], verb="use", unresolved=True,
+                              methods=inventory.METHODS[kind])
+            ev.inventory, ev.stands_for = kind, True
+            out.append((ev, is_app))
+    return out
+
+
 # -- composition ----------------------------------------------------------------
 
 def _chains(router, parents, shared, own, seen=()):
@@ -787,6 +860,10 @@ def _build_route(model, spec, ev: RouterEvent, sub_path, prefixes, flags, unmoun
         extra = request_fields(model, source_file, f)
     else:
         meta["handler_unresolved"] = True
+    if ev.inventory:
+        meta["inventory"] = ev.inventory
+        if ev.stands_for:
+            meta["api_surface"] = True
     mw = []
     for a in ev.args[:-1]:
         mw += [text_of(i) for i in a["items"]] if a.get("k") == "arr" else [text_of(a)]

@@ -416,6 +416,7 @@ _grp(["PHP-012"], _INTEGRITY, "API10", "always")
 # JavaScript / TypeScript engine (checks/jsengine, languages/javascript).
 _add(["JS-AUTHZ-001", "JS-AUTHZ-002"], "A01", "A01", "API5")
 _add(["JS-CFG-001"], "A02", "A05", "API8")
+_add(["JS-NODE-001"], "A01", "A01", "API9", "always")
 
 _PREFIX: list[tuple[str, tuple[str, str, Optional[str], str]]] = []
 
