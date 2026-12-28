@@ -272,3 +272,87 @@ def test_every_function_handed_back_has_to_run_the_check(tmp_path, framework, ca
 @pytest.mark.parametrize("case", sorted(_PAIR))
 def test_wrappers_that_all_run_the_check_stay_protected(tmp_path, framework, case):
     _protected(tmp_path, framework, _wrappers(framework, *_PAIR[case]))
+
+
+# -- A-4: a denial that a handler, a context manager or a loop may end --------------------------
+
+_PRE = ("import os\nfrom contextlib import contextmanager\nCFG = os.environ.get('C')\nclass Off(Exception):\n    pass\n"
+        "@contextmanager\ndef quiet():\n    try:\n        yield\n    except Off:\n        pass\n"
+        "class Hush:\n    def __enter__(self): return self\n    def __exit__(self, *a): return True\n"
+        "@contextmanager\ndef session_scope():\n    s = object()\n    try:\n        yield s\n    except Exception:\n"
+        "        raise\n    finally:\n        str(s)\n"
+        "class Timer:\n    def __enter__(self): return self\n    def __exit__(self, *a): return False\n")
+
+
+def _guarded(framework, body, given="enabled=True"):
+    """A check whose body is `body`; {U} is the user and {D} the denial."""
+    head = "enabled=True, strict=True"
+    if framework == "fastapi":
+        text = body.replace("{U}", "request.session.get('user')").replace("{D}", "raise HTTPException(401)")
+        checks = (_PRE + f"def require_login({head}):\n    def dep(request: Request):\n"
+                  + "".join(f"        {line}\n" for line in text.splitlines()) + "    return dep\n")
+        return _files(framework, checks, f"u=Depends(require_login({given}))")
+    arg, user, deny = ("", "session.get('user_id')", "abort(401)") if framework == "flask" \
+        else ("request, ", "request.user.is_authenticated", "raise PermissionDenied")
+    text = body.replace("{U}", user).replace("{D}", deny).replace("request.headers", "session" if not arg else "request.headers")
+    checks = ((_F if framework == "flask" else _DJ) + _PRE + f"def require_login({head}):\n    def d(f):\n"
+              f"        def w({arg}*a, **k):\n" + "".join(f"            {line}\n" for line in text.splitlines())
+              + f"            return f({arg}*a, **k)\n        return w\n    return d\n")
+    return _files(framework, checks, f"@require_login({given})\n")
+
+
+_X = "    if not enabled: raise Off()\n    if not {U}: {D}\n"
+_ENDED = {
+    "raise-under-a-condition": "try:\n" + _X + "except Off:\n    if CFG: raise",
+    "raise-under-a-test-of-the-error": "try:\n" + _X + "except Off as e:\n    if e.args: raise",
+    "raise-in-a-loop": "try:\n" + _X + "except Off:\n    for x in request.headers: raise",
+    "one-handler-of-two": "try:\n" + _X + "except KeyError:\n    {D}\nexcept Off:\n    if CFG: {D}",
+    "own-context-manager": "with quiet():\n" + _X,
+    "own-context-class": "with Hush():\n" + _X,
+    "finally-returns": "try:\n" + _X + "finally:\n    return 'x'",
+    "value-error": "try:\n    if not {U}: raise ValueError\nexcept ValueError:\n    pass",
+    "loop-that-may-not-run": "for h in request.headers:\n    if not {U}: {D}",
+    "while": "while CFG:\n    if not {U}: {D}\n    break",
+    "loop-else": "for h in ('a',):\n    if request.headers.get(h): break\nelse:\n    if not {U}: {D}",
+    "loop-left-early": "for h in ('a',):\n    if CFG: break\n    if not {U}: {D}",
+    "loop-continued": "for h in ('a',):\n    if CFG: continue\n    if not {U}: {D}",
+}
+_STILL = {
+    "plain": "",
+    "reraise": "try:\n    if CFG and not {U}: {D}\nexcept KeyError:\n    raise",
+    "handler-denies": "try:\n    if CFG and not {U}: raise Off()\nexcept Off:\n    {D}",
+    "handler-denies-both-ways": "try:\n    if CFG and not {U}: raise Off()\nexcept Off:\n    if CFG:\n        {D}\n    else:\n        {D}",
+    "handler-returns-an-error": "try:\n    if CFG and not {U}: raise Off()\nexcept Off:\n    return 'no', 403",
+    "unrelated-try": "try:\n    n = int('1')\nexcept ValueError:\n    n = 0",
+    "own-context-manager-that-reraises": "with session_scope() as s:\n    if CFG and not {U}: {D}",
+    "own-context-class-that-reraises": "with Timer():\n    if CFG and not {U}: {D}",
+    "library-lock": "import threading\nwith threading.Lock():\n    if CFG and not {U}: {D}",
+    "loop-over-written-values": "for h in ('a', 'b'):\n    if CFG and not {U}: {D}",
+    "loop-that-may-not-run-after-the-check": "for h in request.headers:\n    if h == 'x': {D}",
+}
+_FIRST = "if not {U}: {D}\n"
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("case", sorted(_ENDED))
+def test_a_denial_that_may_be_ended_is_not_proof(tmp_path, framework, case):
+    _not_protected(tmp_path, framework, _guarded(framework, _ENDED[case], "enabled=False"))
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("case", sorted(_STILL))
+def test_a_denial_that_nothing_ends_stays_protected(tmp_path, framework, case):
+    _protected(tmp_path, framework, _guarded(framework, _FIRST + _STILL[case]))
+
+
+@pytest.mark.parametrize("handler", ["except ValueError:\n    pass", "except Exception:\n    pass"])
+def test_a_route_for_review_keeps_its_admin_finding(tmp_path, handler):
+    app = ("from fastapi import FastAPI, Depends, HTTPException, Request\napp = FastAPI()\n"
+           "def require_login(request: Request):\n    try:\n        check(request)\n"
+           "        if not request.session.get('user_id'):\n            raise HTTPException(status_code=401)\n"
+           + "".join(f"    {line}\n" for line in handler.split("\n"))
+           + "def check(request):\n    pass\n"
+           "@app.post('/admin/purge', dependencies=[Depends(require_login)])\ndef purge():\n    return 'ok'\n")
+    res = run_results(tmp_path, {"app.py": app, "requirements.txt": "fastapi\n"}, ["fastapi"])
+    assert [r.meta["auth_state"] for x in res for r in x.routes] == ["unknown"]
+    assert {"AUTH-001", "PY-AUTHZ-003"} <= {f.check_id for x in res for f in x.findings}
