@@ -30,6 +30,8 @@ _RANK = {"unprotected": 0, "unknown": 1, "public": 2, "protected": 3}
 TRUST_AUTHZ_MAY_DENY = False
 NOT_TRUSTED = "custom authorization check not trusted yet (see README)"
 _NEVER_DENIES = " (its check never denies)"
+POST_REASON = "@PostAuthorize runs after the action"
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
 @dataclass
@@ -426,6 +428,10 @@ def _method_verdict(model, sec, route) -> tuple[str, str, str]:
     method-over-class lookup. @EnableMethodSecurity applies all of them; legacy global method
     security applies only the first kind that has an annotation."""
     got = {s: _nearest_verdict(model, sec, route, s) for kind in _KINDS for s in kind}
+    safe = bool(route.methods) and not route.meta.get("methods_unresolved") \
+        and all(m.upper() in _SAFE_METHODS for m in route.methods)
+    if not safe and got["post"][0] == "protected":  # it cannot stop what the handler has done
+        got["post"] = ("unknown", "", POST_REASON)
 
     def under(mode: str) -> tuple[str, str, str]:
         if mode == "legacy":
