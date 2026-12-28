@@ -1126,3 +1126,24 @@ def test_instance_in_a_field_that_is_handed_on(tmp_path, js_mode):
                      "module.exports = { U };\n"}
     got = _states(tmp_path, "", files)
     assert got.get("/z") in (U, K), (got, project.get_model(tmp_path).notes)
+
+
+# -- a filled-in header in another file than the check -----------------------------------------------
+@pytest.mark.parametrize("fill,more", [
+    ("request.headers.authorization = request.headers.authorization || `Bearer ${process.env.DEV_TOKEN}`", {}),
+    ("request.raw.headers.authorization = 'Bearer abc'", {}),
+    ("require('./fill')(request)",
+     {"plugins/fill.js": "module.exports = (r) => { r.raw.headers.authorization = 'Bearer abc' };\n"}),
+    ("request.log.info(1)", None),
+])
+def test_filled_header_in_another_file(tmp_path, js_mode, fill, more):
+    plugin = "const fp = require('fastify-plugin');\nmodule.exports = fp(async (f) => {{ {} }});\n"
+    files = {
+        "app.js": "const app = require('fastify')();\napp.register(require('./plugins/dev'));\n"
+                  "app.register(require('./plugins/auth'));\napp.register(require('./routes/a'));\n",
+        "plugins/dev.js": plugin.format("f.addHook('onRequest', async (request) => { %s })" % fill),
+        "plugins/auth.js": plugin.format("f.register(require('@fastify/jwt'), { secret: 'k3y' }); "
+                                         "f.decorate('authenticate', async (request) => { await request.jwtVerify() })"),
+        "routes/a.js": "module.exports = async (f) => { f.get('/a', { onRequest: [f.authenticate] }, async () => 1) };\n",
+        **(more or {})}
+    assert _states(tmp_path, "", files) == {"/a": P if more is None else K}

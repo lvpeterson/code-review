@@ -600,6 +600,8 @@ class _File:
                     continue
                 for a in args:
                     for rel, g in self._functions(a, fn):
+                        if not server and name != "use" and len(g.params) < 2:
+                            continue  # `https.get(url, (answer) => ..)`
                         # of four parameters given to `use` the first is the error
                         at = 1 if name == "use" and len(g.params) == 4 else 0
                         self._bind_param(rel, g, at, {_REQUEST})

@@ -310,6 +310,7 @@ class _Guard:
             proof = got.desc if got else self._verifies(f, call) if call.get("k") == "call" else None
         if proof:
             self.passes += 1
+            f.res.proofs.append(proof)
         else:
             line = (e or {}).get("line", self.hook.line)
             self.unproven.append((line, f"the request goes on without proof of authentication (line {line})"))

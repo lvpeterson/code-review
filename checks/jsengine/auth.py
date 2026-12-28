@@ -483,6 +483,7 @@ def _fastify_requests(model) -> dict:
                 reached.add(i.resolved)
                 todo.append(i.resolved)
     for rel in reached:
+        out.setdefault(rel, set())  # a request handed to a helper there still has its `raw`
         for fn in model.ir[rel].functions:
             if len(fn.params) > 1 and fn.params[1].name == "reply" and fn.params[0].name:
                 out.setdefault(rel, set()).add(fn.params[0].name)

@@ -566,3 +566,17 @@ def test_an_unread_setter_that_is_told_about_the_headers_may_write_them(tmp_path
         "other_key": case("u.set(req, 'user', { id: 1 })", "protected"),
         "service": case("u.update(req, req.params.id, req.body)", "protected"),
     }, routes_express)
+
+
+def test_the_callback_of_a_client_is_no_handler(tmp_path, js_mode):
+    def case(call, want):
+        return ({"app.js": _EXP + "const https = require('https');\nconst store = make();\n"
+                 f"app.use((req, res, next) => {{ {call} }});\n" + _EUSE}, want)
+    _check(tmp_path, {
+        "from_the_answer": case("https.get(T, (r) => { req.headers.authorization = 'Bearer ' + r.headers['x-token']; "
+                                "next() })", "unknown"),
+        "from_a_store": case("store.get('k', (r) => { req.headers.authorization = 'Bearer ' + r.headers.token; next() })",
+                             "unknown"),
+        "own_headers": case("https.get(T, (r) => { r.headers.authorization = 'x'; next() })", "protected"),
+        "handler": case("next() }); app.use((q, s) => { q.headers.authorization = 'Bearer abc'", "unknown"),
+    }, routes_express)
