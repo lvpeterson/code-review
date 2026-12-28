@@ -158,7 +158,9 @@ def stack_of(model, reached, unit: str) -> tuple[str, bool]:
         values = config_of(model, mod).all_values(_WEB_TYPE_KEY)
         if any(unresolved(v.value) or v.value.strip().lower() != stack for v in values):
             return "", False
-        if any(_WEB_TYPE_MENTION.search(text) for _, text in unread_configs(model, mod)):
+        texts = [text for _, text in unread_configs(model, mod)]
+        texts += [read_text_safe(model.root / r) for r in (*imported_configs(model, mod), *root_configs(model, mod))]
+        if any(_WEB_TYPE_MENTION.search(text) for text in texts):
             return "", False
     return stack, False
 

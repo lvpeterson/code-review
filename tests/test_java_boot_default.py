@@ -474,3 +474,19 @@ def test_an_imported_file_that_may_exclude_is_unknown(tmp_path, setting, path):
 def test_an_import_that_excludes_nothing_changes_nothing(tmp_path, setting):
     got = auth(tmp_path, [BOOT, WEB], {PLAIN: setting + "\n", "etc/sec.properties": "server.port=1\n"})
     assert got["state"] == "protected"
+
+
+@pytest.mark.parametrize("setting,path,key", [
+    ("spring.config.import=file:./etc/sec.properties", "etc/sec.properties", "spring.main.web-application-type"),
+    ("spring.config.import=classpath:sec.properties", "src/main/resources/sec.properties",
+     "spring.main.webApplicationType"),
+])
+def test_a_web_type_in_an_imported_file_leaves_the_stack_untold(tmp_path, setting, path, key):
+    got = auth(tmp_path, [BOOT, FLUX], {**SERVLET_OFF, PLAIN: setting + "\n", path: f"{key}=servlet\n"})
+    assert got["state"] == "unknown" and "stack" in got["reason"]
+
+
+def test_a_web_type_at_the_repository_root_leaves_the_stack_untold(tmp_path):
+    got = submodule(tmp_path, {"config/application.properties": "spring.main.web-application-type=reactive\n",
+                               "app/src/main/java/x/App.java": SERVLET_OFF[APP]})
+    assert got["state"] == "unknown" and "stack" in got["reason"]
