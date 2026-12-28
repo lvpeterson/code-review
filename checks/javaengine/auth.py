@@ -273,13 +273,27 @@ def _ambiguity_reason(sec, owner, reactive: bool) -> str:
         "more than one SecurityFilterChain could own this path and Spring's pick is not decidable")
 
 
-def _stacks(sec, reactive: bool) -> tuple[str, ...]:
-    """The stacks a route may run on: the servlet one wins when the unit has Spring MVC."""
-    if sec.mvc:
-        return ("servlet",)
-    if reactive or sec.flux:
-        return ("reactive",)
-    return ("servlet", "reactive")  # cannot be told
+def _boot_off(sec) -> AuthVerdict | None:
+    """The verdict when an exclusion turns the default chain off, or may."""
+    stacks = (sec.stack,) if sec.stack else security_spring.STACKS
+    off = [sec.default_off[s] for s in stacks if s in sec.default_off]
+    if not off:
+        return None
+    why = "; ".join(dict.fromkeys(off))
+    if sec.enabled.intersection(stacks):
+        return AuthVerdict("unknown", "", f"{why}; a security annotation may still create a default chain")
+    if len(off) < len(stacks):
+        return AuthVerdict("unknown", "", f"{why}; the stack of the application could not be told")
+    return AuthVerdict("unprotected", "", why)
+
+
+def _annotated_stacks(sec, reactive: bool) -> tuple[str, ...]:
+    """The stacks `@Enable*Security` must cover when the default chain rests on it."""
+    if sec.stack:
+        return (sec.stack,)
+    if sec.no_web:
+        return ("reactive",) if reactive else ("servlet",)
+    return security_spring.STACKS
 
 
 def _url_one(model, sec, path: str, method: str, reactive: bool) -> AuthVerdict:
@@ -313,14 +327,11 @@ def _url_one(model, sec, path: str, method: str, reactive: bool) -> AuthVerdict:
         return AuthVerdict("unknown", "", f"access rule in chain {owner.name} could not be evaluated")
     if sec.external_config:
         return AuthVerdict("unknown", "", sec.external_config)
-    stacks = _stacks(sec, reactive)
-    off = next((sec.default_off[s] for s in stacks if s in sec.default_off), "")
-    if off:
-        if sec.enabled.intersection(stacks):
-            return AuthVerdict("unknown", "", f"{off}; a security annotation may still create a default chain")
-        return AuthVerdict("unprotected", "", off)
+    off = _boot_off(sec)
+    if off is not None:
+        return off
     if sec.starter:
-        if sec.config_only is not None and stacks[0] not in sec.config_only:
+        if sec.config_only is not None and not sec.config_only.issuperset(_annotated_stacks(sec, reactive)):
             return AuthVerdict("unknown", "", security_spring.NO_CONFIGURATION)
         return AuthVerdict("protected", "Spring Boot default security")
     fl = _filters(model)

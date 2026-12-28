@@ -49,7 +49,7 @@ _SECURITY_TOKENS = re.compile(
     r"EnableAutoConfiguration)\b")
 
 # -- when the Spring Boot default chain applies
-_STACKS = ("servlet", "reactive")
+STACKS = ("servlet", "reactive")
 # The auto-configurations that create the default chain, by stack.
 _DEFAULT_CONFIGS = {
     "SecurityAutoConfiguration": "servlet",
@@ -69,8 +69,6 @@ _UNREAD_SECURITY = re.compile(
     r"\b(?:SecurityFilterChain|SecurityWebFilterChain|HttpSecurity|ServerHttpSecurity|"
     r"WebSecurityCustomizer|WebSecurityConfigurerAdapter)\b")
 _RESOURCE_PATH = re.compile(r"(?:^|/)src/main/resources/")
-_MVC = {"spring-webmvc", "spring-boot-starter-web", "spring-boot-starter-webmvc"}
-_FLUX = {"spring-webflux", "spring-boot-starter-webflux"}
 NO_CONFIGURATION = "spring-security-config is a dependency but no security configuration was found"
 
 
@@ -151,8 +149,8 @@ class SecurityModel:
     # not None: the default chain rests on spring-security-config and annotations alone,
     # so it exists only for these stacks
     config_only: frozenset | None = None
-    mvc: bool = False   # the unit has Spring MVC / WebFlux dependencies
-    flux: bool = False
+    stack: str = ""       # "servlet" / "reactive" when certain
+    no_web: bool = True   # no web artifact in sight at all
 
 
 def build(model) -> SecurityModel:
@@ -259,7 +257,7 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
     for s in sigs:
         for stack, why in s.default_off.items():
             default_off.setdefault(stack, why)
-    artifacts = {a for d in visible for _, a, _ in by_dir[d].effective_dependencies}
+    stack, no_web = boot_default.stack_of(model, reached, unit)
     maybe = []
     for mod in model.modules:
         if mod.dir not in reached.uncertain:
@@ -284,7 +282,7 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
         chains, ignoring, starter, "; ".join(dict.fromkeys(externals)) or None,
         ms, {}, "; ".join(dict.fromkeys(hidden)) or None, True, default_off=default_off, enabled=enabled,
         config_only=None if boot == "present" else enabled,
-        mvc=bool(_MVC & artifacts), flux=bool(_FLUX & artifacts))
+        stack=stack, no_web=no_web)
     return view
 
 

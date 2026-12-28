@@ -44,7 +44,7 @@ def test_starter_gives_the_default_and_bare_config_does_not(tmp_path):
     {"src/main/resources/application.yml": "spring:\n  autoconfigure:\n    exclude:\n      - o.s.SecurityAutoConfiguration\n"},
 ])
 def test_excluded_auto_configuration_is_unprotected(tmp_path, files):
-    got = auth(tmp_path, BOOT, files)
+    got = auth(tmp_path, [BOOT, WEB], files)
     assert got["state"] == "unprotected" and "SecurityAutoConfiguration" in got["reason"]
 
 
@@ -83,11 +83,6 @@ def test_the_other_stacks_exclusion_changes_nothing(tmp_path, web, name):
     assert got["state"] == "protected"
 
 
-def test_unknown_stack_takes_both_exclusions(tmp_path):
-    got = auth(tmp_path, BOOT, app("@SpringBootApplication(exclude = ReactiveSecurityAutoConfiguration.class)"))
-    assert got["state"] == "unprotected"
-
-
 @pytest.mark.parametrize("path,text", [
     ("src/main/resources/application.properties",
      "spring.autoconfigure.exclude=a.b.Other,o.s.SecurityAutoConfiguration\n"),
@@ -102,7 +97,7 @@ def test_unknown_stack_takes_both_exclusions(tmp_path):
           "@interface MyApp {}"),
 ])
 def test_other_exclusion_spellings_are_unprotected(tmp_path, path, text):
-    assert auth(tmp_path, BOOT, {path: text})["state"] == "unprotected"
+    assert auth(tmp_path, [BOOT, WEB], {path: text})["state"] == "unprotected"
 
 
 @pytest.mark.parametrize("files", [
@@ -201,3 +196,69 @@ def test_many_static_resources_are_not_quadratic(tmp_path):
     assert rs[0].meta["auth"]["state"] == "protected"
 
 
+
+
+# -- the stack of a unit -------------------------------------------------------
+
+SERVLET_OFF = app("@SpringBootApplication(exclude = SecurityAutoConfiguration.class)")
+REACTIVE_OFF = app("@SpringBootApplication(exclude = ReactiveSecurityAutoConfiguration.class)")
+REST = "org.springframework.boot:spring-boot-starter-data-rest"
+SERVICES = "org.springframework.boot:spring-boot-starter-web-services"
+
+
+def dep(coords, extra=""):
+    group, artifact = coords.split(":")
+    return f"<dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId>{extra}</dependency>"
+
+
+def mixed(root, files):
+    write_tree(root, files)
+    m = fresh_model(root)
+    rs = routes_spring.discover(m)
+    rules_auth.check(m, rs)
+    return rs[0].meta["auth"]
+
+
+@pytest.mark.parametrize("deps,files", [
+    ([BOOT, REST, FLUX], SERVLET_OFF),
+    ([BOOT, SERVICES, FLUX], SERVLET_OFF),
+    ([BOOT, WEB, FLUX], {**REACTIVE_OFF,
+                         "src/main/resources/application.properties": "spring.main.web-application-type=reactive\n"}),
+    ([BOOT, WEB], {**SERVLET_OFF,
+                   "src/main/resources/application.properties": "spring.main.web-application-type=reactive\n"}),
+    ([BOOT, WEB], {**SERVLET_OFF,
+                   "src/main/resources/application.yml": "spring:\n  main:\n    web-application-type: ${T}\n"}),
+    ([BOOT, WEB], {**SERVLET_OFF, "deploy/application.properties": "spring.main.web-application-type=none\n"}),
+    ([BOOT], SERVLET_OFF),
+])
+def test_an_untold_stack_with_one_exclusion_is_unknown(tmp_path, deps, files):
+    got = auth(tmp_path, deps, files)
+    assert got["state"] == "unknown" and "stack" in got["reason"] and "AutoConfiguration" in got["reason"]
+
+
+def test_both_exclusions_are_unprotected_whatever_the_stack(tmp_path):
+    got = auth(tmp_path, BOOT, app("@SpringBootApplication(exclude = {SecurityAutoConfiguration.class, "
+                                   "ReactiveSecurityAutoConfiguration.class})"))
+    assert got["state"] == "unprotected"
+
+
+@pytest.mark.parametrize("extra", ["<optional>true</optional>", "<scope>test</scope>"])
+def test_dependencies_that_do_not_reach_the_unit_do_not_set_its_stack(tmp_path, extra):
+    web = "org.springframework:spring-webmvc"
+    got = mixed(tmp_path, {
+        "pom.xml": "<project><groupId>com.example</groupId><artifactId>top</artifactId>"
+                   "<modules><module>app</module><module>lib</module></modules></project>",
+        "app/pom.xml": "<project><groupId>com.example</groupId><artifactId>app</artifactId><dependencies>"
+                       f"{dep(BOOT)}{dep(FLUX)}{dep('com.example:lib')}</dependencies></project>",
+        "lib/pom.xml": "<project><groupId>com.example</groupId><artifactId>lib</artifactId>"
+                       f"<dependencies>{dep(web, extra)}</dependencies></project>",
+        "app/src/main/java/x/C.java": CTL,
+        "app/src/main/java/x/App.java": "package x; @SpringBootApplication(exclude = "
+                                        "ReactiveSecurityAutoConfiguration.class) class App {}"})
+    assert got["state"] == "unprotected"
+
+
+def test_a_web_type_that_agrees_keeps_the_stack(tmp_path):
+    got = auth(tmp_path, [BOOT, WEB], {
+        **SERVLET_OFF, "src/main/resources/application.properties": "spring.main.web-application-type=SERVLET\n"})
+    assert got["state"] == "unprotected"
