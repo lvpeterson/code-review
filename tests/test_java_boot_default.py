@@ -305,3 +305,19 @@ def test_other_profiles_and_filtered_values_are_unknown(tmp_path, files):
 def test_the_reason_names_the_profile_and_the_file(tmp_path):
     got = auth(tmp_path, [BOOT, WEB], OPEN)
     assert "open" in got["reason"] and "application-open.properties:1" in got["reason"]
+
+
+# -- XML that names Spring Security classes -------------------------------------
+
+def test_xml_bean_of_a_security_class_is_unknown_beside_a_chain(tmp_path):
+    bean = ('<beans><bean id="c" class="org.springframework.security.web.DefaultSecurityFilterChain"/></beans>')
+    got = auth(tmp_path, [BOOT, WEB], {"src/main/resources/s.xml": bean, "src/main/java/x/S.java": CHAIN})
+    assert got["state"] == "unknown" and "s.xml:1" in got["reason"]
+
+
+@pytest.mark.parametrize("xml", [
+    '<beans xmlns="http://www.springframework.org/schema/beans"><bean id="a" class="org.springframework.beans.A"/></beans>',
+    '<configuration><logger name="org.springframework.security.web" level="DEBUG"/></configuration>',
+])
+def test_xml_without_a_security_class_changes_nothing(tmp_path, xml):
+    assert auth(tmp_path, [BOOT, WEB], {"src/main/resources/a.xml": xml})["state"] == "protected"

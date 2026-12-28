@@ -54,6 +54,8 @@ _BOOT_APPS = ("SpringBootApplication", "EnableAutoConfiguration")
 _EXCLUDE_ARGS = ("exclude", "excludeName")
 _ENABLERS = {"EnableWebSecurity": "servlet", "EnableWebFluxSecurity": "reactive"}
 _SECURITY_NS = "http://www.springframework.org/schema/security"
+# a class of Spring Security (a package name, as loggers use, has no capitalized segment)
+_SECURITY_CLASS = re.compile(rb"org\.springframework\.security\.(?:[a-z0-9_]+\.)*[A-Z]")
 _UNREAD_SOURCES = (".kt", ".groovy", ".scala")
 _UNREAD_SECURITY = re.compile(
     r"\b(?:SecurityFilterChain|SecurityWebFilterChain|HttpSecurity|ServerHttpSecurity|"
@@ -1379,11 +1381,14 @@ class _Builder:
                 continue
             plain = data.replace(b"\0", b"")  # UTF-16 and UTF-32
             at = plain.find(_SECURITY_NS.encode())
-            if at < 0:
-                continue
-            line = _security_element_line(data, plain.count(b"\n", 0, at) + 1)
+            line = _security_element_line(data, plain.count(b"\n", 0, at) + 1) if at >= 0 else 0
             if line:
                 out.append(f"Spring Security XML configuration in {rel}:{line} is not modelled")
+                continue
+            named = _SECURITY_CLASS.search(plain)
+            if named:
+                line = plain.count(b"\n", 0, named.start()) + 1
+                out.append(f"XML in {rel}:{line} names a Spring Security class, which is not modelled")
         return out
 
     def _unread_sources(self, files: list[str]) -> tuple[list[str], list[str]]:
