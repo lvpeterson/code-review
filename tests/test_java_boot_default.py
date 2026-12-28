@@ -1,3 +1,5 @@
+import time
+
 import pytest
 from javaengine_util import write_tree, fresh_model
 from checks.javaengine import routes_spring, rules_auth
@@ -181,3 +183,21 @@ def test_an_exclusion_applies_through_the_units_closure(tmp_path, certain, state
     rs = routes_spring.discover(m)
     rules_auth.check(m, rs)
     assert rs[0].meta["auth"]["state"] == state
+
+
+# -- size and minor cases -------------------------------------------------------
+
+def test_many_static_resources_are_not_quadratic(tmp_path):
+    write_tree(tmp_path, {"pom.xml": pom(BOOT, WEB), "src/main/java/x/C.java": CTL})
+    static = tmp_path / "src/main/resources/static"
+    static.mkdir(parents=True)
+    for i in range(20000):
+        (static / f"f{i}.js").touch()
+    m = fresh_model(tmp_path)
+    rs = routes_spring.discover(m)
+    start = time.perf_counter()
+    rules_auth.check(m, rs)
+    assert time.perf_counter() - start < 5
+    assert rs[0].meta["auth"]["state"] == "protected"
+
+

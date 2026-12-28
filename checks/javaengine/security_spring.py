@@ -14,8 +14,8 @@ from xml.parsers import expat
 
 from core.fsutil import read_text_safe
 
+from checks.javaengine import boot_default, units
 from checks.javaengine import config as appconfig
-from checks.javaengine import units
 from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types
 
 UNRESOLVED_PATH = "<unresolved>"
@@ -68,8 +68,6 @@ _UNREAD_SOURCES = (".kt", ".groovy", ".scala")
 _UNREAD_SECURITY = re.compile(
     r"\b(?:SecurityFilterChain|SecurityWebFilterChain|HttpSecurity|ServerHttpSecurity|"
     r"WebSecurityCustomizer|WebSecurityConfigurerAdapter)\b")
-_BUILD_OUTPUT = {"target", "build", "out", ".gradle", "bin"}
-_TEST_PATH = re.compile(r"(?:^|/)src/(?:test|it|integrationTest)/|^tests?/")
 _RESOURCE_PATH = re.compile(r"(?:^|/)src/main/resources/")
 _MVC = {"spring-webmvc", "spring-boot-starter-web", "spring-boot-starter-webmvc"}
 _FLUX = {"spring-webflux", "spring-boot-starter-webflux"}
@@ -1059,7 +1057,7 @@ class _Builder:
 
     def _signals(self, mod) -> ModuleSignals:
         files = [f for f in self.model.files if self.model.module_of(f.path).dir == mod.dir]
-        others = self._other_files(mod)
+        others = boot_default.other_files(self.model, mod)
         xml = self._xml_security(others)
         unread, mentioned = self._unread_sources(others)
         hidden = "; ".join(x for x in (self._hidden_config(files), *xml, *unread) if x) or None
@@ -1420,27 +1418,6 @@ class _Builder:
         return off, undecided
 
     # -- files other than the parsed Java sources
-
-    def _other_files(self, mod) -> list[str]:
-        """Non-test, non-build-output files of the module, plus its source roots' resources."""
-        by_module = self.model.cache.get("security_files")
-        if by_module is None:
-            by_module = self.model.cache["security_files"] = {}
-            for rel in self.model.all_files:
-                if rel.endswith(".java"):
-                    continue
-                owner = self.model.module_of(rel).dir
-                inner = rel[len(owner) + 1:] if owner else rel
-                if "/" in inner and inner.split("/", 1)[0] in _BUILD_OUTPUT:
-                    continue
-                if not _TEST_PATH.search(inner):
-                    by_module.setdefault(owner, []).append(rel)
-        out = list(by_module.get(mod.dir, []))
-        for root in mod.source_roots:
-            beside = root.rpartition("/")[0]
-            beside = f"{beside}/resources/" if beside else "resources/"
-            out += [r for r in self.model.all_files if r.startswith(beside) and r not in out]
-        return out
 
     def _xml_security(self, files: list[str]) -> list[str]:
         out = []
