@@ -52,8 +52,10 @@ _FLAGS = ("decorator_unverified", "decorator_conflict", "base_unresolved", "meth
 _CREDENTIAL = re.compile(r"(?i)auth|token|key|secret|session|jwt|cookie|password|signature")
 _PROVIDER_KEYS = {"provide", "useClass", "useExisting", "useValue", "useFactory"}
 _FILLS = "the project writes a request's credentials itself, so they may be filled in"
+_COOKIES = ("cookies", "signedCookies")
 _JWT_MODULE_KEYS = {"secret", "publicKey", "privateKey", "signOptions", "verifyOptions", "global"}
 _DEPTH = 6
+_QUOTED_OR_COMMENT = re.compile(r"""'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`|/\*.*?\*/|//[^\n]*""", re.S)
 
 _ABSENT = ("absent",)
 _UNREAD = ("unread",)
@@ -78,6 +80,7 @@ class _Facts:
     def __init__(self, model):
         self.filled = None          # why the request may be filled in
         self.password_filled = False
+        self.cookie_filled = False  # a cookie of the request is written
         self.guards_key = False     # the metadata that lists a route's guards is written
         self.rewritten_providers = False
         self.patched: set = set()   # names of classes that are written
@@ -109,6 +112,8 @@ class _Facts:
         if auth._fallback_credential(model):
             self.filled = auth._FILLED
         for holder, key in model.cache.get("jsauth_written", ()):
+            # whatever it is called, a guard that reads cookies may read it
+            self.cookie_filled = self.cookie_filled or holder in ("cookies", "signedCookies", "replaced")
             if key is None or not _CREDENTIAL.search(str(key)):
                 continue
             if holder == "body" and "password" in str(key).lower():
@@ -189,6 +194,32 @@ def _facts(model) -> _Facts:
     if "jsauth_nest_facts" not in model.cache:
         model.cache["jsauth_nest_facts"] = _Facts(model)
     return model.cache["jsauth_nest_facts"]
+
+
+def _reads_cookie(model, files) -> bool:
+    """May the code of `files`, or what they import of the project, read a cookie of a request?"""
+    cache = model.cache.setdefault("jsauth_nest_cookies", {})
+    todo, done = list(files), set()
+    while todo:
+        rel = todo.pop()
+        if rel in done or rel not in model.ir:
+            continue
+        done.add(rel)
+        if rel not in cache:
+            f = model.ir[rel]
+            found = [n for fn in f.functions for n in nodes([fn.body, [p.pattern for p in fn.params]])]
+            written = set()  # the members an assignment writes are no read
+            for n in found:
+                t = n.get("target") if n.get("k") in ("assign", "assignx") else None
+                while isinstance(t, dict) and t.get("k") == "member":
+                    written.add(id(t))
+                    t = t.get("obj")
+            cache[rel] = any(n.get("prop") in _COOKIES or n.get("key") in _COOKIES or n.get("v") in _COOKIES
+                             for n in found if id(n) not in written)
+        if cache[rel]:
+            return True
+        todo += [i.resolved for i in model.ir[rel].imports if i.resolved]
+    return False
 
 
 # -- classes -----------------------------------------------------------------------
@@ -518,6 +549,13 @@ class _NestGuard:
         hit = next(((r, m) for r, c in self.chain if (m := _method(self.model, r, c, name)) is not None), None)
         if hit is None or hit[1].decorators or hit[1].generator or hidden_writes(self.model, hit[0]):
             return None
+        # the IR has no default values, and one may stand in for a credential that is not sent
+        args = call.get("args") or []
+        defaulted = _defaulted(self.model, hit[0], hit[1])
+        if defaulted and any(a.get("k") == "spread" for a in args) \
+                or any(i < len(args) and (f.pr.request_reaches(args[i]) or f.pr.derived(args[i], "token"))
+                       for i in defaulted):
+            return None
         res = f._run_helper(hit[0], hit[1], call)
         if res is None or not res.completes or res.unproven_completion or res.falsy_completion \
                 or res.term_completion or awaited != (hit[1].is_async or res.returns_promise):
@@ -760,7 +798,7 @@ def _set_on(model, decos: list, key) -> tuple:
             if made == key:
                 args = deco.get("args") or []
                 value = _literal_value(model, deco["file"], args[0], deco["scope"]) if args else ("obj",)
-                value = ("lit", None) if value == _UNDEFINED else value
+                value = ("obj",) if value == _UNDEFINED else value  # stored as `{}`, which is truthy
         elif not symbol:
             return _UNREAD
         elif symbol.startswith("npm:"):
@@ -918,6 +956,27 @@ def _spread(model, rel, fn: FunctionIR) -> bool:
     return any(re.search(r"\.\.\.\s*%s\s*[,):]" % re.escape(p.name), source) for p in fn.params[:2])
 
 
+def _defaulted(model, rel, fn: FunctionIR) -> set:
+    """The positions of the parameters of the method `fn` that have a default value, read in the
+    source; all of them when the list cannot be read."""
+    source = "\n".join(read_lines(model, rel)[fn.line - 1:fn.end_line or fn.line])
+    source = _QUOTED_OR_COMMENT.sub("''", source)
+    every = set(range(len(fn.params)))
+    start = re.search(r"(?<![\w$])%s\s*(?:<[^()]*>)?\s*\(" % re.escape(fn.name), source)
+    if start is None:
+        return every
+    depth, parts = 0, [""]
+    for c in source[start.end():].replace("=>", "->"):
+        if c == ")" and not depth:
+            return {i for i, part in enumerate(parts) if "=" in part}
+        depth += 1 if c in "([{<" else -1 if c in ")]}>" and not (c == ">" and parts[-1].endswith("-")) else 0
+        if c == "," and not depth:
+            parts.append("")
+        else:
+            parts[-1] += c
+    return every
+
+
 def _truthiness_only(fn: FunctionIR) -> FunctionIR:
     """`fn` with every comparison against null or undefined made unreadable: passport hands a refused
     request the user `false`, which is neither."""
@@ -971,6 +1030,8 @@ def _judged(model, rel, fn: FunctionIR, chain_, parent, mode, made_with, only_su
     if guard.skipped:
         return _Cls("not_auth", f"{where} lets this route through on its metadata", files=files)
     filled = _facts(model).filled
+    if not filled and _facts(model).cookie_filled and _reads_cookie(model, [rel, *files]):
+        filled = _FILLS
     if filled:
         return _unknown(f"{where}: {filled}", files)
     why = ", ".join(dict.fromkeys(guard.proofs)) or "no way to let the request go on without proof"
@@ -1155,6 +1216,8 @@ def _passport(model, names, app_providers) -> _Cls:
     files = [r for n in names for chain_, _ in strategies[n] for r, _ in chain_]
     if facts.filled:
         return _unknown(facts.filled, files)
+    if facts.cookie_filled and _reads_cookie(model, files):
+        return _unknown(_FILLS, files)
     if facts.password_filled and any(spec in ("passport-local", "passport-custom")
                                      for name in names for _, spec in strategies[name]):
         return _unknown(_FILLS, files)
@@ -1383,6 +1446,8 @@ def _inside(model, rel, fn, given: list, depth=0):
         k = a.get("k")
         if k == "arr":
             yield from _inside(model, rel, fn, a.get("items") or [], depth + 1)
+        elif k == "spread":
+            yield from _inside(model, rel, fn, [a.get("e")], depth + 1)
         elif k == "obj":
             yield from _inside(model, rel, fn, [p.get("value") for p in a.get("props") or [] if not p.get("spread")],
                                depth + 1)

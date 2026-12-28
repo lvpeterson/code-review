@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from checks.jsengine import assumptions, project
+from checks.jsengine import assumptions, auth, project
 from checks.jsengine.auth_nestjs import never, resolve
 from checks.jsengine.routes_nestjs import discover
 
@@ -1197,3 +1197,248 @@ def test_global_guard_inside_a_try(tmp_path, js_mode, body, want):
     if "app.listen" in body and "exit" not in body:
         src = src.replace("  await app.listen(3000);\n}", "}")
     _is(tmp_path, src, want)
+
+
+# -- the request of an earlier guard, however it is held -----------------------------
+
+def _earlier(body, more="", ctor="", members="", providers=""):
+    """The guard `Fill`, whose `canActivate` runs `body`, before the token guard."""
+    fill = f"@Injectable() class Fill {{ {ctor}\n {members}\n canActivate(context) {{ {body} return true; }} }}\n"
+    return _app(more=more + fill, method="@UseGuards(Fill, TokenGuard)", providers=providers)
+
+
+_WRITE = " r.headers.authorization = 'x';"
+
+
+@pytest.mark.parametrize("body", [
+    "const ctx = context.switchToHttp(); const r = ctx.getRequest();" + _WRITE,
+    "const http = context.switchToHttp(); const r = http.getRequest<Request>();" + _WRITE,
+    "const { getRequest } = context.switchToHttp(); const r = getRequest();" + _WRITE,
+    "const r = context.switchToWs().getClient();" + _WRITE,
+    "const ws = context.switchToWs(); const r = ws.getClient();" + _WRITE,
+    "const r = context.getArgByIndex(this.at);" + _WRITE,
+    "const I = 0; const r = context.getArgByIndex(I);" + _WRITE,
+])
+def test_request_held_in_a_variable(tmp_path, js_mode, body):
+    _is(tmp_path, _earlier(body), K)
+
+
+def test_another_argument_of_the_context_is_no_request(tmp_path, js_mode):
+    _is(tmp_path / "a", _earlier("const r = context.getArgByIndex(1);" + _WRITE), P)
+    _is(tmp_path / "c", _earlier("const r = this.redis.getClient();" + _WRITE), P)
+
+
+_X = "@Injectable() class X { fill(r) { r.headers.authorization = 'x'; } }\n"
+_REQ0 = "const r0 = context.switchToHttp().getRequest(); "
+
+
+@pytest.mark.parametrize("ctor, call, more, providers", [
+    ("constructor(private m: ModuleRef) {}", "this.m.get(X).fill(r0);", _X, "X"),
+    ("constructor(private m: ModuleRef) {}", "const x = this.m.get(X); x.fill(r0);", _X, "X"),
+    ("constructor(@Inject('X') private x) {}", "this.x.fill(r0);", _X, "{ provide: 'X', useClass: X }"),
+    ("constructor(private x: AX) {}", "this.x.fill(r0);",
+     "abstract class AX { abstract fill(r); }\n" + _X.replace("class X", "class X extends AX"),
+     "{ provide: AX, useClass: X }"),
+    ("@Inject() private readonly x: X;", "this.x.fill(r0);", _X, "X"),
+    ("constructor(private x: X) {}", "this.x.fill(r0);",
+     _X.replace("class X", "class X0") + "@Injectable() class X extends X0 {}\n", "X"),
+    ("constructor(private x: X) {}", "this.x.fill(r0);",
+     "@Injectable() class X { fill = (r) => { r.headers.authorization = 'x'; }; }\n", "X"),
+    ("constructor(private x: X) {}", "const { x } = this; x.fill(r0);", _X, "X"),
+    ("private x; constructor(y: X) { this.x = y; }", "this.x.fill(r0);", _X, "X"),
+    ("constructor(private m: ModuleRef) {}", "const r = this.m.get(X).pick(context); r.headers.authorization = 'x';",
+     "@Injectable() class X { pick(c) { return c.switchToHttp().getRequest(); } }\n", "X"),
+    ("constructor(@Inject('X') private x) {}", "this.x.fill(r0.headers);",
+     "@Injectable() class X { fill(h) { h.authorization = 'x'; } }\n", "{ provide: 'X', useClass: X }"),
+])
+def test_project_method_reached_by_name(tmp_path, js_mode, ctor, call, more, providers):
+    _is(tmp_path, _earlier(_REQ0 + call, more=more, ctor=ctor, providers=providers), K)
+
+
+@pytest.mark.parametrize("call", [
+    "this.http.post(this.url, {}, { headers: r0.headers });",
+    "this.queue.add('audit', { headers: r0.headers });",
+    "this.emitter.emit('seen', r0.headers);",
+    "this.repo.save({ headers: r0.headers });",
+    "this.bus.execute(new Cmd(r0.headers));",
+    "const c = new Cmd(r0.headers); this.bus.execute(c);",
+])
+def test_headers_handed_to_an_injected_service(tmp_path, js_mode, call):
+    cmd = "class Cmd { constructor(public readonly headers) {} }\n"
+    _is(tmp_path, _earlier(_REQ0 + call, more=cmd, ctor="constructor(private http: HttpService) {}"), P)
+
+
+@pytest.mark.parametrize("call", [
+    "this.signer.setAuthHeaders(r0.headers);",
+    "const c = new Cmd(r0.headers); c.headers.authorization = 'x';",
+    "const c = new Cmd(r0.headers); sign(c);",
+])
+def test_headers_that_may_be_filled_elsewhere(tmp_path, js_mode, call):
+    cmd = "import { sign } from 'signer';\nclass Cmd { constructor(public readonly headers) {} }\n"
+    _is(tmp_path, _earlier(_REQ0 + call, more=cmd, ctor="constructor(private signer: Signer) {}"), K)
+
+
+# -- which parameters are an incoming request ------------------------------------------
+
+@pytest.mark.parametrize("more", [
+    "@Injectable() class S { sign(request) { request.headers.authorization = this.k; return request; } }\n",
+    "@Injectable() class S { constructor(private h: HttpService) { this.h.axiosRef.interceptors.request.use("
+    "(request) => { request.headers.authorization = 'x'; return request; }); } }\n",
+    "export function attach(req) { req.headers.authorization = 'x'; }\n",
+])
+def test_a_parameter_called_request_may_be_outgoing(tmp_path, js_mode, more):
+    _is(tmp_path, _app(more=more, method=USE), P)
+
+
+_APPLY = ("class AppModule {}", "class AppModule { configure(consumer) { consumer.apply(%s).forRoutes('*'); } }")
+_ODD = "(a, b, c) => { a.headers.authorization = 'x'; c(); }"
+
+
+def test_functions_that_are_given_the_request(tmp_path, js_mode):
+    hook = "app.getHttpAdapter().getInstance().addHook('onRequest', async (r, reply) => { r.headers.authorization = 'x'; });"
+    _is(tmp_path / "h", _app(method=USE, setup=hook), K)
+    _is(tmp_path / "u", _app(method=USE, setup=f"app.use({_ODD});"), K)
+    _is(tmp_path / "a", _app(method=USE).replace(_APPLY[0], _APPLY[1] % _ODD), K)
+    named = _app(more="function fill(a, b, c) { a.headers.authorization = 'x'; c(); }\n", method=USE)
+    _is(tmp_path / "n", named.replace(_APPLY[0], _APPLY[1] % "fill"), K)
+
+
+def test_strategy_that_is_handed_the_request(tmp_path, js_mode):
+    handed = STRATEGY.replace("ignoreExpiration: false", "ignoreExpiration: false, passReqToCallback: true") \
+        .replace("async validate(payload) {", "async validate(r, payload) { r.headers.authorization = 'x';")
+    _is(tmp_path, _app(more=handed, method=USE, providers="JwtStrategy"), K)
+
+
+# -- cookies the project writes --------------------------------------------------------
+
+def _cookie(token, write):
+    guard = ("@Injectable() class CG { constructor(private jwtService: JwtService) {} canActivate(context) { "
+             "const request = context.switchToHttp().getRequest(); "
+             f"this.jwtService.verify({token}, {{ secret: constants.secret }}); return true; }} }}\n")
+    fill = ("@Injectable() class Fill { canActivate(context) { const r = context.switchToHttp().getRequest(); "
+            f"{write} return true; }} }}\n")
+    return _app(more=guard + fill, method="@UseGuards(Fill, CG)")
+
+
+@pytest.mark.parametrize("token, write", [
+    ("request.cookies.sid", "r.cookies.sid = 'x';"),
+    ("request.cookies['at']", "r.cookies['at'] = this.guest;"),
+    ("request.cookies.jwt", "r.cookies[this.cfg.name] = 'x';"),
+    ("request.cookies.sid", "r.cookies.other = 'x';"),
+    ("request.cookies.authorization", "r.cookies.authorization = 'x';"),
+    ("request.signedCookies.sid", "r.signedCookies.sid = 'x';"),
+])
+def test_cookie_written_by_the_project(tmp_path, js_mode, token, write):
+    _is(tmp_path, _cookie(token, write), K)
+
+
+def test_written_cookie_leaves_a_header_guard(tmp_path, js_mode):
+    _is(tmp_path / "h", _earlier(_REQ0 + "r0.cookies.seen = '1';"), P)
+    _is(tmp_path / "c", _cookie("request.cookies.sid", ""), P)
+
+
+# -- what createDecorator stores -------------------------------------------------------
+
+_PUB = "const v = this.reflector.get(Pub, context.getHandler()); if (v) { return true; } "
+
+
+@pytest.mark.parametrize("given, want", [("", U), ("undefined", U), ("true", U), ("null", P), ("false", P)])
+def test_value_stored_by_a_created_decorator(tmp_path, js_mode, given, want):
+    more = "const Pub = Reflector.createDecorator<boolean>();\n"
+    body = _PUB + OK
+    _is(tmp_path, _guard(body, before=more, route=f"@Pub({given}) @Get('a') a() {{}}"), want)
+
+
+def test_created_decorator_with_a_transform_is_unknown(tmp_path, js_mode):
+    more = "const Pub = Reflector.createDecorator<boolean>({ transform: (v) => undefined });\n"
+    body = _PUB + OK
+    _is(tmp_path, _guard(body, before=more, route="@Pub(false) @Get('a') a() {}"), K)
+
+
+# -- default values of a followed method -----------------------------------------------
+
+_VERIFY = V.replace("verify(", "verifyAsync(")
+
+
+@pytest.mark.parametrize("member", [
+    f"async must(t = constants.secret) {{ await {_VERIFY}; }}",
+    f"private async must(t: string = constants.secret): Promise<void> {{ await {_VERIFY}; }}",
+    f"async must(t: Map<string, string> = constants.secret) {{ await {_VERIFY}; }}",
+    "async must({ t = constants.secret }) { await " + _VERIFY + "; }",
+])
+def test_default_on_the_credential_is_no_proof(tmp_path, js_mode, member):
+    arg = "{ t }" if "{ t =" in member else "t"
+    _is(tmp_path, _guard(REQ + f"await this.must({arg}); return true;", head="async canActivate(context)",
+                         members=member), K)
+
+
+def test_default_on_another_parameter(tmp_path, js_mode):
+    member = ("async must(t: string, n = 3, f: (x: string) => void = null) "
+              "{ await this.jwtService.verifyAsync(t, { secret: constants.secret }); }")
+    _is(tmp_path, _guard(REQ + "await this.must(t); return true;", head="async canActivate(context)",
+                         members=member), P)
+
+
+# -- uses of a factory's parameter -----------------------------------------------------
+
+_SPREAD = "return applyDecorators(UseGuards(...guards));"
+
+
+@pytest.mark.parametrize("factory", [
+    "const Auth = (...guards) => { [guards] = [[]]; " + _SPREAD + " };",
+    "const Auth = (...guards) => { ({ guards } = { guards: [] }); " + _SPREAD + " };",
+    "const box: any = {};\nconst Auth = (...guards) => { box.g = guards; box.g.pop(); " + _SPREAD + " };",
+    "const id = (x) => x;\nconst Auth = (...guards) => { id(guards).pop(); " + _SPREAD + " };",
+    "function strip(o) { o.pop(); }\nconst Auth = (...guards) => { strip(...[guards]); " + _SPREAD + " };",
+    "function Auth(g) { arguments[0] = null; return UseGuards(g); }",
+    "const list = [TokenGuard];\nfunction strip(o) { o.pop(); }\nstrip(...[list]);\n"
+    "const Auth = (x) => UseGuards(...list);",
+])
+def test_factory_parameter_used_in_another_way(tmp_path, js_mode, factory):
+    _is(tmp_path, _app(more=factory + "\n", method="@Auth(TokenGuard)"), K)
+
+
+def test_factory_that_changes_a_member(tmp_path, js_mode):
+    more = "const Auth = (o) => { const g = o.guards; g.pop(); return UseGuards(...o.guards); };\n"
+    _is(tmp_path, _app(more=more, method="@Auth({ guards: [TokenGuard] })"), K)
+
+
+def test_factory_that_only_reads_its_parameters(tmp_path, js_mode):
+    more = ("import { ApiOperation } from '@nestjs/swagger';\n"
+            "const Auth = (summary, ...roles) => { if (roles.length === 0) { console.log(`${summary}`); } "
+            "return applyDecorators(SetMetadata('roles', roles.length ? roles : ['x']), "
+            "ApiOperation({ summary }), UseGuards(TokenGuard)); };\n")
+    _is(tmp_path / "r", _app(more=more, method="@Auth('s', 'admin')"), P)
+    called = "const Route = (verb) => applyDecorators(verb('a'), UseGuards(TokenGuard));\n"
+    _is(tmp_path / "v", _app(more=called, body="@Route(Get) a() {}"), P)
+
+
+# -- speed of the search for written credentials ---------------------------------------
+
+def test_credential_search_speed(tmp_path, js_mode):
+    n, files = 300, {}
+    for i in range(n):
+        deps = [(i + k) % n for k in range(1, 9)]
+        imports = "import { Injectable } from '@nestjs/common';\n" + "".join(
+            f"import {{ S{d} }} from './s{d}';\n" for d in deps)
+        ctor = "  constructor(" + ", ".join(f"private readonly s{d}: S{d}" for d in deps) + ") {}\n"
+        methods = "".join(f"  async m{j}(dto, id) {{\n" + "".join(
+            f"    const v{k} = await this.s{deps[k]}.m{(j + 1) % 10}(dto, id);\n" for k in range(8))
+            + "    return v0;\n  }\n" for j in range(10))
+        files[f"src/s{i}.ts"] = imports + f"@Injectable()\nexport class S{i} {{\n{ctor}{methods}}}\n"
+        files[f"src/c{i}.ts"] = (
+            f"import {{ Controller, Get, Req }} from '@nestjs/common';\nimport {{ S{i} }} from './s{i}';\n"
+            f"@Controller('c{i}')\nexport class C{i} {{\n  constructor(private readonly s: S{i}) {{}}\n"
+            + "".join(f"  @Get('r{j}') r{j}(@Req() req) {{ return this.s.m{j}(req, req.params.id); }}\n"
+                      for j in range(5)) + "}\n")
+    _write(tmp_path, files)
+    project.reset_cache()
+    model = project.get_model(tmp_path)
+    start = time.perf_counter()
+    assert not auth._fallback_credential(model)
+    assert time.perf_counter() - start < 5
+
+
+def test_middleware_that_takes_its_request_apart(tmp_path, js_mode):
+    more = "@Injectable() class M { use({ headers }, b, c) { headers.authorization = 'x'; c(); } }\n"
+    _is(tmp_path, _app(more=more, method=USE).replace(_APPLY[0], _APPLY[1] % "M"), K)

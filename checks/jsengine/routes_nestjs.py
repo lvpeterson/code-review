@@ -434,68 +434,82 @@ def _used_params(f: FunctionIR, returns: list) -> set:
 
 
 def _params_kept(model, rel: str, f: FunctionIR, names: set, depth=0) -> bool:
-    """Do the parameters `names` of `f` keep what they were given: not assigned, declared again,
-    changed in place, or handed to code that may change them?"""
+    """Do the parameters `names` of `f` surely keep what they were given? Every use of one has to be a
+    direct or spread argument of a decorator, a call of the parameter itself, or a read that hands no
+    reference on: any other use may change it."""
     if not names:
         return True
     if depth > _DEPTH:
         return False
-    names = set(names)
     todo, inner = [f], []
     while todo:
         g = todo.pop()
         inner.append(g)
         todo += [h for n in nodes(g.body) if n.get("k") == "func" and (h := model.ir[rel].function(n.get("ref")))]
-    while True:  # another name of the same value
-        more = {n["name"] for g in inner for n in nodes(g.body) if n.get("k") == "var" and n.get("name")
-                and (n.get("init") or {}).get("k") == "name" and n["init"].get("id") in names} - names
-        if not more:
-            break
-        names |= more
-    given = set(f.params[i].name for i in range(len(f.params)) if f.params[i].name)
+    given = {p.name for p in f.params if p.name}
     for g in inner:
         if g is not f and names & {p.name for p in g.params}:
             return False
-        for n in nodes(g.body):
-            k = n.get("k")
-            if k == "var":
-                if n.get("name") in given or any(m.get("id") in names for m in nodes(n.get("pattern"))):
+        if any(n.get("k") == "var" and n.get("name") in given for n in nodes(g.body)):
+            return False
+        stack = [(g.body, ())]
+        while stack:
+            n, above = stack.pop()
+            if isinstance(n, list):
+                stack.extend((x, above) for x in n)
+            elif isinstance(n, dict):
+                if n.get("k") == "name" and n.get("id") in names | {"arguments"} \
+                        and not _use_keeps(model, rel, g, n, above, depth):
                     return False
-            elif k in ("assign", "assignx") or k == "unary" and n.get("op") in ("delete", "++", "--"):
-                if chain((n.get("target") if k != "unary" else n.get("e")) or {})[0].get("id") in names:
-                    return False
-            elif k in ("call", "new") and not _call_keeps(model, rel, g, n, names, depth):
-                return False
+                stack.extend((v, (*above, n)) for v in n.values() if isinstance(v, (dict, list)))
     return True
 
 
-def _call_keeps(model, rel: str, g: FunctionIR, call: dict, names: set, depth: int) -> bool:
+def _use_keeps(model, rel: str, g: FunctionIR, name: dict, above: tuple, depth: int) -> bool:
+    """Does the use `name` of a parameter, inside the nodes `above`, leave its value as it is?"""
+    child, literal = name, False
+    for p in reversed(above):
+        k = p.get("k")
+        if k in ("call", "new"):
+            if p.get("callee") is child:
+                return child is name  # the parameter is called; a method of it may change it
+            return _takes(model, rel, g, p, child, literal, depth)
+        if k in ("arr", "obj"):
+            literal = True
+        elif k is None or k in ("spread", "await") or k == "member" and p.get("obj") is child \
+                or k == "bin" and (p.get("op") in ("||", "??") or p.get("op") == "&&" and p.get("r") is child) \
+                or k == "cond" and p.get("test") is not child:
+            pass  # part of the value that goes on: judged by where that goes
+        elif k == "unary":
+            return p.get("op") not in ("delete", "++", "--")
+        elif k == "tpl":
+            return not p.get("tag")
+        else:  # compared, tested or left unused
+            return k in ("bin", "cond", "if", "switch", "expr")
+        child = p
+    return False
+
+
+def _takes(model, rel: str, g: FunctionIR, call: dict, arg: dict, literal: bool, depth: int) -> bool:
+    """Does `call` leave its argument `arg` as it is? `literal`: the parameter is inside an array or
+    object literal there, which only a decorator of NestJS is trusted with."""
     callee, args = call.get("callee") or {}, call.get("args") or []
     base = chain(callee)[0] or {}
-    if prop_of(callee) in _MUTATORS | {"sort", "reverse", "fill", "copyWithin", "add", "delete", "clear", "set"} \
-            and base.get("id") in names:
-        return False
-    given = [i for i, a in enumerate(args) if (chain(a.get("e") if a.get("k") == "spread" else a)[0] or {}).get("id")
-             in names or a.get("k") in ("arr", "obj") and any(n.get("id") in names for n in nodes(a))]
-    if not given or base.get("k") == "name" and base.get("id") in _PURE_GLOBALS and not base.get("sym") \
+    if base.get("k") == "name" and base.get("id") in _PURE_GLOBALS and not base.get("sym") \
             and prop_of(callee) not in ("call", "apply"):
         return True
     found = _origins(model, rel, callee, g)
     if found and all(o.key.startswith("npm:@nestjs/") for o in found):
         return True
-    if len(found) != 1 or found[0].kind != "func" or any(a.get("k") in ("arr", "obj") for a in args):
+    if literal or len(found) != 1 or found[0].kind != "func":
         return False
     h = model.ir[found[0].file].function(found[0].key)
-    if h is None:
+    at = next((i for i, a in enumerate(args) if a is arg), None)
+    if h is None or at is None or not h.params:
         return False
-    taken = set()
-    for i in given:
-        # a rest parameter takes what is spread into it
-        at = min(i, len(h.params) - 1)
-        if at < 0 or not h.params[at].name:
-            return False
-        taken.add(h.params[at].name)
-    return _params_kept(model, found[0].file, h, taken, depth + 1)
+    # a rest parameter takes what is spread into it
+    taken = h.params[min(at, len(h.params) - 1)].name
+    return bool(taken) and _params_kept(model, found[0].file, h, {taken}, depth + 1)
 
 
 def _factory(model, o, f, rel, fn, args, deco, depth) -> list[_Deco]:

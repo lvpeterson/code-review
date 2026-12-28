@@ -28,6 +28,12 @@ _APPS = {"npm:express#default", "npm:koa#default"}
 _LOGGING = {"trace", "debug", "info", "warn", "error", "fatal", "log", "verbose"}
 _REWRITES = {"push", "pop", "shift", "unshift", "splice", "fill", "sort", "reverse", "copyWithin"}
 _SETTERS = {"set", "setWith", "update"}
+# a call that fills headers into what it is given
+_HEADER_SETTER = re.compile(r"(?i)^(headers?|(set|add|append|put|apply|fill|inject|attach)\w*(header|authorization)\w*)$")
+# `name: Type` of a parameter
+_DECLARED = re.compile(r"(?<![\w$])([A-Za-z_$][\w$]*)\s*\??\s*:\s*(?=([A-Za-z_$][\w$]*))")
+# the hooks whose first parameter is the incoming request
+_HOOKS = {"onRequest", "preParsing", "preValidation", "preHandler", "preSerialization", "onResponse"}
 _MUTATORS = _ASSIGN | _SETTERS | {"defineProperty", "defineProperties", "setPrototypeOf"}
 
 
@@ -43,11 +49,25 @@ class _Project:
         self.values: dict = {}  # {sym: the values it may hold}
         self.returns: dict = {}  # {(rel, function id): the values it may return}
         self.mixed: set = set()  # parameters that are also given something else
+        self.named_returns: dict = {}  # {name: what the functions of NestJS files with that name return}
+        self.named_given: dict = {}  # {(name, position): what calls nothing resolves have given them}
+        self.methods: dict = {}  # {(rel, class id): {name: its method}}
+        self._by_name = None
         self.written: set = set()  # (holder, key or None) that no longer come from the client alone
         self.hits = False
         self.changed = False
         self.files = {rel: _File(self, model, rel, contexts[rel], rel in raw)
                       for rel in model.ir if not unrun(model, rel)}
+
+    def by_name(self, name: str) -> list:
+        """(file, function) of every function called `name` in the files of NestJS."""
+        if self._by_name is None:
+            self._by_name = {}
+            for rel, f in self.files.items():
+                for g in f.model.ir[rel].functions if f.nest else ():
+                    if g.name:
+                        self._by_name.setdefault(g.name, []).append((rel, g))
+        return self._by_name.get(name, [])
 
     def add(self, table: dict, key, found) -> None:
         have = table.setdefault(key, set())
@@ -84,6 +104,11 @@ class _File:
         self._syms = None
         self._members: dict = {}  # {sym: the assignments to its members, each with its function}
         self._read = None  # the syms used in another way than as a source of `Object.assign`
+        self._targets: dict = {}  # {id of a call: what it runs}
+        self._locals = None  # [(local name, file, imported name)] of the imports
+        self._types: dict = {}  # {class id: {field: the types its constructor declares for it}}
+        self._made: dict = {}  # {(class id, field): the class the field is declared as}
+        self._new_fields: dict = {}  # {(class id, field, name): the method of what `new` gives the field}
 
     def path(self, e, fn) -> list | None:
         """The properties that lead from the incoming request or context to `e`; None when `e` is
@@ -378,6 +403,35 @@ class _File:
     def _target(self, call, fn) -> tuple | None:
         """(file, function) that `call` (or `new`) runs: a first-party function, or a constructor or
         method of a class of the project. () when a class takes what it is given nowhere."""
+        if id(call) not in self._targets:
+            self._targets[id(call)] = self._resolve_target(call, fn)
+        return self._targets[id(call)]
+
+    def _unfollowed(self, call, hit) -> str | None:
+        """The name of the method call `call` of a NestJS file when what it runs is not known, or has
+        no body: any method of that name may be the one."""
+        callee = call.get("callee") or {}
+        name = callee.get("prop")
+        if not self.nest or call.get("k") != "call" or not name or hit and hit[1].body:
+            return None
+        root = _root(callee)
+        sym = root.get("sym") or ""
+        if root.get("k") == "name" and root.get("id") not in ("this", "super") and (not sym or sym.startswith("npm:")):
+            return None  # a global or a package
+        return name
+
+    def _hand_by_name(self, call, hit, found: list) -> None:
+        """Give the arguments of a method call that nothing resolves to every function of its name."""
+        name = self._unfollowed(call, hit)
+        for i, values in enumerate(found if name else []):
+            given = self.project.named_given.setdefault((name, i), set())
+            new = values - given
+            if new:
+                given |= new
+                for rel, g in self.project.by_name(name):
+                    self._bind_param(rel, g, i, new)
+
+    def _resolve_target(self, call, fn) -> tuple | None:
         callee = call.get("callee") or {}
         hit = resolve_function(self.model, self.rel, callee, fn)
         if hit:
@@ -414,34 +468,44 @@ class _File:
     def _injected_method(self, cls, field, name) -> tuple | None:
         """The method `name` of the class of the project that is declared as the type of the
         constructor parameter `field`: what the NestJS container gives."""
-        f = self.model.ir[self.rel]
-        for i in f.imports:
-            for n in i.names:
-                local = n.get("local")
-                other = self.model.ir.get(i.resolved)
-                if not local or other is None:
-                    continue
-                if self._declares(cls, field, local):
-                    for made in other.classes:
-                        if made.name == n.get("imported"):
-                            return self._method_in(i.resolved, made, name)
-        for made in f.classes:
-            if self._declares(cls, field, made.name):
-                return self._method_in(self.rel, made, name)
-        return None
+        key = (id(cls), field)
+        if key not in self._made:
+            self._made[key] = self._declared_class(cls, field)
+        made = self._made[key]
+        return self._method_in(*made, name) if made else None
 
-    def _declares(self, cls, field, kind) -> bool:
-        lines = read_lines(self.model, self.rel)
+    def _declared_class(self, cls, field) -> tuple | None:
+        """(file, class) declared as the type of the constructor parameter `field`."""
         f = self.model.ir[self.rel]
-        pattern = r"\b%s\s*\??\s*:\s*%s\b" % (re.escape(str(field)), re.escape(str(kind)))
-        return any(g is not None and g.name in (None, "constructor") and g.line > 0
-                   and re.search(pattern, "\n".join(lines[g.line - 1:g.end_line or g.line]))
-                   for g in map(f.function, cls.methods))
+        if self._locals is None:
+            self._locals = [(n["local"], i.resolved, n.get("imported")) for i in f.imports
+                            for n in i.names if n.get("local") and i.resolved in self.model.ir]
+        kinds = self._field_types(cls).get(str(field), ())
+        for local, rel, imported in self._locals:
+            if local in kinds:
+                for made in self.model.ir[rel].classes:
+                    if made.name == imported:
+                        return rel, made
+        return next(((self.rel, made) for made in f.classes if made.name in kinds), None)
+
+    def _field_types(self, cls) -> dict:
+        """{name: the types written after it in the constructor of `cls`}."""
+        if id(cls) not in self._types:
+            types = self._types[id(cls)] = {}
+            lines = read_lines(self.model, self.rel)
+            for g in map(self.model.ir[self.rel].function, cls.methods):
+                if g is not None and g.name in (None, "constructor") and g.line > 0:
+                    for name, kind in _DECLARED.findall("\n".join(lines[g.line - 1:g.end_line or g.line])):
+                        types.setdefault(name, set()).add(kind)
+        return self._types[id(cls)]
 
     def _method_in(self, rel, cls, name) -> tuple | None:
-        f = self.model.ir[rel]
-        found = [g for m in cls.methods if (g := f.function(m)) is not None and g.name == name]
-        return (rel, found[-1]) if found else None
+        key = (rel, id(cls))
+        if key not in self.project.methods:
+            f = self.model.ir[rel]
+            self.project.methods[key] = {g.name: g for m in cls.methods if (g := f.function(m)) is not None}
+        found = self.project.methods[key].get(name)
+        return (rel, found) if found else None
 
     def _class(self, callee, fn) -> tuple | None:
         found = origins(self.model, self.rel, callee, fn)
@@ -467,6 +531,12 @@ class _File:
     def _method_of_field(self, cls, field, name) -> tuple | None:
         """The method `name` of the class of `this.field`, when `new` in the declaration or the
         constructor of `cls` is all the field is ever given and only its members are called."""
+        key = (id(cls), field, name)
+        if key not in self._new_fields:
+            self._new_fields[key] = self._made_by_new(cls, field, name)
+        return self._new_fields[key]
+
+    def _made_by_new(self, cls, field, name) -> tuple | None:
         f = self.model.ir[self.rel]
         values = [(x.get("init"), f.function(f.top)) for x in cls.fields if x.get("name") == field]
         for rel, other in self.model.ir.items():
@@ -567,7 +637,7 @@ class _File:
             return found
         if k == "call":
             callee, args = e.get("callee") or {}, e.get("args") or []
-            if self.nest and _of_context(callee, args):
+            if self.nest and self._of_context(callee, args, fn):
                 return {_REQUEST}
             if self.nest and callee.get("prop") == "getArgs" and not args:
                 return {(("0",), ())}
@@ -575,8 +645,9 @@ class _File:
                 return again(args[0])
             if self.project.returns:
                 hit = self._target(e, fn)
-                if hit:
-                    return set(self.project.returns.get((hit[0], hit[1].id)) or ())
+                found = set(self.project.returns.get((hit[0], hit[1].id)) or ()) if hit else set()
+                name = self._unfollowed(e, hit)
+                return found | (self.project.named_returns.get(name) or set()) if name else found
         return set()
 
     def _sym(self, fn, name) -> str | None:
@@ -634,13 +705,17 @@ class _File:
         """A middleware that takes its request apart, and what an HTTP server or an app, router or
         route is given to run, whatever its parameters are called."""
         for fn in self.model.ir[self.rel].functions:
-            if fn.params and fn.params[0].pattern and any(p.name in RESPONDERS for p in fn.params[1:]):
+            # a middleware class that takes its request apart, whatever stands beside it
+            if fn.params and fn.params[0].pattern and (self.nest and fn.name == "use"
+                                                       or any(p.name in RESPONDERS for p in fn.params[1:])):
                 self._bind_param(self.rel, fn, 0, {_REQUEST})
             for n in nodes(fn.body):
                 callee, args = n.get("callee") or {}, n.get("args") or []
                 name = callee.get("prop") or callee.get("id")
                 if n.get("k") != "call":
                     continue
+                if self.nest:
+                    self._seed_hooks(name, callee, args, fn)
                 server = name == "createServer" or name == "on" and args and args[0].get("v") == "request"
                 # `client.interceptors.request.use` is given what goes out
                 outgoing = chain(callee)[1][-3:] in (("interceptors", "request", "use"),
@@ -654,6 +729,19 @@ class _File:
                         # of four parameters given to `use` the first is the error
                         at = 1 if name == "use" and len(g.params) == 4 else 0
                         self._bind_param(rel, g, at, {_REQUEST})
+
+    def _seed_hooks(self, name, callee, args: list, fn) -> None:
+        """The first parameter of a function given to `addHook('onRequest', ..)` or to the
+        `apply(..)` of a middleware consumer."""
+        if name == "addHook" and len(args) > 1 and (args[0].get("k") != "str" or args[0].get("v") in _HOOKS):
+            given = args[1:]
+        elif name == "apply" and (callee.get("obj") or {}).get("k") == "name":
+            given = args
+        else:
+            return
+        for a in given:
+            for rel, g in self._functions(a, fn):
+                self._bind_param(rel, g, 0, {_REQUEST})
 
     def _functions(self, e, fn, depth=0):
         """(file, function) of every function `e` stands for: itself, by name, in an array, or
@@ -710,11 +798,15 @@ class _File:
                     found = self.held(n["e"], fn)
                     if found:
                         self.project.add(self.project.returns, (self.rel, fn.id), found)
+                        if self.nest and fn.name:
+                            self.project.add(self.project.named_returns, fn.name, found)
                 elif k in ("call", "new") and n.get("args"):
                     found = [self.held(a, fn) for a in n["args"]]
                     hit = self._target(n, fn) if any(found) or self.project.values else None
                     for i, values in enumerate(found if hit else []):
                         self._bind_param(*hit, i, values)
+                    if any(found):
+                        self._hand_by_name(n, hit, found)
 
     def _local(self, e) -> bool:
         """Is `e` an object that a variable of this file builds, and no part of the request?"""
@@ -766,6 +858,22 @@ class _File:
                     return True
         return any(self._from_package(x, fn) for x in (callee.get("obj"), root) if x and x.get("id") != "this")
 
+    def _of_context(self, callee, args, fn) -> bool:
+        """May the call hand out the request of a NestJS execution context or socket, or the context
+        of a resolver that holds it?"""
+        prop = callee.get("prop") or callee.get("id")
+        if prop == "getRequest":  # however the HTTP host is held or taken apart
+            return not args
+        if callee.get("k") != "member":
+            return False
+        if prop == "getArgByIndex":
+            index = self._init(args[0], fn)[0] if args else None
+            return bool(args) and ((index or {}).get("k") != "num" or index.get("v") == 0)
+        if prop == "getClient":
+            host = self._init(callee.get("obj"), fn)[0] or {}
+            return not args and (host.get("callee") or {}).get("prop") == "switchToWs"
+        return prop == "getContext" and not args
+
     # -- writes ------------------------------------------------------------------
 
     def _write(self, path: tuple, value, fn) -> None:
@@ -783,7 +891,9 @@ class _File:
         if holder not in _HOLDERS or len(p) > 2:
             return
         if len(p) == 2:
-            if not (p[1] and _lower(p[1]) == "authorization") and not self.client_value(value, fn):
+            # `authorization` among the headers is judged above
+            if not (holder == "headers" and p[1] and _lower(p[1]) == "authorization") \
+                    and not self.client_value(value, fn):
                 self.project.written.add((holder, _name(holder, p[1])))
         elif isinstance(value, dict) and value.get("k") == "obj":
             for pr in value.get("props") or []:
@@ -846,10 +956,11 @@ class _File:
                 if k in ("assign", "assignx"):
                     self._check_write(n, fn)
                 elif k == "arr" and self._escapes(set().union(*(self.held(x, fn) for x in n.get("items") or []))):
-                    if not (parent and parent.get("k") == "call" and self._outside(parent.get("callee") or {}, fn)):
+                    if not (parent and parent.get("k") == "call" and self._outside(parent.get("callee") or {}, fn)
+                            or parent and self.nest and _this_call(parent)):
                         self.project.hits = True
                 elif k in ("call", "new"):
-                    self._check_call(n, fn)
+                    self._check_call(n, parent, fn)
 
     def _check_write(self, n, fn) -> None:
         target = n.get("target") or {}
@@ -881,7 +992,26 @@ class _File:
                    for n in nodes([args, [h[0] for h in held if h]])
                    for name in (n.get("key"), n.get("v") if n.get("k") == "str" else None))
 
-    def _check_call(self, call, fn) -> None:
+    def _kept_by_project(self, call, parent, fn) -> bool:
+        """In a file of NestJS: is what `call` is given kept by the project's own objects? That is a
+        call of something reached from `this` that sets no header, or an object of a class of the
+        project that only such calls are given. The project's methods are followed by their names."""
+        if not self.nest:
+            return False
+        if call.get("k") == "call":
+            return _this_call(call) and not _HEADER_SETTER.match((call.get("callee") or {}).get("prop") or "")
+        if not parent or self._class(call.get("callee") or {}, fn) is None:
+            return False
+        if parent.get("k") == "return" or _this_call(parent):
+            return True
+        sym = parent.get("sym") if parent.get("k") == "var" else None
+        if not sym:
+            return False
+        uses = [(n, above) for n, above, _ in walk_parents(fn.body) if n.get("k") == "name" and n.get("sym") == sym]
+        return all(above and (above.get("k") == "return" or _this_call(above) and n is not above.get("callee"))
+                   for n, above in uses)
+
+    def _check_call(self, call, parent, fn) -> None:
         callee, args = call.get("callee") or {}, call.get("args") or []
         name = callee.get("prop") if callee.get("k") == "member" else callee.get("id")
         if name in _REWRITES and any(not box and _strip(list(path))[:1] == ["rawHeaders"]
@@ -900,19 +1030,22 @@ class _File:
                 self.project.hits = True
             if self.held(args[0], fn):
                 return
-        if self._escapes(found) and not self._outside(callee, fn):
+        if self._escapes(found) and not self._outside(callee, fn) and not self._kept_by_project(call, parent, fn):
             self.project.hits = True
 
 
-def _of_context(callee: dict, args: list) -> bool:
-    """Does the call hand out the request of a NestJS execution context, or the context of a resolver
-    that holds it?"""
-    prop, obj = callee.get("prop"), callee.get("obj") or {}
-    if prop == "getRequest":
-        return (obj.get("callee") or {}).get("prop") == "switchToHttp"
-    if prop == "getArgByIndex":
-        return bool(args) and args[0].get("v") == 0
-    return prop == "getContext" and not args
+def _root(e) -> dict:
+    """What a chain of members and calls starts from."""
+    while isinstance(e, dict) and e.get("k") in ("member", "call", "new", "await"):
+        e = e.get("obj") or e.get("callee") or e.get("e")
+    return e or {}
+
+
+def _this_call(e) -> bool:
+    """Is `e` a call of something reached from `this`?"""
+    callee = e.get("callee") or {}
+    root = _root(callee)
+    return e.get("k") == "call" and callee.get("k") == "member" and root.get("id") == "this" and not root.get("sym")
 
 
 def _member(found: set, key, raw: bool) -> set:

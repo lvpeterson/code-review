@@ -454,12 +454,17 @@ def _fallback_credential(model) -> bool:
 
 def _nest_requests(model) -> dict:
     """{file: the names of request parameters} in the files of NestJS: what a middleware class is
-    given first, and a parameter of a helper or strategy that is called `req` or `request`."""
+    given first, and what the `validate` of a strategy that is handed the request is given first."""
     out: dict = {}
     for rel, f in model.ir.items():
-        if any(i.spec.startswith("@nestjs/") for i in f.imports):
-            out[rel] = {p.name for fn in f.functions for i, p in enumerate(fn.params)
-                        if p.name and (p.name in ("req", "request") or fn.name == "use" and i == 0)}
+        if not any(i.spec.startswith("@nestjs/") for i in f.imports):
+            continue
+        # `passReqToCallback`, or passport-custom: whatever the parameter is called
+        handed = any(i.spec == "passport-custom" for i in f.imports) \
+            or any(n.get("key") == "passReqToCallback" for fn in f.functions for n in _nodes(fn.body))
+        out[rel] = {fn.params[0].name for fn in f.functions if fn.params and fn.params[0].name
+                    and (fn.name == "use" or fn.name in ("validate", "verify", "authenticate")
+                         and (handed or fn.params[0].name in ("req", "request")))}
     return out
 
 
