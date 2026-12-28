@@ -359,18 +359,21 @@ def test_method_security_precedence_follows_the_enabler(tmp_path):
             assert ("JAVA-AUTHZ-002" in ids) == name.startswith("L"), (name, ids)
 
 
+IMPORTS = '@Configuration @ImportResource("classpath:security.xml") class X {}'
+
+
 def test_method_security_precedence_unknown_when_the_enabler_cannot_be_told(tmp_path):
     xml = '<beans xmlns="http://www.springframework.org/schema/beans" xmlns:s="http://www.springframework.org/schema/security"><s:global-method-security secured-annotations="enabled"/></beans>'
     cases = {"both": (NEW, {"G": LEGACY + " class G {}"}),
              "conditional": ("", {"G": '@Profile("x") ' + LEGACY + " class G {}"}),
-             "xml": (NEW, {})}
+             "xml": (NEW, {"X": IMPORTS})}
     for case, (extra, files) in cases.items():
         for name, row in PRECEDENCE.items():
             root = tmp_path / f"{case}-{name}"
             if case == "xml":
                 write_tree(root, {"src/main/resources/security.xml": xml})
             got, _ = precedence(root, name, extra, files)
-            want = row[3] if row[3] == row[4] else "unknown"
+            want = row[3] if row[3] == row[4] and case != "conditional" else "unknown"
             assert got["state"] == want, (case, name, got)
 
 
@@ -421,7 +424,7 @@ def test_xml_global_method_security_is_the_legacy_enabler(tmp_path):
     for name, (body, ann, cls, want) in cases.items():
         root = tmp_path / name
         write_tree(root, {"src/main/resources/security.xml": XML % body})
-        got, ids = one(root, {}, meth(ann, cls, extra=""))
+        got, ids = one(root, {"X": IMPORTS}, meth(ann, cls, extra=""))
         assert got["state"] == want, (name, got)
         assert "JAVA-AUTHZ-003" not in ids, (name, ids)
 
@@ -454,3 +457,120 @@ def test_handler_implementing_the_interface_makes_annotations_unknown(tmp_path):
     for name, files in cases.items():
         got, _ = one(tmp_path / name, {"S": bean, **files}, meth(AUTHN, extra="@EnableMethodSecurity"))
         assert got["state"] == "unknown", (name, got)
+
+
+ON = '<s:global-method-security secured-annotations="enabled"/>'
+RES = "src/main/resources/"
+WEB = "src/main/webapp/WEB-INF/"
+LEGACY_SECURED = "@EnableGlobalMethodSecurity(securedEnabled = true)"
+
+
+def enabled_by(root, files=None, java=None, extra=""):
+    write_tree(root, files or {})
+    return one(root, java or {}, meth(ROLE, extra=extra))
+
+
+def web(param, listener=True):
+    head = "<listener><listener-class>org.springframework.web.context.ContextLoaderListener</listener-class></listener>"
+    return f"<web-app>{head if listener else ''}{param}</web-app>"
+
+
+CONTEXT = ("<context-param><param-name>contextConfigLocation</param-name>"
+           "<param-value>%s</param-value></context-param>")
+SERVLET = ("<servlet><servlet-name>d</servlet-name><servlet-class>org.springframework.web.servlet.DispatcherServlet"
+           "</servlet-class><init-param><param-name>contextConfigLocation</param-name>"
+           "<param-value>%s</param-value></init-param></servlet>")
+
+
+def importer(value, ann=""):
+    return {"X": f"{ann} @Configuration @ImportResource({value}) class X {{}}"}
+
+
+def test_xml_that_is_not_shown_to_be_loaded_is_unknown(tmp_path):
+    cases = {"unimported": {RES + "old-security.xml": XML % ON},
+             "docs": {"docs/sample-security.xml": XML % ON},
+             "profile": {RES + "sec.xml": XML % f'<beans profile="legacy">{ON}</beans>'}}
+    for name, files in cases.items():
+        java = importer('"classpath:sec.xml"') if name == "profile" else None
+        got, _ = enabled_by(tmp_path / name, files, java)
+        assert got["state"] == "unknown", (name, got)
+        assert ("profile" if name == "profile" else "not shown to be loaded") in got["reason"], (name, got)
+
+
+def test_loaded_xml_is_the_enabler(tmp_path):
+    xml = {RES + "sec.xml": XML % ON}
+    main = {RES + "main.xml": XML % '<import resource="sec.xml"/>'}
+    cases = {"classpath": (xml, importer('"classpath:sec.xml"')),
+             "bare": (xml, importer('"sec.xml"')),
+             "star": (xml, importer('{"classpath*:sec.xml"}')),
+             "chain": ({**xml, **main}, importer('locations = "classpath:main.xml"')),
+             "context-param": ({**xml, WEB + "web.xml": web(CONTEXT % "classpath:sec.xml")}, {}),
+             "servlet": ({WEB + "s.xml": XML % ON, WEB + "web.xml": web(SERVLET % "/WEB-INF/s.xml", False)}, {})}
+    for name, (files, java) in cases.items():
+        got, ids = enabled_by(tmp_path / name, files, java)
+        assert got["state"] == "protected", (name, got)
+        assert "JAVA-AUTHZ-003" not in ids, (name, ids)
+
+
+def test_a_reference_that_only_might_load_the_xml_is_unknown(tmp_path):
+    xml = {RES + "conf/sec.xml": XML % ON}
+    main = {RES + "main.xml": XML % '<beans profile="p"><import resource="conf/sec.xml"/></beans>'}
+    cases = {"wildcard": (xml, importer('"classpath*:conf/*.xml"')),
+             "non-literal": (xml, importer("Other.PATH")),
+             "placeholder": (xml, importer('"${security.xml}"')),
+             "other-dir": (xml, importer('"classpath:sec.xml"')),
+             "conditional-importer": (xml, importer('"classpath:conf/sec.xml"', '@Profile("p")')),
+             "profiled-import": ({**xml, **main}, importer('"classpath:main.xml"'))}
+    for name, (files, java) in cases.items():
+        got, _ = enabled_by(tmp_path / name, files, java)
+        assert got["state"] == "unknown", (name, got)
+
+
+def test_a_conditional_java_enabler_is_unknown(tmp_path):
+    g = "@Configuration " + LEGACY_SECURED + " class G {}"
+    cases = {"profile": {"G": '@Profile("sec") ' + g},
+             "property": {"G": '@ConditionalOnProperty("x.sec") ' + g},
+             "nested": {"O": '@Profile("sec") class O { static ' + g + " }"},
+             "meta": {"M": '@Profile("sec") @interface M {}', "G": "@M " + g},
+             "import": {"G": g, "I": '@Profile("p") @Configuration @Import(G.class) class I {}'},
+             "import-chain": {"G": g, "H": "@Import(G.class) class H {}",
+                              "I": '@ConditionalOnProperty("x") @Import(H.class) class I {}'},
+             "new": {"G": '@Profile("sec") @Configuration @EnableMethodSecurity(securedEnabled = true) class G {}'}}
+    for name, java in cases.items():
+        got, ids = enabled_by(tmp_path / name, java=java)
+        assert got["state"] == "unknown" and ("@Profile" in got["reason"] or "@Conditional" in got["reason"]), (name, got)
+        assert "JAVA-AUTHZ-003" in ids, (name, ids)
+
+
+def test_an_unconditional_enabler_beside_a_conditional_one(tmp_path):
+    cond = {"H": '@Profile("p") @Configuration ' + LEGACY_SECURED + " class H {}"}
+    got, _ = enabled_by(tmp_path / "same", java={"G": "@Configuration " + LEGACY_SECURED + " class G {}", **cond})
+    assert got["state"] == "protected", got
+    got, _ = enabled_by(tmp_path / "import", java={"G": LEGACY_SECURED + " class G {}",
+                                                   "I": '@Profile("p") @Import(G.class) class I {}',
+                                                   "J": "@Configuration @Import(G.class) class J {}"})
+    assert got["state"] == "protected", got
+
+
+def test_unimported_xml_does_not_change_an_enabled_application(tmp_path):
+    for name, files in (("control", {}), ("xml", {RES + "s.xml": XML % ON})):
+        got, ids = enabled_by(tmp_path / name, files, extra="@EnableMethodSecurity")
+        assert got["state"] == "unprotected", (name, got)
+        assert {"JAVA-AUTHZ-001", "JAVA-AUTHZ-003"} <= set(ids), (name, ids)
+
+
+def test_a_reference_in_a_module_that_is_not_deployed_loads_nothing(tmp_path):
+    pom = "<project><groupId>com.example</groupId><artifactId>%s</artifactId>%s</project>"
+    dep = "<dependencies><dependency><groupId>com.example</groupId><artifactId>lib</artifactId></dependency></dependencies>"
+    ref = '@Configuration @ImportResource("classpath:sec.xml") public class X {}'
+    for name, d, want in (("apart", "", "unknown"),):
+        files = {"pom.xml": pom % ("top", "<modules><module>lib</module><module>a</module><module>b</module></modules>"),
+                 "lib/pom.xml": pom % ("lib", ""), "a/pom.xml": pom % ("a", dep), "b/pom.xml": pom % ("b", dep),
+                 "lib/src/main/resources/sec.xml": XML % ON,
+                 "a/src/main/java/a/C.java": meth(ROLE, extra="").replace("package x", "package a"),
+                 "b/src/main/java/b/X.java": "package b; " + ref}
+        write_tree(tmp_path / name, files)
+        m = fresh_model(tmp_path / name)
+        rs = routes_spring.discover(m)
+        rules_auth.check(m, rs)
+        assert rs[0].meta["auth"]["state"] == want, rs[0].meta["auth"]

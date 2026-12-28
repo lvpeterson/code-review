@@ -188,6 +188,13 @@ def _flag_state(ms, flag: str) -> str:
     return "on" if getattr(ms, flag) else "unreadable" if flag in ms.unresolved_flags else "off"
 
 
+def _unread_why(model, ms, flag: str) -> str:
+    why = ms.why.get(flag, "")
+    if why.startswith(security_spring.NOT_LOADED) and why not in model.notes:
+        model.notes.append(why)
+    return why or "the method-security enabling flag could not be read"
+
+
 def _level(model, sec, anns: list[tuple[Annotation, FileIR]], t: TypeDecl | None,
            m: Method | None, label: str, slot: str) -> tuple[str, str, str]:
     """(state, source, reason) of one slot at one level; state is protected|public|unknown|none."""
@@ -204,7 +211,7 @@ def _level(model, sec, anns: list[tuple[Annotation, FileIR]], t: TypeDecl | None
                     public, source = True, f"@{name} on {label}"
                 elif state == "unreadable":
                     unknown = True
-                    reason = reason or f"@{name} on {label}: the method-security enabling flag could not be read"
+                    reason = reason or f"@{name} on {label}: {_unread_why(model, ms, 'pre_post')}"
             elif name in _FLAG_OF:
                 state = _flag_state(ms, _FLAG_OF[name])
                 custom = _custom_handler(model, sec.dirs) \
@@ -229,8 +236,7 @@ def _level(model, sec, anns: list[tuple[Annotation, FileIR]], t: TypeDecl | None
                                             f"@{name} expression on {label} could not be evaluated")
                 elif state == "unreadable":
                     unknown = True
-                    reason = reason or (f"@{name} on {label}: the method-security enabling "
-                                        "flag could not be read")
+                    reason = reason or f"@{name} on {label}: {_unread_why(model, ms, _FLAG_OF[name])}"
             elif name == "PermitAll":
                 public, source = True, source or "@PermitAll"
             elif name == "DenyAll":
@@ -239,8 +245,7 @@ def _level(model, sec, anns: list[tuple[Annotation, FileIR]], t: TypeDecl | None
                     protected, source = True, f"@DenyAll on {label}"
                 elif state == "unreadable":
                     unknown = True
-                    reason = reason or (f"@DenyAll on {label}: the method-security enabling "
-                                        "flag could not be read")
+                    reason = reason or f"@DenyAll on {label}: {_unread_why(model, ms, 'jsr250')}"
     if protected:
         return "protected", source, ""
     if unknown:
@@ -427,7 +432,8 @@ def _method_verdict(model, sec, route) -> tuple[str, str, str]:
         return _combined(model, sec, route, got, [s for k in _KINDS for s in k])
 
     ms = sec.method_security
-    if len(ms.modes) == 1 and not (ms.conditional or sec.hidden_config or sec.external_config):
+    # modes include those of enablers that only may be active
+    if len(ms.modes) == 1 and not (sec.hidden_config or sec.external_config):
         return under(next(iter(ms.modes)))
     new, legacy = under("new"), under("legacy")
     if new[0] == legacy[0]:

@@ -7,6 +7,7 @@ unknown is never presented as protected.
 """
 from __future__ import annotations
 
+import posixpath
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -112,8 +113,26 @@ class MethodSecurity:
     # How it is enabled: "new" (@EnableMethodSecurity, reactive) and/or "legacy"
     # (@EnableGlobalMethodSecurity); the two combine annotation kinds differently.
     modes: frozenset = frozenset()
-    conditional: bool = False  # an enabling type is @Profile/@Conditional*
     opaque: str = ""  # XML that can replace what the annotations say
+    # flag -> why it is unreadable, when an enabler is conditional or not shown to be loaded
+    why: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class _Enabler:
+    """One `@Enable*MethodSecurity` or `<global-method-security>`."""
+    ms: MethodSecurity
+    what: str
+    condition: str = ""  # why it may be inactive; "" when unconditional
+    xml: str = ""        # the XML file that declares it, which something has to load
+
+
+@dataclass
+class _Ref:
+    """A place that loads an XML file."""
+    value: str | None  # the resource location as written; None: it cannot be read
+    kind: str          # "java", "web" (web.xml) or "xml" (<import>)
+    condition: str = ""
 
 
 @dataclass
@@ -126,6 +145,11 @@ class ModuleSignals:
     # stack ("servlet" / "reactive") -> why a production setting turns its default chain off
     default_off: dict[str, str] = field(default_factory=dict)
     enabled: frozenset = frozenset()  # stacks with an unconditional @Enable(WebFlux)Security
+    # what method security rests on; whether it is active depends on what the unit loads
+    enablers: list[_Enabler] = field(default_factory=list)
+    refs: list[_Ref] = field(default_factory=list)  # from @ImportResource and web.xml
+    xmls: list[str] = field(default_factory=list)   # XML files outside test directories
+    imports: dict[str, list[_Ref]] = field(default_factory=dict)  # XML file -> its <import>s
 
 
 @dataclass
@@ -228,7 +252,7 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
     reached = units.reach(model, unit)
     visible = list(reached.paths)
     sigs = [sec.modules[d] for d in visible if d in sec.modules]
-    ms = _merge_method_security([s.method_security for s in sigs])
+    ms = _decide_method_security(sigs)
     externals = [p for s in sigs if s.external_config for p in s.external_config.split("; ")]
     hidden = [s.hidden_config for s in sigs if s.hidden_config]
     hidden += [_unread_build(by_dir[d]) for d in visible if by_dir[d].build_unreadable]
@@ -1075,7 +1099,7 @@ class _Builder:
                 default_off.setdefault(stack, why)
         return SecurityModel(chains, ignoring, any(s.starter for s in everything),
                              external or None,
-                             _merge_method_security([s.method_security for s in everything]),
+                             _decide_method_security(everything),
                              signals, hidden or None, default_off=default_off,
                              enabled=frozenset().union(*(s.enabled for s in everything)))
 
@@ -1090,13 +1114,12 @@ class _Builder:
         external = "; ".join(dict.fromkeys(x for x in (external, *mentioned, *undecided) if x)) or None
         if hidden:
             external = "; ".join(x for x in (external, hidden) if x)
-        ms = _merge_method_security([self._method_security(files), *xml_ms])
-        if hidden:  # a swallowed @Enable*MethodSecurity could have turned a flag on
-            ms.unresolved_flags |= {k for k in ("pre_post", "secured", "jsr250")
-                                    if not getattr(ms, k)}
-            ms.resolved = not ms.unresolved_flags
         enabled = self._enabled(files)
-        return ModuleSignals(self._starter(mod, enabled), external, ms, hidden, default_off, enabled)
+        sig = ModuleSignals(self._starter(mod, enabled), external, None, hidden, default_off, enabled,
+                            [*self._method_security(files), *xml_ms], self._import_resources(files))
+        self._xml_references(others, sig)
+        sig.method_security = _decide_method_security([sig])
+        return sig
 
     def _hidden_config(self, files: list[FileIR]) -> str | None:
         """Unparsed files and files with syntax errors may have lost security configuration to
@@ -1408,7 +1431,7 @@ class _Builder:
 
     # -- files other than the parsed Java sources
 
-    def _xml_security(self, files: list[str]) -> tuple[list[str], list[MethodSecurity]]:
+    def _xml_security(self, files: list[str]) -> tuple[list[str], list[_Enabler]]:
         """(XML that is not modelled, the method security that XML enables)."""
         out, enabling = [], []
         for rel in files:
@@ -1422,9 +1445,9 @@ class _Builder:
             at = plain.find(_SECURITY_NS.encode())
             line = _security_element_line(data, plain.count(b"\n", 0, at) + 1) if at >= 0 else 0
             if line:
-                ms, modelled = _xml_method_security(data, rel)
-                if ms is not None and "test" not in rel.split("/")[:-1]:
-                    enabling.append(ms)
+                found, modelled = _xml_method_security(data, rel)
+                if found and "test" not in rel.split("/")[:-1]:
+                    enabling += found
                 else:
                     modelled = False
                 if not modelled:
@@ -1479,12 +1502,8 @@ class _Builder:
                     reasons.append(msg)
         return "; ".join(reasons) or None
 
-    def _method_security(self, files: list[FileIR]) -> MethodSecurity:
-        pre = sec = jsr = False
-        self._ms_unres: set[str] = set()
-        source: tuple[str, int] | None = None
-        modes: set[str] = set()
-        conditional = False
+    def _method_security(self, files: list[FileIR]) -> list[_Enabler]:
+        out: list[_Enabler] = []
         wanted = ("EnableMethodSecurity", "EnableGlobalMethodSecurity", "EnableReactiveMethodSecurity")
         for f in files:
             for t in iter_types(f):
@@ -1495,14 +1514,104 @@ class _Builder:
                     if hit is None:
                         continue
                     ann, af = hit
+                    self._ms_unres: set[str] = set()
                     p, s, j = self._flags(ann, af, t)
-                    pre, sec, jsr = pre or p, sec or s, jsr or j
-                    source = source or (f.path, a.line)
-                    modes.add("legacy" if _an(ann) == "EnableGlobalMethodSecurity" else "new")
-                    conditional = conditional or bool(self._conditional(f, t, None))
-        enabled = {"pre_post": pre, "secured": sec, "jsr250": jsr}
-        unres = {k for k in self._ms_unres if not enabled[k]}
-        return MethodSecurity(pre, sec, jsr, source, not unres, unres, frozenset(modes), conditional)
+                    mode = "legacy" if _an(ann) == "EnableGlobalMethodSecurity" else "new"
+                    ms = MethodSecurity(p, s, j, (f.path, a.line), not self._ms_unres, self._ms_unres,
+                                        frozenset({mode}))
+                    out.append(_Enabler(ms, f"@{_an(ann)} on {t.name} ({f.path}:{a.line})",
+                                        self._registration_condition(t)))
+        return out
+
+    # -- whether a configuration class or XML file is loaded
+
+    def _all_types(self):
+        for f in self.model.files:
+            for t in iter_types(f):
+                yield f, t
+
+    def _importers(self) -> dict[int, list[TypeDecl]]:
+        """id of a type -> the types (annotation types too) that `@Import` it."""
+        cached = self.model.cache.get("importers")
+        if cached is None:
+            cached = self.model.cache["importers"] = {}
+            for f, t in self._all_types():
+                for a in t.annotations:
+                    if _an(a) != "Import":
+                        continue
+                    for it in _items(a.args.get("value")):
+                        if isinstance(it, dict) and it.get("k") == "class_lit":
+                            target = self.index.resolve_type(it["type"], f)
+                            if target is not None:
+                                cached.setdefault(id(target), []).append(t)
+        return cached
+
+    def _registration_condition(self, t: TypeDecl, path: frozenset = frozenset()) -> str:
+        """Why the class may not be registered ('' when nothing says so): a condition on it or
+        on an enclosing type, or only conditional ways to import it."""
+        if id(t) in path:
+            return f"{t.name} is imported in a cycle"
+        path |= {id(t)}
+        cur, seen = t, set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            cf = self.index.file_of(cur)
+            for a in cur.annotations:
+                for x, _f, _t, _d in self._expand(a, cf, cur):
+                    n = _an(x)
+                    if n == "Profile" or n.startswith("Conditional"):
+                        return f"@{n} on {cur.name}"
+            conds = [self._import_condition(i, path) for i in self._importers().get(id(cur), [])]
+            if conds and all(conds):
+                return f"{cur.name} is imported only conditionally: {conds[0]}"
+            cur = self.index.resolve_type(cur.outer, cf) if cur.outer else None
+        if "abstract" in t.modifiers:  # registered only as one of its subclasses
+            conds = [self._registration_condition(s, path) for _, s in self._all_types()
+                     if "abstract" not in s.modifiers and any(x is t for x in self.index.supertypes(s))]
+            if not conds:
+                return f"{t.name} is abstract and has no subclass"
+            if all(conds):
+                return conds[0]
+        return ""
+
+    def _import_condition(self, importer: TypeDecl, path: frozenset) -> str:
+        own = self._registration_condition(importer, path)
+        if own or importer.kind != "annotation":
+            return own
+        conds = [self._registration_condition(t, path) for f, t in self._all_types()
+                 if any(self.index.resolve_type(a.name, f) is importer for a in t.annotations)]
+        if not conds:
+            return f"@{importer.name} is not used"
+        return conds[0] if all(conds) else ""
+
+    def _import_resources(self, files: list[FileIR]) -> list[_Ref]:
+        out: list[_Ref] = []
+        for f, t, a in self._annotated(files):
+            for ann, af, at, _depth in self._expand(a, f, t):
+                if _an(ann) != "ImportResource":
+                    continue
+                cond = self._registration_condition(t)
+                for key in ("value", "locations"):
+                    for item in _items(ann.args.get(key)):
+                        if item is None:
+                            continue
+                        values = self.index.string_values(item, af, at)
+                        out += [_Ref(v, "java", cond) for v in ([None] if values is None else values)]
+        return out
+
+    def _xml_references(self, files: list[str], sig: ModuleSignals) -> None:
+        for rel in files:
+            if not rel.lower().endswith(".xml") or "test" in rel.split("/")[:-1]:
+                continue
+            sig.xmls.append(rel)
+            try:
+                data = (self.model.root / rel).read_bytes()
+            except OSError:
+                continue
+            if rel == "WEB-INF/web.xml" or rel.endswith("/WEB-INF/web.xml"):
+                sig.refs += _web_refs(data, rel)
+            elif b"import" in data.replace(b"\0", b""):
+                sig.imports[rel] = _xml_imports(data)
 
     def _enable_ann(self, a, f, wanted, seen: set | None = None):
         seen = set() if seen is None else seen
@@ -1566,56 +1675,235 @@ _XML_FLAGS = (("pre_post", "pre-post-annotations"), ("secured", "secured-annotat
 _XML_OPAQUE = ("metadata-source-ref", "access-decision-manager-ref", "run-as-manager-ref", "mode")
 
 
-def _xml_method_security(data: bytes, rel: str) -> tuple[MethodSecurity | None, bool]:
-    """(what `<global-method-security>` in this document enables, or None without one; whether
-    the document uses nothing else of the Spring Security namespace)."""
+def _items(expr) -> list:
+    return expr.get("items", []) if isinstance(expr, dict) and expr.get("k") == "array" else [expr]
+
+
+def _walk_xml(data: bytes, element) -> None:
+    """Call `element(local name, namespace, attrs, ancestors, line, profiled)` for each element;
+    `profiled`: it is in a `profile` of its own or of an ancestor. Raises on malformed XML."""
     parser = expat.ParserCreate(namespace_separator="}")
-    prefix = _SECURITY_NS + "}"
-    stack: list[str] = []
-    found: list[tuple[dict, int]] = []
-    other, opaque, profile = [], [], []
+    stack: list[tuple[str, str, bool]] = []  # (local name, namespace, profiled)
 
     def start(name, attrs) -> None:
-        local = name[len(prefix):] if name.startswith(prefix) else ""
-        if "profile" in attrs:
-            profile.append(name)
-        if stack and stack[-1] == "global-method-security" and local != "expression-handler":
-            opaque.append(local or name)
-        if local == "global-method-security":
-            found.append((attrs, parser.CurrentLineNumber))
-            opaque.extend(k for k in _XML_OPAQUE if k in attrs)
-        elif local and not (local == "expression-handler" and stack[-1:] == ["global-method-security"]):
-            other.append(local)
-        if any(a.startswith(prefix) for a in attrs):
-            other.append(name)
-        stack.append(local)
+        ns, _, local = name.rpartition("}")
+        profiled = "profile" in attrs or bool(stack and stack[-1][2])
+        element(local, ns, attrs, stack, parser.CurrentLineNumber, profiled)
+        stack.append((local, ns, profiled))
 
     parser.StartElementHandler = start
     parser.EndElementHandler = lambda _: stack.pop()
+    parser.Parse(data, True)
+
+
+def _xml_method_security(data: bytes, rel: str) -> tuple[list[_Enabler], bool]:
+    """(what each `<global-method-security>` in this document enables; whether the document
+    uses nothing else of the Spring Security namespace)."""
+    prefix = _SECURITY_NS + "}"
+    found: list[tuple[dict, int, bool]] = []
+    other, opaque = [], []
+
+    def element(local, ns, attrs, stack, line, profiled) -> None:
+        mine = local if ns == _SECURITY_NS else ""
+        parent = stack[-1][0] if stack and stack[-1][1] == _SECURITY_NS else ""
+        if parent == "global-method-security" and mine != "expression-handler":
+            opaque.append(local)
+        if mine == "global-method-security":
+            found.append((attrs, line, profiled))
+            opaque.extend(k for k in _XML_OPAQUE if k in attrs)
+        elif mine and not (mine == "expression-handler" and parent == "global-method-security"):
+            other.append(mine)
+        if any(a.startswith(prefix) for a in attrs):
+            other.append(local)
+
+    try:
+        _walk_xml(data, element)
+    except Exception:  # noqa: BLE001 -- malformed or in an unknown encoding
+        return [], False
+    out = []
+    for attrs, line, profiled in found:
+        flags = {k: attrs.get(x) == "enabled" for k, x in _XML_FLAGS}
+        unread = {k for k, x in _XML_FLAGS if attrs.get(x) not in (None, "enabled", "disabled")}
+        why = (f"<global-method-security> in {rel}:{line} uses {opaque[0]}, "
+               "which can replace what the annotations say") if opaque else ""
+        ms = MethodSecurity(flags["pre_post"], flags["secured"], flags["jsr250"], (rel, line),
+                            not unread, unread, frozenset({"legacy"}), why)
+        out.append(_Enabler(ms, f"<global-method-security> in {rel}:{line}",
+                            "it is under <beans profile>" if profiled else "", rel))
+    return out, bool(found) and not other
+
+
+_BEANS_NS = "http://www.springframework.org/schema/beans"
+
+
+def _xml_imports(data: bytes) -> list[_Ref]:
+    out: list[_Ref] = []
+
+    def element(local, ns, attrs, stack, line, profiled) -> None:
+        if local == "import" and ns in ("", _BEANS_NS) and "resource" in attrs:
+            out.append(_Ref(attrs["resource"], "xml",
+                            "it is imported under <beans profile>" if profiled else ""))
+
+    try:
+        _walk_xml(data, element)
+    except Exception:  # noqa: BLE001
+        return [_Ref(None, "xml")]
+    return out
+
+
+_WEB_ROOTS = ("src/main/webapp", "WebContent", "WebRoot")
+
+
+def _web_refs(data: bytes, rel: str) -> list[_Ref]:
+    """The XML files web.xml loads: `contextConfigLocation` as a context parameter or of a
+    DispatcherServlet, and (conditionally) the default locations."""
+    text: list[str] = []
+    params: list[tuple[str, str, int]] = []  # (name, value, servlet index or -1)
+    servlets: list[dict] = []
+    open_: list[str] = []
+    cur: dict = {}
+    parser = expat.ParserCreate(namespace_separator="}")
+
+    def start(name, attrs) -> None:
+        local = name.rpartition("}")[2]
+        open_.append(local)
+        text.clear()
+        if local == "servlet":
+            servlets.append({})
+        if local in ("context-param", "init-param"):
+            cur.clear()
+
+    def end(name) -> None:
+        local = open_.pop()
+        value = "".join(text).strip()
+        text.clear()
+        in_servlet = "servlet" in open_
+        if local in ("param-name", "param-value"):
+            cur[local] = value
+        elif local in ("servlet-name", "servlet-class") and open_[-1:] == ["servlet"]:
+            servlets[-1][local] = value
+        elif local == "context-param" or (local == "init-param" and in_servlet):
+            if cur.get("param-name") == "contextConfigLocation":
+                params.append((cur.get("param-value", ""), local, len(servlets) - 1 if in_servlet else -1))
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = text.append
     try:
         parser.Parse(data, True)
-    except Exception:  # noqa: BLE001 -- malformed or in an unknown encoding
-        return None, False
-    if not found:
-        return None, False
-    flags = {k: any(a.get(x) == "enabled" for a, _ in found) for k, x in _XML_FLAGS}
-    unread = {k for k, x in _XML_FLAGS if not flags[k]
-              and any(a.get(x) not in (None, "enabled", "disabled") for a, _ in found)}
-    why = (f"<global-method-security> in {rel}:{found[0][1]} uses {opaque[0]}, "
-           "which can replace what the annotations say") if opaque else ""
-    return MethodSecurity(flags["pre_post"], flags["secured"], flags["jsr250"], (rel, found[0][1]),
-                          not unread, unread, frozenset({"legacy"}), bool(profile), why), not other
+    except Exception:  # noqa: BLE001
+        return [_Ref(None, "web")] if b"contextConfigLocation" in data.replace(b"\0", b"") else []
+    standard = any(rel == f"{w}/WEB-INF/web.xml" or rel.endswith(f"/{w}/WEB-INF/web.xml") for w in _WEB_ROOTS)
+    outside = "" if standard else f"{rel} is outside a web application root"
+    out: list[_Ref] = []
+    for value, _kind, i in params:
+        cond = outside
+        if i >= 0 and not servlets[i].get("servlet-class", "").endswith(".DispatcherServlet"):
+            cond = cond or "it is the parameter of another servlet"
+        out += [_Ref(v, "web", cond) for v in re.split(r"[,;\s]+", value) if v]
+    default = "web.xml may load it by default"
+    out.append(_Ref("/WEB-INF/applicationContext.xml", "web", default))
+    out += [_Ref(f"/WEB-INF/{s['servlet-name']}-servlet.xml", "web", default)
+            for s in servlets if s.get("servlet-name")]
+    return out
 
 
-def _merge_method_security(parts: list[MethodSecurity]) -> MethodSecurity:
-    enabled = {"pre_post": any(p.pre_post for p in parts), "secured": any(p.secured for p in parts),
-               "jsr250": any(p.jsr250 for p in parts)}
-    unres = {k for p in parts for k in p.unresolved_flags if not enabled[k]}
-    source = next((p.source for p in parts if p.source), None)
-    return MethodSecurity(enabled["pre_post"], enabled["secured"], enabled["jsr250"], source,
-                          not unres, unres, frozenset().union(*(p.modes for p in parts)),
-                          any(p.conditional for p in parts),
-                          next((p.opaque for p in parts if p.opaque), ""))
+def _resolve_xml(ref: _Ref, base: str, xmls: list[str]) -> list[tuple[str, str]]:
+    """(file, why it is only a possible target; '' when certain) for a resource location."""
+    value = ref.value
+    if value is None or "${" in value or "#{" in value:
+        return [(r, "a resource location that cannot be read may name it") for r in xmls]
+    value = value.strip()
+    scheme = re.match(r"(classpath\*?|file|https?|jar):", value)
+    scheme = scheme.group(1) if scheme else ""
+    raw = value[len(scheme) + 1:] if scheme else value
+    path = posixpath.normpath(raw.lstrip("/"))
+    might = f"the resource location {value} may name it"
+    if "*" in path or "?" in path:
+        rx = "".join(".*" if c == "**" else "[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c)
+                     for c in re.split(r"(\*\*|\*|\?)", path))
+        rx = re.compile(f"(?:^|/){rx.replace('.*/', '(?:.*/)?')}$")
+        return [(r, might) for r in xmls if rx.search(r)]
+    exact: list[str] = []
+    if ref.kind == "xml" and not scheme and not raw.startswith("/"):
+        want = posixpath.normpath(posixpath.join(posixpath.dirname(base), raw))
+        exact = [r for r in xmls if r == want]
+        path = posixpath.normpath(raw)
+    elif scheme in ("", "classpath", "classpath*"):
+        roots = [] if ref.kind == "web" and not scheme else ["src/main/resources"]
+        roots += [] if scheme else list(_WEB_ROOTS)
+        exact = [r for r in xmls
+                 if any(r == f"{w}/{path}" or r.endswith(f"/{w}/{path}") for w in roots)]
+    if exact:
+        why = "" if len(exact) == 1 or scheme == "classpath*" else f"more than one file is {value}"
+        return [(r, why) for r in exact]
+    return [(r, might) for r in xmls if r == path or r.endswith("/" + path)]
+
+
+def _loaded_xml(sigs: list[ModuleSignals]) -> dict[str, str]:
+    """XML file -> '' when certainly loaded, else why it only may be. Unnamed files are absent."""
+    xmls = list(dict.fromkeys(r for s in sigs for r in s.xmls))
+    imports = {k: v for s in sigs for k, v in s.imports.items()}
+    state: dict[str, str] = {}
+    todo: list[str] = []
+
+    def follow(ref: _Ref, base: str, inherited: str) -> None:
+        for rel, why in _resolve_xml(ref, base, xmls):
+            why = inherited or ref.condition or why
+            if rel not in state or (state[rel] and not why):
+                state[rel] = why
+                todo.append(rel)
+
+    for s in sigs:
+        for ref in s.refs:
+            follow(ref, "", "")
+    while todo:
+        rel = todo.pop(0)
+        for ref in imports.get(rel, []):
+            follow(ref, rel, state[rel])
+    return state
+
+
+NOT_LOADED = "method security XML not shown to be loaded"
+
+
+def _decide_method_security(sigs: list[ModuleSignals]) -> MethodSecurity:
+    """What the modules that are deployed together enable. A flag is on only through an enabler
+    that is certainly active; through one that only may be, it is unreadable."""
+    enablers = [e for s in sigs for e in s.enablers]
+    loaded = _loaded_xml(sigs) if any(e.xml for e in enablers) else {}
+    certain: list[_Enabler] = []
+    maybe: list[tuple[_Enabler, str]] = []
+    unshown: list[_Enabler] = []
+    for e in enablers:
+        if e.xml and e.xml not in loaded:
+            unshown.append(e)
+            continue
+        cond = e.condition or (loaded[e.xml] if e.xml else "")
+        if cond:
+            maybe.append((e, f"{e.what} is conditional ({cond})"))
+        else:
+            certain.append(e)
+    if not certain:  # otherwise a file nothing names changes nothing
+        maybe += [(e, f"{NOT_LOADED}: {e.what}") for e in unshown]
+    flags = ("pre_post", "secured", "jsr250")
+    on = {k: any(getattr(e.ms, k) for e in certain) for k in flags}
+    unread = {k for e in certain for k in e.ms.unresolved_flags}
+    why: dict[str, str] = {}
+    for e, reason in maybe:
+        for k in flags:
+            if not on[k] and (getattr(e.ms, k) or k in e.ms.unresolved_flags):
+                unread.add(k)
+                why.setdefault(k, reason)
+    if any(s.hidden_config for s in sigs):  # a swallowed @Enable*MethodSecurity may turn a flag on
+        unread |= set(flags)
+    unread = {k for k in unread if not on[k]}
+    active = [*certain, *(e for e, _ in maybe)]
+    return MethodSecurity(
+        on["pre_post"], on["secured"], on["jsr250"],
+        next((e.ms.source for e in [*active, *unshown]), None), not unread, unread,
+        frozenset().union(*(e.ms.modes for e in active)),
+        next((e.ms.opaque for e in active if e.ms.opaque), ""), why)
 
 
 def _order_ann(m: Method, t: TypeDecl, adapter_fallback: bool = False):
