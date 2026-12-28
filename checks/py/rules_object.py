@@ -2426,7 +2426,7 @@ class _Run:
 
     def client_key(self, frame, call: ast.Call, args: list) -> list:
         """The key arguments the client chooses part of."""
-        if self._written_out_of_sight(frame, call, args):
+        if self._params_written(frame, call) or self._written_out_of_sight(frame, call, args):
             return args
         put = _leaf(call) == "put_item"
         doc = self._reader(frame, call).doc(args[0]) if put else None
@@ -2456,6 +2456,13 @@ class _Run:
                 dicts.append(k.value)
         return any(w.client and w.hidden for d in dicts for w in self.writes.of(frame, d, self._anchor(call))) \
             or any(self._overwritten(frame, n) for d in dicts for n in ast.walk(d))
+
+    def _params_written(self, frame, call: ast.Call) -> bool:
+        """The client may write into a dict inside `**params`: `params['Key'].update(body)`."""
+        return self.writes is not None and any(
+            k.arg is None and isinstance(k.value, ast.Name)
+            and any(w.client for w in self.writes.nested(frame, k.value.id, self._anchor(call)))
+            for k in call.keywords)
 
     def _anchor(self, call: ast.Call) -> ast.Call:
         """The call in the source: itself, or the batch a single-item call stands for."""
@@ -2846,6 +2853,8 @@ class _Run:
         """"" when the key or condition of the call pins it to the user's own items, else the
         severity of the finding."""
         leaf = _leaf(call)
+        if self._params_written(frame, call):
+            return "medium"
         if leaf == "put_item":
             return self._put_access(frame, call, args[0])
         if leaf in _DYNAMO_KEYS:

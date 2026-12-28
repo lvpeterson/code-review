@@ -18,7 +18,7 @@ _ADDS = frozenset({"append", "insert", "extend", "add"})
 _NAMESPACE = frozenset({"locals", "vars", "eval", "exec"})
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 _TESTS = (ast.Compare, ast.FormattedValue, ast.UnaryOp, ast.If, ast.While, ast.Assert, ast.Expr, ast.BinOp,
-          ast.AugAssign, ast.Return, ast.Yield, ast.Starred, ast.JoinedStr, ast.Slice)
+          ast.AugAssign, ast.Return, ast.Yield, ast.JoinedStr, ast.Slice)
 
 
 class Write(NamedTuple):
@@ -52,6 +52,10 @@ class Writes:
         """Every write into the dict `node` is, up to the call `until`."""
         return self._expr(frame, node, until, set(), True)
 
+    def nested(self, frame, name: str, until) -> list:
+        """What code may write into the dicts that `name` holds (`**params`)."""
+        return self._holder(frame, name, until, set())
+
     def through(self, frame, name: str) -> list:
         return self._name(frame, name, None, set(), False)
 
@@ -62,6 +66,8 @@ class Writes:
             return self._name(frame, node.id, until, seen, root)
         out: list = []
         parts: list = []
+        if isinstance(node, ast.Attribute):
+            return self._attribute(frame, node, until, seen)
         if isinstance(node, ast.Dict):
             parts = [v for k, v in zip(node.keys, node.values) if k is None]
         elif isinstance(node, ast.IfExp):
@@ -128,6 +134,30 @@ class Writes:
                         for w in self._expr(frame.caller, value, frame.call, seen, False)]
         return out
 
+    def _attribute(self, frame, node: ast.Attribute, until, seen: set) -> list:
+        """A dict kept on `self`: written where it is kept, here or in a method called from here."""
+        if not (isinstance(node.value, ast.Name) and node.value.id == "self") or (id(frame), node.attr, ".") in seen:
+            return []
+        seen.add((id(frame), node.attr, "."))
+        shape = self.shape_of(frame.fn.node)
+        out: list = []
+        for n in ast.walk(frame.fn.node):
+            if not isinstance(n, (ast.Attribute, ast.Call)) \
+                    or until is not None and not dynamo_keys.runs_before(shape, until, n, None):
+                continue
+            if isinstance(n, ast.Call):
+                func = n.func
+                if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "self":
+                    for child in self._kids(frame, n):
+                        out += self._attribute(child, node, None, seen)
+            elif n.attr == node.attr and isinstance(n.value, ast.Name) and n.value.id == "self":
+                up = shape.parent.get(id(n))
+                if isinstance(n.ctx, ast.Load):
+                    out += self._use(frame, n, until, seen, False)
+                elif isinstance(up, ast.Assign):
+                    out += self._expr(frame, up.value, until, seen, False)
+        return [w._replace(hidden=True) for w in out]
+
     # -- one use -----------------------------------------------------------------------
 
     def _use(self, frame, n, until, seen: set, root: bool) -> list:
@@ -181,7 +211,7 @@ class Writes:
                     for t in targets for w in self._name(frame, t.id, until, seen, False)]
         if isinstance(up, (ast.For, ast.AsyncFor, ast.comprehension)) and up.iter is n:
             return []
-        if isinstance(up, ast.comprehension) or isinstance(up, ast.Subscript) or isinstance(up, _TESTS):
+        if isinstance(up, (ast.comprehension, ast.Subscript, ast.Starred)) or isinstance(up, _TESTS):
             return []
         return [UNREAD]
 
@@ -274,7 +304,7 @@ class Writes:
         up = shape.parent.get(id(node))
         if isinstance(up, ast.keyword):
             up = shape.parent.get(id(up))
-        if isinstance(up, (ast.Dict, ast.List, ast.Tuple, ast.Set, ast.ListComp, ast.GeneratorExp)):
+        if isinstance(up, (ast.Dict, ast.List, ast.Tuple, ast.Set, ast.ListComp, ast.GeneratorExp, ast.Starred)):
             return self._held(frame, up, until, seen)
         if isinstance(up, ast.Call):
             func = up.func
@@ -307,9 +337,7 @@ class Writes:
                 if up.attr not in _ADDS | dynamo_keys.DICT_READS | _DROPS:
                     out.append(UNREAD)
             elif isinstance(up, ast.Subscript) and up.value is n:
-                over = shape.parent.get(id(up))
-                if isinstance(over, (ast.Attribute, ast.Subscript)) and isinstance(up.ctx, ast.Load) \
-                        and getattr(over, "attr", "") not in dynamo_keys.DICT_READS:
+                if isinstance(up.ctx, ast.Load) and not self._only_read(shape, up):
                     out.append(UNREAD)
             elif isinstance(up, ast.keyword) and up.arg is None:
                 continue
@@ -318,6 +346,22 @@ class Writes:
             elif not isinstance(up, _TESTS + (ast.For, ast.AsyncFor, ast.comprehension, ast.Subscript)):
                 out.append(UNREAD)
         return out
+
+    def _only_read(self, shape, node) -> bool:
+        """`holder[k]`, one of the dicts inside, is read and not changed or handed on."""
+        up = shape.parent.get(id(node))
+        if isinstance(up, ast.Attribute):
+            return up.attr in dynamo_keys.DICT_READS
+        if isinstance(up, ast.Subscript) and up.value is node:
+            return isinstance(up.ctx, ast.Load) and self._only_read(shape, up)
+        if isinstance(up, ast.keyword):
+            call = shape.parent.get(id(up))
+            func = getattr(call, "func", None)
+            return up.arg is None or dynamo_keys.pure(func) \
+                or isinstance(func, ast.Attribute) and func.attr in BOTO_CALLS
+        if isinstance(up, ast.Call):
+            return dynamo_keys.pure(up.func)
+        return not isinstance(up, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
 
 
 def _passed(frame, name: str) -> list:

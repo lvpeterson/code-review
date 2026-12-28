@@ -425,3 +425,48 @@ def test_an_owner_name_holding_the_matching_claim_is_accepted(tmp_path, name, cl
                                         ("user_sub", "email"), ("cognito_sub", "name")])
 def test_an_owner_name_holding_another_claim_is_review(tmp_path, name, claim):
     _review(_found(tmp_path, f"table.delete_item(Key={{'{name}': claims['{claim}'], 'note_id': oid}})"))
+
+
+# -- 1: probes of the rule --------------------------------------------------------------------
+
+_HELD = """
+class Svc:
+    def save(self, sub, body):
+        self.item = {'user_id': sub}
+        self.item.update(body)
+        table.put_item(Item=self.item)
+
+    def remove(self, sub, body):
+        self.key = {'user_id': sub}
+        self.merge(body)
+        table.delete_item(Key=self.key)
+
+    def merge(self, body):
+        self.key.update(body)
+
+def fill_from_event(target, event):
+    target.update(json.loads(event['body']))
+"""
+_PROBES = {
+    "attribute_update": "Svc().save(sub, body)",
+    "attribute_method": "Svc().remove(sub, body)",
+    "starred": "k = {'user_id': sub}\nfill_from_event(*[k, event])\ntable.delete_item(Key=k)",
+    "params_nested": "p = {'Key': {'user_id': sub}}\np['Key'].update(body)\ntable.delete_item(**p)",
+    "params_helper": "p = {'Key': {'user_id': sub}}\napply_fields(p['Key'], body)\ntable.delete_item(**p)",
+    "params_alias": "k = {'user_id': sub}\np = {'Key': k}\nq = p['Key']\nq.update(body)\ntable.delete_item(Key=k)",
+    "in_a_list": "k = {'user_id': sub}\nfor d in [k]:\n    d.update(body)\ntable.delete_item(Key=k)",
+    "item_updated_after_it_is_listed": "item = {'user_id': sub}\nops = [{'PutRequest': {'Item': item}}]\n"
+                                       "item.update(body)\ndynamodb.batch_write_item(RequestItems={'orders': ops})",
+}
+
+
+@pytest.mark.parametrize("call", _PROBES.values(), ids=_PROBES)
+def test_a_dict_reached_another_way_is_reported(tmp_path, call):
+    _review(_found(tmp_path, call, _HELPERS + _HELD))
+
+
+def test_params_that_are_only_read_stay_clean(tmp_path):
+    call = ("params = {'Key': {'user_id': sub}}\nlogger.info(params['Key'])\n"
+            "logger.info(params['Key']['user_id'])\ntable.delete_item(**params)")
+    got = _found(tmp_path / "a", call)
+    assert got == _found(tmp_path / "b", "params = {'Key': {'user_id': sub}}\ntable.delete_item(**params)")
