@@ -4,31 +4,80 @@ from __future__ import annotations
 
 import re
 
-from checks.jsengine.bindings import resolve_value
+from checks.jsengine.bindings import origins, resolve_function, resolve_value
 from checks.jsengine.common import is_generator, unrun
 from checks.jsengine.exprs import nodes
+from checks.jsengine.options import walk_parents
 
 _HEADERS = {"headers", "header"}
 _HOLDERS = _HEADERS | {"cookies", "signedCookies", "query"}
 _SCHEME = re.compile(r"(?i)(bearer|basic|token|jwt|apikey|api-key) ")
 _ASSIGN = {"assign", "assignIn", "merge", "mergeWith", "extend", "defaults", "defaultsDeep"}
 _GETTERS = {"get", "header"}
+_REQUEST = ((), ())  # a value: (the keys that lead into it, the properties of the request it then is)
+_APPS = {"npm:express#default", "npm:koa#default"}
+_LOGGING = {"trace", "debug", "info", "warn", "error", "fatal", "log", "verbose"}
+_REWRITES = {"push", "pop", "shift", "unshift", "splice", "fill", "sort", "reverse", "copyWithin"}
+_SETTERS = {"set", "setWith", "update"}
+_MUTATORS = _ASSIGN | _SETTERS | {"defineProperty", "defineProperties", "setPrototypeOf"}
 
 
 def _lower(p) -> str:
     return str(p).lower()
 
 
+class _Project:
+    """What the project's names hold of the incoming request, wherever it is handed, and which values
+    of the request the project writes itself."""
+
+    def __init__(self, model, contexts: dict):
+        self.values: dict = {}  # {sym: the values it may hold}
+        self.returns: dict = {}  # {(rel, function id): the values it may return}
+        self.mixed: set = set()  # parameters that are also given something else
+        self.written: set = set()  # (holder, key or None) that no longer come from the client alone
+        self.hits = False
+        self.changed = False
+        self.files = {rel: _File(self, model, rel, contexts[rel]) for rel in model.ir if not unrun(model, rel)}
+
+    def add(self, table: dict, key, found) -> None:
+        have = table.setdefault(key, set())
+        new = {v for v in found if len(v[0]) <= 3} - have
+        if new:
+            have |= new
+            self.changed = True
+
+    def run(self) -> bool:
+        for f in self.files.values():
+            f.seed_servers()
+        for _ in range(5):  # a value handed on again
+            self.changed = False
+            for f in self.files.values():
+                f.flow()
+            if not self.changed:
+                break
+        for _ in range(3):  # a written value copied into another
+            before = len(self.written)
+            self.hits = False
+            for f in self.files.values():
+                f.check()
+            if len(self.written) == before:
+                break
+        return self.hits
+
+
 class _File:
-    def __init__(self, model, rel, contexts: set):
-        self.model, self.rel, self.contexts = model, rel, contexts
+    def __init__(self, project, model, rel, contexts: set):
+        self.project, self.model, self.rel, self.contexts = project, model, rel, contexts
         self._defs = None
+        self._syms = None
 
     def path(self, e, fn) -> list | None:
         """The properties that lead from the incoming request or context to `e`; None when `e` is
         not part of it."""
         props = []
         while isinstance(e, dict) and e.get("k") == "member":
+            if self._prototype(e, fn):
+                return props[::-1]
             if e.get("prop") == "ctx":
                 return props[::-1]
             props.append(self._key(e.get("computed"), fn) if e.get("prop") is None else e["prop"])
@@ -36,6 +85,11 @@ class _File:
         if isinstance(e, dict) and e.get("k") == "name" \
                 and (e.get("id") in self.contexts or e.get("id") == "this" and is_generator(fn)):
             return props[::-1]
+        if isinstance(e, dict) and e.get("k") == "name" and e.get("sym") not in self.project.mixed:
+            found = self.project.values.get(e.get("sym")) or set()
+            given = self._definitions()[1].get(e.get("sym"))
+            if len(found) == 1 and not given and not next(iter(found))[0]:
+                return [*next(iter(found))[1], *props[::-1]]
         return None
 
     def _key(self, e, fn) -> str | None:
@@ -78,9 +132,20 @@ class _File:
             if callee.get("k") != "member" or callee.get("prop") not in _GETTERS:
                 return False
             base = self.path(callee.get("obj"), fn)
-            return base is not None and all(p in _HOLDERS | {"request", "req"} for p in base)
+            if base is None or not all(p in _HOLDERS | {"request", "req"} for p in base):
+                return False
+            args = e.get("args") or []
+            holder = "cookies" if "cookies" in base else "headers"
+            return not self._own(holder, self._key(args[0], fn) if args else None)
         p = self.path(e, fn)
-        return p is not None and len(_strip(p)) >= 2 and _strip(p)[0] in _HOLDERS
+        p = _strip(p) if p is not None else []
+        return len(p) >= 2 and p[0] in _HOLDERS and not self._own(p[0], p[1])
+
+    def _own(self, holder: str, key) -> bool:
+        """Does the project itself write the value `key` of `holder`?"""
+        holder = "headers" if holder == "header" else holder
+        keys = {k for h, k in self.project.written if h == holder}
+        return bool(keys) and (key is None or None in keys or _name(holder, key) in keys)
 
     def client_value(self, e, fn, depth=0) -> bool:
         """Is every alternative of `e` read from the request (optionally after a bare scheme), or
@@ -131,7 +196,9 @@ class _File:
                     or not any((p.get("value") or {}).get("sym") == sym for p in pattern.get("props") or []):
                 return False
             base = self.path(init, fn)
-            return base is not None and bool(_strip(base)) and _strip(base)[0] in _HOLDERS
+            key = next(p.get("key") for p in pattern["props"] if (p.get("value") or {}).get("sym") == sym)
+            return base is not None and bool(_strip(base)) and _strip(base)[0] in _HOLDERS \
+                and not self._own(_strip(base)[0], key)
         found = resolve_value(self.model, self.rel, e, fn)
         if found is None or found[0] is e or found[1] != self.rel:
             return False
@@ -160,10 +227,204 @@ class _File:
         if k == "call" and (e.get("callee") or {}).get("prop") == "assign":
             return all(self.client_headers(a, fn, depth + 1) for a in e.get("args") or [])
         if k == "name" and e.get("sym"):
+            if any(self._sets_credential(g, e["sym"]) for g in self.model.ir[self.rel].functions):
+                return False
             found = resolve_value(self.model, self.rel, e, fn)
             return found is not None and found[0] is not e and found[1] == self.rel \
                 and found[0].get("k") == "obj" and self.client_headers(found[0], found[2], depth + 1)
         return False
+
+    def _sets_credential(self, fn, sym) -> bool:
+        for n in nodes(fn.body):
+            target = n.get("target") or {}
+            if n.get("k") in ("assign", "assignx") and (target.get("obj") or {}).get("sym") == sym:
+                key = target.get("prop") or self._key(target.get("computed"), fn)
+                if (key is None or _lower(key) == "authorization") and not self.client_value(n.get("value"), fn):
+                    return True
+        return False
+
+    # -- where the request goes --------------------------------------------------
+
+    def _prototype(self, e, fn) -> bool:
+        """Is `e` the `request` or `context` of an app: the prototype of every request or context?"""
+        base = e.get("obj") or {}
+        if e.get("prop") == "request" and base.get("k") == "member" and base.get("prop") == "context":
+            base = base.get("obj") or {}
+        elif e.get("prop") not in ("request", "context"):
+            return False
+        if base.get("k") == "member":
+            return base.get("prop") == "app"
+        return base.get("k") == "name" and (base.get("id") == "app" or bool(base.get("sym")) and any(
+            o.key in _APPS for o in origins(self.model, self.rel, base, fn)))
+
+    def held(self, e, fn, depth=0) -> set:
+        """The values of the request `e` may be, or hold."""
+        if not isinstance(e, dict) or depth > 8:
+            return set()
+        again = lambda x: self.held(x, fn, depth + 1)  # noqa: E731
+        k = e.get("k")
+        if k == "name":
+            found = set(self.project.values.get(e.get("sym")) or ())
+            if e.get("id") in self.contexts or e.get("id") == "this" and is_generator(fn):
+                found.add(_REQUEST)
+            return found
+        if k == "member":
+            if e.get("prop") == "ctx" or self._prototype(e, fn):
+                return {_REQUEST}
+            base = again(e.get("obj"))
+            if not base:
+                return set()
+            return _member(base, self._key(e.get("computed"), fn) if e.get("prop") is None else e["prop"])
+        if k == "await":
+            return again(e.get("e"))
+        if k == "bin" and e.get("op") in ("||", "??", "&&"):
+            return again(e.get("r")) | (again(e.get("l")) if e["op"] != "&&" else set())
+        if k == "cond":
+            return again(e.get("then")) | again(e.get("else"))
+        if k == "assignx":
+            return again(e.get("value"))
+        if k == "seq":
+            return again((e.get("items") or [None])[-1])
+        if k == "obj":
+            props = e.get("props") or []
+            own = {pr.get("key") for pr in props}
+            found = set()
+            for pr in props:
+                inner = again(pr.get("value"))
+                if pr.get("spread"):  # a copy, though what a copy of the request holds is the same
+                    found |= {v for v in inner if v[0] or v == _REQUEST and not own & _HEADERS}
+                elif pr.get("key") is not None:
+                    found |= {((pr["key"], *box), path) for box, path in inner}
+            return found
+        if k == "call":
+            callee, args = e.get("callee") or {}, e.get("args") or []
+            if callee.get("prop") in _ASSIGN and args:
+                return again(args[0])
+            if self.project.returns:
+                hit = resolve_function(self.model, self.rel, callee, fn)
+                if hit:
+                    return set(self.project.returns.get((hit[0], hit[1].id)) or ())
+        return set()
+
+    def _sym(self, fn, name) -> str | None:
+        """The sym of the parameter `name` of `fn`, as the names in its body carry it."""
+        if self._syms is None:
+            self._syms = {}
+            for g in self.model.ir[self.rel].functions:
+                for n in nodes(g.body):
+                    if n.get("k") == "name" and n.get("sym"):
+                        self._syms.setdefault(n.get("id"), set()).add(n["sym"])
+        lines = [(int(s.rsplit("@", 1)[1]), s) for s in self._syms.get(name, ())
+                 if s.startswith(f"{self.rel}#{name}@")]
+        return min((x for x in lines if fn.line <= x[0] <= (fn.end_line or fn.line)), default=(0, None))[1]
+
+    def _bind(self, target, found: set, fn) -> None:
+        """Give the values `found` to the name or pattern `target`."""
+        k = target.get("k") if isinstance(target, dict) else None
+        if not found:
+            return
+        if k == "name" and target.get("sym"):
+            self.project.add(self.project.values, target["sym"], found)
+        elif k == "assignx":
+            self._bind(target.get("target"), found, fn)
+        elif k == "obj":
+            props = target.get("props") or []
+            taken = {pr.get("key") for pr in props if not pr.get("spread")}
+            for pr in props:
+                value = pr.get("value") or {}
+                if pr.get("spread"):
+                    value = value.get("e") if value.get("k") == "spread" else value
+                    self._bind(value, {v for v in found if v == _REQUEST and not taken & _HEADERS}, fn)
+                else:
+                    key = self._key(pr.get("computed"), fn) if pr.get("key") is None else pr["key"]
+                    self._bind(value, _member(found, key), fn)
+
+    def _bind_param(self, rel, fn, i, found: set) -> None:
+        """Give `found` to the parameter `i` of the function `fn` of the file `rel`."""
+        other = self.project.files.get(rel)
+        if other is None or i >= len(fn.params):
+            return
+        param = fn.params[i]
+        if param.pattern:
+            other._bind(param.pattern, found, fn)
+        elif param.name:
+            sym = other._sym(fn, param.name)
+            if sym and found:
+                self.project.add(self.project.values, sym, found)
+            elif sym:
+                self.project.mixed.add(sym)
+
+    def seed_servers(self) -> None:
+        """A middleware that takes its request apart, and what an HTTP server is given to run."""
+        functions = self.model.ir[self.rel].functions
+        for fn in functions:
+            if fn.params and fn.params[0].pattern                     and any(p.name in ("next", "nxt", "res", "response") for p in fn.params[1:]):
+                self._bind_param(self.rel, fn, 0, {_REQUEST})
+            for n in nodes(fn.body):
+                callee, args = n.get("callee") or {}, n.get("args") or []
+                name = callee.get("prop") or callee.get("id")
+                if n.get("k") != "call" or not (name == "createServer"
+                                                or name == "on" and args and args[0].get("v") == "request"):
+                    continue
+                for a in args:
+                    hit = next(((self.rel, g) for g in functions if g.id == a.get("ref")), None)                         if a.get("k") == "func" else resolve_function(self.model, self.rel, a, fn)
+                    if hit:
+                        self._bind_param(*hit, 0, {_REQUEST})
+
+    def flow(self) -> None:
+        """Follow the values through declarations, assignments, arguments and returns."""
+        for fn in self.model.ir[self.rel].functions:
+            for n in nodes(fn.body):
+                k = n.get("k")
+                if k == "var":
+                    target = n.get("pattern") or {"k": "name", "sym": n.get("sym")}
+                    self._bind(target, self.held(n.get("init"), fn), fn)
+                elif k in ("assign", "assignx"):
+                    target, found = n.get("target") or {}, self.held(n.get("value"), fn)
+                    if target.get("k") != "member":
+                        self._bind(target, found, fn)
+                    elif self._local(target.get("obj")):  # an object built here holds it
+                        key = self._key(target.get("computed"), fn) if target.get("prop") is None                             else target["prop"]
+                        self._bind(target["obj"], {((key, *box), path) for box, path in found}, fn)
+                elif k == "return" and n.get("e"):
+                    found = self.held(n["e"], fn)
+                    if found:
+                        self.project.add(self.project.returns, (self.rel, fn.id), found)
+                elif k in ("call", "new") and n.get("args"):
+                    found = [self.held(a, fn) for a in n["args"]]
+                    hit = resolve_function(self.model, self.rel, n.get("callee") or {}, fn)                         if any(found) or self.project.values else None
+                    for i, values in enumerate(found if hit else []):
+                        self._bind_param(*hit, i, values)
+
+    def _local(self, e) -> bool:
+        """Is `e` an object that a variable of this file builds, and no part of the request?"""
+        if not isinstance(e, dict) or e.get("k") != "name" or e.get("id") in self.contexts:
+            return False
+        decls = self._definitions()[0].get(e.get("sym"))
+        return bool(decls) and all((d.get("init") or {}).get("k") in (None, "obj") for d in decls)
+
+    def _from_package(self, e, fn) -> bool:
+        def library(o):
+            return o is not None and (o.kind == "npm" or o.kind in ("call", "new") and o.key.startswith("npm:")
+                                      or o.kind in ("method", "prop") and library(o.base))
+
+        found = origins(self.model, self.rel, e, fn)
+        return bool(found) and all(library(o) for o in found)
+
+    def _outside(self, callee, fn) -> bool:
+        """Is `callee` code of a package or a global, or a logger or the response: nothing that makes
+        up a credential for this app?"""
+        root = callee
+        while isinstance(root, dict) and root.get("k") in ("member", "call", "new", "await"):
+            root = root.get("obj") or root.get("callee") or root.get("e")
+        if callee.get("prop") in _LOGGING or (root or {}).get("k") != "name":
+            return True
+        name, sym = root.get("id"), root.get("sym")
+        if name in self.contexts | {"res", "response", "reply"} or not sym and name != "this":
+            return True
+        if (sym or "").startswith("npm:"):
+            return True
+        return any(self._from_package(x, fn) for x in (callee.get("obj"), root) if x and x.get("id") != "this")
 
     # -- writes ------------------------------------------------------------------
 
@@ -179,26 +440,142 @@ class _File:
         return len(p) == 2 and (p[1] is None or _lower(p[1]) == "authorization") \
             and not self.client_value(value, fn)
 
-    def _call_fills(self, call, fn) -> bool:
-        """`Object.assign` and the like into the headers."""
-        callee = call.get("callee") or {}
-        name = callee.get("prop") if callee.get("k") == "member" else callee.get("id")
-        args = call.get("args") or []
-        base = self.path(args[0], fn) if name in _ASSIGN and len(args) > 1 else None
-        p = _strip(base or [])
-        return len(p) == 1 and p[0] in _HEADERS and not all(self.client_headers(a, fn) for a in args[1:])
+    def _write(self, path: tuple, value, fn) -> None:
+        """`value` is written at `path` of the request."""
+        p = _strip(list(path))
+        if not p:
+            return
+        if p[0] == "rawHeaders" or self._fills(p, value, fn):
+            self.project.hits = True
+        holder = "headers" if p[0] == "header" else p[0]
+        if holder not in _HOLDERS or len(p) > 2:
+            return
+        if len(p) == 2:
+            if not (p[1] and _lower(p[1]) == "authorization") and not self.client_value(value, fn):
+                self.project.written.add((holder, _name(holder, p[1])))
+        elif isinstance(value, dict) and value.get("k") == "obj":
+            for pr in value.get("props") or []:
+                if not pr.get("spread") and not self.client_value(pr.get("value"), fn):
+                    self.project.written.add((holder, _name(holder, pr.get("key"))))
+        elif not (self.client_headers(value, fn) or value and value.get("k") == "call"
+                  and self._outside(value.get("callee") or {}, fn)):
+            self.project.written.add((holder, None))
 
-    def fills(self) -> bool:
+    def _mutates(self, name, args, fn) -> None:
+        """`Object.assign`, `Object.defineProperty`, a lodash `set` and the like."""
+        for box, path in self.held(args[0], fn):
+            p = tuple(_strip(list(path)))
+            if box or p and p[0] not in _HOLDERS | {"rawHeaders"}:
+                continue
+            unsafe = False
+            if name in _ASSIGN:
+                for source in args[1:]:
+                    if p:
+                        self._write(p, source, fn)
+                    elif source.get("k") != "obj":
+                        unsafe = True
+                    else:
+                        for pr in source.get("props") or []:
+                            if pr.get("spread") or pr.get("key") is None:
+                                unsafe = True
+                            else:
+                                self._write((pr["key"],), pr.get("value"), fn)
+            elif name in _SETTERS and len(args) > 2:
+                key = args[1]
+                parts = [x.get("v") for x in key.get("items") or []] if key.get("k") == "arr" \
+                    else [self._key(key, fn)]
+                if None in parts:
+                    unsafe = not p or p[0] in _HEADERS
+                else:
+                    self._write((*p, *".".join(map(str, parts)).split(".")),
+                                None if name == "update" else args[2], fn)
+            elif name == "defineProperty" and len(args) > 2:
+                self._write((*p, self._key(args[1], fn)), _described(args[2]), fn)
+            elif name == "defineProperties":
+                unsafe = args[1].get("k") != "obj"
+                for pr in args[1].get("props") or []:
+                    self._write((*p, pr.get("key")), _described(pr.get("value")), fn)
+            elif name == "setPrototypeOf":
+                unsafe = not p or p[0] in _HEADERS
+            if unsafe:
+                self.project.hits = True
+
+    def _escapes(self, found: set) -> bool:
+        """Do the values hold the headers object?"""
+        return any(_strip(list(path)) in (["headers"], ["header"], ["rawHeaders"]) for _, path in found)
+
+    def check(self) -> None:
         for fn in self.model.ir[self.rel].functions:
-            for n in nodes(fn.body):
-                if n.get("k") in ("assign", "assignx"):
-                    target = n.get("target") or {}
-                    path = self.path(target, fn) if target.get("k") == "member" else None
-                    if path is not None and self._fills(path, n.get("value"), fn):
-                        return True
-                elif n.get("k") == "call" and self._call_fills(n, fn):
-                    return True
-        return False
+            for n, parent, _ in walk_parents(fn.body):
+                k = n.get("k")
+                if k in ("assign", "assignx"):
+                    self._check_write(n, fn)
+                elif k == "arr" and self._escapes(set().union(*(self.held(x, fn) for x in n.get("items") or []))):
+                    if not (parent and parent.get("k") == "call" and self._outside(parent.get("callee") or {}, fn)):
+                        self.project.hits = True
+                elif k in ("call", "new"):
+                    self._check_call(n, fn)
+
+    def _check_write(self, n, fn) -> None:
+        target = n.get("target") or {}
+        if target.get("k") != "member":
+            return
+        key = self._key(target.get("computed"), fn) if target.get("prop") is None else target["prop"]
+        headers = False  # is it the headers themselves that are replaced?
+        for box, path in self.held(target.get("obj"), fn):
+            if not box:
+                self._write((*path, key), n.get("value"), fn)
+                headers = headers or _strip([*path, key]) in (["headers"], ["header"])
+        # the headers kept where they are not followed
+        if not headers and key != "body" and not self._local(target.get("obj")) \
+                and self._escapes(self.held(n.get("value"), fn)):
+            self.project.hits = True
+
+    def _check_call(self, call, fn) -> None:
+        callee, args = call.get("callee") or {}, call.get("args") or []
+        name = callee.get("prop") if callee.get("k") == "member" else callee.get("id")
+        if name in _REWRITES and any(not box and _strip(list(path))[:1] == ["rawHeaders"]
+                                     for box, path in self.held(callee.get("obj"), fn)):
+            self.project.hits = True
+        found = set()
+        for a in args:
+            found |= self.held(a.get("e") if a.get("k") == "spread" else a, fn)
+        if not found or resolve_function(self.model, self.rel, callee, fn):
+            return  # nothing of the request, or followed into the function
+        if name in _MUTATORS and len(args) > 1:
+            self._mutates(name, args, fn)
+            if name in _ASSIGN and args[0].get("id") == "this" and self._escapes(found):
+                self.project.hits = True
+            if self.held(args[0], fn):
+                return
+        if self._escapes(found) and not self._outside(callee, fn):
+            self.project.hits = True
+
+
+def _member(found: set, key) -> set:
+    """The member `key` (None: not known) of each of the values `found`."""
+    out = set()
+    for box, path in found:
+        if box:
+            if key is None or key == box[0]:
+                out.add((box[1:], path))
+        elif not path and key in ("request", "req", "ctx"):
+            out.add(_REQUEST)
+        elif not path and key in _HOLDERS | {"rawHeaders"}:
+            out.add(((), (key,)))
+    return out
+
+
+def _described(descriptor):
+    """The value a property descriptor gives; None when it is not one that can be read."""
+    for pr in (descriptor or {}).get("props") or []:
+        if pr.get("key") == "value":
+            return pr.get("value")
+    return None
+
+
+def _name(holder: str, key):
+    return _lower(key) if key is not None and holder == "headers" else key
 
 
 def _strip(path: list) -> list:
@@ -212,7 +589,7 @@ def _strip(path: list) -> list:
 def written(model, contexts: dict) -> bool:
     """Does the project fill in the `authorization` header of an incoming request? `contexts`:
     {file: the names that are taken for a request or context there}."""
-    return any(_File(model, rel, contexts[rel]).fills() for rel in model.ir if not unrun(model, rel))
+    return _Project(model, contexts).run()
 
 
 def reads(model, files) -> bool:
