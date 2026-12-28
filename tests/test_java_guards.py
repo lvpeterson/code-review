@@ -45,7 +45,7 @@ def test_context_population_is_recorded(tmp_path):
     ("class W implements WebFilter", "public Mono<Void> filter(ServerWebExchange e, WebFilterChain chain)", "return chain.filter(e).then();", "never_denies"),
     ("class W implements WebFilter", "public Mono<Void> filter(ServerWebExchange e, WebFilterChain chain)", "if (x) return Mono.error(y); return chain.filter(e);", "may_deny"),
     ("class A implements AuthorizationManager<Ctx>", "public AuthorizationDecision check(Supplier<Authentication> a, Ctx c)", "return new AuthorizationDecision(true);", "never_denies"),
-    ("class A implements AuthorizationManager<Ctx>", "public AuthorizationDecision check(Supplier<Authentication> a, Ctx c)", "return new AuthorizationDecision(ok);", "may_deny"),
+    ("class A implements AuthorizationManager<Ctx>", "public AuthorizationDecision check(Supplier<Authentication> a, Ctx c)", "return new AuthorizationDecision(ok);", "unknown"),
     ("class A implements AuthorizationManager<Ctx>", "public AuthorizationDecision check(Supplier<Authentication> a, Ctx c)", "return new AuthorizationDecision(a.get().isAuthenticated());", "unknown"),
     ("class V implements AccessDecisionVoter<Object>", "public int vote(Authentication a, Object o, Collection<X> c)", "return ACCESS_GRANTED;", "never_denies"),
     ("class P implements PermissionEvaluator", "public boolean hasPermission(Authentication a, Object o, Object p)", "return false;", "may_deny"),
@@ -405,7 +405,7 @@ def test_a_name_from_outside_the_repo_is_unknown(tmp_path, expr, field):
     if "LibConfig" in expr:
         files["LibConfig"] = "class LibConfig { static Object USER; }"
     g = files_guard(tmp_path / "b", files)
-    assert g.verdict == "may_deny", g.reason
+    assert g.verdict == "unknown", g.reason      # a field alone says nothing about the request
 
 
 @pytest.mark.parametrize("body", [
@@ -547,9 +547,15 @@ def test_a_local_taken_from_an_unplaced_call_is_unknown(tmp_path, kind):
     "Objects.nonNull(getUser())", '"admin".equals(getUser())',
 ])
 def test_a_call_to_a_method_of_the_class_is_decided(tmp_path, kind, value):
-    g = _calls_guard(tmp_path, kind, "", "extends LibBase", _DECIDE[kind][1].format(value), {},
-                     extra="String name; String getUser() { return name; }")
+    body = _DECIDE[kind][1].format(value)
+    g = _calls_guard(tmp_path / "a", kind, "", "extends LibBase", body, {},
+                     extra="String getUser() { return SecurityContextHolder.getContext()"
+                           ".getAuthentication().getName(); }")
     assert g.verdict == "may_deny", g.reason
+    g = _calls_guard(tmp_path / "b", kind, "", "extends LibBase", body, {},
+                     extra="String name; String getUser() { return name; }")
+    # the interceptor keeps the looser rule; elsewhere a field is not evidence
+    assert g.verdict == ("may_deny" if kind == "boolean" else "unknown"), g.reason
 
 
 @pytest.mark.parametrize("files", [
@@ -581,9 +587,8 @@ def test_a_library_superclass_wins_over_an_in_repo_default(tmp_path):
     ("037777777777 < 0", "", "never_denies"),
     ("10000000000L > 1L", "", "never_denies"),
     ("M < 10", "static final int M = 010;", "never_denies"),
-    # int or long is not known for these: the lowered literal does not keep the suffix
-    ("0xFFFFFFFF > 0", "", "unknown"),
-    ("M > 0", "static final int M = 0xFFFFFFFF;", "unknown"),
+    ("0xFFFFFFFF > 0", "", "may_deny"),
+    ("M > 0", "static final int M = 0xFFFFFFFF;", "may_deny"),
     ("'a' == 'b'", "", "unknown"),
     ("'a' < 'b'", "", "unknown"),
     ("1.5 > 1.0", "", "unknown"),
@@ -598,7 +603,7 @@ def test_constant_comparisons_of_literals(tmp_path, expr, field, want):
 @pytest.mark.parametrize("cond,want", [
     ("010 > 9", "never_denies"),
     ("010 < 9", "may_deny"),
-    ("0xFFFFFFFF > 0", "unknown"),
+    ("0xFFFFFFFF > 0", "never_denies"),
     ("'a' == 'b'", "unknown"),
     ('!"a".equals("a")', "unknown"),
 ])
@@ -674,3 +679,118 @@ def test_a_local_class_in_a_large_method_is_analysed_quickly(tmp_path):
     start = time.monotonic()
     verdict, reason = guards.check_method(model, f, t, m, "boolean")
     assert time.monotonic() - start < 5, reason
+
+
+# -- fix round 4: may_deny needs a value that depends on the request or the caller -------------
+
+_B = ("class G", "boolean can(Authentication auth, RequestAuthorizationContext ctx)")
+_ADMIN = 'g -> g.getAuthority().equals("ROLE_ADMIN")'
+
+
+def _bean(root, body, extra="", others=None, head=_B[0]):
+    write_tree(root, {f"src/main/java/x/{k}.java": f"package x;\n{v}" for k, v in {
+        "G": f"{head} {{ {_B[1]} {{ {body} }} {extra} }}", **(others or {})}.items()})
+    model = fresh_model(root)
+    [(f, t, m)] = [(f, t, m) for f in model.files for t in iter_types(f) for m in t.methods
+                   if t.name == "G" and m.name == "can"]
+    return guards.check_method(model, f, t, m, "boolean")
+
+
+@pytest.mark.parametrize("body,extra", [
+    ('return auth.getName().equals("admin");', ""),
+    (f"return auth.getAuthorities().stream().anyMatch({_ADMIN});", ""),
+    ('return ctx.getRequest().getHeader("X") != null;', ""),
+    ("return SecurityContextHolder.getContext().getAuthentication() != null;", ""),
+    ('String n = auth.getName(); return n.startsWith("svc-");', ""),
+    ("return isAdmin(auth);",
+     f"boolean isAdmin(Authentication a) {{ return a.getAuthorities().stream().anyMatch({_ADMIN}); }}"),
+    ("return isAdmin(auth);", 'boolean isAdmin(Authentication a) { for (GrantedAuthority g : a.getAuthorities()) '
+                              '{ if (g.getAuthority().equals("ROLE_ADMIN")) return true; } return false; }'),
+    ("return who(auth) != null;", "Object who(Authentication a) { return a.getPrincipal(); }"),
+    ('if (ctx.getRequest().getHeader("X") == null) { return false; } return true;', ""),
+    ('return Set.of("admin", "root").contains(auth.getName());', ""),
+    ('return "admin".equals(auth.getName()) && LIMIT > 0;', "static final int LIMIT = 3;"),
+    ("return false;", ""),
+])
+def test_a_request_dependent_value_may_deny(tmp_path, body, extra):
+    verdict, reason = _bean(tmp_path, body, extra)
+    assert verdict == "may_deny", reason
+
+
+@pytest.mark.parametrize("body,extra", [
+    ("return X != null;", "static final Object X = new Object();"),
+    ("int v = 5; return v > 0;", ""),
+    ("return Sec.current() != null;", ""),
+    ("return flags.enabled();", "Flags flags;"),
+    ('return Boolean.getBoolean("x");', ""),
+    ("return new Random().nextBoolean();", ""),
+    ("return ok;", "boolean ok;"),
+    ("return user != null;", "Object user;"),
+    ("Object o = new Object(); return o != null;", ""),
+    ("return current() != null;", "Object current() { return new Object(); }"),
+    ("return isOn(auth);", "boolean on; boolean isOn(Authentication a) { return on; }"),
+    ("return isOn(flag);", "boolean flag; boolean isOn(boolean f) { return f; }"),
+    ("if (flags.enabled()) { return true; } return false;", "Flags flags;"),
+    ("if (flags.enabled()) { return false; } return true;", "Flags flags;"),
+    ("return on() ? false : true;", "boolean on() { if (flags.enabled()) return true; return false; } Flags flags;"),
+    ("return auth.getName() != null && flags.enabled();", "Flags flags;"),
+    ("return auth.getAuthorities().contains(required);", "Object required;"),
+    ('return auth.getAuthorities().stream().allMatch(g -> true);', ""),
+    ('return SecurityContextHolder.getContext() != null;', ""),
+    ('return ("u:" + auth.getName()) != null;', ""),
+    ("return auth.toString() != null;", ""),
+    ("return auth.getAuthorities().size() >= 0;", ""),
+    ("auth = new Object(); return auth != null;", ""),
+    ("boolean ok = false; if (flags.enabled()) ok = true; return ok;", "Flags flags;"),
+    ("for (Object o : items) { return true; } return false;", "List<Object> items;"),
+    ("return pick(auth) != null;",
+     'String pick(Authentication a) { if (a.isAuthenticated()) return "a"; return "b"; }'),
+    ("return auth.get().isAuthenticated();", ""),
+])
+def test_a_value_without_request_evidence_is_unknown(tmp_path, body, extra):
+    others = {"Sec": "class Sec extends LibBase { }"} if "Sec." in body else None
+    verdict, reason = _bean(tmp_path, body, extra, others)
+    assert verdict == "unknown", reason
+
+
+def test_a_voter_that_denies_on_a_missing_role_may_deny(tmp_path):
+    g = guard(tmp_path, "for (ConfigAttribute c : attrs) { if (!a.getAuthorities().stream()"
+                        ".anyMatch(x -> x.getAuthority().equals(c.getAttribute()))) return ACCESS_DENIED; } "
+                        "return ACCESS_GRANTED;", head=_V[0],
+              sig="public int vote(Authentication a, Object o, Collection<ConfigAttribute> attrs)")
+    assert g.verdict == "may_deny", g.reason
+
+
+@pytest.mark.parametrize("value", ["ok", "flags.enabled()", "Sec.current() != null"])
+def test_a_field_only_decision_is_unknown_in_managers_and_voters(tmp_path, value):
+    for kind in ("manager", "voter"):
+        head, body = _DECIDE[kind]
+        g = guard(tmp_path / kind, body.format(value), head=head[0], sig=head[1],
+                  extra="boolean ok; Flags flags;")
+        assert g.verdict == "unknown", (kind, g.reason)
+    verdict, reason = _bean(tmp_path / "bean", f"return {value};", "boolean ok; Flags flags;")
+    assert verdict == "unknown", reason
+
+
+@pytest.mark.parametrize("value,want", [
+    ('a.get().getName().equals("admin")', "may_deny"),
+    ("c.getRequest().getHeader(name) != null", "unknown"),
+])
+def test_a_manager_needs_request_evidence(tmp_path, value, want):
+    g = guard(tmp_path, f"return new AuthorizationDecision({value});", head=_A[0], sig=_A[1],
+              extra="String name;")
+    assert g.verdict == want, g.reason
+
+
+# -- fix round 4: the width of an integer literal ---------------------------------------------
+
+@pytest.mark.parametrize("expr,want", [
+    ("0xFFFFFFFF > 0", "may_deny"),
+    ("0xFFFFFFFFL > 0", "never_denies"),
+    ("4294967295L > 0", "never_denies"),
+    ("037777777777 < 0", "never_denies"),
+    ("2147483648 > 0", "unknown"),
+])
+def test_the_width_of_a_literal_is_known(tmp_path, expr, want):
+    g = guard(tmp_path, f"return {expr};", head=_I[0], sig=_I[1])
+    assert g.verdict == want, g.reason

@@ -288,7 +288,8 @@ def _lower_expr(node, src: bytes, ctx) -> dict:
         return {"k": "lit", "t": "char", "v": _unescape(ts.text(node, src)[1:-1]), "line": ln}
     if t in ("decimal_integer_literal", "hex_integer_literal", "octal_integer_literal",
              "binary_integer_literal"):
-        return {"k": "lit", "t": "int", "v": _num(ts.text(node, src), False), "line": ln}
+        raw = ts.text(node, src)
+        return {"k": "lit", "t": "int", "v": _num(raw, False), "text": raw, "line": ln}
     if t in ("decimal_floating_point_literal", "hex_floating_point_literal"):
         return {"k": "lit", "t": "float", "v": _num(ts.text(node, src), True), "line": ln}
     if t in ("true", "false"):
