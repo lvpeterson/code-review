@@ -285,7 +285,7 @@ def test_an_id_of_something_else_is_review(tmp_path, fw, field):
 
 
 @pytest.mark.parametrize("field", [
-    "user_id", "owner_id", "account_id", "customer_id", "member_id", "author_id", "creator_id", "employee_id",
+    "user_id", "owner_id", "account_id", "customer_id", "member_id", "employee_id",
     "person_id", "profile_id", "org_id", "organisation_id", "tenant_id", "company_id", "workspace_id", "team_id",
     "school_id", "business_id", "user_uuid", "public_id", "current_user_id",
 ])
@@ -458,3 +458,253 @@ def test_what_is_read_from_the_result_is_not_a_step_from_the_user(tmp_path, quer
 @pytest.mark.parametrize("query", ["cu.get_manager().documents.get(pk=i)", "cu.manager.active().documents.get(pk=i)"])
 def test_a_method_step_to_someone_else_is_review(tmp_path, query):
     assert _got(tmp_path, "django", f"o = {query}\nreturn HttpResponse(o)") == ["REVIEW"]
+
+
+# -- a lookup judges the column and the model, not only the value ------------------------
+
+_SQL = ("from sqlalchemy import select, func, and_, or_\n"
+        "from models import (User, Role, UserRole, Group, Department, Follow, Team, Membership, Customer, Profile,\n"
+        "                    Organization, db)\n")
+_DJ = ("from django.db.models import Q\nfrom django.contrib.auth.models import Group, User\n"
+       "from models import Department, Team, Membership, Customer, Profile\n")
+
+
+def _lookup(tmp_path, fw, test, lookup, pre):
+    return _with(tmp_path, fw, _denies(fw, test, f"v = {lookup}\n"), pre)
+
+
+@pytest.mark.parametrize("test,lookup", [
+    ("o.role_id != v.id", "Role.query.join(UserRole).filter(UserRole.user_id == cu.id).first()"),
+    ("o.role_id != v.id", "db.query(Role).filter(Role.user_id == cu.id).first()"),
+    ("o.role_id != v.id", "Role.query.filter_by(user_id=cu.id).first()"),
+    ("o.owner_id not in [f.id for f in v]", "[f.user_id for f in Follow.query.filter_by(follower_id=cu.id)]"),
+    ("o.owner_id not in v", "[f.user_id for f in Follow.query.filter_by(follower_id=cu.id)]"),
+    ("o.owner_id != v.id", "User.query.filter_by(manager_id=cu.id).first()"),
+    ("o.owner_id != v.id", "User.query.filter_by(invited_by_id=cu.id).first()"),
+    ("o.owner_id != v.id", "User.query.filter_by(creator_id=cu.id).first()"),
+    ("o.owner_id != v.id", "User.query.join(Follow).filter(Follow.user_id == cu.id).first()"),
+    ("o.department_id != v.id", "Department.query.get(cu.id)"),
+    ("o.role_id != v.id", "db.session.get(Role, cu.id)"),
+    ("o.role_id != v.id", "Role.query.get(cu.id).id and Role.query.get(cu.id)"),
+    ("o.owner_id not in [u.id for u in v]", "User.query.filter(User.id > cu.id).all()"),
+    ("o.team_id not in [t.id for t in v]", "Team.query.filter((Team.owner_id == cu.id) | (Team.public == True)).all()"),
+    ("o.owner_id != v.id", "User.query.filter(or_(User.id == cu.id, User.id == request.args['u'])).first()"),
+    ("o.role != v", "db.session.scalar(select(func.lower(User.role)).where(User.id == cu.id))"),
+    ("o.role != v", "db.session.scalar(select(User.role.label('r')).where(User.id == cu.id))"),
+    ("o.role != v", "db.session.query(User.id, User.role).filter(User.id == cu.id).first()[1]"),
+    ("o.x != v", "cu.profile.get(key)"),
+], ids=["role_join", "role_column", "role_filter_by", "follow_ids", "follow_ids_plain", "manager_id", "invited_by",
+        "creator_id", "join_on_other", "wrong_pk", "wrong_get", "wrong_get_twice", "id_gt", "or_public", "or_arg",
+        "select_func", "label", "index_role", "get_variable"])
+def test_a_lookup_on_another_column_or_model_is_review(tmp_path, test, lookup):
+    got = _lookup(tmp_path, "flask", test, lookup, "from flask import request\n" + _SQL)
+    assert got and set(got) <= {"REVIEW", None}  # reported either way
+
+
+@pytest.mark.parametrize("test,lookup", [
+    ("o.group_id != v.id", "Group.objects.filter(user=cu).first()"),
+    ("o.group not in v", "Group.objects.filter(user=cu)"),
+    ("o.owner not in v", "User.objects.filter(followers=cu)"),
+    ("o.owner not in v", "User.objects.filter(followers__user=cu)"),
+    ("o.owner not in v", "User.objects.filter(manager=cu)"),
+    ("o.owner not in v", "User.objects.filter(groups__user=cu)"),
+    ("o.owner not in v", "User.objects.filter(department__user=cu)"),
+    ("o.department != v", "Department.objects.get(pk=cu.id)"),
+    ("o.department != v", "Department.objects.get(user=cu)"),
+    ("o.owner not in v", "User.objects.filter(id__gt=cu.id)"),
+    ("o.owner not in v", "User.objects.filter(Q(id=cu.id) | Q(is_active=True))"),
+    ("o.owner not in v", "User.objects.filter(~Q(id=cu.id))"),
+], ids=["group", "group_in", "followers", "followers_user", "manager", "groups_user", "department_user",
+        "wrong_pk", "department", "id_gt", "q_or", "q_not"])
+def test_a_django_lookup_on_another_column_or_model_is_review(tmp_path, test, lookup):
+    assert _lookup(tmp_path, "django", test, lookup, _DJ) in (["REVIEW"], [None])
+
+
+@pytest.mark.parametrize("lookup", [
+    "o.owner not in User.objects.filter(followers=cu)", "o.group not in Group.objects.filter(user=cu)",
+])
+def test_a_shared_collection_written_in_the_test_is_review(tmp_path, lookup):
+    assert _with(tmp_path, "django", _denies("django", lookup), _DJ) == ["REVIEW"]
+
+
+@pytest.mark.parametrize("test,lookup", [
+    ("o.owner_id != v.id", "User.query.filter_by(id=cu.id, region=cu.region).first()"),
+    ("o.customer_id != v.id", "Customer.query.filter_by(user_id=cu.id, is_active=True).first()"),
+    ("o.org_id not in [m.org_id for m in v]", "Membership.query.filter_by(user_id=cu.id).all()"),
+    ("o.team_id not in [t.id for t in v]", "Team.query.filter(Team.members.contains(cu)).all()"),
+    ("o.team_id not in [t.id for t in v]", "Team.query.filter(Team.members.any(User.id == cu.id)).all()"),
+    ("o.team_id not in [t.id for t in v]",
+     "Team.query.join(Membership).filter(Membership.user_id == cu.id).all()"),
+    ("o.owner_id != v.id", "User.query.filter(and_(User.id == cu.id, User.active == True)).first()"),
+    ("o.owner_id != v.id", "User.query.filter((User.id == cu.id) & (User.active == True)).first()"),
+    ("o.owner_id != v.id", "User.query.filter(User.id.in_([cu.id])).first()"),
+    ("o.owner_id != v.id", "User.query.filter(func.lower(User.email) == cu.email.lower()).first()"),
+    ("o.team_id not in v",
+     "db.session.query(Membership.team_id).filter(Membership.user_id == cu.id).subquery()"),
+    ("o.owner_id != v.id", "db.session.query(User.id).filter(User.id == cu.id).first()"),
+    ("o.owner_id != v", "db.session.query(User.id).filter(User.id == cu.id).first()[0]"),
+    ("o.team_id != v.id", "cu.teams[0]"),
+    ("o.team_id != v", "cu.team_ids[0]"),
+], ids=["second_field", "customer", "membership", "contains", "any", "join_membership", "and_", "ampersand", "in_",
+        "lower", "subquery", "id_column", "index_row", "index_relation", "index_ids"])
+def test_a_lookup_of_the_users_own_is_clean(tmp_path, test, lookup):
+    assert _lookup(tmp_path, "flask", test, lookup, _SQL) == []
+
+
+@pytest.mark.parametrize("lookup", [
+    "Profile.objects.filter(Q(user=cu)).first()", "Profile.objects.filter(Q(user=cu) & Q(active=True)).first()",
+    "Customer.objects.get(user=cu)", "Team.objects.filter(members=cu).first()",
+    "Team.objects.filter(membership__user=cu).first()", "User.objects.get(pk=cu.pk)",
+    "Membership.objects.get(user__id=cu.id)",
+])
+def test_a_django_lookup_of_the_users_own_is_clean(tmp_path, lookup):
+    assert _lookup(tmp_path, "django", "o.owner_id != v.id", lookup, _DJ) == []
+
+
+@pytest.mark.parametrize("fw", _FRAMEWORKS)
+@pytest.mark.parametrize("field", ["creator_id", "author_id"])
+def test_who_created_the_account_does_not_identify(tmp_path, fw, field):
+    assert _guard(tmp_path, fw, f"o.owner_id != cu.{field}") == ["REVIEW"]
+
+
+# -- class methods and generic repositories ---------------------------------------------
+
+
+@pytest.mark.parametrize("body", [
+    "return cls.query.get(uid)", "return db.session.get(cls, uid)", "return cls.objects.get(id=uid)",
+    "return cls.query.filter_by(id=uid).first()",
+])
+def test_a_class_method_of_the_user_model_is_clean(tmp_path, body):
+    files = _app("flask", _denies("flask", "o.owner_id != u.id", "u = User.by_id(get_jwt_identity())\n"))
+    files["app.py"] = "from models import User\n" + files["app.py"]
+    files["models.py"] += ("class User:\n    @classmethod\n    def by_id(cls, uid):\n        " + body + "\n")
+    assert [f.confidence for f in run(tmp_path, files, "flask") if f.check_id == "PY-AUTHZ-001"] == []
+
+
+def test_a_class_method_of_another_model_is_review(tmp_path):
+    files = _app("flask", _denies("flask", "o.role_id != u.id", "u = Role.by_id(get_jwt_identity())\n"))
+    files["app.py"] = "from models import Role\n" + files["app.py"]
+    files["models.py"] += ("class Role:\n    @classmethod\n    def by_id(cls, uid):\n"
+                           "        return cls.query.get(uid)\n")
+    assert [f.confidence for f in run(tmp_path, files, "flask") if f.check_id == "PY-AUTHZ-001"] == ["REVIEW"]
+
+
+@pytest.mark.parametrize("model,expected", [("User", []), ("Role", ["REVIEW"])])
+def test_a_model_passed_to_a_repository(tmp_path, model, expected):
+    pre = (f"from models import {model}, db\n"
+           "def get_one(model, uid):\n    return db.session.query(model).filter(model.id == uid).first()\n")
+    before = f"u = get_one({model}, get_jwt_identity())\n"
+    assert _with(tmp_path, "flask", _denies("flask", "o.owner_id != u.id", before), pre) == expected
+
+
+# -- a mapping as the user store --------------------------------------------------------
+
+
+@pytest.mark.parametrize("body", [
+    "    if key in db:\n        d = db[key]\n        return Rec(**d)\n",
+    "    return Rec(**db[key])\n",
+    "    return db.get(key)\n",
+], ids=["tutorial", "direct", "get"])
+def test_the_user_from_a_mapping_is_clean(tmp_path, body):
+    pre = "from models import Rec\nUSERS = {}\ndef get_user(db, key):\n" + body
+    before = "u = get_user(USERS, get_jwt_identity())\n"
+    assert _with(tmp_path, "flask", _denies("flask", "o.owner != u.username", before), pre) == []
+
+
+@pytest.mark.parametrize("test,entry", [
+    ("o.department != v", "DEPARTMENTS[cu.id]"), ("o.department != v", "DEPARTMENTS.get(cu.id)"),
+    ("o.department != v.name", "DEPARTMENTS[cu.id]"), ("o.department != v.id", "DEPARTMENTS[cu.role]"),
+])
+def test_a_mapping_entry_is_not_a_value(tmp_path, test, entry):
+    assert _lookup(tmp_path, "flask", test, entry, "DEPARTMENTS = {}\n") == ["REVIEW"]
+
+
+# -- DynamoDB ----------------------------------------------------------------------------
+
+
+def _lambda(tmp_path, load, test, table="Table('users')"):
+    files = {
+        "template.yaml": "Resources:\n  F:\n    Type: AWS::Serverless::Function\n    Properties:\n"
+                         "      Handler: app.handler\n      Runtime: python3.12\n      Events:\n        A:\n"
+                         "          Type: Api\n          Properties:\n            Path: /d/{i}\n"
+                         "            Method: get\n",
+        "app.py": "import os\nimport boto3\nfrom boto3.dynamodb.conditions import Key\n"
+                  "t = boto3.resource('dynamodb').Table('docs')\n"
+                  f"users = boto3.resource('dynamodb').{table}\n"
+                  "def handler(event, context):\n    c = event['requestContext']['authorizer']['claims']\n"
+                  f"    u = {load}\n"
+                  "    o = t.get_item(Key={'id': event['pathParameters']['i']})['Item']\n"
+                  f"    if {test}:\n        return {{'statusCode': 403}}\n"
+                  "    return {'statusCode': 200, 'body': o['text']}\n",
+    }
+    return [f.confidence for f in run(tmp_path, files, "lambda") if f.check_id == "PY-AUTHZ-001"]
+
+
+@pytest.mark.parametrize("load", [
+    "users.get_item(Key={'id': c['sub']})['Item']", "users.get_item(Key={'id': c['sub']}).get('Item')",
+    "users.query(KeyConditionExpression=Key('id').eq(c['sub']))['Items'][0]",
+])
+def test_the_users_row_in_dynamodb_is_clean(tmp_path, load):
+    assert _lambda(tmp_path, load, "o['org_id'] != u['org_id']") == []
+
+
+@pytest.mark.parametrize("load,table", [
+    ("users.get_item(Key={'id': c['sub']})['Item']", "Table('departments')"),
+    ("users.get_item(Key={'id': c['sub']})['Item']", "Table(os.environ['T'])"),
+    ("users.get_item(Key={'follower': c['sub']})['Item']", "Table('users')"),
+    ("users.query(KeyConditionExpression=Key('manager').eq(c['sub']))['Items'][0]", "Table('users')"),
+])
+def test_another_row_in_dynamodb_is_review(tmp_path, load, table):
+    assert _lambda(tmp_path, load, "o['org_id'] != u['org_id']", table) == ["REVIEW"]
+
+
+# -- a one-to-one name, a number, a verifier, a built object -----------------------------
+
+_PATIENT = ("from django.db import models\nfrom django.contrib.auth.models import User\n"
+            "class Doctor(models.Model):\n    user = models.OneToOneField(User, on_delete=models.CASCADE)\n"
+            "class Patient(models.Model):\n    user = models.OneToOneField(User, on_delete=models.CASCADE)\n"
+            "    doctor = models.ForeignKey(Doctor, on_delete=models.CASCADE)\n"
+            "class Doc(models.Model):\n    doctor = models.ForeignKey(Doctor, on_delete=models.CASCADE)\n")
+
+
+@pytest.mark.parametrize("test,before", [
+    ("o.doctor != cu.patient.doctor", ""), ("o.doctor_id != cu.patient.doctor.id", ""),
+    ("o.doctor != p.doctor", "p = cu.patient\n"), ("o.doctor != p.doctor", "p = Patient.objects.get(user=cu)\n"),
+], ids=["object", "id", "local", "lookup"])
+def test_another_persons_record_is_review(tmp_path, test, before):
+    assert _with(tmp_path, "django", _denies("django", test, before), "from models import Patient\n",
+                 models=_PATIENT) == ["REVIEW"]
+
+
+def test_a_query_on_another_persons_record_is_review(tmp_path):
+    body = f"o = cu.patient.doctor.doc_set.get(pk=i)\n{_RETURN['django']}"
+    assert _with(tmp_path, "django", body, models=_PATIENT) == ["REVIEW"]
+
+
+@pytest.mark.parametrize("value", [
+    "session['user'][2]", "get_jwt_identity()[1]", "cu[2]", "cu.username[0]", "pair[1]", "cu.as_tuple()[2]",
+])
+def test_a_number_picks_no_field(tmp_path, value):
+    pre = "from flask import session\n"
+    assert _with(tmp_path, "flask", _denies("flask", f"o.role != {value}", "pair = get_jwt_identity()\n"), pre) \
+        == ["REVIEW"]
+
+
+@pytest.mark.parametrize("fw", _FRAMEWORKS)
+@pytest.mark.parametrize("value", ["verify_user(cu.role)", "authenticate(cu.role)", "Team(cu)", "Level(cu)"])
+def test_a_name_does_not_make_a_role_identify(tmp_path, fw, value):
+    pre = "from svc import verify_user, authenticate, Team, Level\n"
+    assert _with(tmp_path, fw, _denies(fw, f"o.level != {value}"), pre) == ["REVIEW"]
+
+
+@pytest.mark.parametrize("receiver", ["role_repo", "roles"])
+def test_get_on_an_object_is_not_a_mapping_entry(tmp_path, receiver):
+    pre = "from svc import RoleRepo, roles\nrole_repo = RoleRepo()\n"
+    got = _lookup(tmp_path, "flask", "o.role_id != v.id", f"{receiver}.get(cu.id)", pre)
+    assert got and set(got) <= {"REVIEW", None}
+
+
+def test_an_update_document_is_not_a_filter(tmp_path):
+    got = _lookup(tmp_path, "flask", "o.owner_id != v.id",
+                  "User.find_one_and_update({'name': cu.name}, {'id': cu.id})", "from models import User\n")
+    assert got and set(got) <= {"REVIEW", None}

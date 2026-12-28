@@ -75,10 +75,22 @@ _ID_WORDS = frozenset({"id", "ids", "uuid", "uuids"})
 # Whose id `<word>_id` is, when it is the user's or their tenant's: the whole of what stands
 # before `id`. Any other `_id` names something else, often shared or another person's.
 _ID_OWNERS = frozenset({
-    "user", "owner", "account", "customer", "member", "sub", "author", "creator", "employee", "person",
-    "profile", "userprofile", "principal", "authuser", "cognitoidentity", "public",
+    "user", "owner", "account", "customer", "member", "sub", "employee", "person", "profile", "userprofile",
+    "principal", "authuser", "cognitoidentity", "public",
     "org", "organization", "organisation", "tenant", "company", "workspace", "team", "school", "business",
 })
+# A model whose rows are the user, their tenant, or (both, or `Membership`) the record joining
+# the two: the words of its name, less those that only say it is a model or a table.
+_USER_ROWS = frozenset({"user", "owner", "account", "customer", "member", "employee", "person", "profile",
+                        "principal"})
+_TENANT_ROWS = frozenset({"org", "organization", "organisation", "tenant", "company", "workspace", "team",
+                          "school", "business"})
+_ROW_WORDS = _USER_ROWS | _TENANT_ROWS | {"membership"}
+_NAME_FILLER = frozenset({"model", "in", "db", "orm", "entity", "record", "data", "schema", "base", "app",
+                          "custom", "my", "auth", "table", "collection", "prod", "dev", "staging", "test"})
+# Lists of rows: a number as index picks one of them, not a field.
+_ROW_LISTS = frozenset({"ids", "memberships", "teams", "accounts", "tenants", "orgs", "organizations",
+                        "organisations", "companies", "workspaces"})
 # What holds the user, their claims or their tenant: it may stand before an identifying field.
 _IDENTITY_HOLDERS = frozenset({
     "self", "request", "g", "auth", "session", "token", "jwt", "claims", "payload", "identity", "profile",
@@ -113,8 +125,13 @@ _LOOKUP_STEPS = frozenset({
     "afirst", "first_or_404", "one", "one_or_none", "one_or_404", "scalar", "scalar_one", "scalar_one_or_none",
     "scalars", "all", "unique", "filter", "filter_by", "where", "select", "query", "execute", "exec", "find_one",
     "get_item", "select_related", "prefetch_related", "only", "defer", "options", "join", "order_by", "limit",
+    "objects", "subquery", "scalar_subquery",
 })
 _ITEM_LOOKUPS = frozenset({"find_one", "get_item"})  # document stores: there is no model class
+_KEY_STEPS = frozenset({"get", "aget", "get_or_404", "get_object_or_404", "find_one"})
+_ENTITY_STEPS = _KEY_STEPS | {"query", "select", "get_list_or_404", "one_or_404", "first_or_404", "scalars",
+                              "scalar", "execute", "exec", "exists"}
+_FILTER_STEPS = _CONDITION_STEPS | {"aget", "get_or_none", "aget_or_create", "objects", "query"}
 _OTHER_ROWS = frozenset({"exclude", "union", "difference", "except_"})  # not what the arguments ask for
 # Steps that say which columns come back.
 _PROJECTIONS = frozenset({"values", "values_list", "with_entities", "query", "select"})
@@ -360,7 +377,7 @@ def _one_to_one_records(project: PyProject) -> frozenset:
         value = getattr(sym.node, "value", None)
         return isinstance(value, ast.Call) and _leaf(value) == "get_user_model"
 
-    found = set()
+    found, records = set(), set()
     for sym in classes:
         for st in sym.node.body:
             call = getattr(st, "value", None)
@@ -374,10 +391,40 @@ def _one_to_one_records(project: PyProject) -> frozenset:
             related = kw.get("related_name")
             name = sym.qualname.rpartition(".")[2].lower() if related is None \
                 else related.value if isinstance(related, ast.Constant) else ""
+            records.add(sym.qualname.rpartition(".")[2])
             if isinstance(name, str) and name.isidentifier():
                 found.add(name)
     hit = project.__dict__["_one_to_one"] = frozenset(found)
+    project.__dict__["_user_rows"] = (frozenset(custom), frozenset(records))
     return hit
+
+
+def _row_kind(project: PyProject, name: str) -> str:
+    """"user", "tenant" or "member" (a record of one user) for a model or table; "" for any other."""
+    _one_to_one_records(project)
+    custom, records = project.__dict__["_user_rows"]
+    words = set()
+    for w in _words(name):
+        words.add(next((k for k in (w, w[:-1], w[:-2], w[:-3] + "y") if k in _ROW_WORDS), w))
+    words -= _NAME_FILLER
+    if words & _KIND_WORDS:
+        return ""
+    if name in custom or words and words <= _USER_ROWS:
+        return "user"
+    if words and words <= _TENANT_ROWS:
+        return "tenant"
+    return "member" if name in records or words and words <= _ROW_WORDS else ""
+
+
+def _column_holds_user(path: list, kind: str) -> bool:
+    """A column (`a__b` as a path) that, on a row of this kind, can hold the user or their tenant."""
+    if path[-1:] in (["exact"], ["iexact"], ["in"]):
+        path = path[:-1]
+    if not kind or not path or set(path) & _BAD_LOOKUPS:
+        return False
+    if len(path) == 1 and path[0].strip("_") in _PRIMARY_KEYS:
+        return kind == "user"
+    return kind == "tenant" or all(_identity_field(step) for step in path)
 
 
 def _unpacked(st: ast.Assign, name: str):
@@ -407,6 +454,22 @@ def _strip_await(node):
 def _bindings_of(shape: _Shape, name: str) -> list:
     """(statement, value) for every plain binding of `name`; None for any other kind of binding."""
     return list(shape.bindings.get(name, ()))
+
+
+class _Query:
+    """What `_read_query` finds in a query chain."""
+
+    def __init__(self):
+        self.models: list = []      # named in `query(...)`, `select(...)`, `get(Model, key)`
+        self.base: list = []        # the model the chain starts at
+        self.inner: list = []       # of the statements it is built from
+        self.sources: list = []     # those statements
+        self.conditions: list = []  # (step, argument)
+        self.keywords: list = []    # (step, keyword argument)
+        self.bad = self.joined = False
+
+    def rows(self) -> list:
+        return self.models or self.base or self.inner
 
 
 # -- evidence contexts -------------------------------------------------------------
@@ -461,10 +524,12 @@ class _Ctx:
         def same(*values) -> bool:
             return all(self._identifies(v, relation, seen) for v in values)
 
-        def holder(value) -> bool:
-            return self._identifies(value, False, seen)
+        def holder(value) -> bool:  # `relation` None: a record is wanted, so a mapping entry will do
+            return self._identifies(value, None, seen)
 
         node = _strip_await(node)
+        if relation is None and self._is_entry(node, seen):
+            return True
         if isinstance(node, ast.Constant) or self._constant_name(node):
             return True
         if isinstance(node, ast.Name):
@@ -475,8 +540,11 @@ class _Ctx:
             return self._step(node.attr, node.value, relation) and holder(node.value)
         if isinstance(node, ast.Subscript):
             if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
-                return same(node.value)
-            return _identity_field(self._literal_key(node.slice), relation) and holder(node.value)
+                return self._is_row_list(node.value, set()) and same(node.value)
+            key = self._literal_key(node.slice)
+            if key in ("Item", "Items") and self._is_item_result(node.value):
+                return same(node.value)  # the row itself
+            return _identity_field(key, relation) and holder(node.value)
         if isinstance(node, ast.Dict):
             keys = [self._literal_key(k) if k is not None else "" for k in node.keys]
             return all(keys) and self._holds(list(zip(keys, node.values)), [], seen)
@@ -504,13 +572,103 @@ class _Ctx:
     def _step(self, name: str, value, relation: bool = False) -> bool:
         """`value.name` is a field that identifies, or the one record that is the user's alone."""
         return _identity_field(name, relation) \
-            or self.is_user(value) and name in _one_to_one_records(self.project)
+            or name in _one_to_one_records(self.project) and self._is_user_itself(value)
+
+    def _is_user_itself(self, node, depth: int = 0) -> bool:
+        """The signed-in user as a whole, not something read from them."""
+        node = _strip_await(node)
+        if depth > 5 or not self.is_user(node):
+            return False
+        if isinstance(node, ast.Name):
+            got = [(self, v) for v in self._values(node.id) if v is not None] + self._parameter(node.id)
+            return all(ctx._is_user_itself(v, depth + 1) if v is not None else ctx._returns_whole() for ctx, v in got)
+        if isinstance(node, ast.Attribute):
+            return "".join(_words(node.attr)) in _SELF_NAMES and not self.is_user(node.value)
+        if not isinstance(node, ast.Call):
+            return False
+        method = node.func if isinstance(node.func, ast.Attribute) else None
+        if _leaf(node) == "_get_current_object" and method:
+            return self._is_user_itself(method.value, depth + 1)
+        name = dotted(node.func)
+        if method and self.is_user(method.value) \
+                or name and self.project.qualify(self.module, name).startswith("flask_jwt_extended.get_jwt"):
+            return False
+        return all(_row_kind(self.project, m) == "user" for m in self._read_query(node, set()).rows())
+
+    def _returns_whole(self) -> bool:
+        """A dependency that returns no field or relation of what it loaded."""
+        values = [n.value for n in ast.walk(self.fn) if isinstance(n, ast.Return) and self.shape.own(n)]
+        values += [v for r in values if isinstance(r, ast.Name) for v in self._values(r.id)]
+        return not any(isinstance(v, (ast.Attribute, ast.Subscript)) for v in values)
+
+    def _is_row_list(self, node, followed: set) -> bool:
+        """A lookup result or a list, of which a number picks one element."""
+        node = _strip_await(node)
+        if isinstance(node, ast.Name):
+            values = [v for _s, v in _bindings_of(self.shape, node.id)]
+            if node.id in followed or not values:
+                return False
+            followed.add(node.id)
+            return all(v is not None and self._is_row_list(v, followed) for v in values)
+        if isinstance(node, ast.Attribute):
+            return bool(set(_words(node.attr)[-1:]) & _ROW_LISTS)
+        if isinstance(node, ast.Call):
+            return _leaf(node) in _LOOKUP_STEPS | {"values_list", "list", "sorted"}
+        if isinstance(node, ast.Subscript):
+            return self._literal_key(node.slice) == "Items"
+        return isinstance(node, (ast.List, ast.Tuple, ast.ListComp, ast.GeneratorExp))
+
+    def _is_item_result(self, node) -> bool:
+        """What `get_item` or `query` of a DynamoDB table returns."""
+        node = _strip_await(node)
+        if isinstance(node, ast.Name):
+            values = [_strip_await(v) for _s, v in _bindings_of(self.shape, node.id)]
+            return bool(values) and all(isinstance(v, ast.Call) and _leaf(v) in ("get_item", "query")
+                                        for v in values)
+        return isinstance(node, ast.Call) and _leaf(node) in ("get_item", "query")
+
+    def _is_entry(self, node, seen: set) -> bool:
+        """An entry of a mapping under a key that identifies the user: their record, not a value."""
+        base = key = None
+        if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Constant) \
+                and not self._literal_key(node.slice):
+            base, key = node.value, node.slice
+        elif isinstance(node, ast.Call) and _leaf(node) == "get" and isinstance(node.func, ast.Attribute) \
+                and len(node.args) == 1 and not node.keywords and not self._literal_key(node.args[0]) \
+                and self._is_mapping(node.func.value, set()):  # not the `get` of a repository
+            base, key = node.func.value, node.args[0]
+        if not isinstance(base, (ast.Name, ast.Attribute)) or self.is_user(base) or not self._carries(key):
+            return False
+        sources = [base] + ([v for v in self._values(base.id) if v is not None]
+                            if isinstance(base, ast.Name) else [])
+        if any(self._model_names(n) for source in sources for n in ast.walk(source)
+               if isinstance(n, (ast.Name, ast.Attribute))):
+            return False  # a query on a model, not a mapping
+        return self._identifies(key, False, seen)
+
+    def _is_mapping(self, node, followed: set) -> bool:
+        """A dict: written as one, or a name that only dicts fill."""
+        if isinstance(node, ast.Call):
+            return _leaf(node) == "dict"
+        if not isinstance(node, ast.Name) or (id(self.fn), node.id) in followed:
+            return isinstance(node, (ast.Dict, ast.DictComp))
+        followed.add((id(self.fn), node.id))
+        got = [(self, v) for _s, v in _bindings_of(self.shape, node.id)] or self._parameter(node.id)
+        if not got:
+            sym = self.project.resolve(self.module, node.id)
+            got = [(self, getattr(sym.node, "value", None))] if sym is not None and sym.kind == "assign" else []
+        return bool(got) and all(v is not None and ctx._is_mapping(v, followed) for ctx, v in got)
+
+    def _carries(self, node) -> bool:
+        return any(self.marks(n) & {USER, UNSURE} for n in ast.walk(node)
+                   if isinstance(n, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)))
 
     def _holds(self, named: list, positional: list, seen: set) -> bool:
         """A dict or object built here: what is read back from it under an identifying name is one
         of the values stored under such a name, so each of those has to identify."""
-        held = [v for k, v in named if _identity_field(k)] + positional
-        return bool(held) and all(self._identifies(v, False, seen) for v in held)
+        held = [v for k, v in named if _identity_field(k)]
+        return bool(held or positional) and all(self._identifies(v, False, seen) for v in held) \
+            and all(self._identifies(v, None, seen) for v in positional)
 
     def _call_identifies(self, call: ast.Call, relation: bool, seen: set) -> bool:
         """A call identifies when it is read and every return does, when it is an identity function,
@@ -525,75 +683,88 @@ class _Ctx:
             return all(_identity_field(self._literal_key(a)) for a in call.args) \
                 and self._identifies(f.value, False, seen)
         if leaf == "get" and method and call.args and self._literal_key(call.args[0]):
-            return _identity_field(self._literal_key(call.args[0]), relation) \
-                and self._identifies(f.value, False, seen)
+            key = self._literal_key(call.args[0])
+            if key in ("Item", "Items") and self._is_item_result(f.value):
+                return self._identifies(f.value, relation, seen)
+            return _identity_field(key, relation) and self._identifies(f.value, None, seen)
         if leaf == "getattr" and len(call.args) > 1:
             name = self._literal_key(call.args[1])
-            return self._step(name, call.args[0], relation) and self._identifies(call.args[0], False, seen)
+            return self._step(name, call.args[0], relation) and self._identifies(call.args[0], None, seen)
         name = dotted(f)
         qualified = self.project.qualify(self.module, name) if name else ""
         if qualified in _IDENTITY_CALLS or not pyauth._is_unverified(call) \
                 and (pyauth._VERIFY_LEAF.match(leaf) or qualified in pyauth._VERIFY_QUALIFIED):
-            return True
+            # a verifier given a field of the user is judged by that field
+            return all(self._identifies(a, False, seen) for a in given
+                       if isinstance(a, ast.Attribute) and self.is_user(a.value))
         if method and leaf in _SAME_VALUE:
             return self._identifies(f.value, relation, seen)
         if leaf in _VALUE_CASTS or leaf == "format" and method and isinstance(f.value, ast.Constant):
             return bool(given) and all(self._identifies(a, relation, seen) for a in given)
         # `user.get(x)` reads whatever field `x` names; only a collection of the user's is narrowed
         narrows = method and leaf in _NARROWING and isinstance(f.value, (ast.Attribute, ast.Call)) \
-            and "".join(_words(getattr(f.value, "attr", ""))) not in _SELF_NAMES
+            and "".join(_words(getattr(f.value, "attr", ""))) not in _SELF_NAMES \
+            and not (leaf == "get" and call.args)
         if method and (narrows or _identity_field(leaf, relation)) and self.is_user(f.value) \
                 and self._identifies(f.value, False, seen):
             return True  # a method of the user, or of something of theirs
         if leaf == "dict" and not method or self._is_model_name(f):
             return self._holds([(k.arg, k.value) for k in call.keywords if k.arg],
-                               [*call.args, *(k.value for k in call.keywords if not k.arg)], seen)
+                               [*(a for a in call.args if not self._is_user_itself(a)),  # says nothing
+                                *(k.value for k in call.keywords if not k.arg)], seen)
         return leaf in _LOOKUP_STEPS and self._lookup_identifies(call, seen)
 
     def _is_model_name(self, node) -> bool:
-        """A model class, by the rule of `valueflow._is_model`, or `get_user_model()`."""
+        return bool(self._model_names(node))
+
+    def _model_names(self, node, depth: int = 0) -> list:
+        """The models `node` stands for: a class (by the rule of `valueflow._is_model`),
+        `get_user_model()`, `cls` in its class, or a parameter that every read call fills with one."""
         if isinstance(node, ast.Call):
-            return _leaf(node) == "get_user_model"
+            return ["User"] if _leaf(node) == "get_user_model" else []
         name = dotted(node) if isinstance(node, (ast.Name, ast.Attribute)) else ""
-        if not name:
-            return False
+        if not name or depth > 3:
+            return []
         head = name.split(".")[0]
         args = getattr(self.fn, "args", None)
-        if head == "self":
-            return name == "self.model"
-        if _bindings_of(self.shape, head) \
-                or args is not None and head in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}:
-            return False
+        params = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs] if args else []
+        if name == "cls" and params[:1] == ["cls"]:
+            return [s.qualname.rpartition(".")[2] for s in self.project.symbols(self.module).values()
+                    if s.kind == "class" and self.fn in s.node.body]
+        if head == "self" or _bindings_of(self.shape, head):
+            return []
+        if head in params:
+            got = [ctx._model_names(v, depth + 1) if v is not None else []
+                   for ctx, v in (self._parameter(head) if head == name else [])]
+            return [n for names in got for n in names] if all(got) else []
         sym = self.project.resolve(self.module, name)
         if sym is not None:
             value = getattr(sym.node, "value", None)
-            return sym.kind == "class" or isinstance(value, ast.Call) and _leaf(value) == "get_user_model"
+            if sym.kind == "class":
+                return [sym.qualname.rpartition(".")[2]]
+            return ["User"] if isinstance(value, ast.Call) and _leaf(value) == "get_user_model" else []
         leaf = name.rpartition(".")[2]
-        return leaf[:1].isupper() and not leaf.isupper()
+        return [leaf] if leaf[:1].isupper() and not leaf.isupper() else []
 
-    def _queries_model(self, node, followed: set) -> bool:
-        """The query is on a model: the chain starts at one, or a step is given one first
-        (`db.get(User, x)`, `query(User)`), directly or in a local the query is built from."""
+    def _table_names(self, node, followed: set) -> list:
+        """The name of the table or collection a document lookup is made on, where it is written."""
         node = _strip_await(node)
-        if isinstance(node, (ast.Name, ast.Attribute, ast.Call)) and self._is_model_name(node):
-            return True
-        if isinstance(node, ast.Name):
-            if node.id in followed or len(followed) >= 8:
-                return False
-            followed.add(node.id)
-            return any(v is not None and self._queries_model(v, followed)
-                       for _s, v in _bindings_of(self.shape, node.id))
-        if isinstance(node, (ast.Attribute, ast.Subscript)):
-            return self._queries_model(node.value, followed)
-        if not isinstance(node, ast.Call):
-            return False
-        if node.args:
-            first = node.args[0]
-            column = first.value if isinstance(first, ast.Attribute) else first
-            if self._is_model_name(column) or isinstance(first, (ast.Call, ast.Name)) \
-                    and self._queries_model(first, followed):
-                return True
-        return self._queries_model(node.func, followed)
+        if isinstance(node, ast.Call):
+            node = node.args[0] if _leaf(node) in ("Table", "get_collection", "Collection") and node.args else None
+            return [self._literal_key(node)] if node is not None and self._literal_key(node) else []
+        if isinstance(node, ast.Attribute):
+            return [node.attr]
+        if isinstance(node, ast.Subscript):
+            return [self._literal_key(node.slice)] if self._literal_key(node.slice) else []
+        if not isinstance(node, ast.Name) or node.id in followed:
+            return []
+        followed.add(node.id)
+        values = [v for _s, v in _bindings_of(self.shape, node.id)]
+        if not values:
+            sym = self.project.resolve(self.module, node.id)
+            values = [getattr(sym.node, "value", None)] if sym is not None and sym.kind == "assign" else []
+        got = [self._table_names(v, followed) if v is not None else [] for v in values]
+        return [n for names in got for n in names] if all(got) else []
 
     def _whole_or_identity(self, node) -> bool:
         """What a query is asked to give back: whole rows, or an identifying column."""
@@ -601,52 +772,168 @@ class _Ctx:
             return not isinstance(node.value, str) or _identity_field(node.value)
         if isinstance(node, ast.Attribute) and self._is_model_name(node.value) and not self._is_model_name(node):
             return _identity_field(node.attr)
+        if isinstance(node, ast.Call):  # `func.lower(User.role)`, `User.role.label("r")`
+            return all(self._whole_or_identity(n) for n in ast.walk(node) if isinstance(n, ast.Attribute)
+                       and self._is_model_name(n.value))
         return True
 
+    def _read_query(self, node, followed: set) -> "_Query":
+        """A query chain, and the locals it is built from: whose rows, under which conditions."""
+        q = _Query()
+        node = _strip_await(node)
+        while isinstance(node, (ast.Call, ast.Attribute, ast.Subscript, ast.Await)) \
+                and not self._model_names(node):
+            if not isinstance(node, ast.Call):
+                node = node.value
+                continue
+            leaf, rest = _leaf(node), list(node.args)
+            if leaf in _OTHER_ROWS or leaf in _PROJECTIONS \
+                    and not all(self._whole_or_identity(a) for a in node.args):
+                q.bad = True
+            q.joined |= leaf in ("join", "outerjoin")
+            if leaf in _ENTITY_STEPS:
+                for a in node.args if leaf in ("query", "select") else node.args[:1]:
+                    named = self._model_names(a.value if isinstance(a, ast.Attribute) else a)
+                    if named:
+                        q.models += named
+                    elif isinstance(a, ast.Name) or isinstance(a, ast.Call) and _leaf(a) not in _VALUE_CASTS \
+                            and (isinstance(a.func, ast.Attribute) or _leaf(a) in ("select", "query")):
+                        inner = self._read_query(a, followed)
+                        if not inner.rows():
+                            continue
+                        q.inner += inner.rows()
+                        q.sources.append(a)
+                    else:
+                        continue
+                    rest.remove(a)
+            if leaf in _FILTER_STEPS:
+                q.conditions += [(leaf, a) for a in (rest[:1] if leaf.startswith("find_one") else rest)]
+                q.keywords += [(leaf, k) for k in node.keywords]
+            node = node.func
+        q.base = self._model_names(node)
+        if not q.base and isinstance(node, ast.Name) and node.id not in followed and len(followed) < 8:
+            followed.add(node.id)
+            values = [_strip_await(v) for _s, v in _bindings_of(self.shape, node.id) if v is not None]
+            if values and all(isinstance(v, ast.Call) or self.is_user(v) for v in values) \
+                    and not self._is_user_itself(node):
+                q.sources.append(node)  # `result = db.execute(select(User)...); result.scalar_one()`
+            for v in values:
+                q.inner += self._read_query(v, followed).rows()
+        return q
+
+    def _column(self, node) -> Optional[tuple]:
+        """(models, column path) of what a condition matches: `User.id`, `Key("id")`."""
+        if isinstance(node, ast.Call):
+            if dotted(node.func) in ("func.lower", "func.upper", "db.func.lower", "db.func.upper") and node.args:
+                return self._column(node.args[0])
+            key = self._literal_key(node.args[0]) if _leaf(node) in ("Key", "Attr") and node.args else ""
+            return ([], [key]) if key else None
+        path: list = []
+        while isinstance(node, ast.Attribute):
+            path.insert(0, node.attr)
+            node = node.value
+            names = self._model_names(node)
+            if names:
+                return names, path[1:] if path[:1] == ["c"] else path
+        return None
+
     def _lookup_identifies(self, call: ast.Call, seen: set) -> bool:
-        """A query on a model in which every argument that carries the user identifies."""
-        if _leaf(call) not in _ITEM_LOOKUPS and not self._queries_model(call, set()):
+        """The rows of a query are the user's: they are of a model that is the user, their tenant
+        or a record of theirs, and one condition joined by "and" matches such a column against
+        what identifies the user. `or` needs that of every branch. What cannot be read fails."""
+        leaf, f = _leaf(call), call.func
+        item = isinstance(f, ast.Attribute) and (
+            leaf in _ITEM_LOOKUPS or leaf == "query" and any(k.arg == "KeyConditionExpression"
+                                                             for k in call.keywords))
+        q = self._read_query(call, set())
+        rows = q.rows()
+        if item:
+            table = [self._literal_key(k.value) for k in call.keywords if k.arg == "TableName"]
+            rows = table or self._model_names(f.value) or self._table_names(f.value, set())
+        kinds = {_row_kind(self.project, r) for r in rows}
+        if q.bad or "" in kinds:
             return False
-        args: list = []
-        cur = call
-        while isinstance(cur, (ast.Call, ast.Attribute, ast.Subscript, ast.Await)):
-            if isinstance(cur, ast.Call):
-                leaf = _leaf(cur)
-                if leaf in _OTHER_ROWS or leaf in _PROJECTIONS \
-                        and not all(self._whole_or_identity(a) for a in cur.args):
-                    return False
-                args += [*cur.args, *(k.value for k in cur.keywords)]
-                cur = cur.func
-            else:
-                cur = cur.value
-        if isinstance(cur, ast.Name) and _bindings_of(self.shape, cur.id):
-            args.append(cur)  # `result = db.execute(select(User)...); result.scalar_one()`
+        if any(self._identifies(s, False, seen) for s in q.sources):
+            return True
+        if not rows:
+            return False
+        kind = "user" if "user" in kinds else sorted(kinds)[0]
+        carried = any(self._carries(v) for v in [*q.sources, *(a for _s, a in q.conditions),
+                                                 *(k.value for _s, k in q.keywords)])
 
-        def carries(node) -> bool:
-            return any(self.marks(n) & {USER, UNSURE} for n in ast.walk(node)
-                       if isinstance(n, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)))
+        def pair(path: list, value, on: str) -> bool:
+            if isinstance(value, ast.Dict) and len(value.keys) == 1 \
+                    and self._literal_key(value.keys[0]) in ("$in", "$eq", "S", "N"):
+                value = value.values[0]
+            # where nothing is seen to carry the user, a value that comes from a name is judged
+            if not (self._carries(value) if carried else not self._constant_name(value) and any(
+                    isinstance(n, ast.Name) and not self._is_model_name(n) for n in ast.walk(value))):
+                return False
+            return _column_holds_user(path, on) and self._identifies(value, False, seen)
 
-        # Where nothing is seen to carry the user, every value that comes from a name is judged.
-        judged = [a for a in args if carries(a)] or [
-            a for a in args if not self._is_model_name(a)
-            and any(isinstance(n, ast.Name) and not self._is_model_name(n) for n in ast.walk(a))]
+        def matched(column: tuple, value, inner: bool) -> bool:
+            models, path = column
+            if not models:
+                return pair(path, value, kind)
+            # a column of a joined model does not say whose a returned user is
+            if kind == "user" and not inner and not set(models) <= set(rows):
+                return False
+            return all(pair(path, value, _row_kind(self.project, m)) for m in models)
 
-        def holds(node) -> bool:
+        def holds(node, inner: bool = False) -> bool:
             if isinstance(node, ast.Compare):
                 if len(node.ops) != 1 or not isinstance(node.ops[0], (ast.Eq, ast.Is, ast.In)):
                     return False
-                sides = [node.left, node.comparators[0]]
-                named = [x for x in sides if carries(x)] or sides[1:]
-                return all(holds(x) for x in named)
-            if isinstance(node, ast.BoolOp):
-                return all(holds(v) for v in node.values if carries(v))
-            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.BitOr)):
-                return all(holds(v) for v in (node.left, node.right) if carries(v))
-            if isinstance(node, ast.Dict):  # a document filter or key: conditions, not a record
-                return all(holds(v) for v in node.values if carries(v))
-            return self._identifies(node, False, seen)
+                a, b = node.left, node.comparators[0]
+                return any(column is not None and matched(column, value, inner)
+                           for column, value in ((self._column(a), b), (self._column(b), a)))
+            if isinstance(node, ast.BinOp):
+                if isinstance(node.op, ast.BitAnd):
+                    return holds(node.left, inner) or holds(node.right, inner)
+                return isinstance(node.op, ast.BitOr) and holds(node.left, inner) and holds(node.right, inner)
+            if isinstance(node, ast.Dict):  # a document filter or key
+                entries = [(self._literal_key(k) if k is not None else "", v)
+                           for k, v in zip(node.keys, node.values)]
+                return any(
+                    isinstance(v, ast.List) and bool(v.elts) and (all if k == "$or" else any)(
+                        holds(x, inner) for x in v.elts) if k in ("$or", "$and")
+                    else pair(k.split("."), v, kind) for k, v in entries if k)
+            if not isinstance(node, ast.Call):
+                return False
+            name = _leaf(node)
+            if name in ("and_", "Q"):
+                return any(holds(a, inner) for a in node.args) \
+                    or any(k.arg and pair(k.arg.split("__"), k.value, kind) for k in node.keywords)
+            if name == "or_":
+                return bool(node.args) and all(holds(a, inner) for a in node.args)
+            column = self._column(node.func.value) if isinstance(node.func, ast.Attribute) else None
+            if column is None:
+                return False
+            if name in ("any", "has"):  # the relationship, then what is asked of its rows
+                models, path = column
+                if not all(_column_holds_user(path, _row_kind(self.project, m)) for m in models):
+                    return False
+                return any(holds(a, True) for a in node.args) \
+                    or any(k.arg and pair([*path, k.arg], k.value, kind) for k in node.keywords)
+            if len(node.args) != 1 or name not in ("in_", "eq", "contains") \
+                    or name == "contains" and not self._is_user_itself(node.args[0]):
+                return False
+            return matched(column, node.args[0], inner)
 
-        return bool(judged) and all(holds(a) for a in judged)
+        def positional(step: str, node) -> bool:
+            if step in _KEY_STEPS and not isinstance(node, (ast.Dict, ast.Compare, ast.BinOp)) \
+                    and not (isinstance(node, ast.Call) and _leaf(node) in ("Q", "and_", "or_")):
+                return pair(["id"], node, kind)
+            return holds(node)
+
+        def keyword(step: str, k: ast.keyword) -> bool:
+            if k.arg in ("Key", "KeyConditionExpression", "filter"):
+                return holds(k.value)
+            if k.arg is None or k.arg in _NOT_KEY_KW or item or q.joined and kind == "user":
+                return False
+            return pair(k.arg.split("__"), k.value, kind)
+
+        return any(positional(s, a) for s, a in q.conditions) or any(keyword(s, k) for s, k in q.keywords)
 
     def _returns_identify(self, relation: bool, seen: set) -> bool:
         key = (id(self.fn), None, relation)
@@ -1460,6 +1747,8 @@ class _Run:
             if not kids or all(_verifies(k.fn.node) for k in kids):
                 return True
         parts = [*node.args, *(k.value for k in node.keywords)]
+        if leaf == "query" and any(k.arg == "KeyConditionExpression" for k in node.keywords):
+            return self.ctx(frame)._lookup_identifies(node, set())  # the user's own rows
         if leaf == "get" and isinstance(func, ast.Attribute) and node.args:
             return isinstance(node.args[0], ast.Constant) and self.claim(frame, func.value, seen) \
                 and all(isinstance(a, ast.Constant) or self.claim(frame, a, seen) for a in parts[1:])
