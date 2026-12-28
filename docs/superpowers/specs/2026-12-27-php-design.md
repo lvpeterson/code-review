@@ -249,12 +249,15 @@ call: a tainted argument stays tainted in the result, anything else is unknown.
 | redirect | added after the Task 5 review: a constant start of one `/` followed by a character that is not `/`, `\`, a space or a control character; or a constant relative file name with an extension, then `?` |
 | redirect | added after the Task 5 review: Laravel `route()` with a constant name and at most one more argument; `url()` of a path that starts as in the row above with `/` |
 | URL | added after the Task 5 review: a relative path that begins with a constant segment followed by `/`, `?` or `#`, given to a Guzzle client with a constant or configured `base_uri`, or after `Http::baseUrl()` of one |
-| path, upload name | added after the Task 5 review: `extension()`, `guessExtension()` and `hashName()` of an uploaded file count as names that the program made up |
 
 `addslashes`, `strip_tags`, `filter_var(FILTER_VALIDATE_URL)`, `trim`,
 `escapeshellcmd`, `realpath` alone, custom `clean()` helpers and `preg_replace`
 filters are not on the list. A project function that only returns a listed form
 is handled by its summary, so it needs no entry of its own.
+
+`extension()`, `guessExtension()` and `hashName()` of an uploaded file are not
+on the list: the extension is guessed from the content and can be `php`. A file
+stored under it is REVIEW until the extension is checked strictly.
 
 **Plain without being a constant** (set by the operator or the database key,
 not by the client): `config()`, `env()`, `$_ENV`, `getenv()`, Symfony
@@ -295,7 +298,8 @@ scan note says so.
 ### Output and templates
 
 - **Plain PHP and `.phtml`:** `echo`, `print`, `<?=`, `printf`, `vprintf`, and
-  `exit`/`die` with a string. The HTML text
+  `exit`/`die` with a string, `print_r`, `var_dump`, `var_export`, writes to
+  `php://output`, and what an output buffer still holds at the end. The HTML text
   before the value decides the place: text, quoted attribute, unquoted
   attribute, URL attribute, script, style.
 - **Responses:** a string returned by a Laravel route or controller,

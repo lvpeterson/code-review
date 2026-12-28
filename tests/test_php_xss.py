@@ -428,3 +428,114 @@ def test_large_pages(tmp_path):
     assert len([f for f in found if f.file == "many.php"]) == 2_500
     assert [f.line for f in found if f.file == "big.php"] == [100_001]
     assert not any("budget" in n for n in notes)
+
+
+# ---------------------------------------------------------------- after the first review
+
+# A body between HTML, in the form that ends with `endfor` and its likes.
+_BODY = "?><tr><?php $x=1; ?>{}</tr><?php "
+_FORMS = {
+    "for": ("for($i=0;$i<2;$i++):", "endfor;"),
+    "while": ("while($a):", "endwhile;"),
+    "foreach": ("foreach($a as $b):", "endforeach;"),
+    "if": ("if($a):", "endif;"),
+    "elseif": ("if($a): elseif($b):", "else: endif;"),
+    "else": ("if($a): else:", "endif;"),
+    "switch": ("switch($a): case 1:", "break; endswitch;"),
+    "declare": ("declare(ticks=1):", "enddeclare;"),
+}
+_INSIDE = {
+    "href": (f'<a href="<?= {H} ?>">x</a>', CERTAIN_ESC),
+    "script": (f"<script>var a='<?= {H} ?>';</script>", REVIEW_ESC),
+    "style": (f'<i style="<?= {H} ?>">x</i>', CERTAIN_ESC),
+    "onclick": (f"<i onclick=\"f('<?= {H} ?>')\">x</i>", CERTAIN_ESC),
+    "query": (f'<a href="?q=<?= urlencode({X}) ?>">x</a>', QUIET),
+    "text": (f"<td><?= {H} ?></td>", QUIET),
+}
+
+
+@pytest.mark.parametrize("inside", _INSIDE)
+@pytest.mark.parametrize("form", _FORMS)
+def test_order_of_html_in_the_colon_forms(tmp_path, form, inside):
+    (start, end), (html, expected) = _FORMS[form], _INSIDE[inside]
+    assert xss(tmp_path, f"<?php {start} {_BODY.format(html)}{end} ?>", raw=True) == expected
+
+
+S, I = f"{POST}['q']", f"(int){POST}['id']"
+J = "header('Content-Type: text/plain')"
+AFTER_REVIEW = {
+    # a buffer that is still open at the end, or sent on the way, is printed
+    "ob contents only": (f"ob_start(); echo {X}; $c = ob_get_contents(); file_put_contents('c.html', $c);",
+                         CERTAIN_RAW),
+    "ob flush": (f"ob_start(); echo {X}; ob_flush(); $x = ob_get_clean();", CERTAIN_RAW),
+    "ob closed on one way": (f"ob_start(); echo {X}; if($e){{ $j = ob_get_clean(); }}", CERTAIN_RAW),
+    "ob one of two closed": (f"ob_start(); echo {X}; ob_start(); echo 'y'; $a = ob_get_clean();", CERTAIN_RAW),
+    "ob inner read and escaped": (f"ob_start(); ob_start(); echo {X}; $a = ob_get_clean(); echo htmlspecialchars($a);",
+                                  QUIET),
+    "ob open at exit": (f"ob_start(); echo {X}; if(!$ok) exit; $h = ob_get_clean();", CERTAIN_RAW),
+    "ob open at die": (f"ob_start(); echo {X}; $db or die(); $h = ob_get_clean(); echo htmlspecialchars($h);",
+                       CERTAIN_RAW),
+    "ob open at return": (f"function f($d) {{ ob_start(); echo {X}; if ($d) return; $h = ob_get_clean(); }}",
+                          CERTAIN_RAW),
+    "ob discarded": (f"ob_start(); echo {X}; ob_end_clean(); echo 'done';", QUIET),
+    "ob read and discarded": (f"ob_start(); echo {X}; $c = ob_get_contents(); ob_end_clean(); f($c);", QUIET),
+    "ob emptied": (f"ob_start(); echo {X}; ob_clean(); echo 'x'; $c = ob_get_clean(); echo $c;", QUIET),
+    "ob all discarded": (f"ob_start(); echo {X}; while (ob_get_level()) ob_end_clean(); echo 'ok';", QUIET),
+    "ob closed on both ways": (f"ob_start(); echo {X}; if($e){{ $j = ob_get_clean(); }} else {{ ob_end_clean(); }}",
+                               QUIET),
+    "ob escaped": (f"ob_start(); echo {X}; $h = ob_get_clean(); echo htmlspecialchars($h);", QUIET),
+    # json_encode of constants, numbers and text that is escaped already
+    "json numbers": (f"echo json_encode(['success'=>true,'id'=>{I}]);", QUIET),
+    "json number variable": (f"$r = ['ok'=>false]; $r['id'] = {I}; echo json_encode($r);", QUIET),
+    "json escaped": (f"echo json_encode(['q'=>htmlspecialchars({X})]);", QUIET),
+    "json escaped in attribute": (f"?><div title=\"<?= json_encode(['q'=>{H}]) ?>\">", {(ESC, "REVIEW")}),
+    "json escaped again": (f"?><div title=\"<?= htmlspecialchars(json_encode(['q'=>{X}])) ?>\">", QUIET),
+    "json raw beside a number": (f"echo json_encode(['id'=>{I}, 'q'=>{X}]);", CERTAIN_RAW),
+    "json raw key": (f"echo json_encode([{X}=>1]);", CERTAIN_RAW),
+    "json raw added": (f"$r = ['id'=>{I}]; $r['q'] = {X}; echo json_encode($r);", CERTAIN_RAW),
+    # a header that is sent only on some ways silences nothing
+    "header and": (f"isset($a) && {J}; echo {X};", CERTAIN_RAW),
+    "header or": (f"isset($a) or {J}; echo {X};", CERTAIN_RAW),
+    "header ||": (f"$a || {J}; echo {X};", CERTAIN_RAW),
+    "header word and": (f"$a and {J}; echo {X};", CERTAIN_RAW),
+    "header ??": (f"$a ?? {J}; echo {X};", CERTAIN_RAW),
+    "header ternary": (f"$a ? {J} : null; echo {X};", CERTAIN_RAW),
+    "header short ternary": (f"$a ?: {J}; echo {X};", CERTAIN_RAW),
+    "header match": (f"match($a) {{ 1 => {J}, default => 0 }}; echo {X};", CERTAIN_RAW),
+    "header always": (f"{J}; $a && f(); echo {X};", QUIET),
+    "header on both arms": (f"$a ? {J} : header('Content-Type: application/json'); echo {X};", QUIET),
+    "header on the left": (f"{J} or f(); echo {X};", QUIET),
+    "header then other": (f"{J}; $a && header('X-A: 1'); echo {X};", QUIET),
+    # writing to php://output is printing
+    "fwrite": (f"$o = fopen('php://output', 'w'); fwrite($o, {X});", CERTAIN_RAW),
+    "fputs passed on": (f"function w($h, $t) {{ fputs($h, $t); }} w(fopen('php://output', 'wb'), {X});", CERTAIN_RAW),
+    "file_put_contents output": (f"file_put_contents('php://output', {X});", CERTAIN_RAW),
+    "fwrite escaped": (f"$o = fopen('php://output', 'w'); fwrite($o, htmlspecialchars({X}));", QUIET),
+    "fwrite to a file": (f"$o = fopen('a.log', 'a'); fwrite($o, {X}); file_put_contents('b.log', {X});", QUIET),
+    "fwrite csv": (f"header('Content-Type: text/csv'); $o = fopen('php://output', 'w'); fwrite($o, {X});", QUIET),
+    # flags of json_encode that are numbers or not known
+    "json flags 64": (f"?><script>var a = <?= json_encode({X}, 64) ?>;</script>", CERTAIN_ESC),
+    "json flags number": (f"?><script>var a = <?= json_encode({X}, 15) ?>;</script>", QUIET),
+    "json flags constant": (f"?><script>var a = <?= json_encode({X}, F) ?>;</script>", REVIEW_ESC),
+    "json flags variable": (f"?><script>var a = <?= json_encode({X}, $f) ?>;</script>", REVIEW_ESC),
+    "json flags in a choice": (f"?><script>var a = <?= json_encode({X}, $f ? JSON_HEX_TAG : 64) ?>;</script>",
+                               REVIEW_ESC),
+    "json flags known": (f"?><script>var a = <?= json_encode({X}, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) ?>;</script>",
+                         QUIET),
+    # print_r, var_dump and var_export print
+    "print_r": (f"print_r({POST});", CERTAIN_RAW),
+    "var_dump": (f"var_dump(1, {X});", CERTAIN_RAW),
+    "var_export": (f"var_export({X});", CERTAIN_RAW),
+    "var_export returned": (f"?><p><?= var_export({X}, true) ?></p>", CERTAIN_RAW),
+    "print_r to a log": (f"error_log(print_r({POST}, true));", QUIET),
+    "print_r escaped": (f"?><pre><?= htmlspecialchars(print_r({POST}, true)) ?></pre>", QUIET),
+    "print_r of escaped": (f"print_r(htmlspecialchars({X}));", QUIET),
+    "print_r of numbers": (f"var_dump({I}); print_r([{I}]);", QUIET),
+    "print_r plain text type": (f"{J}; print_r({POST});", QUIET),
+}
+
+
+@pytest.mark.parametrize("name", AFTER_REVIEW)
+def test_after_review(tmp_path, name):
+    code, expected = AFTER_REVIEW[name]
+    assert xss(tmp_path, code + "\n") == expected

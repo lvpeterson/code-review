@@ -13,7 +13,8 @@ from checks.php.values import TAINTED, judge
 from core.models import Finding
 
 _LINES = 20
-_QUIET = frozenset({"generated", "measure"})    # made up by the program, or counted: nothing anyone typed
+# made up by the program, counted, or an extension from the server's own list: nothing anyone typed
+_QUIET = frozenset({"generated", "guessed", "measure"})
 _RAW = "text that is printed into the page without escaping"
 _PLACES = {
     Use.HTML: "text of the page",

@@ -23,7 +23,8 @@ _CONTEXT_USES = frozenset({Use.SQL, Use.SQL_QUOTED, Use.COMMAND})
 _SQL = frozenset({Use.SQL, Use.SQL_QUOTED})
 _URLS = frozenset({Use.URL, Use.HEADER})     # an outbound request and a redirect
 _PLACED = _CONTEXT_USES | _URLS | {Use.PATH_READ, Use.INCLUDE, Use.REGEX, Use.PHAR}     # where the leaf stands counts
-_KEPT_MARKS = frozenset({"lost", "quotes", "dbconn", "process"}) | OBJECT_MARKS     # the last: what it can be asked
+# the last of these says what an object can be asked
+_KEPT_MARKS = frozenset({"lost", "quotes", "dbconn", "process", "guessed"}) | OBJECT_MARKS
 # A redirect whose constant start cannot lead to another host, whatever follows (the design, added after the Task 5
 # review): one "/" and the start of a path, or a relative file name and "?".
 _SAME_SITE = re.compile(r"/[^/\\\s\x00-\x1f]|(?:[\w~-]+/)*[\w~-][\w.~-]*\.[A-Za-z0-9]+\?")
@@ -211,7 +212,7 @@ def collapse(value: Value) -> Value:
     # a quote or comment that the whole leaves open changes what follows it; pairs that close do not
     open_ = any(_walk(value, use, _start(use), None, False)[1][0] for use in (Use.SQL, Use.COMMAND))
     for leaf in leaves:
-        marks |= leaf.marks & ({"lost", "quotes"} if open_ else {"lost"})
+        marks |= leaf.marks & ({"lost", "quotes", "guessed"} if open_ else {"lost", "guessed"})
     if SQL_TEXT.search(const_text(value)):
         marks |= {"sql"}
     built = not value.either or "built" in value.marks or any(c.parts and not c.either for c in value.parts)

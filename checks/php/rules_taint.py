@@ -86,9 +86,17 @@ def _comma(source: str) -> str:
     return "," if ", " in source else ""
 
 
+def _by_extension(hit: Hit) -> bool:
+    """A guessed extension, and no request value that certainly reaches the call."""
+    bad = judge(hit.value, hit.use)
+    return rules_uses.guessed(hit, bad) and not any(leaf.state == TAINTED and not soft for leaf, soft in bad)
+
+
 def _rule(hit: Hit) -> rules_uses.Rule:
     """The rule of a hit; a reply of an outbound call that reaches any use has a rule of its own."""
     rule = rules_uses.RULES.get(hit.use)
+    if hit.use is Use.PATH_WRITE and _by_extension(hit):
+        rule = rules_uses.RULES[Use.UPLOAD]
     if hit.use in tables.XSS_USES:
         rule = rules_xss.rule_of(hit)
     elif rule is None:
@@ -107,6 +115,9 @@ def _text(hit: Hit, found: str, rel: str, sources: list) -> str:
     if hit.chain:
         where = f"{hit.call} ({hit.func.file} line {hit.node.start_point[0] + 1})"
     way = f", passed to {' and then '.join(hit.chain)}," if hit.chain else ""
+    if found != "certain" and _by_extension(hit):
+        return (f"{where} stores a file{way} under a name with an extension that is guessed from the content of the "
+                "upload. It can be php, so the server may run the file. Check the extension against a fixed list.")
     if found == "certain":
         others = len(_reads(sources)) - 1
         more = f" (and {others} other source{'' if others == 1 else 's'})" if others else ""

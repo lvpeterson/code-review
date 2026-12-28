@@ -12,6 +12,8 @@ from checks.php.tables import Use
 from checks.php.values import PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN_STATE, Value, concat, is_number, join, judge, lit
 
 GENERATED = Value(marks=frozenset({"generated"}))       # a name that the program made up
+# an extension read from the content of an upload, or a name that ends in one: it can be "php"
+GUESSED = Value(marks=frozenset({"generated", "guessed"}))
 _SHORT = 300            # bytes of an argument whose text is looked at
 
 
@@ -178,8 +180,7 @@ class Sinks:
                     self._path(node, label, value, tables.STORAGE_METHODS[method])
             return None
         if "upload" in holder.marks and method in tables.UPLOAD_NOT_NAMES:
-            # the extension is guessed from the content: as good as made up (the design, after the Task 5 review)
-            return GENERATED if method in ("hashname", "extension", "guessextension") else Value()
+            return GUESSED if method in ("hashname", "extension", "guessextension") else Value()
         http = "http" in holder.marks or cls in tables.HTTP_CLASSES
         if http:
             url = 0 if method in tables.HTTP_VERBS else 1 if method in tables.HTTP_REQUESTS else None

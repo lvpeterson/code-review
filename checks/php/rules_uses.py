@@ -103,11 +103,21 @@ def _made_up(leaf) -> bool:
     return bool(leaf.marks & {"generated", "measure"})
 
 
+_REMOVES = re.compile(r"delete|unlink|rmdir|directory", re.I)     # what stores nothing under the name it is given
+
+
+def guessed(hit: Hit, bad: list) -> bool:
+    """Whether a file is stored under a name with an extension that was guessed from the content of an upload."""
+    return (hit.use in (Use.PATH_WRITE, Use.UPLOAD) and not _REMOVES.search(hit.call)
+            and any("guessed" in leaf.marks for leaf, _ in bad))
+
+
 def level(hit: Hit) -> str | None:
     """"certain", "review", "counted" (only in a note) or None."""
     bad = judge(hit.value, hit.use)
     if hit.use in _PATHS:       # a name that the program made up is nobody else's
-        bad = [(leaf, soft) for leaf, soft in bad if leaf.state == TAINTED or "generated" not in leaf.marks]
+        bad = [(leaf, soft) for leaf, soft in bad
+               if leaf.state == TAINTED or "generated" not in leaf.marks or guessed(hit, [(leaf, soft)])]
     if not bad:
         return None
     if hit.use in (Use.PATH_READ, Use.PATH_WRITE) and _stored(bad):
@@ -118,7 +128,7 @@ def level(hit: Hit) -> str | None:
         return "review" if certain or soft else "counted"
     if certain:
         return "review" if _doubtful(hit, bad) else "certain"
-    if soft:
+    if soft or guessed(hit, bad):
         return "review"
     if hit.use is Use.LOG:
         return None if all(_made_up(leaf) for leaf, _ in bad) else "counted"

@@ -172,7 +172,6 @@ CORRECT = {
         "constant name": f"move_uploaded_file({TMP}, 'up/' . time() . '.png');",
         "number": f"move_uploaded_file({TMP}, 'up/' . (int) {POST}['id'] . '.png');",
         "store": "$request->file('a')->store('a');",
-        "hashName": "$f = $request->file('a'); $f->storeAs('a', $f->hashName());",
         "other move": f"$robot->move({GET}['x'], 2);",
     },
     "DESER-001": {
@@ -637,8 +636,6 @@ FIXES = {
                               "$c->get($request->input('u'));", "certain"),
     "baseUrl, relative": ("SSRF-001", "Http::baseUrl(config('a'))->withToken('t')->get('u/' . $request->id);",
                           "quiet"),
-    "uuid and extension": ("PHP-UPL-001", "$f = $request->file('a'); "
-                           "$f->storeAs('p', Str::uuid() . '.' . $f->extension());", "quiet"),
     "uuid and client extension": ("PHP-UPL-001", "$f = $request->file('a'); "
                                   "$f->storeAs('p', Str::uuid() . '.' . $f->getClientOriginalExtension());",
                                   "certain"),
@@ -700,3 +697,28 @@ def test_xpath_on_an_object_of_unknown_class(tmp_path):
         ids = [f.check_id for f in scan(tmp_path, code + "\n")[0]]
         assert ids == ["PHP-INJ-003"], code
     assert [f.check_id for f in scan(tmp_path, f"$x->query('select ' . {GET}['n']);\n")[0]] == ["SQLI-001"]
+
+
+# An extension that is guessed from the content of an upload can be "php".
+_UP = "$f = $request->file('a'); "
+GUESSED = {
+    "hashName": (_UP + "$f->storeAs('a', $f->hashName());", "review"),
+    "extension": (_UP + "$f->storeAs('p', Str::uuid() . '.' . $f->extension());", "review"),
+    "guessExtension, lowered": (_UP + "$e = strtolower($f->guessExtension()); $f->move('up', md5('x') . '.' . $e);",
+                                "review"),
+    "extension alone": (_UP + "$f->storeAs('p', $f->extension());", "review"),
+    "extension checked": (_UP + "$e = $f->extension(); if (!in_array($e, ['png', 'jpg'], true)) abort(422); "
+                          "$f->storeAs('p', Str::uuid() . '.' . $e);", "quiet"),
+    "extension checked loosely": (_UP + "$e = $f->extension(); if (!in_array($e, ['png'])) abort(422); "
+                                  "$f->storeAs('p', Str::uuid() . '.' . $e);", "review"),
+    "constant extension": (_UP + "$f->storeAs('p', Str::uuid() . '.png');", "quiet"),
+    "path that is only read": (_UP + "Storage::delete('a/' . $f->hashName());", "quiet"),
+}
+
+
+@pytest.mark.parametrize("code, want", GUESSED.values(), ids=GUESSED)
+def test_guessed_extension(tmp_path, code, want):
+    rules = ("PHP-UPL-001", "PATH-001")
+    got = [f for f in scan(tmp_path, code + "\n", "^8.2")[0] if f.check_id in rules]
+    assert [f.confidence for f in got] == {"review": ["REVIEW"], "quiet": []}[want]
+    assert all("guessed from" in f.description and "php" in f.description for f in got)
