@@ -22,9 +22,36 @@ _WEB_ARTIFACTS = {
     **dict.fromkeys((
         "spring-boot-starter-web", "spring-boot-starter-webmvc", "spring-webmvc",
         "spring-boot-starter-data-rest", "spring-boot-starter-web-services", "spring-boot-starter-jersey",
-        "spring-boot-starter-tomcat", "spring-boot-starter-jetty", "spring-boot-starter-undertow"), "servlet"),
+        "spring-boot-starter-tomcat", "spring-boot-starter-jetty", "spring-boot-starter-undertow",
+        "spring-boot-starter-hateoas", "spring-boot-starter-oauth2-authorization-server",
+        "spring-cloud-starter-netflix-eureka-server"), "servlet"),
     **dict.fromkeys(("spring-boot-starter-webflux", "spring-webflux"), "reactive"),
 }
+# Spring Boot runs the servlet stack when Spring MVC is on the classpath at all, and many libraries
+# bring it. So the reactive stack is certain only when every dependency is known not to.
+_BOOT_GROUP = "org.springframework.boot"
+_NO_MVC = {
+    _BOOT_GROUP: {
+        "spring-boot", "spring-boot-autoconfigure", "spring-boot-configuration-processor",
+        "spring-boot-devtools", "spring-boot-starter", "spring-boot-dependencies",
+        *(f"spring-boot-starter-{s}" for s in (
+            "webflux", "security", "actuator", "validation", "oauth2-client", "oauth2-resource-server",
+            "data-r2dbc", "data-mongodb-reactive", "data-redis-reactive", "data-cassandra-reactive",
+            "data-elasticsearch", "rsocket", "json", "logging", "test", "aop", "cache", "mail", "amqp",
+            "kafka", "integration", "reactor-netty"))},
+    "org.springframework.cloud": {"spring-cloud-dependencies"},  # a version list, like Boot's
+    "org.springframework": {
+        "spring-webflux", "spring-context", "spring-core", "spring-beans", "spring-aop",
+        "spring-expression", "spring-r2dbc", "spring-tx", "spring-jdbc"},
+}
+_NO_MVC_GROUPS = re.compile(
+    r"org\.springframework\.(?:security|kafka)|io\.projectreactor(?:\..*)?|io\.r2dbc|org\.postgresql"
+    r"|com\.mysql|mysql|org\.mariadb.*|com\.h2database|org\.mongodb|org\.projectlombok"
+    r"|com\.fasterxml\.jackson.*|org\.slf4j|ch\.qos\.logback|org\.apache\.logging\.log4j|io\.micrometer"
+    r"|org\.jetbrains\.kotlinx?(?:\..*)?|jakarta\.validation|org\.hibernate\.validator")
+# build notes that say a dependency, or a script that could add one, was not read
+_LOST_DEPENDENCY = re.compile(r"dependenc[^:]* not resolved|not followed")
+_LOCAL_JARS = re.compile(r"""\b(?:files|fileTree)\s*[({'"]""")
 # The auto-configurations that create the default chain, by stack.
 DEFAULT_CONFIGS = {
     "SecurityAutoConfiguration": "servlet",
@@ -112,6 +139,8 @@ def stack_of(model, reached, unit: str) -> tuple[str, bool]:
     if len(sure) != 1 or maybe - sure:
         return "", not (sure or maybe)
     stack = next(iter(sure))
+    if stack == "reactive" and _may_bring_mvc(model, reached, unit):
+        return "", False
     for mod in (by_dir[d] for d in reached.paths):
         values = config_of(model, mod).all_values(_WEB_TYPE_KEY)
         if any(unresolved(v.value) or v.value.strip().lower() != stack for v in values):
@@ -119,6 +148,34 @@ def stack_of(model, reached, unit: str) -> tuple[str, bool]:
         if any(_WEB_TYPE_MENTION.search(text) for _, text in unread_configs(model, mod)):
             return "", False
     return stack, False
+
+
+def _may_bring_mvc(model, reached, unit: str) -> bool:
+    """Something on the unit's classpath is not known to leave Spring MVC out."""
+    if any(_LOST_DEPENDENCY.search(n) for n in model.notes):
+        return True
+    by_dir = units.modules_by_dir(model)
+    modules = [by_dir[d] for d in [*reached.paths, *reached.uncertain]]
+    for mod in modules:
+        if mod.unresolved_project_deps:
+            return True
+        for group, artifact, _ in [*mod.effective_dependencies, *mod.uncertain_dependencies]:
+            if mod.dir != unit and units.is_optional(mod, group, artifact):
+                continue
+            inside = any(o.dir != mod.dir and o.group_id is not None
+                         and (group == o.group_id or group in units._SAME_GROUP)
+                         for o in units._by_artifact(model).get(artifact, ()))
+            if not inside and not _without_mvc(group, artifact):
+                return True
+    builds = {m.build_file for m in [*modules, by_dir.get("")] if m and m.build_file}
+    return any(_LOCAL_JARS.search(read_text_safe(model.root / b))
+               for b in sorted(builds) if b.endswith((".gradle", ".kts")))
+
+
+def _without_mvc(group: str, artifact: str) -> bool:
+    return (artifact in _NO_MVC.get(group, ())
+            or (group == "org.springdoc" and artifact.startswith("springdoc-openapi-starter-webflux-"))
+            or bool(_NO_MVC_GROUPS.fullmatch(group)))
 
 
 def _may_be_excluded(mod, unit: str, paths, group: str, artifact: str) -> bool:

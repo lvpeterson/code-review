@@ -361,3 +361,46 @@ def test_a_comment_that_names_the_property_changes_nothing(tmp_path):
     got = auth(tmp_path, [BOOT, WEB], {APP: 'package x; /* see spring.autoconfigure.exclude */ class App { '
                                            'String a = "//"; // spring.autoconfigure.exclude\n }'})
     assert got["state"] == "protected"
+
+
+# -- the reactive stack is certain only on a whitelist --------------------------
+
+def boot(artifact):
+    return f"org.springframework.boot:spring-boot-starter-{artifact}"
+
+
+@pytest.mark.parametrize("extra", [
+    boot("hateoas"),
+    boot("oauth2-authorization-server"),
+    "org.springframework.cloud:spring-cloud-starter-netflix-eureka-server",
+    boot("thymeleaf"),
+    "org.springdoc:springdoc-openapi-starter-webmvc-api",
+    "com.example:foo",
+])
+def test_webflux_with_a_dependency_that_may_bring_mvc_is_unknown(tmp_path, extra):
+    got = auth(tmp_path, [BOOT, FLUX, extra], SERVLET_OFF)
+    assert got["state"] == "unknown" and "stack" in got["reason"]
+
+
+@pytest.mark.parametrize("name,text", [
+    ("pom.xml", f"<project><dependencies>{dep(BOOT)}{dep(FLUX)}</dependencies><profiles><profile><id>x</id>"
+                f"<dependencies>{dep('com.example:foo')}</dependencies></profile></profiles></project>"),
+    ("build.gradle", f"dependencies {{ implementation '{BOOT}:3'\n implementation '{FLUX}:3'\n"
+                     " implementation libs.mystery }"),
+    ("build.gradle", f"dependencies {{ implementation '{BOOT}:3'\n implementation '{FLUX}:3'\n"
+                     " implementation files('lib/x.jar') }"),
+])
+def test_webflux_with_a_dependency_that_cannot_be_read_is_unknown(tmp_path, name, text):
+    got = mixed(tmp_path, {name: text, "src/main/java/x/C.java": CTL, **SERVLET_OFF})
+    assert got["state"] == "unknown"
+
+
+def test_a_plain_webflux_app_keeps_its_stack(tmp_path):
+    got = auth(tmp_path, [
+        BOOT, FLUX, boot("data-r2dbc"), boot("actuator"), boot("validation"), "org.projectlombok:lombok",
+        "org.postgresql:r2dbc-postgresql", "io.r2dbc:r2dbc-h2", "io.projectreactor.addons:reactor-extra",
+        "org.springframework.security:spring-security-oauth2-jose", "com.fasterxml.jackson.module:jackson-module-kotlin",
+        "org.springdoc:springdoc-openapi-starter-webflux-ui", "org.jetbrains.kotlin:kotlin-reflect",
+        "org.springframework.boot:spring-boot-devtools", "io.micrometer:micrometer-registry-prometheus",
+    ], SERVLET_OFF)
+    assert got["state"] == "protected"
