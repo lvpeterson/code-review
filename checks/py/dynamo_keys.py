@@ -237,10 +237,12 @@ class Reader:
         if isinstance(up, ast.Subscript) and up.value is n:
             if not isinstance(up.ctx, ast.Load):
                 self._write(out, up)
-            return True
+                return True
+            return self.other is None  # what is done below the name is for the reader of every use
         if isinstance(up, ast.Attribute) and up.value is n:
             call = parent.get(id(up))
-            if not (isinstance(call, ast.Call) and call.func is up):
+            if not (isinstance(call, ast.Call) and call.func is up) \
+                    or self.other is not None and up.attr in ("get", "values", "items"):
                 return False
             if up.attr not in DICT_READS:
                 out.unknown(*call.args, *(k.value for k in call.keywords))

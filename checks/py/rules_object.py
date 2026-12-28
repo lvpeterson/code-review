@@ -2479,6 +2479,8 @@ class _Run:
             return ""
         requests = dynamo_bulk.Requests(self.writes, frame, lambda fn: _shape(self.project, fn), call)
         found = [""]
+        if requests.given is not None and self._entries_changed(frame, call, requests):
+            found.append("medium")
         for single, node, home, anchor in requests.entries:
             self._anchors[id(single)] = (single, anchor)  # kept: `dynamo_schema` caches by id
             self.project.__dict__.setdefault("_dynamo_singles", []).append(single)
@@ -2489,6 +2491,15 @@ class _Run:
                        for at in ((requests.home.get(id(n), (frame,))[0], n) for n in requests.unread)):
             found.append("medium")
         return max(found, key=("", "low", "medium", "high").index)
+
+    def _entries_changed(self, frame, call: ast.Call, requests) -> bool:
+        """The client may have changed an entry of the request after it was listed. A key holds key
+        names only; of an item that is put, only a name a key can have counts."""
+        puts = [(home, single) for single, _node, home, _anchor in requests.entries
+                if _leaf(single) == "put_item"]
+        schema = {n for at in puts for n in self._schema(*at) or ()}
+        return any(w.client and w.hidden and (not puts or w.name is None or w.name in schema or _key_like(w.name))
+                   for w in self.writes.entries(frame, requests.given, call, requests.depth, requests.listed))
 
     def _has_client_data(self) -> bool:
         """Something in the flow is the client's: a request filled in place may hold it."""
@@ -2978,10 +2989,7 @@ class _Run:
         keys.discard(None)
 
         def key(name: str) -> bool:
-            if keys:
-                return name in keys
-            return _is_id(name) or _sort_like(name) or name.lower() in _PRIMARY_KEYS | _OWNER_KEY_COLUMNS \
-                or dynamo_user.person(name)
+            return name in keys if keys else _key_like(name)
 
         return any(self._replaced(frame, a, call, key, set()) for a in args)
 
@@ -3591,6 +3599,12 @@ class _Run:
                 return _NO
             out = min(out, *(self._returns_credential(k, seen, secret) for k in kids))
         return out
+
+
+def _key_like(name: str) -> bool:
+    """A name a key attribute may well have."""
+    return bool(_is_id(name) or _sort_like(name) or name.lower() in _PRIMARY_KEYS | _OWNER_KEY_COLUMNS
+                or dynamo_user.person(name))
 
 
 def _is_secret_column(name: str) -> bool:

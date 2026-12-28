@@ -1028,3 +1028,144 @@ def test_a_record_made_from_the_users_values_stays_clean(tmp_path):
     call = ("o = Order(**{'user_id': sub, 'order_id': str(uuid.uuid4())})\nitem = asdict(o)\n"
             "table.put_item(Item=item)")
     assert _found(tmp_path, call, pre) == []
+
+# -- fix round 2: a value changed below its name, entries changed after they are listed ------
+
+_TYPED = "key = {'user_id': {'S': sub}, 'order_id': {'S': oid}}\n%s\nreturn client.get_item(TableName='o', Key=key)"
+_BELOW = {
+    "store": "if body.get('u'):\n    key['user_id']['S'] = body['u']",
+    "update": "key['user_id'].update(body['u'])",
+    "through_a_name": "inner = key['user_id']\ninner['S'] = body['u']",
+    "got": "key.get('user_id')['S'] = body['u']",
+    "values_loop": "for v in key.values():\n    v['S'] = body['u']",
+    "items_loop": "for k, v in key.items():\n    v.update(body['u'])",
+    "unread_code": "tool.fix(key['user_id'], body)",
+    "helper": "retype(key, body)",
+}
+_RETYPE = "import tool\ndef retype(k, b):\n    k['user_id']['S'] = b['u']\n"
+
+
+@pytest.mark.parametrize("step", _BELOW.values(), ids=_BELOW)
+def test_a_typed_value_changed_in_place_is_reported(tmp_path, step):
+    assert _found(tmp_path, _TYPED % step, _RETYPE)
+
+
+@pytest.mark.parametrize("step", [
+    "logger.info('k %s', key['user_id']['S'])", "n = len(key['user_id']['S'])", "name = key['user_id']['S'].lower()",
+    "text = f\"{key['user_id']['S']}\"", "if key['user_id']['S'] != sub:\n    return {'statusCode': 403}"])
+def test_a_typed_value_that_is_only_read_stays_clean(tmp_path, step):
+    assert _found(tmp_path, _TYPED % step) == []
+
+
+def test_typed_query_values_changed_in_place_are_reported(tmp_path):
+    assert _found(tmp_path, "v = {':u': {'S': sub}}\nif body.get('u'):\n    v[':u']['S'] = body['u']\n"
+                            "return client.query(TableName='o', KeyConditionExpression='user_id = :u',"
+                            " ExpressionAttributeValues=v)")
+
+
+_KEYS = ("keys = [{'user_id': sub, 'order_id': i} for i in body['ids']]\n%s\n"
+         "dynamodb.batch_get_item(RequestItems={'orders': {'Keys': keys}})")
+_SCOPE = ("def scope(keys, b):\n    for k in keys:\n        k['user_id'] = b['for']\n"
+          "def peek(keys):\n    for k in keys:\n        logger.info(k['order_id'])\n")
+
+
+@pytest.mark.parametrize("step", [
+    "if body.get('for'):\n    for k in keys:\n        k['user_id'] = body['for']",
+    "for k in keys:\n    k.update(body['scope'])", "keys[0]['user_id'] = body['for']",
+    "keys[0].update(body['scope'])", "scope(keys, body)", "[k.update(body) for k in keys]",
+    "for i, k in enumerate(keys):\n    keys[i]['user_id'] = body['for']"])
+def test_batch_keys_changed_after_they_are_listed_are_reported(tmp_path, step):
+    assert _found(tmp_path, _KEYS % step, _SCOPE)
+
+
+@pytest.mark.parametrize("step", [
+    "peek(keys)", "for k in keys:\n    logger.info(k)", "for k in keys:\n    k['user_id'] = sub",
+    "logger.info(len(keys))", "assert all(k['user_id'] == sub for k in keys)"])
+def test_batch_keys_that_are_only_read_stay_clean(tmp_path, step):
+    assert _found(tmp_path, _KEYS % step, _SCOPE) == []
+
+
+_OPS = ("ops = [{'Delete': {'TableName': 'o', 'Key': {'user_id': sub, 'order_id': i}}} for i in body['ids']]\n%s\n"
+        "client.transact_write_items(TransactItems=ops)")
+
+
+@pytest.mark.parametrize("step", [
+    "ops[0]['Delete']['Key'] = body['k']", "for op in ops:\n    op['Delete']['Key'].update(body['scope'])",
+    "for op in ops:\n    op['Delete']['Key'] = body['k']", "ops[0]['Delete']['Key']['user_id'] = body['u']"])
+def test_transaction_entries_changed_after_they_are_listed_are_reported(tmp_path, step):
+    assert _found(tmp_path, _OPS % step)
+
+
+def test_batch_write_entries_changed_after_they_are_listed_are_reported(tmp_path):
+    ask = ("reqs = [{'PutRequest': {'Item': {'user_id': sub, 'order_id': str(uuid.uuid4())}}} for i in body['ids']]\n%s\n"
+           "dynamodb.batch_write_item(RequestItems={'orders': reqs})")
+    assert _found(tmp_path, ask % "for r in reqs:\n    r['PutRequest']['Item'].update(body)")
+    assert _found(tmp_path, ask % "for r in reqs:\n    r['PutRequest']['Item']['ts'] = 1") == []
+
+
+# -- fix round 2: a library is harmless only when nothing else in the call is the client's ----
+
+_MINE = ("item = {'user_id': sub, 'order_id': str(uuid.uuid4()), 'title': body['title']}\n%s\n"
+         "table.put_item(Item=item)")
+_PLAIN = "item = {'user_id': sub, 'order_id': str(uuid.uuid4())}\n%s\ntable.put_item(Item=item)"
+_LIB = ("import tool\nfrom functools import reduce, partial\nfrom concurrent.futures import ThreadPoolExecutor\n")
+_CALLBACKS = {
+    "map_nested": "def enrich(i):\n    i.update(body['extra'])\nwith ThreadPoolExecutor() as ex:\n"
+                  "    list(ex.map(enrich, [item]))",
+    "submit_nested": "def enrich(i):\n    i.update(body['extra'])\nwith ThreadPoolExecutor() as ex:\n"
+                     "    ex.submit(enrich, item)",
+    "builtin_map": "def enrich(i):\n    i.update(body['extra'])\nlist(map(enrich, [item]))",
+    "partial": "def enrich(b, i):\n    i.update(b)\nfill = partial(enrich, body)\ntool.visit(fill, item)",
+    "holder_event": "tool.run({'record': item, 'event': event})",
+    "list_and_body": "tool.merge_all([item, body])",
+    "reduce": "reduce(tool.merge, [item, body])",
+    "starred": "tool.apply(*[item, body])",
+    "receiver_loaded": "m = tool.Merger()\nm.load(body)\nm.apply(item)",
+    "receiver_parsed": "q = tool.Query()\nq.parse(event)\nq.apply(item)",
+    "receiver_built": "m = tool.Merger(body)\nm.apply(item)",
+}
+
+
+@pytest.mark.parametrize("step", _CALLBACKS.values(), ids=_CALLBACKS)
+@pytest.mark.parametrize("shape", [_MINE, _PLAIN], ids=["title", "plain"])
+def test_library_code_that_can_reach_client_data_is_for_review(tmp_path, shape, step):
+    assert _found(tmp_path, shape % step, _LIB)
+
+
+def test_a_method_of_the_project_handed_to_library_code_is_for_review(tmp_path):
+    pre = (_LIB + "class Saver:\n    def __init__(self, b):\n        self.body = b\n"
+                  "    def one(self, i):\n        i.update(self.body)\n"
+                  "    def run(self, item):\n        with ThreadPoolExecutor() as ex:\n"
+                  "            list(ex.map(self.one, [item]))\n        table.put_item(Item=item)\n")
+    assert _found(tmp_path, "Saver(body).run({'user_id': sub, 'order_id': oid})", pre)
+
+
+def test_an_imported_function_handed_to_library_code_is_for_review(tmp_path):
+    util = "def enrich(i):\n    i.update(os.environ)\n"
+    assert _found(tmp_path, _PLAIN % "list(map(enrich, [item]))", "from util import enrich\n", {"util.py": util})
+
+
+@pytest.mark.parametrize("step", [
+    "tool.check(item)", "tool.check([item])", "m = tool.Merger()\nm.apply(item)", "text = json.dumps(item)",
+    "n = len(list(map(str, [item])))"])
+def test_library_code_given_only_the_dict_stays_clean(tmp_path, step):
+    assert _found(tmp_path, _PLAIN % step, _LIB) == []
+
+
+_SVC = {"svc/__init__.py": "", "svc/shared/__init__.py": "", "svc/other.py": "def known():\n    pass\n",
+        "helpers/__init__.py": "from .impl import enrich\n", "kit.py": "class Base:\n    pass\n",
+        "layer.py": "from .gone import Base\nclass Tool(Base):\n    pass\n"}
+
+
+@pytest.mark.parametrize("pre,step", [
+    ("from svc.shared.items import enrich\n", "enrich(item)"),
+    ("from svc.other import enrich\n", "enrich(item)"),
+    ("import svc.shared.items\n", "svc.shared.items.enrich(item)"),
+    ("from svc import other\n", "other.enrich(item)"),
+    ("from helpers import enrich\n", "enrich(item)"),
+    ("from layer import Tool\n", "Tool().apply(item)"),
+    ("from svc.shared.gone import Tool\n", "t = Tool()\nt.apply(item)")],
+    ids=["missing_module", "missing_name", "missing_dotted", "missing_attribute", "re_export", "missing_base",
+         "missing_class"])
+def test_project_code_that_is_not_found_is_for_review(tmp_path, pre, step):
+    assert _found(tmp_path, _PLAIN % step, pre, _SVC)

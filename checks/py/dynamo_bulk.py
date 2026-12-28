@@ -33,6 +33,8 @@ class Requests:
         self.entries: list = []
         self.unread: list = []
         self.built: list = []  # unread parts that are filled in place, under a name or an attribute
+        self.listed: set = set()  # (id(frame), name) of the request's names whose stores were read
+        self.given, self.depth = None, 4 if call.func.attr == "batch_write_item" else 3
         self.home: dict = {}  # id(node) -> (its frame, the call there that leads to this one)
         sym, project = self.sym, self.project
         leaf = call.func.attr
@@ -44,6 +46,7 @@ class Requests:
                     given = dict(self._named_pairs(k.value)).get(keyword, given)
         if given is None:
             return
+        self.given = given
         service = aws_clients.service_of(project, sym, call.func.value)
         self.resource = service == "resource:dynamodb"
         if leaf.startswith("batch"):
@@ -127,52 +130,6 @@ class Requests:
         uses = dynamo_keys.index(self.shape)[0]
         return [n for n in uses.get(name, ()) if dynamo_keys.runs_before(self.shape, self.call, n, None)]
 
-    def _given_away(self, node) -> bool:
-        """The use `node` hands the list or dict to code that may add to it."""
-        up = self.shape.parent.get(id(node))
-        keyword = None
-        if isinstance(up, ast.keyword):
-            keyword, up = up.arg, self.shape.parent.get(id(up))
-            if keyword is None:
-                return False
-        if not isinstance(up, ast.Call) or up.func is node:
-            return False
-        func = up.func
-        if dynamo_keys.pure(func) or isinstance(func, ast.Attribute) and func.attr in dynamo_keys.BOTO_CALLS:
-            return False
-        kids = self.writes._kids(self.frame, up)
-        if not kids:  # a library adds what the client chose only where it is given some
-            return self.writes.carries(self.frame, up, node)
-        return not all(self._only_read(k, up, node, keyword) for k in kids)
-
-    def _only_read(self, child, call, node, keyword) -> bool:
-        """The helper `child` only slices, measures, goes over or sends what it is given."""
-        args = child.fn.node.args
-        positional = [a.arg for a in args.posonlyargs + args.args]
-        if child.fn.kind == "method":
-            positional = positional[1:]
-        if keyword is None:
-            i = next((i for i, a in enumerate(call.args) if a is node), len(positional))
-            keyword = positional[i] if i < len(positional) else None
-        shape = self.shape_of(child.fn.node)
-        if keyword is None or keyword in shape.bindings:
-            return False
-        for n in dynamo_keys.index(shape)[0].get(keyword, ()):
-            up = shape.parent.get(id(n))
-            if isinstance(up, ast.Subscript) and up.value is n and isinstance(up.ctx, ast.Load) \
-                    and isinstance(up.slice, ast.Slice):
-                continue
-            if isinstance(up, (ast.For, ast.AsyncFor, ast.comprehension, ast.Dict, ast.Compare, ast.UnaryOp,
-                               ast.If, ast.While)):
-                continue
-            if isinstance(up, ast.Call) and dynamo_keys.pure(up.func):
-                continue
-            if isinstance(up, ast.keyword) and getattr(shape.parent.get(id(up)).func, "attr", "") \
-                    in dynamo_keys.BOTO_CALLS:
-                continue
-            return False
-        return True
-
     def _passed_in(self, name: str) -> list:
         """(caller's frame, the call there, argument) for a parameter that is not rebound here."""
         frame, fn = self.frame, self.frame.fn.node
@@ -204,8 +161,7 @@ class Requests:
             if isinstance(up, ast.Attribute) and up.value is n and up.attr not in dynamo_keys.DICT_READS | _READS \
                     or isinstance(up, ast.Subscript) and up.value is n \
                     and (not isinstance(up.ctx, ast.Load)
-                         or isinstance(self.shape.parent.get(id(up)), (ast.Attribute, ast.Subscript))) \
-                    or self._given_away(n):
+                         or isinstance(self.shape.parent.get(id(up)), (ast.Attribute, ast.Subscript))):
                 self.built.append(node)
                 return
 
@@ -227,6 +183,7 @@ class Requests:
             self._unreadable(node)
             return []
         before = len(self.unread)
+        self.listed.add((id(self.frame), node.id))
         out = []
         for frame, call, value in passed:
             out += self._there(frame, call, value, self._dict, depth)
@@ -241,8 +198,7 @@ class Requests:
                 elif not isinstance(up.ctx, ast.Load) \
                         or isinstance(self.shape.parent.get(id(up)), (ast.Attribute, ast.Subscript)):
                     self.unread.append(node)
-            elif isinstance(up, ast.Attribute) and up.value is n and up.attr not in dynamo_keys.DICT_READS \
-                    or self._given_away(n):
+            elif isinstance(up, ast.Attribute) and up.value is n and up.attr not in dynamo_keys.DICT_READS:
                 self.unread.append(node)
         self._named_part(node, before)
         return out
@@ -301,6 +257,7 @@ class Requests:
             self._unreadable(node)
             return []
         before = len(self.unread)
+        self.listed.add((id(self.frame), node.id))
         out: list = []
         for frame, call, value in passed:
             out += self._there(frame, call, value, self._list, depth)
@@ -324,7 +281,5 @@ class Requests:
             elif isinstance(up, ast.Subscript) and up.value is n and isinstance(up.ctx, ast.Store):
                 statement = self.shape.statement(up)
                 self.unread.append(getattr(statement, "value", node))
-            elif self._given_away(n):
-                self.unread.append(node)
         self._named_part(node, before)
         return out
