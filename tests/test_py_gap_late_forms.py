@@ -345,7 +345,7 @@ def test_a_denial_that_nothing_ends_stays_protected(tmp_path, framework, case):
     _protected(tmp_path, framework, _guarded(framework, _FIRST + _STILL[case]))
 
 
-@pytest.mark.parametrize("handler", ["except ValueError:\n    pass", "except Exception:\n    pass"])
+@pytest.mark.parametrize("handler", ["except ValueError:\n    pass", "finally:\n    return None"])
 def test_a_route_for_review_keeps_its_admin_finding(tmp_path, handler):
     app = ("from fastapi import FastAPI, Depends, HTTPException, Request\napp = FastAPI()\n"
            "def require_login(request: Request):\n    try:\n        check(request)\n"

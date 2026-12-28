@@ -428,10 +428,15 @@ def _lets_through(project, module: str, e: ast.expr, depth: int = 3) -> bool:
     return yields(fn) and all(map(handed_on, fn.body))
 
 
-def _may_end(project, module: str, w: ast.AST, depth: int = 3) -> bool:
+def _may_end(project, module: str, w: ast.AST, depth: int = 3, sym: Optional[Symbol] = None) -> bool:
     """What is raised inside the `with` statement `w` may end there."""
-    return _suppresses(project, module, w) or not all(
-        _lets_through(project, module, i.context_expr, depth) for i in w.items)
+    if _suppresses(project, module, w):
+        return True
+    if all(_lets_through(project, module, i.context_expr, depth) for i in w.items):
+        return False
+    if sym is not None:
+        _ended(project).add(sym)
+    return True
 
 
 def _ends(body: list, refuses) -> Optional[bool]:
@@ -516,11 +521,18 @@ def _tools(project, sym: Symbol, prof: Profile):
             return False
         types = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
         broad = any(t is None or (dotted_name(t) or "").rpartition(".")[2] in prof.broad_exc for t in types)
-        return broad or any(isinstance(x, ast.Raise) or denyish(x, True) for st in h.body for x in ast.walk(st)) \
-            or any(may_skip(x) for st in guarded for x in ast.walk(st))
+        raises = any(isinstance(x, ast.Raise) or denyish(x, True) for st in h.body for x in ast.walk(st))
+        if not (raises or broad or any(may_skip(x) for st in guarded for x in ast.walk(st))):
+            return False
+        if raises or not broad:
+            _ended(project).add(sym)
+        return True
 
     def leaves(final: list) -> bool:
-        return _ends(final, refuses) is False
+        if _ends(final, refuses) is not False:
+            return False
+        _ended(project).add(sym)
+        return True
 
     return denyish, swallows, leaves
 
@@ -558,7 +570,7 @@ def hook_sound(project, module: str, sym: Symbol, positive_exits: set, prof: Pro
             return (all(visit(c, conds, bad or swallow, in_handler, exit_ok) for c in n.body)
                     and all(visit(c, conds, bad, in_handler, exit_ok)
                             for c in [*n.handlers, *n.orelse, *n.finalbody]))
-        if isinstance(n, (ast.With, ast.AsyncWith)) and _may_end(project, module, n):
+        if isinstance(n, (ast.With, ast.AsyncWith)) and _may_end(project, module, n, sym=sym):
             return (all(visit(i, conds, bad, in_handler, exit_ok) for i in n.items)
                     and all(visit(c, conds, True, in_handler, exit_ok) for c in n.body))
         if isinstance(n, ast.BoolOp):
@@ -1562,7 +1574,7 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
             swallow = any(swallows(h, n.body) for h in n.handlers) or leaves(n.finalbody)
             return (all(visit(c, conds, bad or swallow, in_handler) for c in n.body)
                     and all(visit(c, conds, bad, in_handler) for c in [*n.handlers, *n.orelse, *n.finalbody]))
-        if isinstance(n, (ast.With, ast.AsyncWith)) and _may_end(project, module, n):
+        if isinstance(n, (ast.With, ast.AsyncWith)) and _may_end(project, module, n, sym=sym):
             return (all(visit(i, conds, bad, in_handler) for i in n.items)
                     and all(visit(c, conds, True, in_handler) for c in n.body))
         if isinstance(n, ast.BoolOp):
@@ -1601,6 +1613,7 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
         if not sound_group and not _guard_gates(project, sym, prof, core):
             return False
     elif looped and not _guard_gates(project, sym, prof, _core_fn(fn)):
+        _ended(project).add(sym)
         return False  # the only deny may never run
     if depth > 0:
         for callee in pyauth.called(project, sym):
@@ -1630,10 +1643,9 @@ def reading(project, sym: Symbol, prof: Profile) -> tuple:
     return sure, loose, lowered, not sure and pyauth.switched(project, sym)
 
 
-def _may_be_ended(project, sym: Symbol) -> bool:
-    """Something here or in what it calls can end or skip a denial: a `try`, a `with` or a loop."""
-    return any(isinstance(n, (ast.Try, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While))
-               for s in pyauth.reached(project, sym) for n in ast.walk(s.node))
+def _ended(project) -> set:
+    """The functions of which a denial may be ended or skipped, as found while judging them."""
+    return project.__dict__.setdefault("_ended_denials", set())
 
 
 def gate(project, guard, prof: Profile):
@@ -1641,7 +1653,8 @@ def gate(project, guard, prof: Profile):
     sym = guard.symbol
     if guard.verdict == "protects" and sym is not None and not guard_sound(project, sym, prof):
         return pyauth.Guard(guard.name, "unknown", sym, twice=pyauth.shaky(project, sym),
-                            lowered=guard.lowered or pyauth.gapped(project, sym) or _may_be_ended(project, sym),
+                            lowered=guard.lowered or pyauth.gapped(project, sym) 
+                            or any(s in _ended(project) for s in [sym, *pyauth.reached(project, sym)]),
                             switched=pyauth.switched(project, sym))
     return guard
 
