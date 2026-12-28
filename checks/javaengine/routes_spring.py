@@ -27,6 +27,13 @@ _REPOS = {"Repository", "CrudRepository", "PagingAndSortingRepository", "JpaRepo
           "ListCrudRepository", "MongoRepository"}
 _API_RETURNS = ("ResponseEntity", "HttpEntity", "Mono", "Flux")
 _UNRESOLVED = "<unresolved>"
+_CONTROLLERS = {"RestController", "Controller"}
+# what component scanning registers when the class carries it itself (or is meta-annotated with it)
+_STEREOTYPES = _CONTROLLERS | {"Component", "Service", "Repository", "Configuration", "ControllerAdvice",
+                               "RestControllerAdvice", "SpringBootConfiguration", "SpringBootApplication",
+                               "Named", "ManagedBean"}
+_NO_SUBCLASS = "abstract controller; served under subclasses outside the scan"
+_UNREGISTERED = "controller registration not found"
 # parameter types that are never a type variable
 _FIXED_TYPES = {"boolean", "byte", "short", "char", "int", "long", "float", "double", "Boolean", "Byte",
                 "Short", "Character", "Integer", "Long", "Float", "Double", "String", "Object",
@@ -232,10 +239,31 @@ class _Discovery:
 
     def run(self) -> list[Route]:
         routes: list[Route] = []
+        beans = self._bean_types()
+        outside: set[tuple] = set()  # abstract chains: the same route once
         for f in self.model.files:
             for t in iter_types(f):
-                if t.kind == "class" and {"RestController", "Controller"} & self._names(self._type_pairs(t)):
-                    routes.extend(self._controller(f, t))
+                if t.kind != "class" or not _CONTROLLERS & self._hierarchy_names(t):
+                    continue
+                why = ""
+                if "abstract" in t.modifiers:  # never a bean: its concrete subclasses serve its routes
+                    if any(s.kind == "class" and "abstract" not in s.modifiers
+                           for s in self.index.implementations(t)):
+                        continue
+                    why = _NO_SUBCLASS
+                elif not (_STEREOTYPES & self._names(self._type_pairs(t)) or id(t) in beans):
+                    why = _UNREGISTERED
+                found = self._controller(f, t)
+                if why:
+                    for r in found:
+                        r.meta["auth_unresolved"] = why
+                if why == _NO_SUBCLASS:
+                    for r in found:
+                        r.meta["path_unresolved"] = True
+                    keys = [(r.path, tuple(r.methods), r.file, r.line) for r in found]
+                    found = [r for r, k in zip(found, keys) if k not in outside]
+                    outside.update(keys)
+                routes.extend(found)
         if self.model.has_artifact("spring-boot-starter-data-rest") or \
                 self.model.has_artifact("spring-data-rest-webmvc"):
             for f in self.model.files:
@@ -245,6 +273,40 @@ class _Discovery:
         return routes
 
     # -- controllers -----------------------------------------------------
+
+    def _hierarchy_names(self, t: TypeDecl) -> set[str]:
+        """Annotation names of the type and everything above it."""
+        return set().union(*(self._names(self._type_pairs(x)) for x in [t, *self.index.supertypes(t)]))
+
+    def _bean_types(self) -> set[int]:
+        """The types a `@Bean` method is declared to return."""
+        out: set[int] = set()
+        for f in self.model.files:
+            for t in iter_types(f):
+                for m in t.methods:
+                    if m.return_type and "Bean" in self._names([(a, f) for a in m.annotations]):
+                        hit = self.index.resolve_type(m.return_type, f)
+                        if hit is not None:
+                            out.add(id(hit))
+        return out
+
+    def _mapping_disputed(self, t: TypeDecl, class_ann: Annotation | None, class_owner: TypeDecl | None,
+                          class_paths: list[str] | None) -> bool:
+        """An inherited class mapping competes with another branch of the hierarchy that says
+        something else: which one Spring picks is not modelled."""
+        if class_owner is None or class_owner is t:
+            return False
+        below = [class_owner, *self.index.supertypes(class_owner)]  # overridden by the chosen one
+        for x in self.index.supertypes(t):
+            if x in below:
+                continue
+            xf = self.index.file_of(x)
+            for a in x.annotations:
+                if self._mapping_kind(a, xf) == "RequestMapping" and (
+                        self._paths(a, x, None) != class_paths
+                        or self._verb_condition(a, x) != self._verb_condition(class_ann, class_owner)):
+                    return True
+        return False
 
     @staticmethod
     def _real(m: Method) -> bool:
@@ -671,6 +733,8 @@ class _Discovery:
         class_ann, class_owner = self._class_mapping(t)
         class_paths = self._paths(class_ann, class_owner, None) if class_ann is not None else [""]
         controller_names = self._names(self._type_pairs(t))
+        hierarchy_names = self._hierarchy_names(t)
+        disputed = self._mapping_disputed(t, class_ann, class_owner, class_paths)
         for h in self._handlers(t):
             hf = self.index.file_of(h.owner)
             m = h.method
@@ -700,7 +764,7 @@ class _Discovery:
                 next((a for a in _ACCESS if a in class_names), None)
             auth = list(dict.fromkeys(sorted(class_names & _AUTH) + sorted(mnames & _AUTH)))
             rtype = _base_type(m.return_type)
-            api = ("RestController" in class_names or "ResponseBody" in class_names
+            api = ("RestController" in hierarchy_names or "ResponseBody" in hierarchy_names
                    or "ResponseBody" in mnames or rtype.startswith(_API_RETURNS))
             partial = (m.partial or self._header_partial(t) or self._header_partial(h.owner)
                        or self._header_partial(h.map_owner)
@@ -741,7 +805,7 @@ class _Discovery:
                 route.meta["declarations"] = [self._ref(d) for d in h.decls]
                 if h.maybes:
                     route.meta["maybe_declarations"] = [self._ref(d) for d in h.maybes]
-                if unresolved or h.uncertain:
+                if unresolved or h.uncertain or disputed:
                     route.meta["path_unresolved"] = True
                 if verbs_unresolved:
                     route.meta["methods_unresolved"] = True

@@ -446,7 +446,10 @@ def _undecided(u: AuthVerdict) -> str:
 def _resolve_view(model, sec, route) -> AuthVerdict:
     mstate, msource, mreason = _method_verdict(model, sec, route)
     unresolved_path = bool(route.meta.get("path_unresolved")) or route.path == "<unresolved>"
-    if mstate == "protected":
+    if route.meta.get("auth_unresolved"):  # it cannot be told under what this handler is served
+        ignored = False if unresolved_path else _url_verdict(model, sec, route).ignored
+        verdict = AuthVerdict("unknown", "", route.meta["auth_unresolved"], ignored)
+    elif mstate == "protected":
         verdict = AuthVerdict("protected", msource)
     elif route.meta.get("partial") or unresolved_path or route.meta.get("servlet_path"):
         why = ("handler overlaps a syntax error" if route.meta.get("partial")
@@ -472,7 +475,9 @@ def _resolve_view(model, sec, route) -> AuthVerdict:
 
 def resolve(model, sec, route) -> AuthVerdict:
     """The least protected verdict over every unit that deploys the route."""
-    got = [(u, _resolve_view(model, view, route)) for u, view in security_spring.views(model, sec, route.file)]
+    # a route exists where its controller is deployed, which may not be where the method is declared
+    served = route.meta.get("controller_file") or route.file
+    got = [(u, _resolve_view(model, view, route)) for u, view in security_spring.views(model, sec, served)]
     unit, worst = min(got, key=lambda p: _RANK[p[1].state])  # ties: the first unit
     verdict = AuthVerdict(worst.state, worst.source, worst.reason, any(v.ignored for _, v in got))
     if len(got) > 1:
@@ -483,7 +488,7 @@ def resolve(model, sec, route) -> AuthVerdict:
             verdict.reason += tag
     if _RANK[verdict.state] > _RANK["unknown"]:
         # A unit that only may deploy the code can lower a verdict to unknown, never below.
-        for other, why, view in security_spring.possible_views(model, sec, route.file):
+        for other, why, view in security_spring.possible_views(model, sec, served):
             v = _resolve_view(model, view, route)
             if _RANK[v.state] < _RANK[worst.state]:
                 reason = f"module {units.label(other)} may deploy this code ({why})"

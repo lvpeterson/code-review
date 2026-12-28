@@ -294,3 +294,115 @@ def test_generic_base_method_that_may_be_overridden_is_not_protected(tmp_path, o
            'public void a(Long l) {} }')
     routes = _routes(tmp_path, src, PERMIT)
     assert routes and "protected" not in [r.meta["auth"]["state"] for r in routes]
+
+
+# -- abstract base controllers -------------------------------------------------
+
+_BASE = '@RestController abstract class B { @PostMapping("/d") public void a() {} } '
+
+
+def _rules(permit, secure):
+    return f'requestMatchers("{permit}").permitAll().requestMatchers("{secure}").authenticated()'
+
+
+def _auth_of(routes):
+    return sorted((r.path, r.meta["auth"]["state"]) for r in routes)
+
+
+def test_abstract_base_routes_belong_to_the_subclass(tmp_path):
+    src = _BASE + '@RestController @RequestMapping("/admin") class C extends B {}'
+    assert _auth_of(_routes(tmp_path / "a", src, _rules("/d", "/admin/**"))) == [("/admin/d", "protected")]
+    assert _auth_of(_routes(tmp_path / "b", src, _rules("/admin/**", "/d"))) == [("/admin/d", "public")]
+
+
+def test_abstract_base_mapping_is_inherited(tmp_path):
+    src = ('@RequestMapping("/base") abstract class B { @PostMapping("/d") public void a() {} } '
+           '@RestController class C extends B {}')
+    assert _plain(tmp_path, src) == [("/base/d", "POST", "a")]
+
+
+def test_two_subclasses_each_get_their_own_routes(tmp_path):
+    src = (_BASE + '@RestController @RequestMapping("/admin") class C extends B {} '
+           '@RestController @RequestMapping("/public") class D extends B {}')
+    assert _auth_of(_routes(tmp_path, src, _rules("/public/**", "/admin/**"))) == \
+        [("/admin/d", "protected"), ("/public/d", "public")]
+
+
+def test_subclass_without_registration_reads_unknown(tmp_path):
+    (r,) = _routes(tmp_path, _BASE + '@RequestMapping("/admin") class C extends B {}', PERMIT)
+    assert (r.path, r.meta["auth"]["state"]) == ("/admin/d", "unknown")
+    assert "controller registration not found" in r.meta["auth"]["reason"]
+
+
+def test_subclass_registered_as_a_bean(tmp_path):
+    src = (_BASE + '@RequestMapping("/admin") class C extends B {} '
+           '@Configuration class K { @Bean C c() { return new C(); } }')
+    assert _auth_of(_routes(tmp_path, src, PERMIT)) == [("/admin/d", "public")]
+
+
+@pytest.mark.parametrize("stereotype", ["@Component", "@Service", "@Mine"])
+def test_subclass_stereotype_makes_it_a_bean(tmp_path, stereotype):
+    src = ('@Component @interface Mine {} ' + _BASE + stereotype + ' @RequestMapping("/admin") class C extends B {}')
+    assert _auth_of(_routes(tmp_path, src, PERMIT)) == [("/admin/d", "public")]
+
+
+def test_abstract_base_without_a_subclass_is_undecided(tmp_path):
+    src = '@RestController abstract class B { @PreAuthorize("isAuthenticated()") @PostMapping("/d") public void a() {} }'
+    (r,) = _routes(tmp_path, src, PERMIT)
+    assert (r.path, r.meta["auth"]["state"], r.meta.get("path_unresolved")) == ("/d", "unknown", True)
+    assert r.meta["auth"]["reason"] == "abstract controller; served under subclasses outside the scan"
+
+
+def test_two_level_abstract_chain(tmp_path):
+    src = (_BASE + '@RequestMapping("/mid") abstract class M extends B {} '
+           '@RestController class C extends M {}')
+    assert _plain(tmp_path, src) == [("/mid/d", "POST", "a")]
+
+
+def test_abstract_chain_without_a_concrete_class_keeps_the_routes(tmp_path):
+    routes = _routes(tmp_path, _BASE + 'abstract class M extends B {}', PERMIT)
+    assert [(r.path, r.meta["auth"]["state"]) for r in routes] == [("/d", "unknown")]
+
+
+def test_anonymous_subclass_keeps_the_route(tmp_path):
+    src = _BASE + '@Configuration class K { @Bean B b() { return new B() {}; } }'
+    assert _auth_of(_routes(tmp_path, src, PERMIT)) == [("/d", "unknown")]
+
+
+def test_conflicting_inherited_class_mappings_are_unresolved(tmp_path):
+    src = ('@RequestMapping("/i") interface I {} '
+           '@RequestMapping("/b") abstract class B { @PostMapping("/d") public void a() {} } '
+           '@RestController class C extends B implements I {}')
+    (r,) = _routes(tmp_path, src, PERMIT)
+    assert (r.meta.get("path_unresolved"), r.meta["auth"]["state"]) == (True, "unknown")
+
+
+def test_concrete_base_and_subclass_both_serve(tmp_path):
+    src = ('@RestController class B { @PostMapping("/d") public void a() {} } '
+           '@RestController @RequestMapping("/admin") class C extends B {}')
+    assert _auth_of(_routes(tmp_path, src, PERMIT)) == [("/admin/d", "public"), ("/d", "public")]
+
+
+def test_subclass_in_another_module_is_judged_there(tmp_path):
+    pom = ("<project><groupId>com.example</groupId><artifactId>%s</artifactId>"
+           "<dependencies>%s</dependencies></project>")
+    dep = "<dependency><groupId>%s</groupId><artifactId>%s</artifactId></dependency>"
+    write_tree(tmp_path, {
+        "pom.xml": "<project><groupId>com.example</groupId><artifactId>root</artifactId>"
+                   "<packaging>pom</packaging><modules><module>lib</module><module>app</module></modules></project>",
+        "lib/pom.xml": pom % ("lib", ""),
+        "app/pom.xml": pom % ("app", dep % ("com.example", "lib") + dep % (
+            "org.springframework.boot", "spring-boot-starter-security")),
+        "lib/src/main/java/x/B.java": "package x; " + _BASE.replace("abstract", "public abstract"),
+        "app/src/main/java/y/C.java": 'package y; import x.B; @RestController @RequestMapping("/admin") '
+                                      'class C extends B {}',
+        "app/src/main/java/y/S.java":
+            "package y; @SpringBootApplication @EnableWebSecurity class S {\n"
+            " @Bean SecurityFilterChain c(HttpSecurity http) throws Exception {\n"
+            '  http.authorizeHttpRequests(a -> a.requestMatchers("/admin/**").authenticated()'
+            ".anyRequest().permitAll()); return http.build(); } }",
+    })
+    model = fresh_model(tmp_path)
+    routes = routes_spring.discover(model)
+    rules_auth.check(model, routes)
+    assert _auth_of(routes) == [("/admin/d", "protected")]
