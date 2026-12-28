@@ -332,7 +332,7 @@ def foreign(parts: list, loose: bool = False) -> bool:
     """The user is here only as a claim many users share, and the client chooses which person's row:
     in a column or value that names one, or (`loose`) in names that are not read."""
     users = [p for p in parts if p.user and p.op == "eq"]
-    return bool(users) and all(dynamo_user.shared(p.claims) for p in users) \
+    return bool(users) and all(dynamo_user.shared(p.claims) or dynamo_user.tenant_column(p.name) for p in users) \
         and (loose or any(p.client and (p.prefixed or dynamo_user.person(p.name)) for p in parts))
 
 

@@ -344,7 +344,6 @@ _SHARED_CLEAN = {
     "ordinary_id_get": "return table.get_item(Key={'tenant_id': tenant, 'order_id': oid})",
     "own_user": "table.delete_item(Key={'tenant_id': tenant, 'user_id': sub})",
     "both_in_one": "table.delete_item(Key={'pk': f'{tenant}#{sub}', 'user_id': body['u']})",
-    "account_is_sub": "table.delete_item(Key={'account_id': sub, 'user_id': body['u']})",
     "own_filter": "return table.query(KeyConditionExpression='tenant_id = :t', FilterExpression='user_id = :u', "
                   "ExpressionAttributeValues={':t': tenant, ':u': sub})",
     "tenant_alone": "return table.query(KeyConditionExpression=Key('tenant_id').eq(tenant))",
@@ -1169,3 +1168,46 @@ _SVC = {"svc/__init__.py": "", "svc/shared/__init__.py": "", "svc/other.py": "de
          "missing_class"])
 def test_project_code_that_is_not_found_is_for_review(tmp_path, pre, step):
     assert _found(tmp_path, _PLAIN % step, pre, _SVC)
+
+# -- fix round 2: a tenant claim after any step, person words, prefixes ----------------------
+
+_WHO = ("def who(event):\n    c = event['requestContext']['authorizer']['claims']\n"
+        "    return c['sub'], c['custom:tenant_id']\n")
+_TENANTS = {
+    "int": "t = int(claims['custom:tenant_id'])", "split": "t = claims['custom:tenant_id'].split('|')[0]",
+    "replace": "t = claims['custom:tenant_id'].replace('-', '')",
+    "format": "t = '{}'.format(claims['custom:tenant_id'])", "group": "t = claims['cognito:groups'][0]",
+    "unpacked": "u, t = claims['sub'], claims['custom:tenant_id']", "helper_pair": "u, t = who(event)",
+    "helper_item": "t = who(event)[1]", "sub_held_in_a_tenant_column": "t = sub",
+}
+
+
+@pytest.mark.parametrize("step", _TENANTS.values(), ids=_TENANTS)
+def test_a_tenant_claim_after_any_step_is_still_shared(tmp_path, step):
+    assert _found(tmp_path, step + "\nreturn table.get_item(Key={'tenant_id': t, 'user_id': body['x']})", _WHO)
+
+
+@pytest.mark.parametrize("name", ["team_member_id", "org_user_id", "account_user_id", "group_member_id",
+                                  "account_owner", "staff_id", "teacher_id", "doctor_id", "worker_id"])
+def test_a_person_column_beside_a_tenant_claim_is_reported(tmp_path, name):
+    assert _found(tmp_path, "t = claims['custom:tenant_id']\n"
+                            f"return table.get_item(Key={{'tenant_id': t, '{name}': body['x']}})")
+
+
+@pytest.mark.parametrize("name", ["user_group_id", "user_team", "order_id", "member_account_id"])
+def test_a_column_that_names_no_person_beside_a_tenant_claim_stays_clean(tmp_path, name):
+    assert _found(tmp_path, "t = claims['custom:tenant_id']\n"
+                            f"return table.get_item(Key={{'tenant_id': t, '{name}': body['x']}})") == []
+
+
+@pytest.mark.parametrize("value", ["'USER#%s' % body['x']", "'USER#{}'.format(body['x'])", "PREFIX + body['x']",
+                                   "f'{PREFIX}{body[\"x\"]}'", "'%s%s' % (PREFIX, body['x'])",
+                                   "'{}{}'.format(PREFIX, body['x'])"])
+def test_a_person_prefix_is_read_however_it_is_put_on(tmp_path, value):
+    assert _found(tmp_path, "t = claims['custom:tenant_id']\n"
+                            f"return table.get_item(Key={{'tenant_id': t, 'sk': {value}}})", "PREFIX = 'USER#'\n")
+
+
+def test_a_tenant_named_column_is_shared_even_when_it_holds_sub(tmp_path):
+    """Was expected clean: any claim held in a tenant-named column is shared by many users."""
+    _review(_found(tmp_path, "table.delete_item(Key={'account_id': sub, 'user_id': body['u']})"))

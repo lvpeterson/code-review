@@ -20,7 +20,7 @@ _OWN_IDS = frozenset({"sub", "username", "email", "emailaddress", "uid", "userid
 # Words that make a column one that says which person a row is for.
 _PERSON_WORDS = frozenset({"owner", "user", "username", "employee", "patient", "student", "driver", "author",
                            "profile", "assignee", "member", "customer", "person", "recipient", "creator", "sub",
-                           "uid", "email"})
+                           "uid", "email", "staff", "teacher", "doctor", "worker"})
 # Columns that name the owner only when the value is the matching claim.
 _CLAIMED = {"username": frozenset({"username"}), "email": frozenset({"email"}), "uid": frozenset({"uid", "sub"}),
             "usersub": frozenset({"usersub", "sub"}), "cognitosub": frozenset({"cognitosub", "sub"})}
@@ -36,20 +36,35 @@ def column(name: str) -> str:
     return name.replace("_", "").lower()
 
 
-def _words(name: str) -> set:
-    return {w.lower() for w in pyauth._NAME_SEGMENT.findall(name.replace("_", " "))}
+def _words(name: str) -> list:
+    return [w.lower() for w in pyauth._NAME_SEGMENT.findall(name.replace("_", " "))]
+
+
+def _tenant(word: str) -> bool:
+    return word in _TENANT or word.removesuffix("id") in _TENANT or word.removesuffix("ids") in _TENANT
 
 
 def person(name: str) -> bool:
-    """A column that says which person a row is for."""
+    """A column that says which person a row is for. A person word wins over a tenant word, unless
+    the name, without `id`, ends in the tenant word (`user_group`)."""
     words = _words(name)
-    return not words & _TENANT and bool(column(name) in PERSON_COLUMNS or words & _PERSON_WORDS)
+    if not (column(name) in PERSON_COLUMNS or set(words) & _PERSON_WORDS):
+        return False
+    if words and words[-1] in ("id", "ids"):
+        words = words[:-1]
+    return not (words and _tenant(words[-1]))
+
+
+def tenant_column(name: str) -> bool:
+    """A column that names a tenant: whatever claim it holds, many users share it."""
+    return any(_tenant(w) for w in _words(name)) and not person(name)
 
 
 def shared(claims: frozenset) -> bool:
-    """No id in the value is known to be one user's: a tenant's, a role, anything else."""
+    """No id in the value is known to be one user's: a tenant's, a role, a claim whose name is
+    not read."""
     # `cognito:username` is the claim `username`.
-    return bool(claims) and all(c != _UNNAMED and column(c.rpartition(":")[2]) not in _OWN_IDS for c in claims)
+    return bool(claims) and all(c == _UNNAMED or column(c.rpartition(":")[2]) not in _OWN_IDS for c in claims)
 
 
 def claimed(name: str, claims: frozenset) -> bool:

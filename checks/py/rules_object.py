@@ -2558,7 +2558,8 @@ class _Run:
         if client is None:
             client = not proven or any(self._client_chosen(frame, v) for v in nodes)
         claims = self._claim_names(frame, nodes) if user else frozenset()
-        prefixed = any(_person_prefix(self._bound(frame, v)) for v in nodes)
+        text = lambda n: dynamo_schema.literal(self.project, frame.fn, n)
+        prefixed = any(_person_prefix(self._bound(frame, v), text) for v in nodes)
         return dynamo_keys.Part(name, user, client, proven, op, claims, prefixed)
 
     def _open_partition(self, frame, call: ast.Call, item) -> bool:
@@ -3639,13 +3640,35 @@ def _passed(frame, name: str) -> list:
     return passed
 
 
-def _person_prefix(node) -> bool:
-    """`f"USER#{x}"`, `"OWNER#" + x`: the value names a person."""
-    if isinstance(node, ast.JoinedStr) and node.values:
-        node = node.values[0]
-    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        node = node.left
-    return isinstance(node, ast.Constant) and str(node.value).upper().startswith(("USER#", "OWNER#", "MEMBER#"))
+def _person_prefix(node, text) -> bool:
+    """`f"USER#{x}"`, `"OWNER#" + x`, `"%s%s" % (PREFIX, x)`, `"USER#{}".format(x)`: the value names a
+    person. `text(node)` is the string a node is known to be."""
+    for _ in range(8):
+        first = None
+        if isinstance(node, ast.JoinedStr) and node.values:
+            node = node.values[0]
+            node = node.value if isinstance(node, ast.FormattedValue) else node
+            continue
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            node = node.left
+            continue
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+            template, first = node.left, node.right
+            if isinstance(first, ast.Tuple):
+                first = first.elts[0] if first.elts else None
+            opens = ("%s",)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+            template, first = node.func.value, node.args[0] if node.args else None
+            opens = ("{}", "{0}")
+        else:
+            break
+        said = text(template)
+        if first is None or not (isinstance(said, str) and said.startswith(opens)):
+            node = template
+            break
+        node = first
+    said = text(node)
+    return isinstance(said, str) and said.upper().startswith(("USER#", "OWNER#", "MEMBER#"))
 
 
 def _attr_name(node) -> str:
