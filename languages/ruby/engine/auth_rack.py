@@ -45,6 +45,7 @@ from languages.ruby.engine.identity import (Running, check_taint, guard_defaults
 from languages.ruby.engine.identity_sources import grape_middleware_names, hook_taint, middleware_running
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
+from languages.ruby.engine.proven import Forms, gate
 from languages.ruby.engine.tables import KNOWN_AUTH_MIDDLEWARE
 
 UNRESOLVED = "{unresolved}"
@@ -204,9 +205,11 @@ def _wrap_safe(fn, project: RubyProject, route, *args, **kw) -> AuthInfo:
 
 
 def _finish(project: RubyProject, route, auth_src: list[str], reasons_auth: list[str], unknowns: list[str],
-            notes: list[str]) -> AuthInfo:
+            notes: list[str], proven: list) -> AuthInfo:
+    """`proven`: the trusted authenticators that are one of the proven forms (proven.py)."""
     if auth_src:
-        return AuthInfo(PROTECTED, auth_src[0], reasons_auth[:3], notes + [f"unresolved: {u}" for u in unknowns], [], [])
+        info = AuthInfo(PROTECTED, auth_src[0], reasons_auth[:3], notes + [f"unresolved: {u}" for u in unknowns], [], [])
+        return gate(project, route, info, bool(proven))
     hard, soft = split_soft(unknowns)
     if hard:
         info = AuthInfo(UNKNOWN, "none", list(unknowns), notes, [], [])
@@ -346,7 +349,8 @@ def _jwt_problem(e: Expr) -> str | None:
     return None
 
 
-def _middleware(project: RubyProject, app, auth_src: list[str], unknowns: list[str], notes: list[str]) -> None:
+def _middleware(project: RubyProject, app, auth_src: list[str], unknowns: list[str], notes: list[str],
+                forms: Forms, proven: list) -> None:
     for entry in app.middleware:
         name, line, file = entry[0], entry[1], entry[2]
         conditional = bool(entry[3]) if len(entry) > 3 else True   # no flag: assume conditional
@@ -373,6 +377,8 @@ def _middleware(project: RubyProject, app, auth_src: list[str], unknowns: list[s
                                 "credentials (missing block, always-true or presence-only block)")
             else:
                 auth_src.append(f"use {name} ({where})")
+                if name == "Rack::Auth::Basic" and forms.block_compares(e.block):
+                    proven.append(auth_src[-1])
             continue
         why = _mw_denies(project, name) if name != UNRESOLVED else None
         if name in KNOWN_AUTH_MIDDLEWARE and name in project.classes:
@@ -408,12 +414,17 @@ def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
             unknowns.append(f"{route.file}:{route.line} route condition {k} may authenticate")
 
     # middleware
-    _middleware(project, app, auth_src, unknowns, notes)
+    forms = Forms(project, cls, "sinatra", helpers)
+    basic: list = []
+    proven: list = []
+    _middleware(project, app, auth_src, unknowns, notes, forms, basic)
 
     # Identity set before a check makes the check untrusted: project middleware runs first, then the filters in
     # declaration order (a filter that may apply counts), then the route block.
     run = middleware_running(project, [m[0] for m in app.middleware if m[0] != UNRESOLVED])
     run.add_warden("warden hook", hook_taint(project))
+    proven += basic          # Rack::Auth::Basic reads only the Authorization header, not the session
+    setters: set = set()     # `@current_x` set by earlier filters
 
     # filters in declaration order
     for kind, pat, blk, line in app.filters:
@@ -447,17 +458,20 @@ def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
         elif v == DENIES:
             auth_src.append(desc)
             reasons_auth += rs
-            continue
+            if forms.block(blk, setters):
+                proven.append(desc)
+                continue
         elif v != NEVER:
             msg = f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown")
             unknowns.append(SoftReason(msg, desc) if v == V_UNKNOWN and getattr(rs, "soft", False) else msg)
         run.add(fsum, desc)
+        setters |= forms.sets(blk.body)
 
     # the route block itself
     hit = _guard_behind_defaults(project, cls, route, helpers, unknowns, run)
     if hit is not None:
         auth_src.append(f"inline {route.file}:{hit}")
-    return _finish(project, route, auth_src, reasons_auth, unknowns, notes)
+    return _finish(project, route, auth_src, reasons_auth, unknowns, notes, proven)
 
 
 def resolve_sinatra_safe(project: RubyProject, app, route) -> AuthInfo:
@@ -526,7 +540,7 @@ def _auth_dsl_authenticator(e: Expr, where: str, project: RubyProject) -> tuple[
     return f"oauth2 ({where})", None
 
 
-def _scan_scope(project: RubyProject, route, auth_src: list[str], unknowns: list[str]) -> None:
+def _scan_scope(project: RubyProject, route, auth_src: list[str], unknowns: list[str], blocks: list) -> None:
     """Auth DSL statements (http_basic, http_digest, auth, oauth2) in a scope enclosing the route."""
     api = route.api
     if api not in project.classes:
@@ -536,7 +550,7 @@ def _scan_scope(project: RubyProject, route, auth_src: list[str], unknowns: list
         if info is None:
             continue
         for d in info.defs:
-            _visit(project, route, a, d.file, d.body + d.concern_included, [], False, auth_src, unknowns)
+            _visit(project, route, a, d.file, d.body + d.concern_included, [], False, auth_src, unknowns, blocks)
     for parent in _mounted_by(project).get(api, []):
         for owner, s in project.class_body(parent):
             for st in walk_stmts([s]):
@@ -547,16 +561,19 @@ def _scan_scope(project: RubyProject, route, auth_src: list[str], unknowns: list
 
 
 def _visit(project: RubyProject, route, owner: str, file: str, stmts: list[Stmt], enclosing: list[Block],
-           cond: bool, auth_src: list[str], unknowns: list[str]) -> None:
+           cond: bool, auth_src: list[str], unknowns: list[str], blocks: list) -> None:
     for idx, s in enumerate(stmts):
         e = s.expr
         if s.kind in ("if", "case", "loop", "begin"):
             for b in [s.then, s.orelse, s.ensure] + [r.body for r in s.rescues]:
-                _visit(project, route, owner, file, b, enclosing, cond or s.kind != "begin", auth_src, unknowns)
+                _visit(project, route, owner, file, b, enclosing, cond or s.kind != "begin", auth_src, unknowns,
+                       blocks)
             continue
         if not (s.kind == "expr" and e is not None and e.kind == "call" and e.receiver is None):
             continue
         if e.name in _GRAPE_AUTH:
+            if e.block is not None:
+                blocks.append(e.block)
             ap = _applies_to(route, owner, file, e.line, enclosing)
             if ap is None:
                 unknowns.append(f"{file}:{e.line} {e.name} in another file than the route: scope not evaluated")
@@ -569,7 +586,7 @@ def _visit(project: RubyProject, route, owner: str, file: str, stmts: list[Stmt]
                 elif why:
                     unknowns.append(why)
         elif e.block is not None:
-            _visit(project, route, owner, file, e.block.body, enclosing + [e.block], cond, auth_src, unknowns)
+            _visit(project, route, owner, file, e.block.body, enclosing + [e.block], cond, auth_src, unknowns, blocks)
 
 
 def _applies_to(route, owner: str, file: str, line: int, enclosing: list[Block]) -> bool | None:
@@ -617,9 +634,13 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
     notes: list[str] = []
     cls = route.api if route.api in project.classes else None
     helpers = _helper_map(route.helpers)
+    forms = Forms(project, cls, "grape", helpers)
+    proven: list = []
+    mounted: list = []
 
     if mount_ctx:
         a, u, n = _route_context(SimpleNamespace(ctx=mount_ctx))
+        mounted = a
         auth_src += a
         unknowns += u
         notes += n
@@ -635,6 +656,19 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
     # untrusted.
     run = middleware_running(project, grape_middleware_names(project, route.api, _mounted_by(project)))
     run.add_warden("warden hook", hook_taint(project))
+    if not run.univ:
+        for a in mounted:
+            m = re.match(r"route authenticated? :(\w+) ", a)
+            if m and forms.devise_helper(f"authenticate_{m.group(1)}!"):
+                proven.append(a)
+    # the auth DSL runs before the filters: its blocks are ordinary earlier code
+    dsl_src: list[str] = []
+    dsl_unknowns: list[str] = []
+    dsl_blocks: list = []
+    _scan_scope(project, route, dsl_src, dsl_unknowns, dsl_blocks)
+    for blk in dsl_blocks:
+        run.add(owner_summary(project, cls, blk, helpers, "auth DSL block"), "auth DSL block")
+    setters: set = set()     # `@current_x` set by earlier filters
     ordered = []
     for i, blk in enumerate(route.filters):
         file = _find_block_file(project, blk, ("before", "before_validation", "after_validation"), [route.file])
@@ -652,6 +686,7 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
             src, why = _auth_dsl_authenticator(oa[0], f"{file}:{oa[0].line}", project)
             if src:
                 auth_src.append(src)
+                run.add(owner_summary(project, cls, blk, helpers, desc), desc)
                 continue
             if why:
                 unknowns.append(why)
@@ -669,13 +704,17 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
         elif v == DENIES:
             auth_src.append(desc)
             reasons_auth += rs
-            continue
+            if forms.block(blk, setters):
+                proven.append(desc)
+                continue
         elif v != NEVER:
             msg = f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown")
             unknowns.append(SoftReason(msg, desc) if v == V_UNKNOWN and getattr(rs, "soft", False) else msg)
         run.add(fsum, desc)
+        setters |= forms.sets(blk.body)
 
-    _scan_scope(project, route, auth_src, unknowns)
+    auth_src += dsl_src
+    unknowns += dsl_unknowns
 
     oa = _in_block(route.block.body, ("oauth2",))
     if oa:
@@ -687,7 +726,7 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
     hit = _guard_behind_defaults(project, cls, route, helpers, unknowns, run)
     if hit is not None:
         auth_src.append(f"inline {route.file}:{hit}")
-    return _finish(project, route, auth_src, reasons_auth, unknowns, notes)
+    return _finish(project, route, auth_src, reasons_auth, unknowns, notes, proven)
 
 
 def resolve_grape_safe(project: RubyProject, route, mount_ctx: dict | None = None) -> AuthInfo:

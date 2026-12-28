@@ -185,8 +185,9 @@
 "app": "",
 "ctrl": "  def index\n    redirect_to root_path unless session[:user_id]\n    session[:user_id] = 1\n    @p = 1\n  end\n",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -525,8 +526,9 @@
 "app": "",
 "ctrl": "  def index\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -535,8 +537,9 @@
 "app": "",
 "ctrl": "  def index\n    head :unauthorized unless session[:user_id]\n    session[:user_id] = 1\n    @p = 1\n  end\n",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -984,8 +987,9 @@
 "app/root.rb": "class Root < Grape::API\n  before do\n    @x = 1\n  end\n  mount Mid\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -996,8 +1000,9 @@
 "app/mid.rb": "class Mid < Grape::API\n  mount API\n  before do\n    env['rack.session'][:uid] = 1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1074,8 +1079,9 @@
 "ctrl": "  before_action :require_login\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def require_login\n    unless current_user\n      flash[:error] = 'x'\n      redirect_to login_path\n    end\n  end\n  def current_user\n    @current_user ||= User.find(session[:user_id]) if session[:user_id]\n  end\n",
 "action": "index",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -1085,8 +1091,9 @@
 "ctrl": "  before_action :authenticate_token!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def authenticate_token!\n    authenticate_or_request_with_http_token do |token, _|\n      @current_user = User.find_by(api_token: token)\n    end\n  end\n",
 "action": "index",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -1174,8 +1181,9 @@
 "ctrl": "  def index\n    @t = 1\n    authenticate_user!\n    @posts = 1\n  end\n",
 "action": "index",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -1185,8 +1193,9 @@
 "ctrl": "  def index\n    authenticate_user!\n    @user = current_user\n    @posts = 1\n  end\n",
 "action": "index",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -1207,8 +1216,9 @@
 "ctrl": "  before_action :set_current_user\n  before_action :require_login\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  helper_method :current_user\n  attr_reader :current_user\n  def set_current_user\n    @current_user = User.find_by(id: session[:user_id])\n  end\n  def require_login\n    redirect_to login_path unless current_user\n  end\n",
 "action": "index",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -1273,8 +1283,9 @@
 "app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  helpers do\n    def logged_in?\n      !!session[:uid]\n    end\n    def require_login\n      halt 401 unless logged_in?\n    end\n  end\n  before do\n    require_login\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/a": "protected"},
 "exp": {
-"/a": "protected"
+"/a": "unknown"
 }
 },
 {
@@ -1339,8 +1350,9 @@
 "app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  get '/a' do\n    halt 401 unless session[:uid]\n    'a'\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/a": "protected"},
 "exp": {
-"/a": "protected"
+"/a": "unknown"
 }
 },
 {
@@ -1407,8 +1419,9 @@
 "app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1418,8 +1431,9 @@
 "app/api.rb": "class API < Grape::API\n  before do\n    header 'X-Req', '1'\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1429,8 +1443,9 @@
 "app/api.rb": "class API < Grape::API\n  before do\n    @rid = SecureRandom.uuid\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1440,8 +1455,9 @@
 "app/api.rb": "class API < Grape::API\n  get :ping do\n    authenticate!\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1451,8 +1467,9 @@
 "app/api.rb": "class API < Grape::API\n  namespace :admin do\n    before { authenticate! }\n    get :ping do\n      1\n    end\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/admin/ping": "protected"},
 "exp": {
-"/admin/ping": "protected"
+"/admin/ping": "unknown"
 }
 },
 {
@@ -1462,8 +1479,9 @@
 "app/api.rb": "class API < Grape::API\n  format :json\n  rescue_from :all\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1473,8 +1491,9 @@
 "app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  before_validation do\n    params[:x] ||= 1\n  end\n  get :ping do\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1497,8 +1516,9 @@
 "app/api.rb": "class API < Grape::API\n  helpers do\n    def current_user\n      @current_user ||= User.find_by(token: headers['X-Token'])\n    end\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1508,8 +1528,9 @@
 "app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  after_validation do\n    @x = 1\n  end\n  get :ping do\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1564,7 +1585,7 @@
 },
 "fam": "bypass",
 "exp": {
-"/a": "protected"
+"/a": "unknown"
 }
 },
 {
@@ -1640,8 +1661,9 @@
 "app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  get '/a' do\n    halt 401 unless session[:uid]\n    'a'\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/a": "protected"},
 "exp": {
-"/a": "protected"
+"/a": "unknown"
 }
 },
 {
@@ -1651,8 +1673,9 @@
 "app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  get '/a' do\n    halt 401 unless session[:uid]\n    session[:uid] = 1\n    'a'\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/a": "protected"},
 "exp": {
-"/a": "protected"
+"/a": "unknown"
 }
 },
 {
@@ -1740,8 +1763,9 @@
 "app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  before do\n    env['rack.session'][:uid] = 1\n  end\n  get :ping do\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1751,8 +1775,9 @@
 "app/api.rb": "class API < Grape::API\n  before_validation do\n    env['rack.session'][:uid] = 1\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1762,8 +1787,9 @@
 "app/api.rb": "class API < Grape::API\n  before_validation do\n    env['rack.session'][:uid] = 1\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1784,8 +1810,9 @@
 "app/api.rb": "class API < Grape::API\n  before do\n    env['rack.session'][:locale] = 'x'\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1795,8 +1822,9 @@
 "app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  after_validation do\n    env['rack.session'][:uid] = 1\n  end\n  get :ping do\n    1\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/ping": "protected"},
 "exp": {
-"/ping": "protected"
+"/ping": "unknown"
 }
 },
 {
@@ -1846,8 +1874,9 @@
 "app": "",
 "ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_user\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -1866,8 +1895,9 @@
 "app": "",
 "ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_account\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -1886,8 +1916,9 @@
 "app": "",
 "ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_admin\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -1906,8 +1937,9 @@
 "app": "",
 "ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_member\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -1926,8 +1958,9 @@
 "app": "",
 "ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_customer\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -1946,8 +1979,9 @@
 "app": "",
 "ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_employee\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -1966,8 +2000,9 @@
 "app": "",
 "ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_staff\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 },
 {
@@ -1998,8 +2033,9 @@
 "app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    halt 401 unless @current_user\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
 },
 "fam": "ordinary",
+"walker": {"/a": "protected"},
 "exp": {
-"/a": "protected"
+"/a": "unknown"
 }
 },
 {
@@ -2040,8 +2076,9 @@
 "app": "",
 "ctrl": "  def index\n    head :unauthorized unless @current_user\n    @p = 1\n  end\n",
 "fam": "ordinary",
+"walker": {"index": "protected"},
 "exp": {
-"index": "protected"
+"index": "unknown"
 }
 }
 ]

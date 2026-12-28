@@ -75,6 +75,7 @@ def test_protected_route_sets_decorator(tmp_path):
     files = dict(ORDERS)
     files["app/controllers/application_controller.rb"] = (
         "class ApplicationController < ActionController::Base\n  before_action :authenticate_user!\nend\n")
+    files["Gemfile"] = "gem 'devise'\n"
     _w(tmp_path, files)
     res = RailsAnalyzer(tmp_path).analyze()
     r = _by(res.routes)["orders#show"]
@@ -119,6 +120,7 @@ def test_grape_inherits_mount_auth(tmp_path):
     files = dict(GRAPE_IN_RAILS)
     files["config/routes.rb"] = (
         "Rails.application.routes.draw do\n  authenticate :user do\n    mount API::Root => '/api'\n  end\nend\n")
+    files["Gemfile"] = "gem 'devise'\n"
     _w(tmp_path, files)
     grape = GrapeAnalyzer(tmp_path).analyze()
     r = [r for r in grape.routes if r.path == "/api/things"][0]

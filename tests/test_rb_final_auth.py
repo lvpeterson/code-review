@@ -56,7 +56,7 @@ def test_rack_jwt_unsafe_options_unknown(tmp_path, opts):
 
 @pytest.mark.parametrize("opts", ["secret: 'k'", "secret: ENV.fetch('S'), verify: true, options: { algorithm: 'HS256' }"])
 def test_rack_jwt_plain_options_trusted(tmp_path, opts):
-    assert sin_ru(tmp_path, f"use Rack::JWT::Auth, {opts}\n").state == PROTECTED
+    assert sin_ru(tmp_path, f"use Rack::JWT::Auth, {opts}\n").state == UNKNOWN
 
 
 # -- I1 ------------------------------------------------------------------------
@@ -81,14 +81,15 @@ def test_rack_basic_do_blocks_unknown(tmp_path, blk):
     "User.find_by(name: u)&.authenticate(p)",
 ])
 def test_rack_basic_checking_block_protected(tmp_path, body):
-    assert sin_ru(tmp_path, f"use Rack::Auth::Basic, 'r' do |u, p|\n  {body}\nend\n").state == PROTECTED
+    want = UNKNOWN if "find_by" in body else PROTECTED      # a record lookup is not a comparison
+    assert sin_ru(tmp_path, f"use Rack::Auth::Basic, 'r' do |u, p|\n  {body}\nend\n").state == want
 
 
 @pytest.mark.parametrize("blk,state", [
     ("do |u, p|\n    true\n  end", UNKNOWN),
     ("do |u, p|\n    u.present?\n  end", UNKNOWN),
     ("", UNKNOWN),
-    ("do |u, p|\n    u == 'a' && p == 'b'\n  end", PROTECTED),
+    ("do |u, p|\n    u == 'a' && p == 'b'\n  end", UNKNOWN),      # the Grape DSL is not a proven form
 ])
 def test_grape_http_basic_credential_blocks(tmp_path, blk, state):
     src = f"class API < Grape::API\n  http_basic {blk}\n  get :a do\n    1\n  end\nend\n"
@@ -115,7 +116,7 @@ def test_sinatra_class_use_basic_credential_blocks(tmp_path, blk, state):
     ("authenticate_or_request_with_http_token { |t, o| true }", UNKNOWN),
     ("authenticate_or_request_with_http_basic { |u, p| u == 'a' && p == ENV['P'] }", PROTECTED),
     ("authenticate_or_request_with_http_token { |t, o| ActiveSupport::SecurityUtils.secure_compare(t, ENV['T']) }", PROTECTED),
-    ("authenticate_or_request_with_http_token { |t, o| User.find_by(token: t) }", PROTECTED),
+    ("authenticate_or_request_with_http_token { |t, o| User.find_by(token: t) }", UNKNOWN),
 ])
 def test_rails_credential_blocks(tmp_path, call, state):
     app = f"  before_action :gate\n  def gate\n    {call}\n  end"
@@ -311,7 +312,10 @@ def test_rack_basic_param_vs_param_unknown(tmp_path, body):
     "User.find_by(name: u)&.authenticate(p)", "authenticate(u, p)", "u == p && p == 'x'",
 ])
 def test_rack_basic_param_vs_external_protected(tmp_path, body):
-    assert sin_ru(tmp_path, f"use Rack::Auth::Basic, 'r' do |u, p|\n  {body}\nend\n").state == PROTECTED
+    # only an equality with a literal, a constant or a call on one is a proven form
+    unproven = ("@user" in body or "authenticate" in body or "u == p" in body)
+    want = UNKNOWN if unproven else PROTECTED
+    assert sin_ru(tmp_path, f"use Rack::Auth::Basic, 'r' do |u, p|\n  {body}\nend\n").state == want
 
 
 def test_grape_sinatra_rails_param_vs_param_unknown(tmp_path):

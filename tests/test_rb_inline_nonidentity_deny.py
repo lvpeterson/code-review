@@ -1,7 +1,7 @@
 """A redirect / raise that does not depend on who the caller is must never make a route protected."""
 import pytest
 
-from languages.ruby.engine.auth import PROTECTED
+from languages.ruby.engine.auth import PROTECTED, UNKNOWN
 from tests.test_rb_auth_rails import resolve
 from tests.test_rb_auth_sinatra_grape import grp, sin
 
@@ -25,14 +25,14 @@ def test_rails_inline_nonidentity_deny_not_protected(tmp_path, body):
 
 def test_rails_inline_identity_redirect_still_protected(tmp_path):
     ctrl = "  def index\n    redirect_to login_path unless current_user\n    @x = 1\n  end\n"
-    assert _state(tmp_path, ctrl) == PROTECTED
+    assert _state(tmp_path, ctrl) == UNKNOWN
     ctrl = "  def index\n    if current_user\n      @x = 1\n    else\n      redirect_to login_path\n    end\n  end\n"
-    assert _state(tmp_path, ctrl) == PROTECTED
+    assert _state(tmp_path, ctrl) == UNKNOWN
 
 
 def test_rails_project_authenticator_with_identity_test_still_protected(tmp_path):
     ctrl = "  def index\n    require_it\n    @x = 1\n  end\n  def require_it\n    redirect_to login_path unless current_user\n  end\n"
-    assert _state(tmp_path, ctrl) == PROTECTED
+    assert _state(tmp_path, ctrl) == UNKNOWN
 
 
 def test_rails_callback_unconditional_redirect_not_protected(tmp_path):
@@ -59,7 +59,7 @@ def test_grape_inline_raise_not_protected(tmp_path):
     _, r = grp(tmp_path, {"api.rb": src})
     states = {p: a.state for p, a in r.items()}
     assert states["/a"] != PROTECTED
-    assert states["/b"] == PROTECTED
+    assert states["/b"] == UNKNOWN
 
 
 def test_grape_after_validation_filter_runs_before_endpoint(tmp_path):

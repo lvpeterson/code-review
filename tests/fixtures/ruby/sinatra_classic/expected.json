@@ -25,6 +25,12 @@
       null
     ],
     [
+      "RB-AUTHN-002",
+      "app.rb",
+      23,
+      "REVIEW"
+    ],
+    [
       "RB-AUTHN-001",
       "app.rb",
       28,
@@ -35,13 +41,19 @@
       "app.rb",
       32,
       null
+    ],
+    [
+      "RB-AUTHN-002",
+      "app.rb",
+      32,
+      "REVIEW"
     ]
   ],
   "routes": {
     "GET /": "unprotected",
     "GET /health": "unprotected",
-    "GET /notes/:id": "protected",
+    "GET /notes/:id": "unknown",
     "POST /notes": "unprotected",
-    "DELETE /notes/:id": "protected"
+    "DELETE /notes/:id": "unknown"
   }
 }

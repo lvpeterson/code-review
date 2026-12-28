@@ -537,6 +537,14 @@ class _Walker:
                 and recv.name in ("method", "public_method") and recv.args and _lit(recv.args[0]) and
                 (recv.receiver is None or recv.receiver.kind == "self")):
             name, recv, bare = str(_lit(recv.args[0])), None, True
+        # `response.set_cookie` writes a cookie: like `cookies[key] = v`, an identity or unreadable key is unsafe
+        if name == "set_cookie" and recv is not None and recv.kind == "call" and recv.name == "response" \
+                and recv.receiver is None and args_e:
+            key = _lit(args_e[0])
+            if key is None or auth_like(key) or key.lower() in SESSION_USER_KEYS:
+                self.bad("response.set_cookie with an identity or unreadable key", line)
+            else:
+                self.write("cookies:" + key, line)
         rk = EMPTY if bare else self.ev(recv)
         if name in _DISPATCH and (bare or rk):
             lit = _lit(args_e[0]) if args_e else None

@@ -134,7 +134,7 @@ def test_helper_resolved_from_app_helpers(tmp_path):
            "    def authenticate!\n      halt 401 unless current_user\n    end\n  end\n"
            "  before { authenticate! }\n  get '/a' do\n    'a'\n  end\nend\n")
     _, r = sin(tmp_path, {"app.rb": BASE + src})
-    assert r["/a"].state == PROTECTED
+    assert r["/a"].state == UNKNOWN
 
 
 def test_noop_helper_not_trusted(tmp_path):
@@ -147,7 +147,7 @@ def test_noop_helper_not_trusted(tmp_path):
 def test_inline_route_guard(tmp_path):
     src = "require 'sinatra'\nget '/a' do\n  halt 401 unless session[:uid]\n  'a'\nend\nget '/b' do\n  'b'\nend\n"
     _, r = sin(tmp_path, {"app.rb": src})
-    assert r["/a"].state == PROTECTED and r["/b"].state == UNPROTECTED
+    assert r["/a"].state == UNKNOWN and r["/b"].state == UNPROTECTED
 
 
 def test_namespace_filter_scope(tmp_path):
@@ -185,7 +185,7 @@ HELP = ("  helpers do\n    def current_user\n      @current_user ||= User.find_b
 def test_grape_filter_with_project_helper_protected(tmp_path):
     src = f"class API < Grape::API\n{HELP}  before {{ authenticate! }}\n  get :ping do\n    {{ ok: 1 }}\n  end\nend\n"
     _, r = grp(tmp_path, {"app/api.rb": src})
-    assert r["/ping"].state == PROTECTED
+    assert r["/ping"].state == UNKNOWN
 
 
 def test_grape_no_filter_unprotected(tmp_path):
@@ -216,7 +216,7 @@ def test_grape_http_basic_and_scope(tmp_path):
     src = ("class API < Grape::API\n  namespace :a do\n    http_basic do |u, p|\n      u == 'x' && p == ENV['P']\n    end\n"
            "    get :in do\n      1\n    end\n  end\n  get :out do\n    2\n  end\nend\n")
     _, r = grp(tmp_path, {"app/api.rb": src})
-    assert r["/a/in"].state == PROTECTED
+    assert r["/a/in"].state == UNKNOWN
     assert r["/out"].state == UNPROTECTED
 
 
@@ -224,13 +224,13 @@ def test_grape_http_basic_after_route_does_not_apply(tmp_path):
     src = ("class API < Grape::API\n  get :early do\n    1\n  end\n  http_basic do |u, p|\n    u == 'x'\n  end\n"
            "  get :late do\n    2\n  end\nend\n")
     _, r = grp(tmp_path, {"app/api.rb": src})
-    assert r["/early"].state == UNPROTECTED and r["/late"].state == PROTECTED
+    assert r["/early"].state == UNPROTECTED and r["/late"].state == UNKNOWN
 
 
 def test_grape_doorkeeper_filter(tmp_path):
     src = "class API < Grape::API\n  before { doorkeeper_authorize! }\n  get :ping do\n    1\n  end\nend\n"
     _, r = grp(tmp_path, {"app/api.rb": src})
-    assert r["/ping"].state == PROTECTED
+    assert r["/ping"].state == UNKNOWN
 
 
 def test_grape_oauth2_needs_wine_bouncer_and_attaches_to_next_route(tmp_path):
@@ -241,11 +241,11 @@ def test_grape_oauth2_needs_wine_bouncer_and_attaches_to_next_route(tmp_path):
     files = {"app/api.rb": "class API < Grape::API\n  use ::WineBouncer::OAuth2\n" + body,
              "Gemfile": "gem 'wine_bouncer'\n"}
     _, r = grp(tmp_path, files)
-    assert r["/a"].state == PROTECTED and r["/b"].state == UNPROTECTED
+    assert r["/a"].state == UNKNOWN and r["/b"].state == UNPROTECTED
 
 
 def test_grape_mount_ctx_inherited(tmp_path):
-    p, _ = grp(tmp_path, {"app/api.rb": "class API < Grape::API\n  get :ping do\n    1\n  end\nend\n"})
+    p, _ = grp(tmp_path, {"Gemfile": "gem 'devise'\n", "app/api.rb": "class API < Grape::API\n  get :ping do\n    1\n  end\nend\n"})
     route = grape_routes(p)[0]
     ctx = {"auth": [{"mode": "authenticate", "scope": "user", "file": "config/routes.rb", "line": 3}],
            "constraints": [], "defaults": {}, "mount": None}

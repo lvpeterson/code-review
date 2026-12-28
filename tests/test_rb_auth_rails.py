@@ -113,7 +113,7 @@ def test_unprotected_plain(tmp_path):
 def test_inline_check_protected(tmp_path):
     ctrl = "  def index\n    redirect_to login_path unless current_user\n    @posts = 1\n  end\n"
     a = resolve(tmp_path, ctrl=ctrl)
-    assert a.state == PROTECTED and a.source.startswith("inline app/controllers/posts_controller.rb:")
+    assert a.state == UNKNOWN and "not on the proven list: inline app/controllers/posts_controller.rb:" in a.reasons[0]
 
 
 def test_inline_check_after_model_call_not_trusted(tmp_path):
@@ -145,7 +145,7 @@ def test_route_unauthenticated_no_effect(tmp_path):
 def test_route_lambda_constraint(tmp_path):
     a = resolve(tmp_path, ctrl=IDX,
                 routes="constraints(lambda { |req| req.env['warden'].authenticated? }) do\n  resources :posts\nend")
-    assert a.state == PROTECTED
+    assert a.state == UNKNOWN
     reset_cache()
     a = resolve(tmp_path / "o", ctrl=IDX,
                 routes="constraints(lambda { |req| req.host == 'x' }) do\n  resources :posts\nend")
@@ -295,7 +295,7 @@ def test_i1_absence_or_other_lambda_not_protected(tmp_path, lam):
 ])
 def test_i1_presence_lambda_protected(tmp_path, lam):
     a = resolve(tmp_path, ctrl=IDX, routes=f"constraints({lam}) do\n  resources :posts\nend")
-    assert a.state == PROTECTED, a
+    assert a.state == UNKNOWN, a
 
 
 @pytest.mark.parametrize("hook", [

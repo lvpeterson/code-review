@@ -32,8 +32,10 @@ def test_auth_call_in_block_body_is_detected(tmp_path):
         "post '/orders' do\n  authenticate!\n  \"created\"\nend\n",
     )
     routes = SinatraAnalyzer(tmp_path).find_routes()
-    assert routes[0].meta["auth"]["state"] == "protected"
-    assert routes[0].auth_decorators == [routes[0].meta["auth"]["source"]]
+    # read as an authenticator, but an inline guard is not a proven form
+    assert routes[0].meta["auth"]["state"] == "unknown"
+    assert "not on the proven list: inline app.rb:" in routes[0].meta["auth"]["reasons"][0]
+    assert routes[0].auth_decorators == []
 
 
 def test_unauthenticated_route_is_not_protected(tmp_path):

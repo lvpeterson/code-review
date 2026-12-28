@@ -90,10 +90,54 @@ Every route has `Route.meta["auth"] = {"state", "source", "reasons", "notes",
 
 | State | Meaning | How it is decided |
 |---|---|---|
-| `protected` | an authenticator applies unconditionally | a known or project-defined authenticator that provably denies (Rails callback chain in Rails' order including concerns, `skip_*` with `only:` / `except:`; Sinatra `before` filters, route helpers and known auth middleware above the app; Grape `before` blocks and helpers; Devise `authenticate` route blocks; lambda constraints that check the session). `Route.auth_decorators` is set to the source. |
+| `protected` | a plain, proven authenticator applies unconditionally | one of the forms F1-F6 below, and everything that runs before it passes the handle rule below. `Route.auth_decorators` is set to the source. |
 | `anonymous` | an explicit opt-out | the only authenticators are skipped for the action, or the route is a stock Devise controller (no project class). `Route.explicit_access = "PermitAll"`. |
 | `unprotected` | nothing auth-like applies and nothing unknown applies | every callback, filter, constraint and middleware in scope was evaluated and none authenticates, or the only unknowns are unresolved callbacks with nothing auth-like about them (callback rule below). |
-| `unknown` | cannot be decided | a lambda / proc / block callback, a conditional callback (`if:` / `unless:`), a callback whose method is not in the repo (gem concern), a project method that only sometimes denies -- each of these only when something about it is auth-like or it could deny (see the callback rule) --, a dynamic class (`method_missing`, `define_method`), a callback declared in a block, a partial (syntax-error) class or file, a missing or unresolvable controller, a project that redefines the authenticator via a non-literal `alias` / `define_method`, a mounted Rack app with no authenticating route context, an unresolved resolver exception. Always paired with an analysis gap. |
+| `unknown` | cannot be decided | an authenticator that is not on the proven list (`authenticator form not on the proven list: <source>`), a lambda / proc / block callback, a conditional callback (`if:` / `unless:`), a callback whose method is not in the repo (gem concern), a project method that only sometimes denies -- each of these only when something about it is auth-like or it could deny (see the callback rule) --, a dynamic class (`method_missing`, `define_method`), a callback declared in a block, a partial (syntax-error) class or file, a missing or unresolvable controller, a project that redefines the authenticator via a non-literal `alias` / `define_method`, a mounted Rack app with no authenticating route context, an unresolved resolver exception. Always paired with an analysis gap. |
+
+### Proven forms: the only authenticators that count as `protected`
+
+The engine recognises many authenticators (below), but a route is `protected` only when at least one of them is written
+in one of these plain forms. Every other one makes the route `unknown` with the reason
+`authenticator form not on the proven list: <source>` and an analysis gap. The gate (`engine/proven.py`) can only turn
+`protected` into `unknown`, and serves Rails, Sinatra and Grape. An authenticator that is not proven is read like any
+other earlier code, so it can also taint a proven one that runs after it.
+
+"Gem name" below means a name the project does not define, alias, delegate or redefine anywhere.
+
+- **F1. Devise helpers.** `authenticate_<scope>!` (a gem name) as a callback, or a Rails route `authenticate :scope do` /
+  `authenticated :scope do` block, when `devise` is in the Gemfile. A scope containing `_from_`, `_with_`, `_by_`,
+  `_if_` or `_unless_` (`authenticate_user_from_token!`) is not a Devise helper.
+- **F2. Warden.** `warden.authenticate!`, `env['warden'].authenticate!` or `request.env['warden'].authenticate!` with
+  literal or no arguments, as a callback or a Sinatra / Grape `before` filter.
+  Forms in this list that the resolvers do not read as a deny in the first place (the `env['warden']` spellings,
+  `request_http_basic_authentication`, `M&.find_by`) stay `unknown`: the gate never adds protection.
+- **F3. One guard.** A project method or filter block whose body is exactly one statement (a leading `return` is fine):
+  `DENY unless P`, `DENY if !P`, `DENY if P.nil?` / `P.blank?`, or the same as an `if` / `unless` block with nothing
+  else in it and no `else`.
+  - `DENY` is `redirect_to <anything>`; in Rails `head` or `render ... status:` with 401 / 403 / `:unauthorized` /
+    `:forbidden`, or `request_http_basic_authentication`; `raise Constant` or `raise Constant, message`; in Sinatra
+    `halt 401|403 ...`; in Grape `error!(..., 401|403)`; `throw :warden`. The method named must be a gem name.
+  - `P` is Devise's `current_<x>`, `signed_in?` or `<x>_signed_in?` (gem names, with `devise`), or an F4 reader called
+    `current_<x>`; `session[<literal>]`; `warden.user` / `warden.authenticated?(...)`; or `@current_<x>` when an
+    earlier callback in the chain certainly set it (it is an F4 reader, or its body is one F4 assignment or one call to
+    an F4 reader).
+- **F4. Reader.** `def current_<x>` with no parameters whose body is `@current_<x> ||= M.find_by(id: S)`, `M.find(S)` or
+  `M.find_by_id(S)`, optionally under `if S`, where `S` is `session[<literal>]`, `cookies.signed[<literal>]`,
+  `cookies.encrypted[<literal>]` or a warden read, and the model does not override the finder.
+- **F5. HTTP auth.** `http_basic_authenticate_with` with literal or constant `name:` and `password:`;
+  `authenticate_or_request_with_http_basic` / `_token` whose block ends in an equality (`==`, `eql?`, `equal?`,
+  `secure_compare`, `fixed_length_secure_compare`) or a `&&` of equalities, each between a block parameter (or a
+  constant's digest of it) and a literal string, a constant or a call on a constant, with no early exit; or Sinatra
+  `use Rack::Auth::Basic` with such a block.
+- **F6. One step of indirection.** A project method (or filter block) whose body is exactly one call to an F1 helper, or
+  to a method that is itself an F2, F3 or F5 form. Deeper chains are `unknown`.
+
+Nothing else is proven. In particular: inline guards in an action or route body, route constraint lambdas, a Grape
+`authenticate!` the project does not define, `require_login` / `doorkeeper_authorize!` from a gem, the Grape
+`http_basic` / `http_digest` / `auth` / `oauth2` DSL, `Rack::JWT::Auth` and Digest middleware, Sinatra `redirect`,
+policy and role checks, methods with several statements or with parameters, and anything reached through `send`,
+`method_missing`, `define_method`, a constant or a lambda.
 
 ### Callback rule: unresolved callbacks with nothing auth-like
 
@@ -189,7 +233,8 @@ these safe uses:
   `request.host`, `request.headers` ...; not `env`, `session`, `cookies`).
 - b. `session[<literal>] = v`, `cookies[<literal>] = v` and `cookies.signed / encrypted / permanent[<literal>] = v`
   when the key is neither an identity slot nor auth-like (the callback rule's word list) and `v` holds no handle; also
-  `session.delete(<literal>)` and `reset_session`.
+  `session.delete(<literal>)` and `reset_session`. `response.set_cookie(key, ...)` is judged like
+  `cookies[key] = v`.
 - c. A handle passed to the handle itself (`session[:a] = session[:b]`), when both keys are safe under b.
 - d. A write to an ivar or local that is not an identity slot, when the value holds no handle.
 - e. A write to an identity slot from a trusted lookup only: a lookup keyed only by session, signed or encrypted
@@ -235,7 +280,7 @@ the engine does not see (for example a Rack middleware added by a gem) is not mo
 harmless but not on the list (for example `Current.request_id = ...`, `request.variant = ...`) make the route
 `unknown`: a false "needs review", never a false "protected".
 
-Known authenticators come from a table (`engine/tables.py`: Devise
+Which callbacks, filters and middleware are read as authenticators at all (before the proven-form gate): known authenticators come from a table (`engine/tables.py`: Devise
 `authenticate_<scope>!`, `http_basic_authenticate_with`, `authenticate_or_request_with_http_*`,
 `doorkeeper_authorize!`, `require_login`, `require_authentication`, and
 similar). A project definition with the same name is classified from its body
@@ -335,8 +380,9 @@ the first Ruby result. The engine records gaps for, among others:
   `define_method` / `alias_method` of common names anywhere in the project, `send` with a computed name in a shared
   concern, and callbacks that call framework-provided methods the engine does not model all leave routes `unknown`, and one
   unresolvable global callback with something auth-like about it makes every route that inherits it `unknown`.
-  `protected` is only reported when it is fully provable, and that path is backed by synthetic fixtures. This is
-  deliberate: the engine never reports `protected` for a route it cannot verify, and reports `unprotected` for an
+  `protected` is only reported for the proven forms above, so most routes of an application with its own
+  authentication code are `unknown`; that path is backed by synthetic fixtures. This is deliberate: a false
+  "needs review" costs less than a false "protected". The engine reports `unprotected` for an
   unresolved callback only under the callback rule above. The console prints a per-state route count (`auth states: ...`); the
   JSON, HTML and SARIF reports carry every analysis gap.
 - A Grape API class that is mounted only from outside any Grape class body (for example inside an engine initializer block)

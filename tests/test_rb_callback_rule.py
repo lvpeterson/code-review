@@ -582,7 +582,7 @@ def test_grape_non_literal_filter_stays_unknown(tmp_path):
 
 
 def test_grape_soft_filter_does_not_change_protected(tmp_path):
-    (a,) = grape(tmp_path, "  before { log_request }\n  before { authenticate! }\n").values()
+    (a,) = grape(tmp_path, "  before { log_request }\n  before { error!('no', 401) unless session[:uid] }\n").values()
     assert a.state == PROTECTED
 
 
@@ -1458,8 +1458,8 @@ def test_r4_action_defaults_that_are_not_pure_make_the_route_unknown(tmp_path):
 def test_r4_body_forms_are_unchanged(tmp_path):
     b40 = _show(body="    return redirect_to(root_path) unless session[:user_id]\n    @post = 2\n")
     b42 = _show(body="    authenticate_user!\n    @post = 2\n")
-    assert _rails_ctrl(tmp_path, b40, "show", sub="a").state == PROTECTED
-    assert _rails_ctrl(tmp_path, b42, "show", sub="b").state == PROTECTED
+    assert _rails_ctrl(tmp_path, b40, "show", sub="a").state == UNKNOWN
+    assert _rails_ctrl(tmp_path, b42, "show", sub="b").state == UNKNOWN
 
 
 @pytest.mark.parametrize("sig", ["(page = 1)", "(q = params[:q])", "(opts = {})", "(a = nil, b: 2)", "(s = 'x', t = :y)",
@@ -1467,7 +1467,7 @@ def test_r4_body_forms_are_unchanged(tmp_path):
 def test_r4_ordinary_defaults_change_nothing(tmp_path, sig):
     assert _rails_ctrl(tmp_path, _show(sig), "show", sub="a").state == UNPROTECTED
     ctrl = _show(sig, body="    authenticate_user!\n    @post = 2\n")
-    assert _rails_ctrl(tmp_path, ctrl, "show", sub="b").state == PROTECTED
+    assert _rails_ctrl(tmp_path, ctrl, "show", sub="b").state == UNKNOWN
     assert _rails_ctrl(tmp_path, _show(sig), "show", app="  before_action :authenticate_user!", sub="c").state == PROTECTED
 
 
@@ -1538,7 +1538,7 @@ def test_r4_an_identity_method_with_an_impure_default_is_not_a_guard(tmp_path):
     assert a.state not in (PROTECTED, ANONYMOUS)
     plain = app.replace("(x = (session[:user_id] = params[:u]))", "(x = params[:u])")
     b = resolve(tmp_path / "b", app=plain, ctrl=IDX)
-    assert b.state == PROTECTED           # an ordinary default changes nothing
+    assert b.state == UNKNOWN             # a reader with a parameter is not a proven form
 
 
 def test_r4_a_path_helper_with_an_impure_default_is_not_pure(tmp_path):

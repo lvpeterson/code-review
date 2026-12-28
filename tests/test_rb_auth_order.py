@@ -219,12 +219,12 @@ def test_rails_inline_guard_after_helper_that_sets_identity_is_unknown(tmp_path)
 
 def test_rails_inline_guard_first_stays_protected(tmp_path):
     ctrl = "  def index\n    authenticate_user!\n    session[:user_id] = 1\n  end\n"
-    assert rails(tmp_path, "", ctrl=ctrl) == PROTECTED
+    assert rails(tmp_path, "", ctrl=ctrl) == UNKNOWN
 
 
 def test_rails_inline_guard_after_harmless_code_stays_protected(tmp_path):
     ctrl = "  def index\n    @t = 1\n    session[:locale] = 'en'\n    authenticate_user!\n  end\n"
-    assert rails(tmp_path, "", ctrl=ctrl) == PROTECTED
+    assert rails(tmp_path, "", ctrl=ctrl) == UNKNOWN
 
 
 def test_rails_inline_guard_after_tainted_callback_is_unknown(tmp_path):
@@ -403,7 +403,7 @@ def test_sinatra_route_block_write_before_inline_guard(tmp_path):
     src = (BASE + "class App < Sinatra::Base\n  get '/a' do\n    halt 401 unless session[:uid]\n    session[:uid] = 1\n"
            "    'a'\n  end\nend\n")
     _, r = sin(tmp_path / "b", {"app.rb": src})
-    assert r["/a"].state == PROTECTED
+    assert r["/a"].state == UNKNOWN
 
 
 def test_sinatra_route_block_helper_write_before_inline_guard(tmp_path):
@@ -482,7 +482,7 @@ def test_sinatra_unreadable_helper_keeps_todays_result(tmp_path):
 
 
 # -- Grape -------------------------------------------------------------------
-G_GUARD = "  before { authenticate! }\n"
+G_GUARD = "  before { error!('no', 401) unless session[:uid] }\n"
 G_GET = "  get :ping do\n    1\n  end\n"
 
 
@@ -582,7 +582,7 @@ def test_grape_route_block_write_before_inline_guard(tmp_path):
     reset_cache()
     src = "class API < Grape::API\n  get :ping do\n    authenticate!\n    session[:uid] = 1\n    1\n  end\nend\n"
     _, r = grp(tmp_path / "b", {"app/api.rb": src})
-    assert r["/ping"].state == PROTECTED
+    assert r["/ping"].state == UNKNOWN
 
 
 def test_grape_route_block_default_before_inline_guard_is_unknown(tmp_path):
@@ -626,7 +626,7 @@ def test_rails_check_with_a_default_that_sets_identity_is_unknown(tmp_path):
 def test_rails_check_with_a_harmless_default_stays_protected(tmp_path):
     app = ("  before_action :require_login\n  def require_login(x = params[:q], opts = {})\n"
            "    redirect_to root_path unless session[:user_id]\n  end\n")
-    assert rails(tmp_path, app) == PROTECTED
+    assert rails(tmp_path, app) == UNKNOWN
 
 
 def test_rails_check_calling_a_helper_whose_default_sets_identity_is_unknown(tmp_path):
@@ -652,7 +652,7 @@ def test_sinatra_filter_with_a_default_that_sets_identity_is_unknown(tmp_path):
     assert sinatra(tmp_path, body) == UNKNOWN
     reset_cache()
     body = "  before do |x = params[:q]|\n    halt 401 unless session[:uid]\n  end\n"
-    assert sinatra(tmp_path / "b", body) == PROTECTED
+    assert sinatra(tmp_path / "b", body) == UNKNOWN
 
 
 def test_sinatra_guard_helper_with_a_default_that_sets_identity_is_unknown(tmp_path):
@@ -664,13 +664,13 @@ def test_grape_filter_with_a_default_that_sets_identity_is_unknown(tmp_path):
     body = "  before do |x = (session[:uid] = 1)|\n    authenticate!\n  end\n"
     assert grape(tmp_path, body) == UNKNOWN
     reset_cache()
-    assert grape(tmp_path / "b", "  before do |x = params[:q]|\n    authenticate!\n  end\n") == PROTECTED
+    assert grape(tmp_path / "b", "  before do |x = params[:q]|\n    authenticate!\n  end\n") == UNKNOWN
 
 
 def test_grape_helper_check_with_a_default_that_sets_identity_is_unknown(tmp_path):
     helpers = ("  helpers do\n    def authenticate!(x = (session[:uid] = 1))\n      error!('401', 401) unless session[:uid]\n"
                "    end\n  end\n")
-    assert grape(tmp_path, helpers + G_GUARD) != PROTECTED
+    assert grape(tmp_path, helpers + "  before { authenticate! }\n") != PROTECTED
 
 
 def test_one_rule_serves_all_three_resolvers():
@@ -758,7 +758,7 @@ def test_rails_callback_calling_a_project_class_method_is_read(tmp_path):
 import json  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from languages.ruby.engine import identity  # noqa: E402
+from languages.ruby.engine import auth, auth_rack, identity  # noqa: E402
 from languages.ruby.engine.project import get_project  # noqa: E402
 
 _CASES = json.loads((Path(__file__).parent / "rb_identity_cases.json").read_text(encoding="utf-8"))
@@ -783,8 +783,17 @@ def test_recorded_cases(tmp_path, c):
 def test_bypass_rows_are_never_protected_except_control_routes():
     for c in _CASES:
         if c["fam"] == "bypass":
-            allowed = {"S41-two-routes-mixed": {"/b"}, "S14-cookies": {"/a"}}.get(c["id"], set())
+            allowed = {"S41-two-routes-mixed": {"/b"}}.get(c["id"], set())
             assert all(v not in ("protected", "anonymous") for k, v in c["exp"].items() if k not in allowed), c["id"]
+
+
+@pytest.mark.parametrize("c", _CASES, ids=[c["id"] for c in _CASES])
+def test_recorded_cases_without_the_proven_form_gate(tmp_path, monkeypatch, c):
+    """The handle walker on its own, so that a case whose check is not a proven form still tests it. `walker` is the
+    state before the gate, where it differs."""
+    for mod in (auth, auth_rack):
+        monkeypatch.setattr(mod, "gate", lambda project, route, info, proven: info)
+    assert _states(tmp_path, c) == c.get("walker", c["exp"])
 
 
 # -- ordinary callbacks from real apps: they stay PROTECTED before a real check ---------------------------------
@@ -870,7 +879,7 @@ _E_CHECK = "  def rl\n    redirect_to root_path unless @current_user\n  end\n"
 @pytest.mark.parametrize("name", sorted(SLOT_OK))
 def test_slot_written_from_a_trusted_lookup_stays_protected(tmp_path, name):
     app = f"  before_action :cb\n  before_action :rl\n  def cb\n    {SLOT_OK[name]}\n  end\n" + _E_CHECK
-    assert rails(tmp_path, app) == PROTECTED
+    assert rails(tmp_path, app) == (UNKNOWN if name in ("nil", "or-keyword-precedence") else PROTECTED)
 
 
 @pytest.mark.parametrize("name", sorted(SLOT_BAD))
@@ -880,7 +889,7 @@ def test_slot_written_from_anything_else_is_unknown(tmp_path, name):
 
 
 def test_non_slot_ivar_written_from_params_is_harmless(tmp_path):
-    app = "  before_action :cb\n  before_action :rl\n  def cb\n    @post = Post.find(params[:id])\n  end\n" + _E_CHECK
+    app = "  before_action :cb\n  before_action :rl\n  def cb\n    @post = Post.find(params[:id])\n  end\n" + "  def rl\n    redirect_to root_path unless session[:user_id]\n  end\n"
     assert rails(tmp_path, app) == PROTECTED
 
 

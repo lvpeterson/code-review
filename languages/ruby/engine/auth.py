@@ -40,6 +40,7 @@ from languages.ruby.engine.identity import (Running, check_taint, block_summary,
 from languages.ruby.engine.identity_sources import hook_taint, middleware_running, rails_middleware_names
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
+from languages.ruby.engine.proven import Forms, gate
 from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, DYNAMIC_DISPATCH, IDENTITY_SETTERS,
                                           KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS, PURE_METHODS, SIGNED_IN_PRED_RE, USER_VALUE_RE,
                                           auth_like)
@@ -74,6 +75,7 @@ _AUTHZ_MACROS = {"load_and_authorize_resource", "authorize_resource", "check_aut
 _VERIFY = {"verify_authorized", "verify_policy_scoped"}
 _ROLE_PREDS = {"admin?", "is_admin?", "superadmin?", "staff?", "moderator?", "has_role?", "can?", "cannot?"}
 _ROLE_NAMES = {"role", "roles"}
+_ROUTE_DEVISE_RE = re.compile(r"^route authenticated? :(\w+) ")
 _UNK = object()   # an only: / except: option that is not a literal symbol list
 
 
@@ -112,6 +114,7 @@ class _Ev:
     optnames: list = field(default_factory=list)  # method names given in `if:` / `unless:` options
     blocks: list = field(default_factory=list)   # literal block / lambda / proc callbacks
     opaque: bool = False         # a non-name argument that is not a literal block or lambda
+    creds: dict = field(default_factory=dict)      # the options of `http_basic_authenticate_with`
 
 
 @dataclass
@@ -126,6 +129,7 @@ class _Cb:
     optnames: list = field(default_factory=list)
     blocks: list = field(default_factory=list)
     opaque: bool = False
+    creds: dict = field(default_factory=dict)
 
 
 def _sym(e: Expr) -> str | None:
@@ -192,7 +196,7 @@ def _parse_basic_macro(e: Expr, file: str) -> _Ev:
     odd = bool(pos) or not ("name" in kw and "password" in kw) or any(k.startswith("<") or k.startswith("*") for k in kw)
     cond = any(k in kw for k in ("if", "unless"))
     return _Ev("add", e.name, "before", False, [e.name], odd, False,
-               _name_set(kw.get("only")), _name_set(kw.get("except")), cond or odd, file, e.line)
+               _name_set(kw.get("only")), _name_set(kw.get("except")), cond or odd, file, e.line, creds=kw)
 
 
 def _parse(e: Expr, file: str) -> _Ev | None:
@@ -545,7 +549,8 @@ def _replay(evs: list[_Ev], action: str | None):
                 why = "if: / unless: option"
             elif ap is None:
                 why = "non-literal only: / except:"
-            cbs = [_Cb(n, ev.macro, ev.kind, why, ev.file, ev.line, ev.argexprs, ev.optnames) for n in ev.names]
+            cbs = [_Cb(n, ev.macro, ev.kind, why, ev.file, ev.line, ev.argexprs, ev.optnames, creds=ev.creds)
+                   for n in ev.names]
             if ev.odd or ev.block:
                 cbs.append(_Cb(None, ev.macro, ev.kind, why, ev.file, ev.line, ev.argexprs, ev.optnames, ev.blocks,
                                ev.opaque))
@@ -907,6 +912,8 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
     hiding: list[str] = []
     skipped: list[str] = []
     authz: list[str] = []
+    forms = Forms(project, cls, "rails")
+    proven_cls = proven_other = False      # a trusted authenticator is one of the proven forms (proven.py)
 
     r_auth, r_unk, r_notes = _route_context(route, project)
     auth_src += r_auth
@@ -939,6 +946,7 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
                 else:
                     kept.append(a)
             auth_src[:] = kept
+        setters: set = set()     # `@current_x` set by earlier callbacks
         for c in active:
             if c.name is None:
                 msg = f"{c.macro} with a lambda / proc / block / non-literal callback"
@@ -970,11 +978,19 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
                 else:
                     cls_auth.append(desc)
                     reasons_auth += rs
+                    if c.name == "http_basic_authenticate_with":
+                        ok = forms.basic_macro(c.creds)
+                    else:
+                        ok = forms.callback(c.name, setters)
+                    proven_cls = proven_cls or ok
+                    if not ok:
+                        run.add(csum, desc)      # an authenticator that is not proven is ordinary earlier code
             elif v == "unknown":
                 msg = f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown")
                 unknowns.append(SoftReason(msg, desc) if _soft_named(project, cls, c, v, rs, ctaint) else msg)
             if v != "auth":
                 run.add(csum, desc)
+            setters |= forms.callback_sets(c.name)
         for c, sk in removed:
             if c.uncertain:
                 continue
@@ -1024,6 +1040,11 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
     if hiding:
         notes += hiding
     trusted = ([] if hiding else cls_auth) + auth_src
+    for a in auth_src:
+        m = _ROUTE_DEVISE_RE.match(a)
+        if m and forms.devise_helper(f"authenticate_{m.group(1)}!"):
+            proven_other = True
+    proven = proven_other or (proven_cls and not hiding)
     assumed: list[str] = []
     if trusted:
         first = trusted[0]
@@ -1052,7 +1073,7 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
     info = AuthInfo(state, first if state == PROTECTED else "none", reasons, notes, authz, skipped, assumed)
     if state == UNKNOWN:
         project.gap(getattr(route, "file", ""), getattr(route, "line", 0), f"auth state unknown: {reasons[0]}")
-    return info
+    return gate(project, route, info, proven)
 
 
 def resolve_rails_safe(project: RubyProject, route, action) -> AuthInfo:
