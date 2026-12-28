@@ -178,7 +178,7 @@ def optional_login(project: PyProject, module: str, call: ast.Call, guard: bool 
         return "no"
     qualified = project.qualify(module, written)
     leaf = _leaf(qualified)
-    library = project.resolve(module, written) is None
+    library = project.resolve(module, written, True) is None
     position = None
     if library and leaf in _OPTIONAL_FIRST and not qualified.startswith("flask_jwt."):
         position = 0  # old Flask-JWT takes a realm here
@@ -698,7 +698,7 @@ def classify_guard(project: PyProject, module: str, dotted: str, known: set[str]
 def _read_guard(project: PyProject, module: str, dotted: str, known: set[str],
                 call: Optional[ast.Call] = None) -> Guard:
     leaf = _leaf(dotted)
-    sym = project.resolve(module, dotted)
+    sym = project.resolve(module, dotted, True)
     if sym is not None and sym.kind != "assign":
         run = sym
         if call is not None and sym.kind in ("function", "method"):

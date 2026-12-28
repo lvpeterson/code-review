@@ -420,7 +420,7 @@ def _copy(o: _Opt) -> _Opt:
 
 def _resolve_assign(project: PyProject, module: str, node: ast.AST):
     d = dotted_name(node)
-    sym = project.resolve(module, d) if d else None
+    sym = project.resolve(module, d, True) if d else None
     if sym is None or sym.kind != "assign":
         return None
     v = getattr(sym.node, "value", None)
@@ -723,7 +723,7 @@ class Resolver:
             return None, True, leaf == "login_not_required"
         if dotted == "<expression>":
             return pyauth.Guard(dotted, "unknown"), False, False
-        if leaf == "user_passes_test" and self.project.resolve(module, dotted) is None:
+        if leaf == "user_passes_test" and self.project.resolve(module, dotted, True) is None:
             return self._upt(module, call), False, False
         g = guards.gate(self.project, pyauth.classify_guard(self.project, module, dotted, _DECORATOR_KNOWN), PROFILE)
         return g, False, False
@@ -835,7 +835,7 @@ class Resolver:
         d = dotted_name(node)
         if not d:
             return [pyauth.Guard("<expression>", "unknown")], False
-        sym = project.resolve(module, d)
+        sym = project.resolve(module, d, True)
         gs, public = self._perm_for(sym, project.qualify(module, d), methods)
         got = [pyauth.settle(project, module, d, g, _PERM_PROTECT) for g in self._leaning(gs)]
         return got, public and not any(g.twice for g in got)

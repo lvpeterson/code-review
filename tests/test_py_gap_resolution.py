@@ -76,10 +76,16 @@ def _open(tmp_path, files, framework):
 
 # -- the wrong one of two same-named files ------------------------------------------------------
 
+def _unmarked(files):
+    return {name: text for name, text in files.items() if not name.endswith("manage.py")}
+
+
 _TWIN = {
     "flask": lambda near, far: {"g.py": far, "svc/g.py": near, "svc/app.py": _flask_app()},
     "fastapi": lambda near, far: {"g.py": far, "svc/g.py": near, "svc/app.py": _fast_app()},
-    "django": lambda near, far: {"g.py": far, "svc/g.py": near, **_django("svc/")},
+    # without the `manage.py` in svc: a marked root nearest the importer hides the root file
+    # (tests/test_py_gap_which_file.py)
+    "django": lambda near, far: {"g.py": far, "svc/g.py": near, **_unmarked(_django("svc/"))},
 }
 _PAIR = {"flask": (_WRAP + _STRICT, _OPEN), "fastapi": (_FAST + _dep(), _DEP_OPEN), "django": (_DSTRICT, _OPEN)}
 
@@ -335,6 +341,8 @@ def test_django_middleware_string_reads_the_file_of_its_service(tmp_path, twin):
 
     strict = mw("        if not request.user.is_authenticated:\n            return HttpResponse(status=401)\n")
     files = _django("svc/", "from django.http import HttpResponse\ndef d(request): return HttpResponse('x')\n")
+    if twin:
+        files = _unmarked(files)
     files["svc/settings.py"] = "MIDDLEWARE = ['g.Guard']\n"
     files["svc/g.py"] = strict
     if twin:
@@ -397,8 +405,8 @@ _GUARDED_VIEW = ("from flask_login import login_required\n@login_required\ndef p
 @pytest.mark.parametrize("framework,files", [
     ("flask", {"views.py": _GUARDED_VIEW, "svc/views.py": "def plain():\n    return 'x'\n",
                "svc/app.py": _FLASK + "from views import plain\napp.add_url_rule('/p', view_func=plain)\n"}),
-    # svc/views.py is the one read here (its service root names it `views`), the root file the other
-    ("django", {"views.py": "def d(request): pass\n", "svc/manage.py": "import django\n",
+    # svc has no marker, so the root file may be the one imported
+    ("django", {"views.py": "def d(request): pass\n",
                 "svc/views.py": "from django.contrib.auth.decorators import login_required\n@login_required\n"
                                 "def d(request): pass\n",
                 "svc/urls.py": "from django.urls import path\nimport views\nurlpatterns = [path('p', views.d)]\n"}),

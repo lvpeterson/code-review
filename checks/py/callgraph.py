@@ -56,7 +56,7 @@ def _direct_bases(project: PyProject, cls: Symbol) -> list:
     out: list = []
     for b in getattr(cls.node, "bases", []):
         name = _dotted(b.value if isinstance(b, ast.Subscript) else b)
-        base = project.resolve(cls.module, name) if name else None
+        base = project.resolve(cls.module, name, True) if name else None
         if base is not None and base.kind == "class":
             out.append(base)
             continue

@@ -252,7 +252,7 @@ def _unread_params(project, module: str, func) -> list:
 def _scheme_verdict(project, module: str, call: ast.Call) -> Optional[str]:
     """Verdict for a library security-scheme instance (`HTTPBearer()`), None when not one."""
     d = dotted_name(call.func)
-    if not d or project.resolve(module, d) is not None:
+    if not d or project.resolve(module, d, True) is not None:
         return None
     if d.rpartition(".")[2] not in _SCHEMES:
         return None
@@ -300,7 +300,7 @@ def _param_guards(project, module: str, func, depth: int = 3, seen: frozenset = 
 
 def _read_named_guard(project, module: str, dotted: str, depth: int, seen: frozenset,
                       call: Optional[ast.Call] = None) -> pyauth.Guard:
-    sym = project.resolve(module, dotted)
+    sym = project.resolve(module, dotted, True)
     if sym is not None and sym.kind == "assign" and depth > 0:
         value = getattr(sym.node, "value", None)
         if isinstance(value, ast.Call):
