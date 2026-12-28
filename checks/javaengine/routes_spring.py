@@ -446,8 +446,10 @@ class _Discovery:
                 emit(decls, g.maybe, chosen[0], chosen[1], uncertain)
             for d, own in differing:  # both candidates, rather than pick one
                 body = d.method.body is not None
-                if body:
-                    emit([d], [], d, own, True)
+                if body:  # it runs unless one of these methods overrides it
+                    over = [o.exact[0] for o in groups if any(x is d for x in o.maybe)
+                            and o.exact[0].method.body is not None]
+                    emit([d], over, d, own, True)
                 if not body or self._own_mapping(impl.method, impl.owner) is None:
                     emit(decls, g.maybe, d, own, True)
         return out

@@ -285,3 +285,12 @@ def test_class_annotation_elsewhere_in_the_hierarchy_is_not_public(tmp_path, src
 def test_no_class_annotation_anywhere_is_public(tmp_path):
     (r,) = _routes(tmp_path, 'interface I {} ' + _B + '@RestController class C extends B implements I {}', PERMIT)
     assert r.meta["auth"]["state"] == "public"
+
+
+@pytest.mark.parametrize("override", ["", "@Override "])
+def test_generic_base_method_that_may_be_overridden_is_not_protected(tmp_path, override):
+    src = ('class B<T> { @PreAuthorize("denyAll()") @PostMapping("/d") public void a(T t) {} } '
+           '@RestController class C extends B<String> { ' + override + _OPEN + 'public void a(String t) {} '
+           'public void a(Long l) {} }')
+    routes = _routes(tmp_path, src, PERMIT)
+    assert routes and "protected" not in [r.meta["auth"]["state"] for r in routes]
