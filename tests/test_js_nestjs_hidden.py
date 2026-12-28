@@ -183,7 +183,7 @@ def test_a_stock_cli_project_has_no_nest_note(tmp_path, js_mode):
         "src/app.service.ts": "import { Injectable } from '@nestjs/common';\n@Injectable()\n"
                               "export class AppService { getHello(): string { return 'Hello World!'; } }\n",
         "test/app.e2e-spec.ts": _E2E}
-    model, _, _ = _check(tmp_path, files, ["GET /"])
+    model, _, _ = _check(tmp_path, files, ["GET /", "GET /api"])
     _silent(model)
 
 
