@@ -169,7 +169,7 @@ class _File:
             return op == "+" and left.get("k") == "str" and bool(_SCHEME.fullmatch(left.get("v", ""))) \
                 and again(right)
         if k == "cond":
-            return again(e.get("a")) and again(e.get("b"))
+            return again(e.get("then")) and again(e.get("else"))
         if k == "tpl":
             parts = [p for p in e.get("parts") or [] if p != ""]
             if parts and isinstance(parts[0], str) and _SCHEME.fullmatch(parts[0]):
