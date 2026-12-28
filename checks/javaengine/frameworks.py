@@ -23,14 +23,23 @@ _SCALA = re.compile(r"_\d+(?:\.\d+)*$")
 
 @dataclass(frozen=True)
 class Row:
-    """`deps`: (group, artifacts). A group matches itself and its subgroups; an artifact entry matches
-    whole `-` separated tokens from the start, `=x` only exactly x, and None any artifact.
-    `imports`: package or class prefixes; `ignore`: longer prefixes that do not count."""
+    """`deps`: (group, artifacts). A group matches exactly, `g.*` also its subgroups; an artifact entry
+    matches whole `-` separated tokens from the start, `=x` only exactly x, and None any artifact.
+    `imports`: package or class prefixes; `ignore`: longer prefixes that do not count; `named`: prefixes
+    whose package wildcard counts only when the class name also appears in the file."""
     name: str
     deps: tuple = ()
     imports: tuple = ()
     ignore: tuple = ()
     configs: tuple = ()
+    named: tuple = ()
+
+
+def _jaxrs_names() -> tuple:
+    """Server-side JAX-RS only: clients use the same `core` types."""
+    return tuple(f"{root}.ws.rs.{n}" for root in ("javax", "jakarta")
+                 for n in ("Path", "ApplicationPath", "core.Application", "container.ContainerRequestFilter")
+                 ) + ("org.glassfish.jersey.server.ResourceConfig", "com.sun.jersey.api.core.ResourceConfig")
 
 
 def _servlet_names() -> tuple:
@@ -53,20 +62,19 @@ _MODELLED = (
         imports=("org.springframework.web.reactive",),
         ignore=("org.springframework.web.reactive.function.client",)),
     Row("jaxrs",
-        deps=(("javax.ws.rs", None), ("jakarta.ws.rs", None), ("org.glassfish.jersey", None),
-              ("com.sun.jersey", None), ("org.jboss.resteasy", None), ("dev.resteasy", None),
+        deps=(("javax.ws.rs", None), ("jakarta.ws.rs", None), ("org.glassfish.jersey.*", None),
+              ("com.sun.jersey.*", None), ("org.jboss.resteasy.*", None), ("dev.resteasy.*", None),
               ("io.quarkus", ("quarkus-rest", "quarkus-resteasy")),
-              ("io.dropwizard", None), ("io.helidon.microprofile", None), ("io.helidon.jersey", None),
+              ("io.dropwizard", None), ("io.helidon.microprofile.*", None), ("io.helidon.jersey", None),
               ("io.openliberty.features", ("jaxrs", "restfulWS")),
               ("org.apache.cxf", ("cxf-rt-frontend-jaxrs",))),
-        imports=("javax.ws.rs", "jakarta.ws.rs"),
-        ignore=("javax.ws.rs.client", "jakarta.ws.rs.client")),
+        imports=_jaxrs_names(), named=("javax.ws.rs.core.Application", "jakarta.ws.rs.core.Application")),
     Row("servlet", imports=_servlet_names()),
 )
 
 _UNMODELLED = (
     Row("Micronaut",
-        deps=(("io.micronaut", ("micronaut-http-server", "micronaut-runtime", "micronaut-router",
+        deps=(("io.micronaut.*", ("micronaut-http-server", "micronaut-runtime", "micronaut-router",
                                 "micronaut-http", "micronaut-management", "micronaut-function",
                                 "micronaut-parent")),),
         imports=("io.micronaut.http",), ignore=("io.micronaut.http.client",)),
@@ -80,7 +88,7 @@ _UNMODELLED = (
         deps=(("javax.faces", None), ("jakarta.faces", None), ("org.apache.myfaces.core", None),
               ("com.sun.faces", None), ("org.glassfish", ("javax.faces", "jakarta.faces"))),
         imports=("javax.faces", "jakarta.faces"), configs=("faces-config.xml",)),
-    Row("Vaadin", deps=(("com.vaadin", None),), imports=("com.vaadin",)),
+    Row("Vaadin", deps=(("com.vaadin.*", None),), imports=("com.vaadin",)),
     Row("Play",
         deps=tuple((g, ("=play", "=play-java", "=play-server", "=play-guice", "=play-netty-server",
                         "=play-akka-http-server", "=play-pekko-http-server"))
@@ -111,7 +119,7 @@ _UNMODELLED = (
     Row("com.sun.net.httpserver", imports=("com.sun.net.httpserver",)),
     Row("Akka/Pekko HTTP", deps=(("com.typesafe.akka", ("akka-http",)), ("org.apache.pekko", ("pekko-http",))),
         imports=("akka.http", "org.apache.pekko.http")),
-    Row("Helidon SE", deps=(("io.helidon.webserver", None),), imports=("io.helidon.webserver",)),
+    Row("Helidon SE", deps=(("io.helidon.webserver.*", None),), imports=("io.helidon.webserver",)),
     Row("JAX-WS", deps=(("org.apache.cxf", ("cxf-rt-frontend-jaxws",)), ("com.sun.xml.ws", None)),
         imports=("javax.jws", "jakarta.jws")),
     Row("WebSocket endpoint", imports=("javax.websocket.server", "jakarta.websocket.server")),
@@ -129,7 +137,8 @@ def _dep_matches(row: Row, group: str, artifact: str) -> bool:
     if _NOT_SERVER & set(tokens):
         return False
     for want_group, artifacts in row.deps:
-        if group != want_group and not group.startswith(want_group + "."):
+        base = want_group.removesuffix(".*")
+        if group != base and not (base != want_group and group.startswith(base + ".")):
             continue
         if artifacts is None:
             return True
@@ -212,7 +221,8 @@ class _Prefixes:
         for m in self.wildcard.finditer(text):
             for prefix, row in self.owner.items():
                 package, _, name = prefix.rpartition(".")
-                if package == m[1] and name[:1].isupper():
+                if (package == m[1] and name[:1].isupper()
+                        and (prefix not in row.named or re.search(rf"\b{name}\b", text))):
                     add(row, m.start())
         return out
 

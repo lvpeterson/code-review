@@ -181,3 +181,21 @@ def test_vendored_trees_outside_sources_stay_skipped(tmp_path):
         "vendor/a.java", "node_modules/a.java", "web/dist/a.js", "src/main/frontend/node_modules/a.js",
         "src/web/node_modules/a.js", "src/main/webapp/vendor/a.js", "keep.txt")})
     assert fresh_model(tmp_path).all_files == ["keep.txt", "src/main/webapp/vendor/a.js"]
+
+
+@pytest.mark.parametrize("files,want", [
+    ({"pom.xml": pom("io.dropwizard.metrics", "metrics-core")}, ["deps"]),
+    ({"pom.xml": pom("io.dropwizard", "dropwizard-core")}, ["jaxrs", "deps"]),
+    ({"pom.xml": pom("org.glassfish.jersey.containers", "jersey-container-servlet")}, ["jaxrs", "deps"]),
+    ({"src/main/java/A.java": "import jakarta.ws.rs.core.MediaType; import javax.ws.rs.core.*; class A {}"}, []),
+    ({"src/main/java/A.java": "import jakarta.ws.rs.GET; import jakarta.ws.rs.client.*; class A {}"}, []),
+    ({"src/main/java/A.java": "import jakarta.ws.rs.core.Application; class A {}"}, ["jaxrs"]),
+    ({"src/main/java/A.java": "import javax.ws.rs.core.*; class A extends Application {}"}, ["jaxrs"]),
+    ({"src/main/java/A.java": "import org.glassfish.jersey.server.ResourceConfig; class A {}"}, ["jaxrs"]),
+    ({"src/main/java/A.java": "import javax.ws.rs.container.ContainerRequestFilter; class A {}"}, ["jaxrs"]),
+    ({"src/main/java/A.java": "import jakarta.ws.rs.*; class A {}"}, ["jaxrs"]),
+])
+def test_jaxrs_needs_server_signals(tmp_path, files, want):
+    write_tree(tmp_path, files)
+    got = frameworks.detect(fresh_model(tmp_path))
+    assert [x for x in got if x != "java"] == want
