@@ -8,7 +8,7 @@ Rule ids are found by reading source, not by running anything: any quoted
 literal shaped like PREFIX-NNN / PREFIX-SUB-NNN in checks/, languages/ and
 core/ (minus the DNL packages and the mapping tables themselves) counts.
 
-Family membership (python, java, javascript, go, ruby, dotnet, sql, infra,
+Family membership (python, java, javascript, go, ruby, php, dotnet, sql, infra,
 crypto, plus "sca" for the --sca osv-scanner path in main.py):
   1. A literal inside languages/<lang>/ belongs to <lang>.
   2. A literal inside a checks/ module belongs to the languages whose code
@@ -68,7 +68,7 @@ CORE_NEVER_EMITTED = {"DNL-INT-004", "DNL-XXE-002", "DNL-SESS-006", "DNL-SESS-00
 # "always" rules.
 API_CAPABLE = {"python", "java", "javascript", "go", "dotnet", "sql"}
 
-FAMILIES = ["python", "java", "javascript", "go", "ruby", "dotnet", "sql", "infra", "crypto", "sca"]
+FAMILIES = ["python", "java", "javascript", "go", "ruby", "php", "dotnet", "sql", "infra", "crypto", "sca"]
 
 
 def module_key(rel: str) -> str:

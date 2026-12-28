@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Optional
 
 from checks import secrets
+from checks.php import coverage, credentials
+from checks.php.files import collect, read, scan_masked
 from core.fsutil import _SKIP_DIRS, read_text_safe, walk_files
 from core.models import Finding
 from core.rulescan import LineRule, make_finding, mask_comments, rel, scan_text
@@ -363,9 +365,12 @@ def _first_match(root: Path, texts: dict[Path, str], pattern: str) -> Optional[t
     return None
 
 
-def scan_php(root: Path) -> list[Finding]:
-    findings: list[Finding] = []
-    for path in _iter(root, (".php", ".phtml", ".inc")):
-        text = read_text_safe(path)
-        findings += scan_text(text, PHP_RULES + secrets.secret_rules(), rel(path, root), "hcl")
+def scan_php(root: Path, notes: Optional[list[str]] = None) -> list[Finding]:
+    """`notes`, when given, receives what was not read."""
+    found = collect(root)
+    findings, cut = credentials.scan(root, found)
+    if notes is not None:
+        notes += coverage.notes(root, found, cut)
+    for path in found.sources:
+        findings += scan_masked(mask_comments(read(path)[0], "hcl"), PHP_RULES, rel(path, root))
     return findings
