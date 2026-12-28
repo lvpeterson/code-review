@@ -15,6 +15,9 @@ NEVER, MAY, UNKNOWN = "never_denies", "may_deny", "unknown"
 _PASS, _DENY, _UNK = "pass", "deny", "unknown"
 _MAX_CALL_DEPTH = 3
 _MAX_STATES = 8
+_MAX_DEPTH = 200         # nested expressions or statements
+_MAX_NESTING = 6         # loops and `try` inside one another: each level is walked more than once
+_MAX_PENDING = 8         # ways out that each walk a `finally` again
 
 
 @dataclass
@@ -170,6 +173,22 @@ def _bool(v: bool) -> dict:
     return {"k": "lit", "t": "bool", "v": v, "line": 0}
 
 
+class _TooDeep(Exception):
+    """The method is too large or too deeply nested to walk."""
+
+
+def _capped(fn):
+    def wrapper(self, *args):
+        self.level += 1
+        try:
+            if self.level > _MAX_DEPTH:
+                raise _TooDeep
+            return fn(self, *args)
+        finally:
+            self.level -= 1
+    return wrapper
+
+
 # ---------------------------------------------------------------- one method
 
 class _Method:
@@ -177,11 +196,15 @@ class _Method:
 
     def __init__(self, model, f: FileIR, t: TypeDecl, owner: TypeDecl, m: Method, kind: str,
                  body: list | None, params: list[tuple[str, str]], depth: int, stack: frozenset,
-                 anon: bool, saw: list, doubt: list) -> None:
+                 anon: bool, saw: list, doubt: list, memo: dict) -> None:
         self.model, self.index = model, model.index
         self.f, self.t, self.owner, self.m, self.kind = f, t, owner, m, kind
         self.body, self.depth, self.stack = body, depth, stack
         self.anon, self.saw, self.doubt = anon, saw, doubt
+        self.memo = memo                    # helper walks, shared by the whole analysis
+        self.consts: dict[int, bool | None] = {}
+        self.truths: dict[int, str] = {}
+        self.level = self.nesting = 0
         self.out: list[_Out] = []
         self.jumped: list[_State] = []      # states at `break` and `continue`
         self.params = dict(params)
@@ -340,6 +363,13 @@ class _Method:
         """The value of a condition that is fixed, else None."""
         if not isinstance(e, dict):
             return None
+        key = id(e)
+        if key not in self.consts:
+            self.consts[key] = self._fold(e)
+        return self.consts[key]
+
+    @_capped
+    def _fold(self, e: dict) -> bool | None:
         k = e.get("k")
         if k == "lit":
             return e["v"] if e.get("t") == "bool" else None
@@ -407,9 +437,16 @@ class _Method:
                 or any(a.name not in _PLAIN_ANNOTATIONS for a in meth.annotations)
                 or any(a.name in _SECURITY_ANNOTATIONS for a in owner.annotations)):
             return False, _UNK
+        key = (id(owner), id(meth), kind, self.depth, self.anon)
+        if key not in self.memo:
+            self.memo[key] = self._walk_callee(owner, meth, kind)
+        return self.memo[key]
+
+    def _walk_callee(self, owner: TypeDecl, meth: Method, kind: str) -> tuple[bool, str]:
         sub = _Method(self.model, self.index.file_of(owner), owner, owner, meth, kind, meth.body,
                       [(p.name, _strip(p.type)) for p in meth.params], self.depth + 1,
-                      self.stack | {id(meth)}, self.anon, self.saw, self.doubt)
+                      self.stack | {id(meth)}, self.anon, self.saw, self.doubt, self.memo)
+        sub.level, sub.nesting = self.level, self.nesting
         verdict, _ = sub.run()
         if kind != "boolean":
             return verdict == NEVER, _UNK
@@ -573,6 +610,7 @@ class _Method:
 
     # -- expressions -------------------------------------------------------
 
+    @_capped
     def _expr(self, e, state: _State) -> _State:
         """Walk an expression for calls and other ways to fail."""
         if not isinstance(e, dict):
@@ -647,6 +685,7 @@ class _Method:
             states = set(sorted(nxt)[:_MAX_STATES])
         return states
 
+    @_capped
     def _stmt(self, s: dict, state: _State) -> set:
         k, line = s.get("k"), s.get("line")
         if k == "expr":
@@ -692,10 +731,14 @@ class _Method:
             if k == "sync":
                 state = self._expr(s.get("lock"), state)
             return self._block(s["body"], {state})
-        if k == "try":
-            return self._try(s, state)
-        if k in ("while", "do", "for", "foreach"):
-            return self._loop(s, state)
+        if k in ("try", "while", "do", "for", "foreach"):
+            self.nesting += 1
+            try:
+                if self.nesting > _MAX_NESTING:
+                    raise _TooDeep
+                return self._try(s, state) if k == "try" else self._loop(s, state)
+            finally:
+                self.nesting -= 1
         if k == "switch":
             return {self._switch(s, state)}
         if k == "labeled":
@@ -890,6 +933,8 @@ class _Method:
         # `finally` runs after every way out; what it does itself replaces that way out.
         pending = self.out[mark:]
         del self.out[mark:]
+        if len(pending) > _MAX_PENDING:
+            raise _TooDeep
         for o in pending:
             after = self._block(fin, {o.state})
             if after:
@@ -941,6 +986,13 @@ class _Method:
 
     def _truth(self, e: dict, seen: frozenset = frozenset()) -> str:
         """`_PASS` when always true, `_DENY` when plainly able to be false."""
+        key = id(e)
+        if key not in self.truths:
+            self.truths[key] = self._evaluate(e, seen)
+        return self.truths[key]
+
+    @_capped
+    def _evaluate(self, e: dict, seen: frozenset) -> str:
         value = self._const(e)
         if value is not None:
             return _PASS if value else _DENY
@@ -1023,6 +1075,7 @@ class _Method:
             return _UNK
         return _UNK
 
+    @_capped
     def _vote(self, e: dict) -> str:
         k = e.get("k")
         if k == "cond":
@@ -1042,6 +1095,7 @@ class _Method:
             return _PASS if name == "ACCESS_GRANTED" else _DENY
         return _UNK
 
+    @_capped
     def _decision(self, e: dict) -> str:
         k = e.get("k")
         if k == "cond":
@@ -1061,6 +1115,7 @@ class _Method:
                 return _DENY
         return _UNK
 
+    @_capped
     def _mono(self, e: dict, state: _State) -> str:
         """The return value of a `WebFilter.filter`; also walks it."""
         if e.get("k") == "cond":
@@ -1175,14 +1230,20 @@ def _analyse(model, f: FileIR, t: TypeDecl, owner: TypeDecl, m: Method, kind: st
              body: list | None, params: list[tuple[str, str]]) -> tuple[str, str]:
     saw: list = []
     doubt: list = []
-    result = _Method(model, f, t, owner, m, kind, body, params, 0, frozenset((id(m),)),
-                     False, saw, doubt).run()
-    if kind in _ANON_KINDS and saw:
-        # an anonymous token is "authenticated": judge again with that taken as true
-        result = _Method(model, f, t, owner, m, kind, body, params, 0, frozenset((id(m),)),
-                         True, saw, doubt).run()
-        if result[0] == NEVER:
-            return UNKNOWN, "the only denial depends on isAuthenticated(), true for anonymous users"
+
+    def walk(anon: bool) -> tuple[str, str]:
+        return _Method(model, f, t, owner, m, kind, body, params, 0, frozenset((id(m),)),
+                       anon, saw, doubt, {}).run()
+
+    try:
+        result = walk(False)
+        if kind in _ANON_KINDS and saw:
+            # an anonymous token is "authenticated": judge again with that taken as true
+            result = walk(True)
+            if result[0] == NEVER:
+                return UNKNOWN, "the only denial depends on isAuthenticated(), true for anonymous users"
+    except (_TooDeep, RecursionError):
+        return UNKNOWN, "too deep or too large to analyse"
     if doubt and result[0] == MAY:
         # a denial that rests on a value this walk cannot read is not proof of one
         return UNKNOWN, doubt[0]

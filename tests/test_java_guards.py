@@ -1,3 +1,5 @@
+import time
+
 import pytest
 from javaengine_util import write_tree, fresh_model
 from checks.javaengine import guards
@@ -310,3 +312,53 @@ def test_closing_a_resource_is_a_call(tmp_path, head, strict, want):
         "Strict": strict,
         "Base": "class Base implements AutoCloseable { public void close() { throw new RuntimeException(); } }"})
     assert g.verdict == want, g.reason
+
+
+# -- fix round 1: very large methods ---------------------------------------------------------
+
+_HUGE = {
+    "and": (_I, "return " + " && ".join(["x"] * 1500) + ";"),
+    "calls": (_F, "sb" + ".append(1)" * 400 + "; " + _PASS_ON),
+    "concat": (_F, "String s = " + " + ".join(['"a"'] * 1500) + "; " + _PASS_ON),
+    "elseif": (_F, "if (x) { } " + "else if (x) { } " * 400 + _PASS_ON),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_HUGE))
+def test_a_very_deep_method_is_unknown_and_stops_nothing_else(tmp_path, shape):
+    kind, body = _HUGE[shape]
+    write_tree(tmp_path, {
+        "src/main/java/x/G.java": f"package x; {kind[0]} {{ StringBuilder sb; {kind[1]} {{ {body} }} }}",
+        "src/main/java/x/H.java": "package x; class H implements HandlerInterceptor { public boolean "
+                                  "preHandle(HttpServletRequest a, HttpServletResponse b, Object h) "
+                                  "{ return false; } }"})
+    got = {g.name: (g.verdict, g.reason) for g in guards.discover(fresh_model(tmp_path))}
+    assert got["G"][0] == "unknown", got
+    assert got["H"][0] == "may_deny", got
+
+
+def _nested_finally(depth):
+    body = "x++;"
+    for _ in range(depth):
+        body = f"try {{ if (a) return; {body} }} finally {{ if (b) return; }}"
+    return body
+
+
+def _nested_loops(depth):
+    body = "x++; "
+    for i in range(depth):
+        body = f"for (int i{i} = 0; i{i} < 3; i{i}++) {{ {body} if (q) res.setStatus(401); }}"
+    return body
+
+
+@pytest.mark.parametrize("kind,body", [
+    (_I, "return " + " && ".join(["x"] * 400) + ";"),
+    (_F, _nested_finally(18) + _PASS_ON),
+    (_F, _nested_loops(18) + _PASS_ON),
+], ids=["and", "finally", "loops"])
+def test_analysis_time_is_bounded(tmp_path, kind, body):
+    write_tree(tmp_path, {"src/main/java/x/G.java": f"package x; {kind[0]} {{ {kind[1]} {{ {body} }} }}"})
+    model = fresh_model(tmp_path)
+    start = time.monotonic()
+    [g] = guards.discover(model)
+    assert time.monotonic() - start < 5, g.reason
