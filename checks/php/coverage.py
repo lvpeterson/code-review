@@ -47,7 +47,9 @@ def finding(root: Path, found: PhpFiles) -> Finding:
            "loose comparisons of passwords, tokens and hashes were looked for (not every way a value can travel is "
            "followed: see the scan notes and languages/php/README.md); each of these is looked for in the calls that "
            "the rules know, so other wrappers, libraries and query-builder methods are missed; what plain PHP and HTML "
-           "print was checked for cross-site scripting; and in a full scan the cryptography rules "
+           "print was checked for cross-site scripting; the pages of plain PHP were listed, each with whether it "
+           "needs a login as far as a session test on the short list shows, and checked for redirects that stop no "
+           "one (see the scan notes); and in a full scan the cryptography rules "
            "(section crypto / php) run"
            if n else "no PHP file was checked")
     where = (found.composer or found.sources or found.skipped or [root])[0]
@@ -56,8 +58,9 @@ def finding(root: Path, found: PhpFiles) -> Finding:
         severity="medium",
         title="Language Coverage: php code was " + ("only partly checked" if n
                                                     else "not checked"),
-        description=f"{files}: {ran}. Not checked: routes, login and permission checks, mass assignment, Blade and "
-                    "Twig templates, sessions and error handling, configuration and Composer dependencies. The "
+        description=f"{files}: {ran}. Not checked: the routes, login and permission checks of Laravel, Symfony and "
+                    "other frameworks, who may do what after logging in (roles and ownership), mass assignment, Blade "
+                    "and Twig templates, sessions and error handling, configuration and Composer dependencies. The "
                     "absence of other php findings says nothing about its security. Review this code by hand.",
         file=rel(where, root),
         line=1,

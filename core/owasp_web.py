@@ -224,6 +224,7 @@ _add(["PHP-CMP-001"], "A07", "A07", "API2")
 _add(["PHP-LOG-001"], "A09", "A09", None)
 _add(["PHP-RES-002"], "A06", "A04", "API4")
 _add(["PHP-CONSUME-001"], "A08", "A08", "API10", "always")
+_add(["PHP-AUTHZ-004"], "A01", "A01", "API5")                 # a check that stops no one
 _add(["VALID-001", "VALID-002"], "A05", "A03", None)         # CWE-20 sits under Injection in both lists
 _add(["PATH-001", "REDIRECT-001"], "A01", "A01", None)       # as DNL-PATH-001 / DNL-REDIR-001
 # SSRF: merged into A01 in 2025, A10 in 2021. API7 is tagged unconditionally.

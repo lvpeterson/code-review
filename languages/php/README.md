@@ -1,4 +1,4 @@
-# PHP: credentials, crypto, dangerous uses of input and plain output, so far
+# PHP: credentials, crypto, dangerous uses of input, plain output and plain-page logins, so far
 
 PHP support is being built in parts (design:
 `docs/superpowers/specs/2026-12-27-php-design.md`). Today the scanner follows
@@ -156,13 +156,57 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
 
 | Section | Rules |
 |---|---|
-| `php / code` | `LANG-COV-001`; PHP-XSS-001, PHP-XSS-002 (plain PHP and HTML output); SQLI-001, CMD-001, PHP-INJ-001 (code), PHP-INJ-002 (include), PHP-INJ-003 (LDAP, XPath, MongoDB), PHP-INJ-004 (variable overwrite), PHP-INJ-005 (templates); PATH-001, PHP-UPL-001, DESER-001, SSRF-001, XML-001, REDIRECT-001, SORT-001, PHP-CMP-001, PHP-LOG-001, PHP-RES-002, PHP-CONSUME-001; SECRET-001..006 over PHP and `.env` files |
+| `php / code` | `LANG-COV-001`; AUTH-001, PHP-AUTHZ-004 (plain PHP pages); PHP-XSS-001, PHP-XSS-002 (plain PHP and HTML output); SQLI-001, CMD-001, PHP-INJ-001 (code), PHP-INJ-002 (include), PHP-INJ-003 (LDAP, XPath, MongoDB), PHP-INJ-004 (variable overwrite), PHP-INJ-005 (templates); PATH-001, PHP-UPL-001, DESER-001, SSRF-001, XML-001, REDIRECT-001, SORT-001, PHP-CMP-001, PHP-LOG-001, PHP-RES-002, PHP-CONSUME-001; SECRET-001..006 over PHP and `.env` files |
 | `crypto / php` | PHP-001..015, see `languages/crypto/README.md` |
 
-Not checked: routes, login and permission checks, mass assignment, Blade and
-Twig templates, sessions and error handling, configuration, Composer
-dependencies. Run `--sca` for known-vulnerable packages
-in `composer.lock`.
+Not checked: the routes, login and permission checks of Laravel, Symfony and
+other frameworks, roles and ownership, mass assignment, Blade and Twig
+templates, sessions and error handling, configuration, Composer dependencies.
+Run `--sca` for known-vulnerable packages in `composer.lock`.
+
+## Plain pages and their login
+
+- **Pages.** Under a web root (`public`, `web`, `htdocs`, `public_html`, `www`)
+  every PHP file (`.php`, `.phtml`, `.php3`-`.php8`) that does more than define
+  things. Elsewhere,
+  files whose top-level code reads a superglobal or prints; one that another
+  file includes counts only if it reads `$_GET`, `$_POST`, `$_REQUEST` or
+  `$_FILES`. So a front file that only includes and calls is not listed, nor is
+  a printing page that some file includes. Files that start with `#!`, Blade
+  views and files that boot Laravel or Symfony are not pages.
+- **Protected** means a login is required, not that it is the right one. Only
+  these prove it, before anything is printed or done:
+  `if (!isset($_SESSION['key']))` or `if (empty($_SESSION['key']))`, with
+  nothing else in the condition, whose branch ends in `exit`, `die`, `throw`,
+  `return`, or a call of a project function that always exits. It stands in the
+  page, in a file read by `require` with a constant path, or in one project
+  function called as a statement of its own. In an included file or a function
+  `return` does not count; `throw` does not count when the project calls
+  `set_exception_handler`.
+- **The key** must be written only after a passed `password_verify` in the same
+  function or file (`if (password_verify(...))`, or after
+  `if (!password_verify(...))` that leaves). A computed key, a write of the
+  whole session, a reference, `extract`, `session_decode`, `parse_str` into it,
+  `eval` and `$$name` outside a function count as writes of every key.
+  Assigning `null` or an empty array does not.
+- **Unknown**, not protected: any other test (`$_SESSION['role'] != 'admin'`
+  joined with `||`, `!isset($_SESSION['user']['id'])`, `is_logged_in()`), a
+  login that compares `md5()` or calls a helper to write the session, a check
+  included with `include`, a denial branch that does more than redirect, print
+  and call harmless PHP functions (so an included login form, too), and every
+  include, call or
+  class that is not one piece of the project's code.
+- **Unprotected** only when nothing on the way could be a check: no test of the
+  session or a cookie, no exit on a condition, nothing unread, no login or
+  `auto_prepend_file` in `.htaccess`, `.user.ini` or `php.ini`.
+- **Findings.** AUTH-001 (always REVIEW) for a page that is unknown, or
+  unprotected and changes data, touches files, loads a record the client names
+  or has another finding. Other open pages are listed and counted in the scan
+  note. PHP-AUTHZ-004 for a login check that sends `Location` and goes on.
+- **Missed:** a session written by code in `vendor` or outside the project, a
+  login set up in the web server's configuration, and what a `__destruct`,
+  autoloader or shutdown function does. Changes of data are recognised from the
+  SQL text, file functions and method names such as `save` and `delete`.
 
 ## Files
 

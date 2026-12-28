@@ -192,7 +192,8 @@ def test_unread_code_is_noted(tmp_path):
 def test_wired_into_the_code_section(tmp_path):
     (tmp_path / "a.php").write_text(f"<?php\n{SYSTEM}({GET}['a']);\n", encoding="utf-8")
     (result,) = enumerate_target(tmp_path, force_language="php")
-    assert [f.check_id for f in result.findings] == ["LANG-COV-001", "CMD-001"]
+    # a.php is a page without a login check that has another finding
+    assert [f.check_id for f in result.findings] == ["LANG-COV-001", "CMD-001", "AUTH-001"]
     cov = result.findings[0].description
     assert "across functions and files" in cov and "includes" in cov
 

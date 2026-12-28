@@ -1125,6 +1125,10 @@ class Project:
         group = self.functions.get(name.lower())
         return group[0] if group and len(group) == 1 else None
 
+    def is_php_function(self, name: str) -> bool:
+        """Whether PHP itself has a function of this (lower case) name."""
+        return name in _BUILTINS or name.startswith(_BUILTIN_PREFIXES)
+
     def _external(self, name: str) -> bool:
         """Whether a class is certainly not the project's."""
         return (name.lower() not in self.classes and _short(name) not in self._doubtful_classes
