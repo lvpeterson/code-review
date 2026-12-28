@@ -449,7 +449,8 @@ def test_non_dependency_closures_in_dependencies_are_uncertain(tmp_path):
     # platform(...) is a BOM, not a dependency on its argument: uncertain (round 3 rule E)
     assert _arts(mods["g"].dependencies) == ["ok"] and _arts(mods["g"].uncertain_dependencies) == ["rep", "bom"]
     assert mods["k"].dependencies == []
-    assert _arts(mods["k"].uncertain_dependencies) == ["with", "app", "also", "each"]
+    # plan 2 task 4: a catalog alias that cannot be resolved is an uncertain dependency under its own text
+    assert _arts(mods["k"].uncertain_dependencies) == ["with", "app", "also", "each", "libs.x"]
 
 def test_block_heads_are_never_project_dependencies(tmp_path):
     write_tree(tmp_path, {

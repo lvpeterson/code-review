@@ -643,7 +643,7 @@ def build_tree(tokens: list) -> list:
 
 @dataclass
 class Claim:
-    kind: str                       # "dep" | "ref" | "unres"
+    kind: str                       # "dep" | "ref" | "unres" | "alias" (a version-catalog accessor in `text`)
     certain: bool
     heads: tuple[str, ...]          # normalised heads of the enclosing blocks
     placed: bool                    # True: owned by `heads`; False: a leftover (declaring module + below)
@@ -707,6 +707,9 @@ class Settings:
     included: list = field(default_factory=list)    # includeBuild directories as written
     issues: list = field(default_factory=list)
     catalogs: list = field(default_factory=list)    # version catalog names other than `libs`
+    # catalog name -> the toml path it is read from (relative to the settings dir), None when that cannot be told;
+    # "*": some catalog declaration was not understood
+    catalog_files: dict = field(default_factory=dict)
     balanced: bool = True
     apply_tokens: int = 0                           # `apply` tokens (not in comments or strings): each is an issue
     applies: list = field(default_factory=list)     # ApplyFrom of the settings file (scripts it applies)
@@ -1578,6 +1581,11 @@ def _coord(tok: Token) -> tuple[str, Dep | None, bool]:
     return other, None, False
 
 
+def _project_prefix(T: list, i: int) -> bool:
+    """`T[i]` is written `rootProject.<T[i]>` or `project.<T[i]>`."""
+    return i >= 2 and T[i - 2].kind == "id" and T[i - 2].name in ("rootProject", "project")
+
+
 def _chain(T: list, lo: int = 0) -> tuple[list[str], int]:
     names: list[str] = []
     i = lo
@@ -2143,7 +2151,7 @@ class _Analyzer:
                     continue
                 if t.kind != "id" or t.name not in self.catalogs:
                     continue
-                if i and toks[i - 1].kind == "op" and toks[i - 1].text in (".", "?.", "*."):
+                if i and toks[i - 1].kind == "op" and toks[i - 1].text in (".", "?.", "*.") and not _project_prefix(toks, i):
                     continue
                 if not (i + 2 < len(toks) and toks[i + 1].kind == "op" and toks[i + 1].text == "."
                         and toks[i + 2].kind == "id") or toks[i + 2].name in ("plugins", "versions"):
@@ -2154,6 +2162,46 @@ class _Analyzer:
                     names.append(toks[j + 1].name)
                     j += 2
                 self.aliases.add(".".join(names))
+
+    def _accessor(self, T: list, i: int, hi: int) -> tuple[str, int] | None:
+        """(`libs.x.y`, the index after it) for the catalog accessor at `T[i]`, or None. A trailing call
+        (`.get()`, `.asProvider()`) is not part of the alias."""
+        names = [T[i].name]
+        j = i + 1
+        while j + 1 < hi and T[j].kind == "op" and T[j].text == "." and T[j + 1].kind == "id":
+            names.append(T[j + 1].name)
+            j += 2
+        if j < hi and _is_open(T[j], "(") and len(names) > 1:
+            names.pop()
+            j -= 2
+        if len(names) < 2 or names[1] in ("plugins", "versions"):
+            return None
+        return ".".join(names), j
+
+    def _alias_text(self, text: str, name: str) -> str:
+        """A catalog name that the file also declares as a variable may not be the catalog."""
+        return f"{text} (a local `{name}`)" if name in self.declared else text
+
+    def _catalog_item(self, st: Stmt, lo: int, hi: int, P: _Parsed) -> None:
+        T = st.toks
+        t0 = T[lo]
+        got = self._accessor(T, lo, hi)
+        if got is None:
+            dynamic = _is_open(T[lo + 1], "[") or any(
+                t.kind == "id" and t.name in ("findLibrary", "findBundle") for t in T[lo:hi])
+            if dynamic:
+                P.ops.append(("alias", self.src(T, lo, hi), False, [t0]))
+            P.clean = False
+            return
+        text, end = got
+        rest = [t.name if t.kind == "id" else t.text for t in T[end:hi]]
+        while rest[:1] == ["."] and rest[1:2] in (["get"], ["asProvider"]) and rest[2:4] == ["(", ")"]:
+            rest = rest[4:]
+        ok = not rest and t0.name not in self.declared
+        P.ops.append(("alias", self._alias_text(text, t0.name), ok, [t0]))
+        P.clean = P.clean and ok
+        if rest:
+            P.ops.append(("scan", end, hi, "", False))
 
     def _deps_head(self, T: list, params: tuple = ()):
         if not T or T[-1].kind != "block":
@@ -3008,7 +3056,7 @@ class _Analyzer:
             edge: list = []
             self._run(st, parsed.ops, c2, False, True, edge)
             if rest_from == len(T) - 1 and T[rest_from].kind == "block" and any(
-                    op[0] in ("dep", "ref", "unres") for op in parsed.ops):
+                    op[0] in ("dep", "ref", "unres", "alias") for op in parsed.ops):
                 self.walk(st.blocks[T[rest_from].index].stmts,
                           replace(c2, nested=True, exempt=True, edge=edge, edge_certain=True))
                 return
@@ -3038,7 +3086,7 @@ class _Analyzer:
         if hi > lo and _is_open(T[lo], "[") and _match(T, lo) == hi - 1:
             lo, hi = lo + 1, hi - 1
         parsed = self._items(st, lo, hi, ctx)
-        has_items = any(op[0] in ("dep", "ref", "unres") for op in parsed.ops)
+        has_items = any(op[0] in ("dep", "ref", "unres", "alias") for op in parsed.ops)
         certain = (ctx.mode == "deps" and not ctx.nested and name in _CERTAIN_CONFIGS and parsed.clean
                    and form_ok and has_items)
         edge: list = []
@@ -3064,6 +3112,9 @@ class _Analyzer:
             elif k == "ref":
                 _, ref, ok, toks = op
                 last = self._claim("ref", ctx, certain and ok, toks, toks[0].pos, ref=ref, shared=edge)
+            elif k == "alias":
+                _, text, ok, toks = op
+                last = self._claim("alias", ctx, certain and ok, toks, toks[0].pos, text=text, shared=edge)
             elif k == "unres":
                 _, text, toks = op
                 last = self._claim("unres", ctx, False, toks, toks[0].pos, text=text, shared=edge)
@@ -3107,7 +3158,7 @@ class _Analyzer:
 
     def _merge_uncertain(self, P: _Parsed, inner: _Parsed) -> None:
         for op in inner.ops:
-            if op[0] in ("dep", "ref"):
+            if op[0] in ("dep", "ref", "alias"):
                 op = (op[0], op[1], False, op[3])
             P.ops.append(op)
         P.clean = False
@@ -3156,8 +3207,12 @@ class _Analyzer:
             if ids:
                 P.ops.append(("ref", ("typed", ".".join(ids)), True, [t0]))
                 return
-        if t0.kind == "id" and t0.name in self.catalogs and n >= 3 and T[lo + 1].text == ".":
-            P.clean = False
+        if t0.kind == "id" and t0.name in ("rootProject", "project") and n >= 3 and T[lo + 1].text == "." \
+                and T[lo + 2].kind == "id" and T[lo + 2].name in self.catalogs:
+            self._catalog_item(st, lo + 2, hi, P)
+            return
+        if t0.kind == "id" and t0.name in self.catalogs and n >= 2 and (T[lo + 1].text == "." or _is_open(T[lo + 1], "[")):
+            self._catalog_item(st, lo, hi, P)
             return
         if _is_open(t0, "[") and _match(T, lo) == hi - 1:
             self._merge_uncertain(P, self._items(st, lo + 1, hi - 1, ctx))
@@ -3253,6 +3308,8 @@ class _Analyzer:
                 self._block(st, i, ctx)
             elif t.kind == "id":
                 nxt = T[i + 1] if i + 1 < hi else None
+                if t.pos not in self.ledger:
+                    self._catalog_leftover(T, i, hi, ctx)
                 if t.name in ("project", "findProject") and nxt is not None and _is_open(nxt, "("):
                     m = _match(T, i + 1)
                     self._ref(st, i, m if m is not None and m < hi else None, ctx)
@@ -3265,6 +3322,23 @@ class _Analyzer:
                         j += 2
                     self._typed(st, i, ids, ctx)
             i += 1
+
+    def _catalog_leftover(self, T: list, i: int, hi: int, ctx: _Ctx) -> None:
+        """A catalog accessor outside a plain dependency notation: an uncertain dependency, as a quoted
+        coordinate there is."""
+        t = T[i]
+        if t.name in ("findLibrary", "findBundle") and i + 1 < hi and _is_open(T[i + 1], "("):
+            end = _match(T, i + 1)
+            end = end + 1 if end is not None and end < hi else min(i + 6, hi)
+            self._claim("alias", ctx, False, [t], t.pos, text=self.src(T, i, end))
+            return
+        if t.name not in self.catalogs:
+            return
+        if i and T[i - 1].kind == "op" and T[i - 1].text in (".", "?.", "*.") and not _project_prefix(T, i):
+            return
+        got = self._accessor(T, i, hi)
+        if got is not None:
+            self._claim("alias", ctx, False, [t], t.pos, text=self._alias_text(got[0], t.name))
 
     def _raw_coords(self, text: str, base: int, ctx: _Ctx) -> None:
         """Quoted coordinates in raw text that the lexer did not read as strings (slashy and multi-line
@@ -3587,7 +3661,30 @@ def _walk_stmts(stmts: list):
             stack.append(children)
 
 
+def _catalog_source(name: str, block: list, out: Settings) -> None:
+    """Note where the catalog `name` is read from: `from(files("path"))`. Anything else that could add or
+    replace aliases leaves it unknown; `version(...)` and `plugin(...)` cannot."""
+    paths: list = []
+    other = False
+    for s in block:
+        S = s.toks
+        head = S[0].name if S and S[0].kind == "id" else ""
+        if head in ("version", "plugin") and not s.blocks:
+            continue
+        words = [t.name for t in S if t.kind == "id"]
+        strs = [t for t in S if t.kind == "str"]
+        if head == "from" and words == ["from", "files"] and len(strs) == 1 and not strs[0].interp and not s.blocks:
+            paths.append(strs[0].value)
+        else:
+            other = True
+    if other or len(paths) > 1 or (name in out.catalog_files and paths):
+        out.catalog_files[name] = None
+    elif paths:
+        out.catalog_files[name] = paths[0]
+
+
 def _catalog_names(stmts: list, out: Settings, issue) -> None:
+    understood = 0
     for st in _walk_stmts(stmts):
         T = st.toks
         if not T or T[-1].kind != "block":
@@ -3595,6 +3692,7 @@ def _catalog_names(stmts: list, out: Settings, issue) -> None:
         names, ci = _chain(T)
         if not names or names[-1] != "versionCatalogs" or ci != len(T) - 1:
             continue
+        understood += 1
         for s in st.blocks[T[-1].index].stmts:
             S = s.toks
             if not S or S[0].kind != "id":
@@ -3606,11 +3704,19 @@ def _catalog_names(stmts: list, out: Settings, issue) -> None:
                 if tok is not None and tok.value:
                     if tok.value != "libs" and tok.value not in out.catalogs:
                         out.catalogs.append(tok.value)
+                    if S[-1].kind == "block":
+                        _catalog_source(tok.value, s.blocks[S[-1].index].stmts, out)
+                    elif S[-1].text != ")" or sum(t.kind == "id" for t in S) > 1:
+                        out.catalog_files[tok.value] = None
                 else:
                     issue("a version catalog with a non-literal name is not resolved")
             elif len(S) == 2 and S[1].kind == "block" and S[0].name not in ("create", "maybeCreate", "register"):
                 if S[0].name != "libs" and S[0].name not in out.catalogs:
                     out.catalogs.append(S[0].name)
+                _catalog_source(S[0].name, s.blocks[S[1].index].stmts, out)
+            else:
+                out.catalog_files["*"] = None
+    return understood
 
 
 def scan_settings(text: str, kotlin: bool = False) -> Settings:
@@ -3638,7 +3744,20 @@ def scan_settings(text: str, kotlin: bool = False) -> Settings:
         issue(f"nesting is deeper than {_MAX_DEPTH} levels; the file is read as unbalanced")
         return out
     tree = build_tree(lexed.tokens)
-    _catalog_names(tree, out, issue)
+    understood = _catalog_names(tree, out, issue)
+    words: list = []
+    for st in _walk_stmts(tree):
+        words += st.toks
+    if sum(t.kind == "id" and t.name == "versionCatalogs" for t in words) > understood:
+        out.catalog_files["*"] = None
+    for i, t in enumerate(words):   # `defaultLibrariesExtensionName = "deps"` renames the `libs` accessor
+        if t.kind == "id" and t.name == "defaultLibrariesExtensionName":
+            named = next((x for x in words[i + 1:i + 5] if x.kind == "str" and not x.interp), None)
+            if named is None:
+                out.catalog_files["*"] = None
+            else:
+                out.catalogs.append(named.value)
+                out.catalog_files[named.value] = out.catalog_files.get("libs", "gradle/libs.versions.toml")
     for st in _walk_stmts(tree):
         T = st.toks
         n = len(T)

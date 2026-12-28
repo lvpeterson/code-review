@@ -238,6 +238,9 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
         externals.append(config_why)
     if boot != "present" and config == "present" and not enabled:
         externals.append(NO_CONFIGURATION)
+    if not starter:
+        externals += [f"version-catalog dependency {a} is not resolved and may be the security starter"
+                      for d in visible for a in by_dir[d].unresolved_aliases]
     states = {boot, config}
     if "dropped" in states and not states & {"present", "maybe"} and chains:
         hidden.append(f"the security dependency does not reach {units.label(unit)}; "
@@ -260,7 +263,7 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
         if sig and sig.default_off:
             externals += [f"module {units.label(mod.dir)} may be deployed here ({reached.uncertain[mod.dir]}): {w}"
                           for w in dict.fromkeys(sig.default_off.values())]
-        if mod.build_unreadable or _unknown_parent(mod) or any(
+        if mod.build_unreadable or _unknown_parent(mod) or (not starter and mod.unresolved_aliases) or any(
                 a in (_BOOT_STARTER, _CONFIG_ARTIFACT) for _, a, _ in mod.effective_dependencies) or (sig and (
                 sig.starter or sig.external_config or sig.hidden_config or sig.method_security.source)) or any(
                 c.module == mod.dir for c in sec.chains) or any(r.module == mod.dir for r in sec.ignoring):

@@ -99,6 +99,8 @@ class Module:
     inherited_dependencies: list[tuple[str, str, str | None]] = field(default_factory=list)
     # Declared where we cannot tell whether they apply (profiles, unrecognised blocks, ...).
     uncertain_dependencies: list[tuple[str, str, str | None]] = field(default_factory=list)
+    # version-catalog accessors that could not be resolved (also among `uncertain_dependencies`, with an empty group)
+    unresolved_aliases: list[str] = field(default_factory=list)
     # Project references as written that match no module.
     unresolved_project_deps: list[str] = field(default_factory=list)
     # Resolved project references declared where we cannot tell whether they apply.
@@ -489,6 +491,40 @@ def _fixture_dir(dir_rel: str, mod_dirs: dict[str, str | None]) -> bool:
     return rest.split("/", 1)[0] in _TEST_DIR_NAMES
 
 
+def _read_catalog(raw: str | None) -> tuple[dict, dict] | None:
+    """A version catalog toml as ({normalised alias: (group, artifact, version)}, {bundle: [aliases]}).
+    An entry whose coordinates cannot be read is left out, so it stays unresolved."""
+    def key(alias: str) -> str:
+        return ".".join(re.split(r"[-_.]", alias))      # `-`, `_` and `.` are equivalent in accessors
+
+    if raw is None:
+        return None
+    try:
+        doc = tomllib.loads(raw.lstrip("\ufeff"))
+        versions = doc.get("versions", {})
+        libs: dict = {}
+        for alias, value in doc.get("libraries", {}).items():
+            version = None
+            if isinstance(value, str):
+                parts = value.split(":")
+                module, version = parts[:2], parts[2] if len(parts) > 2 else None
+            elif isinstance(value, dict):
+                module = (value["module"].split(":") if isinstance(value.get("module"), str)
+                          else [value.get("group"), value.get("name")])
+                version = value.get("version")
+                if isinstance(version, dict):
+                    version = versions.get(version.get("ref"))
+            else:
+                continue
+            if len(module) == 2 and all(isinstance(p, str) and re.fullmatch(r"[\w.\-]+", p) for p in module):
+                libs[key(alias)] = (module[0], module[1], version if isinstance(version, str) else None)
+        bundles = {key(name): [key(m) for m in members] for name, members in doc.get("bundles", {}).items()
+                   if isinstance(members, list) and all(isinstance(m, str) for m in members)}
+    except Exception:       # not TOML, or not the shape of a catalog
+        return None
+    return libs, bundles
+
+
 def _read_build_file(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8", errors="ignore")
@@ -608,6 +644,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 top.renames.update(extra.renames)
                 top.included.extend(extra.included)
                 top.catalogs.extend(c for c in extra.catalogs if c not in top.catalogs)
+                if extra.catalog_files:     # relative paths in an applied script are not followed
+                    top.catalog_files["*"] = None
                 queue.append((target, extra))
 
     # settings.gradle(.kts) at the root and in subdirectories: each is its own build.
@@ -625,6 +663,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     renames_of: dict[str, dict[tuple[str, ...], str]] = {}
     included_of: dict[str, list[str]] = {}
     catalogs_of: dict[str, list[str]] = {}
+    catalog_files_of: dict[str, dict] = {}
     settings_bad: dict[str, str] = {}    # settings dir -> note: every module of that build is unknown
     for sdir in sorted(settings_files, key=lambda d: (d.count("/") + 1 if d else 0, d)):
         if sdir and _fixture_dir(sdir, mod_dirs):
@@ -655,6 +694,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             settings_bad[sdir] = f"{rel}: settings file braces are unbalanced; included modules may be incomplete"
             notes.append(settings_bad[sdir])
         catalogs_of[sdir] = parsed.catalogs
+        catalog_files_of[sdir] = parsed.catalog_files
         renames_of[sdir] = parsed.renames
         included = parsed.included
         for inc in included:
@@ -772,6 +812,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     pdeps: dict[str, list[str]] = {d: [] for d in mod_dirs}
     pdeps_unc: dict[str, list[str]] = {d: [] for d in mod_dirs}
     unresolved: dict[str, list[str]] = {d: [] for d in mod_dirs}
+    unresolved_aliases: dict[str, list[str]] = {d: [] for d in mod_dirs}
     packaging: dict[str, str | None] = {d: None for d in mod_dirs}
     packaging_unc: dict[str, bool] = {d: False for d in mod_dirs}
     group_ids: dict[str, str | None] = {d: None for d in mod_dirs}
@@ -962,6 +1003,15 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         if c.kind == "dep":
             {"own": own, "inherited": inherited, "uncertain": uncertain}[bucket][target].append(c.dep)
             declare(target, f"{c.dep[0]}:{c.dep[1]}", eff, unc)
+        elif c.kind == "alias":     # counts exactly as the coordinates it names would, in the same place
+            deps = catalog_deps(decl, c.text)
+            if deps is None:
+                uncertain[target].append(("", c.text, None))
+                unresolved_aliases[target].append(c.text)
+                lost = eff      # no coordinates to key its exclusions by: uncertain, module-wide
+            for dep in deps or ():
+                {"own": own, "inherited": inherited, "uncertain": uncertain}[bucket][target].append(dep)
+                declare(target, f"{dep[0]}:{dep[1]}", eff, unc)
         elif c.kind == "unres":
             unresolved[target].append(c.text)
             lost = eff
@@ -1028,6 +1078,47 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     def catalogs_for(dir_rel: str) -> tuple[str, ...]:
         return ("libs", *catalogs_of.get(build_root_of(dir_rel), []))
 
+    catalog_cache: dict[str, tuple | None] = {}
+
+    def catalog(base: str, name: str) -> tuple | None:
+        """(libraries, bundles) of the version catalog `name` of the build at `base`, or None."""
+        declared = catalog_files_of.get(base, {})
+        if "*" in declared:
+            return None
+        written = declared.get(name, "gradle/libs.versions.toml" if name == "libs" else None)
+        path = _rel_join(base, written) if written is not None else None
+        if path is None or path not in all_files:
+            return None
+        if path not in catalog_cache:
+            catalog_cache[path] = _read_catalog(_read_build_file(root / path))
+        return catalog_cache[path]
+
+    def catalog_deps(dir_rel: str, text: str) -> list | None:
+        """The coordinates a `libs.x.y` or `libs.bundles.x` accessor names, or None when that cannot be told."""
+        name, _, rest = text.partition(".")
+        if not re.fullmatch(r"[\w.\-]+", text) or not rest:
+            return None
+        found = catalog(build_root_of(dir_rel), name)
+        if found is None:
+            return None
+        libs, bundles = found
+        segs = re.split(r"[-_.]", rest)
+        while True:
+            if segs[0] == "bundles":
+                members = bundles.get(".".join(segs[1:]))
+                if members is not None:
+                    return [libs[m] for m in members] if all(m in libs for m in members) else None
+            elif ".".join(segs) in libs:
+                return [libs[".".join(segs)]]
+            if len(segs) < 2 or segs[-1] not in ("get", "asProvider"):
+                return None
+            segs = segs[:-1]
+
+    def catalog_note(dir_rel: str, rel: str, scan: gradle.BuildScan) -> str | None:
+        texts = [*scan.aliases, *(c.text for c in scan.claims if c.kind == "alias")]
+        lost = [t for t in dict.fromkeys(texts) if catalog_deps(dir_rel, t) is None]
+        return f"{rel}: version-catalog dependencies not resolved ({', '.join(lost)})" if lost else None
+
     def safe_scan(rel: str, raw: str, catalogs: tuple[str, ...], kts: bool):
         """The scan of one build file, or the note saying why it could not be scanned."""
         try:
@@ -1060,9 +1151,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 notes.append(scan)
                 mark_unreadable(with_below(dir_rel), scan)
                 break
-            if scan.aliases:
-                notes.append(f"{prefix + cand}: version-catalog dependencies not "
-                             f"resolved ({', '.join(scan.aliases)})")
+            if lost := catalog_note(dir_rel, prefix + cand, scan):
+                notes.append(lost)
             gradle_scans[dir_rel] = (prefix + cand, scan)
             break
 
@@ -1351,8 +1441,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 if isinstance(sub, str):
                     failed(sub, mods)
                     continue
-                if sub.aliases:
-                    note(f"{target_rel}: version-catalog dependencies not resolved ({', '.join(sub.aliases)})")
+                if lost := catalog_note(rd, target_rel, sub):
+                    note(lost)
                 if not sub.balanced:
                     mark_unreadable(mods, f"{target_rel}: build file braces are unbalanced; "
                                           "dependencies treated as uncertain")
@@ -1419,6 +1509,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             project_deps=sorted(set(pdeps[dir_rel])),
             inherited_dependencies=inherited[dir_rel],
             uncertain_dependencies=uncertain[dir_rel],
+            unresolved_aliases=list(dict.fromkeys(unresolved_aliases[dir_rel])),
             unresolved_project_deps=sorted(set(unresolved[dir_rel])),
             uncertain_project_deps=sorted(set(pdeps_unc[dir_rel])),
             group_id=group_ids[dir_rel], packaging=packaging[dir_rel],
