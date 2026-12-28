@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from checks.jsengine import exportwrites, guards
 from checks.jsengine.bindings import export_names, resolve_function, resolve_value
@@ -35,6 +35,7 @@ _INTERCEPT = re.compile(r"^(\(\.{1,3}\))+")
 _GROUP = re.compile(r"^\(.*\)$")
 _CATCH_ALL = re.compile(r"^\[\[\.\.\.([^\]]+)\]\]$|^\[\.\.\.([^\]]+)\]$")
 _DYNAMIC = re.compile(r"^\[([^\]]+)\]$")
+_STATIC_EXPORT = re.compile(r"""\boutput['"]?\s*(?::|=(?!=))[^,;}\n]*['"`]export['"`]""")
 _DIRECTIVE_LINE = re.compile(r"""(?:^|\{)\s*(['"])use server\1\s*(?:;|\}|//|/\*|$)""")
 _MAX_DEPTH = 10
 # what may stand before a file's `'use server'`: space, comments, a shebang and other directives
@@ -76,12 +77,14 @@ class NextRoute:
     app_root: str                      # rel dir of the Next app ("" for the target root)
     handler: Handler | None
     expr: tuple[str, dict, FunctionIR] | None   # (file, exported expression, its function), when there is one
+    export: str | None = None          # the export of the route file that is the handler
 
 
 @dataclass
 class NextContext:
     routes: dict[int, NextRoute]       # id(Route) -> NextRoute
     roots: list[str]
+    apps: dict = field(default_factory=dict)   # app root -> what its next.config says (`_Config`)
 
 
 @dataclass
@@ -93,6 +96,8 @@ class _Config:
     extensions_doubt: bool = False     # the config could not be read in full
     i18n: bool = False
     rewrites: tuple = ()               # destinations of the literal rewrites
+    rewrites_unread: bool = False      # there are rewrites that could not be read
+    static_export: bool = False        # `output: 'export'`: no server runs, so no middleware
 
 
 class _Notes:
@@ -471,6 +476,7 @@ def _read_config(model, files: list[str], notes: _Notes) -> _Config:
         return cfg
     values, complete, branched, changed = _config_values(model, files)
     cfg.extensions_doubt = not complete
+    cfg.static_export = any(_STATIC_EXPORT.search(line) for rel in files for line in read_lines(model, rel))
 
     found, dynamic = set(), False
     for v, rel, fn in values.get("basePath", []):
@@ -512,11 +518,13 @@ def _read_config(model, files: list[str], notes: _Notes) -> _Config:
 
     if "rewrites" in changed or "*" in changed and values.get("rewrites"):
         notes.add("rewrites", files[0])
+        cfg.rewrites_unread = True
     destinations: list[str] = []
     for v, rel, fn in values.get("rewrites", []):
         d = _rewrite_destinations(model, v, rel, fn)
         if d is None:
             notes.add("rewrites", rel, v.get("line", 1) or 1)
+            cfg.rewrites_unread = True
         else:
             destinations += d
     cfg.rewrites = tuple(destinations)
@@ -946,7 +954,7 @@ class _Discovery:
             self.notes.add("outside", rel)
         return None
 
-    def add(self, rel, kind, app_root, path, methods, name, line, handler, expr, meta, extra=None):
+    def add(self, rel, kind, app_root, path, methods, name, line, handler, expr, meta, extra=None, export=None):
         source = handler.file if handler else None
         start = handler.fn.line if handler else None
         end = (handler.fn.end_line or start) if handler else None
@@ -964,7 +972,7 @@ class _Discovery:
             source_file=source, source_start_line=start, source_end_line=end, extra_param_names=extra, meta=full,
         )
         self.routes.append(route)
-        self.context[id(route)] = NextRoute(kind, app_root, handler, expr)
+        self.context[id(route)] = NextRoute(kind, app_root, handler, expr, export)
 
     def file_routes(self, rel: str) -> None:
         near = _root_of(rel, self.roots)
@@ -1004,7 +1012,7 @@ class _Discovery:
         listed = [m for m in _METHODS if m in names]
         for method in listed:
             line, handler, expr = _resolve_export(self.model, rel, method)
-            self.add(rel, "app_route", root, path, [method], method, line, handler, expr, meta)
+            self.add(rel, "app_route", root, path, [method], method, line, handler, expr, meta, export=method)
         bad = _unreadable_export(self.model, rel)
         if bad is not None or not listed:
             self.notes.add("methods", rel, bad or 1)
@@ -1017,7 +1025,7 @@ class _Discovery:
         line, handler, expr = _resolve_export(self.model, rel, "default")
         methods = _methods(self.model, handler) if handler else list(_ANY_METHOD)
         name = handler.fn.name if handler and handler.fn.name else "default"
-        self.add(rel, "pages_api", root, path, methods, name, line, handler, expr, meta)
+        self.add(rel, "pages_api", root, path, methods, name, line, handler, expr, meta, export="default")
 
     def page(self, rel, root, path, meta, top) -> None:
         index = _exports_of(self.model, rel)
@@ -1033,7 +1041,7 @@ class _Discovery:
         static = bad is None and self.static(rel, top, handler)
         name = handler.fn.name if wanted == "default" and handler and handler.fn.name else wanted
         self.add(rel, "page", root, path, ["GET"], name, line, handler, expr,
-                 {**meta, "page": True, "static_page": static})
+                 {**meta, "page": True, "static_page": static}, export=wanted)
 
     def static(self, rel, top, handler) -> bool:
         """Does showing the page `rel` run no sensitive operation on the server?"""
@@ -1042,9 +1050,9 @@ class _Discovery:
         if not _harmless(self.model, handler) or _sets_initial_props(self.model, rel) \
                 or handler.file != rel and _sets_initial_props(self.model, handler.file):
             return False
+        others = ("generateMetadata", "generateViewport") if top == "app" else ("getStaticProps",)
         return all(_harmless(self.model, _resolve_export(self.model, rel, other)[1])
-                   for other in ("generateMetadata", "generateViewport")
-                   if other in _exports_of(self.model, rel).names)
+                   for other in others if other in _exports_of(self.model, rel).names)
 
     def slot_default(self, rel) -> None:
         """`default` of a parallel route slot: no path of its own, but its calls run."""
@@ -1057,9 +1065,9 @@ class _Discovery:
 
     # -- server actions -------------------------------------------------------------
 
-    def action(self, rel, name, line, handler, expr) -> None:
+    def action(self, rel, name, line, handler, expr, export=None) -> None:
         self.add(rel, "action", _root_of(rel, self.roots) or "", f"/@action/{name}", ["POST"], name, line, handler,
-                 expr, {}, extra=_param_names(handler.fn) if handler else [])
+                 expr, {}, extra=_param_names(handler.fn) if handler else [], export=export)
 
     def exported_actions(self, rel: str) -> None:
         at = _file_directive(self.model, rel, "use server")
@@ -1077,7 +1085,7 @@ class _Discovery:
                 body = _directive(self.model, handler.file, handler.fn.body, "use server")
                 if body is not None:
                     self.directives.add((handler.file, body))
-            self.action(rel, name, line, handler, expr)
+            self.action(rel, name, line, handler, expr, export)
         bad = _unreadable_export(self.model, rel)
         if bad is not None:
             self.notes.add("actions", rel, bad)
@@ -1157,4 +1165,4 @@ def discover(model) -> tuple[list[Route], NextContext]:
     if found.skipped:
         model.notes[:] = [n for n in model.notes if not n.endswith(_TEST_NOTE)]
         model.notes.append(f"{found.skipped} {_TEST_NOTE}")
-    return found.routes, NextContext(found.context, found.roots)
+    return found.routes, NextContext(found.context, found.roots, found.config)
