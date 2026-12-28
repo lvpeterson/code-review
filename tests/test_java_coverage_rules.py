@@ -299,3 +299,72 @@ def test_other_language_without_routes_gets_one_finding(tmp_path):
 ])
 def test_other_language_without_web_code_is_quiet(tmp_path, path, src):
     assert run(tmp_path, {"src/main/java/x/C.java": _VENDOR, path: src})[1] == []
+
+
+@pytest.mark.parametrize("files,at", [
+    ({"WebContent/index.jsp": "x", "build.xml": "<project/>"}, "WebContent/index.jsp"),
+    ({"WebContent/index.jsp": "x", "src/x/A.java": _PLAIN}, "WebContent/index.jsp"),
+    ({"WebContent/page.html": "x"}, "WebContent/page.html"),
+    ({"WebContent/WEB-INF/lib/a.jar": "x", "src/x/A.java": _PLAIN}, "WebContent/WEB-INF/lib/a.jar"),
+    ({"shop/WebContent/a.jsp": "x", "shop/WebContent/b.jsp": "x"}, "shop/WebContent/a.jsp"),
+    ({"src/main/webapp/index.jsp": "x"}, "src/main/webapp/index.jsp"),
+    ({"shop/src/main/webapp/index.jsp": "x"}, "shop/src/main/webapp/index.jsp"),
+])
+def test_web_content_shapes(tmp_path, files, at):
+    _, fs = run(tmp_path, files)
+    assert [(f.check_id, f.file, f.line) for f in fs] == [("JAVA-FW-001", at, 1)]
+    assert "looks like a web application" in fs[0].description
+
+
+@pytest.mark.parametrize("path,src", [
+    ("src/main/java/x/A.java", "package x;\nclass A extends SpringBootServletInitializer {}"),
+    ("src/main/java/x/A.java", "package x;\nclass A implements WebApplicationInitializer {}"),
+    ("src/main/java/x/A.java", "package x;\nclass A implements java.io.Serializable,\n"
+                               " jakarta.servlet.ServletContainerInitializer {}"),
+    ("src/main/java/x/A.java", "package x;\nclass A extends AbstractSecurityWebApplicationInitializer {}"),
+    ("src/main/kotlin/x/A.kt", "package x\nclass A : SpringBootServletInitializer()"),
+])
+def test_servlet_initializer_marks_a_web_module(tmp_path, path, src):
+    _, fs = run(tmp_path, {"pom.xml": "<project/>", path: src})
+    assert [(f.check_id, f.file) for f in fs] == [("JAVA-FW-001", path)]
+    assert "looks like a web application" in fs[0].description
+
+
+@pytest.mark.parametrize("artifact", [
+    "camel-servlet", "camel-servlet-starter", "camel-platform-http-vertx", "camel-platform-http-starter",
+    "camel-jetty", "camel-undertow-starter", "camel-netty-http", "camel-rest", "camel-rest-openapi-starter",
+])
+def test_camel_http_dependency(tmp_path, artifact):
+    group = "org.apache.camel.springboot" if artifact.endswith("starter") else "org.apache.camel"
+    _, fs = run(tmp_path, {"pom.xml": pom(group, artifact), "src/main/java/x/A.java": _PLAIN})
+    assert [(f.check_id, f.file) for f in fs] == [("JAVA-FW-001", "pom.xml")]
+    assert "Apache Camel" in fs[0].description
+
+
+@pytest.mark.parametrize("path,src", [
+    ("src/main/java/x/A.java", "package x;\nclass A extends RouteBuilder { public void configure() {\n"
+                               " rest(\"/a\").get(); } }"),
+    ("src/main/java/x/A.java", "package x;\nclass A extends org.apache.camel.builder.RouteBuilder {\n"
+                               " public void configure() { this.restConfiguration(); } }"),
+    ("src/main/kotlin/x/A.kt", "package x\nclass A : RouteBuilder() {\n override fun configure() { rest(\"/a\") } }"),
+])
+def test_camel_rest_dsl_beside_java_routes(tmp_path, path, src):
+    _, fs = run(tmp_path, {"src/main/java/x/C.java": _VENDOR, path: src})
+    assert [(f.check_id, f.file) for f in fs] == [("JAVA-FW-001", path)]
+    assert "Apache Camel" in fs[0].description
+
+
+@pytest.mark.parametrize("files", [
+    {"build.gradle": "dependencies { implementation 'org.springframework.boot:spring-boot-starter' }",
+     "src/main/java/x/A.java": _PLAIN},
+    {"pom.xml": pom("org.apache.camel", "camel-http"), "src/main/java/x/A.java": _PLAIN},
+    {"src/main/java/x/A.java": "package x; class A extends RouteBuilder { public void configure() {\n"
+                               " from(\"timer:a\").to(\"log:a\"); } }"},
+    {"src/main/java/x/A.java": "package x; class A { void f(Api api) { api.rest(1); } } // RouteBuilder"},
+    {"src/main/java/x/A.java": "package x; class A { void f() { rest(); } }"},
+    {"src/main/java/x/A.java": "package x; class A { String s = \"SpringBootServletInitializer\"; }"},
+    {"src/test/java/x/A.java": "package x; class A extends SpringBootServletInitializer {}"},
+    {"WebContent/readme.txt": "x", "src/main/java/x/A.java": _PLAIN},
+])
+def test_round2_quiet(tmp_path, files):
+    assert run(tmp_path, files)[1] == []

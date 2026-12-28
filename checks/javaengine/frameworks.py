@@ -19,7 +19,23 @@ from checks.javaengine.project import _BUILD_OUT, _is_test_path
 _ORDER = ("spring", "webflux", "jaxrs", "servlet")
 _NOT_SERVER = {"client", "test", "tests", "testing", "testtools", "tck"}
 _SOURCES = (".java", ".kt", ".scala", ".groovy", ".jsp", ".jspx")
-_SHAPE_DIRS = ("src/main/webapp/", "grails-app/")
+# web-app shape, at any depth (a tree without a build file is one module): {name: pattern}
+_SHAPES = {
+    "src/main/webapp": re.compile(r"(?:^|/)src/main/webapp/"),
+    "grails-app": re.compile(r"(?:^|/)grails-app/"),
+    "WebContent": re.compile(r"(?:^|/)WebContent/(?:WEB-INF/|.*\.(?:jsp|jspx|html|htm)$)"),
+}
+# code that a servlet container calls at startup, directly or through Spring's base classes
+_INITIALIZER = re.compile(r"(?<![\w$])(?:SpringBootServletInitializer|WebApplicationInitializer|"
+                          r"ServletContainerInitializer|AbstractAnnotationConfigDispatcherServletInitializer|"
+                          r"AbstractDispatcherServletInitializer|AbstractReactiveWebInitializer|"
+                          r"AbstractSecurityWebApplicationInitializer|"
+                          r"AbstractHttpSessionApplicationInitializer)(?![\w$])")
+_CAMEL = "Apache Camel"
+_CAMEL_HTTP = ("camel-servlet", "camel-platform-http", "camel-jetty", "camel-jetty9", "camel-undertow",
+               "camel-netty-http", "camel-netty4-http", "camel-rest", "camel-restlet")
+_CAMEL_BUILDER = re.compile(r"RouteBuilder(?![\w$])|org\.apache\.camel\.")
+_CAMEL_REST = re.compile(r"(?<![\w.$])(?:this\s*\.\s*)?(?:rest|restConfiguration)\s*\(")
 _OTHER_LANGUAGES = {".kt": "Kotlin", ".groovy": "Groovy", ".scala": "Scala"}
 _WEB_ANNOTATION = re.compile(r"@(?:RestController|RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|"
                              r"PatchMapping|RepositoryRestResource|WebServlet|WebFilter|ApplicationPath)(?![\w$])")
@@ -135,6 +151,10 @@ _UNMODELLED = (
         imports=("org.grails", "grails.artefact", "grails.boot", "grails.converters", "grails.rest")),
     Row("Embedded Jetty", imports=("org.eclipse.jetty.server",)),
     Row("Embedded Tomcat", imports=("org.apache.catalina.startup.Tomcat",)),
+    Row(_CAMEL,     # also the REST DSL, see _scan
+        deps=(("org.apache.camel", _CAMEL_HTTP), ("org.apache.camel.springboot", _CAMEL_HTTP),
+              ("org.apache.camel.quarkus",
+               tuple(a.replace("camel-", "camel-quarkus-") for a in _CAMEL_HTTP)))),
     Row("http4k", deps=(("org.http4k", None),), imports=("org.http4k",), ignore=("org.http4k.client",)),
 )
 
@@ -265,6 +285,7 @@ def _scan(model) -> dict:
     if cached is not None:
         return cached
     out: dict = {m.dir: ({}, {}) for m in model.modules}
+    initializers = model.cache["framework_initializers"] = {}
 
     def add(rel: str, text: str, modelled: bool, unmodelled: bool = True) -> None:
         found = out.setdefault(model.module_of(rel).dir, ({}, {}))
@@ -273,6 +294,15 @@ def _scan(model) -> dict:
             if use:
                 for name, line in prefixes.find(text).items():
                     into.setdefault(name, (rel, line))
+        if not unmodelled:
+            return
+        code = _blank(text, _CODE_HIDDEN)       # a second pass is a no-op for already blanked text
+        start = _INITIALIZER.search(code)
+        if start:
+            initializers.setdefault(model.module_of(rel).dir, (rel, code.count("\n", 0, start.start()) + 1))
+        rest = _CAMEL_REST.search(code) if _CAMEL_BUILDER.search(code) else None
+        if rest:
+            found[1].setdefault(_CAMEL, (rel, code.count("\n", 0, rest.start()) + 1))
 
     java = java_sources(model)
     for rel in java:
@@ -361,7 +391,7 @@ def web_signs(model, mod) -> tuple[list[str], tuple[str, int] | None]:
     shape. ([], None) for a module without sources or webapp files, such as an aggregator."""
     mine = _files_of(model, mod.dir)
     webxmls = [r for r in mine if posixpath.basename(r) == "web.xml"]
-    shaped = [r for r in mine if _inside(model, r).startswith(_SHAPE_DIRS)]
+    shaped = [r for r in mine if any(p.search(_inside(model, r)) for p in _SHAPES.values())]
     sources = [r for r in mine if r.endswith(_SOURCES)]
     if not (sources or webxmls or shaped):
         return [], None
@@ -371,11 +401,16 @@ def web_signs(model, mod) -> tuple[list[str], tuple[str, int] | None]:
     what = [name for name in _ORDER if name in found]
     if mod.packaging == "war" or mod.packaging_uncertain:
         what.append("war packaging")
-    what += [d.rstrip("/") for d in _SHAPE_DIRS if any(_inside(model, r).startswith(d) for r in shaped)]
+    what += [name for name, p in _SHAPES.items() if any(p.search(_inside(model, r)) for r in shaped)]
     if webxmls:
         what.append("web.xml")
+    _scan(model)
+    initializer = model.cache["framework_initializers"].get(mod.dir)
+    if initializer:
+        what.append("servlet initializer")
     anchors = [_dep_line(model, mod, a) for a in matched.values()]
     anchors += _scan(model).get(mod.dir, ({}, {}))[0].values()
+    anchors.append(initializer)
     anchors += [(r, 1) for r in webxmls + shaped]
     anchors += [(r, 1) for r in [mod.build_file] + sources if r]
     return what, next((a for a in anchors if a), None)
