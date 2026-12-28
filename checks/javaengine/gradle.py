@@ -1544,8 +1544,97 @@ def _net_text(t: Token) -> str:
     return t.name if t.kind == "id" else t.value if t.kind == "str" else ""
 
 
+# -- names the build declares --------------------------------------------------------------------------------------------
+_MAKERS = frozenset({"task", "register", "create", "registering", "creating", "maybeCreate", "replace"})
+_KINDS = ("strong", "weak", "zip")           # strongest first
+
+
+@dataclass
+class BuildNames:
+    """Names a build declares: its own packaging tasks (and the variables that hold them), by kind."""
+    tasks: dict = field(default_factory=dict)       # name -> "strong" / "weak" (a plain Jar) / "zip"
+
+    def add(self, name: str, kind: str) -> None:
+        if name in _NET_NAMES or name in ("", "it", "this", "project", "tasks"):
+            return
+        old = self.tasks.get(name)
+        if old is None or _KINDS.index(kind) < _KINDS.index(old):
+            self.tasks[name] = kind
+
+    def merge(self, other: "BuildNames") -> None:
+        for name, kind in other.tasks.items():
+            self.add(name, kind)
+
+    def named(self, *kinds: str) -> frozenset:
+        return frozenset(n for n, k in self.tasks.items() if k in kinds)
+
+
+def _made_task(T: list, j: int) -> tuple[str, list]:
+    """(literal task name or "", the type names) of the task made by `task` / `register` / `create` at T[j]."""
+    n = len(T)
+    seg, _ = _pkg_segment(T, j, True)
+    types, strings = list(seg.types), list(seg.strings)
+    if T[j].name == "task":
+        types, strings = seg.types[:], seg.strings[:]
+        if j + 1 < n and T[j + 1].kind in ("id", "str"):
+            other = _pkg_segment(T, j + 1, False)[0]
+            types += other.types
+            strings = [_net_text(T[j + 1])] + other.strings
+        for k in range(j + 1, n - 2):
+            if _net_text(T[k]) == "type" and _is_op(T[k + 1], ":", "="):
+                types += _chain(T, k + 2)[0][-1:]
+    return (strings[0] if strings else ""), types
+
+
+def _note_names(T: list, out: BuildNames) -> None:
+    for j, t in enumerate(T):
+        if t.kind != "id" or t.name not in _MAKERS:
+            continue
+        name, types = _made_task(T, j)
+        if _PKG_STRONG_TYPES.intersection(types):
+            kind = "strong"
+        elif "Jar" in types:
+            kind = "weak"
+        elif "Zip" in types or "Tar" in types:
+            kind = "zip"
+        else:
+            continue
+        out.add(name, kind)
+        eq = next((k for k in range(j) if _is_op(T[k], "=") or _net_text(T[k]) == "by"), None)
+        if eq:                                  # `val fat by tasks.registering(X::class)`, `def f = tasks.register(...)`
+            v = 1 if T[0].kind == "id" and T[0].name in _DECL_KEYWORDS else eq - 1
+            if T[v].kind == "id":
+                out.add(T[v].name, kind)
+
+
+def build_names(text: str, kotlin: bool = False) -> BuildNames:
+    """The names one build or applied script declares. Never raises on odd input; a too deep file declares none."""
+    lexed = tokenize(_strip_bom(text), kotlin)
+    out = BuildNames()
+    if lexed.deep:
+        return out
+    for st in _all_stmts(build_tree(lexed.tokens)):
+        _note_names(st.toks, out)
+    return out
+
+
+def _all_stmts(stmts: list):
+    """Every statement, nested blocks and `${...}` code included."""
+    work = list(reversed(stmts))
+    while work:
+        st = work.pop()
+        if not st.toks:
+            continue
+        yield st
+        inner = [Stmt(t.inner, st.blocks) for t in st.toks if t.kind == "str" and t.inner]
+        inner += [s for t in st.toks if t.kind == "block" for s in st.blocks[t.index].stmts]
+        work += reversed(inner)
+
+
 class _Net:
-    def __init__(self, declared: set, judged: set, catalogs: frozenset) -> None:
+    def __init__(self, declared: set, judged: set, catalogs: frozenset, custom: BuildNames) -> None:
+        self.strong = _NET_STRONG | custom.named("strong")
+        self.names = _NET_NAMES | custom.named("strong", "weak")
         self.declared = declared
         self.judged = judged          # first-token positions of the statements the packaging reader judged
         self.catalogs = catalogs
@@ -1567,11 +1656,13 @@ class _Net:
         out = []
         for i, t in enumerate(T):
             if t.kind == "id":
-                if t.name not in _NET_NAMES or (plugins and t.name == "war"):
+                if t.name not in self.names or (plugins and t.name == "war"):
                     continue
             elif t.kind == "str" and not t.interp:
-                if t.value.rsplit(":", 1)[-1] not in _NET_NAMES or (t.value in ("jar", "war") and self.value_string(T, i)):
+                if t.value.rsplit(":", 1)[-1] not in self.names or (t.value in ("jar", "war") and self.value_string(T, i)):
                     continue
+                if t.value.rsplit(":", 1)[-1] not in _NET_NAMES and t.value.rfind(":") > 0 and not t.value.startswith(":"):
+                    continue                                # `'com.example:agent'` is a dependency, not the task `agent`
             else:
                 continue
             prev = T[i - 1] if i else None
@@ -1741,7 +1832,7 @@ class _Net:
             if any(x[:1].islower() and x not in ("class", "java", "type", "name") for x in seg.types):
                 return None                             # a closure or an action held in a variable
             names, new = seg.types + seg.strings, name in _NET_NEW
-        elif name in _NET_NAMES:
+        elif name in self.names:
             names, end, new = [name], j + 1, False
         else:
             return None
@@ -1758,7 +1849,8 @@ class _Net:
         while end < n and _is_op(T[end], "!", "!!", "?"):
             end += 1
         names = [x.rsplit(":", 1)[-1] for x in names]
-        strength = "strong" if _NET_STRONG.intersection(names) else "weak" if {"jar", "Jar"}.intersection(names) else ""
+        strength = "strong" if self.strong.intersection(names) else "weak" \
+            if ({"Jar"} | self.names - _NET_STRONG).intersection(names) else ""
         return end, strength, new
 
     def grouped(self, st: Stmt, i: int, hits: list[int]) -> bool:
@@ -1778,14 +1870,13 @@ class _Net:
         tail = [_net_text(t) for t in T[m + 1:n - 1] if t.kind not in ("open", "close")]
         if tail != ([] if o != i else ["", "each"]) and tail != ([] if o != i else ["", "forEach"]):
             return False
-        if any(t.kind == "id" and t.name[:1].islower() and t.name not in _NET_NAMES | _NET_LOOKUPS | {"tasks", "project"}
+        if any(t.kind == "id" and t.name[:1].islower() and t.name not in self.names | _NET_LOOKUPS | {"tasks", "project"}
                for t in T[o + 1:m]):
             return False
-        strong = any(_net_text(T[h]) in _NET_STRONG for h in hits)
+        strong = any(_net_text(T[h]) in self.strong for h in hits)
         return self.block(st, T[n - 1], "strong" if strong else "weak")
 
-    @staticmethod
-    def argument(T: list, i: int, h: int) -> bool:
+    def argument(self, T: list, i: int, h: int) -> bool:
         """The mention at T[h] only hands the task on to ordering, copying or publishing."""
         n, k = len(T), h - 1
         while k >= i:                       # back over `(`, `tasks.named(`, `tasks[` and earlier references
@@ -1796,7 +1887,7 @@ class _Net:
                 if t.name in _NET_ORDER_KEYS:
                     break
             elif not (t.kind in ("open", "close", "str") or _is_op(t, ",", ".", ":") or
-                      (t.kind == "id" and t.name in _NET_NAMES | _NET_LOOKUPS | {"tasks", "project", "get"})):
+                      (t.kind == "id" and t.name in self.names | _NET_LOOKUPS | {"tasks", "project", "get"})):
                 return False
             k -= 1
         if k < i:
@@ -3054,7 +3145,7 @@ class _Analyzer:
 
     def packaging_net(self, tree: list) -> None:
         """Every mention of a packaging task that no known form covers leaves the packaged jars unknown."""
-        net = _Net(self.declared, self._pkg_done, self.catalogs)
+        net = _Net(self.declared, self._pkg_done, self.catalogs, self.custom)
         net.walk(tree)
         if net.found:
             self._emit_global(_Ctx(), net.found[0][1], None, None, False, None)
@@ -4029,14 +4120,21 @@ class _Analyzer:
                 self._claim("dep", ctx, False, [tok, tok2], first, dep=(vals["group"], vals["name"], None))
 
 
-def scan_build(text: str, kotlin: bool = False, catalogs=("libs",)) -> BuildScan:
+def scan_build(text: str, kotlin: bool = False, catalogs=("libs",), names: BuildNames | None = None) -> BuildScan:
     """Read one Gradle build (or applied) script. Never raises.
 
-    `catalogs` are the version catalog names whose `<name>.x.y` accessors are aliases."""
+    `catalogs` are the version catalog names whose `<name>.x.y` accessors are aliases; `names` are those declared by
+    the other scripts of the project."""
     text = _strip_bom(text)
     lexed = tokenize(text, kotlin)
     a = _Analyzer(text, frozenset(catalogs), lexed.balanced)
     a.declared = _declared_names(lexed.tokens)
+    a.custom = build_names(text, kotlin)
+    if names is not None:
+        a.custom.merge(names)
+    for name, kind in a.custom.tasks.items():
+        if kind != "zip":
+            a._pkg_alias[name] = (kind == "weak", True)
     if lexed.deep:
         a.issues.append(f"nesting is deeper than {_MAX_DEPTH} levels; the file is read as unbalanced")
         a.flat(lexed.tokens)

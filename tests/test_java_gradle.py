@@ -584,3 +584,62 @@ def test_class_typed_configure_reads_literal_ids_and_flags_non_literal_ones():
                      ("extensions.configure(GradlePluginDevelopmentExtension) ", False)):
         assert gradle.gradle_plugin_ids(head + lit, kt) == (["com.example.p"], False), head
         assert gradle.gradle_plugin_ids(head + var, kt) == ([], True), head
+
+
+import pytest  # noqa: E402
+from test_java_boot_default import gradle_app  # noqa: E402
+_X = "exclude '**/spring-security*.jar'"
+_DEPS = "def deps = configurations.runtimeClasspath.filter { !it.name.contains('security') }\n"
+
+
+def check_unknown(tmp_path, case, extra=None):
+    body, kotlin = case
+    state, notes = gradle_app(tmp_path, body, kotlin, extra)
+    assert state != "protected", (state, notes)
+
+
+# -- custom-named packaging tasks -------------------------------------------------------------------------------------
+_CUSTOM = {
+    "register-named": ("tasks.register('fat', BootJar)\ntasks.named('fat') { %s }" % _X, False),
+    "task-fat-dot": ("task fat(type: BootJar)\nfat.%s" % _X, False),
+    "task-fat-block": ("task fat(type: BootJar) { mainClass = 'x.App' }\nfat { %s }" % _X, False),
+    "task-jar-from": (_DEPS + "task fat(type: Jar)\nfat.from(deps)", False),
+    "register-jar-named": ("def deps = slim()\ntasks.register('fat', Jar)\ntasks.named('fat') { from deps }", False),
+    "variable-configure": ("def f = tasks.register('fat', BootJar)\nf.configure { %s }" % _X, False),
+    "create-classpath": (_DEPS + "tasks.create('fat', BootJar).classpath = deps", False),
+    "def-get": (_DEPS + "def f = tasks.register('fat', BootJar).get()\nf.classpath = deps", False),
+    "tasks-dot": (_DEPS + "tasks.register('fat', BootJar)\ntasks.fat.classpath = deps", False),
+    "get-by-name": (_DEPS + "tasks.register('fat', BootJar)\ntasks.getByName('fat').classpath = deps", False),
+    "set-classpath": (_DEPS + "task fat(type: BootJar)\nfat.setClasspath(deps)", False),
+    "shadow-custom": (_DEPS + "task fat(type: ShadowJar)\nfat.from(deps)\nfat.configurations = [deps]", False),
+    "war-custom": (_DEPS + "task fat(type: War)\nfat.classpath = deps", False),
+    "kotlin-registering": ('val fat by tasks.registering(BootJar::class)\nfat { exclude("**/spring-security*.jar") }', True),
+    "kotlin-registering-get": ('val d = slim()\nval fat by tasks.registering(Jar::class)\nfat.get().from(d)', True),
+    "kotlin-val-register": ('val d = slim()\nval fat = tasks.register<Jar>("fat")\nfat { from(d) }', True),
+    "kotlin-named": ('tasks.register<BootJar>("fat")\ntasks.named<BootJar>("fat") { exclude("**/spring-security*.jar") }', True),
+    "kotlin-named-untyped": ('tasks.register<BootJar>("fat")\n'
+                             'tasks.named("fat") { (this as CopySpec).exclude("**/spring-security*.jar") }', True),
+}
+
+
+@pytest.mark.parametrize("key", _CUSTOM)
+def test_a_custom_named_packaging_task_is_followed(tmp_path, key):
+    check_unknown(tmp_path, _CUSTOM[key])
+
+
+@pytest.mark.parametrize("parent,script", [
+    ("apply from: 'p.gradle'", _DEPS + "task fat(type: BootJar)\nfat.classpath = deps\n"),
+    ("task fat(type: BootJar)\napply from: 'p.gradle'", _DEPS + "fat.classpath = deps\n"),
+    ("apply from: 'p.gradle'\n" + _DEPS + "fat.classpath = deps", "task fat(type: BootJar)\n"),
+])
+def test_a_custom_task_name_is_shared_with_applied_scripts(tmp_path, parent, script):
+    check_unknown(tmp_path, (parent, False), {"p.gradle": script})
+
+
+@pytest.mark.parametrize("body", [
+    "task fat(type: BootJar) { mainClass = 'x.App' }",
+    "task agent(type: Jar) { from sourceSets.main.output }\nassemble.dependsOn agent\n"
+    "dependencies { implementation 'com.example:agent' }",
+])
+def test_an_unused_custom_packaging_task_changes_nothing(tmp_path, body):
+    assert gradle_app(tmp_path, body) == ("protected", [])
