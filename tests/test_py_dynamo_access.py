@@ -2,7 +2,7 @@
 and keys that must not be a sure finding."""
 import pytest
 
-from checks.py import rulebase
+from checks.py import rulebase, rules_object
 from tests.test_py_object_authz import _authz, run
 
 _HEAD = ("import os, json, uuid, copy, logging\nimport boto3\nfrom boto3.dynamodb.conditions import Key, Attr\n"
@@ -17,6 +17,10 @@ def _no_rule_fails(monkeypatch):
     def strict(project, funcs, *args):
         return [f for fn in funcs for f in fn(project, *args)]
     monkeypatch.setattr(rulebase, "run", strict)
+
+    def raised(project, ep, sites, error):
+        raise error
+    monkeypatch.setattr(rules_object, "_handler_failed", raised)
 
 
 def _found(tmp_path, call, pre="", extra=None):
@@ -1421,3 +1425,78 @@ class Tx:
 def test_a_unit_of_work_of_the_users_own_rows_stays_clean(tmp_path):
     assert _found(tmp_path, "t = Tx(sub)\nfor i in body['ids']:\n    t.add(i)\nt.commit()", _TX) == []
     assert _found(tmp_path / "bad", "t = Tx(sub)\nt.add_for(body['u'], oid)\nt.commit()", _TX)
+
+# -- fix round 2: a comprehension over items, a helper's entry, keys appended to a request ----
+
+_TITLED = ("items = [{'user_id': sub, 'order_id': str(uuid.uuid4()), 'title': t} for t in body['titles']]\n"
+           "%s")
+_BW = "dynamodb.batch_write_item(RequestItems={'orders': [{'PutRequest': {'Item': i}} for i in items]})"
+_DEL_HELP = ("def to_delete(u, i):\n    return {'DeleteRequest': {'Key': {'user_id': u, 'order_id': i}}}\n"
+             "def wrap(i):\n    return {'PutRequest': {'Item': i}}\n")
+_OWN_ENTRIES = {
+    "comprehension": _TITLED % _BW,
+    "helper_wrap": _TITLED % "dynamodb.batch_write_item(RequestItems={'orders': [wrap(i) for i in items]})",
+    "transact": _TITLED % "client.transact_write_items(TransactItems=[{'Put': {'TableName': 'orders', 'Item': i}} "
+                          "for i in items])",
+    "helper_inline": "dynamodb.batch_write_item(RequestItems={'orders': [to_delete(sub, i) for i in body['ids']]})",
+    "helper_appended": "ops = []\nfor i in body['ids']:\n    ops.append(to_delete(sub, i))\n"
+                       "dynamodb.batch_write_item(RequestItems={'orders': ops})",
+    "appended_key": "req = {'orders': {'Keys': []}}\nreq['orders']['Keys'].append({'user_id': sub, 'order_id': oid})\n"
+                    "dynamodb.batch_get_item(RequestItems=req)",
+}
+
+
+@pytest.mark.parametrize("call", _OWN_ENTRIES.values(), ids=_OWN_ENTRIES)
+def test_batch_entries_of_the_callers_own_items_stay_clean(tmp_path, call):
+    assert _found(tmp_path, call, _DEL_HELP, _SCHEMA) == []
+
+
+@pytest.mark.parametrize("call", [
+    (_TITLED % _BW).replace("'user_id': sub", "'user_id': body['u']"),
+    "items = body['items']\n" + _BW,
+    _TITLED % "for i in items:\n    i['user_id'] = body['u']\n" + _BW,
+    "dynamodb.batch_write_item(RequestItems={'orders': [to_delete(body['u'], i) for i in body['ids']]})",
+    "ops = []\nfor i in body['ids']:\n    ops.append(to_delete(body['u'], i))\n"
+    "dynamodb.batch_write_item(RequestItems={'orders': ops})",
+    "req = {'orders': {'Keys': []}}\nreq['orders']['Keys'].append({'user_id': body['u']})\n"
+    "dynamodb.batch_get_item(RequestItems=req)",
+    "req = {'orders': {'Keys': []}}\nreq['orders']['Keys'].append(body['k'])\n"
+    "dynamodb.batch_get_item(RequestItems=req)"])
+def test_batch_entries_the_client_chooses_stay_reported(tmp_path, call):
+    assert _found(tmp_path, call, _DEL_HELP, _SCHEMA)
+
+
+# -- a rule that raises on one handler loses that handler only --------------------------------
+
+
+_HANDLER_FAILED = rules_object._handler_failed
+
+
+def test_a_handler_the_rule_cannot_judge_is_for_review_and_the_others_keep_their_findings(tmp_path, monkeypatch):
+    from checks.py import dynamo_user
+    monkeypatch.setattr(rules_object, "_handler_failed", _HANDLER_FAILED)
+    real = dynamo_user.Identity.claims
+
+    def claims(self, frame, node, seen=frozenset()):
+        if frame.fn.qualname == "bad":
+            raise RecursionError("too deep")
+        return real(self, frame, node, seen)
+    monkeypatch.setattr(dynamo_user.Identity, "claims", claims)
+    call = ("def {name}(event, context):\n    sub = event['requestContext']['authorizer']['claims']['sub']\n"
+            "    body = json.loads(event['body'])\n"
+            "    table.delete_item(Key={{'user_id': {value}, 'order_id': body['o']}})\n")
+    code = _HEAD + call.format(name="bad", value="sub") + call.format(name="good", value="body['u']")
+    got = _authz(run(tmp_path, {"fn.py": code}, "lambda"))
+    lines = code.split("\n")
+    assert sorted((lines[x.line - 1].strip()[:17], x.severity, x.confidence) for x in got) == sorted(
+        [("table.delete_item", "medium", "REVIEW"), ("table.delete_item", "medium", "REVIEW")]), got
+
+
+@pytest.mark.parametrize("value", ["s1000", "' + '.join"], ids=["names", "parts"])
+def test_a_thousand_names_or_parts_do_not_raise(tmp_path, value):
+    if value == "s1000":
+        call = "s0 = sub\n" + "\n".join(f"s{i + 1} = s{i}" for i in range(1000)) \
+            + "\ntable.delete_item(Key={'user_id': s1000, 'order_id': body['o']})"
+    else:
+        call = f"table.delete_item(Key={{'user_id': {' + '.join(['sub'] * 1000)}, 'order_id': body['o']}})"
+    _found(tmp_path, call)

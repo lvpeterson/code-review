@@ -24,7 +24,7 @@ from checks.py import dynamo_bulk, dynamo_escape, dynamo_keys, dynamo_object, dy
 from checks.py import entry as pyentry
 from checks.py import rulebase
 from checks.py import valueflow as vf
-from checks.py.callgraph import enclosing_class, class_bases, find_method
+from checks.py.callgraph import callees, enclosing_class, class_bases, find_method
 from checks.py.guards import _suppresses
 from checks.py.lambda_util import dotted
 from checks.py.project import PyProject, Symbol
@@ -2524,19 +2524,26 @@ class _Run:
         """`node` is read from a dict (the verified claims) under a name the client may write."""
         if self.writes is None:
             return False
+        seen = set() if seen is None else seen
+        todo = [node]  # not by recursion: a value may pass through very many names
+        while todo:
+            node = todo.pop()
+            if isinstance(node, ast.Name):
+                if (id(frame), node.id) not in seen:
+                    seen.add((id(frame), node.id))
+                    todo += [v for _s, v in _bindings_of(_shape(self.project, frame.fn.node), node.id)
+                             if v is not None]
+            elif self._rewrites(frame, node):
+                return True
+        return False
+
+    def _rewrites(self, frame, node) -> bool:
         key = base = None
         if isinstance(node, ast.Subscript):
             base, key = node.value, node.slice
         elif isinstance(node, ast.Call) and _leaf(node) == "get" and isinstance(node.func, ast.Attribute) \
                 and node.args:
             base, key = node.func.value, node.args[0]
-        seen = set() if seen is None else seen
-        if isinstance(node, ast.Name):
-            if (id(frame), node.id) in seen:
-                return False
-            seen.add((id(frame), node.id))
-            return any(v is not None and self._overwritten(frame, v, seen)
-                       for _s, v in _bindings_of(_shape(self.project, frame.fn.node), node.id))
         name = _key_name(key)
         if not name or not isinstance(base, ast.Name):
             return False
@@ -4039,38 +4046,65 @@ def lambda_object_authz(project: PyProject, entry_points: list) -> list[Finding]
     """The same verdicts for handlers with an API or unknown trigger (unknown is REVIEW)."""
     sites = _Sites(project)
     for ep in entry_points:
-        trigger = _trigger(project, ep)
-        if trigger == "event":
-            continue
-        flow = vf.lambda_flow(project, ep)
-        run = _Run(project, flow)
-        run.writes = dynamo_escape.Writes(run, lambda fn: _shape(project, fn), run._client_chosen)
-        run.identity = dynamo_user.Identity(run, lambda fn: _shape(project, fn),
-                                            lambda f, v: run._user(f, v) == YES, _passed)
-        verdicts: dict = {}
-        file = str(ep.file).replace("\\", "/")
-        caller = f"Lambda handler {ep.handler_name} ({file}:{ep.line})"
-        for site in flow.loads:
-            verdict = verdicts[site.id] = run.ownership(site)
-            if verdict == OWNED:
-                continue
-            severity = "high" if _writes(run, site) else "medium"
-            review = []
-            sort_key = verdict == UNCLEAR and run.sort_keyed_load(site)
-            if sort_key:
-                review.append("the user is not shown to be the partition key, and the client chooses another "
-                              "part of the key")
-            elif verdict == UNCLEAR:
-                review.append("an access check is there but could not be read")
-            if trigger == "unknown":
-                review.append("the handler's trigger is unknown, so whether clients can call it is too")
-            if review and (not sort_key or trigger == "unknown"):
-                severity = _LOWER[severity]
-            sites.add(site, caller, None, severity, "; ".join(review) or None, trigger == "api")
-        for frame, call, severity in run.unrecorded_access(verdicts):
-            review = ["the call reaches an item by a client-chosen key and no scoping to the user is visible"]
-            if trigger == "unknown":
-                review.append("the handler's trigger is unknown, so whether clients can call it is too")
-            sites.add(SimpleNamespace(frame=frame, node=call, model=""), caller, None, severity,
-                      "; ".join(review), trigger == "api")
+        try:
+            _judge_handler(project, ep, sites)
+        except Exception as error:  # this handler only: the others keep their findings
+            _handler_failed(project, ep, sites, error)
     return sites.findings()
+
+
+def _handler_failed(project: PyProject, ep, sites: _Sites, error: Exception) -> None:
+    """The rule raised on one handler: its DynamoDB calls, and those of what it calls, are for review."""
+    file = str(ep.file).replace("\\", "/")
+    project.__dict__.setdefault(rulebase._FAILED, set()).add(f"lambda_object_authz on {file}:{ep.line}")
+    handler = vf._lambda_handler(project, ep)
+    todo, done = [] if handler is None else [handler], set()
+    while todo and len(done) < 500:
+        symbol = todo.pop()
+        if symbol in done or not isinstance(symbol.node, _FUNC):
+            continue
+        done.add(symbol)
+        todo += callees(project, symbol)
+        for n in ast.walk(symbol.node):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in dynamo_keys.BOTO_CALLS:
+                sites.add(SimpleNamespace(frame=SimpleNamespace(fn=symbol), node=n, model=""),
+                          f"Lambda handler {ep.handler_name} ({file}:{ep.line})", None, "medium",
+                          "the handler could not be judged, so nothing shows this call is scoped to the user",
+                          None)
+
+
+def _judge_handler(project: PyProject, ep, sites: _Sites) -> None:
+    trigger = _trigger(project, ep)
+    if trigger == "event":
+        return
+    flow = vf.lambda_flow(project, ep)
+    run = _Run(project, flow)
+    run.writes = dynamo_escape.Writes(run, lambda fn: _shape(project, fn), run._client_chosen)
+    run.identity = dynamo_user.Identity(run, lambda fn: _shape(project, fn),
+                                        lambda f, v: run._user(f, v) == YES, _passed)
+    verdicts: dict = {}
+    file = str(ep.file).replace("\\", "/")
+    caller = f"Lambda handler {ep.handler_name} ({file}:{ep.line})"
+    for site in flow.loads:
+        verdict = verdicts[site.id] = run.ownership(site)
+        if verdict == OWNED:
+            continue
+        severity = "high" if _writes(run, site) else "medium"
+        review = []
+        sort_key = verdict == UNCLEAR and run.sort_keyed_load(site)
+        if sort_key:
+            review.append("the user is not shown to be the partition key, and the client chooses another "
+                          "part of the key")
+        elif verdict == UNCLEAR:
+            review.append("an access check is there but could not be read")
+        if trigger == "unknown":
+            review.append("the handler's trigger is unknown, so whether clients can call it is too")
+        if review and (not sort_key or trigger == "unknown"):
+            severity = _LOWER[severity]
+        sites.add(site, caller, None, severity, "; ".join(review) or None, trigger == "api")
+    for frame, call, severity in run.unrecorded_access(verdicts):
+        review = ["the call reaches an item by a client-chosen key and no scoping to the user is visible"]
+        if trigger == "unknown":
+            review.append("the handler's trigger is unknown, so whether clients can call it is too")
+        sites.add(SimpleNamespace(frame=frame, node=call, model=""), caller, None, severity,
+                  "; ".join(review), trigger == "api")

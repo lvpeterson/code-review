@@ -100,24 +100,35 @@ class Identity:
         return [n.value for n in ast.walk(frame.fn.node) if isinstance(n, ast.Return) and shape.own(n)
                 and n.value is not None and not (isinstance(n.value, ast.Constant) and n.value.value in (None, ""))]
 
-    def claims(self, frame, node, seen: frozenset = frozenset()) -> frozenset:
+    def claims(self, frame, node) -> frozenset:
         """The names of the claims (or fields) the user's part of `node` is read from."""
-        unnamed = frozenset({_UNNAMED})
+        out: set = set()
+        seen: set = set()
+        todo = [(frame, node)]  # not by recursion: a value may pass through very many names
+        while todo:
+            frame, node = todo.pop()
+            if (id(frame), id(node)) not in seen:
+                seen.add((id(frame), id(node)))
+                names, parts = self._claimed(frame, node)
+                out |= names
+                todo += parts
+        return frozenset(out)
+
+    def _claimed(self, frame, node) -> tuple:
+        """(the names read at `node`, the (frame, value) pairs it is made of)."""
+        none, unnamed = (frozenset(), []), (frozenset({_UNNAMED}), [])
         if isinstance(node, ast.Constant):
-            return frozenset()
+            return none
         if isinstance(node, ast.Name):
-            if (id(frame), node.id) in seen:
-                return frozenset()
-            seen |= {(id(frame), node.id)}
             got = self._sources(frame, node.id)
             if not got or any(v is None for _f, v in got):
                 return unnamed
-            return frozenset().union(*(self.claims(f, v, seen) for f, v in got))
+            return frozenset(), got
         if isinstance(node, ast.Attribute):
-            return frozenset({node.attr})
+            return frozenset({node.attr}), []
         if isinstance(node, ast.Subscript):
             key = dynamo_schema.literal(self.project, frame.fn, node.slice)
-            return frozenset({key}) if key else unnamed
+            return (frozenset({key}), []) if key else unnamed
         parts: list = []
         if isinstance(node, ast.JoinedStr):
             parts = [v.value for v in node.values if isinstance(v, ast.FormattedValue)]
@@ -137,18 +148,18 @@ class Identity:
             kids = self._kids(frame, node)
             if method == "get" and isinstance(func, ast.Attribute) and node.args:
                 key = dynamo_schema.literal(self.project, frame.fn, node.args[0])
-                return frozenset({key}) if key else unnamed
+                return (frozenset({key}), []) if key else unnamed
             if kids:
-                got = [self.claims(k, v, seen) for k in kids for v in self._returns(k)]
-                return frozenset().union(*got) if got else unnamed
+                got = [(k, v) for k in kids for v in self._returns(k)]
+                return (frozenset(), got) if got else unnamed
             if method not in _SAME:
                 return unnamed
             parts = [func.value] if isinstance(func, ast.Attribute) and not node.args else node.args
         else:
             return unnamed
         # What is not the user's says nothing about whose id the value is.
-        return frozenset().union(*(self.claims(frame, p, seen) for p in parts
-                                   if not isinstance(p, ast.Constant) and self.user(frame, p)))
+        return frozenset(), [(frame, p) for p in parts
+                             if not isinstance(p, ast.Constant) and self.user(frame, p)]
 
     # -- a token the handler verifies itself ----------------------------------------------
 
@@ -161,6 +172,11 @@ class Identity:
                 return False
             seen |= {(id(frame), node.id)}
             got = self._sources(frame, node.id)
+            # A plain name for another name is followed here, not by recursion: the chain may be very long.
+            while len(got) == 1 and isinstance(got[0][1], ast.Name) and (id(got[0][0]), got[0][1].id) not in seen:
+                frame, node = got[0]
+                seen |= {(id(frame), node.id)}
+                got = self._sources(frame, node.id)
             return bool(got) and all(v is not None and self.verified(f, v, seen) for f, v in got)
         if isinstance(node, ast.Subscript):
             return isinstance(node.slice, ast.Constant) and self.verified(frame, node.value, seen)
