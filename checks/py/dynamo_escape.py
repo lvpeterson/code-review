@@ -260,6 +260,17 @@ class Writes:
                     out += self._expr(other, up.value, None, seen, False, depth)
         return [w._replace(hidden=True) for w in out]
 
+    def carries(self, frame, call: ast.Call, given) -> bool:
+        """Code that is not read can add what the client chose only if the receiver or another
+        argument of the call has some, or a project function it can call."""
+        others = [a for a in [*call.args, *(k.value for k in call.keywords)] if a is not given]
+        if isinstance(call.func, ast.Attribute):
+            others.append(call.func.value)
+        symbols = self.project.symbols(frame.fn.module)
+        return any(isinstance(a, ast.Lambda) or self.client(frame, a)
+                   or isinstance(a, ast.Name) and getattr(symbols.get(a.id), "kind", "") == "function"
+                   for a in others)
+
     def unfound_code(self) -> bool:
         """The flow calls project code that cannot be found or did not parse: it may reach anything
         that is kept on an object."""

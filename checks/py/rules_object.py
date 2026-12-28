@@ -1685,6 +1685,7 @@ class _Run:
         self.restated: dict = {}  # load mark -> columns its DynamoDB key was given the user in
         self.writes = self.identity = None  # for DynamoDB keys; set for Lambda handlers
         self._rewritten: dict = {}
+        self._client_data = None
         self._anchors: dict = {}  # id of a call a batch stands for -> (that call, the batch)
         self.read_open = self.perm_unsure = False  # a permission that lets every object be read
         self.lenient = self.refused = False  # see `ownership`
@@ -2470,18 +2471,28 @@ class _Run:
 
     def _bulk_access(self, frame, call: ast.Call) -> str:
         """The worst severity of the entries of a batch or transaction, "" when each is the user's."""
-        requests = dynamo_bulk.Requests(self.project, frame.fn, _shape(self.project, frame.fn.node), call)
+        if self.writes is None:
+            return ""
+        requests = dynamo_bulk.Requests(self.writes, frame, lambda fn: _shape(self.project, fn), call)
         found = [""]
-        for single, node in requests.entries:
-            self._anchors[id(single)] = (single, call)  # kept: `dynamo_schema` caches by id
+        for single, node, home, anchor in requests.entries:
+            self._anchors[id(single)] = (single, anchor)  # kept: `dynamo_schema` caches by id
             self.project.__dict__.setdefault("_dynamo_singles", []).append(single)
-            if self.client_key(frame, single, [node]):
-                found.append(self.access(frame, single, [node]))
-        if any(self._client_chosen(frame, node) or self.writes is not None
-               and any(w.client and w.hidden for w in self.writes.of(frame, node, call))
-               for node in requests.unread):
+            if self.client_key(home, single, [node]):
+                found.append(self.access(home, single, [node]))
+        if requests.built and self._has_client_data() \
+                or any(self._client_chosen(*at) or any(w.client and w.hidden for w in self.writes.of(*at, call))
+                       for at in ((requests.home.get(id(n), (frame,))[0], n) for n in requests.unread)):
             found.append("medium")
         return max(found, key=("", "low", "medium", "high").index)
+
+    def _has_client_data(self) -> bool:
+        """Something in the flow is the client's: a request filled in place may hold it."""
+        if self._client_data is None:
+            self._client_data = any(
+                isinstance(n, (ast.Name, ast.Subscript)) and self._client_chosen(f, n)
+                for f in self.flow.frames if isinstance(f.fn.node, _FUNC) for n in ast.walk(f.fn.node))
+        return self._client_data
 
     def _overwritten(self, frame, node, seen: Optional[set] = None) -> bool:
         """`node` is read from a dict (the verified claims) under a name the client may write."""

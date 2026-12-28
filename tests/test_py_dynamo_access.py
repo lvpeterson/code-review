@@ -652,3 +652,65 @@ def test_an_attribute_dict_written_in_another_method_is_reported(tmp_path, call)
                          ids=["stamped", "to_item", "attribute"])
 def test_an_attribute_dict_the_client_cannot_write_stays_clean(tmp_path, call):
     assert _found(tmp_path, call, _REC) == []
+
+
+# -- fix round: a request built in place, and batches of the caller's own keys ---------------------
+
+_IN_PLACE = {
+    "appended_keys": "req = {'orders': {'Keys': []}}\nfor i in body['ids']:\n"
+                     "    req['orders']['Keys'].append({'order_id': i})\ndynamodb.batch_get_item(RequestItems=req)",
+    "appended_writes": "req = {'orders': []}\nfor i in body['ids']:\n"
+                       "    req['orders'].append({'DeleteRequest': {'Key': {'order_id': i}}})\n"
+                       "dynamodb.batch_write_item(RequestItems=req)",
+    "defaultdict": "req = defaultdict(list)\nfor i in body['ids']:\n"
+                   "    req['orders'].append({'DeleteRequest': {'Key': {'order_id': i}}})\n"
+                   "dynamodb.batch_write_item(RequestItems=req)",
+    "setdefault": "req = {}\nfor i in body['ids']:\n"
+                  "    req.setdefault('orders', {'Keys': []})['Keys'].append({'order_id': i})\n"
+                  "dynamodb.batch_get_item(RequestItems=req)",
+    "unit_of_work": "w = Work()\nw.add(oid)\nw.commit()",
+    "filled_then_listed": "items = [{'user_id': sub, 'order_id': str(i)} for i in range(3)]\nfor it in items:\n"
+                          "    fill(it, body)\ndynamodb.batch_write_item(RequestItems={'orders': "
+                          "[{'PutRequest': {'Item': i}} for i in items]})",
+    "unprocessed_from_body": "dynamodb.batch_get_item(RequestItems=body['UnprocessedKeys'])",
+    "unprocessed_from_body_get": "dynamodb.batch_write_item(RequestItems=body.get('UnprocessedItems'))",
+    "sliced_client_keys": "keys = [{'order_id': i} for i in body['ids']]\n"
+                          "dynamodb.batch_get_item(RequestItems={'orders': {'Keys': keys[:100]}})",
+    "client_keys_to_helper": "load([{'order_id': i} for i in body['ids']])",
+    "client_keys_chunked": "for part in chunks([{'order_id': i} for i in body['ids']], 100):\n"
+                           "    dynamodb.batch_get_item(RequestItems={'orders': {'Keys': part}})",
+}
+_BATCHES = ("from collections import defaultdict\n" + _REC + _SER +
+            "def load(keys):\n    return dynamodb.batch_get_item(RequestItems={'orders': {'Keys': keys}})\n"
+            "def tx(ops):\n    client.transact_write_items(TransactItems=ops)\n"
+            "def chunks(rows, n):\n    for i in range(0, len(rows), n):\n        yield rows[i:i + n]\n")
+
+
+@pytest.mark.parametrize("call", _IN_PLACE.values(), ids=_IN_PLACE)
+def test_a_request_built_in_place_from_client_data_is_reported(tmp_path, call):
+    _review(_found(tmp_path, call, _BATCHES))
+
+
+_OWN_KEYS = "keys = [{'user_id': sub, 'order_id': i} for i in body['ids']]\n"
+_GET_ALL = "dynamodb.batch_get_item(RequestItems={'orders': {'Keys': %s}})"
+_OWN_BATCHES = {
+    "slices": _OWN_KEYS + "for n in range(0, len(keys), 100):\n    " + _GET_ALL % "keys[n:n+100]",
+    "first": _OWN_KEYS + _GET_ALL % "keys[:100]",
+    "listed": _GET_ALL % "list([{'user_id': sub, 'order_id': i} for i in body['ids']])",
+    "sorted": _OWN_KEYS + _GET_ALL % "sorted(keys, key=str)",
+    "chunked": _OWN_KEYS + "for part in chunks(keys, 100):\n    " + _GET_ALL % "part",
+    "helper": _OWN_KEYS + "load(keys)",
+    "write_slices": "reqs = [{'PutRequest': {'Item': {'user_id': sub, 'order_id': str(uuid.uuid4())}}} "
+                    "for t in body['titles']]\nfor n in range(0, len(reqs), 25):\n"
+                    "    dynamodb.batch_write_item(RequestItems={'orders': reqs[n:n+25]})",
+    "transact_helper": "tx([{'Delete': {'TableName': 'orders', 'Key': {'user_id': {'S': sub}, "
+                       "'order_id': {'S': i}}}} for i in body['ids']])",
+    "transact_typed_put": "item = {'user_id': sub, 'order_id': str(uuid.uuid4())}\n"
+                          "client.transact_write_items(TransactItems=[{'Put': {'TableName': 'orders', "
+                          "'Item': {k: ser.serialize(v) for k, v in item.items()}}}])",
+}
+
+
+@pytest.mark.parametrize("call", _OWN_BATCHES.values(), ids=_OWN_BATCHES)
+def test_batches_of_the_callers_own_keys_stay_clean(tmp_path, call):
+    assert _found(tmp_path, call, _BATCHES, _SCHEMA) == []
