@@ -1065,3 +1065,49 @@ def test_framework_supertype_written_qualified(tmp_path, body, want):
     g = guard(tmp_path, body, head="class AuthFilter extends org.springframework.web.filter.OncePerRequestFilter")
     assert (g.kind, g.verdict) == ("servlet_filter", want), g.reason
 
+
+
+# -- task 5b: known false "protected" shapes -------------------------------------------------
+
+_UTIL = {"MyUtil": "class MyUtil { boolean hasRole(String r) { return true; } "
+                   "boolean isUserInRole(String r) { return true; } static MyUtil get() { return new MyUtil(); } }"}
+
+
+def _manager(root, body, extra="", others=None):
+    return files_guard(root, {"G": f"{_A[0]} {{ {_A[1]} {{ {body} }} {extra} }}", **(others or {})})
+
+
+@pytest.mark.parametrize("value,extra,others", [
+    ('my.hasRole("A")', "MyUtil my;", {}),
+    ('my.isUserInRole("A")', "MyUtil my;", {}),
+    ('MyUtil.get().hasRole("A")', "", {}),
+    ('util().hasRole("A")', "MyUtil my; MyUtil util() { return my; }", {}),
+    ('new MyUtil().hasRole("A")', "", {}),
+    ('(c != null ? my : my).hasRole("A")', "MyUtil my;", {}),
+    ('map.get("k").hasRole("A")', "Map<String, MyUtil> map;", {}),
+    ('list.get(0).hasRole("A")', "List<MyUtil> list;", {}),
+    ('arr[0].hasRole("A")', "MyUtil[] arr;", {}),
+    ('h.util().hasRole("A")', "Holder h;", {"Holder": "record Holder(MyUtil util) {}"}),
+    ('h.getUtil().hasRole("A")', "Holder h;", {"Holder": "@Getter class Holder { private MyUtil util; }"}),
+    ('box.value.hasRole("A")', "Box<MyUtil> box;", {"Box": "class Box<T> { T value; }"}),
+    ('lib.hasRole("A")', "SomeLib lib;", {}),
+])
+def test_a_role_call_that_may_be_a_method_of_the_repo_is_unknown(tmp_path, value, extra, others):
+    g = _manager(tmp_path, f"return new AuthorizationDecision({value});", extra, {**_UTIL, **others})
+    # a call that resolves to the method is walked, and may then be seen to never deny
+    assert g.verdict in ("unknown", "never_denies"), g.reason
+
+
+def test_a_role_call_on_a_var_local_is_unknown(tmp_path):
+    g = _manager(tmp_path, 'var x = my; return new AuthorizationDecision(x.hasRole("A"));', "MyUtil my;", _UTIL)
+    assert g.verdict == "unknown", g.reason
+
+
+@pytest.mark.parametrize("value", [
+    _ADMIN_A,
+    'c.getRequest().isUserInRole("A")',
+])
+def test_a_framework_role_test_counts_beside_a_look_alike(tmp_path, value):
+    sig = _A[1].replace("Ctx c", "RequestAuthorizationContext c")
+    g = files_guard(tmp_path, {"G": f"{_A[0]} {{ {sig} {{ return new AuthorizationDecision({value}); }} }}", **_UTIL})
+    assert g.verdict == "may_deny", g.reason

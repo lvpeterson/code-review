@@ -1082,6 +1082,9 @@ class _Method:
         if obj is None:
             return False
         direct = pos or alone
+        if (name in _ROLE_CALLS or name == "isUserInRole") and not self._framework(obj) \
+                and name in self._repo_bodies():
+            return False      # it may be the repo's own method, which answers anything
         if name in _ROLE_CALLS:
             return direct and bool(args) and all(map(self._right, args))
         if name == "isUserInRole":
@@ -1110,6 +1113,22 @@ class _Method:
             return direct and any(self._holds(x) == "identity" and self._holds(y) in _REQUESTS
                                   for x, y in ((a, b), (b, a)))
         return False
+
+    def _framework(self, obj: dict) -> bool:
+        """Whether `obj` is surely the framework's: the guard's `Authentication` or servlet request,
+        or the expression root of a bean check."""
+        return self._holds(obj) in ("auth", "servlet") or (
+            self._type_of(obj) == "SecurityExpressionRoot"
+            and self.index.resolve_type("SecurityExpressionRoot", self.f) is None)
+
+    def _repo_bodies(self) -> frozenset:
+        """The names of the methods the repo declares with a body, in any class."""
+        cache = self.model.cache
+        if "guard_bodies" not in cache:
+            cache["guard_bodies"] = frozenset(
+                x.name for f in self.model.files for t in iter_types(f) for x in t.methods
+                if x.body is not None)
+        return cache["guard_bodies"]
 
     def _own_resolver(self) -> bool:
         """Whether the repo has a trust resolver of its own, which may answer anything."""
