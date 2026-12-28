@@ -598,7 +598,8 @@ the handler made it, and a use that is not known to be a pure read is REVIEW.
 Library code that is given the dict adds client data only if it is also given
 some (another argument, the receiver, or a project function it could call):
 REVIEW then, nothing otherwise. Project code that is missing, did not parse or
-lies past the value flow's depth and frame limits is REVIEW. Claims that the
+lies past the value flow's depth and frame limits is REVIEW, as are a callable
+with no name (`handlers[0](row)`) and a chain of more than 80 names. Claims that the
 client can write over (`c = claims; c.update(body)`) are not the user. In web
 routes a dict that is given away is still not proven, but it is not followed.
 
