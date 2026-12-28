@@ -25,6 +25,23 @@ _WEB_ARTIFACTS = {
         "spring-boot-starter-tomcat", "spring-boot-starter-jetty", "spring-boot-starter-undertow"), "servlet"),
     **dict.fromkeys(("spring-boot-starter-webflux", "spring-webflux"), "reactive"),
 }
+# The auto-configurations that create the default chain, by stack.
+DEFAULT_CONFIGS = {
+    "SecurityAutoConfiguration": "servlet",
+    "ServletWebSecurityAutoConfiguration": "servlet",
+    "SpringBootWebSecurityAutoConfiguration": "servlet",
+    "ReactiveSecurityAutoConfiguration": "reactive",
+    "ReactiveWebSecurityAutoConfiguration": "reactive",
+}
+MENTIONS_DEFAULT = re.compile(r"\b(?:%s)\b" % "|".join(DEFAULT_CONFIGS))
+EXCLUDE_KEY = "spring.autoconfigure.exclude"
+# Profiles no production deployment is named after.
+_NON_PROD = {"dev", "development", "local", "test", "testing", "it", "ci", "h2", "mock", "debug", "localhost"}
+_PLAIN_PROFILES = re.compile(r"\s*[\w\-]+\s*(?:[,|]\s*[\w\-]+\s*)*")
+_ACTIVE = "spring.profiles.active"
+_INCLUDE = "spring.profiles.include"
+_DEFAULT = "spring.profiles.default"
+_GROUP = "spring.profiles.group"
 _WEB_TYPE_KEY = "spring.main.web-application-type"
 _WEB_TYPE_MENTION = re.compile(r"web[-_]?application[-_]?type", re.I)
 _PLACEHOLDER = re.compile(r"\$\{|@[^@\s]+@")
@@ -130,3 +147,81 @@ def other_files(model, mod) -> list[str]:
                 seen.add(rel)
                 out.append(rel)
     return out
+
+
+# -- exclusions in configuration files -------------------------------------------
+
+def _profile_settings(cfg, prefix: str) -> list:
+    """Every value of a profile setting, list and group forms included."""
+    return [cv for key in cfg.keys(prefix) for cv in cfg.all_values(key)]
+
+
+def _names(values) -> set[str]:
+    return {n for cv in values for n in re.findall(r"[\w\-]+", cv.value)}
+
+
+def _activation(model) -> dict:
+    """What any module's configuration says about which profiles are on."""
+    out = model.cache.get("profile_activation")
+    if out is None:
+        configs = [config_of(model, m) for m in model.modules]
+        every = {p: [v for c in configs for v in _profile_settings(c, p)]
+                 for p in (_ACTIVE, _INCLUDE, _DEFAULT, _GROUP)}
+        plain_active = [v for v in every[_ACTIVE] if v.profile is None]
+        out = model.cache["profile_activation"] = {
+            "named": set().union(*(_names(v) for v in every.values())),
+            "unresolved": any(unresolved(v.value) for p in (_ACTIVE, _INCLUDE) for v in every[p]),
+            # `default` is replaced or switched off
+            "not_default": bool(_names(plain_active) - {"default"}
+                                or _names(every[_DEFAULT]) - {"default"}),
+        }
+    return out
+
+
+def _profile_exclude(model, cfg, profile: str) -> str:
+    """"on", "off" or "unknown": whether a setting in `profile` applies in production."""
+    if not _PLAIN_PROFILES.fullmatch(profile):
+        return "unknown"
+    names = set(re.findall(r"[\w\-]+", profile))
+    named = _names(v for p in (_ACTIVE, _INCLUDE, _DEFAULT, _GROUP)
+                   for v in _profile_settings(cfg, p) if v.profile is None)
+    if names & named:
+        return "on"
+    act = _activation(model)
+    if names <= _NON_PROD:
+        return "unknown" if names & act["named"] or act["unresolved"] else "off"
+    if "default" in names and not (act["not_default"] or act["unresolved"]):
+        return "on"
+    return "unknown"
+
+
+def config_excludes(model, mod, off: dict, undecided: list) -> None:
+    """Add what the module's configuration excludes to `off` (stack -> reason) or `undecided`."""
+    cfg = config_of(model, mod)
+
+    def apply(cv) -> None:
+        where = f"{cv.file}:{cv.line}"
+        if unresolved(cv.value):
+            undecided.append(f"{EXCLUDE_KEY} ({where}) could not be resolved")
+            return
+        for item in cv.value.split(","):
+            name = item.strip().rsplit(".", 1)[-1]
+            if name in DEFAULT_CONFIGS:
+                off.setdefault(DEFAULT_CONFIGS[name], f"Spring Boot default security is off: {name} "
+                                                      f"is excluded by {EXCLUDE_KEY} ({where})")
+
+    for cv in cfg.get_list(EXCLUDE_KEY, plain=True) or []:
+        apply(cv)
+    for key in cfg.keys(EXCLUDE_KEY):
+        for cv in cfg.all_values(key):
+            if cv.profile is None or not (MENTIONS_DEFAULT.search(cv.value) or unresolved(cv.value)):
+                continue
+            applies = _profile_exclude(model, cfg, cv.profile)
+            if applies == "on":
+                apply(cv)
+            elif applies == "unknown":
+                undecided.append(f"profile {cv.profile} may be active and exclude the default security "
+                                 f"auto-configuration ({cv.file}:{cv.line})")
+    basic = cfg.get("security.basic.enabled")
+    if basic is not None and basic.value.strip().lower() != "true":
+        undecided.append(f"security.basic.enabled ({basic.file}:{basic.line}) may turn default security off")

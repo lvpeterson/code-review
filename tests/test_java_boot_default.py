@@ -87,7 +87,6 @@ def test_the_other_stacks_exclusion_changes_nothing(tmp_path, web, name):
     ("src/main/resources/application.properties",
      "spring.autoconfigure.exclude=a.b.Other,o.s.SecurityAutoConfiguration\n"),
     ("src/main/resources/application.properties", "spring.autoconfigure.exclude[0]=o.s.SecurityAutoConfiguration\n"),
-    ("config/application-prod.yml", "spring.autoconfigure.exclude: [o.s.SecurityAutoConfiguration]\n"),
     (APP, 'package x; @SpringBootApplication(excludeName = {Names.OFF}) class App {} '
           'class Names { static final String OFF = "o.s." + "SecurityAutoConfiguration"; }'),
     (APP, "package x; @SpringBootApplication(exclude = {Other.class, o.s.SecurityAutoConfiguration.class}) class App {}"),
@@ -105,8 +104,6 @@ def test_other_exclusion_spellings_are_unprotected(tmp_path, path, text):
     {"src/main/resources/application.yml": "a: &x 1\nspring.autoconfigure.exclude: o.s.SecurityAutoConfiguration\n"},
     {"src/main/resources/off.properties": "spring.autoconfigure.exclude=o.s.SecurityAutoConfiguration\n",
      "src/main/resources/application.properties": "spring.config.import=classpath:off.properties\n"},
-    {"src/main/resources/application.properties": "spring.profiles.active=open\n",
-     "src/main/resources/application-open.properties": "spring.autoconfigure.exclude=o.s.SecurityAutoConfiguration\n"},
     {"src/main/resources/application.properties": "security.basic.enabled=false\n"},
     app("@MyApp(skip = SecurityAutoConfiguration.class)", "@SpringBootApplication @interface MyApp {} "),
     app("@Vendor(exclude = SecurityAutoConfiguration.class)"),
@@ -262,3 +259,49 @@ def test_a_web_type_that_agrees_keeps_the_stack(tmp_path):
     got = auth(tmp_path, [BOOT, WEB], {
         **SERVLET_OFF, "src/main/resources/application.properties": "spring.main.web-application-type=SERVLET\n"})
     assert got["state"] == "unprotected"
+
+
+# -- profiles and placeholders -------------------------------------------------
+
+OFF = "org.springframework.boot.autoconfigure.security.servlet.SecurityAutoConfiguration"
+ROFF = "org.springframework.boot.autoconfigure.security.reactive.ReactiveSecurityAutoConfiguration"
+PLAIN = "src/main/resources/application.properties"
+OPEN = {"src/main/resources/application-open.properties": f"spring.autoconfigure.exclude={OFF}\n"}
+DEFAULT = {"src/main/resources/application-default.properties": f"spring.autoconfigure.exclude={OFF}\n"}
+
+
+@pytest.mark.parametrize("web,files", [
+    (WEB, DEFAULT),
+    (WEB, {"src/main/resources/application.yml":
+           "spring:\n  application:\n    name: a\n---\nspring:\n  config:\n    activate:\n"
+           f"      on-profile: default\n  autoconfigure:\n    exclude: {OFF}\n"}),
+    (FLUX, {"src/main/resources/application-default.yml": f"spring:\n  autoconfigure:\n    exclude: {ROFF}\n"}),
+    (WEB, {PLAIN: "spring.profiles.active=open\n", **OPEN}),
+    (WEB, {PLAIN: "spring.profiles.include[0]=open\n", **OPEN}),
+    (WEB, {PLAIN: "spring.profiles.group.all=open,x\n", **OPEN}),
+])
+def test_exclusion_in_an_applied_profile_is_unprotected(tmp_path, web, files):
+    assert auth(tmp_path, [BOOT, web], files)["state"] == "unprotected"
+
+
+@pytest.mark.parametrize("files", [
+    OPEN,
+    {APP: 'package x; class App { static void main(String[] a){ new SpringApplication(App.class)'
+          '.setAdditionalProfiles("open"); } }', **OPEN},
+    {APP: 'package x; class App { static void main(String[] a){ System.setProperty("spring.profiles.active",'
+          '"open"); } }', **OPEN},
+    {PLAIN: "spring.profiles.active=@env@\n", **OPEN},
+    {"config/application-prod.yml": f"spring.autoconfigure.exclude: {OFF}\n"},
+    {PLAIN: "spring.profiles.active=prod\n", **DEFAULT},
+    {PLAIN: "spring.profiles.active=@env@\n",
+     "src/main/resources/application-dev.properties": f"spring.autoconfigure.exclude={OFF}\n"},
+    {PLAIN: "spring.autoconfigure.exclude=@security.exclude@\n"},
+    {"src/main/resources/application-open.properties": "spring.autoconfigure.exclude=@security.exclude@\n"},
+])
+def test_other_profiles_and_filtered_values_are_unknown(tmp_path, files):
+    assert auth(tmp_path, [BOOT, WEB], files)["state"] == "unknown"
+
+
+def test_the_reason_names_the_profile_and_the_file(tmp_path):
+    got = auth(tmp_path, [BOOT, WEB], OPEN)
+    assert "open" in got["reason"] and "application-open.properties:1" in got["reason"]

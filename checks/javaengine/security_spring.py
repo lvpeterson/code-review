@@ -50,18 +50,8 @@ _SECURITY_TOKENS = re.compile(
 
 # -- when the Spring Boot default chain applies
 STACKS = ("servlet", "reactive")
-# The auto-configurations that create the default chain, by stack.
-_DEFAULT_CONFIGS = {
-    "SecurityAutoConfiguration": "servlet",
-    "ServletWebSecurityAutoConfiguration": "servlet",
-    "SpringBootWebSecurityAutoConfiguration": "servlet",
-    "ReactiveSecurityAutoConfiguration": "reactive",
-    "ReactiveWebSecurityAutoConfiguration": "reactive",
-}
-_MENTIONS_DEFAULT = re.compile(r"\b(?:%s)\b" % "|".join(_DEFAULT_CONFIGS))
 _BOOT_APPS = ("SpringBootApplication", "EnableAutoConfiguration")
 _EXCLUDE_ARGS = ("exclude", "excludeName")
-_EXCLUDE_KEY = "spring.autoconfigure.exclude"
 _ENABLERS = {"EnableWebSecurity": "servlet", "EnableWebFluxSecurity": "reactive"}
 _SECURITY_NS = "http://www.springframework.org/schema/security"
 _UNREAD_SOURCES = (".kt", ".groovy", ".scala")
@@ -1308,14 +1298,14 @@ class _Builder:
                     names.append(_simple(item["type"]))
                 continue
             values = self.index.string_values(item, f, t)
-            if values is None or any("${" in v for v in values):
+            if values is None or any(boot_default.unresolved(v) for v in values):
                 resolved = False
                 continue
             names += [p.strip().rsplit(".", 1)[-1] for v in values for p in v.split(",") if p.strip()]
         return names, resolved
 
     def _mentions_default(self, e, f, t) -> bool:
-        return any(n in _DEFAULT_CONFIGS for n in self._class_names(e, f, t)[0])
+        return any(n in boot_default.DEFAULT_CONFIGS for n in self._class_names(e, f, t)[0])
 
     def _annotation_excludes(self, files: list[FileIR], off: dict, undecided: list) -> None:
         for f, t, a in self._annotated(files):
@@ -1336,7 +1326,7 @@ class _Builder:
                     if key not in ann.args:
                         continue
                     names, resolved = self._class_names(ann.args[key], af, at)
-                    found += [(n, _an(ann)) for n in names if n in _DEFAULT_CONFIGS]
+                    found += [(n, _an(ann)) for n in names if n in boot_default.DEFAULT_CONFIGS]
                     if not resolved:
                         unread = True
                         undecided.append(f"{key} of @{_an(ann)} ({where}) could not be resolved")
@@ -1344,7 +1334,7 @@ class _Builder:
                 other = any(self._mentions_default(v, f, t) for k, v in a.args.items() if k not in _EXCLUDE_ARGS)
                 declared = self.index.resolve_type(a.name, f)
                 text = read_text_safe(self.model.root / declared.file) if declared and not found else ""
-                if other or _MENTIONS_DEFAULT.search(text):
+                if other or boot_default.MENTIONS_DEFAULT.search(text):
                     unread = True
                     undecided.append(f"@{_an(a)} ({where}) may exclude the default security auto-configuration")
             if not found:
@@ -1354,64 +1344,25 @@ class _Builder:
                 if cond:
                     undecided.append(f"{name} is excluded at {where} by a type that {cond}")
                 elif not unread:
-                    off.setdefault(_DEFAULT_CONFIGS[name], f"Spring Boot default security is off: {name} "
+                    off.setdefault(boot_default.DEFAULT_CONFIGS[name], f"Spring Boot default security is off: {name} "
                                                            f"is excluded by @{annotation} ({where})")
-
-    def _activated_profiles(self) -> set[str]:
-        """Profile names any configuration may switch on."""
-        cached = self.model.cache.get("activated_profiles")
-        if cached is None:
-            cached = self.model.cache["activated_profiles"] = set()
-            for mod in self.model.modules:
-                cfg = self._config(mod)
-                keys = ["spring.profiles.active", "spring.profiles.include", "spring.profiles.default"]
-                keys += cfg.keys("spring.profiles.group")
-                for key in keys:
-                    for cv in cfg.all_values(key):
-                        cached.update(re.findall(r"[\w\-]+", cv.value))
-        return cached
-
-    def _config(self, mod):
-        return self.model.config_for(f"{mod.dir}/x" if mod.dir else "x")
-
-    def _config_excludes(self, mod, off: dict, undecided: list) -> None:
-        cfg = self._config(mod)
-        for cv in cfg.get_list(_EXCLUDE_KEY) or []:
-            where = f"{cv.file}:{cv.line}"
-            if "${" in cv.value:
-                undecided.append(f"{_EXCLUDE_KEY} ({where}) could not be resolved")
-                continue
-            name = cv.value.strip().rsplit(".", 1)[-1]
-            if name in _DEFAULT_CONFIGS:
-                off.setdefault(_DEFAULT_CONFIGS[name], f"Spring Boot default security is off: {name} "
-                                                       f"is excluded by {_EXCLUDE_KEY} ({where})")
-        for key in cfg.keys(_EXCLUDE_KEY):
-            for cv in cfg.all_values(key):
-                if cv.profile is None or not (_MENTIONS_DEFAULT.search(cv.value) or "${" in cv.value):
-                    continue
-                if set(re.findall(r"[\w\-]+", cv.profile)) & self._activated_profiles():
-                    undecided.append(f"profile {cv.profile} may be active and exclude the default security "
-                                     f"auto-configuration ({cv.file}:{cv.line})")
-        basic = cfg.get("security.basic.enabled")
-        if basic is not None and basic.value.strip().lower() != "true":
-            undecided.append(f"security.basic.enabled ({basic.file}:{basic.line}) may turn default security off")
 
     def _default_off(self, files: list[FileIR], mod, others: list[str]) -> tuple[dict, list[str]]:
         off: dict[str, str] = {}
         undecided: list[str] = []
         self._annotation_excludes(files, off, undecided)
-        self._config_excludes(mod, off, undecided)
+        boot_default.config_excludes(self.model, mod, off, undecided)
         for f in files:
-            if _EXCLUDE_KEY in read_text_safe(self.model.root / f.path):
-                undecided.append(f"{f.path} sets {_EXCLUDE_KEY} in code")
+            if boot_default.EXCLUDE_KEY in read_text_safe(self.model.root / f.path):
+                undecided.append(f"{f.path} sets {boot_default.EXCLUDE_KEY} in code")
         # settings the loader does not read: other files on the classpath, and skipped YAML
         base = self.model.root / mod.dir if mod.dir else self.model.root
         loaded = {appconfig._rel(path, self.model.root) for _, path, _ in appconfig._candidate_files(base)}
-        skipped = {n.split(":", 1)[0] for n in self._config(mod).notes}
+        skipped = {n.split(":", 1)[0] for n in boot_default.config_of(self.model, mod).notes}
         extra = [r for r in others if r.endswith((".properties", ".yml", ".yaml"))
                  and _RESOURCE_PATH.search(r) and r not in loaded]
         for rel in [*extra, *sorted(skipped)]:
-            if _MENTIONS_DEFAULT.search(read_text_safe(self.model.root / rel)):
+            if boot_default.MENTIONS_DEFAULT.search(read_text_safe(self.model.root / rel)):
                 undecided.append(f"{rel} names a default security auto-configuration and was not analyzed")
         return off, undecided
 
@@ -1445,7 +1396,7 @@ class _Builder:
             text = read_text_safe(self.model.root / rel)
             if _UNREAD_SECURITY.search(text):
                 hidden.append(f"security configuration in {rel} is not analyzed")
-            elif _MENTIONS_DEFAULT.search(text):
+            elif boot_default.MENTIONS_DEFAULT.search(text):
                 mentioned.append(f"{rel} names a default security auto-configuration and is not analyzed")
         return hidden, mentioned
 

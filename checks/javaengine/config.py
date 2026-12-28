@@ -58,16 +58,17 @@ class Config:
                 found = cv
         return found
 
-    def get_list(self, key: str) -> list[ConfigValue] | None:
+    def get_list(self, key: str, *, plain: bool = False) -> list[ConfigValue] | None:
         """Effective production items of a list setting, or None when absent.
 
         Works for YAML block/flow lists (`key[0]`, `key[1]`...) and for comma-separated
-        scalars. As in Spring, the highest-precedence source replaces the whole list."""
+        scalars. As in Spring, the highest-precedence source replaces the whole list.
+        `plain` leaves out every value that belongs to a profile."""
         norm = normalize_key(key)
         item = re.compile(re.escape(norm) + r"\[(\d+)\]")
         winner = None
         for nk, cv, applies, src in self._entries:
-            if applies and (nk == norm or item.fullmatch(nk)):
+            if applies and not (plain and cv.profile is not None) and (nk == norm or item.fullmatch(nk)):
                 winner = (nk, cv, src)
         if winner is None:
             return None
