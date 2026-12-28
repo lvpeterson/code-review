@@ -274,6 +274,103 @@ read anywhere). Worth checking by hand:
   pub/sub (`RedisMessageListenerContainer`), `CommandLineRunner`/
   `ApplicationRunner` beans, a custom `TaskExecutor`-submitted `Runnable`.
 
+## Injection rules (the tree-sitter engine)
+
+**These engine analyzers are not registered yet, so scans do not use them; the
+switch-over is a later plan.** Scans still run `spring_analyzer.py`, described
+above. Nothing in this section changes what a report contains today.
+
+`checks/javaengine/` follows request input from method to method, across the
+project, to four rules: SQL injection (`JAVA-INJ-001`), command injection
+(`JAVA-INJ-003`), path traversal (`JAVA-PATH-001`, including zip slip) and SSRF
+(`JAVA-SSRF-001`). A finding is certain only when the whole flow was followed.
+Every run adds a scan note naming what can be missed.
+
+### What is followed
+
+- **Sources**: handler parameters the request fills (Spring MVC, WebFlux,
+  JAX-RS, including annotated fields and setters), getters of the servlet,
+  WebFlux and JAX-RS request objects, multipart file names and contents, and
+  archive entry names (`ZipEntry`, `JarEntry`, commons-compress). Numbers,
+  booleans, UUIDs, enums, the principal and values the framework fills itself
+  are not seeded.
+- **Flow**: locals, fields, project methods, constructors, records, Lombok
+  setters and getters, lambdas, and string and URL building. A library call the
+  tables do not list passes taint from its receiver and arguments to its
+  result. A collection, map or array is one value: one tainted element taints
+  the whole of it.
+- **Cleaned by**: parsing to a number, boolean or UUID, and enum `valueOf`.
+
+| Family | Sinks | Silent when |
+|---|---|---|
+| SQL | JDBC, `JdbcTemplate` and its named forms, `JdbcClient`, JPA, Hibernate, jOOQ string forms, MyBatis `${...}` (annotations and mapper XML, also through `SqlSession` ids) | the value is bound (`?`, `:name`, `#{}`). Spring Data `@Query` is treated as bound, including `?#{...}` and `:#{...}` |
+| Command | `Runtime.exec`, `ProcessBuilder`, commons-exec | only constants are chosen. A tainted element of an argument array without a shell is still reported, at medium; a command string, a shell script or a tainted program name is high |
+| Path | `java.io` and `Files` access, commons-io `FileUtils`, Spring resources, servlet context resources, upload `transferTo` and `write` | the name is reduced by `getFileName()`, `File.getName()` or `FilenameUtils.getName`, or a normalized path is checked with `startsWith(base)` (or `getCanonicalPath().startsWith`) on a base that is neither request input nor a root. A later decode or `replace` that can bring back `/` or `..` removes this |
+| SSRF | `RestTemplate`, `WebClient`, `RestClient`, `java.net.URL`, `java.net.http`, Apache HttpClient, OkHttp, JAX-RS client | no request value reaches the URL, or a local `URI`/`URL` passes `ALLOWED.contains(u.getHost())` on a constant collection, or `u.getHost().equals("literal")` |
+
+Building a path or a URL is not a sink; using it is.
+
+### What gives REVIEW
+
+- The flow passes through a project call the scan cannot resolve (for example an
+  interface with no implementation in the repository), or through reflection.
+- The type of a source or sink receiver cannot be told.
+- The request fills only the path or query of a URL whose host is fixed or
+  comes from configuration (`@Value`, a field no request value writes,
+  `Environment.getProperty`, `@ConfigurationProperties`).
+- SQL that could not be read in full: a `SqlSession` statement named by a bare
+  or unknown id, or a static OGNL call in a mapper.
+- The analysis was cut short (a budget below, recursion, a parse error). Sinks
+  in the part that was never reached are not found; the scan note says so.
+
+### What can be missed
+
+- Second-order (stored) data: values read back from a database are clean.
+- Message payloads and responses from other services are not sources yet.
+- Feign clients with a `URI` parameter.
+- Sort input in a `Sort` or `Pageable` object. `ORDER BY` has no rule of its own
+  (`JAVA-INJ-002` is not built); a request string concatenated into one is
+  reported as SQL injection.
+- A Lombok `@Builder` object handed to a thread.
+- An exception thrown in a helper does not carry taint to the caller's `catch`.
+- A statically imported container (`LIST.add(q)`).
+- A bound request getter used as a `Supplier` (`request::getQueryString`).
+- A builder alias: `c = b; c.host(q)`, then `b` is used.
+- `list.toArray(arr)` does not taint `arr`.
+- `Files` existence and metadata reads (`exists`, `size`, `isDirectory`,
+  `readAttributes`, `probeContentType` and the like) are not sinks.
+- Reflection gives REVIEW only when its result is used.
+- A MyBatis `${@Type@CONSTANT}` is taken as a constant.
+- Frameworks, libraries and sink APIs not listed above, Kotlin, and the other
+  injection classes (XSS, redirect, expression languages, deserialization, XXE,
+  templates, logs).
+
+### Where it reports more than it should
+
+- SSRF stays certain when a fixed or configured host is put together through a
+  `StringBuilder` or `+=`, passed into a helper as an argument, read straight
+  from `System.getenv`, or set as a `RestTemplate` root URI elsewhere.
+- A guard inside a `void` helper does not clean the caller's value, a guarded
+  `URI` loses the guard after `+` or an unlisted call, and a path guard whose
+  base is a helper's parameter does not clean.
+- A call such as `get` or `execute` on a receiver of unknown type can give a
+  REVIEW finding of another family.
+- A field or branch with one followed and one unfollowed writer can read as
+  REVIEW.
+- `Optional.map(Integer::parseInt)` keeps the taint.
+
+In the other direction, severity only: a shell name held in a local that is
+reassigned, or an argument array changed through an alias, is rated medium where
+high may be right.
+
+### Budgets
+
+200,000 syntax nodes per method, 64 passes over a loop, 24 rounds for a
+recursive group, 120 seconds for the project, 20 steps kept per trace and 32
+inputs tracked per value. Mapper XML is read up to 5 MB, 64 levels and 20,000
+elements per statement. Running out gives REVIEW or a scan note, never a clean
+result for the part that was read.
+
 ## What's not covered at all
 
 Real gaps, not built this session, worth knowing about explicitly rather

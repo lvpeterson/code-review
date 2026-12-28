@@ -429,6 +429,10 @@ _add(["JAVA-INJ-001", "JAVA-INJ-003"], "A05", "A03", "API8")
 _add(["JAVA-PATH-001"], "A01", "A01", None)
 _add(["JAVA-SSRF-001"], "A01", "A10", "API7", "always")
 
+# Rules that are built but run in no scan yet (the Java engine analyzers are not registered), so the
+# README coverage table does not count them. Empty this at the switch-over.
+PENDING: frozenset[str] = frozenset(i for i in RULES if i.startswith("JAVA-"))
+
 _PREFIX: list[tuple[str, tuple[str, str, Optional[str], str]]] = []
 
 

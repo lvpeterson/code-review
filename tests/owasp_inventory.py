@@ -323,12 +323,14 @@ def coverage_rows(rules: dict, na: dict | None = None) -> list[str]:
     """One markdown row per language family: how many rules it can emit and
     which Web 2025 / API 2023 categories at least one of them maps to.
     Codes marked not applicable for the family (`na`, default
-    core.owasp_web.NOT_APPLICABLE) do not count as gaps.
+    core.owasp_web.NOT_APPLICABLE) do not count as gaps. Rules in
+    core.owasp_web.PENDING run in no scan yet and are left out.
     """
-    from core.owasp_web import NOT_APPLICABLE, TITLES
+    from core.owasp_web import NOT_APPLICABLE, PENDING, TITLES
 
     if na is None:
         na = NOT_APPLICABLE
+    rules = {rid: row for rid, row in rules.items() if rid not in PENDING}
     counts: dict[str, int] = {f: 0 for f in FAMILIES}
     for rid, fams in _family_map().items():
         if rid in rules:

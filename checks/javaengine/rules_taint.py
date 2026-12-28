@@ -13,6 +13,16 @@ _TITLES = {
 }
 _UNRESOLVED = (" (unresolved)", " (reflection)")
 
+# Added to every scan the taint rules run on: what they can miss. The README says the same at length.
+LIMITS_NOTE = (
+    "Injection rules (SQL, command, path, SSRF) can miss a flow through: second-order (stored) data; "
+    "a Feign client with a URI parameter; sort input in a Sort or Pageable object (ORDER BY, "
+    "JAVA-INJ-002, not built); a Lombok @Builder object handed to a thread; an exception thrown in a "
+    "helper (the caller's catch is clean); a statically imported container (LIST.add(q)); a bound "
+    "request getter used as a Supplier (request::getQueryString); a builder alias (c = b; c.host(q)); "
+    "list.toArray(arr); Files existence and metadata reads (not sinks); and reflection, which gives "
+    "REVIEW only when its result is used.")
+
 
 def _method(key: str) -> str:
     """"com.example.Type#name:line" -> "Type.name"."""
@@ -99,6 +109,8 @@ def _routes_of(seeds: list, origins: list, handlers: dict):
 
 
 def check(model, routes: list) -> list:
+    if LIMITS_NOTE not in model.notes:
+        model.notes.append(LIMITS_NOTE)
     seeds = taint_sources.seeds(model, routes)
     handlers = {(o.file, o.line, o.label): s.route
                 for s in seeds if s.route is not None for v in s.params.values() for o in v.origins}
