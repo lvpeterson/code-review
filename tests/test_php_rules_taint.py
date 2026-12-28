@@ -194,7 +194,7 @@ def test_wired_into_the_code_section(tmp_path):
     (result,) = enumerate_target(tmp_path, force_language="php")
     assert [f.check_id for f in result.findings] == ["LANG-COV-001", "CMD-001"]
     cov = result.findings[0].description
-    assert "one function only" in cov and "includes" in cov
+    assert "across functions and files" in cov and "includes" in cov
 
 
 @pytest.mark.parametrize("rule", ["SQLI-001", "CMD-001", "PHP-INJ-001", "PHP-INJ-002"])

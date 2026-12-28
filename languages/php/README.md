@@ -1,19 +1,48 @@
-# PHP: credentials, crypto and injection inside one function, so far
+# PHP: credentials, crypto and injection, so far
 
 PHP support is being built in parts (design:
 `docs/superpowers/specs/2026-12-27-php-design.md`). Today the scanner follows
-values **inside one function only**, to four kinds of dangerous call: every scan
-of a project with PHP carries one `LANG-COV-001` finding (medium, `REVIEW`)
-that says what was not checked.
+values within and across functions and files, to four kinds of dangerous call:
+every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
+`REVIEW`) that says what was not checked.
 
-## What "inside one function" means
+## How values are followed
 
-- Nothing is followed into a called function or method, or into another file.
-  A dangerous call that gets a parameter is `REVIEW` at most; the result of a
-  call that was given client input is taken to still hold it. Input that the
-  called function reads from the request itself, or writes to a property or a
-  variable of the caller, is not seen. The one thing read in a called function
-  of the project is whether it can return at all, for the branch of a check.
+- **Calls.** A function, static method, method of an object whose class is
+  known, constructor, written-out callable, closure called where it was written,
+  or literal `include` is followed: into it with the arguments, and back with the
+  return value, by-reference parameters, `global` variables and the variables an
+  include shares. A finding is reported once, at the dangerous call; its text
+  names the first request value and how many others reach it, and the
+  functions passed.
+- **Request input inside a called function** is seen where it reaches a
+  dangerous call there, and where the function returns it or writes it to a
+  by-reference parameter, a `global` variable or a property.
+- **Certain** only when the whole way is certain. A call that may run one of up
+  to three functions is followed and is `REVIEW`. With more than three, the call
+  is not followed. A call that resolves to nothing: a tainted argument stays
+  tainted in the result, and by-reference arguments are unknown.
+- **Depth.** Calls are followed five deep (`CODE_REVIEW_PHP_DEPTH`) and not
+  back into functions that call each other. A call past that, which is given a
+  request value, is looked at once without following anything further, and is
+  `REVIEW`; further down, only what each function shows on its own is left. A
+  scan note counts the calls that were not followed.
+- **Each function is also examined on its own**, with unknown parameters. So a
+  helper that every caller gives a constant is still `REVIEW` where its
+  parameter is built into a dangerous call.
+- **Properties** are collected over the whole project, from writes through
+  `$this` or a variable of a known class, and read as `$this->name`. All objects
+  of a class, and of the classes that extend it, share one value, and the order
+  of the calls is not looked at. Only a private property can be proven harmless,
+  and only when every way it is written was followed. A function that is not the
+  project's, and not one of PHP's known to write to an argument, is taken not
+  to write to what it is given. Static properties are not followed.
+- **Not followed:** a closure that is called somewhere else than it was written;
+  a `[$object, 'method']` kept in a variable; `$GLOBALS`; a `global` value
+  through a function in between that does not name it. A superglobal that a
+  caller replaced is read as raw request data in the function it calls. What a
+  function does to its argument without a by-reference parameter is not seen by
+  the caller (objects).
 - SQL and commands are looked for in the built-in database and process
   functions, PDO, mysqli, the Laravel `DB` and `Process` facades, the `*Raw`
   builder methods, and string conditions. A callable that is written out
@@ -22,6 +51,8 @@ that says what was not checked.
 - Single elements of an array are told apart by written-out keys, one level
   deep. After a write with a computed key, a by-reference use, a sort or a
   merge of two paths, only what holds for the whole array may be left.
+  `array_merge`, `array_replace` and `+` keep an element apart only when the
+  arrays that could give it were written out with constant keys.
 - A check that is not on the design's list of safe forms (a comparison, `switch`,
   `preg_match`, a loose `in_array`) makes a finding `REVIEW`, not silent.
 
@@ -32,8 +63,7 @@ that says what was not checked.
 | `php / code` | `LANG-COV-001`; SQLI-001, CMD-001, PHP-INJ-001 (code), PHP-INJ-002 (include); SECRET-001..006 over PHP and `.env` files |
 | `crypto / php` | PHP-001..015, see `languages/crypto/README.md` |
 
-Not checked: routes, login and permission checks, values passed between
-functions or files, other injection, `unserialize`, file paths, templates and
+Not checked: routes, login and permission checks, other injection, `unserialize`, file paths, templates and
 output escaping, uploads, outbound requests, redirects, configuration, Composer
 dependencies. Run `--sca` for known-vulnerable packages
 in `composer.lock`.

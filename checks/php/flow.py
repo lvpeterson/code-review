@@ -1,9 +1,10 @@
-"""Following values through one function, to the dangerous calls in it.
+"""Following values through one function, to the dangerous calls in it. With an engine (`checks.php.summaries`), the
+walk also asks what the functions of the project that are called do with what they are given.
 
 `analyse(func, project)` gives a `Hit` for every call that gets a value which `values.safe_for` does not call harmless;
-`rules_taint` says which of them are findings. Parameters are unknown and carry their names (`Value.params`), for the
-step that follows values between functions. Nothing here recurses on the depth of the code: the walk is a stack of
-generators. A function that does not end within its budget is left, with what was found so far.
+`rules_taint` says which of them are findings. Parameters are unknown, or what a caller gives, and carry their names
+(`Value.params`). Nothing here recurses on the depth of the code: the walk is a stack of generators. A function that
+does not end within its budget is left, with what was found so far.
 
 Whatever is not understood is unknown, never plain.
 """
@@ -18,13 +19,15 @@ from tree_sitter import Node
 
 from checks.php import tables
 from checks.php.parse import _preorder, node_text
-from checks.php.project import Target
+from checks.php.project import Target, _Type
 from checks.php.tables import ALL_USES, NUMBER_SAFE, Use
 from checks.php.values import (LOST, PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse, concat,
-                               const_text, fold, is_built, is_number, join, judge, lit, safe_for, safe_uses, worst)
+                               const_text, fold, is_built, is_number, join, judge, lit, safe_for, safe_uses, soft_uses,
+                               worst)
 
 __all__ = ["Hit", "Use", "Value", "analyse", "follow", "judge", "safe_for", "values_of"]
 
+CANDIDATES = 3          # of a call that may run one of these: more are not followed from it
 FUNCTION_STEPS = 200_000        # nodes, counted again for every pass of a loop
 FUNCTION_SECONDS = 4.0
 LOOP_PASSES = 6
@@ -62,6 +65,7 @@ class Hit:
     func: object            # the project.Func the call is in
     kind: str = ""          # "unknown-class", "expression", "callback", "method-name", "assert"
     receiver: str = ""
+    chain: tuple = ()       # the functions a value passed, from the function of this walk to the one with the call
 
 
 @dataclass
@@ -77,14 +81,23 @@ class _Spent(Exception):
 
 def _run(generator):
     """Drives the walk: a generator yields another to have it run, and gets what that one returned."""
-    stack, value = [generator], None
+    stack, value, spent = [generator], None, None
     while stack:
         try:
-            stack.append(stack[-1].send(value))
+            if spent is None:
+                stack.append(stack[-1].send(value))
+            else:       # to the walk that asked for the one that ran out: it may be another function's
+                error, spent = spent, None
+                stack.append(stack[-1].throw(error))
             value = None
         except StopIteration as done:
             stack.pop()
             value = done.value
+        except _Spent as error:
+            stack.pop()
+            if not stack:
+                raise
+            spent = error
     return value
 
 
@@ -179,20 +192,26 @@ def made(values: list, lost: bool = False) -> Value:
         params |= value.params
         marks |= value.marks & {"lost"}
         source = source or (value.source if value.state == TAINTED else None)
-    return Value(state, source, params=params, marks=frozenset(marks))
+    soft = frozenset()
+    if any(v.maybe or v.parts for v in values):
+        tainted = [soft_uses(v) for v in values if v.state == TAINTED and not is_number(v)]
+        soft = frozenset.intersection(*tainted) if tainted else soft
+    return Value(state, source, params=params, marks=frozenset(marks), maybe=soft)
 
 
 def changed(value: Value) -> Value:
     """A value after something joined, cut or rewrote it: no longer safe for anything."""
     if value.state == PLAIN:
         return replace(PLAIN_VALUE, marks=value.marks & {"quotes"}) if value.const != "" else value
-    return Value(value.state, value.source, params=value.params, marks=value.marks & {"lost", "quotes"})
+    return Value(value.state, value.source, params=value.params, marks=value.marks & {"lost", "quotes"},
+                 maybe=soft_uses(value) if value.maybe or value.parts else frozenset())
 
 
 def escaped(value: Value, safe: set, maybe: set = frozenset()) -> Value:
     if value.state == PLAIN or "num" in value.marks:
         return value
-    return Value(value.state, value.source, safe=frozenset(safe), maybe=frozenset(maybe), params=value.params,
+    soft = soft_uses(value) - frozenset(safe) if value.maybe or value.parts else frozenset()
+    return Value(value.state, value.source, safe=frozenset(safe), maybe=frozenset(maybe) | soft, params=value.params,
                  marks=value.marks & {"lost"})
 
 
@@ -201,14 +220,15 @@ MAX_FIELDS = 32         # constant keys whose values are kept apart, in one arra
 
 def array_of(value: Value) -> Value:
     """An array with elements like this value."""
-    return replace(value, marks=value.marks | {"array"}, items=None, const=None, fields=None, each=value.fields)
+    return replace(value, marks=value.marks | {"array"}, items=None, const=None, fields=None, each=value.fields,
+                   closed=False)
 
 
 def forget(value: Value) -> Value:
     """The value, when single elements may have been changed or moved."""
-    if value.fields is None and value.each is None and value.items is None:
+    if value.fields is None and value.each is None and value.items is None and not value.closed:
         return value
-    return replace(value, fields=None, each=None, items=None)
+    return replace(value, fields=None, each=None, items=None, closed=False)
 
 
 def field_of(value: Value, key: str | None) -> Value:
@@ -228,10 +248,30 @@ def with_field(value: Value, key: str, new: Value | None) -> tuple | None:
     return tuple(sorted(out, key=lambda x: x[0])) or None
 
 
+def merged_fields(arrays: list, renumbered: bool) -> tuple[tuple | None, bool]:
+    """(`fields`, `closed`) of arrays put together, the one that wins a key first. An element is named only when it is
+    certain which array gives it. `renumbered`: integer keys get new numbers, as in array_merge."""
+    known = [(dict(a.fields or ()), a.closed or a.const == "") for a in arrays]
+    keys = sorted({k for fields, _ in known for k in fields})
+    out, closed = [], all(c for _, c in known) and len(keys) <= MAX_FIELDS
+    for key in keys:
+        if renumbered and key.lstrip("-").isdigit():
+            closed = False
+            continue
+        for fields, complete in known:
+            if not complete:
+                break
+            if key in fields:
+                out.append((key, fields[key]))
+                break
+    return tuple(out[:MAX_FIELDS]) or None, closed
+
+
 def element(value: Value) -> Value:
     """One element of an array, or one character of a text, which ends its safety."""
     if "array" in value.marks:
-        return replace(value, marks=value.marks - {"array"}, keys=None, items=None, fields=value.each, each=None)
+        return replace(value, marks=value.marks - {"array"}, keys=None, items=None, fields=value.each, each=None,
+                       closed=False)
     if value.either and value.parts:
         out = None
         for choice in value.parts:
@@ -264,7 +304,7 @@ def _integer(text: str) -> int:
 
 def _soft(value: Value) -> Value:
     """After a check that may or may not be enough: never certain, and no safer."""
-    return value if value.state == PLAIN else replace(value, maybe=ALL_USES, fields=None, each=None)
+    return value if value.state == PLAIN else replace(value, maybe=ALL_USES, fields=None, each=None, closed=False)
 
 
 class _Walker:
@@ -283,6 +323,21 @@ class _Walker:
         self._constants: dict = cache["constants"]
         self._leaves: dict = {}
         self._assigned: dict = {}
+        # for following calls, see checks.php.summaries; without an engine the walk stays in one function
+        self.engine = None
+        self.remaining = 0                  # how many calls deeper may still be followed
+        self.seeded: dict = {}              # parameters and globals -> what the caller gives
+        self.all_args: Value | None = None
+        self.main = True                    # walking the function itself, not a closure written in it
+        self.returns: Value | None = None
+        self.out_names: frozenset = frozenset()     # variables the caller can see
+        self.outputs: dict = {}
+        self.deep: dict = {}                # hits in the functions that are called
+        self.deep_count: dict = {}          # call with a hit -> how many values are kept for it
+        self.writes: dict = {}              # ("prop", class, name) -> value
+        self.reads: set = set()             # (class, name) of the properties that were asked for
+        self.declared_global: set = set()
+        self.height, self.cut = 0, False
 
     def text(self, node: Node) -> str:
         return node_text(self.tree, node)
@@ -310,14 +365,34 @@ class _Walker:
                 value = Value(safe=NUMBER_SAFE, params=params, marks=frozenset({"num"}))
             elif (param.type or "").lower() == "closure":
                 value = Value(safe=frozenset({Use.CODE}), params=params)
-            # marks the parameter as it was given: whatever changes it drops the mark
-            value = replace(value, marks=value.marks | {("param", param.name)})
             if param.variadic:
                 value = array_of(value)
+            seed = self.seeded.get(param.name) if self.main else None
+            if seed is not None:
+                value = replace(seed, params=params)
+            # marks the parameter as it was given: whatever changes it drops the mark
+            value = replace(value, marks=value.marks | {("param", param.name)})
             self.write(param.name, value)
+            if param.promoted and self.engine and func.cls is not None and func.name.lower() == "__construct":
+                self.engine.write(self, func.cls, param.name, value)
         body = func.node if self.top else func.node.child_by_field_name("body")
         if body is not None:
-            yield self.visit(body)
+            found = yield self.visit(body)
+            if self.engine and self.main:
+                if func.node.type == "arrow_function":
+                    self.returned(found)
+                elif self.top or self.leaves(body) != 2:
+                    self.returned(lit(""))
+
+    def returned(self, value: Value) -> None:
+        """Where the function ends: what it gives, and what the variables the caller sees hold."""
+        self.returns = value if self.returns is None else join(self.returns, value)
+        for name in self.out_names:
+            found = self.read(name)
+            entry = self.env.data.get(name)
+            if entry is not None and entry[0].state == TAINTED and entry[1] >= self._epoch(name):
+                found = entry[0]        # not joined with unknown: it is by reference, so that others see it
+            self.outputs[name] = join(self.outputs[name], found) if name in self.outputs else found
 
     def _scan_names(self, func) -> None:
         """Names that may be changed through another name, and whether the function jumps."""
@@ -721,8 +796,17 @@ class _Walker:
         short = holder is not None and holder.end_byte - holder.start_byte < 80
         written = "".join(self.text(holder).split()) if short else ""
         key = f"->{written}->{name}" if written else None
+        own = self.engine is not None and written == "$this"
         if key and key in self.env.data:
-            return self.read(key)
+            value = self.read(key)
+            if own and self.env.data[key][1] < self._epoch(key):
+                known = self.engine.prop(self, name)
+                value = value if known is None else join(value, known)
+            return value
+        if own:
+            known = self.engine.prop(self, name)
+            if known is not None:
+                return known
         if written == "request()" or written == "$request" and ("request" not in self.env.data or any(
                 p.name == "request" for p in self.func.params)):
             yield self.visit(holder)
@@ -772,8 +856,10 @@ class _Walker:
         for i, key in enumerate(keys):
             keyed = key if i == 0 else join(keyed, key)
         out = array_of(fold(out))
+        closed = fields is not None and len(fields) == len(values) and all(
+            len(_named(entry)) != 1 for entry in _named(node))     # every element has a written-out key
         return replace(out, keys=fold(keyed), items=tuple(items) if written and len(items) < 33 else None,
-                       fields=tuple(sorted(fields.items())) if fields else None)
+                       fields=tuple(sorted(fields.items())) if fields else None, closed=closed)
 
     def on_variadic_unpacking(self, node):
         value = yield self.visit(_first(node))
@@ -814,6 +900,13 @@ class _Walker:
             if holder.type == "variable_name":
                 self.objects.add(self.text(holder)[1:])
             self.write(f"->{''.join(self.text(holder).split())[:80]}->{self.text(name)}", value)
+            if self.engine and holder.type == "variable_name":
+                cls = self.func.cls
+                if self.text(holder) != "$this":
+                    kind = self.project._type_of(self.tree, holder, self.func)
+                    cls = self.project.cls(kind.cls) if kind is not None and kind.cls else None
+                if cls is not None:
+                    self.engine.write(self, cls, self.text(name), value)
             if holder.type == "variable_name" and value.state == TAINTED:
                 var = self.text(holder)[1:]
                 if var != "this":
@@ -879,7 +972,8 @@ class _Walker:
             items = (fold(value),)
         elif append and old.items is not None and len(old.items) < 32:
             items = (*old.items, fold(value))
-        self.write(name, replace(array_of(out), keys=fold(keyed), items=items, fields=fields))
+        closed = old.closed and len(keys) == 1 and first is not None and any(k == first for k, _ in fields or ())
+        self.write(name, replace(array_of(out), keys=fold(keyed), items=items, fields=fields, closed=closed))
 
     def on_augmented_assignment_expression(self, node):
         left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
@@ -920,13 +1014,37 @@ class _Walker:
         for child in _named(node):
             if child.type == "variable_name":
                 self.write(self.text(child)[1:], lit(""))
-            else:
-                yield self.visit(child)
+                continue
+            yield self.visit(child)
+            if child.type == "subscript_expression":
+                self.unset_element(child)
+
+    def unset_element(self, node: Node) -> None:
+        """What is left of an element that is unset is null."""
+        base, keys = self._chain(node)
+        found = self._super(base, keys)
+        if found:
+            first = self._key(found[1][0]) if len(found[1]) == 1 else None
+            if first is not None:
+                self.write(f"\0{found[0]}\0{first}", lit(""))
+            return
+        if base is None or base.type != "variable_name" or self.text(base)[1:] in ("this", "GLOBALS", "_SESSION"):
+            return
+        name = self.text(base)[1:]
+        old = self.read(name)
+        if not (old.const == "" or old is UNKNOWN or "array" in old.marks):
+            return              # an object may give anything for it
+        first = self._key(keys[0])
+        fields = old.fields if first is None else with_field(old, first, lit("") if len(keys) == 1 else None)
+        self.write(name, replace(old, fields=fields, items=None, closed=False))
 
     def on_global_declaration(self, node):
         for child in _named(node):
             if child.type == "variable_name":
-                self.write(self.text(child)[1:], UNKNOWN)
+                name = self.text(child)[1:]
+                self.declared_global.add(name)
+                seed = self.seeded.get(name) if self.main else None
+                self.write(name, UNKNOWN if seed is None else seed)
             else:
                 yield self.other(child)
                 self.clobber()
@@ -956,7 +1074,8 @@ class _Walker:
         if operator == "|>":
             return self.piped(node, left, right_node, right)
         if operator == "+" and ("array" in left.marks or "array" in right.marks):
-            return array_of(join(left, right))
+            fields, closed = merged_fields([left, right], False)
+            return replace(array_of(join(left, right)), fields=fields, closed=closed)
         return self.arithmetic(left, right)
 
     def piped(self, node: Node, value: Value, callee: Node | None, result: Value) -> Value:
@@ -1042,15 +1161,29 @@ class _Walker:
         return lit("1")
 
     def on_yield_expression(self, node):
-        yield self.other(node)
+        value = yield self.other(node)
+        if self.engine and self.main:
+            self.returned(array_of(value))
         return LOST
 
     def on_include_expression(self, node):
         value = yield self.visit(_first(node))
-        if self.project.include_target(node, self.file) is None:
+        target = self.project.include_target(node, self.file)
+        if target is None:
             self.hit(Use.INCLUDE, node, self.text(node).split()[0].split("(")[0] + "()", value)
+        shared = {}
+        if target is not None and self.engine:
+            shared = {name: self.read(name) for name in self.engine.shared_names(target)}
         self.clobber()      # the file that is read shares the variables
-        return UNKNOWN
+        if target is None or not self.engine:
+            return UNKNOWN
+        got = yield self.engine.include(self, node, target, shared)
+        if got is None:
+            return UNKNOWN
+        returns, outputs = got
+        for name, found, _ in outputs:
+            self.write(name, found)
+        return join(returns, UNKNOWN) if returns.state == TAINTED else UNKNOWN
 
     on_include_once_expression = on_include_expression
     on_require_expression = on_include_expression
@@ -1118,7 +1251,12 @@ class _Walker:
     def on_echo_statement(self, node):
         yield self.other(node)
 
-    on_return_statement = on_echo_statement
+    def on_return_statement(self, node):
+        child = _first(node)
+        value = (yield self.visit(child)) if child is not None else lit("")
+        if self.engine and self.main:
+            self.returned(value)
+
     on_exit_statement = on_echo_statement
 
     def leaves(self, node: Node | None) -> int:
@@ -1634,11 +1772,13 @@ class _Walker:
     def apply(self, facts: list, counts: bool) -> None:
         """What a check says about a variable. It makes it harmless only when `counts`: the other way leaves."""
         for key, node, strength in facts:
+            if self.engine and key.startswith("->$this->"):
+                self.engine.check(self, key[len("->$this->"):])
             if key.startswith(_ELEMENT):
                 name, element_ = key[len(_ELEMENT):].split("\0", 1)
                 old = self.read(name)
                 new = PLAIN_VALUE if counts and strength == "plain" else _soft(field_of(old, element_))
-                self.write(name, replace(old, fields=with_field(old, element_, new)))
+                self.write(name, replace(old, fields=with_field(old, element_, new), closed=False))
                 continue
             if counts and strength == "plain":
                 self.write(key, PLAIN_VALUE)
@@ -1651,7 +1791,10 @@ class _Walker:
                     self.source(node) if name not in tables.SERVER_ARRAYS or tables.REQUEST_KEY.fullmatch(first)
                     else UNKNOWN)
             else:
-                value = self.read(key)
+                known = None
+                if self.engine and key.startswith("->$this->"):
+                    known = self.engine.prop(self, key[len("->$this->"):])
+                value = self.read(key) if known is None else known
             self.write(key, _soft(value))
 
     # ------------------------------------------------------------ calls
@@ -1690,7 +1833,7 @@ class _Walker:
         if not by_name:
             self.call_value(node, callee, values)
             self.changes_arguments(node, "", target, values, nodes)
-            return made(values + [callee], True)
+            return (yield self.into(node, target, values, nodes, made(values + [callee], True)))
         name = _short(target.name) or written
         project_code = target.kind == "project"
         if written in _EXITS:
@@ -1708,7 +1851,98 @@ class _Walker:
         if project_code or self.touched(nodes):
             self.bump(_PROPS)
         self.changes_arguments(node, name, target, values, nodes)
+        if self.engine and not project_code and name in tables.CALLBACKS:
+            result = yield self.callback(node, name, values, nodes, result)
+        return (yield self.into(node, target, values, nodes, result))
+
+    def into(self, node: Node, target, values: list, nodes: list, result: Value, holder: Value | None = None):
+        """What a call gives when it runs code of the project: what the summary of that code says."""
+        if target.kind == "closure" and self.engine and target.func is not None:
+            captured = self.captured.get(target.func.node.start_byte)
+            if captured is None:
+                return result
+        elif target.kind == "project" and self.engine and target.func is not None:
+            captured = None
+        else:
+            if target.kind != "unresolved" or not target.candidates:
+                return result
+            if self.engine and not target.cut and len(target.candidates) <= CANDIDATES:
+                for func in target.candidates:
+                    yield self.engine.follow(self, node, func, values, nodes, soft=True, holder=holder)
+            return _soft(result)        # a way through "one of these" is never certain
+        got = yield self.engine.follow(self, node, target.func, values, nodes, holder=holder, captured=captured)
+        if got is None:
+            return _soft(result)
+        returns, outputs = got
+        for name, value, place in outputs:
+            if place is not None:
+                yield self.assign(place, value)
+            elif self.top or name in self.declared_global:
+                self.write(name, value)
+        return returns
+
+    def callback(self, node: Node, name: str, values: list, nodes: list, result: Value):
+        """A function of the project that is named to a function which calls it."""
+        at = tables.CALLBACKS[name]
+        if len(values) <= at:
+            return result
+        target = self.callable_target(values[at], nodes[at] if at < len(nodes) else None)
+        if target is None:
+            return result
+        rest = [element(v) for i, v in enumerate(values) if i != at]
+        if name in tables.CALLERS:
+            given = values[1:]
+            if name.endswith("_array") and given:
+                given = list(given[0].items or (element(given[0]),) * 4)
+        elif name in ("usort", "uasort", "uksort"):
+            given = rest[:1] * 2
+        elif name == "array_reduce":
+            given = [values[2] if len(values) > 2 else lit(""), element(values[0])]
+        elif name == "preg_replace_callback":
+            given = [array_of(element(values[2]))] if len(values) > 2 else []
+        elif name in ("array_walk", "array_walk_recursive"):
+            given = [element(values[0]), keys_of(values[0]), *values[2:]]
+        elif name == "array_map":
+            given = rest
+        else:
+            given = rest[:1]
+        found = yield self.into(node, target, given, [], result)
+        if name in tables.CALLERS:
+            return found
+        if name == "array_map" and found is not result:
+            return array_of(found)
         return result
+
+    def callable_target(self, value: Value, node: Node | None) -> Target | None:
+        """What a written-out callable runs: `'f'`, `'C::m'`, `[$this, 'm']`, `[C::class, 'm']`."""
+        kind = None
+        if value.items is not None and len(value.items) == 2:
+            holder, named = value.items
+            method = (named.const or "").lower()
+            written = holder.const
+            node = _bare(node)
+            if not written and node is not None and node.type == "array_creation_expression":
+                first = _named(node)
+                if first:
+                    kind = self.project._type_of(self.tree, _first(first[0]), self.func)
+        else:
+            written, separator, method = (value.const or "").partition("::")
+            if not separator:
+                group = self.project.functions.get(written.lstrip("\\").lower()) if written else None
+                if not group:
+                    return None
+                func = group[0]
+                if len(group) == 1 and not (func.conditional or func.unread or func.guarded):
+                    return Target("project", func.name.lower(), func=func)
+                return Target("unresolved", func.name.lower(), candidates=tuple(group))
+            method = method.lower()
+        if not method or "::" in method:
+            return None
+        if written:
+            kind = _Type(self.project.resolve_name(written.lstrip("\\"), self.func, "class"), exact=True)
+        if kind is None or kind.cls is None:
+            return None
+        return self.project._dispatch(kind, method, self.func, instance=not written)
 
     def called_names(self, value: Value) -> list:
         """The functions that a value names, when it is constant."""
@@ -1908,6 +2142,8 @@ class _Walker:
         first = values[0] if values else UNKNOWN
         if target.kind == "project":
             return made(values, True)
+        if name in ("func_get_args", "func_get_arg") and trusted and self.all_args is not None:
+            return self.all_args if name == "func_get_args" else element(self.all_args)
         if name in tables.SOURCE_FUNCTIONS:
             value = self.source(node, f"{name}()")
             if name == "filter_input":
@@ -1988,7 +2224,11 @@ class _Walker:
                     merged = join(merged, value)
             if name in ("array_pop", "array_shift", "current", "reset", "end", "next", "prev"):
                 return element(first)
-            return replace(merged, items=None, fields=None, each=None if name == "array_column" else merged.each)
+            fields, closed = None, False
+            if name in ("array_merge", "array_replace") and not any(n.type == "variadic_unpacking" for n in nodes):
+                fields, closed = merged_fields(values[::-1], name == "array_merge")
+            return replace(merged, items=None, fields=fields, closed=closed,
+                           each=None if name == "array_column" else merged.each)
         if name == "str_repeat" and first.state == PLAIN:     # however often, it is the same text
             return replace(PLAIN_VALUE, marks=first.marks & {"quotes"})
         if name == "array_fill" and len(values) > 2 and values[2].state == PLAIN:
@@ -2142,7 +2382,7 @@ class _Walker:
         if (text == "$this" or target.kind == "project" or any(self.text(n) == "$this" for n in nodes)
                 or self.touched([holder, *nodes])):
             self.bump(_PROPS)
-        return result
+        return (yield self.into(node, target, values, nodes, result, None if text == "$this" else receiver))
 
     on_nullsafe_member_call_expression = on_member_call_expression
 
@@ -2177,7 +2417,7 @@ class _Walker:
         self.changes_arguments(node, method, target, values, nodes)
         if target.kind != "builtin" or self.touched(nodes):
             self.bump(_PROPS)
-        return result
+        return (yield self.into(node, target, values, nodes, result))
 
     def _backed_enum(self, written: str) -> bool:
         cls = self.project.cls(self.project.resolve_name(written, self.func, "class"))
@@ -2260,7 +2500,9 @@ class _Walker:
         self.changes_arguments(node, "__construct", target, values, nodes)
         if target.kind == "project":
             self.bump(_PROPS)
-        return made(values, target.kind != "builtin")
+        result = made(values, target.kind != "builtin")
+        yield self.into(node, target, values, nodes, result)
+        return result
 
     # ------------------------------------------------------------ hits
 

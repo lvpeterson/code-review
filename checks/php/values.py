@@ -39,6 +39,7 @@ class Value:
     # Of an array: ((constant key, its value), ...). An element named here has that value; any other is like the whole.
     fields: tuple | None = None
     each: tuple | None = None       # the same, for every element that is itself an array
+    closed: bool = False            # of an array: `fields` names all its elements, and each is certainly there
     size: int = 1
     depth: int = 0
 
@@ -119,6 +120,8 @@ def join(a: Value, b: Value) -> Value:
     if a is b or a == b:
         return a
     out = _join(a, b)
+    if out.closed:
+        out = replace(out, closed=False)
     if out.items is not None and a.items != b.items:
         out = replace(out, items=None)
     if a.fields is None and b.fields is None and a.each is None and b.each is None:
@@ -207,6 +210,21 @@ def safe_uses(value: Value) -> frozenset:
         if not bad and (use not in _CONTEXT_USES or context[0] == _start(use)[0]):
             out.add(use)
     return frozenset(out)
+
+
+def soft_uses(value: Value) -> frozenset:
+    """The uses for which nothing is certain about any tainted piece of the value."""
+    out, todo = None, [(value, _NONE)]
+    while todo:
+        current, soft = todo.pop()
+        soft = soft | current.maybe if current.maybe else soft
+        if current.parts:
+            todo.extend((part, soft) for part in current.parts)
+        elif current.state == TAINTED and "num" not in current.marks:
+            out = soft if out is None else out & soft
+            if not out:
+                break
+    return out or _NONE
 
 
 def _leaves(value: Value):

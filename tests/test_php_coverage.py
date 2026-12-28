@@ -91,7 +91,7 @@ def test_framework_names(tmp_path):
 def test_forced_scans(tmp_path):
     _laravel(tmp_path)
     ((_, f),) = _cov(enumerate_target(tmp_path, force_language="php"))
-    assert "followed inside one function only" in f.description
+    assert "followed within and across functions and files" in f.description
     ((_, f),) = _cov(enumerate_target(tmp_path, force_language="php", force_framework="laravel"))
     assert "no analyzer exists for the framework 'laravel'" in f.description and f.file == "composer.json"
     empty = tmp_path / "empty"

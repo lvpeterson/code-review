@@ -117,7 +117,7 @@ UNKNOWN = {
     "length": q(SEL + "\" . strlen($_GET['a'])"),
     "sprintf number": q("sprintf('SELECT * FROM t WHERE a = %d', $_GET['a'])"),
     "branch": "$x = 'a';\nif ($c) { $x = $unknown; }\n" + q(SEL + '$x"'),
-    "project result": "function h() { return 1; }\n$sql = h();\n" + q("$sql"),
+    "project result": "function h($r) { return mysqli_fetch_row($r)[0]; }\n$sql = h($res);\n" + q('"SELECT $sql"'),
     "unresolved result": "$sql = $this->build();\n" + q("$sql"),
     "env key": q(SEL + "\" . getenv($k)"),
     "globals array": q(SEL + "\" . $GLOBALS['t']"),
@@ -148,6 +148,7 @@ QUIET = {
     "match constants": "$col = match ($_GET['s']) { 'a' => 'name', default => 'id' };\n"
                        + q('"SELECT * FROM t ORDER BY $col"'),
     "ternary constants": "$d = $_GET['d'] == 'a' ? 'asc' : 'desc';\n" + q('"SELECT * FROM t ORDER BY id $d"'),
+    "project constant": "function h() { return 1; }\n$sql = h();\n" + q("$sql"),
     "pure of constants": "$t = strtolower('A');\n" + q('"SELECT * FROM " . trim($t)'),
 }
 
@@ -177,7 +178,7 @@ SAFE = {
     "int param changed": ("function f($c, int $x) {\n $x = $_GET['a'];\n" + q(SEL + '$x"') + "}\n", "C"),
     "framework int": (q(SEL + "\" . $request->integer('a') . $request->query->getInt('b')"), None),
     "framework int, project's": ("class R { function integer($k) { return $_GET[$k]; } }\n"
-                                 + q(SEL + "\" . $request->integer($_GET['a'])"), "C"),
+                                 + q(SEL + "\" . $request->integer($_GET['a'])"), "R"),     # one of these
     "project intval": ("namespace App;\nfunction intval($v) { return $v; }\n" + q(SEL + "\" . intval($_GET['a'])"),
                        "C"),
     "project escaper": ("function e($v) { return $v; }\n$y = e($_GET['a']);\n" + q(SEL + '$y"'), "C"),
@@ -504,6 +505,22 @@ TWINS = {
                           "call_user_func('" + SYSTEM + "', $_GET['a']);\n"),
     "callable map": ("$db = new PDO('x');\narray_map([$db, 'query'], ['SELECT 1']);\n", None,
                      "$db = new PDO('x');\narray_map([$db, 'query'], $_GET['a']);\n"),
+    "unset element": (MIXED + "unset($d['q']);\n" + q(SEL + "\" . $d['q']"), None,
+                      MIXED + "unset($d['id']);\n" + q(SEL + "\" . $d['q']")),
+    "unset superglobal element": ("unset($_GET['a']);\n" + q(SEL + "\" . $_GET['a']"), None,
+                                  "unset($_GET['b']);\n" + q(SEL + "\" . $_GET['a']")),
+    "merge, the last wins": (q(SEL + "\" . array_merge(['k' => $_GET['a']], ['k' => 'safe'])['k']"), None,
+                             q(SEL + "\" . array_merge(['k' => 'safe'], ['k' => $_GET['a']])['k']")),
+    "replace, the last wins": (q(SEL + "\" . array_replace(['k' => $_GET['a']], ['k' => 'safe'])['k']"), None,
+                               q(SEL + "\" . array_replace(['k' => 'safe'], ['k' => $_GET['a']])['k']")),
+    "union, the first wins": ("$a = ['k' => $_GET['a']];\n$b = ['k' => 'safe'];\n" + q(SEL + "\" . ($b + $a)['k']"),
+                              None, "$a = ['k' => $_GET['a']];\n$b = ['k' => 'safe'];\n"
+                              + q(SEL + "\" . ($a + $b)['k']")),
+    "merge of defaults and the request": (
+        "$d = ['sort' => 'id'];\n" + q(SEL + "\" . array_merge($_GET, $d)['sort']"), None,
+        "$d = ['sort' => 'id'];\n" + q(SEL + "\" . array_merge($d, $_GET)['sort']")),
+    "union with the request": ("$d = ['sort' => 'id'];\n" + q(SEL + "\" . ($d + $_GET)['sort']"), None,
+                               "$d = ['sort' => 'id'];\n" + q(SEL + "\" . ($_GET + $d)['sort']")),
     "mb_ereg": ("$m = 'a';\nmb_ereg('x', $_GET['s'], $o);\n" + q(SEL + '$m"'), None,
                 "$m = 'a';\nmb_ereg('(.*)', $_GET['s'], $m);\n$m = $_GET['s'];\n" + q(SEL + '$m"')),
 }

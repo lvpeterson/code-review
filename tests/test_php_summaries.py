@@ -1,0 +1,307 @@
+"""Following values across functions and files.
+
+Each case is a project of a few files. "C" is a certain finding, "R" a REVIEW one; the file and line are those of the
+dangerous call.
+"""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+
+from checks.php import project as php
+from checks.php.flow import Use
+from checks.php.rules_taint import scan
+from checks.php.summaries import DEPTH, depth_limit, summary
+
+GET, SYSTEM = "$_" + "GET", "sys" + "tem"      # in parts, so that no committed file looks like a web shell
+SEL = '"SELECT * FROM t WHERE a = '
+
+
+def make(tmp_path, files):
+    for name, code in files.items():
+        path = tmp_path / (name if "." in name else f"{name}.php")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("<?php\n" + code, encoding="utf-8", newline="\n")
+    return php.build(Path(tmp_path))
+
+
+def run(tmp_path, files):
+    return scan(make(tmp_path, files))
+
+
+def found(tmp_path, files):
+    return [(f.file, "R" if f.confidence else "C") for f in run(tmp_path, files)[0]]
+
+
+def q(expression):
+    return f"mysqli_query($c, {expression});\n"
+
+
+def fn(name, body, params="$v"):
+    return f"function {name}({params}) {{\n{body}}}\n"
+
+
+SINK = fn("run", "global $c;\n" + q(SEL + '" . $v'))
+CALL = f"run({GET}['a']);\n"
+
+
+def test_source_helper_and_sink_in_three_files(tmp_path):
+    files = {"page": f"$id = {GET}['id'];\nshow($id);\n",
+             "helper": fn("show", "run(trim($v));\n"),
+             "db": SINK}
+    (f,), _ = run(tmp_path, files)
+    assert (f.check_id, f.file, f.line, f.severity, f.confidence) == ("SQLI-001", "db.php", 4, "high", None)
+    for part in ("$_GET['id']", "page.php line 2", "show()", "run()", "mysqli_query()", "db.php line 4"):
+        assert part in f.description, part
+
+
+def test_one_helper_many_callers(tmp_path):
+    files = {"db": SINK, **{f"p{i:02}": f"run({GET}['k{i}']);\n" for i in range(20)}}
+    (f,), _ = run(tmp_path, files)
+    assert "$_GET['k0'] (p00.php line 2) (and 19 other sources)" in f.description
+
+
+def test_the_result_does_not_depend_on_the_order_of_files(tmp_path):
+    files = {"db": SINK, **{f"p{i}": f"run({GET}['k{i}']);\n" for i in range(5)},
+             "s": "class S { private $q;\n function a($x) { $this->q = $x; }\n function b() { global $c;\n"
+                  + q("$this->q") + "}\n}\n$s = new S();\n$s->a(" + GET + "['z']);\n"}
+    one = make(tmp_path, files)
+    first = scan(one)
+    one.files = dict(reversed(one.files.items()))
+    assert scan(one) == first
+
+
+# name -> (files, what is found, as (file, "C" or "R"))
+CASES = {
+    "called helper with constants only": ({"db": SINK, "a": "run('1');\n"}, [("db.php", "R")]),
+    "request returned": ({"a": "function input() { return " + GET + "['q']; }\n", "b": q(SEL + '" . input()')},
+                         [("b.php", "C")]),
+    "number returned": ({"a": "function id() { return (int) " + GET + "['id']; }\n", "b": q(SEL + '" . id()')}, []),
+    "helper returns a safe form": ({"a": fn("esc", "global $c;\nreturn mysqli_real_escape_string($c, $v);\n"),
+                                    "b": q(SEL + "'\" . esc(" + GET + "['a']) . \"'\"")}, []),
+    "safe form used unquoted": ({"a": fn("esc", "global $c;\nreturn mysqli_real_escape_string($c, $v);\n"),
+                                 "b": q(SEL + '" . esc(' + GET + "['a'])")}, [("b.php", "C")]),
+    "one path returns it raw": ({"a": fn("esc", "if ($v > 1) { return $v; }\nreturn (int) $v;\n"),
+                                 "b": q(SEL + '" . esc(' + GET + "['a'])")}, [("b.php", "C")]),
+    "quoted here, run there": ({"a": fn("run", "global $c;\n" + q("$v")),
+                                "b": "run(\"SELECT * FROM t WHERE a = '\" . mysqli_real_escape_string($c, " + GET
+                                     + "['a']) . \"'\");\n"}, []),
+    "quoted here, run there, raw": ({"a": fn("run", "global $c;\n" + q("$v")),
+                                     "b": "run(\"SELECT * FROM t WHERE a = '\" . " + GET + "['a'] . \"'\");\n"},
+                                    [("a.php", "C")]),
+    "escaped there, quoted here": ({"a": fn("run", "global $c;\n" + q(SEL + "'$v'\"")),
+                                    "b": "run(mysqli_real_escape_string($c, " + GET + "['a']));\n"}, [("a.php", "R")]),
+    "default value": ({"a": fn("run", q(SEL + '" . $v'), "$c, $v = 'x'") + "run($c);\n"}, [("a.php", "R")]),
+    "int parameter": ({"a": fn("run", q(SEL + '" . $v'), "int $v"), "b": CALL}, []),
+    "by reference out": ({"a": fn("read", "$out = " + GET + "['a'];\n", "&$out"),
+                          "b": "read($x);\n" + q(SEL + '" . $x')}, [("b.php", "C")]),
+    "by reference cleaned": ({"a": fn("clean", "$v = (int) $v;\n", "&$v"),
+                              "b": "$x = " + GET + "['a'];\nclean($x);\n" + q(SEL + '" . $x')}, []),
+    "global written": ({"a": "function load() { global $x;\n $x = " + GET + "['a']; }\n",
+                        "b": "load();\n" + q(SEL + '" . $x')}, [("b.php", "C")]),
+    "global read": ({"a": "function show() { global $x, $c;\n" + q(SEL + '" . $x') + "}\n",
+                     "b": "$x = " + GET + "['a'];\nshow();\n"}, [("a.php", "C")]),
+    "shared with an include": ({"page": "$id = " + GET + "['id'];\ninclude 'query.php';\n",
+                                "query": q(SEL + '" . $id')}, [("query.php", "C")]),
+    "set by an include": ({"page": "require_once 'load.php';\n" + q(SEL + '" . $id'),
+                           "load": "$id = " + GET + "['id'];\n"}, [("page.php", "C")]),
+    "made safe by an include": ({"page": "$id = " + GET + "['id'];\ninclude 'load.php';\n" + q(SEL + '" . $id'),
+                                 "load": "$id = (int) $id;\n"}, []),
+    "include in a function": ({"page": fn("show", "$id = $v;\ninclude 'query.php';\n") + f"show({GET}['a']);\n",
+                               "query": q(SEL + '" . $id')}, [("query.php", "C")]),
+    "constructor injection": ({"a": "class R { private $db;\n function __construct($db) { $this->db = $db; }\n"
+                                    " function find($v) { $this->db->query(\"SELECT * FROM t WHERE a = $v\"); }\n}\n",
+                               "b": "$r = new R(new PDO('x'));\n$r->find(" + GET + "['a']);\n"}, [("a.php", "C")]),
+    "property from the constructor": ({"a": "class R { private $v;\n function __construct($v) { $this->v = $v; }\n"
+                                            " function run() { global $c;\n" + q(SEL + '" . $this->v') + "}\n}\n",
+                                       "b": "$r = new R(" + GET + "['a']);\n$r->run();\n"}, [("a.php", "C")]),
+    "promoted property": ({"a": "class R { function __construct(private $v) {}\n function run() { global $c;\n"
+                                + q(SEL + '" . $this->v') + "}\n}\n",
+                           "b": "$r = new R(" + GET + "['a']);\n$r->run();\n"}, [("a.php", "C")]),
+    "builder": ({"a": "class B { private $sql = 'SELECT * FROM t';\n"
+                      " function where($v) { $this->sql .= \" WHERE a = $v\"; return $this; }\n"
+                      " function get() { global $c;\n" + q("$this->sql") + "}\n}\n",
+                 "b": "$b = new B();\n$b->where(" + GET + "['a']);\n$b->get();\n"}, [("a.php", "C")]),
+    "connection kept": ({"a": "class R { private $db;\n function __construct() { $this->db = DB::connection('x'); }\n"
+                              " function f() { $this->db->select('SELECT ' . " + GET + "['a']); }\n}\n"},
+                        [("a.php", "C")]),
+    "private and constant": ({"a": "class R { private $t = 'users';\n function f() { global $c;\n"
+                                   + q('"SELECT * FROM {$this->t}"') + "}\n}\n"}, []),
+    "private set to constants": ({"a": "class R { private $t;\n function __construct() { $this->t = 'users'; }\n"
+                                       " function f() { global $c;\n" + q('"SELECT * FROM {$this->t}"') + "}\n}\n"},
+                                  []),
+    "public property": ({"a": "class R { public $t = 'users';\n function f() { global $c;\n"
+                              + q('"SELECT * FROM {$this->t}"') + "}\n}\n"}, [("a.php", "R")]),
+    "private written by name": ({"a": "class R { private $t = 'users';\n function __set($n, $v) { $this->$n = $v; }\n"
+                                      " function f() { global $c;\n" + q('"SELECT * FROM {$this->t}"') + "}\n}\n"},
+                                 [("a.php", "R")]),
+    "private written by a parameter": ({"a": "class R { private $t = 'users';\n function set($t) { $this->t = $t; }\n"
+                                             " function f() { global $c;\n" + q('"SELECT * FROM {$this->t}"')
+                                             + "}\n}\n"}, [("a.php", "R")]),
+    "private by reference": ({"a": "class R { private $t = 'users';\n function set() { fill($this->t); }\n"
+                                   " function f() { global $c;\n" + q('"SELECT * FROM {$this->t}"') + "}\n}\n"
+                                   "function fill(&$x) { $x = " + GET + "['a']; }\n"}, [("a.php", "C")]),
+    "property of a parent": ({"a": "class P { protected $v;\n function __construct($v) { $this->v = $v; } }\n",
+                              "b": "class K extends P { function run() { global $c;\n" + q(SEL + '" . $this->v')
+                                   + "} }\n$k = new K(" + GET + "['a']);\n$k->run();\n"}, [("b.php", "C")]),
+    "static method": ({"a": "class R { static function run($v) { global $c;\n" + q(SEL + '" . $v') + "} }\n",
+                       "b": "R::run(" + GET + "['a']);\n"}, [("a.php", "C")]),
+    "method of a new object": ({"a": "class R { function run($v) { global $c;\n" + q(SEL + '" . $v') + "} }\n",
+                                "b": "(new R())->run(" + GET + "['a']);\n"}, [("a.php", "C")]),
+    "one of several methods": ({"a": "class R { function run($v) { global $c;\n" + q(SEL + '" . $v') + "} }\n",
+                                "b": "function f($o) { $o->run(" + GET + "['a']); }\n"}, [("a.php", "R")]),
+    "result of one of several": ({"a": "class R { function get($v) { return $v; } }\n",
+                                  "b": "$x = $o->get(" + GET + "['a']);\n" + q(SEL + '" . trim($x)')},
+                                 [("b.php", "R")]),
+    "unresolved call": ({"b": "$x = $o->nobody(" + GET + "['a']);\n" + q(SEL + '" . $x')}, [("b.php", "C")]),
+    "unresolved call, by reference": ({"a": "class R { function run(&$v) {} }\n",
+                                       "b": "function f($c, $o) { $v = 'a';\n$o->run($v);\n" + q(SEL + '$v"') + "}\n"},
+                                      [("b.php", "R")]),
+    "unread function": ({"a": "function esc($v) { $a = ; return (int) $v; }\n",
+                         "b": q(SEL + '" . esc(' + GET + "['a'])")}, [("b.php", "R")]),
+    "not understood on the way": ({"a": fn("pick", "$n = 'v';\nreturn $$n;\n"),
+                                   "b": q(SEL + '" . pick(' + GET + "['a'])")}, [("b.php", "R")]),
+    "all arguments": ({"a": fn("run", "$a = func_get_args();\n" + SYSTEM + "($a[0]);\n", ""), "b": CALL},
+                      [("a.php", "C")]),
+    "variadic and spread": ({"a": fn("run", SYSTEM + "($v[0]);\n", "...$v"), "b": f"run(...{GET}['a']);\n"},
+                            [("a.php", "C")]),
+    "named argument": ({"a": fn("run", SYSTEM + "($v);\n", "$u, $v"), "b": f"run(v: {GET}['a'], u: 1);\n"},
+                       [("a.php", "C")]),
+    "call_user_func": ({"a": fn("echoed", "return $v;\n"),
+                        "b": q(SEL + "\" . call_user_func('echoed', " + GET + "['a'])")}, [("b.php", "C")]),
+    "callable of an object": ({"a": "class R { function run($v) { global $c;\n" + q(SEL + '" . $v') + "}\n"
+                                    " function go() { array_map([$this, 'run'], " + GET + "['a']); }\n}\n"},
+                              [("a.php", "C")]),
+    "array_map": ({"a": fn("num", "return (int) $v;\n"),
+                   "b": "$i = array_map('num', " + GET + "['i']);\n" + q('"SELECT " . implode(",", $i)')}, []),
+    "closure": ({"a": "$run = function ($v) use ($c) {\n" + q(SEL + '" . $v') + "};\n$run(" + GET + "['a']);\n"},
+                [("a.php", "C")]),
+    "generator": ({"a": fn("each", "yield $v;\n"),
+                   "b": "foreach (each(" + GET + "['a']) as $x) {\n" + q(SEL + '" . $x') + "}\n"}, [("b.php", "C")]),
+    "recursion": ({"a": fn("walk", "global $c;\n" + q(SEL + '" . $v') + "walk($v);\n"), "b": f"walk({GET}['a']);\n"},
+                  [("a.php", "C")]),
+    "recursion returns the raw value": ({"a": fn("last", "if ($v) { return last($v); }\nreturn $v;\n"),
+                                        "b": q(SEL + '" . last(' + GET + "['a'])")}, [("b.php", "C")]),
+    "only recursion returns it": ({"a": fn("last", "if ($v) { return last(trim($v)); }\nreturn 'x';\n"),
+                           "b": q(SEL + '" . last(' + GET + "['a'])")}, [("b.php", "R")]),
+    "mutual recursion": ({"a": fn("odd", "even($v);\n"),
+                          "b": fn("even", "global $c;\n" + q(SEL + '" . $v') + "odd($v);\n"),
+                          "c": f"odd({GET}['a']);\n"}, [("b.php", "R")]),
+}
+
+
+@pytest.mark.parametrize("files, expected", CASES.values(), ids=CASES)
+def test_across(tmp_path, files, expected):
+    assert found(tmp_path, files) == expected
+
+
+def chain(length, last):
+    """f1 calls f2 ... calls f<length>, which holds `last`."""
+    return "".join(fn(f"f{i}", f"f{i + 1}($v);\n") for i in range(1, length)) + fn(f"f{length}", last)
+
+
+@pytest.mark.parametrize("length, expected", [(DEPTH, "C"), (DEPTH + 1, "R")])
+def test_five_calls_deep(tmp_path, length, expected):
+    files = {"a": chain(length, SYSTEM + "($v);\n"), "b": f"f1({GET}['a']);\n"}
+    findings, notes = run(tmp_path, files)
+    assert [("R" if f.confidence else "C") for f in findings] == [expected]
+    assert any("Calls that were not followed" in n for n in notes) == (expected == "R")
+
+
+def test_a_value_returned_through_too_many_calls(tmp_path):
+    code = "".join(f"function r{i}($v) {{ return r{i + 1}($v); }}\n" for i in range(1, 7))
+    code += "function r7($v) { return $v; }\n"
+    assert found(tmp_path, {"a": code, "b": q(SEL + '" . r1(' + GET + "['a'])")}) == [("b.php", "R")]
+
+
+def test_the_depth_setting(tmp_path, monkeypatch):
+    for value, expected in [("7", 7), ("0", 0), ("-1", DEPTH), ("deep", DEPTH), ("", DEPTH)]:
+        monkeypatch.setenv("CODE_REVIEW_PHP_DEPTH", value)
+        assert depth_limit() == expected
+    monkeypatch.setenv("CODE_REVIEW_PHP_DEPTH", "9")
+    files = {"a": chain(8, SYSTEM + "($v);\n"), "b": f"f1({GET}['a']);\n"}
+    assert found(tmp_path, files) == [("a.php", "C")]
+
+
+def test_thousands_of_calls_deep(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODE_REVIEW_PHP_DEPTH", "1000")
+    files = {"a": chain(3000, SYSTEM + "($v);\n"), "b": f"f1({GET}['a']);\n"}
+    findings, notes = run(tmp_path, files)
+    assert findings and any("not followed" in n for n in notes)
+
+
+def test_the_summary_of_one_function(tmp_path):
+    project = make(tmp_path, {"a": "function g($v) { " + SYSTEM + "($v); }\n"
+                                   "function f($v, &$out) { $out = $v; g($v); return 'a'; }\n"})
+    f = project.files["a.php"].funcs[2]
+    got = summary(f, project)
+    assert got.returns.const == "a" and ("ref", "out") in got.writes
+    assert [(h.use, h.chain) for h in got.hits] == [(Use.COMMAND, ("g()",))]
+
+
+def test_a_spent_scan_keeps_what_was_found(tmp_path, monkeypatch):
+    from checks.php import rules_taint
+
+    class Short:
+        def __init__(self, seconds):
+            self.asked = 0
+
+        def spent(self):
+            self.asked += 1
+            return self.asked > 1
+
+        def left(self):
+            return 0.0
+
+    monkeypatch.setattr(rules_taint, "Budget", Short)
+    findings, notes = run(tmp_path, {"a": f"{SYSTEM}({GET}['a']);\n", "b": "$x = 1;\n"})
+    assert [f.file for f in findings] == ["a.php"]
+    assert any("time for the scan was spent" in n and "b.php" in n for n in notes)
+
+
+# a private property that PHP's own functions or a check may change is not taken for what was assigned to it
+PROP = ("class R { private $t = 'users';\n function f() { global $c;\n" + q('"SELECT * FROM {$this->t}"') + "}\n%s}\n")
+
+
+@pytest.mark.parametrize("method", ["function g($s) { preg_match('/(.*)/', $s, $this->t); }",
+                                    "function g($s) { array_push($this->t, $s); }",
+                                    "function g() { settype($this->t, 'string'); }",
+                                    "function g(array $s) { foreach ($s as $this->t) {} }"])
+def test_a_property_written_in_another_way(tmp_path, method):
+    assert found(tmp_path, {"a": PROP % (method + "\n")}) == [("a.php", "R")]
+
+
+def test_a_checked_property_is_not_certain(tmp_path):
+    code = ("class R { private $s;\n function __construct($v) { $this->s = $v;\n"
+            "  if (!in_array($this->s, ['a'], true)) die; }\n function f() { global $c;\n" + q(SEL + '" . $this->s')
+            + "}\n}\nnew R(" + GET + "['x']);\n")
+    assert found(tmp_path, {"a": code}) == [("a.php", "R")]
+
+
+def test_a_walk_that_ran_out_proves_nothing(tmp_path, monkeypatch):
+    from checks.php import flow
+
+    monkeypatch.setattr(flow, "FUNCTION_STEPS", 60)
+    files = {"a": fn("esc", "if ($v) { return 1; }\n" + "$a = 1;\n" * 100 + "return $v;\n"),
+             "b": q(SEL + '" . esc(' + GET + "['a'])")}
+    findings, notes = run(tmp_path, files)
+    assert [(f.file, f.confidence) for f in findings] == [("b.php", "REVIEW")]
+    assert any("not followed to the end" in n and "a.php" in n for n in notes)
+
+
+def test_two_hundred_files(tmp_path):
+    files = {}
+    for i in range(200):
+        files[f"d{i % 10}/m{i}"] = (
+            f"class M{i} {{ private $t = 't{i}';\n function find($id) {{ global $c;\n"
+            f"  return mysqli_query($c, \"SELECT * FROM {{$this->t}} WHERE id = \" . h{i}($id)); }}\n}}\n"
+            f"function h{i}($v) {{ return h{(i + 1) % 200}_x(trim($v), 'k{i}'); }}\n"
+            f"function h{i}_x($v, $k) {{ return shared($v); }}\n"
+            f"(new M{i}())->find({GET}['id']);\n")
+    files["shared"] = "function shared($v) { return $v; }\n"
+    start = time.perf_counter()
+    findings, _ = run(tmp_path, files)
+    assert time.perf_counter() - start < 60
+    assert len(findings) == 200 and all(f.confidence is None for f in findings)

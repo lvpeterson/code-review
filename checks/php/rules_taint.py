@@ -1,15 +1,18 @@
 """SQLI-001, CMD-001, PHP-INJ-001 and PHP-INJ-002: what the value engine found, as findings and notes."""
 from __future__ import annotations
 
+import re
+
 from checks.php import tables
-from checks.php.flow import Hit, Use, follow
+from checks.php.flow import Hit, Use
 from checks.php.project import Budget, Project
+from checks.php.summaries import Engine, at, depth_limit
 from checks.php.values import TAINTED, const_text, is_built, judge
 from core.models import Finding
 
 SCAN_SECONDS = 240.0    # for following values in a whole project
 _PLACES = 20
-_CLOSURES = ("anonymous_function", "arrow_function")
+_PLACE = re.compile(r"\(([^()]*) line (\d+)\)")
 
 _RULES = {
     Use.SQL: ("SQLI-001", "SQL injection", "part of the SQL text"),
@@ -46,27 +49,61 @@ def level(hit: Hit) -> str | None:
     return "counted"
 
 
-def _text(hit: Hit, found: str) -> str:
+def _order(source: str) -> tuple:
+    """Where a source stands, for a choice that does not depend on the order the files were read in."""
+    found = _PLACE.search(source)
+    return (found[1], int(found[2]), source) if found else ("", 0, source)
+
+
+def _sources(hit: Hit, rel: str) -> list[str]:
+    """The request values that certainly reach the call, each with its file; `rel` is that of the walked function."""
+    return [at(leaf.source or "the request", rel) for leaf, soft in judge(hit.value, hit.use)
+            if leaf.state == TAINTED and not soft]
+
+
+def _near(source: str, hit: Hit) -> str:
+    """Without the file when that is the one of the call and nothing was passed on the way."""
+    plain = not hit.chain and ", " not in source
+    return source.replace(f"({hit.func.file} line ", "(line ") if plain else source
+
+
+def _comma(source: str) -> str:
+    """Closes what a source says about itself."""
+    return "," if ", " in source else ""
+
+
+def _text(hit: Hit, found: str, rel: str, sources: list) -> str:
     rule = _RULES[hit.use]
     bad = judge(hit.value, hit.use)
     where = f"{hit.call} (line {hit.node.start_point[0] + 1})"
+    if hit.chain:
+        where = f"{hit.call} ({hit.func.file} line {hit.node.start_point[0] + 1})"
+    way = f", passed to {' and then '.join(hit.chain)}," if hit.chain else ""
     if found == "certain":
-        source = next(leaf.source for leaf, soft in bad if leaf.state == TAINTED and not soft)
-        return f"Request data from {source or 'the request'} reaches {where} as {rule[2]}."
+        others = len(sources) - 1
+        more = f" (and {others} other source{'' if others == 1 else 's'})" if others else ""
+        source = _near(sources[0], hit)
+        return f"Request data from {source}{more}{way or _comma(source)} reaches {where} as {rule[2]}."
     tainted = next((leaf for leaf, _ in bad if leaf.state == TAINTED), None)
     if tainted is not None:
-        return (f"Request data from {tainted.source or 'the request'} reaches {where} as {rule[2]} after a check or "
-                "change that may not be enough. Check it by hand.")
+        source = _near(at(tainted.source or "the request", rel), hit)
+        return (f"Request data from {source}{way or _comma(source)} reaches {where} as {rule[2]} after a check, change "
+                "or call that may not be enough. Check it by hand.")
     params = sorted({p for leaf, _ in bad for p in leaf.params})
     origin = f" (parameter ${params[0]})" if params else ""
-    return f"A value that could not be followed{origin} reaches {where} as {rule[2]}. Check where it comes from."
+    return f"A value that could not be followed{origin}{way} reaches {where} as {rule[2]}. Check where it comes from."
 
 
-def _finding(hit: Hit, found: str) -> Finding:
+def _finding(records: list, found: str) -> Finding:
+    """One finding for a dangerous call, from all the ways a value was seen to reach it."""
+    sources = sorted({s for hit, rel in records for s in _sources(hit, rel)}, key=_order)
+    if found == "certain":
+        records = [(h, rel) for h, rel in records if sources[0] in _sources(h, rel)]
+    hit, rel = min(records, key=lambda r: (len(r[0].chain), r[0].chain, r[1], r[0].func.file))
     check_id, title, _ = _RULES[hit.use]
     certain = found == "certain"
     return Finding(check_id=check_id, severity="high" if certain else "medium", title=title,
-                   description=_text(hit, found), file=hit.func.file, line=hit.node.start_point[0] + 1,
+                   description=_text(hit, found, rel, sources), file=hit.func.file, line=hit.node.start_point[0] + 1,
                    confidence=None if certain else "REVIEW")
 
 
@@ -75,40 +112,46 @@ def _listed(places: list) -> str:
     return ", ".join(places[:_PLACES]) + more
 
 
+def _place(text: str) -> tuple:
+    rel, _, line = text.rpartition(":")
+    return rel, int(line)
+
+
 def scan(project: Project) -> tuple[list[Finding], list[str]]:
     """(findings, notes)."""
-    findings: list[Finding] = []
-    counted, cut, left = [], [], []
-    budget = Budget(SCAN_SECONDS)
-    for rel, file in project.files.items():
-        walked: set = set()
-        for func in file.funcs:
-            if func.unread or func.abstract or func.node.start_byte in walked and func.node.type in _CLOSURES:
-                continue
-            if budget.spent():
-                left.append(rel)
-                break
-            result = follow(func, project)
-            walked |= result.closures
-            if result.cut:
-                cut.append(f"{rel}:{func.node.start_point[0] + 1}")
-            for hit in result.hits:
-                found = level(hit)
-                if found == "counted":
-                    counted.append(f"{rel}:{hit.node.start_point[0] + 1}")
-                elif found:
-                    findings.append(_finding(hit, found))
+    engine = Engine(project, depth_limit(), Budget(SCAN_SECONDS))
+    results, left = engine.run()
+    sinks: dict = {}            # one dangerous call -> {level: [(hit, file of the function that was walked)]}
+    for func, found in results.items():
+        for hit in found.hits:
+            how = level(hit)
+            if how:
+                sink = (hit.func.file, hit.node.start_byte, hit.node.end_byte, hit.use)
+                sinks.setdefault(sink, {}).setdefault(how, []).append((hit, func.file))
+    findings, counted = [], []
+    for sink in sorted(sinks, key=lambda s: (s[0], s[1], s[2], s[3].name)):
+        ways = sinks[sink]
+        how = next(h for h in ("certain", "review", "counted") if h in ways)
+        if how == "counted":
+            counted.append(f"{sink[0]}:{ways[how][0][0].node.start_point[0] + 1}")
+        else:
+            findings.append(_finding(ways[how], how))
     notes = []
     unread = [f"{rel}:{span.start_line} ({span.why})" for rel, span in project.unread]
     if unread:
         notes.append(f"PHP code that was not read, so that nothing in it was followed ({len(unread)}): "
                      f"{_listed(unread)}.")
+    cut = sorted(engine.unfinished, key=_place)
     if cut:
         notes.append(f"Functions that were not followed to the end, their budget was spent ({len(cut)}): "
                      f"{_listed(cut)}.")
     if left:
         notes.append(f"Files whose values were not all followed, the time for the scan was spent ({len(left)}): "
                      f"{_listed(left)}.")
+    if engine.places:
+        places = sorted(engine.places, key=_place)
+        notes.append(f"Calls are followed {engine.depth} deep and not back into functions that call each other. "
+                     f"Calls that were not followed to the end ({len(places)}): {_listed(places)}.")
     if counted:
         word = "SQL query gets its whole text" if len(counted) == 1 else "SQL queries get their whole text"
         notes.append(f"{len(counted)} {word} from somewhere that was not followed, and got no finding: "

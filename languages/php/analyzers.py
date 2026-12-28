@@ -1,5 +1,5 @@
 """php / code: the checks that need no framework. So far these are the credential rules, the injection rules that
-follow values inside one function, and the finding that says what was not checked."""
+follow values within and across functions, and the finding that says what was not checked."""
 from __future__ import annotations
 
 from checks.php import coverage, credentials, rules_taint
