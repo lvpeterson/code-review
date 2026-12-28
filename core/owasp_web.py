@@ -425,6 +425,9 @@ _add(["JAVA-AUTHZ-007"], "A01", "A01", "API5", "api_surface")
 _add(["JAVA-AUTHZ-008"], "A01", "A01", "API5")
 _add(["JAVA-FW-001"], "A01", "A01", "API9", "always")
 _add(["JAVA-PARSE-001"], "A02", "A05", None, "api_surface")
+_add(["JAVA-INJ-001", "JAVA-INJ-003"], "A05", "A03", "API8")
+_add(["JAVA-PATH-001"], "A01", "A01", None)
+_add(["JAVA-SSRF-001"], "A01", "A10", "API7", "always")
 
 _PREFIX: list[tuple[str, tuple[str, str, Optional[str], str]]] = []
 
