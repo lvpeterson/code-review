@@ -31,6 +31,7 @@ _PAIRS = frozenset({"enumerate", "zip", "items", "zip_longest"})  # iterating gi
 _ANSWERS = frozenset({"len", "str", "repr", "print", "isinstance", "bool", "type", "any", "all", "json.dumps",
                       "json.dump", "copy.deepcopy"})  # gives out nothing that is held
 _DEEP = 5
+_HOPS = 80  # names followed one from another; past it the dict is unread, and the stack is not spent
 _OWN = object()  # the name's own binding says which loops make it afresh
 _TESTS = (ast.Compare, ast.FormattedValue, ast.UnaryOp, ast.If, ast.While, ast.Assert, ast.Expr, ast.BinOp,
           ast.AugAssign, ast.Return, ast.Yield, ast.JoinedStr, ast.Slice)
@@ -53,6 +54,7 @@ class Writes:
         self.run, self.project, self.shape_of, self.client = run, run.project, shape_of, client
         self._attributes: dict = {}  # id(function) -> {attribute name: its nodes}
         self._unfound = None
+        self._hops = 0
 
     def _index(self, frame) -> tuple:
         shape = self.shape_of(frame.fn.node)
@@ -237,7 +239,16 @@ class Writes:
               made=_OWN) -> list:
         if (id(frame), name, depth) in seen:
             return []
+        if self._hops >= _HOPS:
+            return [UNREAD]
         seen.add((id(frame), name, depth))
+        self._hops += 1
+        try:
+            return self._follow(frame, name, until, seen, root, callers, depth, made)
+        finally:
+            self._hops -= 1
+
+    def _follow(self, frame, name: str, until, seen: set, root: bool, callers: bool, depth: int, made) -> list:
         shape, (uses, nested, _rebound) = self._index(frame)
         out: list = []
         if any(self._reaches_locals(shape, n) for spelled in _NAMESPACE & uses.keys() for n in uses[spelled]):

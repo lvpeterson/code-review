@@ -1010,3 +1010,14 @@ def test_another_way_out_of_a_container_is_followed(tmp_path, step):
                          ids=["element", "holder", "class_attribute"])
 def test_a_helper_that_only_hands_the_dict_back_stays_clean(tmp_path, step):
     assert _found(tmp_path, _ROWS + step + "\ntable.put_item(Item=order)", _WAY_HELPERS, _SCHEMA) == []
+
+
+@pytest.mark.parametrize("step", ["d{n}.update(body)", "d{n}['status'] = 'x'\nlogger.info(body)"],
+                         ids=["written", "unwritten"])
+@pytest.mark.parametrize("shape", ["d{i1} = d{i}", "d{i1} = {{**d{i}}}", "d{i1} = [d{i}]"], ids=["alias", "spread", "list"])
+def test_a_long_chain_of_names_does_not_crash_the_rule(tmp_path, shape, step):
+    chain = "\n".join(shape.format(i=i, i1=i + 1) for i in range(400))
+    call = f"d0 = {{'user_id': sub}}\n{chain}\n{step.format(n=400)}\ntable.delete_item(Key=d0)"
+    _found(tmp_path, call)
+    got = _found(tmp_path / "bad", f"d0 = {{'user_id': body['u']}}\n{chain}\ntable.delete_item(Key=d0)")
+    assert got, got
