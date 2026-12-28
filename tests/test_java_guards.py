@@ -362,3 +362,18 @@ def test_analysis_time_is_bounded(tmp_path, kind, body):
     start = time.monotonic()
     [g] = guards.discover(model)
     assert time.monotonic() - start < 5, g.reason
+
+
+def test_a_return_after_a_conditional_pass_is_not_a_denial(tmp_path):
+    g = guard(tmp_path, "if (a) " + _PASS_ON + " if (a) return; " + _PASS_ON)
+    assert g.verdict == "unknown", g.reason
+
+
+@pytest.mark.parametrize("extra", [
+    "boolean ok; G() { ok = true; }",
+    "boolean ok = false; void setOk(boolean v) { this.ok = v; }",
+    '@Value("true") boolean ok;',
+])
+def test_a_field_written_elsewhere_is_unknown(tmp_path, extra):
+    g = guard(tmp_path, "return ok;", head=_I[0], sig=_I[1], extra=extra)
+    assert g.verdict == "unknown", g.reason

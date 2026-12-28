@@ -280,6 +280,16 @@ class _Method:
                         return True
         return False
 
+    def _written(self, name: str, declaring: TypeDecl) -> bool:
+        """Whether any method or constructor around the guard assigns the field."""
+        family = [declaring, self.t, self.owner] + self.index.supertypes(self.t)
+        for d in _walk([x.body for c in family for x in c.methods]):
+            if d.get("k") == "assign":
+                target = d.get("target") or {}
+                if name in (target.get("id"), target.get("name")):
+                    return True
+        return False
+
     def _undeclared(self, name: str) -> bool:
         return name not in self.declared and name not in self.params and self._field(name) is None \
             and self._scope(name) is None
@@ -954,15 +964,17 @@ class _Method:
     def _judge(self, o: _Out) -> str:
         """Whether one way out of the method passes the request."""
         state, kind = o.state, self.kind
+        # after a pass on one side of a condition, an early exit may be the other side only
+        half = state.half and not state.flagged
         if o.kind == "throw":
             if state.passed:
                 return _PASS
-            return _UNK if state.escaped else _DENY
+            return _UNK if state.escaped or half else _DENY
         if kind == "servlet_filter":
             if state.passed:
                 # an error written before the request went on: neither a denial nor a clean pass
                 return _UNK if state.flagged else _PASS
-            return _UNK if state.escaped else _DENY
+            return _UNK if state.escaped or (o.kind == "ret" and half) else _DENY
         if kind in ("jaxrs_filter", "helper"):
             return _UNK if state.flagged or state.escaped else _PASS
         if o.kind == "end" or o.expr is None:
@@ -1051,6 +1063,9 @@ class _Method:
             if found is None or name in self.assigned:
                 return _UNK      # declared nowhere in the repo, or assigned on the way
             fld = found[0]
+            if "final" not in fld.modifiers and (self._written(name, found[1]) or any(
+                    a.name not in _PLAIN_ANNOTATIONS for a in fld.annotations)):
+                return _UNK
             if _lit(fld.init) and fld.init.get("v") is False:
                 return _DENY if "final" in fld.modifiers or _strip(fld.type) in ("boolean", "Boolean") \
                     else _UNK
