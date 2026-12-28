@@ -220,3 +220,93 @@ def test_an_in_repo_exception_hierarchy_is_followed(tmp_path):
         "Base": "class Base extends RuntimeException { }",
         "Child": "class Child extends Base { }"})
     assert g.verdict == "may_deny", g.reason
+
+
+# -- fix round 1: overrides that can make a guard always pass --------------------------------
+
+_DENIES = 'if (req.getHeader("A") == null) { res.sendError(401); return; } ' + _PASS_ON
+
+
+@pytest.mark.parametrize("skip,body,want", [
+    ("return true;", "res.sendError(401);", "unknown"),
+    ('return !r.getRequestURI().startsWith("/admin");', _DENIES, "unknown"),
+    ("return false;", _DENIES, "may_deny"),
+    ("return true;", _PASS_ON, "never_denies"),
+])
+def test_should_not_filter_limits_the_verdict(tmp_path, skip, body, want):
+    g = guard(tmp_path, body, extra=f"protected boolean shouldNotFilter(HttpServletRequest r) {{ {skip} }}")
+    assert g.verdict == want, g.reason
+
+
+def test_should_not_filter_of_a_base_class_counts(tmp_path):
+    g = files_guard(tmp_path, {
+        "G": f"class G extends Base {{ {_F[1]} {{ {_DENIES} }} }}",
+        "Base": "abstract class Base extends OncePerRequestFilter { "
+                "protected boolean shouldNotFilter(HttpServletRequest r) { return true; } }"})
+    assert g.verdict == "unknown", g.reason
+
+
+@pytest.mark.parametrize("base", [
+    "abstract class Base extends OncePerRequestFilter { protected void doFilterInternal(HttpServletRequest req, "
+    "HttpServletResponse res, FilterChain chain) { if (!allowed()) { res.sendError(401); return; } " + _PASS_ON +
+    " } protected abstract boolean allowed(); }",
+    "abstract class Base implements HandlerInterceptor { public boolean preHandle(HttpServletRequest a, "
+    "HttpServletResponse b, Object h) { return allowed(); } boolean allowed() { return false; } }",
+    "abstract class Base implements HandlerInterceptor { public boolean preHandle(HttpServletRequest a, "
+    "HttpServletResponse b, Object h) { boolean ok = allowed(); if (!ok) { return false; } return true; } "
+    "protected abstract boolean allowed(); }",
+])
+def test_an_overridden_hook_that_returns_a_literal_is_unknown(tmp_path, base):
+    g = files_guard(tmp_path, {"G": "class G extends Base { protected boolean allowed() { return true; } }",
+                               "Base": base})
+    assert g.verdict == "unknown", g.reason
+
+
+def test_a_condition_with_several_targets_is_unknown(tmp_path):
+    g = files_guard(tmp_path, {
+        "G": f"{_F[0]} {{ Rule rule; {_F[1]} {{ if (!rule.ok(req)) {{ res.sendError(401); return; }} {_PASS_ON} }} }}",
+        "Rule": "interface Rule { boolean ok(Object o); boolean other(); }",
+        "A": "class A implements Rule { public boolean ok(Object o) { return x; } public boolean other() { return x; } }",
+        "B": "class B implements Rule { public boolean ok(Object o) { return y; } public boolean other() { return y; } }"})
+    assert g.verdict == "unknown", g.reason
+
+
+# -- fix round 1: never_denies with a thrower that is not walked -----------------------------
+
+_CHECKER = {"Checker": "interface Checker { void go(); }",
+            "Noop": "class Noop implements Checker { public void go() { } }"}
+
+
+@pytest.mark.parametrize("cfg", [
+    "class Cfg { Checker strict() { return () -> { throw new RuntimeException(); }; } }",
+    "class Cfg { Checker strict(Other o) { return o::fail; } }",
+    "class Cfg { @Bean Checker strict() { return Factory.make(); } }",
+])
+def test_an_interface_with_an_unwalked_implementation_is_unknown(tmp_path, cfg):
+    files = {"G": f"{_F[0]} {{ Checker checker; {_F[1]} {{ checker.go(); {_PASS_ON} }} }}", "Cfg": cfg, **_CHECKER}
+    g = files_guard(tmp_path, files)
+    assert g.verdict == "unknown", g.reason
+
+
+def test_an_interface_with_only_walked_implementations_is_decided(tmp_path):
+    g = files_guard(tmp_path, {
+        "G": f"{_F[0]} {{ Checker checker; {_F[1]} {{ checker.go(); {_PASS_ON} }} }}", **_CHECKER})
+    assert g.verdict == "never_denies", g.reason
+
+
+@pytest.mark.parametrize("head,strict,want", [
+    ("Strict s = new Strict()", "class Strict implements AutoCloseable { public void close() "
+     "{ throw new RuntimeException(); } }", "unknown"),
+    ("Strict s = new Strict()", "class Strict extends Base { }", "unknown"),
+    ("AutoCloseable s = new Strict()", "class Strict implements AutoCloseable { public void close() "
+     "{ throw new RuntimeException(); } }", "unknown"),
+    ("Strict s = Factory.open()", "class Strict implements AutoCloseable { public void close() { } }", "unknown"),
+    ("Strict s = new Strict()", "class Strict implements AutoCloseable { public void close() { } }",
+     "never_denies"),
+])
+def test_closing_a_resource_is_a_call(tmp_path, head, strict, want):
+    g = files_guard(tmp_path, {
+        "G": f"{_F[0]} {{ {_F[1]} {{ try ({head}) {{ log.info(1); }} {_PASS_ON} }} }}",
+        "Strict": strict,
+        "Base": "class Base implements AutoCloseable { public void close() { throw new RuntimeException(); } }"})
+    assert g.verdict == want, g.reason

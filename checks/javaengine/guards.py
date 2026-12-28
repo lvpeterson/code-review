@@ -418,6 +418,40 @@ class _Method:
             return False, _DENY
         return verdict == NEVER, _PASS if verdict == NEVER else _UNK
 
+    def _literal_override(self, owner: TypeDecl, meth: Method) -> bool:
+        if not any(x.name == meth.name and len(x.params) == len(meth.params)
+                   for s in self.index.supertypes(owner) for x in s.methods):
+            return False
+        return any(d.get("k") == "return" and _lit(d.get("e")) for d in _walk(meth.body or []))
+
+    def _unwalked(self, obj: dict, name: str, n: int) -> bool:
+        """Whether a lambda, method reference or bean factory may stand behind an interface call."""
+        recv = self.index._receiver_type(obj, self.f, self.t, self.m)
+        if recv is None or recv.kind != "interface":
+            return False
+        arities, mref, beans = _closures(self.model)
+        if any(self.index.resolve_type(ty, f) is recv for ty, f in beans):
+            return True
+        abstract = {(x.name, len(x.params)) for c in [recv] + self.index.supertypes(recv)
+                    for x in c.methods if x.body is None and "static" not in x.modifiers}
+        abstract -= {("equals", 1), ("hashCode", 0), ("toString", 0)}
+        return abstract == {(name, n)} and (mref or n in arities)
+
+    def _closes_safely(self, resource: dict) -> bool:
+        """Whether closing a `try` resource is known not to run code of the repo that may deny."""
+        if resource.get("k") != "local":
+            ty = self._type_of(resource.get("e"))
+            return bool(ty) and self.index.resolve_type(ty, self.f) is None
+        init = resource.get("init") or {}
+        if init.get("k") == "new" and not init.get("anon"):
+            made = self.index.resolve_type(init.get("type") or "", self.f)
+            if made is not None:
+                close = [x for x in made.methods if x.name == "close" and not x.params]
+                return len(close) == 1 and self._callee(made, close[0], "helper")[0]
+        elif any(self._targets(d) for d in _walk(init) if d.get("k") == "call"):
+            return False
+        return self.index.resolve_type(resource.get("type") or "", self.f) is None
+
     def _harmless(self, call: dict) -> bool:
         obj, name, n = call.get("obj"), call.get("name"), len(call.get("args") or [])
         if obj is None:
@@ -501,9 +535,19 @@ class _Method:
             self.out.append(_Out("unk", state, f"line {line}: the request is dispatched elsewhere"))
             return state._replace(escaped=True)
         targets = self._targets(e)
+        if id(e) not in self.statements and (
+                sum(x.body is not None for _, x in targets) > 1
+                or any(self._literal_override(o, x) for o, x in targets)):
+            # which body answers is not known, and one of them may always let the request through
+            self.doubt.append(f"line {line}: {name}() is overridden")
+        open_interface = targets and obj is not None and self._unwalked(obj, name, len(args))
         if targets:
-            safe = all([self._callee(o, x, "helper")[0] for o, x in targets])
-            if not safe:
+            safe = all([self._callee(o, x, "helper")[0] for o, x in targets]) and not open_interface
+            if open_interface:
+                reason = f"line {line}: {name}() has implementations that are not walked"
+                self.doubt.append(reason)
+                self._risk(state, reason)
+            elif not safe:
                 self._risk(state, f"line {line}: {name}() may deny")
         elif not self._harmless(e):
             safe = False
@@ -782,6 +826,8 @@ class _Method:
         mark = len(self.out)
         entry = self._block(s.get("resources") or [], {state})
         falls = self._block(s["body"], entry)
+        if not all([self._closes_safely(r) for r in s.get("resources") or []]):
+            self._risk(state, f"line {s.get('line')}: closing a resource may deny")
         inner = self.out[mark:]
         del self.out[mark:]
         catches = s.get("catches") or []
@@ -1062,6 +1108,7 @@ class _Method:
         if self.kind in _CHAIN_CALL and self.chain is None:
             return UNKNOWN, "no chain parameter"
         unsure = next((n for n in self._value_names() if n in self.ambiguous), None)
+        self.statements = {id(d.get("e")) for d in _walk(self.body) if d.get("k") == "expr"}
         if unsure is not None:
             self.doubt.append(f"which {unsure!r} a value reads is not certain")
         for st in sorted(self._block(self.body, {_State()})):
@@ -1091,6 +1138,38 @@ class _Method:
 
 
 # ---------------------------------------------------------------- entry points
+
+def _closures(model) -> tuple[frozenset, bool, list]:
+    """(parameter counts of every lambda, whether there is a method reference, `@Bean` return types)."""
+    cached = model.cache.get("guard_closures")
+    if cached is None:
+        arities, mref, beans = set(), False, []
+        for f in model.files:
+            for t in iter_types(f):
+                roots: list = [x.init for x in t.fields]
+                for x in t.methods:
+                    if x.synthetic == "lambda":
+                        arities.add(len(x.params))
+                    else:
+                        roots.append(x.body)
+                    if x.return_type and any(a.name == "Bean" for a in x.annotations):
+                        beans.append((x.return_type, f))
+                mref = mref or any(d.get("k") == "mref" for d in _walk(roots))
+        cached = model.cache["guard_closures"] = (frozenset(arities), mref, beans)
+    return cached
+
+
+def _skips_requests(model, t: TypeDecl) -> bool:
+    """Whether the filter may be switched off per request by `shouldNotFilter`."""
+    for c in [t] + model.index.supertypes(t):
+        hits = [x for x in c.methods if x.name == "shouldNotFilter" and len(x.params) == 1]
+        if hits:
+            body = hits[0].body
+            return not (len(hits) == 1 and not hits[0].partial and body is not None and len(body) == 1
+                        and body[0].get("k") == "return" and _lit(body[0].get("e"))
+                        and body[0]["e"].get("v") is False)
+    return False
+
 
 def _analyse(model, f: FileIR, t: TypeDecl, owner: TypeDecl, m: Method, kind: str,
              body: list | None, params: list[tuple[str, str]]) -> tuple[str, str]:
@@ -1210,6 +1289,8 @@ def classify(model, f: FileIR, t: TypeDecl, kind: str) -> Guard | None:
         (verdict, reason), owner, m = results[0]
         if len(results) > 1:
             verdict, reason = UNKNOWN, f"several {m.name} methods"
+    if kind == "servlet_filter" and verdict == MAY and _skips_requests(model, t):
+        verdict, reason = UNKNOWN, "shouldNotFilter can let requests past the filter"
     owners = [owner for _, owner, _ in results]
     auth, populates = _facts([t] + [o for o in owners if o is not t])
     return Guard(kind, t.name, t.qualified, m.name, owner.file, m.line, verdict, auth, populates,
