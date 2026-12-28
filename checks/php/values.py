@@ -98,7 +98,22 @@ def _covers(wide: Value, narrow: Value) -> bool:
     return (not wide.parts and "folded" in wide.marks and _RANK[narrow.state] <= _RANK[wide.state]
             and wide.safe <= _kept(narrow) and narrow.params <= wide.params and narrow.maybe <= wide.maybe
             and narrow.marks & {"lost", "array"} <= wide.marks
-            and not any(use not in wide.safe and _certain(narrow, use) for use in wide.maybe))
+            and not _any_certain(narrow, wide.maybe - wide.safe))
+
+
+def _any_certain(value: Value, uses: frozenset) -> bool:
+    """Whether the value certainly brings request data into one of these uses."""
+    doubts = None
+    for use in uses:
+        if use in _PLACED or use is Use.MONGO:
+            if _certain(value, use):
+                return True
+            continue
+        if doubts is None:      # where a leaf stands does not count: one look at them answers for all such uses
+            doubts = [(leaf, doubt | leaf.maybe) for leaf, doubt in _doubts(value) if leaf.state == TAINTED]
+        if any(use not in leaf.safe and use not in doubt for leaf, doubt in doubts):
+            return True
+    return False
 
 
 def _empty(value: Value) -> bool:

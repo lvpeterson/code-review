@@ -1,4 +1,4 @@
-# PHP: credentials, crypto and dangerous uses of input, so far
+# PHP: credentials, crypto, dangerous uses of input and plain output, so far
 
 PHP support is being built in parts (design:
 `docs/superpowers/specs/2026-12-27-php-design.md`). Today the scanner follows
@@ -84,15 +84,57 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
 - A strict allow list that sets a fallback instead of leaving is REVIEW, not
   quiet, as for the other rules.
 
+## Cross-site scripting in plain PHP and HTML
+
+- **What prints:** `echo`, `print`, `<?=`, `printf`, `vprintf`, `exit`/`die`
+  with a text, and `response()`, `new Response()` and `new HtmlString()`.
+  PHP-XSS-001 is request data printed raw; PHP-XSS-002 is escaped data in a
+  place where that is not enough.
+- **The place** comes from the HTML written before the value: text, comments,
+  quoted and unquoted attributes, URL attributes, event handlers, scripts
+  (inside or outside a string) and styles, across PHP blocks, branches and
+  loops. Branches that leave different places open give REVIEW. Every file and
+  every function starts in HTML text: what a caller or an including file had
+  open is not looked at, and a call or include is taken to close what it opens.
+- **Escaping** is `htmlspecialchars`, `htmlentities` and `e()`, in text and in
+  double-quoted `title`, `alt`, `value`, `class`, `id`, `name`, `placeholder`,
+  `content`, `label` and `aria-*`; in single quotes only with `ENT_QUOTES`, or
+  when `composer.json` asks for PHP 8.1 or later (REVIEW when it names no
+  version). A URL attribute is correct when a constant scheme and host, or a
+  constant path, stands before an escaped or `urlencode`d value. Numbers,
+  booleans and names the program makes up are quiet everywhere.
+- **`json_encode` in a script** is quiet outside strings, with `JSON_HEX_TAG`
+  or without `JSON_UNESCAPED_SLASHES`: it escapes `/`, so `</script>` cannot
+  end the block. A value with `<!--<script` can still stop the block from
+  ending where it should, which breaks the page but runs nothing by itself.
+  Inside a string of a script, and in HTML, `json_encode` is no escape.
+- **Values that could not be followed** and are printed raw are one REVIEW
+  finding for each file, which lists the lines; another lists those that are
+  escaped where that may not be enough. Escaped in text or a plain attribute
+  they are quiet.
+- **Not HTML:** what follows `header('Content-Type: ...')` with a constant type
+  that browsers never run (JSON, plain text, CSV, `octet-stream`, PDF, raster
+  images) on every path, a file that starts with `#!`, and code behind a check
+  that `PHP_SAPI` or `php_sapi_name()` is `cli`. A header set by a function that
+  is not followed is not seen.
+- **Certain on correct code** can happen where a request value goes into a
+  method or function that is not the project's (an HTML purifier, a
+  translator): the result is taken to hold the value.
+- **Missed:** `print_r`, `var_dump` and `var_export`; `setContent()`,
+  `Response::make()` and `response()->make()`; an HTML mail body; a buffer that
+  is read back and never printed; where an attribute is built from a very long
+  text (over 300 pieces) the place inside it is lost. Blade and Twig templates
+  are not checked yet.
+
 ## What runs
 
 | Section | Rules |
 |---|---|
-| `php / code` | `LANG-COV-001`; SQLI-001, CMD-001, PHP-INJ-001 (code), PHP-INJ-002 (include), PHP-INJ-003 (LDAP, XPath, MongoDB), PHP-INJ-004 (variable overwrite), PHP-INJ-005 (templates); PATH-001, PHP-UPL-001, DESER-001, SSRF-001, XML-001, REDIRECT-001, SORT-001, PHP-CMP-001, PHP-LOG-001, PHP-RES-002, PHP-CONSUME-001; SECRET-001..006 over PHP and `.env` files |
+| `php / code` | `LANG-COV-001`; PHP-XSS-001, PHP-XSS-002 (plain PHP and HTML output); SQLI-001, CMD-001, PHP-INJ-001 (code), PHP-INJ-002 (include), PHP-INJ-003 (LDAP, XPath, MongoDB), PHP-INJ-004 (variable overwrite), PHP-INJ-005 (templates); PATH-001, PHP-UPL-001, DESER-001, SSRF-001, XML-001, REDIRECT-001, SORT-001, PHP-CMP-001, PHP-LOG-001, PHP-RES-002, PHP-CONSUME-001; SECRET-001..006 over PHP and `.env` files |
 | `crypto / php` | PHP-001..015, see `languages/crypto/README.md` |
 
-Not checked: routes, login and permission checks, mass assignment, output
-escaping and templates, sessions and error handling, configuration, Composer
+Not checked: routes, login and permission checks, mass assignment, Blade and
+Twig templates, sessions and error handling, configuration, Composer
 dependencies. Run `--sca` for known-vulnerable packages
 in `composer.lock`.
 

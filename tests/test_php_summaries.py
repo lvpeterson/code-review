@@ -422,7 +422,8 @@ PAIRS = {
     "the answer is ignored, may exit": (guard("if ($v === 'x') die(); if (!$v) return false; return true;"),
                                         [("p.php", C_)]),
     "helper tests nothing": (guard("if (!is_numeric($v)) echo 'no';"), [("p.php", C_)]),
-    "helper dies on a failed query": (guard('mysql_query("SELECT 1") or die(); echo $v;'), [("p.php", C_)]),
+    "helper dies on a failed query": (guard('mysql_query("SELECT 1") or die(); echo htmlspecialchars($v);'),
+                                      [("p.php", C_)]),
     # 5: elements keep their own values
     "destructured": ({"p": "[$x, $col] = [" + GET + "['q'], 'id'];\n" + ORDER}, []),
     "destructured, the other one": ({"p": "[$col, $x] = [" + GET + "['q'], 'id'];\n" + ORDER}, [("p.php", C_)]),

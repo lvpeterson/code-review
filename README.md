@@ -84,7 +84,7 @@ language (medium, `REVIEW`), so a scan that analysed nothing does not look
 clean, and `--fail-on medium` or stricter fails on it. A few stray scripts or
 static `.js` files beside a covered application are enough to raise it. Go is the exception: every Go project
 gets the project-wide `go / config` analyzer, so Go raises no `LANG-COV-001` (its taint and route rules still
-need a known web framework). PHP always raises it for now: it has credential, crypto and dangerous-use rules, but no routes, login or output checks.
+need a known web framework). PHP always raises it for now: it has credential, crypto, dangerous-use and plain-page output rules, but no routes, login or template checks.
 
 ### `--sarif`: for GitHub Code Scanning / VS Code's SARIF Viewer
 
@@ -253,7 +253,7 @@ Currently implemented (route extraction + baseline checks):
   `languages/dotnet_legacy/README.md`.
 - **ruby**: rails, sinatra
 - **php**: code (no routes yet: hardcoded credentials in PHP and `.env` files; request data followed across
-  functions and files to injection, file, upload, deserialization, outbound request, redirect and other calls; plus the PHP crypto rules below; every scan with PHP raises `LANG-COV-001`, which lists what was not checked) -- see `languages/php/README.md`
+  functions and files to injection, file, upload, deserialization, outbound request, redirect and other calls; cross-site scripting in plain PHP and HTML output; plus the PHP crypto rules below; every scan with PHP raises `LANG-COV-001`, which lists what was not checked) -- see `languages/php/README.md`
 - **sql**: plsql (Oracle), tsql (SQL Server), ords (Oracle REST Data
   Services). plsql and tsql have no routes: every finding is project-wide and
   goes in the Findings tab. Each file is classified by its own markers; MySQL
@@ -344,7 +344,7 @@ javascript/hono, go (gin, echo, fiber, grpc), dotnet). dotnet_legacy has its own
 | javascript | 7 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
 | go | 62 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | ruby | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
-| php | 25 | A01 A02 A04 A05 A06 A07 A08 A09 | A03 A10 | API7 API10 | API1 API2 API3 API4 API5 API6 API8 API9 |
+| php | 27 | A01 A02 A04 A05 A06 A07 A08 A09 | A03 A10 | API7 API10 | API1 API2 API3 API4 API5 API6 API8 API9 |
 | dotnet | 82 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | sql | 106 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API7 API8 API9 API10 | none |
 | infra | 155 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API5 API8 | API1 API2 API3 API4 API6 API7 API9 API10 |

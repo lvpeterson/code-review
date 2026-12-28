@@ -379,6 +379,7 @@ _PATTERNS = (
                                                     r"(?!\s*(?:''|\"\"|null\b))"),
     ("XML-001", "XML external entities", r"\bLIBXML_(?:NOENT|DTDLOAD|DTDATTR|DTDVALID)\b"),
     ("SORT-001", "Client chooses the sort order or column", r"->orderBy(?:Desc)?\s*\(\s*\$"),
+    ("PHP-XSS-001", "Cross-site scripting", r"(?<![\w>$:])(?:echo|print)\b[^;]*\$_(?:GET|POST|REQUEST|COOKIE)\b"),
 )
 _PATTERNS = tuple((check_id, title, re.compile(pattern, re.I)) for check_id, title, pattern in _PATTERNS)
 # what is no code: comments, and the text of strings. `mark` opens a heredoc, which keeps none of its lines.

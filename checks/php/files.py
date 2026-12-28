@@ -95,30 +95,38 @@ _HYPHEN = re.compile(r"v?(\d[\d.]*)\s+-\s+v?(\d[\d.]*)")
 _PART = re.compile(r"(\^|~|>=|<=|!=|==|>|<|=)?\s*v?(\d+)((?:\.(?:\d+|[*xX]))*)(?:[-@][\w.]+)?")
 
 
-def _allows_below_8(alternative: str) -> bool:
-    """Whether one alternative of a version constraint, all of whose parts must hold, lets a version below 8 pass."""
+def _version(major: str, rest: str) -> tuple:
+    minor = re.match(r"\.?(\d+)", rest)
+    return int(major), int(minor[1]) if minor else 0
+
+
+def _allows_below(alternative: str, bound: tuple) -> bool:
+    """Whether one alternative of a version constraint, all of whose parts must hold, lets a version below `bound`
+    pass."""
     span = _HYPHEN.fullmatch(alternative)
     if span:
-        return int(span[1].split(".")[0]) < 8
+        major, _, rest = span[1].partition(".")
+        return _version(major, rest) < bound
     parts = list(_PART.finditer(alternative))
     if not parts or _PART.sub("", alternative).strip(" ,\t"):
         return True     # not understood
     for part in parts:
-        operator, major, rest = part[1] or "", int(part[2]), part[3].replace(".", "")
-        if operator in (">=", ">", "^", "~", "", "=", "==") and major >= 8:
+        operator, major = part[1] or "", int(part[2])
+        if operator in (">=", ">", "^", "~", "", "=", "==") and _version(part[2], part[3]) >= bound:
             return False
         if operator == "<" and major < 5:
             return False
     return True
 
 
-def allows_php_below_8(constraint: str) -> bool:
-    """Whether a composer version constraint lets PHP 5 or 7 run the project. True when it is not understood."""
-    return any(_allows_below_8(a.strip()) for a in _ALTERNATIVES.split(constraint.strip()))
+def allows_php_below_8(constraint: str, bound: tuple = (8, 0)) -> bool:
+    """Whether a composer version constraint lets PHP 5 or 7 (or one below `bound`) run the project. True when it is
+    not understood."""
+    return any(_allows_below(a.strip(), bound) for a in _ALTERNATIVES.split(constraint.strip()))
 
 
-def php_below_8(found: PhpFiles) -> bool:
-    """Whether composer.json allows PHP before 8, or does not say."""
+def _php_wanted(found: PhpFiles) -> list:
+    """The PHP constraints of the composer.json files."""
     wanted = []
     for path in found.composer:
         try:
@@ -129,7 +137,20 @@ def php_below_8(found: PhpFiles) -> bool:
         constraint = require.get("php") if isinstance(require, dict) else None
         if isinstance(constraint, str):
             wanted.append(constraint)
+    return wanted
+
+
+def php_below_8(found: PhpFiles) -> bool:
+    """Whether composer.json allows PHP before 8, or does not say."""
+    wanted = _php_wanted(found)
     return not wanted or any(map(allows_php_below_8, wanted))
+
+
+def php_at_least_81(found: PhpFiles) -> bool | None:
+    """Whether composer.json asks for PHP 8.1 or later, where `htmlspecialchars` encodes both quotes by default. None
+    when it does not say."""
+    wanted = _php_wanted(found)
+    return not any(allows_php_below_8(c, (8, 1)) for c in wanted) if wanted else None
 
 
 def scan_masked(masked: str, rules, file: str) -> list[Finding]:

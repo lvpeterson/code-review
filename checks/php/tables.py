@@ -33,10 +33,27 @@ class Use(Enum):
     VARS = "VARS"                # names of variables
     SORT = "SORT"
     XML = "XML"                  # a document parsed with entities or a DTD switched on
+    # Places of a page, beside HTML (text, a plain attribute in double quotes) and HTML_ATTR (in single quotes)
+    URL_START = "URL_START"      # a URL attribute that the value begins: it chooses the scheme
+    URL_AFTER = "URL_AFTER"      # a URL attribute, in double quotes, after a constant scheme and host or path
+    URL_AFTER_SINGLE = "URL_AFTER_SINGLE"
+    DATA_ATTR = "DATA_ATTR"      # an attribute that scripts may run, or one not on the plain list
+    DATA_ATTR_SINGLE = "DATA_ATTR_SINGLE"
+    EVENT = "EVENT"              # an event handler, or an address that runs script
+    JS = "JS"                    # in a script, outside a string
+    JS_SQ = "JS_SQ"              # in a string of a script, by its quote
+    JS_DQ = "JS_DQ"
+    JS_TPL = "JS_TPL"
+    JS_DATA = "JS_DATA"          # in a script that does not run: JSON, a template
+    MARKUP = "MARKUP"            # where no escaping helps: a tag, an unquoted attribute, style, srcdoc
+    UNPLACED = "UNPLACED"        # the branches before left different places open
     __hash__ = object.__hash__   # members are only equal to themselves, and sets of them are asked very often
 
 
 ALL_USES = frozenset(Use)
+JS_USES = frozenset({Use.JS, Use.JS_SQ, Use.JS_DQ, Use.JS_TPL, Use.JS_DATA})
+XSS_USES = JS_USES | {Use.HTML, Use.HTML_ATTR, Use.URL_START, Use.URL_AFTER, Use.URL_AFTER_SINGLE, Use.DATA_ATTR,
+                      Use.DATA_ATTR_SINGLE, Use.EVENT, Use.MARKUP, Use.UNPLACED}
 # What a number or a boolean is safe for. A number the client chose is still a name the client chose.
 NUMBER_SAFE = ALL_USES - {Use.PATH_WRITE}
 
@@ -79,6 +96,19 @@ OTHER_SQL_ESCAPERS = frozenset({"mysql_real_escape_string", "mysql_escape_string
                                 "sqlite_escape_string", "db2_escape_string"})
 OTHER_SQL_QUOTERS = frozenset({"pg_escape_literal", "pg_escape_identifier"})     # these add their own quotes
 HTML_ESCAPERS = frozenset({"htmlspecialchars", "htmlentities"})
+# what these give stays escaped when the text they get was
+KEEP_ESCAPED = frozenset({"trim", "ltrim", "rtrim", "nl2br", "strtolower", "strtoupper", "mb_strtolower",
+                          "mb_strtoupper", "ucfirst", "lcfirst", "ucwords", "substr", "mb_substr", "wordwrap",
+                          "str_pad", "str_repeat", "strval", "array_values", "array_slice"})
+# every value in what these give is percent-encoded
+URL_ENCODERS = frozenset({"urlencode", "rawurlencode", "http_build_query"})
+# filters that change or test text: not on the list, so what they let through is not certain
+TEXT_FILTERS = re.compile(r"FILTER_(?:SANITIZE|VALIDATE)_\w+")
+# content types that browsers never run; SVG and XML are not among them
+PLAIN_TYPES = frozenset({"application/json", "application/csv", "text/plain", "text/csv", "application/octet-stream",
+                         "application/pdf"} | {f"image/{t}" for t in
+                         ("png", "jpeg", "jpg", "pjpeg", "gif", "webp", "bmp", "avif", "tiff", "x-icon",
+                          "vnd.microsoft.icon")})
 SHELL_ESCAPERS = frozenset({"escapeshellarg"})
 
 # ---------------------------------------------------------------- settings that are not the client's
@@ -222,7 +252,7 @@ GENERATOR_METHODS = frozenset({"random", "uuid", "ulid", "ordereduuid"})      # 
 FILTERS = frozenset({"preg_replace", "preg_replace_callback", "str_replace", "str_ireplace", "strtr", "urlencode",
                      "rawurlencode"})
 FILTER_DOUBT = frozenset({Use.LOG, Use.URL, Use.HEADER, Use.PATH_READ, Use.PATH_WRITE, Use.UPLOAD, Use.PHAR, Use.LDAP,
-                          Use.XPATH, Use.SORT, Use.REGEX})
+                          Use.XPATH, Use.SORT, Use.REGEX}) | XSS_USES
 # string functions: what they give is no array
 TEXT_FUNCTIONS = frozenset({"trim", "ltrim", "rtrim", "strtolower", "strtoupper", "htmlspecialchars", "strip_tags",
                             "addslashes", "substr", "mb_substr", "ucfirst", "basename", "strval"})

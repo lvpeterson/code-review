@@ -20,11 +20,11 @@ import re
 import time
 from dataclasses import dataclass, field, replace
 
-from checks.php.flow import CANDIDATES, Hit, _named, _run, _soft, _Spent, _Walker, array_of, made, number
+from checks.php.flow import _TYPE, CANDIDATES, Hit, _named, _run, _soft, _Spent, _Walker, array_of, made, number
 from checks.php.parse import _preorder, node_text
 from checks.php.project import _BUILTIN_PREFIXES, _BUILTINS, _CALLS, _CLASSES, _INCLUDES, Budget, Func, Project
 from checks.php.tables import (BY_REF, BY_REF_REST, ENV_ARRAYS, NUMBER_TYPES, OBJECT_MARKS, SERVER_ARRAYS, SQL_FACADE,
-                               SQL_METHODS, SQL_RAW_METHODS, SUPERGLOBALS, Use)
+                               SQL_METHODS, SQL_RAW_METHODS, SUPERGLOBALS, XSS_USES, Use)
 from checks.php.values import (PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse, escaped_uses, fold,
                                is_number, join, lit, safe_for)
 
@@ -40,7 +40,8 @@ _LINE = re.compile(r"\(line (\d+)\)")
 _NOT_SHARED = SUPERGLOBALS | SERVER_ARRAYS | ENV_ARRAYS | {"this", "GLOBALS", "_SESSION"}
 _SQL_USES = frozenset({Use.SQL, Use.SQL_QUOTED})
 _SEPARATE = frozenset({"function_definition", "method_declaration", "anonymous_class", *_CLASSES})
-_TOLD = OBJECT_MARKS | {"array", "num", "lost", "quotes", "dbconn", "process", "folded", "built", "generated"}
+_TOLD = OBJECT_MARKS | {"array", "num", "lost", "quotes", "dbconn", "process", "folded", "built", "generated",
+                        "measure", "json", "escaped"}
 
 
 def depth_limit() -> int:
@@ -63,6 +64,7 @@ class Summary:
     reads: frozenset = frozenset()          # (class, property) read here or below
     unfinished: bool = False        # the budget of the walk ran out
     closures: frozenset = frozenset()       # start bytes of the closures walked with it
+    plain_type: bool | None = None  # what every way out says about the type of the page: no HTML, HTML, nothing
 
 
 def summary(func: Func, project: Project, depth: int | None = None) -> Summary:
@@ -224,9 +226,10 @@ class Engine:
         walker = _Walker(self.project, self.project.files[func.file])
         walker.engine, walker.remaining, walker.seeded, walker.all_args = self, remaining, seeds, all_args
         walker.out_names = self._out_names(func)
-        closures, unfinished = set(), False
+        closures, unfinished, plain_type = set(), False, None
         try:
             yield walker.function(func, dict(captured))
+            plain_type = walker.out_type
             walker.main, walker.seeded, walker.all_args = False, {}, None
             while walker.queue:
                 closure = walker.queue.popleft()
@@ -265,7 +268,7 @@ class Engine:
             writes = {key: _map(value, here, lambda p: p) for key, value in writes.items()
                       if key[0] not in ("prop", "add") or _depends(value)}
         return Summary(returns, writes, hits, walker.height, walker.cut, frozenset(walker.reads), unfinished,
-                       frozenset(closures))
+                       frozenset(closures), plain_type)
 
     def _out_names(self, func: Func) -> frozenset:
         """The variables of a function that its caller sees."""
@@ -389,6 +392,7 @@ class Engine:
         caller.reads |= entry.reads
 
         sources = {name: value.params for name, value in (*seeds.items(), *shared.items())}
+        quiet = caller.env.data.get(_TYPE) is True      # what is printed from here on is no page
 
         def real(value):
             return _map(value, lambda s: labels[int(s[1:])] if s.startswith("\0") else s,
@@ -399,7 +403,7 @@ class Engine:
             value = real(hit.value)
             if soft:
                 value = _soft(value)
-            if not safe_for(value, hit.use):
+            if not safe_for(value, hit.use) and not (hit.use in XSS_USES and (quiet or caller.script)):
                 self._add(caller, replace(hit, value=value, chain=(name, *hit.chain)[:_CHAIN]))
         for written, value in entry.writes.items():
             if written[0] in ("prop", "add"):
@@ -410,6 +414,8 @@ class Engine:
                     self.mixed.add(written[1:])
         if soft:
             return None
+        if entry.plain_type is not None:
+            caller.env.set(_TYPE, entry.plain_type)
 
         def known(value):
             """A tainted value that was not understood on the way is still there."""

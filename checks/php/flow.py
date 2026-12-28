@@ -17,13 +17,14 @@ from dataclasses import dataclass, field, replace
 
 from tree_sitter import Node
 
-from checks.php import tables
+from checks.php import html_place, tables
+from checks.php.files import php_at_least_81
 from checks.php.parse import _preorder, node_text
 from checks.php.project import Target, _Type
 from checks.php.sinks import GENERATED, Sinks, lead
 from checks.php.tables import ALL_USES, NUMBER_SAFE, Use
-from checks.php.values import (LOST, PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse, concat,
-                               const_text, escaped_uses, fold, is_built, is_number, join, judge, lit, safe_for,
+from checks.php.values import (LOST, MAX_PARTS, PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse,
+                               concat, const_text, escaped_uses, fold, is_built, is_number, join, judge, lit, safe_for,
                                safe_uses, soft_uses, worst)
 
 __all__ = ["Hit", "Use", "Value", "analyse", "follow", "judge", "safe_for", "values_of"]
@@ -33,12 +34,13 @@ FUNCTION_STEPS = 200_000        # nodes, counted again for every pass of a loop
 FUNCTION_SECONDS = 4.0
 LOOP_PASSES = 6
 LOOP_DEPTH = 2                  # deeper loops are walked once, with what they assign unknown
+MAX_BUFFERS = 16                # output buffers inside each other
 
 _NAMES = frozenset({"name", "qualified_name", "relative_name"})
 _CLOSURES = frozenset({"anonymous_function", "arrow_function"})
 _SCOPES = _CLOSURES | {"function_definition", "method_declaration", "class_declaration", "trait_declaration",
                        "interface_declaration", "enum_declaration", "property_hook", "anonymous_class"}
-_SKIP = frozenset({"comment", "php_tag", "php_end_tag", "text", "text_interpolation", "function_definition",
+_SKIP = frozenset({"comment", "php_tag", "php_end_tag", "function_definition",
                    "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration",
                    "namespace_use_declaration", "const_declaration", "named_label_statement", "goto_statement",
                    "attribute_list", "variadic_placeholder"})
@@ -134,6 +136,15 @@ class _Env:
 
 
 _VARS, _PROPS = "\0vars", "\0props"     # counters: what was written before the last change of everything is stale
+# of the page: the place reached (`html_place.State`), whether a header says that it is no HTML (True, False, or
+# nothing said), and the output buffers that are read back, each as (text, place at its start, loop depth)
+_HTML, _TYPE, _OB = "\0html", "\0type", "\0ob"
+_OUTPUT = frozenset({_HTML, _TYPE, _OB})
+_STATE = _OUTPUT | {_VARS, _PROPS}      # entries that hold no (value, epoch)
+_READS_BACK = re.compile(rb"\b(?:ob_get_clean|ob_get_contents|ob_get_flush)\b", re.I)
+_SHORT_ECHO = re.compile(rb"<\?=(?:\s|/\*(?:(?!\*/).){0,200}\*/)*\Z", re.S)
+_CLI = re.compile(r"(?:PHP_SAPI|php_sapi_name\(\))(===?|!==?)['\"]cli['\"]|['\"]cli['\"](===?|!==?)"
+                  r"(?:PHP_SAPI|php_sapi_name\(\))", re.I)
 _ELEMENT = "\0[]\0"       # starts the key of a check on one element of a local array: `\0[]\0name\0key`
 
 
@@ -218,7 +229,63 @@ def escaped(value: Value, safe: set, maybe: set = frozenset()) -> Value:
         return value
     soft = soft_uses(value) - frozenset(safe) if value.maybe or value.parts else frozenset()
     return Value(value.state, value.source, safe=frozenset(safe), maybe=frozenset(maybe) | soft, params=value.params,
-                 marks=value.marks & {"lost"})
+                 marks=value.marks & {"lost", "json"})
+
+
+_HTML_FAMILY = frozenset({Use.HTML, Use.HTML_ATTR, Use.URL_AFTER, Use.URL_AFTER_SINGLE, Use.URL_START})
+_OWN_ADDRESS = re.compile(r"'(?:PHP_SELF|REQUEST_URI|SCRIPT_NAME)'")
+
+
+def _fixed_start(value: Value) -> bool:
+    """Whether the value, as a whole address, cannot choose its scheme: it begins with a constant host or path, or is
+    the address of this very request."""
+    if value.either and value.parts:
+        return all(_fixed_start(choice) for choice in value.parts)
+    if value.parts:
+        first, then = value.parts[0], value.parts[1] if len(value.parts) > 1 else None
+        if first.const is not None:
+            return html_place.url_kind(first.const) == "fixed"
+        if first.state != TAINTED and then is not None and then.const is not None:      # `$base . '/view?id='`
+            return html_place.url_kind(then.const, True) == "fixed"
+        return _fixed_start(first)
+    if value.const is not None:
+        return html_place.url_kind(value.const) == "fixed"
+    return value.state == TAINTED and bool(_OWN_ADDRESS.search(value.source or ""))
+
+
+def html_escaped(value: Value, single: bool | None) -> Value:
+    """After `htmlspecialchars` and its likes. `single`: whether single quotes are encoded too, None when that is not
+    known. In a script that is never enough on its own."""
+    if value.state == PLAIN or "num" in value.marks:
+        return value
+    safe, maybe = {Use.HTML, Use.URL_AFTER}, {Use.JS_DQ, Use.JS_DATA, Use.DATA_ATTR, Use.UNPLACED}
+    if single:
+        safe |= {Use.HTML_ATTR, Use.URL_AFTER_SINGLE}
+        maybe |= {Use.JS_SQ, Use.DATA_ATTR_SINGLE}
+    elif single is None:
+        maybe |= {Use.HTML_ATTR, Use.URL_AFTER_SINGLE, Use.JS_SQ, Use.DATA_ATTR_SINGLE}
+    if _fixed_start(value):
+        safe.add(Use.URL_START)
+    if "json" in value.marks:
+        maybe.add(Use.EVENT)
+    out = escaped(value, safe, maybe)
+    return replace(out, marks=out.marks | {"escaped"})
+
+
+def json_encoded(value: Value, flags: str) -> Value:
+    """After `json_encode`, which escapes "/" unless told not to: in a script the result is a literal that cannot end
+    the block. It is no escape for HTML."""
+    known = bool(re.fullmatch(r"[\sA-Z_0-9|]*", flags))
+    safe, maybe = {Use.LOG}, set()
+    if "JSON_HEX_TAG" in flags or known and "JSON_UNESCAPED_SLASHES" not in flags:
+        safe |= {Use.JS, Use.JS_DATA}
+    elif not known:
+        maybe |= {Use.JS, Use.JS_DATA}
+    if "JSON_HEX_TAG" in flags:
+        maybe.add(Use.HTML)
+        if "JSON_HEX_APOS" in flags:
+            maybe |= {Use.HTML_ATTR, Use.JS_SQ, Use.DATA_ATTR_SINGLE}
+    return replace(value, safe=frozenset(safe), maybe=value.maybe | maybe, marks=value.marks | {"json"})
 
 
 MAX_FIELDS = 32         # constant keys whose values are kept apart, in one array
@@ -310,6 +377,36 @@ def _integer(text: str) -> int:
     return 2        # not a number that 0 or 1 equals
 
 
+def _join_buffers(a: tuple, b: tuple) -> tuple:
+    """The output buffers after two ways: what both wrote first stays in order, the rest is one of two."""
+    if a == b:
+        return a
+    if len(a) != len(b):
+        return max(a, b, key=len)
+    out = []
+    for (left, state, depth), (right, _, _) in zip(a, b):
+        x = left.parts if left.parts and not left.either else (left,)
+        y = right.parts if right.parts and not right.either else (right,)
+        same = 0
+        while same < min(len(x), len(y)) and x[same] == y[same]:
+            same += 1
+        if left != right:
+            left = concat([*x[:same], join(concat(x[same:]), concat(y[same:]))])
+        out.append((left, state, depth))
+    return tuple(out)
+
+
+def _counted(value: Value) -> bool:
+    """Whether everything in the value is a constant, a number or something counted or computed."""
+    todo = [value]
+    while todo:
+        current = todo.pop()
+        todo.extend(current.parts)
+        if not current.parts and current.state != PLAIN and not current.marks & {"num", "measure"}:
+            return False
+    return True
+
+
 def _soft(value: Value) -> Value:
     """After a check that may or may not be enough: never certain, and no safer."""
     return value if value.state == PLAIN else replace(value, maybe=ALL_USES, fields=None, each=None, closed=False)
@@ -347,10 +444,131 @@ class _Walker(Sinks):
         self.declared_global: set = set()
         self.height, self.cut = 0, False
         self.xml_flags: set = set()         # variables that were given a dangerous LIBXML flag
+        self.script = self.tree.text.startswith(b"#!")      # run from a shell: what it prints is no page
+        self.reads_back = False             # the function reads an output buffer
+        self.out_type = None                # what every way out has said about the type of the page
+        self.exits = 0
         self.derived: dict = {}             # variable -> (key, node) of the value it was taken from
 
     def text(self, node: Node) -> str:
         return node_text(self.tree, node)
+
+    # ------------------------------------------------------------ the page
+
+    def html(self) -> html_place.State:
+        return self.env.data.get(_HTML) or html_place.START
+
+    def emit(self, value: Value, node: Node, label: str) -> None:
+        """`value` is printed: into the buffer that is read back, else into the page."""
+        buffers = self.env.data.get(_OB)
+        if buffers and buffers[-1][2] == self.loop_depth:
+            held, state, depth = buffers[-1]
+            self.env.set(_HTML, self._output(self.html(), value, None, label))
+            if held.size + value.size >= MAX_PARTS:     # too long to keep in its pieces: judged where it is built
+                self.printed(state, held, node, label)
+                held, state = lit(""), self.html()
+            self.env.set(_OB, (*buffers[:-1], (concat([held, value]), state, depth)))
+        else:
+            self.env.set(_HTML, self._output(self.html(), value, node, label))
+
+    def printed(self, state: html_place.State, value: Value, node: Node, label: str) -> None:
+        """Judges a value as a page of its own, or a piece of one."""
+        self._output(state, value, node, label)
+
+    def _output(self, state: html_place.State, value: Value, node: Node | None, label: str) -> html_place.State:
+        """The place after `value`; with a node, each piece of it is judged where it lands."""
+        if value.const is not None:
+            return html_place.feed(state, value.const)
+        if value.parts:
+            if not value.either:
+                for piece in value.parts:
+                    state = self._output(state, self._doubted(piece, value), node, label)
+                return state
+            out = None
+            for choice in value.parts:
+                after = self._output(state, self._doubted(choice, value), node, label)
+                out = after if out is None else html_place.merge(out, after)
+            return out
+        if node is not None and value.state != PLAIN and self.env.data.get(_TYPE) is not True:
+            use = html_place.use_of(state)
+            if not safe_for(value, use):
+                self.hit(use, node, label, value, tag=(value.state, value.source, value.safe, value.maybe))
+        return html_place.after_value(state)
+
+    def _doubted(self, piece: Value, whole: Value) -> Value:
+        return replace(piece, maybe=piece.maybe | whole.maybe) if whole.maybe - piece.maybe else piece
+
+    def printed_alone(self, value: Value, node: Node, label: str) -> None:
+        """A response: a page of its own, from its start."""
+        if self.env.data.get(_TYPE) is not True:
+            self.printed(html_place.START, value, node, label)
+
+    def header_sent(self, value: Value) -> None:
+        """What `header()` says about the type of the page."""
+        kinds = []
+        for choice in value.parts if value.either else (value,):
+            start = lead(choice)
+            if start is None:
+                return
+            found = re.match(r"\s*content-type\s*:\s*([^;\s]*)\s*(;?)", start, re.I)
+            if found is None:
+                return
+            kinds.append(found[1].lower() in tables.PLAIN_TYPES and (choice.const is not None or found[2] == ";"))
+        if kinds:
+            self.env.set(_TYPE, all(kinds))
+
+    def buffering(self, node: Node, name: str) -> Value | None:
+        """The functions of the output buffer, when the function reads a buffer back."""
+        if not self.reads_back:
+            return None
+        buffers = self.env.data.get(_OB) or ()
+        if name == "ob_start":
+            if len(buffers) >= MAX_BUFFERS:
+                return None
+            self.env.set(_OB, (*buffers, (lit(""), self.html(), self.loop_depth)))
+            return PLAIN_VALUE
+        if not buffers:
+            return None
+        held, state, _ = buffers[-1]
+        if name == "ob_get_contents":
+            return held
+        if name not in ("ob_get_clean", "ob_end_clean", "ob_end_flush", "ob_get_flush"):
+            return None
+        self.env.set(_OB, buffers[:-1])
+        self.env.set(_HTML, state)
+        if name in ("ob_end_flush", "ob_get_flush"):
+            self.emit(held, node, f"{name}()")
+        return held
+
+    def _cli(self, condition: Node | None) -> bool | None:
+        """True when the condition says "this is the command line", False when it says it is not."""
+        condition = _bare(condition)
+        if condition is None or condition.type != "binary_expression" or condition.end_byte - condition.start_byte > 80:
+            return None
+        found = _CLI.fullmatch("".join(self.text(condition).split()))
+        return None if found is None else (found[1] or found[2]).startswith("=")
+
+    def on_text_interpolation(self, node):
+        for child in node.named_children:
+            if child.type == "text":
+                yield self.visit(child)
+
+    def on_text(self, node):
+        text = self.text(node)
+        buffers = self.env.data.get(_OB)
+        if buffers and buffers[-1][2] == self.loop_depth:
+            self.emit(lit(text), node, "")
+        else:
+            self.env.set(_HTML, html_place.feed(self.html(), text))
+        return UNKNOWN
+        yield
+
+    def _short_echo(self, node: Node) -> bool:
+        return bool(_SHORT_ECHO.search(self.tree.text, max(0, node.start_byte - 300), node.start_byte))
+
+    def _extras(self, node: Node | None) -> list:
+        """The HTML that the grammar put beside the statements of a block, not into it."""
+        return [c for c in node.named_children if c.type == "text_interpolation"] if node is not None else []
 
     # ------------------------------------------------------------ one function
 
@@ -367,6 +585,7 @@ class _Walker(Sinks):
         self.aliased: set = set()
         self.unstructured = False       # goto: nothing is known about the order
         self._scan_names(func)
+        self.reads_back = bool(_READS_BACK.search(self.tree.text, func.node.start_byte, func.node.end_byte))
         if captured:
             for name, value in captured.items():
                 self.write(name, value)
@@ -400,6 +619,9 @@ class _Walker(Sinks):
 
     def returned(self, value: Value) -> None:
         """Where the function ends: what it gives, and what the variables the caller sees hold."""
+        kind = self.env.data.get(_TYPE)
+        self.out_type = kind if not self.exits else kind if kind == self.out_type else False
+        self.exits += 1
         self.returns = value if self.returns is None else join(self.returns, value)
         earlier = self.returns is not value      # there was a way out before this one
         for name in [n for n in self.env.data if n in self.out_names]:
@@ -513,6 +735,7 @@ class _Walker(Sinks):
         if self.tree.unread and self.tree.is_unread(node):
             if node.type == "program" or node.type == "compound_statement":
                 return (yield self.other(node))
+            self.env.set(_HTML, html_place.UNKNOWN)
             self.clobber()
             return UNKNOWN
         kind = node.type
@@ -1125,8 +1348,8 @@ class _Walker(Sinks):
             return PLAIN_VALUE
         if is_number(a) and is_number(b):       # what is computed from numbers is a number
             return number(join(a, b))
-        out = made([a, b])
-        return replace(out, state=UNKNOWN_STATE, source=None)
+        out = made([a, b])      # a number too, or an array: nothing that was typed as markup
+        return replace(out, state=UNKNOWN_STATE, source=None, marks=out.marks | {"measure"})
 
     def on_unset_statement(self, node):
         for child in _named(node):
@@ -1288,7 +1511,8 @@ class _Walker(Sinks):
         return PLAIN_VALUE
 
     def on_print_intrinsic(self, node):
-        yield self.other(node)
+        for child in _named(node):
+            self.emit((yield self.visit(child)), node, "print")
         return lit("1")
 
     def on_yield_expression(self, node):
@@ -1357,16 +1581,43 @@ class _Walker(Sinks):
     on_declare_directive = on_program
 
     def on_expression_statement(self, node):
-        child = _first(node)
-        yield self.visit(child)
+        child = next((c for c in node.named_children if c.type not in ("comment", "text_interpolation")), None)
+        for extra in self._extras(node):
+            yield self.visit(extra)
+        value = yield self.visit(child)
+        if self._short_echo(node):
+            self.emit(value, node, "<?=")
         call = _bare(child)
+        state = self.html()
+        called = call is not None and call.type.endswith("call_expression")
+        if called and state.mode in ("dq", "sq") and not state.value:
+            self.env.set(_HTML, html_place.after_value(state))      # it may print the start of the attribute
         if call is not None and call.type == "function_call_expression":
             yield self.helper_guard(call)
         # `check($x) or die()` and `... || exit`
         if child is not None and child.type == "binary_expression" and _operator(child) in ("||", "or", "&&", "and"):
             if self.leaves(child.child_by_field_name("right")) == 2:
+                cli = self._cli(child.child_by_field_name("left"))
+                if cli is not None and cli == (_operator(child) in ("||", "or")):
+                    self.env.set(_TYPE, True)
                 yes, no = yield self.facts(child.child_by_field_name("left"))
                 self.apply(yes if _operator(child) in ("||", "or") else no, True)
+
+    def response(self, node: Node, label: str, values: list) -> None:
+        """`response($html)` and `new Response($html)`, unless a type that is no HTML is given with them."""
+        headers = values[2].fields if len(values) > 2 else None
+        if any(k.lower() == "content-type" and (v.const or "").partition(";")[0].strip().lower() in tables.PLAIN_TYPES
+               for k, v in headers or ()):
+            return
+        parent = node.parent
+        for _ in range(4):          # `response($x)->header('Content-Type', 'text/plain')`
+            if parent is None or parent.type != "member_call_expression" or parent.end_byte - parent.start_byte > 600:
+                break
+            found = re.search(r"header\s*\(\s*['\"]content-type['\"]\s*,\s*['\"]([^'\";]+)", self.text(parent), re.I)
+            if found and found[1].strip().lower() in tables.PLAIN_TYPES:
+                return
+            parent = parent.parent
+        self.printed_alone(values[0], node, label)
 
     def helper_guard(self, node: Node):
         """`abort_if($c, 403)` and `abort_unless($c, 403)`."""
@@ -1381,7 +1632,11 @@ class _Walker(Sinks):
             self.apply(no if name == "abort_if" else yes, not self.try_depth)
 
     def on_echo_statement(self, node):
-        yield self.other(node)
+        for child in _named(node):
+            for item in _named(child) if child.type == "sequence_expression" else (child,):
+                value = yield self.visit(item)
+                if item.type != "text_interpolation":
+                    self.emit(value, node, "echo")
 
     def on_return_statement(self, node):
         child = _first(node)
@@ -1389,7 +1644,11 @@ class _Walker(Sinks):
         if self.engine and self.main:
             self.returned(value)
 
-    on_exit_statement = on_echo_statement
+    def on_exit_statement(self, node):
+        for child in _named(node):
+            value = yield self.visit(child)
+            if child.type != "text_interpolation":
+                self.emit(value, node, "exit()")
 
     def leaves(self, node: Node | None) -> int:
         """2 when this surely leaves the function; 1 when it ends in a call that may, or in break or continue."""
@@ -1515,6 +1774,15 @@ class _Walker(Sinks):
                 other = alternative
         else_leaves = self.leaves(other)
         branches, live_else = [], other is None
+        html: dict = {}         # start of a clause -> the HTML beside its block
+        at = node.start_byte
+        for part in node.named_children:
+            if part.type == "text_interpolation":
+                html.setdefault(at, []).append(part)
+            elif part.type in ("else_if_clause", "else_clause"):
+                at = part.start_byte
+                html.setdefault(at, []).extend(self._extras(part))
+        cli = self._cli(node.child_by_field_name("condition")) if len(clauses) == 1 else None
         for clause in clauses:
             condition = clause.child_by_field_name("condition")
             body = clause.child_by_field_name("body")
@@ -1523,7 +1791,11 @@ class _Walker(Sinks):
             leaves = self.leaves(body)
             mark = self.env.mark()
             self.apply(yes, len(clauses) == 1 and else_leaves == 2)
+            if cli:
+                self.env.set(_TYPE, True)
             yield self.visit(body)
+            for extra in html.get(clause.start_byte, ()):
+                yield self.visit(extra)
             if leaves != 2:
                 branches.append(self.env.changes(mark))
             self.env.revert(mark)
@@ -1535,11 +1807,17 @@ class _Walker(Sinks):
                         in branches[0]], False)
         if other is not None:
             mark = self.env.mark()
+            if cli is False:
+                self.env.set(_TYPE, True)
             yield self.visit(other.child_by_field_name("body"))
+            for extra in html.get(other.start_byte, ()):
+                yield self.visit(extra)
             if else_leaves != 2:
                 branches.append(self.env.changes(mark))
             self.env.revert(mark)
         self.merge(branches, live_else)
+        if cli is False and leaves == 2 and other is None:
+            self.env.set(_TYPE, True)
 
     def merge(self, branches: list, or_none: bool) -> None:
         """The state after one of these branches, or after none of them."""
@@ -1561,6 +1839,12 @@ class _Walker(Sinks):
     def _join_entries(self, key: str, a, b):
         if key in (_VARS, _PROPS):
             return max(a or 0, b or 0)
+        if key == _HTML:
+            return html_place.merge(a or html_place.START, b or html_place.START)
+        if key == _TYPE:
+            return a if a == b else False
+        if key == _OB:
+            return _join_buffers(a or (), b or ())
         if a is None and b is None:
             return None
         if a is None or b is None:
@@ -1583,7 +1867,13 @@ class _Walker(Sinks):
             for statement in statements:
                 yield self.visit(statement)
 
-        for case in _named(node.child_by_field_name("body")):
+        cases: list = []        # [case, the HTML beside it]
+        for part in _named(node.child_by_field_name("body")):
+            if part.type != "text_interpolation":
+                cases.append((part, []))
+            elif cases:
+                cases[-1][1].append(part)
+        for case, extras in cases:
             mark = self.env.mark()
             if falls:
                 for key, entry in falls.items():
@@ -1598,7 +1888,7 @@ class _Walker(Sinks):
             statements = [c for c in _named(case) if c != label]
             if label is not None:
                 yield self.visit(label)
-            yield self.jumps(run(statements))
+            yield self.jumps(run(statements + extras))
             changes = self.env.changes(mark)
             self.env.revert(mark)
             last = statements[-1] if statements else None
@@ -1619,7 +1909,7 @@ class _Walker(Sinks):
         leaves = self.leaves(body)
         passed = {}             # every value a variable had on the way: the body may have stopped anywhere
         for key, old in self.env.log[mark:]:
-            if key not in (_VARS, _PROPS) and old is not None:
+            if key not in _STATE and old is not None:
                 passed[key] = old if key not in passed else (join(passed[key][0], old[0]), min(passed[key][1], old[1]))
         self.env.revert(mark)
         branches = [] if leaves == 2 else [ended]
@@ -1635,7 +1925,7 @@ class _Walker(Sinks):
                 if joined is not None and key in passed:
                     joined = (join(joined[0], passed[key][0]), min(joined[1], passed[key][1]))
                 if joined is not None:
-                    self.env.set(key, joined if key in (_VARS, _PROPS) else (join(joined[0], LOST), joined[1]))
+                    self.env.set(key, joined if key in _STATE else (join(joined[0], LOST), joined[1]))
             name = clause.child_by_field_name("name")
             if name is not None:
                 self.write(self.text(name)[1:], UNKNOWN)
@@ -1673,7 +1963,7 @@ class _Walker(Sinks):
 
     def on_while_statement(self, node):
         condition, body = node.child_by_field_name("condition"), node.child_by_field_name("body")
-        yield self.loop(node, [condition, body], None)
+        yield self.loop(node, [condition, body, *self._extras(node)], None)
         yield self.visit(condition)
 
     def on_do_statement(self, node):
@@ -1687,11 +1977,14 @@ class _Walker(Sinks):
         if node.child_by_field_name("body") is None:
             header = {node.child_by_field_name(n) for n in ("initialize", "condition", "update")}
             parts[1:1] = [c for c in _named(node) if c not in header]
+        if node.child_by_field_name("body") is not None:
+            parts += self._extras(node)
         yield self.loop(node, [p for p in parts if p is not None], None)
 
     def on_foreach_statement(self, node):
         body = node.child_by_field_name("body")
-        parts = [c for c in _named(node) if body is None or c.start_byte != body.start_byte]
+        parts = [c for c in _named(node)
+                 if c.type != "text_interpolation" and (body is None or c.start_byte != body.start_byte)]
         source = yield self.visit(parts[0]) if parts else self.visit(None)
         target = parts[1] if len(parts) > 1 else None
         key = None
@@ -1701,7 +1994,8 @@ class _Walker(Sinks):
         refills = self._refills(node)
         if refills:
             self.refilled[refills[1].start_byte] = None
-        yield self.loop(node, [body] if body is not None else [], (key, keys_of(source), target, item))
+        inside = ([body] if body is not None else []) + self._extras(node)
+        yield self.loop(node, inside, (key, keys_of(source), target, item))
         if refills:
             filled = self.refilled.pop(refills[1].start_byte)
             if filled is not None:      # nothing else is left in it
@@ -1722,7 +2016,8 @@ class _Walker(Sinks):
         given a new value, whatever happens before."""
         parts = [c for c in _named(node)]
         body = node.child_by_field_name("body")
-        parts = [c for c in parts if body is None or c.start_byte != body.start_byte]
+        parts = [c for c in parts
+                 if c.type != "text_interpolation" and (body is None or c.start_byte != body.start_byte)]
         if len(parts) != 2 or parts[0].type != "variable_name" or parts[1].type != "pair" or body is None:
             return None
         array, key = self.text(parts[0]), self.text(_named(parts[1])[0])
@@ -1766,8 +2061,8 @@ class _Walker(Sinks):
                 changes = {}
                 for key, was in old.items():
                     now = self.env.data.get(key)
-                    if key in (_VARS, _PROPS):
-                        joined = max(was or 0, now or 0)
+                    if key in _STATE:
+                        joined = self._join_entries(key, now, was)
                     else:
                         joined = self._join_entries(key, now, was)
                         if joined is not None and turn and joined[0].parts:
@@ -1781,7 +2076,9 @@ class _Walker(Sinks):
                 if not changes:
                     break
             for key, entry in changes.items():      # still changing at the last pass
-                if key not in (_VARS, _PROPS):
+                if key == _HTML:
+                    self.env.set(key, html_place.UNKNOWN)
+                elif key not in _STATE:
                     self.write(key, join(entry[0], LOST))
         self.loop_depth -= 1
 
@@ -2165,8 +2462,19 @@ class _Walker(Sinks):
         name = _short(target.name) or written
         project_code = target.kind == "project"
         if written in _EXITS:
+            if values:
+                self.emit(values[0], node, f"{written}()")
             return PLAIN_VALUE
         if not project_code:
+            buffered = self.buffering(node, name)
+            if buffered is not None:
+                return buffered
+            if name in ("printf", "vprintf") and values:
+                self.emit(self.formatted("vsprintf" if name == "vprintf" else "sprintf", values), node, f"{name}()")
+            elif name == "header" and values:
+                self.header_sent(values[0])
+            elif name == "response" and values:
+                self.response(node, "response()", values)
             self.by_name(name, node, values, "function", nodes)
             if name in tables.CALLERS and values:
                 rest = values[1:]
@@ -2542,10 +2850,29 @@ class _Walker(Sinks):
         if name in tables.HTML_ESCAPERS or name == "e":
             flags = self.text(nodes[1]) if len(nodes) > 1 and name != "e" else ""
             if "ENT_NOQUOTES" in flags:
-                return escaped(first, set(), {Use.HTML, Use.HTML_ATTR})
-            if name == "e" or "ENT_QUOTES" in flags:
-                return escaped(first, {Use.HTML, Use.HTML_ATTR})
-            return escaped(first, {Use.HTML}, {Use.HTML_ATTR})
+                out = escaped(first, set(), {Use.HTML, Use.HTML_ATTR, Use.URL_AFTER, Use.URL_AFTER_SINGLE})
+                return out if out.state == PLAIN else replace(out, marks=out.marks | {"escaped"})
+            if name == "e":
+                single = True
+            elif not flags:
+                single = True if php_at_least_81(self.project.found) else \
+                    None if php_at_least_81(self.project.found) is None else False
+            elif re.fullmatch(r"[\sA-Z_0-9|]*", flags):
+                single = "ENT_QUOTES" in flags
+            else:
+                single = None
+            return html_escaped(first, single)
+        if name in tables.URL_ENCODERS and values and first.state != PLAIN:
+            out = changed(made(values))
+            return replace(out, safe=frozenset({Use.URL_AFTER, Use.URL_AFTER_SINGLE}),
+                           maybe=out.maybe | tables.FILTER_DOUBT)
+        if name in tables.KEEP_ESCAPED and values and all(v.state == PLAIN for v in values[1:]):
+            kept = safe_uses(first) & _HTML_FAMILY if first.state != PLAIN else frozenset()
+            if Use.HTML in kept:
+                return Value(first.state, first.source, safe=kept, maybe=first.maybe, params=first.params,
+                             marks=first.marks & {"lost", "array", "escaped"})
+        if name == "highlight_string":
+            return PLAIN_VALUE
         if name in tables.SHELL_ESCAPERS:
             return escaped(first, {Use.COMMAND})
         if name == "addslashes" and first.state != PLAIN and "num" not in first.marks:
@@ -2612,7 +2939,11 @@ class _Walker(Sinks):
             return replace(out, marks=out.marks | {"generated"})
         if name in tables.MEASURES:
             out = made(values)
-            return replace(out, state=UNKNOWN_STATE, source=None)
+            return replace(out, state=UNKNOWN_STATE, source=None, marks=out.marks | {"measure"})
+        if name in ("max", "min", "intdiv") and values and all(_counted(v) for v in values):
+            return Value(marks=frozenset({"measure"}))
+        if name in ("date", "gmdate") and all(v.state != TAINTED for v in values[:1]):
+            return Value(marks=frozenset({"measure"}))
         if name in tables.PURE:
             if values and all(v.state == PLAIN for v in values):
                 marks = frozenset().union(*(v.marks & {"quotes"} for v in values))
@@ -2625,7 +2956,9 @@ class _Walker(Sinks):
             if name in tables.FILTERS or name == "parse_url" or name == "pathinfo":
                 out = replace(out, maybe=out.maybe | tables.FILTER_DOUBT)
             if name == "json_encode":
-                out = replace(out, safe=frozenset({Use.LOG}))
+                out = json_encoded(out, self.text(nodes[1]) if len(nodes) > 1 else "")
+            if name == "strip_tags" and len(values) == 1:
+                out = replace(out, maybe=out.maybe | {Use.HTML})
             if name in tables.TEXT_FUNCTIONS:
                 out = replace(out, safe=out.safe | {Use.MONGO})
             return array_of(out) if name in ("explode", "str_split") else out
@@ -2655,7 +2988,10 @@ class _Walker(Sinks):
         if named in tables.OTHER_NUMBER_FILTERS:
             return _soft(changed(value))
         if named not in tables.INT_FILTERS:
-            return changed(value)
+            out = changed(value)
+            if tables.TEXT_FILTERS.fullmatch(named) and out.state != PLAIN:
+                out = replace(out, maybe=out.maybe | tables.XSS_USES)
+            return out
         if len(nodes) > at + 1 and not self._default_is_constant(nodes[at + 1]):
             return changed(value)
         return number(value)
@@ -2698,7 +3034,8 @@ class _Walker(Sinks):
             elif value.state == PLAIN or "num" in value.marks:
                 pieces.append(value if match[2] != "c" else PLAIN_VALUE)
             else:       # a number, but sprintf is not on the list
-                pieces.append(replace(made([value]), state=UNKNOWN_STATE, source=None))
+                out = made([value])
+                pieces.append(replace(out, state=UNKNOWN_STATE, source=None, marks=out.marks | {"measure"}))
         pieces.append(lit(fmt.const[at:]))
         out = concat(pieces)
         return replace(out, marks=out.marks | {"built"}) if out.state != PLAIN else out
@@ -2741,7 +3078,7 @@ class _Walker(Sinks):
             if name == "addslashes" and items[0].state != PLAIN:
                 return array_of(escaped(items[0], set(), {Use.SQL_QUOTED}))
             if name in tables.HTML_ESCAPERS:
-                return array_of(escaped(items[0], {Use.HTML}, {Use.HTML_ATTR}))
+                return array_of(html_escaped(items[0], True if php_at_least_81(self.project.found) else None))
             if name == "strval":
                 return array_of(items[0])
         return array_of(made(items, True))
@@ -2899,6 +3236,9 @@ class _Walker(Sinks):
         target = self.project.resolve_call(node, self.func)
         if target.kind != "project" and values and _short(target.cls or "") == "process":
             self.hit(Use.COMMAND, node, "new Process()", values[0])
+        if target.kind != "project" and values and _short(target.cls or "") in ("response", "htmlstring") \
+                and self.project.cls((target.cls or "").lstrip("\\").lower()) is None:
+            self.response(node, f"new {target.cls.rpartition(chr(92))[2]}()", values)
         self.changes_arguments(node, "__construct", target, values, nodes)
         if target.kind == "project":
             self.bump(_PROPS)
@@ -2912,8 +3252,12 @@ class _Walker(Sinks):
 
     # ------------------------------------------------------------ hits
 
-    def hit(self, use: Use, node: Node, label: str, value: Value, kind: str = "", receiver: str = "") -> None:
-        key = (node.start_byte, node.end_byte, use)
+    def hit(self, use: Use, node: Node, label: str, value: Value, kind: str = "", receiver: str = "",
+            tag: tuple = ()) -> None:
+        """`tag` keeps apart the values of one call that are judged each on its own."""
+        if use in tables.XSS_USES and self.script:
+            return
+        key = (node.start_byte, node.end_byte, use, tag)
         old = self.hits.get(key)
         if old is None:
             self.hits[key] = Hit(use, label, value, node, self.func, kind, receiver)
@@ -2951,4 +3295,4 @@ def analyse(func, project) -> list[Hit]:
 def values_of(func, project) -> dict[str, Value]:
     """What each variable of a function holds at its end."""
     walker, _ = _walk_function(func, project)
-    return {key: entry[0] for key, entry in walker.env.data.items() if key not in (_VARS, _PROPS)}
+    return {key: entry[0] for key, entry in walker.env.data.items() if key not in _STATE}

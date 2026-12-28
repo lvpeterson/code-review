@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from checks.php import files, rules_uses, tables
+from checks.php import files, rules_uses, rules_xss, tables
 from checks.php.flow import CANDIDATES, Hit, Use
 from checks.php.project import Budget, Project
 from checks.php.summaries import Engine, at, depth_limit
@@ -24,7 +24,9 @@ _RULES = {
 
 
 def level(hit: Hit) -> str | None:
-    """"certain", "review", "counted" (only in a note) or None."""
+    """"certain", "review", "counted" (only in a note), "grouped" (one finding for a file) or None."""
+    if hit.use in tables.XSS_USES:
+        return rules_xss.level(hit)
     if hit.use in rules_uses.RULES:
         return rules_uses.level(hit)
     bad = judge(hit.value, hit.use)
@@ -87,7 +89,9 @@ def _comma(source: str) -> str:
 def _rule(hit: Hit) -> rules_uses.Rule:
     """The rule of a hit; a reply of an outbound call that reaches any use has a rule of its own."""
     rule = rules_uses.RULES.get(hit.use)
-    if rule is None:
+    if hit.use in tables.XSS_USES:
+        rule = rules_xss.rule_of(hit)
+    elif rule is None:
         check_id, title, phrase = _RULES[hit.use]
         rule = rules_uses.Rule(check_id, title, phrase, "high")
     if rules_uses.reply_only(hit):
@@ -153,18 +157,20 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
             if how:
                 sink = (hit.func.file, hit.node.start_byte, hit.node.end_byte, hit.use)
                 sinks.setdefault(sink, {}).setdefault(how, []).append((hit, func.file))
-    findings, counted, others = [], [], []
+    findings, counted, others, unfollowed = [], [], [], {}
     for sink in sorted(sinks, key=lambda s: (s[0], s[1], s[2], s[3].name)):
         ways = sinks[sink]
-        how = next(h for h in ("certain", "review", "counted") if h in ways)
+        how = next(h for h in ("certain", "review", "grouped", "counted") if h in ways)
         hit = ways[how][0][0]
-        if how != "counted":
+        if how == "grouped":
+            unfollowed.setdefault((sink[0], rules_xss.rule_of(hit).check_id), []).append(hit)
+        elif how != "counted":
             findings.append(_finding(ways[how], how))
         elif sink[3] is Use.SQL:
             counted.append(f"{sink[0]}:{hit.node.start_point[0] + 1}")
         else:
             others.append(f"{sink[0]}:{hit.node.start_point[0] + 1} ({rules_uses.RULES[sink[3]].check_id})")
-    findings = _once(findings)
+    findings = _once(findings) + rules_xss.grouped(unfollowed)
     notes = []
     unread = [f"{rel}:{span.start_line} ({span.why})" for rel, span in project.unread]
     if unread:
