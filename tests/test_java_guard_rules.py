@@ -290,3 +290,31 @@ def test_anonymous_interceptor_is_named_by_its_class(tmp_path):
     got, _ = run(tmp_path, {"W": cfg})
     reason = got["/open"]["reason"]
     assert "anonymous" in reason and "W" in reason and "$1" not in reason, reason
+
+
+AUTHN = '@PreAuthorize("isAuthenticated()")'
+H = "class H extends DefaultMethodSecurityExpressionHandler { %s }"
+ROOT = ("protected MethodSecurityExpressionOperations createSecurityExpressionRoot(Authentication a, "
+        "MethodInvocation i) { return new R(a); }")
+
+
+def test_custom_expression_handler_makes_annotations_unknown(tmp_path):
+    bean = "class S { @Bean static MethodSecurityExpressionHandler h() { return new H(); } }"
+    old = ("class G extends GlobalMethodSecurityConfiguration { protected MethodSecurityExpressionHandler "
+           "createExpressionHandler() { return new H(); } }")
+    enable = "@EnableGlobalMethodSecurity(prePostEnabled = true)"
+    trust = ("class S { @Bean static MethodSecurityExpressionHandler h() { var h = new DefaultMethodSecurityExpressionHandler(); "
+             "h.setTrustResolver(new T()); return h; } }")
+    anon = ("class S { @Bean static MethodSecurityExpressionHandler h() { return new DefaultMethodSecurityExpressionHandler() "
+            "{ public EvaluationContext createEvaluationContext(Supplier<Authentication> a, MethodInvocation i) { return null; } }; } }")
+    cases = {"root": ({"S": bean, "H": H % ROOT}, "@EnableMethodSecurity", "unknown"),
+             "config": ({"G": old, "H": H % ROOT}, enable, "unknown"),
+             "trust": ({"S": trust}, "@EnableMethodSecurity", "unknown"),
+             "anon": ({"S": anon}, "@EnableMethodSecurity", "unknown"),
+             "empty": ({"S": bean, "H": H % ""}, "@EnableMethodSecurity", "protected"),
+             "hierarchy": ({"S": bean, "H": H % "public H() { setRoleHierarchy(x()); setPermissionEvaluator(y()); }"},
+                           "@EnableMethodSecurity", "protected"),
+             "config-empty": ({"G": old, "H": H % ""}, enable, "protected")}
+    for name, (files, extra, want) in cases.items():
+        got, _ = one(tmp_path / name, files, meth(AUTHN, extra=extra))
+        assert got["state"] == want, (name, got)

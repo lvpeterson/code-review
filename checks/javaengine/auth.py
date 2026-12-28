@@ -152,6 +152,35 @@ def _expr_verdict(model, name: str, ann: Annotation, f: FileIR, t: TypeDecl | No
     return ("unknown", reason) if hollow else (out, reason)
 
 
+_HANDLER = "MethodSecurityExpressionHandler"
+# what changes how an expression is decided; a role hierarchy or permission evaluator does not
+_HANDLER_HOOKS = ("createSecurityExpressionRoot", "createEvaluationContext",
+                  "createEvaluationContextInternal", "getTrustResolver")
+
+
+def _custom_handler(model, dirs) -> str:
+    """The class that changes how method-security expressions are evaluated, or ''."""
+    for f in model.files:
+        if dirs is not None and model.module_of(f.path).dir not in dirs:
+            continue
+        for t in iter_types(f):
+            chain = [t, *model.index.supertypes(t)]
+            handler = any(simple(n).endswith(_HANDLER) for c in chain for n in c.extends)
+            found = handler and any(x.name in _HANDLER_HOOKS for c in chain for x in c.methods)
+            if not found:  # a trust resolver set on a handler, its own or one it builds
+                nodes = list(guards._walk([x.body for x in t.methods] + [x.init for x in t.fields]))
+                types = [str(d.get("type")) for d in nodes]
+                types += [x for m in t.methods for x in (str(m.return_type), *(p.type for p in m.params))]
+                found = any(d.get("k") == "call" and d.get("name") == "setTrustResolver" for d in nodes) \
+                    and (handler or any(_HANDLER in x for x in types))
+            if found:
+                if not t.name.startswith("$"):
+                    return t.name
+                outer = [x for x in (t.outer or "").split(".") if x and not x.startswith("$")]
+                return f"{outer[-1]} anonymous" if outer else "anonymous"
+    return ""
+
+
 def _flag_state(ms, flag: str) -> str:
     return "on" if getattr(ms, flag) else "unreadable" if flag in ms.unresolved_flags else "off"
 
@@ -166,7 +195,16 @@ def _level(model, sec, anns: list[tuple[Annotation, FileIR]], t: TypeDecl | None
         for name, inner, inner_f in _effective(model, a, f):
             if name in _FLAG_OF:
                 state = _flag_state(ms, _FLAG_OF[name])
-                if state == "on":
+                custom = _custom_handler(model, sec.dirs) \
+                    if state == "on" and _FLAG_OF[name] == "pre_post" else ""
+                if custom:
+                    note = (f"{custom} changes how method-security expressions are evaluated: "
+                            "@PreAuthorize and @PostAuthorize read unknown")
+                    if note not in model.notes:
+                        model.notes.append(note)
+                    unknown = True
+                    reason = reason or f"@{name} on {label}: {custom} changes how it is evaluated"
+                elif state == "on":
                     v, why = _expr_verdict(model, name, inner, inner_f, t, m, sec.dirs)
                     if v == "protected":
                         protected, source = True, f"@{name} on {label}"
