@@ -183,6 +183,7 @@ def verdicts(root, src, web, pom=WAR):
                       **({WEB: f"<web-app>{web}</web-app>"} if web is not None else {})})
     m = fresh_model(root)
     rs = routes_servlet.discover(m) + routes_spring.discover(m) + routes_jaxrs.discover(m)
+    rs += routes_spring.discover_functional(m)
     rules_auth.check(m, rs)
     return {",".join(r.methods): r.meta["auth"] for r in rs}
 
@@ -248,6 +249,29 @@ def test_a_get_matcher_of_a_boot_app_does_not_protect_head(tmp_path, sec):
     assert got["state"] in ("unknown", "unprotected") and "HEAD" in got["reason"]
     either = sec.replace("HttpMethod.GET, ", "")
     assert verdicts(tmp_path / "b", ctl + either, None, BOOT)["GET"]["state"] == "protected"
+
+
+# -- WebFlux answers HEAD with the GET handler too --------------------------------
+
+FLUX = BOOT.replace("starter-web<", "starter-webflux<")
+FLUX_GET = '@RestController class C { @GetMapping("/x") String g() { return ""; } %s} '
+FLUX_FN = ('class R { @Bean RouterFunction<ServerResponse> r() { return RouterFunctions.route()'
+           '.GET("/x", q -> ServerResponse.ok().build()).build(); } } %s')
+FLUX_CHAIN = ('class Sec { @Bean SecurityWebFilterChain c(ServerHttpSecurity http) { return http.authorizeExchange('
+              'e -> e.pathMatchers(%s"/x").authenticated().anyExchange().permitAll()).build(); } } ')
+
+
+@pytest.mark.parametrize("src", [FLUX_GET, FLUX_FN])
+def test_a_webflux_get_matcher_does_not_protect_head(tmp_path, src):
+    got = verdicts(tmp_path / "a", src % "" + FLUX_CHAIN % "HttpMethod.GET, ", None, FLUX)["GET"]
+    assert got["state"] in ("unknown", "unprotected") and "HEAD" in got["reason"]
+    assert verdicts(tmp_path / "b", src % "" + FLUX_CHAIN % "", None, FLUX)["GET"]["state"] == "protected"
+
+
+def test_a_webflux_head_handler_of_its_own_is_judged_on_its_own_route(tmp_path):
+    own = '@RequestMapping(value = "/x", method = RequestMethod.HEAD) void h() {} '
+    got = verdicts(tmp_path, FLUX_GET % own + FLUX_CHAIN % "HttpMethod.GET, ", None, FLUX)
+    assert got["GET"]["state"] == "protected" and got["HEAD"]["state"] != "protected"
 
 
 # -- patterns that Spring MVC and JAX-RS may also match ---------------------------

@@ -474,8 +474,8 @@ def mark_own_head(model, routes) -> None:
 
 
 def with_head(route, methods: list[str]) -> list[str]:
-    """`methods` and, where a servlet stack would run the GET handler for it, HEAD."""
-    if route.meta.get("kind") in SERVLET_STACK and "GET" in methods and "HEAD" not in methods \
+    """`methods` and, where a servlet stack or WebFlux would run the GET handler for it, HEAD."""
+    if route.meta.get("kind") in (*SERVLET_STACK, "webflux") and "GET" in methods and "HEAD" not in methods \
             and not route.meta.get("own_head"):
         return [*methods, "HEAD"]
     return methods
