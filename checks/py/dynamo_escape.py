@@ -8,6 +8,7 @@ may write anything the client chose.
 from __future__ import annotations
 
 import ast
+import builtins
 from typing import NamedTuple, Optional
 
 from checks.py import dynamo_keys, dynamo_schema
@@ -48,6 +49,8 @@ class Writes:
 
     def __init__(self, run, shape_of, client):
         self.run, self.project, self.shape_of, self.client = run, run.project, shape_of, client
+        self._attributes: dict = {}  # id(function) -> {attribute name: its nodes}
+        self._unfound = None
 
     def _index(self, frame) -> tuple:
         shape = self.shape_of(frame.fn.node)
@@ -64,9 +67,9 @@ class Writes:
         """Every write into the dict `node` is, up to the call `until`."""
         return self._expr(frame, node, until, set(), True)
 
-    def nested(self, frame, name: str, until) -> list:
-        """What code may write into the dicts that `name` holds (`**params`)."""
-        return self._name(frame, name, until, set(), False, depth=1)
+    def nested(self, frame, node, until) -> list:
+        """What code may write into the dicts that `node` holds (`**params`)."""
+        return self._expr(frame, node, until, set(), False, 1)
 
     def through(self, frame, name: str) -> list:
         return self._name(frame, name, None, set(), False)
@@ -80,8 +83,10 @@ class Writes:
             return self._name(frame, node.id, until, seen, root, depth=depth)
         out: list = []
         parts: list = []  # (node, depth)
+        if isinstance(node, ast.Constant):
+            return []
         if isinstance(node, ast.Attribute):
-            return self._attribute(frame, node, until, seen)
+            return self._attribute(frame, node.attr, until, seen, depth, stored=True)
         if isinstance(node, ast.Dict):
             parts = [(v, depth if k is None else depth - 1) for k, v in zip(node.keys, node.values)
                      if k is None or depth]
@@ -100,6 +105,8 @@ class Writes:
         elif isinstance(node, (ast.NamedExpr, ast.Await)):
             parts = [(node.value, depth)]
         elif isinstance(node, ast.Call):
+            if self._boto(node.func):
+                return []  # what the table returns is not what was sent
             kids = self._kids(frame, node)
             for child in kids:
                 if (id(child), None, depth) in seen:
@@ -107,15 +114,76 @@ class Writes:
                 seen.add((id(child), None, depth))
                 shape = self.shape_of(child.fn.node)
                 for n in ast.walk(child.fn.node):
-                    if isinstance(n, ast.Return) and n.value is not None and shape.own(n):
-                        out += self._expr(child, n.value, None, seen, False, depth)
+                    if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom)) and n.value is not None and shape.own(n):
+                        d = depth - 1 if isinstance(n, ast.Yield) else depth
+                        if d >= 0:
+                            out += self._expr(child, n.value, None, seen, False, d)
             if not kids and self._copies(frame, node):
                 func = node.func
                 parts = [(p, depth) for p in ([func.value] if isinstance(func, ast.Attribute) and func.attr == "copy"
                                               and not node.args else node.args)]
+            elif not kids:
+                out += self._within(frame, node, until, seen, depth)
+        else:
+            out += self._within(frame, node, until, seen, depth)
         for p, d in parts:
             out += self._expr(frame, p, until, seen, False, d)
         return [w._replace(hidden=True) for w in out]
+
+    def _within(self, frame, node, until, seen: set, depth: int) -> list:
+        """An expression with no rule of its own may hand out any dict named in it."""
+        out: list = []
+        bound: set = set()  # the names of its own comprehensions and lambdas
+        todo, found = [node], []
+        while todo:
+            n = todo.pop()
+            if isinstance(n, ast.comprehension):
+                bound |= {x.id for x in ast.walk(n.target) if isinstance(x, ast.Name)}
+                todo.append(n.iter)
+                todo += n.ifs
+                continue
+            if isinstance(n, ast.Lambda):
+                bound |= {a.arg for a in ast.walk(n.args) if isinstance(a, ast.arg)}
+            if isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Attribute)):
+                func = n.func
+                # A method's receiver is what is called, not what is passed on: `ser.serialize(x)`.
+                if isinstance(func, ast.Attribute) and (func.attr in dynamo_keys.DICT_READS
+                                                        or not isinstance(func.value, (ast.Name, ast.Attribute))):
+                    todo.append(func.value)
+                todo += [*n.args, *(k.value for k in n.keywords)]
+                continue
+            if isinstance(n, ast.Attribute):
+                found.append(n)
+                continue
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                found.append(n)
+            todo += ast.iter_child_nodes(n)
+        for n in found:
+            if isinstance(n, ast.Attribute):
+                out += self._attribute(frame, n.attr, until, seen, depth, stored=True)
+            elif n.id not in bound and self._data(frame, n.id):
+                out += self._name(frame, n.id, until, seen, False, depth=depth)
+        return out
+
+    def _data(self, frame, name: str) -> bool:
+        """A local, a parameter or a module-level value: not an import, a function or a class."""
+        shape = self.shape_of(frame.fn.node)
+        if name in shape.bindings or name in dynamo_keys.index(shape)[2] or self._iterated(shape, name):
+            return True
+        symbol = self.project.symbols(frame.fn.module).get(name)
+        return symbol is not None and symbol.kind == "assign"
+
+    def _iterated(self, shape, name: str) -> list:
+        """What the loops that bind `name` go over."""
+        got = shape.__dict__.get("_iterables")
+        if got is None:
+            got = shape.__dict__["_iterables"] = {}
+            for n in ast.walk(shape.fn):
+                if isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension)):
+                    for x in ast.walk(n.target):
+                        if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store):
+                            got.setdefault(x.id, []).append(n.iter)
+        return got.get(name, [])
 
     def _copies(self, frame, call: ast.Call) -> bool:
         func = call.func
@@ -150,6 +218,9 @@ class Writes:
                     else self._entries(frame, [statement.value], [], until, seen)
             elif value is not None:
                 out += self._expr(frame, value, until, seen, False, depth)
+        for iterable in self._iterated(shape, name):
+            out += [w._replace(hidden=True)
+                    for w in self._expr(frame, iterable, until, seen, False, depth + 1)] if depth < _DEEP else []
         args = getattr(frame.fn.node, "args", None)
         if callers and args is not None and frame.call is not None and frame.caller is not None \
                 and name in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}:
@@ -158,29 +229,65 @@ class Writes:
                         for w in self._expr(frame.caller, value, frame.call, seen, False, depth)]
         return out
 
-    def _attribute(self, frame, node: ast.Attribute, until, seen: set) -> list:
-        """A dict kept on `self`: written where it is kept, here or in a method called from here."""
-        if not (isinstance(node.value, ast.Name) and node.value.id == "self") or (id(frame), node.attr, ".") in seen:
+    def _attribute(self, frame, attr: str, until, seen: set, depth: int, stored: bool = False) -> list:
+        """A dict kept on an object, followed by the attribute's name through every method of the flow:
+        which object a receiver is, is not read. `stored`: what is assigned to it counts too."""
+        if (".", attr, depth, stored) in seen:
             return []
-        seen.add((id(frame), node.attr, "."))
-        shape = self.shape_of(frame.fn.node)
+        seen.add((".", attr, depth, stored))
         out: list = []
-        for n in ast.walk(frame.fn.node):
-            if not isinstance(n, (ast.Attribute, ast.Call)) \
-                    or until is not None and not dynamo_keys.runs_before(shape, until, n, None):
+        done: set = set()
+        for other in [frame, *self.run.flow.frames]:
+            fn = other.fn.node
+            if not isinstance(fn, _FUNC) or id(fn) in done:
                 continue
-            if isinstance(n, ast.Call):
-                func = n.func
-                if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "self":
-                    for child in self._kids(frame, n):
-                        out += self._attribute(child, node, None, seen)
-            elif n.attr == node.attr and isinstance(n.value, ast.Name) and n.value.id == "self":
+            done.add(id(fn))
+            index = self._attributes.get(id(fn))
+            if index is None:
+                index = self._attributes[id(fn)] = {}
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.Attribute):
+                        index.setdefault(n.attr, []).append(n)
+            shape = self.shape_of(fn)
+            for n in index.get(attr, ()):
+                if until is not None and other is frame \
+                        and not dynamo_keys.runs_before(shape, until, n, None):
+                    continue
                 up = shape.parent.get(id(n))
                 if isinstance(n.ctx, ast.Load):
-                    out += self._use(frame, n, until, seen, False)
-                elif isinstance(up, ast.Assign):
-                    out += self._expr(frame, up.value, until, seen, False)
+                    out += self._at(other, n, None, seen, False, depth)
+                elif stored and isinstance(up, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and up.value is not None:
+                    out += self._expr(other, up.value, None, seen, False, depth)
         return [w._replace(hidden=True) for w in out]
+
+    def unfound_code(self) -> bool:
+        """The flow calls project code that cannot be found or did not parse: it may reach anything
+        that is kept on an object."""
+        if self._unfound is None:
+            self._unfound = any(
+                isinstance(n, ast.Call) and not self._kids(f, n) and self._missing(f, n.func)
+                for f in self.run.flow.frames if isinstance(f.fn.node, _FUNC) for n in ast.walk(f.fn.node))
+        return self._unfound
+
+    def _missing(self, frame, func) -> bool:
+        root = func
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name):
+            return False
+        dotted = self._dotted(func)
+        if self.project.local_unresolved(frame.fn.module, dotted):
+            return True
+        return func is root and not hasattr(builtins, root.id) and not self._data(frame, root.id) \
+            and self.project.binding(frame.fn.module, root.id) is None \
+            and root.id not in self.project.symbols(frame.fn.module)
+
+    def _dotted(self, func) -> str:
+        parts: list = []
+        while isinstance(func, ast.Attribute):
+            parts.append(func.attr)
+            func = func.value
+        return ".".join([func.id, *reversed(parts)]) if isinstance(func, ast.Name) else ""
 
     def _reaches_locals(self, shape, n: ast.Name) -> bool:
         """`locals()`, `eval` or `exec` can change any local; `vars(x)` only reads `x`."""
@@ -217,7 +324,12 @@ class Writes:
             value = getattr(statement, "value", None) or getattr(statement, "iter", None)
             # A tuple, annotated, augmented or loop-target write is one the key check does not see.
             plain = isinstance(statement, ast.Assign) and up in statement.targets
-            return [self._item(frame, up.slice, value, not (root and plain))]
+            write = self._item(frame, up.slice, value, not (root and plain))
+            keys: list = []
+            if write.name is None and isinstance(up.slice, ast.Name):  # a key copied from another dict
+                for iterable in self._iterated(shape, up.slice.id):
+                    keys += self._expr(frame, iterable, until, seen, False)
+            return [write, *keys]
         if isinstance(up, ast.Attribute) and up.value is n:
             call = parent.get(id(up))
             if up.attr in dynamo_keys.DICT_READS or up.attr in _DROPS:
@@ -271,6 +383,8 @@ class Writes:
                         out += self._name(frame, e.id, until, seen, False, depth=d, made=made)
             elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
                 out += self._name(frame, t.value.id, until, seen, False, depth=depth + 1, made=made)
+            elif isinstance(t, ast.Attribute):
+                out += self._attribute(frame, t.attr, None, seen, depth) + [UNREAD] * self.unfound_code()
             else:
                 return [UNREAD]
         return [w._replace(hidden=True) for w in out]

@@ -557,3 +557,98 @@ def test_an_algorithm_the_client_chooses_is_not_verification(tmp_path, alg):
                                     "return table.get_item(Key={'user_id': c['sub'], 'order_id': oid})",
                   "import jwt\n")
     assert any(confidence in (None, "") for _s, confidence in sure), sure
+
+
+# -- fix round: a written dict passed through an expression --------------------------------------
+
+_SER = ("from decimal import Decimal\nfrom boto3.dynamodb.types import TypeSerializer\nser = TypeSerializer()\n"
+        "def fill(d, b):\n    d.update(b)\n"
+        "def typed(d):\n    return {k: ser.serialize(v) for k, v in d.items()}\n"
+        "def rows(sub, b):\n    row = {'user_id': sub}\n    row.update(b)\n    yield row\n"
+        "def params(sub, b):\n    p = {'Key': {'user_id': sub}}\n    p['Key'].update(b)\n    return p\n")
+_FILLED = "item = {'user_id': sub, 'order_id': str(uuid.uuid4())}\nfill(item, body)\n"
+_THROUGH = {
+    "comprehension": "client.put_item(TableName='o', Item={k: ser.serialize(v) for k, v in item.items()})",
+    "serialize_m": "client.put_item(TableName='o', Item=ser.serialize(item)['M'])",
+    "decimal_round_trip": "table.put_item(Item=json.loads(json.dumps(item), parse_float=Decimal))",
+    "unread_function": "table.put_item(Item=marshall(item))",
+    "filtered": "table.put_item(Item={k: v for k, v in item.items() if v})",
+    "new_name": "clean = {k: v for k, v in item.items() if v}\ntable.put_item(Item=clean)",
+    "helper_comprehension": "client.put_item(TableName='o', Item=typed(item))",
+    "copy_loop": "out = {}\nfor k, v in item.items():\n    out[k] = v\ntable.put_item(Item=out)",
+    "generator": "for row in rows(sub, body):\n    table.put_item(Item=row)",
+    "params_returned": "table.delete_item(**params(sub, body))",
+    "params_returned_named": "p = params(sub, body)\ntable.delete_item(**p)",
+    "batch": "dynamodb.batch_write_item(RequestItems={'orders': [{'PutRequest': {'Item': typed(item)}}]})",
+}
+
+
+@pytest.mark.parametrize("step", _THROUGH.values(), ids=_THROUGH)
+def test_a_written_dict_passed_through_an_expression_is_reported(tmp_path, step):
+    _review(_found(tmp_path, _FILLED + step, _SER))
+
+
+_KEY_THROUGH = {
+    "key_comprehension": "key = {k: str(v) for k, v in key.items()}\nreturn table.get_item(Key=key)",
+    "key_typed": "return client.get_item(TableName='o', Key=typed(key))",
+    "key_delete": "table.delete_item(Key=marshall(key))",
+}
+
+
+@pytest.mark.parametrize("step", _KEY_THROUGH.values(), ids=_KEY_THROUGH)
+def test_a_written_key_passed_through_an_expression_is_reported(tmp_path, step):
+    _review(_found(tmp_path, "key = {'user_id': sub}\nfill(key, body)\n" + step, _SER, _SCHEMA))
+
+
+@pytest.mark.parametrize("step", ["client.put_item(TableName='o', Item={k: ser.serialize(v) for k, v in item.items()})",
+                                  "table.put_item(Item=json.loads(json.dumps(item), parse_float=Decimal))",
+                                  "client.put_item(TableName='o', Item=typed(item))",
+                                  "out = {}\nfor k, v in item.items():\n    out[k] = v\ntable.put_item(Item=out)"],
+                         ids=["comprehension", "decimal", "helper", "copy_loop"])
+def test_an_unwritten_dict_passed_through_an_expression_stays_clean(tmp_path, step):
+    call = "item = {'user_id': sub, 'order_id': str(uuid.uuid4())}\n" + step
+    assert _found(tmp_path, call, _SER) == []
+
+
+# -- fix round: a dict kept on an object ---------------------------------------------------------
+
+_REC = """
+class Rec:
+    def __init__(self, u):
+        self.item = {'user_id': u, 'order_id': str(uuid.uuid4())}
+    def apply(self, b):
+        self.item.update(b)
+        return self
+    def save(self):
+        table.put_item(Item=self.item)
+    def to_item(self):
+        return self.item
+    def stamp(self):
+        self.item['created'] = 'now'
+
+class Work:
+    def __init__(self):
+        self.items = []
+    def add(self, i):
+        self.items.append({'Delete': {'TableName': 'orders', 'Key': {'order_id': {'S': i}}}})
+    def commit(self):
+        client.transact_write_items(TransactItems=self.items)
+"""
+_OBJECTS = {
+    "apply_save": "r = Rec(sub)\nr.apply(body)\nr.save()",
+    "attribute": "r = Rec(sub)\nr.apply(body)\ntable.put_item(Item=r.item)",
+    "to_item": "r = Rec(sub)\nr.apply(body)\ntable.put_item(Item=r.to_item())",
+    "from_outside": "r = Rec(sub)\nr.item.update(body)\nr.save()",
+}
+
+
+@pytest.mark.parametrize("call", _OBJECTS.values(), ids=_OBJECTS)
+def test_an_attribute_dict_written_in_another_method_is_reported(tmp_path, call):
+    _review(_found(tmp_path, call, _REC))
+
+
+@pytest.mark.parametrize("call", ["r = Rec(sub)\nr.stamp()\nr.save()", "r = Rec(sub)\ntable.put_item(Item=r.to_item())",
+                                  "r = Rec(sub)\nr.stamp()\ntable.put_item(Item=r.item)"],
+                         ids=["stamped", "to_item", "attribute"])
+def test_an_attribute_dict_the_client_cannot_write_stays_clean(tmp_path, call):
+    assert _found(tmp_path, call, _REC) == []

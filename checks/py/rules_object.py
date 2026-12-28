@@ -2460,8 +2460,7 @@ class _Run:
     def _params_written(self, frame, call: ast.Call) -> bool:
         """The client may write into a dict inside `**params`: `params['Key'].update(body)`."""
         return self.writes is not None and any(
-            k.arg is None and isinstance(k.value, ast.Name)
-            and any(w.client for w in self.writes.nested(frame, k.value.id, self._anchor(call)))
+            k.arg is None and any(w.client for w in self.writes.nested(frame, k.value, self._anchor(call)))
             for k in call.keywords)
 
     def _anchor(self, call: ast.Call) -> ast.Call:
