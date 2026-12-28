@@ -48,7 +48,8 @@ def test_context_population_is_recorded(tmp_path):
     ("class P implements PermissionEvaluator", "public boolean hasPermission(Authentication a, Object o, Object p)", "return false;", "may_deny"),
 ])
 def test_other_kinds(tmp_path, head, sig, body, want):
-    assert guard(tmp_path, body, head=head, sig=sig).verdict == want
+    extra = "boolean ok;" if "(ok)" in body else ""
+    assert guard(tmp_path, body, head=head, sig=sig, extra=extra).verdict == want
 
 def test_partial_method_is_unknown_and_abstract_base_is_found(tmp_path):
     assert guard(tmp_path / "a", "int q = ((( ;\n chain.doFilter(req, res);").verdict == "unknown"
@@ -133,3 +134,50 @@ def test_broken_type_without_the_method_is_an_unknown_guard(tmp_path):
         "package x; class I implements HandlerInterceptor { public boolean preHandle(((( }"})
     [g] = guards.discover(fresh_model(tmp_path))
     assert (g.verdict, g.kind, g.line) == ("unknown", "interceptor", 1)
+
+
+# -- fix round 1: scope of locals and undeclared names ---------------------------------------
+
+def files_guard(root, files, name="G"):
+    write_tree(root, {f"src/main/java/x/{k}.java": f"package x;\n{v}" for k, v in files.items()})
+    return next(g for g in guards.discover(fresh_model(root)) if g.name == name)
+
+_F = ("class G extends OncePerRequestFilter",
+      "protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)")
+_I = ("class G implements HandlerInterceptor",
+      "public boolean preHandle(HttpServletRequest req, HttpServletResponse res, Object h)")
+_A = ("class G implements AuthorizationManager<Ctx>",
+      "public AuthorizationDecision check(Supplier<Authentication> a, Ctx c)")
+_PASS_ON = "chain.doFilter(req, res);"
+
+
+@pytest.mark.parametrize("kind,field,body", [
+    (_I, "boolean allowed = true;", "if (x) { boolean allowed = false; log.info(allowed); } return allowed;"),
+    (_I, "boolean allowed = false;", "if (x) { boolean allowed = true; log.info(allowed); } return allowed;"),
+    (_F, "private static final boolean STRICT = false;",
+     "for (boolean STRICT : xs) { log.info(STRICT); } if (STRICT) return; " + _PASS_ON),
+    (_F, "private static final boolean STRICT = false;",
+     "if (x) { boolean STRICT = true; log.info(STRICT); } if (STRICT) { res.sendError(401); return; } " + _PASS_ON),
+    (_F, "boolean off = true;",
+     "if (x) { boolean off = false; log.info(off); } if (off) { res.sendError(401); return; } " + _PASS_ON),
+    (_F, "private static final boolean STRICT = false;",
+     "try { log.info(1); } catch (Exception STRICT) { } if (STRICT) return; " + _PASS_ON),
+    (_I, "", "if (x) { boolean v = false; } if (x) { boolean v = true; return v; } return true;"),
+])
+def test_a_name_with_two_meanings_is_unknown(tmp_path, kind, field, body):
+    g = guard(tmp_path, body, head=kind[0], sig=kind[1], extra=field)
+    assert g.verdict == "unknown", g.reason
+
+
+def test_a_field_assigned_in_one_branch_is_not_a_constant(tmp_path):
+    g = guard(tmp_path, "if (x) off = false; if (off) return; " + _PASS_ON, extra="boolean off = true;")
+    assert g.verdict == "may_deny", g.reason
+
+
+@pytest.mark.parametrize("head,body", [
+    (_A[0], "return new AuthorizationDecision(ok);"),
+    (_A[0] + ", LibConstants", "return new AuthorizationDecision(allowAll);"),
+])
+def test_an_undeclared_name_is_unknown(tmp_path, head, body):
+    g = guard(tmp_path, body, head=head, sig=_A[1])
+    assert g.verdict == "unknown", g.reason

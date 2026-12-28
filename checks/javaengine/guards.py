@@ -163,26 +163,37 @@ class _Method:
 
     def __init__(self, model, f: FileIR, t: TypeDecl, owner: TypeDecl, m: Method, kind: str,
                  body: list | None, params: list[tuple[str, str]], depth: int, stack: frozenset,
-                 anon: bool, saw: list) -> None:
+                 anon: bool, saw: list, doubt: list) -> None:
         self.model, self.index = model, model.index
         self.f, self.t, self.owner, self.m, self.kind = f, t, owner, m, kind
         self.body, self.depth, self.stack = body, depth, stack
-        self.anon, self.saw = anon, saw
+        self.anon, self.saw, self.doubt = anon, saw, doubt
         self.out: list[_Out] = []
         self.jumped: list[_State] = []      # states at `break` and `continue`
         self.params = dict(params)
         self.locals: dict[str, str] = {}
         self.assigned: dict[str, list] = {}
+        declared: list[str] = []
         for d in _walk(body or []):
             k = d.get("k")
+            names: list = []
             if k == "local":
+                names = [d["name"]]
                 self.locals[d["name"]] = _strip(d.get("type"))
                 self.assigned.setdefault(d["name"], []).append(d.get("init"))
-            elif k in ("foreach", "instanceof") and d.get("name", d.get("bind")):
-                self.assigned.setdefault(d.get("name", d.get("bind")), []).extend([None, None])
+            elif k in ("foreach", "instanceof"):
+                names = [d.get("name")] if k == "foreach" else \
+                    [b[1] for b in d.get("binds") or []] or [d.get("bind")]
+                for n in filter(None, names):
+                    self.assigned.setdefault(n, []).extend([None, None])
+            elif k is None and "types" in d and "body" in d:
+                names = [d.get("name")]                              # a catch parameter
             elif k == "assign" and _name(d.get("target")):
                 self.assigned.setdefault(d["target"]["id"], []).append(
                     d.get("value") if d.get("op") == "=" else None)
+            declared += [n for n in names if n]
+        self.declared = frozenset(declared)
+        self.ambiguous = self._ambiguous(declared)
         self.chain = None
         if kind in _CHAIN_CALL:
             typed = [n for n, ty in params if ty.endswith("FilterChain")]
@@ -199,10 +210,53 @@ class _Method:
             self.sensitive.add(params[1][0])
         for name, inits in self.assigned.items():
             for init in inits:
-                if self._web_rooted(init):
+                if name not in self.ambiguous and self._web_rooted(init):
                     self.web.add(name)
                 if self._alias_of_sensitive(init):
                     self.sensitive.add(name)
+
+    # -- names -----------------------------------------------------------
+
+    def _ambiguous(self, declared: list[str]) -> frozenset:
+        """Local names whose meaning at a use is not certain: locals have no scope here."""
+        if not declared:
+            return frozenset()
+        top = {s.get("name") for s in self.body if s.get("k") == "local"}
+        outside = self._external()
+        return frozenset(
+            n for n in declared
+            if declared.count(n) > 1 or self._field(n) is not None
+            or self.index._lookup_var(n, self.f, self.t, None)[0] is not None
+            or (outside and n not in top))
+
+    def _external(self) -> bool:
+        """Whether a name could come from somewhere the repo does not have."""
+        if self.f.static_imports:
+            return True
+        known = {n for names in _KIND_TYPES.values() for n in names}
+        for t in [self.t, self.owner]:
+            for scope in self.index._enclosing(t):
+                for c in [scope] + self.index.supertypes(scope):
+                    cf = self.index.file_of(c)
+                    if any(_strip(n) not in known and self.index.resolve_type(n, cf) is None
+                           for n in list(c.extends) + list(c.implements)):
+                        return True
+        return False
+
+    def _undeclared(self, name: str) -> bool:
+        return name not in self.declared and name not in self.params and self._field(name) is None \
+            and self._scope(name) is None
+
+    def _value_names(self):
+        """Every name read by a condition, a returned value or a value kept for later."""
+        keys = {"if": "c", "while": "c", "do": "c", "for": "c", "cond": "c", "switch": "e",
+                "return": "e", "yield": "e", "local": "init", "assign": "value"}
+        for d in _walk(self.body):
+            key = keys.get(d.get("k"))
+            if key is not None:
+                for x in _walk(d.get(key)):
+                    if x.get("k") == "name":
+                        yield x["id"]
 
     # -- what an expression is -------------------------------------------
 
@@ -241,6 +295,8 @@ class _Method:
     def _type_of(self, e) -> str:
         name = _name(e)
         if name is not None:
+            if name in self.ambiguous:
+                return ""
             if name in self.locals:
                 return self.locals[name]
             if name in self.params:
@@ -257,12 +313,6 @@ class _Method:
         if name in self.locals or name in self.params:
             return "local"
         return self.index._lookup_var(name, self.f, self.t, self.m)[0]
-
-    def _external_parent(self) -> bool:
-        """Whether a superclass the repo does not have could declare a name."""
-        return any(self.index.resolve_type(n, self.index.file_of(c)) is None
-                   for t in (self.t, self.owner) for c in [t] + self.index.supertypes(t)
-                   if c.kind != "interface" for n in c.extends)
 
     def _auth_like(self, e) -> bool:
         if not isinstance(e, dict):
@@ -298,6 +348,9 @@ class _Method:
         if k == "call" and e.get("name") == "isAuthenticated" and not e.get("args"):
             self.saw.append(True)
             return True if self.anon else None
+        if k == "name" and (e["id"] in self.ambiguous
+                            or (e["id"] in self.assigned and e["id"] not in self.declared)):
+            return None
         if k == "name" and e["id"] in self.assigned and e["id"] not in self.params:
             values = self.assigned[e["id"]]
             if values and all(_lit(v) and v.get("t") == "bool" and v["v"] is values[0].get("v")
@@ -342,7 +395,7 @@ class _Method:
             return False, _UNK
         sub = _Method(self.model, self.index.file_of(owner), owner, owner, meth, kind, meth.body,
                       [(p.name, _strip(p.type)) for p in meth.params], self.depth + 1,
-                      self.stack | {id(meth)}, self.anon, self.saw)
+                      self.stack | {id(meth)}, self.anon, self.saw, self.doubt)
         verdict, _ = sub.run()
         if kind != "boolean":
             return verdict == NEVER, _UNK
@@ -806,6 +859,10 @@ class _Method:
                 left, right = e["l"], e["r"]
                 if (_lit(left) and _lit(right)) or left == right:
                     return _UNK
+                for a in (left, right):
+                    n = _name(a)
+                    if n is not None and self._undeclared(n) and (n.isupper() or self._external()):
+                        return _UNK
                 for a, b in ((left, right), (right, left)):
                     if _lit(a) and a.get("t") == "null" and _name(b) in self.params:
                         return _UNK
@@ -823,9 +880,10 @@ class _Method:
             return {"TRUE": _PASS, "FALSE": _DENY}.get(e.get("name"), _UNK)
         if k == "name":
             name = e["id"]
-            if name in self.params or (name not in self.assigned and self._scope(name) == "local"):
+            if name in self.params or name in self.ambiguous \
+                    or (name not in self.assigned and self._scope(name) == "local"):
                 return _UNK
-            if name in self.assigned:
+            if name in self.declared:
                 values = self.assigned[name]
                 if name in seen or any(v is None for v in values):
                     return _UNK
@@ -834,17 +892,16 @@ class _Method:
                     return _PASS
                 return got[0] if len(got) == 1 else _UNK
             found = self._field(name)
-            if found is None and self._scope(name) is not None:
-                return _UNK
-            if found is not None:
-                fld = found[0]
-                if "final" in fld.modifiers and _lit(fld.init) and fld.init.get("v") is False:
-                    return _DENY
-                return _UNK
-            # a name declared nowhere in the repo; a constant's spelling says nothing
-            if name.isupper() or self.f.static_imports or self._external_parent():
-                return _UNK
-            return _DENY
+            if found is None or name in self.assigned:
+                return _UNK      # declared nowhere in the repo, or assigned on the way
+            fld = found[0]
+            if _lit(fld.init) and fld.init.get("v") is False:
+                return _DENY if "final" in fld.modifiers or _strip(fld.type) in ("boolean", "Boolean") \
+                    else _UNK
+            if "final" not in fld.modifiers and fld.init is None \
+                    and _strip(fld.type) in ("boolean", "Boolean"):
+                return _DENY
+            return _UNK
         if k == "call":
             targets = self._targets(e)
             if targets:
@@ -946,6 +1003,9 @@ class _Method:
             return UNKNOWN, "the method has code that was not understood"
         if self.kind in _CHAIN_CALL and self.chain is None:
             return UNKNOWN, "no chain parameter"
+        unsure = next((n for n in self._value_names() if n in self.ambiguous), None)
+        if unsure is not None:
+            self.doubt.append(f"which {unsure!r} a value reads is not certain")
         for st in sorted(self._block(self.body, {_State()})):
             self.out.append(_Out("end", st, "the end of the method is reached"))
         denies, unknowns, ways = [], [], 0
@@ -977,14 +1037,18 @@ class _Method:
 def _analyse(model, f: FileIR, t: TypeDecl, owner: TypeDecl, m: Method, kind: str,
              body: list | None, params: list[tuple[str, str]]) -> tuple[str, str]:
     saw: list = []
+    doubt: list = []
     result = _Method(model, f, t, owner, m, kind, body, params, 0, frozenset((id(m),)),
-                     False, saw).run()
+                     False, saw, doubt).run()
     if kind in _ANON_KINDS and saw:
         # an anonymous token is "authenticated": judge again with that taken as true
         result = _Method(model, f, t, owner, m, kind, body, params, 0, frozenset((id(m),)),
-                         True, saw).run()
+                         True, saw, doubt).run()
         if result[0] == NEVER:
             return UNKNOWN, "the only denial depends on isAuthenticated(), true for anonymous users"
+    if doubt and result[0] == MAY:
+        # a denial that rests on a value this walk cannot read is not proof of one
+        return UNKNOWN, doubt[0]
     return result
 
 
