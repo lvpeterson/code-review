@@ -128,6 +128,11 @@ class Writes:
         row = self._row is not None and not depth
         if isinstance(node, ast.Constant):
             return []
+        defaults = self._answered(node)
+        if defaults is not None:  # `get_item(..).get("Item", {..})`: the table's answer, or the default
+            for a in defaults:
+                out += self._expr(frame, a, until, seen, False, depth)
+            return [w._replace(hidden=True) for w in out]
         if self._field(frame, node) and self._taken_from(frame, node) is None:
             return [UNREAD] if row and self._brings(frame, node) else []
         if row:
@@ -191,6 +196,20 @@ class Writes:
         for p, d in parts:
             out += self._expr(frame, p, until, seen, False, d)
         return [w._replace(hidden=True) for w in out]
+
+    def _answered(self, node):
+        """The defaults of a read from what a boto3 call returned; None when `node` is no such read."""
+        defaults: list = []
+        read = False
+        while True:
+            if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice):
+                node = node.value
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+                defaults += node.args[1:]
+                node = node.func.value
+            else:
+                return defaults if read and isinstance(node, ast.Call) and self._boto(node.func) else None
+            read = True
 
     # -- a loaded row that is sent back --------------------------------------------------
 

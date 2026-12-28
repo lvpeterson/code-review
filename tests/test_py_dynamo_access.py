@@ -1500,3 +1500,12 @@ def test_a_thousand_names_or_parts_do_not_raise(tmp_path, value):
     else:
         call = f"table.delete_item(Key={{'user_id': {' + '.join(['sub'] * 1000)}, 'order_id': body['o']}})"
     _found(tmp_path, call)
+
+
+@pytest.mark.parametrize("call", [
+    "item = load(sub, oid)\nitem['title'] = body['title']\ntable.put_item(Item=item)",
+    "item = table.get_item(Key={'user_id': sub, 'order_id': oid}).get('Item', {'user_id': sub, 'order_id': oid})\n"
+    "item['title'] = body['title']\ntable.put_item(Item=item)"], ids=["helper", "default"])
+def test_a_row_of_the_users_own_key_saved_with_a_new_title_stays_clean(tmp_path, call):
+    pre = "def load(u, o):\n    return table.get_item(Key={'user_id': u, 'order_id': o}).get('Item')\n"
+    assert _found(tmp_path, call, pre, _SCHEMA) == []
