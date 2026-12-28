@@ -20,6 +20,7 @@ _SOURCES = {
     "javascript": (("package.json",), (".js", ".ts")),
     "go": (("go.mod", "go.work"), (".go",)),
     "ruby": (("Gemfile",), (".rb",)),
+    "php": (("composer.json",), (".php", ".phtml")),
     "dotnet": ((), (".csproj", ".cs")),
     "dotnet_legacy": ((), (".csproj", ".vbproj", ".cs", ".vb", ".ascx", ".asmx")),
 }
