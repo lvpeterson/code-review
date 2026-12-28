@@ -1,0 +1,133 @@
+from javaengine_util import write_tree, fresh_model
+from checks.javaengine import routes_servlet, webxml
+
+WEB = "src/main/webapp/WEB-INF/web.xml"
+WAR = "<project><packaging>war</packaging></project>"
+REQ = "(HttpServletRequest a, HttpServletResponse b)"
+def routes(root, files):
+    write_tree(root, {"pom.xml": WAR, **files})
+    return routes_servlet.discover(fresh_model(root))
+
+def test_annotation_verbs_constants_and_inherited_handlers(tmp_path):
+    rs = routes(tmp_path, {"src/main/java/x/S.java":
+        f'package x; abstract class Base extends HttpServlet {{\n protected void doGet{REQ} {{}} }}\n'
+        f'@WebServlet(urlPatterns = {{S.P, "/b/*"}}) class S extends Base {{ static final String P = "/a";\n protected void doPost{REQ} {{}} }}\n'
+        f'@WebServlet("/all") class All extends HttpServlet {{ protected void service{REQ} {{}} }}'})
+    assert sorted((r.path, tuple(r.methods)) for r in rs) == [
+        ("/a", ("GET",)), ("/a", ("POST",)), ("/all", ("GET", "POST", "PUT", "DELETE", "PATCH")),
+        ("/b/*", ("GET",)), ("/b/*", ("POST",))]
+    get = next(r for r in rs if r.path == "/a" and r.methods == ["GET"])
+    assert (get.line, get.meta["handler"][0], get.meta["kind"], get.meta["api_surface"]) == (2, "x.Base", "servlet", False)
+
+def test_web_xml_servlets_external_class_jsp_and_dispatcher(tmp_path):
+    def s(n, body, p):
+        return f"<servlet><servlet-name>{n}</servlet-name>{body}</servlet><servlet-mapping><servlet-name>{n}</servlet-name><url-pattern>{p}</url-pattern></servlet-mapping>"
+    xml = ('<web-app xmlns="https://jakarta.ee/xml/ns/jakartaee">\n' + s("a", "<servlet-class>x.A</servlet-class>", "/a")
+           + s("e", "<servlet-class>com.example.ext.Ext</servlet-class>", "/e") + s("j", "<jsp-file>/j.jsp</jsp-file>", "/j")
+           + s("d", "<servlet-class>org.springframework.web.servlet.DispatcherServlet</servlet-class>", "/") + "</web-app>")
+    rs = routes(tmp_path, {WEB: xml, "src/main/java/x/A.java": f"package x; class A extends HttpServlet {{ protected void doGet{REQ} {{}} }}"})
+    assert sorted((r.path, r.handler_name, len(r.methods)) for r in rs) == [("/a", "doGet", 1), ("/e", "Ext", 5), ("/j", "/j.jsp", 5)]
+
+def test_registration_bean_context_path_and_unresolved(tmp_path):
+    rs = routes(tmp_path, {
+        "src/main/resources/application.properties": "server.servlet.context-path=/app\n",
+        "src/main/java/x/S.java": f"package x; class S extends HttpServlet {{ protected void doGet{REQ} {{}} }}\n"
+            'class R { @Bean ServletRegistrationBean<S> r() { return new ServletRegistrationBean<>(new S(), "/s", Ext.PATH); } }'})
+    by = {r.path: r for r in rs}
+    assert by["/app/s"].meta["security_path"] == "/s" and by["<unresolved>"].meta["path_unresolved"] is True
+
+def test_inactive_registrations_are_listed_with_a_reason(tmp_path):
+    src = {"src/main/java/x/S.java": f'package x; @WebServlet("/s") class S extends HttpServlet {{ protected void doGet{REQ} {{}} }}'}
+    rs = routes(tmp_path / "a", {**src, WEB: '<web-app metadata-complete="true"/>'})
+    assert "metadata-complete" in rs[0].meta["registration_reason"]
+    boot = "<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>"
+    rs = routes(tmp_path / "b", {**src, "pom.xml": boot})
+    assert "@ServletComponentScan" in rs[0].meta["registration_reason"]
+
+def test_malformed_and_entity_web_xml_are_noted(tmp_path):
+    for name, xml in {"a": "<web-app><servlet>", "b": '<!DOCTYPE w [<!ENTITY x "y">]><web-app>&x;</web-app>'}.items():
+        write_tree(tmp_path / name, {"pom.xml": WAR, WEB: xml})
+        m = fresh_model(tmp_path / name)
+        w = webxml.load(m)[0]
+        assert not w.parsed and w.reason and any("web.xml" in n for n in m.notes)
+
+def test_constraint_shapes_and_lines(tmp_path):
+    xml = ("<web-app><security-constraint>\n<web-resource-collection><url-pattern>/a/*</url-pattern><http-method>GET</http-method>"
+           "</web-resource-collection><auth-constraint/></security-constraint>\n<security-constraint><web-resource-collection>"
+           "<url-pattern>/b</url-pattern><http-method-omission>GET</http-method-omission></web-resource-collection>"
+           "</security-constraint><deny-uncovered-http-methods/></web-app>")
+    write_tree(tmp_path, {"pom.xml": WAR, WEB: xml})
+    w = webxml.load(fresh_model(tmp_path))[0]
+    assert [(c.patterns, c.methods, c.omissions, c.roles, c.line) for c in w.constraints] == [
+        (["/a/*"], ["GET"], None, [], 1), (["/b"], None, ["GET"], None, 3)]
+    assert w.deny_uncovered
+
+
+S = f"package x; class S extends HttpServlet {{ protected void doGet{REQ} {{}} }}\n"
+BOOT = ("<dependencies><dependency><groupId>org.springframework.boot</groupId>"
+        "<artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>")
+
+
+def xml(*patterns, attrs=""):
+    urls = "".join(f"<url-pattern>{p}</url-pattern>" for p in patterns)
+    return (f"<web-app{attrs}><servlet><servlet-name>s</servlet-name><servlet-class>x.S</servlet-class></servlet>"
+            f"<servlet-mapping><servlet-name>s</servlet-name>{urls}</servlet-mapping></web-app>")
+
+
+def states(rs):
+    return sorted((r.path, "auth_unresolved" in r.meta, bool(r.meta.get("path_unresolved"))) for r in rs)
+
+
+def test_only_spec_url_pattern_forms_are_certain(tmp_path):
+    rs = routes(tmp_path / "a", {WEB: xml("/a", "/p/*", "*.do", "/", ""), "src/main/java/x/S.java": S})
+    assert states(rs) == [("*.do", False, False), ("/", False, False), ("/a", False, False), ("/p/*", False, False)]
+    for i, bad in enumerate(("/a*", "/*.do", "${x}", "a/b", "*.", "/x%20y", "@p@")):
+        rs = routes(tmp_path / str(i), {WEB: xml(bad), "src/main/java/x/S.java": S})
+        assert states(rs) == [("<unresolved>", True, True)] or states(rs) == [("<unresolved>", False, True)], bad
+
+
+def test_web_xml_that_is_not_certainly_deployed_reads_unknown(tmp_path):
+    src = {"src/main/java/x/S.java": S, WEB: xml("/a")}
+    for name, pom in {"jar": "<project>" + BOOT, "war": "<project><packaging>war</packaging>" + BOOT}.items():
+        rs = routes(tmp_path / name, {**src, "pom.xml": pom})
+        assert states(rs) == [("/a", True, False)] and "web.xml" in rs[0].meta["auth_unresolved"]
+    rs = routes(tmp_path / "stray", {"src/main/java/x/S.java": S, "docs/WEB-INF/web.xml": xml("/a")})
+    assert states(rs) == [("/a", True, False)]
+
+
+def test_unreadable_build_keeps_routes_as_unknown(tmp_path):
+    write_tree(tmp_path, {"pom.xml": WAR, WEB: xml("/a"), "src/main/java/x/S.java": S})
+    model = fresh_model(tmp_path)
+    model.modules[0].packaging_uncertain = True
+    assert states(routes_servlet.discover(model)) == [("/a", True, False)]
+
+
+def test_fragment_and_stack(tmp_path):
+    frag = xml("/f").replace("web-app", "web-fragment")
+    rs = routes(tmp_path, {"src/main/java/x/S.java": S, "src/main/resources/META-INF/web-fragment.xml": frag})
+    assert states(rs) == [("/f", True, True)]
+    for name, pom, want in (("w", WAR, "container"), ("j", "<project/>", "embedded"),
+                            ("b", "<project>" + BOOT, "embedded"),
+                            ("u", "<project><packaging>war</packaging>" + BOOT, "unclear")):
+        write_tree(tmp_path / name, {"pom.xml": pom})
+        assert routes_servlet.servlet_stack(fresh_model(tmp_path / name), "") == want
+
+
+def test_no_route_is_dropped(tmp_path):
+    rs = routes(tmp_path / "a", {"src/main/java/x/S.java": S})
+    assert states(rs) == [("<unresolved>", True, True)]
+    rs = routes(tmp_path / "b", {WEB: '<!DOCTYPE web-app PUBLIC "a" "b">' + xml("/a")})
+    assert states(rs) == [("<unresolved>", True, True)]
+    code = ("class I { void on(ServletContext c, String p) {\n c.addServlet(\"s\", new S()).addMapping(\"/lit\");\n"
+            " c.addServlet(\"t\", new S()).addMapping(p); } }")
+    rs = routes(tmp_path / "c", {"src/main/java/x/S.java": S + code})
+    assert states(rs) == [("/lit", True, False), ("<unresolved>", True, True)]
+
+
+def test_bean_mappings_changed_out_of_sight_stay_listed(tmp_path):
+    code = ("class R { @Bean ServletRegistrationBean r() { ServletRegistrationBean r = "
+            "new ServletRegistrationBean(new S(), false, \"/c\");\n if (x) { r.addUrlMappings(\"/y\"); } return r; }\n"
+            " @Bean ServletRegistrationBean n() { ServletRegistrationBean n = new ServletRegistrationBean(new S(), \"/old\");\n"
+            " n.setUrlMappings(List.of(\"/new\")); n.addUrlMappings(new String[] {\"/arr\"}); return n; } }")
+    rs = routes(tmp_path, {"pom.xml": "<project>" + BOOT, "src/main/java/x/S.java": S + code})
+    assert sorted({r.path for r in rs}) == ["/arr", "/c", "/new", "<unresolved>"]

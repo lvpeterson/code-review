@@ -1,0 +1,676 @@
+"""Servlet routes from `@WebServlet`, `web.xml`, registration beans and `addServlet`.
+
+A path is certain only for a literal url-pattern in one of the forms the Servlet specification
+defines, from a registration that certainly applies to the deployment. Everything else is still
+listed: with `path_unresolved` when the path cannot be told, and with `auth_unresolved` when the
+mapping may not be the one that serves."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from core.fsutil import read_text_safe
+from core.models import Route
+
+from checks.javaengine import routes_spring, units, webxml
+from checks.javaengine.ir import TypeDecl, iter_types, overlaps
+
+UNRESOLVED = "<unresolved>"
+_BOOT = "org.springframework.boot"
+_ALL = ["GET", "POST", "PUT", "DELETE", "PATCH"]
+_DO = {"doGet": "GET", "doPost": "POST", "doPut": "PUT", "doDelete": "DELETE",
+       "doPatch": "PATCH", "doHead": "HEAD", "doOptions": "OPTIONS"}
+_ROOT_SERVLETS = ("HttpServlet", "GenericServlet")
+_DISPATCHERS = frozenset((
+    "org.springframework.web.servlet.DispatcherServlet",
+    "org.glassfish.jersey.servlet.ServletContainer",
+    "com.sun.jersey.spi.container.servlet.ServletContainer",
+    "com.sun.jersey.spi.spring.container.servlet.SpringServlet",
+    "org.jboss.resteasy.plugins.server.servlet.HttpServletDispatcher",
+    "org.jboss.resteasy.plugins.server.servlet.HttpServlet30Dispatcher",
+    "javax.faces.webapp.FacesServlet", "jakarta.faces.webapp.FacesServlet",
+    "org.apache.catalina.servlets.DefaultServlet", "org.apache.jasper.servlet.JspServlet",
+    "org.eclipse.jetty.servlet.DefaultServlet", "org.eclipse.jetty.ee10.servlet.DefaultServlet",
+    "org.eclipse.jetty.jsp.JettyJspServlet",
+))
+_CONTAINER_NAMES = ("default", "jsp")   # servlets the container itself declares
+_BAD = re.compile(r"[\s*$\{\}#?;%\\@]|[^\x20-\x7e\u00a0-\uffff]")
+_WEB_ROOTS = ("WebContent", "web", "webapp", "war")   # web roots of builds we have no file for
+_MOVED_WEBAPP = re.compile(r"webXml|warSourceDirectory|webAppDir|webAppDirectory")
+# calls on a registration bean that do not change where the servlet is served
+_SAFE_SETTERS = ("setName", "setLoadOnStartup", "addInitParameter", "setInitParameters",
+                 "setAsyncSupported", "setMultipartConfig", "setOrder")
+_LISTS = ("of", "asList", "singletonList", "singleton")
+
+
+def servlet_path_of(pattern: str) -> str | None:
+    """The path a literal url-pattern serves, or None when its form is not one the spec defines."""
+    if pattern in ("", "/"):
+        return "/"   # "" is the context root
+    if pattern.startswith("*."):
+        ext = pattern[2:]
+        return pattern if ext and "/" not in ext and not _BAD.search(ext) else None
+    body = pattern[:-2] if pattern.endswith("/*") else pattern
+    if pattern.startswith("/") and not _BAD.search(body):
+        return pattern
+    return None
+
+
+# -- unit facts ----------------------------------------------------------------
+
+def _closure(model, unit: str) -> list:
+    by_dir = units.modules_by_dir(model)
+    if unit not in by_dir:
+        return list(model.modules)
+    return [by_dir[d] for d in units.reach(model, unit).paths]
+
+
+def _boot(model, unit: str) -> bool:
+    return any(d[0] == _BOOT for m in _closure(model, unit) for d in m.effective_dependencies)
+
+
+def _web_xmls(model, unit: str) -> list:
+    return [w for w in webxml.load(model) if w.module == unit and not w.fragment]
+
+
+def servlet_stack(model, unit_dir: str) -> str:
+    """"unclear" (a Boot war), "container" (web.xml and annotations are processed) or "embedded"."""
+    mod = units.modules_by_dir(model).get(unit_dir)
+    war = bool(mod) and mod.packaging == "war"
+    if _boot(model, unit_dir):
+        return "unclear" if war else "embedded"
+    return "container" if war or _web_xmls(model, unit_dir) else "embedded"
+
+
+def _unit_doubt(model, unit: str) -> str:
+    """Why the build facts of a unit cannot be trusted, or ""."""
+    mods = _closure(model, unit)
+    for m in mods:
+        if m.build_unreadable:
+            return f"the build could not be fully read ({m.build_unreadable})"
+    mod = units.modules_by_dir(model).get(unit)
+    if mod and mod.packaging_uncertain:
+        return "war or jar packaging is not certain"
+    if not _boot(model, unit) and any(d[0] == _BOOT for m in mods for d in m.uncertain_dependencies):
+        return "Spring Boot may be on the classpath"
+    return ""
+
+
+# -- model ---------------------------------------------------------------------
+
+@dataclass
+class _Target:
+    kind: str                       # "type", "ext", "jsp" or "unknown"
+    name: str = ""
+    type: TypeDecl | None = None
+
+    def key(self):
+        return (self.kind, id(self.type) if self.type is not None else self.name)
+
+
+@dataclass
+class _Reg:
+    target: _Target
+    pattern: str | None             # as written; None: it cannot be read
+    source: str                     # where the mapping came from
+    file: str
+    line: int
+    unit: str
+    reason: str = ""                # why the mapping may not be the one that serves
+    doubtful_path: bool = False     # a literal pattern that still cannot be relied on
+
+
+@dataclass
+class _Route:
+    regs: list[_Reg] = field(default_factory=list)
+
+
+def _simple(name: str | None) -> str:
+    return (name or "").split("<", 1)[0].replace("[]", "").replace("...", "").strip().rsplit(".", 1)[-1]
+
+
+def _walk(n):
+    """Every lowered node under `n`, in source order."""
+    if isinstance(n, dict):
+        yield n
+        for v in n.values():
+            yield from _walk(v)
+    elif isinstance(n, list):
+        for v in n:
+            yield from _walk(v)
+
+
+def _is_call(e, name: str | None = None) -> bool:
+    return isinstance(e, dict) and e.get("k") == "call" and (name is None or e.get("name") == name)
+
+
+def _var(e) -> str | None:
+    if isinstance(e, dict):
+        if e.get("k") == "name":
+            return e["id"]
+        if e.get("k") == "field" and (e.get("obj") or {}).get("k") == "this":
+            return e["name"]
+    return None
+
+
+class _Discovery:
+    def __init__(self, model) -> None:
+        self.model = model
+        self.index = model.index
+        self.spring = routes_spring._Discovery(model)
+        self.regs: list[_Reg] = []
+        self.types = [t for f in model.files for t in iter_types(f)]
+        self.by_name: dict[str, list[TypeDecl]] = {}
+        for t in self.types:
+            self.by_name.setdefault(t.qualified, []).append(t)
+        self.annotated: dict[str, list[TypeDecl]] = {}   # servlet name -> @WebServlet classes
+        self._facts: dict[str, tuple] = {}
+        self._scans: dict[str, list[str]] = {}
+
+    # -- units -------------------------------------------------------------
+
+    def units_of(self, rel: str) -> list[str]:
+        return units.units_for(self.model, rel)
+
+    def facts(self, unit: str) -> tuple:
+        """(servlet stack, Spring Boot, why the build is in doubt)."""
+        if unit not in self._facts:
+            self._facts[unit] = (servlet_stack(self.model, unit), _boot(self.model, unit),
+                                 _unit_doubt(self.model, unit))
+        return self._facts[unit]
+
+    def scanned(self, unit: str, package: str) -> bool:
+        """A `@ServletComponentScan` of the unit covers `package`."""
+        if unit not in self._scans:
+            dirs = {m.dir for m in _closure(self.model, unit)}
+            found: list[str] = []
+            for t in self.types:
+                if self.model.module_of(t.file).dir not in dirs:
+                    continue
+                f = self.index.file_of(t)
+                for a in t.annotations:
+                    if _simple(a.name) != "ServletComponentScan":
+                        continue
+                    if not a.args:
+                        found.append(t.package)
+                    for key in ("value", "basePackages"):
+                        if key in a.args:
+                            found += self.index.string_values(a.args[key], f, t) or []
+                    for e in routes_spring._items(a.args.get("basePackageClasses") or {"k": "array"}):
+                        hit = self.index.resolve_type(e.get("type", ""), f)
+                        if hit is not None:
+                            found.append(hit.package)
+            self._scans[unit] = found
+        return any(not p or package == p or package.startswith(p + ".") for p in self._scans[unit])
+
+    # -- descriptors -------------------------------------------------------
+
+    def web_reason(self, w, unit: str) -> str:
+        stack, boot, doubt = self.facts(unit)
+        if doubt:
+            return doubt
+        if w.fragment:
+            return "web-fragment.xml: whether the fragment is included is not known"
+        mod = units.modules_by_dir(self.model).get(unit)
+        inside = w.path[len(unit) + 1:] if unit else w.path
+        standard = inside == "src/main/webapp/WEB-INF/web.xml" or (
+            mod is not None and mod.build_file is None
+            and inside in [f"{r}/WEB-INF/web.xml" for r in _WEB_ROOTS])
+        if not standard:
+            return f"{w.path} is outside the module's web root: it may not be deployed"
+        if mod and mod.build_file and _MOVED_WEBAPP.search(read_text_safe(self.model.root / mod.build_file)):
+            return f"{mod.build_file} configures the web application directory or web.xml"
+        if boot:
+            return ("Spring Boot war: web.xml is ignored when it is run with java -jar" if stack == "unclear"
+                    else "Spring Boot with jar packaging: an executable jar ignores web.xml")
+        return ""
+
+    def annotation_reason(self, t: TypeDecl, name: str, unit: str) -> str:
+        stack, boot, doubt = self.facts(unit)
+        if doubt:
+            return doubt
+        if boot and not self.scanned(unit, t.package):
+            return "Spring Boot registers @WebServlet only with a @ServletComponentScan that covers it"
+        if stack == "embedded":
+            return "" if boot else "no war packaging or web.xml: whether @WebServlet is read is not known"
+        for w in _web_xmls(self.model, unit):
+            if not w.parsed:
+                return f"{w.path} could not be read: metadata-complete and mappings are unknown"
+            if w.metadata_complete:
+                return f"metadata-complete in {w.path}: annotations are not read"
+            if any(s.name == name and s.patterns for s in w.servlets):
+                return f"{w.path} maps this servlet name, which replaces the annotation's url-patterns"
+        return ""
+
+    def find_class(self, cls: str, unit: str) -> list[_Target]:
+        hits = self.by_name.get(cls.replace("$", "."), [])
+        near = {m.dir for m in _closure(self.model, unit)}
+        hits = [t for t in hits if self.model.module_of(t.file).dir in near] or hits
+        return [_Target("type", t.qualified, t) for t in hits] or [_Target("ext", cls)]
+
+    def named(self, name: str, unit: str) -> list[_Target]:
+        """The servlets a servlet-name stands for in a unit."""
+        out: list[_Target] = []
+        dirs = {m.dir for m in _closure(self.model, unit)}
+        for w in webxml.load(self.model):
+            if w.module not in dirs:
+                continue
+            for s in w.servlets:
+                if s.name != name:
+                    continue
+                if s.jsp_file:
+                    out.append(_Target("jsp", s.jsp_file))
+                elif s.cls:
+                    out += self.find_class(s.cls, unit)
+        if not out:
+            out = [_Target("type", t.qualified, t) for t in self.annotated.get(name, [])]
+        if not out and name not in _CONTAINER_NAMES:
+            out = [_Target("unknown", name or "servlet")]
+        return list({t.key(): t for t in out}.values())
+
+    def descriptors(self) -> None:
+        for w in webxml.load(self.model):
+            for unit in ([w.module] if not w.fragment else self.units_of(w.path)):
+                if not w.parsed:
+                    self.unread(w, unit)
+                    continue
+                reason = self.web_reason(w, unit)
+                for s in w.servlets:
+                    if not s.patterns:
+                        continue
+                    for target in self.named(s.name, unit):
+                        for p in s.patterns:
+                            self.regs.append(_Reg(target, p, f"{w.path.rsplit('/', 1)[-1]} ({w.path}:{s.line})",
+                                                  w.path, s.line, unit, reason, w.fragment))
+
+    def unread(self, w, unit: str) -> None:
+        """A descriptor that was not read but maps servlets stays visible."""
+        try:
+            data = (self.model.root / w.path).read_bytes().replace(b"\0", b"")
+        except OSError:
+            return
+        at = data.find(b"servlet-mapping")
+        if at >= 0:
+            name = w.path.rsplit("/", 1)[-1]
+            line = data.count(b"\n", 0, at) + 1
+            self.regs.append(_Reg(_Target("unknown", name), None, f"{name} ({w.path}:{line})",
+                                  w.path, line, unit, w.reason))
+
+    # -- annotations -------------------------------------------------------
+
+    def literal(self, e, f, t, m=None) -> str | None:
+        """The one string `e` stands for. An array held in a constant can be changed: not read."""
+        if not isinstance(e, dict):
+            return None
+        vals = self.index.string_values(
+            {"k": "bin", "op": "+", "l": e, "r": {"k": "lit", "t": "str", "v": ""}}, f, t, m)
+        return vals[0] if vals is not None and len(vals) == 1 else None
+
+    def web_servlet(self, t: TypeDecl):
+        f = self.index.file_of(t)
+        return next((a for a in t.annotations if _simple(a.name) == "WebServlet"
+                     and self.index.resolve_type(a.name, f) is None), None)
+
+    def annotations(self) -> None:
+        found = []
+        for t in self.types:
+            a = self.web_servlet(t)
+            if a is None or t.kind != "class" or "abstract" in t.modifiers:
+                continue
+            f = self.index.file_of(t)
+            name = t.qualified
+            if "name" in a.args:
+                name = self.literal(a.args["name"], f, t) or name
+            self.annotated.setdefault(name, []).append(t)
+            found.append((t, a, name))
+        for t, a, name in found:
+            f = self.index.file_of(t)
+            patterns = [self.literal(e, f, t) for key in ("value", "urlPatterns") if key in a.args
+                        for e in routes_spring._items(a.args[key])]
+            for unit in self.units_of(t.file):
+                reason = self.annotation_reason(t, name, unit)
+                for p in patterns:
+                    self.regs.append(_Reg(_Target("type", t.qualified, t), p,
+                                          f"@WebServlet ({t.file}:{a.line})", t.file, a.line, unit, reason))
+
+    # -- registrations in code ---------------------------------------------
+
+    def external(self, name: str, f) -> str:
+        if "." in name:
+            return name
+        hit = next((i for i in f.imports if i.rsplit(".", 1)[-1] == name), None)
+        if hit is None:
+            hit = next((d for d in sorted(_DISPATCHERS) if d.rsplit(".", 1)[-1] == name
+                        and d.rsplit(".", 1)[0] + ".*" in f.imports), name)
+        return hit
+
+    def declared(self, type_name: str, f) -> _Target:
+        """The servlet behind a declared type, when the runtime class can only be that."""
+        base = type_name.split("<", 1)[0].strip()
+        hit = self.index.resolve_type(base, f)
+        if hit is None:
+            if _simple(base) in ("", "var", "Servlet", *_ROOT_SERVLETS):
+                return _Target("unknown", "servlet")
+            return _Target("ext", self.external(base, f))
+        if hit.kind == "class" and "abstract" not in hit.modifiers and not self.index.implementations(hit):
+            return _Target("type", hit.qualified, hit)
+        return _Target("unknown", hit.name)
+
+    def target(self, e, t: TypeDecl, f, env: dict, depth: int = 0) -> _Target:
+        unknown = _Target("unknown", "servlet")
+        if not isinstance(e, dict) or depth > 4:
+            return unknown
+        k = e.get("k")
+        if k in ("new", "class_lit"):
+            if e.get("anon") and e["anon"] in self.by_name:
+                anon = self.by_name[e["anon"]][0]
+                return _Target("type", anon.qualified, anon)
+            hit = self.index.resolve_type(e["type"], f)
+            return _Target("type", hit.qualified, hit) if hit else _Target("ext", self.external(e["type"], f))
+        if k == "lit" and e.get("t") == "str" and "." in e["v"]:
+            return self.find_class(e["v"], self.units_of(t.file)[0])[0]
+        name = _var(e)
+        if name is not None:
+            type_name, init = env.get(name, (None, None))
+            if type_name is None:
+                fld = next((x for x in t.fields if x.name == name), None)
+                type_name, init = (fld.type, fld.init) if fld else (None, None)
+            if isinstance(init, dict) and init.get("k") == "new":
+                return self.target(init, t, f, env, depth + 1)
+            return self.declared(type_name, f) if type_name else unknown
+        if k == "call" and not e.get("args") and (e.get("obj") is None or e["obj"].get("k") == "this"):
+            m = next((m for m in t.methods if m.name == e["name"] and not m.params), None)
+            if m is not None and m.return_type:
+                return self.declared(m.return_type, f)
+        return unknown
+
+    def items(self, e, f, t, m) -> list[str | None]:
+        """The url-patterns an argument stands for; None for one that cannot be read."""
+        if _is_call(e) and e["name"] in _LISTS and _simple(_var(e.get("obj")) or "") in (
+                "List", "Set", "Arrays", "Collections"):
+            return [self.literal(x, f, t, m) for x in e["args"]]
+        if isinstance(e, dict) and e.get("k") == "newarray":
+            if e.get("items") is None:
+                return [None]
+            return [self.literal(x, f, t, m) for x in e["items"]]
+        return [self.literal(x, f, t, m) for x in routes_spring._items(e)]
+
+    def code_reg(self, target: _Target, patterns: list, what: str, t, line: int, reason: str) -> None:
+        for unit in self.units_of(t.file):
+            _stack, boot, doubt = self.facts(unit)
+            why = doubt or reason
+            if not why and not boot:
+                why = "a registration bean registers only under Spring Boot"
+            for p in patterns or [None]:
+                self.regs.append(_Reg(target, p, f"{what} ({t.file}:{line})", t.file, line, unit, why))
+
+    def conditional(self, t: TypeDecl, m) -> str:
+        anns = list(m.annotations) if m else []
+        for c in [t, *self.index.supertypes(t)]:
+            anns += c.annotations
+        hit = next((a for a in anns if _simple(a.name) == "Profile"
+                    or _simple(a.name).startswith("Conditional")), None)
+        return f"registered only under a condition (@{_simple(hit.name)})" if hit else ""
+
+    def bodies(self):
+        for t in self.types:
+            for m in t.methods:
+                if m.body is not None and not m.synthetic and not m.name.startswith("lambda$"):
+                    yield t, m, m.body
+            for fld in t.fields:
+                if fld.init is not None:
+                    yield t, None, [{"k": "expr", "e": fld.init, "line": fld.line}]
+
+    def code(self) -> None:
+        for t, m, body in self.bodies():
+            f = self.index.file_of(t)
+            nodes = list(_walk(body))
+            env = {p.name: (p.type, None) for p in (m.params if m else [])}
+            env.update({n["name"]: (n["type"], n.get("init")) for n in nodes if n.get("k") == "local"})
+            used: set[int] = set()
+            self.beans(t, m, f, body, nodes, env, used)
+            self.programmatic(t, m, f, nodes, env, used)
+
+    def beans(self, t, m, f, body, nodes, env, used: set) -> None:
+        for n in nodes:
+            if n.get("k") != "new" or _simple(n.get("type")) != "ServletRegistrationBean":
+                continue
+            args = n.get("args") or []
+            servlet = args[0] if args else None
+            rest, always = args[1:], True
+            if rest and rest[0].get("k") == "lit" and rest[0].get("t") == "bool":
+                always, rest = rest[0]["v"], rest[1:]
+            patterns = [p for a in rest for p in self.items(a, f, t, m)]
+            reason = self.conditional(t, m)
+            var = next((s["name"] for s in body if s.get("k") == "local" and s.get("init") is n), None)
+            returned = any(s.get("k") == "return" and s.get("e") is n for s in body)
+            followed, changed = returned, False
+            if var is not None:
+                seen = 0
+                for s in body:
+                    e = s.get("e")
+                    if s.get("k") == "return" and _var(e) == var:
+                        seen += 1
+                    if s.get("k") != "expr" or not _is_call(e) or _var(e.get("obj")) != var:
+                        continue
+                    name, given = e["name"], e.get("args") or []
+                    if name == "addUrlMappings":
+                        patterns += [p for a in given for p in self.items(a, f, t, m)]
+                        changed = True
+                    elif name == "setUrlMappings" and len(given) == 1:
+                        patterns, changed = self.items(given[0], f, t, m), True
+                    elif name == "setServlet" and len(given) == 1:
+                        servlet = given[0]
+                    elif name == "setEnabled":
+                        reason = reason or "the registration may be disabled"
+                    elif name not in _SAFE_SETTERS:
+                        continue
+                    used.add(id(e))
+                    seen += 1
+                followed = seen == sum(1 for x in nodes if x.get("k") == "name" and x["id"] == var)
+            if not patterns and not changed and always:
+                patterns = ["/*"]   # ServletRegistrationBean's default
+            if not followed:
+                patterns = patterns + [None]   # mappings may be changed where this is not followed
+            self.code_reg(self.target(servlet, t, f, env), patterns, "ServletRegistrationBean",
+                          t, n["line"], reason)
+        for n in nodes:
+            if _is_call(n) and n["name"] in ("addUrlMappings", "setUrlMappings") and id(n) not in used:
+                self.code_reg(_Target("unknown", "servlet"), [None], n["name"], t, n["line"],
+                              "mappings added to a registration that is not followed")
+
+    def programmatic(self, t, m, f, nodes, env, used: set) -> None:
+        """`addServlet(...)` and `addMapping(...)` on a servlet registration."""
+        why = "registered in code: whether it runs is not known"
+        adds = [n for n in nodes if _is_call(n, "addServlet") and n.get("args")]
+        mappings: dict[int, list] = {id(n): [] for n in adds}
+        for n in nodes:
+            if not _is_call(n, "addMapping"):
+                continue
+            recv = n.get("obj")
+            while _is_call(recv) and recv["name"] not in ("addServlet", "getServletRegistration"):
+                recv = recv.get("obj")
+            var = _var(recv)
+            type_name, init = env.get(var, (None, None)) if var else (None, None)
+            if var and type_name is None:
+                type_name = next((x.type for x in t.fields if x.name == var), None)
+            if _is_call(init):
+                recv = init
+            patterns = [p for a in n.get("args") or [] for p in self.items(a, f, t, m)]
+            if _is_call(recv, "addServlet") and id(recv) in mappings:
+                mappings[id(recv)] += patterns
+            elif _is_call(recv, "getServletRegistration"):
+                name = self.literal((recv.get("args") or [None])[0], f, t, m)
+                for unit in self.units_of(t.file):
+                    targets = self.named(name, unit) if name is not None else [_Target("unknown", "servlet")]
+                    for target in targets:
+                        self.code_reg(target, patterns, "addMapping", t, n["line"], why)
+            elif "Registration" in (type_name or ""):
+                self.code_reg(_Target("unknown", "servlet"), [None], "addMapping", t, n["line"], why)
+        for n in adds:
+            args = n["args"]
+            targets = [self.target(a, t, f, env) for a in args]
+            # the servlet is the last argument that names one (a path or a name may follow or lead)
+            known = [x for x in targets if x.kind in ("type", "ext")]
+            self.code_reg(known[-1] if known else _Target("unknown", "servlet"), mappings[id(n)],
+                          "addServlet", t, n["line"], why)
+
+    def bean_servlets(self) -> None:
+        """A `@Bean` that is itself a servlet is registered by Spring Boot, under a name of its own."""
+        wrapped = {n["name"] for _t, _m, body in self.bodies() for x in _walk(body)
+                   if x.get("k") == "new" and _simple(x.get("type")) == "ServletRegistrationBean"
+                   for n in _walk(x.get("args")) if _is_call(n)}
+        for t in self.types:
+            f = self.index.file_of(t)
+            for m in t.methods:
+                kind = _simple(m.return_type)
+                if (not kind.endswith("Servlet") or m.name in wrapped
+                        or not any(_simple(a.name) == "Bean" for a in m.annotations)):
+                    continue
+                target = self.declared(m.return_type, f)
+                if target.kind == "type":
+                    continue   # an in-repo class: listed by `unmapped` if nothing else maps it
+                self.code_reg(target, [None], "@Bean servlet", t, m.line, self.conditional(t, m))
+
+    # -- servlet classes ---------------------------------------------------
+
+    def chain(self, t: TypeDecl) -> tuple[list[TypeDecl], str | None]:
+        """(the class and its in-repo superclasses, the first superclass outside the repository)."""
+        out = [t]
+        while out[-1].extends:
+            up = self.index.resolve_type(out[-1].extends[0], self.index.file_of(out[-1]))
+            if up is None:
+                return out, _simple(out[-1].extends[0])
+            if up in out:
+                break
+            out.append(up)
+        return out, None
+
+    def is_servlet(self, t: TypeDecl) -> bool:
+        top = self.chain(t)[1]
+        if top is not None and top.endswith("Servlet") and top != "DispatcherServlet":
+            return True
+        return any(_simple(n) == "Servlet" and self.index.resolve_type(n, self.index.file_of(c)) is None
+                   for c in [t, *self.index.supertypes(t)]
+                   for n in [*c.implements, *(c.extends if c.kind == "interface" else [])])
+
+    def unmapped(self) -> None:
+        """A servlet class with no mapping that was read is listed all the same."""
+        mapped: set[int] = set()
+        for r in self.regs:
+            if r.target.type is not None:
+                mapped |= {id(c) for c in self.chain(r.target.type)[0]}
+        for t in self.types:
+            if (t.kind == "class" and "abstract" not in t.modifiers and id(t) not in mapped
+                    and self.is_servlet(t)):
+                for unit in self.units_of(t.file):
+                    self.regs.append(_Reg(_Target("type", t.qualified, t), None, "no mapping found",
+                                          t.file, t.line, unit, "no servlet mapping was found for this class"))
+
+    def handlers(self, t: TypeDecl) -> list[tuple[list[str], TypeDecl | None, object]]:
+        """(verbs, declaring type, method); a None method stands for the class itself."""
+        chain, top = self.chain(t)
+        found: dict[str, tuple] = {}
+        for owner in chain:
+            for m in owner.methods:
+                if ((m.name in _DO or m.name == "service") and len(m.params) == 2 and m.body is not None
+                        and not m.synthetic and {"public", "protected"} & m.modifiers
+                        and "static" not in m.modifiers
+                        and _simple(m.params[0].type).endswith("Request")
+                        and _simple(m.params[1].type).endswith("Response")):
+                    found.setdefault(m.name, (owner, m))
+        if "service" in found:
+            return [(list(_ALL), *found["service"])]
+        out = [([verb], *found[name]) for name, verb in _DO.items() if name in found]
+        if not out or top not in (None, "Object", *_ROOT_SERVLETS):
+            # an outside superclass may handle what the repository does not
+            rest = [v for v in _ALL if not any(v in verbs for verbs, _o, _m in out)]
+            if rest:
+                out.append((rest, None, None))
+        return out
+
+    # -- routes ------------------------------------------------------------
+
+    def paths(self, reg: _Reg) -> tuple[str, str, bool]:
+        """(path, path without the context path, the path cannot be relied on)."""
+        config = self.model.config_for(f"{reg.unit}/x" if reg.unit else "x")
+        cv = config.get("server.servlet.context-path") or config.get("server.context-path")
+        ctx = cv.value.strip().strip("/") if cv is not None else ""
+        bare = None if reg.pattern is None else servlet_path_of(reg.pattern)
+        if bare is None:
+            return UNRESOLVED, UNRESOLVED, True
+        full = bare if not ctx else f"/{ctx}/{bare.lstrip('/')}"
+        return full, bare, reg.doubtful_path or "${" in ctx
+
+    def routes(self) -> list[Route]:
+        grouped: dict[tuple, list] = {}
+        for reg in self.regs:
+            if reg.target.kind == "ext" and reg.target.name in _DISPATCHERS:
+                continue   # a framework's own dispatcher: its routes come from that framework
+            path, bare, doubtful = self.paths(reg)
+            key = (reg.target.key(), path, bare)
+            if reg.target.kind == "unknown":
+                key += (reg.file, reg.line)
+            grouped.setdefault(key, []).append((reg, doubtful))
+        out: list[Route] = []
+        for key, entries in grouped.items():
+            path, bare = key[1], key[2]
+            regs = [r for r, _ in entries]
+            sure = [r for r, d in entries if not r.reason and not d]
+            first = sure[0] if sure else regs[0]
+            reason = "" if sure or any(not r.reason for r in regs) else \
+                "; ".join(dict.fromkeys(r.reason for r in regs))
+            meta = {"kind": "servlet", "api_surface": False, "security_path": bare,
+                    "controller_file": first.file,
+                    "registration": list(dict.fromkeys(r.source for r in regs))}
+            if reason:
+                meta["registration_reason"] = meta["auth_unresolved"] = reason
+            if all(d for _, d in entries):
+                meta["path_unresolved"] = True
+            out += self.emit(first, path, meta)
+        return out
+
+    def emit(self, reg: _Reg, path: str, meta: dict) -> list[Route]:
+        target = reg.target
+        t = target.type
+        if t is None:
+            cls = None if target.kind == "jsp" else target.name
+            name = _simple(target.name) if target.kind == "ext" else target.name
+            handler = (None, name, None) if target.kind != "ext" else (cls, None, None)
+            return [Route(path=path, methods=list(_ALL), handler_name=name, file=reg.file, line=reg.line,
+                          raw_snippet=reg.source, meta={**meta, "handler": handler, "partial": False})]
+        out = []
+        chain = self.chain(t)[0]
+        header = any(self.spring._header_partial(c) for c in chain)
+        for verbs, owner, m in self.handlers(t):
+            f = self.index.file_of(owner or t)
+            if m is None:
+                partial = header or any(overlaps(self.index.file_of(c).error_regions, c.line, c.end_line)
+                                        for c in chain)
+                name, line, start, end = t.name, t.line, t.line, t.end_line
+                handler = (None, t.name, None)   # no method: the class stands for it
+            else:
+                partial = header or m.partial
+                name, line, end = m.name, m.line, m.end_line
+                start = min([m.start_line, m.line] + [a.line for a in m.annotations])
+                handler = (owner.qualified, m.name, len(m.params))
+            out.append(Route(path=path, methods=list(verbs), handler_name=name, file=f.path, line=line,
+                             raw_snippet=f"{reg.source} {name}", source_start_line=start,
+                             source_end_line=end,
+                             meta={**meta, "handler": handler, "partial": bool(partial)}))
+        return out
+
+    def run(self) -> list[Route]:
+        self.annotations()   # first: web.xml may map a servlet by its annotation name
+        self.descriptors()
+        self.code()
+        self.bean_servlets()
+        self.unmapped()
+        return self.routes()
+
+
+def discover(model) -> list[Route]:
+    cached = model.cache.get("routes_servlet")
+    if cached is None:
+        cached = model.cache["routes_servlet"] = _Discovery(model).run()
+    return cached
