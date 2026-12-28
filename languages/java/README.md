@@ -279,6 +279,14 @@ read anywhere). Worth checking by hand:
 Real gaps, not built this session, worth knowing about explicitly rather
 than assuming silence means "clean":
 
+- **Gradle packaging (the tree-sitter engine, `checks/javaengine/`)** --
+  `rename` and `shadowJar { relocate ... }` are taken as harmless, so a build
+  that renames or relocates the Spring Security jar or classes can still read
+  as protected. The other way round, some ordinary builds read as unknown: a
+  Kotlin fat jar written with `if (it.isDirectory) it else zipTree(it)`, a
+  `from` of a variable that holds the dependencies, and any mention of a
+  packaging task in a form the scanner does not read (the scan note gives the
+  file and line).
 - **Interface-based controllers** -- `@GetMapping` declared on an interface
   (common with OpenAPI-generated contracts), implemented by a class that
   just carries `@RestController` with no repeated mapping annotations on

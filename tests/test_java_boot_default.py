@@ -541,6 +541,13 @@ _UNREAD = {
     "o3-alias": ("def t = tasks.bootJar\nhelper(t)", False),
     "o3-alias-string": ("def n = 'bootJar'\ntasks.named(n) { exclude '**/*.jar' }", False),
     "o3-kotlin": ('val cfg = Action<BootJar> { exclude("**/*.jar") }\ntasks.named("bootJar", cfg)', True),
+    "o1-shadowed-name": ("def main = slim()\njar { from main }", False),
+    "o1-helper-value": ("def fill(t) { }\njar { def x = fill(it) }", False),
+    "o1-helper-assigned": ("def fill(t) { }\njar { enabled = fill(it) }", False),
+    "o3-zip-type": ("tasks.withType(Zip).configureEach(slim)", False),
+    "o3-with-type-arg": ("tasks.withType(Zip, slim)", False),
+    "o3-matching-arg": ("tasks.matching { true }.configureEach(slim)", False),
+    "o3-each-command": ("project.tasks.all slim", False),
     "matching": ("tasks.matching { it.name == 'jar' }.configureEach { from deps }", False),
 }
 
@@ -597,6 +604,12 @@ _READ = {
     "n3-groovy": (_FAT, False),
     "n3-groovy-braces": ("jar { from {\n configurations.runtimeClasspath.collect { f -> f.isDirectory() ? f : zipTree(f) }\n } }",
                          False),
+    "task-collections": ("tasks.withType(Test).configureEach { useJUnitPlatform() }\n"
+                         "tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }\n"
+                         "def t = tasks.withType(Test)", False),
+    "kotlin-own-name": ("val bootJar: BootJar by tasks\nbootJar.enabled = false", True),
+    "version-helper": ("def v() { '1' }\njar { archiveVersion = v() }\nbootJar { archiveVersion = v() }", False),
+    "other-verbs": ("shadowJar { archiveClassifier.set('') }\nartifacts { shadow(shadowJar) }\nsigning { sign jar }", False),
     "n3-kotlin-from": ('tasks.jar { from(configurations.runtimeClasspath.get().map { zipTree(it) }) }', True),
 }
 

@@ -1511,9 +1511,10 @@ _NET_NAMES = _NET_STRONG | {"jar", "Jar"}
 _NET_SAFE_MEMBERS = _PKG_PROPS | {"archiveFile", "archivePath", "archiveName", "destinationDir", "outputs", "temporaryDir",
                                   "name", "path", "didWork", "manifest", "dependsOn", "mustRunAfter", "shouldRunAfter",
                                   "finalizedBy"}
-_NET_REF_VERBS = frozenset({"dependsOn", "mustRunAfter", "shouldRunAfter", "finalizedBy", "setDependsOn", "artifact",
+_NET_REF_VERBS = frozenset({"shadow", "sign", "dependsOn", "mustRunAfter", "shouldRunAfter", "finalizedBy", "setDependsOn", "artifact",
                             "archives", "add", "from", "files", "file"})
 _NET_ORDER_KEYS = frozenset({"dependsOn", "mustRunAfter", "shouldRunAfter", "finalizedBy"})
+_NET_EACH = frozenset({"all", "configureEach", "each", "forEach", "whenTaskAdded", "whenObjectAdded", "withType"})
 _NET_NEW = frozenset({"register", "create", "registering", "creating"})
 _NET_LOOKUPS = _NET_NEW | {"named", "getByName", "findByName", "getByPath", "findByPath", "getAt", "withType"}
 # a string 'jar' or 'war' beside one of these is a plugin id or a file type, not a task
@@ -1650,19 +1651,31 @@ class _Net:
         self.found.append((_net_text(T[hits[0]]).rsplit(":", 1)[-1], T[hits[0]].pos))
 
     def all_tasks(self, T: list) -> None:
-        """A closure held in a variable, or a loop, that reaches every task."""
+        """A closure held in a variable, or a loop, that reaches every task or every task of a type."""
         names = [t.name if t.kind == "id" else None for t in T]
-        for i, x in enumerate(names):
-            if x != "tasks":
+        if "tasks" not in names:
+            return
+        first = names.index("tasks")
+        for i in range(first + 1, len(T)):
+            if names[i] not in _NET_EACH or not _is_op(T[i - 1], ".", "?."):
                 continue
-            if i + 3 < len(T) and _is_op(T[i + 1], ".") and names[i + 2] in ("all", "configureEach", "each", "forEach",
-                                                                             "whenTaskAdded", "whenObjectAdded"):
-                a = i + 4 if _is_open(T[i + 3], "(") else i + 3
-                if a < len(T) and T[a].kind == "id":
+            a = i + 1
+            if a < len(T) and _is_op(T[a], "<"):
+                a = _pkg_segment(T, i, False)[1]
+            if a >= len(T):
+                continue
+            if _is_open(T[a], "("):
+                m = _match(T, a)
+                args = names[a + 1:m] if m is not None else names[a + 1:]
+            else:
+                args = names[a:a + 1]
+            if any(x and x[:1].islower() and x not in ("class", "java") for x in args):
+                self.found.append(("tasks", T[first].pos))
+        if names[0] == "for":
+            for i, x in enumerate(names):
+                if x == "tasks" and i and (_is_op(T[i - 1], ":") or names[i - 1] == "in") \
+                        and i + 1 < len(T) and T[i + 1].kind == "close":
                     self.found.append(("tasks", T[i].pos))
-            if names[0] == "for" and i and (_is_op(T[i - 1], ":") or names[i - 1] == "in") \
-                    and i + 1 < len(T) and T[i + 1].kind == "close":
-                self.found.append(("tasks", T[i].pos))
 
     def form(self, st: Stmt, i: int, hits: list[int]) -> bool:
         T, n = st.toks, len(st.toks)
@@ -1677,11 +1690,18 @@ class _Net:
                 if strength == "weak" and not self.jar_statements([Stmt(T[end + 1:], st.blocks)]):
                     return False
                 return T[i].pos in self.judged or strength == "weak"
-        if self.grouped(st, i, hits):
+        if self.own_name(T, i) or self.grouped(st, i, hits):
             return True
         if T[i].pos in self.judged:
             return True
         return all(self.argument(T, i, h) for h in hits)
+
+    @staticmethod
+    def own_name(T: list, i: int) -> bool:
+        """`val bootJar: BootJar by tasks`: the variable has the task's name, so each use of it is a mention too."""
+        words = [_net_text(t) for t in T[i:]]
+        return len(words) > 3 and words[0] in ("val", "var") and words[1] in _NET_NAMES \
+            and words[-2:] == ["by", "tasks"] and all(_is_op(t, ":", ".") for t in T[i + 2:-2] if t.kind == "op")
 
     def block(self, st: Stmt, tok: Token, strength: str) -> bool:
         stmts = st.blocks[tok.index].stmts
@@ -1818,6 +1838,10 @@ class _Net:
             if T[i].kind == "block":
                 work += [(s, params) for s in st.blocks[T[i].index].stmts]
                 continue
+            if any(t.kind == "id" and t.name in self.declared and t.name not in params and k + 1 < n
+                   and _is_open(T[k + 1], "(") and k + 2 < n and _net_text(T[k + 2]) in ("it", "this", "delegate")
+                   for k, t in enumerate(T[i:], i)):
+                return False                            # a function or closure of the build may change the jar
             assigns = any(_is_op(t, *_ASSIGN) for t in T[i + 1:])
             if not (head in _NET_JAR_VERBS or head in _DECL_KEYWORDS or head in ("return", "else") or assigns):
                 return False
@@ -1860,8 +1884,9 @@ class _Net:
                     elif k >= 2 and _is_open(T[k - 1], "(") and _net_text(T[k - 2]) == "zipTree" and k + 1 < len(T) \
                             and T[k + 1].kind == "close" and t.name not in self.declared:
                         continue                        # `zipTree(x)`: one archive, nothing is filtered
-                    elif t.name not in known and (t.name in self.declared and t.name not in _NET_SOURCES
-                                                  or t.name not in _NET_SOURCES and not _NET_TASK_SOURCE.fullmatch(t.name)):
+                    elif t.name not in known and t.name not in ("sourceSets", "configurations") and (
+                            t.name in self.declared
+                            or t.name not in _NET_SOURCES and not _NET_TASK_SOURCE.fullmatch(t.name)):
                         return False
         return True
 
