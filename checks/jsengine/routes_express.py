@@ -15,20 +15,22 @@ agent named `app`, say) are never routes.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
-from checks.jsengine import objuse, once
+from checks.jsengine import inventory, objuse, once
 from checks.jsengine.bindings import CREATIONS, Origin, object_identity, origins
 from checks.jsengine.common import call_sites, is_test_file, request_fields, text_of, unrun
-from checks.jsengine.exprs import is_name, nodes
+from checks.jsengine.exprs import is_name, literal_bool, nodes
 from checks.jsengine.handlers import resolve_handler
 from checks.jsengine.ir import FunctionIR, iter_calls
+from checks.jsengine.options import UNREADABLE, option_sets
 from core.models import Route
 from core.paths import join_path_segments
 
 ROUTER_KEYS = ("npm:express#default", "npm:express#Router")
 APP_KEY = "npm:express#default"
+_PLAIN_PREFIX = re.compile(r"/[A-Za-z0-9_~/-]*")
 _CREATORS = {"express", "Router", "Hono"}
 
 VERBS = {
@@ -59,6 +61,10 @@ class RouterEvent:
     site: dict | None = field(default=None, compare=False, repr=False)  # the registering call expr
     koa: bool = False  # the event belongs to a framework whose middleware takes a context and `next`
     own: str = ""  # the prefix the router gives its own routes and what is mounted on it
+    inventory: str = ""  # route events: it serves documentation or GraphQL (see `inventory`)
+    stands_for: bool = False  # ... and was made from the `use` call that mounts that
+    # route events: served at every path under this mount prefix that ends in the path of the event
+    ends: str | None = None
 
 
 @dataclass(frozen=True)
@@ -276,7 +282,8 @@ def _collect_events(model, spec):
                 if prop not in spec.event_props:
                     continue
                 order = (rel, c.get("line", 0), base + pos.get(id(c), 0))
-                for ev, is_app in _events_for_call(ctx, rel, fn, c, prop, order):
+                made = _events_for_call(ctx, rel, fn, c, prop, order)
+                for ev, is_app in made + _inventory_events(ctx, rel, fn, c, prop, order, made):
                     if unloaded:
                         if ev.kind == "route":
                             skipped.add((rel, order))
@@ -707,6 +714,147 @@ def _route_events(ctx, rel, fn, c, prop, make):
     return out
 
 
+# -- documentation and GraphQL mounts -------------------------------------------
+
+def _flat(args):
+    for a in args:
+        yield from a.get("items") or [] if a.get("k") == "arr" else [a]
+
+
+def _inventory_in(ctx, rel, fn, args):
+    """(the arguments up to the first that serves documentation or GraphQL, that one, its kind)."""
+    before = []
+    for a in _flat(args):
+        kind = inventory.of(ctx.model, rel, a, fn)
+        if kind:
+            return before, a, kind
+        before.append(a)
+    return None
+
+
+def _own_middleware(ctx, rel, fn, before):
+    """What stands before the mount and before its files are served: a check behind them does not
+    keep the files, which hold the document, from anyone."""
+    out = []
+    for a in before:
+        if inventory.serves(ctx.model, rel, a, fn):
+            break
+        out.append(a)
+    return out
+
+
+def _inventory_events(ctx, rel, fn, c, prop, order, made):
+    """A route event for each `use` that mounts documentation or GraphQL, beside the `use` itself:
+    its own middleware is what stands before it in the call. A verb route that does so is only
+    marked."""
+    out = []
+    for ev, is_app in made:
+        found = _inventory_in(ctx, rel, fn, ev.args)
+        if found is None:
+            continue
+        before, served, kind = found
+        if ev.kind == "route":
+            ev.inventory = kind
+        elif prop == "use":
+            mw = _own_middleware(ctx, rel, fn, before)
+            page = replace(ev, kind="route", args=[*mw, served], verb="use", children=[], meta=dict(ev.meta),
+                           methods=inventory.METHODS[kind], inventory=kind, stands_for=True)
+            _page_path(ctx, rel, fn, served, page)
+            out.append((page, is_app))
+    if not made:
+        out += _file_events(ctx, rel, fn, c, prop, order)
+    if made or prop != "use":
+        return out
+    # a function that is given an app nothing is seen to call: no `use` is recorded there
+    args = c.get("args") or []
+    found = _inventory_in(ctx, rel, fn, args)
+    if found is None:
+        return out
+    routers, mixed, unres = _router_origins(ctx, rel, c["callee"]["obj"], fn)
+    if routers or not unres:
+        return out
+    before, served, kind = found
+    paths = [(None, {})]
+    if before and _is_path_like(args[0]):
+        paths, before = _paths(args[0]), before[1:]
+    make = _maker(ctx, rel, fn, c.get("line", 0), order, c)
+    mw = _own_middleware(ctx, rel, fn, before)
+    for origin in unres:
+        for path, flags in paths:
+            ev, is_app = make(origin, mixed, "route", path, flags, [*mw, served], verb="use", unresolved=True,
+                              methods=inventory.METHODS[kind])
+            ev.inventory, ev.stands_for = kind, True
+            _page_path(ctx, rel, fn, served, ev)
+            out.append((ev, is_app))
+    return out
+
+
+def _file_events(ctx, rel, fn, c, prop, order):
+    """A "files" event for a call that serves the files of a documentation page where no other event
+    is recorded: chained on a `use`, or on a receiver nothing is seen to hand over. Only auth reads
+    it."""
+    args = c.get("args") or []
+    if not any(inventory.holds_files(ctx.model, rel, a, fn) for a in args):
+        return []
+    base = c["callee"]["obj"]
+    routers, mixed, unres = _router_origins(ctx, rel, base, fn)
+    # `app.use(a).use(files)`: the receiver of the first call of the chain
+    while not routers and not unres and base.get("k") == "call" and (base.get("callee") or {}).get("k") == "member":
+        base = base["callee"]["obj"]
+        routers, mixed, unres = _router_origins(ctx, rel, base, fn)
+    if not routers and not unres:
+        return []
+    paths = [(None, {})]
+    if _is_path_like(args[0]):
+        paths, args = _paths(args[0]), args[1:]
+    make = _maker(ctx, rel, fn, c.get("line", 0), order, c)
+    return [(make(origin, mixed, "files", path, flags, args, verb=prop, unresolved=not routers)[0], False)
+            for origin in routers or unres for path, flags in paths]
+
+
+def _page_path(ctx, rel, fn, served, ev) -> None:
+    """koa2-swagger-ui, given to `use` without a path, serves its page where the request path ends in
+    its `routePrefix` (`/docs` unless said otherwise; `false`: every path). Note that on `ev`."""
+    calls = [o for o in origins(ctx.model, rel, served, fn) if o.kind == "call" and o.key == inventory.KOA_SWAGGER]
+    if not calls:
+        return
+    if served.get("k") == "call":
+        file, call, at = rel, served, fn
+    else:
+        file, call = calls[0].file, calls[0].site or {}
+        at = ctx.model.ir[file].function(ctx.model.ir[file].top)
+    args = call.get("args") or []
+    sets = option_sets(ctx.model, file, args[0], at) if args else [{}]
+    found = set()
+    for options in sets or [None]:
+        if options is None or UNREADABLE in options:
+            found.add(_DYNAMIC)
+            continue
+        value = options.get("routePrefix")
+        if value is None:
+            found.add("/docs")
+        elif literal_bool(value) is False:
+            found.add(False)
+        elif value.get("k") == "str" and _PLAIN_PREFIX.fullmatch(value.get("v", "")):
+            found.add(value["v"])
+        else:
+            found.add(_DYNAMIC)
+    if found == {False}:
+        return
+    prefix = found.pop() if len(found) == 1 else _DYNAMIC
+    mount = ev.path or ""
+    if prefix == _DYNAMIC or prefix is False:
+        ev.meta = {**ev.meta, "path_dynamic": True}
+        prefix = _DYNAMIC
+    else:
+        ev.ends = mount
+    under = mount.rstrip("/")
+    if under and "mounted_at" not in ev.meta and (prefix == under or prefix.startswith(under + "/")):
+        ev.path = prefix  # a router's `use` leaves the request path as it is
+    else:
+        ev.path = join_path_segments(mount or "/", prefix)
+
+
 # -- composition ----------------------------------------------------------------
 
 def _chains(router, parents, shared, own, seen=()):
@@ -787,6 +935,10 @@ def _build_route(model, spec, ev: RouterEvent, sub_path, prefixes, flags, unmoun
         extra = request_fields(model, source_file, f)
     else:
         meta["handler_unresolved"] = True
+    if ev.inventory:
+        meta["inventory"] = ev.inventory
+        if ev.stands_for:
+            meta["api_surface"] = True
     mw = []
     for a in ev.args[:-1]:
         mw += [text_of(i) for i in a["items"]] if a.get("k") == "arr" else [text_of(a)]
@@ -892,7 +1044,8 @@ def _created(ctx) -> dict[str, tuple[str, int]]:
 def _note_unread_routers(ctx, events) -> None:
     """One note for the routers on which no route and no mount was found: kept in a way the engine does
     not follow (an array, a computed name...), handed to a library, or not used."""
-    read = {ev.router.split(">")[0] for evs in events.values() for ev in evs if ev.kind in ("route", "mount")}
+    read = {ev.router.split(">")[0] for evs in events.values() for ev in evs if ev.kind in ("route", "mount")
+            and not ev.stands_for}
     unread = sorted(at for key, at in _created(ctx).items() if key not in read)
     if not unread:
         return

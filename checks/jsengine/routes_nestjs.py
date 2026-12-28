@@ -18,6 +18,7 @@ import fnmatch
 import re
 from dataclasses import dataclass, field
 
+from checks.jsengine import inventory
 from checks.jsengine.bindings import Origin, _Ctx, _parse_sym, origins, resolve_function, resolve_value
 from checks.jsengine.classes import base_origins, classes_of, find_class
 from checks.jsengine.common import call_sites, is_test_file, read_lines, request_fields, unrun
@@ -94,6 +95,8 @@ class NestContext:
     apps: dict[str, NestApp]
     # (file, class name) -> {"imports"|"controllers": [(file, class)], "providers": [(file, scope, expr)]}
     module_meta: dict[tuple[str, str], dict]
+    # id(Route) -> (kind, app ids) of the documentation and GraphQL endpoints; no guard is read for them
+    inventory: dict[int, tuple[str, list[str]]] = field(default_factory=dict)
 
 
 # -- names and values -------------------------------------------------------------
@@ -2053,6 +2056,81 @@ def _notes(model, found, built: set, bases: set, skipped: int) -> None:
         _note(model, _TEST_NOTE, f"{skipped} {_TEST_NOTE}")
 
 
+def _swagger_setups(model):
+    """(file, function, call) of every `SwaggerModule.setup` call."""
+    for rel in sorted(model.ir):
+        if unrun(model, rel):
+            continue
+        for fn in model.ir[rel].functions:
+            for c in iter_calls(fn):
+                callee = c.get("callee") or {}
+                if c["k"] != "call" or prop_of(callee) != "setup":
+                    continue
+                if any(o.kind == "npm" and _symbol(o.key) == inventory.NEST_SWAGGER
+                       for o in _origins(model, rel, callee, fn)):
+                    yield rel, fn, c
+
+
+def _inventory_routes(model, by_site, configs, graphs, build) -> tuple[list, dict]:
+    """(routes, {id(route): (kind, app ids)}) of the documentation pages set up with `SwaggerModule`
+    and the endpoints of `GraphQLModule` whose path no operation of the app already lists. A setup in a
+    condition is listed too."""
+    routes: dict = {}
+    context: dict = {}
+
+    def add(key, kind, path, flags, file, line, name, app):
+        route = routes.get(key)
+        if route is None:
+            route = routes[key] = Route(
+                path=path, methods=list(inventory.METHODS[kind]), handler_name=name, file=file, line=line,
+                raw_snippet=name,
+                meta={"framework": "nestjs", "kind": kind, "inventory": kind, "api_surface": True,
+                      "handler_fid": None, "handler_unresolved": True, **{k: v for k, v in flags.items() if v}})
+            context[id(route)] = (kind, [])
+        apps = context[id(route)][1]
+        if app is not None and app not in apps:
+            apps.append(app)
+
+    def placed(path, use, cfg):
+        """(the whole path, flags) of `path` under the global prefix where `use` says so."""
+        flags: dict = {}
+        if path is None:
+            path, flags["path_dynamic"] = _DYNAMIC, True
+        if use is None or use and cfg.prefix_doubt:
+            flags["prefix_unverified"] = True
+        return _join(cfg.prefix if use else "", path), flags
+
+    for rel, fn, c in _swagger_setups(model):
+        args = c.get("args") or []
+        if len(args) < 2:
+            continue
+        found = _strings(model, rel, args[0], fn)
+        path = found[0] if len(found) == 1 else None
+        use = False
+        if len(args) > 3:
+            options = _object(model, rel, args[3], fn)
+            flag = options[0].get("useGlobalPrefix") if options else None
+            use = bool(flag.get("v")) if flag and flag.get("k") == "bool" \
+                else None if flag or options is None or options[1] else False
+        apps = sorted(by_site[s].id for s in _app_sites(model, rel, args[1], fn)[0] if s in by_site)
+        for app in apps or [None]:
+            full, flags = placed(path, use, configs[app] if app else _Config())
+            if app is None:
+                flags["router_unresolved"] = True
+            add((rel, c.get("line", 0), c.get("col", 0), full, tuple(sorted(flags))), inventory.SWAGGER, full, flags,
+                rel, c.get("line", 0), "SwaggerModule.setup", app)
+    listed = {(app, r.path.partition("#")[0]) for r in build.routes if build.context[id(r)].kind == "graphql"
+              for app in build.context[id(r)].apps}
+    for app, graph in graphs.items():
+        for path, use in graph.graphql:
+            full, flags = placed(path, use, configs[app])
+            if (app, full) in listed:
+                continue
+            add(("graphql", full), inventory.GRAPHQL, full, flags, graph.app.file, graph.app.line,
+                "GraphQLModule", app)
+    return list(routes.values()), context
+
+
 def discover(model) -> tuple[list[Route], NestContext]:
     """(routes, what each one is) for the NestJS apps of the model."""
     apps, by_site, roots, calls = _find_apps(model)
@@ -2120,4 +2198,5 @@ def discover(model) -> tuple[list[Route], NestContext]:
     if not apps and any(c.handlers for c in found.values()):
         end = "no NestFactory.create call was found, so which controllers are served is not known"
         _note(model, end, f"NestJS: {end}")
-    return build.routes, NestContext(build.context, apps, module_meta)
+    extra_routes, extra_context = _inventory_routes(model, by_site, configs, graphs, build)
+    return build.routes + extra_routes, NestContext(build.context, apps, module_meta, extra_context)

@@ -13,12 +13,15 @@ a mount event with no children and `child_unresolved` in its meta.
 from __future__ import annotations
 
 from checks.jsengine.bindings import CREATIONS
+from checks.jsengine.common import unrun
+from checks.jsengine.ir import iter_calls
 from checks.jsengine.routes_express import (
     VERBS, FrameworkSpec, RouterEvent, discover_routes,
 )
 from core.models import Route
 
-HONO_KEYS = ("npm:hono#Hono", "npm:hono/tiny#Hono", "npm:hono/quick#Hono")
+_OPENAPI = "@hono/zod-openapi"  # its `OpenAPIHono` is a `Hono`
+HONO_KEYS = ("npm:hono#Hono", "npm:hono/tiny#Hono", "npm:hono/quick#Hono", f"npm:{_OPENAPI}#OpenAPIHono")
 
 _ALL_METHODS = VERBS["all"]
 
@@ -54,10 +57,37 @@ HONO = FrameworkSpec(
     route_shape=_route_shape, api_surface=lambda f: True,
     event_props=frozenset({"use", "route", "on", "basePath", *VERBS}),
     use_mounts=False, mount_prop="route", derive_prop="basePath",
-    passthrough=frozenset({"use", "route", "on", *VERBS}),
+    # `openapi`, `doc` and `doc31` of `OpenAPIHono` return the app too
+    passthrough=frozenset({"use", "route", "on", "openapi", "doc", "doc31", *VERBS}),
 )
 
 
 def discover(model) -> tuple[list[Route], dict[str, list[RouterEvent]]]:
     """(routes, every app's events in source order)."""
+    _note_openapi(model)
     return discover_routes(model, HONO)
+
+
+def _note_openapi(model) -> None:
+    """One note for the routes added with `.openapi(route, handler)`: the path is in `route`, which is
+    not read."""
+    if not any(i.spec == _OPENAPI for f in model.ir.values() for i in f.imports):
+        return
+    found = []
+    for rel in sorted(model.ir):
+        if unrun(model, rel):
+            continue
+        for fn in model.ir[rel].functions:
+            for c in iter_calls(fn):
+                args = c.get("args") or []
+                # a schema's `.openapi(name, ..)` and `.openapi({..})` are no routes
+                if (c.get("callee") or {}).get("prop") == "openapi" and len(args) > 1 \
+                        and args[0].get("k") not in ("str", "tpl", "obj"):
+                    found.append((rel, c.get("line", 0)))
+    if found:
+        rel, line = min(found)
+        routes = "1 route added with .openapi(..) is" if len(found) == 1 \
+            else f"{len(found)} routes added with .openapi(..) are"
+        note = f"{routes} not read (for example {rel}:{line}); their paths are not followed and they were not checked"
+        if note not in model.notes:
+            model.notes.append(note)

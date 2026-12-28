@@ -20,7 +20,7 @@ from __future__ import annotations
 import dataclasses
 import re
 
-from checks.jsengine import auth, flow, keys, objuse, passport_reg, verifiers
+from checks.jsengine import auth, flow, inventory, keys, objuse, passport_reg, verifiers
 from checks.jsengine.auth import AuthState, _Cls
 from checks.jsengine.bindings import origins, resolve_objects, resolve_value
 from checks.jsengine.classes import classes_of, find_class
@@ -31,7 +31,8 @@ from checks.jsengine.ir import FunctionIR, iter_calls
 from checks.jsengine.options import UNREADABLE, option_sets
 from checks.jsengine.routes_nestjs import (_COMMON, _GUARDS, NestContext, _app_sites, _class_decos, _conditional,
                                            _Graph, _lineage, _methods, _mutated, _object, _origins, _returns,
-                                           _started_before, _starts, _strings, _symbol, _top, _value, _Walker, NestApp, _scope)
+                                           _started_before, _starts, _strings, _symbol, _top, _value, _Walker, NestApp,
+                                           _scope, _adapter)
 from core.models import Route
 
 _CORE = "npm:@nestjs/core#"
@@ -2041,10 +2042,74 @@ def _public(judge: _Judge, skipped: list) -> bool:
     return False
 
 
+def _adapter_given(model, app: _App) -> bool:
+    """Is the app created on a server that may have middleware of its own?"""
+    if app.create is None:
+        return True
+    rel, fn, call = app.create
+    args = call.get("args") or []
+    if len(args) < 2:
+        return False
+    e, erel, efn = _value(model, rel, args[1], fn)
+    if e.get("k") == "obj":
+        return False
+    return e.get("k") != "new" or any(_value(model, erel, a, efn)[0].get("k") != "obj" for a in e.get("args") or [])
+
+
+def _raw_middleware(model, app: _App) -> str | None:
+    """Why middleware may be registered on the server under the app, where `app.use` is not the call."""
+    for rel, f in _product(model):
+        for fn in f.functions:
+            for c in iter_calls(fn):
+                callee = c.get("callee") or {}
+                prop, args = prop_of(callee), c.get("args") or []
+                if prop not in ("use", "register", "addHook") or callee.get("k") != "member" or not args:
+                    continue
+                on_app = app.create is not None \
+                    and (app.create[0], id(app.create[2])) in _app_sites(model, rel, callee["obj"], fn)[0]
+                if on_app and prop == "use":
+                    continue  # read with the other `app.use` calls
+                if not on_app and not _adapter(model, rel, callee["obj"], fn):
+                    continue
+                if prop == "addHook" or any(auth.classify_full(model, rel, a, fn).cls != "not_auth"
+                                            for a in args if a.get("k") not in ("str", "tpl", "obj")):
+                    return f"{prop}() on the server at {rel}:{c.get('line', 0)} may check the request"
+    return None
+
+
+def _inventory_state(model, route: Route, ctx: NestContext, kind: str, apps: list) -> AuthState:
+    """A Swagger page is mounted on the HTTP adapter, so no guard covers it, global ones included;
+    only what runs before the router can. A GraphQL endpoint runs its guards per resolver."""
+    files = [route.file]
+
+    def unknown(why):
+        return AuthState("unknown", why, [why], files)
+
+    if kind != inventory.SWAGGER:
+        return unknown("guards run for each resolver, not for the endpoint")
+    if not apps:
+        return unknown("the app the page is set up on is not known")
+    for aid in apps:
+        app = _app_of(model, ctx, aid)
+        for c, label in app.uses:
+            if c.cls != "not_auth":
+                return unknown(f"{label} runs before the page and may check the request")
+        if _adapter_given(model, app):
+            return unknown("the app is created on a server that may have middleware of its own")
+        why = _raw_middleware(model, app)
+        if why:
+            return unknown(why)
+    return AuthState("unprotected", "guards do not cover a page set up with SwaggerModule",
+                     ["the page is mounted on the HTTP adapter, so no guard runs for it"], files)
+
+
 def resolve(model, route: Route, ctx: NestContext) -> AuthState:
     """Resolve `route`'s auth state and record it on the route."""
     try:
         with proving(model):
+            if id(route) in ctx.inventory:
+                state = _inventory_state(model, route, ctx, *ctx.inventory[id(route)])
+                return auth.record(route, state, [])
             state, texts, explicit = _resolve(model, route, ctx)
     except RecursionError:
         why = auth.too_deep(model, route.file, route.line)
