@@ -160,6 +160,8 @@ def _login_note(project: PyProject, running) -> list:
              "a FastAPI dependency factory passed without being called (`Depends(require)`), or called inside a "
              "dependency (`require('x')(user)`), is read by the function in it that checks, also when it can hand "
              "back a do-nothing function",
+             "a FastAPI dependency that hands its checked function to a library call or yields before it checks, and a "
+             "class with a checking `__call__` passed without being called (`Depends(Checker)`), are read as checking",
              "in a hook or middleware, options changed in place, a missing user replaced by a constant, a skip for a request "
              "header and a check that is defined but never called are not all seen",
              "an app object bound twice in the same words is read as one"]

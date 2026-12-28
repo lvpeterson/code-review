@@ -332,12 +332,19 @@ def _read_named_guard(project, module: str, dotted: str, depth: int, seen: froze
         if pyguards.makes_a_check(project, _PROFILE, KNOWN_AUTH_INDICATORS,
                                   _denies_as_dependency(project, dotted, depth, seen), module, call, sym):
             return g
-    elif sym.kind == "class" or not any(isinstance(_dep_target(c), ast.Call)
-                                        for _n, _m, c in _param_deps(project, sym.module, sym.node)):
-        return g
-    elif pyauth.body_denies(project, _body(sym)) or depth > 0 and any(
-            s.verdict == "protects" for s in _param_guards(project, sym.module, sym.node, depth - 1, seen | {sym})):
-        return g
+    else:
+        # A class named as the dependency is run by its constructor, judged as a function is.
+        run = find_method(project, sym, "__init__") if sym.kind == "class" else sym
+        if run is None or not any(isinstance(_dep_target(c), ast.Call)
+                                  for _n, _m, c in _param_deps(project, run.module, run.node)):
+            return g
+        strength = pyauth.deny_strength(project, _body(run))
+        strict = pyauth._is_strict_auth_name(sym.qualname.rpartition(".")[2])
+        if (strength == "strong" or strength == "weak" and strict) and pyguards.guard_sound(project, run, _PROFILE):
+            return g
+        if depth > 0 and any(s.verdict == "protects"
+                             for s in _param_guards(project, run.module, run.node, depth - 1, seen | {sym})):
+            return g
     return pyauth.Guard(dotted, "unknown", g.symbol, twice=g.twice, lowered=True, switched=g.switched)
 
 

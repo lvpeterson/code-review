@@ -1949,7 +1949,8 @@ class _HandsBack:
         if made is not None and not self._called(made.node, made, [], call, site, True):
             return False
         run = find_method(self.project, cls, "__call__")
-        return run is not None and self._function(run.node, run, [])
+        got = run is not None and self._function(run.node, run, [])
+        return got and self.decorated(cls.node, cls, [], got)  # `@d class C` is `C = d(C)`
 
 
 class _Made(_HandsBack):

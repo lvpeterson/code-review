@@ -3,6 +3,8 @@ that gives back a do-nothing function leaves the route for review."""
 import pytest
 
 from pytaint import run_results
+from test_py_gap_bare_return import _SITES
+from test_py_gap_bare_return import _state as _decorated_state
 
 _HEAD = ("from functools import partial, lru_cache\n"
          "from typing import Annotated\n"
@@ -264,3 +266,109 @@ def test_factory_of_a_checking_object_stays_protected(tmp_path, made, inherited)
 ])
 def test_a_header_presence_object_is_review_made_by_a_factory_or_not(tmp_path, source, lowered):
     assert _state(tmp_path, _checker(_PRESENT, False) + source) == ("unknown", lowered, ["REVIEW"])
+
+
+# -- a class as the dependency: the constructor is what runs ------------------------------------------------
+
+def _context(params="user=Depends(require('x'))", body="        self.user = user\n", name="Ctx"):
+    return f"class {name}:\n    def __init__(self, {params}):\n" + body
+
+
+_FAKE_USER = "    if settings.DEBUG:\n        return lambda: {'role': 'admin'}\n"
+_USES_CTX = _route("Depends(Ctx)")
+
+CONSTRUCTOR_BAD = {
+    "param": _factory(_OFF) + _context() + _USES_CTX,
+    "annotated_param": _factory(_OFF) + _context("user: Annotated[dict, Depends(require('x'))]") + _USES_CTX,
+    "annotated_use": _factory(_OFF) + _context()
+    + "@app.post('/admin')\ndef p(c: Annotated[Ctx, Depends(Ctx)]):\n    return 1\n",
+    "security": _factory(_OFF) + _context("user=Security(require('x'), scopes=['a'])") + _route("Security(Ctx)"),
+    "on_route": _factory(_OFF) + _context() + "@app.post('/admin', dependencies=[Depends(Ctx)])\ndef p():\n    return 1\n",
+    "on_router": _factory(_OFF) + _context() + "router = APIRouter(dependencies=[Depends(Ctx)])\n"
+    "@router.post('/admin')\ndef p():\n    return 1\napp.include_router(router)\n",
+    "subclass": _factory(_OFF) + _context(name="Base") + "class Ctx(Base):\n    pass\n" + _USES_CTX,
+    "extra_parameters": _factory(_OFF) + _context("request: Request, q: str = '', user=Depends(require('x'))")
+    + _USES_CTX,
+    "through_function": _factory(_OFF) + _context() + "def outer(c=Depends(Ctx)):\n    return c\n"
+    + _route("Depends(outer)"),
+    "fake_user": _factory(_FAKE_USER) + _context() + _USES_CTX,
+    "with_a_checking_call": _factory(_OFF) + _context() + _dep("__call__").replace("(request", "(self, request")
+    + _USES_CTX,
+    "swallowed_check": _factory(_OFF) + _context("request: Request, user=Depends(require('x'))",
+                                                 "        try:\n            jwt.decode(request.headers['a'], settings.KEY)\n"
+                                                 "        except Exception:\n            pass\n") + _USES_CTX,
+}
+
+CONSTRUCTOR_GOOD = {
+    "proven_dependency": _factory() + _context() + _USES_CTX,
+    "proven_annotated": _factory() + _context("user: Annotated[dict, Depends(require('x'))]") + _USES_CTX,
+    "proven_beside_another": _factory() + _context("who=Depends(get_current_user), user=Depends(require('x'))")
+    + _USES_CTX,
+    "subclass": _factory() + _context(name="Base") + "class Ctx(Base):\n    pass\n" + _USES_CTX,
+    "checks_itself": _factory(_OFF) + _context(
+        "request: Request, user=Depends(require('x'))",
+        "        token = request.headers.get('authorization')\n        if not token:\n"
+        "            raise HTTPException(status_code=401)\n"
+        "        jwt.decode(token, settings.KEY, algorithms=['HS256'])\n") + _USES_CTX,
+    "strict_name_raises": _factory(_OFF) + _context("request: Request, user=Depends(require('x'))",
+                                                    "        if request.headers.get('a') != settings.KEY:\n"
+                                                    "            raise ValueError()\n", "RequireAuth")
+    + _route("Depends(RequireAuth)"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(CONSTRUCTOR_BAD))
+def test_constructor_that_takes_an_unproven_dependency_is_review(tmp_path, name):
+    state = _state(tmp_path, CONSTRUCTOR_BAD[name])
+    assert state[0] == "unknown" and state[2] == ["REVIEW"]
+
+
+@pytest.mark.parametrize("name", sorted(CONSTRUCTOR_GOOD))
+def test_constructor_that_is_proven_stays_protected(tmp_path, name):
+    assert _state(tmp_path, CONSTRUCTOR_GOOD[name]) == ("protected", False, [])
+
+
+@pytest.mark.parametrize("off, state", [(_OFF, _REVIEW), ("", ("protected", False, []))])
+def test_constructor_in_another_file(tmp_path, off, state):
+    deps = _HEAD + _factory(off) + _context()
+    assert _state(tmp_path, "from deps import Ctx\n" + _USES_CTX, {"deps.py": deps}) == state
+
+
+# -- a decorator on the class whose object is handed back ---------------------------------------------------
+
+_MAYBE = ("def noop():\n    return None\n"
+          "def maybe(c):\n    return (lambda *a: noop) if settings.DEBUG else c\n")
+_KEEP = "def keep(c):\n    return c\n"
+_DATA = "from dataclasses import dataclass\n"
+_CLASS_DECORATORS = {"maybe": (_MAYBE, "@maybe\n", False), "keep": (_KEEP, "@keep\n", True),
+                     "dataclass": (_DATA, "@dataclass\n", True), "dataclass_call": (_DATA, "@dataclass(eq=False)\n", True)}
+_OBJECT_USES = {
+    "made": _route("Depends(Require('x'))"),
+    "factory": "def require(role):\n    return Require(role)\n" + _route(_USE),
+    "bound": "admin = Require('x')\n" + _route("Depends(admin)"),
+}
+
+
+@pytest.mark.parametrize("use", sorted(_OBJECT_USES))
+@pytest.mark.parametrize("name", sorted(_CLASS_DECORATORS))
+def test_the_decorator_of_a_class_is_read_for_its_object(tmp_path, name, use):
+    head, decorator, keeps = _CLASS_DECORATORS[name]
+    state = _state(tmp_path, head + decorator + _class() + _OBJECT_USES[use])
+    if keeps:
+        assert state == ("protected", False, [])
+    else:
+        assert state[0] == "unknown" and state[2] == ["REVIEW"]
+
+
+@pytest.mark.parametrize("site", _SITES)
+@pytest.mark.parametrize("name", sorted(_CLASS_DECORATORS))
+def test_the_decorator_of_a_handed_back_object_is_read(tmp_path, site, name):
+    head, decorator, keeps = _CLASS_DECORATORS[name]
+    guard = (head + decorator + "class Checked:\n    def __init__(self, f):\n        self.f = f\n"
+             "    def __call__(self, request, *a, **k):\n        if not {w}:\n            raise PermissionDenied\n"
+             "        return self.f(request, *a, **k)\ndef guard(f):\n    return Checked(f)\n")
+    state = _decorated_state(tmp_path, site(guard, "@guard"))
+    if keeps:
+        assert state == ("protected", False, [])
+    else:
+        assert state == ("unknown", True, ["REVIEW"])
