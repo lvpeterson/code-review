@@ -26,6 +26,8 @@ _BUILDER_TYPES = {"HttpSecurity", "ServerHttpSecurity"}
 _AUTHZ = {"authorizeHttpRequests", "authorizeRequests", "authorizeExchange"}
 _REGISTRY_MATCHERS = {"requestMatchers", "antMatchers", "mvcMatchers", "regexMatchers",
                       "pathMatchers"}
+_SPRING_APPLICATION = "org.springframework.boot.SpringApplication"
+_LAUNCH = re.compile(r"\bSpringApplication\b|\bSpringApplicationBuilder\b|\brunApplication\b")
 _ALWAYS_CHAIN_LEVEL = {"securityMatcher", "securityMatchers", "antMatcher", "mvcMatcher",
                        "regexMatcher"}
 _VERBS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE"}
@@ -149,6 +151,7 @@ class _Main:
     cls: int
     package: str
     blocked: str             # why it may not apply
+    unrun: str               # why it may not be the class that is run
     narrowed: str            # why its scan may not be the default one
     imports: frozenset       # ids of the classes it names in a literal `@Import`
     excluded: frozenset      # simple names in `exclude` / `excludeName`
@@ -1134,7 +1137,7 @@ class _Builder:
             external = "; ".join(x for x in (external, hidden) if x)
         enabled = self._enabled(files)
         sig = ModuleSignals(self._starter(mod, enabled), external, None, hidden, default_off, enabled,
-                            [*self._method_security(files), *xml_ms], self._boot_mains(mod, files),
+                            [*self._method_security(files), *xml_ms], self._boot_mains(mod, files, others),
                             self._scan_filtered(files))
         sig.method_security = _decide_method_security([sig], sig.mains)
         return sig
@@ -1589,34 +1592,90 @@ class _Builder:
             cur = self.index.resolve_type(cur.outer, cf) if cur.outer else None
         return ""
 
-    def _boot_mains(self, mod, files: list[FileIR]) -> list[_Main]:
+    def _launches(self, files: list[FileIR], others: list[str]) -> tuple[bool, set[int]]:
+        """(whether production code launches a `SpringApplication`; ids of the classes that a
+        `main` passes literally to a launch -- or, when no `main` launches, a war's `configure`)."""
+        launched, in_main, run, war = False, False, set(), set()
+        for f in files:
+            if _is_test_path(self._in_module(f)):
+                continue
+            if not f.parsed or f.error_regions:
+                launched |= bool(_LAUNCH.search(read_text_safe(self.model.root / f.path)))
+            static = any(i.startswith(_SPRING_APPLICATION) for i in f.static_imports)
+            todo = list(iter_types(f))
+            while todo:
+                t = todo.pop()
+                bodies = [(m.name, m.body) for m in t.methods]
+                bodies += [("", x.init) for x in t.fields]
+                for where, body in bodies:
+                    for n in _nodes(body):
+                        if isinstance(n, TypeDecl):  # an anonymous class
+                            todo.append(n)
+                            continue
+                        found = _launch_classes(n, static)
+                        if found is None:
+                            continue
+                        launched = True
+                        in_main |= where == "main"
+                        if where in ("main", "configure"):
+                            for name in found:
+                                target = self.index.resolve_type(name, f)
+                                if target is not None:
+                                    (run if where == "main" else war).add(id(target))
+        for rel in others:  # a launch in Kotlin or another unparsed source names no class we read
+            if rel.endswith(_UNREAD_SOURCES) and not _is_test_path(rel):
+                launched |= bool(_LAUNCH.search(read_text_safe(self.model.root / rel)))
+        return launched, run if in_main else war
+
+    def _inherited_boot(self, t: TypeDecl) -> tuple[TypeDecl | None, set[str]]:
+        """(`t` or the superclass whose boot annotations make `t` a main class -- they are
+        `@Inherited`; the names of that class's Spring annotations)."""
+        cur, seen = t, set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            cf = self.index.file_of(cur)
+            names = {_an(a) for a in cur.annotations if self._spring(a, cf)}
+            if ("SpringBootApplication" in names
+                    or {"SpringBootConfiguration", "EnableAutoConfiguration"} <= names):
+                return cur, names
+            cur = self.index.resolve_type(cur.extends[0], cf) if cur.extends else None
+        return None, set()
+
+    def _boot_mains(self, mod, files: list[FileIR], others: list[str]) -> list[_Main]:
         out: list[_Main] = []
+        launched, run = self._launches(files, others)
         for f in files:
             if not f.parsed or f.error_regions or _is_test_path(self._in_module(f)):
                 continue
             for t in iter_types(f):
-                if t.kind != "class":
+                if t.kind != "class" or "abstract" in t.modifiers:
                     continue
-                anns = {_an(a): a for a in t.annotations if self._spring(a, f)}
-                if not ("SpringBootApplication" in anns
-                        or {"SpringBootConfiguration", "EnableAutoConfiguration"} <= set(anns)):
+                src, names = self._inherited_boot(t)
+                if src is None:
                     continue
+                sf = self.index.file_of(src)
+                anns = {_an(a): a for a in src.annotations if self._spring(a, sf)}
                 # Spring reads composed annotations and those of superclasses too
                 scans = [x for c in (t, *self.index.supertypes(t)) for a in c.annotations
                          for x, _f, _t, _d in self._expand(a, self.index.file_of(c), c)]
-                narrowed = next((f"{t.name} narrows its component scan" for a in scans
-                                 if _an(a).startswith("ComponentScan")
-                                 or {"scanBasePackages", "scanBasePackageClasses"} & set(a.args)), "")
+                narrowed = "" if "SpringBootApplication" in names else "main class has no default component scan"
+                narrowed = narrowed or next((f"{t.name} narrows its component scan" for a in scans
+                                             if _an(a).startswith("ComponentScan")
+                                             or {"scanBasePackages", "scanBasePackageClasses"} & set(a.args)), "")
                 imports: set[int] = set()
                 excluded: set[str] = set()
                 unread = False
-                for name, a in [*anns.items(), *((_an(x), x) for x in scans if x not in t.annotations)]:
-                    if name == "Import" and a in t.annotations:
+                for c in (t, src):
+                    cf = self.index.file_of(c)
+                    for a in c.annotations:
+                        if _an(a) != "Import" or not self._spring(a, cf):
+                            continue
                         for it in _items(a.args.get("value")):
                             if isinstance(it, dict) and it.get("k") == "class_lit":
-                                target = self.index.resolve_type(it["type"], f)
+                                target = self.index.resolve_type(it["type"], cf)
                                 if target is not None:
                                     imports.add(id(target))
+                for a in [*anns.values(), *(x for x in scans if x not in src.annotations)]:
                     for key in _EXCLUDE_ARGS:
                         for it in _items(a.args[key]) if key in a.args else []:
                             if isinstance(it, dict) and it.get("k") == "class_lit":
@@ -1627,8 +1686,9 @@ class _Builder:
                                 unread = True
                             else:
                                 excluded |= {v.rsplit(".", 1)[-1] for v in values}
-                out.append(_Main(id(t), t.package, self._blocked(t), narrowed, frozenset(imports),
-                                 frozenset(excluded), unread))
+                unrun = f"{t.name} is not the class that is run" if launched and id(t) not in run else ""
+                out.append(_Main(id(t), t.package, self._blocked(t) or self._blocked(src), unrun, narrowed,
+                                 frozenset(imports), frozenset(excluded), unread))
         return out
 
     def _scan_filtered(self, files: list[FileIR]) -> str:
@@ -1764,10 +1824,53 @@ def _xml_method_security(data: bytes, rel: str) -> tuple[list[_Enabler], bool]:
 NOT_SHOWN = "method security not shown to be enabled"
 
 
+def _nodes(body):
+    """Every lowered node in `body`, lambda bodies and anonymous classes included."""
+    todo = [body]
+    while todo:
+        n = todo.pop()
+        if isinstance(n, dict):
+            yield n
+            todo += n.values()
+        elif isinstance(n, list):
+            todo += n
+        elif isinstance(n, TypeDecl):
+            yield n
+
+
+def _launch_classes(n: dict, static: bool) -> list[str] | None:
+    """The classes `n` names literally when it launches a `SpringApplication` (empty when it
+    names none that can be read); None when it is not a launch."""
+    k = n.get("k")
+    args = n.get("args") or []
+    if k == "call":
+        obj = _dotted(n.get("obj"))
+        if n.get("name") == "run" and (_simple(obj) == "SpringApplication"
+                                       or (n.get("obj") is None and static)):
+            args = args[:1]
+        elif n.get("name") not in ("sources", "child", "parent") or not args:
+            return None
+        elif not any(isinstance(a, dict) and a.get("k") == "class_lit" for a in args):
+            return None
+    elif k == "new":
+        if _simple(n.get("type")) not in ("SpringApplication", "SpringApplicationBuilder"):
+            return None
+    elif k == "mref":
+        return [] if n.get("name") == "run" and _simple(n.get("type") or _dotted(n.get("obj"))) == (
+            "SpringApplication") else None
+    else:
+        return None
+    out = []
+    for a in args:
+        a = _normalize(a, {})
+        out += [i["type"] for i in _items(a) if isinstance(i, dict) and i.get("k") == "class_lit"]
+    return out
+
+
 def _unproven(e: _Enabler, main: _Main, filtered: str) -> str:
     """Why `e` is not shown to be active in the application `main` starts; '' when it is."""
-    if main.blocked or e.blocked:
-        return main.blocked or e.blocked
+    if main.blocked or e.blocked or main.unrun:
+        return main.blocked or e.blocked or main.unrun
     if filtered:
         return filtered
     if main.exclude_unread or e.name in main.excluded:

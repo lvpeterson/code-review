@@ -292,8 +292,12 @@ than assuming silence means "clean":
   enforced only in a proven form: a Spring Boot app (`@SpringBootApplication`,
   or `@SpringBootConfiguration` with `@EnableAutoConfiguration`, on a main class
   in the repository) with `@EnableMethodSecurity` or
-  `@EnableGlobalMethodSecurity` on that class, on a `@Configuration` class in
-  its package or below, or on a class it names in a literal `@Import`; with no
+  `@EnableGlobalMethodSecurity` on that class, on a class it names in a literal
+  `@Import`, or -- only when the class carries `@SpringBootApplication`, since
+  the two-annotation form has no default component scan -- on a `@Configuration`
+  class in its package or below. A concrete subclass of an annotated class is a
+  main class too, an abstract class is not, and where the module launches a
+  `SpringApplication` the class must be named by a launch in `main` (when no `main` launches, by a war's `configure`); with no
   `@Profile`, `@Conditional*` or unknown annotation on either, no exclude or
   narrowed scan that could drop the class, and no `@ComponentScan` filters.
   Known gap: classic non-Boot Spring apps and XML method security (also

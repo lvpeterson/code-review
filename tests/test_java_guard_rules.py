@@ -426,11 +426,15 @@ def test_xml_global_method_security_is_the_legacy_enabler(tmp_path):
              "pointcut": (GMS % ("", '<s:protect-pointcut expression="e" access="ROLE_A"/>'), "", "", "unknown"),
              "voters": (GMS % ('access-decision-manager-ref="m"', ""), ROLE, "", "unknown"),
              "with-http": ('<s:http/>' + GMS % ("", ""), "", "", "unknown")}
+    opaque = {"source": "uses metadata-source-ref", "pointcut": "uses protect-pointcut",
+              "voters": "uses access-decision-manager-ref", "with-http": "XML configuration"}
     for name, (body, ann, cls, want) in cases.items():
         root = tmp_path / name
         write_tree(root, {"src/main/resources/security.xml": XML % body})
         got, ids = one(root, {"X": IMPORTS}, meth(ann, cls, extra=""))
         assert got["state"] == want, (name, got)
+        assert opaque.get(name, "not shown to be enabled") in got["reason"], (name, got)
+        assert name in opaque or "uses " not in got["reason"], (name, got)
         assert not ann or "JAVA-AUTHZ-003" in ids, (name, ids)
 
 
@@ -544,9 +548,10 @@ def test_a_conditional_java_enabler_is_unknown(tmp_path):
              "new": {"G": '@Profile("sec") @Configuration @EnableMethodSecurity(securedEnabled = true) class G {}'}}
     for name, java in cases.items():
         got, ids = enabled_by(tmp_path / name, java=java)
-        why = "it is not on the main class" if name.startswith("import") else ("@Profile", "@Conditional")
+        why = {"profile": "@Profile on G", "property": "@ConditionalOnProperty on G", "nested": "@Profile on O",
+               "meta": "@Profile on G", "new": "@Profile on G"}.get(name, "it is not on the main class")
         assert got["state"] == "unknown", (name, got)
-        assert any(w in got["reason"] for w in ([why] if isinstance(why, str) else why)), (name, got)
+        assert why in got["reason"], (name, got)
         assert "JAVA-AUTHZ-003" in ids, (name, ids)
 
 
@@ -654,3 +659,88 @@ def test_anything_else_is_not_shown_to_be_enabled(tmp_path):
         got, ids = proven(tmp_path / name, files, app)
         assert got["state"] == "unknown" and "method security not shown to be enabled" in got["reason"], (name, got)
         assert "JAVA-AUTHZ-003" in ids, (name, ids)
+
+
+PAIR = "@SpringBootConfiguration @EnableAutoConfiguration "
+
+
+def launch(body, ann="@SpringBootApplication", cls="App", extends=""):
+    return f"{ann} class {cls} {extends} {{ public static void main(String[] a) {{ {body} }} }}"
+
+
+def test_the_pair_form_has_no_default_component_scan(tmp_path):
+    cases = {"same-package": {"src/main/java/x/Cfg.java": "package x; " + CFG},
+             "subpackage": {"src/main/java/x/sec/Cfg.java": "package x.sec; " + CFG},
+             "controller-imported": {"src/main/java/x/Cfg.java": "package x; " + CFG}}
+    for name, files in cases.items():
+        app = PAIR + ("@Import(C.class) " if name == "controller-imported" else "") + "class App {}"
+        got, ids = proven(tmp_path / name, files, app)
+        assert got["state"] == "unknown" and "no default component scan" in got["reason"], (name, got)
+        assert "JAVA-AUTHZ-003" in ids, (name, ids)
+    got, _ = proven(tmp_path / "imported", {"src/main/java/y/Cfg.java": "package y; public " + ENABLE + " class Cfg {}"},
+                    PAIR + "@Import(y.Cfg.class) class App {}")
+    assert got["state"] == "protected", got
+
+
+OTHER = {"src/main/java/y/Other.java": "package y; public class Other {}"}
+RUN = "SpringApplication.run(%s, a);"
+
+
+def test_the_main_class_counts_only_when_it_is_the_one_run(tmp_path):
+    cfg = {"src/main/java/x/Cfg.java": "package x; " + CFG, **OTHER}
+    def elsewhere(body):
+        return {"src/main/java/y/Main.java": "package y; public class Main { public static void main(String[] a) { "
+                                             + body + " } }"}
+    bad = {"other-main": (elsewhere(RUN % "Main.class"), APP),
+           "runs-other": ({}, launch(RUN % "y.Other.class")),
+           "non-literal": ({}, launch(RUN % "getType()")),
+           "new-other": ({}, launch("new SpringApplication(y.Other.class).run(a);")),
+           "builder-other": ({}, launch("new SpringApplicationBuilder(y.Other.class).run(a);")),
+           "array-without": ({}, launch(RUN % "new Class[]{y.Other.class}")),
+           "static-import": (elsewhere("run(Main.class, a);"), APP),
+           "kotlin-launch": ({"src/main/kotlin/y/Main.kt": "package y\nfun main() { runApplication<Other>() }"}, APP),
+           "war-configure-other": ({}, "@SpringBootApplication class App { SpringApplicationBuilder configure("
+                                       "SpringApplicationBuilder b) { return b.sources(y.Other.class); } }"),
+           "main-beats-configure": ({}, "@SpringBootApplication class App { SpringApplicationBuilder configure("
+                                        "SpringApplicationBuilder b) { return b.sources(App.class); } "
+                                        "public static void main(String[] a) { "
+                                        "SpringApplication.run(y.Other.class, a); } }")}
+    for name, (files, app) in bad.items():
+        if name == "static-import":
+            files = {k: v.replace("package y;", "package y; import static "
+                                  "org.springframework.boot.SpringApplication.run;") for k, v in files.items()}
+        got, ids = proven(tmp_path / name, {**cfg, **files}, app)
+        assert got["state"] == "unknown" and "not the class that is run" in got["reason"], (name, got)
+        assert "JAVA-AUTHZ-003" in ids, (name, ids)
+    good = {"run": ({}, launch(RUN % "App.class")),
+            "array": ({}, launch(RUN % "new Class[]{App.class, y.Other.class}")),
+            "new": ({}, launch("new SpringApplication(App.class).run(a);")),
+            "builder": ({}, launch("new SpringApplicationBuilder(App.class).run(a);")),
+            "sources": ({}, launch("new SpringApplicationBuilder().sources(App.class).run(a);")),
+            "lambda": ({}, launch("go(() -> SpringApplication.run(App.class, a));")),
+            "second-launch": (elsewhere(RUN % "Main.class"), launch(RUN % "App.class")),
+            "test-launch": ({"src/test/java/x/T.java": "package x; class T { public static void main(String[] a) { "
+                             + RUN % "T.class" + " } }"}, APP),
+            "war": ({}, "@SpringBootApplication class App { SpringApplicationBuilder configure("
+                        "SpringApplicationBuilder b) { return b.sources(App.class); } }"),
+            "no-launch": ({}, APP)}
+    for name, (files, app) in good.items():
+        got, ids = proven(tmp_path / name, {**cfg, **files}, app)
+        assert got["state"] == "protected", (name, got)
+
+
+def test_a_subclass_of_an_annotated_base_is_the_main_class(tmp_path):
+    real = ("package %s; public class Real extends x.Base { public static void main(String[] a) { "
+            "SpringApplication.run(Real.class, a); } }")
+    base = {"src/main/java/x/Base.java": "package x; @SpringBootApplication public abstract class Base {}"}
+    cfg_x = {"src/main/java/x/Cfg.java": "package x; " + CFG}
+    cfg_y = {"src/main/java/y/Cfg.java": "package y; " + CFG}
+    got, ids = proven(tmp_path / "base-package", {**base, **cfg_x, "src/main/java/y/Real.java": real % "y"}, None)
+    assert got["state"] == "unknown" and "JAVA-AUTHZ-003" in ids, got
+    got, _ = proven(tmp_path / "sub-package", {**base, **cfg_y, "src/main/java/y/Real.java": real % "y"}, None)
+    assert got["state"] == "protected", got
+    got, _ = proven(tmp_path / "abstract-alone", {**base, **cfg_x}, None)
+    assert got["state"] == "unknown" and "no Spring Boot main class" in got["reason"], got
+    concrete = {"src/main/java/x/Base.java": "package x; @SpringBootApplication public class Base {}"}
+    got, _ = proven(tmp_path / "concrete-base", {**concrete, **cfg_x, "src/main/java/y/Real.java": real % "y"}, None)
+    assert got["state"] == "unknown", got
