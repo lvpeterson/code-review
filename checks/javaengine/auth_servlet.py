@@ -9,7 +9,7 @@ import re
 from typing import NamedTuple
 
 from checks.javaengine import guards, routes_servlet, security_spring, units, webxml
-from checks.javaengine.auth import _RANK, AuthVerdict
+from checks.javaengine.auth import _RANK, AuthVerdict, _declared, _locate
 from checks.javaengine.frontend import lower_file
 from checks.javaengine.ir import iter_types
 from checks.javaengine.routes_servlet import pattern_kind, servlet_path_of
@@ -425,13 +425,58 @@ def container_verdict(model, unit_dir: str, route, verb: str) -> AuthVerdict | N
     return got
 
 
+_CONDITIONS = {"params", "headers"}
+
+
+def _takes_every_head(model, route) -> bool:
+    """Whether a route mapped to HEAD alone certainly takes every HEAD request of its path."""
+    if route.methods != ["HEAD"] or any(route.meta.get(k) for k in (
+            "partial", "path_unresolved", "methods_unresolved", "auth_unresolved", "produces", "consumes")):
+        return False
+    if route.meta.get("kind") == "servlet":   # a `doHead` that overrides, not an overload of the name
+        found = _locate(model, route)
+        return found is not None and found[2] is not None and found[2].name == "doHead" \
+            and [security_spring.simple(p.type) for p in found[2].params] \
+            == ["HttpServletRequest", "HttpServletResponse"]
+    declared = _declared(model, route.meta.get("declarations") or ())
+    if not declared or route.meta.get("maybe_declarations"):
+        return False
+    annotations = [a for m, t, _f in declared for a in (*m.annotations, *t.annotations)]
+    return not any(_CONDITIONS & set(a.args) for a in annotations)
+
+
+def _handler_key(route) -> tuple | None:
+    owner = route.meta.get("servlet_class") or route.meta.get("controller")
+    if not owner:
+        return None
+    return (route.meta.get("kind"), owner, route.meta.get("controller_file"), route.path,
+            route.meta.get("security_path"), bool(route.meta.get("servlet_path")))
+
+
+def mark_own_head(model, routes) -> None:
+    """Flag the GET routes whose HEAD requests certainly go to a handler of their own."""
+    own = {_handler_key(r) for r in routes if _takes_every_head(model, r)} - {None}
+    for r in routes:
+        if _handler_key(r) in own:
+            r.meta["own_head"] = True
+
+
+def with_head(route, methods: list[str]) -> list[str]:
+    """`methods` and, where a servlet stack would run the GET handler for it, HEAD."""
+    if route.meta.get("kind") in SERVLET_STACK and "GET" in methods and "HEAD" not in methods \
+            and not route.meta.get("own_head"):
+        return [*methods, "HEAD"]
+    return methods
+
+
 def verbs_of(route) -> list[str]:
-    """The methods to judge a route by; a handler that takes every method also takes any other."""
+    """The methods to judge a route by; GET is also asked by HEAD, and a handler that takes every
+    method also takes any other."""
     methods = [m.upper() for m in route.methods]
     everything = not methods or route.meta.get("methods_unresolved") or set(_MUTATING + ("GET",)) <= set(methods)
     if everything:
         return list(dict.fromkeys([*methods, *_CHECKED_VERBS, _OTHER_VERB]))
-    return methods
+    return with_head(route, methods)
 
 
 # -- filters ----------------------------------------------------------------------

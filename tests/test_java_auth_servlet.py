@@ -1,6 +1,6 @@
 import pytest
 from javaengine_util import write_tree, fresh_model
-from checks.javaengine import auth_servlet, routes_servlet, routes_spring, rules_auth
+from checks.javaengine import auth_servlet, routes_jaxrs, routes_servlet, routes_spring, rules_auth
 
 WAR = "<project><packaging>war</packaging></project>"
 BOOT = "<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>"
@@ -33,7 +33,7 @@ def test_best_pattern_wins_over_wider_constraint(tmp_path):
     assert auth["GET"]["state"] == "public"
 
 @pytest.mark.parametrize("methods,bad,sev", [
-    ("<http-method>GET</http-method>", "POST", "high"),
+    ("<http-method>GET</http-method><http-method>HEAD</http-method>", "POST", "high"),
     ("<http-method-omission>GET</http-method-omission>", "GET", "medium"),
 ])
 def test_verb_tampering(tmp_path, methods, bad, sev):
@@ -75,7 +75,11 @@ def test_servlet_security_annotation(tmp_path):
     assert auth["POST"]["state"] == "protected" and auth["GET"]["state"] == "public"
     only = '@ServletSecurity(httpMethodConstraints = @HttpMethodConstraint(value = "GET", rolesAllowed = "admin")) ' + ADMIN
     auth, f7, _ = run(tmp_path / "b", None, src=only)
-    assert auth["GET"]["state"] == "protected" and auth["POST"]["state"] != "protected" and len(f7) == 1
+    assert auth["GET"]["state"] == "unprotected" and "HEAD" in auth["GET"]["reason"]
+    assert auth["POST"]["state"] != "protected" and len(f7) == 1
+    both = ('@ServletSecurity(httpMethodConstraints = {@HttpMethodConstraint(value = "GET", rolesAllowed = "admin"), '
+         '@HttpMethodConstraint(value = "HEAD", rolesAllowed = "admin")}) ' + ADMIN)
+    assert run(tmp_path / "d", None, src=both)[0]["GET"]["state"] == "protected"
     complete = run(tmp_path / "c", None, src=ann, extra={WEB: '<web-app metadata-complete="true"/>'})[0]
     assert complete["POST"]["state"] != "protected"
 
@@ -157,3 +161,87 @@ def test_boot_does_not_protect_by_the_annotation(tmp_path):
     src = ('@ServletSecurity(@HttpConstraint(rolesAllowed = "admin")) ' + ADMIN
            + " @ServletComponentScan @SpringBootApplication class App {}")
     assert run(tmp_path, None, src=src, pom=BOOT)[0]["GET"]["state"] == "unknown"
+
+
+# -- HEAD runs the GET handler ----------------------------------------------------
+
+GET_ONLY = "<http-method>GET</http-method>"
+DISP = ("<servlet><servlet-name>d</servlet-name><servlet-class>org.springframework.web.servlet.DispatcherServlet"
+        "</servlet-class></servlet><servlet-mapping><servlet-name>d</servlet-name><url-pattern>/</url-pattern>"
+        "</servlet-mapping>")
+APP = '@ApplicationPath("/api") class A extends Application {} '
+PROXY = ("<filter><filter-name>springSecurityFilterChain</filter-name><filter-class>org.springframework.web.filter."
+         "DelegatingFilterProxy</filter-class></filter><filter-mapping><filter-name>springSecurityFilterChain"
+         "</filter-name><url-pattern>/*</url-pattern></filter-mapping>")
+SERVLET_GET = f'@WebServlet("/a/x") class S extends HttpServlet {{ protected void doGet{REQ} {{}} %s}}'
+SPRING_GET = '@RestController class C { @GetMapping("/a/x") void g() {} %s}'
+JAXRS_GET = APP + '@Path("/a") class C { @GET public String g() { return ""; } %s}'
+
+
+def verdicts(root, src, web, pom=WAR):
+    write_tree(root, {"pom.xml": pom, "src/main/java/x/S.java": "package x; " + src,
+                      **({WEB: f"<web-app>{web}</web-app>"} if web is not None else {})})
+    m = fresh_model(root)
+    rs = routes_servlet.discover(m) + routes_spring.discover(m) + routes_jaxrs.discover(m)
+    rules_auth.check(m, rs)
+    return {",".join(r.methods): r.meta["auth"] for r in rs}
+
+
+@pytest.mark.parametrize("src,web", [
+    (SERVLET_GET % "", con("/a/*", methods=GET_ONLY)),
+    (SPRING_GET % "", DISP + con("/*", methods=GET_ONLY)),
+    (JAXRS_GET % "", con("/*", methods=GET_ONLY)),
+    (SERVLET_GET.replace('"/a/x"', '"*.do"') % "", con("/*", methods=GET_ONLY)),
+])
+def test_get_only_constraint_does_not_protect_a_get_handler(tmp_path, src, web):
+    got = verdicts(tmp_path, src, web)["GET"]
+    assert got["state"] == "unprotected" and "HEAD" in got["reason"]
+
+
+@pytest.mark.parametrize("src,web,own", [
+    (SERVLET_GET, con("/a/*", methods=GET_ONLY), f"protected void doHead{REQ} {{}} "),
+    (SPRING_GET, DISP + con("/*", methods=GET_ONLY),
+     '@RequestMapping(value = "/a/x", method = RequestMethod.HEAD) void h() {} '),
+    (JAXRS_GET, con("/*", methods=GET_ONLY), "@HEAD public void h() {} "),
+])
+def test_an_own_head_handler_is_judged_on_its_own_route(tmp_path, src, web, own):
+    got = verdicts(tmp_path, src % own, web)
+    assert got["GET"]["state"] == "protected" and got["HEAD"]["state"] != "protected"
+
+
+@pytest.mark.parametrize("src,web,own", [
+    (SERVLET_GET, con("/a/*", methods=GET_ONLY), "void doHead(String a) {} "),
+    (SPRING_GET, DISP + con("/*", methods=GET_ONLY),
+     '@RequestMapping(value = "/a/x", method = RequestMethod.HEAD, params = "p") void h() {} '),
+    (SPRING_GET, DISP + con("/*", methods=GET_ONLY),
+     '@RequestMapping(value = "/a/y", method = RequestMethod.HEAD) void h() {} '),
+])
+def test_a_head_handler_that_may_not_take_the_request_does_not_count(tmp_path, src, web, own):
+    assert verdicts(tmp_path, src % own, web)["GET"]["state"] != "protected"
+
+
+def test_get_only_url_rule_does_not_protect_a_get_handler(tmp_path):
+    chain = ("class Sec { @Bean SecurityFilterChain c(HttpSecurity http) { http.authorizeHttpRequests(a -> "
+             'a.requestMatchers(HttpMethod.GET, "/**").authenticated().anyRequest().permitAll()); '
+             "return http.build(); } } ")
+    for i, (src, web, pom) in enumerate((
+            (chain + SERVLET_GET % "", PROXY, WAR),
+            (chain + SPRING_GET % "", None, BOOT),
+            (chain + JAXRS_GET % "", PROXY, WAR))):
+        got = verdicts(tmp_path / str(i), src, web, pom)["GET"]
+        assert got["state"] in ("unknown", "unprotected") and "HEAD" in got["reason"], i
+
+
+@pytest.mark.parametrize("sec", [
+    ("class Sec { @Bean SecurityFilterChain c(HttpSecurity http) { http.authorizeHttpRequests(a -> "
+     'a.requestMatchers(HttpMethod.GET, "/x").authenticated().anyRequest().permitAll()); return http.build(); } } '),
+    ('@EnableWebSecurity class Sec extends WebSecurityConfigurerAdapter { protected void configure(HttpSecurity http) '
+     'throws Exception { http.authorizeRequests().antMatchers(HttpMethod.GET, "/x").authenticated()'
+     '.anyRequest().permitAll(); } } '),
+])
+def test_a_get_matcher_of_a_boot_app_does_not_protect_head(tmp_path, sec):
+    ctl = '@RestController class C { @GetMapping("/x") void g() {} } '
+    got = verdicts(tmp_path / "a", ctl + sec, None, BOOT)["GET"]
+    assert got["state"] in ("unknown", "unprotected") and "HEAD" in got["reason"]
+    either = sec.replace("HttpMethod.GET, ", "")
+    assert verdicts(tmp_path / "b", ctl + either, None, BOOT)["GET"]["state"] == "protected"

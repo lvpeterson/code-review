@@ -44,6 +44,10 @@ def check(model, routes) -> list:
     except Exception as exc:  # noqa: BLE001
         _failed(model, "security model", exc)
         why = f"auth resolution failed: {type(exc).__name__}"
+    try:
+        auth_servlet.mark_own_head(model, routes)
+    except Exception as exc:  # noqa: BLE001
+        _failed(model, "HEAD handler check", exc)   # every GET route is then judged for HEAD too
     for route in routes:
         # One route that cannot be resolved must not hide the verdicts of the others, and it
         # is never presented as protected or clean: it becomes an unknown (REVIEW) finding.

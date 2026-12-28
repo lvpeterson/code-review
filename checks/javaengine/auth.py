@@ -658,11 +658,28 @@ def _url_one(model, sec, route, path: str, method: str, reactive: bool) -> AuthV
     return _guarded(model, sec, route, reactive)
 
 
+def _least(route, verbs: list[str], got: list[AuthVerdict]) -> AuthVerdict:
+    """The least protected method decides; where that is the HEAD nobody mapped, the reason says so."""
+    worst = min(got, key=lambda v: _RANK[v.state])
+    verb = verbs[got.index(worst)]
+    if verb == "HEAD" and "HEAD" not in [m.upper() for m in route.methods] and "GET" in verbs \
+            and _RANK[got[verbs.index("GET")].state] > _RANK[worst.state]:
+        why = "HEAD, which runs the GET handler, is judged too"
+        why = f"{why}: {worst.reason or worst.source}" if worst.reason or worst.source else why
+        if worst.state == "public" and got[verbs.index("GET")].state == "protected":
+            # opening HEAD beside a restricted GET declares nothing public about the handler
+            return replace(worst, state="unprotected", reason=why)
+        return replace(worst, reason=why)
+    return worst
+
+
 def _url_verdict(model, sec, route) -> AuthVerdict:
+    from checks.javaengine import auth_servlet
+
     reactive = route.meta.get("kind") == "webflux"
-    verbs = list(route.methods) or _FALLBACK_METHODS
+    verbs = auth_servlet.with_head(route, list(route.methods) or _FALLBACK_METHODS)
     got = [_url_one(model, sec, route, route.meta.get("security_path", route.path), v, reactive) for v in verbs]
-    worst = min(got, key=lambda v: _RANK[v.state])  # the least protected method decides
+    worst = _least(route, verbs, got)
     return AuthVerdict(worst.state, worst.source, worst.reason, any(v.ignored for v in got),
                        any(v.guarded for v in got))
 
@@ -832,13 +849,14 @@ def _layered(model, sec, route, unit: str) -> AuthVerdict:
         return _resolve_view(model, sec, route, unit)
     got = []
     for verb in verbs:
-        one = replace(route, methods=[verb])
+        # one method at a time: the layers must not bring HEAD back into the verdict for GET
+        one = replace(route, methods=[verb], meta={**route.meta, "own_head": True})
         layers = [_resolve_view(model, sec, one, unit) if spring else _url_layer(model, sec, one, unit),
                   container[verb], filters]
         if kind == "jaxrs" and (route.auth_decorators or route.explicit_access):
             layers.append(AuthVerdict("unknown", "", "JAX-RS security annotations are not evaluated"))
         got.append(combine_layers([v for v in layers if v is not None]))
-    worst = min(got, key=lambda v: _RANK[v.state])
+    worst = _least(route, verbs, got)
     out = AuthVerdict(worst.state, worst.source, worst.reason, any(v.ignored for v in got),
                       any(v.guarded for v in got))
     if out.state == "public" or (not spring and out.state == "unprotected"):
