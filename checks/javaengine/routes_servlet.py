@@ -644,6 +644,8 @@ class _Discovery:
             return None
         hit = self.index.resolve_type(base, f)
         if hit is None:
+            if "ServletRegistrationBean" in name[len(base):]:
+                return "like"   # a container of registration beans
             if simple in _OTHER_BEANS:
                 return False
             if "Registration" in simple:

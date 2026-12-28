@@ -528,6 +528,7 @@ def test_r4_change_through_another_registration_type_from_outside(tmp_path):
         "subclass of a library type": "@Autowired Sub m; void off() { m.setEnabled(false); }",
         "passed on": "@Autowired Mapped m; void off() { Regs.tune(m); }",
         "bean passed on": "@Bean Object o() { Regs.tune(r()); return 1; }",
+        "container passed on": "@Autowired List<ServletRegistrationBean> p; void off() { Regs.tune(p); }",
         "looked up": "@Bean Object o(Ctx c) { c.each(ServletRegistrationBean.class); return 1; }",
     }
     for name, extra in cases.items():
