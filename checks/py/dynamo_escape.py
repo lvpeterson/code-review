@@ -12,6 +12,7 @@ import builtins
 from typing import NamedTuple, Optional
 
 from checks.py import dynamo_keys, dynamo_schema
+from checks.py.callgraph import resolve_call
 
 BOTO_CALLS = dynamo_keys.BOTO_CALLS
 _DROPS = frozenset({"pop", "popitem", "clear"})
@@ -70,6 +71,10 @@ class Writes:
     def nested(self, frame, node, until) -> list:
         """What code may write into the dicts that `node` holds (`**params`)."""
         return self._expr(frame, node, until, set(), False, 1)
+
+    def own(self, frame, name: str, until) -> list:
+        """The writes into the dict `name` that this function and what it calls make."""
+        return self._name(frame, name, until, set(), False, callers=False)
 
     def through(self, frame, name: str) -> list:
         return self._name(frame, name, None, set(), False)
@@ -287,11 +292,22 @@ class Writes:
         if not isinstance(root, ast.Name):
             return False
         dotted = self._dotted(func)
-        if self.project.local_unresolved(frame.fn.module, dotted):
+        if self.project.local_unresolved(frame.fn.module, dotted) or self._missing_relative(frame, root.id):
             return True
         return func is root and not hasattr(builtins, root.id) and not self._data(frame, root.id) \
             and self.project.binding(frame.fn.module, root.id) is None \
             and root.id not in self.project.symbols(frame.fn.module)
+
+    def _missing_relative(self, frame, name: str) -> bool:
+        """`from .x import name`, where the project has no `x`."""
+        mod = self.project.module(frame.fn.module)
+        target = self.project.binding(frame.fn.module, name)
+        if mod is None or target is None:
+            return False
+        relative = any(isinstance(n, ast.ImportFrom) and n.level
+                       and any((a.asname or a.name) == name for a in n.names) for n in ast.walk(mod.pf.tree))
+        return relative and self.project.module_for_import(frame.fn.module, target.rpartition(".")[0]) is None \
+            and self.project.module_for_import(frame.fn.module, target) is None
 
     def _dotted(self, func) -> str:
         parts: list = []
@@ -557,7 +573,11 @@ class Writes:
             if not depth and isinstance(func, ast.Attribute) and func.attr in _ADDS \
                     and isinstance(func.value, ast.Name):
                 return self._name(frame, func.value.id, until, seen, False, depth=1)
-            return [UNREAD]
+            if self._project_code(frame, call) or self.carries(frame, call, n):
+                return [UNREAD]
+            # A library given only this adds nothing. What is written into its result, which may
+            # be the same dict, is still seen.
+            return [w for w in self._at(frame, call, until, seen, False, depth) if not w.unread]
         out: list = []
         for child in kids:
             args = child.fn.node.args
@@ -581,6 +601,20 @@ class Writes:
                    and self._is(r.value, name) for r in ast.walk(child.fn.node)):
                 out += self._at(frame, call, until, seen, False, depth)  # the result is the same
         return out
+
+    def _project_code(self, frame, call: ast.Call) -> bool:
+        """A call of the project's own code that was not followed: missing, unparsed, past the
+        value flow's limits, a method the class does not show, or a callable held in a local."""
+        func = call.func
+        if self._missing(frame, func):
+            return True
+        if isinstance(func, ast.Name):
+            if self._data(frame, func.id):
+                return True
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "self":
+            return True
+        symbol = resolve_call(self.project, frame.fn, call)
+        return symbol is not None and symbol.kind in ("function", "method")
 
     def _is(self, node, name: str) -> bool:
         """The value `node` is, or holds, the dict `name` itself."""

@@ -186,4 +186,56 @@ class Identity:
             return False
         if any(isinstance(n, ast.Constant) and str(n.value).lower() == "none" for n in ast.walk(algorithms)):
             return False
-        return all("request" not in self.run.marks(frame, v) for v in (key, algorithms))
+        return "request" not in self.run.marks(frame, algorithms) and self._served(frame, key)
+
+    def _served(self, frame, node, seen: frozenset = frozenset()) -> bool:
+        """`node` is a key the server holds: the client may say which one, not what it is."""
+        if "request" not in self.run.marks(frame, node):
+            return True
+        if isinstance(node, (ast.Await, ast.Attribute, ast.Subscript)):
+            return self._served(frame, node.value, seen)
+        if isinstance(node, ast.Name):
+            if (id(frame), node.id) in seen:
+                return False
+            seen |= {(id(frame), node.id)}
+            got = self._sources(frame, node.id)
+            return bool(got) and all(v is not None and self._served(f, v, seen) for f, v in got)
+        if isinstance(node, (ast.GeneratorExp, ast.ListComp)):
+            over = node.generators[0]  # `x for x in KEYS if ...`: one of KEYS
+            return isinstance(node.elt, ast.Name) and isinstance(over.target, ast.Name) \
+                and node.elt.id == over.target.id and self._served(frame, over.iter, seen)
+        if isinstance(node, ast.IfExp):
+            return self._served(frame, node.body, seen) and self._served(frame, node.orelse, seen)
+        if isinstance(node, ast.BoolOp):
+            return all(self._served(frame, v, seen) for v in node.values)
+        if not isinstance(node, ast.Call):
+            return False
+        kids = self._kids(frame, node)
+        if kids:
+            returns = [(k, v) for k in kids for v in self._returns(k) if (id(k), None) not in seen]
+            return bool(returns) and all(self._served(k, v, seen | {(id(k), None)}) for k, v in returns)
+        func = node.func
+        parts = [*node.args, *(k.value for k in node.keywords)]
+        if isinstance(func, ast.Attribute):
+            if func.attr.startswith("get_signing_key"):
+                return self._served(frame, func.value, seen)
+            if func.attr == "get" and self._mapping(frame, func.value):
+                return all(self._served(frame, a, seen) for a in parts[1:])
+            parts.append(func.value)
+        elif isinstance(func, ast.Name) and func.id == "next":
+            parts = node.args
+        return bool(parts) and all(self._served(frame, a, seen) for a in parts)
+
+    def _mapping(self, frame, node) -> bool:
+        """A collection of the server's that `.get` selects from, not a client that fetches."""
+        if isinstance(node, ast.Subscript):
+            return "request" not in self.run.marks(frame, node)
+        if not isinstance(node, ast.Name):
+            return False
+        values = [v for _s, v in self.shape_of(frame.fn.node).bindings.get(node.id, ())]
+        if not values:
+            symbol = self.project.symbols(frame.fn.module).get(node.id)
+            values = [getattr(symbol.node, "value", None)] if symbol is not None else []
+        return bool(values) and all(
+            isinstance(v, (ast.Dict, ast.DictComp, ast.Subscript)) or isinstance(v, ast.Call)
+            and getattr(v.func, "attr", "") in ("json", "load", "loads") for v in values)

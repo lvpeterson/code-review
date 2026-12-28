@@ -2750,8 +2750,24 @@ class _Run:
     def _foreign(self, frame, doc: Optional[dynamo_keys.Doc]) -> bool:
         return doc is not None and dynamo_keys.foreign(self._parts(frame, doc), self._loose(frame, doc))
 
+    def _argument(self, frame, call: ast.Call, node) -> Optional[tuple]:
+        """(frame, call, value) where the key `node` of `call` is built: a parameter's is the
+        caller's argument. None for a parameter whose argument cannot be read."""
+        while isinstance(node, ast.Name) and frame.call is not None and frame.caller is not None:
+            args = frame.fn.node.args
+            if node.id not in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}:
+                break
+            shape, passed = _shape(self.project, frame.fn.node), _passed(frame, node.id)
+            if len(passed) != 1 or node.id in shape.bindings or self.writes is None \
+                    or any(w.client for w in self.writes.own(frame, node.id, self._anchor(call))):
+                return None
+            frame, call, node = frame.caller, frame.call, passed[0]
+        return frame, call, node
+
     def _key_pins(self, frame, call: ast.Call, node) -> tuple:
         """(why the key `node` reaches only the user's items or None, whether the user is in it)."""
+        schema = self._schema(frame, call)
+        frame, call, node = self._argument(frame, call, node) or (frame, call, node)
         doc = self._reader(frame, call).doc(node)
         if doc is None:
             held = bool(self.marks(frame, node) & {USER, UNSURE}) or self._holds_user(frame, self._bound(frame, node))
@@ -2759,7 +2775,7 @@ class _Run:
                 values = [v for _s, v in _bindings_of(_shape(self.project, frame.fn.node), node.id)]
                 held = bool(values) and all(v is not None and self._holds_user(frame, v) for v in values)
             return None, held
-        why = dynamo_keys.pins(self._parts(frame, doc), not doc.closed, self._schema(frame, call),
+        why = dynamo_keys.pins(self._parts(frame, doc), not doc.closed, schema,
                                _OWNER_KEY_COLUMNS, self._loose(frame, doc))
         return why, any(self._holds_user(frame, v) for v in doc.every.values())
 
@@ -3131,6 +3147,9 @@ class _Run:
             why = None
             if dynamo:
                 why = self._get_item(frame, site.node)[0]
+                sent = next(k.value for k in site.node.keywords if k.arg == "Key")
+                if self._argument(frame, site.node, sent) is None:
+                    results.append(MAYBE)  # a parameter key that cannot be read
                 if why != "proven":
                     self.restated[self.mark] = self._restated(frame, site.node)
             got = self.scope(frame, top, set())

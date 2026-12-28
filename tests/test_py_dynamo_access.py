@@ -810,3 +810,113 @@ def test_an_own_id_claim_is_the_users(tmp_path, claim):
 def test_a_tenant_beside_an_ordinary_id_or_prefix_stays_clean(tmp_path):
     key = "{'tenant_id': claims['custom:tenantid'], 'sk': f\"ORDER#{oid}\"}"
     assert _found(tmp_path, f"table.delete_item(Key={key})") == []
+
+
+# -- fix round: unread library code adds only what it is given --------------------------------------
+
+_LIBS = ("import sys, jsonschema, orjson, sentry_sdk, structlog\nimport json as js\nfrom pprint import pprint\n"
+         "from aws_lambda_powertools import Logger, Tracer, Metrics\nfrom pydantic import BaseModel\n"
+         "from models_lib import cache, always_merger, merge\nplog = Logger()\ntracer = Tracer()\n"
+         "metrics = Metrics()\nS = {}\n"
+         "class Model(BaseModel):\n    user_id: str = ''\n"
+         "class Box:\n    pass\n")
+_NEW = "item = {'user_id': sub, 'order_id': str(uuid.uuid4())}\n"
+_LIBRARY = {
+    "jsonschema": "jsonschema.validate(item, S)", "model": "Model.model_validate(item)",
+    "append_keys": "plog.append_keys(item=item)", "metadata": "tracer.put_metadata('item', item)",
+    "metrics": "metrics.add_metadata(key='item', value=item)", "bind": "structlog.get_logger().bind(item=item)",
+    "pprint": "pprint(item)", "orjson": "orjson.dumps(item)", "alias": "js.dumps(item)",
+    "context": "sentry_sdk.set_context('item', item)", "size": "sys.getsizeof(item)", "cache": "cache.get(item)",
+    "stored_in_a_dict": "ctx = {}\nctx['order'] = item\nlogger.info(ctx)", "stored_on_an_object": "Box().last = item",
+    "merged_with_server_data": "always_merger.merge(item, S)",
+}
+
+
+@pytest.mark.parametrize("step", _LIBRARY.values(), ids=_LIBRARY)
+def test_a_library_given_only_the_dict_adds_nothing(tmp_path, step):
+    assert _found(tmp_path, _NEW + step + "\ntable.put_item(Item=item)", _LIBS, _SCHEMA) == []
+
+
+_LIBRARY_WITH_CLIENT = {
+    "merger": "always_merger.merge(item, body)", "merge_returns": "item = merge(item, body)",
+    "receiver": "o = Model(**body)\no.fill(item)", "keyword": "jsonschema.validate(item, defaults=body)",
+    "project_callable": "cache.run(item, apply_rows)",
+}
+
+
+@pytest.mark.parametrize("step", _LIBRARY_WITH_CLIENT.values(), ids=_LIBRARY_WITH_CLIENT)
+def test_a_library_given_the_clients_data_too_may_write_it(tmp_path, step):
+    _review(_found(tmp_path, _NEW + step + "\ntable.put_item(Item=item)", _LIBS + _ROW_HELPERS, _SCHEMA))
+
+
+_MISSING = {
+    "undefined": ("", "enrich(item)", {}),
+    "relative": ("from .gone import enrich\n", "enrich(item)", {}),
+    "did_not_parse": ("from helpers import enrich\n", "enrich(item)", {"helpers.py": "def enrich(:\n"}),
+}
+
+
+@pytest.mark.parametrize("pre,step,extra", _MISSING.values(), ids=_MISSING)
+def test_project_code_that_cannot_be_read_stays_review(tmp_path, pre, step, extra):
+    _review(_found(tmp_path, _NEW + step + "\ntable.put_item(Item=item)", pre, {**_SCHEMA, **extra}))
+
+
+# -- fix round: a key the server selects, and a key the caller passed ------------------------------
+
+_KID = "t = event['headers']['authorization']\nkid = jwt.get_unverified_header(t)['kid']\n"
+_SELECTED = {
+    "subscript": "k = JWKS[kid]", "get": "k = JWKS.get(kid)",
+    "next": "k = next(x for x in KEYS if x['kid'] == kid)", "helper": "k = pick(kid)",
+    "client_method": "k = jwks.get_signing_key(kid).key",
+    "built": "k = RSAAlgorithm.from_jwk(json.dumps(JWKS[kid]))",
+}
+_KEYSTORE = ("import jwt, requests\nfrom jwt.algorithms import RSAAlgorithm\nJWKS = {}\nKEYS = []\n"
+             "jwks = jwt.PyJWKClient('https://idp.example.com/keys')\n"
+             "def pick(kid):\n    return JWKS[kid]\n")
+
+
+@pytest.mark.parametrize("step", _SELECTED.values(), ids=_SELECTED)
+def test_a_key_selected_from_the_servers_collection_is_the_servers(tmp_path, step):
+    got = _found(tmp_path, _KID + step + "\nc = jwt.decode(t, k, algorithms=['RS256'])\n"
+                           "return table.get_item(Key={'user_id': c['sub'], 'order_id': oid})", _KEYSTORE)
+    assert got == [], got
+
+
+_CHOSEN = {
+    "body": "k = body['k']", "header": "k = event['headers']['key']",
+    "url": "k = requests.get(jwt.get_unverified_header(t)['jku']).json()['k']",
+    "fallback": "k = JWKS.get(kid, body['k'])", "either": "k = JWKS[kid] if body.get('x') else body['k']",
+}
+
+
+@pytest.mark.parametrize("step", _CHOSEN.values(), ids=_CHOSEN)
+def test_a_key_the_client_supplies_still_verifies_nothing(tmp_path, step):
+    got = _found(tmp_path, _KID + step + "\nc = jwt.decode(t, k, algorithms=['RS256'])\n"
+                           "return table.get_item(Key={'user_id': c['sub'], 'order_id': oid})", _KEYSTORE)
+    assert any(confidence in (None, "") for _s, confidence in got), got
+
+
+_REPO = ("class Repo:\n    def get(self, key):\n        return table.get_item(Key=key).get('Item')\n"
+         "    def remove(self, key):\n        table.delete_item(Key=key)\n"
+         "def twice(key):\n    return table.get_item(Key=key)\n"
+         "def changed(key, b):\n    key.update(b)\n    return table.get_item(Key=key)\n")
+
+
+@pytest.mark.parametrize("call", ["return Repo().get({'user_id': sub, 'order_id': oid})",
+                                  "return Repo().get({'user_id': sub})",
+                                  "key = {'user_id': sub, 'order_id': oid}\nreturn Repo().get(key)",
+                                  "Repo().remove({'user_id': sub, 'order_id': oid})"],
+                         ids=["two_parts", "user_only", "named", "delete"])
+def test_a_key_the_caller_built_from_the_user_is_clean(tmp_path, call):
+    assert _found(tmp_path, call, _REPO, _SCHEMA) == []
+
+
+def test_a_key_the_caller_built_from_the_client_stays_sure(tmp_path):
+    got = _found(tmp_path, "return Repo().get({'user_id': body['u'], 'order_id': oid})", _REPO, _SCHEMA)
+    assert any(confidence in (None, "") for _s, confidence in got), got
+
+
+def test_a_parameter_key_that_cannot_be_read_is_review(tmp_path):
+    _review(_found(tmp_path, "return changed({'user_id': sub}, body)", _REPO, _SCHEMA))
+    # One function called with the user's key and with the client's: the client's call is reported.
+    assert _found(tmp_path / "two", "twice({'user_id': sub})\nreturn twice({'user_id': body['u']})", _REPO, _SCHEMA)
