@@ -296,3 +296,10 @@ def test_web_xml_enforcement_needs_a_war_deployment(tmp_path, build, value):
 def test_web_xml_of_a_war_counts(tmp_path):
     war = RESTEASY.replace("<project>", "<project><packaging>war</packaging>")
     assert run(tmp_path, EJB_RES % "", war, {WEB: ROLE_XML % "true"})[0]["a"]["state"] == "protected"
+
+
+def test_authz003_needs_a_restricting_annotation(tmp_path):
+    src = '@Path("/r") class R { @PermitAll @GET public void p() {} }\n'
+    assert not ids(run(tmp_path / "a", src, RESTEASY, OFF)[1], "JAVA-AUTHZ-003")
+    fs = run(tmp_path / "b", src.replace("@PermitAll", "@DenyAll"), RESTEASY, OFF)[1]
+    assert len(ids(fs, "JAVA-AUTHZ-003")) == 1

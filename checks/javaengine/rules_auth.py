@@ -10,6 +10,7 @@ from checks.javaengine.findings import java_finding
 from checks.javaengine.ir import iter_methods, iter_types
 
 _MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
+_RESTRICTING = {"RolesAllowed", "DenyAll", "Authenticated", "PermissionsAllowed"}
 _GROUPS = (
     ("pre_post", ("PreAuthorize", "PostAuthorize"), "@EnableMethodSecurity (prePostEnabled is true by default)"),
     ("secured", ("Secured",), "@EnableMethodSecurity(securedEnabled = true)"),
@@ -197,14 +198,15 @@ def _route_findings(route, v) -> list:
 def _unenforced_findings(model, routes) -> list:
     """JAVA-AUTHZ-003 for JAX-RS: once per unit whose runtime does not apply the annotations."""
     first: dict[str, object] = {}
-    for r in sorted((r for r in routes if r.meta.get("kind") == "jaxrs" and r.auth_decorators),
+    for r in sorted((r for r in routes if r.meta.get("kind") == "jaxrs"
+                     and _RESTRICTING.intersection(r.auth_decorators)),
                     key=lambda r: (r.file, r.line, r.path)):
         for unit in units.units_for(model, r.meta.get("controller_file") or r.file):
             if auth_jaxrs.resource_enforcement(model, unit, r)[0] == "off":
                 first.setdefault(unit, r)
     out = []
     for unit, r in sorted(first.items()):
-        listed = ", ".join(f"@{n}" for n in r.auth_decorators)
+        listed = ", ".join(f"@{n}" for n in r.auth_decorators if n in _RESTRICTING)
         out.append(java_finding(
             "JAVA-AUTHZ-003", "high", "Method security annotation is not enabled",
             f"{listed} on {r.handler_name} and other JAX-RS resources of {units.label(unit)} is not enforced: "
