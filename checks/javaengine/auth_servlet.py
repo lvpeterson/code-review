@@ -195,6 +195,15 @@ def _subclasses(model, unit: str, names: tuple) -> list:
     return out
 
 
+def _suffixed(pattern: str, path: str) -> bool:
+    """Whether an exact pattern names a path of the route with a dot-extension added."""
+    if pattern_kind(pattern) != "exact":
+        return False
+    start = pattern.rfind("/") + 1
+    return any(ch == "." and i > start and relation(pattern[:i], path, "template") != "none"
+               for i, ch in enumerate(pattern))
+
+
 def _covers(model, unit: str, route, pattern: str) -> str:
     """`relation`, held to what the framework of the route really serves: Spring MVC and JAX-RS also
     answer a trailing slash or suffix, and a controller's path depends on where the dispatcher is."""
@@ -207,6 +216,8 @@ def _covers(model, unit: str, route, pattern: str) -> str:
         return got
     # suffix and trailing-slash matching let these serve the handler, on a path the route does not name
     if pattern_kind(pattern) == "extension" or pattern == path.rstrip("/") + "/":
+        return "maybe"
+    if got == "none" and _suffixed(pattern, path):
         return "maybe"
     if kind in _SPRING_KINDS and (route.meta.get("servlet_path") or not _dispatcher_at_root(model, unit)):
         return "maybe"

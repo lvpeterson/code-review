@@ -286,6 +286,27 @@ def test_suffix_and_trailing_slash_patterns_may_open_a_controller_route(tmp_path
     assert verdicts(tmp_path, src, web)["GET"]["state"] == "unknown"
 
 
+@pytest.mark.parametrize("src,under,exact", [
+    (SPRING_GET % "", DISP + con("/*"), "/a/x.json"),
+    (SPRING_GET % "", DISP + con("/a/*"), "/a/x.json"),
+    (SPRING_GET % "", DISP + con("/*"), "/a/x.tar.gz"),
+    (SPRING_GET.replace('"/a/x"', '"/a/{id}/y"') % "", DISP + con("/*"), "/a/1/y.json"),
+    (JAXRS_GET % "", con("/*"), "/api/a.json"),
+])
+def test_a_public_suffixed_exact_pattern_may_open_a_controller_route(tmp_path, src, under, exact):
+    assert verdicts(tmp_path / "a", src, under + con(exact, ""))["GET"]["state"] == "unknown"
+    assert verdicts(tmp_path / "b", src, under + con(exact))["GET"]["state"] == "protected"
+
+
+def test_a_public_dot_star_pattern_is_never_protected(tmp_path):
+    assert verdicts(tmp_path, SPRING_GET % "", DISP + con("/*") + con("/a/x.*", ""))["GET"]["state"] == "unknown"
+
+
+def test_a_suffixed_exact_pattern_does_not_open_a_servlet_mapping(tmp_path):
+    got = verdicts(tmp_path, SERVLET_GET % "", con("/*") + con("/a/x.json", ""))["GET"]
+    assert got["state"] == "protected"
+
+
 def test_an_exact_servlet_mapping_is_not_opened_by_an_extension(tmp_path):
     assert verdicts(tmp_path, SERVLET_GET % "", con("/") + con("*.json", ""))["GET"]["state"] == "protected"
 
