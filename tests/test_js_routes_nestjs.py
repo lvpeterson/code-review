@@ -3,7 +3,6 @@ import json
 import time
 from pathlib import Path
 
-import pytest
 
 from checks.jsengine import project
 from checks.jsengine.bindings import origins
@@ -530,7 +529,6 @@ def test_k_tsconfig_paths_never_lose_a_route(tmp_path, js_mode):
         assert got == {"/u": ["router_unresolved"], "/v/g": ["decorator_unverified"]}
 
 
-@pytest.mark.xfail(strict=True, reason="neither frontend lowers the values of a TypeScript enum")
 def test_k_enum_paths(tmp_path, js_mode):
     (r,) = _routes(tmp_path, _app(arg="R.USERS", more="enum R { USERS = 'people' }\n"))
     assert r.path == "/people"
