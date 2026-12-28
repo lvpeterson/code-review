@@ -158,8 +158,12 @@ def _login_note(project: PyProject, running) -> list:
              "in a hook or middleware, options changed in place, a missing user replaced by a constant, a skip for a request "
              "header and a check that is defined but never called are not all seen",
              "an app object bound twice in the same words is read as one",
-             "in a decorator or dependency, a check that is defined but never called, or that compares with the wrong "
-             "value, counts as a check",
+             "in a decorator, dependency or helper, a check that is defined but never called, or that compares with the "
+             "wrong value, counts as a check",
+             "a denial in a match case, a comprehension or generator, an async def called without await, a function "
+             "under a decorator that swallows, or an except* block is read as one that runs",
+             "max or min of a list option and a default is taken for a read, so a change made through it is not seen",
+             "in a hook or middleware, a check in a helper that loops over an empty list counts as a check",
              "helpers that call each other can be read as denying when one of them does not"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
             "A match on the user's organization, team or tenant counts as ownership, so a colleague's private record in the "

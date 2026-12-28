@@ -35,11 +35,19 @@ project-level findings when nothing else does.
   is a known read; a second name, a hand-over, or a change in place (also of a
   value inside it) makes it unknown. A decorator with a setting that can hand
   back more than one function protects only if each of them runs the check.
-- **A denial that may be ended** is not proof. A handler that is broad, that
-  has a `raise` on some path only, or that guards a `raise`, `assert` or project
-  call, ends it unless every path through the handler raises or answers with an
-  error. So does a project context manager that is not proven to hand the
-  exception on. A check inside a loop that may not run does not count.
+- **A denial that may be ended** is not proof. A handler ends what is denied
+  inside its `try`, whatever it catches, unless every path through it raises or
+  answers with an error. Where such a handler is narrow, has no `raise` and
+  guards no `raise`, `assert` or project call, a real check that follows the
+  `try` still counts (an optional login, then a check). A context manager hands
+  the exception on only when it is a library's and not `suppress`, or a project's
+  own that is read and proven to. One that cannot be traced to either (a
+  parameter, a loop or `with` target, something on `self`, a method of a project
+  object, a conditional expression) is not proof. A check inside a loop that may
+  not run does not count, nor does one too many calls deep to judge. Not
+  followed, so read as a check that runs: one in a `match` case, a comprehension
+  or generator, a call of an `async def` without `await`, under a decorator that
+  swallows, or in an `except*` block.
 - **PY-AUTHZ-004** flags a guard that is auth-named but never denies.
 - **Unparsed files** (Python 2, syntax newer than the running interpreter) get
   `REVIEW` pattern checks and one note listing them; they are never analyzed
@@ -678,7 +686,7 @@ The same holds where its denial rests on such a function, class or dependency, a
 Which file an import loads:
 
 - Every folder above the importing file may be on the run-time path. The nearest folder with a `pyproject.toml`, `setup.py`, `setup.cfg` or `manage.py` hides the folders above it. A folder named like a standard-library module is searched like any other.
-- With no file there, a project file (tests left out) whose path ends in the dotted name is read. Whatever is read that way counts as a second meaning of the name, wherever it is used (a check, helper, hook, middleware, base class, router, alias, settings string or star import), so it is for review: an installed package may have the same name. A bare name is read that way only for a check.
+- With no file there, a project file (tests left out) whose path ends in the dotted name is read. Whatever is read that way counts as a second meaning of the name, wherever it is used (a check, helper, hook, middleware, base class, router, alias, settings string, setting taken by name or star import), so it is for review: an installed package may have the same name. A bare name is read that way only for a check.
 - Of several files that match, one counts only if it may have the imported name. With none, the import is the library's.
 - `from package.module import name` loads the module; only `name` is looked up in what `package/module` binds, and a package's own binding comes before its submodule of that name.
 - A relative import counts folders. One that climbs out of the scan, or past the marked folder to a file that is not there, is read as unknown.
@@ -702,7 +710,10 @@ flask-restful one and the GraphQL one, which has its own note.
 - Flask, FastAPI and Django: a check replaced by `setattr` or `__dict__`, or by assigning to a library's attribute (`flask_login.login_required = ...`), is read as written, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a name bound in a class body and used as a decorator in that class is read as the module's, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a decorator that hands back the bare function on a setting (`if settings.DEBUG: return f`) is read as always wrapping it, unless it also takes a switch, so a route may be shown as protected when it is not.
-- Flask, FastAPI and Django: in a decorator or dependency, a check that is defined but never called, or that compares with the wrong value (`== 0` for a missing user), counts as a check.
+- Flask, FastAPI and Django: in a decorator, dependency or helper, a check that is defined but never called, or that compares with the wrong value (`== 0` for a missing user), counts as a check.
+- Flask, FastAPI and Django: a denial in a `match` case, a comprehension or generator, an `async def` called without `await`, a function under a decorator that swallows, or an `except*` block is read as one that runs, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: `max` or `min` of a list option and a default is taken for a read, though it can hand back the list itself, so a change made through it is not seen.
+- Flask, FastAPI and Django: in a hook or middleware, a check in a helper that loops over an empty list counts as a check.
 - Flask, FastAPI and Django: helpers that call each other can be read as denying when one of them returns without a check.
 - Flask, FastAPI and Django: in a `before_request` hook or middleware, options changed in place before the test, a user replaced by a constant (`if user is None: user = "anon"`), a check skipped for a request header, and a check defined inside a helper and never called are not all seen, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: an app object bound twice in the same words (`app = Flask(__name__)`, a hook, then `app = Flask(__name__)` again) is read as one app, so a route may be shown as protected when it is not.
