@@ -225,6 +225,11 @@ def _router_options(model, events) -> None:
                     e.meta[name] = True
 
 
+def _late(model, ev, mount) -> bool:
+    """May `ev` take effect after the copy that `mount` takes?"""
+    return auth._order(model, ev, mount) == "after" or auth.same_line(model, ev, mount)
+
+
 def _flag_copies(model, routes, events) -> None:
     """Flag the routes that a router's copy of its child does not have: registered, mounted or
     prefixed after the copy was taken."""
@@ -238,9 +243,9 @@ def _flag_copies(model, routes, events) -> None:
                 if not mount.meta.get("copies"):
                     continue
                 below = chain[i + 1:] + [ev]
-                if any(auth._order(model, x, mount) == "after" for x in below):
+                if any(_late(model, x, mount) for x in below):
                     r.meta["added_after_mount"] = True
-                if any(e.kind == "prefix" and auth._order(model, e, mount) == "after"
+                if any(e.kind == "prefix" and _late(model, e, mount)
                        for x in below for e in events.get(x.router, [])):
                     r.meta["prefix_after_mount"] = True
 

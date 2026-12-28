@@ -1325,6 +1325,14 @@ def _order(model, u: RouterEvent, anchor: RouterEvent) -> str:
     return "before"
 
 
+def same_line(model, u: RouterEvent, anchor: RouterEvent) -> bool:
+    """Do the two take effect on one line, in different functions? Then their order is not known."""
+    if u.fn_file == anchor.fn_file and u.fn.id == anchor.fn.id:
+        return False
+    pu, pa = _abs_pos(model, u), _abs_pos(model, anchor)
+    return pu is not None and pa is not None and pu[:2] == pa[:2]
+
+
 def _joined(chain: list[RouterEvent], ev: RouterEvent, start: int, first: str = "") -> str:
     """The path of the route of `ev` as the router at `chain[start]` sees it, without that router's
     own prefix (`first` puts one in front)."""

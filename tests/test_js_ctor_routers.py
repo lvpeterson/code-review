@@ -494,3 +494,22 @@ def test_two_functions_on_one_line_have_no_order(tmp_path, js_mode, code):
 def test_one_function_on_one_line_keeps_its_order(tmp_path, js_mode, line, state):
     code = E + "const r = express.Router();\n" + line + "\napp.use(r);\n"
     assert _routes(tmp_path, {"app.js": code}) == {"/x": state}
+
+
+KOA_COPY = ("const Koa = require('koa');\nconst Router = require('@koa/router');\nconst jwt = require('koa-jwt');\n"
+            "const guard = jwt({ secret: 'k' });\nconst h = ctx => { ctx.body = 1; };\nconst app = new Koa();\n"
+            "const p = new Router();\nconst r = new Router();\n%s\nr.get('/x', h);\n"
+            "function copy() {\n  p.use(r.routes());\n}\n%s\n"
+            "app.use(p.routes());\napp.listen(1);\n")
+ON_C, ON_R = "p.use('/c', guard);", "r.use(guard);"
+PRE = "function pre() {\n  r.prefix('/c');\n}\n"
+
+
+@pytest.mark.parametrize("guard, order, path, state", [
+    (ON_C, "copy(); r.prefix('/c');", "/c/x", "unknown"), (ON_C, PRE + "copy(); pre();", "/c/x", "unknown"),
+    (ON_C, PRE + "copy();\npre();", "/c/x", "unknown"),
+    (ON_C, PRE + "pre();\ncopy();", "/c/x", "protected"),
+    (ON_R, "copy(); r.get('/late', h);", "/late", "unknown"),
+], ids=["prefix", "two-functions", "two-lines", "right-order", "late-route"])
+def test_a_koa_copy_and_a_change_on_one_line_have_no_order(tmp_path, js_mode, guard, order, path, state):
+    assert _routes(tmp_path, {"app.js": KOA_COPY % (guard, order)}, routes_koa)[path] == state
