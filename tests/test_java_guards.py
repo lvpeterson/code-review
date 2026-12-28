@@ -659,3 +659,18 @@ def test_an_error_in_a_lambda_check_is_unknown(tmp_path, monkeypatch):
 
     monkeypatch.setattr(guards._Method, "run", run)
     assert guards.check_lambda(model, f, t, m, lam, "boolean") == ("unknown", "analysis error: ValueError")
+
+
+# -- fix round 3: a local class in a very large method ----------------------------------------
+
+def test_a_local_class_in_a_large_method_is_analysed_quickly(tmp_path):
+    fill = " ".join(f"int v{i} = {i};" for i in range(6000))
+    reads = " ".join(f"if (x == {i}) return open;" for i in range(2000))
+    write_tree(tmp_path, {"src/main/java/x/C.java":
+        f"package x; class C {{ boolean open; boolean m() {{ {fill} class L {{ boolean can(int x) "
+        f"{{ {reads} return open; }} }} return true; }} }}"})
+    model = fresh_model(tmp_path)
+    [(f, t, m)] = [(f, t, m) for f in model.files for t in iter_types(f) for m in t.methods if m.name == "can"]
+    start = time.monotonic()
+    verdict, reason = guards.check_method(model, f, t, m, "boolean")
+    assert time.monotonic() - start < 5, reason

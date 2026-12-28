@@ -648,6 +648,17 @@ class _Method:
         return bare and any(self.index._methods_named(o, name, n)
                             for o in self.index._static_import_types(name, self.f))
 
+    def _declarations(self, m: Method) -> tuple[dict, frozenset]:
+        """(locals of `m` by name, ids of its top-level statements), read once per analysis."""
+        key = ("declarations", id(m))
+        if key not in self.memo:
+            declared: dict[str, list] = {}
+            for d in _walk(m.body or []):
+                if d.get("k") in ("local", "foreach"):
+                    declared.setdefault(d.get("name"), []).append(d)
+            self.memo[key] = declared, frozenset(map(id, m.body or []))
+        return self.memo[key]
+
     def _outer_local(self, name: str, line: int) -> bool:
         """Whether `name` is surely a parameter or local of a method around this one."""
         t, m, seen = self.owner, self.m, set()
@@ -658,11 +669,10 @@ class _Method:
                 break
             if any(p.name == name for p in m.params):
                 return True
-            declared = [d for d in _walk(m.body or [])
-                        if d.get("k") in ("local", "foreach") and d.get("name") == name]
-            if declared:
-                return len(declared) == 1 and declared[0] in (m.body or []) \
-                    and declared[0].get("line", 0) <= (line or 0)
+            declared, top = self._declarations(m)
+            hits = declared.get(name)
+            if hits:
+                return len(hits) == 1 and id(hits[0]) in top and hits[0].get("line", 0) <= (line or 0)
         return False
 
     def _placed(self, name: str, line: int, bound: frozenset, qualifier: bool) -> bool:
