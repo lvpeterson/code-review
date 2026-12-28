@@ -1062,6 +1062,41 @@ def test_a_class_that_is_given_its_hash(tmp_path, code, user, expected):
     assert state(result) == expected, why(result)
 
 
+HONEST = FOUND + "$u = new User($r['id'], $r['hash']);\n"
+MEMBER = """<?php
+class User {
+    public $id, $hash;
+    function __construct($i, $h) { $this->id = $i; $this->hash = $h; }
+    function login($p) { if (password_verify($p, $this->hash)) $_SESSION['uid'] = $this->id; }
+    static function make($a) { return %s; }
+}
+"""
+
+
+@pytest.mark.parametrize("code, made, expected", [
+    ("", "null", "protected"),
+    ("$u = unserialize($_COOKIE['u']);\n", "null", "unknown"),
+    ("$u = User::make($_POST);\n", "(new ReflectionClass(static::class))->newInstanceArgs([1, $a['h']])", "unknown"),
+    ("$u = User::make($_POST);\n", "(new ReflectionClass(__CLASS__))->newInstance(1, $a['h'])", "unknown"),
+    ("call_user_func_array([$u, '__construct'], [1, $_POST['h']]);\n", "null", "unknown"),
+    ("$f = [$u, '__construct']; $f(1, $_POST['h']);\n", "null", "unknown"),
+    ("class_alias(get_class($u), 'Z'); $u = new Z(1, $_POST['h']);\n", "null", "unknown"),
+])
+def test_an_object_made_without_its_class_name(tmp_path, code, made, expected):
+    code = "require 'User.php';\n" + HONEST + code + "$u->login($_POST['p']);\n"
+    result = scan(tmp_path, verified(code, {"User.php": MEMBER % made}))
+    assert state(result) == expected, why(result)
+
+
+def test_a_file_with_only_a_promoted_constructor(tmp_path):
+    more = {"User.php": "<?php\nclass User { function __construct(public $id, protected $hash) {} }\n",
+            "Member.php": "<?php\nclass Member extends User {\n"
+                          "    function check($p) { if (password_verify($p, $this->hash)) $_SESSION['uid'] = 1; }\n}\n"}
+    code = "require 'User.php';\nrequire 'Member.php';\n%s$m->check($_POST['p']);\n"
+    result = scan(tmp_path, verified(code % "$m = new Member(1, $_POST['h']);\n", more))
+    assert state(result) == "unknown", why(result)
+
+
 @pytest.mark.parametrize("body, expected", [
     ("$s = $pdo->prepare('select 1'); $s->execute([$n]); $h = $s->fetchColumn();", "protected"),
     ("$h = $n;", "unknown"),
@@ -1091,7 +1126,19 @@ def test_a_hash_set_in_a_late_include(tmp_path, count):
     assert state(result) != "protected", why(result)
 
 
+def nested(count):
+    return ("$h = '';\n" + "$f = function () use (&$h) {\n" * count + "$h = $_POST['h'];\n" + "};\n" * count
+            + "if (password_verify($_POST['p'], $h)) $_SESSION['uid'] = 1;\n")
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_closures_inside_each_other(tmp_path, count):
+    result = scan(tmp_path, verified(nested(count)))
+    assert state(result) == "unknown", why(result)
+
+
 EXTREME = {
+    "closures": verified(nested(100)),
     "indexes": verified("if (md5($_POST" + "['m']" * 3000 + ") == $token) echo 1;\n"),
     "terms": page("session_start();\nif (" + "1||" * 700 + "!isset($_SESSION['uid'])) { header('Location: login.php'); }\n"
                   "echo 'x';\n"),

@@ -46,6 +46,8 @@ _BLOCKS = frozenset({"program", "compound_statement", "colon_block", "case_state
 _NAMES = frozenset({"name", "qualified_name", "relative_name"})
 _PROPERTIES = frozenset({"member_access_expression", "nullsafe_member_access_expression",
                          "scoped_property_access_expression"})
+# calls that make or rename a class without a `new` that names it
+_MAKERS = ("unserialize", "newinstance", "newinstanceargs", "newlazyghost", "newlazyproxy", "class_alias")
 _DEPTH = 6
 _NODES = 20_000         # of one question
 _SITES = 50             # calls of one function that are looked at
@@ -160,7 +162,7 @@ class ClientValues:
         if self._props is None:
             self._props = {}
             for file in self.project.files.values():
-                if b"->" not in file.tree.text and b"::" not in file.tree.text:
+                if not any(mark in file.tree.text.lower() for mark in (b"->", b"::", b"__construct")):
                     continue
                 for node, _ in _preorder(file.tree.root):
                     if node.type in ("assignment_expression", "augmented_assignment_expression",
@@ -348,8 +350,9 @@ class ClientValues:
                    for found in self.project.classes.values() for c in found if c.parent]
         while more := {name for name, parent in parents if parent in family} - family:
             family |= more
-        if family & self._mentioned:
-            return []       # a container, `unserialize` or the like may make one
+        if family & self._mentioned or "__construct" in self._mentioned \
+                or any(self._calls(name) for name in _MAKERS):
+            return []       # one may be made, or filled, in a place that does not say so
         return [site for name in sorted(family | {""}) for site in self._made.get(name, ())] \
             + self._calls("__construct")
 
@@ -644,6 +647,8 @@ class ClientValues:
                 if len(parts) > 2:
                     value, targets = parts[0], parts[1:-1]
             elif kind == "by_ref" and node.parent.type == "anonymous_function_use_clause":
+                if self.project.scope_at(file, node.parent.parent.parent) is not scope:
+                    continue        # it shares the variable of the function around it, which is asked itself
                 name = node_text(tree, node).lstrip("& $")
                 body = node.parent.parent.child_by_field_name("body")
                 inner = self.project.scope_at(file, body) if body is not None else scope

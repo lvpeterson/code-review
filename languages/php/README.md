@@ -263,12 +263,15 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
   users and the code writes the session for them too; or the hash comes from the
   client through a file, an output argument that is a property or an element
   (`preg_match($a, $_POST['h'], $this->m)`), a reference to a property, an arrow
-  function that is kept in a variable, or a name such as `${'_' . 'POST'}`. PHP-AUTHZ-004 at REVIEW may say that
+  function that is kept in a variable, a name such as `${'_' . 'POST'}`, an
+  object whose class name is built from pieces, or PHP 8.5's `clone` with new
+  values. PHP-AUTHZ-004 at REVIEW may say that
   a page goes on although its check ends in `return`. When code is nested too
   deeply to follow, that page and those after it are unknown, and a scan note
   names any other check that had to stop.
 - **Often unknown:** a class of the project that sets its own hash property,
-  unless only its constructor does and every `new` of it is seen; a page that
+  unless only its constructor does and every `new` of it is seen (so not in a
+  project that calls `unserialize`, `newInstance` or `class_alias`); a page that
   includes more than 50 files.
 - **Missed:** a session key written by code in `vendor` or outside the project.
   A session key written by an unknown method that takes one element of the
