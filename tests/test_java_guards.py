@@ -57,3 +57,79 @@ def test_partial_method_is_unknown_and_abstract_base_is_found(tmp_path):
         "HttpServletResponse b, FilterChain chain) { chain.doFilter(a, b); } } class LoginFilter extends Base { }"})
     got = {g.name: g.verdict for g in guards.discover(fresh_model(tmp_path / "b"))}
     assert got["LoginFilter"] == "never_denies"
+
+
+# -- shapes that must not be read as a denial, or as never denying ----------------------------
+
+@pytest.mark.parametrize("body,want", [
+    ("res.setStatus(401); chain.doFilter(req, res);", "unknown"),
+    ("if (x) res.sendError(401); chain.doFilter(req, res);", "unknown"),
+    ("try { gate.reject(res); } catch (Exception e) { } chain.doFilter(req, res);", "unknown"),
+    ("chain.doFilter(req, res); if (x) throw new IllegalStateException();", "never_denies"),
+    ("if (x) chain.doFilter(req, res);", "may_deny"),
+    ("if (x) chain.doFilter(req, res); if (!x) chain.doFilter(req, res);", "unknown"),
+    ("FilterChain c = chain; c.doFilter(req, res);", "unknown"),
+    ("run(() -> chain.doFilter(req, res));", "unknown"),
+    ("pass(req, res, chain);", "unknown"),
+    ('req.getRequestDispatcher("/a").forward(req, res);', "unknown"),
+    ("try { metrics.count(); chain.doFilter(req, res); } catch (Exception e) { log.warn(e); }", "unknown"),
+    ("try { chain.doFilter(req, res); } catch (Exception e) { res.sendError(500); }", "never_denies"),
+    ("try { jwt.verify(req); } catch (JwtException e) { res.sendError(401); return; } chain.doFilter(req, res);",
+     "may_deny"),
+    ("try { throw new AuthException(); } catch (BaseException e) { } chain.doFilter(req, res);", "unknown"),
+    ("while (true) { }", "unknown"),
+    ("boolean off = false; if (off) return; chain.doFilter(req, res);", "never_denies"),
+])
+def test_filter_shapes(tmp_path, body, want):
+    g = guard(tmp_path, body, extra="void pass(Object a, Object b, FilterChain c) { c.doFilter(a, b); }")
+    assert g.verdict == want, g.reason
+
+
+@pytest.mark.parametrize("head,sig,body,want", [
+    ("class W implements WebFilter", "public Mono<Void> filter(ServerWebExchange e, WebFilterChain chain)",
+     "e.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED); return e.getResponse().setComplete();", "may_deny"),
+    ("class W implements WebFilter", "public Mono<Void> filter(ServerWebExchange e, WebFilterChain chain)",
+     "chain.filter(e); return Mono.empty();", "unknown"),
+    ("class W implements WebFilter", "public Mono<Void> filter(ServerWebExchange e, WebFilterChain chain)",
+     "return svc.find(e).flatMap(u -> chain.filter(e));", "unknown"),
+    ("class J implements ContainerRequestFilter", "public void filter(ContainerRequestContext c)",
+     "gate.apply(c);", "unknown"),
+    ("class I extends Base implements HandlerInterceptor",
+     "public boolean preHandle(HttpServletRequest a, HttpServletResponse b, Object h)",
+     "return permitAll;", "unknown"),
+    ("class A implements AuthorizationManager<Ctx>",
+     "public AuthorizationDecision check(Supplier<Authentication> a, Ctx c)",
+     "Authentication u = a.get(); return new AuthorizationDecision(u != null && u.isAuthenticated());",
+     "unknown"),
+])
+def test_other_shapes(tmp_path, head, sig, body, want):
+    g = guard(tmp_path, body, head=head, sig=sig)
+    assert g.verdict == want, g.reason
+
+
+def test_permission_evaluator_takes_the_least_strict_overload(tmp_path):
+    g = guard(tmp_path, "return false;", head="class P implements PermissionEvaluator",
+              sig="public boolean hasPermission(Authentication a, Object o, Object p)",
+              extra="public boolean hasPermission(Authentication a, Serializable i, String t, Object p) { return true; }")
+    assert g.verdict == "never_denies", g.reason
+
+
+def test_lambdas_for_later_tasks(tmp_path):
+    write_tree(tmp_path, {"src/main/java/x/G.java":
+        "package x; class C { void f() { boolean yes = true; a(() -> false); b(() -> yes); "
+        "c((q, r, ch) -> { if (q == null) { r.sendError(401); return; } ch.doFilter(q, r); }); } }"})
+    model = fresh_model(tmp_path)
+    f = model.files[0]
+    t = f.types[0]
+    m = next(x for x in t.methods if x.name == "f")
+    lams = [st["e"]["args"][0] for st in m.body if st["k"] == "expr"]
+    got = [guards.check_lambda(model, f, t, m, lam, kind)[0]
+           for lam, kind in zip(lams, ("boolean", "boolean", "servlet_filter"))]
+    assert got == ["may_deny", "unknown", "may_deny"]
+
+
+def test_broken_type_without_the_method_is_an_unknown_guard(tmp_path):
+    write_tree(tmp_path, {"src/main/java/x/G.java":
+        "package x; class I implements HandlerInterceptor { public boolean preHandle(((( }"})
+    [g] = guards.discover(fresh_model(tmp_path))
+    assert (g.verdict, g.kind, g.line) == ("unknown", "interceptor", 1)

@@ -298,6 +298,12 @@ class _Method:
         if k == "call" and e.get("name") == "isAuthenticated" and not e.get("args"):
             self.saw.append(True)
             return True if self.anon else None
+        if k == "name" and e["id"] in self.assigned and e["id"] not in self.params:
+            values = self.assigned[e["id"]]
+            if values and all(_lit(v) and v.get("t") == "bool" and v["v"] is values[0].get("v")
+                              for v in values):
+                return values[0]["v"]
+            return None
         if k == "name" and e["id"] not in self.params and self._scope(e["id"]) == "field":
             found = self._field(e["id"])
             if found is not None:
