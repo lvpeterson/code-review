@@ -123,12 +123,12 @@ def _add(into: dict, key, value: Taint | None) -> None:
 def _shape(value: Taint | None) -> tuple | None:
     if value is None:
         return None
-    return (value.origins, value.cleansed, value.via_unknown, value.truncated)
+    return (value.origins, value.cleansed, value.via_unknown, value.truncated, value.rewritten)
 
 
 def _signature(s: Summary) -> tuple:
     """What a recursive group must stop changing (hop trails do not count)."""
-    return (_shape(s.ret), tuple((h.file, h.line, h.sink.rule, _shape(h.taint)) for h in s.sinks),
+    return (_shape(s.ret), tuple((h.file, h.line, h.sink.rule, h.sink.severity, h.program, _shape(h.taint)) for h in s.sinks),
             tuple((k, _shape(v)) for k, v in sorted(s.fields.items())),
             tuple((k, _shape(v)) for k, v in sorted(s.params_after.items())))
 
@@ -195,9 +195,10 @@ def _owner(field_key: str) -> str:
 
 def _compose(actual: Taint, path: Taint, between: tuple[Hop, ...]) -> Taint:
     """`actual` carried along the path a symbolic value took. A class cleaned before or on the path
-    stays clean; the flags add up."""
-    out = Taint(actual.origins, actual.cleansed | path.cleansed, actual.via_unknown or path.via_unknown,
-                actual.truncated or path.truncated, actual.hops)
+    stays clean, unless the path rewrote the value after it; the flags add up."""
+    before = actual.cleansed - {"path"} if path.rewritten else actual.cleansed
+    out = Taint(actual.origins, before | path.cleansed, actual.via_unknown or path.via_unknown,
+                actual.truncated or path.truncated, actual.hops, rewritten=actual.rewritten or path.rewritten)
     for h in (*between, *path.hops):
         out = out.hop(h.file, h.line, h.text)
     return out
@@ -213,6 +214,9 @@ class _Solver:
         self.current: frozenset = frozenset()       # the recursive group being solved
         self.writes: dict[str, Taint] = {}          # field -> every value written, parameters removed
         self.live: set[str] = set()                 # fields known to hold taint
+        self.strict = False         # `live` is complete: no other field is read as an input
+        self.quiet_read = False     # a field not known to hold taint was read as an input
+        self.cleaned = False
         self.hits: dict[tuple, dict[tuple, SinkHit]] = {}    # sink line and rule -> distinct flows
         self.cut_methods: dict[str, str] = {}
         self.cut_names: dict[str, str] = {}
@@ -253,7 +257,8 @@ class _Solver:
         own = self.own_classes(t)
 
         def read(key: str) -> Taint | None:
-            if key in self.live or (_owner(key) in own and self.data_field(key)):
+            if key in self.live or (not self.strict and _owner(key) in own and self.data_field(key)):
+                self.quiet_read = self.quiet_read or key not in self.live
                 return Taint(frozenset({Origin("field", key, "", 0)}))
             return None
         return read
@@ -314,6 +319,7 @@ class _Solver:
             def on_call(call, recv, args):
                 return self.apply(f, t, m, env, writes, call, recv, args)
         facts = analyze_method(env, f, t, m, seeds, self.reader(t), on_call, self.live.__contains__)
+        self.cleaned = self.cleaned or facts.cleaned
         for k, v in facts.field_writes.items():
             _add(writes, k, v)
         return facts, writes
@@ -567,7 +573,7 @@ class _Solver:
             for h in summary.sinks:
                 v = sub(h.taint, between)
                 if v is not None and (v.origins or v.truncated) and not v.clean_for(h.sink.cls):
-                    sinks.append(replace(h, taint=v))
+                    sinks.append(self.program_of(replace(h, taint=v), args))
             for i in sorted(summary.params_after):
                 if i < len(args) and self.mutable(owner, meth, i):
                     if not (meth.params[i].varargs and len(args) != len(meth.params)):
@@ -710,6 +716,19 @@ class _Solver:
                           origins=frozenset() if out is None else out.origins)
         return out
 
+    def program_of(self, hit: SinkHit, args: list) -> SinkHit:
+        """A command hit whose program is a callee parameter, in the caller's terms."""
+        if not hit.program:
+            return hit
+        actual = _join(*[args[int(i)] for i in sorted(hit.program) if int(i) < len(args)])
+        program, sink = frozenset(), hit.sink
+        if actual is not None and not actual.clean_for("cmd"):
+            if any(o.kind != "param" and (o.kind != "field" or o.label in self.live) for o in actual.origins):
+                sink = replace(sink, severity="high")
+            else:
+                program = frozenset(o.label for o in actual.origins if o.kind == "param")
+        return replace(hit, sink=sink, program=program)
+
     def returns_self(self, owner: TypeDecl, meth: Method) -> bool:
         name = (meth.return_type or "").partition("<")[0].strip()
         found = self.index.resolve_type(name, self.index.file_of(owner)) if name else None
@@ -850,16 +869,21 @@ def solve(model, seeds: list[Seed], fields: dict[str, Taint] | None = None) -> S
     ordered = sorted(seeds, key=lambda s: (s.file, s.method.line, s.type_q, s.method.name))
     notes: list[str] = list(solver.statements.notes)
     done = 0
+
+    def run_pass() -> None:
+        nonlocal done
+        solver.summaries.clear()
+        done = 0
+        for seed in ordered:
+            solver.run_seed(seed)
+            done += 1
+        for key in solver.field_readers():
+            solver.solve_from(key)
+        solver.field_sinks()
+
     try:
         for _ in range(_FIELD_PASSES):
-            solver.summaries.clear()
-            done = 0
-            for seed in ordered:
-                solver.run_seed(seed)
-                done += 1
-            for key in solver.field_readers():
-                solver.solve_from(key)
-            solver.field_sinks()
+            run_pass()
             tainted = set(solver.resolve_fields())
             if tainted <= solver.live:
                 break
@@ -877,6 +901,17 @@ def solve(model, seeds: list[Seed], fields: dict[str, Taint] | None = None) -> S
             notes.append("taint analysis stopped at the time budget: methods that read tainted fields "
                          "were not all analysed")
         solver.field_sinks()
+    else:
+        # A field nothing tainted writes still weakens what it is merged with (`root.resolve(name)`
+        # loses the name's cleansing). Now that the tainted fields are known, solve again without it.
+        if solver.quiet_read and solver.cleaned and solver.hits:
+            first = (solver.hits, solver.writes, solver.cut_methods, solver.cut_names)
+            solver.hits, solver.cut_methods, solver.cut_names = {}, {}, {}
+            solver.writes, solver.strict = dict(sorted((fields or {}).items())), True
+            try:
+                run_pass()
+            except _Expired:      # keep the first answer: it only reports more
+                solver.hits, solver.writes, solver.cut_methods, solver.cut_names = first
 
     fields = solver.resolve_fields()
     hits = []

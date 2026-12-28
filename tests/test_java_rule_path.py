@@ -163,3 +163,131 @@ def test_zip_slip_guarded(tmp_path):
     silent(tmp_path, "ZipInputStream z = new ZipInputStream(new FileInputStream(\"/srv/a.zip\"));\n"
                      "    ZipEntry e = z.getNextEntry(); Path p = BASE.resolve(e.getName()).normalize();\n    "
            + OUT + "Files.newOutputStream(p);")
+
+
+# -- review fixes ----------------------------------------------------------
+
+DEC = "java.net.URLDecoder.decode"
+
+
+@pytest.mark.parametrize("body", [
+    'String n = FilenameUtils.getName(q); n = ' + DEC + '(n, "UTF-8"); Files.delete(BASE.resolve(n));',
+    'String n = new File(q).getName().replace("_", "/"); Files.delete(BASE.resolve(n));',
+    "String n = new File(q).getName().replace('.', '/'); Files.delete(BASE.resolve(n));",
+    'String n = new File(q).getName().replaceAll("_", ".."); Files.delete(BASE.resolve(n));',
+    'String n = new String(java.util.Base64.getDecoder().decode(FilenameUtils.getName(q))); '
+    'Files.delete(BASE.resolve(n));',
+    NORM + OUT + 'Files.delete(Path.of(' + DEC + '(p.toString(), "UTF-8")));',
+    'Files.delete(BASE.resolve(dec(FilenameUtils.getName(q))));',
+])
+def test_rewrite_removes_the_path_cleansing(tmp_path, body):
+    # REVIEW where the decoder is written in full and so is not typed
+    found = check(tmp_path, body, members='  String dec(String s) throws Exception { return ' + DEC + '(s, "UTF-8"); }\n')
+    assert [f.severity for f in found] == ["high"]
+
+
+@pytest.mark.parametrize("body", [
+    'String n = new File(q).getName().replace(" ", "_").trim().toLowerCase(); Files.delete(BASE.resolve(n));',
+    'String n = FilenameUtils.getName(' + DEC + '(q, "UTF-8")); Files.delete(BASE.resolve(n));',
+    'Files.delete(BASE.resolve(base(dec(q))));',
+])
+def test_rewrite_that_keeps_the_cleansing(tmp_path, body):
+    silent(tmp_path, body, members='  String dec(String s) throws Exception { return ' + DEC + '(s, "UTF-8"); }\n'
+                                   '  String base(String s) { return FilenameUtils.getName(s); }\n')
+
+
+ZF = 'ZipFile z = new ZipFile("/srv/a.zip"); '
+JF = 'java.util.jar.JarFile j = new java.util.jar.JarFile("/srv/a.jar"); '
+
+
+@pytest.mark.parametrize("body", [
+    ZF + "var e = z.entries().nextElement(); Files.delete(BASE.resolve(e.getName()));",
+    ZF + "for (var e : java.util.Collections.list(z.entries())) { Files.delete(BASE.resolve(e.getName())); }",
+    JF + 'var en = j.entries(); while (en.hasMoreElements()) { var e = en.nextElement(); '
+         'new FileOutputStream(new File("/o", e.getName())); }',
+    ZF + "z.entries().asIterator().forEachRemaining(e -> new File(\"/o\", e.getName()).delete());",
+    ZF + "z.stream().forEach(e -> new File(\"/o\", e.getName()).delete());",
+    JF + "j.stream().filter(x -> !x.isDirectory()).forEach(e -> new File(\"/o\", e.getName()).delete());",
+    ZF + "var l = java.util.Collections.list(z.entries()); var e = l.get(0); "
+         "Files.delete(BASE.resolve(e.getName()));",
+    ZF + "var e = z.stream().findFirst().get(); Files.delete(BASE.resolve(e.getName()));",
+])
+def test_zip_slip_untyped_entries(tmp_path, body):
+    assert reported(tmp_path, body).title == "Path traversal (zip slip)"
+
+
+def test_get_name_on_unknown_receiver_in_an_archive_file_is_review(tmp_path):
+    found = check(tmp_path, "var e = Entries.first(); Files.delete(BASE.resolve(e.getName()));")
+    assert [(f.severity, f.title, f.confidence) for f in found] == [("high", "Path traversal (zip slip)", "REVIEW")]
+
+
+@pytest.mark.parametrize("base", [
+    '"/"', '"\\\\"', '"C:\\\\"', 'Path.of("/")', 'Paths.get("/")', "ROOT", "root",
+])
+def test_root_base_does_not_clean(tmp_path, base):
+    decl = 'Path root = Path.of("/"); ' if base == "root" else ""
+    reported(tmp_path, decl + "Path p = Path.of(q).normalize(); if (!p.startsWith(" + base + ")) return; "
+             "Files.delete(p);", fields=FIELDS + '  private static final Path ROOT = Path.of("/");\n')
+
+
+@pytest.mark.parametrize("body", [
+    NORM + OUT + "for (Path x : p) { Files.delete(x); }",
+    NORM + OUT + "p.forEach(x -> x.toFile().delete());",
+    NORM + OUT + "Files.delete(p.subpath(0, 1));",
+])
+def test_components_of_a_guarded_path_are_not_clean(tmp_path, body):
+    reported(tmp_path, body)
+
+
+FU = "org.apache.commons.io.FileUtils."
+
+
+@pytest.mark.parametrize("body", [
+    FU + 'readFileToString(new File("/srv", q), "UTF-8");',
+    FU + 'writeStringToFile(new File("/srv", q), "x", "UTF-8");',
+    FU + 'copyFile(new File("/srv/a"), new File("/srv", q));',
+    FU + 'moveFile(new File("/srv", q), new File("/srv/a"));',
+    FU + 'deleteDirectory(new File("/srv", q));',
+    FU + 'forceDelete(new File("/srv", q));',
+    FU + 'openOutputStream(new File("/srv", q));',
+    FU + 'lineIterator(new File("/srv", q));',
+    FU + 'listFiles(new File("/srv", q), null, true);',
+    'new ZipFile(q);',
+    'new ZipFile(new File("/srv", q));',
+    'new java.util.jar.JarFile(q);',
+    'new PrintWriter(q);',
+    'new PrintStream(new File("/srv", q));',
+    'new java.util.Scanner(new File("/srv", q));',
+    'new java.util.Scanner(Path.of(q));',
+])
+def test_more_path_sinks(tmp_path, body):
+    reported(tmp_path, body)
+
+
+@pytest.mark.parametrize("body", [
+    'new java.util.Scanner(q);',
+    'StringWriter w = new StringWriter(); w.write(q); new PrintWriter(w);',
+    'Files.exists(BASE.resolve(q));',
+])
+def test_not_path_sinks(tmp_path, body):
+    silent(tmp_path, body)
+
+
+ROOTED = ('  private final Path root;\n  C(@org.springframework.beans.factory.annotation.Value("${d}") String d) '
+          '{ this.root = Path.of(d); }\n')
+
+
+@pytest.mark.parametrize("body", [
+    'Files.readString(root.resolve(Path.of(q).getFileName()));',
+    'Files.readString(root.resolve(FilenameUtils.getName(q)));',
+    'Files.readString(join(FilenameUtils.getName(q)));',
+])
+def test_configured_root_field_keeps_the_cleansing(tmp_path, body):
+    silent(tmp_path, body, fields="  private Path root;\n",
+           members='  C() { this.root = Path.of("/srv"); }\n  Path join(String n) { return root.resolve(n); }\n')
+
+
+def test_request_written_root_field_removes_the_cleansing(tmp_path):
+    found = check(tmp_path, "root = Path.of(q); Files.readString(root.resolve(FilenameUtils.getName(q)));",
+                  fields="  private Path root;\n")
+    assert [f.severity for f in found] == ["high"]

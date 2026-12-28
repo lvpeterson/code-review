@@ -55,7 +55,9 @@ class Sink:
     "strings": only arguments typed String or of unknown type are checked,
     others (List<Object[]>, setters) are skipped;
     "paths": arguments typed InputStream or OutputStream (or a subtype the
-    tables know) are skipped, unknown-typed arguments are still checked.
+    tables know) are skipped, unknown-typed arguments are still checked;
+    "names" / "files": only arguments typed String or File / File or Path, or of
+    unknown type, are checked.
     """
 
     cls: str
@@ -103,6 +105,10 @@ def _cmd(type_q: str, method: str, args: tuple[int, ...] | None, severity: str, 
 
 def _path(type_q: str, methods: str, args: tuple[int, ...] = (0,), detail: str = "") -> list[Sink]:
     return [Sink("path", type_q, m, args, "JAVA-PATH-001", "high", m == "<init>", detail) for m in methods.split()]
+
+
+def _ctor(type_q: str, detail: str = "") -> list[Sink]:
+    return _path(type_q, "<init>", (0,), detail)
 
 
 def _jooq(type_q: str, methods: str) -> list[Sink]:
@@ -187,6 +193,7 @@ _REST_TEMPLATE = ("getForObject getForEntity postForObject postForEntity postFor
 _APACHE = "org.apache.hc.client5.http.classic.methods."
 _APACHE_VERBS = "get post put delete patch head options trace setUri"
 _APACHE_ASYNC = "org.apache.hc.client5.http.async.methods."
+_FILE_UTILS = "org.apache.commons.io.FileUtils"
 
 SINKS: tuple[Sink, ...] = tuple(
     # SQL
@@ -230,6 +237,20 @@ SINKS: tuple[Sink, ...] = tuple(
     + _path("java.io.File", "delete deleteOnExit mkdir mkdirs createNewFile list listFiles setReadable"
                             " setWritable setExecutable", (RECV,))
     + _path("java.io.File", "renameTo", (RECV, 0))
+    + _ctor("java.util.zip.ZipFile")
+    + _ctor("java.util.jar.JarFile")
+    + _ctor("java.io.PrintWriter", "names")
+    + _ctor("java.io.PrintStream", "names")
+    + _ctor("java.util.Scanner", "files")
+    # commons-io: the path arguments.
+    + _path(_FILE_UTILS, "readFileToString readFileToByteArray readLines lineIterator openInputStream"
+                         " openOutputStream write writeStringToFile writeByteArrayToFile writeLines delete"
+                         " deleteQuietly deleteDirectory cleanDirectory forceDelete forceDeleteOnExit forceMkdir"
+                         " listFiles listFilesAndDirs iterateFiles iterateFilesAndDirs streamFiles")
+    + _path(_FILE_UTILS, "copyFile copyDirectory copyFileToDirectory copyDirectoryToDirectory copyToDirectory"
+                         " moveFile moveDirectory moveFileToDirectory moveDirectoryToDirectory moveToDirectory",
+            (0, 1))
+    + _path(_FILE_UTILS, "copyURLToFile copyInputStreamToFile copyToFile", (1,))
     + _path("org.springframework.web.multipart.MultipartFile", "transferTo")
     + _path("jakarta.servlet.http.Part", "write")
     + _path("org.springframework.core.io.ResourceLoader", "getResource")

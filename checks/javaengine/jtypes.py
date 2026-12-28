@@ -283,6 +283,11 @@ LIB_SUPERS["java.util.jar.JarInputStream"] = ["java.util.zip.ZipInputStream"]
 for _name in ("java.util.zip.ZipOutputStream", "java.util.zip.GZIPOutputStream"):
     LIB_SUPERS[_name] = ["java.io.FilterOutputStream"]
 
+# Calls that hand on the same entries: `entries().asIterator()`, `stream().filter(...)`.
+_SAME_ENTRIES = frozenset("asIterator iterator stream filter sorted peek distinct limit skip findFirst findAny"
+                          " toList".split())
+_ONE_ENTRY = frozenset("nextElement next get orElseThrow".split())
+
 # Types whose single generic argument is the type of an element.
 _ITERABLES = ("java.lang.Iterable", "java.util.Collection", "java.util.List", "java.util.Set")
 
@@ -345,6 +350,7 @@ class TypeEnv:
         self.m = m
         self._type_vars = (*t.type_vars, *m.type_vars)
         self._scopes: list[dict[str, str | None]] = [{}]
+        self._entries: list[dict[str, str | None]] = [{}]    # variable -> the archive entry type it holds
         for p in m.params:
             text = p.type + "[]" if p.varargs and p.type and not p.type.endswith(("]", "...")) else p.type
             self.declare(p.name, text)
@@ -353,10 +359,12 @@ class TypeEnv:
 
     def push(self) -> None:
         self._scopes.append({})
+        self._entries.append({})
 
     def pop(self) -> None:
         if len(self._scopes) > 1:
             self._scopes.pop()
+            self._entries.pop()
 
     def declare(self, name: str, type_text: str, init: dict | None = None) -> None:
         """`var` takes the type of `init`; an empty type (untyped lambda parameter) is unknown."""
@@ -364,7 +372,46 @@ class TypeEnv:
             ty = self.type_of(init)
         else:
             ty = self._own(type_text)
+        self._entries[-1][name] = self.entries_of(init)
         self._scopes[-1][name] = ty
+
+    def entries_of(self, e: dict | None) -> str | None:
+        """The entry type behind an enumeration, stream or list of zip, jar or compress entries."""
+        while isinstance(e, dict):
+            k = e.get("k")
+            if k == "cast":
+                e = e.get("e")
+            elif k == "name":
+                name = e.get("id") or ""
+                return next((scope[name] for scope in reversed(self._entries) if name in scope), None)
+            elif k != "call" or e.get("obj") is None:
+                return None
+            else:
+                name, obj = e.get("name"), e["obj"]
+                if name in ("entries", "stream", "getEntries", "getEntriesInPhysicalOrder"):
+                    found = self._archive_entry(self.type_of(obj))
+                    if found:
+                        return found
+                if (name == "list" and len(e.get("args") or []) == 1
+                        and "Collections" in (obj.get("id"), obj.get("name"))):
+                    e = e["args"][0]
+                elif name in _SAME_ENTRIES or name in _ONE_ENTRY:
+                    e = obj
+                else:
+                    return None
+        return None
+
+    def _archive_entry(self, type_q: str | None) -> str | None:
+        if not type_q:
+            return None
+        for name in (type_q, *self.supers(type_q)):
+            if name in ("java.util.jar.JarFile", "JarFile"):
+                return "java.util.jar.JarEntry"
+            if name == _COMPRESS + "zip.ZipFile":
+                return _COMPRESS + "zip.ZipArchiveEntry"
+            if name in ("java.util.zip.ZipFile", "ZipFile"):
+                return "java.util.zip.ZipEntry"
+        return None
 
     def element_type(self, type_q: str | None) -> str | None:
         """The type of one element: `T[]` gives `T`; `List<T>` and other known iterables, written
@@ -672,6 +719,10 @@ class TypeEnv:
 
     def _call(self, e: dict, recv: str | None) -> str | None:
         name, obj, n = e.get("name") or "", e.get("obj"), len(e.get("args") or [])
+        if name in _ONE_ENTRY and obj is not None:
+            entry = self.entries_of(obj)
+            if entry:
+                return entry
         if obj is None or (isinstance(obj, dict) and obj.get("k") in ("this", "super")):
             targets = self.index.resolve_call(self.f, self.t, self.m, e)
             if targets:

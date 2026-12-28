@@ -27,7 +27,8 @@ def _cause(hit, cut: dict) -> str:
     for h in value.hops:
         if h.text.endswith(" (unknown receiver)"):
             call = h.text.removeprefix("source: ").removesuffix(" (unknown receiver)")
-            return f"the receiver type of {call} could not be told, so it may not be request input"
+            what = "an archive entry name" if any(o.kind == "archive" for o in value.origins) else "request input"
+            return f"the receiver type of {call} could not be told, so it may not be {what}"
         for mark in _UNRESOLVED:
             if h.text.endswith(mark):
                 call = h.text[:-len(mark)].removeprefix("passes through ")
