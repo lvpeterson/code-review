@@ -1,0 +1,674 @@
+{
+  "cmd/array_without_shell": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 12,
+    "rule": "JAVA-INJ-003",
+    "severity": "medium",
+    "verdict": "certain",
+    "why": "A tainted element of an argument array without a shell is still reported, at medium."
+  },
+  "cmd/cmd_c_exec_array": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 13,
+    "rule": "JAVA-INJ-003",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "Request input is part of the command given to cmd /c in an array."
+  },
+  "cmd/commons_exec_parse": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 14,
+    "rule": "JAVA-INJ-003",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "Request input is concatenated into commons-exec CommandLine.parse."
+  },
+  "cmd/constant_switch": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-003",
+    "severity": null,
+    "verdict": "none",
+    "why": "The request only selects between constant commands."
+  },
+  "cmd/enum_value_of": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-003",
+    "severity": null,
+    "verdict": "none",
+    "why": "The request value is converted to an enum constant before use."
+  },
+  "cmd/jaxrs_path_param": {
+    "file": "src/main/java/com/example/JobResource.java",
+    "line": 15,
+    "rule": "JAVA-INJ-003",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A JAX-RS path parameter is part of a bash -c script."
+  },
+  "cmd/parse_int": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-003",
+    "severity": null,
+    "verdict": "none",
+    "why": "Only an Integer.parseInt result is added to the command."
+  },
+  "cmd/processbuilder_command_args": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 13,
+    "rule": "JAVA-INJ-003",
+    "severity": "medium",
+    "verdict": "certain",
+    "why": "A tainted argument set through ProcessBuilder.command without a shell is reported at medium."
+  },
+  "cmd/reassigned_constant": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-003",
+    "severity": null,
+    "verdict": "none",
+    "why": "The variable holding input is overwritten with a constant before the command."
+  },
+  "cmd/review_interface_no_impl": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 19,
+    "rule": "JAVA-INJ-003",
+    "severity": null,
+    "verdict": "review",
+    "why": "The command is built by an in-repo interface that has no implementation in the repo."
+  },
+  "cmd/review_reflection": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 14,
+    "rule": "JAVA-INJ-003",
+    "severity": null,
+    "verdict": "review",
+    "why": "The command is built by a method invoked through reflection."
+  },
+  "cmd/runtime_exec_concat": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 12,
+    "rule": "JAVA-INJ-003",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A request parameter is concatenated into a Runtime.exec command string."
+  },
+  "cmd/service_helper": {
+    "file": "src/main/java/com/example/BackupService.java",
+    "line": 10,
+    "rule": "JAVA-INJ-003",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A request body value reaches Runtime.exec through an in-repo service."
+  },
+  "cmd/servlet_header": {
+    "file": "src/main/java/com/example/ReportServlet.java",
+    "line": 15,
+    "rule": "JAVA-INJ-003",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A servlet request header is concatenated into a command string."
+  },
+  "cmd/sh_c_processbuilder": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 12,
+    "rule": "JAVA-INJ-003",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "Request input is part of the script given to sh -c."
+  },
+  "core/clean_argument_to_helper": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The helper is only given a constant although the handler takes input."
+  },
+  "core/constant_switch": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The request only selects between constant clauses."
+  },
+  "core/dto_getter": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 22,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A getter of a bound request DTO reaches the query."
+  },
+  "core/field_between_methods": {
+    "file": "src/main/java/com/example/SearchService.java",
+    "line": 24,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A field written by one method is read by the method that runs the query."
+  },
+  "core/interface_single_impl": {
+    "file": "src/main/java/com/example/JdbcUserFinder.java",
+    "line": 20,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "An interface call dispatches to the one implementation, which runs the query."
+  },
+  "core/jaxrs_return_helper": {
+    "file": "src/main/java/com/example/ItemResource.java",
+    "line": 20,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A JAX-RS parameter flows through a helper's return value into the query."
+  },
+  "core/lambda_body": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 19,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "The query runs inside a lambda over the request values."
+  },
+  "core/loop_accumulate": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 27,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A loop accumulates request values into the query."
+  },
+  "core/parsed_on_all_branches": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "Both branches assign either a parsed number or a constant."
+  },
+  "core/reassigned_constant": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The variable holding input is overwritten with a constant before the query."
+  },
+  "core/record_accessor": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 22,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A record component of the request body reaches the query."
+  },
+  "core/record_numeric_component": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "Only a numeric record component is concatenated."
+  },
+  "core/review_interface_no_impl": {
+    "file": "src/main/java/com/example/QueryRunner.java",
+    "line": 19,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "review",
+    "why": "The value passes through an in-repo interface that has no implementation in the repo."
+  },
+  "core/review_reflection": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 24,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "review",
+    "why": "The value passes through a method invoked through reflection."
+  },
+  "core/sanitizer_one_branch": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 26,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "The value is parsed on one branch only, so it can reach the query unparsed."
+  },
+  "core/servlet_to_helper": {
+    "file": "src/main/java/com/example/QueryRunner.java",
+    "line": 19,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A servlet cookie value reaches a query in a helper method."
+  },
+  "core/stream_map_join": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 25,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "Request values are mapped and joined by a stream into an IN list."
+  },
+  "core/string_builder": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 24,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A StringBuilder carries request input into the query."
+  },
+  "core/super_class_helper": {
+    "file": "src/main/java/com/example/BaseDao.java",
+    "line": 17,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A subclass passes request input to a query helper in its superclass."
+  },
+  "core/switch_default": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 26,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "The default switch arm builds the clause from request input."
+  },
+  "core/ternary": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 23,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "One arm of a ternary is the request value."
+  },
+  "core/try_finally": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 22,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A value assigned in a try block is used by the query in finally."
+  },
+  "path/constant_choice": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-PATH-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The request only chooses between two constant file names."
+  },
+  "path/file_input_stream": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 14,
+    "rule": "JAVA-PATH-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A request parameter is concatenated into a FileInputStream path."
+  },
+  "path/filename_utils": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-PATH-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "FilenameUtils.getName strips every directory part."
+  },
+  "path/get_file_name": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-PATH-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "Only the last element of the input path is kept by Path.getFileName."
+  },
+  "path/guard_on_other_variable": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 20,
+    "rule": "JAVA-PATH-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "The normalize and startsWith guard checks a different value."
+  },
+  "path/jaxrs_delete": {
+    "file": "src/main/java/com/example/CacheResource.java",
+    "line": 14,
+    "rule": "JAVA-PATH-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A JAX-RS query parameter names the file that is opened and deleted."
+  },
+  "path/normalize_guard_positive": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-PATH-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The file is read only inside the branch where the normalized path is under the base."
+  },
+  "path/normalize_guard_throw": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-PATH-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The resolved path is normalized and rejected unless under the base."
+  },
+  "path/review_interface_no_impl": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 21,
+    "rule": "JAVA-PATH-001",
+    "severity": null,
+    "verdict": "review",
+    "why": "The value passes through an in-repo interface that has no implementation in the repo."
+  },
+  "path/review_reflection": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 16,
+    "rule": "JAVA-PATH-001",
+    "severity": null,
+    "verdict": "review",
+    "why": "The value passes through a method invoked through reflection."
+  },
+  "path/service_helper": {
+    "file": "src/main/java/com/example/DocumentService.java",
+    "line": 13,
+    "rule": "JAVA-PATH-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A path variable reaches Files.readAllBytes through an in-repo service."
+  },
+  "path/servlet_reader": {
+    "file": "src/main/java/com/example/ReportServlet.java",
+    "line": 17,
+    "rule": "JAVA-PATH-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A servlet request parameter is concatenated into a FileReader path."
+  },
+  "path/startswith_without_normalize": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 18,
+    "rule": "JAVA-PATH-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A string prefix check without normalization does not stop dot-dot segments."
+  },
+  "path/upload_original_filename": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 14,
+    "rule": "JAVA-PATH-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "The client file name of an upload is used as the target path."
+  },
+  "path/uuid_value": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-PATH-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "Only the canonical form of a parsed UUID reaches the path."
+  },
+  "path/zip_slip": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 20,
+    "rule": "JAVA-PATH-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A zip entry name from an uploaded archive is used as a path with no check."
+  },
+  "sql/bound_parameter": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The value is bound as a JdbcTemplate argument to a constant query."
+  },
+  "sql/jaxrs_query_param": {
+    "file": "src/main/java/com/example/AccountResource.java",
+    "line": 20,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A JAX-RS query parameter is concatenated into a JdbcTemplate update."
+  },
+  "sql/jdbc_template_concat": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 20,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A request parameter is concatenated into a JdbcTemplate query."
+  },
+  "sql/jpa_named_parameter": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The value is bound to a named parameter of a constant JPQL query."
+  },
+  "sql/jpa_native_query": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 19,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A request header is concatenated into EntityManager.createNativeQuery."
+  },
+  "sql/named_template_request_body": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 22,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A request body string is formatted into NamedParameterJdbcTemplate SQL."
+  },
+  "sql/parse_int": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The value is converted with Integer.parseInt before concatenation."
+  },
+  "sql/prepare_statement_concat": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 22,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "The string given to prepareStatement is concatenated with request input even though another value is bound."
+  },
+  "sql/prepared_setters": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The value only reaches PreparedStatement.setString on a constant statement."
+  },
+  "sql/review_interface_no_impl": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 23,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "review",
+    "why": "The value passes through an in-repo interface that has no implementation in the repo."
+  },
+  "sql/review_reflection": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 23,
+    "rule": "JAVA-INJ-001",
+    "severity": null,
+    "verdict": "review",
+    "why": "The value passes through a method invoked by reflection."
+  },
+  "sql/servlet_parameter": {
+    "file": "src/main/java/com/example/ReportServlet.java",
+    "line": 21,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A servlet request parameter is concatenated into Statement.executeQuery."
+  },
+  "sql/statement_in_service": {
+    "file": "src/main/java/com/example/OrderDao.java",
+    "line": 19,
+    "rule": "JAVA-INJ-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A path variable reaches Statement.executeQuery through a service and a DAO."
+  },
+  "ssrf/allowlist_other_value": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 22,
+    "rule": "JAVA-SSRF-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "The host allowlist checks a different URL than the one requested."
+  },
+  "ssrf/apache_http_get": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 15,
+    "rule": "JAVA-SSRF-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A request parameter is the URL of an Apache HttpGet."
+  },
+  "ssrf/constant_url": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-SSRF-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The request selects between constant URLs."
+  },
+  "ssrf/host_allowlist": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-SSRF-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The parsed URI is requested only after its host passes an allowlist."
+  },
+  "ssrf/host_equals_literal": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-SSRF-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The request is made only when the parsed host equals one literal."
+  },
+  "ssrf/java_http_client": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 15,
+    "rule": "JAVA-SSRF-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A request header supplies the URI of a java.net.http request."
+  },
+  "ssrf/jaxrs_client_target": {
+    "file": "src/main/java/com/example/HookResource.java",
+    "line": 17,
+    "rule": "JAVA-SSRF-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A JAX-RS query parameter is the target of a JAX-RS client call."
+  },
+  "ssrf/parsed_id": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-SSRF-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "Only an Integer.parseInt result is added to a fixed URL."
+  },
+  "ssrf/rest_template_url": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 14,
+    "rule": "JAVA-SSRF-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A request parameter is the whole URL given to RestTemplate."
+  },
+  "ssrf/review_fixed_host_path": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 14,
+    "rule": "JAVA-SSRF-001",
+    "severity": null,
+    "verdict": "review",
+    "why": "The host is a fixed literal and only the path is tainted."
+  },
+  "ssrf/review_fixed_host_query": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 15,
+    "rule": "JAVA-SSRF-001",
+    "severity": null,
+    "verdict": "review",
+    "why": "The host is a fixed literal and only the query string is tainted."
+  },
+  "ssrf/review_interface_no_impl": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 21,
+    "rule": "JAVA-SSRF-001",
+    "severity": null,
+    "verdict": "review",
+    "why": "The URL is built by an in-repo interface that has no implementation in the repo."
+  },
+  "ssrf/scheme_check_only": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 19,
+    "rule": "JAVA-SSRF-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "Checking only the scheme leaves the host under the caller's control."
+  },
+  "ssrf/servlet_okhttp": {
+    "file": "src/main/java/com/example/ReportServlet.java",
+    "line": 20,
+    "rule": "JAVA-SSRF-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A servlet request parameter is the URL of an OkHttp request."
+  },
+  "ssrf/tainted_host_in_service": {
+    "file": "src/main/java/com/example/ProbeService.java",
+    "line": 12,
+    "rule": "JAVA-SSRF-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "Request input is the host of a URL built in a service."
+  },
+  "ssrf/uri_template_variable": {
+    "file": null,
+    "line": null,
+    "rule": "JAVA-SSRF-001",
+    "severity": null,
+    "verdict": "none",
+    "why": "The value is only a URI template variable of a constant URL."
+  },
+  "ssrf/url_open_stream": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 14,
+    "rule": "JAVA-SSRF-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A URL built from request input is opened."
+  },
+  "ssrf/web_client_uri": {
+    "file": "src/main/java/com/example/ApiController.java",
+    "line": 16,
+    "rule": "JAVA-SSRF-001",
+    "severity": "high",
+    "verdict": "certain",
+    "why": "A request body value is the URI of a WebClient call."
+  }
+}
