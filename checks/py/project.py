@@ -522,9 +522,9 @@ class PyProject:
     def _candidates(self, importer: Module, name: str, guard: bool = False, suffix: bool = True) -> list:
         """The files an import of `name` in `importer` may load: parsed modules, or the ParsedFile of one that did
         not parse."""
-        return self._reach(importer, name, guard, suffix)[0]
+        return self._files_for(importer, name, guard, suffix)[0]
 
-    def _reach(self, importer: Module, name: str, guard: bool, suffix: bool = True) -> tuple:
+    def _files_for(self, importer: Module, name: str, guard: bool, suffix: bool = True) -> tuple:
         """(files, the one to read when there are several and the name has no module of its own).
 
         Any folder above the importer may be on the run-time path, marker or not; a marked root nearest to the
@@ -548,11 +548,14 @@ class PyProject:
             script = self._script_dir(importer)
             library = parts[0] in sys.stdlib_module_names
             bare = len(parts) == 1 and not guard
+            # A Lambda module has its own matching by name (checks/py/lambda_imports.py): only the marked roots and
+            # the script folder are searched for it.
+            lambda_code = importer.name in self._local and not guard
             nearest = max((i for i in range(len(here) + 1) if here[:i] in self._roots), default=0)
             found: dict = {}  # rel -> (depth of the folder, marked root or script folder, the file)
             for base in [*(here[:i] for i in range(len(here) + 1)), script]:
                 marked = base in self._roots or bool(script) and base == script
-                if not marked and (library or bare and self._is_package_dir(base)):
+                if not marked and (library or lambda_code or bare and self._is_package_dir(base)):
                     continue
                 stem = "/".join(base + parts)
                 for rel in (stem + "/__init__.py", stem + ".py"):
@@ -564,7 +567,7 @@ class PyProject:
                 found = {rel: v for rel, v in found.items() if v[0] >= nearest}
             files = [v[2] for v in found.values()]
             first = next((v[2] for v in found.values() if v[1]), None)
-            if not files and suffix and not library and (len(parts) > 1 or guard):
+            if not files and suffix and not library and not lambda_code and (len(parts) > 1 or guard):
                 files = [got for got in self._by_suffix(name) if got is not importer.pf and got is not importer
                          and getattr(got, "pf", None) is not importer.pf]
             if first is None and guard:
@@ -604,7 +607,7 @@ class PyProject:
             got = local.get(name)
             if got is not None:
                 return got
-        near, first = self._reach(importer, name, guard)
+        near, first = self._files_for(importer, name, guard)
         if len(near) == 1:
             return near[0] if isinstance(near[0], Module) else None  # None: that file did not parse
         got = self.module(name)
