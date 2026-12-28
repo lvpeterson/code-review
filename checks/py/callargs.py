@@ -20,6 +20,9 @@ UNREAD = type("Unread", (), {"__repr__": lambda self: "?"})()  # a switch whose 
 _ROOTS = frozenset({"request", "g", "session", "current_user"})
 _RUNTIME_PKGS = ("flask.request", "flask.g", "flask.session", "flask_login.", "flask_jwt_extended.")
 _TEST_LEAF = re.compile(r"(is|has|can)_|(bool|isinstance|hasattr|any|all|startswith|endswith)$")
+# What was asked, not who asks: comparing it with a setting decides whether a check runs at all.
+_ASKED = frozenset({"path", "full_path", "path_info", "url", "base_url", "url_path", "url_rule", "endpoint", "method",
+                    "blueprint", "host", "remote_addr"})
 _PARAM_MARKS = frozenset({"Depends", "Security", "Header", "Query", "Cookie", "Form", "Body", "Path", "File"})
 _PURE = {"bool": bool, "str": str, "int": int, "len": len, "any": any, "all": all}
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -246,6 +249,7 @@ class _Reader:
         self.env = env
         self.data = data | _ROOTS  # names that hold request or user data, or a local that reads no switch
         self.maybe = maybe
+        self.direct = True  # a comparison met now is itself the check, not what decides whether one runs
 
     def reads(self, e: ast.AST) -> bool:
         return bool(_names(e) & self.env.keys())
@@ -254,9 +258,9 @@ class _Reader:
         return not self.reads(e) and bool(_names(e) & self.data)
 
     def compares(self, e: ast.AST) -> bool:
-        """`e` asks about the request or the user, with a value the call gives."""
-        if any(isinstance(n, ast.Name) and self.env.get(n.id) == () for n in ast.walk(e)):
-            return False  # nothing to compare with: it may never say no
+        """`e` asks about the request or the user, with a value the call gives, and that is the check."""
+        if not self._about_the_caller(e):
+            return False
         if isinstance(e, ast.Compare) and len(e.ops) == 1 and not isinstance(e.ops[0], (ast.Is, ast.IsNot)):
             sides = (e.left, e.comparators[0])
             return any(self._is_data(a) and not (self.reads(b) and any(isinstance(n, ast.Call) for n in ast.walk(b)))
@@ -266,14 +270,30 @@ class _Reader:
             return isinstance(e.func, ast.Attribute) and root in self.data and root not in self.env
         return False
 
+    def _about_the_caller(self, e: ast.AST) -> bool:
+        """A comparison in `e` can be the check: it stands on its own, is not about what was asked, and has
+        something to compare with."""
+        return self.direct and not any(
+            isinstance(n, ast.Attribute) and n.attr in _ASKED
+            or isinstance(n, ast.Name) and self.env.get(n.id) == () for n in ast.walk(e))
+
     def switched(self, e: ast.AST) -> bool:
         if not self.reads(e):
             return False
         if isinstance(e, ast.UnaryOp):
             return self.switched(e.operand)
         if isinstance(e, ast.BoolOp):
-            return any(map(self.switched, e.values))
+            return any(self.operands(e, self.switched))
         return not self.compares(e)
+
+    def operands(self, e: ast.BoolOp, ask) -> list:
+        """`ask` of every operand. Beside a test that reads no switch, a comparison decides whether it runs."""
+        was = self.direct
+        self.direct = was and not (isinstance(e.op, ast.And) and not all(map(self.reads, e.values)))
+        try:
+            return [ask(v) for v in e.values]
+        finally:
+            self.direct = was
 
     def must(self, e: ast.expr, truth: bool) -> Optional[ast.expr]:
         """A condition free of switches under which `e` has the value `truth` whatever they are; None."""
@@ -284,7 +304,7 @@ class _Reader:
         if not isinstance(e, ast.BoolOp):
             return None
         need_all = isinstance(e.op, ast.And) == truth
-        parts = [self.must(v, truth) for v in e.values]
+        parts = self.operands(e, lambda v: self.must(v, truth))
         if need_all and None in parts:
             return None
         parts = [p for p in parts if p is not None]
@@ -308,13 +328,17 @@ class _Reader:
             stops = isinstance(e.op, ast.Or)  # an operand with this truth decides the whole test
             left: list = []
             unread = False
-            for v in e.values:
+
+            def asked(v: ast.expr) -> tuple:
                 try:
-                    kind, got = self.test(v)
+                    return self.test(v)
                 except _Unread:
+                    return ("unread", None)
+
+            for kind, got in self.operands(e, asked):
+                if kind == "unread":
                     unread = True
-                    continue
-                if kind == "run":
+                elif kind == "run":
                     left.append(got)
                 elif bool(got) is stops:
                     return ("const", stops)
@@ -329,7 +353,8 @@ class _Reader:
         if got is not _NO:
             return ("const", got)
         read = _names(e) & self.env.keys()
-        if self.compares(e) or _names(e) & self.data and all(_filled(self.env[n]) for n in read):
+        if self.compares(e) or self._about_the_caller(e) and _names(e) & self.data \
+                and all(_filled(self.env[n]) for n in read):
             return ("run", e)  # a question about the request, over values the call writes out
         raise _Unread
 
@@ -376,6 +401,8 @@ class _Reader:
                 break
             if isinstance(st, (ast.If, ast.While, ast.For, ast.AsyncFor, ast.Assert, ast.Match)):
                 on = getattr(st, "test", None) or getattr(st, "iter", None) or getattr(st, "subject", None)
+                self.direct = not any(isinstance(n, (ast.If, ast.IfExp)) for s in getattr(st, "body", [])
+                                      if isinstance(st, ast.If) for n in ast.walk(s))
                 if self.maybe and self.switched(on):
                     arms = [c.body for c in st.cases] if isinstance(st, ast.Match) \
                         else [getattr(st, "body", []), getattr(st, "orelse", [])]
@@ -422,6 +449,7 @@ class _Reader:
                     elif isinstance(st, (ast.If, ast.While)):
                         st = copy.copy(st)
                         st.test = got
+            self.direct = True
             if isinstance(st, _FUNC):
                 new = copy.copy(st)
                 shadowed = set(_params(st))
@@ -594,6 +622,7 @@ def _read(fn: ast.AST, env: dict) -> ast.AST:
         break
     node.body = body or [ast.copy_location(ast.Pass(), node)]
     node._env, node._unread = held, maybe
+    node._written = fn if maybe else None  # what is left out must not be why the rest looks sound
     # Not as written: what is left has to be a check that cannot be passed, also for a hook.
     node._changed = maybe or [ast.dump(s) for s in node.body] != [ast.dump(s) for s in fn.body]
     return node

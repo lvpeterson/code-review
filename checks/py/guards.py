@@ -1255,6 +1255,10 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
         return all(guard_sound(project, m, prof, depth, seen)
                    for m in (find_method(project, sym, n) for n in sorted(_ENTRY)) if m is not None)
     fn = sym.node
+    written = getattr(fn, "_written", None)
+    if written is not None and not guard_sound(project, Symbol(sym.module, sym.qualname, sym.kind, written),
+                                               prof, depth, seen):
+        return False
     denyish, swallows = _tools(project, sym, prof)
     module = sym.module
     bound = _bound_params(project, module, fn, prof.plain_params)

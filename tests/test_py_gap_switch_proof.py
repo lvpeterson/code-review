@@ -236,6 +236,54 @@ N8["django_mixin"] = _django(
     "    def get(self, request): return HttpResponse('x')\n", "path('admin/users', views.X.as_view())")
 N8["fastapi_middleware"] = _fa_middleware(_FA_CHECK, "check(request, strict=settings.STRICT)")
 
+# A comparison with a value the call gives, which only decides whether the login test runs, is a switch.
+_NOBODY = "not current_user.is_authenticated: abort(401)\n"
+GATED = {
+    "and_path": _hook(f"def check(only=None):\n    if request.path == only and {_NOBODY}", "check(settings.ONLY)"),
+    "and_method": _hook(f"def check(methods=()):\n    if request.method in methods and {_NOBODY}",
+                        "check(settings.METHODS)"),
+    "and_literal": _hook(f"def check(only):\n    if request.path == only and {_NOBODY}", "check('/x')"),
+    "nested": _hook(f"def check(only=None):\n    if request.path == only:\n        if {_NOBODY}",
+                    "check(settings.ONLY)"),
+    "exempt_path": _hook(f"def check(skip=()):\n    if request.path in skip: return\n    if {_NOBODY}",
+                         "check(settings.PUBLIC)"),
+    "exempt_endpoint": _hook(f"def check(skip):\n    if request.endpoint == skip: return\n    if {_NOBODY}",
+                             "check(settings.PUBLIC)"),
+    "prefix": _hook(f"def check(prefix):\n    if not request.path.startswith(prefix): return\n    if {_NOBODY}",
+                    "check(settings.PREFIX)"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(GATED))
+def test_a_comparison_that_gates_the_login_test_is_a_switch(tmp_path, name):
+    route, found, _findings = _scan(tmp_path, GATED[name])
+    assert route.meta["auth_state"] == "unknown" and ("AUTH-001", "REVIEW") in found
+
+
+# A decorator that may hand back the view itself.
+_EITHER = ("def require(on=True):\n    def deco(f):\n        @wraps(f)\n        def w(*a, **k):\n"
+           "            if not current_user.is_authenticated: abort(401)\n            return f(*a, **k)\n{}    return deco\n")
+HANDED_BACK = {name: _flask(_EITHER.format(tail), f"@app.route('{_PATH}', methods=['POST'])\n@require(settings.ON)\n"
+                                                    "def p(): return 'x'\n")
+               for name, tail in {"either": "        return w if on else f\n",
+                                  "picked": "        chosen = w if on else f\n        return chosen\n",
+                                  "rebound": "        if not on: w = f\n        return w\n",
+                                  "late": "        if not on: return f\n        return w\n"}.items()}
+
+
+@pytest.mark.parametrize("name", sorted(HANDED_BACK))
+def test_a_decorator_that_may_hand_back_the_view_does_not_protect(tmp_path, name):
+    assert _scan(tmp_path, HANDED_BACK[name])[0].meta["auth_state"] != "protected"
+
+
+def test_leaving_a_branch_out_does_not_make_the_rest_sound(tmp_path):
+    """The check is unsound as written (its denial depends on the method); the setting must not hide that."""
+    case = _on_dep("def get_user(methods):\n    def dep(request: Request, t=Depends(oauth)):\n"
+                   "        u = verify_token(t)\n        if u is None and request.method in methods: raise HTTPException(401)\n"
+                   "        return u\n    return dep\n", "get_user(settings.METHODS)")
+    assert _scan(tmp_path, case)[0].meta["auth_state"] == "unknown"
+
+
 GROUPS = {"N1": N1, "N2": N2, "N3": N3, "N4": N4, "N5": N5, "N6": N6, "N7": N7, "N8": N8, "N9": N9}
 CASES = {f"{group}-{name}": case for group, cases in GROUPS.items() for name, case in cases.items()}
 
