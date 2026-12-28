@@ -134,7 +134,7 @@ def _url_state(app, name: str) -> Optional[bool]:
 
 def _fastapi_docs(project: PyProject, routes: list) -> list:
     out = []
-    protected = any(r.meta.get("auth_state") == pyauth.PROTECTED for r in routes)
+    protected = any(r.meta.get("auth_state") == pyauth.PROTECTED or r.meta.get("auth_lowered") for r in routes)
     for app in cm.asgi_apps(project):
         if app.kind != "fastapi" or skip_file(app.file):
             continue
@@ -304,6 +304,11 @@ def _auth(route) -> str:
     return route.meta.get("auth_state") or pyauth.UNKNOWN
 
 
+def _newer_rank(route) -> int:
+    """A newer version whose check is no longer proven still has one to compare the older with."""
+    return _RANK[pyauth.PROTECTED if route.meta.get("auth_lowered") else _auth(route)]
+
+
 def _versioned(project: PyProject, routes: list) -> dict:
     """{version: [(resource, route)]} in route order."""
     out: dict = {}
@@ -333,7 +338,7 @@ def _route_versions(project: PyProject, routes: list) -> list:
             if not r.meta.get("methods_unknown"):     # hidden methods may be any: compare with every newer one
                 newer = [o for o in newer
                          if o.meta.get("methods_unknown") or set(o.methods) & set(r.methods)] or newer
-            if newer and _RANK[_auth(r)] < max(_RANK[_auth(o)] for o in newer):
+            if newer and _RANK[_auth(r)] < max(_newer_rank(o) for o in newer):
                 weaker.append(r.path)
         old = sorted({_auth(r) for _res, r in groups[version]})
         new = sorted({_auth(r) for _res, r in groups[newest]})

@@ -144,9 +144,12 @@ _APPS = {
     "fastapi": "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/x')\ndef x():\n    return 'ok'\n",
     "django": "from django.http import HttpResponse\ndef x(request):\n    return HttpResponse('ok')\n",
 }
-_ANY_WEB = ("shown as protected when it is not", "two files share a name", "main folder", "defined twice", "role", "is_active",
-            "ownership")
-_FLASK_ONLY = ("optional=True", "method_decorators", "MethodView", "dispatch_request")
+_ANY_WEB = ("shown as protected when it is not", "import path", "started from", "setattr", "library's attribute",
+            "class body", "organization, team or tenant counts as ownership", "colleague's private record",
+            "hands back the bare function", "replaced by a constant", "never called", "bound twice in the same words",
+            "ownership helper matches two files")
+_CLOSED = ("optional=True", "method_decorators", "MethodView", "dispatch_request", "main folder", "defined twice",
+           "from another module", "inside a function", "role", "is_active")
 
 
 @pytest.mark.parametrize("framework", sorted(_APPS))
@@ -154,12 +157,12 @@ def test_login_note_names_each_way_a_route_can_read_as_protected(tmp_path, frame
     notes = _notes(tmp_path, {"app.py": _APPS[framework]}, [framework], _LOGIN)
     assert len(notes) == 1, notes
     assert [p for p in _ANY_WEB if p not in notes[0]] == []
-    assert [p for p in _FLASK_ONLY if (p in notes[0]) != (framework == "flask")] == []
+    assert [p for p in _CLOSED if p in notes[0]] == []
 
 
 def test_one_login_note_for_several_frameworks(tmp_path):
     notes = _notes(tmp_path, {"app.py": _APPS["flask"], "api.py": _APPS["fastapi"]}, ["fastapi", "flask"], _LOGIN)
-    assert len(notes) == 1 and "optional=True" in notes[0], notes
+    assert len(notes) == 1, notes
 
 
 def test_no_login_note_without_a_web_framework(tmp_path):
