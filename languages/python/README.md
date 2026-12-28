@@ -580,7 +580,8 @@ parent already shown to be owned, or a project helper doing one of these.
 Evidence that cannot be read gives REVIEW. A role or scope requirement, or a
 route with no authentication, lowers the finding one step; it does not clear it.
 
-A DynamoDB key or item clears a call only on a full proof. When the check
+A DynamoDB key or item clears a call only on a proof, which has the gaps named
+below. When the check
 cannot finish a handler, the DynamoDB calls that can be found from it are listed as
 REVIEW, and a scan note names the rule that failed; a call behind an object made at
 module level (`repo = Repo(table)`) may be missing from that list. The user must be the
@@ -599,21 +600,50 @@ of the handler; in the caller that passed it in; and in the project functions it
 is handed to, which are read. This covers the keys and items of a batch or
 transaction however they are put into the request. A write of client data found there is judged as if
 the handler made it, and a use that is not known to be a pure read is REVIEW.
-Code that is not followed adds nothing only when all of these hold: nothing
-else in the whole call is client data; every argument, and the object or module
-the method is called on, is proven to be plain data; and that receiver was never
-given client data. One proof serves names, parameters, attributes, module-level
-values and call results. Plain data is a constant; the request, the event and the
-context the handler is given; a list or dict of plain data; what a library
-computes from plain data; an instance of a project class that defines no method
-(`__init__` aside) and is given and keeps only plain data; and a module-level
-value made of these that nothing in the project fills or sets anew, in this file
-or another. Not proven, so REVIEW: a function, lambda, method or `partial`; a
-class that defines code, or an instance of one; a module-level list or dict that
-is appended to; a name or object that was given such a thing in the same
-function, or by a helper it is passed to (`p.add(step)` then `p.run(item)`,
-`tool.register(step)` then `tool.apply(item)`); a helper under a project
-decorator; and whatever cannot be told. A list, dict or object that holds the
+Code that is not followed adds nothing only when the check can prove all of
+these: nothing else in the whole call is client data; every argument, and the
+object or module the method is called on, is plain data; and that receiver was
+never given client data. One proof serves names, parameters, attributes,
+module-level values and call results. It follows the usual ways of filling a
+value, not every way, so it can take a value for plain data when it is not.
+Plain data is a constant; the request, the event and the context the handler is
+given; a list or dict of plain data; what a library computes from plain data; an
+instance of a project class that defines no method (`__init__` aside) and is
+given and keeps only plain data; and a module-level value made of these, unless
+the proof sees the project fill or rebind it by name (`STEPS.append(f)` or
+`H[k] = v`, in this file or another, or `global HOOK`). Not proven, so REVIEW: a
+function, lambda, method or `partial` that is handed over, a helper under a
+project decorator included; a class that defines code, or an instance of one; a
+module-level list or dict that is appended to by name; a name or object given
+such a thing in one of the usual ways in the same function, or by a helper it is
+passed to (`p.add(step)` then `p.run(item)`, `tool.register(step)` then
+`tool.apply(item)`).
+
+**Silence is not proof of an ownership check.** Code that the scanner does not
+follow may change the record, and some such handlers get no finding at all. Not
+followed, where that code changes the item in place:
+
+- a module-level value filled some other way: passed to a function that appends
+  to it (`reg(STEPS, f)`), appended to under a second name or through what a
+  function returns (`got().append(f)`), set as an attribute (`settings.HOOK = f`,
+  `Conf.hook = f`, `setattr`), or set under a condition (`HOOK = None`, then
+  `if FLAG: HOOK = f`, or a `try` import);
+- an object given code by a decorator (`@p.step`), a chained call
+  (`p.stage('fix').add(f)`), a library function (`tool.attach(p, f)`), a second
+  name (`steps = self.steps; steps.append(f)`), a loop or `with` name, or
+  `p >> f`; also `tool.on(item).apply(f)`, a method named like a logging or table
+  call (`p.log(f)`, `p.query(f)`), `list.append(fs, f)` or `heapq.heappush`;
+- code inside square brackets, such as a validator in `Annotated[...]`
+  (`TypeAdapter(Annotated[dict, BeforeValidator(fill)])`, or the same type on a
+  model field);
+- an object that holds the item and is then filled under a second name
+  (`ctx = self.ctx; ctx.body = body`, `rows = ctx.rows; rows.append(item)`), by
+  a method that returns `self` (`OrderContext(item).set(body)`), or two
+  attributes down (`self.a.b.item = item`);
+- what a project decorator on a helper does when the helper is called with the
+  item.
+
+A list, dict or object that holds the
 item beside client data counts as client data, and an object of a project class
 holds what its constructor was given. So library code that keeps the request
 somewhere itself and is then given only the item is not seen, nor is a function

@@ -125,7 +125,11 @@ def _dynamo_note(project: PyProject, running) -> list:
                      "only the item, a function such code was given at import, a change through what a method of an "
                      "object that holds the item returns, an object that holds it handed on in a rarer way (`[self]`, "
                      "`with ctx:`, `partial`), or a tenant or account claim beside a client value in a column that does not "
-                     "name a person (such as `sk`), can go unreported.")
+                     "name a person (such as `sk`), can go unreported. So can a change by code that is not followed: a module-level "
+                     "value filled indirectly or under a condition, code given to an object by a decorator, a chain, a library "
+                     "function or a second name, code inside `Annotated[...]`, an object that holds the item filled under a "
+                     "second name or two attributes down, or a project decorator on a helper. Silence there is not proof of an "
+                     "ownership check.")
     return [f"DynamoDB limits: {' '.join(parts)}"] if parts else []
 
 
