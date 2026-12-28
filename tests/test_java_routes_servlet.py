@@ -491,3 +491,22 @@ def test_r3_component_web_servlet_reason_does_not_call_it_unknown(tmp_path):
     code = 'package x; @WebServlet("/w") @Component class S extends HttpServlet { protected void doGet' + REQ + " {} }"
     rs = boot(tmp_path, {J + "S.java": code})
     assert not [r for r in rs if "not a known annotation" in r.meta.get("auth_unresolved", "")]
+
+
+# -- fix round 4 ---------------------------------------------------------------
+
+def test_r4_servlet_component_scan_must_be_proven(tmp_path):
+    w = {J + "W.java": ann('@WebServlet("/w")', "W")}
+    scan = "package x; @ServletComponentScan %s @Configuration class C {}"
+    main = "package x; @SpringBootApplication %s class App {}"
+    ok = {"on main": {J + "App.java": main % "@ServletComponentScan"}, "component": {J + "C.java": scan % ""}}
+    bad = {"main profile": {J + "App.java": main % '@ServletComponentScan @Profile("dev")'},
+           "scan profile": {J + "C.java": scan % '@Profile("dev")'},
+           "conditional": {J + "C.java": scan % '@ConditionalOnProperty("a")'},
+           "unknown annotation": {J + "App.java": main % "@ServletComponentScan @Mystery"},
+           "not scanned": {"src/main/java/y/C.java": "package y; @ServletComponentScan(\"x\") @Configuration class C {}"}}
+    for name, files in {**ok, **bad}.items():
+        r = next(r for r in boot(tmp_path / name, {**w, **files}) if r.path == "/w")
+        assert ("auth_unresolved" in r.meta) == (name in bad), name
+        if name in bad:
+            assert "not shown to be scanned" in r.meta["auth_unresolved"], name

@@ -255,7 +255,7 @@ class _Discovery:
             self.by_name.setdefault(t.qualified, []).append(t)
         self.annotated: dict[str, list[TypeDecl]] = {}   # servlet name -> @WebServlet classes
         self._facts: dict[str, tuple] = {}
-        self._scans: dict[str, list[str]] = {}
+        self._scans: dict[str, list[tuple]] = {}
         self._mains: dict[str, list] = {}
         self.remapped = False   # url mappings are changed somewhere that is not followed
         # (file, where, the servlet may be replaced) for changes outside a bean's own method
@@ -275,11 +275,11 @@ class _Discovery:
                                  _unit_doubt(self.model, unit))
         return self._facts[unit]
 
-    def scanned(self, unit: str, package: str) -> bool:
-        """A `@ServletComponentScan` of the unit covers `package`."""
+    def scanners(self, unit: str, package: str) -> list[TypeDecl]:
+        """The classes of the unit whose `@ServletComponentScan` covers `package`."""
         if unit not in self._scans:
             dirs = {m.dir for m in _closure(self.model, unit)}
-            found: list[str] = []
+            found: list[tuple] = []
             for t in self.types:
                 if self.model.module_of(t.file).dir not in dirs:
                     continue
@@ -288,16 +288,16 @@ class _Discovery:
                     if _simple(a.name) != "ServletComponentScan":
                         continue
                     if not a.args:
-                        found.append(t.package)
+                        found.append((t.package, t))
                     for key in ("value", "basePackages"):
                         if key in a.args:
-                            found += self.index.string_values(a.args[key], f, t) or []
+                            found += [(p, t) for p in self.index.string_values(a.args[key], f, t) or []]
                     for e in routes_spring._items(a.args.get("basePackageClasses") or {"k": "array"}):
                         hit = self.index.resolve_type(e.get("type", ""), f)
                         if hit is not None:
-                            found.append(hit.package)
+                            found.append((hit.package, t))
             self._scans[unit] = found
-        return any(not p or package == p or package.startswith(p + ".") for p in self._scans[unit])
+        return [c for p, c in self._scans[unit] if not p or package == p or package.startswith(p + ".")]
 
     def mains(self, mod) -> list:
         """The Boot main classes of a module, read with the Servlet annotations known."""
@@ -357,8 +357,13 @@ class _Discovery:
         stack, boot, doubt = self.facts(unit)
         if doubt:
             return doubt
-        if boot and not self.scanned(unit, t.package):
-            return "Spring Boot registers @WebServlet only with a @ServletComponentScan that covers it"
+        if boot:
+            carriers = self.scanners(unit, t.package)
+            if not carriers:
+                return "Spring Boot registers @WebServlet only with a @ServletComponentScan that covers it"
+            whys = [self.unscanned(c, unit) for c in carriers]
+            if all(whys):
+                return f"@ServletComponentScan on {carriers[0].name}: {whys[0]}"
         if stack == "embedded":
             return "" if boot else "no war packaging or web.xml: whether @WebServlet is read is not known"
         module = self.model.module_of(t.file).dir
