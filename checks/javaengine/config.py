@@ -472,6 +472,8 @@ class _YamlDoc:
             for n, part in enumerate(parts):
                 self.out.append((f"{base}[{n}]", _scalar(part), line))
         else:
+            if not parts and not key and prefix.endswith("]"):
+                self.out.append((prefix, "", line))  # `- {}` is still an item of the list
             for part in parts:
                 kv = _split_key(part) if ":" in part else None
                 if kv is None:

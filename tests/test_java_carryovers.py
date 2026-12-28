@@ -224,3 +224,10 @@ def test_self_invocation_own_override_without_interface_annotation(tmp_path):
         "package x; interface I { void go(); } class B { @Transactional public void go(int i) {} } "
         "class C extends B implements I { public void go() {} void h() { go(); } }"})
     assert rules_auth.check_self_invocation(fresh_model(tmp_path)) == []
+
+
+def test_get_list_keeps_an_empty_mapping_item(tmp_path):
+    write_tree(tmp_path, {"src/main/java/A.java": "class A {}",
+                          "src/main/resources/application.yml": "rules:\n  - {}\n  - name: b\nother: {}\n"})
+    c = fresh_model(tmp_path).config_for("src/main/java/A.java")
+    assert [v.value for v in c.get_list("rules")] == ["", "b"] and c.get_list("other") is None
