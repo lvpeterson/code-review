@@ -18,6 +18,19 @@ _WRITE_REQUESTS = {"PutRequest": "put_item", "DeleteRequest": "delete_item"}
 _TRANSACT = {"Get": "get_item", "Put": "put_item", "Delete": "delete_item", "Update": "update_item",
              "ConditionCheck": ""}  # a condition check reads and writes nothing
 _MAX = 8
+_LEFT_OVER = frozenset({"UnprocessedKeys", "UnprocessedItems"})
+
+
+def _retried(node) -> bool:
+    """What the service says it has not done yet of a batch: a part of a request already judged."""
+    if isinstance(node, ast.Subscript):
+        key = node.slice
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" \
+            and node.args:
+        key = node.args[0]
+    else:
+        return False
+    return isinstance(key, ast.Constant) and key.value in _LEFT_OVER
 
 
 class Requests:
@@ -111,6 +124,8 @@ class Requests:
 
     def _dict(self, node, depth: int = 0) -> list:
         """(key node, value node) of the dict `node`."""
+        if _retried(node):
+            return []
         if isinstance(node, ast.Dict) and depth < _MAX:
             out = []
             for k, v in zip(node.keys, node.values):

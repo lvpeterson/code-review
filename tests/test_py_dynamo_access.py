@@ -240,6 +240,12 @@ _BULK_CLEAN = {
                  "dynamodb.batch_get_item(RequestItems={'orders': {'Keys': keys}})",
     "server_keys": "dynamodb.batch_get_item(RequestItems={'orders': {'Keys': [{'id': 'settings'}]}})",
     "server_unread": "dynamodb.batch_write_item(RequestItems=build())",
+    "retried": "request = {'orders': {'Keys': [{'user_id': sub}]}}\nwhile request:\n"
+               "    got = dynamodb.batch_get_item(RequestItems=request)\n"
+               "    request = got.get('UnprocessedKeys')",
+    "retried_direct": "got = dynamodb.batch_get_item(RequestItems={'orders': {'Keys': [{'user_id': sub}]}})\n"
+                      "while got['UnprocessedKeys']:\n"
+                      "    got = dynamodb.batch_get_item(RequestItems=got['UnprocessedKeys'])",
     "own_delete": "client.batch_write_item(RequestItems={'orders': "
                   "[{'DeleteRequest': {'Key': {'user_id': {'S': sub}, 'order_id': {'S': oid}}}}]})",
     "own_transact": "client.transact_write_items(TransactItems=[{'Delete': {'TableName': 'orders', "
