@@ -161,8 +161,97 @@ def _locate(model, route):
     return None
 
 
+def _declared(model, refs) -> list | None:
+    """(method, type, file) for each (file, type, method index) reference, or None."""
+    out = []
+    for path, qualified, index in refs:
+        f = model.file(path)
+        t = next((x for x in iter_types(f) if x.qualified == qualified), None) if f else None
+        if t is None or index >= len(t.methods):
+            return None
+        out.append((t.methods[index], t, f))
+    return out
+
+
+def _hierarchy_verdict(model, sec, route) -> tuple[str, str, str] | None:
+    """The method-security verdict of a controller route, from every declaration of its handler;
+    None when the declarations cannot be located."""
+    decls = _declared(model, route.meta.get("declarations") or ())
+    maybes = _declared(model, route.meta.get("maybe_declarations") or ())
+    cf = model.file(route.meta.get("controller_file") or "")
+    ctl = next((x for x in iter_types(cf) if x.qualified == route.meta.get("controller")), None) \
+        if cf else None
+    if not decls or maybes is None or ctl is None:
+        return None
+    run, declarer, _f = decls[0]
+    if any(m is not run and (m.name, m.line, len(m.params)) == (run.name, run.line, len(run.params))
+           for m in declarer.methods):
+        return None  # same-line overloads are not told apart
+    idx = model.index
+    name = route.handler_name
+    none = ("none", "", "")
+
+    def of_type(x: TypeDecl) -> tuple[str, str, str]:
+        f = idx.file_of(x)
+        return _level(model, sec, [(a, f) for a in x.annotations], x, None, x.name)
+
+    def agreed(types) -> tuple[str, str, str]:
+        got = [v for v in map(of_type, types) if v[0] != "none"]
+        if len({v[0] for v in got}) > 1:
+            return "unknown", "", f"class-level security above {ctl.name} disagrees for {name}()"
+        return got[0] if got else none
+
+    def method_level(group) -> tuple[str, str, str]:  # the nearest annotated declaration wins
+        for m, t, f in group:
+            v = _level(model, sec, [(a, f) for a in m.annotations], t, None, name)
+            if v[0] != "none":
+                return v
+        return none
+
+    def class_level(declaring: TypeDecl) -> tuple[str, str, str]:
+        if declaring is ctl:
+            own = of_type(ctl)
+            return own if own[0] != "none" else agreed(idx.supertypes(ctl))
+        below = [ctl]  # the controller and the superclasses under the declaring type
+        for s in idx.supertypes(ctl):
+            if s is declaring:
+                break
+            if s.kind == "class":
+                below.append(s)
+        near = next((v for v in map(of_type, below) if v[0] != "none"), none)
+        far = of_type(declaring)
+        if far[0] == "none":
+            far = agreed(idx.supertypes(declaring))
+        if near[0] == "none":
+            if far[0] != "none":
+                return far
+            if agreed(idx.supertypes(ctl))[0] == "none":
+                return none
+        if near[0] == far[0]:
+            return near
+        return ("unknown", "", f"class-level security of {ctl.name} and of {declaring.name}, which "
+                               f"declares {name}(), disagree")
+
+    res = method_level(decls)
+    fallback = class_level(decls[0][1]) if res[0] == "none" else None
+    res = fallback or res
+    for c in maybes:
+        other = method_level([c])
+        if other[0] == "none":
+            if not route.meta.get("path_unresolved"):
+                continue  # certainly the same method: an unannotated declaration adds nothing
+            other = class_level(decls[0][1])
+        if other[0] != res[0]:
+            return "unknown", "", "ambiguous overload"
+    return res
+
+
 def _method_verdict(model, sec, route) -> tuple[str, str, str]:
     """(M state in protected|public|unknown|none, source, reason); method beats class."""
+    if route.meta.get("declarations"):
+        got = _hierarchy_verdict(model, sec, route)
+        if got is not None:
+            return got
     found = _locate(model, route)
     if found is None:
         return _recorded_verdict(sec, route)

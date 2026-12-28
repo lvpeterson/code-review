@@ -8,7 +8,7 @@ from core.fsutil import read_text_safe
 from core.models import Route
 from core.paths import join_path_segments
 
-from checks.javaengine.ir import Annotation, FileIR, Method, TypeDecl, iter_types, overlaps
+from checks.javaengine.ir import Annotation, FileIR, Method, Param, TypeDecl, iter_types, overlaps
 
 _VERBS = {"GetMapping": "GET", "PostMapping": "POST", "PutMapping": "PUT",
           "DeleteMapping": "DELETE", "PatchMapping": "PATCH"}
@@ -27,6 +27,10 @@ _REPOS = {"Repository", "CrudRepository", "PagingAndSortingRepository", "JpaRepo
           "ListCrudRepository", "MongoRepository"}
 _API_RETURNS = ("ResponseEntity", "HttpEntity", "Mono", "Flux")
 _UNRESOLVED = "<unresolved>"
+# parameter types that are never a type variable
+_FIXED_TYPES = {"boolean", "byte", "short", "char", "int", "long", "float", "double", "Boolean", "Byte",
+                "Short", "Character", "Integer", "Long", "Float", "Double", "String", "Object",
+                "Number", "CharSequence"}
 _XML = re.compile(r"xml", re.IGNORECASE)
 
 
@@ -99,15 +103,57 @@ def _is_false(e) -> bool:
 
 
 @dataclass
-class _Handler:
-    owner: TypeDecl           # type declaring the handler method
+class _Decl:
+    """One declaration of a method in a controller's hierarchy."""
+    owner: TypeDecl
     method: Method
+    index: int                # position in `owner.methods`
+    sig: tuple                # per parameter: (simple name, array dimensions, qualified name | None)
+
+
+@dataclass
+class _Group:
+    """The declarations of one signature, nearest first."""
+    exact: list
+    maybe: list               # matched by name and arity only: a type variable is involved
+
+
+@dataclass
+class _Handler:
+    decls: list               # _Decl of the signature; the first is the one that runs
+    maybes: list              # _Decl that may or may not be the same signature
     mapping: Annotation
     map_owner: TypeDecl       # type declaring the mapping annotation
     map_method: Method        # method carrying the mapping annotation
-    inherited: Method | None  # supertype method the mapping was inherited from
     kind: str = "RequestMapping"  # effective mapping annotation (meta-annotations resolved)
     composed: bool = False    # mapping comes from a composed annotation
+    uncertain: bool = False   # it cannot be told that this mapping reaches this method
+
+    @property
+    def owner(self) -> TypeDecl:
+        return self.decls[0].owner
+
+    @property
+    def method(self) -> Method:
+        return self.decls[0].method
+
+
+def _compare(a: tuple, b: tuple) -> str:
+    """"same", "maybe" (a type variable may make them the same) or "different" signatures."""
+    if len(a) != len(b):
+        return "different"
+
+    def variable(x, y) -> bool:  # `T` can stand for any reference type, arrays included
+        return x[2] is None and x[0] not in _FIXED_TYPES and x[1] <= y[1]
+
+    out = "same"
+    for x, y in zip(a, b):
+        if x[:2] == y[:2] and not (x[2] and y[2] and x[2] != y[2]):
+            continue
+        if not (variable(x, y) or variable(y, x)):
+            return "different"
+        out = "maybe"
+    return out
 
 
 class _Discovery:
@@ -223,34 +269,153 @@ class _Discovery:
                 return a, kind, _short(a.name) not in _MAPPINGS
         return None
 
+    def _param_sig(self, p: Param, f: FileIR) -> tuple:
+        base = p.type.split("<", 1)[0].replace("[]", "").replace("...", "").strip()
+        base = base.split()[-1] if base else ""
+        full = base if "." in base else None
+        if base and full is None:
+            decl = self.index.resolve_type(base, f)
+            full = decl.qualified if decl is not None else \
+                next((i for i in f.imports if i.rsplit(".", 1)[-1] == base), None)
+        return _short(base), p.type.count("[]") + bool(p.varargs), full
+
+    def _hierarchy(self, t: TypeDecl) -> tuple[list[TypeDecl], list[TypeDecl], bool]:
+        """(the class and its superclasses, their interfaces with sub-interfaces before parents,
+        whether a superclass is outside the repository)."""
+        classes, open_top, cur = [t], False, t
+        while cur.extends:
+            up = self.index.resolve_type(cur.extends[0], self.index.file_of(cur))
+            if up is None:
+                open_top = True
+                break
+            if up in classes:
+                break
+            classes.append(up)
+            cur = up
+        post: list[TypeDecl] = []
+        seen: set[int] = set()
+
+        def visit(owner: TypeDecl, names: list[str]) -> None:
+            for name in reversed(names):
+                i = self.index.resolve_type(name, self.index.file_of(owner))
+                if i is not None and i.kind == "interface" and id(i) not in seen:
+                    seen.add(id(i))
+                    visit(i, i.extends)
+                    post.append(i)
+
+        for c in reversed(classes):
+            visit(c, c.implements)
+        return classes, post[::-1], open_top
+
+    @staticmethod
+    def _hidden(d: _Decl, group: _Group) -> bool:
+        """A package-private method is not overridden from another package."""
+        return (d.owner.kind == "class" and not {"public", "protected"} & d.method.modifiers
+                and d.owner.package != group.exact[0].owner.package)
+
+    def _groups(self, classes, interfaces) -> tuple[list[_Group], list[_Decl]]:
+        """(the overridable methods by signature, the private and static class methods)."""
+        groups: list[_Group] = []
+        alone: list[_Decl] = []
+        for owner in classes + interfaces:
+            f = self.index.file_of(owner)
+            pending = []
+            for i, m in enumerate(owner.methods):
+                if not self._real(m):
+                    continue
+                d = _Decl(owner, m, i, tuple(self._param_sig(p, f) for p in m.params))
+                if not {"private", "static"} & m.modifiers:
+                    pending.append(d)
+                elif owner.kind != "interface":  # never inherited from an interface
+                    alone.append(d)
+            joined: set[int] = set()  # one declaring type cannot declare a signature twice
+
+            def candidates(d: _Decl, pool, wanted: set[str]):
+                return (g for g in groups
+                        if id(g) not in joined and g.exact[0].method.name == d.method.name
+                        and not self._hidden(d, g)
+                        and any(_compare(d.sig, x.sig) in wanted for x in pool(g)))
+
+            rest, new = [], []
+            for d in pending:
+                g = next(candidates(d, lambda g: g.exact, {"same"}), None)
+                if g is None:
+                    rest.append(d)
+                else:
+                    g.exact.append(d)
+                    joined.add(id(g))
+            for d in rest:
+                hits = list(candidates(d, lambda g: g.exact + g.maybe, {"same", "maybe"}))
+                for g in hits:
+                    g.maybe.append(d)
+                if not hits:
+                    new.append(_Group([d], []))
+            groups.extend(new)
+        return groups, alone
+
+    def _mapping_key(self, d: _Decl, own: tuple):
+        """What a mapping says, to tell whether two declarations agree; None when unreadable."""
+        ann, kind, composed = own
+        paths = self._paths(ann, d.owner, d.method)
+        verbs = self._verbs(_Handler([d], [], ann, d.owner, d.method, kind, composed), None, None)
+        return None if paths is None or verbs[1] else (tuple(paths), tuple(verbs[0]))
+
     def _handlers(self, t: TypeDecl) -> list[_Handler]:
+        classes, interfaces, open_top = self._hierarchy(t)
+        groups, alone = self._groups(classes, interfaces)
         out: list[_Handler] = []
-        supers = self.index.supertypes(t)
-        for m in t.methods:
-            if not self._real(m):
-                continue
-            own = self._own_mapping(m, t)
+        emitted: set[tuple[int, int]] = set()
+
+        def emit(decls, maybes, src: _Decl, own: tuple, uncertain: bool) -> None:
+            key = (id(decls[0].method), id(own[0]))
+            if key not in emitted:
+                emitted.add(key)
+                out.append(_Handler(decls, maybes, own[0], src.owner, src.method, own[1], own[2], uncertain))
+
+        for d in alone:
+            own = self._own_mapping(d.method, d.owner)
             if own is not None:
-                out.append(_Handler(t, m, own[0], t, m, None, own[1], own[2]))
+                emit([d], [], d, own, False)
+        for g in groups:
+            exact = [(d, own) for d in g.exact if (own := self._own_mapping(d.method, d.owner))]
+            maybe = [(d, own) for d in g.maybe if (own := self._own_mapping(d.method, d.owner))]
+            if not exact and not maybe:
                 continue
-            for s in supers:  # nearest supertype method with the same name and arity
-                hit = next((sm for sm in s.methods if self._real(sm) and sm.name == m.name
-                            and len(sm.params) == len(m.params) and self._own_mapping(sm, s)), None)
-                if hit is not None:
-                    got = self._own_mapping(hit, s)
-                    out.append(_Handler(t, m, got[0], s, hit, hit, got[1], got[2]))
-                    break
-        declared = {(m.name, len(m.params)) for m in t.methods if self._real(m)}
-        for s in supers:  # concrete handlers inherited from a superclass and not overridden here
-            if s.kind != "class":
-                continue
-            for sm in s.methods:
-                key = (sm.name, len(sm.params))
-                if self._real(sm) and sm.body is not None and key not in declared:
-                    own = self._own_mapping(sm, s)
-                    if own is not None:
-                        declared.add(key)
-                        out.append(_Handler(s, sm, own[0], s, sm, None, own[1], own[2]))
+            impl = g.exact[0] if g.exact[0].owner.kind == "class" else \
+                next((d for d in g.exact + g.maybe if d.method.body is not None), None)
+            unseen = impl is None
+            if unseen:  # only an unresolved superclass can implement it; else it is not served here
+                if not open_top or "abstract" in t.modifiers:
+                    continue
+                impl = g.exact[0]
+            decls = [impl] + [d for d in g.exact if d is not impl]
+            chosen = exact[0] if exact else None
+            differing = []
+            if chosen is None:
+                first = maybe[0][0]
+                key = self._mapping_key(*maybe[0])
+                # certain: one candidate mapping, one candidate method, and nothing else it could be
+                certain = (all(self._mapping_key(*m) == key for m in maybe[1:]) and key is not None
+                           and sum(any(x is first for x in o.maybe) for o in groups) == 1
+                           and (first.method.body is None
+                                or (len(g.exact) == 1 and any(_short(a.name) == "Override"
+                                                              for a in impl.method.annotations))))
+                if certain:
+                    chosen = maybe[0]
+                else:
+                    differing = maybe
+            elif maybe:
+                key = self._mapping_key(*chosen)
+                differing = [m for m in maybe if key is None or self._mapping_key(*m) != key]
+            uncertain = unseen or bool(differing)
+            if chosen is not None:
+                emit(decls, g.maybe, chosen[0], chosen[1], uncertain)
+            for d, own in differing:  # both candidates, rather than pick one
+                body = d.method.body is not None
+                if body:
+                    emit([d], [], d, own, True)
+                if not body or self._own_mapping(impl.method, impl.owner) is None:
+                    emit(decls, g.maybe, d, own, True)
         return out
 
     def _class_mapping(self, t: TypeDecl):
@@ -473,7 +638,7 @@ class _Discovery:
         out: list[Route] = []
         class_ann, class_owner = self._class_mapping(t)
         class_paths = self._paths(class_ann, class_owner, None) if class_ann is not None else [""]
-        class_names = self._names(self._type_pairs(t))
+        controller_names = self._names(self._type_pairs(t))
         for h in self._handlers(t):
             hf = self.index.file_of(h.owner)
             m = h.method
@@ -492,13 +657,13 @@ class _Discovery:
                 sec_paths = {join_path_segments(*ctx, *rest, cp, mp): join_path_segments(*rest, cp, mp)
                              for cp in class_paths for mp in mpaths}
             verbs, verbs_unresolved = self._verbs(h, class_ann, class_owner)
-            mpairs = [(a, hf) for a in m.annotations]
-            if h.inherited is not None:
-                mpairs += [(a, self.index.file_of(h.map_owner)) for a in h.inherited.annotations]
+            mpairs = [(a, self.index.file_of(d.owner)) for d in h.decls for a in d.method.annotations]
             mnames = self._names(mpairs)
             params = self._params(m, h, hf)
             produces = self._media(h.mapping, "produces", h.map_owner, h.map_method)
             consumes = self._media(h.mapping, "consumes", h.map_owner, h.map_method)
+            class_names = controller_names if h.owner is t \
+                else controller_names | self._names(self._type_pairs(h.owner))
             access = next((a for a in _ACCESS if a in mnames), None) or \
                 next((a for a in _ACCESS if a in class_names), None)
             auth = list(dict.fromkeys(sorted(class_names & _AUTH) + sorted(mnames & _AUTH)))
@@ -508,7 +673,7 @@ class _Discovery:
             partial = (m.partial or self._header_partial(t) or self._header_partial(h.owner)
                        or self._header_partial(h.map_owner)
                        or (class_owner is not None and self._header_partial(class_owner))
-                       or (h.inherited is not None and h.inherited.partial))
+                       or any(d.method.partial or self._header_partial(d.owner) for d in h.decls))
             for p in paths:
                 route = Route(
                     path=p, methods=list(verbs), handler_name=m.name,
@@ -539,20 +704,30 @@ class _Discovery:
                     route.meta["security_path"] = sec_paths[p]
                 if servlet_path:
                     route.meta["servlet_path"] = True
-                if unresolved:
+                route.meta["controller"] = t.qualified
+                route.meta["controller_file"] = f.path
+                route.meta["declarations"] = [self._ref(d) for d in h.decls]
+                if h.maybes:
+                    route.meta["maybe_declarations"] = [self._ref(d) for d in h.maybes]
+                if unresolved or h.uncertain:
                     route.meta["path_unresolved"] = True
                 if verbs_unresolved:
                     route.meta["methods_unresolved"] = True
                 out.append(route)
         return out
 
+    def _ref(self, d: _Decl) -> tuple[str, str, int]:
+        return self.index.file_of(d.owner).path, d.owner.qualified, d.index
+
     def _params(self, m: Method, h: _Handler, hf: FileIR) -> list[dict]:
         out = []
         for i, p in enumerate(m.params):
             pairs = [(a, hf) for a in p.annotations]
-            if h.inherited is not None and i < len(h.inherited.params):
-                sf = self.index.file_of(h.map_owner)
-                pairs += [(a, sf) for a in h.inherited.params[i].annotations]
+            others = [(d.method, d.owner) for d in h.decls[1:]] + [(h.map_method, h.map_owner)]
+            for om, owner in others:
+                if om is not m and i < len(om.params):
+                    sf = self.index.file_of(owner)
+                    pairs += [(a, sf) for a in om.params[i].annotations]
             out.append({"name": p.name, "type": p.type, "names": self._names(pairs)})
         return out
 
