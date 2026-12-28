@@ -490,3 +490,133 @@ def test_a_web_type_at_the_repository_root_leaves_the_stack_untold(tmp_path):
     got = submodule(tmp_path, {"config/application.properties": "spring.main.web-application-type=reactive\n",
                                "app/src/main/java/x/App.java": SERVLET_OFF[APP]})
     assert got["state"] == "unknown" and "stack" in got["reason"]
+
+
+# -- packaging-task mentions the build reader did not read --------------------------------
+
+_HEAD = ("plugins { id 'java'\n id 'org.springframework.boot' version '3.3.0' }\n"
+         "dependencies { implementation 'org.springframework.boot:spring-boot-starter-web'\n"
+         " implementation 'org.springframework.boot:spring-boot-starter-security' }\n")
+_KHEAD = ('plugins { java\n id("org.springframework.boot") version "3.3.0" }\n'
+          'dependencies { implementation("org.springframework.boot:spring-boot-starter-web")\n'
+          ' implementation("org.springframework.boot:spring-boot-starter-security") }\n')
+
+
+def gradle_app(root, body, kotlin=False, extra=None):
+    name = "build.gradle.kts" if kotlin else "build.gradle"
+    write_tree(root, {name: (_KHEAD if kotlin else _HEAD) + body + "\n", "src/main/java/x/C.java": CTL,
+                      **app("@SpringBootApplication"), **(extra or {})})
+    m = fresh_model(root)
+    rs = routes_spring.discover(m)
+    rules_auth.check(m, rs)
+    return rs[0].meta["auth"]["state"], [n for n in m.notes if "packaging task" in n]
+
+
+_UNREAD = {
+    "n1-include": ("val bootJar: BootJar by tasks\nbootJar.include(\"x\")", True),
+    "n1-classpath": ("val bootJar: BootJar by tasks\nbootJar.classpath = files()", True),
+    "n1-alias-only": ("val main: BootJar by tasks\nmain.include(\"x\")", True),
+    "o1-closure": ("def deps = configurations.runtimeClasspath.filter { !it.name.contains('security') }\n"
+                   "jar { from { deps.collect { zipTree(it) } } }", False),
+    "o1-no-packing-word": ("def deps = configurations.runtimeClasspath.filter { !it.name.contains('security') }\n"
+                           "jar { from deps }", False),
+    "o1-custom-jar": ("def deps = slim()\ntask fatJar(type: Jar) { from deps }", False),
+    "o1-root-property": ("jar { from rootProject.ext.packed }", False),
+    "o1-helper-in-jar": ("def fill(t) { t.from(configurations.runtimeClasspath) }\njar { fill(it) }", False),
+    "o1-jar-with": ("jar { with slimSpec }", False),
+    "o2-for": ("for (t in tasks.withType(BootJar)) { t.include 'x' }", False),
+    "o2-for-tasks": ("for (t in tasks) { if (t.name.startsWith('boot')) t.include 'x' }", False),
+    "o2-spread": ("[bootJar, war]*.classpath = files()", False),
+    "o2-spread-call": ("[bootJar, bootWar]*.exclude('**/*.jar')", False),
+    "o2-list-variable": ("def both = [bootJar, war]\nslim(both)", False),
+    "o3-closure-arg": ("def cfg = { exclude '**/*.jar' }\nbootJar(cfg)", False),
+    "o3-command-arg": ("def cfg = { exclude '**/*.jar' }\nbootJar cfg", False),
+    "o3-named-arg": ("def cfg = { exclude '**/*.jar' }\ntasks.named('bootJar', cfg)", False),
+    "o3-configure": ("def cfg = { exclude '**/*.jar' }\ntasks.named('bootJar').configure(cfg)", False),
+    "o3-with-type": ("def cfg = { exclude '**/*.jar' }\ntasks.withType(BootJar).configureEach(cfg)", False),
+    "o3-all-tasks": ("def cfg = { exclude '**/*.jar' }\ntasks.configureEach(cfg)", False),
+    "o3-helper": ("def slim(t) { t.exclude '**/*.jar' }\nslim(bootJar)", False),
+    "o3-helper-lookup": ("def slim(t) { t.exclude '**/*.jar' }\nslim(tasks.getByName('bootJar'))", False),
+    "o3-helper-body": ("def slim(c) { bootJar(c) }\nslim(x)", False),
+    "o3-alias": ("def t = tasks.bootJar\nhelper(t)", False),
+    "o3-alias-string": ("def n = 'bootJar'\ntasks.named(n) { exclude '**/*.jar' }", False),
+    "o3-kotlin": ('val cfg = Action<BootJar> { exclude("**/*.jar") }\ntasks.named("bootJar", cfg)', True),
+    "matching": ("tasks.matching { it.name == 'jar' }.configureEach { from deps }", False),
+}
+
+
+@pytest.mark.parametrize("key", _UNREAD)
+def test_a_packaging_task_in_an_unread_form_is_unknown(tmp_path, key):
+    body, kotlin = _UNREAD[key]
+    state, notes = gradle_app(tmp_path, body, kotlin)
+    assert state == "unknown", key
+    assert notes and "configured in a form the scanner does not read" in notes[0], notes
+
+
+def test_the_packaging_note_names_the_task_the_file_and_the_line(tmp_path):
+    _, notes = gradle_app(tmp_path, "def cfg = { }\nbootJar(cfg)")
+    assert notes == ["packaging task bootJar configured in a form the scanner does not read (build.gradle:6)"]
+
+
+def test_a_mention_in_an_applied_script_is_noted_there(tmp_path):
+    state, notes = gradle_app(tmp_path, "apply from: 'pack.gradle'", extra={"pack.gradle": "bootJar(cfg)\n"})
+    assert state == "unknown"
+    assert notes == ["packaging task bootJar configured in a form the scanner does not read (pack.gradle:1)"]
+
+
+_FAT = "jar { from { configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } } }"
+_READ = {
+    "none": ("", False),
+    "boot-settings": ("bootJar { archiveFileName = 'app.jar'\n mainClass = 'x.App'\n enabled = false }\njar { enabled = false }",
+                      False),
+    "kotlin-settings": ('tasks.bootJar { archiveFileName.set("app.jar")\n mainClass.set("x.App") }\n'
+                        'tasks.jar { enabled = false }\ntasks.named<Jar>("jar") { archiveClassifier.set("") }', True),
+    "war": ("apply plugin: 'war'\nwar { archiveFileName = 'a.war' }\nbootWar { enabled = true }", False),
+    "war-plugins": ("plugins.withId('war') { println 'war' }\ndependencies { providedRuntime 'a:b' }", False),
+    "ordering": ("tasks.build { dependsOn(tasks.bootJar, 'shadowJar') }\nassemble.dependsOn bootJar\n"
+                 "jar.finalizedBy(bootJar)\nbootJar.dependsOn(test)\ntasks.named('build') { dependsOn tasks.named('bootJar') }",
+                 False),
+    "reads": ("def f = bootJar.archiveFile.get().asFile\n"
+              "tasks.register('run2', Exec) { commandLine 'java', '-jar', jar.archiveFile.get()\n"
+              " args \"${tasks.bootJar.archiveFileName.get()}\" }", False),
+    "publishing": ("publishing { publications { m(MavenPublication) { artifact(bootJar) { classifier = 'boot' }\n"
+                   " artifact tasks.named('sourcesJar')\n from components.java } } }\n"
+                   "artifacts { archives bootJar\n add('archives', tasks.jar) }", False),
+    "copy": ("task dist(type: Copy, dependsOn: bootJar) { from bootJar\n into 'x' }", False),
+    "extra-jars": ("task sourcesJar(type: Jar) { from sourceSets.main.allSource\n archiveClassifier = 'sources' }\n"
+                   "tasks.register('javadocJar', Jar) { dependsOn javadoc\n from javadoc.destinationDir }\n"
+                   "tasks.register('testJar', Jar) { from(sourceSets.test.output) }\n"
+                   "tasks.withType(Jar).configureEach { duplicatesStrategy = DuplicatesStrategy.EXCLUDE\n"
+                   " manifest { attributes('a': project.version) } }\n"
+                   "tasks.withType(AbstractArchiveTask) { preserveFileTimestamps = false }", False),
+    "kotlin-extra-jars": ('val sourcesJar by tasks.registering(Jar::class) { from(sourceSets["main"].allSource) }\n'
+                          'tasks.register<Jar>("docs") { from(tasks.javadoc) }\n'
+                          'tasks { withType<Jar> { enabled = true }\n named("build") { dependsOn(sourcesJar) } }', True),
+    "notations": ("dependencies { implementation 'a:b:1@jar'\n implementation group: 'a', name: 'c', ext: 'jar'\n"
+                  " implementation fileTree(dir: 'libs', include: ['*.jar']) }", False),
+    "n3-groovy": (_FAT, False),
+    "n3-groovy-braces": ("jar { from {\n configurations.runtimeClasspath.collect { f -> f.isDirectory() ? f : zipTree(f) }\n } }",
+                         False),
+    "n3-kotlin-from": ('tasks.jar { from(configurations.runtimeClasspath.get().map { zipTree(it) }) }', True),
+}
+
+
+@pytest.mark.parametrize("key", _READ)
+def test_an_ordinary_packaging_build_keeps_the_default(tmp_path, key):
+    body, kotlin = _READ[key]
+    assert gradle_app(tmp_path, body, kotlin) == ("protected", []), key
+
+
+def test_the_kotlin_fat_jar_idiom_with_if_keeps_its_verdict(tmp_path):
+    body = 'tasks.jar { from(configurations.runtimeClasspath.get().map { if (it.isDirectory) it else zipTree(it) }) }'
+    state, notes = gradle_app(tmp_path, body, True)
+    assert (state, notes) == ("unknown", [])    # the reader's wildcard for the `else` branch, as before this change
+
+
+@pytest.mark.parametrize("pattern,state", [
+    ("**/spring-sec*-6.4.1.jar", "unknown"), ("**/spring-security-web-6.*.jar", "unknown"),
+    ("**/spring-sec*-6.4.*.jar", "unknown"), ("**/spring-security-web-docs*.jar", "protected"),
+])
+def test_a_version_in_an_exclude_pattern_removes_the_jar(tmp_path, pattern, state):
+    assert gradle_app(tmp_path / "g", "bootJar { exclude '%s' }" % pattern)[0] == state
+    assert gradle_app(tmp_path / "k", 'tasks.bootJar { exclude("%s") }' % pattern, True)[0] == state

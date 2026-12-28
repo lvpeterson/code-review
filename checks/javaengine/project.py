@@ -1292,6 +1292,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                     forced: bool, visited: set[str], top: bool = True) -> None:
         for msg in scan.issues:
             note(f"{rel}: {msg}")
+        for name, line in scan.unread_tasks:
+            note(f"packaging task {name} configured in a form the scanner does not read ({rel}:{line})")
         if not scan.balanced:
             text = f"{rel}: build file braces are unbalanced; dependencies treated as uncertain"
             note(text)
