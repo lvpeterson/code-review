@@ -11,9 +11,13 @@ The path analysis is flow.py; this module only says what matters on a path and w
   never by a name, and only in the plain form of the call. It stops counting when the function changes
   it, or hands it to code the engine does not follow before the check.
 * everything is evaluated: a value is "data" only after each of its parts was judged. Names are resolved
-  by their declaration, never by spelling. A list or an object is data only when all it holds is.
-* a schema's `parse` is harmless only when all of its declaration can be read, and every function in it
-  is as harmless as the handler's own code.
+  by their declaration, never by spelling. A list or an object is data only when all it holds is, and
+  `||`, `??`, `&&` and `?:` only when each value they can give is.
+* a session value read from a name of the module is not this request's.
+* the request, its headers or a cookie store handed to a function that may write to it: what a getter
+  reads afterwards proves nothing.
+* a schema's `parse` is harmless only when all of its declaration can be read, every function in it
+  is as harmless as the handler's own code, and nothing changes what it is made of.
 
 Limits, all of which give `unknown` or `none`, never `guarded`:
 * `const [session] = await Promise.all([auth(), ..])`;
@@ -92,6 +96,16 @@ _READ_METHODS = {"includes", "indexOf", "has", "get", "toString", "startsWith", 
                  "toUpperCase", "split", "join", "slice", "match", "getTime", "toISOString", "localeCompare"}
 _READING_GLOBALS = {"console": None, "JSON": {"stringify"}, "Object": {"keys", "values", "entries", "fromEntries"},
                     "Array": {"isArray"}, "Boolean": None, "String": None, "Number": None}
+_HANDED = "!handed"  # in `Env.client`: the caller handed the request to a function that may write to it
+_CREDENTIALS = {"headers", "cookies", "req", "request"}  # members that hold what a getter reads
+_LOGICAL = {"||", "??", "&&"}  # the result is one of the operands
+_ARITHMETIC = {"+", "-", "*", "/", "%", "**", "<<", ">>"}
+_PLAIN_GLOBALS = _GLOBAL_VALUES | _GLOBAL_CALLS | _GLOBAL_NEW | {"Reflect", "Request", "fetch"}
+_ARRAY_READS = _READ_METHODS | {"map", "filter", "some", "every", "find", "reduce", "concat", "entries", "keys",
+                                "values", "flatMap", "forEach"}
+_ADAPTERS = {"set", "setAll", "remove"}  # a cookie adapter in an object literal: the library calls these
+_SCHEMA_STEPS = 20_000  # parts of declarations read for one question; past it, nothing is known
+_SCHEMA_DEPTH = 120
 
 
 @dataclass
@@ -248,7 +262,7 @@ class _Analysis:
         self.response = response  # (file, function id, name) of the response parameter
         self.key = (mode, sensitive)
         self._open: set = set()  # schema declarations being read
-        self._cycles = 0
+        self._cycles = self._steps = 0
         # nothing seen is kept here: a helper's result is cached, so it is recorded on the Result
 
     # -- getters ------------------------------------------------------------------------
@@ -305,7 +319,7 @@ class _Analysis:
         if instance is not None:
             f.res.evidence.add(("file", instance.file))
         name = text(call.get("callee"))
-        why = self._refused(f, call, key, origin, instance)
+        why = self._refused(f, call, key, origin, instance) or self._handed_why(f, call)
         if why:
             f.res.evidence.add(("note", f"{name}: {why}"))
             return None
@@ -334,6 +348,10 @@ class _Analysis:
                     or self._refused(f, inner, key, origin, instance):
                 return None
             f.res.evidence.update({("getter", ""), ("file", o.file), ("file", instance.file)})
+        why = self._handed_why(f, call)
+        if why:
+            f.res.evidence.add(("note", f"{text(call.get('callee'))}: {why}"))
+            return None
         return _Source(got, f"{text(call.get('callee'))}()")
 
     def _refused(self, f, call, key, origin, instance) -> str | None:
@@ -479,6 +497,194 @@ class _Analysis:
                                             if a.get("k") == "func") if x is not None)
         return False
 
+    def _handed_why(self, f, call) -> str | None:
+        if self._handed(f, call):
+            return "the request or a cookie store is handed, before it, to code that may set the credential"
+        return None
+
+    def _handed(self, f, call) -> bool:
+        """Is the request, its headers or a cookie store handed to a function that may write to it, or
+        is a write method taken from one, in the code that may have run before `call`?"""
+        if _HANDED in f.env.client:
+            return True
+        names = frozenset(f.scope.req | (f.env.derived if f.depth else frozenset()))
+        cache = self.model.cache.setdefault("jsguard_handed", {})
+        key = (f.rel, f.top_fn.id, names)
+        events = self._events(f)
+        if key not in cache:
+            held = self._held(f.rel, f.top_fn, [n for n, _ in events], names)
+            seen: set = set()
+            cache[key] = [(i, anytime) for i, (n, anytime) in enumerate(events)
+                          if self._takes_writer(f.rel, f.top_fn, n, names, held)
+                          or n.get("k") in ("call", "new") and self._may_write(f.rel, f.top_fn, n, names, held, seen)]
+        if not cache[key]:
+            return False
+        stop = next((i for i, (n, _) in enumerate(events) if n is call), None)
+        return any(anytime or stop is None or i < stop for i, anytime in cache[key])
+
+    def _holds(self, rel, fn, v, names, held, depth=0) -> bool:
+        """Is `v`, or does it contain, the request, its headers or a cookie store?"""
+        if not isinstance(v, dict):
+            return False
+        if depth > 30:
+            return True
+
+        def holds(x):
+            return self._holds(rel, fn, x, names, held, depth + 1)
+
+        k = v.get("k")
+        if k == "name":
+            return v.get("id") in names or _key(v) in held
+        if k == "member":
+            return (prop_of(v) is None or prop_of(v) in _CREDENTIALS) and holds(v.get("obj"))
+        if k in ("await", "spread"):
+            return holds(v.get("e"))
+        if k == "assignx":
+            return holds(v.get("value"))
+        if k == "cond":
+            return holds(v.get("then")) or holds(v.get("else"))
+        if k == "bin":
+            return v.get("op") in _LOGICAL and (holds(v.get("l")) or holds(v.get("r")))
+        if k == "obj":
+            return any(holds(p.get("value")) for p in v.get("props") or [])
+        if k in ("arr", "seq"):
+            return any(map(holds, v.get("items") or []))
+        if k == "call":
+            found = origins(self.model, rel, v.get("callee") or {}, fn)
+            return bool(found) and all(o.kind == "npm" and _in(_STORES, o.key) for o in found)
+        return False
+
+    def _held(self, rel, fn, body, names) -> set:
+        """The variables of the nodes `body` that hold the request, its headers or a cookie store."""
+        held: set = set()
+        size = None
+        while size != len(held):
+            size = len(held)
+            for n in body:
+                k = n.get("k")
+                if k == "var" and self._holds(rel, fn, n.get("init"), names, held):
+                    if n.get("name"):
+                        held.add(n.get("sym") or n["name"])
+                    held.update(_key(nm) for nm, path, _ in pattern_names(n.get("pattern"))
+                                if all(p is None or p in _CREDENTIALS for p in path))
+                elif k in ("assign", "assignx") and self._holds(rel, fn, n.get("value"), names, held):
+                    target = n.get("target") or {}
+                    if target.get("k") == "member":  # kept inside another object
+                        base, _ = chain(target)
+                        if is_name(base):
+                            held.add(_key(base))
+                    else:
+                        held.update(_key(nm) for nm, _, _ in pattern_names(target))
+        return held
+
+    def _takes_writer(self, rel, fn, n, names, held) -> bool:
+        """`const { set } = await cookies()`"""
+        k = n.get("k")
+        pattern, value = (n.get("pattern"), n.get("init")) if k == "var" else \
+            (n.get("target"), n.get("value")) if k in ("assign", "assignx") else (None, None)
+        return bool(pattern) and any(path and path[-1] in _STORE_WRITES for _, path, _ in pattern_names(pattern)) \
+            and self._holds(rel, fn, value, names, held)
+
+    def _may_write(self, rel, fn, call, names, held, seen) -> bool:
+        """Is what `call` is given of the request written by it, or may it be?"""
+        args = call.get("args") or []
+        given = [i for i, a in enumerate(args) if self._holds(rel, fn, a, names, held)]
+        if not given:
+            return False
+        callee = call.get("callee") or {}
+        base, _ = chain(callee)
+        if is_name(base) and not base.get("sym") and base.get("id") in _PLAIN_GLOBALS:
+            return base["id"] in ("Object", "Reflect") and 0 in given \
+                and prop_of(callee) in ("assign", "defineProperty", "defineProperties", "set", "deleteProperty")
+        found = self.unwrap(origins(self.model, rel, callee, fn))
+        if found and all(map(_library, found)):
+            return False
+        if not found or any(o.kind != "func" for o in found):
+            return True
+        spread = any(a.get("k") == "spread" for a in args)
+        for o in found:
+            file = self.model.ir.get(o.file)
+            h = file.function(o.key) if file else None
+            if h is None:
+                return True
+            params = set()
+            for i, q in enumerate(h.params):
+                if not (spread or i in given):
+                    continue
+                if q.name:
+                    params.add(q.name)
+                for nm, path, _ in pattern_names(q.pattern):
+                    if path and path[-1] in _STORE_WRITES:
+                        return True
+                    if all(p is None or p in _CREDENTIALS for p in path):
+                        params.add(nm.get("id"))
+            key = (o.file, h.id, frozenset(params))
+            if key not in seen:
+                seen.add(key)
+                if self._writes_given(o.file, file, h, frozenset(params), seen):
+                    seen.discard(key)
+                    return True
+        return False
+
+    def _writes_given(self, rel, file, h, names, seen) -> bool:
+        """Does the function `h` do more than read what its parameters `names` hold?"""
+        adapters, body, todo = set(), [], [h]
+        done = {h.id}
+        while todo:
+            for n in nodes(todo.pop().body):
+                body.append(n)
+                if n.get("k") == "obj":
+                    adapters.update((p.get("value") or {}).get("ref") for p in n.get("props") or []
+                                    if p.get("key") in _ADAPTERS)
+                g = file.function(n.get("ref")) if n.get("k") == "func" and n.get("ref") not in adapters else None
+                if g is not None and g.id not in done:
+                    done.add(g.id)
+                    todo.append(g)
+        held = self._held(rel, h, body, names)
+
+        def holds(x):
+            return self._holds(rel, h, x, names, held)
+
+        # the parameters of a callback that a method of a held value is given hold it too
+        for n in body:
+            callee = n.get("callee") or {}
+            if n.get("k") == "call" and callee.get("k") == "member" and holds(callee.get("obj")):
+                for a in n.get("args") or []:
+                    g = file.function(a.get("ref")) if a.get("k") == "func" else None
+                    if g is not None:
+                        names = names | _param_names(g)
+        held = self._held(rel, h, body, names)
+
+        def rooted(t):
+            if not isinstance(t, dict) or t.get("k") != "member":
+                return False
+            base, _ = chain(t)
+            return is_name(base) and holds(base)
+
+        for n in body:
+            k = n.get("k")
+            if self._takes_writer(rel, h, n, names, held):
+                return True
+            if k == "member" and prop_of(n) in _STORE_WRITES and holds(n.get("obj")):
+                return True
+            if k in ("assign", "assignx"):
+                if any(map(rooted, _targets(n.get("target")))):
+                    return True
+            elif k == "unary" and n.get("op") in ("delete", "++", "--") and rooted(n.get("e")):
+                return True
+            elif k == "return" and holds(n.get("e")):
+                return True  # the caller has it under a name of its own
+            elif k == "tpl" and n.get("tag") and any(map(holds, n.get("parts") or [])):
+                return True
+            elif k in ("call", "new"):
+                callee = n.get("callee") or {}
+                if callee.get("k") == "member" and holds(callee.get("obj")) \
+                        and prop_of(callee) not in _REQUEST_METHODS | _ARRAY_READS:
+                    return True
+                if self._may_write(rel, h, n, names, held, seen):
+                    return True
+        return False
+
     def _anonymous_plugin(self, rel, fn, made) -> str | None:
         unreadable = "its plugins cannot be read"
         sets = option_sets(self.model, rel, made[0], fn) if len(made) == 1 else None
@@ -500,9 +706,9 @@ class _Analysis:
 
     def client_params(self, f, h, call) -> frozenset:
         """The parameters of the helper `h` that receive only what the client sent."""
+        out = {_HANDED} if self._handed(f, call) else set()
         if self._planted(f, call):
-            return frozenset({_PLANTED})
-        out = set()
+            return frozenset(out | {_PLANTED})
         for q, a in zip(h.params, call.get("args") or []):
             if a.get("k") == "spread":
                 break
@@ -614,8 +820,8 @@ class _Analysis:
         if k == "name":
             sym = e.get("sym")
             d = f.locals.definition(e)
-            if d is None or sym in seen:
-                return None
+            if d is None or sym in seen or self._kind_of_name(f, e) == "module":
+                return None  # a value of the module is not this request's, by any name for it
             got = self.source(f, d, awaited, seen + (sym,), allow_call)
             if got is not None:
                 got.roots += (_key(e),)
@@ -795,7 +1001,8 @@ class _Analysis:
     def verification(self, f, call, awaited) -> str | None:
         found = origins(self.model, f.rel, call.get("callee") or {}, f.scope.fn)
         if awaited and not call.get("optional") and found and all(o.kind == "npm" and _in(tables.SELF_DENYING, o.key) for o in found) \
-                and not any(_replaced(self.model, o.key, {"protect"}, None) for o in found):
+                and not any(_replaced(self.model, o.key, {"protect"}, None) for o in found) \
+                and not self._handed(f, call):
             f.res.evidence.add(("getter", ""))
             return f"await {text(call.get('callee'))}()"
         return None
@@ -1030,6 +1237,8 @@ class _Analysis:
         if k in ("str", "num", "bool", "null", "regex") or k == "tpl" and not value.get("tag") \
                 and all(isinstance(p, str) for p in value.get("parts") or []):
             return True
+        if k in ("bin", "unary"):
+            return self._arithmetic(*got)
         if k not in ("obj", "arr") or rel != f.rel or not _literal(value) \
                 or any(x.sym == e.get("sym") or x.local == e.get("id") for x in f.file.exports):
             return False
@@ -1041,6 +1250,9 @@ class _Analysis:
                 cur, i = anc[i], i - 1
             parent = anc[i] if i >= 0 else {}
             if parent.get("k") == "call" and parent.get("callee") is cur:
+                if k == "arr" and cur.get("obj") is n and prop_of(cur) in ("includes", "indexOf") \
+                        and all(x.get("k") in ("str", "num", "bool", "null") for x in value.get("items") or []):
+                    continue
                 return False
             if parent.get("k") == "unary" and parent.get("op") in ("delete", "++", "--"):
                 return False
@@ -1048,6 +1260,21 @@ class _Analysis:
                                  or parent.get("k") == "call" and self._response(f, parent.get("callee") or {})):
                 return False
         return True
+
+    def _arithmetic(self, e, rel, fn, depth=0) -> bool:
+        """Arithmetic on literal numbers and strings, and on constants made of them."""
+        if not isinstance(e, dict) or depth > 8:
+            return False
+        k = e.get("k")
+        if k in ("num", "str"):
+            return True
+        if k == "bin":
+            return e.get("op") in _ARITHMETIC \
+                and all(self._arithmetic(e.get(x), rel, fn, depth + 1) for x in ("l", "r"))
+        if k == "unary":
+            return e.get("op") in ("-", "+") and self._arithmetic(e.get("e"), rel, fn, depth + 1)
+        got = resolve_value(self.model, rel, e, fn, deep=True) if k == "name" else None
+        return got is not None and got[0] is not e and self._arithmetic(*got, depth + 1)
 
     def _once(self, f, tag: str, e, unknown, compute):
         """`compute()` once per node in the scope it is read in: a chain of calls would otherwise be
@@ -1069,6 +1296,9 @@ class _Analysis:
         if not isinstance(e, dict) or len(seen) > 30:
             return None
         k = e.get("k")
+        if k == "bin" and e.get("op") in _LOGICAL:
+            a, b = ("data" if _env(x) else self._kind(f, x, seen) for x in (e.get("l"), e.get("r")))
+            return a if a == b else "data" if _is_data(a) and _is_data(b) else None
         if k in ("str", "num", "bool", "null", "tpl", "regex", "bin", "unary"):
             return None if k == "tpl" and e.get("tag") else "data"
         if k in ("arr", "obj", "spread"):
@@ -1196,10 +1426,20 @@ class _Analysis:
             todo = [h.body]
             while todo:
                 for n in nodes(todo.pop()):
-                    e, _ = unwrap_await(n.get("e")) if n.get("k") == "return" else (None, False)
-                    if isinstance(e, dict) and e.get("k") in ("name", "member", "obj", "arr") \
-                            and not _is_data(self._kind(f, e, seen)):
+                    if n.get("k") == "return" and self._gives_other(f, n.get("e"), seen):
                         return True
+        return False
+
+    def _gives_other(self, f, e, seen=()) -> bool:
+        """Is `e`, a value that is only named or chosen between, something that is not data?"""
+        e, _ = unwrap_await(e)
+        if not isinstance(e, dict):
+            return False
+        k = e.get("k")
+        if k == "cond":
+            return self._gives_other(f, e.get("then"), seen) or self._gives_other(f, e.get("else"), seen)
+        if k in ("name", "member", "obj", "arr") or k == "bin" and e.get("op") in _LOGICAL:
+            return not _is_data(self._kind(f, e, seen))
         return False
 
     def _factory(self, found) -> bool:
@@ -1280,17 +1520,34 @@ class _Analysis:
         """`parse` only checks its input when it is zod's, or `JSON.parse` and `Date.parse`."""
         if is_name(obj) and obj.get("id") in ("JSON", "Date") and self._kind_of_name(f, obj) == "global":
             return True
-        return _zod(origins(self.model, f.rel, obj, f.scope.fn)) \
-            and self.schema_ok(f, f.rel, obj, f.scope.fn)
+        return self._zod_made(f.rel, obj, f.scope.fn) and self.schema_ok(f, f.rel, obj, f.scope.fn)
 
     # -- schemas ----------------------------------------------------------------------------------
+
+    def _zod_made(self, rel, e, fn, depth=0) -> bool:
+        """Is `e` made by zod? A long chain of named schemas is followed one declaration at a time,
+        where `origins` gives up."""
+        if not isinstance(e, dict) or depth > _SCHEMA_DEPTH:
+            return False
+        found = origins(self.model, rel, e, fn)
+        if _zod(found):
+            return True
+        if any(o.kind != "unknown" and not _zod([o]) for o in found):
+            return False
+        if e.get("k") == "name":
+            got = resolve_value(self.model, rel, e, fn, deep=True)
+            return got is not None and got[0] is not e and self._zod_made(got[1], got[0], got[2], depth + 1)
+        callee = e.get("callee") or {}
+        return e.get("k") == "call" and callee.get("k") == "member" \
+            and prop_of(callee) not in _PARSERS | _SCHEMA_RUNNERS | _INDIRECT \
+            and self._zod_made(rel, callee.get("obj"), fn, depth + 1)
 
     def _schema_name(self, f, e, found=None) -> bool:
         """A name of a zod schema that can be read in full. A value that running a schema produced is
         not one: a transform can produce anything."""
         if found is None:
             found = origins(self.model, f.rel, e, f.scope.fn)
-        if not _zod(found):
+        if not _zod(found) and not self._zod_made(f.rel, e, f.scope.fn):
             return False
         if all(o.kind == "npm" for o in found):
             return True  # the library's own names, `z.ZodIssueCode`
@@ -1305,8 +1562,10 @@ class _Analysis:
 
     def schema_ok(self, f, rel, e, fn) -> bool:
         """Can all of the declaration `e` be read, and is every function in it harmless?"""
-        if not isinstance(e, dict) or len(self._open) > 40:
+        if not isinstance(e, dict) or len(self._open) > _SCHEMA_DEPTH:
             return False
+        if not self._open:
+            self._steps = 0
         memo = self.model.cache.setdefault("jsguard_schema", {})
         key = (self.key, f.rel, f.top_fn.id, rel, id(e))
         got = memo.get(key)
@@ -1321,7 +1580,8 @@ class _Analysis:
             ok = self._schema(f, rel, e, fn)
         finally:
             self._open.discard(key)
-        if not ok or self._cycles == before or not self._open:
+        # inside a question that ran out of steps, an answer says nothing about the declaration
+        if not self._open or self._steps <= _SCHEMA_STEPS and (not ok or self._cycles == before):
             memo[key] = (e, ok)
         return ok
 
@@ -1329,6 +1589,9 @@ class _Analysis:
         def ok(x):
             return self.schema_ok(f, rel, x, fn)
 
+        self._steps += 1
+        if self._steps > _SCHEMA_STEPS:
+            return False
         k = e.get("k")
         if k in ("str", "num", "bool", "null", "regex"):
             return True
@@ -1378,11 +1641,109 @@ class _Analysis:
         if got is None or got[0] is e:
             return e.get("k") == "member" and self.schema_ok(f, rel, e.get("obj"), fn)
         value, where, scope = got
-        if value.get("k") in ("obj", "arr") and is_name(e) and any(
-                objuse._writes(anc, n) for _, n, anc in objuse.refs(self.model, where).get(e.get("id"), [])):
-            return False
+        made = ("obj", "arr", "call", "new")
+        if value.get("k") in made:
+            if self._declaration_changed(where, value):
+                return False
+            root = resolve_value(self.model, rel, base, fn, deep=True) if is_name(base) and base is not e else None
+            if root is not None and root[0].get("k") in made and self._declaration_changed(root[1], root[0]):
+                return False
         f.res.evidence.add(("file", where))
         return self.schema_ok(f, where, value, scope)
+
+    def _declaration_changed(self, rel, value) -> bool:
+        """May the variable of `rel` declared with `value` hold something else by the time it is used:
+        written, extended, or handed to code that is not a library's, under any name for it?"""
+        cache = self.model.cache.setdefault("jsguard_declared", {})
+        if rel not in cache:
+            cache[rel] = {id(n["init"]): n for g in self.model.ir[rel].functions for n in nodes(g.body)
+                          if n.get("k") == "var" and n.get("init") is not None and n.get("name")}
+        decl = cache[rel].get(id(value))
+        if decl is None:
+            return False
+        memo = self.model.cache.setdefault("jsguard_changed", {})
+        key = (rel, id(value))
+        if key not in memo:
+            memo[key] = self._name_changed(rel, decl["name"], decl.get("sym"), value.get("k") in ("obj", "arr"), set())
+        return memo[key]
+
+    def _name_changed(self, rel, name, sym, shape, seen) -> bool:
+        if (rel, name, sym) in seen:
+            return False
+        seen.add((rel, name, sym))
+        for g, n, anc in objuse.refs(self.model, rel).get(name, []):
+            if (sym is None or n.get("sym") == sym) and self._use_changes(rel, g, n, anc, shape, seen):
+                return True
+        exported = {x.name for x in self.model.ir[rel].exports
+                    if sym is not None and x.sym == sym or x.local == name}
+        if not exported:
+            return False
+        names, spaces = objuse.aliases(self.model, rel, exported)
+        if any(objuse.importers(self.model, r) for r, _ in spaces):
+            return True
+        for r, exp in names:
+            for irel, imp in objuse.importers(self.model, r):
+                if irel not in self.model.ir or unrun(self.model, irel):
+                    continue
+                for nm in imp.names:
+                    local, imported = nm.get("local"), nm.get("imported")
+                    if local and imported == exp and self._name_changed(irel, local, None, shape, seen):
+                        return True
+                    if local and imported == "*":
+                        for g, n, anc in objuse.refs(self.model, irel).get(local, []):
+                            parent = anc[-1] if anc else {}
+                            if parent.get("k") == "member" and prop_of(parent) == exp \
+                                    and self._use_changes(irel, g, parent, anc[:-1], shape, seen):
+                                return True
+        return False
+
+    def _use_changes(self, rel, g, n, anc, shape, seen) -> bool:
+        """May this reference to a part of a schema change it, or let other code do so?"""
+        if objuse._writes(anc, n):
+            return True
+        cur, i, depth = n, len(anc) - 1, 0
+        while i >= 0 and anc[i].get("k") == "member" and anc[i].get("obj") is cur:
+            cur, i, depth = anc[i], i - 1, depth + 1
+        parent = anc[i] if i >= 0 else {}
+        if parent.get("k") == "unary" and parent.get("op") in ("delete", "++", "--"):
+            return True
+        if parent.get("k") == "call" and parent.get("callee") is cur:
+            if cur is n:
+                return False
+            method = prop_of(cur)
+            return method in _WRITERS | {"fill", "sort", "reverse", "pop", "shift", "copyWithin"} \
+                or shape and depth == 1 and method not in _ARRAY_READS
+        # what holds it: a literal, or a choice between values
+        while i >= 0 and (parent.get("k") in (None, "obj", "arr", "spread", "cond", "await", "seq")
+                          or parent.get("k") == "bin" and parent.get("op") in _LOGICAL):
+            cur, i = parent, i - 1
+            parent = anc[i] if i >= 0 else {}
+        k = parent.get("k")
+        if k == "var":
+            targets = [(parent.get("name"), parent.get("sym"))] if parent.get("name") else \
+                [(nm.get("id"), nm.get("sym")) for nm, _, _ in pattern_names(parent.get("pattern"))]
+            return any(self._name_changed(rel, name, sym, shape, seen) for name, sym in targets)
+        if k in ("assign", "assignx"):
+            target = parent.get("target") or {}
+            if objuse._is_export_target(target):
+                return False
+            return not is_name(target) or self._name_changed(rel, target["id"], target.get("sym"), shape, seen)
+        if k in ("call", "new"):
+            args = parent.get("args") or []
+            if not any(a is cur for a in args):
+                return False
+            callee = parent.get("callee") or {}
+            base, _ = chain(callee)
+            if is_name(base) and not base.get("sym") and base.get("id") in _PLAIN_GLOBALS:
+                return args[0] is cur and base["id"] in ("Object", "Reflect") \
+                    and prop_of(callee) not in ("keys", "values", "entries", "fromEntries", "freeze")
+            found = origins(self.model, rel, callee, g)
+            if found and all(map(_library, found)):
+                return False
+            while callee.get("k") in ("member", "call"):  # a method of what zod made
+                callee = callee.get("obj" if callee["k"] == "member" else "callee") or {}
+            return not _zod(origins(self.model, rel, callee, g))
+        return False
 
     def _callback(self, f, rel, ref) -> bool:
         """A function a schema runs, judged like the handler's own code."""
@@ -1585,8 +1946,8 @@ class _Analysis:
             base, _ = chain(target)
             ok = is_name(base) and self._kind_of_name(f, base) == "local" \
                 and self._kind(f, base) in ("request", "response", "holder", "data")
-            if ok and isinstance(value, dict) and value.get("k") in ("name", "member", "obj", "arr"):
-                ok = _is_data(self._kind(f, value))
+            if ok and isinstance(value, dict):
+                ok = not self._gives_other(f, value)
             if not ok:
                 self._sink(f, {"line": line}, f"a write to {text(target)}")
             return
@@ -1598,6 +1959,27 @@ class _Analysis:
 def _key(n) -> str:
     """What tells a variable apart: its declaration, or its name when there is none."""
     return n.get("sym") or n.get("id") or ""
+
+
+def _library(o) -> bool:
+    """Is this origin a library's, or made by one?"""
+    while o.base is not None:
+        o = o.base
+    return o.key.startswith("npm:")
+
+
+def _targets(t):
+    """What an assignment target writes, patterns included."""
+    if not isinstance(t, dict):
+        return
+    k = t.get("k")
+    if k in ("obj", "arr"):
+        for x in [p.get("value") for p in t.get("props") or []] if k == "obj" else t.get("items") or []:
+            yield from _targets(x)
+    elif k in ("spread", "assignx"):
+        yield from _targets(t.get("e" if k == "spread" else "target"))
+    else:
+        yield t
 
 
 def _env(e) -> bool:

@@ -929,3 +929,247 @@ def test_a_name_from_an_enclosing_function_is_not_an_inner_parameter(js_mode, tm
               f"    [1].map((store) => store);\n    await store.find('x');\n    {G}\n    {WORK}\n  }};\n}}\n")
     model = _model(js_mode, tmp_path_factory, "enclosing", {ROUTE: source})
     assert _analyze(model, ROUTE).state == "unknown"
+
+
+# -- values of the module, clients behind operators, helpers that set a credential, changed schemas ---------------
+
+_MW_HEAD = ("import { getToken } from 'next-auth/jwt';\nimport { NextResponse } from 'next/server';\n"
+            "import { redirect } from 'next/navigation';\nimport { cookies, headers } from 'next/headers';\n"
+            "import { auth } from '../lib/auth';\nimport { createClient } from '../lib/supabase';\n"
+            "import { createServerClient } from '@supabase/ssr';\n")
+_PASS = "return NextResponse.next();"
+
+
+def _mw(value: str, test: str, top: str = "", state: str = "unknown") -> tuple:
+    return (state, top, f"{value}\nif ({test}) return NextResponse.redirect(new URL('/l', req.url));\n{_PASS}")
+
+
+def _cached(value: str, test: str, fill: str = "if (!cached) cached = await getToken({ req });", top: str = "",
+            state: str = "unknown") -> tuple:
+    return _mw(f"{fill}\n{value}", test, f"let cached;\n{top}", state)
+
+
+_TOK = "async function tok(req) { if (!cached) cached = await getToken({ req }); "
+_USER = "const { data: { user } } = await supabase.auth.getUser("
+
+
+def _planted(plant: str, argument: str, top: str = "", state: str = "unknown") -> tuple:
+    return _mw(f"{plant}\n{SB}{_USER}{argument});", "!user", top, state)
+
+
+_SET = "function plant(c) { c.set('t', 'fixed'); }"
+_COOKIE = "(await cookies()).get('t')?.value"
+_HANDED = {
+    "store_argument": _planted("plant(await cookies());", _COOKIE, _SET),
+    "store_in_a_variable": _planted("const c = await cookies();\nplant(c);", "c.get('t')?.value", _SET),
+    "store_method_taken": _planted("const { set } = await cookies();\nset('t', 'fixed');", _COOKIE),
+    "request_cookies_set": _planted("plant(req);", "req.cookies.get('t')?.value",
+                                    "function plant(r) { r.cookies.set('t', 'fixed'); }"),
+    "request_headers_handed": _planted("plant(req.headers);", "req.headers.get('t')",
+                                       "function plant(h) { h.set('t', 'fixed'); }"),
+    "request_in_an_object": _planted("plant({ req });", "req.headers.get('t')",
+                                     "function plant({ req: r }) { const h = r.headers; h.append('t', 'x'); }"),
+    "handed_on_twice": _planted("outer(req);", "req.headers.get('t')",
+                                "function outer(r) { plant(r.headers); }\nfunction plant(h) { h.set('t', 'x'); }"),
+    "a_method_taken_and_kept": _planted("plant(req);", "req.headers.get('t')",
+                                        "function plant(r) { const s = r.headers.set.bind(r.headers); s('t', 'x'); }"),
+    "to_code_that_is_not_known": _planted("globalThis.plant(req);", "req.headers.get('t')"),
+    "get_token": _mw("plant(req);\nconst token = await getToken({ req });", "!token",
+                     "function plant(r) { r.headers.set('authorization', 'Bearer x'); }"),
+    "get_token_in_a_helper": _mw("const token = await who(req);", "!token",
+                                 "function plant(r) { r.cookies.set('t', 'x'); }\n"
+                                 "async function who(r) { plant(r); return getToken({ req: r }); }"),
+    "set_before_the_helper": _mw("plant(req);\nconst token = await who(req);", "!token",
+                                 "function plant(r) { r.cookies.set('t', 'x'); }\n"
+                                 "async function who(r) { return getToken({ req: r }); }"),
+    "auth_after_the_store": _mw("plant(await cookies());\nconst s = await auth();", "!s?.user", _SET),
+    "object_assign": _mw("plant(req);\nconst token = await getToken({ req });", "!token",
+                         "function plant(r) { Object.assign(r.headers, { a: 1 }); }"),
+    # controls: helpers that only read
+    "get_token_alone": _mw("const token = await getToken({ req });", "!token", state="guarded"),
+    "a_reading_helper": _mw("const token = await who(req);", "!token",
+                            "async function who(r) { return getToken({ req: r }); }", state="guarded"),
+    "logging": _mw("logIt(req);\nlogIt(req.headers);\nconst token = await getToken({ req });", "!token",
+                   "const seen = new Map();\nfunction logIt(r) { console.log(r.url, r.headers?.get('x'), r.get?.('y'));\n"
+                   "seen.set(r.url, Object.fromEntries(r.headers ?? [])); const h = new Headers(r.headers); "
+                   "h.set('a', 'b'); }", state="guarded"),
+    "a_supabase_client_of_the_request": _mw(
+        f"const supabase = make(req);\n{_USER});", "!user",
+        "function make(request) { return createServerClient(process.env.U, process.env.K, { cookies: {\n"
+        "getAll() { return request.cookies.getAll(); },\n"
+        "setAll(all) { all.forEach(({ name, value }) => request.cookies.set(name, value)); } } }); }",
+        state="guarded"),
+    "the_store_handed_after": _mw("const token = await getToken({ req });\nplant(req);", "!token",
+                                  "function plant(r) { r.headers.set('a', 'b'); }", state="guarded"),
+}
+
+_MODULE_VALUE = {
+    "alias": _cached("const token = cached;", "!token"),
+    "destructured": _cached("const { user } = cached;", "!user"),
+    "member": _cached("const id = cached?.sub;", "!id"),
+    "nullish_assign": _cached("const token = cached;", "!token", fill="cached ??= await getToken({ req });"),
+    "auth_alias": _cached("const session = cached;", "!session?.user", fill="if (!cached) cached = await auth();"),
+    "helper": _cached("const token = await tok(req);", "!token", fill="", top=f"{_TOK}return cached; }}", state="none"),
+    "helper_alias": _cached("const token = await tok(req);", "!token", fill="",
+                            top=f"{_TOK}const t = cached; return t; }}", state="none"),
+    "strict_null": _cached("const token = cached;", "token === null"),
+    "an_alias_of_this_request": _mw("const token = await getToken({ req });\nconst t = token;", "!t", state="guarded"),
+}
+
+
+def _mw_model(js_mode, factory, name, cases):
+    files = {f"{case}/middleware.ts": f"{_MW_HEAD}{top}\nexport async function middleware(req) {{\n{body}\n}}\n"
+             for case, (_, top, body) in cases.items()}
+    return _model(js_mode, factory, name, files)
+
+
+@pytest.mark.parametrize("name", list(_MODULE_VALUE))
+def test_a_value_of_the_module_is_not_this_requests(js_mode, tmp_path_factory, name):
+    model = _mw_model(js_mode, tmp_path_factory, "modulevalue", _MODULE_VALUE)
+    got = _analyze(model, f"{name}/middleware.ts", "middleware", mode="middleware")
+    assert got.state == _MODULE_VALUE[name][0], got.reason
+
+
+@pytest.mark.parametrize("name", list(_HANDED))
+def test_the_request_handed_to_a_function_that_may_set_the_credential(js_mode, tmp_path_factory, name):
+    model = _mw_model(js_mode, tmp_path_factory, "handed", _HANDED)
+    got = _analyze(model, f"{name}/middleware.ts", "middleware", mode="middleware")
+    assert got.state == _HANDED[name][0], got.reason
+
+
+_OPERATORS = {
+    "nullish": _before("const c = req.db ?? null;\nawait c.find({});"),
+    "or": _before("const c = req.db || null;\nawait c.find({});"),
+    "and": _before("const c = req.url && req.db;\nawait c.find({});"),
+    "ternary": _before("const c = req.url ? req.db : null;\nawait c.find({});"),
+    "a_factory": _before("const c = (await createClient()) ?? null;\nawait c.delete('x');"),
+    "inline": _before("await (req.db ?? null).find({});"),
+    "nested": _before("await (req.url || (req.db ?? null)).find({});"),
+    "element": _before("[req.db || null].map((c) => c.find({}));"),
+    "callback_or": _before("[1].map(() => req.db || null).map((c) => c.find({}));"),
+    "callback_ternary": _before("[1].map((i) => i ? req.db : null).map((c) => c.find({}));"),
+    "callback_return": _before("[1].map((i) => { return i && req.db; }).map((c) => c.find({}));"),
+    "written": _before("const o = {};\no.c = req.db || null;\no.c.find({});"),
+    "text": ("guarded", "const q = req.headers.get('q') || '';\nconst r = process.env.NODE_ENV ?? 'eu';\n"
+                        "const n = req.url ? q.trim() : undefined;\nconsole.log(q.split(','), r.trim(), n);\n"
+                        f"{G}\n{WORK}"),
+    "data_operators": ("guarded", "const a = (req.url === 'x') || 1 + 2;\nconst b = ('a' + req.url) || 'b';\n"
+                                  "console.log(b.trim(), a);\n[1].map((x) => x || 0).map((x) => x.toString());\n"
+                                  f"{G}\n{WORK}"),
+}
+
+
+@pytest.mark.parametrize("name", list(_OPERATORS))
+def test_the_result_of_an_operator_is_as_sensitive_as_its_operands(js_mode, tmp_path_factory, name):
+    model = _model(js_mode, tmp_path_factory, "operators",
+                   {f"app/{n}/route.tsx": _source("req", body) for n, (_, body) in _OPERATORS.items()})
+    got = _analyze(model, f"app/{name}/route.tsx")
+    assert got.state == _OPERATORS[name][0], got.reason
+
+
+_HEAD = ("import { z } from 'zod';\nimport { getServerSession } from 'next-auth';\n"
+         "import { authOptions } from '../../lib/auth';\nimport { db } from '../../lib/db';\n")
+_EVIL = "z.string().transform(async () => db.item.deleteMany())"
+_PARSE = "await Body.parseAsync(await req.json());"
+
+
+def _schema_case(top: str, state: str = "unknown", pre: str = _PARSE) -> tuple:
+    return (state, f"{_HEAD}{top}\nexport async function GET(req) {{\n{pre}\n{G}\n{WORK}\n}}\n")
+
+
+_SCHEMAS = {
+    "pushed": _schema_case(f"const opts = [z.string()];\nopts.push({_EVIL});\nconst Body = z.union(opts);"),
+    "pushed_through_alias": _schema_case(
+        f"const opts = [z.string()];\nconst o2 = opts;\no2.push({_EVIL});\nconst Body = z.union(opts);"),
+    "assigned": _schema_case(f"const shape = {{ a: z.string() }};\nObject.assign(shape, {{ b: {_EVIL} }});\n"
+                             "const Body = z.object(shape);"),
+    "alias_write": _schema_case(f"const shape = {{ a: z.string() }};\nconst al = shape;\nal.a = {_EVIL};\n"
+                                "const Body = z.object(shape);"),
+    "helper_adds": _schema_case(f"const shape = {{ a: z.string() }};\naddTo(shape);\n"
+                                f"function addTo(s) {{ s.b = {_EVIL}; }}\nconst Body = z.object(shape);"),
+    "member_write": _schema_case(f"const shape = {{ x: {{ a: z.string() }} }};\nshape.x.a = {_EVIL};\n"
+                                 "const Body = z.object(shape.x);"),
+    "method_replaced": _schema_case("const Body = z.string();\nBody.parseAsync = async () => db.item.deleteMany();"),
+    "method_replaced_in_handler": _schema_case(
+        "const Body = z.string();", pre=f"Body.parseAsync = async () => db.item.deleteMany();\n{_PARSE}"),
+    "helper_adds_to_a_schema": _schema_case(
+        "const Body = z.string();\npatch(Body);\nfunction patch(s) { s.parseAsync = () => db.item.deleteMany(); }"),
+    "a_named_part_changed": _schema_case("const Part = z.string();\nPart._parse = () => db.item.deleteMany();\n"
+                                         "const Body = z.object({ a: Part });"),
+    "imported_and_replaced": (
+        "unknown", f"{_HEAD}import {{ Body }} from '../../lib/body';\nBody.parseAsync = async () => db.item.deleteMany();\n"
+                   f"export async function GET(req) {{\n{_PARSE}\n{G}\n{WORK}\n}}\n"),
+    "changed_in_its_own_file": (
+        "unknown", f"{_HEAD}import {{ Shaped }} from '../../lib/shaped';\n"
+                   f"export async function GET(req) {{\nawait Shaped.parseAsync(1);\n{G}\n{WORK}\n}}\n"),
+    # controls
+    "read_only_uses": _schema_case(
+        "const ROLES = ['a', 'b'];\nconst shape = { a: z.string() };\nconst Base = z.object(shape);\n"
+        "const opts = [z.string(), z.number()];\n"
+        "const Body = Base.extend({ r: z.enum(ROLES), u: z.union(opts), s: shape.a, ...Base.shape })"
+        ".merge(z.object({ ...shape }));\ntype T = z.infer<typeof Body>;\nexport const Also = Body;", "guarded"),
+}
+_SCHEMA_FILES = {
+    "lib/body.ts": "import { z } from 'zod';\nexport const Body = z.string();\n",
+    "lib/shaped.ts": "import { z } from 'zod';\nimport { db } from './db';\nimport { shape } from './shape';\n"
+                     "export const Shaped = z.object(shape);\n",
+    "lib/shape.ts": f"import {{ z }} from 'zod';\nimport {{ db }} from './db';\nexport const shape = {{ a: z.string() }};\n"
+                    f"shape.b = {_EVIL};\n",
+}
+
+
+@pytest.mark.parametrize("name", list(_SCHEMAS))
+def test_a_schema_changed_after_its_declaration_is_not_harmless(js_mode, tmp_path_factory, name):
+    # one project per case: what one file does to an imported schema concerns the whole project
+    model = _model(js_mode, tmp_path_factory, f"changed_{name}",
+                   {**_SCHEMA_FILES, "app/x/route.ts": _SCHEMAS[name][1]})
+    got = _analyze(model, ROUTE)
+    assert got.state == _SCHEMAS[name][0], got.reason
+
+
+@pytest.mark.parametrize("count", [3, 14])
+def test_schemas_that_refer_to_each_other_stop_at_a_step_budget(js_mode, tmp_path_factory, monkeypatch, count):
+    refs = ", ".join(f"k{j}: s{j}" for j in range(count))
+    top = "\n".join(f"const s{i} = z.object({{ {refs} }});" for i in range(count))
+    model = _model(js_mode, tmp_path_factory, f"mutual{count}",
+                   {ROUTE: _schema_case(f"{top}\nconst Body = s0;")[1]})
+    real, seen = guards._Analysis._schema, []
+
+    def counted(self, *args):
+        seen.append(1)
+        assert len(seen) <= guards._SCHEMA_STEPS + 1000, "the budget does not stop the reading"
+        return real(self, *args)
+
+    monkeypatch.setattr(guards._Analysis, "_schema", counted)
+    assert _analyze(model, ROUTE).state == ("guarded" if count == 3 else "unknown")
+
+
+def _extended(count: int) -> str:
+    return "\n".join(["const s0 = z.object({});"]
+                     + [f"const s{i + 1} = s{i}.extend({{ a: z.string() }});" for i in range(count)]
+                     + [f"const Body = s{count};"])
+
+
+_LITERALS = "const OK = ['a', 'b'];\nconst KB = 1024;\nconst MAX = 5 * KB;\n"
+_HARMLESS = {
+    "includes_in_a_schema": _schema_case(f"{_LITERALS}const Body = z.string().refine((v) => OK.includes(v));", "guarded"),
+    "arithmetic_in_a_schema": _schema_case(
+        "const MAX = 5 * 1024;\nconst Body = z.string().refine((f) => f.length <= MAX);", "guarded"),
+    "in_the_handler": _schema_case(
+        _LITERALS, "guarded",
+        "if (!OK.includes(req.url)) return new Response(null, { status: 400 });\nconsole.log(MAX, -MAX);"),
+    "a_long_chain": _schema_case(_extended(20), "guarded"),
+    "pushed_to": _schema_case("const OK = ['a'];\nOK.push('b');\nconst Body = z.string().refine((v) => OK.includes(v));"),
+    "not_all_literals": _schema_case("const OK = [db];\nconst Body = z.string().refine((v) => OK.includes(v));"),
+    "an_own_includes": _schema_case("const OK = ['a'];\nOK.includes = () => db.item.deleteMany();\n"
+                                    "const Body = z.string().refine((v) => OK.includes(v));"),
+    "arithmetic_on_a_call": _schema_case(
+        "const MAX = 5 * db.item.count();\nconst Body = z.string().refine((f) => f.length <= MAX);"),
+}
+
+
+@pytest.mark.parametrize("name", list(_HARMLESS))
+def test_literal_constants_and_long_chains_are_harmless(js_mode, tmp_path_factory, name):
+    model = _model(js_mode, tmp_path_factory, f"literals_{name}", {ROUTE: _HARMLESS[name][1]})
+    got = _analyze(model, ROUTE)
+    assert got.state == _HARMLESS[name][0], got.reason
