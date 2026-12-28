@@ -18,6 +18,10 @@ Precedence for `Config.get` (later wins):
   4. within one location: `.yml` < `.yaml` < `.properties` (a `.properties`
      file wins over YAML for the same key, as in Spring).
   5. file name, then document and line order inside the file.
+
+`src/main/resources/META-INF/microprofile-config.properties` is read too, below every
+`application*` and `bootstrap*` file of the same layer. A quoted key segment
+(`a."b.c".d`) is one segment and is kept as written.
 """
 from __future__ import annotations
 
@@ -33,6 +37,8 @@ _FILE_RE = re.compile(r"^(application|bootstrap)(?:-(.+))?\.(properties|yml|yaml
 _LOCATIONS = ("src/main/resources", "src/main/resources/config", "", "config")
 _EXT_RANK = {"yml": 0, "yaml": 1, "properties": 2}
 _ACTIVATE_KEYS = ("spring.config.activate.onprofile", "spring.profiles")
+_MICROPROFILE = "src/main/resources/META-INF/microprofile-config.properties"
+_KEY_SEGMENT = re.compile(r'"[^"]*"(?:\[\d+\])?|[^."]+|\.|"')
 
 
 @dataclass
@@ -41,6 +47,7 @@ class ConfigValue:
     file: str
     line: int
     profile: str | None
+    raw_key: str = ""  # as written (after YAML flattening), with any `%profile.` prefix
 
 
 @dataclass
@@ -48,6 +55,10 @@ class Config:
     notes: list[str] = field(default_factory=list)
     # (normalized key, value, applies in production, source document id), in precedence order
     _entries: list[tuple[str, ConfigValue, bool, int]] = field(default_factory=list, repr=False)
+
+    def entries(self) -> list[ConfigValue]:
+        """Every entry of every file and profile, in precedence order."""
+        return [cv for _nk, cv, _ap, _src in self._entries]
 
     def get(self, key: str) -> ConfigValue | None:
         """Effective production value, or None (dev-only keys give None)."""
@@ -97,8 +108,13 @@ class Config:
 
 
 def normalize_key(key: str) -> str:
-    """Spring relaxed binding: lowercase, drop `_` and `-` inside each segment."""
-    return ".".join(re.sub(r"[_\-]", "", seg) for seg in key.strip().lower().split("."))
+    """Spring relaxed binding: lowercase, drop `_` and `-` inside each segment.
+    A quoted segment is a map key: it stays as written, dots included."""
+    key = key.strip()
+    if '"' not in key:
+        return ".".join(re.sub(r"[_\-]", "", seg) for seg in key.lower().split("."))
+    return "".join(t if t.startswith('"') and len(t) > 1 else re.sub(r"[_\-]", "", t.lower())
+                   for t in _KEY_SEGMENT.findall(key))
 
 
 _PROFILE_TOKEN = re.compile(r"\s*([,|&!()]|[^\s,|&!()]+)")
@@ -538,6 +554,9 @@ def _candidate_files(module_dir: Path) -> list[tuple[tuple, Path, str | None]]:
             kind, profile, ext = m.group(1).lower(), m.group(2), m.group(3).lower()
             key = (0 if kind == "bootstrap" else 1, loc, _EXT_RANK[ext], name.lower())
             found.append((key, path, profile))
+    path = module_dir / _MICROPROFILE
+    if path.is_file():
+        found.append(((-1, 0, 0, path.name), path, None))
     found.sort(key=lambda t: t[0])
     return found
 
@@ -606,7 +625,7 @@ def load_config(module_dir: Path, root: Path) -> Config:
                 applies = _profile_matches(profile)
                 layer = 1 if profile is not None and applies else 0
                 staged.append((layer, order, seq, normalize_key(bare),
-                               ConfigValue(value, rel, line, profile), applies, doc_id))
+                               ConfigValue(value, rel, line, profile, key), applies, doc_id))
                 seq += 1
     staged.sort(key=lambda t: t[:3])
     config._entries = [(nk, cv, ap, sid) for _l, _o, _s, nk, cv, ap, sid in staged]
