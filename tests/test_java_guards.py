@@ -551,7 +551,8 @@ def test_a_call_to_a_method_of_the_class_is_decided(tmp_path, kind, value):
     g = _calls_guard(tmp_path / "a", kind, "", "extends LibBase", body, {},
                      extra="String getUser() { return SecurityContextHolder.getContext()"
                            ".getAuthentication().getName(); }")
-    assert g.verdict == "may_deny", g.reason
+    # fix round 5: a null or type test of the caller is not evidence; the interceptor is unchanged
+    assert g.verdict == ("may_deny" if kind == "boolean" else "unknown"), g.reason
     g = _calls_guard(tmp_path / "b", kind, "", "extends LibBase", body, {},
                      extra="String name; String getUser() { return name; }")
     # the interceptor keeps the looser rule; elsewhere a field is not evidence
@@ -697,24 +698,32 @@ def _bean(root, body, extra="", others=None, head=_B[0]):
 
 
 @pytest.mark.parametrize("body,extra", [
-    ('return auth.getName().equals("admin");', ""),
     (f"return auth.getAuthorities().stream().anyMatch({_ADMIN});", ""),
+    ("return isAdmin(auth);",
+     f"boolean isAdmin(Authentication a) {{ return a.getAuthorities().stream().anyMatch({_ADMIN}); }}"),
+    ("return false;", ""),
+])
+def test_a_request_dependent_value_may_deny(tmp_path, body, extra):
+    verdict, reason = _bean(tmp_path, body, extra)
+    assert verdict == "may_deny", reason
+
+
+# fix round 5: depending on the request or caller is no longer enough
+@pytest.mark.parametrize("body,extra", [
+    ('return auth.getName().equals("admin");', ""),
     ('return ctx.getRequest().getHeader("X") != null;', ""),
     ("return SecurityContextHolder.getContext().getAuthentication() != null;", ""),
     ('String n = auth.getName(); return n.startsWith("svc-");', ""),
-    ("return isAdmin(auth);",
-     f"boolean isAdmin(Authentication a) {{ return a.getAuthorities().stream().anyMatch({_ADMIN}); }}"),
     ("return isAdmin(auth);", 'boolean isAdmin(Authentication a) { for (GrantedAuthority g : a.getAuthorities()) '
                               '{ if (g.getAuthority().equals("ROLE_ADMIN")) return true; } return false; }'),
     ("return who(auth) != null;", "Object who(Authentication a) { return a.getPrincipal(); }"),
     ('if (ctx.getRequest().getHeader("X") == null) { return false; } return true;', ""),
     ('return Set.of("admin", "root").contains(auth.getName());', ""),
     ('return "admin".equals(auth.getName()) && LIMIT > 0;', "static final int LIMIT = 3;"),
-    ("return false;", ""),
 ])
-def test_a_request_dependent_value_may_deny(tmp_path, body, extra):
+def test_a_request_value_without_identity_evidence_is_unknown(tmp_path, body, extra):
     verdict, reason = _bean(tmp_path, body, extra)
-    assert verdict == "may_deny", reason
+    assert verdict == "unknown", reason
 
 
 @pytest.mark.parametrize("body,extra", [
@@ -760,12 +769,12 @@ def test_a_value_without_request_evidence_is_unknown(tmp_path, body, extra):
     assert verdict == "unknown", reason
 
 
-def test_a_voter_that_denies_on_a_missing_role_may_deny(tmp_path):
+def test_a_voter_comparing_authorities_with_attributes_is_unknown(tmp_path):
     g = guard(tmp_path, "for (ConfigAttribute c : attrs) { if (!a.getAuthorities().stream()"
                         ".anyMatch(x -> x.getAuthority().equals(c.getAttribute()))) return ACCESS_DENIED; } "
                         "return ACCESS_GRANTED;", head=_V[0],
               sig="public int vote(Authentication a, Object o, Collection<ConfigAttribute> attrs)")
-    assert g.verdict == "may_deny", g.reason
+    assert g.verdict == "unknown", g.reason
 
 
 @pytest.mark.parametrize("value", ["ok", "flags.enabled()", "Sec.current() != null"])
@@ -780,7 +789,7 @@ def test_a_field_only_decision_is_unknown_in_managers_and_voters(tmp_path, value
 
 
 @pytest.mark.parametrize("value,want", [
-    ('a.get().getName().equals("admin")', "may_deny"),
+    ('a.get().getName().equals("admin")', "unknown"),
     ("c.getRequest().getHeader(name) != null", "unknown"),
 ])
 def test_a_manager_needs_request_evidence(tmp_path, value, want):
@@ -801,3 +810,238 @@ def test_a_manager_needs_request_evidence(tmp_path, value, want):
 def test_the_width_of_a_literal_is_known(tmp_path, expr, want):
     g = guard(tmp_path, f"return {expr};", head=_I[0], sig=_I[1])
     assert g.verdict == want, g.reason
+
+
+# -- fix round 5: may_deny needs a test of identity or rights ---------------------------------
+
+_RA = "a.get().getAuthorities().stream()"
+_ADMIN_A = f"{_RA}.anyMatch({_ADMIN})"
+_RESOLVER = "private final AuthenticationTrustResolver resolver = new AuthenticationTrustResolverImpl();"
+_NAME = "a.get().getName()"
+_PATH = 'c.getVariables().get("user")'
+# (value of a manager's decision, members)
+_EVIDENCE = [
+    ('c.getRoot().hasRole("ADMIN")', ""),
+    ('c.getRoot().hasAnyRole("A", "B")', ""),
+    ("c.getRoot().hasAuthority(ADMIN)", 'static final String ADMIN = "ROLE_ADMIN";'),
+    ('c.getRoot().hasAnyAuthority("x", G.ADMIN)', 'static final String ADMIN = "ROLE_ADMIN";'),
+    ('c.getRequest().isUserInRole("ADMIN")', ""),
+    (_ADMIN_A, ""),
+    (f"{_RA}.allMatch({_ADMIN})", ""),
+    (f"!{_RA}.noneMatch({_ADMIN})", ""),
+    (f'{_RA}.anyMatch(g -> "a".equals(g.getAuthority()) || "b".equals(g.getAuthority()))', ""),
+    (f'{_RA}.map(GrantedAuthority::getAuthority).anyMatch("ROLE_ADMIN"::equals)', ""),
+    (f'{_RA}.map(GrantedAuthority::getAuthority).anyMatch(r -> r.equals("ROLE_ADMIN"))', ""),
+    ('a.get().getAuthorities().contains(new SimpleGrantedAuthority("ROLE_ADMIN"))', ""),
+    ("!(a.get() instanceof AnonymousAuthenticationToken)", ""),
+    ("a.get().isAuthenticated() && !(a.get() instanceof AnonymousAuthenticationToken)", ""),
+    ("!resolver.isAnonymous(a.get())", _RESOLVER),
+    ("resolver.isAuthenticated(a.get())", _RESOLVER),
+    ("!new AuthenticationTrustResolverImpl().isAnonymous(a.get())", ""),
+    ("c.getRequest().getUserPrincipal() != null", ""),
+    ("null != c.getRequest().getRemoteUser()", ""),
+    ("!(c.getRequest().getRemoteUser() == null)", ""),
+    (f"{_NAME}.equals({_PATH})", ""),
+    (f"{_PATH}.equals({_NAME})", ""),
+    (f"Objects.equals(a.get().getPrincipal(), {_PATH})", ""),
+    (f'((User) a.get().getPrincipal()).getId().equals({_PATH})', ""),
+    ('c.getRequest().getUserPrincipal().getName().equals(c.getRequest().getParameter("u"))', ""),
+    (f'repo.find({_PATH}).getOwner().equals({_NAME})', "Repo repo;"),
+    (f"a.get() != null && {_ADMIN_A}", ""),
+    (f"a.get() != null && ({_ADMIN_A} || {_NAME}.equals({_PATH}))", ""),
+    (f"c.getRequest().getHeader(\"X\") == null ? false : {_ADMIN_A}", ""),
+    (f"false || {_ADMIN_A}", ""),
+    ("isAdmin(a.get())",
+     f"boolean isAdmin(Authentication u) {{ return u.getAuthorities().stream().anyMatch({_ADMIN}); }}"),
+    (f"owns(a.get(), {_PATH})", "boolean owns(Authentication u, Object id) { return u.getName().equals(id); }"),
+]
+
+
+@pytest.mark.parametrize("value,extra", _EVIDENCE)
+def test_identity_evidence_may_deny_in_a_manager(tmp_path, value, extra):
+    sig = _A[1].replace("Ctx c", "RequestAuthorizationContext c")
+    g = guard(tmp_path, f"return new AuthorizationDecision({value});", head=_A[0], sig=sig, extra=extra)
+    assert g.verdict == "may_deny", g.reason
+
+
+@pytest.mark.parametrize("body,extra", [
+    (f"if (a.get() == null) {{ return new AuthorizationDecision(false); }} "
+     f"return new AuthorizationDecision({_ADMIN_A});", ""),
+    (f"if (!{_ADMIN_A}) {{ throw new AccessDeniedException(\"no\"); }} return new AuthorizationDecision(true);", ""),
+    ("if (a.get() instanceof AnonymousAuthenticationToken) return new AuthorizationDecision(false); "
+     "return new AuthorizationDecision(true);", ""),
+    ("if (resolver.isAnonymous(a.get())) return new AuthorizationDecision(false); "
+     "return new AuthorizationDecision(true);", _RESOLVER),
+    (f"Authentication u = a.get(); boolean ok = u.getName().equals({_PATH}); return new AuthorizationDecision(ok);", ""),
+    (f"try {{ return new AuthorizationDecision({_ADMIN_A}); }} "
+     "catch (RuntimeException e) { return new AuthorizationDecision(false); }", ""),
+])
+def test_identity_evidence_on_the_way_may_deny(tmp_path, body, extra):
+    g = guard(tmp_path, body, head=_A[0], sig=_A[1], extra=extra)
+    assert g.verdict == "may_deny", g.reason
+
+
+_PLAIN = [
+    f"a.getAuthorities().stream().anyMatch({_ADMIN})",
+    "!(a instanceof AnonymousAuthenticationToken)",
+    "request.getUserPrincipal() != null",
+    'a.getName().equals(request.getParameter("u"))',
+    f"a != null && a.getAuthorities().stream().anyMatch({_ADMIN})",
+]
+
+
+@pytest.mark.parametrize("value", _PLAIN)
+def test_identity_evidence_may_deny_in_voters_bean_checks_and_lambdas(tmp_path, value):
+    voter = guard(tmp_path / "v", f"return ({value}) ? ACCESS_GRANTED : ACCESS_DENIED;", head=_V[0],
+                  sig="public int vote(Authentication a, HttpServletRequest request, Object o)")
+    assert voter.verdict == "may_deny", voter.reason
+    files = {"G": "class G { boolean can(Authentication a, HttpServletRequest request, Object o) "
+                  f"{{ return {value}; }} }}"}
+    write_tree(tmp_path / "b", {f"src/main/java/x/{k}.java": f"package x;\n{v}" for k, v in files.items()})
+    model = fresh_model(tmp_path / "b")
+    f, t = model.files[0], model.files[0].types[0]
+    m = next(x for x in t.methods if x.name == "can")
+    verdict, reason = guards.check_method(model, f, t, m, "boolean")
+    assert verdict == "may_deny", reason
+
+
+def _lambda_verdict(root, value):
+    write_tree(root, {"src/main/java/x/G.java": "package x; class G { Object m() { return "
+                      f"use((a, c) -> new AuthorizationDecision({value})); }} }}"})
+    model = fresh_model(root)
+    f, t = model.files[0], model.files[0].types[0]
+    m = next(x for x in t.methods if x.name == "m")
+    return guards.check_lambda(model, f, t, m, m.body[0]["e"]["args"][0], "authorization_manager")
+
+
+@pytest.mark.parametrize("value,want", [
+    (_ADMIN_A, "may_deny"),
+    ('c.getRoot().hasRole("ADMIN")', "may_deny"),
+    (f"{_NAME}.equals({_PATH})", "may_deny"),
+    ("!(a.get() instanceof AnonymousAuthenticationToken)", "may_deny"),
+    ("c.getRequest().getRemoteUser() != null", "may_deny"),
+    ("a.get() != null", "unknown"),
+    (f"{_NAME} != null", "unknown"),
+])
+def test_a_lambda_manager_needs_identity_evidence(tmp_path, value, want):
+    verdict, reason = _lambda_verdict(tmp_path, value)
+    assert verdict == want, reason
+
+
+_HOLDER = "SecurityContextHolder.getContext().getAuthentication()"
+_NOT_EVIDENCE = [
+    ("a.get() != null", ""), ("!(a.get() == null)", ""), (f"{_HOLDER} != null", ""),
+    ("Objects.nonNull(a.get())", ""), ("!Objects.isNull(a.get())", ""),
+    ("Optional.ofNullable(a.get()).isPresent()", ""),
+    ("a.get() instanceof Authentication", ""), ("a.get() instanceof AnonymousAuthenticationToken", ""),
+    ("ok(a.get())", "boolean ok(Authentication u) { return u != null; }"),
+    ("a.get().getPrincipal() != null", ""), (f"{_NAME} != null", ""), ("a.get().getCredentials() != null", ""),
+    ("!a.get().getAuthorities().isEmpty()", ""), ("a.get().getAuthorities().size() > 0", ""),
+    (f"{_RA}.anyMatch(g -> g != null)", ""), (f"{_RA}.findAny().isPresent()", ""),
+    (f'{_RA}.anyMatch(g -> g.getAuthority().startsWith("ROLE_"))', ""),
+    (f"{_RA}.anyMatch(g -> true)", ""), (f"{_RA}.noneMatch(g -> g == null)", ""),
+    (f'{_RA}.anyMatch(g -> g.getAuthority().equals("ROLE_ANONYMOUS"))', ""),
+    ('c.getRoot().hasRole("ANONYMOUS")', ""), ('c.getRoot().hasAnyRole("A", "ROLE_ANONYMOUS")', ""),
+    ('c.getRoot().hasRole(c.getRequest().getParameter("r"))', ""),
+    ('this.hasRole("A")', "boolean hasRole(String r) { return r != null; }"),
+    ("a.get().isAuthenticated()", ""),
+    ("c != null", ""), ("Objects.nonNull(c)", ""), ("!List.of(c).isEmpty()", ""),
+    ("Optional.of(c).isPresent()", ""), ("c.getRequest().getRequestURI() != null", ""),
+    ('c.getRequest().getRequestURI().startsWith("/")', ""), ("c.getRequest().getMethod() != null", ""),
+    ("c.flag() | true", ""), ("c.flag() ? true : true", ""), ("c.flag() || !c.flag()", ""),
+    (f"{_NAME}.length() * 0 == 0", ""),
+    ('c.getRequest().getHeader("X") != null', ""), ('c.getRequest().getParameter("admin") != null', ""),
+    ('"true".equals(c.getRequest().getHeader("X-Admin"))', ""),
+    (f'{_NAME}.equals("bob")', ""), (f'!{_NAME}.equals("anonymousUser")', ""),
+    (f"{_NAME}.equals({_NAME})", ""), (f"{_NAME}.equals(ADMIN)", 'static final String ADMIN = "a";'),
+    (f"allowed.contains({_NAME})", "Set<String> allowed;"),
+    ("a.get().isAuthenticated() && c.flag()", ""),
+    (f"{_ADMIN_A} || c.flag()", ""),
+    (f"{_ADMIN_A} || !{_ADMIN_A}", ""),
+    (f"!(a.get() == null && {_ADMIN_A})", ""),
+    (f"c.flag() ? true : {_ADMIN_A}", ""),
+    (f"{_ADMIN_A} ? true : c.flag()", ""),
+    ("resolver.isAnonymous(a.get())", _RESOLVER),
+    ("!(c instanceof AnonymousAuthenticationToken)", ""),
+    ("c.getRequest().getUserPrincipal() == null", ""),
+    ("c.getExchange().getPrincipal() != null", ""),
+    ("check(a.get())", "boolean check(Authentication u) { if (u != null) return true; "
+     f"return u.getAuthorities().stream().anyMatch({_ADMIN}); }}"),
+    ('owns(a.get(), "bob")', "boolean owns(Authentication u, Object id) { return u.getName().equals(id); }"),
+]
+
+
+@pytest.mark.parametrize("value,extra", _NOT_EVIDENCE)
+def test_without_identity_evidence_a_manager_is_unknown(tmp_path, value, extra):
+    g = guard(tmp_path, f"return new AuthorizationDecision({value});", head=_A[0], sig=_A[1], extra=extra)
+    assert g.verdict == "unknown", g.reason
+
+
+@pytest.mark.parametrize("body", [
+    "if (a.get() == null) return new AuthorizationDecision(false); return new AuthorizationDecision(true);",
+    "if (a.get() != null) return new AuthorizationDecision(true); return new AuthorizationDecision(false);",
+    f"if (c.flag()) return new AuthorizationDecision(true); return new AuthorizationDecision({_ADMIN_A});",
+    f"if ({_ADMIN_A}) return new AuthorizationDecision(true); return new AuthorizationDecision(c.flag());",
+    f"if ({_ADMIN_A}) {{ return new AuthorizationDecision(true); }} else {{ return new AuthorizationDecision(c.flag()); }}",
+    f"if (!{_ADMIN_A}) return new AuthorizationDecision(c.flag()); return new AuthorizationDecision(true);",
+    "return null;",
+    f"boolean ok = {_ADMIN_A}; ok |= true; return new AuthorizationDecision(ok);",
+    f"for (Object o : c.items()) {{ return new AuthorizationDecision(true); }} return new AuthorizationDecision({_ADMIN_A});",
+    f"try {{ return new AuthorizationDecision({_ADMIN_A}); }} finally {{ if (c.flag()) return new AuthorizationDecision(true); }}",
+])
+def test_a_way_to_grant_without_evidence_is_unknown(tmp_path, body):
+    g = guard(tmp_path, body, head=_A[0], sig=_A[1])
+    assert g.verdict == "unknown", g.reason
+
+
+@pytest.mark.parametrize("body", [
+    "if (a == null) return ACCESS_DENIED; return ACCESS_GRANTED;",
+    "if (a == null) return ACCESS_ABSTAIN; return ACCESS_DENIED;",
+    "return a.getName() != null ? ACCESS_GRANTED : ACCESS_DENIED;",
+])
+def test_a_voter_that_only_checks_presence_is_unknown(tmp_path, body):
+    g = guard(tmp_path, body, head=_V[0], sig=_V[1])
+    assert g.verdict == "unknown", g.reason
+
+
+def test_a_permission_evaluator_delegating_to_a_helper(tmp_path):
+    head, sig = "class P implements PermissionEvaluator", \
+        "public boolean hasPermission(Authentication a, Object o, Object p)"
+    g = guard(tmp_path / "a", "return owns(a, o);", head=head, sig=sig,
+              extra="boolean owns(Authentication u, Object id) { return u.getName().equals(id); }")
+    assert g.verdict == "may_deny", g.reason
+    g = guard(tmp_path / "b", "return there(a);", head=head, sig=sig,
+              extra="boolean there(Authentication u) { return u != null; }")
+    assert g.verdict == "unknown", g.reason
+
+
+def test_a_chain_of_constants_is_analysed_quickly(tmp_path):
+    chain = " ".join(f"static final int K{i} = K{i - 1} + K{i - 1};" for i in range(1, 23))
+    start = time.monotonic()
+    g = guard(tmp_path, f"return new AuthorizationDecision({_NAME}.length() > K22);", head=_A[0], sig=_A[1],
+              extra="static final int K0 = 1; " + chain)
+    assert time.monotonic() - start < 2 and g.verdict == "unknown", g.reason
+
+
+_DENY_D = "return new AuthorizationDecision(false);"
+_GRANT_D = "return new AuthorizationDecision(true);"
+
+
+@pytest.mark.parametrize("body,extra", [
+    # a role test and its negation let everyone through between them
+    (f"if ({_ADMIN_A}) {_GRANT_D} if (!{_ADMIN_A}) {_GRANT_D} {_DENY_D}", ""),
+    # a method of the repo may answer with the caller's own name
+    (f"return new AuthorizationDecision({_NAME}.equals(me(c)));", f"String me(Ctx x) {{ return {_HOLDER}.getName(); }}"),
+    (f"return new AuthorizationDecision({_NAME}.equals({_HOLDER}.getName()));", ""),
+])
+def test_grants_that_only_look_tested_are_unknown(tmp_path, body, extra):
+    g = guard(tmp_path, body, head=_A[0], sig=_A[1], extra=extra)
+    assert g.verdict == "unknown", g.reason
+
+
+def test_a_chain_of_ternary_locals_is_analysed_quickly(tmp_path):
+    locs = " ".join(f"boolean b{i} = c.flag() ? b{i - 1} : b{i - 1};" for i in range(1, 60))
+    start = time.monotonic()
+    g = guard(tmp_path, f"boolean b0 = {_ADMIN_A}; {locs} return new AuthorizationDecision(b59);",
+              head=_A[0], sig=_A[1])
+    assert time.monotonic() - start < 2 and g.verdict == "may_deny", g.reason

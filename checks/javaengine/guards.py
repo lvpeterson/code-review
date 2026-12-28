@@ -2,9 +2,9 @@
 
 `may_deny` is claimed only for a plain denial written in the guard itself, `never_denies` only when
 every path passes and everything on the way is on a short list of forms. All else is `unknown`.
-An authorization manager, voter, boolean or bean check, or permission evaluator may deny only on
-positive evidence: what it decides on is built from the request or the caller, or is an exactly known
-constant.
+An authorization manager, voter, boolean or bean check, or permission evaluator may deny only when
+every way it can grant passes a test of identity or rights from a short list (role or authority,
+anonymous rejection, servlet principal, ownership), or cannot grant at all.
 The walk is path-insensitive: both branches of a condition are possible unless it is a constant."""
 from __future__ import annotations
 
@@ -97,18 +97,9 @@ _AUTH_RE = re.compile(r"(?i)auth|token|jwt|login|session|principal|permission|ro
 
 _INT_RE = re.compile(r"(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)([lL]?)")
 
-# Where a value comes from: the request or caller, constants only, or anything else.
-_REQUEST, _CONSTANT, _OTHER = "request", "constant", "other"
-_TESTS = ("equals", "equalsIgnoreCase", "startsWith", "endsWith", "contains", "containsAll",
-          "containsKey", "matches", "isEmpty", "isBlank", "name")
-_JDK_FACTORIES = (("Objects", "equals"), ("Objects", "nonNull"), ("Objects", "isNull"),
-                  ("List", "of"), ("Set", "of"), ("Arrays", "asList"),
-                  ("Optional", "of"), ("Optional", "ofNullable"))
-# Results that are never null by contract: comparing one with null decides nothing.
-_NEVER_NULL = frozenset((
-    "getClass", "toString", "stream", "getAuthorities", "valueOf", "trim", "toLowerCase",
-    "toUpperCase", "of", "ofNullable", "map", "filter", "getContext", "getRequest", "getVariables"))
-_SIZES = ("size", "length", "count")
+_ROLE_CALLS = ("hasRole", "hasAnyRole", "hasAuthority", "hasAnyAuthority")
+_RESOLVERS = ("AuthenticationTrustResolver", "AuthenticationTrustResolverImpl")
+_REQUESTS = ("request", "servlet", "ctx")     # values that come with the call, identity apart
 
 # Names a value may use without the repo declaring them, and only before a `.`.
 _JDK_QUALIFIERS = ("Objects", "String", "Boolean", "Optional", "Collections", "Map", "List", "Set",
@@ -202,6 +193,18 @@ def _values(body):
             stack.extend(reversed([v for v in n.values() if isinstance(v, (dict, list))]))
 
 
+def _own(node):
+    """Every dict below `node` that is not inside a lambda."""
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, list):
+            stack.extend(reversed(n))
+        elif isinstance(n, dict) and n.get("k") != "lambda":
+            yield n
+            stack.extend(reversed([v for v in n.values() if isinstance(v, (dict, list))]))
+
+
 def _case_values(case: dict) -> list:
     body = case.get("body")
     return [case.get("guard")] + (list(_values(body)) if isinstance(body, list) else [body])
@@ -243,24 +246,6 @@ def _int(e: dict) -> int | None:
     return value - 2 ** bits if value >= 2 ** (bits - 1) else value
 
 
-def _combine(origins) -> str:
-    got = set(origins)
-    if _OTHER in got:
-        return _OTHER
-    return _REQUEST if _REQUEST in got else _CONSTANT
-
-
-def _trivial_call(e: dict) -> bool:
-    """A test that ends the same way whatever the value is: `x.equals(x)`, `s.startsWith("")`."""
-    obj, name, args = e.get("obj"), e.get("name"), e.get("args") or []
-    if name == "equals" and _name(obj) == "Objects" and len(args) == 2:
-        return _same(args[0], args[1])
-    if obj is None or len(args) != 1 or name not in _STRING_TESTS:
-        return False
-    a = args[0]
-    return _same(obj, a) or (_lit(a) and (a.get("t") == "null" or a.get("v") == ""))
-
-
 def _same(a, b) -> bool:
     """Whether two expressions are written alike, lines apart."""
     if isinstance(a, dict) and isinstance(b, dict):
@@ -268,10 +253,6 @@ def _same(a, b) -> bool:
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(map(_same, a, b))
     return a == b
-
-
-def _bool(v: bool) -> dict:
-    return {"k": "lit", "t": "bool", "v": v, "line": 0}
 
 
 class _TooDeep(Exception):
@@ -315,10 +296,9 @@ class _Method:
         self.anon, self.saw, self.doubt = anon, saw, doubt
         self.memo = memo                    # helper walks and facts, shared by the whole analysis
         self.consts: dict[int, bool | None] = {}
-        self.strict = kind in _ANON_KINDS   # a denial needs positive evidence
-        self.origins: dict = {}
-        self.given: dict[str, str] = {}     # origin of a parameter that is not the request's own
-        self.sources: dict[str, list] = {}  # what a name is given; None when that cannot be read
+        self.roles: dict[str, str | None] = {}   # what each parameter holds, for identity tests
+        self.kinds: dict = {}
+        self.tested: dict = {}
         self.truths: dict[int, str] = {}
         self.level = self.nesting = 0
         self.out: list[_Out] = []
@@ -333,20 +313,6 @@ class _Method:
             if k == "local":
                 self.declared_at.setdefault(d["name"], d.get("line") or 0)
             names: list = []
-            if k == "local" and d.get("init") is not None:
-                self.sources.setdefault(d["name"], []).append(d["init"])
-            elif k == "assign" and _name(d.get("target")):
-                self.sources.setdefault(d["target"]["id"], []).append(
-                    d.get("value") if d.get("op") == "=" else None)
-            elif k == "foreach":
-                self.sources.setdefault(d.get("name"), []).append(d.get("iter"))
-            elif k == "instanceof":
-                for n in [b[1] for b in d.get("binds") or []] or [d.get("bind")]:
-                    self.sources.setdefault(n, []).append(d.get("e"))
-            elif k == "unary" and d.get("op") != "!" and d.get("op", "").strip("post") in ("++", "--"):
-                self.sources.setdefault(_name(d.get("e")), []).append(None)
-            elif k is None and "types" in d and "body" in d:
-                self.sources.setdefault(d.get("name"), []).append(None)
             if k == "local":
                 names = [d["name"]]
                 self.locals[d["name"]] = _strip(d.get("type"))
@@ -614,7 +580,10 @@ class _Method:
             found = self.index._find_field(owner, e.get("name")) if owner is not None else None
         if found is None or id(found[0]) in seen or not {"static", "final"} <= found[0].modifiers:
             return False
-        return self._fixed(found[0].init, seen | {id(found[0])})
+        key = ("fixed", id(found[0]))
+        if key not in self.memo:
+            self.memo[key] = self._fixed(found[0].init, seen | {id(found[0])})
+        return self.memo[key]
 
     def _unfolded(self, e: dict) -> bool:
         """Whether `e` compares constants only, with an outcome this walk cannot work out."""
@@ -747,7 +716,8 @@ class _Method:
             return False
         if self.index.resolve_type(name, self.f) is not None:
             return True
-        return name in _JDK_QUALIFIERS + _FRAMEWORK_QUALIFIERS + _WEB_TYPES and not any(
+        named = ("GrantedAuthority",) if self.kind in _ANON_KINDS else ()   # `::getAuthority`
+        return name in _JDK_QUALIFIERS + _FRAMEWORK_QUALIFIERS + _WEB_TYPES + named and not any(
             i.endswith("." + name) and not i.startswith(("java.", "javax.", "jakarta.",
                                                          "org.springframework.", "reactor."))
             for i in self.f.imports)
@@ -828,263 +798,480 @@ class _Method:
                         stack.append((v, bound, receiver and key == "obj"))
         return None
 
-    # -- where a value comes from --------------------------------------------
+    # -- identity evidence -------------------------------------------------
+
+    def _local_init(self, name: str) -> dict | None:
+        """The value of a local that is given one exactly once."""
+        if name in self.ambiguous or name in self.params or name not in self.declared:
+            return None
+        values = self.assigned.get(name) or []
+        return values[0] if len(values) == 1 else None
+
+    def _plain(self, e):
+        """`e` without casts, and a local read as what it was given."""
+        seen: set = set()
+        while isinstance(e, dict):
+            if e.get("k") == "cast":
+                e = e.get("e")
+            elif _name(e) is not None and e["id"] not in seen and self._local_init(e["id"]) is not None:
+                seen.add(e["id"])
+                e = self._local_init(e["id"])
+            else:
+                break
+        return e
+
+    def _string(self, e) -> str | None:
+        """The text of a string literal or a `static final` string constant."""
+        if not isinstance(e, dict):
+            return None
+        if _lit(e):
+            return e["v"] if e.get("t") == "str" else None
+        found = None
+        name = _name(e)
+        if name is not None and name not in self.declared and name not in self.params \
+                and self._declared_field(name):
+            found = self._field(name)
+        elif e.get("k") == "field":
+            if e["obj"].get("k") == "this":
+                found = self._field(e["name"])
+            else:
+                owner = self.index.resolve_type(_dotted(e.get("obj")) or "", self.f)
+                found = self.index._find_field(owner, e.get("name")) if owner is not None else None
+        if found is None or not {"static", "final"} <= found[0].modifiers:
+            return None
+        init = found[0].init
+        return init["v"] if _lit(init) and init.get("t") == "str" else None
+
+    def _right(self, e) -> bool:
+        """A role or authority name that an anonymous caller does not hold."""
+        text = self._string(e)
+        return text is not None and "ANONYMOUS" not in text.upper()
 
     @_capped
-    def _origin(self, e, bound: frozenset = frozenset()) -> str:
-        """`_REQUEST` only when `e` is built from the request or caller, with constants at most."""
+    def _holds(self, e) -> str | None:
+        """What `e` is: "auth", "supplier", "holder", "identity", "userprincipal", one of the
+        request's values (`_REQUESTS`), or None."""
         if not isinstance(e, dict):
-            return _OTHER
-        if bound:
-            return self._trace(e, bound)
+            return None
         key = id(e)
-        if key not in self.origins:
-            self.origins[key] = _OTHER      # while it is being worked out
-            self.origins[key] = self._trace(e, bound)
-        return self.origins[key]
+        if key not in self.kinds:
+            self.kinds[key] = None          # a value built from itself is not known
+            self.kinds[key] = self._what(e)
+        return self.kinds[key]
 
-    def _trace(self, e: dict, bound: frozenset) -> str:
+    def _what(self, e: dict) -> str | None:
         k = e.get("k")
-        if k in ("lit", "class_lit"):
-            return _CONSTANT
         if k == "name":
-            return self._name_origin(e["id"], bound)
-        if k == "field":
-            return self._field_origin(e, bound)
-        if k == "call":
-            return self._call_origin(e, bound)
+            name = e["id"]
+            if name in self.params:
+                return None if name in self.assigned else self.roles.get(name)
+            return self._holds(self._local_init(name))
         if k == "cast":
-            return self._origin(e.get("e"), bound)
-        if k == "unary":
-            return self._origin(e.get("e"), bound) if e.get("op") in ("!", "-") else _OTHER
-        if k == "instanceof":
-            declared = self.params.get(_name(e.get("e")))
-            if _strip(e.get("type")) in ("Object", declared):
-                return _OTHER
-            return self._origin(e.get("e"), bound)
-        if k == "cond":
-            return _combine(self._origin(e.get(x), bound) for x in ("c", "a", "b"))
-        if k == "index":
-            got = self._origin(e.get("obj"), bound)
-            return got if _combine((got, self._origin(e.get("idx"), bound))) == got else _OTHER
-        if k == "new" and not e.get("anon") and _strip(e.get("type")) == "SimpleGrantedAuthority" \
-                and self.index.resolve_type("SimpleGrantedAuthority", self.f) is None:
-            return _combine(self._origin(a, bound) for a in e.get("args") or [])
-        if k == "bin":
-            return self._bin_origin(e, bound)
-        return _OTHER
-
-    def _bin_origin(self, e: dict, bound: frozenset) -> str:
-        op, left, right = e.get("op"), e.get("l"), e.get("r")
-        got = _combine((self._origin(left, bound), self._origin(right, bound)))
-        if got != _REQUEST or op not in _COMPARE:
-            return got
-        if _same(left, right):
-            return _OTHER
-        for a, b, trivial in ((left, right, ("<=", ">")), (right, left, (">=", "<"))):
-            if op in ("==", "!=") and _lit(a) and a.get("t") == "null" and (
-                    b.get("k") in ("new", "lit") or (b.get("k") == "bin" and b.get("op") == "+")
-                    or (b.get("k") == "call" and (b.get("name") in _NEVER_NULL or (
-                        b.get("name") == "orElse"
-                        and not any(_lit(x) and x.get("t") == "null" for x in b.get("args") or []))))):
-                return _OTHER
-            # a size is never below zero
-            if b.get("k") == "call" and b.get("name") in _SIZES and (
-                    (_lit(a) and a.get("t") == "int" and a.get("v") == 0 and op in trivial)
-                    or (a.get("k") == "unary" and a.get("op") == "-")):
-                return _OTHER
-        return got
-
-    def _name_origin(self, name: str, bound: frozenset) -> str:
-        if name in bound:
-            return _REQUEST
-        key = ("name", name)
-        if key not in self.origins:
-            self.origins[key] = _OTHER      # a value built from itself is not known
-            self.origins[key] = self._trace_name(name)
-        return self.origins[key]
-
-    def _trace_name(self, name: str) -> str:
-        if name in self.ambiguous:
-            return _OTHER
-        if name in self.declared or name in self.params:
-            got = [self.given.get(name, _REQUEST)] if name in self.params else []
-            got += [_OTHER if s is None else self._origin(s) for s in self.sources.get(name, [])]
-            # given a constant on one way and the request on another: not known which is read
-            return got[0] if got and got.count(got[0]) == len(got) else _OTHER
-        if self._declared_field(name):
-            found = self._field(name)
-            return self._member_origin(found[0]) if found else _OTHER
-        if name in _VOTES and self.kind == "voter":
-            return _CONSTANT
-        return _OTHER
-
-    def _member_origin(self, fld) -> str:
-        """A field is a constant when it is `final` and holds one; else it is not evidence."""
-        if "final" not in fld.modifiers:
-            return _OTHER
-        if _lit(fld.init) or ("static" in fld.modifiers and self._fixed(fld.init)):
-            return _CONSTANT
-        return _OTHER
-
-    def _field_origin(self, e: dict, bound: frozenset) -> str:
-        obj, name = e.get("obj") or {}, e.get("name")
-        if obj.get("k") in ("this", "super"):
-            found = self._field(name)
-            return self._member_origin(found[0]) if found else _OTHER
-        path = _dotted(obj)
-        root = (path or "").split(".", 1)[0]
-        if path and self._is_type_name(root, bound):
-            owner = self.index.resolve_type(path, self.f)
-            if owner is None:
-                framework = (path == "AccessDecisionVoter" and name in _VOTES) \
-                    or (path == "Boolean" and name in ("TRUE", "FALSE"))
-                return _CONSTANT if framework else _OTHER
-            found = self.index._find_field(owner, name)
-            if found is None:
-                return _CONSTANT if owner.kind == "enum" else _OTHER
-            return self._member_origin(found[0])
-        return _REQUEST if self._origin(obj, bound) == _REQUEST else _OTHER
-
-    def _is_type_name(self, name: str, bound: frozenset) -> bool:
-        """Whether `name` before a `.` is no variable, so it names a type."""
-        return name not in bound and name not in self.params and name not in self.declared \
-            and name not in ("this", "super") and not self._declared_field(name)
-
-    def _call_origin(self, e: dict, bound: frozenset) -> str:
+            return self._holds(e.get("e"))
+        if k in ("field", "index"):
+            base = self._holds(e.get("obj"))
+            if base in _REQUESTS:
+                return "request"
+            return "identity" if base == "identity" and k == "field" else None
+        if k != "call":
+            return None
         obj, name, args = e.get("obj"), e.get("name"), e.get("args") or []
-        if _trivial_call(e):
-            return _OTHER
-        targets = self._targets(e)
-        if obj is None or obj.get("k") in ("this", "super"):
-            if not targets:
-                return _OTHER
-            return self._results(targets, [self._origin(a, bound) for a in args])
-        recv = _name(obj)
-        static = recv is not None and self._is_type_name(recv, bound)
-        if static and self.index.resolve_type(recv, self.f) is None:
-            if recv == "SecurityContextHolder" and name == "getContext" and not args:
-                return _REQUEST
-            if (recv, name) in _JDK_FACTORIES:
-                return _combine(self._origin(a, bound) for a in args)
-            return _OTHER
-        base = _OTHER if static else self._origin(obj, bound)
-        given = [self._argument_origin(a, base, bound) for a in args]
-        if targets:
-            if not static and self._unwalked(obj, name, len(args)):
-                return _OTHER
-            got = self._results(targets, given)
-            if base != _REQUEST:
-                return got
-            # read from the request's own object, unless every body returns a constant
-            return _OTHER if _OTHER in given else _CONSTANT if got == _CONSTANT else _REQUEST
-        if base == _OTHER or _OTHER in given:
-            return _OTHER
-        if base == _REQUEST:
-            return _REQUEST
-        if name in _TESTS:
-            return _combine(given)
-        return _OTHER if _REQUEST in given else _CONSTANT
+        if _name(obj) == "SecurityContextHolder" and name == "getContext" and not args \
+                and self.index.resolve_type("SecurityContextHolder", self.f) is None:
+            return "holder"
+        base = self._holds(obj)
+        given = [self._holds(a) for a in args]
+        if base == "holder" and name == "getAuthentication" and not args:
+            return "auth"
+        if base == "supplier" and name == "get" and not args:
+            return "auth"
+        if base == "auth":
+            return "identity" if name in ("getName", "getPrincipal") and not args else None
+        if base == "identity":
+            plain = name.startswith("get") or name in ("toString", "trim", "toLowerCase")
+            return "identity" if plain and not args else None
+        if base == "userprincipal":
+            return "identity" if name == "getName" and not args else None
+        if base == "servlet" and not args:
+            if name == "getRemoteUser":
+                return "identity"
+            if name == "getUserPrincipal":
+                return "userprincipal"
+        if base == "ctx" and name == "getRequest" and not args:
+            return "servlet"
+        if any(g not in (None,) + _REQUESTS for g in given):
+            return None
+        if not (name.startswith("get") and not args) \
+                and any(x.body is not None for _, x in self._targets(e)):
+            return None      # a method of the repo may answer with the caller's own name
+        # read from the request's own values, or an entity loaded by one of them
+        return "request" if base in _REQUESTS or any(g in _REQUESTS for g in given) else None
 
-    def _argument_origin(self, a: dict, base: str, bound: frozenset) -> str:
-        """An argument; a function counts when it works on what the receiver holds."""
-        k = a.get("k")
-        if k == "lambda":
-            body = a.get("body")
-            if base != _REQUEST or not isinstance(body, dict):
-                return _OTHER
-            got = self._origin(body, bound | frozenset(a.get("params") or []))
-            return got if got == _REQUEST else _OTHER
-        if k == "mref":
-            obj = a.get("obj")
-            if obj is None:
-                return _CONSTANT
-            recv = _name(obj)
-            if recv is not None and self._is_type_name(recv, bound):
-                in_repo = self.index.resolve_type(recv, self.f) is not None
-                return _OTHER if in_repo or recv == "Objects" else _CONSTANT
-            return self._origin(obj, bound)
-        return self._origin(a, bound)
+    def _parameter_roles(self) -> dict:
+        out: dict = {}
+        for i, (name, ty) in enumerate(self.params.items()):
+            if ty == "Authentication":
+                role = "auth"
+            elif ty == "Supplier" or (not ty and self.kind == "authorization_manager" and i == 0):
+                role = "supplier"
+            elif ty == "HttpServletRequest":
+                role = "servlet"
+            elif ty == "RequestAuthorizationContext" \
+                    or (not ty and self.kind == "authorization_manager" and i == 1):
+                role = "ctx"
+            elif self.kind == "voter" and i == 2:
+                role = None                  # the attributes are configuration
+            else:
+                role = "request"
+            out[name] = role
+        return out
 
-    def _results(self, targets: list, given: list) -> str:
-        got = [self._result(o, x, given) for o, x in targets]
-        return got[0] if got.count(got[0]) == len(got) else _OTHER
+    def _identity_only(self) -> bool:
+        """Whether every way this method can grant passes a test of identity or rights."""
+        anon, consts = self.anon, self.consts
+        self.anon, self.consts = False, {}   # `isAuthenticated()` and null checks are not folded here
+        try:
+            self.roles = self._parameter_roles()
+            what = {"authorization_manager": "decision", "voter": "vote"}.get(self.kind, "bool")
+            return self._guarded(self.body, True, what, True)
+        finally:
+            self.anon, self.consts = anon, consts
 
-    def _result(self, owner: TypeDecl, meth: Method, given: list) -> str:
-        """Where the value an in-repo method returns comes from, for these arguments."""
-        if not self._walkable(owner, meth):
-            return _OTHER
-        key = ("result", id(owner), id(meth), tuple(given), self.depth, self.anon)
-        if key not in self.memo:
-            self.memo[key] = self._callee_walk(owner, meth, "boolean", given)._returned()
-        return self.memo[key]
+    def _never_grants(self, e, pos: bool, what: str) -> bool:
+        """Whether the returned `e` is surely a denial."""
+        if not isinstance(e, dict):
+            return False
+        key = ("never", id(e), pos, what)
+        if key not in self.tested:
+            self.tested[key] = False        # a value built from itself is not known
+            self.tested[key] = self._denial(e, pos, what)
+        return self.tested[key]
 
-    def _returned(self) -> str:
-        if any(d.get("k") == "unknown" for d in _walk(self.body)) or not self._sound_conditions():
-            return _OTHER
-        returns, stack = [], [self.body]
-        while stack:
-            n = stack.pop()
-            if isinstance(n, list):
-                stack.extend(n)
-            elif isinstance(n, dict) and n.get("k") != "lambda":
-                if n.get("k") == "return":
-                    returns.append(n.get("e"))
-                stack.extend(v for v in n.values() if isinstance(v, (dict, list)))
-        got = _combine(self._origin(r) for r in returns) if returns else _OTHER
-        if got != _CONSTANT:
-            return got
-        # constants chosen by conditions on the request depend on it, if they differ
-        if all(_lit(r) for r in returns) and len({(r["t"], str(r["v"])) for r in returns}) > 1 \
-                and (all(r["t"] == "bool" for r in returns) or any(r["t"] == "null" for r in returns)) \
-                and any(self._const(c) is None for c in self._conditions()):
-            return _REQUEST
-        return _CONSTANT
+    @_capped
+    def _denial(self, e: dict, pos: bool, what: str) -> bool:
+        if e.get("k") == "cond":
+            fixed = self._const(e["c"])
+            if fixed is not None:
+                return self._never_grants(e["a" if fixed else "b"], pos, what)
+            return self._never_grants(e["a"], pos, what) and self._never_grants(e["b"], pos, what)
+        name = _name(e)
+        if name is not None and self._local_init(name) is not None:
+            return self._never_grants(self._local_init(name), pos, what)
+        if what == "bool":
+            value = self._const(e)
+            if value is None and e.get("k") == "field" and _name(e.get("obj")) == "Boolean":
+                value = {"TRUE": True, "FALSE": False}.get(e.get("name"))
+            return value is not None and value != pos
+        if what == "vote":
+            return self._vote(e) == _DENY
+        if e.get("k") == "call" and _name(e.get("obj")) == "Mono":
+            args = e.get("args") or []
+            if e.get("name") in ("error", "empty"):
+                return True
+            return e.get("name") == "just" and len(args) == 1 \
+                and self._never_grants(args[0], pos, what)
+        return self._is_decision(e) and self._const(e["args"][0]) is False
 
-    def _conditions(self):
-        """Everything that decides which way the method goes."""
-        stack = [self.body]
-        while stack:
-            n = stack.pop()
-            if isinstance(n, list):
-                stack.extend(reversed(n))
-            elif isinstance(n, dict) and n.get("k") != "lambda":
-                k = n.get("k")
-                if k in ("if", "while", "do", "for", "cond"):
-                    yield n.get("c")
-                elif k == "foreach":
-                    yield n.get("iter")
-                elif k == "switch":
-                    yield n.get("e")
-                    yield from (c.get("guard") for c in n.get("cases") or [])
-                stack.extend(reversed([v for v in n.values() if isinstance(v, (dict, list))]))
+    def _is_decision(self, e: dict) -> bool:
+        return e.get("k") == "new" and not e.get("anon") and len(e.get("args") or []) == 1 \
+            and _strip(e.get("type")) == "AuthorizationDecision" \
+            and self.index.resolve_type("AuthorizationDecision", self.f) is None
 
-    def _sound_conditions(self) -> bool:
-        return all(c is None or self._const(c) is not None or self._origin(c) == _REQUEST
-                   for c in self._conditions())
+    def _value_tested(self, e, pos: bool, what: str, alone: bool) -> bool:
+        """Whether the returned `e` grants only past an identity test. `alone`: no other way grants."""
+        if not isinstance(e, dict):
+            return False
+        key = ("value", id(e), pos, what, alone)
+        if key not in self.tested:
+            self.tested[key] = False        # a value built from itself is not evidence
+            self.tested[key] = self._test_value(e, pos, what, alone)
+        return self.tested[key]
 
-    def _sound(self, e: dict) -> bool:
-        """Whether a decision that can deny rests on the request or on an exactly known constant."""
+    @_capped
+    def _test_value(self, e: dict, pos: bool, what: str, alone: bool) -> bool:
+        if self._never_grants(e, pos, what):
+            return True
         k = e.get("k")
         if k == "cond":
             fixed = self._const(e["c"])
             if fixed is not None:
-                return self._sound(e["a" if fixed else "b"])
-            return self._sound(e["a"]) and self._sound(e["b"])   # `c` is among the conditions
-        if self.kind == "authorization_manager":
-            if k == "new" and len(e.get("args") or []) == 1:
-                return self._sound(e["args"][0])
-            if k == "call" and _name(e.get("obj")) == "Mono":
-                args = e.get("args") or []
-                return e.get("name") in ("error", "empty") or (len(args) == 1 and self._sound(args[0]))
-        if self.kind == "voter":
-            # `_vote` denies only on -1 or ACCESS_DENIED
-            return True
-        if self._const(e) is not None or self._origin(e) == _REQUEST:
-            return True
+                return self._value_tested(e["a" if fixed else "b"], pos, what, alone)
+            no_a = self._never_grants(e["a"], pos, what)
+            no_b = self._never_grants(e["b"], pos, what)
+            return (no_a or self._tested(e["c"], True, alone and no_b)
+                    or self._value_tested(e["a"], pos, what, alone and no_b)) \
+                and (no_b or self._tested(e["c"], False, alone and no_a)
+                     or self._value_tested(e["b"], pos, what, alone and no_a))
         name = _name(e)
-        found = self._field(name) if name is not None and name not in self.declared else None
-        return found is not None and "final" in found[0].modifiers and _lit(found[0].init)
+        if name is not None:
+            return self._value_tested(self._local_init(name), pos, what, alone)
+        if k == "call" and self._targets(e):
+            return self._helper_tested(e, pos, what, alone)
+        if what == "bool":
+            return self._tested(e, pos, alone)
+        if what == "decision":
+            if self._is_decision(e):
+                return self._value_tested(e["args"][0], True, "bool", alone)
+            if k == "call" and _name(e.get("obj")) == "Mono" and e.get("name") == "just" \
+                    and len(e.get("args") or []) == 1:
+                return self._value_tested(e["args"][0], pos, what, alone)
+        return False
+
+    def _tested(self, e, pos: bool, alone: bool) -> bool:
+        """Whether `e` having the value `pos` implies an identity test was passed. `alone`: there
+        is no other way to grant, so a negated role or ownership test counts."""
+        if not isinstance(e, dict):
+            return False
+        key = (id(e), pos, alone)
+        if key not in self.tested:
+            self.tested[key] = False        # a value built from itself is not evidence
+            self.tested[key] = self._test(e, pos, alone)
+        return self.tested[key]
+
+    @_capped
+    def _test(self, e: dict, pos: bool, alone: bool) -> bool:
+        value = self._const(e)
+        if value is not None:
+            return value != pos             # never comes out this way
+        k = e.get("k")
+        if k == "unary":
+            return e.get("op") == "!" and self._tested(e.get("e"), not pos, alone)
+        if k == "cond":
+            fixed = self._const(e["c"])
+            if fixed is not None:
+                return self._tested(e["a" if fixed else "b"], pos, alone)
+            return (self._tested(e["c"], True, False) or self._tested(e["a"], pos, False)) \
+                and (self._tested(e["c"], False, False) or self._tested(e["b"], pos, False))
+        if k == "name":
+            return self._tested(self._local_init(e["id"]), pos, alone)
+        if k == "bin":
+            op = e.get("op")
+            if op in ("&&", "||"):
+                if (op == "&&") == pos:     # both sides hold
+                    return self._tested(e["l"], pos, alone) or self._tested(e["r"], pos, alone)
+                left, right = self._const(e["l"]), self._const(e["r"])
+                only = left is not None or right is not None
+                return self._tested(e["l"], pos, alone and only) \
+                    and self._tested(e["r"], pos, alone and only)
+            if op in ("==", "!="):
+                for a, b in ((e["l"], e["r"]), (e["r"], e["l"])):
+                    if _lit(a) and a.get("t") == "null":
+                        return (op == "!=") == pos and self._principal(b)
+            return False
+        if k == "instanceof":
+            return not pos and _strip(e.get("type")) == "AnonymousAuthenticationToken" \
+                and self.index.resolve_type("AnonymousAuthenticationToken", self.f) is None \
+                and self._holds(e.get("e")) == "auth"
+        if k == "call":
+            return self._test_call(e, pos, alone)
+        return False
+
+    def _principal(self, e) -> bool:
+        """`request.getUserPrincipal()` or `request.getRemoteUser()` of a servlet request."""
+        e = self._plain(e)
+        return isinstance(e, dict) and e.get("k") == "call" and not e.get("args") \
+            and e.get("name") in ("getUserPrincipal", "getRemoteUser") \
+            and self._holds(e.get("obj")) == "servlet"
+
+    def _test_call(self, e: dict, pos: bool, alone: bool) -> bool:
+        obj, name, args = e.get("obj"), e.get("name"), e.get("args") or []
+        if self._targets(e):
+            # a method of the repo is judged by what it does, whatever it is called
+            return self._helper_tested(e, pos, "bool", alone)
+        if obj is None:
+            return False
+        direct = pos or alone
+        if name in _ROLE_CALLS:
+            return direct and bool(args) and all(map(self._right, args))
+        if name == "isUserInRole":
+            return direct and len(args) == 1 and self._right(args[0])
+        if name in ("isAnonymous", "isAuthenticated") and len(args) == 1:
+            made = obj.get("k") == "new" and not obj.get("anon") \
+                and _strip(obj.get("type")) == "AuthenticationTrustResolverImpl"
+            return (made or self._type_of(obj) in _RESOLVERS) and self._holds(args[0]) == "auth" \
+                and pos == (name == "isAuthenticated") and not self._own_resolver()
+        if name in ("anyMatch", "allMatch", "noneMatch") and len(args) == 1:
+            wanted = (not pos or alone) if name == "noneMatch" else direct
+            return wanted and self._authorities(obj, True) and self._matches(args[0])
+        if name == "contains" and len(args) == 1 and self._authorities(obj, False):
+            a = args[0]
+            if a.get("k") == "new" and _strip(a.get("type")) == "SimpleGrantedAuthority" \
+                    and not a.get("anon") and len(a.get("args") or []) == 1:
+                a = a["args"][0]
+            return direct and self._right(a)
+        if name in ("equals", "equalsIgnoreCase"):
+            if _name(obj) == "Objects" and len(args) == 2:
+                a, b = args
+            elif len(args) == 1:
+                a, b = obj, args[0]
+            else:
+                return False
+            return direct and any(self._holds(x) == "identity" and self._holds(y) in _REQUESTS
+                                  for x, y in ((a, b), (b, a)))
+        return False
+
+    def _own_resolver(self) -> bool:
+        """Whether the repo has a trust resolver of its own, which may answer anything."""
+        cache = self.model.cache
+        if "guard_resolver" not in cache:
+            cache["guard_resolver"] = any(
+                _strip(n) in _RESOLVERS for f in self.model.files for t in iter_types(f)
+                for n in list(t.implements) + list(t.extends))
+        return cache["guard_resolver"]
+
+    def _authorities(self, e, streamed: bool) -> bool:
+        """`x.getAuthorities()` of the caller, or (when `streamed`) a stream of it."""
+        e = self._plain(e)
+        if streamed:
+            while isinstance(e, dict) and e.get("k") == "call" and e.get("name") in ("stream", "map"):
+                args = e.get("args") or []
+                if e.get("name") == "map" and not (
+                        len(args) == 1 and args[0].get("k") == "mref"
+                        and args[0].get("name") == "getAuthority"):
+                    return False
+                e = self._plain(e.get("obj"))
+        return isinstance(e, dict) and e.get("k") == "call" and e.get("name") == "getAuthorities" \
+            and not e.get("args") and not self._targets(e) \
+            and self._holds(e.get("obj")) in ("auth", "identity")
+
+    def _matches(self, predicate: dict) -> bool:
+        """A predicate true only of an authority equal to a named one."""
+        if predicate.get("k") == "mref":
+            return predicate.get("name") == "equals" and self._right(predicate.get("obj"))
+        params, body = predicate.get("params") or [], predicate.get("body")
+        if predicate.get("k") != "lambda" or len(params) != 1:
+            return False
+        if isinstance(body, list):
+            if len(body) != 1 or body[0].get("k") != "return":
+                return False
+            body = body[0].get("e")
+        element = params[0]
+
+        def of_element(x) -> bool:
+            return _name(x) == element or (
+                isinstance(x, dict) and x.get("k") == "call" and x.get("name") == "getAuthority"
+                and not x.get("args") and _name(x.get("obj")) == element)
+
+        todo = [body]
+        while todo:
+            x = todo.pop()
+            if not isinstance(x, dict):
+                return False
+            if x.get("k") == "bin" and x.get("op") == "||":
+                todo += [x["l"], x["r"]]
+                continue
+            args = x.get("args") or []
+            if x.get("k") != "call" or x.get("name") != "equals":
+                return False
+            if _name(x.get("obj")) == "Objects" and len(args) == 2:
+                a, b = args
+            elif len(args) == 1:
+                a, b = x.get("obj"), args[0]
+            else:
+                return False
+            if not any(of_element(p) and self._right(q) for p, q in ((a, b), (b, a))):
+                return False
+        return True
+
+    def _helper_tested(self, e: dict, pos: bool, what: str, alone: bool) -> bool:
+        """Every body an in-repo call may run is judged like the guard itself."""
+        obj, args = e.get("obj"), e.get("args") or []
+        if obj is not None and obj.get("k") not in ("this", "super") \
+                and self._unwalked(obj, e.get("name"), len(args)):
+            return False
+        given = tuple(self._holds(a) for a in args)
+        for owner, meth in self._targets(e):
+            if not self._walkable(owner, meth) or len(meth.params) != len(args) \
+                    or any(p.varargs for p in meth.params):
+                return False
+            key = ("tested", id(owner), id(meth), pos, what, alone, given, self.depth)
+            if key not in self.memo:
+                sub = self._callee_walk(owner, meth, "boolean")
+                sub.roles = dict(zip([p.name for p in meth.params], given))
+                self.memo[key] = not any(d.get("k") == "unknown" for d in _walk(sub.body)) \
+                    and sub._guarded(sub.body, pos, what, alone)
+            if not self.memo[key]:
+                return False
+        return True
+
+    def _guarded(self, body: list, pos: bool, what: str, alone: bool) -> bool:
+        """Whether every `return` of `body` that can grant is behind an identity test."""
+        returns = [d for d in _own(body) if d.get("k") in ("return", "throw")]
+        if not returns:
+            return False
+
+        def grants(node) -> bool:
+            key = ("grants", id(node), pos, what)
+            if key not in self.memo:
+                self.memo[key] = any(
+                    d.get("k") == "return" and not self._never_grants(d.get("e"), pos, what)
+                    for d in _own(node))
+            return self.memo[key]
+
+        only = alone and sum(
+            d.get("k") == "return" and not self._never_grants(d.get("e"), pos, what)
+            for d in returns) == 1
+
+        def exits(stmts: list) -> bool:
+            return any(
+                s.get("k") in ("return", "throw")
+                or (s.get("k") == "if" and exits(s["then"]) and exits(s["else"] or []))
+                or (s.get("k") in ("block", "sync") and exits(s["body"]))
+                for s in stmts)
+
+        def walk(stmts: list, tested: bool, after: bool, level: int) -> bool:
+            if level > _MAX_DEPTH:
+                raise _TooDeep
+            later = [after] * (len(stmts) + 1)
+            for i in range(len(stmts) - 1, -1, -1):
+                later[i] = later[i + 1] or grants(stmts[i])
+            for i, s in enumerate(stmts):
+                k, then_after = s.get("k"), later[i + 1]
+                if k == "return":
+                    if not (tested or self._value_tested(s.get("e"), pos, what, only)):
+                        return False
+                elif k == "if":
+                    then, other = s["then"], s["else"] or []
+                    fixed = self._const(s["c"])
+                    if fixed is not None:
+                        live = then if fixed else other
+                        if not walk(live, tested, then_after, level + 1):
+                            return False
+                        if exits(live):
+                            break
+                        continue
+                    if not walk(then, tested or self._tested(s["c"], True, only),
+                                then_after, level + 1):
+                        return False
+                    if not walk(other, tested or self._tested(s["c"], False, only),
+                                then_after, level + 1):
+                        return False
+                    # past an early exit the condition is known
+                    if exits(then) and not tested:
+                        tested = self._tested(s["c"], False, only)
+                    if exits(other) and not tested:
+                        tested = self._tested(s["c"], True, only)
+                elif k in ("block", "sync", "labeled"):
+                    if not walk(s["body"], tested, then_after, level + 1):
+                        return False
+                elif k == "try":
+                    inner = [s.get("resources") or [], s["body"], s.get("fin") or []]
+                    inner += [c["body"] for c in s.get("catches") or []]
+                    if not all(walk(x, tested, True, level + 1) for x in inner):
+                        return False
+                elif k in ("while", "do", "for", "foreach"):
+                    if not walk(s["body"], tested, True, level + 1):
+                        return False
+                elif k == "switch":
+                    if not all(walk(c["body"], tested, True, level + 1)
+                               for c in s["cases"] if isinstance(c.get("body"), list)):
+                        return False
+                elif k not in ("expr", "local", "throw", "break", "continue", "assert", "yield",
+                               "local_class"):
+                    return False
+            return True
+
+        return walk(body, False, False, 0)
 
     # -- calls -------------------------------------------------------------
 
@@ -1113,35 +1300,30 @@ class _Method:
                     or any(a.name not in _PLAIN_ANNOTATIONS for a in meth.annotations)
                     or any(a.name in _SECURITY_ANNOTATIONS for a in owner.annotations))
 
-    def _callee(self, owner: TypeDecl, meth: Method, kind: str,
-                given: tuple = ()) -> tuple[bool, str]:
+    def _callee(self, owner: TypeDecl, meth: Method, kind: str) -> tuple[bool, str]:
         """(it cannot deny, `_PASS`/`_DENY`/`_UNK` for what it returns) for an in-repo method."""
         if not self._walkable(owner, meth):
             return False, _UNK
-        key = (id(owner), id(meth), kind, given, self.depth, self.anon)
+        key = (id(owner), id(meth), kind, self.depth, self.anon)
         if key not in self.memo:
-            self.memo[key] = self._walk_callee(owner, meth, kind, given)
+            self.memo[key] = self._walk_callee(owner, meth, kind)
         return self.memo[key]
 
-    def _callee_walk(self, owner: TypeDecl, meth: Method, kind: str, given) -> "_Method":
-        """The walk of a called method; `given` holds the origin of each argument."""
+    def _callee_walk(self, owner: TypeDecl, meth: Method, kind: str) -> "_Method":
+        """The walk of a called method."""
         sub = _Method(self.model, self.index.file_of(owner), owner, owner, meth, kind, meth.body,
                       [(p.name, _strip(p.type)) for p in meth.params], self.depth + 1,
                       self.stack | {id(meth)}, self.anon, self.saw, self.doubt, self.memo)
-        sub.level, sub.nesting, sub.strict = self.level, self.nesting, self.strict
-        names = [p.name for p in meth.params]
-        if len(given) != len(names) or any(p.varargs for p in meth.params):
-            given = [_OTHER] * len(names)
-        sub.given = dict(zip(names, given))
+        sub.level, sub.nesting = self.level, self.nesting
         return sub
 
-    def _walk_callee(self, owner: TypeDecl, meth: Method, kind: str, given: tuple) -> tuple[bool, str]:
-        sub = self._callee_walk(owner, meth, kind, given)
+    def _walk_callee(self, owner: TypeDecl, meth: Method, kind: str) -> tuple[bool, str]:
+        sub = self._callee_walk(owner, meth, kind)
         verdict, _ = sub.run()
         if kind != "boolean":
             return verdict == NEVER, _UNK
         returns = [sub._judge(o) for o in sub.out if o.kind == "ret"]
-        if _DENY in returns and (not sub.strict or sub._sound_conditions()):
+        if _DENY in returns:
             return False, _DENY
         return verdict == NEVER, _PASS if verdict == NEVER else _UNK
 
@@ -1682,8 +1864,6 @@ class _Method:
             got = self._vote(o.expr)
         else:
             got = self._truth(o.expr)
-        if got == _DENY and self.strict and not self._sound(o.expr):
-            return _UNK
         return _UNK if got == _PASS and state.flagged else got
 
     @staticmethod
@@ -1772,10 +1952,7 @@ class _Method:
         if k == "call":
             targets = self._targets(e)
             if targets:
-                given = tuple(self._origin(a) for a in e.get("args") or []) if self.strict else ()
-                if not self.strict:
-                    given = (_REQUEST,) * len(e.get("args") or [])
-                got = [self._callee(o, x, "boolean", given)[1] for o, x in targets]
+                got = [self._callee(o, x, "boolean")[1] for o, x in targets]
                 if all(g == _DENY for g in got):
                     return _DENY
                 return _PASS if all(g == _PASS for g in got) else _UNK
@@ -1786,8 +1963,6 @@ class _Method:
             if _name(obj) == "Objects" and name in ("equals", "nonNull", "isNull") \
                     and self._harmless(e) and not all(self._fixed(a) for a in args):
                 return _DENY
-            # a test on the request's own values, by whatever method, can come out false
-            return _DENY if self.strict and self._origin(e) == _REQUEST else _UNK
         return _UNK
 
     @_capped
@@ -1887,8 +2062,6 @@ class _Method:
         self.statements = {id(d.get("e")) for d in _walk(self.body) if d.get("k") == "expr"}
         if unsure is not None:
             self.doubt.append(f"which {unsure!r} a value reads is not certain")
-        if self.strict and not self.depth and not self._sound_conditions():
-            self.doubt.append("a condition does not depend on the request or the caller alone")
         for st in sorted(self._block(self.body, {_State()})):
             self.out.append(_Out("end", st, "the end of the method is reached"))
         denies, unknowns, ways = [], [], 0
@@ -1907,7 +2080,13 @@ class _Method:
         # walking a returned value can add entries
         known = set(unknowns)
         unknowns += [o.reason for o in self.out if o.kind in ("risk", "unk") and o.reason not in known]
-        if denies:
+        if self.kind in _ANON_KINDS and not self.depth:
+            # seeing that it can fail is not enough: every way to grant must test identity or rights
+            if (denies or unknowns) and self._identity_only():
+                return MAY, denies[0] if denies else "every way to grant tests identity or rights"
+            if denies and not unknowns:
+                return UNKNOWN, "no role, anonymous, principal or ownership test decides every grant"
+        elif denies:
             return MAY, denies[0]
         if unknowns:
             return UNKNOWN, unknowns[0]
