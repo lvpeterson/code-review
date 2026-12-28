@@ -345,9 +345,12 @@ class _Settings:
                 st[k] = _Opt("unknown", None, node.lineno, file)
             return
         sub = self._state(target.name, stack)
+        # found only by the ending of its path: an installed package may set other values
+        unproven = self.project.only_by_ending(mod, _abs_import(mod, node))
         for k, v in sub.items():
             if v.status != "absent":
                 st[k] = v
+                st[k].shaky = st[k].shaky or unproven
 
     def _assign(self, mod, target: ast.AST, value: Optional[ast.AST], st: dict, top: bool, line: int) -> None:
         file = mod.pf.rel.replace("\\", "/")

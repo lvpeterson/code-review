@@ -1,0 +1,138 @@
+"""A login check is proof only where it is plain which code runs and that it denies. Each row once showed an open
+route as protected, or is a correct form that must stay protected."""
+import pytest
+
+from pytaint import run_results
+
+_F = "from functools import wraps\nfrom flask import abort, session, current_app\n"
+_FAPP = "app = Flask(__name__)\n"
+_API = "from fastapi import FastAPI, Depends, HTTPException, Request, APIRouter\n"
+_DJ = "from functools import wraps\nfrom django.core.exceptions import PermissionDenied\nfrom django.conf import settings\n"
+
+
+def _files(framework, checks, use, extra=None):
+    """One open-or-checked route `p`: `checks` is written before it, `use` is what guards it."""
+    if framework == "flask":
+        return {"svc/app.py": "from flask import Flask\n" + checks + _FAPP + f"@app.route('/p')\n{use}def p():\n    return 'x'\n",
+                **(extra or {})}
+    if framework == "fastapi":
+        return {"svc/app.py": _API + checks + f"app = FastAPI()\n@app.get('/p')\ndef p({use}):\n    return 'x'\n",
+                **(extra or {})}
+    return {"svc/manage.py": "import django\n", "svc/settings.py": "ROOT_URLCONF = 'urls'\nMIDDLEWARE = []\n",
+            "svc/urls.py": "from django.urls import path\nimport views\nurlpatterns = [path('p', views.p)]\n",
+            "svc/views.py": "from django.http import HttpResponse\n" + checks
+                            + f"{use}def p(request):\n    return HttpResponse('x')\n", **(extra or {})}
+
+
+def _result(tmp_path, framework, files):
+    res = run_results(tmp_path, files, [framework])
+    routes = {r.path.strip("/"): r for x in res for r in x.routes}
+    found = [f for x in res for f in x.findings if f.check_id == "AUTH-001" and f.route and f.route.path.strip("/") == "p"]
+    return routes["p"].meta["auth_state"], found
+
+
+def _not_protected(tmp_path, framework, files):
+    state, found = _result(tmp_path, framework, files)
+    assert state != "protected" and found, state
+
+
+def _protected(tmp_path, framework, files):
+    state, found = _result(tmp_path, framework, files)
+    assert state == "protected" and not found, (state, [f.description for f in found])
+
+
+# -- A-1: a file found only by the ending of its path -------------------------------------------
+
+_LIB = {
+    "flask": _F + "from flask.views import MethodView\ndef need(f):\n    @wraps(f)\n    def w(*a, **k):\n"
+             "        if not session.get('user_id'): abort(401)\n        return f(*a, **k)\n    return w\n"
+             "def check():\n    if not session.get('user_id'): abort(401)\n",
+    "fastapi": _API + "from typing import Annotated\nfrom starlette.middleware.base import BaseHTTPMiddleware\n"
+               "def need(request: Request):\n    if not request.session.get('user'): raise HTTPException(401)\n"
+               "class M(BaseHTTPMiddleware):\n    async def dispatch(self, request, call_next):\n"
+               "        if not request.session.get('user'): raise HTTPException(401)\n"
+               "        return await call_next(request)\n"
+               "router = APIRouter(dependencies=[Depends(need)])\nUser = Annotated[dict, Depends(need)]\n",
+    "django": _DJ + "from rest_framework.permissions import BasePermission\ndef need(f):\n    @wraps(f)\n"
+              "    def w(request, *a, **k):\n        if not request.user.is_authenticated: raise PermissionDenied\n"
+              "        return f(request, *a, **k)\n    return w\ndef check(request):\n"
+              "    if not request.user.is_authenticated: raise PermissionDenied\nclass M:\n"
+              "    def __init__(self, g): self.g = g\n    def __call__(self, request):\n"
+              "        if not request.user.is_authenticated: raise PermissionDenied\n        return self.g(request)\n"
+              "class Mixin:\n    def dispatch(self, request, *a, **k):\n"
+              "        if not request.user.is_authenticated: raise PermissionDenied\n"
+              "        return super().dispatch(request, *a, **k)\nclass Perm(BasePermission):\n"
+              "    def has_permission(self, request, view): return request.user.is_authenticated\n",
+}
+_PKG = "legacy/common/auth.py"
+
+
+def _beside(framework, extra=None):
+    return {_PKG: _LIB[framework], **(extra or {})}
+
+
+def _split(framework):
+    return {"legacy/common/auth/__init__.py": "from .need import *\n", "legacy/common/auth/need.py": _LIB[framework]}
+
+
+_USE = {"flask": "@need\n", "fastapi": "u=Depends(need)", "django": "@need\n"}
+_HOOK = "app = Flask(__name__)\n"
+_ENDING = {}
+for _fw in _USE:
+    _ENDING.update({
+        f"{_fw}-from": (_fw, _files(_fw, "from common.auth import need\n", _USE[_fw], _beside(_fw))),
+        f"{_fw}-star": (_fw, _files(_fw, "from common.auth import *\n", _USE[_fw], _beside(_fw))),
+        f"{_fw}-star-local": (_fw, _files(_fw, "from deps import need\n", _USE[_fw],
+                                          _beside(_fw, {"svc/deps.py": "from common.auth import *\n"}))),
+        f"{_fw}-package": (_fw, _files(_fw, "from common.auth import need\n", _USE[_fw], _split(_fw))),
+    })
+_ENDING.update({
+    "flask-helper": ("flask", _files("flask", _F + "from common.auth import check\ndef need(f):\n    @wraps(f)\n"
+                                     "    def w(*a, **k):\n        check()\n        return f(*a, **k)\n    return w\n",
+                                     "@need\n", _beside("flask"))),
+    "flask-hook": ("flask", {"svc/app.py": "from flask import Flask\nfrom common.auth import check\n" + _HOOK +
+                             "@app.before_request\ndef g():\n    check()\n@app.route('/p')\ndef p(): return 'x'\n",
+                             **_beside("flask")}),
+    "flask-base-view": ("flask", {
+        "svc/app.py": "from flask import Flask\nfrom common.views import Base\napp = Flask(__name__)\n"
+                      "class V(Base):\n    def get(self): return 'x'\napp.add_url_rule('/p', view_func=V.as_view('v'))\n",
+        "legacy/common/views.py": _LIB["flask"] + "class Base(MethodView):\n    decorators = [need]\n"}),
+    "fastapi-add-middleware": ("fastapi", _files("fastapi", "from common.auth import M\n", "", _beside("fastapi")) | {
+        "svc/app.py": _API + "from common.auth import M\napp = FastAPI()\napp.add_middleware(M)\n"
+                             "@app.get('/p')\ndef p(): return 'x'\n"}),
+    "fastapi-router": ("fastapi", {"svc/app.py": _API + "from common.auth import router\napp = FastAPI()\n"
+                                   "@router.get('/p')\ndef p(): return 'x'\napp.include_router(router)\n",
+                                   **_beside("fastapi")}),
+    "fastapi-alias": ("fastapi", _files("fastapi", "from common.auth import User\n", "u: User", _beside("fastapi"))),
+    "django-middleware-string": ("django", _files("django", "", "", _beside("django", {
+        "svc/settings.py": "ROOT_URLCONF = 'urls'\nMIDDLEWARE = ['common.auth.M']\n"}))),
+    "django-middleware-helper": ("django", _files("django", "", "", _beside("django", {
+        "svc/settings.py": "ROOT_URLCONF = 'urls'\nMIDDLEWARE = ['mw.G']\n",
+        "svc/mw.py": "from common.auth import check\nclass G:\n    def __init__(self, g): self.g = g\n"
+                     "    def __call__(self, request):\n        check(request)\n        return self.g(request)\n"}))),
+    "django-mixin": ("django", _files("django", "", "", _beside("django", {
+        "svc/urls.py": "from django.urls import path\nimport views\nurlpatterns = [path('p', views.P.as_view())]\n",
+        "svc/views.py": "from django.http import HttpResponse\nfrom django.views import View\nfrom common.auth import Mixin\n"
+                        "class P(Mixin, View):\n    def get(self, request): return HttpResponse('x')\n"}))),
+    "django-drf-default": ("django", _files("django", "", "", _beside("django", {
+        "svc/settings.py": "ROOT_URLCONF = 'urls'\n"
+                           "REST_FRAMEWORK = {'DEFAULT_PERMISSION_CLASSES': ['common.auth.Perm']}\n",
+        "svc/urls.py": "from django.urls import path\nimport views\nurlpatterns = [path('p', views.P.as_view())]\n",
+        "svc/views.py": "from rest_framework.views import APIView\nclass P(APIView):\n"
+                        "    def get(self, request): return None\n"}))),
+    "django-settings-star": ("django", _files("django", "", "", {
+        "svc/settings.py": "from common.conf import *\nROOT_URLCONF = 'urls'\n",
+        "legacy/common/conf.py": "MIDDLEWARE = ['django.contrib.auth.middleware.LoginRequiredMiddleware']\n"})),
+})
+
+
+@pytest.mark.parametrize("case", sorted(_ENDING))
+def test_a_check_found_only_by_the_ending_of_its_path_is_not_proof(tmp_path, case):
+    framework, files = _ENDING[case]
+    _not_protected(tmp_path, framework, files)
+
+
+@pytest.mark.parametrize("framework", sorted(_USE))
+@pytest.mark.parametrize("statement", ["from common.auth import need\n", "from common.auth import *\n"])
+def test_the_same_file_beside_the_importer_stays_protected(tmp_path, framework, statement):
+    _protected(tmp_path, framework, _files(framework, statement, _USE[framework], {"svc/common/auth.py": _LIB[framework]}))

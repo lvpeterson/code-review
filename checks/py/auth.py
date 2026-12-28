@@ -594,8 +594,7 @@ def settle(project: PyProject, module: str, dotted: str, g: "Guard",
         # a bare module name matched by the ending of a path alone: never a certain result
         return Guard(g.name, "unknown", sym, twice=True, was_never=True, lowered=g.lowered)
     if g.verdict == "protects":
-        if project.ambiguous(module, dotted) or project.by_tail(module, dotted) \
-                or sym is not None and leans(project, sym):
+        if project.ambiguous(module, dotted) or sym is not None and leans(project, sym):
             return Guard(g.name, "unknown", sym, twice=True, lowered=True)
         if sym is not None and unproven_order(project, sym):
             return Guard(g.name, "unknown", sym, lowered=True)
