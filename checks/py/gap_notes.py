@@ -145,18 +145,16 @@ def _route_note(project: PyProject, running) -> list:
 
 
 def _login_note(project: PyProject, running) -> list:
-    """The known ways an open route can read as protected, or an object access as checked."""
+    """The known ways an open route can read as protected."""
     if not _WEB & set(running):
         return []
-    parts = ["an import is looked up only from the project folders that hold the importing file and from its own "
-             "folder, so a file of the same name in another folder of the import path (PYTHONPATH, sys.path, or the "
-             "folder the app is started from) is not seen",
-             "a check replaced from another module after it is defined (`auth.login_required = ...`) is read as written",
-             "a function defined inside a function under the name of a library check (`def login_required` in an app "
-             "factory) is read as the library's"]
+    parts = ["where a folder above the importing file holds a module, a file of the same name in another folder of the "
+             "import path (PYTHONPATH, sys.path, or the folder the app is started from) is not looked for",
+             "a check replaced by setattr or __dict__, by assigning to a library's attribute "
+             "(`flask_login.login_required = ...`), or by a dependency_overrides mapping built elsewhere is read as written",
+             "a name bound in a class body and used as a decorator in that class is read as the module's"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
-            "A comparison of roles, or a check such as `is_active` beside an owner check, can count as an ownership "
-            "check, so access to another user's data can go unreported. Check these by hand."]
+            "Check these by hand."]
 
 
 def _imports_graphql(project: PyProject) -> bool:

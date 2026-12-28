@@ -196,3 +196,11 @@ def test_c1_a_django_service_with_manage_py_reads_its_own_file(tmp_path, near_op
     mine, other = (_OPEN, _DSTRICT) if near_open else (_DSTRICT, _OPEN)
     state, _ = _state(tmp_path, {"g.py": other, "svc/g.py": mine, **_django("svc/")}, "django")
     assert state == ("unprotected" if near_open else "protected")
+
+
+def test_c1_a_bare_verifier_name_that_matches_a_project_file_is_not_trusted(tmp_path):
+    guard = _WRAP + ("from checks import verify_token\n"
+                     "def guard(f):\n    @wraps(f)\n    def w(*a, **k):\n        verify_token()\n"
+                     "        return f(*a, **k)\n    return w\n")
+    files = {"libs/checks.py": "def verify_token():\n    return None\n", "svc/g.py": guard, "svc/app.py": _flask_app()}
+    _not_protected(tmp_path, files, "flask")

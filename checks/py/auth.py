@@ -295,7 +295,12 @@ def redefined_call(project: PyProject, sym: Symbol, call: ast.Call) -> bool:
     head, _, rest = name.partition(".")
     if sym.kind == "method" and head in ("self", "cls") and rest and "." not in rest:
         name = f"{sym.qualname.rpartition('.')[0]}.{rest}"
-    return project.redefined(project.at(sym.module, call, name), name)
+    here = project.at(sym.module, call, name)
+    if project.redefined(here, name):
+        return True
+    # A verifier trusted by its bare name although a project file matches its import: which one runs is not proven.
+    return bool(_VERIFY_LEAF.match(_leaf(name))) and project.resolve(here, name) is None \
+        and project.resolve(here, name, True) is not None
 
 
 def _deciders(node: ast.AST) -> list:
