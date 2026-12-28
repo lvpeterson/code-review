@@ -21,6 +21,7 @@ from checks.py import env as pyenv
 from checks.py.callgraph import _dotted, class_bases
 from checks.py.localpath import in_root, refuse, root_spellings, under
 from checks.py.project import PyProject, Symbol
+from checks.py.restful import list_runs
 from checks.py.rulebase import any_api, app_modules, call_sites, py_finding
 from checks.py.rules_config_web import _dev_only
 
@@ -172,7 +173,7 @@ def _method(project: PyProject, cls: Symbol, name: str) -> Optional[tuple]:
     return None
 
 
-def _units(project: PyProject, sym: Optional[Symbol], methods: list) -> list:
+def _units(project: PyProject, sym: Optional[Symbol], methods: list, framework: str) -> list:
     """One (function or None, module, decorators) per mutating method: each one has to be covered."""
     if sym is None:
         return [(None, "", [])] * len(methods)
@@ -183,7 +184,11 @@ def _units(project: PyProject, sym: Optional[Symbol], methods: list) -> list:
     common: list = []
     for c in _chain(project, sym):
         common += [(c.module, d) for d in c.node.decorator_list]
-    listed = _class_attr(project, sym, "decorators") or _class_attr(project, sym, "method_decorators")
+    listed = None
+    for attr in ("decorators", "method_decorators"):
+        # A Flask list that nothing runs limits nothing.
+        if listed is None and (framework != "flask" or list_runs(project, sym, attr)):
+            listed = _class_attr(project, sym, attr)
     if listed and isinstance(listed[1], (ast.List, ast.Tuple)):
         common += [(listed[0].module, e) for e in listed[1].elts]
     for name in ("dispatch", "dispatch_request"):
@@ -1169,7 +1174,7 @@ def _global_hint(project: PyProject, route, framework: str) -> bool:
 
 def _route_status(project: PyProject, route, framework: str, flow: str, methods: list) -> int:
     sym = handler(project, route)
-    units = _units(project, sym, methods)
+    units = _units(project, sym, methods, framework)
     results = []
     for i, (fn, module, decos) in enumerate(units):
         method = methods[i]

@@ -711,7 +711,7 @@ def _middleware_sites(project: PyProject, leaf: str, library: tuple) -> list:
 
 def _asgi_cors(project: PyProject, routes: list, framework: str) -> list:
     rep = _WebReport(any_api(routes))
-    protected = any(r.meta.get("auth_state") == "protected" for r in routes)
+    protected = any(r.meta.get("auth_state") == "protected" or r.meta.get("auth_lowered") for r in routes)
     for kws, open_, file, line in _middleware_sites(project, "CORSMiddleware", ("fastapi", "starlette")):
         cred = kws.get("allow_credentials")
         creds = _truth(cred) if cred is not None else "unsure" if open_ else "no"

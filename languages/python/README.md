@@ -25,6 +25,12 @@ project-level findings when nothing else does.
 - **Hooks and middleware** (Flask `before_request`, FastAPI/Starlette
   middleware) count only when reachable from the app, registered
   unconditionally, and exempting paths by literal.
+- **A check called with arguments** protects only when that is proven. A
+  setting is any parameter, or value derived from one, that is not given plain
+  request or user data; a test of that data is a setting too. Either every test
+  of a setting is computed from the literals at the call and what is left denies,
+  or the callee denies on its whole body with every branch on a setting taken or
+  not. Anything else that could deny is `unknown` (AUTH-001 at REVIEW).
 - **PY-AUTHZ-004** flags a guard that is auth-named but never denies.
 - **Unparsed files** (Python 2, syntax newer than the running interpreter) get
   `REVIEW` pattern checks and one note listing them; they are never analyzed
@@ -649,14 +655,49 @@ two.
 
 Login and ownership: an open route shown as protected
 
-Each of these errs on the unsafe side. A scan note on every Flask, FastAPI and Django project repeats them, except the
-GraphQL one, which has its own note.
+A guard is for review, never protected, when it has more than one definition or file:
 
-- Flask: an optional login (`jwt_required(optional=True)`, or `login_required(optional=True)` of Flask-HTTPAuth) counts as a login, so a route that anonymous callers can use may be shown as protected.
-- Flask: `method_decorators` on a plain `MethodView`, which Flask ignores, or on a flask-restful resource whose own `dispatch_request` does not call the library's, counts as a login check, so the route may be shown as protected when it is not.
-- Flask, FastAPI and Django: when two files share a name, one in the main folder and one beside the app that imports it, the scanner can read the one in the main folder while the app runs the one beside it. If the first has a real login check and the second does not, the route may be shown as protected when it is not.
-- Flask, FastAPI and Django: a login check defined twice in another module, for example with a development version that lets everybody in, can be read as the strict one, so the route may be shown as protected when it is not.
-- Flask, FastAPI and Django: a comparison of roles (`user.role != doc.role`), or a check of the user alone beside an owner check (`doc.owner_id != user.id and not user.is_active`), can count as an ownership check, so access to another user's object may go unreported.
+- a name bound twice at module level (also in `if` / `else` / `try` branches, by `del`, a loop or `global`), in the functions around the use, or in a class body (a guard list or method);
+- a re-export or star import with two sources, or several files an import may load;
+- an assignment to a project function or class from another place (`auth.guard = ...`), and for Django a `permission_classes` assigned outside its class (`views.V.permission_classes = []`);
+- an app, router, blueprint or Api name that stands for more than one object: what it adds is not known;
+- a `dependency_overrides` key outside tests. Where the keys are not all read (a loop variable, an alias, a mapping built elsewhere), every `Depends` guard of the project is for review;
+- a local settings module that may set `REST_FRAMEWORK` or `MIDDLEWARE` to another value.
+
+The same holds where its denial rests on such a function, class or dependency, and a helper like that does not clear an object access.
+
+Which file an import loads:
+
+- Every folder above the importing file may be on the run-time path. The nearest folder with a `pyproject.toml`, `setup.py`, `setup.cfg` or `manage.py` hides the folders above it. A folder named like a standard-library module is searched like any other.
+- With no file there, a project file (tests left out) whose path ends in the dotted name is read. A check found only that way is for review: an installed package may have the same name. A bare name is read that way only for a check.
+- Of several files that match, one counts only if it may have the imported name. With none, the import is the library's.
+- `from package.module import name` loads the module; only `name` is looked up in what `package/module` binds, and a package's own binding comes before its submodule of that name.
+- A relative import counts folders. One that climbs out of the scan, or past the marked folder to a file that is not there, is read as unknown.
+
+Correct code that is shown for review:
+
+- two definitions that both deny, such as a compatibility import (`json` / `simplejson`, `jwt` / `jose`, `flask.ext`);
+- a guard that decides on a `get_db` or settings function with two definitions, or that is overridden outside tests;
+- the same helper in two folders, or a copy of it in the service folder;
+- a top-level package beside a module of the same name (`auth/` and `app/auth.py`), or `app/g.py` beside `app/app/g.py`;
+- root `app/` and a marked `services/x/app/` with an absolute import in the service;
+- a project function named like a library's and matched by the ending of its path alone, such as `app/ext/flask_login.py` with its own `login_required`;
+- a guard that calls, after `import x`, a name that one project file `x.py` elsewhere in the repository also defines can be read from that file.
+
+On a route that is for review, PY-AUTHZ-004 (a guard that never denies) is not reported when the guard has two candidate files or the route has the name of its dependency; the route itself is still reported as AUTH-001.
+
+Each of the following errs on the unsafe side. A scan note on every Flask, FastAPI and Django project repeats them, except the
+flask-restful one and the GraphQL one, which has its own note.
+
+- Flask, FastAPI and Django: where a folder above the importing file holds a module, a second file of that name in another folder of the run-time import path (`PYTHONPATH`, `sys.path`, the folder the app is started from) is not looked for, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: a check replaced by `setattr` or `__dict__`, or by assigning to a library's attribute (`flask_login.login_required = ...`), is read as written, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: a name bound in a class body and used as a decorator in that class is read as the module's, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: a decorator that hands back the bare function on a setting (`if settings.DEBUG: return f`) is read as always wrapping it, unless it also takes a switch, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: in a `before_request` hook or middleware, options changed in place before the test, a user replaced by a constant (`if user is None: user = "anon"`), a check skipped for a request header, and a check defined inside a helper and never called are not all seen, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: an app object bound twice in the same words (`app = Flask(__name__)`, a hook, then `app = Flask(__name__)` again) is read as one app, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: an ownership helper that matches two files only by the ending of its path gives no finding at all, not even a review.
+- Flask: flask-restful `method_decorators = {'get': [...]}` is read as covering `get`; a HEAD request looks up `head`, so it runs `get` without the list (the body is not sent).
+- Flask, FastAPI and Django: a match on the user's organization, team or tenant counts as ownership. The check stops there: a route that lets one member open a colleague's private record of the same organization is not reported.
 - GraphQL, any framework: resolvers and mutations are not listed as routes, and the scanner does not check whether they verify login or ownership. A scan note says so when a file that is not a test imports a known GraphQL library (graphene, Strawberry, Ariadne, Tartiflette, graphql-core or their framework packages); with another library nothing is said.
 
 Configuration model
@@ -754,6 +795,7 @@ Routes and frameworks
 
 ### Known limits: what may be reported more than needed
 
+- A check called with arguments is REVIEW when its login test rests on a setting: a helper or lookup that reads one, a comparison with a setting beside another test (`role and ...` is fine, `request.path == only and ...` is not), a role test beside a switch whose value is not a literal, both branches of a setting denying with nothing after them, and a hook or middleware whose helper a setting changes and whose soundness cannot be shown.
 - A branch on `DEBUG` or a list edit that cannot be read makes the value unknown (REVIEW), including `if "test" in sys.argv` edits; nested `DEBUG=True` fallbacks are REVIEW low.
 - One write that cannot be linked to an app can mark views or apps incomplete (REVIEW on missing settings).
 - An explicit `None` environment default, a renamed `SecurityMiddleware` subclass (certain medium) and `LOGGING_CONFIG = None` with structlog (certain low) are reported.

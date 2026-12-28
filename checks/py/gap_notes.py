@@ -145,19 +145,23 @@ def _route_note(project: PyProject, running) -> list:
 
 
 def _login_note(project: PyProject, running) -> list:
-    """The known ways an open route can read as protected, or an object access as checked."""
+    """The known ways an open route can read as protected."""
     if not _WEB & set(running):
         return []
-    parts = ["when two files share a name, one in the main folder and one beside the app that imports it, the one in "
-             "the main folder can be read",
-             "a login check defined twice, for example with a development version, can be read as the strict one"]
-    if "flask" in running:
-        parts[:0] = ["an optional login (`optional=True`) counts as a login",
-                     "`method_decorators` counts as a login check on a plain `MethodView`, where Flask ignores it, and on "
-                     "a flask-restful resource whose own `dispatch_request` does not call the library's"]
+    parts = ["where a folder above the importing file holds a module, a file of the same name in another folder of the "
+             "import path (PYTHONPATH, sys.path, or the folder the app is started from) is not looked for",
+             "a check replaced by setattr or __dict__, or by assigning to a library's attribute "
+             "(`flask_login.login_required = ...`), is read as written",
+             "a name bound in a class body and used as a decorator in that class is read as the module's",
+             "a decorator that hands back the bare function on a setting (`if settings.DEBUG: return f`) is read as always "
+             "wrapping it",
+             "in a hook or middleware, options changed in place, a missing user replaced by a constant, a skip for a request "
+             "header and a check that is defined but never called are not all seen",
+             "an app object bound twice in the same words is read as one"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
-            "A comparison of roles, or a check such as `is_active` beside an owner check, can count as an ownership "
-            "check, so access to another user's data can go unreported. Check these by hand."]
+            "A match on the user's organization, team or tenant counts as ownership, so a colleague's private record in the "
+            "same organization can be open without a finding. So can a route whose ownership helper matches two files by the "
+            "ending of their path alone. Check these by hand."]
 
 
 def _imports_graphql(project: PyProject) -> bool:
