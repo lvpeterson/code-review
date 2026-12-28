@@ -238,6 +238,7 @@ class _Opt:
     value: object = None    # REST_FRAMEWORK: {key: (node, module)}; MIDDLEWARE: [_MwItem]
     line: int = 0
     file: str = ""
+    shaky: bool = False      # a local settings file may set it again: what it guards is not proven
 
 
 @dataclass
@@ -333,7 +334,11 @@ class _Settings:
             return
         target = self.project.module_for_import(mod.name, _abs_import(mod, node))
         if target is not None and _is_dev_settings(target.pf.rel):
-            return  # dev-only settings never count
+            # Dev-only values never count, but where the file sets one again the shipped value is not proven.
+            for k, v in self._state(target.name, stack).items():
+                if v.status != "absent":
+                    st[k].shaky = True
+            return
         if target is None or not top:
             # External star import, or a conditional one: it may redefine anything.
             for k in st:
@@ -415,7 +420,7 @@ def _copy(o: _Opt) -> _Opt:
         v = dict(v)
     elif isinstance(v, list):
         v = list(v)
-    return _Opt(o.status, v, o.line, o.file)
+    return _Opt(o.status, v, o.line, o.file, o.shaky)
 
 
 def _resolve_assign(project: PyProject, module: str, node: ast.AST):
@@ -540,6 +545,10 @@ def build_middleware(project: PyProject, cfgs: list) -> list:
             out.append(Mw("unknown", "<non-literal middleware>", first.file, first.line, confident=False))
             continue
         out.extend(_middleware_entries(project, dotted, first, certain))
+    if any(cfg.mw.shaky for cfg in cfgs):
+        for m in out:
+            m.exempt.unresolved = m.exempt.twice = True
+            m.confident = False
     return out
 
 
@@ -886,6 +895,9 @@ class Resolver:
             gb, pb = self._perm_node(node.right, module, methods, depth + 1)
             return ga + gb, pa and pb
         if isinstance(node, (ast.Name, ast.Attribute)):
+            written = dotted_name(node)
+            if written and self.project.ambiguous(module, written):
+                return [pyauth.Guard(written, "unknown", twice=True, lowered=True)], False
             hit = _resolve_assign(self.project, module, node)
             if hit:
                 return self._perm_node(hit[0], hit[1], methods, depth + 1)
@@ -905,6 +917,8 @@ class Resolver:
                 per.append(self._perm_node(node, mod, methods)[0])
             else:
                 per.append([])
+            if cfg.rest.shaky:
+                per[-1] = pyauth.doubted(per[-1])
         if len(per) == 1:
             return per[0]
         verdicts = [any(g.verdict == "protects" for g in gs) for gs in per]
@@ -1117,6 +1131,9 @@ class Resolver:
         for node in mro:
             if node[0] == "p":
                 c = node[1]
+                if project.unproven_binding(c, "permission_classes"):
+                    res.guards.append(pyauth.Guard("permission_classes", "unknown", twice=True, lowered=True))
+                    return
                 for st in c.node.body:
                     if (isinstance(st, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "permission_classes"
                                                            for t in st.targets)) or (

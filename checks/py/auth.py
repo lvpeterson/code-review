@@ -506,6 +506,8 @@ def leans(project: PyProject, sym: Symbol) -> bool:
     definition."""
     if sym.kind == "assign":
         return False
+    if sym.kind == "method" and project.redefined(sym.module, sym.qualname):
+        return True
     if sym.kind == "class" and not body_denies(project, sym):
         init = find_method(project, sym, "__init__")
         if init is not None and body_denies(project, init):

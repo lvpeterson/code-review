@@ -108,6 +108,14 @@ def _dotted(parts: tuple[str, ...]) -> str:
     return ".".join(parts)
 
 
+def _written(node: ast.AST) -> Optional[str]:
+    names: list = []
+    while isinstance(node, ast.Attribute):
+        names.append(node.attr)
+        node = node.value
+    return ".".join([node.id, *reversed(names)]) if isinstance(node, ast.Name) else None
+
+
 def _imported(node: ast.AST, pkg: str) -> list:
     """(local name, dotted target) for each name an import statement binds; a star gives ("*", module)."""
     if isinstance(node, ast.Import):
@@ -330,6 +338,7 @@ class PyProject:
         self._locals: dict[int, dict] = {}
         self._lookups: dict[tuple[str, str], tuple] = {}
         self._build()
+        self._replacements()
 
     def _skip_part(self, parts: tuple[str, ...], i: int) -> bool:
         p = parts[i]
@@ -415,6 +424,68 @@ class PyProject:
         for mod in self.modules.values():
             self._index(mod)
         self._yield_library_stars()
+
+    def _replacements(self) -> None:
+        """`module.name = ...` on a project symbol, and a key of `dependency_overrides`, is one more binding of
+        that symbol. Test files may replace what they like."""
+        found: list = []
+        for mod in self.modules.values():
+            if mod.is_test or not ("dependency_overrides" in mod.pf.text or self._bindings[mod.name]):
+                continue
+            for node in ast.walk(mod.pf.tree):
+                keys: list = []
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                    for t in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        if isinstance(t, ast.Attribute) and t.attr == "dependency_overrides":
+                            keys += node.value.keys if isinstance(node.value, ast.Dict) else []
+                        elif isinstance(t, ast.Attribute):
+                            found += self._attribute_target(mod, t, node)
+                        elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Attribute) \
+                                and t.value.attr == "dependency_overrides":
+                            keys.append(t.slice)
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "update" \
+                        and isinstance(node.func.value, ast.Attribute) \
+                        and node.func.value.attr == "dependency_overrides":
+                    keys += [k for a in node.args if isinstance(a, ast.Dict) for k in a.keys]
+                for key in keys:
+                    written = _written(key) if key is not None else None
+                    if not written:
+                        continue
+                    sym = self.resolve(self.at(mod.name, key, written), written, True)
+                    if sym is not None:
+                        found.append((sym.module.partition("#")[0], sym.qualname, node))
+        for module, name, node in found:
+            meanings = self._rebound[module].setdefault(name, {})
+            if not meanings:
+                sym = self._symbols[module].get(name)
+                if sym is not None:
+                    kind = "assign" if sym.kind == "assign" else "def"
+                    meanings[("a" if kind == "assign" else "n", id(sym.node))] = (kind, sym.node)
+                elif name in self._bindings[module]:
+                    target = self._bindings[module][name]
+                    meanings[("i", target)] = ("import", target)
+            meanings[("r", id(node))] = ("other", None)
+
+    def _attribute_target(self, mod: Module, target: ast.Attribute, node: ast.AST) -> list:
+        """[(module, name, statement)] for an assignment to an attribute that is a project module's or class's."""
+        written = _written(target.value)
+        if not written:
+            return []
+        here = self.at(mod.name, target, written)
+        bound = self.binding(here, written.split(".")[0])
+        owner = None
+        if bound is not None:
+            full = ".".join([bound, *written.split(".")[1:]])
+            owner = self._find(mod, full, True)
+        if owner is not None:
+            name = target.attr
+            return [(owner.name, name, node)] if name in self._symbols[owner.name] \
+                or name in self._bindings[owner.name] else []
+        sym = self.resolve(here, written, True)
+        if sym is None or sym.kind != "class":
+            return []
+        module, name = sym.module.partition("#")[0], f"{sym.qualname}.{target.attr}"
+        return [(module, name, node)] if name in self._symbols[module] else []
 
     def _lambda_roots(self, files: list) -> None:
         """A Lambda deployment package is rooted at the handler's directory, so its modules
@@ -749,6 +820,23 @@ class PyProject:
                         for m in others):
                     del self._bindings[name][local]
 
+    def unproven_binding(self, cls: Symbol, name: str) -> bool:
+        """The body of class `cls` binds `name`, and not by exactly one plain assignment or definition: what the
+        class ends up with is not proven."""
+        body = getattr(cls.node, "body", [])
+        meanings = _meanings(body, "").get(name)
+        if not meanings:
+            return False
+
+        def plain(st: ast.stmt) -> bool:
+            if isinstance(st, (*_FUNCTIONS, ast.ClassDef)):
+                return st.name == name
+            targets = st.targets if isinstance(st, ast.Assign) else [st.target] \
+                if isinstance(st, ast.AnnAssign) and st.value is not None else []
+            return any(isinstance(t, ast.Name) and t.id == name for t in targets)
+
+        return len(meanings) > 1 or not any(plain(st) for st in body)
+
     # -- queries ------------------------------------------------------
 
     def module(self, name: str) -> Optional[Module]:
@@ -1003,8 +1091,13 @@ class PyProject:
                     out[key] = None
             return
         if len(parts) > 1 and qual in rebound:
-            for key, (_kind, node) in rebound[qual].items():
-                out[key] = Symbol(m.name, qual, "method", node)
+            for key, (kind, node) in rebound[qual].items():
+                if kind == "import":
+                    self._walk_target(m, node, (), out, files, seen, hops)
+                elif node is None:
+                    out[key] = None
+                else:
+                    out[key] = Symbol(m.name, qual, "method" if kind == "def" else "assign", node)
             return
         sym = self._symbols[m.name].get(qual)
         if sym is not None:
