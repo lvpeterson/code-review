@@ -1,15 +1,19 @@
 """Deployment descriptors: `WEB-INF/web.xml` and source `META-INF/web-fragment.xml`.
 
-Read with expat, namespace-agnostic, keeping the source line of each element. A document with a
-DTD or entity declaration is not read at all: nothing in it is expanded."""
+Read with expat, namespace-agnostic, keeping the source line of each element. A DOCTYPE with no
+internal subset is removed before parsing and nothing is fetched; a document with an internal subset
+or an entity declaration is not read at all."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from xml.parsers import expat
 
 from checks.javaengine.project import _BUILD_OUT, _is_test_path
 
 FRAGMENT = "web-fragment.xml"
+_PROLOG = re.compile(rb"\xef\xbb\xbf|\s+|<!--.*?-->|<\?.*?\?>", re.S)
+_DOCTYPE = re.compile(rb"""<!DOCTYPE(?:"[^"]*"|'[^']*'|[^\[\]<>"'])*>""")   # no internal subset
 
 
 @dataclass
@@ -82,6 +86,18 @@ class _El:
         return found[0] if found else None
 
 
+def _without_doctype(data: bytes) -> bytes:
+    """`data` without a DOCTYPE that declares nothing itself, lines kept. With the declaration gone,
+    an entity only the external DTD defines is an error instead of being dropped from a value."""
+    at = 0
+    while m := _PROLOG.match(data, at):
+        at = m.end()
+    m = _DOCTYPE.match(data, at)
+    if m is None:
+        return data
+    return data[:at] + b"\n" * m[0].count(b"\n") + data[m.end():]
+
+
 def _tree(data: bytes) -> _El:
     parser = expat.ParserCreate(namespace_separator="}")
     root = _El("", {}, 0)
@@ -103,7 +119,7 @@ def _tree(data: bytes) -> _El:
     parser.StartElementHandler = start
     parser.EndElementHandler = lambda _: stack.pop()
     parser.CharacterDataHandler = chars
-    parser.Parse(data, True)
+    parser.Parse(_without_doctype(data), True)
     return root.kids[0]
 
 

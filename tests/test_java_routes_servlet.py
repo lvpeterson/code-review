@@ -116,7 +116,7 @@ def test_fragment_and_stack(tmp_path):
 def test_no_route_is_dropped(tmp_path):
     rs = routes(tmp_path / "a", {"src/main/java/x/S.java": S})
     assert states(rs) == [("<unresolved>", True, True)]
-    rs = routes(tmp_path / "b", {WEB: '<!DOCTYPE web-app PUBLIC "a" "b">' + xml("/a")})
+    rs = routes(tmp_path / "b", {WEB: '<!DOCTYPE web-app [<!ELEMENT web-app ANY>]>' + xml("/a")})
     assert states(rs) == [("<unresolved>", True, True)]
     code = ("class I { void on(ServletContext c, String p) {\n c.addServlet(\"s\", new S()).addMapping(\"/lit\");\n"
             " c.addServlet(\"t\", new S()).addMapping(p); } }")
@@ -275,3 +275,14 @@ def test_p21_web_app_directory_moved_by_a_parent(tmp_path):
                         "h": "plugins { id 'war' }\nwar { webAppDirectory = file('src/web') }\n"}.items():
         write_tree(tmp_path / name, {k: v for k, v in gradle.items() if k != "pom.xml"} | {"build.gradle": build})
         assert marks(routes_servlet.discover(fresh_model(tmp_path / name))) == {"/a": (True, False)}
+
+
+def test_p24_doctype_without_internal_subset_is_read(tmp_path):
+    dtd = ('<?xml version="1.0"?>\n<!-- c -->\n<!DOCTYPE web-app PUBLIC "-//Sun//DTD Web Application 2.3//EN"\n'
+           ' "http://java.sun.com/dtd/web-app_2_3.dtd">\n')
+    body = f"<web-app>{EXT}<servlet-mapping><servlet-name>e</servlet-name><url-pattern>/e</url-pattern></servlet-mapping></web-app>"
+    rs = routes(tmp_path / "a", {WEB: dtd + body})
+    assert [(r.path, r.line, "auth_unresolved" in r.meta) for r in rs] == [("/e", 5, False)]
+    # an entity only the external DTD could define is never silently dropped from a path
+    rs = routes(tmp_path / "b", {WEB: dtd + body.replace("/e", "/e&x;")})
+    assert marks(rs) == {"<unresolved>": (True, True)}
