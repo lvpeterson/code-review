@@ -41,11 +41,11 @@ python main.py <target_path> --sarif report.sarif
 python main.py <target_path> --language python --framework flask   # skip detection
 python main.py <target_path> --allow-path "/health" --allow-path "/api/public/*"
 python main.py <target_path> --fail-on medium   # exit 1 if any medium+ finding exists (CI use)
-python main.py <target_path> --allow-degraded   # .NET Framework: continue without the Roslyn helper
+python main.py <target_path> --allow-degraded   # .NET: continue without the Roslyn helper (reduced precision)
 python main.py <target_path> --sca              # + known-vulnerable dependencies via osv-scanner (on PATH)
 ```
 
-Legacy .NET Framework targets need the Roslyn helper in `tools/roslyn-ir`. It
+C# / .NET targets (ASP.NET Core and .NET Framework) need the Roslyn helper in `tools/roslyn-ir`. It
 is built automatically on first use if the .NET 8 SDK is installed (Windows:
 `winget install Microsoft.DotNet.SDK.8`; Linux: `apt install dotnet-sdk-8.0`,
 `dnf install dotnet-sdk-8.0` or `./dotnet-install.sh --channel 8.0`). Without
@@ -54,9 +54,18 @@ the SDK, copy a prebuilt binary to `tools/roslyn-ir/bin/` or set
 install steps; `--allow-degraded` parses C# with tree-sitter (no semantic symbols) and scans VB with
 patterns (REVIEW only) instead.
 
+A symlink or junction in the target that leads to a network host (`\\host\share`, a mapped drive) stops the
+scan with exit 2 before any file is read, since opening one can send your Windows login to that host. The message
+names the link; remove it and scan again. On Windows a link that starts with a single backslash is refused too, as it
+cannot be told from a device name. Links to local folders are followed as before. git is never run in the
+target: tracked files are read from `.git/index`.
+
 `--sca` runs osv-scanner over the target's lockfiles/manifests and adds an
 SCA-001 finding per vulnerable package. It queries api.osv.dev with package
 names/versions; `--sca-offline` downloads the databases and matches locally.
+It treats the target as untrusted: `osv-scanner.toml` and `.gitignore` files in it are not applied, call analysis is
+off, and indirect dependencies of `pom.xml` / `requirements.txt` are not looked up. An osv-scanner too old for these
+options is not used, and the report says nothing was checked.
 
 `--allow-path` (repeatable, glob-style) suppresses AUTH-001 on routes you've
 already confirmed are intentionally public -- health checks, login itself,
@@ -68,6 +77,14 @@ to be unauthenticated" doesn't mean "safe to have no ownership check" or
 `--fail-on {high,medium,low,info}` exits 1 if any finding at or above that
 severity exists anywhere in the scan -- for wiring this into CI so a build
 actually fails on new findings instead of just printing them.
+
+A language that is present but uses no framework this scanner knows gets no
+framework rules. Every report then carries one `LANG-COV-001` finding for that
+language (medium, `REVIEW`), so a scan that analysed nothing does not look
+clean, and `--fail-on medium` or stricter fails on it. A few stray scripts or
+static `.js` files beside a covered application are enough to raise it. Go is the exception: every Go project
+gets the project-wide `go / config` analyzer, so Go raises no `LANG-COV-001` (its taint and route rules still
+need a known web framework). PHP always raises it for now: only its credential and crypto rules exist.
 
 ### `--sarif`: for GitHub Code Scanning / VS Code's SARIF Viewer
 
@@ -164,6 +181,7 @@ core/
   allowlist.py                 --allow-path glob suppression of AUTH-001
   rulescan.py                  line-regex rule engine + comment masking for the file-oriented (no-route) analyzers
   owasp_isr.py                 check id -> OWASP Top 10 Infrastructure Security Risks (2024) category
+  coverage.py                  LANG-COV-001 -- a language that is present but that no analyzer covers
   owasp_web.py                 check id -> OWASP Web 2025 / Web 2021 / API 2023 categories + the central tag_results() fill
 checks/                    heuristics that build Finding objects from Route data
   idor.py                    IDOR-001 -- id-like path or query/body params (all languages)
@@ -172,11 +190,11 @@ checks/                    heuristics that build Finding objects from Route data
   validation.py               VALID-001/002 -- Bean Validation wiring (Spring only)
   xml.py                       XML-001 -- XXE-adjacent produces/consumes detection (Spring only)
   deserialization.py            DESER-001 -- unsafe Jackson polymorphic typing (Spring only)
-  injection.py                   CMD-001/PATH-001/SSRF-001/REDIRECT-001 -- dangerous-sink checks (Java, JS/TS, Go)
+  injection.py                   CMD-001/PATH-001/SSRF-001/REDIRECT-001 -- dangerous-sink checks (Java, JS/TS; Go has its own taint rules)
   binding.py                      MASS-001/SORT-001 -- request-binding shape checks (Spring only)
   sqli.py                          SQLI-001 -- SQL/JPQL built via string concatenation (Spring only)
   aop.py                            PROXY-001 -- AOP proxy self-invocation bypass (Spring only)
-  plsql.py                           Oracle PL/SQL rule engine (INJ/EXC/AUTHZ/CRED/NET/CRYPTO/PRIV/... -- see languages/sql/README.md)
+  sqlcode/                           SQL engine package: dialect profiles, per-file dialect classification, SQL-COV-001 coverage, Oracle PL/SQL and T-SQL rules (see languages/sql/README.md)
   hcl.py                             dependency-free, line-accurate HCL block parser + jsonencode()/heredoc policy loader
   terraform.py                       TF-* -- AWS Terraform misconfigurations, supply chain, state, inline policies, GitLab OIDC trust
   tf_resolve.py                      substitutes var./local./module inputs (tfvars > caller > default) before TF rules run
@@ -189,6 +207,7 @@ checks/                    heuristics that build Finding objects from Route data
   repo_files.py                      REPO-* -- state files, keys, plans, .env in the tree
   secrets.py                         SECRET-* -- hardcoded credentials / default passwords (shared)
   crypto.py                          JC-*/JC-FIPS-*/PHP-* -- Java JCA + Bouncy Castle FIPS, PHP OpenSSL/key generation
+  php/                               PHP files, credential rules and the PHP coverage finding (see languages/php/README.md)
   java_crypto_ast.py                 javalang pass for JC-* -- resolves constants, fields, locals, call-site args to each crypto sink
   aws_lambda.py                      LMB-* -- Python Lambda handlers: event taint -> sinks, config checks
 languages/<lang>/
@@ -201,12 +220,28 @@ tests/                     pytest suite -- pure-logic unit tests + one integrati
 
 Currently implemented (route extraction + baseline checks):
 - **python**: flask, fastapi, django, aws_lambda (handlers as entry points,
-  event-taint into sinks)
+  event-taint into sinks); object, property and function level authorization, configuration,
+  session, crypto, error, logging and resource rules (see `languages/python/README.md`).
+  Dependencies (PY-SCA-001) are matched against a dated, partial bundled advisory table, so no finding
+  is not proof of safety (run `--sca` or another dependency scanner); PY-SCA-002..006 check pinning, package
+  indexes, dependency references, lockfiles and hashes, and install-time code in `setup.py`; CONFIG-003 flags
+  end-of-life Python, Django, Flask and Werkzeug lines from a dated bundled table (FastAPI and Starlette have
+  no rows: neither project states which lines are unsupported)
 - **java**: spring
 - **javascript**: express, nextjs, hono
-- **go**: gin, net_http
-- **dotnet**: aspnet
-- **dotnet_legacy**: mvc, webapi, webforms, wcf, config, deps (.NET Framework MVC 5,
+- **go**: gin, echo, fiber, chi, gorilla_mux, net_http, grpc (facts from the `go-ir` helper when Go is installed, a degraded tree-sitter front end with `--allow-degraded`; see `languages/go/README.md`). Five supply chain rules (GO-SCA-001..005) read `go.mod`, `go.sum`, `go.work`, `vendor/modules.txt` and the build files against a dated, partial bundled table, with no Go toolchain, so no finding there is not proof of safety (run `--sca` or `govulncheck`)
+- **dotnet**: controllers, razorpages, minimalapi, config, deps (ASP.NET Core on modern .NET, on the
+  shared C# engine; SDK projects, loose Core files and the modern build of multi-targeted projects;
+  PROTECTED / ANONYMOUS / UNPROTECTED / UNKNOWN authorization per route, fail-closed;
+  request-to-sink taint (injection, redirect, path, SSRF, logging, XSS in Razor views and pages),
+  IDOR / over-posting / excessive exposure; configuration rules over the Program.cs / Startup
+  pipeline and `appsettings*.json` (error pages, HTTPS / HSTS, CORS, antiforgery, cookies, JWT
+  validation, Identity options, secrets, request limits, rate limiting, Swagger exposure); offline
+  SCA for SDK projects; and the carried-over crypto / deserialization / XXE / integrity / error /
+  session / logging / flow / resource families; needs the Roslyn helper, `--allow-degraded`
+  applies) -- see `languages/dotnet/README.md`
+- **dotnet_legacy**: mvc, webapi, webforms, wcf, config, deps (.NET Framework MVC 5 and the
+  net4x build of multi-targeted projects,
   Web API 2, WebForms, WCF services and Web.config, C# and VB, via the Roslyn
   helper in `tools/roslyn-ir`; cross-file taint analysis for injection / XSS /
   path / redirect / SSRF / deserialization / XXE, object-level authz, WCF
@@ -217,9 +252,18 @@ Currently implemented (route extraction + baseline checks):
   2025/2021/API tags) -- see
   `languages/dotnet_legacy/README.md`.
 - **ruby**: rails, sinatra, grape (Ruby engine on tree-sitter: routes resolved to controller actions and handler code, effective auth per route, analysis gaps) -- see `languages/ruby/README.md`.
-- **sql**: plsql (Oracle). No routes: every finding is project-wide and
-  goes in the Findings tab. T-SQL/PL/pgSQL files are detected but have no
-  analyzer yet.
+- **php**: code (no routes yet: hardcoded credentials in PHP and `.env` files, plus the PHP crypto rules below; every
+  scan with PHP raises `LANG-COV-001`, which lists what was not checked) -- see `languages/php/README.md`
+- **sql**: plsql (Oracle), tsql (SQL Server), ords (Oracle REST Data
+  Services). plsql and tsql have no routes: every finding is project-wide and
+  goes in the Findings tab. Each file is classified by its own markers; MySQL
+  and PL/pgSQL scripts are detected but have no analyzer and are listed as
+  SQL-COV-001. ords reads install scripts (`ORDS.DEFINE_*`, `ORDS.ENABLE_*`):
+  every handler becomes a route (an API surface, so API 2023 tags apply), its
+  `p_source` is scanned with the PL/SQL rules under that route, and five
+  `ORDS-*` rules cover unprotected handlers, AutoREST without authentication,
+  exposed tables, unpaged collections and unchecked path binds -- see
+  `languages/sql/README.md`.
 - **infra** (no routes, Infrastructure tab): terraform, gitlab_ci,
   iam_policy, shell, repo_files -- see `languages/infra/README.md`.
 - **crypto** (no routes, Infrastructure tab): java (JCA + Bouncy Castle
@@ -263,7 +307,7 @@ entry in SARIF. Infrastructure and crypto rules additionally keep their
   the finding sits on an **API surface**. A finding is on an API surface
   when its route says so (`Route.meta["api_surface"]`: Spring
   `@RestController`, ASP.NET Core `[ApiController]` or a minimal-API route,
-  dotnet_legacy Web API/WCF/ASMX), otherwise when the scan's framework only
+  dotnet_legacy Web API/WCF/ASMX, ORDS handlers), otherwise when the scan's framework only
   serves APIs (`fastapi`, `gin`, `hono`), otherwise not. Rails routes are
   stamped only when the controller action decides it (`ActionController::API`,
   a JSON-only render, a JSON format constraint, or an HTML template) and Grape
@@ -283,29 +327,46 @@ family can emit, and which have none (the gaps -- "none" in the gaps column
 means full coverage). Membership is derived from the source: a rule belongs
 to the families whose analyzer packages emit it (an id literal under
 `languages/<lang>/`, or in a shared `checks/` module reached from that
-package -- only the languages that call the specific check function count),
-and the shared secret scanner counts for python (Lambda), infra and crypto.
+package -- only the languages that call the specific check function count;
+for `dotnet`, the `DNL-` ids in `checks/dnl` modules reachable by imports from
+`languages/dotnet`, never those only `dotnet_legacy` reaches),
+and the shared secret scanner counts for python (Lambda), php, infra and crypto.
 `sca` is the `--sca` osv-scanner path in `main.py`. An API 2023 category
 counts only if the tag can actually be emitted for that family (an "always"
 rule, or a family with an API-surface signal: python/fastapi, java,
-javascript/hono, go/gin, dotnet). dotnet_legacy has its own table in
+javascript/hono, go (gin, echo, fiber, grpc), dotnet). dotnet_legacy has its own table in
 `languages/dotnet_legacy/README.md` (every category covered).
 `tests/test_owasp_readme.py` fails if this table drifts from `RULES`.
 
 <!-- owasp-coverage:start -->
 | Family | Rules | Web 2025 covered | Web 2025 gaps | API 2023 covered | API 2023 gaps |
 |---|---|---|---|---|---|
-| python | 28 | A01 A02 A04 A05 A06 A07 A08 A09 A10 | A03 | API1 API2 API4 API5 API7 API8 API10 | API3 API6 API9 |
+| python | 97 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | java | 21 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
 | javascript | 7 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
-| go | 6 | A01 A05 | A02 A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
+| go | 62 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | ruby | 8 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | API1 API5 | API2 API3 API4 API6 API7 API8 API9 API10 |
-| dotnet | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | API1 API5 | API2 API3 API4 API6 API7 API8 API9 API10 |
-| sql | 34 | A01 A04 A05 A06 A07 A10 | A02 A03 A08 A09 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
+| php | 7 | A04 A07 | A01 A02 A03 A05 A06 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
+| dotnet | 82 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
+| sql | 106 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API7 API8 API9 API10 | none |
 | infra | 155 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API5 API8 | API1 API2 API3 API4 API6 API7 API9 API10 |
 | crypto | 47 | A01 A03 A04 A07 A08 A09 | A02 A05 A06 A10 | API10 | API1 API2 API3 API4 API5 API6 API7 API8 API9 |
 | sca | 1 | A03 | A01 A02 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 <!-- owasp-coverage:end -->
+
+#### Not applicable
+
+Categories a family cannot meaningfully reach are listed in
+`core/owasp_web.py` (`NOT_APPLICABLE`) with the reason, and drop out of the
+gaps columns above. Families in `FULL_COVERAGE_FAMILIES`
+(`tests/owasp_inventory.py`) must cover every other category;
+`tests/test_owasp_family_coverage.py` enforces it.
+
+<!-- owasp-na:start -->
+| Family | List | Category | Why not applicable |
+|---|---|---|---|
+| sql | API 2023 | API6 Unrestricted Access to Sensitive Business Flows | Abuse of a business flow (scripted purchasing, booking, sign-up) is controlled at the application or edge; neither stored code nor an ORDS handler definition carries a signal a static rule could use without guessing which procedures are sensitive flows. |
+<!-- owasp-na:end -->
 
 ## Adding a new framework to an existing language
 
@@ -341,15 +402,18 @@ relative to the route decorator.
 - **javascript**: `tree-sitter` with the `tree-sitter-javascript`/
   `tree-sitter-typescript` grammars -- prebuilt wheels, no Node.js or
   compiler required either.
-- **go**: `tree-sitter-go`.
-- **dotnet**: `tree-sitter-c-sharp`. tree-sitter gives real start/end
-  positions natively here, unlike javalang for Spring, which needed manual
-  brace-counting (`_method_end_line()`).
+- **go**: the `go-ir` helper (`tools/go-ir`, built on `go/packages`) produces the fact model
+  and needs Go 1.26+ on PATH. `tree-sitter-go` only drives the degraded front end,
+  used when Go is missing or too old and the scan was started with `--allow-degraded`
+  (its findings are marked REVIEW). See `languages/go/README.md`.
+- **dotnet** / **dotnet_legacy**: the Roslyn helper (`tools/roslyn-ir`); `tree-sitter-c-sharp`
+  only for the `--allow-degraded` fallback.
 - **ruby**: `tree-sitter-ruby`.
 
-All five tree-sitter grammars are prebuilt wheels (no JDK/Node/Go/.NET/Ruby
-toolchain needed on the machine actually running this tool) -- every
-`languages/<lang>/_ts_utils.py` is the same trivial node-text/walk-helper
+The tree-sitter grammars are prebuilt wheels (no JDK/Node/Ruby
+toolchain needed on the machine actually running this tool; Go needs its
+toolchain only for the full-fidelity `go-ir` helper) -- every
+`languages/<lang>/_ts_utils.py` (ruby) is the same trivial node-text/walk-helper
 pattern duplicated per language rather than shared, matching this repo's
 existing convention (`_ast_utils.py` is the one deliberately shared module,
 for Python specifically).
@@ -397,8 +461,8 @@ you to verify by hand.
   in noise. Also splits on hyphens (`order-id`) and camelCase boundaries,
   not just underscores.
 - Every dangerous-sink-style check across this tool (command/path/SSRF/
-  open-redirect for Java, JS/TS, and Go -- see `languages/java/README.md`,
-  `languages/javascript/README.md`, `languages/go/README.md`; SQL
+  open-redirect for Java and JS/TS -- see `languages/java/README.md`,
+  `languages/javascript/README.md`; Go reports these through flow rules, see `languages/go/README.md`; SQL
   injection is Spring-only) is **presence-only**: it flags that a
   dangerous API was called with a non-literal (or, for SQL specifically,
   concatenated) argument, not that user input actually reaches it. That

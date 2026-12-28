@@ -1,9 +1,18 @@
 from pathlib import Path
 
-from checks import plsql
+import pytest
+
+from checks.sqlcode import dialect, plsql_rules as plsql, files
 from core.html_report import render_html
 from enumerator import enumerate_target
 from languages.sql import detector
+
+
+@pytest.fixture(autouse=True)
+def _clear_dialect_cache():
+    dialect.classify_project.cache_clear()
+    yield
+    dialect.classify_project.cache_clear()
 
 
 def _write(tmp_path, name, content):
@@ -25,7 +34,7 @@ def test_execute_immediate_concatenating_a_variable_is_flagged(tmp_path):
         "  WHEN NO_DATA_FOUND THEN RAISE;\n"
         "END;\n",
     )
-    assert "INJ-1" in _ids(tmp_path)
+    assert "PLSQL-INJ-001" in _ids(tmp_path)
 
 
 def test_execute_immediate_concatenating_only_literals_is_not_flagged(tmp_path):
@@ -39,12 +48,12 @@ def test_execute_immediate_concatenating_only_literals_is_not_flagged(tmp_path):
         "  WHEN NO_DATA_FOUND THEN RAISE;\n"
         "END;\n",
     )
-    assert "INJ-1" not in _ids(tmp_path)
+    assert "PLSQL-INJ-001" not in _ids(tmp_path)
 
 
 def test_swallowing_others_handler_is_flagged_even_if_unit_raises_elsewhere(tmp_path):
     # The RAISE belongs to the NO_DATA_FOUND handler, not to WHEN OTHERS --
-    # scoping EXC-2's suppression to the whole unit used to hide this.
+    # scoping PLSQL-EXC-002's suppression to the whole unit used to hide this.
     _write(
         tmp_path,
         "p.prc",
@@ -58,7 +67,7 @@ def test_swallowing_others_handler_is_flagged_even_if_unit_raises_elsewhere(tmp_
         "    v_count := 0;\n"
         "END;\n",
     )
-    assert "EXC-2" in _ids(tmp_path)
+    assert "PLSQL-EXC-002" in _ids(tmp_path)
 
 
 def test_others_handler_that_reraises_is_not_flagged(tmp_path):
@@ -74,7 +83,7 @@ def test_others_handler_that_reraises_is_not_flagged(tmp_path):
         "    RAISE;\n"
         "END;\n",
     )
-    assert "EXC-2" not in _ids(tmp_path)
+    assert "PLSQL-EXC-002" not in _ids(tmp_path)
 
 
 def test_case_when_inside_others_handler_does_not_end_handler_early(tmp_path):
@@ -95,13 +104,13 @@ def test_case_when_inside_others_handler_does_not_end_handler_early(tmp_path):
         "    RAISE;\n"
         "END;\n",
     )
-    assert "EXC-2" not in _ids(tmp_path)
+    assert "PLSQL-EXC-002" not in _ids(tmp_path)
 
 
 def test_dedup_does_not_mutate_shared_rule_descriptions(tmp_path):
     before = {r.id: r.description for r in plsql.RULES}
-    # CREATE PROCEDURE without AUTHID or EXCEPTION trips both AUTHZ-2 and
-    # EXC-3 on the same line, which dedup folds together.
+    # CREATE PROCEDURE without AUTHID or EXCEPTION trips both PLSQL-AUTHZ-002 and
+    # PLSQL-EXC-003 on the same line, which dedup folds together.
     _write(tmp_path, "p.prc", "CREATE OR REPLACE PROCEDURE p IS\nBEGIN\n  NULL;\nEND;\n")
     hits = plsql.scan_project(tmp_path)
     plsql.scan_project(tmp_path)
@@ -120,7 +129,7 @@ def test_detector_treats_oracle_extension_as_plsql(tmp_path):
 def test_detector_does_not_claim_plain_tsql_as_plsql(tmp_path):
     _write(tmp_path, "proc.sql", "CREATE PROCEDURE dbo.p AS\nBEGIN\n  EXEC sp_executesql @sql;\nEND\n")
     assert detector.detect_language(tmp_path)
-    assert detector.detect_frameworks(tmp_path) == []
+    assert "plsql" not in detector.detect_frameworks(tmp_path)
 
 
 def test_enumerator_produces_project_wide_findings(tmp_path):
@@ -139,12 +148,12 @@ def test_enumerator_produces_project_wide_findings(tmp_path):
     assert results[0].routes == []
 
     findings = results[0].findings
-    inj = next(f for f in findings if f.check_id == "INJ-1")
+    inj = next(f for f in findings if f.check_id == "PLSQL-INJ-001")
     assert inj.route is None
     assert inj.severity == "high"
     assert inj.file == str(Path("db/p.prc"))
     assert inj.line == 4
-    assert any(f.check_id == "AUTHZ-1" and f.confidence == "REVIEW" for f in findings)
+    assert any(f.check_id == "PLSQL-AUTHZ-001" and f.confidence == "REVIEW" for f in findings)
 
 
 def test_html_findings_tab_shows_snippet_and_review_badge(tmp_path):
@@ -156,7 +165,7 @@ def test_html_findings_tab_shows_snippet_and_review_badge(tmp_path):
         "END;\n",
     )
     html_out = render_html(enumerate_target(tmp_path), tmp_path)
-    assert "AUTHZ-1" in html_out
+    assert "PLSQL-AUTHZ-001" in html_out
     assert 'class="finding-confidence"' in html_out
     assert "finding-snippet" in html_out
 
@@ -176,15 +185,15 @@ def _proc(body):
 
 
 def test_parameterized_execute_immediate_is_not_flagged_as_variable(tmp_path):
-    # Strings used to be masked including their quotes, so INJ-4's regex
+    # Strings used to be masked including their quotes, so PLSQL-INJ-004's regex
     # skipped the blanked literal and matched USING as "the variable".
     _write(tmp_path, "p.prc", _proc("  EXECUTE IMMEDIATE 'DELETE FROM t WHERE id = :1' USING p_in;\n"))
-    assert "INJ-4" not in _ids(tmp_path)
+    assert "PLSQL-INJ-004" not in _ids(tmp_path)
 
 
 def test_execute_immediate_of_a_variable_is_still_flagged(tmp_path):
     _write(tmp_path, "p.prc", _proc("  EXECUTE IMMEDIATE v_sql;\n"))
-    assert "INJ-4" in _ids(tmp_path)
+    assert "PLSQL-INJ-004" in _ids(tmp_path)
 
 
 def test_package_body_is_never_flagged_for_missing_authid(tmp_path):
@@ -195,17 +204,17 @@ def test_package_body_is_never_flagged_for_missing_authid(tmp_path):
         "  PROCEDURE q IS BEGIN NULL; EXCEPTION WHEN OTHERS THEN RAISE; END;\n"
         "END pkg;\n",
     )
-    assert "AUTHZ-2" not in _ids(tmp_path)
+    assert "PLSQL-AUTHZ-002" not in _ids(tmp_path)
 
 
 def test_authid_on_a_wrapped_header_line_counts(tmp_path):
     _write(tmp_path, "pkg.pks", "CREATE OR REPLACE PACKAGE pkg\n  AUTHID CURRENT_USER\nAS\n  PROCEDURE q;\nEND;\n")
-    assert "AUTHZ-2" not in _ids(tmp_path)
+    assert "PLSQL-AUTHZ-002" not in _ids(tmp_path)
 
 
 def test_package_spec_without_authid_is_flagged(tmp_path):
     _write(tmp_path, "pkg.pks", "CREATE OR REPLACE PACKAGE pkg AS\n  PROCEDURE q;\nEND;\n")
-    assert "AUTHZ-2" in _ids(tmp_path)
+    assert "PLSQL-AUTHZ-002" in _ids(tmp_path)
 
 
 def test_variable_built_by_concatenation_then_executed_is_flagged(tmp_path):
@@ -219,10 +228,10 @@ def test_variable_built_by_concatenation_then_executed_is_flagged(tmp_path):
         ),
     )
     hits = plsql.scan_project(tmp_path)
-    inj6 = [h for h in hits if h.rule.id == "INJ-6"]
+    inj6 = [h for h in hits if h.rule.id == "PLSQL-INJ-006"]
     assert inj6 and inj6[0].line_no == 6
-    # INJ-4 fires on the same line and is folded into the higher-severity hit.
-    assert "INJ-4" in inj6[0].also_matched
+    # PLSQL-INJ-004 fires on the same line and is folded into the higher-severity hit.
+    assert "PLSQL-INJ-004" in inj6[0].also_matched
 
 
 def test_open_for_and_dbms_sql_parse_of_concatenated_variable_are_flagged(tmp_path):
@@ -235,7 +244,7 @@ def test_open_for_and_dbms_sql_parse_of_concatenated_variable_are_flagged(tmp_pa
             "  DBMS_SQL.PARSE(cur, v_sql, DBMS_SQL.NATIVE);\n"
         ),
     )
-    assert _ids(tmp_path).count("INJ-6") == 2
+    assert _ids(tmp_path).count("PLSQL-INJ-006") == 2
 
 
 def test_variable_built_only_from_literals_and_itself_is_not_injection(tmp_path):
@@ -248,7 +257,7 @@ def test_variable_built_only_from_literals_and_itself_is_not_injection(tmp_path)
             "  EXECUTE IMMEDIATE v_sql;\n"
         ),
     )
-    assert "INJ-6" not in _ids(tmp_path)
+    assert "PLSQL-INJ-006" not in _ids(tmp_path)
 
 
 def test_dbms_assert_wrapped_operand_is_not_injection(tmp_path):
@@ -260,12 +269,12 @@ def test_dbms_assert_wrapped_operand_is_not_injection(tmp_path):
             "  EXECUTE IMMEDIATE v_sql;\n"
         ),
     )
-    assert "INJ-6" not in _ids(tmp_path)
+    assert "PLSQL-INJ-006" not in _ids(tmp_path)
 
 
 def test_htp_concatenating_unescaped_input_is_xss(tmp_path):
     _write(tmp_path, "p.prc", _proc("  HTP.P('<b>Hello ' || p_in || '</b>');\n"))
-    assert "XSS-1" in _ids(tmp_path)
+    assert "PLSQL-XSS-001" in _ids(tmp_path)
 
 
 def test_htp_with_escaped_operand_is_not_flagged(tmp_path):
@@ -279,12 +288,12 @@ def test_htp_with_escaped_operand_is_not_flagged(tmp_path):
         ),
     )
     ids = _ids(tmp_path)
-    assert "XSS-1" not in ids and "XSS-2" not in ids
+    assert "PLSQL-XSS-001" not in ids and "PLSQL-XSS-002" not in ids
 
 
 def test_htp_of_a_single_variable_is_review_level(tmp_path):
     _write(tmp_path, "p.prc", _proc("  HTP.P(p_in);\n"))
-    hits = [h for h in plsql.scan_project(tmp_path) if h.rule.id == "XSS-2"]
+    hits = [h for h in plsql.scan_project(tmp_path) if h.rule.id == "PLSQL-XSS-002"]
     assert hits and hits[0].confidence == "REVIEW"
 
 
@@ -298,17 +307,17 @@ def test_client_identifier_in_a_condition_is_flagged(tmp_path):
             "  END IF;\n"
         ),
     )
-    assert "AUTHZ-5" in _ids(tmp_path)
+    assert "PLSQL-AUTHZ-005" in _ids(tmp_path)
 
 
 def test_client_identifier_read_for_logging_is_not_flagged(tmp_path):
     _write(tmp_path, "p.prc", _proc("  v_sql := SYS_CONTEXT('USERENV', 'CLIENT_IDENTIFIER');\n"))
-    assert "AUTHZ-5" not in _ids(tmp_path)
+    assert "PLSQL-AUTHZ-005" not in _ids(tmp_path)
 
 
 def test_sql_delivered_as_txt_is_scanned_and_detected(tmp_path):
     _write(tmp_path, "delivered_code.txt", _proc("  EXECUTE IMMEDIATE 'DELETE FROM t WHERE c = ''' || p_in || '''';\n"))
-    assert "INJ-1" in _ids(tmp_path)
+    assert "PLSQL-INJ-001" in _ids(tmp_path)
     assert detector.detect_frameworks(tmp_path) == ["plsql"]
 
     html_out = render_html(enumerate_target(tmp_path), tmp_path)
@@ -325,17 +334,17 @@ def test_large_sql_txt_is_scanned_not_skipped(tmp_path):
         filler + _proc("  EXECUTE IMMEDIATE 'DELETE FROM t WHERE c = ''' || p_in || '''';\n"),
     )
     assert (tmp_path / "big_dump.txt").stat().st_size > 10 * 1024 * 1024
-    assert "INJ-1" in _ids(tmp_path)
+    assert "PLSQL-INJ-001" in _ids(tmp_path)
 
 
 def test_sql_sniff_across_chunk_boundaries(tmp_path, monkeypatch):
     # Tiny chunks force the matching line to straddle reads; it must still
     # be recognised, and a non-SQL file must still be rejected.
-    monkeypatch.setattr(plsql, "_SNIFF_CHUNK_CHARS", 7)
+    monkeypatch.setattr(files, "_SNIFF_CHUNK_CHARS", 7)
     _write(tmp_path, "a.txt", "notes line one\nmore notes\n  EXECUTE IMMEDIATE v_sql;")
     _write(tmp_path, "b.txt", "javalang==0.13.0\npygments>=2.17\n" * 50)
-    assert plsql.looks_like_sql(tmp_path / "a.txt")
-    assert not plsql.looks_like_sql(tmp_path / "b.txt")
+    assert files.looks_like_sql(tmp_path / "a.txt")
+    assert not files.looks_like_sql(tmp_path / "b.txt")
 
 
 def test_non_sql_txt_files_are_ignored(tmp_path):
@@ -349,3 +358,21 @@ def test_non_sql_txt_files_are_ignored(tmp_path):
     )
     assert not detector.detect_language(tmp_path)
     assert _ids(tmp_path) == []
+
+
+def test_a_file_the_scan_cannot_read_is_a_note_not_a_silent_skip(tmp_path, monkeypatch):
+    from checks.sqlcode import engine
+    src = "CREATE OR REPLACE PROCEDURE p AUTHID CURRENT_USER IS\nBEGIN\n  NULL;\nEXCEPTION WHEN OTHERS THEN RAISE;\nEND;\n"
+    _write(tmp_path, "bad.pkb", src)
+    _write(tmp_path, "ok.pkb", src)
+    real = engine.read_sql_text
+
+    def fake(path):
+        if path.name == "bad.pkb":
+            raise PermissionError("denied")
+        return real(path)
+
+    monkeypatch.setattr(engine, "read_sql_text", fake)
+    (res,) = [r for r in enumerate_target(tmp_path) if r.language == "sql"]
+    assert any(n.startswith("bad.pkb: the file could not be read and was not scanned") for n in res.notes)
+    assert not any(n.startswith("ok.pkb") for n in res.notes)

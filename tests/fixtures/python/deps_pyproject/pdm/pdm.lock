@@ -1,0 +1,34 @@
+# This file is generated.
+
+[metadata]
+groups = ["default", "test"]
+lock_version = "4.5.0"
+content_hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[[package]]
+name = "flask"
+version = "3.1.2"
+summary = "A web framework"
+groups = ["default"]
+files = [
+    {file = "flask-3.1.2-py3-none-any.whl", hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+]
+
+[[package]]
+name = "pytest"
+version = "9.0.1"
+groups = ["test"]
+
+[[package]]
+name = "sample-lib"
+version = "1.0.0"
+git = "https://example.com/sample-lib.git"
+ref = "v1.0.0"
+revision = "0123456789abcdef0123456789abcdef01234567"
+groups = ["default"]
+
+[[package]]
+name = "sample-app"
+path = "."
+editable = true
+groups = ["default"]

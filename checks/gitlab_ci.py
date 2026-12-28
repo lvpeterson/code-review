@@ -31,7 +31,7 @@ from typing import Optional
 from pathlib import Path
 
 from checks import secrets, shell
-from core.fsutil import _SKIP_DIRS, read_text_safe
+from core.fsutil import _SKIP_DIRS, read_text_safe, walk_files
 from core.models import Finding
 from core.rulescan import LineRule, make_finding, mask_comments, rel, scan_text
 
@@ -71,7 +71,7 @@ def is_gitlab_ci_file(path: Path, text: str | None = None) -> bool:
 
 
 def iter_ci_files(root: Path):
-    for path in root.rglob("*"):
+    for path in walk_files(root, _SKIP_DIRS):
         if not path.is_file() or any(p in _SKIP_DIRS for p in path.parts):
             continue
         if path.suffix.lower() in (".yml", ".yaml") and is_gitlab_ci_file(path):

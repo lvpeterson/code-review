@@ -113,7 +113,8 @@ def _w(root: Path, rel: str, text: str) -> None:
 def _run(tmp_path, files, language, framework):
     for rel, text in files.items():
         _w(tmp_path, rel, text)
-    results = enumerate_target(tmp_path, force_language=language, force_framework=framework)
+    results = enumerate_target(tmp_path, force_language=language, force_framework=framework,
+                               allow_degraded=True)
     assert results, f"{language}/{framework} produced no ScanResult"
     return results
 
@@ -122,12 +123,12 @@ def _findings(results):
     return [f for r in results for f in r.findings]
 
 
-FLASK = '''from flask import Flask, request
+FLASK = '''from flask import Flask, request, render_template
 app = Flask(__name__)
 
 @app.route("/orders/<int:order_id>")
 def get_order(order_id):
-    return {"id": order_id}
+    return render_template("order.html", id=order_id)
 
 if __name__ == "__main__":
     app.run(debug=True)
@@ -188,27 +189,36 @@ namespace Demo {
 }
 '''
 
+# (language, framework, files, api_surface, expected tagged finding id, needs the Roslyn helper)
 CASES = [
-    ("python", "flask", {"app.py": FLASK}, False),
-    ("python", "fastapi", {"main.py": FASTAPI}, True),
-    ("java", "spring", {"src/main/java/demo/OrderController.java": SPRING}, True),
-    ("javascript", "express", {"app.js": EXPRESS}, False),
-    ("go", "gin", {"main.go": GIN}, True),
-    ("ruby", "sinatra", {"app.rb": SINATRA}, False),
-    ("dotnet", "aspnet", {"Controllers/OrdersController.cs": ASPNET}, True),
+    ("python", "flask", {"app.py": FLASK}, False, "IDOR-001", False),
+    ("python", "fastapi", {"main.py": FASTAPI}, True, "IDOR-001", False),
+    ("java", "spring", {"src/main/java/demo/OrderController.java": SPRING}, True, "IDOR-001", False),
+    ("javascript", "express", {"app.js": EXPRESS}, False, "IDOR-001", False),
+    ("go", "gin", {"main.go": GIN}, True, "GO-AUTHZ-003", False),
+    ("ruby", "sinatra", {"app.rb": SINATRA}, False, "IDOR-001", False),
+    ("dotnet", "controllers", {"Controllers/OrdersController.cs": ASPNET}, True, "DNL-AUTHZ-001", True),
 ]
 
 
-@pytest.mark.parametrize("language,framework,files,api", CASES, ids=[c[1] for c in CASES])
-def test_app_findings_are_tagged_end_to_end(tmp_path, language, framework, files, api):
+@pytest.mark.parametrize("language,framework,files,api,rule,helper", CASES, ids=[c[1] for c in CASES])
+def test_app_findings_are_tagged_end_to_end(request, tmp_path, language, framework, files, api, rule, helper):
+    if helper:
+        request.getfixturevalue("roslyn_helper")   # skips without the .NET SDK
     results = _run(tmp_path, files, language, framework)
     found = _findings(results)
     assert found, f"{framework}: fixture produced no findings"
     untagged = [f.check_id for f in found if not f.owasp]
     assert not untagged, f"{framework}: findings without OWASP tags: {untagged}"
-    idor = next(f for f in found if f.check_id == "IDOR-001")
+    idor = next(f for f in found if f.check_id == rule)
     assert idor.owasp["2025"].startswith("A01:2025")
     assert ("api2023" in idor.owasp) is api, (framework, idor.owasp)
+
+
+def test_go_gin_authz_finding_is_tagged_a01_and_api5(tmp_path):
+    results = _run(tmp_path, {"main.go": GIN}, "go", "gin")
+    authz = next(f for f in _findings(results) if f.check_id == "GO-AUTHZ-001")
+    assert authz.owasp["2025"].startswith("A01:2025") and authz.owasp["api2023"].startswith("API5")
 
 
 def test_terraform_findings_keep_isr_and_gain_web_tags(tmp_path):

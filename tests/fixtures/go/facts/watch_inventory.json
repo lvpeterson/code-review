@@ -1,0 +1,1807 @@
+{
+ "schema_version": 4,
+ "producer": "go-ir",
+ "go_version": "go1.26.11",
+ "modules": [
+  {
+   "dir": ".",
+   "path": "example.test/config_inventory",
+   "go": "1.26",
+   "toolchain": null,
+   "requires": [
+    [
+     "github.com/gin-gonic/gin",
+     "v1.10.0"
+    ],
+    [
+     "github.com/gofiber/fiber/v2",
+     "v2.52.0"
+    ],
+    [
+     "github.com/labstack/echo/v4",
+     "v4.12.0"
+    ],
+    [
+     "github.com/swaggo/gin-swagger",
+     "v1.6.0"
+    ],
+    [
+     "github.com/swaggo/http-swagger",
+     "v1.3.4"
+    ],
+    [
+     "google.golang.org/grpc",
+     "v1.70.0"
+    ]
+   ],
+   "producer": "go-ir"
+  }
+ ],
+ "unresolved_modules": [],
+ "diagnostics": [],
+ "functions": [
+  {
+   "id": "example.test/config_inventory.echoUpload",
+   "name": "echoUpload",
+   "receiver": null,
+   "file": "echo.go",
+   "start_line": 13,
+   "end_line": 16,
+   "body": "func echoUpload(c echo.Context) error {\n\tbody, _ := io.ReadAll(c.Request().Body)\n\treturn c.String(200, string(body))\n}"
+  },
+  {
+   "id": "example.test/config_inventory.echoApp",
+   "name": "echoApp",
+   "receiver": null,
+   "file": "echo.go",
+   "start_line": 18,
+   "end_line": 25,
+   "body": "func echoApp() *echo.Echo {\n\te := echo.New()\n\te.POST(\"/echo/upload\", echoUpload)\n\tg := e.Group(\"/limited\")\n\tg.Use(middleware.BodyLimit(\"2M\"))\n\tg.POST(\"/upload\", echoUpload)\n\treturn e\n}"
+  },
+  {
+   "id": "example.test/config_inventory.fiberApp",
+   "name": "fiberApp",
+   "receiver": null,
+   "file": "echo.go",
+   "start_line": 27,
+   "end_line": 29,
+   "body": "func fiberApp() *fiber.App {\n\treturn fiber.New(fiber.Config{BodyLimit: 64 * 1024 * 1024})\n}"
+  },
+  {
+   "id": "example.test/config_inventory.grpcApp",
+   "name": "grpcApp",
+   "receiver": null,
+   "file": "echo.go",
+   "start_line": 31,
+   "end_line": 35,
+   "body": "func grpcApp() *grpc.Server {\n\ts := grpc.NewServer()\n\treflection.Register(s)\n\treturn s\n}"
+  },
+  {
+   "id": "example.test/config_inventory.requireAuth",
+   "name": "requireAuth",
+   "receiver": null,
+   "file": "gin.go",
+   "start_line": 11,
+   "end_line": 19,
+   "body": "func requireAuth() gin.HandlerFunc {\n\treturn func(c *gin.Context) {\n\t\tif c.GetHeader(\"Authorization\") == \"\" {\n\t\t\tc.AbortWithStatus(401)\n\t\t\treturn\n\t\t}\n\t\tc.Next()\n\t}\n}"
+  },
+  {
+   "id": "example.test/config_inventory.ginUpload",
+   "name": "ginUpload",
+   "receiver": null,
+   "file": "gin.go",
+   "start_line": 21,
+   "end_line": 24,
+   "body": "func ginUpload(c *gin.Context) {\n\tbody, _ := io.ReadAll(c.Request.Body)\n\tc.String(200, string(body))\n}"
+  },
+  {
+   "id": "example.test/config_inventory.ginApp",
+   "name": "ginApp",
+   "receiver": null,
+   "file": "gin.go",
+   "start_line": 26,
+   "end_line": 37,
+   "body": "func ginApp() *gin.Engine {\n\tr := gin.New()\n\tr.MaxMultipartMemory = 64 << 20\n\tr.POST(\"/gin/upload\", ginUpload)\n\tr.GET(\"/swagger/*any\", ginSwagger.WrapHandler(http.NotFoundHandler()))\n\tr.StaticFile(\"/swagger.json\", \"./docs/swagger.json\")\n\tadmin := r.Group(\"/admin\")\n\tadmin.Use(requireAuth())\n\tadmin.GET(\"/swagger/*any\", ginSwagger.WrapHandler(http.NotFoundHandler()))\n\tadmin.POST(\"/stats\", ginUpload)\n\treturn r\n}"
+  },
+  {
+   "id": "example.test/config_inventory.debugInfo",
+   "name": "debugInfo",
+   "receiver": null,
+   "file": "main.go",
+   "start_line": 15,
+   "end_line": 15,
+   "body": "func debugInfo(w http.ResponseWriter, r *http.Request) { w.Write([]byte(\"ok\")) }"
+  },
+  {
+   "id": "example.test/config_inventory.users",
+   "name": "users",
+   "receiver": null,
+   "file": "main.go",
+   "start_line": 17,
+   "end_line": 17,
+   "body": "func users(w http.ResponseWriter, r *http.Request) { w.Write([]byte(\"[]\")) }"
+  },
+  {
+   "id": "example.test/config_inventory.lookup",
+   "name": "lookup",
+   "receiver": null,
+   "file": "main.go",
+   "start_line": 19,
+   "end_line": 19,
+   "body": "func lookup(w http.ResponseWriter, r *http.Request) { w.Write([]byte(r.URL.Path)) }"
+  },
+  {
+   "id": "example.test/config_inventory.upload",
+   "name": "upload",
+   "receiver": null,
+   "file": "main.go",
+   "start_line": 21,
+   "end_line": 24,
+   "body": "func upload(w http.ResponseWriter, r *http.Request) {\n\tbody, _ := io.ReadAll(r.Body)\n\tw.Write(body)\n}"
+  },
+  {
+   "id": "example.test/config_inventory.uploadLimited",
+   "name": "uploadLimited",
+   "receiver": null,
+   "file": "main.go",
+   "start_line": 26,
+   "end_line": 30,
+   "body": "func uploadLimited(w http.ResponseWriter, r *http.Request) {\n\tr.Body = http.MaxBytesReader(w, r.Body, 1<<20)\n\tbody, _ := io.ReadAll(r.Body)\n\tw.Write(body)\n}"
+  },
+  {
+   "id": "example.test/config_inventory.decode",
+   "name": "decode",
+   "receiver": null,
+   "file": "main.go",
+   "start_line": 32,
+   "end_line": 35,
+   "body": "func decode(w http.ResponseWriter, r *http.Request) {\n\tvar v map[string]any\n\tjson.NewDecoder(r.Body).Decode(&v)\n}"
+  },
+  {
+   "id": "example.test/config_inventory.multipart",
+   "name": "multipart",
+   "receiver": null,
+   "file": "main.go",
+   "start_line": 37,
+   "end_line": 39,
+   "body": "func multipart(w http.ResponseWriter, r *http.Request) {\n\tr.ParseMultipartForm(64 << 20)\n}"
+  },
+  {
+   "id": "example.test/config_inventory.multipartSmall",
+   "name": "multipartSmall",
+   "receiver": null,
+   "file": "main.go",
+   "start_line": 41,
+   "end_line": 43,
+   "body": "func multipartSmall(w http.ResponseWriter, r *http.Request) {\n\tr.ParseMultipartForm(1 << 20)\n}"
+  },
+  {
+   "id": "example.test/config_inventory.readAll",
+   "name": "readAll",
+   "receiver": null,
+   "file": "main.go",
+   "start_line": 45,
+   "end_line": 48,
+   "body": "func readAll(r *http.Request) []byte {\n\tb, _ := io.ReadAll(r.Body)\n\treturn b\n}"
+  },
+  {
+   "id": "example.test/config_inventory.viaHelper",
+   "name": "viaHelper",
+   "receiver": null,
+   "file": "main.go",
+   "start_line": 50,
+   "end_line": 52,
+   "body": "func viaHelper(w http.ResponseWriter, r *http.Request) {\n\tw.Write(readAll(r))\n}"
+  },
+  {
+   "id": "example.test/config_inventory.routes",
+   "name": "routes",
+   "receiver": null,
+   "file": "main.go",
+   "start_line": 54,
+   "end_line": 70,
+   "body": "func routes(mux *http.ServeMux) {\n\tmux.HandleFunc(\"/debug/info\", debugInfo)\n\tmux.Handle(\"/docs/\", httpSwagger.Handler())\n\tmux.HandleFunc(\"/v1/users\", users)\n\tmux.HandleFunc(\"/v2/users\", users)\n\tmux.HandleFunc(\"/v1/legacy\", users)\n\tmux.HandleFunc(\"/upload\", upload)\n\tmux.HandleFunc(\"/upload-limited\", uploadLimited)\n\tmux.HandleFunc(\"/decode\", decode)\n\tmux.HandleFunc(\"/multipart\", multipart)\n\tmux.HandleFunc(\"/multipart-small\", multipartSmall)\n\tmux.HandleFunc(\"/helper\", viaHelper)\n\tmux.HandleFunc(\"/lookup\", lookup)\n\tmux.Handle(\"/wrapped\", http.MaxBytesHandler(http.HandlerFunc(upload), 1<<20))\n\tmux.Handle(\"/opaque\", handlers[\"opaque\"])\n\tmux.Handle(\"/spec/\", http.FileServer(http.Dir(\"docs\")))\n}"
+  },
+  {
+   "id": "example.test/config_inventory.main",
+   "name": "main",
+   "receiver": null,
+   "file": "main.go",
+   "start_line": 72,
+   "end_line": 80,
+   "body": "func main() {\n\tmux := http.NewServeMux()\n\troutes(mux)\n\tginApp()\n\techoApp()\n\tfiberApp()\n\tgrpcApp()\n\thttp.ListenAndServe(\":8080\", nil)\n}"
+  }
+ ],
+ "routers": [
+  {
+   "id": "r1",
+   "framework": "echo",
+   "kind": "app",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": 0,
+   "file": "echo.go",
+   "line": 19,
+   "resolution": "type"
+  },
+  {
+   "id": "r2",
+   "framework": "echo",
+   "kind": "group",
+   "parent": "r1",
+   "prefix": "/limited",
+   "middleware": [],
+   "complete": true,
+   "seq": 2,
+   "file": "echo.go",
+   "line": 21,
+   "resolution": "type"
+  },
+  {
+   "id": "r3",
+   "framework": "gin",
+   "kind": "engine",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": 0,
+   "file": "gin.go",
+   "line": 27,
+   "resolution": "type"
+  },
+  {
+   "id": "r4",
+   "framework": "gin",
+   "kind": "group",
+   "parent": "r3",
+   "prefix": "/admin",
+   "middleware": [],
+   "complete": true,
+   "seq": 3,
+   "file": "gin.go",
+   "line": 32,
+   "resolution": "type"
+  },
+  {
+   "id": "r5",
+   "framework": "net_http",
+   "kind": "mux",
+   "parent": "r6",
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "main.go",
+   "line": 54,
+   "resolution": "type"
+  },
+  {
+   "id": "r6",
+   "framework": "net_http",
+   "kind": "mux",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": 0,
+   "file": "main.go",
+   "line": 73,
+   "resolution": "type"
+  },
+  {
+   "id": "r7",
+   "framework": "net_http",
+   "kind": "mux",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "main.go",
+   "line": 79,
+   "resolution": "type"
+  }
+ ],
+ "routes": [
+  {
+   "router": "r1",
+   "framework": "echo",
+   "methods": [
+    "POST"
+   ],
+   "path": "/echo/upload",
+   "handler": "example.test/config_inventory.echoUpload",
+   "handler_name": "echoUpload",
+   "middleware": [],
+   "seq": 1,
+   "file": "echo.go",
+   "line": 20,
+   "resolution": "type",
+   "snippet": "e.POST(\"/echo/upload\", echoUpload)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r2",
+   "framework": "echo",
+   "methods": [
+    "POST"
+   ],
+   "path": "/upload",
+   "handler": "example.test/config_inventory.echoUpload",
+   "handler_name": "echoUpload",
+   "middleware": [],
+   "seq": 4,
+   "file": "echo.go",
+   "line": 23,
+   "resolution": "type",
+   "snippet": "g.POST(\"/upload\", echoUpload)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r3",
+   "framework": "gin",
+   "methods": [
+    "POST"
+   ],
+   "path": "/gin/upload",
+   "handler": "example.test/config_inventory.ginUpload",
+   "handler_name": "ginUpload",
+   "middleware": [],
+   "seq": 1,
+   "file": "gin.go",
+   "line": 29,
+   "resolution": "type",
+   "snippet": "r.POST(\"/gin/upload\", ginUpload)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r3",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/swagger/*any",
+   "handler": null,
+   "handler_name": "NotFoundHandler",
+   "middleware": [
+    {
+     "name": "WrapHandler",
+     "function": null,
+     "import_path": "github.com/swaggo/gin-swagger",
+     "symbol": "WrapHandler",
+     "resolution": "type",
+     "behaviour": null,
+     "reads_credentials": false, "fail_open": null,
+     "reason": null,
+     "file": "gin.go",
+     "line": 30
+    }
+   ],
+   "seq": 2,
+   "file": "gin.go",
+   "line": 30,
+   "resolution": "type",
+   "snippet": "r.GET(\"/swagger/*any\", ginSwagger.WrapHandler(http.NotFoundHandler()))",
+   "handler_auth": "unknown",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r4",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/swagger/*any",
+   "handler": null,
+   "handler_name": "NotFoundHandler",
+   "middleware": [
+    {
+     "name": "WrapHandler",
+     "function": null,
+     "import_path": "github.com/swaggo/gin-swagger",
+     "symbol": "WrapHandler",
+     "resolution": "type",
+     "behaviour": null,
+     "reads_credentials": false, "fail_open": null,
+     "reason": null,
+     "file": "gin.go",
+     "line": 34
+    }
+   ],
+   "seq": 5,
+   "file": "gin.go",
+   "line": 34,
+   "resolution": "type",
+   "snippet": "admin.GET(\"/swagger/*any\", ginSwagger.WrapHandler(http.NotFoundHandler()))",
+   "handler_auth": "unknown",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r4",
+   "framework": "gin",
+   "methods": [
+    "POST"
+   ],
+   "path": "/stats",
+   "handler": "example.test/config_inventory.ginUpload",
+   "handler_name": "ginUpload",
+   "middleware": [],
+   "seq": 6,
+   "file": "gin.go",
+   "line": 35,
+   "resolution": "type",
+   "snippet": "admin.POST(\"/stats\", ginUpload)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/debug/info",
+   "handler": "example.test/config_inventory.debugInfo",
+   "handler_name": "debugInfo",
+   "middleware": [],
+   "seq": 1,
+   "file": "main.go",
+   "line": 55,
+   "resolution": "type",
+   "snippet": "mux.HandleFunc(\"/debug/info\", debugInfo)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/docs/",
+   "handler": null,
+   "handler_name": "Handler",
+   "middleware": [],
+   "seq": 2,
+   "file": "main.go",
+   "line": 56,
+   "resolution": "type",
+   "snippet": "mux.Handle(\"/docs/\", httpSwagger.Handler())",
+   "handler_auth": "unknown",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/v1/users",
+   "handler": "example.test/config_inventory.users",
+   "handler_name": "users",
+   "middleware": [],
+   "seq": 3,
+   "file": "main.go",
+   "line": 57,
+   "resolution": "type",
+   "snippet": "mux.HandleFunc(\"/v1/users\", users)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/v2/users",
+   "handler": "example.test/config_inventory.users",
+   "handler_name": "users",
+   "middleware": [],
+   "seq": 4,
+   "file": "main.go",
+   "line": 58,
+   "resolution": "type",
+   "snippet": "mux.HandleFunc(\"/v2/users\", users)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/v1/legacy",
+   "handler": "example.test/config_inventory.users",
+   "handler_name": "users",
+   "middleware": [],
+   "seq": 5,
+   "file": "main.go",
+   "line": 59,
+   "resolution": "type",
+   "snippet": "mux.HandleFunc(\"/v1/legacy\", users)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/upload",
+   "handler": "example.test/config_inventory.upload",
+   "handler_name": "upload",
+   "middleware": [],
+   "seq": 6,
+   "file": "main.go",
+   "line": 60,
+   "resolution": "type",
+   "snippet": "mux.HandleFunc(\"/upload\", upload)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/upload-limited",
+   "handler": "example.test/config_inventory.uploadLimited",
+   "handler_name": "uploadLimited",
+   "middleware": [],
+   "seq": 7,
+   "file": "main.go",
+   "line": 61,
+   "resolution": "type",
+   "snippet": "mux.HandleFunc(\"/upload-limited\", uploadLimited)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/decode",
+   "handler": "example.test/config_inventory.decode",
+   "handler_name": "decode",
+   "middleware": [],
+   "seq": 8,
+   "file": "main.go",
+   "line": 62,
+   "resolution": "type",
+   "snippet": "mux.HandleFunc(\"/decode\", decode)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/multipart",
+   "handler": "example.test/config_inventory.multipart",
+   "handler_name": "multipart",
+   "middleware": [],
+   "seq": 9,
+   "file": "main.go",
+   "line": 63,
+   "resolution": "type",
+   "snippet": "mux.HandleFunc(\"/multipart\", multipart)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/multipart-small",
+   "handler": "example.test/config_inventory.multipartSmall",
+   "handler_name": "multipartSmall",
+   "middleware": [],
+   "seq": 10,
+   "file": "main.go",
+   "line": 64,
+   "resolution": "type",
+   "snippet": "mux.HandleFunc(\"/multipart-small\", multipartSmall)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/helper",
+   "handler": "example.test/config_inventory.viaHelper",
+   "handler_name": "viaHelper",
+   "middleware": [],
+   "seq": 11,
+   "file": "main.go",
+   "line": 65,
+   "resolution": "type",
+   "snippet": "mux.HandleFunc(\"/helper\", viaHelper)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/lookup",
+   "handler": "example.test/config_inventory.lookup",
+   "handler_name": "lookup",
+   "middleware": [],
+   "seq": 12,
+   "file": "main.go",
+   "line": 66,
+   "resolution": "type",
+   "snippet": "mux.HandleFunc(\"/lookup\", lookup)",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/wrapped",
+   "handler": "example.test/config_inventory.upload",
+   "handler_name": "upload",
+   "middleware": [
+    {
+     "name": "MaxBytesHandler",
+     "function": null,
+     "import_path": "net/http",
+     "symbol": "MaxBytesHandler",
+     "resolution": "type",
+     "behaviour": null,
+     "reads_credentials": false, "fail_open": null,
+     "reason": null,
+     "file": "main.go",
+     "line": 67
+    }
+   ],
+   "seq": 13,
+   "file": "main.go",
+   "line": 67,
+   "resolution": "type",
+   "snippet": "mux.Handle(\"/wrapped\", http.MaxBytesHandler(http.HandlerFunc(upload), 1<<20))",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/opaque",
+   "handler": null,
+   "handler_name": "handlers",
+   "middleware": [],
+   "seq": 14,
+   "file": "main.go",
+   "line": 68,
+   "resolution": "type",
+   "snippet": "mux.Handle(\"/opaque\", handlers[\"opaque\"])",
+   "handler_auth": "unknown",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "r5",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/spec/",
+   "handler": null,
+   "handler_name": "\"docs\"",
+   "middleware": [
+    {
+     "name": "FileServer",
+     "function": null,
+     "import_path": "net/http",
+     "symbol": "FileServer",
+     "resolution": "type",
+     "behaviour": null,
+     "reads_credentials": false, "fail_open": null,
+     "reason": null,
+     "file": "main.go",
+     "line": 69
+    }
+   ],
+   "seq": 15,
+   "file": "main.go",
+   "line": 69,
+   "resolution": "type",
+   "snippet": "mux.Handle(\"/spec/\", http.FileServer(http.Dir(\"docs\")))",
+   "handler_auth": "unknown",
+   "response_kind": null,
+   "extra_params": []
+  }
+ ],
+ "middleware_uses": [
+  {
+   "router": "r2",
+   "kind": "use",
+   "prefix": "",
+   "middleware": {
+    "name": "BodyLimit",
+    "function": null,
+    "import_path": "github.com/labstack/echo/v4/middleware",
+    "symbol": "BodyLimit",
+    "resolution": "type",
+    "behaviour": null,
+    "reads_credentials": false, "fail_open": null,
+    "reason": null,
+    "file": "echo.go",
+    "line": 22
+   },
+   "seq": 3,
+   "conditional": false,
+   "file": "echo.go",
+   "line": 22
+  },
+  {
+   "router": "r4",
+   "kind": "use",
+   "prefix": "",
+   "middleware": {
+    "name": "requireAuth",
+    "function": "example.test/config_inventory.requireAuth",
+    "import_path": null,
+    "symbol": null,
+    "resolution": "type",
+    "behaviour": "denies",
+    "reads_credentials": true, "fail_open": null,
+    "reason": null,
+    "file": "gin.go",
+    "line": 33
+   },
+   "seq": 4,
+   "conditional": false,
+   "file": "gin.go",
+   "line": 33
+  }
+ ],
+ "root_wrappers": [
+  {
+   "router": "r7",
+   "middleware": [],
+   "conditional": false,
+   "file": "main.go",
+   "line": 79
+  }
+ ],
+ "notes": [
+  "grpc reflection registered at echo.go:33",
+  "static route /swagger.json at gin.go:31"
+ ],
+ "flows": [
+  {
+   "class": "xss_write",
+   "source": {
+    "kind": "request",
+    "name": null,
+    "api": "(echo.Context).Request",
+    "file": "echo.go",
+    "line": 14,
+    "function": "example.test/config_inventory.echoUpload",
+    "closure_line": null
+   },
+   "sink": {
+    "arg": 1,
+    "api": "(echo.Context).String",
+    "file": "echo.go",
+    "line": 15,
+    "function": "example.test/config_inventory.echoUpload",
+    "closure_line": null
+   },
+   "hops": [],
+   "resolution": "type",
+   "via_unknown": false,
+   "detail": "content_type_unknown",
+   "identity": null,
+   "type": null
+  },
+  {
+   "class": "xss_write",
+   "source": {
+    "kind": "request",
+    "name": null,
+    "api": "(*http.Request).Body",
+    "file": "echo.go",
+    "line": 14,
+    "function": "example.test/config_inventory.echoUpload",
+    "closure_line": null
+   },
+   "sink": {
+    "arg": 1,
+    "api": "(echo.Context).String",
+    "file": "echo.go",
+    "line": 15,
+    "function": "example.test/config_inventory.echoUpload",
+    "closure_line": null
+   },
+   "hops": [],
+   "resolution": "type",
+   "via_unknown": false,
+   "detail": "content_type_unknown",
+   "identity": null,
+   "type": null
+  },
+  {
+   "class": "xss_write",
+   "source": {
+    "kind": "request",
+    "name": null,
+    "api": "(*gin.Context).Request",
+    "file": "gin.go",
+    "line": 22,
+    "function": "example.test/config_inventory.ginUpload",
+    "closure_line": null
+   },
+   "sink": {
+    "arg": 1,
+    "api": "(*gin.Context).String",
+    "file": "gin.go",
+    "line": 23,
+    "function": "example.test/config_inventory.ginUpload",
+    "closure_line": null
+   },
+   "hops": [],
+   "resolution": "type",
+   "via_unknown": false,
+   "detail": "content_type_unknown",
+   "identity": null,
+   "type": null
+  },
+  {
+   "class": "xss_write",
+   "source": {
+    "kind": "request",
+    "name": null,
+    "api": "(*http.Request).Body",
+    "file": "gin.go",
+    "line": 22,
+    "function": "example.test/config_inventory.ginUpload",
+    "closure_line": null
+   },
+   "sink": {
+    "arg": 1,
+    "api": "(*gin.Context).String",
+    "file": "gin.go",
+    "line": 23,
+    "function": "example.test/config_inventory.ginUpload",
+    "closure_line": null
+   },
+   "hops": [],
+   "resolution": "type",
+   "via_unknown": false,
+   "detail": "content_type_unknown",
+   "identity": null,
+   "type": null
+  },
+  {
+   "class": "xss_write",
+   "source": {
+    "kind": "request",
+    "name": null,
+    "api": "(*http.Request).URL",
+    "file": "main.go",
+    "line": 19,
+    "function": "example.test/config_inventory.lookup",
+    "closure_line": null
+   },
+   "sink": {
+    "arg": 0,
+    "api": "(http.ResponseWriter).Write",
+    "file": "main.go",
+    "line": 19,
+    "function": "example.test/config_inventory.lookup",
+    "closure_line": null
+   },
+   "hops": [],
+   "resolution": "type",
+   "via_unknown": false,
+   "detail": null,
+   "identity": null,
+   "type": null
+  },
+  {
+   "class": "xss_write",
+   "source": {
+    "kind": "request",
+    "name": null,
+    "api": "(*http.Request).Body",
+    "file": "main.go",
+    "line": 22,
+    "function": "example.test/config_inventory.upload",
+    "closure_line": null
+   },
+   "sink": {
+    "arg": 0,
+    "api": "(http.ResponseWriter).Write",
+    "file": "main.go",
+    "line": 23,
+    "function": "example.test/config_inventory.upload",
+    "closure_line": null
+   },
+   "hops": [],
+   "resolution": "type",
+   "via_unknown": false,
+   "detail": null,
+   "identity": null,
+   "type": null
+  },
+  {
+   "class": "xss_write",
+   "source": {
+    "kind": "request",
+    "name": null,
+    "api": "(*http.Request).Body",
+    "file": "main.go",
+    "line": 27,
+    "function": "example.test/config_inventory.uploadLimited",
+    "closure_line": null
+   },
+   "sink": {
+    "arg": 0,
+    "api": "(http.ResponseWriter).Write",
+    "file": "main.go",
+    "line": 29,
+    "function": "example.test/config_inventory.uploadLimited",
+    "closure_line": null
+   },
+   "hops": [],
+   "resolution": "type",
+   "via_unknown": false,
+   "detail": null,
+   "identity": null,
+   "type": null
+  },
+  {
+   "class": "xss_write",
+   "source": {
+    "kind": "request",
+    "name": null,
+    "api": "(*http.Request).Body",
+    "file": "main.go",
+    "line": 28,
+    "function": "example.test/config_inventory.uploadLimited",
+    "closure_line": null
+   },
+   "sink": {
+    "arg": 0,
+    "api": "(http.ResponseWriter).Write",
+    "file": "main.go",
+    "line": 29,
+    "function": "example.test/config_inventory.uploadLimited",
+    "closure_line": null
+   },
+   "hops": [],
+   "resolution": "type",
+   "via_unknown": false,
+   "detail": null,
+   "identity": null,
+   "type": null
+  },
+  {
+   "class": "xss_write",
+   "source": {
+    "kind": "request",
+    "name": null,
+    "api": "(*http.Request).Body",
+    "file": "main.go",
+    "line": 46,
+    "function": "example.test/config_inventory.readAll",
+    "closure_line": null
+   },
+   "sink": {
+    "arg": 0,
+    "api": "(http.ResponseWriter).Write",
+    "file": "main.go",
+    "line": 51,
+    "function": "example.test/config_inventory.viaHelper",
+    "closure_line": null
+   },
+   "hops": [
+    {
+     "file": "main.go",
+     "line": 51,
+     "note": "call example.test/config_inventory.readAll"
+    }
+   ],
+   "resolution": "type",
+   "via_unknown": false,
+   "detail": null,
+   "identity": null,
+   "type": null
+  }
+ ],
+ "structs": [],
+ "responses": [],
+ "limited_functions": [],
+ "calls": [
+  {
+   "pkg": "io",
+   "recv": null,
+   "name": "ReadAll",
+   "args": [
+    {
+     "kind": "other",
+     "text": "c.Request().Body",
+     "const": null,
+     "items": [],
+     "names": [
+      "c",
+      "Request",
+      "Body"
+     ],
+     "type": "io.ReadCloser",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "body",
+    "_"
+   ],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "echo.go",
+   "line": 14,
+   "function": "example.test/config_inventory.echoUpload",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/labstack/echo/v4",
+   "recv": "Context",
+   "name": "String",
+   "args": [
+    {
+     "kind": "const",
+     "text": "200",
+     "const": "200",
+     "items": [],
+     "names": [],
+     "type": "int",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "string(body)",
+     "const": null,
+     "items": [],
+     "names": [
+      "body"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "echo.go",
+   "line": 15,
+   "function": "example.test/config_inventory.echoUpload",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/labstack/echo/v4",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [
+    "e"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "echo.go",
+   "line": 19,
+   "function": "example.test/config_inventory.echoApp",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gofiber/fiber/v2",
+   "recv": null,
+   "name": "New",
+   "args": [
+    {
+     "kind": "composite",
+     "text": "fiber.Config{BodyLimit: 64 * 1024 * 1024}",
+     "const": null,
+     "items": [],
+     "names": [
+      "fiber",
+      "Config"
+     ],
+     "type": "github.com/gofiber/fiber/v2.Config",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "echo.go",
+   "line": 28,
+   "function": "example.test/config_inventory.fiberApp",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "google.golang.org/grpc",
+   "recv": null,
+   "name": "NewServer",
+   "args": [],
+   "assigned_to": [
+    "s"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "echo.go",
+   "line": 32,
+   "function": "example.test/config_inventory.grpcApp",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "google.golang.org/grpc/reflection",
+   "recv": null,
+   "name": "Register",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "*google.golang.org/grpc.Server",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "echo.go",
+   "line": 33,
+   "function": "example.test/config_inventory.grpcApp",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "io",
+   "recv": null,
+   "name": "ReadAll",
+   "args": [
+    {
+     "kind": "other",
+     "text": "c.Request.Body",
+     "const": null,
+     "items": [],
+     "names": [
+      "c",
+      "Request",
+      "Body"
+     ],
+     "type": "io.ReadCloser",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "body",
+    "_"
+   ],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "gin.go",
+   "line": 22,
+   "function": "example.test/config_inventory.ginUpload",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "String",
+   "args": [
+    {
+     "kind": "const",
+     "text": "200",
+     "const": "200",
+     "items": [],
+     "names": [],
+     "type": "int",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "string(body)",
+     "const": null,
+     "items": [],
+     "names": [
+      "body"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "gin.go",
+   "line": 23,
+   "function": "example.test/config_inventory.ginUpload",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [
+    "r"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "gin.go",
+   "line": 27,
+   "function": "example.test/config_inventory.ginApp",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/swaggo/gin-swagger",
+   "recv": null,
+   "name": "WrapHandler",
+   "args": [
+    {
+     "kind": "other",
+     "text": "http.NotFoundHandler()",
+     "const": null,
+     "items": [],
+     "names": [
+      "http",
+      "NotFoundHandler"
+     ],
+     "type": "net/http.Handler",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "gin.go",
+   "line": 30,
+   "function": "example.test/config_inventory.ginApp",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "RouterGroup",
+   "name": "StaticFile",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"/swagger.json\"",
+     "const": "/swagger.json",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"./docs/swagger.json\"",
+     "const": "./docs/swagger.json",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "gin.go",
+   "line": 31,
+   "function": "example.test/config_inventory.ginApp",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/swaggo/gin-swagger",
+   "recv": null,
+   "name": "WrapHandler",
+   "args": [
+    {
+     "kind": "other",
+     "text": "http.NotFoundHandler()",
+     "const": null,
+     "items": [],
+     "names": [
+      "http",
+      "NotFoundHandler"
+     ],
+     "type": "net/http.Handler",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "gin.go",
+   "line": 34,
+   "function": "example.test/config_inventory.ginApp",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "io",
+   "recv": null,
+   "name": "ReadAll",
+   "args": [
+    {
+     "kind": "other",
+     "text": "r.Body",
+     "const": null,
+     "items": [],
+     "names": [
+      "r",
+      "Body"
+     ],
+     "type": "io.ReadCloser",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "body",
+    "_"
+   ],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "main.go",
+   "line": 22,
+   "function": "example.test/config_inventory.upload",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "recv": null,
+   "name": "MaxBytesReader",
+   "args": [
+    {
+     "kind": "other",
+     "text": "w",
+     "const": null,
+     "items": [],
+     "names": [
+      "w"
+     ],
+     "type": "net/http.ResponseWriter",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "r.Body",
+     "const": null,
+     "items": [],
+     "names": [
+      "r",
+      "Body"
+     ],
+     "type": "io.ReadCloser",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1<<20",
+     "const": "1048576",
+     "items": [],
+     "names": [],
+     "type": "int64",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "r.Body"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "main.go",
+   "line": 27,
+   "function": "example.test/config_inventory.uploadLimited",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "io",
+   "recv": null,
+   "name": "ReadAll",
+   "args": [
+    {
+     "kind": "other",
+     "text": "r.Body",
+     "const": null,
+     "items": [],
+     "names": [
+      "r",
+      "Body"
+     ],
+     "type": "io.ReadCloser",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "body",
+    "_"
+   ],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "main.go",
+   "line": 28,
+   "function": "example.test/config_inventory.uploadLimited",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "encoding/json",
+   "recv": null,
+   "name": "NewDecoder",
+   "args": [
+    {
+     "kind": "other",
+     "text": "r.Body",
+     "const": null,
+     "items": [],
+     "names": [
+      "r",
+      "Body"
+     ],
+     "type": "io.ReadCloser",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "main.go",
+   "line": 34,
+   "function": "example.test/config_inventory.decode",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "recv": "Request",
+   "name": "ParseMultipartForm",
+   "args": [
+    {
+     "kind": "const",
+     "text": "64 << 20",
+     "const": "67108864",
+     "items": [],
+     "names": [],
+     "type": "int64",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "main.go",
+   "line": 38,
+   "function": "example.test/config_inventory.multipart",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "recv": "Request",
+   "name": "ParseMultipartForm",
+   "args": [
+    {
+     "kind": "const",
+     "text": "1 << 20",
+     "const": "1048576",
+     "items": [],
+     "names": [],
+     "type": "int64",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "main.go",
+   "line": 42,
+   "function": "example.test/config_inventory.multipartSmall",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "io",
+   "recv": null,
+   "name": "ReadAll",
+   "args": [
+    {
+     "kind": "other",
+     "text": "r.Body",
+     "const": null,
+     "items": [],
+     "names": [
+      "r",
+      "Body"
+     ],
+     "type": "io.ReadCloser",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "b",
+    "_"
+   ],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "main.go",
+   "line": 46,
+   "function": "example.test/config_inventory.readAll",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/swaggo/http-swagger",
+   "recv": null,
+   "name": "Handler",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "main.go",
+   "line": 56,
+   "function": "example.test/config_inventory.routes",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "recv": null,
+   "name": "MaxBytesHandler",
+   "args": [
+    {
+     "kind": "other",
+     "text": "http.HandlerFunc(upload)",
+     "const": null,
+     "items": [],
+     "names": [
+      "http",
+      "HandlerFunc",
+      "upload"
+     ],
+     "type": "net/http.HandlerFunc",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1<<20",
+     "const": "1048576",
+     "items": [],
+     "names": [],
+     "type": "int64",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "main.go",
+   "line": 67,
+   "function": "example.test/config_inventory.routes",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "recv": null,
+   "name": "FileServer",
+   "args": [
+    {
+     "kind": "const",
+     "text": "http.Dir(\"docs\")",
+     "const": "docs",
+     "items": [],
+     "names": [
+      "http",
+      "Dir"
+     ],
+     "type": "net/http.Dir",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "main.go",
+   "line": 69,
+   "function": "example.test/config_inventory.routes",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "recv": null,
+   "name": "ListenAndServe",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\":8080\"",
+     "const": ":8080",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": "untyped nil",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "main.go",
+   "line": 79,
+   "function": "example.test/config_inventory.main",
+   "closure_line": null,
+   "resolution": "type"
+  }
+ ],
+ "composites": [
+  {
+   "pkg": "github.com/gofiber/fiber/v2",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "BodyLimit": {
+     "kind": "const",
+     "text": "64 * 1024 * 1024",
+     "const": "67108864",
+     "items": [],
+     "names": [],
+     "type": "int",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "echo.go",
+   "line": 28,
+   "function": "example.test/config_inventory.fiberApp",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "type_name": "Engine",
+   "origin": "assign",
+   "var": "r",
+   "fields": {
+    "MaxMultipartMemory": {
+     "kind": "const",
+     "text": "64 << 20",
+     "const": "67108864",
+     "items": [],
+     "names": [],
+     "type": "int64",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "gin.go",
+   "line": 28,
+   "function": "example.test/config_inventory.ginApp",
+   "closure_line": null,
+   "resolution": "type"
+  }
+ ],
+ "compares": [],
+ "assigns": []
+}

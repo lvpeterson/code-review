@@ -1,0 +1,25 @@
+{
+    "_meta": {
+        "pipfile-spec": 6,
+        "requires": {"python_version": "3.12"},
+        "sources": [{"name": "pypi", "url": "https://pypi.org/simple", "verify_ssl": true}]
+    },
+    "default": {
+        "app": {"editable": true, "path": "."},
+        "django": {
+            "hashes": ["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            "index": "pypi",
+            "version": "==5.2.9"
+        },
+        "sample-lib": {
+            "git": "https://example.com/sample-lib.git",
+            "ref": "0123456789abcdef0123456789abcdef01234567"
+        }
+    },
+    "develop": {
+        "pytest": {
+            "hashes": ["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            "version": "==9.0.1"
+        }
+    }
+}

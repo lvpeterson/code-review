@@ -1,0 +1,3 @@
+# Synthetic build file: switches the module checksum database off.
+build:
+	GOSUMDB=off go build ./...

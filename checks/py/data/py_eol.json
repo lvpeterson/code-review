@@ -1,0 +1,56 @@
+{
+  "as_of": "2026-12-24",
+  "products": {
+    "python": [
+      {"line": "2.6", "eol": "2013-10-29", "source": "https://devguide.python.org/versions/"},
+      {"line": "2.7", "eol": "2020-01-01", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.0", "eol": "2009-06-27", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.1", "eol": "2012-04-09", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.2", "eol": "2016-02-20", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.3", "eol": "2017-09-29", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.4", "eol": "2019-03-18", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.5", "eol": "2020-09-30", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.6", "eol": "2021-12-23", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.7", "eol": "2023-06-27", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.8", "eol": "2024-10-07", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.9", "eol": "2025-10-31", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.10", "eol": "2026-10-01", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.11", "eol": "2027-10-31", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.12", "eol": "2028-10-31", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.13", "eol": "2029-10-31", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.14", "eol": "2030-10-31", "source": "https://devguide.python.org/versions/"},
+      {"line": "3.15", "eol": "2031-10-31", "source": "https://devguide.python.org/versions/"}
+    ],
+    "django": [
+      {"line": "1.3", "eol": "2013-02-26", "source": "https://www.djangoproject.com/download/"},
+      {"line": "1.4", "eol": "2015-10-01", "source": "https://www.djangoproject.com/download/"},
+      {"line": "1.5", "eol": "2014-09-02", "source": "https://www.djangoproject.com/download/"},
+      {"line": "1.6", "eol": "2015-04-01", "source": "https://www.djangoproject.com/download/"},
+      {"line": "1.7", "eol": "2015-12-01", "source": "https://www.djangoproject.com/download/"},
+      {"line": "1.8", "eol": "2018-04-01", "source": "https://www.djangoproject.com/download/"},
+      {"line": "1.9", "eol": "2017-04-04", "source": "https://www.djangoproject.com/download/"},
+      {"line": "1.10", "eol": "2017-12-02", "source": "https://www.djangoproject.com/download/"},
+      {"line": "1.11", "eol": "2020-04-01", "source": "https://www.djangoproject.com/download/"},
+      {"line": "2.0", "eol": "2019-04-01", "source": "https://www.djangoproject.com/download/"},
+      {"line": "2.1", "eol": "2019-12-02", "source": "https://www.djangoproject.com/download/"},
+      {"line": "2.2", "eol": "2022-04-11", "source": "https://www.djangoproject.com/download/"},
+      {"line": "3.0", "eol": "2021-04-06", "source": "https://www.djangoproject.com/download/"},
+      {"line": "3.1", "eol": "2021-12-07", "source": "https://www.djangoproject.com/download/"},
+      {"line": "3.2", "eol": "2024-04-01", "source": "https://www.djangoproject.com/download/"},
+      {"line": "4.0", "eol": "2023-04-01", "source": "https://www.djangoproject.com/download/"},
+      {"line": "4.1", "eol": "2023-12-01", "source": "https://www.djangoproject.com/download/"},
+      {"line": "4.2", "eol": "2026-04-07", "source": "https://www.djangoproject.com/download/"},
+      {"line": "5.0", "eol": "2025-04-02", "source": "https://www.djangoproject.com/download/"},
+      {"line": "5.1", "eol": "2025-12-03", "source": "https://www.djangoproject.com/download/"},
+      {"line": "5.2", "eol": "2028-04-30", "source": "https://www.djangoproject.com/download/"},
+      {"line": "6.0", "eol": "2027-04-30", "source": "https://www.djangoproject.com/download/"},
+      {"line": "6.1", "eol": "2027-12-31", "source": "https://www.djangoproject.com/download/"}
+    ],
+    "flask": [
+      {"below": "3.1", "source": "https://palletsprojects.com/versions"}
+    ],
+    "werkzeug": [
+      {"below": "3.1", "source": "https://palletsprojects.com/versions"}
+    ]
+  }
+}
