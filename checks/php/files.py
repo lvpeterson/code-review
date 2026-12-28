@@ -13,13 +13,15 @@ from core.fsutil import _SKIP_DIRS, walk
 from core.models import Finding
 from core.rulescan import dedupe, scan_text
 
+from checks.php.rewrite import XML_DECLARATION
+
 EXTENSIONS = frozenset({".php", ".phtml", ".php3", ".php4", ".php5", ".php7", ".php8"})
 # Names that a PHP project may well use for its own code. The rest of _SKIP_DIRS is other people's code or tool data.
 _MAYBE_OWN = frozenset({"bin", "build", "dist", "target"})
 # PHP only when there is an open tag: .inc is also assembler, C or Pascal; the others are Drupal's names.
 _WITH_TAG = frozenset({".inc", ".module", ".install", ".theme", ".profile", ".engine"})
 _ENV_EXAMPLES = (".example", ".sample", ".template", ".dist")
-_OPEN_TAG = re.compile(rb"<\?(?!xml)", re.I)
+_OPEN_TAG = re.compile(rb"<\?(?!" + XML_DECLARATION + rb")", re.I)
 _SHEBANG = re.compile(rb"#![^\n]*\bphp[\d.]*\b")
 
 MAX_BYTES = 2 * 1024 * 1024
@@ -84,7 +86,7 @@ def read(path: Path) -> tuple[str, str | None]:
     why = None
     if len(raw) > MAX_BYTES:
         raw, why = raw[:MAX_BYTES], "larger than 2 MB, the rest was not read"
-    return raw.decode("utf-8", errors="ignore"), why
+    return raw.decode("utf-8", errors="replace"), why      # dropping bad bytes could join `?` and `>`
 
 
 def scan_masked(masked: str, rules, file: str) -> list[Finding]:

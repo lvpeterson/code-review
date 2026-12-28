@@ -6,7 +6,12 @@ is known to misread without an error, a check of its own marks the place.
 """
 from __future__ import annotations
 
+import atexit
+import os
+import queue
 import re
+import subprocess
+import sys
 import threading
 import time
 from bisect import bisect_right
@@ -15,14 +20,21 @@ from dataclasses import dataclass, field
 import tree_sitter_php
 from tree_sitter import Language, Node, Parser
 
+from checks.php.rewrite import prepare as _rewrite
+
 _LANGUAGE = Language(tree_sitter_php.language_php())    # the grammar for PHP mixed with HTML
-PARSE_SECONDS = 5.0             # some broken input takes the parser quadratic time
+# Some broken input takes the parser quadratic time. A small file is stopped from inside the parser. In a larger one
+# the parser can run for minutes between the moments when it can be stopped, so a process that can be killed tries first.
+PARSE_SECONDS = 5.0             # for a small file
+LARGE_SECONDS = 10.0            # for a larger one; 2 MB of sound PHP takes about 1
 _SMALL = 32 * 1024              # deeply nested broken strings overflow a normal stack in a larger file
 _STACK = 64 * 1024 * 1024
+_STACK_LOCK = threading.Lock()  # the stack size for new threads is one setting for the whole process
+_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "parse_worker.py")
+_TOO_LONG = "parsing took too long"
 _FUNCTIONS = frozenset({"function_definition", "method_declaration", "anonymous_function", "property_hook"})
 _CLASSES = frozenset({"class_declaration", "trait_declaration", "enum_declaration", "interface_declaration"})
 _SPACE = b" \t\r\n"
-_HALT = re.compile(rb"__halt_compiler\s*\(\s*\)\s*(?:;|\?>)", re.I)
 _SCRIPT_PHP = re.compile(rb"<script\b[^<>]{0,500}?\blanguage\s*=\s*[\"']?php\b", re.I)
 _HEREDOC_OPEN = re.compile(rb"<<<[ \t]*[\"']?([A-Za-z_\x80-\xff][\w\x80-\xff]*)")
 _BARE_LINE = re.compile(rb"^([A-Za-z_\x80-\xff][\w\x80-\xff]*);?\r?$", re.M)    # an end marker before PHP 7.3
@@ -91,15 +103,72 @@ def _outermost(ranges) -> tuple:
     return starts, ends
 
 
-def _run(source: bytes):
-    """The grammar's tree, or None when it took longer than PARSE_SECONDS."""
-    stop = time.monotonic() + PARSE_SECONDS
+class _Trial:
+    """The process of parse_worker.py, started for the first large file and kept until it has to be killed."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.process = self.answers = self.owner = None
+
+    def why_not(self, source: bytes, seconds: float) -> str | None:
+        """None when the source parses within `seconds`, else why it is not to be parsed here."""
+        with self.lock:
+            try:
+                if self.process is None or self.owner != os.getpid() or self.process.poll() is not None:
+                    self._start()
+                self.process.stdin.write(len(source).to_bytes(4, "little") + source)
+                self.process.stdin.flush()
+                answer = self.answers.get(timeout=max(0.0, seconds))
+            except queue.Empty:
+                self.stop()
+                return _TOO_LONG
+            except OSError:
+                answer = b""
+            if answer != b".":
+                self.stop()
+                return "the parser process failed"
+            return None
+
+    def _start(self) -> None:
+        self.stop()
+        paths = [p for p in sys.path if os.path.isabs(p)]     # never the current folder, which may be the scanned one
+        self.process = subprocess.Popen([sys.executable, "-I", _WORKER, *paths], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.owner = os.getpid()
+        self.answers = queue.Queue()
+
+        def listen(out, answers):
+            while byte := out.read(1):
+                answers.put(byte)
+            answers.put(b"")
+
+        threading.Thread(target=listen, args=(self.process.stdout, self.answers), daemon=True).start()
+        if self.answers.get(timeout=60) != b"r":    # its start is not counted against the file
+            raise OSError("the parser process did not start")
+
+    def stop(self) -> None:
+        process, self.process = self.process, None
+        if process is not None and self.owner == os.getpid():
+            process.kill()
+            process.wait()
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+
+
+_TRIAL = _Trial()
+atexit.register(_TRIAL.stop)
+
+
+def _run(source: bytes, stop: float | None):
+    """The grammar's tree, or None when `stop` (a time.monotonic) passed first."""
     done: list = []
 
     def work():
         try:
-            done.append(Parser(_LANGUAGE).parse(lambda at, point: source[at:at + 4096],
-                                                progress_callback=lambda *a: time.monotonic() > stop))
+            until = {} if stop is None else {"progress_callback": lambda *a: time.monotonic() > stop}
+            done.append(Parser(_LANGUAGE).parse(lambda at, point: source[at:at + 4096], **until))
         except ValueError:          # how a stopped parse ends
             done.append(None)
         except BaseException as ex:     # handed to the caller's thread
@@ -108,48 +177,38 @@ def _run(source: bytes):
     if len(source) <= _SMALL:
         work()
     else:
-        before = threading.stack_size(_STACK)
-        try:
-            thread = threading.Thread(target=work)
-            thread.start()
-        finally:
-            threading.stack_size(before)
+        with _STACK_LOCK:
+            before = threading.stack_size(_STACK)
+            try:
+                thread = threading.Thread(target=work)
+                thread.start()
+            finally:
+                threading.stack_size(before)
         thread.join()
     if isinstance(done[0], BaseException):
         raise done[0]
     return done[0]
 
 
-def _xml_declarations(root: Node, source: bytes) -> list[int]:
-    """Where `<?xml` was taken for a short open tag: it is HTML."""
-    if b"<?xml" not in source.lower():
-        return []
-    return [n.start_byte for n in walk(root)
-            if n.type == "php_tag" and n.end_byte - n.start_byte == 2
-            and source[n.end_byte:n.end_byte + 3].lower() == b"xml"]
-
-
-def _halt_end(root: Node, source: bytes) -> int | None:
-    """Where the code ends because of `__halt_compiler();`. What follows is data."""
-    for count, match in enumerate(_HALT.finditer(source)):
-        if count == 50:
-            break
-        name = root.descendant_for_byte_range(match.start(), match.start() + len("__halt_compiler"))
-        if name is not None and name.type == "name" and name.start_byte == match.start():
-            if name.parent is not None and name.parent.type == "function_call_expression" and match.end() < len(source):
-                return match.end()
-    return None
+def _is_halt_call(root: Node, source: bytes, end: int) -> bool:
+    """Whether the grammar, too, reads a call of __halt_compiler that ends the code at `end`."""
+    at = source.lower().rfind(b"__halt_compiler", 0, end)
+    name = root.descendant_for_byte_range(at, at + len("__halt_compiler"))
+    return (name is not None and name.type == "name" and name.start_byte == at
+            and name.parent is not None and name.parent.type == "function_call_expression")
 
 
 class _Heredocs:
     """Whether a heredoc ends where the grammar says. It follows PHP 7.3: indented, or followed by any non-word."""
 
-    def __init__(self, source: bytes):
+    def __init__(self, source: bytes, opened: set[int]):
+        """`opened`: where the grammar read a `<<<`. One inside a comment or a string starts nothing."""
         self.source = source
         self.opens: dict[bytes, list[int]] = {}
         self.bare: dict[bytes, list[int]] = {}
         for m in _HEREDOC_OPEN.finditer(source):
-            self.opens.setdefault(m[1], []).append(m.start())
+            if m.start() in opened:
+                self.opens.setdefault(m[1], []).append(m.start())
         for m in _BARE_LINE.finditer(source):
             self.bare.setdefault(m[1], []).append(m.start())
 
@@ -202,9 +261,20 @@ def _name(source: bytes, node: Node) -> str:
     return source[name.start_byte:name.end_byte].decode("utf-8", errors="replace") if name is not None else "{closure}"
 
 
+def _takes_and_or(node: Node) -> bool:
+    """Whether an 'and', 'or' or 'xor' was read as part of what print or yield takes."""
+    for child in node.named_children:
+        for part in child.named_children if child.type == "array_element_initializer" else (child,):
+            operator = part.child_by_field_name("operator") if part.type == "binary_expression" else None
+            if operator is not None and operator.type.lower() in ("and", "or", "xor"):
+                return True
+    return False
+
+
 def _check(tree, source: bytes) -> Tree:
     """Mark what the grammar did not read, or reads differently from PHP."""
-    heredocs = _Heredocs(source)
+    opened: set[int] = set()            # where a `<<<` token is
+    documents: list[tuple[Node, int]] = []      # heredocs and nowdocs, with their lines
     functions: list[tuple[int, int, int, int, str]] = []    # start, end, first line, last line, name
     bad: dict[int, str] = {}                                # index into functions -> why
     # What the current node is inside of, each as (depth, index into functions / class name / line).
@@ -255,17 +325,23 @@ def _check(tree, source: bytes) -> Tree:
         elif kind == "text" and (why := _html_doubt(source, node)):
             cut(node.start_byte, line, why)
         elif kind == "heredoc" or kind == "nowdoc":
-            if why := heredocs.doubt(node):
-                cut(node.start_byte, line, why)
-        elif kind == "print_intrinsic":
-            # PHP reads `print a and b` as `(print a) and b`
-            operator = node.named_children[0].child_by_field_name("operator") if node.named_children else None
-            if operator is not None and operator.type.lower() in ("and", "or", "xor"):
-                mark(line, "'print' with 'and'/'or' is grouped differently by PHP")
+            documents.append((node, line))
+        elif kind == "<<<":
+            opened.add(node.start_byte)
+        elif kind in ("print_intrinsic", "yield_expression"):
+            # PHP reads `print a and b` as `(print a) and b`, and the same for yield
+            if _takes_and_or(node):
+                word = "print" if kind == "print_intrinsic" else "yield"
+                mark(line, f"'{word}' with 'and'/'or' is grouped differently by PHP")
         if not node.child_count:        # every byte that is not white space belongs to some leaf
             if node.start_byte > covered and source[covered:node.start_byte].strip(_SPACE):
                 mark(line, "characters that the grammar skipped")
             covered = max(covered, node.end_byte)
+
+    heredocs = _Heredocs(source, opened)
+    for node, line in documents:
+        if why := heredocs.doubt(node):
+            cut(node.start_byte, line, why)
 
     if source[covered:].strip(_SPACE):
         mark(source.count(b"\n", 0, covered) + 1, "characters that the grammar skipped")
@@ -285,29 +361,31 @@ def _check(tree, source: bytes) -> Tree:
                 top is not None, tail and tail[0])
 
 
-def _not_parsed(text: bytes) -> Tree:
+def _not_parsed(text: bytes, why: str) -> Tree:
     last = max(1, text.count(b"\n") + (not text.endswith(b"\n")))
     empty = Parser(_LANGUAGE).parse(b"").root_node
-    return Tree(empty, text, [Span(1, last, "parsing took too long", None)], _top=True, _from=-1)
+    return Tree(empty, text, [Span(1, last, why, None)], _top=True, _from=-1)
 
 
 def parse(text: str) -> Tree:
     """The tree of a PHP file. `Tree.text` is what the node positions refer to; its lines are the file's."""
     original = text.removeprefix("\ufeff").encode("utf-8", errors="replace")
-    source = original               # what the grammar gets; never longer, and no line moves
-    for attempt in range(4):
-        tree = _run(source)
+    whole, halt = _rewrite(original)     # what the grammar gets; never longer, and no line moves
+    # One allowance for the file, also when it has to be parsed twice.
+    left, stop = LARGE_SECONDS, time.monotonic() + PARSE_SECONDS
+    for end in (halt, None) if halt else (None,):
+        source = whole[:end]
+        if len(source) > _SMALL:
+            started = time.monotonic()
+            why = _TRIAL.why_not(source, left)
+            left -= time.monotonic() - started
+            tree = None if why else _run(source, None)
+        else:
+            why, tree = _TOO_LONG, _run(source, stop)
         if tree is None:
-            return _not_parsed(original)
-        marks = _xml_declarations(tree.root_node, source)
-        end = _halt_end(tree.root_node, source)
-        if attempt == 3 or not marks and end is None:
-            break               # what is still left after three rewrites is a syntax error
-        changed = bytearray(source[:end])
-        for at in marks:
-            if at + 1 < len(changed):
-                changed[at + 1] = ord("!")
-        source = bytes(changed)
+            return _not_parsed(original, why)
+        if end is None or _is_halt_call(tree.root_node, source, end):
+            break               # otherwise the end was not where it seemed: parse the whole file
     result = _check(tree, source)
     result.text = original[:len(source)]
     return result

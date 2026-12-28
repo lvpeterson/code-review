@@ -1,12 +1,13 @@
 """The PHP grammar, checked: what it reads, and that whatever it cannot read is marked."""
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
 
 from checks.php import parse as php
-from checks.php.files import read
+from checks.php.files import collect, read
 from checks.php.parse import node_text, parse, walk
 
 
@@ -99,7 +100,6 @@ _AROUND = "<?php\nfunction before() {{ a(); }}\n{}\nfunction after() {{ b(); }}\
 @pytest.mark.parametrize("body", [
     "$x = ;",
     "if ( ",
-    "$s{0};",
     "(void) g();",
     "readonly($x);",
     "$a = b<<<X\ny\nX;",
@@ -265,7 +265,7 @@ def test_nesting_that_overflows_a_small_stack():
 
 
 def test_a_file_that_takes_too_long_is_unread(monkeypatch):
-    monkeypatch.setattr(php, "PARSE_SECONDS", 0.2)
+    monkeypatch.setattr(php, "LARGE_SECONDS", 0.2)
     started = time.monotonic()
     code = "<?php\n" + "<?php /*" * 40_000
     tree = parse(code)
@@ -284,3 +284,125 @@ def test_checks_of_our_own_stay_linear(code):
     started = time.monotonic()
     parse(code)
     assert time.monotonic() - started < 10
+
+
+# `$s{0}` is how PHP before 8 read one character; the grammar is given `$s[0]`.
+CURLY = [
+    "$s{0};", "$s{$i} = 'a';", "$s{strlen($s) - 1};", "$s[1]{2};", "$s{1}{2};", "$this->name{0};",
+    "$this->rows[1]{$a['}']};", "$o?->p{0};", "A::$s{0};", "$$s{0};", "$a{$b{0}};", "$s{ /* ; */ 0 };",
+    "if ($s{0} == '{') { g(); }", "?><p>{</p><?php $s{0};", "# $s{\n$s{0};",
+]
+
+
+@pytest.mark.parametrize("code", CURLY)
+def test_curly_offsets_are_read(code):
+    text = "<?php " + code
+    tree = parse(text)
+    assert tree.unread == []
+    assert _nodes(tree, "subscript_expression")
+    assert tree.text == text.encode()
+
+
+def test_curly_offsets_in_two_functions_swallow_nothing():
+    body = "function %s($s, $i) { if ($s{$i} == 'a') { return $s{$i + 1}; } return 1; }\n"
+    tree = parse("<?php\n" + body % "a" + "function between() { g(); }\n" + body % "b")
+    assert tree.unread == [] and not tree.is_unread(_call(tree, "g"))
+
+
+@pytest.mark.parametrize("code", [
+    "if ($a) { f(); } match ($x) { default => 1 }; $g = function () use ($a) { f(); };",
+    "switch ($a) { case 1: break; } foreach ($a as $v) { f(); } if ($x instanceof $y) {}",
+    "class A { public $x { get; set; } public $y{ get => 1; } public int $z{ get { return 1; } } }",
+    "$a = '$s{0}'; $b = \"$s{0} \\\" $s{1}\"; // $s{0}\n/* $s{0} */ # $s{0}\n$c = <<<E\n$s{0}\nE;\n$d = <<<'E'\n$s{0}\nE;\n",
+    "?>$s{0}<?php f();",
+])
+def test_braces_that_are_not_offsets_stay(code):
+    text = ("<?php " + code).encode()
+    assert php._rewrite(text) == (text, None)
+
+
+@pytest.mark.parametrize("code", [
+    "<?xml(); system($x); ?>",
+    "<?xml_set_object($p, $o); system($x); ?>",
+    "<?xml::a(); system($x);",
+])
+def test_a_short_tag_before_a_name_that_starts_with_xml_is_php(code):
+    tree = parse(code)
+    assert _call(tree, "system") and tree.unread == []
+
+
+def test_an_inc_file_with_a_short_tag_before_xml_is_php(tmp_path):
+    (tmp_path / "a.inc").write_bytes(b"<?xml_parse($p, $d); ?>")
+    (tmp_path / "b.inc").write_bytes(b'<?xml version="1.0"?>\n<a/>\n')
+    assert [p.name for p in collect(tmp_path).sources] == ["a.inc"]
+
+
+def test_bad_utf8_is_not_dropped(tmp_path):
+    path = tmp_path / "a.php"
+    path.write_bytes(b"<?php // ?\xff> <p>\nf();\n")
+    text, why = read(path)
+    assert why is None and "?>" not in text and text.count("\n") == 2
+    assert _call(parse(text), "f")
+
+
+@pytest.mark.parametrize("fake", ["// <<<EOT\n", "/* <<<EOT */\n", "$c = '<<<EOT';\n"])
+def test_a_heredoc_opener_in_a_comment_or_string_does_not_hide_a_late_end(fake):
+    tree = parse("<?php $a = <<<EOT\n  EOT;\n" + fake + "exit;\nEOT;\nfunction f() { g(); }\n")
+    assert tree.unread and tree.is_unread(_call(tree, "g"))
+
+
+@pytest.mark.parametrize("body", [
+    "yield $a or die();", "yield $k => $v and g();", "$x = yield $a xor $b;", "yield from $a or die();",
+])
+def test_yield_with_and_or_is_unread(body):
+    tree = parse(_AROUND.format("function bad() {\n" + body + "\n}"))
+    assert [s.owner for s in tree.unread] == ["bad"]
+
+
+def test_stack_size_is_restored_between_threads(monkeypatch):
+    real = threading.stack_size
+
+    def slow(*size):
+        before = real(*size)
+        if size:
+            time.sleep(0.05)
+        return before
+
+    monkeypatch.setattr(threading, "stack_size", slow)
+    before = real()
+    code = "<?php " + "f();" * 10_000
+    threads = [threading.Thread(target=parse, args=(code,)) for _ in range(3)]
+    for t in threads:
+        t.start()
+        time.sleep(0.02)
+    for t in threads:
+        t.join()
+    after = real()
+    real(before)
+    assert after == before
+
+
+def _dense(unit: str, size: int) -> str:
+    return "<?php\n" + unit * (size // len(unit))
+
+
+# `$ ; ` takes the parser quadratic time, with long stretches in which it cannot be stopped from inside.
+@pytest.mark.parametrize("size, seconds", [(120_000, 14), (2 * 1024 * 1024, 22)], ids=["120k", "2MB"])
+def test_broken_input_ends_in_time(size, seconds):
+    code = _dense("$ ; ", size)
+    started = time.monotonic()
+    tree = parse(code)
+    assert time.monotonic() - started < seconds
+    (span,) = tree.unread
+    assert "too long" in span.why and tree.is_unread(tree.root) and tree.text == code.encode()
+    again = parse("<?php " + "f();" * 10_000)    # the next file is read as usual
+    assert again.unread == []
+
+
+def test_a_large_good_file_is_read():
+    unit = "function f%d($a) { $b = $a{0} . 'x'; if ($b) { return g($b, [1, 2]); } return 1; }\n"
+    code = "<?php\n" + "".join(unit % i for i in range(2 * 1024 * 1024 // len(unit % 10000)))
+    started = time.monotonic()
+    tree = parse(code)
+    assert tree.unread == []
+    assert time.monotonic() - started < 20
