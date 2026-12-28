@@ -612,6 +612,18 @@ def _guarded(model, sec, route, reactive: bool, public: bool = False) -> AuthVer
 def _url_path(model, sec, route, path: str, method: str, reactive: bool) -> AuthVerdict:
     """The verdict for a mapping: for an MVC one, the less protected of `path` and `path/`."""
     got = _url_one(model, sec, route, path, method, reactive)
+    if not reactive and route.meta.get("kind") == "jaxrs" and got.state == "protected" \
+            and path != security_spring.UNRESOLVED_PATH and not path.endswith("/"):
+        # JAX-RS matching also accepts a trailing slash (whatever the Spring version), which an
+        # ant or regex matcher may not take like the bare path
+        other = _url_one(model, sec, route, path + "/", method, reactive)
+        if _RANK[other.state] < _RANK[got.state]:
+            detail = other.reason or other.source
+            why = f"JAX-RS also serves {path}/, which the URL rules may not cover" \
+                + (f": {detail}" if detail else "")
+            state = "unprotected" if other.state == "public" else other.state
+            return replace(other, state=state, reason=why, ignored=got.ignored or other.ignored)
+        return got
     if reactive or route.meta.get("kind") not in (None, "spring", "springdata") \
             or not security_spring.slash_variant(sec, path):
         return got

@@ -97,6 +97,42 @@ def test_a_proven_boot_3_build_does_not_serve_the_trailing_slash(tmp_path, rule)
     assert _spring(tmp_path, rule, "3.2.1")["state"] == "protected"
 
 
+def _jersey(tmp_path, rule, version):
+    sec = ("package com.example;\nimport org.springframework.context.annotation.*;\n"
+           "import org.springframework.security.config.annotation.web.builders.HttpSecurity;\n"
+           "import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;\n"
+           "import org.springframework.security.web.SecurityFilterChain;\n"
+           "@Configuration @EnableWebSecurity\npublic class Sec {\n"
+           "  @Bean SecurityFilterChain c(HttpSecurity http) throws Exception {\n"
+           f"    http.{rule};\n    return http.build();\n  }}\n}}\n")
+    res = ("package com.example;\nimport jakarta.ws.rs.*;\n@Path(\"/admin\")\n"
+           "public class R {\n  @GET public String g() { return \"\"; }\n}\n")
+    cfg = ("package com.example;\nimport org.glassfish.jersey.server.ResourceConfig;\n"
+           "import org.springframework.stereotype.Component;\n"
+           "@Component\npublic class JC extends ResourceConfig { public JC() { register(R.class); } }\n")
+    deps = ((BOOT_GROUP, "spring-boot-starter-jersey"), (BOOT_GROUP, "spring-boot-starter-security"))
+    return routes(scan(tmp_path, {"pom.xml": pom(*deps, extra=_parent(version)), J + "App.java": MAIN,
+                                  J + "Sec.java": sec, J + "R.java": res, J + "JC.java": cfg}))["/admin"]
+
+
+@pytest.mark.parametrize("rule, version", [
+    ('authorizeRequests().antMatchers("/admin").hasRole("ADMIN").anyRequest().permitAll()', "2.7.18"),
+    # without Spring MVC, Security 6 builds an ant matcher for requestMatchers(String)
+    ('authorizeHttpRequests().requestMatchers("/admin").hasRole("ADMIN").anyRequest().permitAll()', "3.2.1"),
+])
+def test_jax_rs_also_serves_the_trailing_slash(tmp_path, rule, version):
+    got = _jersey(tmp_path, rule, version)
+    assert got["state"] != "protected" and "JAX-RS also serves /admin/" in got["reason"]
+
+
+@pytest.mark.parametrize("rule", [
+    'authorizeHttpRequests().requestMatchers("/admin/**").hasRole("ADMIN").anyRequest().permitAll()',
+    'authorizeHttpRequests().anyRequest().authenticated()',
+])
+def test_jax_rs_behind_a_rule_covering_the_slash_stays_protected(tmp_path, rule):
+    assert _jersey(tmp_path, rule, "3.2.1")["state"] == "protected"
+
+
 def test_an_older_framework_override_is_not_a_proven_spring_6(tmp_path):
     rule = ('authorizeHttpRequests().requestMatchers(new AntPathRequestMatcher("/admin")).hasRole("ADMIN")'
             '.anyRequest().permitAll()')
