@@ -283,6 +283,15 @@ def test_lambda_filter_beans_are_guards(tmp_path):
         assert len(f2) == findings, (name, f2)
 
 
+def test_a_parameter_of_another_filter_type_is_not_the_lambda_bean(tmp_path):
+    deny = "(q, s, c) -> { if (((HttpServletRequest) q).getUserPrincipal() == null) return; c.doFilter(q, s); }"
+    got, _ = run(tmp_path, {
+        "S": LAMBDA % ("Filter", deny), "G": "@Component class GzipFilter extends OncePerRequestFilter { %s }" % PASS,
+        "R": "class R { @Bean FilterRegistrationBean<GzipFilter> r(GzipFilter f) { var b = new FilterRegistrationBean<>(f); "
+             'b.addUrlPatterns("/zzz/*"); return b; } }'})
+    assert got["/open"]["state"] == "unknown", got
+
+
 def test_anonymous_interceptor_is_named_by_its_class(tmp_path):
     cfg = ("class W implements WebMvcConfigurer { public void addInterceptors(InterceptorRegistry r) { r.addInterceptor("
            "new HandlerInterceptor() { public boolean preHandle(HttpServletRequest q, HttpServletResponse s, Object h) "

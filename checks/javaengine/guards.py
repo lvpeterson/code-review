@@ -2685,7 +2685,9 @@ def _closure_target(model, e, f: FileIR, t: TypeDecl, m: Method, beans: list,
         name = e.get("name")
         return [g for g, x, y in beans if x is t and y.name == name], True
     if isinstance(e, dict) and e.get("k") == "name":
-        name = e.get("id")
+        ty = _written_type(model, e, f, t, m)[0]
+        if not ty or _closure_kind(model, ty, f):     # `AuthFilter f` is not the `Filter` bean `f`
+            name = e.get("id")
     return [g for g, _, y in beans if y.name == name], True
 
 
