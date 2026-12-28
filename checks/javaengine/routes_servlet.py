@@ -42,6 +42,17 @@ _MOVED_WEBAPP = re.compile(r"webXml|warSourceDirectory|webAppDir|webAppDirectory
 _SAFE_SETTERS = ("setName", "setLoadOnStartup", "addInitParameter", "setInitParameters",
                  "setAsyncSupported", "setMultipartConfig", "setOrder")
 _LISTS = ("of", "asList", "singletonList", "singleton")
+_MAPPERS = ("addUrlMappings", "setUrlMappings")
+_COMPONENTS = frozenset(("Configuration", "Component", "Service", "Repository", "Controller",
+                         "RestController", "SpringBootApplication"))
+# annotations that do not decide whether a class or a `@Bean` method is registered
+_PLAIN = _COMPONENTS | frozenset((
+    "Bean", "Order", "Primary", "Lazy", "Role", "DependsOn", "Deprecated", "SuppressWarnings",
+    "EnableAutoConfiguration", "ComponentScan", "ServletComponentScan", "EnableWebSecurity",
+    "EnableWebMvc", "EnableScheduling", "EnableAsync", "EnableCaching", "EnableTransactionManagement",
+    "EnableMethodSecurity", "EnableGlobalMethodSecurity", "EnableConfigurationProperties",
+    "EnableJpaRepositories", "PropertySource", "Slf4j", "Log4j2", "Log", "Data",
+    "RequiredArgsConstructor", "AllArgsConstructor", "NoArgsConstructor"))
 
 
 def servlet_path_of(pattern: str) -> str | None:
@@ -167,6 +178,7 @@ class _Discovery:
         self.annotated: dict[str, list[TypeDecl]] = {}   # servlet name -> @WebServlet classes
         self._facts: dict[str, tuple] = {}
         self._scans: dict[str, list[str]] = {}
+        self.remapped = False   # url mappings are changed somewhere that is not followed
 
     # -- units -------------------------------------------------------------
 
@@ -398,22 +410,46 @@ class _Discovery:
             return [self.literal(x, f, t, m) for x in e["items"]]
         return [self.literal(x, f, t, m) for x in routes_spring._items(e)]
 
-    def code_reg(self, target: _Target, patterns: list, what: str, t, line: int, reason: str) -> None:
+    def code_reg(self, target: _Target, patterns: list, what: str, t, line: int, reason: str,
+                 doubtful: bool = False) -> None:
         for unit in self.units_of(t.file):
             _stack, boot, doubt = self.facts(unit)
             why = doubt or reason
             if not why and not boot:
                 why = "a registration bean registers only under Spring Boot"
             for p in patterns or [None]:
-                self.regs.append(_Reg(target, p, f"{what} ({t.file}:{line})", t.file, line, unit, why))
+                self.regs.append(_Reg(target, p, f"{what} ({t.file}:{line})", t.file, line, unit, why,
+                                      doubtful))
+
+    def has_annotation(self, node, name: str, f) -> bool:
+        return any(_simple(a.name) == name and self.index.resolve_type(a.name, f) is None
+                   for a in node.annotations)
 
     def conditional(self, t: TypeDecl, m) -> str:
-        anns = list(m.annotations) if m else []
-        for c in [t, *self.index.supertypes(t)]:
-            anns += c.annotations
+        """Why Spring may not register what the `@Bean` method `m` of `t` builds, or ""."""
+        f = self.index.file_of(t)
+        chain = [t]
+        while chain[-1].outer and chain[-1].outer in self.by_name:
+            chain.append(self.by_name[chain[-1].outer][0])
+        supers = [a for c in self.index.supertypes(t) for a in c.annotations]
+        anns = [*m.annotations, *(a for c in chain for a in c.annotations), *supers]
         hit = next((a for a in anns if _simple(a.name) == "Profile"
                     or _simple(a.name).startswith("Conditional")), None)
-        return f"registered only under a condition (@{_simple(hit.name)})" if hit else ""
+        if hit is not None:
+            return f"registered only under a condition (@{_simple(hit.name)})"
+        for node in (m, *chain):
+            where = self.index.file_of(node) if isinstance(node, TypeDecl) else f
+            for a in node.annotations:
+                if _simple(a.name) not in _PLAIN or self.index.resolve_type(a.name, where) is not None:
+                    return f"@{_simple(a.name)} may decide whether it is registered"
+        if not any(self.has_annotation(t, name, f) for name in _COMPONENTS):
+            return f"{t.name} is not shown to be a Spring component"
+        if (t.kind != "class" or "abstract" in t.modifiers or self.index.implementations(t)
+                or any("static" not in c.modifiers for c in chain[:-1])):
+            return f"{t.name} is not shown to be a Spring component"
+        if m.partial or self.spring._header_partial(t):
+            return "the declaration could not be fully read"
+        return ""
 
     def bodies(self):
         for t in self.types:
@@ -433,52 +469,82 @@ class _Discovery:
             used: set[int] = set()
             self.beans(t, m, f, body, nodes, env, used)
             self.programmatic(t, m, f, nodes, env, used)
+        if self.remapped:
+            for reg in self.regs:
+                if reg.source.startswith("ServletRegistrationBean ("):
+                    reg.reason = reg.reason or "url mappings are changed by code that is not followed"
+                    reg.doubtful_path = True
+
+    def straight(self, body, nodes, n, var) -> bool:
+        """The bean `n` is built, changed and returned by top-level statements and nothing else."""
+        returns = [x for x in nodes if x.get("k") == "return"]
+        if len(returns) != 1 or not body or body[-1] is not returns[0]:
+            return False
+        if any(x.get("k") == "local_class" or (x.get("k") == "new" and x.get("anon")) for x in nodes):
+            return False   # code inside a class body is not walked here
+        result = returns[0].get("e")
+        if result is n:
+            return True
+        if (var is None or not isinstance(result, dict) or result.get("k") != "name" or result["id"] != var
+                or not any(s.get("k") == "local" and s.get("init") is n for s in body)):
+            return False
+        allowed = {id(result)}
+        for s in body:
+            e = s.get("e")
+            if s.get("k") == "expr" and _is_call(e) and e["name"] in (
+                    *_MAPPERS, "setServlet", "setEnabled", *_SAFE_SETTERS):
+                allowed.add(id(e.get("obj")))
+        word = re.compile(rf"(?<![\w$]){re.escape(var)}(?![\w$])")
+        return all(id(x) in allowed for x in nodes if x.get("k") == "name" and x["id"] == var) and not any(
+            x.get("k") == "unknown" and word.search(x.get("text", "")) for x in nodes)
 
     def beans(self, t, m, f, body, nodes, env, used: set) -> None:
+        """Certain only for the plain form; otherwise every mapping that is seen is listed with a reason."""
         for n in nodes:
             if n.get("k") != "new" or _simple(n.get("type")) != "ServletRegistrationBean":
                 continue
             args = n.get("args") or []
-            servlet = args[0] if args else None
             rest, always = args[1:], True
             if rest and rest[0].get("k") == "lit" and rest[0].get("t") == "bool":
                 always, rest = rest[0]["v"], rest[1:]
             patterns = [p for a in rest for p in self.items(a, f, t, m)]
-            reason = self.conditional(t, m)
-            var = next((s["name"] for s in body if s.get("k") == "local" and s.get("init") is n), None)
-            returned = any(s.get("k") == "return" and s.get("e") is n for s in body)
-            followed, changed = returned, False
-            if var is not None:
-                seen = 0
-                for s in body:
-                    e = s.get("e")
-                    if s.get("k") == "return" and _var(e) == var:
-                        seen += 1
-                    if s.get("k") != "expr" or not _is_call(e) or _var(e.get("obj")) != var:
-                        continue
-                    name, given = e["name"], e.get("args") or []
-                    if name == "addUrlMappings":
-                        patterns += [p for a in given for p in self.items(a, f, t, m)]
-                        changed = True
-                    elif name == "setUrlMappings" and len(given) == 1:
-                        patterns, changed = self.items(given[0], f, t, m), True
-                    elif name == "setServlet" and len(given) == 1:
-                        servlet = given[0]
-                    elif name == "setEnabled":
-                        reason = reason or "the registration may be disabled"
-                    elif name not in _SAFE_SETTERS:
-                        continue
-                    used.add(id(e))
-                    seen += 1
-                followed = seen == sum(1 for x in nodes if x.get("k") == "name" and x["id"] == var)
-            if not patterns and not changed and always:
-                patterns = ["/*"]   # ServletRegistrationBean's default
+            var = next((x["name"] for x in nodes if x.get("k") == "local" and x.get("init") is n), None) \
+                or next((_var(x.get("target")) for x in nodes
+                         if x.get("k") == "assign" and x.get("value") is n), None)
+            calls = [x for x in nodes if var is not None and _is_call(x) and _var(x.get("obj")) == var
+                     and x["name"] in (*_MAPPERS, "setServlet", "setEnabled")]
+            used.update(id(x) for x in calls)
+            followed = m is not None and not n.get("anon") and self.straight(body, nodes, n, var)
+            servlets = args[:1]
+            disabled = any(x["name"] == "setEnabled" for x in calls)
+            for x in calls:   # in source order: with straight-line code a later call wins
+                given = x.get("args") or []
+                if x["name"] == "setServlet" and len(given) == 1:
+                    servlets = [given[0]] if followed else [*servlets, given[0]]
+                elif x["name"] in _MAPPERS:
+                    added = [p for a in given for p in self.items(a, f, t, m)]
+                    patterns = added if followed and x["name"] == "setUrlMappings" else patterns + added
+            if followed:
+                if not patterns and always:
+                    patterns = ["/*"]   # ServletRegistrationBean's default
+            else:
+                if always and not any(self.items(a, f, t, m) for a in rest):
+                    patterns = ["/*", *patterns]
+                patterns = patterns + [None]
+            if m is None or not self.has_annotation(m, "Bean", f):
+                reason = "not built by a @Bean method: the bean is not shown to be registered"
+            else:
+                reason = self.conditional(t, m)
+            if disabled:
+                reason = reason or "the registration may be disabled"
             if not followed:
-                patterns = patterns + [None]   # mappings may be changed where this is not followed
-            self.code_reg(self.target(servlet, t, f, env), patterns, "ServletRegistrationBean",
-                          t, n["line"], reason)
+                reason = reason or "the registration is not built in straight-line code: it cannot be followed"
+            for servlet in servlets or [None]:
+                self.code_reg(self.target(servlet, t, f, env), patterns, "ServletRegistrationBean",
+                              t, n["line"], reason, not followed)
         for n in nodes:
-            if _is_call(n) and n["name"] in ("addUrlMappings", "setUrlMappings") and id(n) not in used:
+            if _is_call(n) and n["name"] in _MAPPERS and id(n) not in used:
+                self.remapped = True
                 self.code_reg(_Target("unknown", "servlet"), [None], n["name"], t, n["line"],
                               "mappings added to a registration that is not followed")
 

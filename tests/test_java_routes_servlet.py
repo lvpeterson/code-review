@@ -130,7 +130,7 @@ def test_bean_mappings_changed_out_of_sight_stay_listed(tmp_path):
             " @Bean ServletRegistrationBean n() { ServletRegistrationBean n = new ServletRegistrationBean(new S(), \"/old\");\n"
             " n.setUrlMappings(List.of(\"/new\")); n.addUrlMappings(new String[] {\"/arr\"}); return n; } }")
     rs = routes(tmp_path, {"pom.xml": "<project>" + BOOT, "src/main/java/x/S.java": S + code})
-    assert sorted({r.path for r in rs}) == ["/arr", "/c", "/new", "<unresolved>"]
+    assert sorted({r.path for r in rs}) == ["/arr", "/c", "/new", "/y", "<unresolved>"]
 
 
 def test_jetty_holder_path_spec_and_registration_subclass(tmp_path):
@@ -139,3 +139,100 @@ def test_jetty_holder_path_spec_and_registration_subclass(tmp_path):
             'class R extends ServletRegistrationBean { R() { super(new ExtServlet(), "/sub"); } }')
     rs = routes(tmp_path, {"src/main/java/x/S.java": S + code})
     assert sorted((r.path, r.handler_name) for r in rs) == [("<unresolved>", "R"), ("<unresolved>", "doGet")]
+
+
+# -- fix round 1 ---------------------------------------------------------------
+
+J = "src/main/java/x/"
+TS = f"package x; class T extends HttpServlet {{ protected void doPost{REQ} {{}} }}"
+SF = {J + "S.java": S}
+EXT = "<servlet><servlet-name>e</servlet-name><servlet-class>com.example.ext.E</servlet-class></servlet>"
+
+
+def ann(a, name="S"):
+    return f"package x; {a} public class {name} extends HttpServlet {{ protected void doGet{REQ} {{}} }}"
+
+
+def bean(body, head="@Configuration", tail=""):
+    return {**SF, J + "R.java": f"package x; {head} class R {{ {body} }} {tail}"}
+
+
+def boot(root, files, pom="<project>" + BOOT):
+    return routes(root, {"pom.xml": pom, **files})
+
+
+def marks(rs):
+    """path -> (auth unknown, path unresolved)."""
+    return {r.path: ("auth_unresolved" in r.meta, bool(r.meta.get("path_unresolved"))) for r in rs}
+
+
+def srb(body, params=""):
+    return f"@Bean ServletRegistrationBean r({params}) {{ {body} }}"
+
+
+def two_modules(war_extra="", web=None, lib_extra=None):
+    pom = "<project><groupId>g</groupId><artifactId>{}</artifactId><version>1</version>{}</project>"
+    files = {"pom.xml": pom.format("p", "<packaging>pom</packaging><modules><module>lib</module><module>w</module></modules>"),
+             "lib/pom.xml": pom.format("lib", ""),
+             "w/pom.xml": pom.format("w", "<packaging>war</packaging><dependencies><dependency><groupId>g</groupId>"
+                                     "<artifactId>lib</artifactId><version>1</version></dependency></dependencies>"),
+             "lib/" + J + "S.java": ann('@WebServlet("/lib")'),
+             "w/" + J + "W.java": ann('@WebServlet("/own")', "W")}
+    if web:
+        files["w/" + WEB] = web
+    return {**files, **(lib_extra or {})}
+
+
+def test_plain_registration_bean_is_certain(tmp_path):
+    for i, body in enumerate((
+            srb('return new ServletRegistrationBean(new S(), "/a");'),
+            srb('ServletRegistrationBean b = new ServletRegistrationBean(new S(), "/old"); b.setName("n");\n'
+                ' b.setUrlMappings(List.of("/a")); return b;'))):
+        assert marks(boot(tmp_path / str(i), bean(body))) == {"/a": (False, False)}
+
+
+def test_p8_conditional_set_url_mappings(tmp_path):
+    rs = boot(tmp_path, bean(srb('ServletRegistrationBean b = new ServletRegistrationBean(new S(), "/old");\n'
+                                 ' if (f) { b.setUrlMappings(List.of("/new")); } return b;', "boolean f")))
+    assert marks(rs) == {"/old": (True, True), "/new": (True, True), "<unresolved>": (True, True)}
+
+
+def test_p9_conditional_set_enabled(tmp_path):
+    rs = boot(tmp_path, bean(srb('ServletRegistrationBean b = new ServletRegistrationBean(new S(), "/e");\n'
+                                 ' if (f) { b.setEnabled(false); } return b;', "boolean f")))
+    assert marks(rs)["/e"] == (True, True)
+
+
+def test_p10_conditional_add_keeps_the_default(tmp_path):
+    rs = boot(tmp_path, bean(srb('ServletRegistrationBean b = new ServletRegistrationBean(); b.setServlet(new S());\n'
+                                 ' if (f) { b.addUrlMappings("/x"); } return b;', "boolean f")))
+    assert marks(rs) == {"/*": (True, True), "/x": (True, True), "<unresolved>": (True, True)}
+
+
+def test_p11_condition_on_an_enclosing_class(tmp_path):
+    code = ('package x; @Profile("dev") class O { @Configuration static class R {\n'
+            + srb('return new ServletRegistrationBean(new S(), "/dev");') + " } }")
+    assert marks(boot(tmp_path / "a", {**SF, J + "O.java": code})) == {"/dev": (True, False)}
+    one = srb('return new ServletRegistrationBean(new S(), "/dev");')
+    for name, files in {"unknown": bean(one, "@Configuration @OnlyLocal"), "plain": bean(one, ""),
+                        "method": bean("@Flagged " + one),
+                        "inner": bean("@Configuration class In { " + one + " }")}.items():
+        assert marks(boot(tmp_path / name, files)) == {"/dev": (True, False)}, name
+
+
+def test_p12_bean_built_outside_a_bean_method(tmp_path):
+    rs = boot(tmp_path, bean('ServletRegistrationBean unused() { return new ServletRegistrationBean(new S(), "/h"); }'))
+    assert marks(rs) == {"/h": (True, False)} and "not shown to be registered" in rs[0].meta["auth_unresolved"]
+
+
+def test_p30_bean_passed_to_a_helper(tmp_path):
+    rs = boot(tmp_path, bean(srb('ServletRegistrationBean b = new ServletRegistrationBean(new S(), "/old");\n'
+                                 ' customize(b); return b;')
+                             + ' void customize(ServletRegistrationBean b) { b.setUrlMappings(List.of("/new")); }'))
+    assert marks(rs)["/old"] == (True, True) and marks(rs)["<unresolved>"] == (True, True)
+
+
+def test_p31_bean_stored_in_a_field(tmp_path):
+    rs = boot(tmp_path, bean('ServletRegistrationBean reg; ' + srb(
+        'reg = new ServletRegistrationBean(new S(), "/old"); reg.setEnabled(false); return reg;')))
+    assert marks(rs)["/old"] == (True, True)
