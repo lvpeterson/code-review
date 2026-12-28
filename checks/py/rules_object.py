@@ -20,7 +20,7 @@ from typing import Optional
 
 from checks import idor as idor_checks
 from checks.py import auth as pyauth
-from checks.py import dynamo_keys, dynamo_schema
+from checks.py import dynamo_escape, dynamo_keys, dynamo_schema
 from checks.py import entry as pyentry
 from checks.py import rulebase
 from checks.py import valueflow as vf
@@ -1683,6 +1683,8 @@ class _Run:
         self._keys: dict = {}  # load mark -> `load_keys`
         self.guarded: dict = {}  # load site number -> frame id -> nodes behind a check on it
         self.restated: dict = {}  # load mark -> columns its DynamoDB key was given the user in
+        self.writes = None  # what other code writes into a dict; set for Lambda handlers
+        self._rewritten: dict = {}
         self.read_open = self.perm_unsure = False  # a permission that lets every object be read
         self.lenient = self.refused = False  # see `ownership`
         self._judging: set = set()  # load sites whose verdict is being worked out (cycle guard)
@@ -2423,6 +2425,8 @@ class _Run:
 
     def client_key(self, frame, call: ast.Call, args: list) -> list:
         """The key arguments the client chooses part of."""
+        if self._written_out_of_sight(frame, call, args):
+            return args
         put = _leaf(call) == "put_item"
         doc = self._reader(frame, call).doc(args[0]) if put else None
         # A name something unread may have written over: the whole item is the client's to choose.
@@ -2436,6 +2440,55 @@ class _Run:
                              for v in self._key_like_values(frame, doc)),
                     *(v for n, nodes in doc.values.items() if schema and n == schema[0] for v in nodes.values())]
         return [a for a in args if REQ in self.marks(frame, a)]
+
+    def _written_out_of_sight(self, frame, call: ast.Call, args: list) -> bool:
+        """The client may have put something in the key or item that its display does not show."""
+        if self.writes is None:
+            return False
+        dicts = list(args)
+        for k in call.keywords:
+            if k.arg is None:  # `**params`: the dicts it holds are sent too
+                inner = self._bound(frame, k.value)
+                if isinstance(inner, ast.Dict):
+                    dicts += inner.values
+            elif k.arg in ("ExpressionAttributeValues", "ExpressionAttributeNames"):
+                dicts.append(k.value)
+        return any(w.client and w.hidden for d in dicts for w in self.writes.of(frame, d, call)) \
+            or any(self._overwritten(frame, n) for d in dicts for n in ast.walk(d))
+
+    def _overwritten(self, frame, node, seen: Optional[set] = None) -> bool:
+        """`node` is read from a dict (the verified claims) under a name the client may write."""
+        if self.writes is None:
+            return False
+        key = base = None
+        if isinstance(node, ast.Subscript):
+            base, key = node.value, node.slice
+        elif isinstance(node, ast.Call) and _leaf(node) == "get" and isinstance(node.func, ast.Attribute) \
+                and node.args:
+            base, key = node.func.value, node.args[0]
+        seen = set() if seen is None else seen
+        if isinstance(node, ast.Name):
+            if (id(frame), node.id) in seen:
+                return False
+            seen.add((id(frame), node.id))
+            return any(v is not None and self._overwritten(frame, v, seen)
+                       for _s, v in _bindings_of(_shape(self.project, frame.fn.node), node.id))
+        name = _key_name(key)
+        if not name or not isinstance(base, ast.Name):
+            return False
+        memo = (id(frame), base.id)
+        if memo not in self._rewritten:
+            self._rewritten[memo] = (set(), frame)  # a name read while its own writes are collected
+            self._rewritten[memo] = ({w.name for w in self.writes.through(frame, base.id)
+                                      if w.client and not w.unread}, frame)
+        got = self._rewritten[memo][0]
+        return name in got or None in got
+
+    def _user(self, frame, node) -> Optional[str]:
+        """`user_value`, for a DynamoDB key: what the client can write over is not the user."""
+        if any(self._overwritten(frame, n) for n in ast.walk(node)):
+            return None
+        return self.user_value(frame, node)
 
     def _open_partition(self, frame, call: ast.Call, item) -> bool:
         """The item is copied from elsewhere and a sort key is written over it, but not always a
@@ -2513,15 +2566,16 @@ class _Run:
         return None
 
     def _reader(self, frame, call: ast.Call) -> dynamo_keys.Reader:
-        return dynamo_keys.Reader(self.project, frame.fn, _shape(self.project, frame.fn.node), call)
+        other = None if self.writes is None else lambda use: self.writes.of_use(frame, use, call)
+        return dynamo_keys.Reader(self.project, frame.fn, _shape(self.project, frame.fn.node), call, other)
 
     def _is_the_user(self, frame, nodes) -> bool:
-        return all(self.user_value(frame, v) == YES for v in nodes)
+        return all(self._user(frame, v) == YES for v in nodes)
 
     def _holds_user(self, frame, node) -> bool:
         """Some part of `node` is the user."""
         return any(isinstance(n, (ast.Name, ast.Attribute, ast.Subscript, ast.Call))
-                   and self.user_value(frame, n) == YES for n in ast.walk(node))
+                   and self._user(frame, n) == YES for n in ast.walk(node))
 
     def _restated(self, frame, call: ast.Call) -> frozenset:
         """The columns the call's key or item is given the user in: a condition that says the same
@@ -2752,6 +2806,8 @@ class _Run:
 
     def _client_chosen(self, frame, node) -> bool:
         """The client has, or may have, a say in the value: not shown to be the user's or the server's."""
+        if any(self._overwritten(frame, n) for n in ast.walk(node)):
+            return True
         return bool(self.marks(frame, node) & {REQ, UNSURE}) and self.user_value(frame, node) != YES
 
     def sort_keyed_load(self, site) -> bool:
@@ -3688,6 +3744,7 @@ def lambda_object_authz(project: PyProject, entry_points: list) -> list[Finding]
             continue
         flow = vf.lambda_flow(project, ep)
         run = _Run(project, flow)
+        run.writes = dynamo_escape.Writes(run, lambda fn: _shape(project, fn), run._client_chosen)
         verdicts: dict = {}
         file = str(ep.file).replace("\\", "/")
         caller = f"Lambda handler {ep.handler_name} ({file}:{ep.line})"
