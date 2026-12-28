@@ -8,7 +8,7 @@ taint and is marked `via_unknown`."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from checks.javaengine import taint_tables
@@ -157,6 +157,8 @@ class MethodFacts:
     sink_hits: list[SinkHit]
     field_writes: dict[str, Taint]
     cut: str = ""
+    # What each parameter holds when the method ends (parameters with a clean value are left out).
+    params_after: dict[str, Taint] = field(default_factory=dict)
 
 
 class _Cut(Exception):
@@ -1148,4 +1150,5 @@ def analyze_method(env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds: dict[
         cut = "parse error"
     hits = [walk.hits[k] for k in sorted(walk.hits)]
     writes = {k: walk.field_writes[k] for k in sorted(walk.field_writes)}
-    return MethodFacts(walk.ret[0], hits, writes, cut)
+    after = {p.name: walk.state[p.name] for p in m.params if p.name in walk.state}
+    return MethodFacts(walk.ret[0], hits, writes, cut, after)

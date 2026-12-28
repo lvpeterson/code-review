@@ -1,0 +1,585 @@
+"""Method summaries and the interprocedural taint solver.
+
+Each method reached from a seed is walked once with symbolic parameter origins, callees first
+(iterative Tarjan over the calls the walk sees; a recursive group is repeated until its summaries stop
+changing). A call to it then substitutes the actual arguments, and the seeds are walked with their
+real taint. Fields are project-wide: a field read gives a symbolic `field` origin that is resolved at
+the end against every write; when a field turns out to be tainted, the solver runs again so that
+reads of it outside its own class are seen.
+
+Review marking: a method whose walk was cut (steps, recursion, loop, parse error) or whose recursive
+group did not settle is listed in `SolveResult.cut_methods`, and everything that comes out of it (hits
+found in it, and the values a call to it returns or writes) has `via_unknown` set. A call to it also
+passes its receiver and arguments through, so a part of the method the walk never reached does not
+clean anything. Sinks in such an unreached part are not found: the note is all that says so."""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field, replace
+
+from checks.javaengine import taint
+from checks.javaengine.ir import Method, TypeDecl
+from checks.javaengine.jtypes import TypeEnv
+from checks.javaengine.taint import (ALL, CallOutcome, Hop, MethodFacts, Origin, SinkHit, Taint,
+                                     analyze_method)
+
+SCC_ROUNDS = taint.SCC_ROUNDS
+SOLVE_SECONDS = taint.SOLVE_SECONDS
+_FIELD_PASSES = 8          # reruns while new fields keep turning out tainted
+_SYMBOLIC = ("param", "field")
+_PRIMITIVE_PARAMS = taint._NUMBERS | {"Boolean", "Byte", "Short", "Integer", "Long", "Float", "Double"}
+# A field that holds a collaborator, not request data: a tainted object does not taint it. Anything
+# not recognised as one of these is taken to hold data.
+_INJECTED = frozenset({"Autowired", "Inject", "Resource", "PersistenceContext", "Value"})
+_SERVICES = frozenset({"Service", "Component", "Repository", "Controller", "RestController"})
+_COLLABORATOR = ("Template", "Service", "Repository", "Dao", "Client", "Factory", "Manager", "DataSource",
+                 "Connection", "Logger", "Mapper")
+
+
+@dataclass
+class Seed:
+    file: str
+    type_q: str
+    method: Method
+    params: dict[int, Taint]
+    route: object = None       # core.models.Route when the method is a handler
+
+
+@dataclass
+class Summary:
+    ret: Taint | None
+    sinks: list[SinkHit]
+    fields: dict[str, Taint]
+    cut: str
+    params_after: dict[int, Taint] = field(default_factory=dict)
+
+
+@dataclass
+class SolveResult:
+    hits: list[SinkHit]
+    notes: list[str]
+    cut_methods: dict[str, str]
+
+
+class _Expired(Exception):
+    pass
+
+
+@dataclass
+class _Node:
+    t: TypeDecl
+    m: Method
+
+    @property
+    def method_key(self) -> str:
+        return f"{self.t.qualified}#{self.m.name}:{self.m.line}"
+
+
+def _key(t: TypeDecl, m: Method) -> tuple:
+    return (t.file, m.line, t.qualified, m.name, tuple(p.type for p in m.params))
+
+
+def _solvable(m: Method) -> bool:
+    return m.body is not None and m.synthetic is None
+
+
+def _review(value: Taint | None) -> Taint | None:
+    return None if value is None else replace(value, via_unknown=True)
+
+
+def _join(*values: Taint | None) -> Taint | None:
+    out = None
+    for v in values:
+        out = Taint.merge(out, v)
+    return out
+
+
+def _add(into: dict, key, value: Taint | None) -> None:
+    if value is not None:
+        into[key] = Taint.merge(into.get(key), value)
+
+
+def _shape(value: Taint | None) -> tuple | None:
+    if value is None:
+        return None
+    return (value.origins, value.cleansed, value.via_unknown, value.truncated)
+
+
+def _signature(s: Summary) -> tuple:
+    """What a recursive group must stop changing (hop trails do not count)."""
+    return (_shape(s.ret), tuple((h.file, h.line, h.sink.rule, _shape(h.taint)) for h in s.sinks),
+            tuple((k, _shape(v)) for k, v in sorted(s.fields.items())),
+            tuple((k, _shape(v)) for k, v in sorted(s.params_after.items())))
+
+
+def _owner(field_key: str) -> str:
+    return field_key.rsplit("#", 1)[0]
+
+
+def _compose(actual: Taint, path: Taint, between: tuple[Hop, ...]) -> Taint:
+    """`actual` carried along the path a symbolic value took. A class cleaned before or on the path
+    stays clean; the flags add up."""
+    out = Taint(actual.origins, actual.cleansed | path.cleansed, actual.via_unknown or path.via_unknown,
+                actual.truncated or path.truncated, actual.hops)
+    for h in (*between, *path.hops):
+        out = out.hop(h.file, h.line, h.text)
+    return out
+
+
+class _Solver:
+    def __init__(self, model) -> None:
+        self.index = model.index
+        self.types = {(t.file, t.qualified): t for t in self.index._all}
+        self.deadline = time.monotonic() + SOLVE_SECONDS
+        self.nodes: dict[tuple, _Node] = {}
+        self.summaries: dict[tuple, Summary] = {}
+        self.current: frozenset = frozenset()       # the recursive group being solved
+        self.writes: dict[str, Taint] = {}          # field -> every value written, parameters removed
+        self.live: set[str] = set()                 # fields known to hold taint
+        self.hits: dict[tuple, SinkHit] = {}
+        self.cut_methods: dict[str, str] = {}
+        self.cut_names: dict[str, str] = {}
+        self._own: dict[str, frozenset] = {}
+
+    # -- types and fields ----------------------------------------------
+
+    def own_classes(self, t: TypeDecl) -> frozenset:
+        found = self._own.get(t.qualified)
+        if found is None:
+            found = frozenset([t.qualified, *(s.qualified for s in self.index.supertypes(t))])
+            self._own[t.qualified] = found
+        return found
+
+    def data_field(self, key: str) -> bool:
+        owner, _, name = key.rpartition("#")
+        decl = self.index._qualified.get(owner)
+        found = self.index._find_field(decl, name) if decl is not None else None
+        if found is None:
+            return False
+        fld, holder = found
+        if {"static", "final"} <= fld.modifiers and isinstance(fld.init, dict) and fld.init.get("k") == "lit":
+            return False
+        if _INJECTED.intersection(x.name.rsplit(".", 1)[-1] for x in fld.annotations):
+            return False
+        base = fld.type.partition("<")[0].strip()
+        if base.rsplit(".", 1)[-1].endswith(_COLLABORATOR):
+            return False
+        repo = self.index.resolve_type(base, self.index.file_of(holder))
+        return repo is None or not _SERVICES.intersection(x.name.rsplit(".", 1)[-1] for x in repo.annotations)
+
+    def reader(self, t: TypeDecl):
+        own = self.own_classes(t)
+
+        def read(key: str) -> Taint | None:
+            if key in self.live or (_owner(key) in own and self.data_field(key)):
+                return Taint(frozenset({Origin("field", key, "", 0)}))
+            return None
+        return read
+
+    # -- call targets --------------------------------------------------
+
+    def constructors(self, t: TypeDecl, n: int) -> list:
+        return [(t, m) for m in t.methods
+                if m.is_constructor and _solvable(m)
+                and (len(m.params) == n or (m.params and m.params[-1].varargs and n >= len(m.params) - 1))]
+
+    def targets(self, f, t: TypeDecl, m: Method, env: TypeEnv, call: dict) -> tuple[list, bool]:
+        """The in-repo methods a call or `new` may run, and whether it is a constructor."""
+        n = len(call.get("args") or [])
+        if call.get("k") == "new":
+            decl = self.index.resolve_type(call.get("type") or "", f)
+            return ([] if decl is None else self.constructors(decl, n)), True
+        if call.get("name") in ("this", "super") and call.get("obj") is None:
+            decls = [t] if call["name"] == "this" else [self.index.resolve_type(x, f) for x in t.extends]
+            return [hit for d in decls if d is not None for hit in self.constructors(d, n)], True
+        found = self.index.resolve_call(f, t, m, call)
+        obj = call.get("obj")
+        if isinstance(obj, dict) and obj.get("k") == "super":
+            return found, False
+        return self.with_overrides(found, n), False
+
+    def with_overrides(self, found: list, n: int) -> list:
+        """A subclass may run in place of the declared class: its overrides are targets too."""
+        out = {(id(t), id(m)): (t, m) for t, m in found}
+        for owner, meth in found:
+            if {"private", "static", "final"} & meth.modifiers:
+                continue
+            for sub in self.index.implementations(owner):
+                for other in sub.methods:
+                    if (other.name == meth.name and len(other.params) == len(meth.params)
+                            and not other.is_constructor and other.synthetic is None):
+                        out.setdefault((id(sub), id(other)), (sub, other))
+        return list(out.values())
+
+    def node(self, t: TypeDecl, m: Method) -> tuple:
+        key = _key(t, m)
+        self.nodes.setdefault(key, _Node(t, m))
+        return key
+
+    # -- walks ---------------------------------------------------------
+
+    def check_time(self) -> None:
+        if time.monotonic() >= self.deadline:
+            raise _Expired
+
+    def walk(self, t: TypeDecl, m: Method, seeds: dict[str, Taint], on_call=None):
+        """One walk of `m`: its facts and every field write, callee writes included."""
+        self.check_time()
+        f = self.index.file_of(t)
+        env = TypeEnv(self.index, f, t, m)
+        writes: dict[str, Taint] = {}
+        if on_call is None:
+            def on_call(call, recv, args):
+                return self.apply(f, t, m, env, writes, call, recv, args)
+        facts = analyze_method(env, f, t, m, seeds, self.reader(t), on_call)
+        for k, v in facts.field_writes.items():
+            _add(writes, k, v)
+        return facts, writes
+
+    def symbolic_seeds(self, t: TypeDecl, m: Method) -> dict[str, Taint]:
+        return {p.name: Taint(frozenset({Origin("param", str(i), t.file, m.line)}))
+                for i, p in enumerate(m.params) if p.type not in _PRIMITIVE_PARAMS}
+
+    def edges(self, key: tuple) -> list[tuple]:
+        """The methods the walk of `key` calls. Every call returns a tainted stand-in here, so that
+        method references are applied and seen."""
+        node = self.nodes[key]
+        f = self.index.file_of(node.t)
+        env = TypeEnv(self.index, f, node.t, node.m)
+        stand_in = Taint(frozenset({Origin("param", "0", node.t.file, node.m.line)}))
+        found: dict[tuple, None] = {}
+
+        def record(call, recv, args):
+            hits, _ = self.targets(f, node.t, node.m, env, call)
+            for t, m in hits:
+                if _solvable(m):
+                    found[self.node(t, m)] = None
+            return CallOutcome(stand_in, None, [], True)
+
+        self.check_time()
+        analyze_method(env, f, node.t, node.m, self.symbolic_seeds(node.t, node.m), self.reader(node.t), record)
+        return sorted(found)
+
+    def record_writes(self, writes: dict[str, Taint]) -> None:
+        for k in sorted(writes):
+            v = writes[k]
+            origins = frozenset(o for o in v.origins if o.kind != "param")
+            if origins:
+                _add(self.writes, k, replace(v, origins=origins))
+
+    def mark_cut(self, node: _Node, reason: str) -> None:
+        self.cut_methods.setdefault(node.method_key, reason)
+        self.cut_names.setdefault(node.method_key, f"{node.t.name}.{node.m.name}")
+
+    def summarize(self, key: tuple, reason: str = "") -> Summary:
+        node = self.nodes[key]
+        facts, writes = self.walk(node.t, node.m, self.symbolic_seeds(node.t, node.m))
+        cut = reason or facts.cut
+        ret, sinks = facts.ret, facts.sink_hits
+        after = {i: facts.params_after[p.name] for i, p in enumerate(node.m.params) if p.name in facts.params_after}
+        after = {i: v for i, v in after.items()
+                 if v.via_unknown or v.cleansed or [(o.kind, o.label) for o in v.origins] != [("param", str(i))]}
+        if cut:
+            self.mark_cut(node, cut)
+            ret = _review(ret)
+            sinks = [replace(h, taint=_review(h.taint)) for h in sinks]
+            writes = {k: _review(v) for k, v in writes.items()}
+            after = {i: _review(v) for i, v in after.items()}
+        self.record_writes(writes)
+        return Summary(ret, sinks, writes, cut, after)
+
+    # -- strongly connected components (explicit stack) ----------------
+
+    def solve_from(self, root: tuple) -> None:
+        """Tarjan from `root` over the methods not summarized yet; each group is solved as it
+        closes, so callees are done before their callers."""
+        if root in self.summaries:
+            return
+        edges = {root: self.edges(root)}
+        order, low = {root: 0}, {root: 0}
+        stack, on_stack = [root], {root}
+        work = [(root, iter(edges[root]))]
+        while work:
+            node, rest = work[-1]
+            for w in rest:
+                if w in self.summaries:
+                    continue
+                if w not in order:
+                    order[w] = low[w] = len(order)
+                    edges[w] = self.edges(w)
+                    stack.append(w)
+                    on_stack.add(w)
+                    work.append((w, iter(edges[w])))
+                    break
+                if w in on_stack:
+                    low[node] = min(low[node], order[w])
+            else:
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[node])
+                if low[node] == order[node]:
+                    group = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.discard(w)
+                        group.append(w)
+                        if w == node:
+                            break
+                    self.solve_group(sorted(group), len(group) > 1 or node in edges[node])
+
+    def solve_group(self, members: list, recursive: bool) -> None:
+        if not recursive:
+            self.summaries[members[0]] = self.summarize(members[0])
+            return
+        self.current = frozenset(members)
+        found: dict[tuple, Summary] = {}
+        settled = False
+        try:
+            for key in members:
+                self.summaries[key] = Summary(None, [], {}, "")
+            for _ in range(SCC_ROUNDS):
+                changed = False
+                for key in members:
+                    new = self.summarize(key)
+                    changed = changed or _signature(new) != _signature(self.summaries[key])
+                    self.summaries[key] = found[key] = new
+                if not changed:
+                    settled = True
+                    break
+            if not settled:
+                for key in members:
+                    self.mark_cut(self.nodes[key], "no fixpoint")
+                    old = self.summaries[key]
+                    self.summaries[key] = Summary(
+                        _review(old.ret), [replace(h, taint=_review(h.taint)) for h in old.sinks],
+                        {k: _review(v) for k, v in old.fields.items()}, old.cut or "no fixpoint",
+                        {i: _review(v) for i, v in old.params_after.items()})
+                    self.record_writes(self.summaries[key].fields)
+        except _Expired:
+            for key in members:
+                self.summaries.pop(key, None)     # half solved: never used
+            raise
+        finally:
+            self.current = frozenset()
+
+    # -- applying a summary at a call site -----------------------------
+
+    def apply(self, f, t: TypeDecl, m: Method, env: TypeEnv, writes: dict, call: dict,
+              recv: Taint | None, args: list) -> CallOutcome:
+        hits, ctor = self.targets(f, t, m, env, call)
+        ready, unfollowed = [], False
+        for owner, meth in hits:
+            key = _key(owner, meth)
+            if _solvable(meth) and key in self.summaries:
+                ready.append((owner, meth, self.summaries[key]))
+            elif meth.synthetic != "accessor":
+                unfollowed = True
+        if not ready:
+            return CallOutcome(None, None, [], False)
+
+        line = call.get("line", 0)
+        caller_own = self.own_classes(t)
+        ret = recv_after = None
+        sinks: list[SinkHit] = []
+        after: list = [None] * len(args)
+        for owner, meth, summary in ready:
+            own = self.own_classes(owner)
+            label = f"passes through {owner.name}.{meth.name}(...)"
+            between = (Hop(f.path, line, label),)
+
+            def sub(value: Taint | None, between: tuple = (), *, meth=meth, own=own, cut=summary.cut):
+                out = self.substitute(value, meth, own, caller_own, recv, args, between)
+                return _review(out) if cut else out
+
+            value = sub(summary.ret)
+            written = None
+            for k in sorted(summary.fields):
+                v = sub(summary.fields[k], between)
+                _add(writes, k, v)
+                if _owner(k) in own:
+                    written = Taint.merge(written, v)
+            if written is not None and taint._MUTATOR.match(meth.name):
+                recv_after = Taint.merge(recv_after, written)
+            if not ctor and self.returns_self(owner, meth):
+                value = _join(value, recv, written)
+            if value is not None and meth.return_type in _PRIMITIVE_PARAMS:
+                value = replace(value, cleansed=ALL)
+            ret = Taint.merge(ret, value)
+            for h in summary.sinks:
+                v = sub(h.taint, between)
+                if v is not None and v.origins and not v.clean_for(h.sink.cls):
+                    sinks.append(replace(h, taint=v))
+            for i in sorted(summary.params_after):
+                if i < len(args) and self.mutable(owner, meth, i):
+                    if not (meth.params[i].varargs and len(args) != len(meth.params)):
+                        after[i] = Taint.merge(after[i], sub(summary.params_after[i], between))
+            if summary.cut:
+                through = _join(recv, *args)
+                if through is not None:
+                    through = _review(through).hop(f.path, line, label)
+                    ret = Taint.merge(ret, through)
+                    for i in range(min(len(args), len(meth.params))):
+                        if self.mutable(owner, meth, i):
+                            after[i] = Taint.merge(after[i], through)
+        if ctor:
+            # The object's own value follows the walk's default; only the effects are added.
+            return CallOutcome(None, None, sinks, False, tuple(after))
+        if unfollowed:
+            ret = Taint.merge(ret, _review(_join(recv, *args)))
+        return CallOutcome(ret, recv_after, sinks, True, tuple(after))
+
+    def substitute(self, value: Taint | None, meth: Method, own: frozenset, caller_own: frozenset,
+                   recv: Taint | None, args: list, between: tuple) -> Taint | None:
+        """A callee value in the caller's terms. A parameter origin becomes that argument's taint
+        (a clean argument drops it); a field of the callee's class also takes a tainted receiver."""
+        if value is None:
+            return None
+        out = None
+        kept = []
+        for o in sorted(value.origins, key=taint._origin_key):
+            if o.kind == "param":
+                i = int(o.label)
+                if i == len(meth.params) - 1 and meth.params[i].varargs:
+                    actual = _join(*args[i:])
+                else:
+                    actual = args[i] if i < len(args) else None
+                if actual is not None:
+                    out = Taint.merge(out, _compose(actual, value, between))
+            elif o.kind == "field":
+                if recv is not None and _owner(o.label) in own:
+                    out = Taint.merge(out, _compose(recv, value, between))
+                if o.label in self.live or _owner(o.label) in caller_own:
+                    kept.append(o)
+            else:
+                kept.append(o)
+        if kept:
+            concrete = replace(value, origins=frozenset(kept))
+            for h in between:
+                concrete = concrete.hop(h.file, h.line, h.text)
+            out = Taint.merge(out, concrete)
+        if value.truncated:      # origins were dropped: anything passed in may be among them
+            out = Taint.merge(out, _join(recv, *args))
+            out = None if out is None else replace(out, truncated=True)
+        return out
+
+    def returns_self(self, owner: TypeDecl, meth: Method) -> bool:
+        name = (meth.return_type or "").partition("<")[0].strip()
+        found = self.index.resolve_type(name, self.index.file_of(owner)) if name else None
+        return found is not None and found.qualified in self.own_classes(owner)
+
+    def mutable(self, owner: TypeDecl, meth: Method, i: int) -> bool:
+        """A parameter whose object the callee can change for the caller."""
+        p = meth.params[i]
+        text = p.type.partition("<")[0].strip()
+        if p.varargs or text.endswith("]"):
+            return True
+        base = text.rsplit(".", 1)[-1]
+        if base in ("StringBuilder", "StringBuffer") or base in taint._COLLECTIONS or base in taint._CONCURRENT:
+            return True
+        return self.index.resolve_type(text, self.index.file_of(owner)) is not None
+
+    # -- the run -------------------------------------------------------
+
+    def add_hit(self, hit: SinkHit) -> None:
+        key = (hit.file, hit.line, hit.sink.rule)
+        old = self.hits.get(key)
+        if old is not None:
+            sink = old.sink
+            if taint._SEVERITY.get(hit.sink.severity, 0) > taint._SEVERITY.get(sink.severity, 0):
+                sink = hit.sink
+            hit = replace(old, sink=sink, taint=Taint.merge(old.taint, hit.taint))
+        self.hits[key] = hit
+
+    def run_seed(self, seed: Seed) -> None:
+        t = self.types.get((seed.file, seed.type_q))
+        if t is None:
+            return
+        m = seed.method
+        if m.body is None:
+            return
+        self.solve_from(self.node(t, m))
+        seeds = {p.name: seed.params[i] for i, p in enumerate(m.params) if i in seed.params}
+        facts, writes = self.walk(t, m, seeds)
+        found, cut = facts.sink_hits, facts.cut
+        if cut:
+            self.mark_cut(_Node(t, m), cut)
+            found = [replace(h, taint=_review(h.taint)) for h in found]
+            writes = {k: _review(v) for k, v in writes.items()}
+        self.record_writes(writes)
+        for h in found:
+            self.add_hit(h)
+
+    def resolve_fields(self) -> dict[str, Taint]:
+        """What each written field holds once writes from other fields are followed."""
+        out: dict[str, Taint] = {}
+        readers: dict[str, list[str]] = {}
+        for k in sorted(self.writes):
+            for o in sorted(self.writes[k].origins, key=taint._origin_key):
+                if o.kind == "field":
+                    readers.setdefault(o.label, []).append(k)
+        queue = sorted(self.writes, reverse=True)
+        queued = set(queue)
+        while queue:
+            key = queue.pop()
+            queued.discard(key)
+            value = Taint.merge(out.get(key), self.resolve(self.writes[key], out))
+            if _shape(value) != _shape(out.get(key)):
+                out[key] = value
+                for r in readers.get(key, ()):
+                    if r not in queued:
+                        queued.add(r)
+                        queue.append(r)
+        return out
+
+    def resolve(self, value: Taint, fields: dict[str, Taint]) -> Taint | None:
+        """`value` with every field origin replaced by what the field holds."""
+        concrete = frozenset(o for o in value.origins if o.kind not in _SYMBOLIC)
+        out = replace(value, origins=concrete) if concrete else None
+        for o in sorted(value.origins, key=taint._origin_key):
+            if o.kind == "field" and o.label in fields:
+                out = Taint.merge(out, _compose(fields[o.label], value, ()))
+        return out
+
+
+def solve(model, seeds: list[Seed]) -> SolveResult:
+    """Every sink the seeds' taint reaches, one hit per file, line and rule. A hit with
+    `via_unknown`, `truncated` or a method in `cut_methods` needs review."""
+    solver = _Solver(model)
+    ordered = sorted(seeds, key=lambda s: (s.file, s.method.line, s.type_q, s.method.name))
+    notes: list[str] = []
+    done = 0
+    try:
+        for _ in range(_FIELD_PASSES):
+            solver.summaries.clear()
+            done = 0
+            for seed in ordered:
+                solver.run_seed(seed)
+                done += 1
+            tainted = set(solver.resolve_fields())
+            if tainted <= solver.live:
+                break
+            solver.live |= tainted
+        else:
+            notes.append("taint analysis stopped following fields after "
+                         f"{_FIELD_PASSES} passes: some field flows may be missing")
+    except _Expired:
+        unfinished = ordered[done:]
+        for seed in unfinished:
+            solver.cut_methods.setdefault(f"{seed.type_q}#{seed.method.name}:{seed.method.line}", "time budget")
+        notes.append(f"taint analysis stopped at the time budget: {len(unfinished)} entry methods not finished")
+
+    fields = solver.resolve_fields()
+    hits = []
+    for key in sorted(solver.hits):
+        hit = solver.hits[key]
+        value = solver.resolve(hit.taint, fields)
+        if value is None and hit.taint.truncated:
+            value = hit.taint      # origins were dropped at the cap: still counts as tainted
+        if value is None or value.clean_for(hit.sink.cls):
+            continue
+        hits.append(replace(hit, taint=value))
+    for key, name in sorted(solver.cut_names.items()):
+        notes.append(f"taint analysis could not finish {name} ({solver.cut_methods[key]}): "
+                     "findings through it are REVIEW")
+    return SolveResult(hits, notes, {k: solver.cut_methods[k] for k in sorted(solver.cut_methods)})
