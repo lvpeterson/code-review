@@ -188,7 +188,7 @@ def _new(node, src: bytes, ctx, ln: int) -> dict:
     cb = next((c for c in node.children if c.type == "class_body"), None)
     anon = None
     if cb is not None:
-        anon = _anon_class(cb, src, ctx, _simple_type(tn, src) if tn is not None else "")
+        anon = _anon_class(cb, src, ctx, _super_name(tn, src) if tn is not None else "")
     first = node.children[0]
     outer = lower_expr(first, src, ctx) if first.type != "new" else None
     return {"k": "new", "type": ttext, "args": _args(node.child_by_field_name("arguments"), src, ctx),
@@ -521,6 +521,16 @@ def _simple_type(node, src: bytes) -> str:
     return s.rsplit(".", 1)[-1]
 
 
+def _super_name(node, src: bytes) -> str:
+    """A supertype as written, qualifier included, without generics and type annotations."""
+    if node.type == "generic_type":
+        return _super_name(node.named_children[0], src)
+    if node.type in ("scoped_type_identifier", "annotated_type"):
+        return ".".join(_super_name(c, src) for c in node.named_children
+                        if c.type not in ("annotation", "marker_annotation", *_COMMENTS))
+    return ts.text(node, src).split("<", 1)[0].strip()
+
+
 def _annotation(node, src: bytes, ctx: _Ctx) -> Annotation:
     name = ts.text(node.child_by_field_name("name"), src).rsplit(".", 1)[-1]
     args: dict[str, dict] = {}
@@ -679,9 +689,9 @@ def _lower_type(node, src: bytes, path: str, package: str, outer: TypeDecl | Non
     implements: list[str] = []
     for c in node.children:
         if c.type in ("superclass", "extends_interfaces"):
-            extends += [_simple_type(x, src) for x in _type_names(c)]
+            extends += [_super_name(x, src) for x in _type_names(c)]
         elif c.type == "super_interfaces":
-            implements += [_simple_type(x, src) for x in _type_names(c)]
+            implements += [_super_name(x, src) for x in _type_names(c)]
     t = TypeDecl(name=name, kind=kind, package=package,
                  qualified=f"{prefix}.{name}" if prefix else name,
                  annotations=[], modifiers=set(), extends=extends, implements=implements,

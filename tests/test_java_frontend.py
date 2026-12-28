@@ -1,3 +1,4 @@
+from javaengine_util import write_tree, fresh_model
 from checks.javaengine.frontend import lower_file
 from checks.javaengine import ir
 
@@ -93,3 +94,13 @@ def test_enum_constants_and_bodies():
     a = t.inner[0]
     assert (a.name, a.kind, a.qualified, a.extends) == ("A", "class", "p.E.A", ["E"])
     assert [m.name for m in a.methods] == ["f"]
+
+
+def test_supertypes_keep_their_written_qualifier(tmp_path):
+    src = ("package p; class C extends x.y.B<String> implements O.I, java.io.Serializable { "
+           "Object o() { return new x.K() {}; } } interface J extends O.I {}")
+    write_tree(tmp_path, {"C.java": src})
+    c, j = fresh_model(tmp_path).files[0].types
+    assert c.extends == ["x.y.B"] and c.implements == ["O.I", "java.io.Serializable"]
+    assert j.extends == ["O.I"] and c.inner[0].extends == ["x.K"]
+

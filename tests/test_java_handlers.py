@@ -412,7 +412,7 @@ def test_a_subclass_the_engine_cannot_link_keeps_the_base_routes(tmp_path):
     write_tree(tmp_path, {"src/main/java/x/O.java": "package x; public class O { @RestController "
                           'public abstract static class B { @PostMapping("/d") public void a() {} } }',
                           "src/main/java/x/C.java": 'package x; @RestController @RequestMapping("/one") '
-                                                    "class C extends O.B {}",
+                                                    "class C extends Missing.B {}",
                           "src/main/java/x/D.java": 'package x; import x.O.B; @RestController '
                                                     '@RequestMapping("/two") class D extends B {}'})
     model = fresh_model(tmp_path)
@@ -420,3 +420,50 @@ def test_a_subclass_the_engine_cannot_link_keeps_the_base_routes(tmp_path):
     rules_auth.check(model, routes)
     assert ("/d", "unknown") in _auth_of(routes)
     assert "/two/d" in [r.path for r in routes]
+
+
+# -- a superclass written with its qualifier ------------------------------------
+
+_PUBLIC_B = 'package x; @RestController public abstract class B { @PostMapping("/d") public void a() {} }'
+_ADMIN_C = '@RestController @RequestMapping("/admin") class C extends %s {}'
+_SECURED = 'requestMatchers("/admin/**").authenticated().anyRequest().permitAll()'
+
+
+def _project(tmp_path, files, chain=_SECURED, pom=""):
+    write_tree(tmp_path, {
+        "pom.xml": "<project>%s<dependencies><dependency><groupId>org.springframework.boot</groupId>"
+                   "<artifactId>spring-boot-starter-security</artifactId></dependency>"
+                   "</dependencies></project>" % pom,
+        "src/main/java/x/S.java":
+            "package x; @Configuration @EnableWebSecurity @EnableMethodSecurity class S {\n"
+            " @Bean SecurityFilterChain c(HttpSecurity http) throws Exception {\n"
+            f"  http.authorizeHttpRequests(a -> a.{chain}); return http.build(); }} }}", **files})
+    model = fresh_model(tmp_path)
+    routes = routes_spring.discover(model)
+    rules_auth.check(model, routes)
+    return routes
+
+
+def test_fully_qualified_superclass_is_linked(tmp_path):
+    routes = _project(tmp_path, {"src/main/java/x/B.java": _PUBLIC_B,
+                                 "src/main/java/y/C.java": "package y; " + _ADMIN_C % "x.B"})
+    assert _auth_of(routes) == [("/admin/d", "protected")]
+
+
+def test_outer_qualified_superclass_is_linked(tmp_path):
+    routes = _project(tmp_path, {
+        "src/main/java/x/O.java": "package x; public class O { "
+                                  + _BASE.replace("abstract", "public abstract static") + "}",
+        "src/main/java/x/C.java": "package x; " + _ADMIN_C % "O.B"})
+    assert _auth_of(routes) == [("/admin/d", "protected")]
+
+
+def test_qualified_superclass_wins_over_a_same_named_neighbour(tmp_path):
+    routes = _project(tmp_path, {
+        "src/main/java/x/B.java": _PUBLIC_B,
+        "src/main/java/y/B.java": "package y; " + _PUBLIC_B[len("package x; "):].replace("/d", "/other"),
+        "src/main/java/y/C.java": "package y; " + _ADMIN_C % "x.B"})
+    paths = [r.path for r in routes]
+    assert ("/admin/d", "protected") in _auth_of(routes) and "/admin/other" not in paths
+
+

@@ -1055,3 +1055,13 @@ def test_a_parameter_that_may_be_the_caller_is_not_a_request_value(tmp_path, ty)
     f, t = model.files[0], model.files[0].types[0]
     verdict, reason = guards.check_method(model, f, t, t.methods[0], "boolean")
     assert verdict == "unknown", reason
+
+
+@pytest.mark.parametrize("body,want", [
+    ("chain.doFilter(req, res);", "never_denies"),
+    ('if (req.getHeader("X") == null) return; chain.doFilter(req, res);', "may_deny"),
+])
+def test_framework_supertype_written_qualified(tmp_path, body, want):
+    g = guard(tmp_path, body, head="class AuthFilter extends org.springframework.web.filter.OncePerRequestFilter")
+    assert (g.kind, g.verdict) == ("servlet_filter", want), g.reason
+

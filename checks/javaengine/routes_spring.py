@@ -280,9 +280,9 @@ class _Discovery:
         return set().union(*(self._names(self._type_pairs(x)) for x in [t, *self.index.supertypes(t)]))
 
     def _unlinked_superclasses(self) -> set[str]:
-        """Superclass names that resolve to nothing. The IR drops a qualifier (`extends Outer.B`), so
-        such a class may be a subclass of a repository type of that name."""
-        return {t.extends[0] for f in self.model.files for t in iter_types(f)
+        """Simple names of the superclasses that resolve to nothing: such a class may be a subclass of a
+        repository type of that name."""
+        return {_short(t.extends[0]) for f in self.model.files for t in iter_types(f)
                 if t.kind == "class" and t.extends and self.index.resolve_type(t.extends[0], f) is None}
 
     def _bean_types(self) -> set[int]:
