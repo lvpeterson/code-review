@@ -122,7 +122,9 @@ def _dynamo_note(project: PyProject, running) -> list:
                      "inside a method called on what another method returns, a client value an object keeps and its "
                      "own method sends (`Order(body['id']).save()`), a model made from a loaded row and changed "
                      "before it is written back (`Order(**row)`), library code that kept the request and is given "
-                     "only the item, or a tenant or account claim beside a client value in a column that does not "
+                     "only the item, a function such code was given at import, a change through what a method of an "
+                     "object that holds the item returns, an object that holds it handed on in a rarer way (`[self]`, "
+                     "`with ctx:`, `partial`), or a tenant or account claim beside a client value in a column that does not "
                      "name a person (such as `sk`), can go unreported.")
     return [f"DynamoDB limits: {' '.join(parts)}"] if parts else []
 

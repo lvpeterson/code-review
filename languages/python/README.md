@@ -600,14 +600,32 @@ is handed to, which are read. This covers the keys and items of a batch or
 transaction however they are put into the request. A write of client data found there is judged as if
 the handler made it, and a use that is not known to be a pure read is REVIEW.
 Code that is not followed adds nothing only when all of these hold: nothing
-else in the whole call is client data, no argument is code of the project (a
-nested or imported function, a method, a `partial`, a lambda, a name, list or dict
-that holds one, or a call of a project function that is not proven to hand back
-only data), and the receiver is a module or was never given client data. A list,
-dict or object that holds the item beside client data counts as client data.
-Otherwise it is REVIEW. So library
-code that keeps the request somewhere itself and is then given only the item is
-not seen. An import is a library's only when its first package name is not one
+else in the whole call is client data; every argument, and the object or module
+the method is called on, is proven to be plain data; and that receiver was never
+given client data. One proof serves names, parameters, attributes, module-level
+values and call results. Plain data is a constant; the request, the event and the
+context the handler is given; a list or dict of plain data; what a library
+computes from plain data; an instance of a project class that defines no method
+(`__init__` aside) and is given and keeps only plain data; and a module-level
+value made of these that nothing in the project fills or sets anew, in this file
+or another. Not proven, so REVIEW: a function, lambda, method or `partial`; a
+class that defines code, or an instance of one; a module-level list or dict that
+is appended to; a name or object that was given such a thing in the same
+function, or by a helper it is passed to (`p.add(step)` then `p.run(item)`,
+`tool.register(step)` then `tool.apply(item)`); a helper under a project
+decorator; and whatever cannot be told. A list, dict or object that holds the
+item beside client data counts as client data, and an object of a project class
+holds what its constructor was given. So library code that keeps the request
+somewhere itself and is then given only the item is not seen, nor is a function
+that a module or a module-level object was given at import or in a function that
+does not use it beside the item. Also not seen: what a method or property of an
+object that holds the item returns under another name (`ctx.first().update(body)`);
+and these rarer ways of handing on an object that holds it: `me = self`,
+`[self]` or `self.method`, `self` handed on by a class that inherits the
+constructor, calling or entering the object (`ctx()`, `with ctx:`), a class or a
+library module used as the holder, a module-level object filled in another
+function, `(ctx := Ctx()).item = item`, and `partial(f, item)(body)`; nor a
+module-level list that is filled under a second name outside the function. An import is a library's only when its first package name is not one
 the project has. Project code that is missing is REVIEW: a relative import, a
 name the module found does not define (a missing re-export or base class), a
 method of a project object that is not followed (unless the class has a library's

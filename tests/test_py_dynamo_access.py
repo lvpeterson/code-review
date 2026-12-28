@@ -1723,3 +1723,165 @@ def test_an_object_that_holds_the_dict_and_client_data_is_for_review(tmp_path, s
     ids=["library", "own_class", "client_elsewhere", "not_handed_on", "setattr", "helper", "returned"])
 def test_an_object_given_nothing_of_the_clients_stays_clean(tmp_path, step):
     assert _found(tmp_path, _PLAIN % step, _HELD_HELPERS) == []
+
+# -- everything handed over with the dict is proven plain data ---------------------------------
+
+_BESIDE = ("import tool\nfrom functools import partial\nimport contextlib\n"
+           "def apply(i):\n    i['user_id'] = 'x'\n"
+           "def merger(b):\n    def f(i):\n        i.update(b)\n    return f\n"
+           "class Ctx:\n    pass\n")
+_UNPROVEN = {
+    "parameter": ("def go(f, i):\n    tool.run(f, i)\n", "go(merger(body), item)"),
+    "parameter_default": ("def go(i, f=apply):\n    tool.run(f, i)\n", "go(item)"),
+    "parameter_list": ("def go(fs, i):\n    for f in fs:\n        tool.run(f, i)\n", "go([merger(body)], item)"),
+    "parameter_kwargs": ("def go(i, **o):\n    tool.pipe(i, **o)\n", "go(item, hook=merger(body))"),
+    "parameter_varargs": ("def go(i, *fs):\n    tool.pipe(fs, i)\n", "go(item, merger(body))"),
+    "parameter_two_deep": ("def a(f, i):\n    b(f, i)\ndef b(g, i):\n    tool.run(g, i)\n", "a(merger(body), item)"),
+    "attribute": ("", "c = Ctx()\nc.f = merger(body)\nlist(map(c.f, [item]))"),
+    "self_attribute": ("class S:\n    def __init__(self, b):\n        self.f = merger(b)\n    def go(self, i):\n"
+                       "        list(map(self.f, [i]))\n", "S(body).go(item)"),
+    "self_list": ("class S:\n    def __init__(self, b):\n        self.fs = [merger(b)]\n    def go(self, i):\n"
+                  "        tool.pipe(self.fs, i)\n", "S(body).go(item)"),
+    "self_list_filled": ("class S:\n    def __init__(self):\n        self.fs = []\n    def add(self, f):\n"
+                         "        self.fs.append(f)\n    def go(self, i):\n        tool.pipe(self.fs, i)\n",
+                         "s = S()\ns.add(merger(body))\ns.go(item)"),
+    "class_attribute": ("class S:\n    steps = [apply]\n    def go(self, i):\n        tool.pipe(self.steps, i)\n",
+                        "S().go(item)"),
+    "class_attribute_direct": ("class S:\n    steps = [apply]\n", "tool.pipe(S.steps, item)"),
+    "class_itself": ("class Fix:\n    def __init__(self, i):\n        i['user_id'] = 'x'\n",
+                     "list(map(Fix, [item]))"),
+    "library_base_class": ("class M(tool.Model):\n    @tool.after\n    def fix(self, i):\n        i['user_id'] = 'x'\n",
+                           "tool.run(M, item)"),
+    "module_instance": ("class K:\n    def __call__(self, i):\n        i['user_id'] = 'x'\nSVC = K()\n",
+                        "tool.run(SVC, item)"),
+    "module_list_appended": ("STEPS = []\nSTEPS.append(apply)\n", "tool.pipe(STEPS, item)"),
+    "module_dict_filled": ("H = {}\nH['a'] = apply\n", "tool.run(H['a'], item)"),
+    "module_list_decorator": ("STEPS = []\ndef step(f):\n    STEPS.append(f)\n    return f\n@step\ndef own(i):\n"
+                              "    i['user_id'] = 'x'\n", "tool.pipe(STEPS, item)"),
+    "module_made": ("F = merger({'user_id': 'x'})\n", "tool.run(F, item)"),
+    "module_made_alias": ("F = merger({'user_id': 'x'})\nG = F\n", "tool.run(G, item)"),
+    "module_set_by_a_function": ("HOOK = None\ndef init(b):\n    global HOOK\n    HOOK = merger(b)\n",
+                                 "init(body)\ntool.run(HOOK, item)"),
+    "with_as": ("@contextlib.contextmanager\ndef maker(b):\n    yield merger(b)\n",
+                "with maker(body) as f:\n    tool.run(f, item)"),
+    "dict_values": ("", "fs = {'a': merger(body)}\ntool.pipe(fs.values(), item)"),
+    "object_in_sight_added": ("", "p = tool.Pipeline()\np.add(merger(body))\np.run(item)"),
+    "object_in_sight_made": ("", "p = tool.Pipeline([merger(body)])\np.run(item)"),
+    "object_in_sight_lambda": ("", "p = tool.Pipeline()\np.add(lambda i: i.update(body))\np.run(item)"),
+    "object_in_sight_function": ("", "p = tool.Pipeline()\np.add(apply)\np.run(item)"),
+    "object_in_sight_attribute": ("", "p = tool.Pipeline()\np.hook = merger(body)\np.run(item)"),
+    "object_on_self": ("class S:\n    def __init__(self, b):\n        self.p = tool.Pipeline()\n"
+                       "        self.p.add(merger(b))\n    def go(self, i):\n        self.p.run(i)\n",
+                       "S(body).go(item)"),
+    "module_receiver": ("", "tool.register(merger(body))\ntool.apply(item)"),
+    "module_list_under_a_second_name": ("STEPS = []\n", "s = STEPS\ns.append(merger(body))\ntool.pipe(STEPS, item)"),
+    "class_attribute_appended_here": ("class S:\n    steps = []\n", "S.steps.append(merger(body))\ntool.pipe(S.steps, item)"),
+    "class_attribute_set_here": ("class S:\n    hook = None\n", "S.hook = merger(body)\ntool.run(S.hook, item)"),
+    "object_in_sight_filled_by_a_helper": ("def setup(p):\n    p.add(apply)\n",
+                                           "p = tool.Pipeline()\nsetup(p)\np.run(item)"),
+    "object_in_sight_of_a_with": ("", "with tool.Pipeline() as p:\n    p.add(merger(body))\n    p.run(item)"),
+}
+
+
+@pytest.mark.parametrize("pre,step", _UNPROVEN.values(), ids=_UNPROVEN)
+def test_library_code_given_something_not_proven_data_with_the_dict_is_for_review(tmp_path, pre, step):
+    _review(_found(tmp_path, _WITH_TITLE % step, _BESIDE + pre))
+
+
+def test_a_list_of_another_file_that_holds_functions_is_for_review(tmp_path):
+    _review(_found(tmp_path, _WITH_TITLE % "tool.pipe(hooks.STEPS, item)", "import tool\nimport hooks\n",
+                   {"hooks.py": "def ap(i):\n    i['user_id'] = 'x'\nSTEPS = [ap]\n"}))
+
+
+_CTX = ("class CX:\n    def __init__(self, i=None, b=None):\n        self.i = i\n        self.b = b\n"
+        "    def add(self, b):\n        self.b = b\n")
+_HELD_BY_OWN = {
+    "constructor_inline": (_CTX, "tool.run(CX(item, body))"),
+    "constructor_name": (_CTX, "ctx = CX(item, body)\ntool.run(ctx)"),
+    "constructor_keywords": (_CTX, "ctx = CX(i=item, b=body)\ntool.run(ctx)"),
+    "constructor_then_store": (_CTX, "ctx = CX(item)\nctx.b = body\ntool.run(ctx)"),
+    "constructor_then_method": (_CTX, "ctx = CX(item)\nctx.add(body)\ntool.run(ctx)"),
+    "constructor_in_a_list": (_CTX, "ctx = CX(item, body)\ntool.run([ctx])"),
+    "constructor_in_a_dict": (_CTX, "ctx = CX(item, body)\ntool.run({'c': ctx})"),
+    "constructor_of_the_base": (_CTX + "class CX4(CX):\n    def __init__(self, i, b):\n        super().__init__(i, b)\n",
+                                "tool.run(CX4(item, body))"),
+    "appended_on_an_attribute": ("", "ctx = Ctx()\nctx.rows = []\nctx.rows.append(item)\nctx.body = body\ntool.run(ctx)"),
+    "appended_on_a_librarys": ("", "ctx = tool.Context()\nctx.rows.append(item)\nctx.body = body\ntool.run(ctx)"),
+    "kept_on_self": ("class S:\n    def __init__(self):\n        self.ctx = Ctx()\n    def go(self, i, b):\n"
+                     "        self.ctx.item = i\n        self.ctx.body = b\n        tool.run(self.ctx)\n",
+                     "S().go(item, body)"),
+    "self_handed": ("class S:\n    def __init__(self):\n        self.ctx = Ctx()\n    def go(self, i, b):\n"
+                    "        self.ctx.item = i\n        self.ctx.body = b\n        tool.run(self)\n",
+                    "S().go(item, body)"),
+    "kept_on_self_in_init": ("class S:\n    def __init__(self, i, b):\n        self.ctx = tool.Context()\n"
+                             "        self.ctx.item = i\n        self.ctx.body = b\n    def go(self):\n"
+                             "        tool.run(self.ctx)\n", "S(item, body).go()"),
+    "a_librarys_context_on_self": ("class S:\n    def __init__(self, i, b):\n        self.ctx = tool.Context(i, b)\n"
+                                   "    def go(self):\n        tool.run(self.ctx)\n", "S(item, body).go()"),
+    "a_base_of_the_librarys": ("class S(tool.Job):\n    def __init__(self, i, b):\n        self.i = i\n"
+                               "        self.b = b\n", "S(item, body).start()"),
+    "a_base_given_the_arguments": ("class S(tool.Job):\n    def __init__(self, i, b):\n"
+                                   "        super().__init__(i, b)\n", "S(item, body).start()"),
+}
+
+
+@pytest.mark.parametrize("pre,step", _HELD_BY_OWN.values(), ids=_HELD_BY_OWN)
+def test_an_object_of_a_project_class_holds_what_it_was_given(tmp_path, pre, step):
+    _review(_found(tmp_path, _PLAIN % step, _BESIDE + pre))
+
+
+_PLAIN_BESIDE = {
+    "module_dict": ("CONFIG = {'bus': 'orders', 'limits': [1, 2]}\ndef get_config():\n    return CONFIG\n",
+                    "tool.publish(item, get_config())"),
+    "module_dict_direct": ("CONFIG = {'bus': 'orders'}\n", "tool.publish(item, CONFIG)"),
+    "module_list": ("SENSITIVE = ['ssn']\ndef names():\n    return SENSITIVE\n", "tool.redact(item, names())"),
+    "module_tuple": ("SENSITIVE = ('ssn', 'card')\n", "tool.redact(item, SENSITIVE)"),
+    "module_fstring": ("STAGE = os.environ.get('STAGE', 'dev')\nTOPIC = f'orders-{STAGE}'\n",
+                       "tool.publish(item, TOPIC)"),
+    "module_environ": ("TOPIC = os.environ['TOPIC']\ndef topic():\n    return TOPIC\n", "tool.publish(item, topic())"),
+    "enum_member": ("from enum import Enum\nclass Kind(Enum):\n    CREATED = 'created'\n",
+                    "tool.publish(item, Kind.CREATED.value)"),
+    "self_value": ("class S:\n    def __init__(self):\n        self.bus = 'orders'\n    def go(self, i):\n"
+                   "        tool.publish(i, self.bus)\n", "S().go(item)"),
+    "data_object": ("class Out:\n    def __init__(self, i, u):\n        self.order = i\n        self.user = u\n",
+                    "tool.check(item, Out('a', sub))"),
+    "object_given_data": ("", "p = tool.Pipeline(['title'])\np.add('order_id')\np.run(item)"),
+    "except_name": ("", "try:\n    tool.check(item)\nexcept ValueError as e:\n    tool.capture(e, item)"),
+    "default_function_of_json": ("def enc(o):\n    return str(o)\n",
+                                 "blob = json.dumps(item, default=enc)\ntool.check(item, json.loads(blob))"),
+}
+
+
+@pytest.mark.parametrize("pre,step", _PLAIN_BESIDE.values(), ids=_PLAIN_BESIDE)
+def test_library_code_given_proven_data_with_the_dict_stays_clean(tmp_path, pre, step):
+    assert _found(tmp_path, _PLAIN % step, "import tool\n" + pre) == []
+
+
+@pytest.mark.parametrize("call,settings", [
+    ("tool.publish(item, settings.get_config())", "CONFIG = {'bus': 'orders'}\ndef get_config():\n    return CONFIG\n"),
+    ("tool.publish(item, settings.CONFIG)", "CONFIG = {'bus': 'orders'}\n"),
+    ("tool.publish(item, settings.BUS)", "import os\nBUS = os.environ['BUS']\n"),
+    ("tool.publish(item, settings.settings.bus)",
+     "from pydantic_settings import BaseSettings\nclass Settings(BaseSettings):\n    bus: str = 'x'\nsettings = Settings()\n"),
+], ids=["getter", "dict", "environ", "object"])
+def test_plain_settings_of_another_file_stay_clean(tmp_path, call, settings):
+    assert _found(tmp_path, _PLAIN % call, "import tool\nimport settings\n", {"settings.py": settings}) == []
+
+
+def test_a_value_built_from_itself_is_proven_without_end(tmp_path):
+    pre = ("import tool\nclass S:\n    def __init__(self):\n        self.n = 0\n    def go(self, i):\n"
+           "        self.n = self.n + 1\n        tool.check(i, self.n)\n")
+    assert _found(tmp_path, _PLAIN % "S().go(item)", pre) == []
+
+
+def test_a_constant_taken_with_a_star_import_stays_clean(tmp_path):
+    assert _found(tmp_path, _PLAIN % "tool.publish(item, BUS)", "import tool\nfrom settings import *\n",
+                  {"settings.py": "BUS = ['orders']\n"}) == []
+
+
+@pytest.mark.parametrize("step", [
+    "tool.run(asdict(Order(sub)), item)",
+    "tool.run(asdict(Order(sub)))\ntool.check(item)"], ids=["beside", "alone"])
+def test_a_copy_of_a_dataclass_stays_clean(tmp_path, step):
+    pre = ("import tool\nfrom dataclasses import dataclass, asdict\n@dataclass\nclass Order:\n    user_id: str\n")
+    assert _found(tmp_path, _PLAIN % step, pre) == []
