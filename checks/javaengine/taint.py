@@ -1,0 +1,984 @@
+"""Per-method taint walk (intra-procedural).
+
+`analyze_method` walks one method's statements in order, keeping the taint of every local and
+field, and reports the sinks a tainted value reaches. `on_call` is the plug for method summaries:
+a call it resolves takes its outcome, every other call follows the library tables or passes its
+receiver and arguments through. A value the walk cannot follow is never dropped: it keeps its
+taint and is marked `via_unknown`."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+from typing import Callable
+
+from checks.javaengine import taint_tables
+from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types
+from checks.javaengine.jtypes import TypeEnv
+from checks.javaengine.taint_tables import ALL, RECV, Sink
+
+METHOD_STEPS = 200_000     # IR nodes per method walk
+LOOP_PASSES = 4
+SCC_ROUNDS = 24            # used by the solver
+SOLVE_SECONDS = 120.0      # used by the solver
+MAX_HOPS = 20
+MAX_ORIGINS = 32
+
+_UNRESOLVED = " (unresolved)"
+_REFLECTION = " (reflection)"
+_IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+_ASSIGNED = re.compile(r"(?:\bthis\s*\.\s*)?([A-Za-z_$][\w$]*)\s*(?:\[[^\]]*\]\s*)*"
+                       r"(?:\+|-|\*|/|%|\||&|\^|<<|>>>?)?=(?!=)")
+# Calls that store an argument in their receiver (`list.add(q)`, `dto.setName(q)`).
+_MUTATOR = re.compile(r"(?:add|put|push|offer|append|insert|merge|replace|compute|write|load|set)"
+                      r"(?:[A-Z]\w*)?\Z")
+_READS = frozenset({"read", "readFully", "readNBytes", "transferTo", "getChars"})
+_NOT_MUTATED = frozenset({"java.lang.String", "java.sql.PreparedStatement", "java.sql.CallableStatement"})
+_CONTAINER_TYPES = frozenset({"java.io.InputStream", "java.io.OutputStream"})
+_NO_TAINT_OPS = frozenset({"==", "!=", "<", ">", "<=", ">=", "&&", "||"})
+_PRIMITIVES = frozenset({"boolean", "byte", "char", "short", "int", "long", "float", "double", "void"})
+_NUMBERS = frozenset({"boolean", "byte", "short", "int", "long", "float", "double"} | {
+    "java.lang." + n for n in ("Boolean", "Byte", "Short", "Integer", "Long", "Float", "Double")})
+_LIBRARY_ENUMS = frozenset({"java.util.concurrent.TimeUnit", "java.math.RoundingMode",
+                            "java.nio.file.StandardOpenOption", "java.time.DayOfWeek", "java.time.Month"})
+
+
+@dataclass(frozen=True)
+class Origin:
+    kind: str      # "request" (or another source kind), "param" or "field" (symbolic)
+    label: str
+    file: str
+    line: int
+
+
+@dataclass(frozen=True)
+class Hop:
+    file: str
+    line: int
+    text: str
+
+
+def _origin_key(o: Origin) -> tuple:
+    return (o.file, o.line, o.kind, o.label)
+
+
+def _hops_key(hops: tuple[Hop, ...]) -> tuple:
+    return (len(hops), tuple((h.file, h.line, h.text) for h in hops))
+
+
+@dataclass(frozen=True)
+class Taint:
+    origins: frozenset[Origin]
+    cleansed: frozenset[str] = frozenset()
+    via_unknown: bool = False
+    truncated: bool = False
+    hops: tuple[Hop, ...] = ()
+
+    @staticmethod
+    def merge(a: "Taint | None", b: "Taint | None") -> "Taint | None":
+        if a is None:
+            return b
+        if b is None or a is b:
+            return a
+        origins = a.origins | b.origins
+        truncated = a.truncated or b.truncated
+        if len(origins) > MAX_ORIGINS:
+            origins = frozenset(sorted(origins, key=_origin_key)[:MAX_ORIGINS])
+            truncated = True
+        return Taint(origins, a.cleansed & b.cleansed, a.via_unknown or b.via_unknown, truncated,
+                     min(a.hops, b.hops, key=_hops_key))
+
+    def clean_for(self, cls: str) -> bool:
+        return cls in self.cleansed
+
+    def hop(self, file: str, line: int, text: str) -> "Taint":
+        new = Hop(file, line, text)
+        if new in self.hops:
+            return self
+        if len(self.hops) < MAX_HOPS:
+            return replace(self, hops=(*self.hops, new))
+        if text.endswith((_UNRESOLVED, _REFLECTION)):   # the review reason must survive the cap
+            return replace(self, hops=(*self.hops[:-1], new))
+        return self
+
+
+@dataclass(frozen=True)
+class SinkHit:
+    sink: Sink
+    taint: Taint
+    file: str
+    line: int
+    method_key: str
+
+
+@dataclass
+class CallOutcome:
+    ret: Taint | None
+    recv: Taint | None
+    sink_hits: list[SinkHit]
+    resolved: bool
+
+
+@dataclass
+class MethodFacts:
+    ret: Taint | None
+    sink_hits: list[SinkHit]
+    field_writes: dict[str, Taint]
+    cut: str = ""
+
+
+class _Cut(Exception):
+    pass
+
+
+def _join(*values: Taint | None) -> Taint | None:
+    out = None
+    for v in values:
+        out = Taint.merge(out, v)
+    return out
+
+
+def _unknown_taint(t: Taint | None) -> Taint | None:
+    return None if t is None else replace(t, via_unknown=True)
+
+
+def _merge_state(*states: dict) -> dict:
+    out: dict[str, Taint] = {}
+    for state in states:
+        for k, v in state.items():
+            out[k] = Taint.merge(out.get(k), v)
+    return out
+
+
+def _method_names(index) -> frozenset:
+    """(name, arity) of every in-repo method, cached on the index."""
+    found = getattr(index, "_taint_method_names", None)
+    if found is None:
+        found = frozenset((m.name, len(m.params)) for f in index._qualified.values() for m in f.methods
+                          if m.synthetic != "lambda")
+        index._taint_method_names = found
+    return found
+
+
+class _Walk:
+    def __init__(self, env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds, fields, on_call) -> None:
+        self.env, self.f, self.t, self.m = env, f, t, m
+        self.index = env.index
+        self.fields, self.on_call = fields, on_call
+        self.steps = 0
+        self.state: dict[str, Taint] = {k: v for k, v in seeds.items() if v is not None}
+        self.scopes: list[dict] = [{p.name: None for p in m.params}]
+        for name in seeds:
+            self.scopes[0].setdefault(name, None)
+        self.ret: list[Taint | None] = [None]      # one slot per lambda/method being walked
+        self.yields: list[Taint | None] = []
+        self.exits: list[list[dict]] = []          # states at `break`/`continue`, per loop or switch
+        self.tries: list[dict] = []                # every value assigned inside a `try`
+        self.hits: dict[tuple, SinkHit] = {}
+        self.field_writes: dict[str, Taint] = {}
+        self.lambdas: dict[str, list[dict]] = {}   # variable -> lambdas/method refs it may hold
+        self.walking: set[int] = set()
+        self.lib_calls: set[int] = set()
+        self.lib_vars: set[str] = set()
+
+    # -- basics --------------------------------------------------------
+
+    def step(self) -> None:
+        self.steps += 1
+        if self.steps > METHOD_STEPS:
+            raise _Cut("steps")
+
+    def declared(self, name: str) -> bool:
+        return any(name in scope for scope in self.scopes)
+
+    def push(self) -> None:
+        self.scopes.append({})
+        self.env.push()
+
+    def pop(self) -> None:
+        for name, shadowed in self.scopes.pop().items():
+            if shadowed is None:
+                self.state.pop(name, None)
+            else:
+                self.state[name] = shadowed
+        self.env.pop()
+
+    def declare(self, name: str, type_text: str, value: Taint | None, init: dict | None = None) -> None:
+        self.env.declare(name, type_text or "", init=init)
+        scope = self.scopes[-1]
+        if name not in scope:
+            scope[name] = self.state.get(name)
+        self.set(name, value)
+
+    def set(self, key: str, value: Taint | None) -> None:
+        if value is None:
+            self.state.pop(key, None)
+            return
+        self.state[key] = value
+        for frame in self.tries:
+            frame[key] = Taint.merge(frame.get(key), value)
+
+    def field_key(self, name: str, owner: TypeDecl | None = None) -> str | None:
+        found = self.index._find_field(owner or self.t, name)
+        return f"{found[1].qualified}#{name}" if found is not None else None
+
+    def read_field(self, key: str) -> Taint | None:
+        return _join(self.state.get("#" + key), self.fields(key))
+
+    def write_field(self, key: str, value: Taint | None) -> None:
+        """Weak update: a field is shared, so a later write never cleans it."""
+        if value is None:
+            return
+        self.field_writes[key] = Taint.merge(self.field_writes.get(key), value)
+        self.set("#" + key, Taint.merge(self.state.get("#" + key), value))
+
+    def read_name(self, name: str) -> Taint | None:
+        if self.declared(name):
+            return self.state.get(name)
+        key = self.field_key(name)
+        return self.read_field(key) if key else self.state.get(name)
+
+    def repo_type(self, type_q: str | None) -> TypeDecl | None:
+        return self.index._qualified.get(type_q) if type_q else None
+
+    def lib_type(self, type_q: str | None) -> bool:
+        """A type proven to be a library type."""
+        if not type_q:
+            return False
+        if type_q.endswith("]") or type_q in _PRIMITIVES:
+            return True
+        return "." in type_q and type_q not in self.index._qualified
+
+    def libish(self, e: dict | None) -> bool:
+        """A value of unknown type that came out of library code."""
+        while isinstance(e, dict):
+            k = e.get("k")
+            if k in ("lit", "bin"):
+                return True
+            if k == "call":
+                return id(e) in self.lib_calls
+            if k == "name":
+                return e.get("id") in self.lib_vars
+            if k not in ("index", "cast"):
+                return False
+            e = e.get("obj") or e.get("e")
+        return False
+
+    def note_lib(self, name: str, source: dict | None) -> None:
+        if self.libish(source):
+            self.lib_vars.add(name)
+        else:
+            self.lib_vars.discard(name)
+
+    # -- statements ----------------------------------------------------
+
+    def block(self, stmts: list | None) -> None:
+        self.push()
+        try:
+            for s in stmts or []:
+                self.stmt(s)
+        finally:
+            self.pop()
+
+    def branch(self, start: dict, run: Callable[[], object]) -> dict:
+        self.state = dict(start)
+        run()
+        return self.state
+
+    def stmt(self, s: dict) -> None:
+        self.step()
+        k = s.get("k")
+        line = s.get("line", 0)
+        if k == "local":
+            init, name = s.get("init"), s["name"]
+            value = self.eval(init)
+            if value is not None:
+                value = value.hop(self.f.path, line, f"assigned to {name}")
+            self.note_lib(name, init)
+            self.declare(name, s.get("type"), value, init)
+            if isinstance(init, dict) and init.get("k") in ("lambda", "mref"):
+                self.lambdas.setdefault(name, []).append(init)
+        elif k == "expr":
+            e = s.get("e")
+            if isinstance(e, dict) and e.get("k") == "unknown":
+                self.opaque_stmt(e, line)
+            else:
+                self.eval(e)
+        elif k == "return":
+            self.ret[-1] = Taint.merge(self.ret[-1], self.eval(s.get("e")))
+        elif k == "yield":
+            value = self.eval(s.get("e"))
+            if self.yields:
+                self.yields[-1] = Taint.merge(self.yields[-1], value)
+        elif k == "throw":
+            self.eval(s.get("e"))
+        elif k == "assert":
+            self.eval(s.get("c"))
+            self.eval(s.get("msg"))
+        elif k == "if":
+            self.eval(s.get("c"))
+            start = dict(self.state)
+            then = self.branch(start, lambda: self.block(s.get("then")))
+            other = self.branch(start, lambda: self.block(s.get("else")))
+            self.state = _merge_state(then, other)
+        elif k in ("while", "do", "for", "foreach"):
+            self.loop(s)
+        elif k == "switch":
+            self.switch(s)
+        elif k == "try":
+            self.try_(s)
+        elif k in ("block", "labeled"):
+            self.block(s.get("body"))
+        elif k == "sync":
+            self.eval(s.get("lock"))
+            self.block(s.get("body"))
+        elif k in ("break", "continue"):
+            # A labelled jump may leave any enclosing loop, so every one gets the state.
+            for frame in self.exits:
+                frame.append(dict(self.state))
+        elif k == "local_class":
+            self.inner_class(s.get("type"))
+        elif k == "unknown":
+            self.opaque_stmt(s, line)
+
+    def loop(self, s: dict) -> None:
+        k = s["k"]
+        self.push()
+        self.exits.append([])
+        try:
+            for init in s.get("init") or []:
+                self.stmt(init)
+            element = None
+            if k == "foreach":
+                iterable = s.get("iter")
+                element = self.eval(iterable)
+                type_text = s.get("type") or ""
+                if type_text == "var":
+                    type_text = self.env.element_type(self.env.type_of(iterable)) or ""
+                self.note_lib(s["name"], iterable)
+                if element is not None:
+                    element = element.hop(self.f.path, s.get("line", 0), f"assigned to {s['name']}")
+            if k == "do":
+                self.block(s.get("body"))
+            for _ in range(LOOP_PASSES):
+                before = dict(self.state)
+                self.eval(s.get("c"))
+                if k == "foreach":
+                    self.push()
+                    try:
+                        self.declare(s["name"], type_text, element)
+                        self.block(s.get("body"))
+                    finally:
+                        self.pop()
+                else:
+                    self.block(s.get("body"))
+                for update in s.get("update") or []:
+                    self.eval(update)
+                self.state = _merge_state(before, self.state, *self.exits[-1])
+                if self.state == before:
+                    break
+        finally:
+            self.exits.pop()
+            self.pop()
+
+    def switch(self, s: dict) -> Taint | None:
+        """Statement or expression form; returns the value of the expression form."""
+        subject = self.eval(s.get("e"))
+        start = dict(self.state)
+        self.yields.append(None)
+        self.exits.append([])
+        value, ends, previous, default = None, [], None, False
+        self.push()
+        try:
+            for case in s.get("cases") or []:
+                self.state = dict(start) if previous is None else _merge_state(start, previous)
+                for label in case.get("labels") or []:
+                    if label.get("k") == "name" and label.get("id") == "default":
+                        default = True
+                    for type_text, name in label.get("binds") or []:
+                        self.declare(name, type_text, subject)
+                self.eval(case.get("guard"))
+                body = case.get("body")
+                if isinstance(body, dict):
+                    value = Taint.merge(value, self.eval(body))
+                else:
+                    for stmt in body or []:
+                        self.stmt(stmt)
+                previous = self.state
+                ends.append(self.state)
+        finally:
+            self.pop()
+            exits = self.exits.pop()
+            yielded = self.yields.pop()
+        self.state = _merge_state(*ends, *exits, {} if default else start)
+        return Taint.merge(value, yielded)
+
+    def try_(self, s: dict) -> None:
+        self.push()
+        frame: dict = {}
+        self.tries.append(frame)
+        try:
+            entry = dict(self.state)
+            for res in s.get("resources") or []:
+                self.stmt(res)
+            self.block(s.get("body"))
+            after = dict(self.state)
+            # An exception may leave the body at any point: merge every value assigned in it.
+            thrown = _merge_state(entry, after, frame)
+            ends = [after]
+            for catch in s.get("catches") or []:
+                self.state = dict(thrown)
+                self.push()
+                try:
+                    if catch.get("name"):
+                        self.declare(catch["name"], (catch.get("types") or [""])[0], None)
+                    self.block(catch.get("body"))
+                finally:
+                    self.pop()
+                ends.append(self.state)
+            if s.get("fin") is not None:
+                self.state = _merge_state(*ends, thrown, frame)
+                self.block(s.get("fin"))
+            else:
+                self.state = _merge_state(*ends)
+        finally:
+            self.tries.pop()
+            self.pop()
+
+    def opaque_taint(self, text: str) -> Taint | None:
+        """Every variable, parameter and field named in `text` flows into the result."""
+        out = None
+        for name in dict.fromkeys(_IDENT.findall(text or "")):
+            key = self.field_key(name)
+            out = _join(out, self.state.get(name), self.read_field(key) if key else None)
+        return _unknown_taint(out)
+
+    def opaque_stmt(self, s: dict, line: int) -> None:
+        text = s.get("text") or ""
+        value = self.opaque_taint(text)
+        if value is None:
+            return
+        for name in dict.fromkeys(_ASSIGNED.findall(text)):
+            key = self.field_key(name)
+            if key and not self.declared(name):
+                self.write_field(key, value)
+            else:
+                self.set(name, Taint.merge(self.state.get(name), value))
+
+    # -- expressions ---------------------------------------------------
+
+    def eval(self, e: dict | None) -> Taint | None:
+        if not isinstance(e, dict):
+            return None
+        self.step()
+        k = e.get("k")
+        if k == "name":
+            return self.read_name(e.get("id") or "")
+        if k == "lit":
+            return None
+        if k == "bin":
+            return self.binary(e)
+        if k == "call":
+            return self.call_chain(e)
+        if k == "new":
+            return self.new(e)
+        if k == "field":
+            return self.field(e)
+        if k == "assign":
+            return self.assign(e)
+        if k == "cond":
+            self.eval(e.get("c"))
+            start, values = dict(self.state), []
+            states = [self.branch(start, lambda x=x: values.append(self.eval(e.get(x)))) for x in ("a", "b")]
+            self.state = _merge_state(*states)
+            return _join(*values)
+        if k == "unary":
+            value = self.eval(e.get("e"))
+            return None if e.get("op") == "!" else value
+        if k == "cast":
+            return self.eval(e.get("e"))
+        if k == "index":
+            value = self.eval(e.get("obj"))
+            self.eval(e.get("idx"))
+            return value
+        if k in ("array", "newarray"):
+            for dim in e.get("dims") or []:
+                self.eval(dim)
+            return _join(*[self.eval(x) for x in e.get("items") or []])
+        if k == "instanceof":
+            value = self.eval(e.get("e"))
+            for type_text, name in e.get("binds") or []:
+                self.note_lib(name, e.get("e"))
+                self.declare(name, type_text, value)
+            return None
+        if k == "switch":
+            return self.switch(e)
+        if k == "lambda":
+            return self.run_lambda(e, None)
+        if k == "mref":
+            return self.run_mref(e, None)
+        if k == "unknown":
+            return self.opaque_taint(e.get("text") or "")
+        return None
+
+    def binary(self, e: dict) -> Taint | None:
+        """The left spine is walked with a loop: concatenations can be thousands of terms."""
+        spine = []
+        while isinstance(e, dict) and e.get("k") == "bin":
+            spine.append(e)
+            e = e.get("l")
+        value = self.eval(e)
+        for node in reversed(spine):
+            self.step()
+            op = node.get("op")
+            if op in ("&&", "||"):
+                start = dict(self.state)
+                self.eval(node.get("r"))
+                self.state = _merge_state(start, self.state)
+                value = None
+                continue
+            right = self.eval(node.get("r"))
+            value = None if op in _NO_TAINT_OPS else Taint.merge(value, right)
+        return value
+
+    def field(self, e: dict) -> Taint | None:
+        obj, name = e.get("obj"), e.get("name") or ""
+        if isinstance(obj, dict) and obj.get("k") in ("this", "super"):
+            key = self.field_key(name)
+            return self.read_field(key) if key else None
+        base = self.eval(obj)
+        type_q = self.env.type_of(obj)
+        if type_q and type_q.endswith("]") and name == "length":
+            return None
+        decl = self.repo_type(type_q)
+        key = self.field_key(name, decl) if decl is not None else None
+        return _join(base, self.read_field(key) if key else None)
+
+    def assign(self, e: dict) -> Taint | None:
+        target, line = e.get("target") or {}, e.get("line", 0)
+        value = self.eval(e.get("value"))
+        compound = e.get("op") != "="
+        k = target.get("k")
+        if compound and k != "name":
+            value = Taint.merge(self.eval(target), value)
+        if value is not None:
+            label = target.get("id") or target.get("name")
+            value = value.hop(self.f.path, line, f"assigned to {label}" if label else "stored")
+        if k == "name":
+            name = target.get("id") or ""
+            key = None if self.declared(name) else self.field_key(name)
+            if compound:
+                value = Taint.merge(self.read_name(name), value)
+            if key:
+                self.write_field(key, value)
+            else:
+                self.note_lib(name, e.get("value"))
+                self.set(name, value)
+                source = e.get("value")
+                if isinstance(source, dict) and source.get("k") in ("lambda", "mref"):
+                    self.lambdas.setdefault(name, []).append(source)
+            return value
+        if k == "field":
+            obj, name = target.get("obj"), target.get("name") or ""
+            if isinstance(obj, dict) and obj.get("k") == "this":
+                key = self.field_key(name)
+            else:
+                self.eval(obj)
+                decl = self.repo_type(self.env.type_of(obj))
+                key = self.field_key(name, decl) if decl is not None else None
+                self.taint_root(obj, value)    # whole value: the holder is tainted too
+            if key:
+                self.write_field(key, value)
+            return value
+        if k == "index":
+            self.eval(target.get("idx"))
+            self.eval(target.get("obj"))
+            self.taint_root(target.get("obj"), value)
+            return value
+        self.eval(target)
+        return value
+
+    def taint_root(self, e: dict | None, value: Taint | None) -> None:
+        """Store `value` in the variable or field a receiver chain starts from."""
+        if value is None:
+            return
+        while isinstance(e, dict):
+            k = e.get("k")
+            if k == "name":
+                name = e.get("id") or ""
+                if self.declared(name):
+                    self.set(name, Taint.merge(self.state.get(name), value))
+                else:
+                    key = self.field_key(name)
+                    if key:
+                        self.write_field(key, value)
+                return
+            if k == "field" and isinstance(e.get("obj"), dict) and e["obj"].get("k") == "this":
+                key = self.field_key(e.get("name") or "")
+                if key:
+                    self.write_field(key, value)
+                return
+            if k in ("call", "field", "index"):
+                e = e.get("obj")
+            elif k == "cast":
+                e = e.get("e")
+            else:
+                return
+
+    # -- lambdas, method references, inner classes ---------------------
+
+    def find_method(self, name: str) -> Method | None:
+        stack = [self.t]
+        while stack:
+            t = stack.pop()
+            for m in t.methods:
+                if m.name == name and m.synthetic == "lambda":
+                    return m
+            stack.extend(t.inner)
+        return None
+
+    def run_lambda(self, e: dict, incoming: Taint | None, lib: bool = False) -> Taint | None:
+        """Walk the body in place; `incoming` is what the parameters may receive."""
+        if id(e) in self.walking:
+            return incoming
+        self.walking.add(id(e))
+        method = self.find_method(e.get("method") or "")
+        types = {p.name: p.type for p in method.params} if method is not None else {}
+        start = dict(self.state)
+        self.push()
+        self.ret.append(None)
+        exits, self.exits = self.exits, []
+        try:
+            for name in e.get("params") or []:
+                if lib:
+                    self.lib_vars.add(name)
+                self.declare(name, types.get(name, ""), incoming)
+            body = e.get("body")
+            if isinstance(body, dict):
+                if body.get("k") == "unknown":
+                    self.opaque_stmt(body, body.get("line", 0))
+                self.ret[-1] = Taint.merge(self.ret[-1], self.eval(body))
+            else:
+                self.block(body)
+        finally:
+            self.pop()
+            result = self.ret.pop()
+            self.exits = exits
+            self.walking.discard(id(e))
+        # The lambda may run never or later: nothing it assigns cleans the state outside.
+        self.state = _merge_state(start, self.state)
+        return result
+
+    def run_mref(self, e: dict, incoming: Taint | None) -> Taint | None:
+        """`obj::name` applied to a tainted value is the call `obj.name(value)`."""
+        obj, name, line = e.get("obj"), e.get("name") or "", e.get("line", 0)
+        if incoming is None:
+            if obj is not None:
+                self.eval(obj)
+            return None
+        if obj is None:
+            obj = {"k": "name", "id": re.split(r"[<\[]", e.get("type") or "")[0], "line": line}
+        if name == "new":
+            return incoming
+        call = {"k": "call", "obj": obj, "name": name, "line": line,
+                "args": [{"k": "name", "id": "<mref>", "line": line}]}
+        receiver = self.eval(obj)
+        if isinstance(obj, dict) and obj.get("k") == "name" and obj.get("id", "")[:1].isupper():
+            receiver = incoming   # `String::trim`: the value is the receiver
+        return self.apply(call, receiver, [incoming])
+
+    def inner_class(self, name: str | None) -> None:
+        """Anonymous and local classes capture locals: walk their methods where they are."""
+        stack, decl = list(self.t.inner), None
+        while stack and decl is None:
+            t = stack.pop()
+            if name in (t.name, t.qualified):
+                decl = t
+            stack.extend(t.inner)
+        if decl is None or id(decl) in self.walking:
+            return
+        self.walking.add(id(decl))
+        for method in decl.methods:
+            if method.synthetic == "lambda" or method.body is None:
+                continue
+            start = dict(self.state)
+            self.push()
+            self.ret.append(None)
+            exits, self.exits = self.exits, []
+            try:
+                for p in method.params:
+                    self.declare(p.name, p.type, None)
+                self.block(method.body)
+            finally:
+                self.pop()
+                self.ret.pop()
+                self.exits = exits
+            self.state = _merge_state(start, self.state)
+        self.walking.discard(id(decl))
+
+    # -- calls ---------------------------------------------------------
+
+    def call_chain(self, e: dict) -> Taint | None:
+        """`a.b().c().d()` is walked from the inside out with a loop, not by recursion."""
+        chain = [e]
+        while isinstance(chain[-1].get("obj"), dict) and chain[-1]["obj"].get("k") == "call":
+            chain.append(chain[-1]["obj"])
+        obj = chain[-1].get("obj")
+        value = None
+        if isinstance(obj, dict) and obj.get("k") not in ("this", "super"):
+            value = self.eval(obj)
+        for call in reversed(chain):
+            self.step()
+            value = self.call(call, value)
+        return value
+
+    def call(self, e: dict, recv: Taint | None) -> Taint | None:
+        obj, name, exprs = e.get("obj"), e.get("name") or "", e.get("args") or []
+        args: list[Taint | None] = [None] * len(exprs)
+        closures = []
+        for i, a in enumerate(exprs):
+            if isinstance(a, dict) and a.get("k") in ("lambda", "mref"):
+                closures.append(i)
+            else:
+                args[i] = self.eval(a)
+        if closures:
+            incoming = _join(recv, *args)
+            lib = self.lib_type(self.env.type_of(obj)) or self.libish(obj) if obj is not None else False
+            for i in closures:
+                a = exprs[i]
+                run = self.run_mref if a["k"] == "mref" else None
+                args[i] = run(a, incoming) if run else self.run_lambda(a, incoming, lib)
+        result = self.apply(e, recv, args)
+        # A lambda held in a variable runs when that variable is invoked.
+        if isinstance(obj, dict) and obj.get("k") == "name" and obj.get("id") in self.lambdas:
+            incoming = _join(*args)
+            for held in list(self.lambdas[obj["id"]]):
+                run = self.run_mref if held["k"] == "mref" else self.run_lambda
+                result = Taint.merge(result, run(held, incoming))
+        return result
+
+    def receiver_type(self, e: dict) -> str | None:
+        """The class a call (not a `new`) is made on."""
+        obj = e.get("obj")
+        if obj is None:
+            if not self.index.resolve_call(self.f, self.t, self.m, e):
+                for imp in self.f.static_imports:
+                    owner, _, member = imp.rpartition(".")
+                    if member in (e.get("name"), "*") and self.index.resolve_type(owner, self.f) is None:
+                        if member != "*" or self.knows(owner, e.get("name") or ""):
+                            return owner
+            return self.t.qualified
+        if obj.get("k") == "this":
+            return self.t.qualified
+        return self.env.type_of(obj)
+
+    def knows(self, owner: str, name: str) -> bool:
+        return bool(taint_tables.lookup_sinks(owner, name) or taint_tables.lookup_propagators(owner, name)
+                    or taint_tables.lookup_source(owner, name))
+
+    def apply(self, e: dict, recv: Taint | None, args: list[Taint | None]) -> Taint | None:
+        """One call or `new`, with the taint of its receiver and arguments known."""
+        line = e.get("line", 0)
+        ctor = e.get("k") == "new"
+        obj = e.get("obj")
+        if ctor:
+            name = "<init>"
+            type_q = self.env.type_of(e)
+            if e.get("anon"):
+                type_q = self.env.type_of({"k": "new", "type": e.get("type")})
+        else:
+            name = e.get("name") or ""
+            type_q = self.receiver_type(e)
+        supers = self.env.supers(type_q) if type_q else []
+        label = f"{(type_q or '?').rsplit('.', 1)[-1]}.{name}(...)"
+        if ctor:
+            label = f"new {(type_q or '?').rsplit('.', 1)[-1]}(...)"
+
+        outcome = self.on_call(e, recv, args)
+        for hit in outcome.sink_hits:
+            self.add_hit(hit.sink, hit.taint, hit.file, hit.line, hit.method_key)
+        targets = [] if ctor else self.index.resolve_call(self.f, self.t, self.m, e)
+        if not (outcome.resolved and targets and all(x.body is not None for _, x in targets)):
+            self.check_sinks(e, type_q, name, supers, ctor, recv, args)
+        if outcome.resolved:
+            self.taint_root(obj, outcome.recv)
+            ret = outcome.ret
+            return ret.hop(self.f.path, line, f"passes through {label}") if ret is not None else None
+
+        everything = _join(recv, *args)
+        through = f"passes through {label}"
+
+        if not ctor and targets and all(x.synthetic == "accessor" for _, x in targets):
+            keys = [f"{owner.qualified}#{meth.name}" for owner, meth in targets]
+            value = _join(recv, *[self.read_field(k) for k in keys])
+            if value is not None and self.env.type_of(e) in _NUMBERS:
+                value = replace(value, cleansed=ALL)
+            return value
+
+        if not ctor and taint_tables.is_unknown_call(type_q, name, supers):
+            self.lib_calls.add(id(e))
+            value = _unknown_taint(everything)
+            return value.hop(self.f.path, line, through + _REFLECTION) if value is not None else None
+
+        sources = [] if ctor else taint_tables.lookup_source(type_q, name, supers)
+        if sources:
+            self.lib_calls.add(id(e))
+            src = sources[0]
+            api = f"{src.type.rsplit('.', 1)[-1]}.{name}"
+            origin = Origin(src.kind, f"{src.type}.{name}", self.f.path, line)
+            value = Taint(frozenset({origin}), hops=(Hop(self.f.path, line, f"source: {api}(...)"),))
+            self.mutate(e, type_q, name, args, recv)
+            return Taint.merge(recv, value)
+
+        sanitizers = [] if ctor else taint_tables.lookup_sanitizer(type_q, name, supers)
+        if sanitizers or (not ctor and self.is_enum_value_of(e, type_q)):
+            self.lib_calls.add(id(e))
+            cleans = frozenset().union(*[s.cleans for s in sanitizers]) if sanitizers else ALL
+            if everything is None:
+                return None
+            return replace(everything, cleansed=everything.cleansed | cleans)
+
+        rows = taint_tables.lookup_propagators(type_q, name, supers)
+        if rows:
+            self.lib_calls.add(id(e))
+            out = {"ret": None, "recv": None}
+            for row in rows:
+                if row.src == "recv":
+                    value = recv
+                elif row.src == "args":
+                    value = _join(*args)
+                else:
+                    index = int(row.src[3:])
+                    value = args[index] if index < len(args) else None
+                out[row.dst] = Taint.merge(out[row.dst], value)
+            if not ctor:
+                self.taint_root(obj, out["recv"])
+            return out["ret"].hop(self.f.path, line, through) if out["ret"] is not None else None
+
+        unresolved = self.unresolved(e, type_q, ctor, targets)
+        if not unresolved:
+            self.lib_calls.add(id(e))
+        if not ctor:
+            self.mutate(e, type_q, name, args, recv)
+        if everything is None:
+            return None
+        if unresolved:
+            return _unknown_taint(everything).hop(self.f.path, line, through + _UNRESOLVED)
+        return everything.hop(self.f.path, line, through)
+
+    def unresolved(self, e: dict, type_q: str | None, ctor: bool, targets: list) -> bool:
+        """An in-repo-looking call: its receiver is an in-repo type or unknown."""
+        if ctor:
+            decl = self.repo_type(type_q)
+            if decl is not None:   # a class without a written constructor only holds its arguments
+                return any(m.is_constructor for m in decl.methods)
+            return not self.lib_type(type_q)
+        if targets or self.repo_type(type_q) is not None:
+            return True
+        if self.lib_type(type_q):
+            return False
+        obj = e.get("obj")
+        if type_q is None and self.libish(obj):
+            return (e.get("name"), len(e.get("args") or [])) in _method_names(self.index)
+        return True
+
+    def mutate(self, e: dict, type_q: str | None, name: str, args: list, recv: Taint | None) -> None:
+        """Side effects of a call with no table row: containers and out-parameters."""
+        obj, exprs = e.get("obj"), e.get("args") or []
+        if name == "arraycopy" and len(args) == 5:
+            self.taint_root(exprs[2], args[0])
+        elif name == "addAll" and type_q == "java.util.Collections" and args:
+            self.taint_root(exprs[0], _join(*args[1:]))
+        elif name in ("copy", "copyLarge") and len(args) >= 2:
+            self.taint_root(exprs[1], args[0])
+        if name in _READS and recv is not None:
+            for x in exprs:
+                self.taint_root(x, recv)
+        if obj is None or not _MUTATOR.match(name) or type_q in _NOT_MUTATED:
+            return
+        # `ps.setString(1, q)` binds a parameter; it does not make the statement a tainted string.
+        if re.match(r"set[A-Z]", name) and exprs and exprs[0].get("k") == "lit" and exprs[0].get("t") == "int":
+            return
+        self.taint_root(obj, _join(*args))
+
+    def is_enum_value_of(self, e: dict, type_q: str | None) -> bool:
+        if e.get("name") != "valueOf" or e.get("obj") is None:
+            return False
+        decl = self.repo_type(type_q)
+        if decl is not None:
+            return decl.kind == "enum" and not any(m.name == "valueOf" for m in decl.methods)
+        return type_q in _LIBRARY_ENUMS
+
+    # -- sinks ---------------------------------------------------------
+
+    def check_sinks(self, e: dict, type_q: str | None, name: str, supers: list[str], ctor: bool,
+                    recv: Taint | None, args: list[Taint | None]) -> None:
+        exprs = e.get("args") or []
+        for sink in taint_tables.lookup_sinks(type_q, name, supers, ctor=ctor):
+            positions = range(len(args)) if sink.args is None else sink.args
+            found = None
+            for i in positions:
+                if i == RECV:
+                    value = recv
+                elif i < len(args) and self.marker_allows(sink, exprs[i]):
+                    value = args[i]
+                else:
+                    continue
+                if value is not None and not value.clean_for(sink.cls):
+                    found = Taint.merge(found, value)
+            if found is not None:
+                line = e.get("line", 0)
+                self.add_hit(sink, found, self.f.path, line, f"{self.t.qualified}#{self.m.name}:{self.m.line}")
+
+    def marker_allows(self, sink: Sink, expr: dict) -> bool:
+        if sink.detail not in ("strings", "paths"):
+            return True
+        type_q = self.env.type_of(expr)
+        if type_q is None:
+            return True
+        if sink.detail == "paths":
+            return not _CONTAINER_TYPES.intersection([type_q, *self.env.supers(type_q)])
+        base = type_q.replace("[]", "")
+        if "." not in base:
+            return base not in _PRIMITIVES       # a simple name the typer could not place
+        return base in ("java.lang.String", "java.lang.CharSequence")
+
+    def add_hit(self, sink: Sink, value: Taint, file: str, line: int, method_key: str) -> None:
+        key = (file, line, sink.rule, sink.cls, method_key)    # one hit per sink line
+        old = self.hits.get(key)
+        if old is not None:
+            value = Taint.merge(old.taint, value)
+        self.hits[key] = SinkHit(sink, value, file, line, method_key)
+
+    # -- new -----------------------------------------------------------
+
+    def new(self, e: dict) -> Taint | None:
+        outer = self.eval(e.get("outer"))
+        args = [self.eval(a) for a in e.get("args") or []]
+        value = self.apply(e, None, args)
+        if e.get("anon"):
+            self.inner_class(e["anon"])
+        return Taint.merge(outer, value)
+
+
+def analyze_method(env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds: dict[str, Taint],
+                   fields: Callable[[str], Taint | None],
+                   on_call: Callable[[dict, Taint | None, list[Taint | None]], CallOutcome]) -> MethodFacts:
+    """Walk `m` with `seeds` as the taint of its parameters. `on_call` sees every call and `new`;
+    an outcome with `resolved=False` leaves the call to the tables."""
+    walk = _Walk(env, f, t, m, seeds, fields, on_call)
+    cut = ""
+    env.push()
+    try:
+        for s in m.body or []:
+            walk.stmt(s)
+    except _Cut as stop:
+        cut = str(stop)
+    except RecursionError:
+        cut = "recursion"
+    finally:
+        env.pop()
+    if not cut and m.partial:
+        cut = "parse error"
+    hits = [walk.hits[k] for k in sorted(walk.hits)]
+    writes = {k: walk.field_writes[k] for k in sorted(walk.field_writes)}
+    return MethodFacts(walk.ret[0], hits, writes, cut)
