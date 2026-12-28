@@ -605,7 +605,8 @@ code that keeps the request somewhere itself and is then given only the item is
 not seen. An import is a library's only when its first package name is not one
 the project has. Project code that is missing is REVIEW: a relative import, a
 name the module found does not define (a missing re-export or base class), a
-method of a project object that is not followed, a file that did not parse, and
+method of a project object that is not followed (unless the class has a library's
+base, which may be where the method is), a file that did not parse, and
 code past the value flow's depth and frame limits. So are a callable with no
 name (`handlers[0](row)`) and a chain of more than 80 names.
 

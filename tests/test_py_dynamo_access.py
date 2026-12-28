@@ -1515,10 +1515,14 @@ _APPLY = "item = {'user_id': sub, 'order_id': str(uuid.uuid4())}\n%s\ntable.put_
 
 
 @pytest.mark.parametrize("call, pre", [
-    ("M().apply(item)", "from tool import Base\nclass M(Base):\n    pass\n"),
     ("m = M()\nm.apply(item)", "from .tool import Base\nclass M(Base):\n    pass\n"),
     ("m.apply(item)", "from .tool import Base\nclass M(Base):\n    pass\nm = M()\n"),
     ("M().apply(item)", "class M:\n    def __getattr__(self, n):\n        return lambda i: i.update(body)\n")],
-    ids=["library_base", "missing_base", "module_instance", "dynamic"])
+    ids=["missing_base", "module_instance", "dynamic"])
 def test_a_method_of_a_project_object_that_is_not_found_is_for_review(tmp_path, call, pre):
     _review(_found(tmp_path, _APPLY % call, pre))
+
+
+def test_a_method_a_library_base_gives_a_project_object_is_the_librarys(tmp_path):
+    pre = "from marshmallow import Schema\nclass OrderSchema(Schema):\n    pass\n"
+    assert _found(tmp_path, _APPLY % "OrderSchema().validate(item)", pre) == []

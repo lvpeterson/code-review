@@ -673,22 +673,22 @@ class Writes:
         if not isinstance(root, ast.Name):
             return False
         dotted = self._dotted(func)
-        if self.project.local_unresolved(frame.fn.module, dotted) or self._missing_relative(frame, root.id):
+        if self.project.local_unresolved(frame.fn.module, dotted) or self._missing_relative(frame.fn.module, root.id):
             return True
         return func is root and not hasattr(builtins, root.id) and not self._data(frame, root.id) \
             and self.project.binding(frame.fn.module, root.id) is None \
             and root.id not in self.project.symbols(frame.fn.module)
 
-    def _missing_relative(self, frame, name: str) -> bool:
+    def _missing_relative(self, module: str, name: str) -> bool:
         """`from .x import name`, where the project has no `x`."""
-        mod = self.project.module(frame.fn.module)
-        target = self.project.binding(frame.fn.module, name)
+        mod = self.project.module(module)
+        target = self.project.binding(module, name)
         if mod is None or target is None:
             return False
         relative = any(isinstance(n, ast.ImportFrom) and n.level
                        and any((a.asname or a.name) == name for a in n.names) for n in ast.walk(mod.pf.tree))
-        return relative and self.project.module_for_import(frame.fn.module, target.rpartition(".")[0]) is None \
-            and self.project.module_for_import(frame.fn.module, target) is None
+        return relative and self.project.module_for_import(module, target.rpartition(".")[0]) is None \
+            and self.project.module_for_import(module, target) is None
 
     def _dotted(self, func) -> str:
         parts: list = []
@@ -1088,8 +1088,20 @@ class Writes:
         for value in values:
             if isinstance(value, ast.Call) and isinstance(value.func, (ast.Name, ast.Attribute)):
                 symbol = resolve_call(self.project, frame.fn, value)
-                if symbol is not None and symbol.kind == "class":
+                if symbol is not None and symbol.kind == "class" \
+                        and not (self._bases_found(symbol) and self._library_base(symbol)):
                     return True
+        return False
+
+    def _library_base(self, symbol) -> bool:
+        """A base of the class is a library's: a method the class does not show may be the library's."""
+        for base in symbol.node.bases:
+            while isinstance(base, ast.Subscript):
+                base = base.value
+            dotted = self._dotted(base) if isinstance(base, (ast.Name, ast.Attribute)) else ""
+            found = self.project.resolve(symbol.module, dotted) if dotted else None
+            if found is None and dotted and not hasattr(builtins, dotted):
+                return True
         return False
 
     def _in_project(self, frame, func) -> bool:
@@ -1129,7 +1141,8 @@ class Writes:
                 continue
             first = dotted.partition(".")[0]
             target = self.project.binding(symbol.module, first)
-            if target is None and not hasattr(builtins, first) or target is not None and self._projects(target):
+            if target is None and not hasattr(builtins, first) or target is not None and self._projects(target) \
+                    or self._missing_relative(symbol.module, first):
                 return False
         return True
 
