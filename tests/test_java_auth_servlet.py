@@ -245,3 +245,19 @@ def test_a_get_matcher_of_a_boot_app_does_not_protect_head(tmp_path, sec):
     assert got["state"] in ("unknown", "unprotected") and "HEAD" in got["reason"]
     either = sec.replace("HttpMethod.GET, ", "")
     assert verdicts(tmp_path / "b", ctl + either, None, BOOT)["GET"]["state"] == "protected"
+
+
+# -- patterns that Spring MVC and JAX-RS may also match ---------------------------
+
+@pytest.mark.parametrize("src,web", [
+    (SPRING_GET % "", DISP + con("/") + con("*.json", "")),
+    (SPRING_GET % "", DISP + con("/*") + con("/a/x/", "")),
+    (JAXRS_GET % "", con("/*") + con("/api/a/", "")),
+    (JAXRS_GET % "", con("/") + con("*.json", "")),
+])
+def test_suffix_and_trailing_slash_patterns_may_open_a_controller_route(tmp_path, src, web):
+    assert verdicts(tmp_path, src, web)["GET"]["state"] == "unknown"
+
+
+def test_an_exact_servlet_mapping_is_not_opened_by_an_extension(tmp_path):
+    assert verdicts(tmp_path, SERVLET_GET % "", con("/") + con("*.json", ""))["GET"]["state"] == "protected"

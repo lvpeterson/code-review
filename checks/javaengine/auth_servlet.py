@@ -205,6 +205,9 @@ def _covers(model, unit: str, route, pattern: str) -> str:
     got = relation(pattern, path, "template")
     if pattern in ("/", "/*"):
         return got
+    # suffix and trailing-slash matching let these serve the handler, on a path the route does not name
+    if pattern_kind(pattern) == "extension" or pattern == path.rstrip("/") + "/":
+        return "maybe"
     if kind in _SPRING_KINDS and (route.meta.get("servlet_path") or not _dispatcher_at_root(model, unit)):
         return "maybe"
     if got == "full" and (pattern_kind(pattern) != "prefix" or not path.startswith(pattern[:-1])):
