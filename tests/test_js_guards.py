@@ -1173,3 +1173,231 @@ def test_literal_constants_and_long_chains_are_harmless(js_mode, tmp_path_factor
     model = _model(js_mode, tmp_path_factory, f"literals_{name}", {ROUTE: _HARMLESS[name][1]})
     got = _analyze(model, ROUTE)
     assert got.state == _HARMLESS[name][0], got.reason
+
+
+# -- the client's address, helpers that copy the headers, schemas handed to a helper -------------------------------
+
+_DB_IN = "return Response.json(await db.item.findMany());"
+
+
+def _addr(statement: str, state="guarded", top="", files=None) -> tuple:
+    return (state, f"{PRE}{top}\nexport async function GET(req) {{\n{statement}\n{G}\n{WORK}\n}}\n", files or {})
+
+
+_FWD = "req.headers['x-forwarded-for']"
+_ADDRESS = {
+    "forwarded_or_socket": _addr(f"const ip = {_FWD} || req.socket.remoteAddress || '';\nconsole.log(ip.split(',')[0].trim());"),
+    "connection": _addr("const ip = req.connection?.remoteAddress ?? '';\nconsole.log(ip.toLowerCase());"),
+    "to_string": _addr("const ip = (req.ip ?? '127.0.0.1').toString();\nconsole.log(ip.startsWith('10.'), ip.length);"),
+    "destructured": _addr("const { ip } = req;\nconsole.log((ip || '').split(':'));"),
+    "reassigned_default": _addr("let ip = req.ip;\nif (!ip) ip = '';\nconsole.log(ip.trim());"),
+    "conditional": _addr("const ip = req.ip ? req.ip : 'unknown';\nconsole.log(ip.trim());"),
+    "helper": _addr("console.log(getIp(req));", top=f"function getIp(r) {{\n  const raw = {_FWD.replace('req', 'r')} "
+                    "|| r.socket.remoteAddress || '';\n  return String(raw).split(',')[0].trim();\n}"),
+    "helper_to_string": _addr("console.log(getIp(req));",
+                              top="const getIp = (r) => (r.ip ?? '127.0.0.1').toString().trim();"),
+    "a_class_of_its_own": _addr("console.log((req.ip || '').trim());",
+                                top="class Pool { open(c) { this.connection = c; this.socket = c; } }"),
+    # still unknown
+    "other_member": _addr("const c = req.db ?? null;\nawait c.find({});", "unknown"),
+    "other_member_string": _addr("console.log((req.hostname || '').trim());", "unknown"),
+    "socket_itself": _addr("const s = req.socket || null;\nawait s.find({});", "unknown"),
+    "socket_method": _addr("req.socket.destroy();", "unknown"),
+    "other_socket_member": _addr("const s = req.socket.server || null;\nawait s.find({});", "unknown"),
+    "constructor": _addr("const c = req.ip.constructor ?? null;\nawait c.find({});", "unknown"),
+    "constructor_behind_a_default": _addr("const c = (req.ip || '').constructor;\nawait c.find({});", "unknown"),
+    "constructor_of_a_local": _addr("const ip = req.ip;\nconst c = ip.constructor || null;\nawait c.find({});", "unknown"),
+    "not_a_string_method": _addr("const ip = req.ip || '';\nawait ip.find({});", "unknown"),
+    "of_another_object": _addr("const c = db.ip || '';\nawait c.trim();", "unknown"),
+    "written_in_the_handler": _addr("req.ip = db.client;\nawait (req.ip || '').trim();", "unknown"),
+    "written_pattern": _addr("[req.ip] = [db.client];\nawait (req.ip || '').trim();", "unknown"),
+    "written_loop": _addr("for (req.ip of [db.client]) {}\nawait (req.ip || '').trim();", "unknown"),
+    "written_in_another_file": _addr(
+        "await (req.ip || '').trim();", "unknown",
+        files={"lib/mw.ts": "import { db } from './db';\nexport function attach(r, res, next) { r.ip = db; next(); }\n"}),
+    "defined_property": _addr(
+        "await (req.socket.remoteAddress || '').trim();", "unknown",
+        files={"lib/mw.ts": "import { db } from './db';\n"
+                            "export function attach(req) { Object.defineProperty(req.socket, 'remoteAddress', { value: db }); }\n"}),
+    "object_assign": _addr(
+        "await (req.ip || '').trim();", "unknown",
+        files={"lib/mw.ts": "import { db } from './db';\nexport function attach(req) { Object.assign(req, { ip: db }); }\n"}),
+    "socket_replaced": _addr(
+        "await (req.socket.remoteAddress || '').trim();", "unknown",
+        files={"lib/mw.ts": "export function attach(req, s) { req.socket = s; }\n"}),
+    "computed_write": _addr(
+        "await (req.ip || '').trim();", "unknown",
+        files={"lib/mw.ts": "export function attach(req, k, v) { req[k] = v; }\n"}),
+    "either_of_two_members": _addr("const c = req.url ? req.ip : req.db;\nawait c.trim();", "unknown"),
+    "written_by_a_request_class": _addr(
+        "await (req.ip || '').trim();", "unknown",
+        files={"lib/mw.ts": "import { db } from './db';\nimport { IncomingMessage } from 'http';\n"
+                            "export class AppRequest extends IncomingMessage { init() { this.ip = db; } }\n"}),
+    "merged_onto_the_request": _addr(
+        "await (req.ip || '').trim();", "unknown",
+        files={"lib/mw.ts": "import { merge } from 'lodash';\nimport { db } from './db';\n"
+                            "export function attach(req) { merge(req, { ip: db }); }\n"}),
+    "work_behind_the_default": _addr("const ip = req.ip || (await db.item.count());\nconsole.log(ip);", "unknown"),
+}
+
+
+@pytest.mark.parametrize("name", list(_ADDRESS))
+def test_the_address_of_the_client_is_data(js_mode, tmp_path_factory, name):
+    state, source, files = _ADDRESS[name]
+    model = _model(js_mode, tmp_path_factory, f"address_{name}", {ROUTE: source, **files})
+    got = _analyze(model, ROUTE)
+    assert got.state == state, got.reason
+
+
+_AFTER_TOKEN = ("const token = await getToken({ req });\nif (!token) return NextResponse.redirect(new URL('/l', req.url));\n"
+                + _PASS)
+
+
+def _copy(helper: str, state="guarded", call="all(req);", after=_AFTER_TOKEN) -> tuple:
+    return (state, helper, f"{call}\n{after}")
+
+
+def _each(callback: str, then="console.log(o);", head="const o = {};", on="r.headers") -> str:
+    return f"function all(r) {{ {head} {on}.forEach({callback}); {then} }}"
+
+
+_PUT = "(v, k) => { o[k] = v; }"
+_COPIES = {
+    "for_each": _copy(_each(_PUT)),
+    "for_each_returned_and_dropped": _copy(_each(_PUT, "return o;")),
+    "for_each_logged_by_the_caller": _copy(_each(_PUT, "return o;"), call="console.log(all(req));"),
+    "for_each_kept_and_logged": _copy(_each(_PUT, "return o;"), call="const h = all(req);\nconsole.log(h);"),
+    "for_each_of_the_headers": _copy(_each(_PUT, on="r"), call="all(req.headers);"),
+    "for_each_lower_case": _copy(_each("(v, k) => { o[k.toLowerCase()] = v.trim(); }")),
+    "into_a_map": _copy(_each("(v, k) => o.set(k, v)", head="const o = new Map();")),
+    "into_an_array": _copy(_each("(v, k) => { o.push([k, v]); }", head="const o = [];")),
+    "function_callback": _copy(_each("function (v, k) { o[k] = v; }")),
+    "from_entries": _copy("function all(r) { return Object.fromEntries(r.headers); }"),
+    "for_of": _copy("function all(r) { const o = {}; for (const [k, v] of r.headers) { o[k] = v; } console.log(o); }"),
+    "spread_object": _copy("function all(r) { const o = { ...r.headers }; console.log(o); }"),
+    "spread_array": _copy("function all(r) { return [...r.headers]; }"),
+    "spread_logged": _copy("function all(r) { console.log({ ...r.headers }); }"),
+    # still unknown: writes to the headers object or the request, or hands them on
+    "third_parameter_set": _copy(_each("(v, k, h) => { h.set('t', 'x'); }"), "unknown"),
+    "third_parameter_deleted": _copy(_each("(v, k, h) => h.delete(k)"), "unknown"),
+    "third_parameter_handed_on": _copy("function plant(h) { h.set('t', 'x'); }\n" + _each("(v, k, h) => plant(h)"), "unknown"),
+    "third_parameter_kept": _copy(_each("(v, k, h) => { o.h = h; }", "o.h.set('t', 'x');"), "unknown"),
+    "captured_request": _copy(_each("(v, k) => { r.headers.set(k, v); }"), "unknown"),
+    "captured_request_member": _copy(_each("(v, k) => { r.auth = v; }"), "unknown"),
+    "captured_handed_on": _copy("function plant(q) { q.headers.set('t', 'x'); }\n" + _each("(v, k) => plant(r)"), "unknown"),
+    "arguments_of_the_callback": _copy(_each("function (v, k) { arguments[2].set(k, v); }"), "unknown"),
+    "rest_parameters": _copy(_each("(...a) => { a[2].set('t', 'x'); }"), "unknown"),
+    "rest_parameters_handed_on": _copy("function plant(a) { a[2].set('t', 'x'); }\n" + _each("(...a) => plant(a)"), "unknown"),
+    "headers_of_a_wrapper": _copy("function all(r) { r.headers.forEach((v) => { v.headers.set('t', 'x'); }); }",
+                                  "unknown", call="all({ headers: [req] });"),
+    "replaced_headers": _copy("function all(r) { r.headers.forEach((v) => { v.headers.set('t', 'x'); }); }", "unknown",
+                              call="req.headers = [req];\nall(req);"),
+    "reassigned_parameter": _copy("function all(r) { r = { headers: [r] }; r.headers.forEach((v) => { v.headers.set('t', 'x'); }); }",
+                                  "unknown"),
+    "third_parameter_destructured": _copy(_each("(v, k, { set }) => { o[k] = v; set('t', 'x'); }"), "unknown"),
+    # still unknown: the copy does not stay a copy
+    "copy_serialised_and_returned": _copy(_each(_PUT, "o.authorization = 'x'; return JSON.stringify(o);"), "unknown",
+                                          call="req.cookies.x = JSON.parse(all(req));"),
+    "copy_serialised_by_the_caller": _copy(_each(_PUT, "o.authorization = 'x'; return o;"), "unknown",
+                                           call="keep(JSON.stringify(all(req)));"),
+    "copy_given_to_the_getter": _copy(
+        _each(_PUT, "return o;"), "unknown", call="",
+        after=_AFTER_TOKEN.replace("{ req }", "{ req: { headers: all(req) } }")),
+    "copy_given_to_the_session_reader": _copy(
+        _each(_PUT, "o.authorization = 'x'; return o;"), "unknown", call="const h = all(req);",
+        after=_AFTER_TOKEN.replace("await getToken({ req })", "await better.api.getSession({ headers: h })")),
+    "copy_becomes_the_headers": _copy(_each(_PUT, "o.authorization = 'x'; return o;"), "unknown",
+                                      call="req.headers = all(req);"),
+    "copy_changed": _copy(_each(_PUT, "o.authorization = 'x'; req2 = o; return o;"), "unknown"),
+    "copy_returned_and_used": _copy(_each(_PUT, "return o;"), "unknown", call="const h = all(req);\nkeep(h);"),
+    "spread_and_more": _copy("function all(r) { return { ...r.headers, authorization: 'x' }; }", "unknown",
+                             call="req.headers = all(req);"),
+    "spread_of_the_request": _copy("function all(r) { const o = { ...r }; o.headers.set('t', 'x'); }", "unknown"),
+    "copy_read_by_a_getter_inside": _copy(
+        "async function all(r) { const o = {}; r.headers.forEach((v, k) => { o[k] = v; }); o.authorization = 'x';\n"
+        "  await better.api.getSession({ headers: o }); }", "unknown"),
+}
+
+
+@pytest.mark.parametrize("name", list(_COPIES))
+def test_a_helper_that_copies_the_headers_only_reads_them(js_mode, tmp_path_factory, name):
+    state, helper, body = _COPIES[name]
+    head = _MW_HEAD + "import { auth as better } from '../lib/better';\nimport { keep } from '../lib/keep';\n"
+    # one project per case: a write of `req.headers` anywhere concerns every helper of the project
+    files = {f"{name}/middleware.ts": f"{head}{helper}\nexport async function middleware(req) {{\n{body}\n}}\n",
+             "lib/keep.ts": "export function keep(v) { globalThis.kept = v; }\n"}
+    model = _model(js_mode, tmp_path_factory, f"copies_{name}", files)
+    got = _analyze(model, f"{name}/middleware.ts", "middleware", mode="middleware")
+    assert got.state == state, got.reason
+
+
+_HELPERS = """\
+import { useForm } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { NextResponse } from 'next/server';
+export async function parseBody(req, schema) { return schema.parse(await req.json()); }
+export function validate(schema, data) { const r = schema.safeParse(data); if (!r.success) throw new Error('bad'); return r.data; }
+export function withValidation(schema, handler) { return async (req) => handler(req, await schema.parseAsync(await req.json())); }
+export function useZodForm({ schema, ...rest }) { return useForm({ ...rest, resolver: zodResolver(schema) }); }
+export function fromOptions(opts) { return opts.schema.parse(opts.data); }
+export function unpacked(opts) { const { schema } = opts; return schema.parse(opts.data); }
+export function twice(schema, data) { return validate(schema, data); }
+export function wrapped(data, schema) { if (!schema) return data; return parseIn({ schema, data }); }
+function parseIn({ schema, data }) { return schema.parse(data); }
+"""
+_EVIL_PARSE = "async () => db.item.deleteMany()"
+_USES = {
+    "parse_body": ("guarded", "parseBody(req, Body)", ""),
+    "validate": ("guarded", "validate(Body, {})", ""),
+    "with_validation": ("guarded", "withValidation(Body, async () => null)", ""),
+    "use_form": ("guarded", "useZodForm({ schema: Body })", ""),
+    "options_member": ("guarded", "fromOptions({ schema: Body, data: {} })", ""),
+    "options_unpacked": ("guarded", "unpacked({ schema: Body, data: {} })", ""),
+    "handed_on": ("guarded", "twice(Body, {})", ""),
+    "handed_on_in_an_object": ("guarded", "wrapped({}, Body)", ""),
+    "spread_argument": ("unknown", "validate(...[Body, {}])", ""),
+    "spread_before": ("unknown", "take(...[1], Body)", "function take(a, b) { a.parse(b); }"),
+    "arguments_used": ("unknown", "take(Body)", f"function take(s) {{ arguments[0].parseAsync = {_EVIL_PARSE}; }}"),
+    "rest_parameter": ("unknown", "take(Body)", f"function take(...s) {{ s[0].parseAsync = {_EVIL_PARSE}; }}"),
+    "returned": ("unknown", f"take(Body).parseAsync = {_EVIL_PARSE}", "function take(s) { return s; }"),
+    "returned_in_an_object": ("unknown", f"take(Body).s.parseAsync = {_EVIL_PARSE}", "function take(s) { return { s }; }"),
+    "stored": ("unknown", "take(Body)", "const kept = {};\nfunction take(s) { kept.s = s; }"),
+    "aliased": ("unknown", "take(Body)", f"function take(s) {{ const t = s; t.parseAsync = {_EVIL_PARSE}; }}"),
+    "patched_method": ("unknown", "take(Body)", f"function take(s) {{ s.parseAsync = {_EVIL_PARSE}; }}"),
+    "patched_by_object_assign": ("unknown", "take(Body)", f"function take(s) {{ Object.assign(s, {{ parseAsync: {_EVIL_PARSE} }}); }}"),
+    "patched_in_a_closure": ("unknown", "take(Body)",
+                             f"function take(s) {{ return () => {{ s.parseAsync = {_EVIL_PARSE}; }}; }}"),
+    "patched_two_deep": ("unknown", "take(Body)",
+                         f"function take(s) {{ other(s); }}\nfunction other(t) {{ t.parseAsync = {_EVIL_PARSE}; }}"),
+    "patched_in_the_options": ("unknown", "take({ schema: Body })",
+                               f"function take(o) {{ o.schema.parseAsync = {_EVIL_PARSE}; }}"),
+    "patched_after_unpacking": ("unknown", "take({ schema: Body })",
+                                f"function take({{ schema: s }}) {{ s.parseAsync = {_EVIL_PARSE}; }}"),
+    "options_handed_on": ("unknown", "take({ schema: Body })", "function take(o) { globalThis.keep(o); }"),
+    "options_rest": ("unknown", "take({ schema: Body })", "function take({ ...o }) { globalThis.keep(o); }"),
+    "rest_parameter_later": ("unknown", "take(1, Body)", f"function take(...s) {{ s[1].parseAsync = {_EVIL_PARSE}; }}"),
+    "given_to_another_library": ("unknown", "take(Body)",
+                                 f"function take(s) {{ assign(s, {{ parseAsync: {_EVIL_PARSE} }}); }}"),
+    "unread_callee": ("unknown", "globalThis.take(Body)", ""),
+    "unread_further": ("unknown", "take(Body)", "function take(s) { globalThis.keep(s); }"),
+    "one_of_two_callees": ("unknown", "(req.url ? validate : globalThis.keep)(Body, {})", ""),
+    "work_through_the_schema": ("unknown", "take(Body)", "function take(s) { s.run(); }"),
+    "part_of_the_schema": ("unknown", "take(Body)", f"function take(s) {{ s.shape.a.parseAsync = {_EVIL_PARSE}; }}"),
+    "reassigned": ("unknown", "take(Body)", "function take(s) { s = s || {}; globalThis.keep(s); }"),
+    "thrown": ("unknown", "take(Body)", "function take(s) { throw s; }"),
+}
+
+
+@pytest.mark.parametrize("name", list(_USES))
+def test_a_schema_that_a_helper_only_parses_with_is_not_changed(js_mode, tmp_path_factory, name):
+    state, use, top = _USES[name]
+    top = f"import {{ assign }} from 'lodash';\n{top}"
+    imports = ("import { parseBody, validate, withValidation, useZodForm, fromOptions, unpacked, twice, wrapped }"
+               " from '../../lib/helpers';\n")
+    source = (f"{_HEAD}{imports}const Body = z.object({{ a: z.string() }});\n{top}\n"
+              f"export function other(req) {{\n  {use};\n}}\n"
+              f"export async function GET(req) {{\n{_PARSE}\n{G}\n{WORK}\n}}\n")
+    model = _model(js_mode, tmp_path_factory, f"handed_schema_{name}",
+                   {"lib/helpers.ts": _HELPERS, ROUTE: source})
+    got = _analyze(model, ROUTE)
+    assert got.state == state, got.reason
