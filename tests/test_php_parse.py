@@ -13,6 +13,7 @@ import pytest
 from checks.php import parse as php
 from checks.php.files import collect, read
 from checks.php.parse import node_text, parse, walk
+from checks.php.rewrite import prepare
 
 
 def _nodes(tree, kind):
@@ -511,3 +512,22 @@ def test_a_parser_process_that_cannot_start(monkeypatch, name, value):
     (span,) = tree.unread
     assert "parser process" in span.why and tree.is_unread(tree.root)
     assert php._TRIAL.process is None
+
+
+@pytest.mark.parametrize("source", [
+    "<?php class A { function __construct(readonly int $x, readonly B|C $y = new B(1, 2)) {} }",
+    "<?php class A { public function __CONSTRUCT(/* , */ #[X(1, 2)] readonly ?B $b = null) {} }",
+])
+def test_promotion_with_only_readonly(source):
+    tree = parse(source)
+    assert not tree.unread and tree.text == source.encode()
+
+
+@pytest.mark.parametrize("source", [
+    "<?php class A { function __construct(public readonly int $x, readonly private int $y) {} }",
+    "<?php class A { function __construct(protected(set) readonly int $x) {} }",
+    "<?php $s = 'function __construct(readonly $x)'; // function __construct(readonly $y)",
+    "<?php function f(readonly $x) {}",
+])
+def test_readonly_elsewhere_is_left(source):
+    assert prepare(source.encode())[0] == source.encode()

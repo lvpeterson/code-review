@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -480,3 +481,306 @@ def test_hostile_input_ends(tmp_path, source):
             project.resolve_call(node, project.scope_at("a.php", node))
         elif node.type == "require_expression":
             assert project.include_target(node, "a.php") is None
+
+
+# ------------------------------------------------------------------ guarded helpers
+
+GUARDED = {
+    "sole guarded helper": ("if (!function_exists('e')) { function e($v) {} } e(1);", "e(1)", "project e"),
+    "no braces": ("if (!function_exists('h')) function h() {} h();", "h()", "project h"),
+    "=== false": ("if (function_exists('h') === false) { function h() {} } h();", "h()", "project h"),
+    "false ===": ("if (false === \\function_exists('H')) { function h() {} } h();", "h()", "project h"),
+    "other syntax": ("if (!function_exists('h')): function h() {} endif; h();", "h()", "project h"),
+    "namespaced, full name": ("namespace N; if (!function_exists('N\\h')) { function h() {} } h();", "h()",
+                              "project N\\h"),
+    "namespaced, namespace constant": ("namespace N; if (!function_exists(__NAMESPACE__ . '\\h')) "
+                                       "{ function h() {} } h();", "h()", "project N\\h"),
+    "namespaced, short name": ("namespace N; if (!function_exists('h')) { function h() {} } h();", "h()",
+                               "project N\\h"),
+    "namespaced, a global one too": ("namespace { function h() {} } namespace N { if (!function_exists('h')) "
+                                     "{ function h() {} } h(); }", "h()", "unresolved"),
+    "guards another name": ("if (!function_exists('g')) { function h() {} } h();", "h()", "unresolved"),
+    "in the else": ("if (!function_exists('h')) {} else { function h() {} } h();", "h()", "unresolved"),
+    "not negated": ("if (function_exists('h')) { function h() {} } h();", "h()", "unresolved"),
+    "more conditions": ("if (!function_exists('h') && $x) { function h() {} } h();", "h()", "unresolved"),
+    "guard inside a branch": ("if ($x) { if (!function_exists('h')) { function h() {} } } h();", "h()",
+                              "unresolved"),
+    "newer built-in": ("if (!function_exists('array_find')) { function array_find() {} } array_find();",
+                       "array_find()", "unresolved"),
+    "removed built-in": ("if (!function_exists('mysql_query')) { function mysql_query() {} } mysql_query();",
+                         "mysql_query()", "unresolved"),
+}
+
+
+@pytest.mark.parametrize("source, call, expected", GUARDED.values(), ids=GUARDED.keys())
+def test_guarded_helper(tmp_path, source, call, expected):
+    project = make(tmp_path, {"a.php": "<?php " + source})
+    target = resolve(project, "a.php", call)
+    assert say(target) == expected
+    if expected == "unresolved":
+        assert target.candidates
+
+
+# ------------------------------------------------------------------ objects of unknown class
+
+def names(target):
+    return sorted(f.qualname for f in target.candidates)
+
+
+def test_an_unknown_object_keeps_every_method_of_the_name(tmp_path):
+    project = make(tmp_path, {"a.php": "<?php $x->Run(); $c::run(); $y?->run();",
+                              "b.php": "<?php class A { function run() {} } class B { static function RUN() {} }"
+                                       " trait T { function run() {} } abstract class C { abstract function run(); }"
+                                       " class D { use T { run as go; } }"})
+    for call in ("$x->Run()", "$c::run()", "$y?->run()"):
+        target = resolve(project, "a.php", call)
+        assert target.kind == "unresolved" and not target.cut
+        assert names(target) == ["A::run", "B::RUN", "T::run"]
+    project = make(tmp_path / "alias", {"a.php": "<?php trait T { function run() {} } class D { use T { run as go; } }"
+                                                 " $x->go();"})
+    assert names(resolve(project, "a.php", "$x->go()")) == ["T::run"]
+
+
+def test_too_many_candidates_are_marked(tmp_path):
+    classes = "".join(f"class A{i} {{ function m() {{}} }} " for i in range(60))
+    project = make(tmp_path, {"a.php": "<?php " + classes + "$x->m();"})
+    target = resolve(project, "a.php", "$x->m()")
+    assert len(target.candidates) == 50 and target.cut and "50" in target.why
+
+
+def test_a_call_in_unread_code_keeps_the_candidates(tmp_path):
+    project = make(tmp_path, {"a.php": "<?php function g() {} function f() { g(); $a = ; }"})
+    assert names(resolve(project, "a.php", "g()")) == ["g"]
+
+
+def prop(members, call="$this->a->m()"):
+    return ("class C { " + members + " function go() { " + call + "; } }", call)
+
+
+WRITTEN = "private $a; function __construct() { $this->a = new A; } "
+PROPS = {
+    "written once": (prop(WRITTEN), "project A::m"),
+    "lazy": (prop("private $a = null; function x() { $this->a ??= new A; }"), "project A::m"),
+    "two classes": (prop(WRITTEN + "function x() { $this->a = new B; }"), "unresolved"),
+    "something else": (prop(WRITTEN + "function x($v) { $this->a = $v; }"), "unresolved"),
+    "another object": (prop(WRITTEN + "function x(C $o) { $o->a = get(); }"), "unresolved"),
+    "public": (prop("public $a; function __construct() { $this->a = new A; }"), "unresolved"),
+    "default string": (prop("private $a = 'x'; function __construct() { $this->a = new A; }"), "unresolved"),
+    "reference": (prop(WRITTEN + "function x() { $v = &$this->a; }"), "unresolved"),
+    "reference in an array": (prop(WRITTEN + "function x() { $v = [&$this->a]; }"), "unresolved"),
+    "by reference argument": ((prop(WRITTEN + "function x() { r($this->a); }")[0] + " function r(&$v) {}",
+                               "$this->a->m()"), "unresolved"),
+    "returned by reference": (prop(WRITTEN + "function &x() { return $this->a; }"), "unresolved"),
+    "destructured": (prop(WRITTEN + "function x($l) { [$this->a] = $l; }"), "unresolved"),
+    "foreach": (prop(WRITTEN + "function x($l) { foreach ($l as $this->a) {} }"), "unresolved"),
+    "foreach over this by reference": (prop(WRITTEN + "function x() { foreach ($this as &$v) {} }"), "unresolved"),
+    "unset": (prop(WRITTEN + "function x() { unset($this->a); }"), "unresolved"),
+    "dynamic write": (prop(WRITTEN + "function x($k, $v) { $this->$k = $v; }"), "unresolved"),
+    "trait": ((("trait T {} " + prop("use T; " + WRITTEN)[0]), "$this->a->m()"), "unresolved"),
+    "promoted": (prop("function __construct(private $a) {} function x() { $this->a = new A; }"), "unresolved"),
+    "include in the class": (prop(WRITTEN + "function x() { require 'x.php'; }"), "unresolved"),
+    "eval in the class": (prop(WRITTEN + "function x($c) { eval($c); }"), "unresolved"),
+    "returned by reference by an arrow": (prop(WRITTEN + "function x() { return fn&() => $this->a; }"),
+                                          "unresolved"),
+    "unread method": (prop(WRITTEN + "function x() { $b = ; }"), "unresolved"),
+}
+
+
+@pytest.mark.parametrize("case, expected", PROPS.values(), ids=PROPS.keys())
+def test_private_untyped_property(tmp_path, case, expected):
+    source, call = case
+    project = make(tmp_path, {"a.php": "<?php " + A + "class B { function m() {} } " + source})
+    assert say(resolve(project, "a.php", call)) == expected
+
+
+# ------------------------------------------------------------------ time
+
+def test_resolving_does_not_grow_with_the_square(tmp_path):
+    n = 4000
+    same = A + "function f() { " + "$a = new A; $a->m(); " * n + "}"
+    project = make(tmp_path, {"a.php": "<?php " + same})
+    scope = project.function("f")
+    nodes = [x for x in walk(project.files["a.php"].tree.root) if x.type == "member_call_expression"]
+    started = time.monotonic()
+    assert all(project.resolve_call(x, scope).kind == "project" for x in nodes)
+    assert time.monotonic() - started < 2.0     # 6.6 s when every call reads every write
+
+
+# ------------------------------------------------------------------ old-style constructors
+
+OLD = "class Base { function Base($s) {} } "
+CONSTRUCTORS = {
+    "inherited": (OLD + "class Page extends Base {} new Page(1);", "new Page(1)"),
+    "two up": (OLD + "class Mid extends Base {} class Page extends Mid {} new Page(1);", "new Page(1)"),
+    "own old one, parent has a new one": ("class P { function __construct() {} } class Page extends P "
+                                          "{ function Page() {} } new Page;", "new Page"),
+    "new static": (OLD + "class Page extends Base { static function f() { new static(1); } } "
+                   "class Q extends Page {}", "new static(1)"),
+    "parent::__construct": (OLD + "class Page extends Base { function __construct() { parent::__construct(1); } }",
+                            "parent::__construct(1)"),
+}
+
+
+@pytest.mark.parametrize("source, call", CONSTRUCTORS.values(), ids=CONSTRUCTORS.keys())
+def test_old_constructor_up_the_chain(tmp_path, source, call):
+    target = resolve(make(tmp_path, {"a.php": "<?php " + source}), "a.php", call)
+    assert target.kind == "unresolved" and target.candidates
+
+
+def test_old_constructors_where_php_has_none(tmp_path):
+    project = make(tmp_path, {"a.php": "<?php namespace N; " + OLD + "class Page extends Base {} new Page(1);",
+                              "b.php": "<?php class Q { function Q() {} function __construct() {} } "
+                                       "class R extends Q {} new R;",
+                              "c.php": "<?php class S { function S() {} } class T extends S "
+                                       "{ function T() { parent::S(); } }"})
+    assert say(resolve(project, "a.php", "new Page(1)")) == "builtin N\\Page::__construct"
+    assert say(resolve(project, "b.php", "new R")) == "project Q::__construct"
+    assert say(resolve(project, "c.php", "parent::S()")) == "project S::S"
+
+
+# ------------------------------------------------------------------ rebound closures
+
+def closure(body, extra=""):
+    return ("class C { function m($x = 0) {} function go($l) { " + body + " } } " + extra)
+
+
+REBINDERS = "function r($f, $o) { $f->call($o); }"
+CLOSURES = {
+    "array_map": (closure("return array_map(function ($x) { return $this->m($x); }, $l);", REBINDERS), True),
+    "arrow in a filter": (closure("return array_filter($l, fn($x) => $this->m($x));", REBINDERS), True),
+    "usort": (closure("usort($l, function ($a, $b) { return $this->m($a); });", REBINDERS), True),
+    "called in place": (closure("(function () { $this->m(); })();", REBINDERS), True),
+    "returned": (closure("return function () { $this->m(); };", REBINDERS), False),
+    "passed on": (closure("r(function () { $this->m(); }, $l);", REBINDERS), False),
+    "stored": (closure("$this->f = function () { $this->m(); };", REBINDERS), False),
+    "called with another": (closure("$f = function () { $this->m(); }; $f->call($l);"), False),
+    "inside one that leaves": (closure("return function () use ($l) { array_map(fn($x) => $this->m($x), $l); };",
+                                       REBINDERS), False),
+    "handed on by call_user_func": (closure("call_user_func('r', function () { $this->m(); }, $l);", REBINDERS),
+                                    False),
+    "the start of array_reduce": (closure("return array_reduce($l, 'max', function () { $this->m(); });",
+                                          REBINDERS), False),
+    "nothing rebinds": (closure("return function () { $this->m(); };"), True),
+    "a call method with a string": (closure("return function () { $this->m(); };",
+                                            "function r($api) { $api->call('users'); }"), True),
+    "own array_map": (closure("return array_map(function () { $this->m(); }, $l);",
+                              REBINDERS + " function usort($a, $b) {}"), True),
+}
+
+
+@pytest.mark.parametrize("source, certain", CLOSURES.values(), ids=CLOSURES.keys())
+def test_this_in_a_closure(tmp_path, source, certain):
+    project = make(tmp_path, {"a.php": "<?php " + source})
+    node = next(x for x in walk(project.files["a.php"].tree.root) if x.type == "member_call_expression"
+                and node_text(project.files["a.php"].tree, x).startswith("$this->m("))
+    target = project.resolve_call(node, project.scope_at("a.php", node))
+    assert say(target) == ("project C::m" if certain else "unresolved")
+    assert certain or names(target) == ["C::m"]
+
+
+# ------------------------------------------------------------------ includes
+
+def target_of(project, rel):
+    node = next(n for n in walk(project.files[rel].tree.root) if n.type in _INCLUDES)
+    return project.include_target(node, rel)
+
+
+def test_a_nearer_file_that_is_no_php_counts(tmp_path):
+    project = make(tmp_path, {"admin/a.php": "<?php require 'auth.inc';", "admin/auth.inc": "plain text",
+                              "auth.inc": "<?php\n"})
+    assert target_of(project, "admin/a.php") is None
+
+
+@pytest.mark.parametrize("setting", ["set_include_path('/opt');", "ini_set('include_path', '/opt');"])
+def test_a_changed_include_path(tmp_path, setting):
+    project = make(tmp_path, {"inc/a.php": "<?php require 'b.php';", "inc/b.php": "<?php\n",
+                              "c.php": "<?php require 'only.php';", "lib/x.php": "<?php require 'c.php';",
+                              "only.php": "<?php\n", "boot.php": "<?php " + setting})
+    assert target_of(project, "inc/a.php") == "inc/b.php"
+    assert target_of(project, "lib/x.php") is None
+    assert target_of(project, "c.php") == "only.php"
+
+
+def test_self_referencing_defines_are_cheap(tmp_path):
+    project = make(tmp_path, {"a.php": "<?php define('A', A . A . '/x'); require A . '/a.php';"})
+    started = time.monotonic()
+    for _ in range(2000):
+        assert target_of(project, "a.php") is None
+    assert time.monotonic() - started < 1.0
+
+
+# ------------------------------------------------------------------ what was not read
+
+def spend_after(monkeypatch, count):
+    """The budget is spent once `count` files were read."""
+    left = [count]
+
+    def spent(self):
+        left[0] -= 1
+        return left[0] < 0
+    monkeypatch.setattr(php.Budget, "spent", spent)
+
+
+def test_a_file_not_read_is_no_include_target(tmp_path, monkeypatch):
+    spend_after(monkeypatch, 1)
+    project = make(tmp_path, {"a.php": "<?php require __DIR__ . '/b.php'; require 'b.php';", "b.php": "<?php\n"})
+    assert list(project.files) == ["a.php"]
+    for node in walk(project.files["a.php"].tree.root):
+        if node.type in _INCLUDES:
+            assert project.include_target(node, "a.php") is None
+
+
+NOT_READ = {
+    "binding": ("interface I { function m(); } class C implements I { function m() {} } "
+                "function g(I $i) { $i->m(); }", "$i->m()"),
+    "global": (A + "$a = new A; $a->m();", "$a->m()"),
+    "subclass": (A + "function g(A $a) { $a->m(); }", "$a->m()"),
+    "by reference": (A + "$a = new A; other($a); $a->m();", "$a->m()"),
+    "rebound": ("class C { function m() {} function go() { return function () { $this->m(); }; } }", "$this->m()"),
+}
+
+
+@pytest.mark.parametrize("source, call", NOT_READ.values(), ids=NOT_READ.keys())
+def test_a_file_not_read_may_bind_or_write(tmp_path, monkeypatch, source, call):
+    spend_after(monkeypatch, 1)
+    project = make(tmp_path, {"a.php": "<?php " + source, "z.php": "<?php\n"})
+    assert say(resolve(project, "a.php", call)) == "unresolved"
+
+
+def test_a_file_not_read_may_define_a_constant(tmp_path, monkeypatch):
+    spend_after(monkeypatch, 1)
+    project = make(tmp_path, {"a.php": "<?php define('D', __DIR__); require D . '/a.php';", "z.php": "<?php\n"})
+    assert target_of(project, "a.php") is None
+
+
+@pytest.mark.parametrize("body", [
+    "global $db; require 'x.php';",
+    "global $db; if ($c) { include 'x.php'; }",
+], ids=["require", "include in a branch"])
+def test_an_include_after_global_may_change_it(tmp_path, body):
+    project = make(tmp_path, {"a.php": "<?php " + A + "function f($c) { " + body + " } $db = new A; f(1); $db->m();"})
+    assert say(resolve(project, "a.php", "$db->m()")) == "unresolved"
+
+
+def test_an_include_after_an_assignment(tmp_path):
+    project = make(tmp_path, {"a.php": "<?php " + A + "function f() { $db = new A; require 'x.php'; $db->m(); }"})
+    assert say(resolve(project, "a.php", "$db->m()")) == "unresolved"
+
+
+def test_self_in_a_trait_names_nothing(tmp_path):
+    project = make(tmp_path, {"a.php": "<?php namespace N; trait T { function f() {} } function g() {}"})
+    method = project.cls("N\\T").methods["f"]
+    for word in ("self", "static", "parent"):
+        assert project.resolve_name(word, method, "class") == word
+        assert project.resolve_name(word, project.function("N\\g"), "class") == word
+
+
+def test_promotion_with_only_readonly_is_read(tmp_path):
+    project = make(tmp_path, {"a.php": "<?php " + A + "class C { public function __construct(readonly A $a, "
+                                       "#[X] readonly ?A $b = null) {} function go() { $this->a->m(); "
+                                       "$this->b->m(); } }"})
+    assert not project.unread
+    assert [(p.name, p.promoted, p.visibility) for p in project.cls("C").methods["__construct"].params] == [
+        ("a", True, "public"), ("b", True, "public")]
+    assert say(resolve(project, "a.php", "$this->a->m()")) == "project A::m"
+    assert say(resolve(project, "a.php", "$this->b->m()")) == "project A::m"
