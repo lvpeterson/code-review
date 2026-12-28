@@ -1662,10 +1662,11 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
         if not looped:
             _soft(project).add(sym)
         return False  # the only deny may never run, or may go unheard
-    if depth > 0:
-        for callee in pyauth.called(project, sym):
-            if (callee.kind in ("function", "method") and pyauth.deny_strength(project, callee, 2) == "strong"
-                    and not guard_sound(project, callee, prof, depth - 1, seen)):
+    for callee in pyauth.called(project, sym):
+        if callee.kind in ("function", "method") and pyauth.deny_strength(project, callee, 2) == "strong":
+            if depth <= 0 and callee not in seen:
+                return False  # too deep to judge is not proven
+            if depth > 0 and not guard_sound(project, callee, prof, depth - 1, seen):
                 if callee not in _soft(project):
                     return False
                 if not groups:  # no check of its own stands beside the one that goes unheard

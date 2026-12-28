@@ -555,3 +555,26 @@ def test_a_context_manager_that_is_not_proven_to_pass_the_error_on(tmp_path, fra
 @pytest.mark.parametrize("case", sorted(_CM_STILL))
 def test_a_library_context_manager_keeps_the_check(tmp_path, framework, case):
     _protected(tmp_path, framework, _narrow(framework, _FIRST + _CM_STILL[case], "enabled=True", _CMS))
+
+
+# -- B-4: too deep to judge is not proven ----------------------------------------------------------
+
+def _chain(helpers, body):
+    return {"svc/app.py": _F + "from flask import Flask\nM = current_app\n" + helpers + "def need(f):\n    @wraps(f)\n"
+                          f"    def w(*a, **k):\n        {body}\n        return f(*a, **k)\n    return w\n" + _FAPP
+                          + "@app.route('/p')\n@need\ndef p():\n    return 'x'\n"}
+
+
+_DENY = "    if not session.get('user_id'): abort(401)\n"
+
+
+def test_a_swallowed_check_two_helpers_down_is_not_proof(tmp_path):
+    helpers = ("def low():\n    try:\n    " + _DENY + "    except Exception:\n        pass\n"
+               "def chk():\n    if M:\n        low()\n        return\n" + _DENY + "def top():\n    chk()\n")
+    _not_protected(tmp_path, "flask", _chain(helpers, "top()"))
+
+
+@pytest.mark.parametrize("deep", [1, 2])
+def test_a_plain_chain_of_helpers_stays_protected(tmp_path, deep):
+    helpers = "def h1():\n" + _DENY + "".join(f"def h{i}():\n    h{i - 1}()\n" for i in range(2, deep + 1))
+    _protected(tmp_path, "flask", _chain(helpers, f"h{deep}()"))
