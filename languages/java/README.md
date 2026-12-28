@@ -282,8 +282,9 @@ than assuming silence means "clean":
 - **Custom authorization checks (the tree-sitter engine)** -- a route that
   rests on a custom `AuthorizationManager` (`access(...)`), an
   `AccessDecisionVoter`, a bean check (`@PreAuthorize("@bean.check(#id)")`)
-  or a `PermissionEvaluator` (`hasPermission`) reads as unknown for now,
-  never protected, and the scan adds a note saying so. A check that can never
+  or a `PermissionEvaluator` (`hasPermission`) reads as unknown, never
+  protected, because the trust switch for them is off (a user decision), and
+  the scan adds a note saying so. A check that can never
   deny is still reported (`JAVA-AUTHZ-002`). Custom filters and interceptors
   never make a route protected either: where Spring Security decides nothing,
   or a URL rule or annotation reads public, a filter or interceptor on the
@@ -304,6 +305,19 @@ than assuming silence means "clean":
     getter of the repository can pass for a request value;
   - voters, bean checks and lambda managers have less test coverage than
     authorization manager classes.
+- **`@PostAuthorize` (the tree-sitter engine)** -- it runs after the action,
+  so on a route that is not only GET, HEAD or OPTIONS (or whose method cannot
+  be told), with nothing that is checked first (`@PreAuthorize`, `@Secured`,
+  `@RolesAllowed`, a URL rule), the route reads unknown.
+- **Custom anonymous authorities (the tree-sitter engine)** -- where the
+  security configuration gives anonymous callers authorities of its own
+  (`anonymous(a -> a.authorities(...))`, an `AnonymousAuthenticationFilter`
+  or `AnonymousAuthenticationProvider` bean, XML
+  `<anonymous granted-authority>`), a role or authority test for one of them
+  is no evidence of identity and reads unknown, in URL rules and in method
+  annotations. Where they cannot be read as literals, every test but
+  `denyAll` reads unknown. With a role hierarchy, role prefix or authority
+  mapper in the module, every role test does.
 - **Method security (the tree-sitter engine)** -- annotations read as
   enforced only in a proven form: a Spring Boot app (`@SpringBootApplication`,
   or `@SpringBootConfiguration` with `@EnableAutoConfiguration`, on a main class

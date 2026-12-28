@@ -80,7 +80,9 @@ def check(model, routes) -> list:
 
 
 _NOTE = ("custom authorization managers, voters, bean checks and permission evaluators are not "
-         "trusted yet: what rests on them reads unknown (see the Java README). In judging whether one can "
+         "trusted yet (the trust switch is off, by user decision): what rests on them reads unknown "
+         "(see the Java README). @PostAuthorize alone does not protect a route that changes state, and "
+         "a test that custom anonymous authorities pass is no evidence of identity. In judging whether one can "
          "deny, an ownership check against a request parameter or path value counts; it is only real if "
          "the handler acts on that same value")
 _CHECK_KINDS = ("authorization_manager", "voter", "permission_evaluator")

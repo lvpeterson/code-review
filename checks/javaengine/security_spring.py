@@ -95,6 +95,7 @@ class MatchRule:
     reason: str = ""
     module: str = ""  # dir of the module whose source declares the rule
     custom_check: str = ""  # not empty: the verdict rests on a custom authorization manager
+    needs: tuple | None = None  # "role": the authorities that pass it; None: unread
 
 
 @dataclass
@@ -172,6 +173,9 @@ class ModuleSignals:
     enablers: list[_Enabler] = field(default_factory=list)
     mains: list[_Main] = field(default_factory=list)
     scan_filtered: str = ""  # a `@ComponentScan` with filters
+    anon: frozenset = frozenset()  # custom authorities of anonymous callers
+    anon_unread: str = ""  # why some could not be read
+    anon_widened: bool = False  # a role hierarchy, prefix or mapper is in the module
 
 @dataclass
 class SecurityModel:
@@ -195,6 +199,9 @@ class SecurityModel:
     stack: str = ""       # "servlet" / "reactive" when certain
     no_web: bool = True   # no web artifact in sight at all
     dirs: list[str] | None = None  # module dirs a scoped view reaches; None: all of them
+    anon: frozenset = frozenset()
+    anon_unread: str = ""
+    anon_widened: bool = False
 
 
 def build(model) -> SecurityModel:
@@ -329,7 +336,8 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
         chains, ignoring, starter, "; ".join(dict.fromkeys(externals)) or None,
         ms, {}, "; ".join(dict.fromkeys(hidden)) or None, True, default_off=default_off, enabled=enabled,
         config_only=None if boot == "present" else enabled,
-        stack=stack, no_web=no_web, dirs=visible)
+        stack=stack, no_web=no_web, dirs=visible,
+        **_merge_anonymous(sigs + [sec.modules[d] for d in reached.uncertain if d in sec.modules]))
     return view
 
 
@@ -718,6 +726,7 @@ class _Walk:
         self.calls: list[dict] = []
         self.known: set[str] = set()
         self.checked = ""     # the custom manager behind the last verdict
+        self.needs: tuple | None = None  # the authorities that pass the last role verdict
 
     # -- flags and statements
 
@@ -906,7 +915,7 @@ class _Walk:
         self.rules.append(MatchRule(
             None if sp.kind == "any" else (sp.patterns if sp.resolved else []),
             sp.methods, verdict, self.t.file, sp.line, sp.regex, sp.resolved,
-            "" if sp.resolved else sp.reason, custom_check=self.checked))
+            "" if sp.resolved else sp.reason, custom_check=self.checked, needs=self.needs))
 
     def apply_web(self, c: dict, st: _State) -> None:
         name = c["name"]
@@ -927,8 +936,10 @@ class _Walk:
     # -- verdicts
 
     def verdict(self, name: str, args: list[dict]) -> str:
-        self.checked = ""
+        self.checked, self.needs = "", None
         if name in _VERDICTS:
+            if _VERDICTS[name] == "role":
+                self.needs = self.tested(name, args)
             return _VERDICTS[name]
         if name != "access" or len(args) != 1:
             return "unknown"
@@ -942,7 +953,19 @@ class _Walk:
         self.b.model.cache.setdefault("access_expressions", []).extend(
             (v, self.f.path, self.m.line) for v in vals)
         found = {_spel_verdict(v) for v in vals}
+        each = [spel_needs(v) for v in vals]
+        self.needs = None if None in each else tuple(x for n in each for x in n)
         return found.pop() if len(found) == 1 else "unknown"
+
+    def tested(self, name: str, args: list[dict]) -> tuple | None:
+        """The authorities `hasRole` and the like accept; None when an argument is not read."""
+        out: list[str] = []
+        for a in args:
+            vals = self.b.index.string_values(_normalize(a, self.env), self.f, self.t, self.m)
+            if vals is None:
+                return None
+            out += [x for v in vals for x in _role_names(v, name.endswith("Role"))]
+        return tuple(out) or None
 
     def manager(self, arg) -> str:
         """The verdict of an `access(<manager>)` that is not a SpEL string."""
@@ -1122,7 +1145,8 @@ class _Builder:
                              external or None,
                              _decide_method_security(everything, [m for s in everything for m in s.mains]),
                              signals, hidden or None, default_off=default_off,
-                             enabled=frozenset().union(*(s.enabled for s in everything)))
+                             enabled=frozenset().union(*(s.enabled for s in everything)),
+                             **_merge_anonymous(everything))
 
     def _signals(self, mod) -> ModuleSignals:
         files = [f for f in self.model.files if self.model.module_of(f.path).dir == mod.dir]
@@ -1139,6 +1163,7 @@ class _Builder:
         sig = ModuleSignals(self._starter(mod, enabled), external, None, hidden, default_off, enabled,
                             [*self._method_security(files), *xml_ms], self._boot_mains(mod, files, others),
                             self._scan_filtered(files))
+        sig.anon, sig.anon_unread, sig.anon_widened = _Anonymous(self).read(files, others)
         sig.method_security = _decide_method_security([sig], sig.mains)
         return sig
 
@@ -1865,6 +1890,256 @@ def _launch_classes(n: dict, static: bool) -> list[str] | None:
         a = _normalize(a, {})
         out += [i["type"] for i in _items(a) if isinstance(i, dict) and i.get("k") == "class_lit"]
     return out
+
+
+# -- custom anonymous authorities --------------------------------------------
+
+_ANON_TEXT = re.compile(r"\banonymous\b|AnonymousAuth")
+_HTTP_TEXT = re.compile(r"\b(?:HttpSecurity|ServerHttpSecurity|AnonymousConfigurer|AnonymousSpec)\b")
+# what can hand the holder of one authority another one, or rename what a role test looks for
+_WIDENS = re.compile(r"\b(?:RoleHierarchy\w*|GrantedAuthorityDefaults|GrantedAuthoritiesMapper|rolePrefix)\b")
+_ANON_FILTER = "AnonymousAuthenticationFilter"
+_ANON_PROVIDER = "AnonymousAuthenticationProvider"
+_ANON_SETTERS = ("authenticationFilter", "authenticationProvider")
+_SPEL_HAS = re.compile(r"has(Role|AnyRole|Authority|AnyAuthority)\(([^()]*)\)")
+
+
+def _role_names(value: str, role: bool) -> list[str]:
+    """The authorities that pass a test for the role or authority `value`."""
+    if not role:
+        return [value]
+    return [value, "ROLE_" + value] if value.startswith("ROLE_") else ["ROLE_" + value]
+
+
+def spel_needs(s: str) -> tuple[str, ...] | None:
+    """The authorities the role and authority tests of a SpEL expression accept; None when unread."""
+    out: list[str] = []
+    for kind, args in _SPEL_HAS.findall(s):
+        for q in re.findall(r"'([^']*)'|\"([^\"]*)\"", args):
+            out += _role_names(q[0] or q[1], kind.endswith("Role"))
+    return tuple(out) or None
+
+
+def anonymous_passes(sec: SecurityModel, needs, role: bool = True) -> str:
+    """Why a test may be passed by an anonymous caller through custom anonymous authorities, or ''.
+    `needs` are the authorities that pass a role test (None: unread); `role` False: the test is
+    for authentication, which only unread authorities put in doubt."""
+    if sec.anon_unread:
+        return sec.anon_unread
+    if not role or not sec.anon:
+        return ""
+    if needs is None:
+        return "custom anonymous authorities are set and the authorities tested could not be read"
+    held = sorted(set(needs) & sec.anon)
+    if held:
+        return f"anonymous callers hold {', '.join(held)}"
+    if sec.anon_widened and sec.anon - {"ROLE_ANONYMOUS"}:
+        return ("custom anonymous authorities are set, and a role hierarchy, prefix or mapper may "
+                "give them more")
+    return ""
+
+
+def _chained_on_anonymous(obj, names: set[str]) -> bool:
+    """The receiver `obj` is the anonymous configurer: `x.anonymous()...` or a variable of it."""
+    while isinstance(obj, dict) and obj.get("k") == "call":
+        if obj.get("name") == "anonymous" and not obj.get("args"):
+            return True
+        if obj.get("name") == "getConfigurer" and any(
+                isinstance(a, dict) and _simple(a.get("type")) == "AnonymousConfigurer"
+                for a in obj.get("args") or []):
+            return True
+        obj = obj.get("obj")
+    return isinstance(obj, dict) and obj.get("k") == "name" and obj["id"] in names
+
+
+class _Anonymous:
+    """What the production sources of one module set as the authorities of anonymous callers."""
+
+    def __init__(self, bld: "_Builder") -> None:
+        self.b = bld
+        self.authorities: set[str] = set()
+        self.unread = ""
+        self.filter_read = False
+        self.provider = ""
+
+    def doubt(self, where: str) -> None:
+        self.unread = self.unread or f"the anonymous authorities set at {where} could not be read"
+
+    def values(self, exprs: list, f, t, m, env) -> list[str] | None:
+        out: list[str] = []
+        for raw in exprs:
+            e = _normalize(raw, env)
+            k = e.get("k") if isinstance(e, dict) else None
+            items = None
+            if k == "array":
+                items = e.get("items") or []
+            elif k == "new" and _simple(e.get("type")) == "SimpleGrantedAuthority" and not e.get("anon"):
+                items = e.get("args") or []
+            elif k == "call":
+                head = _simple(_dotted(e.get("obj")))
+                if (head, e.get("name")) in (("AuthorityUtils", "createAuthorityList"),
+                                             ("AuthorityUtils", "commaSeparatedStringToAuthorityList"),
+                                             ("Collections", "singletonList"), ("Collections", "singleton")):
+                    items = e.get("args") or []
+            if items is not None:
+                got = self.values(items, f, t, m, env)
+            else:
+                got = self.b.index.string_values(e, f, t, m)
+            if got is None:
+                return None
+            out += [p.strip() for v in got for p in v.split(",") if p.strip()]
+        return out
+
+    def take(self, exprs: list, f, t, m, env, line: int) -> None:
+        got = self.values(exprs, f, t, m, env)
+        if not got:
+            self.doubt(f"{f.path}:{line}")
+        else:
+            self.authorities.update(got)
+
+    def java(self, f) -> None:
+        text = read_text_safe(self.b.model.root / f.path)
+        if (not f.parsed or f.error_regions) and _ANON_TEXT.search(text):
+            self.doubt(f.path)
+        http = bool(_HTTP_TEXT.search(text))
+        todo = list(iter_types(f))
+        while todo:
+            t = todo.pop()
+            if any(_simple(n) == _ANON_FILTER for n in t.extends):
+                self.doubt(f.path)
+            bodies = [(m, m.body) for m in t.methods]
+            bodies += [(None, x.init) for x in t.fields]
+            for m, body in bodies:
+                nodes = list(_nodes(body))
+                env = _local_env(m) if m is not None else {}
+                if m is not None and any(_an(a) == "Bean" for a in m.annotations):
+                    made = _simple(m.return_type)
+                    if made == _ANON_PROVIDER:
+                        self.provider = self.provider or f"{f.path}:{m.line}"
+                    elif made == _ANON_FILTER and not any(
+                            n.get("k") == "new" and _simple(n.get("type")) == _ANON_FILTER
+                            for n in nodes if isinstance(n, dict)):
+                        self.doubt(f"{f.path}:{m.line}")
+                names = {p.name for p in (m.params if m is not None else ())
+                         if _simple(p.type) in ("AnonymousConfigurer", "AnonymousSpec")}
+                for n in nodes:
+                    if isinstance(n, dict) and n.get("k") == "local" and (
+                            _simple(n.get("type")) in ("AnonymousConfigurer", "AnonymousSpec")
+                            or _chained_on_anonymous(n.get("init"), set())):
+                        names.add(n.get("name"))
+                for n in nodes:
+                    if isinstance(n, TypeDecl):  # an anonymous class
+                        todo.append(n)
+                    else:
+                        self.node(n, f, t, m, env, names, http)
+
+    def node(self, n: dict, f, t, m, env, names: set[str], http: bool) -> None:
+        k, line = n.get("k"), n.get("line", 0)
+        where = f"{f.path}:{line or (m.line if m is not None else 1)}"
+        if k == "new":
+            made, args = _simple(n.get("type")), n.get("args") or []
+            if made == _ANON_FILTER:
+                if n.get("anon") or len(args) not in (1, 3):
+                    self.doubt(where)
+                else:
+                    self.filter_read = True
+                    if len(args) == 3:
+                        self.take(args[2:], f, t, m, env, line)
+            elif made == "AnonymousAuthenticationToken" and len(args) == 3:
+                self.take(args[2:], f, t, m, env, line)
+            elif made == _ANON_PROVIDER:
+                self.provider = self.provider or where
+            elif made == "AnonymousConfigurer":
+                self.doubt(where)
+        elif k == "mref":
+            if _simple(n.get("type") or _dotted(n.get("obj"))) == _ANON_FILTER:
+                self.doubt(where)
+        elif k == "call":
+            name, args = n.get("name"), n.get("args") or []
+            if name == "authorities" and _chained_on_anonymous(n.get("obj"), names):
+                self.take(args, f, t, m, env, line)
+            elif name in _ANON_SETTERS and _chained_on_anonymous(n.get("obj"), names):
+                self.doubt(where)
+            elif name == "anonymous" and len(args) == 1 and http:
+                self.customizer(args[0], f, t, m, env, where)
+
+    def customizer(self, arg, f, t, m, env, where: str) -> None:
+        """The argument of `anonymous(...)`: only a lambda read in full, `X::disable` and
+        `withDefaults()` are known."""
+        k = arg.get("k") if isinstance(arg, dict) else None
+        if k == "mref" and arg.get("name") == "disable":
+            return
+        if k == "call" and arg.get("name") == "withDefaults" and not arg.get("args"):
+            return
+        params = arg.get("params") or [] if k == "lambda" else []
+        if len(params) != 1:
+            self.doubt(where)
+            return
+        nodes = [n for n in _nodes(arg.get("body")) if isinstance(n, dict)]
+        understood: set[int] = set()
+        for n in nodes:
+            if n.get("k") != "call":
+                continue
+            root, calls = _unwind(n)
+            if not (isinstance(root, dict) and root.get("k") == "name" and root["id"] == params[0]):
+                continue
+            understood.add(id(root))
+            for c in calls:
+                if c["name"] == "authorities":
+                    self.take(c.get("args") or [], f, t, m, env, c.get("line", 0))
+                elif c["name"] not in ("principal", "key", "disable", "and"):
+                    self.doubt(where)
+        if any(n.get("k") == "name" and n.get("id") == params[0] and id(n) not in understood for n in nodes):
+            self.doubt(where)
+
+    def xml(self, rel: str) -> None:
+        try:
+            data = (self.b.model.root / rel).read_bytes()
+        except OSError:
+            return
+        if b"nonymous" not in data.replace(b"\0", b""):
+            return
+
+        def element(local, ns, attrs, stack, line) -> None:
+            if local == "anonymous" and ns == _SECURITY_NS:
+                value = attrs.get("granted-authority")
+                if value is None or attrs.get("enabled") == "false":
+                    return
+                if "${" in value or "#{" in value:
+                    self.doubt(f"{rel}:{line}")
+                self.authorities.update(p.strip() for p in value.split(",") if p.strip())
+            elif any(a.endswith((_ANON_FILTER, _ANON_PROVIDER)) for a in attrs.values()):
+                self.doubt(f"{rel}:{line}")
+
+        try:
+            _walk_xml(data, element)
+        except Exception:  # noqa: BLE001 -- malformed or in an unknown encoding
+            self.doubt(rel)
+
+    def read(self, files: list[FileIR], others: list[str]) -> tuple[frozenset, str, bool]:
+        production = [f for f in files if not _is_test_path(self.b._in_module(f))]
+        for f in production:
+            self.java(f)
+        for rel in others:
+            if _is_test_path(rel) or "test" in rel.split("/")[:-1]:
+                continue
+            if rel.lower().endswith(".xml"):
+                self.xml(rel)
+            elif rel.endswith(_UNREAD_SOURCES):
+                text = read_text_safe(self.b.model.root / rel)
+                if _ANON_TEXT.search(text) and (_HTTP_TEXT.search(text) or "AnonymousAuth" in text):
+                    self.doubt(rel)
+        if self.provider and not self.filter_read:
+            self.doubt(self.provider)
+        widened = any(_WIDENS.search(read_text_safe(self.b.model.root / rel))
+                      for rel in [*(f.path for f in production), *(r for r in others if r.endswith(".xml"))])
+        return frozenset(self.authorities), self.unread, widened
+
+
+def _merge_anonymous(sigs: list[ModuleSignals]) -> dict:
+    return {"anon": frozenset().union(*(s.anon for s in sigs)),
+            "anon_unread": next((s.anon_unread for s in sigs if s.anon_unread), ""),
+            "anon_widened": any(s.anon_widened for s in sigs)}
 
 
 def _unproven(e: _Enabler, main: _Main, filtered: str) -> str:
