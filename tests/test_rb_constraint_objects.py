@@ -165,6 +165,12 @@ GATE = {"app/lib/gate.rb": "class Gate\n  def self.ok?(r)\n    r.session[:u].pre
     _m("$req = r\n    Gate.ok?"),
     _m("check(CHECK, r)", "  def check(c, q)\n    c.allow?(q.subdomain)\n  end\n"),
     _m("check(r)", "  def check(q)\n    Gate.ok?(q)\n  end\n"),
+    _m("$r, x = r, 1\n    Gate.ok?"),
+    _m("$r, = r\n    Gate.ok?"),
+    _m("@@r, x = r, 1\n    Gate.ok?"),
+    _m("Current.req, x = r, 1\n    Gate.ok?"),
+    _m("x, *$r = 1, r\n    Gate.ok?"),
+    _m("(x, $r), y = [1, r], 2\n    Gate.ok?"),
     _m("@check.call(r)", "  def initialize\n    @check = Rails.configuration.x.gate\n  end\n"),
 ])
 def test_request_passed_to_unfollowed_code_stays_unknown(tmp_path, body):

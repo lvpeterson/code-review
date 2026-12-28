@@ -534,6 +534,7 @@ def _mount_call(e: Expr) -> Expr | None:
 
 _SENDS = ("send", "__send__", "public_send")
 _UNRESOLVED_MOUNT = "Grape API mounted through a target the scanner cannot resolve"
+_FOREIGN_ROUTE = "Grape route defined inside another API's eval block"
 
 
 def _assigned_consts(project: RubyProject) -> set[str]:
@@ -551,15 +552,30 @@ def _assigned_consts(project: RubyProject) -> set[str]:
     return out
 
 
+_STRING_EVALS = ("class_eval", "instance_eval", "module_eval", "class_exec", "instance_exec")
+
+
+def _string_eval(e: Expr) -> bool:
+    """A `class_eval` / `instance_eval` / `*_exec` given an argument, directly or through `send`: the string it runs
+    is not read, so it may mount any API."""
+    name, args = e.name, e.args
+    if name in _SENDS and args and args[0].kind in ("sym", "str"):
+        name, args = str(args[0].value).lstrip(":"), args[1:]
+    return name in _STRING_EVALS and bool(args or e.kwargs)
+
+
 def _unresolvable_mount(project: RubyProject, e: Expr, nesting: list[str], apis: list[str],
                         assigned: set[str]) -> bool:
-    """Whether `e` mounts something the engine cannot name: a variable or other expression, a constant alias, or a
-    `send` whose method or target is not literal. A constant the project never assigns is an external class."""
+    """Whether `e` mounts something the engine cannot name: a variable or other expression, a constant alias, a
+    `send` whose method or target is not literal, or a string eval. A constant the project never assigns is an
+    external class."""
     from languages.ruby.engine.grape_routes import _mount_pairs
 
     def alias(name: str) -> bool:
         return project.resolve_const(name, nesting) is None and any(p in assigned for p in name.split("::"))
 
+    if _string_eval(e):
+        return True
     if e.name in _SENDS and e.args and e.args[0].kind not in ("sym", "str"):
         # which method is called is not known: it counts when a Grape API is the receiver or an argument
         for x in ([e.receiver] if e.receiver is not None else []) + e.args[1:] + list(e.kwargs.values()):
@@ -868,6 +884,9 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
         auth_src = [s for s in auth_src if s not in inherited]
         proven = [s for s in proven if s not in inherited]
         unknowns += [f"API {a} is also mounted outside a Grape class ({outside[a]})" for a in hidden]
+    if route.foreign:       # the route belongs to the eval's receiver: the enclosing class's filters do not run
+        auth_src, proven = [], []
+        unknowns.insert(0, _FOREIGN_ROUTE)
     unresolved = project.cache.get("grape_mount_unresolved")
     if unresolved:      # it may be any API: no route's filters are known to be all that runs
         auth_src, proven = [], []

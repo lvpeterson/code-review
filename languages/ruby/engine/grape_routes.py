@@ -51,6 +51,7 @@ class GrapeRoute:
     filters: list = field(default_factory=list)
     helpers: list = field(default_factory=list)
     version: dict = field(default_factory=dict)
+    foreign: bool = False         # written inside `X.class_eval` or the like: not a route of `api`
 
 
 @dataclass(frozen=True)
@@ -64,7 +65,7 @@ class _Ctx:
     route_params: tuple = ()
     param_sets: dict = field(default_factory=dict)
     dyn: str | None = None
-    foreign: bool = False         # inside `X.class_eval` or the like: a `mount` here is X's
+    foreign: bool = False         # inside `X.class_eval` or the like: routes, filters and mounts here are X's
 
 
 def _lit(e: Expr | None) -> str | None:
@@ -280,9 +281,14 @@ class _Walker:
             return UNRESOLVED
         return _clean(t)
 
+    def _foreign_gap(self, ctx: _Ctx, line: int, what: str) -> None:
+        if ctx.foreign:
+            self.gap(line, f"grape: {what} inside another API's eval block")
+
     def namespace(self, e: Expr, ctx: _Ctx, stack: tuple[str, ...]) -> None:
         if e.block is None:
             return
+        self._foreign_gap(ctx, e.line, e.name)
         segs = ctx.segs
         if e.args:
             segs = segs + (self._seg(e.args[0], e.line, f"{e.name} path"),)
@@ -291,6 +297,7 @@ class _Walker:
     def route_param(self, e: Expr, ctx: _Ctx, stack: tuple[str, ...]) -> None:
         if e.block is None:
             return
+        self._foreign_gap(ctx, e.line, "route_param")
         n = _lit(e.args[0]) if e.args else None
         if n is None:
             self.gap(e.line, "grape: route_param name not a literal")
@@ -343,6 +350,7 @@ class _Walker:
             blk = _unresolved_block(e.line)
             self.gap(e.line, f"grape: {e.name} filter has no literal block")
         self._dyn(ctx, e.line, f"{e.name} filter")
+        self._foreign_gap(ctx, e.line, f"{e.name} filter")
         return replace(ctx, filters=ctx.filters + (blk,))
 
     def helpers(self, e: Expr, ctx: _Ctx) -> _Ctx:
@@ -514,8 +522,10 @@ class _Walker:
                     parts += list(ctx.segs) + [path]
                     full = "/" + "/".join(x for x in (_clean(p) for p in parts) if x)
                     self._dyn(ctx, e.line, f"route {verb} {full}")
+                    self._foreign_gap(ctx, e.line, f"route {verb} {full} defined")
                     self.routes.append(GrapeRoute(verb, full, self.api, self.file, e.line, blk.end_line, blk,
-                                                  list(params), list(ctx.filters), list(ctx.helpers), dict(ver)))
+                                                  list(params), list(ctx.filters), list(ctx.helpers), dict(ver),
+                                                  ctx.foreign))
 
     # ---- mount ----
     def mount(self, e: Expr, ctx: _Ctx, stack: tuple[str, ...]) -> None:

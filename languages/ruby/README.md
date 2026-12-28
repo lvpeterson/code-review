@@ -339,7 +339,7 @@ understood when it may hand the request to code the scanner does not follow: a c
 the constraint itself that gets a block, `&x` (other than `&:name`) or an argument that is not a literal or a constant
 (`$check.call(r)`, `CHECK.call(r)`, `@check.call(r)`, `Gate.ok?(r.subdomain)`), a `case` on the request with a constant
 or other non-literal `when` pattern, or storing a non-constant value in a global, a class variable or another object's
-attribute. Methods called on the request itself or on a literal (`%w[a b].include?(r.subdomain)`) may take values read
+attribute (also as one element of a multiple assignment such as `$r, x = r, 1`). Methods called on the request itself or on a literal (`%w[a b].include?(r.subdomain)`) may take values read
 from the request, though not the request itself. Such a constraint, a class not
 in the project, a partial or dynamic class, or one with no matching `matches?` leaves the route `unknown`.
 
@@ -428,13 +428,20 @@ the first Ruby result. The engine records gaps for, among others:
   JSON, HTML and SARIF reports carry every analysis gap.
 - A Grape API mounted by a `mount` the scanner does not follow as part of a Grape class (an engine initializer,
   `to_prepare`, a method or any other code outside a Grape class body; `X.mount` with an explicit receiver; or a `mount`
-  inside `X.class_eval`, `instance_eval`, `class_exec` or `instance_exec`, also when written inside a Grape class body)
+  inside a block given to `X.class_eval`, `instance_eval`, `class_exec` or `instance_exec`, also when written inside a
+  Grape class body; the string form of these is the eval rule below)
   may run behind filters and a mount path the scanner cannot see. A Rails `mount` of the constant in a routes file is
   followed and is not one. The routes of such an API, and of every API mounted inside it, are never `unprotected`. They
   stay `protected` only through a trusted authenticator declared in the route's own API class (its superclasses and
   included modules count); one declared by an API or routes file that mounts it elsewhere does not. Otherwise they are
   `unknown` with the reason `API <X> is also mounted outside a Grape class (<file>:<line>)` and a gap. Their paths are
   reported without the hidden mount path.
+- A route, namespace or filter written inside `X.class_eval`, `instance_eval`, `class_exec`, `instance_exec` or
+  `module_eval` / `module_exec` in a Grape class body belongs to `X`, not to that class: such a route is `unknown` with
+  the reason `Grape route defined inside another API's eval block`, with a gap.
+- A `class_eval`, `instance_eval`, `module_eval`, `class_exec` or `instance_exec` that is given an argument (a string,
+  a heredoc or any other expression; also through `send`), on any receiver or none, anywhere in the project, may run
+  code that mounts any API: it is treated like the unnameable `mount` below.
 - A `mount` whose target the scanner cannot name (a variable or loop element, any other expression that is not a
   constant, such as `ActionCable.server` or `App.new`, a constant alias, or a `send` with a non-literal method or
   target involving a Grape API) may mount any API: every Grape route in the project is then `unknown` with the reason

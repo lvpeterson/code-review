@@ -758,6 +758,16 @@ def _is_request(e: Expr, roots: set[str]) -> bool:
     return e.kind == "self" or name in roots
 
 
+def _targets(t: Expr):
+    """The places an assignment stores into: each element of a multiple assignment, nested and splatted ones too."""
+    if t.kind == "array" or (t.kind == "other" and t.value == "rest_assignment"):
+        for x in t.args:
+            if x is not None:
+                yield from _targets(x)
+    else:
+        yield t
+
+
 def _local_roots(stmts: list[Stmt], params: set[str]) -> set[str]:
     """`params` (request objects) plus the locals only ever assigned a chain rooted in one."""
     good, bad = set(params), set()
@@ -809,9 +819,10 @@ def _identity_reason(project: RubyProject, cls: str, m: MethodIR, singleton: boo
             t = st.target
             if (st.kind in ("assign", "opassign") and t is not None and st.expr is not None
                     and not _constant_data(st.expr)
-                    and (t.kind in ("gvar", "cvar")
-                         or (t.kind == "call" and t.receiver is not None and t.receiver.kind != "self"
-                             and not _request_rooted(t.receiver, roots)))):
+                    and any(x.kind in ("gvar", "cvar")
+                            or (x.kind == "call" and x.receiver is not None and x.receiver.kind != "self"
+                                and not _request_rooted(x.receiver, roots))
+                            for x in _targets(t))):
                 return "stores a value where code the scanner does not follow can read it"
             if st.kind == "case" and st.expr is not None and _is_request(st.expr, roots) and not all(
                     p.kind != "const" and _constant_data(p)

@@ -477,3 +477,76 @@ def test_external_constant_mount_is_not_unresolvable(tmp_path, wire):
     files = {**DEVISE, "app/api/root.rb": _api("Root"), "config/initializers/api.rb": wire}
     _, r = grp(tmp_path, files)
     assert [v.state for v in _at(r, "/root")] == [UNPROTECTED]
+
+
+@pytest.mark.parametrize("wire", [
+    "API::Open.class_eval('mount API::Things')\n",
+    "API::Open.instance_eval('mount API::Things')\n",
+    "API::Open.module_eval(\"mount #{name}\")\n",
+    "API::Open.class_eval <<~RUBY\n  mount API::Things\nRUBY\n",
+    "API::Open.class_eval(code)\n",
+    "API::Open.class_eval(CODE, __FILE__, 1)\n",
+    "API::Open.class_exec('x')\n",
+    "API::Open.instance_exec(code)\n",
+    "API::Open.send(:class_eval, 'mount API::Things')\n",
+    "API::Open.public_send('instance_eval', code)\n",
+    "target.class_eval(code)\n",
+    "class Foo\n  class_eval 'def x; end'\nend\n",
+    "def wire!\n  instance_eval(@src)\nend\n",
+])
+def test_string_eval_is_an_unresolvable_mount(tmp_path, wire):
+    files = {**DEVISE, "app/api/root.rb": _api("Root", AUTH), "app/api/open.rb": _api("Open"),
+             "app/api/things.rb": _api("Things"), "config/initializers/api.rb": wire}
+    p, r = grp(tmp_path, files)
+    for path in ("/root", "/things"):
+        for v in _at(r, path):
+            assert v.state == UNKNOWN and any(UNRESOLVABLE in x for x in v.reasons), (path, v.state, v.reasons)
+    assert any(UNRESOLVABLE in g.reason and g.file == "config/initializers/api.rb" for g in p.gaps)
+
+
+@pytest.mark.parametrize("inner", [
+    "    API::Open.class_eval('mount API::Things')\n", "    instance_eval(code)\n"])
+def test_string_eval_in_a_grape_body_is_an_unresolvable_mount(tmp_path, inner):
+    files = {**DEVISE, "app/api/root.rb": _api("Root", AUTH + inner), "app/api/things.rb": _api("Things")}
+    _, r = grp(tmp_path, files)
+    for v in _at(r, "/root"):
+        assert v.state == UNKNOWN and any(UNRESOLVABLE in x for x in v.reasons), v.reasons
+
+
+def test_block_eval_without_a_string_is_not_unresolvable(tmp_path):
+    files = {**DEVISE, "app/api/root.rb": _api("Root"),
+             "config/initializers/api.rb": "Foo.class_eval do\n  x\nend\nFoo.instance_eval(&blk)\n"}
+    _, r = grp(tmp_path, files)
+    assert [v.state for v in _at(r, "/root")] == [UNPROTECTED]
+
+
+INSIDE = "Grape route defined inside another API's eval block"
+SECRET = "get '/secret' do\n      'x'\n    end"
+
+
+@pytest.mark.parametrize("inner,path", [
+    (f"    API::Open.class_eval do\n    {SECRET}\n    end\n", "/secret"),
+    (f"    API::Open.instance_eval do\n    {SECRET}\n    end\n", "/secret"),
+    (f"    API::Open.send(:class_eval) do\n    {SECRET}\n    end\n", "/secret"),
+    (f"    API::Open.class_eval do\n      namespace :n do\n    {SECRET}\n      end\n    end\n", "/n/secret"),
+    (f"    API::Open.class_exec do\n      route_param :id do\n    {SECRET}\n      end\n    end\n", "/:id/secret"),
+    (f"    [1].each {{ API::Open.class_eval do\n    {SECRET}\n    end }}\n", "/secret"),
+    (f"    API::Open.class_eval do\n      before {{ warden.authenticate! }}\n    {SECRET}\n    end\n", "/secret"),
+    ("    API::Open.class_eval do\n      get '/secret' do\n        warden.authenticate!\n      end\n    end\n",
+     "/secret"),
+])
+def test_route_inside_a_foreign_eval_block_is_unknown(tmp_path, inner, path):
+    files = {**DEVISE, "app/api/root.rb": _api("Root", AUTH + inner), "app/api/open.rb": _api("Open")}
+    p, r = grp(tmp_path, files)
+    v = r[path]
+    assert v.state == UNKNOWN and any(INSIDE in x for x in v.reasons), (v.state, v.reasons)
+    assert any(INSIDE in g.reason and g.file == "app/api/root.rb" for g in p.gaps)
+    assert [x.state for x in _at(r, "/root")] == [PROTECTED]
+
+
+def test_filter_inside_a_foreign_eval_block_is_a_gap_and_protects_nothing(tmp_path):
+    inner = "    API::Open.class_eval do\n      before { warden.authenticate! }\n    end\n"
+    files = {**DEVISE, "app/api/root.rb": _api("Root", inner), "app/api/open.rb": _api("Open")}
+    p, r = grp(tmp_path, files)
+    assert [x.state for x in _at(r, "/root")] == [UNPROTECTED]
+    assert any("before filter inside another API's eval block" in g.reason for g in p.gaps)
