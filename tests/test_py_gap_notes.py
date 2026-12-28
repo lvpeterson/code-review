@@ -32,11 +32,28 @@ def _notes(tmp_path, files, frameworks, prefix) -> list:
     return [n for r in run_results(tmp_path, files, frameworks) for n in r.notes if n.startswith(prefix)]
 
 
-@pytest.mark.parametrize("call", [
+_BULK_CALLS = [
     "dynamodb.batch_get_item(RequestItems={})",
     "client.batch_write_item(RequestItems={})",
     "client.transact_get_items(TransactItems=[])",
     "client.transact_write_items(TransactItems=[])",
+]
+
+
+# Batches and transactions are checked in Lambda handlers, and only there.
+@pytest.mark.parametrize("call", _BULK_CALLS)
+def test_a_batch_or_transaction_outside_lambda_is_counted(tmp_path, call):
+    notes = _notes(tmp_path, _flask(call), ["flask"], _DYN)
+    assert len(notes) == 1 and "1 DynamoDB call " in notes[0] and "batch, transact" in notes[0], notes
+
+
+@pytest.mark.parametrize("call", _BULK_CALLS)
+def test_a_batch_or_transaction_in_lambda_is_not_counted_as_unchecked(tmp_path, call):
+    notes = _notes(tmp_path, _lambda(call), ["lambda"], _DYN)
+    assert not any("not checked for whose data" in n for n in notes), notes
+
+
+@pytest.mark.parametrize("call", [
     "client.execute_statement(Statement='SELECT * FROM t')",
     "client.batch_execute_statement(Statements=[])",
     "client.execute_transaction(TransactStatements=[])",
