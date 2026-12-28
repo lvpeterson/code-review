@@ -321,3 +321,32 @@ def test_xml_bean_of_a_security_class_is_unknown_beside_a_chain(tmp_path):
 ])
 def test_xml_without_a_security_class_changes_nothing(tmp_path, xml):
     assert auth(tmp_path, [BOOT, WEB], {"src/main/resources/a.xml": xml})["state"] == "protected"
+
+
+# -- config files the loader does not read --------------------------------------
+
+@pytest.mark.parametrize("path,text", [
+    ("conf/application.properties", "spring.autoconfigure.exclude=a.b.Vendor\n"),
+    ("conf/application-x.yml", "spring:\n  autoconfigure:\n    exclude: a.b.Vendor\n"),
+])
+def test_config_outside_the_default_folder_is_unknown(tmp_path, path, text):
+    got = auth(tmp_path, [BOOT, WEB], {path: text})
+    assert got["state"] == "unknown" and "outside the default resources folder" in got["reason"] and path in got["reason"]
+
+
+def test_custom_gradle_resources_root_is_unknown(tmp_path):
+    got = mixed(tmp_path, {
+        "build.gradle": "sourceSets { main { java { srcDirs = ['src'] }; resources { srcDirs = ['conf'] } } }\n"
+                        f"dependencies {{ implementation '{BOOT}:3'\n implementation '{WEB}:3' }}",
+        "src/x/C.java": CTL,
+        "conf/application.properties": "spring.autoconfigure.exclude=o.s.SecurityAutoConfiguration\n"})
+    assert got["state"] != "protected"
+
+
+def test_a_normal_app_stays_protected(tmp_path):
+    got = auth(tmp_path, [BOOT, WEB], {
+        **app("@SpringBootApplication(exclude = DataSourceAutoConfiguration.class)"),
+        "src/main/java/x/S.java": CHAIN, "src/main/resources/logback.xml": "<configuration/>",
+        "src/test/resources/application.properties": "spring.autoconfigure.exclude=x\n",
+        "src/main/resources/application.properties": "spring.profiles.active=@activated@\nserver.port=1\n"})
+    assert got["state"] == "protected"

@@ -1357,6 +1357,10 @@ class _Builder:
         for f in files:
             if boot_default.EXCLUDE_KEY in read_text_safe(self.model.root / f.path):
                 undecided.append(f"{f.path} sets {boot_default.EXCLUDE_KEY} in code")
+        for rel, text in boot_default.unread_configs(self.model, mod):
+            if boot_default.may_exclude(text):
+                undecided.append(f"config file outside the default resources folder: {rel} may exclude "
+                                 "auto-configurations")
         # settings the loader does not read: other files on the classpath, and skipped YAML
         base = self.model.root / mod.dir if mod.dir else self.model.root
         loaded = {appconfig._rel(path, self.model.root) for _, path, _ in appconfig._candidate_files(base)}

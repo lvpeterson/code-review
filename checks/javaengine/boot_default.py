@@ -67,6 +67,11 @@ def unread_configs(model, mod) -> list[tuple[str, str]]:
     return cache[mod.dir]
 
 
+def may_exclude(text: str) -> bool:
+    """The text of a configuration file can exclude auto-configurations."""
+    return EXCLUDE_KEY in text or ("autoconfigure:" in text and "exclude" in text)
+
+
 def _web_kind(artifact: str) -> str | None:
     if artifact in _WEB_ARTIFACTS:
         return _WEB_ARTIFACTS[artifact]
