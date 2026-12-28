@@ -243,3 +243,36 @@ def test_auth001_does_not_skip_an_unresolved_route():
     kept.meta["auth_unresolved"] = "differs"
     got = check_missing_auth_indicator([kept, skipped], {"RolesAllowed"})
     assert [f.route.handler_name for f in got] == ["a"]
+
+
+EJB_RES = '%s@Path("/r") class R { @RolesAllowed("a") @GET public void a() {} }\n'
+OFF = {WEB: ROLE_XML % "false"}
+
+
+@pytest.mark.parametrize("head", [
+    "import jakarta.ejb.Stateless;\n@Stateless ",
+    "import javax.ejb.Singleton;\n@Singleton ",
+    "import jakarta.ejb.*;\n@Stateful ",
+    "@jakarta.ejb.Stateless ",
+])
+def test_ejb_resource_enforcement_is_never_off(tmp_path, head):
+    auth, fs = run(tmp_path, EJB_RES % head, RESTEASY, OFF)
+    assert auth["a"]["state"] == "unknown" and "EJB" in auth["a"]["reason"]
+    assert not ids(fs, "JAVA-AUTHZ-003")
+
+
+def test_ejb_on_the_resource_subclass_and_beside_a_plain_resource(tmp_path):
+    src = ('import jakarta.ejb.Stateless;\nclass Base { @RolesAllowed("a") @GET public void a() {} }\n'
+           '@Stateless @Path("/r") class R extends Base {}\n')
+    auth, fs = run(tmp_path / "a", src, RESTEASY, OFF)
+    assert auth["a"]["state"] == "unknown" and not ids(fs, "JAVA-AUTHZ-003")
+    src = EJB_RES % "import jakarta.ejb.Stateless;\n@Stateless " \
+        + '@Path("/s") class S { @RolesAllowed("a") @GET public void b() {} }\n'
+    auth, fs = run(tmp_path / "b", src, RESTEASY, OFF)
+    assert auth["b"]["state"] == "unprotected" and len(ids(fs, "JAVA-AUTHZ-003")) == 1
+    assert "on b " in ids(fs, "JAVA-AUTHZ-003")[0].description
+
+
+def test_cdi_singleton_is_not_an_ejb(tmp_path):
+    auth, fs = run(tmp_path, EJB_RES % "import jakarta.inject.Singleton;\n@Singleton ", RESTEASY, OFF)
+    assert auth["a"]["state"] == "unprotected" and len(ids(fs, "JAVA-AUTHZ-003")) == 1

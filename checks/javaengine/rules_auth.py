@@ -200,7 +200,7 @@ def _unenforced_findings(model, routes) -> list:
     for r in sorted((r for r in routes if r.meta.get("kind") == "jaxrs" and r.auth_decorators),
                     key=lambda r: (r.file, r.line, r.path)):
         for unit in units.units_for(model, r.meta.get("controller_file") or r.file):
-            if auth_jaxrs.enforcement(model, unit)[0] == "off":
+            if auth_jaxrs.resource_enforcement(model, unit, r)[0] == "off":
                 first.setdefault(unit, r)
     out = []
     for unit, r in sorted(first.items()):

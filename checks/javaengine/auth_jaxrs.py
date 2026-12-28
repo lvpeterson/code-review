@@ -18,6 +18,9 @@ _STANDARD = {"RolesAllowed": _PERMIT_STYLE, "PermitAll": _PERMIT_STYLE, "DenyAll
 _QUARKUS_ONLY = {"Authenticated", "PermissionsAllowed"}
 _ROLE_PARAM = "resteasy.role.based.security"
 _ROLES_FEATURE = "RolesAllowedDynamicFeature"
+# The container of these enforces @RolesAllowed itself, whatever the JAX-RS runtime is told.
+_EJB = {"Stateless", "Singleton", "Stateful"}
+_EJB_PACKAGES = ("jakarta.ejb", "javax.ejb")
 _EXITS = {"return", "break", "continue", "yield"}
 _REQUEST_CONTEXT = "ContainerRequestContext"
 # Annotations that leave a filter class registered in every build and for every request.
@@ -238,6 +241,35 @@ def _enforcement(model, unit: str) -> tuple[str, str]:
                        "extension shows that the runtime applies it")
 
 
+def _ejb(model, a, f) -> bool:
+    """Whether `a` may be an EJB component annotation. `Singleton` also exists in CDI, so it counts
+    only with an EJB import or package."""
+    name = _simple(a.name)
+    if name not in _EJB:
+        return False
+    if "." in a.name:
+        return a.name.rpartition(".")[0] in _EJB_PACKAGES
+    if model.index.resolve_type(a.name, f) is not None:
+        return False
+    single = [i for i in f.imports if not i.endswith(".*") and i.rsplit(".", 1)[-1] == name]
+    if single:
+        return any(i.rpartition(".")[0] in _EJB_PACKAGES for i in single)
+    return name != "Singleton" or any(i.endswith(".*") and i[:-2] in _EJB_PACKAGES for i in f.imports)
+
+
+def resource_enforcement(model, unit_dir: str, route) -> tuple[str, str]:
+    """`enforcement` for one route: an EJB resource is never `off`."""
+    state, why = enforcement(model, unit_dir)
+    if state != "off":
+        return state, why
+    found = auth._locate(model, route)
+    owners = [x for x in (found[0] if found else None, _controller(model, route)) if x is not None]
+    types = [y for x in owners for y in [x, *model.index.supertypes(x)]] + _located_types(model, route)[0]
+    if any(_ejb(model, a, model.index.file_of(t)) for t in types for a in t.annotations):
+        return "unknown", f"the resource is an EJB, whose container applies them itself ({why})"
+    return state, why
+
+
 # -- annotations -----------------------------------------------------------------
 
 def _standard(model, a, f) -> str | None:
@@ -315,9 +347,9 @@ def _located_types(model, route) -> tuple[list[TypeDecl], list[tuple[TypeDecl, M
     return types, methods
 
 
-def _verdict(model, unit: str, name: str, a) -> AuthVerdict:
+def _verdict(model, unit: str, route, name: str) -> AuthVerdict:
     source = f"@{name}"
-    state, why = enforcement(model, unit)
+    state, why = resource_enforcement(model, unit, route)
     if state == "off":
         return AuthVerdict("unprotected", source, f"@{name} is not enforced: {why}")
     if state == "unknown":
@@ -339,7 +371,7 @@ def _annotation_layer(model, unit: str, route) -> AuthVerdict | None:
         c = _controller(model, route)
         owners = [t, *model.index.supertypes(t), *([c, *model.index.supertypes(c)] if c else [])]
         if _any_security(model, [*owners, *types], [(t, m), *methods]):
-            state, why = enforcement(model, unit)
+            state, why = resource_enforcement(model, unit, route)
             if state == "off":
                 return AuthVerdict("unprotected", "", f"the security annotations are not enforced: {why}")
             return AuthVerdict("unknown", "", "whether security annotations of a sub-resource or its locator "
@@ -352,7 +384,7 @@ def _annotation_layer(model, unit: str, route) -> AuthVerdict | None:
     if name == "?":
         return AuthVerdict("unknown", "", a)
     if name:
-        return _verdict(model, unit, name, a)
+        return _verdict(model, unit, route, name)
     if not defaults:
         return None
     if q.default_roles:
