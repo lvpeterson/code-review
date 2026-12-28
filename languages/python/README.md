@@ -588,23 +588,42 @@ augmented or loop-target write is not proven. Key names held in constants are
 read like literal ones.
 
 In Lambda handlers a key, item or values dict that leaves the function's sight
-is judged by what can be written into it: under a second name, on `self`, in a
-list or `params` dict that holds it, in the caller that passed it in, and in the
-project functions it is handed to, which are read. A write of client data there
-is judged as if the handler made it. Code that is given the dict and cannot be
-read (a library, or a helper past the value flow's depth and frame limits) is
-REVIEW, also when the handler has no client data in it. Claims that the client
-can write over (`c = claims; c.update(body)`) are not the user. In web routes a
-dict that is given away is still not proven, but it is not followed.
+is judged by what can be written into it: under a second name; through an
+expression (a comprehension, a serializer, a JSON round trip); taken out of a
+list or dict that holds it (a loop, a subscript, `get`, `values`, `items`); kept
+on an object, where the attribute is followed by its name through every method
+of the handler; in the caller that passed it in; and in the project functions it
+is handed to, which are read. A write of client data found there is judged as if
+the handler made it, and a use that is not known to be a pure read is REVIEW.
+Library code that is given the dict adds client data only if it is also given
+some (another argument, the receiver, or a project function it could call):
+REVIEW then, nothing otherwise. Project code that is missing, did not parse or
+lies past the value flow's depth and frame limits is REVIEW. Claims that the
+client can write over (`c = claims; c.update(body)`) are not the user. In web
+routes a dict that is given away is still not proven, but it is not followed.
 
-A tenant or account claim (`custom:tenant_id`, `account_id`, `org_id`) is many
-users' id. Beside a column that names a person (`user_id`, `owner_id`,
-`username`, `email`, `created_by` and the like) whose value the client chooses,
-it clears nothing, with or without a table definition, and neither does a
-condition on the tenant. Beside an ordinary id (`order_id`) it clears as the
-user does (tenant isolation). On Lambda, a token the handler verifies itself
-with `jwt.decode`, a key the client does not choose and `algorithms` counts as
-the user; in a Flask view it still does not.
+A row the handler loaded and writes back (`put_item(Item=row)`) is its own only
+while the client cannot replace a key attribute of it: `row.update(body)`,
+`{**row, **body}`, `row[k] = body[k]` and `row['user_id'] = body['user_id']` are
+reported, `row['title'] = body['title']` is not. The key names come from the
+table definition and the `Key` that loaded the row; with neither, names that
+look like a key or an owner column count.
+
+Only the claims that name one user (`sub`, `username`, `cognito:username`,
+`email`, `uid`, `user_id`, `oid`, `principalId` and the like) are the user's own
+id. Any other claim (`custom:tenant_id`, `custom:tid`, `custom:role`,
+`account_id`) is shared by many users. Beside a column that names a person by a
+word in it (`user_id`, `owner`, `employee_id`, `patient_id`, `userEmail`), or a
+value that starts `USER#`, `OWNER#` or `MEMBER#`, whose value the client chooses,
+it clears nothing, with or without a table definition, in a key, an item or a
+query filter (string or `Attr`), and neither does a condition on it. Beside an
+ordinary id (`order_id`) it clears as the user does (tenant isolation). On
+Lambda, a token the handler verifies itself with `jwt.decode`, `algorithms` the
+client does not choose and a key of the server's counts as the user; the client
+may choose which key (`JWKS[kid]`), not supply it. In a Flask view a token
+verified this way still does not count. A key dict passed to a function as a
+parameter is read from the caller's argument, and is REVIEW when that cannot be
+done.
 
 Key names come from Terraform `aws_dynamodb_table`, SAM, CloudFormation and
 serverless tables, and boto3 `create_table`, indexes included. A declaration is
@@ -640,9 +659,12 @@ unresolved placeholder, `or`, `not` or `<>` clears nothing.
 
 In Lambda handlers each Key, Item and ConditionExpression of `batch_get_item`,
 `batch_write_item`, `transact_get_items` and `transact_write_items` is judged
-like the single call; a request list that cannot be read is REVIEW when client
-data reaches it. A check of the returned items against the user is not credited
-for a batch or transaction read. `put_item` and `delete_item` on a
+like the single call. A slice, a sorted copy, a loop over chunks or a list
+received as a parameter has the entries of its list. A request that cannot be
+read is REVIEW when client data reaches it, and a request list filled in place
+that cannot be read is REVIEW when the handler has client data at all. A check of
+the returned items against the user is not credited for a batch or transaction
+read. `put_item` and `delete_item` on a
 `batch_writer` are judged like the table's, but without its table definition.
 PartiQL statements, `scan` and paginators are not analysed. In web routes only
 `get_item` is checked for ownership: `query`, `put_item`, `update_item`,
@@ -745,11 +767,14 @@ Object, property and function level authorization
 - `or_(owner == user, public == True)` and `filter(region=user.region)` count as limited to the user; `owner__in=[request.user, None]` counts as owned.
 - A plain `begins_with(sub)` condition counts as limited; `sub` in a non-key `Key` attribute or in an SQL comment reads as scoping.
 - DynamoDB PartiQL statements, `scan` and paginators are not read as keyed access; in web routes neither are `query`, `put_item`, `update_item`, `delete_item`, batches and transactions.
-- A DynamoDB key or item that a function changes without being given it (a module-level dict, another object's attribute, a nested dict reached through a second name such as `c = event['requestContext']; c['authorizer'].update(body)`) is not followed.
-- A tenant or account claim beside a client value in a column that does not name a person (`sk`, `member`, a composite such as `f'USER#{id}'` under `sk`) is clean, as is a check of the loaded object's tenant on a client-chosen user's key.
+- A DynamoDB key or item that a function changes without being given it (a module-level dict, a nested dict reached through a second name such as `c = event['requestContext']; c['authorizer'].update(body)`) is not followed. A method called on what another method returns (`Rec(sub).apply(body).save()`) is not followed at all, so a DynamoDB call inside it is not checked.
+- A tenant or account claim beside a client value in a column that does not name a person (`sk`, `member`, `participant_id`, a composite such as `f'ITEM#{id}'`) is clean, as is a check of the loaded object's tenant on a client-chosen user's key.
+- Library code given only a key or item is trusted not to write client data into it; an absolute import the project does not have is taken for a library.
+- A loaded row written back with a key attribute of an ordinary name (`name`, `slug`) replaced is clean when neither a table definition nor the loading `Key` shows the key names.
+- A batch or transaction call that no handler reaches is neither checked nor listed.
 - Without readable key names, a `pk` holding the user is trusted to be the partition key, an owner-named column is trusted to hold the owner, and a `put_item` with no client-chosen attribute that looks like a key (`{'tenant': ..., 'user_id': sub}`) is clean.
 - A DynamoDB table declared by CDK, in a console or by a module without `hash_key` is not seen, so a declaration read elsewhere speaks for it; a template under `examples/` counts as one. An environment variable changed through an alias of `os.environ`, by `load_dotenv(override=True)`, in CDK `environment=` or in a template without `AWS::` text is not seen.
-- A key passed to a function as a parameter is not laid out: a `ConditionExpression` beside it is read as a real check.
+- Beside a key passed to a function as a parameter, a `ConditionExpression` is read as a real check.
 - An environment variable is resolved from Lambda definitions in Terraform and templates: a service that gets the same name from somewhere else (a container definition, a shell) is assumed to get the same table.
 - A self-referencing foreign key (`Order.objects.get(pk=item_id, order=order_id)`) is credited; a key overwritten through an alias after `pk=sub` is not seen.
 - An intermediate name (`shop = order.shop`) is still treated as owned; `.get()` and `.filter_by()` on a relation of a loaded object are not load sites.

@@ -110,15 +110,17 @@ def _dynamo_note(project: PyProject, running) -> list:
         shown = ", ".join(f"{file}:{line}" for file, line, _col, _leaf in unread[:5])
         kinds = "PartiQL, scan or paginator" if "aws_lambda" in running \
             else "batch, transact, PartiQL, scan or paginator"
-        parts.append(f"{len(unread)} DynamoDB {'call' if len(unread) == 1 else 'calls'} ({kinds}) {'was' if len(unread) == 1 else 'were'} not checked for whose data "
-                     f"{'it reaches' if len(unread) == 1 else 'they reach'}: {shown}{', ...' if len(unread) > 5 else ''}.")
+        one = len(unread) == 1
+        parts.append(f"{len(unread)} DynamoDB {'call' if one else 'calls'} ({kinds}) "
+                     f"{'was' if one else 'were'} not checked for whose data "
+                     f"{'it reaches' if one else 'they reach'}: {shown}{', ...' if len(unread) > 5 else ''}.")
     if _WEB & set(running) and (keyed - {"get_item"} or bulk):
         parts.append("In web routes only get_item is checked for whose data it reaches, not query, put_item, "
                      "update_item, delete_item, batch or transact calls.")
     if keyed:
-        parts.append("A key or item that a function changes without being given it (a module-level dict, another "
-                     "object's attribute), or a tenant or account claim beside a client value in a column that does "
-                     "not name a person (such as `sk`), can go unreported.")
+        parts.append("A key or item that a function changes without being given it (a module-level dict), a call "
+                     "inside a method called on what another method returns, or a tenant or account claim beside a "
+                     "client value in a column that does not name a person (such as `sk`), can go unreported.")
     return [f"DynamoDB limits: {' '.join(parts)}"] if parts else []
 
 
