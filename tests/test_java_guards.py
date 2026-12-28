@@ -3,6 +3,7 @@ import time
 import pytest
 from javaengine_util import write_tree, fresh_model
 from checks.javaengine import guards
+from checks.javaengine.ir import iter_types
 
 def guard(root, body, *, head="class AuthFilter extends OncePerRequestFilter",
           sig="protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)", extra=""):
@@ -486,4 +487,84 @@ def test_comparing_two_constants_is_not_a_denial(tmp_path, expr):
     fields = ('static final int N = 1 + 1; static final int M = N; static final String A = "a"; '
               'static final String B = "a" + "";')
     g = guard(tmp_path, f"return {expr};", head=_I[0], sig=_I[1], extra=fields)
+    assert g.verdict == "unknown", g.reason
+
+
+# -- fix round 3: a called name must be one the walk can place --------------------------------
+
+_V = ("class G implements AccessDecisionVoter<Object>",
+      "public int vote(Authentication a, Object o, Collection<X> c)")
+_DECIDE = {
+    "manager": (_A, "return new AuthorizationDecision({});"),
+    "voter": (_V, "return ({}) ? ACCESS_GRANTED : ACCESS_DENIED;"),
+    "boolean": (_I, "return {};"),
+}
+_STATIC_ONE = "import static org.lib.Sec.currentUser;\n"
+_STATIC_ALL = "import static org.lib.Sec.*;\n"
+# (imports, what follows `class G`, value, other files)
+_CALLS = {
+    "library-superclass": ("", "extends LibBase", "getUser() != null", {}),
+    "library-default": ("", ", LibDefaults", "getUser() != null", {}),
+    "library-above-base": ("", "extends Base", "getUser() != null", {"Base": "class Base extends LibBase {}"}),
+    "this": ("", "extends LibBase", "this.getPrincipal() != null", {}),
+    "super": ("", "extends LibBase", "super.check(a, o) != null", {}),
+    "negated": ("", "extends LibBase", "!(getUser() == null)", {}),
+    "instanceof": ("", "extends LibBase", "getUser() instanceof User", {}),
+    "static-single": (_STATIC_ONE, "", "currentUser() != null", {}),
+    "static-wildcard": (_STATIC_ALL, "", "currentUser() != null", {}),
+    "argument": ("", "extends LibBase", "Objects.nonNull(getUser())", {}),
+    "string-argument": ("", "extends LibBase", '"admin".equals(getName())', {}),
+}
+
+
+def _calls_guard(root, kind, imports, parent, body, others, extra=""):
+    (head, sig), _ = _DECIDE[kind]
+    if parent.startswith(","):
+        head += parent
+    elif parent:
+        head = head.replace("class G", f"class G {parent}")
+    return files_guard(root, {"G": f"{imports}{head} {{ {sig} {{ {body} }} {extra} }}", **others})
+
+
+@pytest.mark.parametrize("kind", sorted(_DECIDE))
+@pytest.mark.parametrize("shape", sorted(_CALLS))
+def test_a_call_from_outside_the_repo_is_unknown(tmp_path, kind, shape):
+    imports, parent, value, others = _CALLS[shape]
+    g = _calls_guard(tmp_path, kind, imports, parent, _DECIDE[kind][1].format(value), others)
+    assert g.verdict == "unknown", g.reason
+
+
+@pytest.mark.parametrize("kind", sorted(_DECIDE))
+def test_a_local_taken_from_an_unplaced_call_is_unknown(tmp_path, kind):
+    body = "Object u = getUser(); " + _DECIDE[kind][1].format("u != null")
+    g = _calls_guard(tmp_path, kind, "", "extends LibBase", body, {})
+    assert g.verdict == "unknown", g.reason
+
+
+@pytest.mark.parametrize("kind", sorted(_DECIDE))
+@pytest.mark.parametrize("value", [
+    "getUser() != null", "this.getUser() != null", "!(getUser() == null)", "getUser() instanceof User",
+    "Objects.nonNull(getUser())", '"admin".equals(getUser())',
+])
+def test_a_call_to_a_method_of_the_class_is_decided(tmp_path, kind, value):
+    g = _calls_guard(tmp_path, kind, "", "extends LibBase", _DECIDE[kind][1].format(value), {},
+                     extra="String name; String getUser() { return name; }")
+    assert g.verdict == "may_deny", g.reason
+
+
+@pytest.mark.parametrize("files", [
+    {"G": f"class G extends Base implements HandlerInterceptor {{ {_I[1]} {{ return getUser() != null; }} }}",
+     "Base": "class Base { String name; String getUser() { return name; } }"},
+    {"G": f"import static x.Sec.getUser;\n{_I[0]} {{ {_I[1]} {{ return getUser() != null; }} }}",
+     "Sec": "class Sec { static String name; static String getUser() { return name; } }"},
+], ids=["base", "static-import"])
+def test_a_call_to_a_method_of_the_repo_is_decided(tmp_path, files):
+    g = files_guard(tmp_path, files)
+    assert g.verdict == "may_deny", g.reason
+
+
+def test_a_library_superclass_wins_over_an_in_repo_default(tmp_path):
+    g = files_guard(tmp_path, {
+        "G": f"class G extends LibBase implements HandlerInterceptor, Named {{ {_I[1]} {{ return getUser() != null; }} }}",
+        "Named": 'interface Named { default String getUser() { return name(); } String name(); }'})
     assert g.verdict == "unknown", g.reason

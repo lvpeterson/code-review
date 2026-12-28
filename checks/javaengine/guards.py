@@ -571,6 +571,48 @@ class _Method:
             t, m = self._enclosing_scope(t, m)
         return False
 
+    def _external_supers(self, t: TypeDecl, classes_only: bool = False) -> bool:
+        """Whether `t`, or anything it inherits from, extends (or implements) a type outside the repo."""
+        for c in [t] + self.index.supertypes(t):
+            cf = self.index.file_of(c)
+            names = list(c.extends) if classes_only else list(c.extends) + list(c.implements)
+            if classes_only and c.kind == "interface":
+                continue
+            if any(self.index.resolve_type(n, cf) is None for n in names):
+                return True
+        return False
+
+    def _inherited_here(self, scope: TypeDecl, name: str, n: int, supers_only: bool) -> bool:
+        """Whether a call of `name` in `scope` surely runs a method the repo has."""
+        line = ([] if supers_only else [scope]) + self.index.supertypes(scope)
+        interface_has = False
+        for c in line:
+            for _, x in self.index._methods_named(c, name, n):
+                if c is not scope and "private" in x.modifiers:
+                    continue
+                if c is scope or c.kind != "interface":
+                    return True
+                interface_has = True
+        # a superclass the repo does not have would win over an interface's method
+        return interface_has and not self._external_supers(scope, classes_only=True)
+
+    @_memo
+    def _own_call(self, name: str, n: int, on_super: bool, bare: bool) -> bool:
+        """Whether an unqualified, `this.` or `super.` call can be placed on a method of the repo."""
+        if on_super:
+            return self._inherited_here(self.owner, name, n, True)
+        t, m, seen = self.owner, self.m, set()
+        while t is not None and (id(t), id(m)) not in seen:
+            seen.add((id(t), id(m)))
+            if m is None or not m.name.startswith("lambda$"):
+                if self._inherited_here(t, name, n, False):
+                    return True
+                if self._external_parent(t):
+                    return False      # the method may be inherited from outside the repo
+            t, m = self._enclosing_scope(t, m)
+        return bare and any(self.index._methods_named(o, name, n)
+                            for o in self.index._static_import_types(name, self.f))
+
     def _outer_local(self, name: str, line: int) -> bool:
         """Whether `name` is surely a parameter or local of a method around this one."""
         t, m, seen = self.owner, self.m, set()
@@ -667,6 +709,12 @@ class _Method:
                 stack.append((e.get("obj"), bound, True))
                 continue
             receiver = k == "call"
+            if receiver:
+                obj = e.get("obj")
+                how = obj.get("k") if isinstance(obj, dict) else None
+                if (obj is None or how in ("this", "super")) and not self._own_call(
+                        e.get("name"), len(e.get("args") or []), how == "super", obj is None):
+                    return f"{e.get('name')}()"
             for key, v in reversed(list(e.items())):
                 if key != "labels" and isinstance(v, (dict, list)):
                     # a `case` of a switch expression holds statements, not values
