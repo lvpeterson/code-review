@@ -128,6 +128,9 @@ class _Target(str):
         got.mods = mods
         return got
 
+    def __reduce__(self):  # a copy, as the report makes of a route, is the plain name
+        return str, (str(self),)
+
 
 _ABOVE = re.compile(r"^__above\d+__(\.|$)")
 

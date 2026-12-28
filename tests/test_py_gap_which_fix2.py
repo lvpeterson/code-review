@@ -1,8 +1,11 @@
 """Which file an import loads (second round). The module path of an import is never read from a package's bindings;
 a project folder named like a standard module is searched; only a file that may have the imported name stands for a
 library's name; a relative import counts folders; a bare name matched by its ending alone is never certain."""
+import json
+
 import pytest
 
+from core.report import write_json
 from pytaint import run_results
 from test_py_gap_resolution import (_DEP_OPEN, _DSTRICT, _FAST, _FLASK, _OPEN, _STRICT, _WRAP, _dep, _django,
                                     _fast_app, _flask_app)
@@ -335,3 +338,22 @@ def test_m1_a_bare_name_matched_by_its_ending_is_review(tmp_path, case):
 def test_m1_a_file_that_only_sets_up_the_library_changes_nothing(tmp_path, case):
     routes, found = _signature(tmp_path, *BY_ENDING_PROTECTED[case])
     assert routes == [("/p", "protected")] and not [f for f in found if f[0] == "AUTH-001"], (routes, found)
+
+
+@pytest.mark.parametrize("name, files", [
+    ("django", {"shop/__init__.py": "", "manage.py": "",
+                "shop/urls.py": "from django.contrib.auth.decorators import login_required\n"
+                                "from django.urls import path\nfrom shop import views\n"
+                                "urlpatterns = [path('p', login_required(views.p))]\n",
+                "shop/views.py": "from django.http import HttpResponse\n\n\ndef p(request):\n"
+                                 "    return HttpResponse('x')\n"}),
+    ("flask", {"app.py": "from flask import Flask\nfrom flask_login import login_required\napp = Flask(__name__)\n\n\n"
+                         "@app.route('/p')\n@login_required\ndef p():\n    return 'x'\n"}),
+    ("fastapi", {"app.py": "from fastapi import Depends, FastAPI\nfrom guards import check\napp = FastAPI()\n\n\n"
+                           "@app.get('/p')\ndef p(user=Depends(check)):\n    return 'x'\n"}),
+])
+def test_what_an_import_names_can_be_written_to_the_json_report(tmp_path, name, files):
+    results = run_results(tmp_path, files, [name])
+    assert [r for r in results if r.routes]
+    write_json(results, tmp_path / "out.json")
+    assert json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
