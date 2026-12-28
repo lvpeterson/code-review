@@ -334,3 +334,26 @@ def test_n3_equal_class_security_or_the_methods_own_is_kept(tmp_path):
     rs = java(tmp_path / "b", 'abstract class Base { @GET @DenyAll public void g() {} }\n'
                               '@RolesAllowed("a") @Path("/s") class R extends Base {}')
     assert auth(rs) == [(["DenyAll"], "DenyAll", None)]
+
+
+@pytest.mark.parametrize("src", [
+    '@RolesAllowed("a") abstract class Base { @GET public void g() {} }\n@Path("/s") class R extends Base {}',
+    '@RolesAllowed("a") abstract class Base { @GET @Path("x") public String x() { return ""; } }\n'
+    '@Path("/s") class R extends Base {}',
+    '@RolesAllowed("a") class Base { @GET public void g() {} }\nclass Mid extends Base {}\n@Path("/s") class R extends Mid {}',
+    '@Path("/r") class L { @Path("s") R s() { return new R(); } }\n'
+    '@RolesAllowed("a") abstract class Base { @GET public void g() {} }\nclass R extends Base {}',
+], ids=["b1", "rv25", "through-middle", "located"])
+def test_class_security_of_a_base_over_a_bare_resource_class_is_unknown(tmp_path, src):
+    write_tree(tmp_path, {"src/main/java/x/A.java": RS + src})
+    model = fresh_model(tmp_path)
+    assert auth(routes_jaxrs.discover(model)) == [([], None, CLASS_DIFF)]
+    notes = [n for n in model.notes if CLASS_DIFF in n]
+    assert len(notes) == 1 and "x.R" in notes[0] and "x.Base" in notes[0]
+
+
+def test_a_located_interface_type_is_not_a_resource_class(tmp_path):
+    rs = java(tmp_path, '@Path("/r") class R { @Path("s") Api s() { return new Impl(); } }\n'
+                        'interface Api { @GET void g(); }\n'
+                        '@RolesAllowed("a") class Impl implements Api { public void g() {} }')
+    assert auth(rs) == [(["RolesAllowed"], None, None)]

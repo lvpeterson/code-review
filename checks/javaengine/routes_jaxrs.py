@@ -960,14 +960,18 @@ class _Discovery:
         """What a method says, else its class."""
         return self.said(d.method.annotations, d.owner) or self.said(d.owner.annotations, d.owner)
 
-    def class_differs(self, t: TypeDecl, res: _Res, located: bool) -> bool:
-        """A method with no security of its own, and a resource class that says other than the class
-        declaring it: runtimes disagree on which one applies."""
+    def class_differs(self, t: TypeDecl, res: _Res, located: bool) -> TypeDecl | None:
+        """For a method with no security of its own: a resource class whose class-level security,
+        none included, is not that of the class declaring it. Runtimes disagree on which applies."""
         if self.said(res.impl.method.annotations, res.impl.owner):
-            return False
+            return None
         declaring = self.said(res.impl.owner.annotations, res.impl.owner)
-        types = [t, *(self.index.implementations(t) if located else [])]
-        return any(said and said != declaring for x in types for said in [self.said(x.annotations, x)])
+        types = [t]
+        if located:  # an interface or abstract class is never the object returned
+            types += self.index.implementations(t)
+            types = [x for x in types
+                     if x.kind != "interface" and "abstract" not in x.modifiers] or [t]
+        return next((x for x in types if self.said(x.annotations, x) != declaring), None)
 
     def differs(self, t: TypeDecl, res: _Res, located: bool) -> bool:
         """Another declaration of the handler may mean other security than the running method's.
@@ -1148,7 +1152,11 @@ class _Discovery:
                     route.meta["methods_unresolved"] = True
                 if self.differs(t, res, bool(sub.locators)):
                     self.unknown(route, _DIFFERS)
-                elif self.class_differs(t, res, bool(sub.locators)):
+                elif other := self.class_differs(t, res, bool(sub.locators)):
                     self.unknown(route, _CLASS_DIFFERS)
+                    self.note(f"{other.qualified}: inherited methods of {impl.owner.qualified} with no "
+                              f"security annotation of their own read unknown: {_CLASS_DIFFERS}. Runtimes "
+                              "disagree on which of the two applies, so a role annotation on a base class "
+                              "counts only when the resource class repeats it")
                 out.append(route)
         return out
