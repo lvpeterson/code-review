@@ -90,7 +90,7 @@ language (medium, `REVIEW`), so a scan that analysed nothing does not look
 clean, and `--fail-on medium` or stricter fails on it. A few stray scripts or
 static `.js` files beside a covered application are enough to raise it. Go is the exception: every Go project
 gets the project-wide `go / config` analyzer, so Go raises no `LANG-COV-001` (its taint and route rules still
-need a known web framework).
+need a known web framework). PHP always raises it for now: only its credential and crypto rules exist.
 
 ### `--sarif`: for GitHub Code Scanning / VS Code's SARIF Viewer
 
@@ -213,6 +213,7 @@ checks/                    heuristics that build Finding objects from Route data
   repo_files.py                      REPO-* -- state files, keys, plans, .env in the tree
   secrets.py                         SECRET-* -- hardcoded credentials / default passwords (shared)
   crypto.py                          JC-*/JC-FIPS-*/PHP-* -- Java JCA + Bouncy Castle FIPS, PHP OpenSSL/key generation
+  php/                               PHP files, credential rules and the PHP coverage finding (see languages/php/README.md)
   java_crypto_ast.py                 javalang pass for JC-* -- resolves constants, fields, locals, call-site args to each crypto sink
   aws_lambda.py                      LMB-* -- Python Lambda handlers: event taint -> sinks, config checks
 languages/<lang>/
@@ -257,6 +258,8 @@ Currently implemented (route extraction + baseline checks):
   2025/2021/API tags) -- see
   `languages/dotnet_legacy/README.md`.
 - **ruby**: rails, sinatra
+- **php**: code (no routes yet: hardcoded credentials in PHP and `.env` files, plus the PHP crypto rules below; every
+  scan with PHP raises `LANG-COV-001`, which lists what was not checked) -- see `languages/php/README.md`
 - **sql**: plsql (Oracle), tsql (SQL Server), ords (Oracle REST Data
   Services). plsql and tsql have no routes: every finding is project-wide and
   goes in the Findings tab. Each file is classified by its own markers; MySQL
@@ -332,7 +335,7 @@ to the families whose analyzer packages emit it (an id literal under
 package -- only the languages that call the specific check function count;
 for `dotnet`, the `DNL-` ids in `checks/dnl` modules reachable by imports from
 `languages/dotnet`, never those only `dotnet_legacy` reaches),
-and the shared secret scanner counts for python (Lambda), infra and crypto.
+and the shared secret scanner counts for python (Lambda), php, infra and crypto.
 `sca` is the `--sca` osv-scanner path in `main.py`. An API 2023 category
 counts only if the tag can actually be emitted for that family (an "always"
 rule, or a family with an API-surface signal: python/fastapi, java,
@@ -348,6 +351,7 @@ javascript/express (per handler), javascript/hono, go (gin, echo, fiber, grpc), 
 | javascript | 9 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
 | go | 62 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | ruby | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
+| php | 7 | A04 A07 | A01 A02 A03 A05 A06 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 | dotnet | 82 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | sql | 106 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API7 API8 API9 API10 | none |
 | infra | 155 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API5 API8 | API1 API2 API3 API4 API6 API7 API9 API10 |

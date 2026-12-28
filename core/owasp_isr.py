@@ -80,7 +80,7 @@ _PREFIX = [
     ("TF-LOG-", "ISR02"), ("TF-SUP-", "ISR01"), ("TF-ASSET-", "ISR10"),
     ("TF-ECS-", "ISR03"), ("TF-CB-", "ISR03"), ("TF-OIDC-", "ISR07"), ("SCA-", "ISR01"),
     ("POL-", "ISR04"), ("SECRET-", "ISR07"), ("GL-IMG-", "ISR01"), ("GL-INC-", "ISR01"),
-    ("GL-TF-", "ISR03"), ("JC-", "ISR05"), ("PHP-", "ISR05"), ("LMB-", "ISR03"),
+    ("GL-TF-", "ISR03"), ("JC-", "ISR05"), ("PHP-0", "ISR05"), ("LMB-", "ISR03"),
 ]
 
 

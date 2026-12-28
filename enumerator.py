@@ -16,7 +16,7 @@ from core.models import ScanResult
 from core.owasp_web import tag_results
 from core.registry import get_analyzer
 from languages.sql.adapter import scan_run, set_reporting
-from languages import crypto, dotnet, dotnet_legacy, go, infra, java, javascript, python, ruby, sql
+from languages import crypto, dotnet, dotnet_legacy, go, infra, java, javascript, php, python, ruby, sql
 
 # Maps a language name to its package (which exposes .detector).
 # Add an entry here whenever you add a new languages/<name>/ package.
@@ -26,6 +26,7 @@ LANGUAGE_MODULES = {
     "javascript": javascript,
     "go": go,
     "ruby": ruby,
+    "php": php,
     "dotnet": dotnet,
     "dotnet_legacy": dotnet_legacy,
     "sql": sql,
@@ -83,8 +84,22 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
         # One preparation (one helper run) serves every .NET package in this scan.
         prepared = _run_frameworks(target_path, language_name, frameworks, results, allow_degraded, prepared) or prepared
 
+    _drop_repeated_php(results)
     tag_results(results)
     return results
+
+
+def _drop_repeated_php(results: list[ScanResult]) -> None:
+    """php / code and crypto / php both run the credential rules, so that each is complete when it runs alone. In a
+    full scan a finding or note that both have stays in php / code only."""
+    code = [r for r in results if (r.language, r.framework) == ("php", "code")]
+    noted = {n for r in code for n in r.notes}
+    seen = {(f.check_id, f.file, f.line) for r in code
+            for f in r.findings if f.check_id.startswith("SECRET-")}
+    for r in results:
+        if (r.language, r.framework) == ("crypto", "php"):
+            r.findings = [f for f in r.findings if (f.check_id, f.file, f.line) not in seen]
+            r.notes = [n for n in r.notes if n not in noted]
 
 
 def _report_not_analysed(results: list[ScanResult], target_path: Path, language_name: str,
