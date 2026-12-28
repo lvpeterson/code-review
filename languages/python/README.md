@@ -580,7 +580,8 @@ parent already shown to be owned, or a project helper doing one of these.
 Evidence that cannot be read gives REVIEW. A role or scope requirement, or a
 route with no authentication, lowers the finding one step; it does not clear it.
 
-A DynamoDB key or item clears a call only on a full proof. The user must be the
+A DynamoDB key or item clears a call only on a full proof. A handler the check
+cannot finish has all its DynamoDB calls listed as REVIEW. The user must be the
 verified identity (authorizer claims, the session, the logged-in user, a FastAPI
 auth dependency), compared for equality, and the dict's final content for that
 name must be readable: a later `**x`, `update`, computed key, tuple, annotated,
@@ -593,29 +594,54 @@ expression (a comprehension, a serializer, a JSON round trip); taken out of a
 list or dict that holds it (a loop, a subscript, `get`, `values`, `items`); kept
 on an object, where the attribute is followed by its name through every method
 of the handler; in the caller that passed it in; and in the project functions it
-is handed to, which are read. A write of client data found there is judged as if
+is handed to, which are read. This covers the keys and items of a batch or
+transaction however they are put into the request. A write of client data found there is judged as if
 the handler made it, and a use that is not known to be a pure read is REVIEW.
-Library code that is given the dict adds client data only if it is also given
-some (another argument, the receiver, or a project function it could call):
-REVIEW then, nothing otherwise. Project code that is missing, did not parse or
-lies past the value flow's depth and frame limits is REVIEW, as are a callable
-with no name (`handlers[0](row)`) and a chain of more than 80 names. Claims that the
+Code that is not followed adds nothing only when all of these hold: nothing
+else in the whole call is client data, no argument is code of the project (a
+nested or imported function, a method, a `partial`, a lambda), and the receiver
+is a module or was never given client data. Otherwise it is REVIEW. So library
+code that keeps the request somewhere itself and is then given only the item is
+not seen. An import is a library's only when its first package name is not one
+the project has. Project code that is missing is REVIEW: a relative import, a
+name the module found does not define (a missing re-export or base class), a
+method of a project object that is not followed, a file that did not parse, and
+code past the value flow's depth and frame limits. So are a callable with no
+name (`handlers[0](row)`) and a chain of more than 80 names.
+
+An item that comes from an object (a method's result, an attribute,
+`model_dump()`, `asdict()`, a builder chain) is REVIEW once the object, its
+constructor included, is given client data that can reach a key name or a name
+that is not read; client data stored under another readable name (`o.title`) does
+not count. A comprehension's variable stands for the elements of its list, and a
+helper with one `return` is read for a batch or transaction entry.
+
+Claims that the
 client can write over (`c = claims; c.update(body)`) are not the user. In web
 routes a dict that is given away is still not proven, but it is not followed.
 
-A row the handler loaded and writes back (`put_item(Item=row)`) is its own only
-while the client cannot replace a key attribute of it: `row.update(body)`,
-`{**row, **body}`, `row[k] = body[k]` and `row['user_id'] = body['user_id']` are
-reported, `row['title'] = body['title']` is not. The key names come from the
-table definition and the `Key` that loaded the row; with neither, names that
-look like a key or an owner column count.
+A row the handler loaded and writes back (`put_item(Item=row)`, or a copy,
+spread, union or comprehension of it, however the row was reached) is its own
+only while the client cannot replace the column that names the owner:
+`row.update(body)`, `{**row, **body}`, `row[k] = body[k]` and
+`row['user_id'] = body['user_id']` are reported; `row['title'] = body['title']`,
+a key from a literal or constant list of other names, and `row.update(body)`
+followed by an unconditional `row['user_id'] = sub` are not. A key attribute
+given a client value by name, other than the one that loaded the row, is still
+reported. The owner and key names come from the table definition and the `Key`
+that loaded the row; with neither, names that look like a key or an owner column
+count.
 
 Only the claims that name one user (`sub`, `username`, `cognito:username`,
 `email`, `uid`, `user_id`, `oid`, `principalId` and the like) are the user's own
 id. Any other claim (`custom:tenant_id`, `custom:tid`, `custom:role`,
-`account_id`) is shared by many users. Beside a column that names a person by a
-word in it (`user_id`, `owner`, `employee_id`, `patient_id`, `userEmail`), or a
-value that starts `USER#`, `OWNER#` or `MEMBER#`, whose value the client chooses,
+`account_id`), any claim held in a tenant-named column, and a claim whose name
+is not read are shared by many users. A column names a person when it has a
+person word (`user`, `owner`, `employee`, `patient`, `staff`, `teacher`,
+`doctor`, `worker` and the like, as in `user_id` or `userEmail`), unless the name
+without `id` ends in a tenant word; `agent` and `contact` are not person words.
+Beside such a column, or a value that starts `USER#`, `OWNER#` or `MEMBER#`
+(built with an f-string, `+`, `%` or `format`), whose value the client chooses,
 it clears nothing, with or without a table definition, in a key, an item or a
 query filter (string or `Attr`), and neither does a condition on it. Beside an
 ordinary id (`order_id`) it clears as the user does (tenant isolation). On
@@ -768,7 +794,7 @@ Object, property and function level authorization
 - `or_(owner == user, public == True)` and `filter(region=user.region)` count as limited to the user; `owner__in=[request.user, None]` counts as owned.
 - A plain `begins_with(sub)` condition counts as limited; `sub` in a non-key `Key` attribute or in an SQL comment reads as scoping.
 - DynamoDB PartiQL statements, `scan` and paginators are not read as keyed access; in web routes neither are `query`, `put_item`, `update_item`, `delete_item`, batches and transactions.
-- A DynamoDB key or item that a function changes without being given it (a module-level dict, a nested dict reached through a second name such as `c = event['requestContext']; c['authorizer'].update(body)`) is not followed. A method called on what another method returns (`Rec(sub).apply(body).save()`) is not followed at all, so a DynamoDB call inside it is not checked.
+- A DynamoDB key or item that a function changes without being given it (a module-level dict, a nested dict reached through a second name such as `c = event['requestContext']; c['authorizer'].update(body)`) is not followed. A method called on what another method returns (`Rec(sub).apply(body).save()`) is not followed at all, so a DynamoDB call inside it is not checked. Nor is what an object keeps when its own method sends it: a field or whole dict set from the client by the constructor or from outside (`Order(body['user_id']).save()`, `r.item = body` then `r.save()`). Library code that kept the request and is given only the item (`app.apply(item)`) is not seen.
 - A tenant or account claim beside a client value in a column that does not name a person (`sk`, `member`, `participant_id`, a composite such as `f'ITEM#{id}'`) is clean, as is a check of the loaded object's tenant on a client-chosen user's key.
 - Library code given only a key or item is trusted not to write client data into it; an absolute import the project does not have is taken for a library.
 - A loaded row written back with a key attribute of an ordinary name (`name`, `slug`) replaced is clean when neither a table definition nor the loading `Key` shows the key names.

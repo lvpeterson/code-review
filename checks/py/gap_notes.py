@@ -119,8 +119,10 @@ def _dynamo_note(project: PyProject, running) -> list:
                      "update_item, delete_item, batch or transact calls.")
     if keyed:
         parts.append("A key or item that a function changes without being given it (a module-level dict), a call "
-                     "inside a method called on what another method returns, or a tenant or account claim beside a "
-                     "client value in a column that does not name a person (such as `sk`), can go unreported.")
+                     "inside a method called on what another method returns, a client value an object keeps and its "
+                     "own method sends (`Order(body['id']).save()`), library code that kept the request and is given "
+                     "only the item, or a tenant or account claim beside a client value in a column that does not "
+                     "name a person (such as `sk`), can go unreported.")
     return [f"DynamoDB limits: {' '.join(parts)}"] if parts else []
 
 
