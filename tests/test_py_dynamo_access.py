@@ -338,3 +338,90 @@ _SHARED_CLEAN = {
 @pytest.mark.parametrize("call", _SHARED_CLEAN.values(), ids=_SHARED_CLEAN)
 def test_tenant_isolation_and_the_users_own_id_stay_clean(tmp_path, call):
     assert _found(tmp_path, _T + call) == []
+
+
+# -- 4: no sure finding where the user is in every binding, or verified by the handler -----------
+
+_TWICE = {
+    "branches": "if body.get('x'):\n    key = {'user_id': sub, 'order_id': oid}\nelse:\n"
+                "    key = {'user_id': sub, 'order_id': 'latest'}\nreturn table.get_item(Key=key)",
+    "reused": "key = {'user_id': sub, 'order_id': oid}\nreturn table.get_item(Key=key)\n"
+              "key = {'user_id': sub, 'profile': 'main'}\nreturn table.get_item(Key=key)",
+}
+
+
+@pytest.mark.parametrize("call", _TWICE.values(), ids=_TWICE)
+def test_a_key_bound_twice_with_the_user_in_each_is_not_sure(tmp_path, call):
+    assert all(confidence == "REVIEW" for _s, confidence in _found(tmp_path, call))
+
+
+def test_a_key_bound_twice_without_the_user_in_one_stays_sure(tmp_path):
+    got = _found(tmp_path, "if body.get('x'):\n    key = {'user_id': sub}\nelse:\n    key = {'user_id': oid}\n"
+                           "return table.get_item(Key=key)")
+    assert any(confidence in (None, "") for _s, confidence in got), got
+
+
+_DECODE = "u = jwt.decode(event['headers']['authorization'], os.environ['K'], algorithms=['HS256'])['sub']\n"
+_OWN = {
+    "get": "return table.get_item(Key={'user_id': u})",
+    "get_two": "return table.get_item(Key={'user_id': u, 'order_id': oid})",
+    "delete": "table.delete_item(Key={'user_id': u, 'order_id': oid})",
+    "put": "table.put_item(Item={'pk': u, 'note': body['n']})",
+}
+
+
+@pytest.mark.parametrize("call", _OWN.values(), ids=_OWN)
+def test_a_token_the_handler_verifies_is_the_user(tmp_path, call):
+    got = _found(tmp_path, _DECODE + call, "import jwt\n")
+    assert all(confidence == "REVIEW" for _s, confidence in got), got
+    assert call.startswith("table.put") or got == []
+
+
+def test_a_token_verified_in_a_helper_is_the_user(tmp_path):
+    pre = ("import jwt\ndef who(event):\n    token = event['headers']['authorization']\n"
+           "    claims = jwt.decode(token, os.environ['K'], algorithms=['RS256'])\n    return claims.get('sub')\n")
+    assert _found(tmp_path, "return table.get_item(Key={'user_id': who(event)})", pre) == []
+
+
+_UNVERIFIED = {
+    "no_key": "jwt.decode(token, algorithms=['HS256'])",
+    "no_algorithms": "jwt.decode(token, K)",
+    "off": "jwt.decode(token, K, algorithms=['HS256'], options={'verify_signature': False})",
+    "options_variable": "jwt.decode(token, K, algorithms=['HS256'], options=OPTS)",
+    "none_algorithm": "jwt.decode(token, K, algorithms=['none'])",
+    "client_key": "jwt.decode(token, body['key'], algorithms=['HS256'])",
+    "one_branch": "jwt.decode(token, K, algorithms=['HS256']) if body.get('x') else body",
+    "unverified_claims": "jose.jwt.get_unverified_claims(token)",
+}
+
+
+@pytest.mark.parametrize("claims", _UNVERIFIED.values(), ids=_UNVERIFIED)
+def test_a_token_that_is_not_verified_is_not_the_user(tmp_path, claims):
+    got = _found(tmp_path, f"token = event['headers']['authorization']\nc = {claims}\n"
+                           "table.delete_item(Key={'user_id': c['sub']})", "import jwt, jose.jwt\nK = 'k'\n")
+    assert got, got
+
+
+def test_verified_claims_the_client_writes_over_are_not_the_user(tmp_path):
+    assert _found(tmp_path, "c = jwt.decode(event['headers']['authorization'], os.environ['K'], "
+                            "algorithms=['HS256'])\nc.update(body)\ntable.delete_item(Key={'user_id': c['sub']})",
+                  "import jwt\n")
+
+
+# -- 5: columns that name the owner only when they hold the matching claim -----------------------
+
+_NAMED = [("username", "cognito:username"), ("username", "username"), ("email", "email"), ("uid", "sub"),
+          ("uid", "uid"), ("user_sub", "sub"), ("userSub", "sub"), ("cognito_sub", "sub")]
+
+
+@pytest.mark.parametrize("name,claim", _NAMED, ids=[f"{n}-{c}" for n, c in _NAMED])
+def test_an_owner_name_holding_the_matching_claim_is_accepted(tmp_path, name, claim):
+    key = f"{{'{name}': claims['{claim}'], 'note_id': oid}}"
+    assert _found(tmp_path / "g", f"return table.get_item(Key={key})") == []
+    assert _found(tmp_path / "d", f"table.delete_item(Key={key})") == []
+
+
+@pytest.mark.parametrize("name,claim", [("email", "sub"), ("username", "sub"), ("uid", "custom:tenant_id"),
+                                        ("user_sub", "email"), ("cognito_sub", "name")])
+def test_an_owner_name_holding_another_claim_is_review(tmp_path, name, claim):
+    _review(_found(tmp_path, f"table.delete_item(Key={{'{name}': claims['{claim}'], 'note_id': oid}})"))

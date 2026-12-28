@@ -2733,6 +2733,9 @@ class _Run:
         doc = self._reader(frame, call).doc(node)
         if doc is None:
             held = bool(self.marks(frame, node) & {USER, UNSURE}) or self._holds_user(frame, self._bound(frame, node))
+            if not held and isinstance(node, ast.Name):  # bound twice, with the user in each
+                values = [v for _s, v in _bindings_of(_shape(self.project, frame.fn.node), node.id)]
+                held = bool(values) and all(v is not None and self._holds_user(frame, v) for v in values)
             return None, held
         why = dynamo_keys.pins(self._parts(frame, doc), not doc.closed, self._schema(frame, call),
                                _OWNER_KEY_COLUMNS, self._loose(frame, doc))

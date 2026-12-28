@@ -38,7 +38,8 @@ def shared(claims: frozenset) -> bool:
 def claimed(name: str, claims: frozenset) -> bool:
     """A column such as `email` holds the owner: the value is the matching claim."""
     allowed = _CLAIMED.get(column(name))
-    return bool(allowed and claims) and all(column(c) in allowed for c in claims)
+    # `cognito:username` is the claim `username`.
+    return bool(allowed and claims) and all(column(c.rpartition(":")[2]) in allowed for c in claims)
 
 
 class Identity:
