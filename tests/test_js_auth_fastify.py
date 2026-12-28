@@ -800,3 +800,268 @@ def test_usual_project_stays_protected(tmp_path, js_mode, hook):
     got = _states(tmp_path, "", {"app.ts": app, "app.js": "", "plugins/auth.ts": _HEAD + _DECO,
                                  "routes/users.ts": routes})
     assert got == {"/me": P}
+
+
+# -- order inside an async function that nothing awaits ----------------------------------------------
+_USE = "app.get('/a', { onRequest: app.authenticate }, h);\n"
+_AWAY = ("const fp = require('fastify-plugin');\nmodule.exports = fp(async (f) => { "
+         "f.decorate('authenticate', async (r) => { await r.jwtVerify() }) });\n")
+_DEC = "app.decorate('authenticate', auth);\n"
+LATE_ORDER = {
+    "start function": "const start = async () => { await db.connect(); " + _DEC + "};\nstart();\n" + _USE,
+    "iife register": "(async () => { await app.register(require('./away')) })();\n" + _USE,
+    "setup without await": "app.register(async (f) => { const setup = async (i) => { await db(); "
+                           "i.decorate('authenticate', auth) };\n  setup(f); f.get('/a', { onRequest: f.authenticate }, h) });\n",
+    "then is not await": "async function s() { await db(); " + _DEC + "}\ns().then(go);\n" + _USE,
+    "returned by a function nobody waits for":
+        "async function s() { await db(); " + _DEC + "}\nfunction t() { return s() }\nt();\n" + _USE,
+    "hook": "const start = async () => { await db(); " + ADD + "};\nstart();\n" + GET,
+    "hook after the route": GET + "(async () => { await db(); " + ADD + "})();\n",
+    "hook for a child": "(async () => { await db(); " + ADD + "})();\napp.register(async (a) => { a.get('/a', h) });\n",
+}
+
+
+@pytest.mark.parametrize("name", list(LATE_ORDER))
+def test_nothing_awaits_the_order(tmp_path, js_mode, name):
+    assert _states(tmp_path, LATE_ORDER[name], {"away.js": _AWAY}).get("/a") in (U, K)
+
+
+@pytest.mark.parametrize("src", [
+    "async function s() { await db(); " + _DEC + _USE + "}\ns();\n",
+    "async function s() { await db(); " + ADD + GET + "}\ns();\n",
+    "async function s() { " + _DEC + "await db() }\ns();\n" + _USE,
+    "async function s() { await db(); " + _DEC + "}\nasync function m() { await s(); " + _USE + "}\nm();\n",
+    "async function s() { await db(); " + _DEC + "}\nasync function t() { app.addSchema({}); return s() }\n"
+    "async function m() { await t(); " + _USE + "}\nm();\n",
+])
+def test_awaited_order_is_kept(tmp_path, js_mode, src):
+    assert _states(tmp_path, src) == {"/a": P}
+
+
+# -- an object that holds an instance and changes ----------------------------------------------------
+_PUB = "const pub = Fastify();\napp.addHook('onRequest', auth);\n"
+_DEPS = "function routes(d) { d.app.get('/a', h) }\n" + _PUB
+_CLASS = "class R { constructor(app) { this.app = app } routes() { this.app.get('/a', h) } %s }\n" + _PUB
+CHANGED = {
+    "swapped by a function": "function swap(d) { d.app = pub }\n" + _DEPS + "const deps = { app };\nswap(deps);\nroutes(deps);\n",
+    "assigned over": _DEPS + "const deps = { app };\ndeps.app = pub;\nroutes(deps);\n",
+    "Object.assign": _DEPS + "const deps = { app };\nObject.assign(deps, { app: pub });\nroutes(deps);\n",
+    "conditional write": _DEPS + "const deps = { app: pub };\nif (x) deps.app = app;\nroutes(deps);\n",
+    "spread after": _DEPS + "const o = { app: pub };\nroutes({ app, ...o });\n",
+    "instance written": _CLASS % "" + "const r = new R(app);\nr.app = pub;\nr.routes();\n",
+    "method writes": _CLASS % "use(a) { this.app = a }" + "const r = new R(app);\nr.use(pub);\nr.routes();\n",
+    "branch writes": "class R { constructor(app, p) { this.app = app; if (x) this.app = p }\n"
+                     "  routes() { this.app.get('/a', h) } }\n" + _PUB + "new R(app, pub).routes();\n",
+    "either instance": "function routes(t) { t.get('/a', h) }\n" + _PUB + "let t = pub;\nif (x) t = app;\nroutes(t);\n",
+    "parameter hides the object": "const deps = { app };\n" + _PUB
+                                  + "function routes(deps) { deps.app.get('/a', h) }\nroutes(wrap({ app: pub }));\n",
+    "pattern hides the instance": _PUB + "function routes({ app }) { app.get('/a', h) }\nroutes(wrap({ app: pub }));\n",
+}
+
+
+@pytest.mark.parametrize("name", list(CHANGED))
+def test_changed_holder_is_not_followed(tmp_path, js_mode, name):
+    for rel, text in {"app.js": PRE + CHANGED[name]}.items():
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    project.reset_cache()
+    model = project.get_model(tmp_path)
+    routes, ctx = discover(model)
+    got = [resolve(model, r, ctx).state for r in routes]
+    assert P not in got and (got or any("app.js:" in n for n in model.notes)), (got, model.notes)
+
+
+@pytest.mark.parametrize("src", [
+    "function routes(d) { d.app.get('/a', h) }\n" + ADD + "const deps = { app };\nroutes(deps);\n",
+    "function routes(d) { d.app.get('/a', h) }\n" + ADD + "const o = { db };\nroutes({ ...o, app });\n",
+    "function routes(d) { d.app.get('/a', h) }\n" + ADD + "const r = {};\nr.app = app;\nconsole.log(r);\nroutes(r);\n",
+    "class R { constructor(app) { this.app = app } routes() { this.app.get('/a', h) } }\n" + ADD
+    + "const r = new R(app);\nr.routes();\n",
+])
+def test_unchanged_holder_is_followed(tmp_path, js_mode, src):
+    assert _states(tmp_path, src) == {"/a": P}
+
+
+# -- routes that must be listed or noted -------------------------------------------------------------
+_R1 = "module.exports = (f) => { f.get('/z', async () => 1) };\n"
+_PR = "module.exports = async (f) => { f.get('/z', async () => 1) };\n"
+LISTED = {
+    "forEach": {"app.js": ADD + "[require('./r1')].forEach((r) => r(app));\n", "r1.js": _R1},
+    "constant list": {"app.js": ADD + "const routes = [require('./r1')];\nroutes.forEach((r) => { r(app) });\n",
+                      "r1.js": _R1},
+    "imported list": {"app.js": ADD + "const routes = require('./routes');\nroutes.forEach((r) => r(app));\n",
+                      "routes.js": "module.exports = [require('./r1')];\n", "r1.js": _R1},
+    "for of": {"app.js": ADD + "for (const r of [require('./r1')]) r(app);\n", "r1.js": _R1},
+    "map register": {"app.js": ADD + "[require('./r1')].map((r) => app.register(r));\n", "r1.js": _PR},
+    "list in a helper": {"app.js": ADD + "function all() { [require('./r1')].forEach((r) => r(app)) }\nall();\n",
+                         "r1.js": _R1},
+    "arrow field": {"app.js": ADD + "class C { constructor(a) { this.a = a }\n"
+                    "  init = () => { this.a.get('/z', async () => 1) } }\nnew C(app).init();\n"},
+    "routes of this": {"app.js": "function routes(s) { s.app.get('/z', async () => 1) }\n"
+                       "class S { constructor() { this.app = Fastify(); this.app.addHook('onRequest', auth); "
+                       "routes(this) } }\nnew S();\n"},
+}
+
+
+@pytest.mark.parametrize("name", list(LISTED))
+def test_route_is_listed(tmp_path, js_mode, name):
+    files = {**LISTED[name], "app.js": PRE + LISTED[name]["app.js"]}
+    got = _states(tmp_path, "", files)
+    assert "/z" in got, got
+
+
+@pytest.mark.parametrize("files,where", [
+    ({"app.js": "[require('./r1'), ...more].forEach((r) => r(app));\n" + GET, "r1.js": _R1}, "app.js:8"),
+    ({"app.js": "handlers.forEach((r) => r(app));\n" + GET}, "app.js:8"),
+    ({"p.js": "class R { constructor(a) { this.a = a } go() { this.a.get('/z', async () => 1) } }\n"
+              "module.exports = async (f) => { new R(f).go() };\n",
+      "package.json": '{"dependencies":{"fastify":"^5"}}'}, "p.js:2"),
+])
+def test_route_is_noted(tmp_path, js_mode, files, where):
+    _states(tmp_path, "", {**files, "app.js": PRE + files.get("app.js", "")})
+    model = project.get_model(tmp_path)
+    assert any(where in n for n in model.notes), model.notes
+
+
+# -- fastify-cli -------------------------------------------------------------------------------------
+_CLI = ("'use strict';\nconst path = require('node:path');\nconst AutoLoad = require('@fastify/autoload');\n"
+        "module.exports = async function (fastify, opts) {\n"
+        "  fastify.register(AutoLoad, { dir: path.join(__dirname, 'plugins'), options: %s });\n"
+        "  fastify.register(AutoLoad, { dir: path.join(__dirname, 'routes'), options: %s });\n};\n")
+_ROOT = "module.exports = async function (fastify, opts) { fastify.get('/', async () => 1) };\n"
+
+
+def _cli(tmp_path, script, options="Object.assign({}, opts)", hook=True):
+    files = {"app.js": _CLI % (options, options), "routes/root.js": _ROOT, "routes/users/index.js": _ROOT,
+             "package.json": '{"scripts":{"start":"%s"},"dependencies":{"fastify":"^5","fastify-cli":"^7",'
+                             '"@fastify/autoload":"^6"}}' % script}
+    if hook:
+        files["plugins/auth.js"] = ("const fp = require('fastify-plugin');\nmodule.exports = fp(async (f) => {\n"
+                                    "  f.register(require('@fastify/jwt'), { secret: 'k3y' });\n"
+                                    "  f.addHook('onRequest', async (r) => { await r.jwtVerify() });\n});\n")
+    else:
+        files["plugins/a.js"] = "module.exports = require('fastify-plugin')(async (f) => {});\n"
+    for rel, text in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    project.reset_cache()
+    model = project.get_model(tmp_path)
+    routes, ctx = discover(model)
+    return {r.path: (resolve(model, r, ctx).state, bool(r.meta.get("prefix_unverified")),
+                     bool(r.meta.get("start_unverified"))) for r in routes}
+
+
+@pytest.mark.parametrize("options", ["Object.assign({}, opts)", "{ ...opts }", "opts"])
+@pytest.mark.parametrize("script", [
+    "fastify start -l info app.js", "node_modules/.bin/fastify start -w -l info -P app.js",
+    "node ./node_modules/fastify-cli/cli.js start app.js"])
+def test_cli_project(tmp_path, js_mode, options, script):
+    assert _cli(tmp_path, script, options) == {"/": (P, False, False), "/users": (P, False, False)}
+
+
+def test_cli_project_without_hook(tmp_path, js_mode):
+    assert _cli(tmp_path, "fastify start app.js", hook=False) == {"/": (U, False, False), "/users": (U, False, False)}
+
+
+@pytest.mark.parametrize("flag", ["--prefix /v1", "-r dotenv/config", "--options"])
+def test_cli_prefix_is_not_known(tmp_path, js_mode, flag):
+    got = _cli(tmp_path, f"fastify start {flag} app.js")
+    assert {p: v[:2] for p, v in got.items()} == {"/": (P, True), "/users": (P, True)}
+
+
+def test_plugin_root_without_a_script(tmp_path, js_mode):
+    assert _cli(tmp_path, "node server.js") == {"/": (P, False, True), "/users": (P, False, True)}
+
+
+# -- a hook that hands on to a decorator -------------------------------------------------------------
+@pytest.mark.parametrize("hook", [
+    "app.addHook('onRequest', async (request, reply) => { await app.authenticate(request, reply) });\n" + GET,
+    "app.addHook('onRequest', (request, reply) => app.authenticate(request, reply));\n" + GET,
+    "app.get('/a', { onRequest: async (req, res) => { return app.authenticate(req, res) } }, h);\n",
+    "app.addHook('onRequest', (request, reply, done) => { app.cb(request, reply, done) });\n" + GET,
+    "class C { constructor(app) { this.app = app } go() { this.app.get('/a', { onRequest: [this.app.authenticate] }, h) } }\n"
+    "new C(app).go();\n",
+    "function go(deps) { deps.app.get('/a', { onRequest: [deps.app.authenticate] }, h) }\ngo({ app });\n",
+])
+def test_wrapper_of_a_decorator(tmp_path, js_mode, hook):
+    dec = _DEC + ("app.decorate('cb', (request, reply, done) => { request.jwtVerify((err) => "
+                  "{ if (err) return done(err); done() }) });\n")
+    assert _states(tmp_path, hook + dec if "[" not in hook else dec + hook) == {"/a": P}
+
+
+@pytest.mark.parametrize("hook", [
+    "app.addHook('onRequest', async (request, reply) => { app.authenticate(request, reply) });\n",
+    "app.addHook('onRequest', (request, reply) => { app.authenticate(request, reply) });\n",
+    "app.addHook('onRequest', async (request, reply) => { await app.authenticate(reply, request) });\n",
+    "app.addHook('onRequest', async (request, reply) => { if (x) await app.authenticate(request, reply) });\n",
+])
+def test_not_a_wrapper(tmp_path, js_mode, hook):
+    assert _states(tmp_path, _DEC + hook + GET) != {"/a": P}
+
+
+# -- bearer keys that may be empty -------------------------------------------------------------------
+@pytest.mark.parametrize("key,state", [
+    ("process.env.K || ''", K), ("process.env.K ?? ''", K), ("`${process.env.K}`", K), ("k", K),
+    ("process.env.K", P), ("`sk-${process.env.K}`", P), ("process.env.K || 'sk_9f8a7b6c'", P)])
+def test_bearer_key_that_may_be_empty(tmp_path, js_mode, monkeypatch, key, state):
+    monkeypatch.setattr(assumptions, "ASSUME_ENV_SECRETS", True)
+    src = ("const k = process.env.K || '';\n"
+           f"app.register(require('@fastify/bearer-auth'), {{ keys: [{key}] }});\n" + GET)
+    assert _states(tmp_path, src) == {"/a": state}
+
+
+# -- a circular require before the decorator ---------------------------------------------------------
+@pytest.mark.parametrize("load,state", [("require('./r');\n", K), ("import('./r');\n", K), ("", P)])
+def test_required_before_it_is_decorated(tmp_path, js_mode, load, state):
+    app = PRE + "module.exports = app;\n" + load + _DEC
+    routes = ("const app = require('./app');\nconst h = async () => 1;\n"
+              "app.get('/a', { onRequest: app.authenticate }, h);\n")
+    assert _states(tmp_path, "", {"app.js": app, "r.js": routes}) == {"/a": state}
+
+
+# -- preSerialization that delays --------------------------------------------------------------------
+_BARE = ("app.addHook('onRequest', async (request, reply) => { try { await request.jwtVerify() } "
+         "catch (e) { reply.send(e) } });\n")
+
+
+@pytest.mark.parametrize("hook,state", [
+    ("(request, reply, payload) => audit(payload).then(() => payload)", K),
+    ("(request, reply, payload, done) => { audit().then(() => done(null, payload)) }", K),
+    ("(request, reply, payload, done) => { setTimeout(done, 5) }", K),
+    ("(request, reply, payload, done) => { done(null, payload) }", P),
+    ("(request, reply, payload, done) => done(null, payload)", P)])
+def test_preserialization_that_delays(tmp_path, js_mode, hook, state):
+    assert _states(tmp_path, f"app.addHook('preSerialization', {hook});\n" + _BARE + GET) == {"/a": state}
+
+
+# -- an awaited function written where it is called --------------------------------------------------
+def test_awaited_function_literal(tmp_path, js_mode):
+    src = "async function m() {\nawait (async () => { " + ADD + "})();\n" + GET + "}\nm();\n"
+    assert _states(tmp_path, src) == {"/a": P}
+
+
+@pytest.mark.parametrize("files", [
+    {"app.js": "class R { constructor(a) { this.app = a } list() {}\n"
+               "  routes() { this.app.get('/a', this.list.bind(this)) } }\n" + ADD + "new R(app).routes();\n"},
+    {"app.js": ADD + "const routes = require('./routes');\nroutes.forEach((r) => r(app));\n",
+     "routes.js": "module.exports = [require('./r1')];\n", "r1.js": _R1.replace("/z", "/a")},
+    {"app.js": ADD + "const routes = require('./routes');\nroutes.forEach((route) => route(app));\n",
+     "routes.js": "module.exports = [require('./r1')];\n", "r1.js": _R1.replace("/z", "/a")},
+])
+def test_common_shapes_stay_protected(tmp_path, js_mode, files):
+    assert _states(tmp_path, "", {**files, "app.js": PRE + files["app.js"]}) == {"/a": P}
+
+
+def test_instance_in_plugin_options_is_noted(tmp_path, js_mode):
+    _states(tmp_path, "const pub = Fastify();\napp.register(async (f, { app }) => { app.get('/a', h) }, "
+                      "{ app: pub });\n")
+    assert any("app.js:9" in n for n in project.get_model(tmp_path).notes)
+
+
+@pytest.mark.parametrize("src", [
+    "const deps = { app, swap() { this.app = pub } };\ndeps.swap();\nroutes(deps);\n",
+    "let t = app;\nfunction pick() { t = pub }\npick();\nroutes({ app: t });\n",
+])
+def test_changed_from_inside_is_not_followed(tmp_path, js_mode, src):
+    head = "function routes(d) { d.app.get('/a', h) }\n" + _PUB
+    assert P not in _states(tmp_path, head + src).values()

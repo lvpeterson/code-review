@@ -19,6 +19,7 @@ is only taken to exist where its definition surely ran first.
 """
 from __future__ import annotations
 
+import posixpath
 import re
 from dataclasses import dataclass, field, replace
 
@@ -60,6 +61,13 @@ _ADDERS = frozenset({*VERBS, "route", "register", "addHook"})
 _SEND_CHAIN = {"code", "status", "header", "headers", "type", "serializer"}
 _SENDS = {"send", "redirect"}
 _MAX_DEPTH = 24
+_PROMISE_CHAIN = {"then", "catch", "finally"}
+_READS_ONLY = {"keys", "values", "entries", "freeze"}  # `Object.keys(deps)` changes nothing
+# `fastify start` options that take a value, so that the value is not taken for the plugin file
+_CLI_VALUED = {"-p", "--port", "-a", "--address", "-s", "--socket", "-l", "--log-level", "-L", "--logging-module",
+               "-i", "--ignore-watch", "-I", "--debug-port", "--debug-host", "-r", "--require", "-x", "--prefix",
+               "-b", "--body-limit", "-T", "--plugin-timeout", "--import"}
+_CLI_UNSURE = {"-x", "--prefix", "-r", "-o", "--options"}  # the routes may be under a prefix not seen here
 
 
 @dataclass(frozen=True)
@@ -70,6 +78,7 @@ class Stamp:
     sure: tuple
     every: tuple
     direct: bool  # run by the function that makes the instance, before anyone else has it
+    branch: tuple = ()  # the functions nothing waits for whose first `await` is behind this statement
 
 
 def _earlier(a: tuple, b: tuple) -> bool:
@@ -82,32 +91,43 @@ def _earlier(a: tuple, b: tuple) -> bool:
 
 def before(first: Stamp | None, then: Stamp | None) -> bool:
     """Does `first` surely run before `then`?"""
-    if first is None or then is None:
+    if first is None or then is None or not follows(first.branch, then.branch):
         return False
     if first.root != then.root:
         return first.direct
     return _earlier(first.sure, then.sure) and _earlier(first.every, then.every)
 
 
+def follows(first: tuple, then: tuple) -> bool:
+    """What runs behind an `await` that nothing waits for has no order with what is outside it."""
+    return then[:len(first)] == first
+
+
 class _Clock:
     """The load order within one function and what it calls: statements run, then what was queued."""
 
-    def __init__(self, root: int, sure: tuple = (), every: tuple = (), direct: bool = False):
+    def __init__(self, root: int, sure: tuple = (), every: tuple = (), direct: bool = False, branch: tuple = ()):
         self.root, self.sure, self.every, self.direct = root, sure, every, direct
+        self.branch, self.armed = branch, ()  # armed: functions running that nothing waits for
         self.seg_sure = self.seg_every = self.count = self.queue = 0
 
     def stamp(self) -> Stamp:
         self.count += 1
         return Stamp(self.root, self.sure + (self.seg_sure, 0, self.count),
-                     self.every + (self.seg_every, 0, self.count), self.direct)
+                     self.every + (self.seg_every, 0, self.count), self.direct, self.branch)
 
     def start(self) -> Stamp:
-        return Stamp(self.root, self.sure, self.every, False)
+        return Stamp(self.root, self.sure, self.every, False, self.branch)
+
+    def suspend(self) -> None:
+        """An `await`: the callers that do not wait go on first."""
+        self.branch, self.armed = self.branch + self.armed, ()
 
     def queued(self, name: str | None = None) -> "_Clock":
         self.queue += 1
         slot = name or self.queue
-        return _Clock(self.root, self.sure + (self.seg_sure, 1, slot), self.every + (self.seg_every, 1, slot))
+        return _Clock(self.root, self.sure + (self.seg_sure, 1, slot), self.every + (self.seg_every, 1, slot),
+                      branch=self.branch)
 
     def flush(self, certain: bool) -> None:
         self.seg_every += 1
@@ -194,6 +214,7 @@ class Hook:
     # a route option hook that is not in a list is silently left out when it is undefined
     bare: bool = False
     at: Stamp | None = None  # when a bare one is read
+    branch: tuple = ()  # see Stamp
 
 
 @dataclass
@@ -240,6 +261,7 @@ class FastifyRoute:
     hooks: list  # the route's own hooks
     options_unresolved: bool
     delays: bool = False  # a route option may hold up the writing of a reply
+    branch: tuple = ()  # see Stamp
 
 
 @dataclass
@@ -262,6 +284,9 @@ class _Frame:
     late: bool = False
     depth: int = 0
     stack: tuple = ()
+    waited: bool = True  # what this function returns is waited for
+    items: dict = field(default_factory=dict)  # loop variable -> (file, function, the list item it holds)
+    branching: int = 0  # how many conditions and loops of this function surround the statement
 
 
 def _sure(certain, cid: str) -> bool:
@@ -292,6 +317,9 @@ class _Walker:
         self.clocks = 0
         self.written: dict = {}  # id(object literal) -> (stamp, file, fid) of when it is evaluated
         self.awaited: set = set()  # id(call) of the awaited calls
+        self.root_options: dict = {}  # (rel, fid) of a root plugin -> the name of its options
+        self._kept: dict = {}
+        self._given: dict = {}
 
     def _clock(self, direct: bool = False) -> _Clock:
         self.clocks += 1
@@ -372,7 +400,10 @@ class _Walker:
         ids = {self.out.sites.get(id(o.site)) for o in found if o.kind == "call" and o.key in ROOT_KEYS} - {None}
         if len(ids) < 2:
             return ids.pop() if ids else self._assigned_member(fr, e)
-        # one of several instances: its routes are listed, and nothing around them is known
+        return self._one_of(ids)
+
+    def _one_of(self, ids: set) -> str:
+        """One of several instances: its routes are listed, and nothing around them is known."""
         cid = "one-of>" + ",".join(sorted(ids))
         if cid not in self.out.contexts:
             self.out.contexts[cid] = Context(cid, None, orphan=True)
@@ -398,7 +429,13 @@ class _Walker:
             out = {}
             for p in e.get("props") or []:
                 key, value = p.get("key"), p.get("value") or {}
-                if key is None or value.get("k") == "func":
+                if p.get("spread") or key is None:  # it may put something else in the place of each
+                    for cid in out.values():
+                        self._unfollowed(cid, f"{fr.rel}:{e.get('line', 0)}: an object that holds the instance "
+                                              f"is spread over")
+                    out = {}
+                    continue
+                if value.get("k") == "func":
                     continue
                 if value.get("k") in ("name", "member", "call", "await"):
                     cid = self.instance(fr, value)
@@ -410,7 +447,118 @@ class _Walker:
         path = self._dotted(e)
         if path is None:
             return {}
-        return {k[len(path) + 1:]: c for k, c in fr.env.items() if c is not None and k.startswith(path + ".")}
+        out = {k[len(path) + 1:]: c for k, c in fr.env.items() if c is not None and k.startswith(path + ".")}
+        if path == "this" and fr.fn.class_:  # what the class makes itself
+            for g in self.model.ir[fr.rel].functions:
+                for n in nodes(g.body) if g.class_ == fr.fn.class_ else ():
+                    target = n.get("target") or {}
+                    if n.get("k") == "assign" and (target.get("obj") or {}).get("id") == "this" \
+                            and id(unwrap_await(n.get("value") or {})[0]) in self.out.sites:
+                        cid = self.instance(fr, target)
+                        if cid is not None:
+                            out[target.get("prop")] = cid
+        return out
+
+    # -- is what holds an instance changed? -------------------------------------------------
+
+    def _writes_to(self, rel: str, sym: str, path: tuple) -> int | None:
+        """How often the file writes `name.path` of the variable `sym`, or something above it. None: the
+        object is handed to code that may write it."""
+        key = (rel, sym, path)
+        if key not in self._kept:
+            self._kept[key] = 0  # a cycle adds no write
+            self._kept[key] = self._count_writes(rel, sym, path)
+        return self._kept[key]
+
+    def _count_writes(self, rel: str, sym: str, path: tuple) -> int | None:
+        count = 0
+        for g in self.model.ir[rel].functions:
+            for n, parent, grand in walk_parents(g.body):
+                k = n.get("k")
+                if k in ("assign", "assignx"):
+                    target, parts = n.get("target") or {}, []
+                    while target.get("k") == "member":
+                        parts.append(target.get("prop"))
+                        target = target.get("obj") or {}
+                    parts.reverse()
+                    if target.get("k") == "name" and target.get("sym") == sym and len(parts) <= len(path) \
+                            and all(a is None or a == b for a, b in zip(parts, path)):
+                        count += 1
+                elif k == "name" and n.get("sym") == sym and not self._leaves_it(rel, g, n, parent or {},
+                                                                                 grand or {}, path):
+                    return None
+        exported = any(x.sym == sym for x in self.model.ir[rel].exports)
+        if exported and objuse.importers(self.model, rel):
+            name, _, line = sym.rpartition("#")[2].rpartition("@")
+            if line.isdigit() and objuse.changed(self.model, ("var", rel, name, int(line))):
+                return None
+        return count
+
+    def _leaves_it(self, rel, g, n, parent, grand, path) -> bool:
+        """Does this use of an object that holds an instance leave it as it is?"""
+        k = parent.get("k")
+        if k == "member":
+            if grand.get("k") == "call" and grand.get("callee") is parent and self._literal(rel, n.get("sym")):
+                return False  # a method of a plain object may write it
+            return not (grand.get("k") == "unary" and grand.get("op") == "delete")
+        if k in ("call", "new") and any(a is n for a in parent.get("args") or []):
+            callee, args = parent.get("callee") or {}, parent.get("args") or []
+            index = next(i for i, a in enumerate(args) if a is n)
+            base = callee.get("obj") or {}
+            if is_name(base, "console") or is_name(base, "Object") and callee.get("prop") in _READS_ONLY:
+                return True
+            if k == "new":
+                found = origins(self.model, rel, callee, g)
+                hit = classes.find_class(self.model, found[0]) if len(found) == 1 and found[0].kind == "class" \
+                    else None
+                if hit is None:
+                    return False
+                methods = [self.model.ir[hit[0]].function(x) for x in hit[1].methods]
+                target = next(((hit[0], m) for m in methods if m is not None and m.name is None), None)
+            elif callee.get("prop") == "register" and index == 1:
+                target = resolve_function(self.model, rel, args[0], g)
+            else:
+                target = resolve_function(self.model, rel, callee, g)
+            return target is not None and self._param_kept(target[0], target[1], index, path)
+        if k == "var":
+            return parent.get("init") is n and bool(parent.get("pattern"))
+        if k in ("assign", "assignx"):
+            if parent.get("target") is n:
+                return True  # counted as a write
+            to = parent.get("target") or {}
+            return objuse._is_export_target(to) or (to.get("obj") or {}).get("id") == "this"
+        if k is None and parent.get("value") is n:
+            return bool(parent.get("spread"))
+        return k in ("expr", "bin", "unary", "if", "cond", "tpl")
+
+    def _literal(self, rel: str, sym: str) -> bool:
+        return any(n.get("k") == "var" and n.get("sym") == sym and (n.get("init") or {}).get("k") == "obj"
+                   for g in self.model.ir[rel].functions for n in nodes(g.body))
+
+    def _reassigned_elsewhere(self, rel: str, fn: FunctionIR, sym: str | None) -> bool:
+        """Does another function of the file assign the variable `sym`?"""
+        return bool(sym) and any(
+            n.get("k") in ("assign", "assignx") and (n.get("target") or {}).get("sym") == sym
+            and (n.get("target") or {}).get("k") == "name"
+            for g in self.model.ir[rel].functions if g.id != fn.id for n in nodes(g.body))
+
+    def _param_kept(self, rel: str, g: FunctionIR, index: int, path: tuple) -> bool:
+        """Does `g` leave the object it is given as its parameter `index` as it is?"""
+        if index >= len(g.params):
+            return False
+        name = g.params[index].name
+        if not name:
+            return True  # taken apart at once
+        sym = next((n["sym"] for n in tree(self.model.ir[rel], g)
+                    if n.get("k") == "name" and n.get("id") == name and n.get("sym")), None)
+        return sym is None or self._writes_to(rel, sym, path) == 0
+
+    def _holds(self, rel: str, sym: str | None, path: str, cid: str, why: str, writes: int = 0) -> bool:
+        """May the instance be followed through `name.path`? It is noted when not."""
+        if not sym or sym.startswith("npm:") or self._writes_to(rel, sym, tuple(path.split("."))) == writes:
+            return True
+        self._unfollowed(cid, f"{why} changes, or is handed to code that may change it")
+        return False
 
     def _bind(self, env: dict, param, cid: str | None, fields: dict) -> bool:
         """Bind to `param` the instance it is given, or the object that holds instances. False: the
@@ -467,7 +615,8 @@ class _Walker:
 
     # -- statements -------------------------------------------------------------------------
 
-    def walk(self, rel, fn, env, homes, certain=True, late=False, depth=0, stack=(), clock=None) -> None:
+    def walk(self, rel, fn, env, homes, certain=True, late=False, depth=0, stack=(), clock=None, waited=True,
+             items=None) -> None:
         if depth > _MAX_DEPTH or (rel, fn.id) in stack:
             for cid in homes:
                 self._unresolved(cid, f"{rel}:{fn.line}: the plugins call each other too deeply to follow")
@@ -475,10 +624,14 @@ class _Walker:
         self.walked.add((rel, fn.id))
         env = dict(env)
         for n in nodes(fn.body):  # a local of the same name is not the instance
-            if n.get("k") == "var" and n.get("name"):
-                for key in [k for k in env if k == n["name"] or k.startswith(n["name"] + ".")]:
-                    env.pop(key)
-        fr = _Frame(rel, fn, env, frozenset(homes), clock or self._clock(), late, depth, stack + ((rel, fn.id),))
+            if n.get("k") == "var":
+                names = [n["name"]] if n.get("name") else [m.get("id") for m, _, _ in
+                                                           pattern_names(n.get("pattern") or {})]
+                for name in names:
+                    for key in [k for k in env if k == name or k.startswith(f"{name}.")]:
+                        env.pop(key)
+        fr = _Frame(rel, fn, env, frozenset(homes), clock or self._clock(), late, depth, stack + ((rel, fn.id),),
+                    waited, dict(items or {}))
         for n in nodes(fn.body):
             if n.get("k") == "name" and env.get(n.get("id")) and n.get("sym"):
                 self.instance_syms.add(n["sym"])
@@ -497,6 +650,8 @@ class _Walker:
                     cid = self.instance(fr, init) if (init.get("k") != "func" and s.get("name")) else None
                     if cid is not None and s.get("sym"):
                         self.instance_syms.add(s["sym"])
+                    if cid is not None and self._reassigned_elsewhere(fr.rel, fr.fn, s.get("sym")):
+                        cid = self._one_of({cid})
                     if s.get("name") and (cid is not None or s["name"] in fr.env):
                         fr.env[s["name"]] = cid
                     self.declared(fr, s, init, cid)
@@ -506,6 +661,8 @@ class _Walker:
             elif k == "assign":
                 self.assign(fr, s, certain)
             elif k in ("return", "throw"):
+                if k == "return" and (fr.fn.is_async or fr.waited):
+                    self._wait(s.get("e"))
                 self.expr(fr, s.get("e"), certain)
                 certain = False
             elif k == "block":
@@ -522,8 +679,11 @@ class _Walker:
                     parts = [c.get("body") for c in s.get("cases") or []]
                 else:
                     parts = [s.get("body"), s.get("catch"), s.get("finally")]
-                for part in parts:
-                    self.body(fr, part, False)
+                fr.branching += 1
+                if not (k == "loop" and self._for_of(fr, s)):
+                    for part in parts:
+                        self.body(fr, part, False)
+                fr.branching -= 1
                 if any(n.get("k") in ("return", "throw") for n in nodes(parts)):
                     certain = False
         return certain
@@ -531,7 +691,9 @@ class _Walker:
     def declared(self, fr: _Frame, s, init, cid) -> None:
         """What a declaration takes over from an instance, or from an object that holds one."""
         if s.get("name"):
-            fr.env.update({f"{s['name']}.{k}": c for k, c in self._fields(fr, init).items()})
+            for k, c in self._fields(fr, init).items():
+                if self._holds(fr.rel, s.get("sym"), k, c, f"{fr.rel}:{s.get('line', 0)}: {s['name']}.{k}"):
+                    fr.env[f"{s['name']}.{k}"] = c
             return
         pattern = s.get("pattern")
         if not pattern:
@@ -552,9 +714,13 @@ class _Walker:
         target, value = s.get("target") or {}, s.get("value")
         self.expr(fr, value, certain)
         if target.get("k") == "name":
+            name = target.get("id")
             cid = self.instance(fr, value) if (value or {}).get("k") != "func" else None
-            if cid is not None or target.get("id") in fr.env:
-                fr.env[target.get("id")] = cid
+            old = fr.env.get(name)
+            if fr.branching and old is not None and cid != old:  # either may be held afterwards
+                cid = self._one_of({old, cid} - {None})
+            if cid is not None or name in fr.env:
+                fr.env[name] = cid
         elif target.get("k") == "member":
             cid = self.instance(fr, target.get("obj"))
             path = self._dotted(target)
@@ -564,7 +730,18 @@ class _Walker:
             elif path is not None and (value or {}).get("k") != "func" \
                     and id(unwrap_await(value or {})[0]) not in self.out.sites:  # not the one that makes it
                 held = self.instance(fr, value)
-                if held is not None:
+                root = target
+                while root.get("k") == "member":
+                    root = root.get("obj") or {}
+                if held is None or root.get("id") == "this":
+                    if held is not None:
+                        fr.env[path] = held
+                    return
+                where = f"{fr.rel}:{s.get('line', 0)}: {path}"
+                if fr.branching or path in fr.env:
+                    fr.env.pop(path, None)
+                    self._unfollowed(held, f"{where} is written more than once, or in a branch")
+                elif self._holds(fr.rel, root.get("sym"), path.split(".", 1)[1], held, where, writes=1):
                     fr.env[path] = held
 
     def expr(self, fr: _Frame, e, certain: bool) -> None:
@@ -579,13 +756,13 @@ class _Walker:
             self.written[id(e)] = (fr.clock.stamp(), fr.rel, fr.fn.id)
         if k == "await":
             inner = e.get("e")
-            if isinstance(inner, dict):
-                self.awaited.add(id(inner))
+            self._wait(inner)
             self.expr(fr, inner, certain)
             if self._loads(fr, inner):
                 fr.clock.flush(bool(certain))
             elif not fr.clock.sure:  # what the root queued may load during any wait
                 fr.clock.flush(False)
+            fr.clock.suspend()
         elif k in ("call", "new"):
             self.call(fr, e, certain)
         elif k == "bin" and e.get("op") in ("&&", "||", "??"):
@@ -601,6 +778,26 @@ class _Walker:
                 if isinstance(v, (dict, list)):
                     self.expr(fr, v, certain)
 
+    def _wait(self, e) -> None:
+        """`e` is waited for, and so is what it is chained on."""
+        while isinstance(e, dict):
+            self.awaited.add(id(e))
+            callee = e.get("callee") or {}
+            e = callee.get("obj") if e.get("k") == "call" and callee.get("prop") in _PROMISE_CHAIN else None
+
+    def _detached(self, fr: _Frame, g: FunctionIR, call: dict, run) -> None:
+        """Run the walk `run` of `g`, called by `call`: when nothing waits for it, what follows its first
+        `await` has no order with what follows the call."""
+        clock = fr.clock
+        branch, armed, loaded = clock.branch, clock.armed, clock.seg_sure
+        away = g.is_async and id(call) not in self.awaited
+        if away:
+            self.clocks += 1
+            clock.armed = armed + (self.clocks,)
+        run()
+        if away:  # its awaits do not hold up the caller either
+            clock.branch, clock.armed, clock.seg_sure = branch, armed, loaded
+
     def _loads(self, fr: _Frame, e) -> bool:
         """Does awaiting `e` load what has been queued?"""
         while isinstance(e, dict) and e.get("k") == "call":
@@ -615,15 +812,91 @@ class _Walker:
     def _insts(self, fr: _Frame) -> dict:
         return {k: v for k, v in fr.env.items() if v is not None}
 
-    def _inline(self, fr: _Frame, e, certain: bool, params: dict | None = None) -> None:
+    @staticmethod
+    def _shadow(env: dict, g: FunctionIR) -> None:
+        """The parameters of `g` hide what the code around it calls by the same names."""
+        for p in g.params:
+            names = [p.name] if p.name else [m.get("id") for m, _, _ in pattern_names(p.pattern or {})]
+            for name in names:
+                for key in [k for k in env if k == name or k.startswith(f"{name}.")]:
+                    env.pop(key)
+                env[name] = None
+
+    def _inline(self, fr: _Frame, e, certain: bool, call: dict | None = None) -> None:
         """Walk a function literal written where it is used."""
         g = self.model.ir[fr.rel].function(e.get("ref"))
         if g is None:
             return
         env = dict(fr.env)
-        env.update({p.name: None for p in g.params if p.name})
-        env.update(params or {})
-        self.walk(fr.rel, g, env, fr.homes, certain, fr.late, fr.depth + 1, fr.stack, fr.clock)
+        self._shadow(env, g)
+        call = call if call is not None else {}
+        self._detached(fr, g, call, lambda: self.walk(
+            fr.rel, g, env, fr.homes, certain, fr.late, fr.depth + 1, fr.stack, fr.clock,
+            id(call) in self.awaited, fr.items))
+
+    # -- lists of functions -----------------------------------------------------------------
+
+    def _list(self, fr: _Frame, e) -> tuple[list, bool]:
+        """([(file, function, item)] of the list `e` that can be read, are these all of it?)."""
+        rel, fn, whole, name_of = fr.rel, fr.fn, True, e
+        if (e or {}).get("k") == "name":
+            items = _literal_items(self.model, rel, e)
+            if items is not None:
+                return [(rel, fn, x) for x in items], True
+            found = resolve_value(self.model, rel, e, fn, deep=True)
+            if not found:
+                return [], False
+            e, rel, fn, whole = found[0], found[1], found[2], found[1] != fr.rel and self._only_walked(fr.rel, name_of)
+        if (e or {}).get("k") != "arr":
+            return [], False
+        items = e.get("items") or []
+        return [(rel, fn, x) for x in items if x.get("k") != "spread"], \
+            whole and not any(x.get("k") == "spread" for x in items)
+
+    def _only_walked(self, rel: str, name: dict) -> bool:
+        """Is the list `name`, made in another file, only gone through here?"""
+        return all(
+            (parent or {}).get("k") == "member" and parent.get("prop") in ("forEach", "map")
+            for g in self.model.ir[rel].functions for n, parent, _ in walk_parents(g.body)
+            if n.get("k") == "name" and n.get("id") == name.get("id"))
+
+    def _each(self, fr: _Frame, source, name: str | None, run) -> bool:
+        """`run(frame)` once for each function in the list `source`, held by `name`. False: there is none,
+        or the list may hold more, so the body is still to be walked without one."""
+        items, whole = self._list(fr, source)
+        readable = [item for item in items if name and any(
+            got[0] == "fn" for got in self.plugins(item[0], item[1], item[2]))]
+        for item in readable:
+            run(replace(fr, items={**fr.items, name: item}))
+        return bool(readable) and whole and len(readable) == len(items)
+
+    def _for_of(self, fr: _Frame, s) -> bool:
+        head, body = s.get("head") or [], s.get("body") or []
+        source = head[0] if len(head) == 1 else {}
+        source = source.get("e") if source.get("k") == "await" else source
+        first = body[0] if body else {}
+        if first.get("k") != "var" or not first.get("name") or first.get("init") != source:
+            return False
+        return self._each(fr, source, first["name"], lambda each: self.body(each, body[1:], False))
+
+    def _target(self, fr: _Frame, callee) -> tuple | None:
+        """(file, function) the call of `callee` runs."""
+        if callee.get("k") == "name" and callee.get("id") in fr.items:
+            rel, fn, item = fr.items[callee["id"]]
+            got = [(g[1], g[2]) for g in self.plugins(rel, fn, item) if g[0] == "fn"]
+            return got[0] if len(got) == 1 else None
+        if callee.get("k") not in ("name", "member"):
+            return None
+        return resolve_function(self.model, fr.rel, callee, fr.fn)
+
+    def _passes(self, rel: str, g: FunctionIR, held: set) -> bool:
+        """Is a call in `g` given one of the instances `held` (names, or the syms of names)?"""
+        key = (rel, g.id)
+        if key not in self._given:
+            self._given[key] = {x for n in tree(self.model.ir[rel], g) if n.get("k") in ("call", "new")
+                                for a in n.get("args") or []
+                                for x in (self._dotted(a), a.get("sym") if a.get("k") == "name" else None) if x}
+        return bool(self._given[key] & held)
 
     def call(self, fr: _Frame, e, certain: bool) -> None:
         callee, args = e.get("callee") or {}, e.get("args") or []
@@ -642,7 +915,13 @@ class _Walker:
                 self.instance_call(fr, e, cid, prop, certain)
                 return
         if callee.get("k") == "func":
-            self._inline(fr, callee, certain)
+            self._inline(fr, callee, certain, e)
+        looped = None
+        if prop in ("forEach", "map") and args and args[0].get("k") == "func":
+            g = self.model.ir[fr.rel].function(args[0].get("ref"))
+            if g is not None and g.params and self._each(
+                    fr, callee.get("obj"), g.params[0].name, lambda each: self._inline(each, args[0], False)):
+                looped = args[0]
         given, held, fields = [], [], {}
         for i, a in enumerate(args):
             if a.get("k") in ("name", "member", "call", "await"):
@@ -666,7 +945,8 @@ class _Walker:
         for a in args:
             if a.get("k") == "func":
                 g = self.model.ir[fr.rel].function(a.get("ref"))
-                if g is not None and self.touches(fr.rel, g):
+                if g is not None and a is not looped \
+                        and (self.touches(fr.rel, g) or self._passes(fr.rel, g, set(self._insts(fr)))):
                     self._inline(fr, a, False)
             else:
                 self.expr(fr, a, certain)
@@ -686,24 +966,23 @@ class _Walker:
 
     def _enter(self, fr: _Frame, rel: str, g: FunctionIR, params: dict, certain: bool, call: dict) -> None:
         env = dict(fr.env) if self._nested(fr, rel, g) else {}
-        env.update({p.name: None for p in g.params if p.name})
+        self._shadow(env, g)
         env.update(params)
         homes = fr.homes
         for cid, held in self.holders.items():  # a method of the one object that holds the instance
             if held == (rel, g.class_) and _sure(certain, cid) and not once.shared(self.model, self.creators[cid][2]):
                 homes = homes | {cid}
-        loaded = fr.clock.seg_sure
-        self.walk(rel, g, env, homes, certain, fr.late, fr.depth + 1, fr.stack, fr.clock)
-        if g.is_async and id(call) not in self.awaited:  # its awaits do not hold up the caller
-            fr.clock.seg_sure = loaded
+        self._detached(fr, g, call, lambda: self.walk(
+            rel, g, env, homes, certain, fr.late, fr.depth + 1, fr.stack, fr.clock, id(call) in self.awaited))
 
     def helper(self, fr: _Frame, e, certain: bool) -> None:
         """A first-party function that reaches the instance through a closure."""
         callee = e.get("callee") or {}
         if callee.get("k") not in ("name", "member"):
             return
-        hit = resolve_function(self.model, fr.rel, callee, fr.fn)
-        if hit is None or (hit[0], hit[1].id) in self.roots or not self.touches(*hit):
+        hit = self._target(fr, callee)
+        if hit is None or (hit[0], hit[1].id) in self.roots \
+                or not (self.touches(*hit) or self._passes(*hit, self.instance_syms)):
             return
         self._enter(fr, hit[0], hit[1], {}, certain, e)
 
@@ -715,8 +994,7 @@ class _Walker:
             base = base.get("obj") or {}
         if base.get("id") == "console":
             return
-        hit = None if held or callee.get("k") not in ("name", "member") \
-            else resolve_function(self.model, fr.rel, callee, fr.fn)
+        hit = None if held else self._target(fr, callee)
         where = f"{fr.rel}:{e.get('line', 0)}"
         if hit is not None:
             rel, g = hit
@@ -726,10 +1004,20 @@ class _Walker:
                 if i >= len(g.params) or not self._bind(params, g.params[i], direct.get(i), fields.get(i, {})):
                     for cid in [direct[i]] if i in direct else fields[i].values():
                         self._unfollowed(cid, f"{where}: the instance is taken apart by {text_of(callee)}")
+            self._keep_params(rel, g, params, where)
             self._enter(fr, rel, g, params, certain, e)
             return
         for cid in [c for _, c in given] + held + [c for f in fields.values() for c in f.values()]:
             self._unfollowed(cid, f"{where}: the instance is passed to {text_of(callee)}, which is not read")
+
+    def _keep_params(self, rel: str, g: FunctionIR, params: dict, where: str) -> None:
+        """Drop what `g` itself changes in the objects it is given."""
+        for key in [k for k in params if "." in k]:
+            name, path = key.split(".", 1)
+            sym = next((n["sym"] for n in tree(self.model.ir[rel], g)
+                        if n.get("k") == "name" and n.get("id") == name and n.get("sym")), None)
+            if not self._holds(rel, sym, path, params[key], f"{where}: {key}"):
+                params.pop(key)
 
     def _unfollowed(self, cid: str, why: str) -> None:
         self._unresolved(cid, why)
@@ -755,24 +1043,72 @@ class _Walker:
             if p.name:
                 this.update({f"this.{k}": c for k, c in params.items()
                              if k == p.name or k.startswith(p.name + ".")})
-        probe = _Frame(rel, ctor, dict(params), frozenset(), self._clock())
-        for n in nodes(ctor.body):
-            if n.get("k") != "assign":
-                continue
-            path, value = self._dotted(n.get("target") or {}), n.get("value") or {}
-            if path is None or not path.startswith("this."):
-                continue
-            cid = self.instance(probe, value)
-            if cid is not None:
-                this[path] = cid
-            this.update({f"{path}.{k}": c for k, c in self._fields(probe, value).items()})
+        arrows = [g for x in cls.fields if (x.get("init") or {}).get("k") == "func" and not x.get("static")
+                  and (g := self.model.ir[rel].function(x["init"].get("ref"))) is not None]
+        this = self._members_of(fr, e, rel, cls, ctor, methods + arrows, params, this)
+        if this is None and not params:
+            return True  # noted
+        this = this or {}
         if not this and not params:
             return False
-        for m in methods:
-            env = {**this, **{p.name: None for p in m.params if p.name}, **(params if m is ctor else {})}
+        for m in methods + arrows:
+            env = dict(this)
+            self._shadow(env, m)
+            env.update(params if m is ctor else {})
             self.walk(rel, m, env, fr.homes, certain if m is ctor else False, fr.late, fr.depth + 1, fr.stack,
                       fr.clock)
         return True
+
+    def _members_of(self, fr: _Frame, e, rel, cls, ctor, methods, params, this) -> dict | None:
+        """{`this.path`: context id} of the instances the object keeps for good. None: it keeps one that
+        cannot be followed."""
+        writes: dict = {}  # `this.path` -> [the assignment]
+        given: list = []  # (the function `this` is handed to, the argument it is), None for unread code
+        file = self.model.ir[rel]
+        for m in methods:
+            inner = [file.function(n.get("ref")) for n in tree(file, m) if n.get("k") == "func"]
+            for g in [m, *(x for x in inner if x is not None)]:
+                for n, parent, _ in walk_parents(g.body):
+                    if n.get("k") in ("assign", "assignx"):
+                        path = self._dotted(n.get("target") or {})
+                        if path and path.startswith("this."):
+                            writes.setdefault(path, []).append(n)
+                    elif n.get("k") == "name" and n.get("id") == "this" and (parent or {}).get("k") in ("call", "new"):
+                        index = next((i for i, a in enumerate(parent.get("args") or []) if a is n), None)
+                        callee = parent.get("callee") or {}
+                        if index is None or is_name(callee.get("obj"), "console") or callee.get("prop") == "bind" \
+                                and (self._dotted(callee.get("obj")) or "").startswith("this."):
+                            continue  # a method bound to its own object is one of the class
+                        hit = resolve_function(self.model, rel, parent.get("callee") or {}, g)
+                        given.append(hit and (hit[0], hit[1], index))
+        probe = _Frame(rel, ctor, dict(params), frozenset(), self._clock())
+        first = {id(n) for n in ctor.body if n.get("k") == "assign"}
+        lost = False
+        for path, found in sorted(writes.items()):
+            held = [c for n in found if (c := self.instance(probe, n.get("value") or {})) is not None]
+            inner = [(k, c) for n in found for k, c in self._fields(probe, n.get("value") or {}).items()]
+            previous = [this.pop(k) for k in [k for k in this if k == path or k.startswith(path + ".")]]
+            if len(found) == 1 and id(found[0]) in first:
+                if held:
+                    this[path] = held[0]
+                this.update({f"{path}.{k}": c for k, c in inner})
+                continue
+            for cid in {*held, *previous, *(c for _, c in inner)}:
+                lost = True
+                self._unfollowed(cid, f"{rel}:{found[-1].get('line', 0)}: {path} is written more than once, or "
+                                      f"in a branch")
+        # the variables the object is put in
+        holders = [(n.get("sym"), n.get("line", 0)) for g in self.model.ir[fr.rel].functions for n in nodes(g.body)
+                   if n.get("k") == "var" and n.get("sym") and unwrap_await(n.get("init") or {})[0] is e]
+        for key, cid in list(this.items()):
+            where = f"{fr.rel}:{e.get('line', 0)}: {key.replace('this', cls.name or 'the object', 1)}"
+            if not all(x and self._param_kept(x[0], x[1], x[2], (key[5:],)) for x in given):
+                self._unfollowed(cid, f"{where}: the object is handed to code that may change it")
+            elif all(self._holds(fr.rel, sym, key[5:], cid, where) for sym, _ in holders):
+                continue
+            this.pop(key)
+            lost = True
+        return None if lost and not this else this
 
     def _unresolved(self, cid: str, why: str) -> None:
         ctx = self.out.contexts[cid]
@@ -795,22 +1131,26 @@ class _Walker:
             name = args[0].get("v") if args[0].get("k") == "str" else None
             provable, order = self._position(fr, cid, certain)
             hook = args[-1]
-            if name in (None, "onSend", "onError") or name == "preSerialization" and not self._sync(fr, hook):
+            if name in (None, "onSend", "onError") \
+                    or name == "preSerialization" and not self._serializes_now(fr, hook):
                 self.out.changes_send = True
             if name == "onRoute":
                 self._on_route(fr, cid, hook, line)
                 return
             self.out.contexts[cid].hooks.append(Hook(name, hook, fr.rel, fr.fn, line, order, provable,
-                                                     self._insts(fr), cid=cid))
+                                                     self._insts(fr), cid=cid, branch=fr.clock.branch))
         elif prop in VERBS or prop == "route":
             self.used.add(cid)
             self.route(fr, e, cid, prop)
         elif prop == "decorate" and args:
             provable, _ = self._position(fr, cid, certain)
             name = args[0].get("v") if args[0].get("k") == "str" else None
+            stamp = fr.clock.stamp()
+            if stamp.direct and self._loads_between(fr.rel, line):
+                stamp = replace(stamp, direct=False)
             self.out.decorators.setdefault(name, []).append(
                 (cid, Decorator(args[1] if len(args) > 1 else None, fr.rel, fr.fn, provable, self._insts(fr), line,
-                                fr.clock.stamp())))
+                                stamp)))
         elif prop == "setErrorHandler" and args:
             if not self._answers_now(fr, args[0]):
                 self.out.changes_send = True
@@ -822,10 +1162,36 @@ class _Walker:
                 if a.get("k") == "func":
                     self._inline(replace(fr, clock=clock), a, certain if prop == "after" else False)
 
-    def _sync(self, fr: _Frame, e: dict) -> bool:
-        """Is `e` a readable function that is not async?"""
+    def _loads_between(self, rel: str, line: int) -> bool:
+        """Is a first-party file loaded after this file exports something and before `line`? It may come
+        back for the instance before what `line` adds is there."""
+        f = self.model.ir[rel]
+        exported = min((x.line for x in f.exports), default=line)
+        own = {i.spec for i in f.imports if i.resolved}
+        return any(is_name(c.get("callee"), "require") or is_name(c.get("callee"), "import")
+                   for fn in f.functions for c in iter_calls(fn)
+                   if exported <= c.get("line", 0) < line and (c.get("args") or [{}])[0].get("v") in own)
+
+    def _serializes_now(self, fr: _Frame, e: dict) -> bool:
+        """Is `e` a `preSerialization` hook that has handed the payload on when it returns?"""
         hit = resolve_function(self.model, fr.rel, e, fr.fn)
-        return hit is not None and not hit[1].is_async
+        if hit is None or hit[1].is_async or hit[1].generator:
+            return False
+        rel, g = hit
+        done = g.params[3].name if len(g.params) > 3 else None
+        for n, parent, _ in walk_parents(g.body):
+            if n.get("k") == "return" and n.get("e"):
+                value = n["e"]
+                if value.get("k") not in ("name", "obj") and not (
+                        done and value.get("k") == "call" and is_name(value.get("callee"), done)):
+                    return False
+            elif done and n.get("k") == "name" and n.get("id") == done \
+                    and not ((parent or {}).get("k") == "call" and parent.get("callee") is n):
+                return False  # handed on: it is called later
+            elif n.get("k") == "func" and done and any(
+                    is_name(x, done) for x in tree(self.model.ir[rel], self.model.ir[rel].function(n.get("ref")))):
+                return False
+        return True
 
     def _answers_now(self, fr: _Frame, e: dict) -> bool:
         """Is `e` an error handler that has answered when it returns?"""
@@ -937,8 +1303,26 @@ class _Walker:
     def _options(self, fr: _Frame, args) -> list | None:
         if len(args) < 2:
             return [{}]
-        sets = option_sets(self.model, fr.rel, args[1], fr.fn)
+        sets = option_sets(self.model, fr.rel, self._without_root_options(fr, args[1]), fr.fn)
         return None if not sets or any(s is None or "__unreadable__" in s for s in sets) else sets
+
+    def _without_root_options(self, fr: _Frame, e: dict) -> dict:
+        """`e` without the options a root plugin is started with, which hold no prefix."""
+        name = self.root_options.get((fr.rel, fr.fn.id))
+        if not name:
+            return e
+        empty = {"k": "obj", "line": e.get("line", 0), "props": []}
+        args = e.get("args") or []
+        if is_name(e, name):
+            return empty
+        if e.get("k") == "call" and (e.get("callee") or {}).get("prop") == "assign" \
+                and is_name(e["callee"].get("obj"), "Object") and len(args) == 2 \
+                and args[0].get("k") == "obj" and not args[0].get("props") and is_name(args[1], name):
+            return empty
+        if e.get("k") == "obj":
+            return {**e, "props": [p for p in e.get("props") or []
+                                   if not (p.get("spread") and is_name(p.get("value"), name))]}
+        return e
 
     def _prefix(self, fr: _Frame, opts) -> tuple[str, dict] | None:
         if opts is None:
@@ -960,7 +1344,9 @@ class _Walker:
 
     def register(self, fr: _Frame, e, cid: str, certain: bool) -> None:
         args, line = e.get("args") or [], e.get("line", 0)
-        found = self.plugins(fr.rel, fr.fn, args[0])
+        rel_, fn_, given = fr.items.get(args[0].get("id"), (fr.rel, fr.fn, args[0])) \
+            if args[0].get("k") == "name" else (fr.rel, fr.fn, args[0])
+        found = self.plugins(rel_, fn_, given)
         provable, order = self._position(fr, cid, certain if len(found) == 1 else False)
         opts = self._options(fr, args)
         clock = fr.clock.queued()
@@ -984,6 +1370,9 @@ class _Walker:
                     same = False
                 else:
                     same = flags == {False}
+            if len(args) > 1 and len(g.params) > 1:
+                for held in self._fields(fr, args[1]).values():
+                    self._unfollowed(held, f"{fr.rel}:{line}: an instance is handed to a plugin in its options")
             params = [p.name for p in g.params[:1]]
             if params == [None]:
                 self._unfollowed(cid, f"{rel}:{g.line}: a plugin takes the instance apart, so it is not read")
@@ -1000,7 +1389,7 @@ class _Walker:
                     provable and parent.provable, orphan=parent.orphan)
                 homes, late = fr.homes | {target}, False
             env = dict(fr.env) if self._nested(fr, rel, g) else {}
-            env.update({p.name: None for p in g.params if p.name})
+            self._shadow(env, g)
             env.update({n: target for n in params})
             self.walk(rel, g, env, homes, provable if same else True, late, fr.depth + 1, fr.stack, clock)
 
@@ -1020,7 +1409,7 @@ class _Walker:
                 flags = [s.get("addHook") for s in opts or []]
                 if opts is None or not all(x is not None and literal_bool(x) is False for x in flags):
                     ctx.hooks.append(Hook("onRequest", e, fr.rel, fr.fn, line, order, provable, bearer=reg,
-                                          cid=cid))
+                                          cid=cid, branch=fr.clock.branch))
             return
         if spec not in FASTIFY_PLAIN_PLUGINS:
             why = f"{fr.rel}:{line}: {spec} is registered; it may add hooks or routes"
@@ -1107,7 +1496,7 @@ class _Walker:
         skip_name, max_depth, loose, loose_hooks = self._filters(fr, one)
         outer = None
         if "options" in one:
-            sub = option_sets(self.model, fr.rel, one["options"], fr.fn)
+            sub = option_sets(self.model, fr.rel, self._without_root_options(fr, one["options"]), fr.fn)
             outer = self._prefix(fr, None if not sub or None in sub else sub)
         if extra or None in flags.values():
             self._unresolved(cid, f"{where}: @fastify/autoload options cannot be read "
@@ -1385,7 +1774,7 @@ class _Walker:
         if "websocket" in opts:
             meta["websocket"] = True
         delays = unread or "onSend" in opts or "onError" in opts
-        for name, ok in (("preSerialization", self._sync), ("errorHandler", self._answers_now)):
+        for name, ok in (("preSerialization", self._serializes_now), ("errorHandler", self._answers_now)):
             if name in opts:
                 value, rel, fn = opts[name][:3]
                 delays = delays or not ok(_Frame(rel, fn, {}, frozenset()), value)
@@ -1421,7 +1810,7 @@ class _Walker:
             source_file=source_file, source_start_line=start, source_end_line=end, extra_param_names=extra,
             meta=meta)
         self.routes.append(route)
-        self.out.routes[id(route)] = FastifyRoute(cid, hooks, unread, delays)
+        self.out.routes[id(route)] = FastifyRoute(cid, hooks, unread, delays, fr.clock.branch)
 
     def _methods(self, found) -> list | None:
         if found is None:
@@ -1445,6 +1834,7 @@ class _Walker:
             if (rel, fn.id) not in self.walked:
                 homes = {c for c, (r, f, _) in self.creators.items() if (r, f) == (rel, fn.id)}
                 self.walk(rel, fn, {}, homes, clock=self._clock(direct=True))
+        self.started()
         if self.out.sites:
             files = [r for r in sorted(model.ir) if not unrun(model, r)]
             for rel in files:
@@ -1465,6 +1855,91 @@ class _Walker:
         return any((c.get("callee") or {}).get("k") == "member" and c["callee"].get("prop") in _METHODS
                    and self.instance(fr, c["callee"].get("obj")) is not None for c in iter_calls(fn))
 
+    # -- plugins that are started from outside the code -------------------------------------
+
+    def _exported_plugins(self, rel: str) -> list:
+        return [got for got in self._origins(export_origins(self.model, rel, "default"), 0) if got[0] == "fn"]
+
+    def _start(self, rel: str, g: FunctionIR, unsure_prefix: bool, flag: bool) -> None:
+        cid = f"start>{rel}:{g.line}:{g.id}"
+        self.out.contexts[cid] = Context(cid, None, provable=not unsure_prefix)
+        self.used.add(cid)
+        self.roots.add((rel, g.id))
+        if len(g.params) > 1 and g.params[1].name:
+            self.root_options[rel, g.id] = g.params[1].name
+        first = len(self.routes)
+        self.walk(rel, g, {g.params[0].name: cid}, {cid}, clock=self._clock())
+        for route in self.routes[first:]:
+            if flag:
+                route.meta["start_unverified"] = True
+
+    def _cli_files(self) -> list:
+        """[(package, plugin file, may the prefix differ)] of the `fastify start` scripts."""
+        out = []
+        for pkg in self.model.packages:
+            scripts = pkg.manifest.get("scripts")
+            for script in scripts.values() if isinstance(scripts, dict) else ():
+                words = [w.strip("'\"") for w in str(script).split()]
+                for i, word in enumerate(words[:-1]):
+                    tool = word.rsplit("/", 1)[-1]
+                    if words[i + 1] != "start" or not (tool == "fastify" or tool == "cli.js" and "fastify-cli" in word):
+                        continue
+                    rest, at, unsure, file = words[i + 2:], 0, False, None
+                    while at < len(rest) and rest[at] not in ("&&", "||", ";", "|", "--"):
+                        flag = rest[at].partition("=")[0]
+                        if flag.startswith("-"):
+                            unsure = unsure or flag in _CLI_UNSURE
+                            at += 2 if flag in _CLI_VALUED and "=" not in rest[at] else 1
+                            continue
+                        file = file or rest[at]
+                        at += 1
+                    if file is None:
+                        continue
+                    path = posixpath.normpath(posixpath.join(pkg.rel, file))
+                    rel = next((path + x for x in ("", ".js", ".ts", ".mjs", ".cjs", "/index.js", "/index.ts")
+                                if path + x in self.model.ir), None)
+                    if rel is not None:
+                        out.append((pkg, rel, unsure))
+        return out
+
+    def _plugin_package(self, rel: str) -> bool:
+        """May a plugin of this file be a Fastify one?"""
+        pkg = package_of(self.model, rel)
+        deps = pkg.deps if pkg else set()
+        own = any(i.spec.startswith(("fastify", "@fastify/")) for i in self.model.ir[rel].imports)
+        return own or bool(deps & {"fastify", "fastify-plugin"}) and not deps & {"express", "koa", "hono"}
+
+    def started(self) -> None:
+        """Walk the plugins a server is started with: those `fastify start` names, else the exported
+        ones that register plugins and that nothing registers."""
+        started = []
+        for pkg, rel, unsure in self._cli_files():
+            started.append(pkg)
+            for got in self._exported_plugins(rel):
+                _, at, g, _ = got
+                if (at, g.id) not in self.walked and g.params and g.params[0].name:
+                    self._start(at, g, unsure, False)
+        found, targets = [], set()
+        for rel in sorted(self.model.ir):
+            if unrun(self.model, rel) or package_of(self.model, rel) in started or not self._plugin_package(rel):
+                continue
+            for _, at, g, fp in self._exported_plugins(rel):
+                name = g.params[0].name if g.params else None
+                calls = [c for c in iter_calls(g) if name and (c.get("callee") or {}).get("prop") == "register"
+                         and is_name(c["callee"].get("obj"), name) and c.get("args")]
+                if fp is not None or not calls:
+                    continue
+                autoload = False
+                for c in calls:
+                    for got in self.plugins(at, g, c["args"][0]):
+                        if got[0] == "fn":
+                            targets.add((got[1], got[2].id))
+                        autoload = autoload or got == ("npm", "@fastify/autoload")
+                found.append((not autoload, at, g.line, g))
+        for _, rel, _, g in sorted(found, key=lambda x: x[:3]):
+            if (rel, g.id) not in self.walked and (rel, g.id) not in targets:
+                self._start(rel, g, False, True)
+
     def orphans(self) -> None:
         """List the routes of plugins that no `register` reached."""
         model = self.model
@@ -1483,12 +1958,28 @@ class _Walker:
                                        f"register() of it was found; its routes are not listed for Fastify")
                 continue
             for fn in model.ir[rel].functions:
-                if (rel, fn.id) in self.walked or not self._shaped(fn):
+                if (rel, fn.id) in self.walked:
+                    continue
+                if not self._shaped(fn):
+                    self._note_class(rel, fn)
                     continue
                 cid = f"orphan>{rel}:{fn.line}:{fn.id}"
                 self.out.contexts[cid] = Context(cid, None, provable=True, orphan=True)
                 self.used.add(cid)
                 self.walk(rel, fn, {fn.params[0].name: cid}, {cid})
+
+    def _note_class(self, rel: str, fn: FunctionIR) -> None:
+        """A plugin no `register` reached that gives its instance to a class that adds routes."""
+        name = fn.params[0].name if fn.params else None
+        for c in iter_calls(fn) if name else ():
+            if c.get("k") != "new" or not any(is_name(a, name) for a in c.get("args") or []):
+                continue
+            found = origins(self.model, rel, c.get("callee") or {}, fn)
+            hit = classes.find_class(self.model, found[0]) if len(found) == 1 and found[0].kind == "class" else None
+            if hit and any(m is not None and self.touches(hit[0], m)
+                           for m in map(self.model.ir[hit[0]].function, hit[1].methods)):
+                self._note(f"{rel}:{c.get('line', 0)}: a class registers routes for a plugin that no register() "
+                           f"reaches; its routes are not listed")
 
     def _shaped(self, fn: FunctionIR) -> bool:
         """Does `fn` register routes on its first parameter?"""

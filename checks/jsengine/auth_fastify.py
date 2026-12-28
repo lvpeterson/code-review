@@ -25,8 +25,8 @@ from checks.jsengine.exprs import (assigned_names, chain, declared_names, hidden
 from checks.jsengine.ir import FunctionIR, iter_calls
 from checks.jsengine.options import UNREADABLE, option_sets, walk_parents
 from checks.jsengine.routes_express import _literal_items
-from checks.jsengine.routes_fastify import (_SENDS, PROTECTING, FastifyContext, Hook, before, plain_payload,
-                                            send_call)
+from checks.jsengine.routes_fastify import (_SENDS, PROTECTING, FastifyContext, Hook, before, follows,
+                                            plain_payload, send_call)
 from core.models import Route
 
 _SENSIBLE = {"unauthorized", "forbidden"}  # `@fastify/sensible`: they send; without it they throw
@@ -506,6 +506,30 @@ def _kept(model, rel: str, name: dict) -> bool:
     return True
 
 
+def _may_be_empty(model, rel, fn, e, depth=0) -> bool:
+    """Can the key be a value anyone knows: an empty fallback, or an environment value written into a
+    template, which gives the text "undefined" when it is not set?"""
+    if not isinstance(e, dict) or depth > 4:
+        return False
+    k = e.get("k")
+    if k == "name":
+        found = resolve_value(model, rel, e, fn)
+        return bool(found) and found[0] is not e and _may_be_empty(model, found[1], found[2], found[0], depth + 1)
+    if k == "bin" and e.get("op") in ("||", "??"):
+        last = e.get("r") or {}
+        empty = last.get("k") == "null" or is_name(last, "undefined") or last.get("k") == "str" and not last.get("v")
+        return empty or _may_be_empty(model, rel, fn, last, depth + 1)
+    if k == "tpl" and not e.get("tag"):
+        parts = e.get("parts") or []
+        values = [p for p in parts if isinstance(p, dict) and not (p.get("k") == "str" and not p.get("v"))]
+        if len(values) != 1 or any(isinstance(p, str) and p for p in parts):
+            return False
+        base, props = chain(values[0])
+        return is_name(base, "process") and props[:1] == ("env",) \
+            or _may_be_empty(model, rel, fn, values[0], depth + 1)
+    return False
+
+
 def _keys_refusal(model, reg) -> str | None:
     for opts in reg.opts or [None]:
         if opts is None:
@@ -535,6 +559,8 @@ def _keys_refusal(model, reg) -> str | None:
         if not items:
             return "the keys cannot be read"
         for item in items:
+            if _may_be_empty(model, reg.file, reg.fn, item):
+                return "a key may be empty, or the text undefined"
             ok, reason = keys.accepted(model, reg.file, reg.fn, item)
             if not ok:
                 return reason or "a key is empty, a function or cannot be read"
@@ -576,6 +602,10 @@ def _instance(model, ctx, rel, fn, e, inst: dict) -> str | None:
         return None
     if e.get("k") == "name" and e.get("id") in inst:
         return inst[e["id"]]
+    if e.get("k") == "member" and e.get("prop"):
+        base, props = chain(e)
+        if is_name(base) and (held := inst.get(".".join([base["id"], *props]))) is not None:
+            return held
     if not ctx.sites or e.get("k") not in ("name", "member"):
         return None
     found = origins(model, rel, e, fn)
@@ -624,6 +654,35 @@ def _member(model, ctx, cid, owner: str, prop: str, hook, mode, depth, need=None
     # what the decorator is made of is read where it is defined
     return _classify(model, ctx, cid, d.expr, d.file, d.fn, hook, d.inst, mode, depth + 1,
                      None if d.expr.get("k") == "arr" or not need else (d.stamp,))
+
+
+def _handed_to(model, ctx, rel, f: FunctionIR, hook, inst) -> tuple | None:
+    """(context, name) of the decorator that the hook `f` only hands the request on to."""
+    names = [p.name for p in f.params]
+    done_at = 3 if hook == "preParsing" else 2
+    done = names[done_at] if len(names) > done_at else None
+    if len(f.body) != 1 or f.generator or len(names) < 2 or len(names) > done_at + 1 or None in names \
+            or done and f.is_async:
+        return None
+    s = f.body[0]
+    value, awaited = unwrap_await(s.get("e") or {})
+    if s.get("k") not in ("return", "expr") or value.get("k") != "call" \
+            or not (done or awaited or s["k"] == "return"):
+        return None
+    args = value.get("args") or []
+    given = [*names[:2], *([done] if done else [])]
+    callee = value.get("callee") or {}
+    if callee.get("k") != "member" or len(args) != len(given) or not all(map(is_name, args, given)):
+        return None
+    obj = callee.get("obj") or {}
+    base, _ = chain(obj)
+    if is_name(base) and base.get("id") in names:
+        return None
+    owner = _instance(model, ctx, rel, f, obj, inst)
+    if owner is None or not (_decorator(model, ctx, owner, callee.get("prop"))
+                             or callee.get("prop") in ("verifyBearerAuth", "basicAuth")):
+        return None
+    return owner, callee["prop"]
 
 
 def _composite(model, ctx, cid, owner, e, rel, fn, hook, inst, depth, need) -> _Cls:
@@ -696,8 +755,12 @@ def _classify(model, ctx, cid, e, rel, fn, hook, inst, mode="hook", depth=0, nee
     for o in found:
         if o.kind == "func":
             f = model.ir[o.file].function(o.key) if o.file in model.ir else None
-            out.append(_analyze(model, ctx, cid, o.file, f, hook, mode) if f
-                       else _unknown(f"function {o.key} not found"))
+            to = _handed_to(model, ctx, o.file, f, hook, inst) if f and mode != "validate" else None
+            if to:  # read when the request comes, so it needs no order
+                out.append(_member(model, ctx, cid, *to, hook, mode, depth))
+            else:
+                out.append(_analyze(model, ctx, cid, o.file, f, hook, mode) if f
+                           else _unknown(f"function {o.key} not found"))
         else:
             out.append(auth.classify_full(model, rel, e, fn))
     return _combine(out) if out else _unknown("the hook has no resolvable origin")
@@ -717,7 +780,7 @@ def _label(e: dict) -> str:
     return text(e)
 
 
-def _hooks(ctx: FastifyContext, cid: str, own: list):
+def _hooks(ctx: FastifyContext, cid: str, own: list, branch: tuple):
     """(hook, why it is not sure to cover the route or None) for every hook that may run."""
     for h in own:
         yield h, None if h.provable else "something that cannot be read may replace it"
@@ -730,6 +793,8 @@ def _hooks(ctx: FastifyContext, cid: str, own: list):
             why = None if h.provable else "it is added conditionally or where it may not run"
             if child is not None and not h.order < child.created:
                 why = why or "it is added after the plugin of the route is registered"
+            if not follows(h.branch, branch):
+                why = why or "it is added after an await that nothing waits for"
             yield h, why
         child = c
 
@@ -743,7 +808,7 @@ def _resolve(model, route: Route, ctx: FastifyContext) -> tuple[AuthState, list]
     rewrites = [w for c in _chain(ctx, cid) for w in c.rewrites]
     reasons, unknown, protective = [], [], []
     files = [route.file]
-    for h, doubt in _hooks(ctx, cid, info.hooks):
+    for h, doubt in _hooks(ctx, cid, info.hooks, info.branch):
         where = f"{h.name or 'a hook'} at {h.file}:{h.line}"
         label = "@fastify/bearer-auth" if h.bearer is not None else _label(h.expr)
         if h.name is not None and h.name not in PROTECTING:

@@ -987,6 +987,11 @@ class _Lower:
             fn = turned[0]
         if a is not None and a.type == "template_string":
             return {"k": "tpl", "line": self.line(n), "parts": self.tpl_parts(a), "tag": self.ex(fn)}
+        operand = _awaited_operand(self.f, fn)
+        if operand is not None:  # the grammar reads `await (f)()` as a call of `await(f)`
+            return {"k": "await", "line": self.line(n), "e": {
+                "k": "call", "line": self.line(operand), "col": self.column(operand), "callee": self.ex(operand),
+                "args": self.args(a), "sym": None, "type": None}}
         callee = ({"k": "name", "line": self.line(fn), "id": "import", "sym": None, "type": None}
                   if fn.type == "import" else self.ex(fn))
         out = {"k": "call", "line": self.line(n), "col": self.column(n), "callee": callee, "args": self.args(a),
@@ -1883,6 +1888,23 @@ def _fallback(f: _File) -> dict:
             "classes": [], "top": top}
 
 
+def _awaited_operand(f: _File, fn: Node) -> Node | None:
+    """`(g)` when `fn`, the function of a call, is `await (g)` read as a call in an async function."""
+    if fn.type != "call_expression":
+        return None
+    word, operand = fn.child_by_field_name("function"), fn.child_by_field_name("arguments")
+    if word is None or word.type != "identifier" or f.text(word) != "await" or operand is None \
+            or operand.type != "arguments" or len(_kids(operand)) != 1:
+        return None
+    up = fn.parent
+    while up is not None and up.type not in ("arrow_function", "function_expression", "function_declaration",
+                                             "method_definition", "generator_function"):
+        up = up.parent
+    if up is None or not any(c.type == "async" for c in up.children):
+        return None
+    return _kids(operand)[0]
+
+
 def _tree_call_key(f: _File, n: Node):
     fn = n.child_by_field_name("function" if n.type == "call_expression" else "constructor")
     start = n
@@ -1960,7 +1982,9 @@ def _safety_net(f: _File, lw: _Lower, funcs: list[dict]) -> None:
         n = stack.pop()
         if n.type in ("call_expression", "new_expression") and _tree_call_key(f, n)[1] not in _KEYWORD_CALLEES and not (
                 n.type == "call_expression" and n.child_by_field_name("arguments") is not None
-                and n.child_by_field_name("arguments").type == "template_string"):
+                and n.child_by_field_name("arguments").type == "template_string") and not (
+                n.parent is not None and n.parent.type == "call_expression"
+                and n.parent.child_by_field_name("function") == n and _awaited_operand(f, n) is not None):
             nodes.append(n)
         stack.extend(reversed(n.named_children))
     want: Counter = Counter(_tree_call_key(f, n) for n in nodes)
