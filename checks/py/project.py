@@ -188,47 +188,51 @@ def _meanings(statements: list, pkg: str) -> dict:
         elif not (target.id in optional and isinstance(value, ast.Constant) and value.value is None):
             add(prefix + target.id, ("a", _value_key(value)), "assign", st)  # not `except ImportError: name = None`
 
-    def walk(body: list, prefix: str, optional: set) -> None:
-        for st in body:
-            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if not _is_stub_def(st):
-                    add(prefix + st.name, ("n", id(st)), "def", st)
-                    if isinstance(st, ast.ClassDef) and not prefix:
-                        walk(st.body, st.name + ".", set())
-                continue
-            if isinstance(st, ast.Try):
-                walk(st.body, prefix, optional)
-                tried = {name for x in st.body if isinstance(x, (ast.Import, ast.ImportFrom))
-                         for name, _ in _imported(x, pkg)}
-                for h in st.handlers:
-                    walk(h.body, prefix, optional | tried if _catches_import_error(h) else optional)
-                walk(st.orelse, prefix, optional)
-                walk(st.finalbody, prefix, optional)
-                continue
-            if hasattr(ast, "Match") and isinstance(st, ast.Match):
-                for case in st.cases:
-                    walk(case.body, prefix, optional)
-                continue
-            walk(getattr(st, "body", []), prefix, optional)
-            walk(getattr(st, "orelse", []), prefix, optional)
-            if isinstance(st, (ast.Import, ast.ImportFrom)):
-                for name, target in _imported(st, pkg):
-                    if name != "*":
-                        add(prefix + name, ("i", target), "import", target)
-            elif isinstance(st, ast.Assign):
-                for t in st.targets:
-                    assign(st, t, st.value, optional, prefix)
-            elif isinstance(st, ast.AnnAssign) and st.value is not None:
-                assign(st, st.target, st.value, optional, prefix)
-            elif isinstance(st, (ast.AugAssign, ast.For, ast.AsyncFor)):
-                for name in _stored(st.target):
-                    add(prefix + name, ("o", id(st)), "other", None)
-            elif isinstance(st, ast.Delete):
-                for t in st.targets:
-                    for name in _stored(t):
-                        add(prefix + name, ("o", id(st)), "other", None)
+    todo: list = []  # (statement, class prefix, names an import failure may set to None), the next one last
 
-    walk(statements, "", set())
+    def push(body: list, prefix: str, optional: set) -> None:
+        todo.extend((st, prefix, optional) for st in reversed(body))
+
+    push(statements, "", set())
+    while todo:  # not recursion: a long `elif` chain nests as deep as it is long
+        st, prefix, optional = todo.pop()
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if not _is_stub_def(st):
+                add(prefix + st.name, ("n", id(st)), "def", st)
+                if isinstance(st, ast.ClassDef) and not prefix:
+                    push(st.body, st.name + ".", set())
+            continue
+        if isinstance(st, ast.Try):
+            tried = {name for x in st.body if isinstance(x, (ast.Import, ast.ImportFrom))
+                     for name, _ in _imported(x, pkg)}
+            push(st.finalbody, prefix, optional)
+            push(st.orelse, prefix, optional)
+            for h in reversed(st.handlers):
+                push(h.body, prefix, optional | tried if _catches_import_error(h) else optional)
+            push(st.body, prefix, optional)
+            continue
+        if hasattr(ast, "Match") and isinstance(st, ast.Match):
+            for case in reversed(st.cases):
+                push(case.body, prefix, optional)
+            continue
+        push(getattr(st, "orelse", []), prefix, optional)
+        push(getattr(st, "body", []), prefix, optional)
+        if isinstance(st, (ast.Import, ast.ImportFrom)):
+            for name, target in _imported(st, pkg):
+                if name != "*":
+                    add(prefix + name, ("i", target), "import", target)
+        elif isinstance(st, ast.Assign):
+            for t in st.targets:
+                assign(st, t, st.value, optional, prefix)
+        elif isinstance(st, ast.AnnAssign) and st.value is not None:
+            assign(st, st.target, st.value, optional, prefix)
+        elif isinstance(st, (ast.AugAssign, ast.For, ast.AsyncFor)):
+            for name in _stored(st.target):
+                add(prefix + name, ("o", id(st)), "other", None)
+        elif isinstance(st, ast.Delete):
+            for t in st.targets:
+                for name in _stored(t):
+                    add(prefix + name, ("o", id(st)), "other", None)
     return seen
 
 
