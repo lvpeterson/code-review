@@ -91,7 +91,7 @@ class Writes:
             return self._name(frame, node.id, until, seen, root, depth=depth)
         out: list = []
         parts: list = []  # (node, depth)
-        if isinstance(node, ast.Constant):
+        if isinstance(node, ast.Constant) or self._field(frame, node):
             return []
         if isinstance(node, ast.Attribute):
             return self._attribute(frame, node.attr, until, seen, depth, stored=True)
@@ -174,6 +174,24 @@ class Writes:
                 out += self._expr(frame, statement.value, until, seen, False, depth - 1)
         return [w._replace(hidden=True) for w in out]
 
+    def _field(self, frame, node) -> bool:
+        """`claims['sub']`: a named field of the request. It is not a dict built here, and what
+        else is done with the request says nothing of it."""
+        if not (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, str)) or self._taken_from(frame, node) is not None:
+            return False
+        while isinstance(node, ast.Subscript):
+            node = node.value
+        return isinstance(node, ast.Name) and bool(self.run.marks(frame, node) & {"request", "user"})
+
+    def _scalar(self, frame, name: str) -> bool:
+        """`sub = claims['sub']`: every binding is a text or a named field of a dict of the request
+        that is itself such a field, so the name is no dict built here."""
+        binds = self.shape_of(frame.fn.node).bindings.get(name, ())
+        return bool(binds) and all(
+            isinstance(v, (ast.Constant, ast.JoinedStr)) or isinstance(v, ast.Subscript) and self._field(frame, v)
+            for _s, v in binds)
+
     def _within(self, frame, node, until, seen: set, depth: int) -> list:
         """An expression with no rule of its own may hand out any dict named in it."""
         out: list = []
@@ -181,6 +199,8 @@ class Writes:
         todo, found = [node], []
         while todo:
             n = todo.pop()
+            if self._field(frame, n):
+                continue
             if isinstance(n, ast.comprehension):
                 bound |= {x.id for x in ast.walk(n.target) if isinstance(x, ast.Name)}
                 todo.append(n.iter)
@@ -205,7 +225,7 @@ class Writes:
         for n in found:
             if isinstance(n, ast.Attribute):
                 out += self._attribute(frame, n.attr, until, seen, depth, stored=True)
-            elif n.id not in bound and self._data(frame, n.id):
+            elif n.id not in bound and self._data(frame, n.id) and not self._scalar(frame, n.id):
                 out += self._name(frame, n.id, until, seen, False, depth=depth)
         return out
 

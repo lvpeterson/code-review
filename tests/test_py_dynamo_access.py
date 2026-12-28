@@ -1021,3 +1021,10 @@ def test_a_long_chain_of_names_does_not_crash_the_rule(tmp_path, shape, step):
     _found(tmp_path, call)
     got = _found(tmp_path / "bad", f"d0 = {{'user_id': body['u']}}\n{chain}\ntable.delete_item(Key=d0)")
     assert got, got
+
+
+def test_a_record_made_from_the_users_values_stays_clean(tmp_path):
+    pre = "from dataclasses import dataclass, asdict\n@dataclass\nclass Order:\n    user_id: str\n    order_id: str\n"
+    call = ("o = Order(**{'user_id': sub, 'order_id': str(uuid.uuid4())})\nitem = asdict(o)\n"
+            "table.put_item(Item=item)")
+    assert _found(tmp_path, call, pre) == []
