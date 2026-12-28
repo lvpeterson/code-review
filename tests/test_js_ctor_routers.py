@@ -1,5 +1,6 @@
 """An app or router that the constructor of a class keeps in `this.<name>` is read like a class field."""
 import json
+import time
 
 import pytest
 
@@ -351,3 +352,145 @@ def test_a_value_that_is_not_a_creation(tmp_path, js_mode, value):
 def test_a_guard_that_does_not_surely_run(tmp_path, js_mode, cls, use):
     found = _routes(tmp_path, {"app.js": E + cls + use})
     assert found and "protected" not in found.values()
+
+
+# -- many routes in one class --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("form", ["field", "constructor"])
+def test_many_routes_in_one_class_are_read_quickly(tmp_path, js_mode, form):
+    routes = "".join(f"    this.router.get('/r{i}', h);\n" for i in range(3000))
+    if form == "field":
+        cls = "class R {\n  router = express.Router();\n  constructor() { this.init(); }\n  init() {\n" + routes + "  }\n}\n"
+    else:
+        cls = "class R {\n  constructor() {\n    this.router = express.Router();\n" + routes + "  }\n}\n"
+    (tmp_path / "app.js").write_text(E + cls + "app.use(new R().router);\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text(PKG, encoding="utf-8")
+    project.reset_cache()
+    model = project.get_model(tmp_path)
+    start = time.perf_counter()
+    found, _ = routes_express.discover(model)
+    assert time.perf_counter() - start < 5 and len(found) == 3000
+
+
+# -- `this` in an arrow function ------------------------------------------------------------------------
+
+def _server(body, members="", after="new S();\n", ctor="this.app = express();\n    this.r = express.Router();\n    "):
+    return (E.replace("const app = express();\n", "") + "class S {\n  constructor() {\n    " + ctor + body
+            + "\n  }\n  " + members + "\n}\n" + after)
+
+
+MOUNTED = "\n    this.app.use(this.r);"
+
+
+@pytest.mark.parametrize("body, members, expected", [
+    ("this.r.get('/x', requireAuth, h);\n    paths.forEach(p => this.r.get(p, h));" + MOUNTED, "",
+     {"/x": "protected", "/<dynamic>": "open"}),
+    ("[1].forEach(() => this.r.get('/y', h));" + MOUNTED, "", {"/y": "open"}),
+    ("this.go();" + MOUNTED, "go() {\n    db().then(() => [1].forEach(() => this.r.get('/y', h)));\n  }",
+     {"/y": "open"}),
+], ids=["forEach-path", "constructor", "nested-arrows"])
+def test_a_route_in_an_arrow_function(tmp_path, js_mode, body, members, expected):
+    assert _routes(tmp_path, {"app.js": _server(body, members)}) == expected
+
+
+@pytest.mark.parametrize("router", ["router = express.Router();\n  constructor() {",
+                                    "constructor() {\n    this.router = express.Router();"],
+                         ids=["field", "constructor"])
+def test_an_arrow_function_reads_field_and_constructor_alike(tmp_path, js_mode, router):
+    cls = f"class R {{\n  {router}\n    [1].forEach(() => this.router.get('/y', h));\n  }}\n}}\n"
+    assert _routes(tmp_path, {"app.js": E + cls + "app.use(new R().router);\n"}) == {"/y": "open"}
+
+
+def test_a_mount_in_an_arrow_function_gives_the_prefix(tmp_path, js_mode):
+    users = ("const express = require('express');\nconst users = express.Router();\n"
+             "users.get('/open', (req, res) => 1);\nmodule.exports = users;\n")
+    app = _server("db().then(() => {\n      this.app.use('/api', users);\n    });").replace(
+        "class S {", "const users = require('./users');\nclass S {")
+    assert _routes(tmp_path, {"app.js": app, "users.js": users}) == {"/api/open": "open"}
+
+
+def test_a_second_mount_in_an_arrow_function_is_listed(tmp_path, js_mode):
+    body = ("this.r.get('/open', h);\n    this.app.use('/admin', requireAuth, this.r);\n"
+            "    [1].forEach(() => this.app.use('/v1', this.r));")
+    assert _routes(tmp_path, {"app.js": _server(body)}) == {"/admin/open": "protected", "/v1/open": "open"}
+
+
+# the same code on a router of the module (`ROUTER` is `r`) and of the constructor (`this.r`)
+SHAPES = {
+    "both-inside": "[1].forEach(() => {\n ROUTER.use(requireAuth);\n ROUTER.get('/x', h);\n });",
+    "empty-list": "[].forEach(() => ROUTER.use(requireAuth));\n ROUTER.get('/x', h);",
+    "unread-list": "list.forEach(() => ROUTER.use(requireAuth));\n ROUTER.get('/x', h);",
+    "route-later": "ROUTER.use(requireAuth);\n db().then(() => ROUTER.get('/x', h));",
+    "guard-later": "db().then(() => ROUTER.use(requireAuth));\n ROUTER.get('/x', h);",
+    "many-times": "setInterval(() => ROUTER.use(requireAuth), 1);\n ROUTER.get('/x', h);",
+    "never-called": "const f = () => ROUTER.use(requireAuth);\n ROUTER.get('/x', h);",
+    "called": "const f = () => ROUTER.use(requireAuth);\n f();\n ROUTER.get('/x', h);",
+    "called-after": "const f = () => ROUTER.use(requireAuth);\n ROUTER.get('/x', h);\n f();",
+    "listener": "bus.on('x', () => ROUTER.use(requireAuth));\n ROUTER.get('/x', h);",
+    "on-the-spot": "(() => ROUTER.use(requireAuth))();\n ROUTER.get('/x', h);",
+    "after-route": "ROUTER.get('/x', h);\n [1].forEach(() => ROUTER.use(requireAuth));",
+    "after-inside": "db().then(() => {\n ROUTER.get('/x', h);\n ROUTER.use(requireAuth);\n });",
+    "condition-inside": "db().then(() => {\n if (a) ROUTER.use(requireAuth);\n ROUTER.get('/x', h);\n });",
+    "route-called-late": "const f = () => ROUTER.get('/x', h);\n ROUTER.use(requireAuth);\n f();",
+    "route-called-early": "const f = () => ROUTER.get('/x', h);\n f();\n ROUTER.use(requireAuth);",
+    "route-level": "db().then(() => ROUTER.get('/x', requireAuth, h));",
+}
+
+
+@pytest.mark.parametrize("shape", SHAPES.values(), ids=SHAPES.keys())
+def test_a_guard_in_an_arrow_function_is_no_stronger_than_on_a_module_router(tmp_path, js_mode, shape):
+    plain = E + "const r = express.Router();\n " + shape.replace("ROUTER", "r") + "\napp.use(r);\n"
+    module = _routes(tmp_path / "m", {"app.js": plain})
+    ctor = _server(shape.replace("ROUTER", "this.r") + MOUNTED)
+    held = _routes(tmp_path / "c", {"app.js": ctor})
+    method = _server("this.go();" + MOUNTED, "go() {\n " + shape.replace("ROUTER", "this.r") + "\n }")
+    for found in (held, _routes(tmp_path / "g", {"app.js": method})):
+        assert set(found) == {"/x"} == set(module)
+        assert found["/x"] in (module["/x"], "unknown")
+
+
+@pytest.mark.parametrize("body", [
+    "[1].forEach(function () { this.r.get('/y', h); });",
+    "const o = { go() { [1].forEach(() => this.r.get('/y', h)); } };\n    o.go();",
+    "const o = { go: function () { this.r.get('/y', h); } };\n    o.go();",
+    "(function () { [1].forEach(() => this.r.get('/y', h)); })();",
+    "class I { f = () => this.r.get('/y', h); }\n    new I().f();",
+    "class I { static f = [1].map(() => this.r.get('/y', h)); }",
+], ids=["function", "object-method", "object-function", "inside-function", "inner-field", "inner-static-field"])
+def test_a_this_that_is_not_the_class(tmp_path, js_mode, body):
+    assert _routes(tmp_path, {"app.js": _server(body + MOUNTED)}) == {}
+
+
+@pytest.mark.parametrize("member", [
+    "this.auth = requireAuth;", "this.auth = expressjwt({ secret: 'k', algorithms: ['HS256'] });",
+], ids=["held", "made"])
+def test_a_guard_read_from_this_in_an_arrow_function_stays_unread(tmp_path, js_mode, member):
+    body = member + "\n    [1].forEach(() => this.r.get('/x', this.auth, h));" + MOUNTED
+    assert _routes(tmp_path, {"app.js": _server(body)}) == {"/x": "unknown"}
+
+
+# -- two functions on one line -------------------------------------------------------------------------
+
+LOCKING = ("class R {\n  constructor() {\n    this.router = express.Router();\n  }\n"
+           "  add() {\n    this.router.get('/x', h);\n  }\n  lock() {\n    this.router.use(requireAuth);\n  }\n}\n"
+           "const u = new R();\n")
+FUNCTIONS = ("const r = express.Router();\nfunction add() {\n  r.get('/x', h);\n}\n"
+             "function lock() {\n  r.use(requireAuth);\n}\n")
+
+
+@pytest.mark.parametrize("code", [
+    LOCKING + "u.add(); u.lock();\napp.use(u.router);\n",
+    LOCKING + "u.lock(); u.add();\napp.use(u.router);\n",
+    FUNCTIONS + "add(); lock();\napp.use(r);\n",
+    FUNCTIONS + "r.use(requireAuth); add();\napp.use(r);\n",
+], ids=["route-first", "guard-first", "functions", "module-and-function"])
+def test_two_functions_on_one_line_have_no_order(tmp_path, js_mode, code):
+    assert _routes(tmp_path, {"app.js": E + code}) == {"/x": "unknown"}
+
+
+@pytest.mark.parametrize("line, state", [
+    ("r.use(requireAuth); r.get('/x', h);", "protected"), ("r.get('/x', h); r.use(requireAuth);", "open"),
+], ids=["before", "after"])
+def test_one_function_on_one_line_keeps_its_order(tmp_path, js_mode, line, state):
+    code = E + "const r = express.Router();\n" + line + "\napp.use(r);\n"
+    assert _routes(tmp_path, {"app.js": code}) == {"/x": state}

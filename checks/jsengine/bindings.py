@@ -483,6 +483,32 @@ def _prop_name(e):
     return None
 
 
+def _arrow_member(rel, fn, prop, line, ctx, depth):
+    """`this.<prop>` in an arrow function: `this` is that of the method or constructor it is written
+    in, through arrow functions only. Read only when the member is the creation of an app or a router,
+    so that nothing else (a guard, a secret) gets a value this way; None otherwise."""
+    from checks.jsengine.once import _parents  # once imports this module
+
+    model = ctx.model
+    seen: set = set()
+    while fn is not None and fn.arrow is True and fn.id not in seen:
+        seen.add(fn.id)
+        fn = _parents(model, rel).get(fn.id, (None,))[0]
+    cls = _own_class(model, rel, fn)
+    if cls is None:
+        return None
+    creations = _creations(model)
+    found = classes.this_member(model, rel, cls, prop, fn, creations)
+    if found[0] == "field":
+        frel, value = found[1:]
+        top = model.ir[frel].function(model.ir[frel].top)
+        if value.get("k") not in ("call", "new") or not creations(frel, top, value):
+            return None
+    elif found[0] != "made":
+        return None
+    return _member_found(found, prop, rel, line, ctx, depth)
+
+
 def _eval_member(e, rel, fn, ctx, depth):
     line = e.get("line", 0)
     if _is_module_exports(e):
@@ -495,6 +521,10 @@ def _eval_member(e, rel, fn, ctx, depth):
         if cls is not None and prop is not None:
             found = classes.this_member(ctx.model, rel, cls, prop, fn, _creations(ctx.model))
             return _member_found(found, prop, rel, line, ctx, depth)
+        if prop is not None and fn is not None and fn.arrow is True:
+            made = _arrow_member(rel, fn, prop, line, ctx, depth)
+            if made is not None:
+                return made
     found = _eval(owner, rel, fn, ctx, depth)
     if owner.get("k") == "new":
         found = [(replace(o, holder=_INLINE) if o.kind == "new" and o.site is owner else o, p) for o, p in found]

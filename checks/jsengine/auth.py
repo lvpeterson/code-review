@@ -1306,8 +1306,11 @@ def _order(model, u: RouterEvent, anchor: RouterEvent) -> str:
             return "after"
     else:
         pu, pa = _abs_pos(model, u), _abs_pos(model, anchor)
-        if pu is not None and pa is not None and pu[0] == pa[0] and pu > pa:
-            return "after"
+        if pu is not None and pa is not None and pu[0] == pa[0]:
+            if pu[1] == pa[1]:
+                return "unprovable"  # two functions on one line: nothing says which runs first
+            if pu > pa:
+                return "after"
     if u.site is None or hidden_writes(model, u.fn_file) or not _unconditional(u.fn, u.site):
         return "unprovable"  # conditional, in a callback or loop: it may not run
     if u.fn_file == anchor.fn_file and u.fn.id == anchor.fn.id:

@@ -171,6 +171,10 @@ def _built(model, lineage: list, cls: ClassIR, name: str, made) -> tuple | None:
     if level is None:
         return None
     rel, definer, target = writes[0]
+    ctor = _constructor(model, rel, definer)
+    at = _ctor_assigns(model, ctor).get(id(target)) if ctor else None
+    if at is None:
+        return None
     family.update((id(c), (r, c)) for r, c in _subclasses(model, rel, definer))
     above = {id(c) for _, c in lineage[level:]}
     for r, c in family.values():
@@ -181,18 +185,32 @@ def _built(model, lineage: list, cls: ClassIR, name: str, made) -> tuple | None:
             if methods or id(c) not in above or any(x.get("init") is not None or x.get("static") is not False
                                                     for x in fields):
                 return None
-    ctor = _constructor(model, rel, definer)
-    body = ctor.body if ctor else []
-    at = next((i for i, st in enumerate(body)
-               if st.get("k") == "assign" and st.get("op") == "=" and st.get("target") is target), None)
-    if at is None:
-        return None
-    value = body[at].get("value") or {}
+    value = ctor.body[at].get("value") or {}
     if value.get("k") not in ("call", "new") \
-            or any(n.get("k") in ("return", "throw") for n in nodes(body[:at])) \
-            or _used_before(model, lineage[level:], list(family.values()), ctor, body[:at] + [value], name):
+            or _may_miss(model, lineage[level:], list(family.values()), ctor, at, name):
         return None
     return (level, value) if made(rel, ctor, value) else None
+
+
+def _ctor_assigns(model, ctor: FunctionIR) -> dict:
+    """{id(target): position} of the plain assignments at the top level of the constructor."""
+    cache = model.cache.setdefault("jscls_assigns", {})
+    if id(ctor) not in cache:
+        cache[id(ctor)] = {id(st.get("target")): i for i, st in enumerate(ctor.body)
+                           if st.get("k") == "assign" and st.get("op") == "="}
+    return cache[id(ctor)]
+
+
+def _may_miss(model, up: list, family: list, ctor: FunctionIR, at: int, name: str) -> bool:
+    """May the constructor leave before statement `at`, which assigns `name`, or the name be read
+    before it (`_used_before`)? Worked out once: it depends on the code of these classes only."""
+    cache = model.cache.setdefault("jscls_early", {})
+    key = (id(ctor), name, tuple(id(c) for _, c in up), frozenset(id(c) for _, c in family))
+    if key not in cache:
+        early = ctor.body[:at]
+        cache[key] = (any(n.get("k") in ("return", "throw") for n in nodes(early))
+                      or _used_before(model, up, family, ctor, early + [ctor.body[at].get("value")], name))
+    return cache[key]
 
 
 def _constructor(model, rel: str, c: ClassIR) -> FunctionIR | None:
@@ -202,13 +220,15 @@ def _constructor(model, rel: str, c: ClassIR) -> FunctionIR | None:
 
 def _writes(model, rel: str, c: ClassIR, name: str) -> list:
     """The `this.<name>` and `super.<name>` expressions that the code of the class assigns."""
-    out = []
-    for n, anc in _this_uses(model, rel, c):
-        parent = anc[-1] if anc else {}
-        if parent.get("k") == "member" and parent.get("obj") is n and prop_of(parent) == name \
-                and _is_target(anc[:-1], parent):
-            out.append(parent)
-    return out
+    cache = model.cache.setdefault("jscls_writes", {})
+    if id(c) not in cache:
+        found: dict = {}
+        for n, anc in _this_uses(model, rel, c):
+            parent = anc[-1] if anc else {}
+            if parent.get("k") == "member" and parent.get("obj") is n and _is_target(anc[:-1], parent):
+                found.setdefault(prop_of(parent), []).append(parent)
+        cache[id(c)] = found
+    return cache[id(c)].get(name, [])
 
 
 def _used_before(model, up: list, family: list, ctor: FunctionIR, early: list, name: str) -> bool:
@@ -344,7 +364,7 @@ def _refusal(model, rel: str, c: ClassIR, name: str, built: bool = False) -> str
         if m.name is None:  # the constructor
             if any(p.name == name for p in m.params):
                 return f"{name} is also a constructor parameter, which may set it"
-            if any(n.get("k") == "return" and n.get("e") for n in nodes(m.body)):
+            if _returns_value(model, m):
                 return "the constructor returns a value"
     if any(n == name and accessor for n, _, accessor, _, _ in members):
         return f"{name} is a getter or a setter"
@@ -355,6 +375,13 @@ def _refusal(model, rel: str, c: ClassIR, name: str, built: bool = False) -> str
         return (f"the class {c.name} or an instance of it is changed after it is created or handed to "
                 f"other code")
     return None
+
+
+def _returns_value(model, fn: FunctionIR) -> bool:
+    cache = model.cache.setdefault("jscls_returns", {})
+    if id(fn) not in cache:
+        cache[id(fn)] = any(n.get("k") == "return" and n.get("e") for n in nodes(fn.body))
+    return cache[id(fn)]
 
 
 def _proof_refusal(model, rel: str, c: ClassIR) -> str | None:
