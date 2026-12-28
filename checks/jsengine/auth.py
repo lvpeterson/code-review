@@ -16,10 +16,10 @@ from __future__ import annotations
 import bisect
 import re
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
-from checks.jsengine import (assumptions, casing, classes, credential_writes, flow, objuse, table_options,
+from checks.jsengine import (assumptions, casing, classes, credential_writes, flow, inventory, objuse, table_options,
                              unless, writes)
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, STATE_READERS, key_in, table_class
 from checks.jsengine.bindings import origins, resolve_function, resolve_value
@@ -1411,6 +1411,11 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
                 m = _match_koa(model, u, remaining, dynamic, chain, ev, level)
             else:
                 m = _match(framework, u, remaining, dynamic, casing.case_sensitive(model))
+            if m == "yes" and ev.ends is not None and u.path is not None:
+                # also served under other paths: a check on one path covers it only above the mount
+                above = _segs(_joined(chain, replace(ev, path=ev.ends or "/"), level))
+                if _segs(u.path) != above[:len(_segs(u.path))]:
+                    m = "maybe"
             where = f"use({u.path!r}) at {u.file}:{u.line}" if u.path is not None else f"use at {u.file}:{u.line}"
             if m == "no":
                 for e in covering:
@@ -1458,6 +1463,71 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
             _consider(model, w, anchor, _mw_exprs(anchor.args[:-1]),
                       f"route middleware at {anchor.file}:{anchor.line}", full, route, route_level=True)
     return w
+
+
+def _overlap(a: str, b: str) -> bool:
+    """May path `a` be at, under or above path `b`? A segment that stands for others matches any."""
+    for x, y in zip(_segs(a), _segs(b)):
+        if any(ch in x or ch in y for ch in ":*({?+[<"):
+            return True
+        if x.lower() != y.lower():
+            return False
+    return True
+
+
+# routers that serve nothing until they are mounted
+_ROUTER_ONLY = frozenset(("npm:express#Router", "npm:express#default.Router", "npm:@koa/router#default",
+                          "npm:@koa/router#Router", "npm:koa-router#default"))
+
+
+def _file_mounts(model, events, framework: str) -> list:
+    """[(event, chain, its full path or None when that cannot be read, is it under a check?)] of every
+    place the files of a documentation page are served. The check is judged as a route's would be."""
+    cached = model.cache.get("js_file_mounts")
+    if cached is not None and cached[0] is events:
+        return cached[1]
+    out: list = []
+    origins_of = model.cache.get("js_router_origins", {})
+    shared = model.cache.get("js_shared_routers", {})
+    for router, evs in list(events.items()):
+        for e in evs:
+            # a verb route on one exact path leaves the request path whole: no file is found there
+            if e.kind == "route" and not (e.meta.get("path_dynamic") or e.meta.get("path_regex")
+                                          or any(ch in (e.path or "") for ch in ":*({?+[")):
+                continue
+            given = _mw_exprs(e.args[:-1] if e.kind == "mount" else e.args)
+            at = next((i for i, x in enumerate(given) if inventory.holds_files(model, e.fn_file, x, e.fn)), None)
+            if at is None:
+                continue
+            synth = replace(e, kind="route", args=given[:at + 1], children=[], inventory="", stands_for=True)
+            for chain in _chains(router, _parents(events)):
+                links = chain + [synth]
+                flags = {k for x in links for k, v in x.meta.items() if v}
+                origin = origins_of.get(links[0].router)
+                unresolved = "router_unresolved" in flags
+                unmounted = not unresolved and origin is not None and origin.key in _ROUTER_ONLY
+                path = _joined(chain, synth, 0, links[0].own)
+                meta = {"framework": framework,
+                        "router_unresolved": unresolved, "unmounted": unmounted,
+                        "path_dynamic": "path_dynamic" in flags, "path_regex": "path_regex" in flags}
+                probe = Route(path=path, methods=["GET"], handler_name="", file=synth.file, line=synth.line, meta=meta)
+                with _dialect(model, synth.koa):
+                    w = _walk_chain(model, probe, synth, chain, events)
+                guarded = bool(w.route_level) if unresolved or unmounted else bool(w.protective)
+                readable = not (unresolved or unmounted or flags & {"path_dynamic", "path_regex"})
+                out.append((synth, path if readable else None, guarded and router not in shared))
+    model.cache["js_file_mounts"] = events, out
+    return out
+
+
+def _open_files(model, route: Route, events) -> str | None:
+    """Why the files of the documentation page, which hold the document, may be had without a check."""
+    unreadable = bool(route.meta.get("path_dynamic") or route.meta.get("path_regex"))
+    for e, path, guarded in _file_mounts(model, events, route.meta.get("framework", "express")):
+        if not guarded and (path is None or unreadable or _overlap(path, route.path)):
+            return (f"the files at {e.file}:{e.line} hold the API document and no check in front of them "
+                    "could be proven")
+    return None
 
 
 def _caps(route: Route) -> list[str]:
@@ -1524,6 +1594,10 @@ def _resolve(model, route: Route, events) -> tuple[AuthState, list[str]]:
         why = "the router may be created more than once, so what it is given cannot be told apart"
         return AuthState("unknown", why, reasons + [why], files), []
 
+    if route.meta.get("inventory") == inventory.SWAGGER and any(w.protective for w in walks):
+        why = _open_files(model, route, events)
+        if why:
+            return AuthState("unknown", why, reasons + [why], files), []
     if caps:
         # Not provably reached through the mounts the engine saw: protected only by
         # the route's own middleware, otherwise at best unknown.

@@ -14,7 +14,7 @@ from checks.jsengine import auth
 from checks.jsengine.auth import AuthState
 from checks.jsengine.bindings import origins, resolve_function
 from checks.jsengine.common import call_sites, is_test_file, request_fields, text_of, unrun
-from checks.jsengine.exprs import nodes, pattern_names, prop_of
+from checks.jsengine.exprs import is_test_file as is_test_code, nodes, pattern_names, prop_of
 from checks.jsengine.handlers import resolve_handler
 from checks.jsengine.ir import iter_calls
 from checks.jsengine.project import Package, package_of
@@ -27,7 +27,8 @@ _MODULES = ("http", "https", "http2")
 _CREATE_KEYS = frozenset(f"npm:{p}{m}#{e}{n}" for m in _MODULES for p in ("", "node:") for e in ("", "default.")
                          for n in ("createServer", "createSecureServer"))
 # frameworks whose routes the engine reads
-_FRAMEWORKS = frozenset(("express", "hono", "koa", "fastify", "next", "@nestjs/core", "@nestjs/common"))
+_FRAMEWORKS = frozenset(("express", "hono", "koa", "fastify", "next", "@nestjs/core", "@nestjs/common",
+                         "@hono/zod-openapi"))
 _UNMODELLED = (
     "@hapi/hapi", "restify", "polka", "@sveltejs/kit", "@remix-run/node", "@remix-run/server-runtime",
     "@react-router/node", "nuxt", "h3", "elysia", "@adonisjs/core", "@feathersjs/feathers", "sails", "@loopback/core",
@@ -41,6 +42,7 @@ _REQUEST_LISTENER = "npm:@hono/node-server#getRequestListener"
 _PARSERS = frozenset(f"npm:{p}url#{n}" for p in ("", "node:") for n in ("parse", "default.parse"))
 _MAX_DEPTH = 3
 _MAX_PASSES = 3
+_MAX_CHAIN = 30  # members and calls a URL value is read through
 _ALL = VERBS["all"]
 
 
@@ -201,39 +203,43 @@ def _dotted(e) -> str | None:
     return ".".join([e.get("id"), *reversed(parts)])
 
 
-def _held_as(model, rel, call) -> set:
-    """The dotted names (`this.server`) the server `call` makes is assigned to."""
-    out = set()
-    for f in model.ir[rel].functions:
-        for n in nodes(f.body):
-            if n.get("k") in ("assign", "assignx"):
-                value = n.get("value") or {}
-                while value.get("k") == "await":
-                    value = value.get("e") or {}
-                if value is call and (name := _dotted(n.get("target") or {})):
-                    out.add(name)
-    return out
+def _held(model, rel) -> dict:
+    """{id of a value: the dotted names (`this.server`) it is assigned to} in `rel`."""
+    cache = model.cache.setdefault("js_node_held", {})
+    if rel not in cache:
+        out = cache[rel] = {}
+        for f in model.ir[rel].functions:
+            for n in nodes(f.body):
+                if n.get("k") in ("assign", "assignx"):
+                    value = n.get("value") or {}
+                    while value.get("k") == "await":
+                        value = value.get("e") or {}
+                    if name := _dotted(n.get("target") or {}):
+                        out.setdefault(id(value), set()).add(name)
+    return cache[rel]
 
 
-def _is_server(model, rel, e, fn, call, held, depth=0) -> bool:
-    """May `e` (written in `fn` of `rel`) be the server `call` makes?"""
-    if e is call or _dotted(e) in held:
-        return True
+def _refs(model, rel, e, fn, depth=0) -> list:
+    """What `e` (written in `fn` of `rel`) may be: the keys a server is looked up by. A call is
+    `id(call)`, a name it is held in is (file, dotted name)."""
+    out: list = [id(e)]
+    if name := _dotted(e):
+        out.append((rel, name))
     if e.get("k") not in ("name", "member", "call", "await"):
-        return False
+        return out
     for o in origins(model, rel, e, fn):
-        if o.site is call:
-            return True
-        if o.kind == "method" and o.base is not None and o.base.site is call:
-            return True  # `createServer().listen(..)` returns the server
+        if o.site is not None:
+            out.append(id(o.site))
+        if o.kind == "method" and o.base is not None and o.base.site is not None:
+            out.append(id(o.base.site))  # `createServer().listen(..)` returns the server
         if o.kind == "param" and depth < 1:
             fid, _, name = o.key.rpartition(":")
             target = model.ir[o.file].function(fid) if o.file in model.ir else None
             at = next((i for i, p in enumerate(target.params) if p.name == name), None) if target else None
             for r, g, c in call_sites(model, o.file, fid) if at is not None else []:
-                if at < len(c.get("args") or []) and _is_server(model, r, c["args"][at], g, call, held, depth + 1):
-                    return True
-    return False
+                if at < len(c.get("args") or []):
+                    out += _refs(model, r, c["args"][at], g, depth + 1)
+    return out
 
 
 def _socket_callee(model, rel, callee, fn) -> bool:
@@ -247,33 +253,72 @@ def _socket_callee(model, rel, callee, fn) -> bool:
     return False
 
 
-def _uses_of(model, rel, call) -> tuple[list, bool]:
-    """(the `request` listeners [(file, function, expr)] of the server `call` makes, is it given to a
-    socket library?)."""
-    held = _held_as(model, rel, call)
-    listeners, socket = [], False
-    for r in sorted(model.ir):
-        if unrun(model, r, is_test_file):
+def _candidates(model) -> tuple[list, dict]:
+    """(every `request` listener and every call of a socket library, {key of `_refs`: the indices of
+    those that may be given that value}), collected once per model."""
+    cached = model.cache.get("js_node_candidates")
+    if cached is not None:
+        return cached
+    found: list = []  # (is a listener, file, function, call, listener expression)
+    index: dict = {}
+
+    def add(listener, rel, fn, call, expr, targets):
+        at = len(found)
+        found.append((listener, rel, fn, call, expr))
+        for t in targets:
+            try:
+                keys = _refs(model, rel, t, fn)
+            except RecursionError:
+                auth.too_deep(model, rel, call.get("line", 0))
+                continue
+            for key in keys:
+                index.setdefault(key, set()).add(at)
+
+    for rel in sorted(model.ir):
+        if unrun(model, rel, is_test_file):
             continue
-        names = held if r == rel else set()
-        for fn in model.ir[r].functions:
+        for fn in model.ir[rel].functions:
             for c in iter_calls(fn):
-                if c is call:
-                    continue
                 callee, args = c.get("callee") or {}, c.get("args") or []
-                if prop_of(callee) in _LISTEN and len(args) > 1 and args[0].get("v") == "request" \
-                        and _is_server(model, r, callee.get("obj") or {}, fn, call, names):
-                    listeners.append((r, fn, args[1]))
+                if not args:
+                    continue
+                if prop_of(callee) in _LISTEN and len(args) > 1 and args[0].get("v") == "request":
+                    add(True, rel, fn, c, args[1], [callee.get("obj") or {}])
+                try:
+                    socket = _socket_callee(model, rel, callee, fn)
+                except RecursionError:
+                    auth.too_deep(model, rel, c.get("line", 0))
+                    continue
+                if not socket:
                     continue
                 given = []
                 for a in args:
                     given += [p.get("value") or {} for p in a.get("props") or []] if a.get("k") == "obj" else [a]
                 if prop_of(callee) in ("attach", "listen"):
                     given = args
-                if any(_is_server(model, r, a, fn, call, names) for a in given) \
-                        and _socket_callee(model, r, callee, fn):
-                    socket = True
-    return listeners, socket
+                add(False, rel, fn, c, None, given)
+    model.cache["js_node_candidates"] = found, index
+    return found, index
+
+
+def _uses_of(model, rel, call) -> tuple[list, bool]:
+    """(the `request` listeners [(file, function, expr)] of the server `call` makes, is it given to a
+    socket library?)."""
+    found, index = _candidates(model)
+    hits: set = set(index.get(id(call), ()))
+    for name in _held(model, rel).get(id(call), ()):
+        hits |= index.get((rel, name), set())
+    listeners, listening, sockets = [], set(), []
+    for at in sorted(hits):
+        listener, r, fn, c, expr = found[at]
+        if c is call:
+            continue
+        if listener:
+            listeners.append((r, fn, expr))
+            listening.add(id(c))
+        else:
+            sockets.append(c)
+    return listeners, any(id(c) not in listening for c in sockets)
 
 
 def _servers(model) -> list[_Server]:
@@ -287,22 +332,36 @@ def _servers(model) -> list[_Server]:
             continue
         for fn in model.ir[rel].functions:
             for c in iter_calls(fn):
-                if not _is_create(model, rel, c, fn):
+                try:
+                    if not _is_create(model, rel, c, fn):
+                        continue
+                except RecursionError:  # what is called cannot be told
+                    auth.too_deep(model, rel, c.get("line", 0))
                     continue
-                args = c.get("args") or []
-                handler = args[-1] if args else None
-                if handler is not None and (len(args) == 1 or handler.get("k") == "obj") \
-                        and _is_options(model, rel, handler, fn):
-                    handler = None
-                if handler is not None:
-                    if not _framework_handler(model, rel, handler, fn):
-                        out.append(_Server(rel, c.get("line", 0), [(rel, fn, handler)]))
-                    continue
-                listeners, socket = _uses_of(model, rel, c)
-                own = [(r, g, a) for r, g, a in listeners if not _framework_handler(model, r, a, g)]
-                if own or not listeners and not socket:
-                    out.append(_Server(rel, c.get("line", 0), own))
+                try:
+                    server = _server(model, rel, fn, c)
+                except RecursionError:  # it counts: nothing shows that a framework app answers
+                    auth.too_deep(model, rel, c.get("line", 0))
+                    args = c.get("args") or []
+                    server = _Server(rel, c.get("line", 0), [(rel, fn, args[-1])] if args else [])
+                if server is not None:
+                    out.append(server)
     return out
+
+
+def _server(model, rel, fn, c) -> _Server | None:
+    """The server `createServer` call `c` makes, None when it is a framework app's to list."""
+    args = c.get("args") or []
+    handler = args[-1] if args else None
+    if handler is not None and (len(args) == 1 or handler.get("k") == "obj") and _is_options(model, rel, handler, fn):
+        handler = None
+    if handler is not None:
+        if _framework_handler(model, rel, handler, fn):
+            return None
+        return _Server(rel, c.get("line", 0), [(rel, fn, handler)])
+    listeners, socket = _uses_of(model, rel, c)
+    own = [(r, g, a) for r, g, a in listeners if not _framework_handler(model, r, a, g)]
+    return _Server(rel, c.get("line", 0), own) if own or not listeners and not socket else None
 
 
 # -- the paths a handler compares the URL with ----------------------------------
@@ -341,37 +400,35 @@ class _Url:
         elif pattern and kind in ("request", "parsed"):
             self.pattern(pattern, kind)
 
-    def kind(self, e) -> str | None:
+    def kind(self, e, depth=0) -> str | None:
         """"request" | "url" (the URL or its path) | "method" | "parsed", or None."""
-        while isinstance(e, dict) and e.get("k") == "await":
-            e = e.get("e")
-        if not isinstance(e, dict):
+        while isinstance(e, dict) and (e.get("k") == "await" or e.get("k") == "bin" and e.get("op") in ("||", "??")):
+            e = e.get("e") if e["k"] == "await" else e.get("l")
+        if not isinstance(e, dict) or depth > _MAX_CHAIN:
             return None
         k = e.get("k")
         if k == "name":
             return next((x for x in ("request", "url", "method", "parsed") if e.get("id") in getattr(self, x)), None)
         if k == "member":
             base = e.get("obj") or {}
-            of = self.kind(base)
+            of = self.kind(base, depth + 1)
             if of == "request" and e.get("prop") in ("url", "method"):
                 return e["prop"]
             if of == "parsed" and e.get("prop") == "pathname":
                 return "url"
             index = e.get("computed") or {}  # `req.url.split('?')[0]`
             if index.get("v") in (0, "0") and base.get("k") == "call" and prop_of(base.get("callee")) == "split" \
-                    and self.kind(base["callee"].get("obj")) == "url":
+                    and self.kind(base["callee"].get("obj"), depth + 1) == "url":
                 return "url"
             return None
         if k in ("call", "new"):
             args, callee = e.get("args") or [], e.get("callee") or {}
-            if not args or self.kind(args[0]) != "url":
+            if not args or self.kind(args[0], depth + 1) != "url":
                 return None
             if k == "new":
                 return "parsed" if callee.get("id") == "URL" else None
             parsers = origins(self.model, self.rel, callee, self.fn)
             return "parsed" if any(o.key in _PARSERS or o.key == "npm:parseurl#default" for o in parsers) else None
-        if k == "bin" and e.get("op") in ("||", "??"):
-            return self.kind(e.get("l"))
         return None
 
 
@@ -503,23 +560,29 @@ def discover(model) -> tuple[list[Route], NodeContext]:
     routes: list[Route] = []
     for server in _servers(model):
         for rel, fn, expr in server.handlers:
-            resolved = resolve_handler(model, rel, expr, fn)
             meta = {"framework": "node", "api_surface": True, "handler_fid": None, "router_unresolved": True}
             source = start = end = None
             extra: list = []
-            paths = {}
-            if resolved is None:
-                meta["handler_unresolved"] = True
-            else:
-                source, f = resolved.file, resolved.fn
-                start, end = f.line, f.end_line or f.line
-                meta["handler_fid"] = f.id
-                extra = request_fields(model, source, f)
-                paths = _url_paths(model, source, f)
-            listed = [("*", None)] + sorted(paths.items())
-            for path, methods in listed:
+            paths: dict = {}
+            name = "<too deeply nested>"
+            try:
+                name = text_of(expr)
+                resolved = resolve_handler(model, rel, expr, fn)
+                if resolved is None:
+                    meta["handler_unresolved"] = True
+                else:
+                    source, f = resolved.file, resolved.fn
+                    start, end = f.line, f.end_line or f.line
+                    meta["handler_fid"] = f.id
+                    extra = request_fields(model, source, f)
+                    paths = _url_paths(model, source, f)
+            except RecursionError:  # the server is listed all the same
+                auth.too_deep(model, server.file, server.line)
+                if meta["handler_fid"] is None:
+                    meta["handler_unresolved"] = True
+            for path, methods in [("*", None)] + sorted(paths.items()):
                 routes.append(Route(
-                    path=path, methods=sorted(methods) if methods else list(_ALL), handler_name=text_of(expr),
+                    path=path, methods=sorted(methods) if methods else list(_ALL), handler_name=name,
                     file=server.file, line=server.line, raw_snippet=f"createServer({path!r})"[:120],
                     source_file=source, source_start_line=start, source_end_line=end, extra_param_names=list(extra),
                     meta=dict(meta)))
@@ -573,6 +636,8 @@ def _unrecognised(model) -> list[tuple[Package | None, str, str, int]]:
             if name in pkg.deps:
                 add(pkg, f"it depends on {name}, which the engine does not model", "package.json", 1)
     for server in _servers(model):
+        if is_test_code(server.file):  # not the product's: no reason to report its package
+            continue
         pkg = package_of(model, server.file)
         add(pkg, f"it makes a server with createServer() ({server.file}:{server.line})", server.file, server.line)
     return [(pkg, "; ".join(why), file, line)

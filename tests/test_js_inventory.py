@@ -310,3 +310,156 @@ def test_nest_graphql_endpoint_is_not_added_beside_its_operations(tmp_path, js_m
               "export class AppModule {}\n")
     routes = _nest(tmp_path, "", **{"src/app.module.ts": module, "src/r.ts": resolver})
     assert [r.path for r in routes] == ["/graphql#q"]
+
+
+# -- the files of a documentation page --------------------------------------------
+
+_P = "swaggerUi.setup(doc)"
+_GET = f"app.get('/docs', requireAuth, {_P});\n"
+_SERVE = "app.use('/docs', swaggerUi.serve);\n"
+
+
+@pytest.mark.parametrize("src", [
+    _SERVE + _GET,
+    _SERVE + "app.use(requireAuth);\n" + f"app.get('/docs', {_P});\n",
+    "app.use('/docs', swaggerUi.serveFiles(doc));\n" + _GET,
+    "app.use('/docs', swaggerUi.serveWithOptions({}));\n" + _GET,
+    "app.use(swaggerUi.serve);\n" + _GET,
+    _GET + _SERVE,
+    _SERVE + f"app.use('/docs', requireAuth, {_P});\n",
+    "app.use('/docs', [swaggerUi.serve]);\n" + _GET,
+    "const files = [swaggerUi.serve];\napp.use('/docs', files);\n" + _GET,
+    "app.use('/docs', ...swaggerUi.serve);\n" + _GET,
+    "app.use('/docs/*', swaggerUi.serve);\n" + _GET,
+    "app.get('/docs/*', swaggerUi.serve);\n" + _GET,
+    "const r = express.Router();\nr.use(swaggerUi.serve);\napp.use('/docs', r);\n" + _GET,
+    "app.use(process.env.P, swaggerUi.serve);\n" + _GET,
+    "app.use('/docs', process.env.GATE, swaggerUi.serve);\n" + _GET,
+    "if (process.env.X) app.use(requireAuth);\n" + _SERVE + _GET,
+    "const r = express.Router();\nr.use(swaggerUi.serve);\n" + _GET,
+    "app.use(express.json()).use('/docs', swaggerUi.serve);\n" + _GET,
+])
+def test_open_files_make_the_page_unknown(tmp_path, js_mode, src):
+    routes = _express(tmp_path, _X + src)
+    assert [(p, s) for p, _, s, _ in _inv(routes)] == [("/docs", "unknown")]
+    page = next(r for r in routes if r.meta.get("inventory"))
+    assert "document" in page.meta["auth"]["source"]
+
+
+@pytest.mark.parametrize("src,path", [
+    ("const r = express.Router();\nr.use(swaggerUi.serve);\n"
+     f"r.get('/', requireAuth, {_P});\napp.use('/docs', r);\n", "/docs"),
+    ("const r = express.Router();\n" + f"r.get('/', requireAuth, {_P});\napp.use('/docs', swaggerUi.serve, r);\n",
+     "/docs"),
+    ("const r = express.Router();\nr.use('/docs', swaggerUi.serve);\n"
+     f"r.get('/docs', requireAuth, {_P});\napp.use('/api', r);\n", "/api/docs"),
+    ("module.exports = (s) => {\n s.use('/docs', swaggerUi.serve);\n"
+     f" s.use('/docs', requireAuth, {_P});\n}};\n", "/docs"),
+])
+def test_open_files_on_routers(tmp_path, js_mode, src, path):
+    routes = _express(tmp_path, _X + src)
+    assert [(p, s) for p, _, s, _ in _inv(routes)] == [(path, "unknown")]
+
+
+@pytest.mark.parametrize("src", [
+    f"app.use('/docs', requireAuth, swaggerUi.serve);\n{_GET}",
+    "app.use(requireAuth);\n" + _SERVE + _GET,
+    "app.use('/docs', requireAuth);\n" + _SERVE + _GET,
+    "app.use('/other', swaggerUi.serve);\n" + _GET,
+    f"app.use('/docs', requireAuth, swaggerUi.serve, {_P});\n",
+    f"app.get('/docs', swaggerUi.serve, requireAuth, {_P});\n",
+    f"app.use('/docs', [requireAuth, swaggerUi.serve, {_P}]);\n",
+    f"app.use('/docs', requireAuth);\napp.use('/docs', swaggerUi.serve, {_P});\n",
+])
+def test_guarded_files_keep_the_page_protected(tmp_path, js_mode, src):
+    routes = _express(tmp_path, _X + src)
+    assert [(p, s) for p, _, s, _ in _inv(routes)] == [("/docs", "protected")]
+
+
+def test_guarded_router_keeps_the_files_protected(tmp_path, js_mode):
+    routes = _express(tmp_path, _X + "const r = express.Router();\nr.use('/docs', swaggerUi.serve);\n"
+                      f"r.get('/docs', {_P});\napp.use('/api', requireAuth, r);\n")
+    assert [(p, s) for p, _, s, _ in _inv(routes)] == [("/api/docs", "protected")]
+
+
+def test_hono_page_with_open_files(tmp_path, js_mode):
+    src = ("import { Hono } from 'hono';\nimport { swaggerUI } from '@hono/swagger-ui';\n"
+           "import swaggerUi from 'swagger-ui-express';\nimport { bearerAuth } from 'hono/bearer-auth';\n"
+           "const app = new Hono();\napp.use('/ui', swaggerUi.serve);\n"
+           "app.get('/ui', bearerAuth({ token: process.env.T }), swaggerUI({ url: '/doc' }));\n")
+    routes = _found(_model(tmp_path, {"app.ts": src}), routes_hono.discover, auth.resolve)
+    assert [(p, s) for p, _, s, _ in _inv(routes)] == [("/ui", "unknown")]
+
+
+def test_koa_page_with_open_files(tmp_path, js_mode):
+    src = ("const Koa = require('koa');\nconst Router = require('@koa/router');\n"
+           "const mount = require('koa-mount');\nconst swaggerUi = require('swagger-ui-express');\n"
+           "const { koaSwagger } = require('koa2-swagger-ui');\nconst app = new Koa();\n"
+           "const requireAuth = require('koa-basic-auth')({ name: 'admin', pass: 'fixture-only' });\n"
+           "app.use(mount('/docs', swaggerUi.serve));\nconst r = new Router();\n"
+           "r.get('/docs', requireAuth, koaSwagger({ routePrefix: false }));\napp.use(r.routes());\n")
+    routes = _found(_model(tmp_path, {"app.js": src}), routes_koa.discover, auth.resolve)
+    assert [(p, s) for p, _, s, _ in _inv(routes)] == [("/docs", "unknown")]
+
+
+# -- where koa2-swagger-ui serves its page -----------------------------------------
+
+_K = ("const Koa = require('koa');\nconst mount = require('koa-mount');\n"
+      "const { koaSwagger } = require('koa2-swagger-ui');\nconst app = new Koa();\n"
+      "const requireAuth = require('koa-basic-auth')({ name: 'admin', pass: 'fixture-only' });\n")
+
+
+def _koa(tmp_path, src):
+    return _found(_model(tmp_path, {"app.js": _K + src}), routes_koa.discover, auth.resolve)
+
+
+@pytest.mark.parametrize("src,path,state", [
+    ("app.use(koaSwagger({ routePrefix: '/swagger', swaggerOptions }));\n", "/swagger", "unprotected"),
+    ("app.use(koaSwagger());\n", "/docs", "unprotected"),
+    ("app.use(koaSwagger({ swaggerOptions }));\n", "/docs", "unprotected"),
+    ("app.use(koaSwagger({ routePrefix: false }));\n", "/", "unprotected"),
+    ("app.use(requireAuth);\napp.use(koaSwagger());\n", "/docs", "protected"),
+    ("app.use(mount('/x', koaSwagger()));\n", "/x/docs", "unprotected"),
+    ("app.use(mount('/x', requireAuth));\napp.use(koaSwagger());\n", "/docs", "unprotected"),
+    # the package matches the end of the path only: a check on one path does not cover the page
+    ("app.use(mount('/swagger', requireAuth));\napp.use(koaSwagger({ routePrefix: '/swagger' }));\n",
+     "/swagger", "unknown"),
+])
+def test_koa_swagger_path(tmp_path, js_mode, src, path, state):
+    assert [(p, s) for p, _, s, _ in _inv(_koa(tmp_path, src))] == [(path, state)]
+
+
+@pytest.mark.parametrize("opts", ["opts", "{ ...opts }", "{ routePrefix: process.env.P }"])
+def test_koa_swagger_unread_path(tmp_path, js_mode, opts):
+    routes = _koa(tmp_path, f"app.use(koaSwagger({opts}));\n")
+    assert [(r.path, r.meta.get("path_dynamic")) for r in routes] == [("/<dynamic>", True)]
+
+
+# -- OpenAPIHono -------------------------------------------------------------------
+
+def test_openapi_hono_is_a_hono_app(tmp_path, js_mode):
+    src = ("import { OpenAPIHono, createRoute, z } from '@hono/zod-openapi';\n"
+           "import { swaggerUI } from '@hono/swagger-ui';\nimport { bearerAuth } from 'hono/bearer-auth';\n"
+           "const app = new OpenAPIHono();\nconst sub = new OpenAPIHono();\n"
+           "const User = z.object({}).openapi('User', { description: 'x' });\n"
+           "app.get('/ui', swaggerUI({ url: '/doc' }));\n"
+           "app.use('/s/*', bearerAuth({ token: process.env.T }));\n"
+           "app.openapi(createRoute({ method: 'get', path: '/a' }), (c) => c.json({}))\n"
+           "  .openapi(createRoute({ method: 'get', path: '/b' }), (c) => c.json({}))\n"
+           "  .get('/chained', (c) => c.json({}));\n"
+           "sub.get('/x', (c) => c.json({}));\napp.route('/s', sub);\nexport default app;\n")
+    model = _model(tmp_path, {"app.ts": src})
+    routes = _found(model, routes_hono.discover, auth.resolve)
+    assert sorted((r.path, r.meta["auth"]["state"]) for r in routes) == [
+        ("/chained", "unprotected"), ("/s/x", "unknown"), ("/ui", "unprotected")]
+    notes = [n for n in model.notes if ".openapi(" in n]
+    assert len(notes) == 1 and notes[0].startswith("2 ") and "app.ts:" in notes[0]
+
+
+# -- the note about routers nothing was found on -------------------------------------
+
+def test_inventory_of_a_use_does_not_count_as_a_route_of_the_router(tmp_path, js_mode):
+    model = _model(tmp_path, {"app.js": _X + "app.use('/docs', swaggerUi.serve, swaggerUi.setup(doc));\n"
+                              "const { RegisterRoutes } = require('generated-routes');\nRegisterRoutes(app);\n"})
+    routes_express.discover(model)
+    assert any("no routes were found on 1 router" in n for n in model.notes)

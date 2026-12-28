@@ -1,5 +1,6 @@
 """Plain Node servers and packages whose framework is not modelled; both frontends (js_mode).
 No route found here is ever claimed to be protected."""
+import time
 from pathlib import Path
 
 import pytest
@@ -180,3 +181,68 @@ def test_handlerless_server_used_elsewhere(tmp_path, js_mode, src):
 def test_bare_server_is_noted(tmp_path, js_mode):
     model, routes = _routes(tmp_path, _HTTP + "http.createServer().listen(3);\n")
     assert routes == [] and len(rules_node.check(model)) == 1
+
+
+# -- speed, and hostile source ---------------------------------------------------------
+
+def _timed(model):
+    start = time.monotonic()
+    routes, _ = routes_node.discover(model)
+    findings = rules_node.check(model)
+    return routes, findings, time.monotonic() - start
+
+
+def test_many_files_with_a_bare_server_are_quick(tmp_path, js_mode):
+    body = "".join(f"const v{i} = load('k{i}', cfg.a{i});\nsave(v{i}, cfg);\n" for i in range(25))
+    one = (_HTTP + body + "const s = http.createServer();\n"
+           "s.on('request', (q, r) => { if (q.url === '/a') r.end(); });\ns.listen(1);\n")
+    model = _model(tmp_path, {f"s{i}.js": one for i in range(300)})
+    routes, _, took = _timed(model)
+    assert len(routes) == 600 and took < 5
+
+
+def test_many_bare_calls_in_one_file_are_quick(tmp_path, js_mode):
+    model = _model(tmp_path, {"a.js": _HTTP + "http.createServer().listen(1);\n" * 5000})
+    routes, findings, took = _timed(model)
+    assert routes == [] and len(findings) == 1 and took < 10
+
+
+@pytest.mark.parametrize("src", [
+    "http.createServer((req, res) => {{ const u = req.url ||\n {chain}; if (u === '/a') res.end(); }});\n",
+    "http.createServer((req, res) => {{ if (req{members} === '/a') res.end(); }});\n",
+    "http.createServer(a{members});\n",
+    "const s = http.createServer();\ns{members} = 1;\n",
+])
+def test_deep_source_does_not_lose_the_servers(tmp_path, js_mode, src):
+    src = src.format(chain="\n || ".join(f"x{i}" for i in range(3000)), members="\n.b" * 3000)
+    other = _HTTP + "http.createServer((q, r) => { if (q.url === '/ok') r.end(); });\n"
+    model = _model(tmp_path, {"a.js": _HTTP + src, "b.js": other})
+    routes, _ = routes_node.discover(model)
+    got = {(r.file, r.path) for r in routes}
+    assert ("b.js", "/ok") in got
+    if "createServer()" not in src:
+        assert ("a.js", "*") in got
+    rules_node.check(model)
+
+
+def test_a_server_that_fails_keeps_its_route_and_leaves_a_note(tmp_path, js_mode, monkeypatch):
+    real = routes_node._url_paths
+
+    def fail(model, rel, f):
+        if rel == "a.js":
+            raise RecursionError
+        return real(model, rel, f)
+
+    monkeypatch.setattr(routes_node, "_url_paths", fail)
+    src = _HTTP + "http.createServer((q, r) => { if (q.url === '/ok') r.end(); });\n"
+    model = _model(tmp_path, {"a.js": src, "b.js": src})
+    routes, _ = routes_node.discover(model)
+    assert sorted((r.file, r.path) for r in routes) == [("a.js", "*"), ("b.js", "*"), ("b.js", "/ok")]
+    assert any(n.startswith("a.js:") and "nested too deeply" in n for n in model.notes)
+
+
+@pytest.mark.parametrize("name", ["e2e/server.js", "tests/server.js", "test/mock.js", "apps/api/cypress/s.js"])
+def test_servers_of_test_folders_give_no_finding_but_keep_their_route(tmp_path, js_mode, name):
+    model = _model(tmp_path, {name: _HTTP + "http.createServer((q, r) => r.end());\n"})
+    assert [r.path for r in routes_node.discover(model)[0]] == ["*"]
+    assert rules_node.check(model) == []
