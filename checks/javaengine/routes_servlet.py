@@ -246,7 +246,13 @@ class _Discovery:
             return "Spring Boot registers @WebServlet only with a @ServletComponentScan that covers it"
         if stack == "embedded":
             return "" if boot else "no war packaging or web.xml: whether @WebServlet is read is not known"
+        module = self.model.module_of(t.file).dir
+        for w in webxml.load(self.model):
+            if w.fragment and w.module == module and (not w.parsed or w.metadata_complete):
+                return f"{w.path} sets metadata-complete or cannot be read: annotation scanning may be off"
         for w in _web_xmls(self.model, unit):
+            if w.absolute_ordering and module != unit:
+                return f"absolute-ordering in {w.path}: annotation scanning may be off for this library"
             if not w.parsed:
                 return f"{w.path} could not be read: metadata-complete and mappings are unknown"
             if w.metadata_complete:

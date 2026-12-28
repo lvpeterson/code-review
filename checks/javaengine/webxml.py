@@ -49,6 +49,7 @@ class WebXml:
     context_params: dict[str, str] = field(default_factory=dict)
     metadata_complete: bool = False   # also True when the value is not "true" or "false"
     deny_uncovered: bool = False
+    absolute_ordering: bool = False
     has_login_config: bool = False
     parsed: bool = True
     reason: str = ""
@@ -141,6 +142,7 @@ def _fill(w: WebXml, top: _El) -> None:
                                             None if roles is None else list(roles), el.line))
     for el in top.all("context-param"):
         w.context_params[el.one("param-name") or ""] = el.one("param-value") or ""
+    w.absolute_ordering = bool(top.all("absolute-ordering"))
     w.deny_uncovered = bool(top.all("deny-uncovered-http-methods"))
     w.has_login_config = bool(top.all("login-config"))
 

@@ -83,7 +83,7 @@ def test_only_spec_url_pattern_forms_are_certain(tmp_path):
     assert states(rs) == [("*.do", False, False), ("/", False, False), ("/a", False, False), ("/p/*", False, False)]
     for i, bad in enumerate(("/a*", "/*.do", "${x}", "a/b", "*.", "/x%20y", "@p@")):
         rs = routes(tmp_path / str(i), {WEB: xml(bad), "src/main/java/x/S.java": S})
-        assert states(rs) == [("<unresolved>", True, True)] or states(rs) == [("<unresolved>", False, True)], bad
+        assert states(rs) == [("<unresolved>", False, True)], bad
 
 
 def test_web_xml_that_is_not_certainly_deployed_reads_unknown(tmp_path):
@@ -236,3 +236,21 @@ def test_p31_bean_stored_in_a_field(tmp_path):
     rs = boot(tmp_path, bean('ServletRegistrationBean reg; ' + srb(
         'reg = new ServletRegistrationBean(new S(), "/old"); reg.setEnabled(false); return reg;')))
     assert marks(rs)["/old"] == (True, True)
+
+
+def test_p22_absolute_ordering_leaves_library_annotations_unknown(tmp_path):
+    rs = routes(tmp_path, two_modules(web="<web-app><absolute-ordering/></web-app>"))
+    assert marks(rs) == {"/lib": (True, False), "/own": (False, False)}
+    assert "annotation scanning may be off" in next(r for r in rs if r.path == "/lib").meta["auth_unresolved"]
+
+
+def test_p23_metadata_complete_fragment_in_a_library(tmp_path):
+    frag = {"lib/src/main/resources/META-INF/web-fragment.xml": '<web-fragment metadata-complete="true"/>'}
+    rs = routes(tmp_path, two_modules(lib_extra=frag))
+    assert marks(rs) == {"/lib": (True, False), "/own": (False, False)}
+
+
+def test_p34_metadata_complete_fragment_in_the_module(tmp_path):
+    rs = routes(tmp_path, {J + "S.java": ann('@WebServlet("/s")'),
+                           "src/main/resources/META-INF/web-fragment.xml": '<web-fragment metadata-complete="true"/>'})
+    assert marks(rs) == {"/s": (True, False)}
