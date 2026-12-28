@@ -502,6 +502,8 @@ def test_a_pnpm_catalog_is_read(tmp_path, files):
     catalog(workspace="catalog: {next: ^15.0.0}\n"),
     catalog(workspace="catalog:\n  next: 14.0.0\n", wanted="14.0.0"),
     {k: v for k, v in catalog().items() if k != "pnpm-lock.yaml"},
+    *[catalog(workspace=f"catalog:\n  next: {value}\n", wanted=value)
+      for value in ("npm:next@15.5.18", "npm:@evil/next@15.5.18", "workspace:*", "file:../next", "acme/next")],
     {"package.json": pkg("catalog:"), "package-lock.json": npm(spec="catalog:")},
     {"package.json": pkg("catalog:"), "yarn.lock": classic(head="next@catalog:")},
     {"package.json": pkg("catalog:../x"), "pnpm-lock.yaml": pnpm9(spec="'catalog:../x'")},

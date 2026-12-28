@@ -818,9 +818,10 @@ def _layouts(model, rel: str) -> list[str]:
 
 # -- resolution -------------------------------------------------------------------
 
-def _count(model, route: Route, version: str | None) -> None:
+def _count(model, route: Route, version: str | None, plugin: str = "") -> None:
     """Keep the one note about routes that only middleware covers. `version` is the installed next version
-    of such a route ("" when none could be read), None for every other route."""
+    of such a route ("" when none could be read), None for every other route. `plugin` is set when a config
+    plugin keeps a route on a fixed 14.x in doubt."""
     seen = model.cache.setdefault("jsnext_middleware_only", {})
     key = (route.file, route.line, route.path, tuple(route.methods))
     if version is None:
@@ -828,18 +829,23 @@ def _count(model, route: Route, version: str | None) -> None:
         seen.pop(key, None)
     else:
         route.meta["middleware_only"] = True
-        seen[key] = version
+        seen[key] = version, plugin
     model.notes[:] = [n for n in model.notes if not n.endswith(_NOTE_TAIL)]
     if seen:
-        good = [v for v in seen.values() if next_version.fixed(v)]
+        good = [v for v, p in seen.values() if next_version.fixed(v) and not p]
         new = sum(map(next_version.unlisted, good))
         unlisted = f"{new} on a release from 17.0.0 with no known bypass as of {next_version.CHECKED}, " if new else ""
         found = "".join(f"; next {v}: {next_version.line_fix(v)}" if v else "; no installed next version could be read"
-                        for v in sorted(set(seen.values())) if not next_version.fixed(v))
+                        for v in sorted({v for v, _ in seen.values()}) if not next_version.fixed(v))
+        found += "".join(f"; {_plugin_doubt(p)}" for p in sorted({p for _, p in seen.values() if p}))
         model.notes.append(f"{len(seen)} {'route is' if len(seen) == 1 else 'routes are'} covered only by Next.js "
                            f"middleware: {len(good) - new} on a fixed Next.js version, {unlisted}"
                            f"{len(seen) - len(good)} REVIEW (the installed version is affected or could not be read"
                            f"{found}){_NOTE_TAIL}")
+
+
+def _plugin_doubt(plugin: str) -> str:
+    return f"the config plugin {plugin} may turn on i18n (CVE-2026-44573, which has no fix in 14.x)"
 
 
 def _installed_next(model, app_root: str) -> tuple[str | None, str]:
@@ -857,11 +863,11 @@ def _shortfall(version: str | None, where: str) -> str:
     return f"next {version} ({where}) {short}; {next_version.line_fix(version)}"
 
 
-def _resolve(model, route: Route, ctx) -> tuple[AuthState, str | None]:
+def _resolve(model, route: Route, ctx) -> tuple[AuthState, str | None, str]:
     info = ctx.routes.get(id(route))
     if info is None:
         why = "route registration not found"
-        return AuthState("unknown", why, [why], [route.file]), None
+        return AuthState("unknown", why, [why], [route.file]), None, ""
     flags = []
     if route.meta.get("app_root_unverified"):
         flags.append("whether Next.js serves the file at this path could not be verified")
@@ -895,19 +901,24 @@ def _resolve(model, route: Route, ctx) -> tuple[AuthState, str | None]:
     files = list(dict.fromkeys(files))
     if handler.protected or covering:
         source = handler.protected or covering
-        installed = None
+        installed, plugin = None, ""
         if not handler.protected:  # only middleware: a visitor can skip it on an affected version
             version, where = _installed_next(model, info.app_root)
             installed = version or ""
             if not next_version.fixed(installed):
                 why = ("only Next.js middleware protects this route and CVE-2025-29927 and later middleware "
                        f"bypasses can skip it: {_shortfall(version, where)}. {_ADVISED}")
-                return AuthState("unknown", why, list(dict.fromkeys([why] + reasons)), files), installed
-        return AuthState("protected", source, list(dict.fromkeys([source] + reasons)), files), installed
+                return AuthState("unknown", why, list(dict.fromkeys([why] + reasons)), files), installed, ""
+            if version.startswith("14."):
+                plugin = ctx.apps[info.app_root].plugin
+            if plugin:
+                why = f"only Next.js middleware protects this route and {_plugin_doubt(plugin)}"
+                return AuthState("unknown", why, list(dict.fromkeys([why] + reasons)), files), installed, plugin
+        return AuthState("protected", source, list(dict.fromkeys([source] + reasons)), files), installed, plugin
     if unknown or flags or route.meta.get("handler_unresolved"):
         why = (unknown + flags + ["the handler could not be read"])[0]
-        return AuthState("unknown", why, reasons or [why], files), None
-    return AuthState("unprotected", "no authentication was found", reasons, files), None
+        return AuthState("unknown", why, reasons or [why], files), None, ""
+    return AuthState("unprotected", "no authentication was found", reasons, files), None, ""
 
 
 def resolve(model, route: Route, ctx) -> AuthState:
@@ -916,11 +927,11 @@ def resolve(model, route: Route, ctx) -> AuthState:
         route.meta["auth_severity"] = "low"
     try:
         with proving(model):
-            state, installed = _resolve(model, route, ctx)
+            state, installed, plugin = _resolve(model, route, ctx)
     except RecursionError:  # evaluating deeply nested code: no verdict, and the other routes go on
         why = too_deep(model, route.file, route.line)
-        state, installed = AuthState("unknown", why, [why], [route.file]), None
+        state, installed, plugin = AuthState("unknown", why, [why], [route.file]), None, ""
     if state.state == "unprotected" and route.meta.get("static_page"):
         route.explicit_access = "PermitAll"  # the page shows the same to everybody: nothing to protect
-    _count(model, route, installed)
+    _count(model, route, installed, plugin)
     return record(route, state, [state.source] if state.state == "protected" else [])

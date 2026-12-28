@@ -345,7 +345,7 @@ def _catalog(spec: str, data: dict, folder: Path, version: str) -> None:
         entries = _map(named, name)
     wanted = entries.get("next")
     locked = _map(_map(_map(data, "catalogs"), name), "next")
-    if not isinstance(wanted, str) or locked.get("specifier") != wanted or locked.get("version") != version \
+    if not isinstance(wanted, str) or ":" in wanted or "/" in wanted or locked.get("specifier") != wanted or locked.get("version") != version \
             or _exact(wanted) not in (None, version):
         raise _Unreadable("the catalog of the lock file and pnpm-workspace.yaml do not agree on `next`")
 

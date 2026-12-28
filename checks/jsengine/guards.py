@@ -118,7 +118,7 @@ _STRING_METHODS = {"toString", "split", "trim", "slice", "substring", "startsWit
 _COPY_STRING_METHODS = _STRING_METHODS - {"slice", "concat"} | {"join"}
 _MERGES = {"assign", "defineProperties", "merge", "mergeWith", "extend", "defaults", "defaultsDeep"}
 # the only libraries a helper may give a schema to
-_SCHEMA_READERS = ("npm:zod#", "npm:@hookform/resolvers/zod#")
+_SCHEMA_READERS = ("npm:@hookform/resolvers/zod#",)
 _FILLS = {"set", "append", "push"}
 _COPY_TARGETS = {"Headers", "Map"}
 _NOTHING = (frozenset(), frozenset())  # no parameter is known to be the request or its headers

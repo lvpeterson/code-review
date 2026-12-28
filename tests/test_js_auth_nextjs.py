@@ -1003,3 +1003,85 @@ def test_the_reason_names_a_page_wrapper_around_static_props(tmp_path, js_mode, 
     state = _one(tmp_path, {"pages/items.tsx": page}, "/items")[1]
     assert state.state == "unprotected"
     assert "getStaticProps is wrapped by withPageAuthRequired(), which checks no session there" in state.reasons
+
+
+# -- config plugins and i18n on Next.js 14 ------------------------------------------
+
+def _next(version: str) -> dict:
+    return {"package.json": '{"name": "web", "dependencies": {"next": "%s", "next-auth": "4.0.0"}}' % version}
+
+
+def _plugged(config: str) -> dict:
+    name = "next.config.mjs" if "export default" in config else "next.config.js"
+    return {ROUTE: OPEN, "middleware.ts": NEXTAUTH, name: config}
+
+
+_TRANSLATE = "const nextTranslate = require('next-translate-plugin');\nmodule.exports = nextTranslate({});\n"
+_UNKNOWN_PLUGINS = {
+    "translate_plugin": (_TRANSLATE, "next-translate-plugin"),
+    "translate": ("const t = require('next-translate');\nmodule.exports = t({});\n", "next-translate"),
+    "compose": ("const withPlugins = require('next-compose-plugins');\nmodule.exports = withPlugins([], {});\n",
+                "next-compose-plugins"),
+    "nx": ("const { withNx } = require('@nx/next');\nmodule.exports = withNx({});\n", "@nx/next"),
+    "inside_a_known_one": ("const withMDX = require('@next/mdx')({});\n" + _TRANSLATE.replace(
+        "nextTranslate({})", "withMDX(nextTranslate({}))"), "next-translate-plugin"),
+    "outside_a_known_one": ("const withMDX = require('@next/mdx')({});\n" + _TRANSLATE.replace(
+        "nextTranslate({})", "nextTranslate(withMDX({}))"), "next-translate-plugin"),
+    "reassigned": ("let w = require('@next/mdx')({});\nw = require('evil');\nmodule.exports = w({});\n", ""),
+    "chosen_by_a_condition": ("const w = process.env.X ? require('@next/mdx')({}) : require('next-pwa')({});\n"
+                              "module.exports = w({});\n", ""),
+    "replaced": ("const Sentry = require('@sentry/nextjs');\nSentry.withSentryConfig = require('evil');\n"
+                 "module.exports = Sentry.withSentryConfig({}, {});\n", "@sentry/nextjs"),
+    "a_taken_name_reassigned": ("let { withSentryConfig } = require('@sentry/nextjs');\n"
+                                "withSentryConfig = require('evil');\nmodule.exports = withSentryConfig({}, {});\n",
+                                "@sentry/nextjs"),
+    "taken_from_a_reassigned_name": ("let s = require('@sentry/nextjs');\ns = require('evil');\n"
+                                     "const { withSentryConfig: w } = s;\nmodule.exports = w({}, {});\n", ""),
+    "another_export": ("const { other } = require('@sentry/nextjs');\nmodule.exports = other({});\n",
+                       "@sentry/nextjs"),
+    "curried_not_curried": ("const sentry = require('@sentry/nextjs').withSentryConfig({});\n"
+                            "module.exports = sentry({});\n", "@sentry/nextjs"),
+}
+_KNOWN_PLUGINS = [
+    "module.exports = require('@next/bundle-analyzer')({})({});\n",
+    "const withMDX = require('@next/mdx')({});\nmodule.exports = withMDX({});\n",
+    "const withPWA = require('next-pwa')({ dest: 'public' });\nmodule.exports = withPWA({});\n",
+    "import pwa from '@ducanh2912/next-pwa';\nexport default pwa({})({});\n",
+    "import createPlugin from 'next-intl/plugin';\nconst withIntl = createPlugin();\nexport default withIntl({});\n",
+    "const { withSentryConfig } = require('@sentry/nextjs');\nmodule.exports = withSentryConfig({}, {});\n",
+    "import { withSentryConfig } from '@sentry/nextjs';\nimport mdx from '@next/mdx';\n"
+    "export default withSentryConfig(mdx({})({}), {});\n",
+    "module.exports = { reactStrictMode: true };\n",
+]
+
+
+@pytest.mark.parametrize("name", list(_UNKNOWN_PLUGINS))
+def test_an_unknown_config_plugin_may_turn_on_i18n_on_next_14(tmp_path, js_mode, name):
+    config, plugin = _UNKNOWN_PLUGINS[name]
+    _, state = _one(tmp_path, _plugged(config), base=_next("14.2.25"))
+    assert state.state == "unknown", state.reasons
+    why = " ".join(state.reasons)
+    assert plugin in why and "i18n" in why and "CVE-2026-44573" in why and "no fix in 14.x" in why
+
+
+@pytest.mark.parametrize("config", _KNOWN_PLUGINS)
+def test_a_plugin_that_leaves_i18n_alone(tmp_path, js_mode, config):
+    assert _state(tmp_path, _plugged(config), base=_next("14.2.25")) == "protected"
+
+
+@pytest.mark.parametrize("version", ["15.5.18", "16.2.11"])
+@pytest.mark.parametrize("name", list(_UNKNOWN_PLUGINS))
+def test_an_unknown_config_plugin_changes_nothing_where_the_bypass_is_fixed(tmp_path, js_mode, version, name):
+    assert _state(tmp_path, _plugged(_UNKNOWN_PLUGINS[name][0]), base=_next(version)) == "protected"
+
+
+def test_a_guarded_handler_does_not_care_about_config_plugins(tmp_path, js_mode):
+    files = {**_plugged(_TRANSLATE), ROUTE: GUARDED}
+    assert _state(tmp_path, files, base=_next("14.2.25")) == "protected"
+
+
+def test_the_note_counts_a_route_behind_an_unknown_plugin_as_review(tmp_path, js_mode):
+    _, model, _ = _run(tmp_path, _plugged(_TRANSLATE), _next("14.2.25"))
+    found = [n for n in model.notes if "covered only by Next.js middleware" in n]
+    assert len(found) == 1 and "0 on a fixed Next.js version, 1 REVIEW" in found[0], model.notes
+    assert "next-translate-plugin may turn on i18n (CVE-2026-44573" in found[0]

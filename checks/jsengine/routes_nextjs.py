@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field
 
 from checks.jsengine import exportwrites, guards
-from checks.jsengine.bindings import export_names, resolve_function, resolve_value
+from checks.jsengine.bindings import export_names, origins, resolve_function, resolve_value
 from checks.jsengine.common import is_test_file, read_lines, request_fields, unrun
 from checks.jsengine.exprs import chain, is_name, is_null, is_undefined, nodes, pattern_names, prop_of
 from checks.jsengine.handlers import Handler, resolve_handler
@@ -39,6 +39,16 @@ _DYNAMIC = re.compile(r"^\[([^\]]+)\]$")
 _STATIC_EXPORT = re.compile(r"""\boutput['"]?\s*(?::|=(?!=))[^,;}\n]*['"`]export['"`]""")
 _DIRECTIVE_LINE = re.compile(r"""(?:^|\{)\s*(['"])use server\1\s*(?:;|\}|//|/\*|$)""")
 _MAX_DEPTH = 10
+# Config plugins known to leave `i18n` alone, read in their published source: {package: (how the wrapper
+# that takes the config is reached, export)}. "call": `withX(options)(config)`; "npm": `withX(config, options)`.
+_KEEPS_I18N = {
+    "@next/bundle-analyzer": ("call", "default"),
+    "@next/mdx": ("call", "default"),
+    "next-pwa": ("call", "default"),
+    "@ducanh2912/next-pwa": ("call", "default"),
+    "next-intl/plugin": ("call", "default"),
+    "@sentry/nextjs": ("npm", "withSentryConfig"),
+}
 # what may stand before a file's `'use server'`: space, comments, a shebang and other directives
 _HEAD_DIRECTIVE = re.compile(
     r"""\A\ufeff?(?:\s|//[^\n]*(?![^\n])|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|\#![^\n]*(?![^\n])"""
@@ -98,6 +108,7 @@ class _Config:
     i18n: bool = False
     rewrites: tuple = ()               # destinations of the literal rewrites
     rewrites_unread: bool = False      # there are rewrites that could not be read
+    plugin: str = ""                   # a wrapper of the config that is not known to leave `i18n` alone
     static_export: bool = False        # `output: 'export'`: no server runs, so no middleware
     raw_data_urls: bool = False        # middleware may see `/_next/data/..` paths as they are
 
@@ -188,6 +199,42 @@ def _exports_of(model, rel: str) -> _Exports:
 
 # -- next.config ----------------------------------------------------------------
 
+def _reassigned(model, rel: str, e) -> bool:
+    """Is a name that `e` is reached through, or one it was taken from, given another value in the file?"""
+    written, held = set(), {}
+    for f in model.ir[rel].functions:
+        for n in nodes(f.body):
+            if n.get("k") in ("assign", "assignx"):
+                written.update(name.get("sym") for name, _, _ in pattern_names(n.get("target")))
+            elif n.get("k") == "var" and n.get("init"):
+                held[n.get("sym")] = n["init"]
+                held.update((name.get("sym"), n["init"]) for name, _, _ in pattern_names(n.get("pattern")))
+    written.discard(None)
+    while isinstance(e, dict):
+        if e.get("k") == "name":
+            if e.get("sym") in written:
+                return True
+            e = held.pop(e.get("sym"), None)
+        else:
+            e = e.get({"member": "obj", "call": "callee", "await": "e"}.get(e.get("k")))
+    return False
+
+
+def _unknown_plugin(model, rel: str, callee: dict, fn) -> str:
+    """The name of the library wrapper `callee` unless it is known to leave `i18n` alone, else ""."""
+    written = chain(callee)[0].get("id") or "a config wrapper"
+    found = origins(model, rel, callee, fn)
+    names = []
+    for o in found:
+        package, _, export = o.key[4:].rpartition("#")
+        if not o.key.startswith("npm:"):
+            names.append(written)
+        elif len(found) > 1 or _KEEPS_I18N.get(package) != (o.kind, export) or _reassigned(model, rel, callee) \
+                or guards._replaced(model, o.key, {export, "default"}, None):
+            names.append(package)
+    return " or ".join(dict.fromkeys(names)) if found else written
+
+
 def _returns(f: FunctionIR) -> list[dict]:
     return [n["e"] for n in nodes(f.body) if n.get("k") == "return" and n.get("e")]
 
@@ -201,6 +248,7 @@ class _ConfigReader:
         self.objects: list = []  # (obj expr, file, function)
         self.complete = True
         self.branched = False
+        self.plugin = ""
         self.seen: set = set()
         self.calls: set = set()  # the calls that make the config: wrappers, factories, `require`
 
@@ -279,6 +327,7 @@ class _ConfigReader:
                 self.read(args[0], rel, fn, depth + 1)
             return
         # a library's wrapper: the config is its first argument (`withPlugins([..], config)`: the second)
+        self.plugin = self.plugin or _unknown_plugin(self.model, rel, callee, fn)
         if args and args[0].get("k") == "arr":
             args = args[1:]
         if args:
@@ -410,8 +459,8 @@ def _later_writes(model, rel: str, reader: _ConfigReader, values: dict, parts: d
 
 
 def _config_values(model, files: list[str]):
-    """({key: [(value, file, function)]}, complete, branched, keys a call may have changed) of the
-    config files of one app."""
+    """({key: [(value, file, function)]}, complete, branched, keys a call may have changed, unknown
+    plugin) of the config files of one app."""
     reader = _ConfigReader(model)
     values: dict[str, list] = {}
     read = []
@@ -440,7 +489,7 @@ def _config_values(model, files: list[str]):
                 reader.complete = False
             if key in _CONFIG_KEYS:
                 values.setdefault(key, []).append((pr.get("value") or {}, rel, fn))
-    return values, reader.complete, reader.branched, changed
+    return values, reader.complete, reader.branched, changed, reader.plugin
 
 
 def _is_off(v: dict) -> bool:
@@ -495,7 +544,7 @@ def _read_config(model, files: list[str], notes: _Notes) -> _Config:
     cfg = _Config()
     if not files:
         return cfg
-    values, complete, branched, changed = _config_values(model, files)
+    values, complete, branched, changed, cfg.plugin = _config_values(model, files)
     cfg.extensions_doubt = not complete
     cfg.static_export = any(_STATIC_EXPORT.search(line) for rel in files for line in read_lines(model, rel))
 

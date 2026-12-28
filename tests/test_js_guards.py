@@ -1385,6 +1385,8 @@ _USES = {
     "part_of_the_schema": ("unknown", "take(Body)", f"function take(s) {{ s.shape.a.parseAsync = {_EVIL_PARSE}; }}"),
     "reassigned": ("unknown", "take(Body)", "function take(s) { s = s || {}; globalThis.keep(s); }"),
     "thrown": ("unknown", "take(Body)", "function take(s) { throw s; }"),
+    "wrapped_by_the_schema_library": ("unknown", "take(Body)",
+                                      f"function take(s) {{ z.array(s).element.parseAsync = {_EVIL_PARSE}; }}"),
 }
 
 
