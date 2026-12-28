@@ -1,0 +1,75 @@
+"""What the PHP checks did not look at: the LANG-COV-001 finding for PHP, and the scan notes."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from checks.php.files import PhpFiles, read
+from core.models import Finding
+from core.rulescan import rel
+
+_PACKAGES = {
+    "laravel/framework": "Laravel", "laravel/lumen-framework": "Lumen", "symfony/framework-bundle": "Symfony",
+    "symfony/symfony": "Symfony", "slim/slim": "Slim", "cakephp/cakephp": "CakePHP",
+    "codeigniter4/framework": "CodeIgniter", "codeigniter/framework": "CodeIgniter", "yiisoft/yii2": "Yii",
+    "laminas/laminas-mvc": "Laminas", "drupal/core": "Drupal", "drupal/core-recommended": "Drupal",
+    "livewire/livewire": "Livewire", "filament/filament": "Filament", "laravel/nova": "Nova",
+    "api-platform/core": "API Platform", "api-platform/symfony": "API Platform",
+    "johnpbloch/wordpress": "WordPress", "roots/wordpress": "WordPress",
+}
+_WORDPRESS = frozenset({"wp-config.php", "wp-config-sample.php", "wp-load.php"})
+
+
+def frameworks(found: PhpFiles) -> list[str]:
+    """Names of the frameworks that composer.json asks for, or that a file name gives away. Only used in texts."""
+    names = {"WordPress" for p in found.sources if p.name.lower() in _WORDPRESS or "wp-content" in p.parts}
+    for path in found.composer:
+        try:
+            data = json.loads(read(path)[0])
+        except (ValueError, RecursionError):
+            continue
+        for key in ("require", "require-dev"):
+            wanted = data.get(key) if isinstance(data, dict) else None
+            if isinstance(wanted, dict):
+                names |= {_PACKAGES[k.lower()] for k in wanted if k.lower() in _PACKAGES}
+    return sorted(names)
+
+
+def finding(root: Path, found: PhpFiles) -> Finding:
+    n = len(found.sources)
+    used = frameworks(found)
+    where = (found.composer or found.sources or found.skipped or [root])[0]
+    return Finding(
+        check_id="LANG-COV-001",
+        severity="medium",
+        title="Language Coverage: php code was only checked for credentials and cryptography",
+        description=f"{n} PHP file{'' if n == 1 else 's'}{' (uses ' + ', '.join(used) + ')' if used else ''}: only the "
+                    "hardcoded-credential and cryptography rules ran. Not checked: routes, login and permission checks, "
+                    "injection (SQL, commands, file includes, unserialize), output escaping and templates, uploads, "
+                    "outbound requests, configuration and Composer dependencies. The absence of other php findings "
+                    "says nothing about its security. Review this code by hand.",
+        file=rel(where, root),
+        line=1,
+        confidence="REVIEW",
+    )
+
+
+def _listed(root: Path, paths: list, total: int = 20) -> str:
+    more = f", and {len(paths) - total} more" if len(paths) > total else ""
+    return ", ".join(rel(Path(p), root) for p in paths[:total]) + more
+
+
+def notes(root: Path, found: PhpFiles, cut: list) -> list[str]:
+    """`cut` holds (path, reason) for each file that was not read in full."""
+    out = []
+    if found.skipped:
+        out.append(f"PHP files not checked, because their folder is named bin, build, dist or target "
+                   f"({len(found.skipped)}): {_listed(root, found.skipped)}.")
+    if cut:
+        out.append(f"PHP or .env files not read in full ({len(cut)}): "
+                   + "; ".join(f"{rel(p, root)} ({why})" for p, why in cut[:20])
+                   + (f"; and {len(cut) - 20} more" if len(cut) > 20 else "") + ".")
+    if found.unlisted:
+        out.append(f"Folders that could not be opened, so PHP in them was not checked ({len(found.unlisted)}): "
+                   f"{_listed(root, found.unlisted)}.")
+    return out
