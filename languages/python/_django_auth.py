@@ -429,7 +429,7 @@ def _copy(o: _Opt) -> _Opt:
 def _resolve_assign(project: PyProject, module: str, node: ast.AST):
     d = dotted_name(node)
     sym = project.resolve(module, d, True) if d else None
-    if sym is None or sym.kind != "assign":
+    if sym is None or sym.kind != "assign" or project.ambiguous(module, d):
         return None
     v = getattr(sym.node, "value", None)
     return (v, sym.module) if v is not None else None

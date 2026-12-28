@@ -479,3 +479,40 @@ def test_a_check_a_helper_does_under_a_narrow_handler_is_not_proof_in_a_hook(tmp
     files[name] = text[:at] + helper + text[at:start] + ("        " if framework == "django" else "    ") \
         + "check(request)\n" + text[end:]
     _not_protected(tmp_path, framework, files)
+
+
+# -- B-2: a Django setting taken by name from a file found only by the ending of its path ----------
+
+_LRM = "['django.contrib.auth.middleware.LoginRequiredMiddleware']"
+_CONF = {"legacy/common/conf.py": f"MW = {_LRM}\nMIDDLEWARE = {_LRM}\n"
+                                  "PERMS = ['rest_framework.permissions.IsAuthenticated']\n"
+                                  "REST_FRAMEWORK = {'DEFAULT_PERMISSION_CLASSES': PERMS}\n"}
+_BY_NAME = {
+    "add-assign": "from common.conf import MW\nMIDDLEWARE = []\nMIDDLEWARE += MW\n",
+    "add": "from common.conf import MW\nMIDDLEWARE = [] + MW\n",
+    "attribute": "import common.conf\nMIDDLEWARE = common.conf.MIDDLEWARE\n",
+    "unpacked": "from common import conf as c\nMIDDLEWARE = [*c.MW]\n",
+    "extend": "from common import conf as c\nMIDDLEWARE = []\nMIDDLEWARE.extend(c.MW)\n",
+    "rest": "from common import conf as c\nMIDDLEWARE = []\nREST_FRAMEWORK = c.REST_FRAMEWORK\n",
+    "rest-unpacked": "from common import conf as c\nMIDDLEWARE = []\nREST_FRAMEWORK = {**c.REST_FRAMEWORK}\n",
+}
+
+
+def _settings(text):
+    files = _files("django", "", "", {"svc/settings.py": "ROOT_URLCONF = 'urls'\n" + text, **_CONF})
+    if "REST_FRAMEWORK" in text:
+        files["svc/urls.py"] = "from django.urls import path\nimport views\nurlpatterns = [path('p', views.P.as_view())]\n"
+        files["svc/views.py"] = "from rest_framework.views import APIView\nclass P(APIView):\n    def get(self, request): return None\n"
+    return files
+
+
+@pytest.mark.parametrize("case", sorted(_BY_NAME))
+def test_a_setting_taken_by_name_from_a_file_found_by_its_ending_is_unknown(tmp_path, case):
+    _not_protected(tmp_path, "django", _settings(_BY_NAME[case]))
+
+
+@pytest.mark.parametrize("case", sorted(_BY_NAME))
+def test_a_setting_taken_by_name_from_a_proven_file_is_read(tmp_path, case):
+    files = _settings(_BY_NAME[case])
+    files["svc/common/conf.py"] = files.pop("legacy/common/conf.py")
+    _protected(tmp_path, "django", files)
