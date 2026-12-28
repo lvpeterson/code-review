@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from core.fsutil import read_text_safe
 from core.models import Route
 
-from checks.javaengine import project, routes_spring, units, webxml
+from checks.javaengine import project, routes_spring, security_spring, units, webxml
 from checks.javaengine.ir import TypeDecl, iter_types, overlaps
 from checks.javaengine.project import _is_test_path
 
@@ -270,6 +270,29 @@ class _Discovery:
             self._scans[unit] = found
         return any(not p or package == p or package.startswith(p + ".") for p in self._scans[unit])
 
+    def unscanned(self, t: TypeDecl, unit: str) -> str:
+        """Why the class `t` is not shown to be scanned by the Boot application(s) of a unit, or "".
+
+        The rule is the one method security enablers are held to."""
+        model = security_spring.build(self.model)
+        sigs = [model.modules[m.dir] for m in _closure(self.model, unit) if m.dir in model.modules]
+        mains = [x for sig in sigs for x in sig.mains]
+        f = self.index.file_of(t)
+        module = self.model.module_of(t.file).dir
+        found = security_spring._Enabler(
+            None, "", cls=id(t), package=t.package, name=t.name,
+            blocked=security_spring._Builder(self.model)._blocked(t),
+            scanned=(t.outer is None or "static" in t.modifiers)
+            and any(self.has_annotation(t, name, f) for name in _COMPONENTS))
+        filtered = next((sig.scan_filtered for sig in sigs if sig.scan_filtered), "")
+        if _is_test_path(t.file[len(module) + 1:] if module else t.file):
+            why = "it is test code"
+        elif not mains:
+            why = "no Spring Boot main class"
+        else:
+            why = next((w for w in (security_spring._unproven(found, x, filtered) for x in mains) if w), "")
+        return f"configuration not shown to be scanned ({why})" if why else ""
+
     # -- descriptors -------------------------------------------------------
 
     def web_reason(self, w, unit: str) -> str:
@@ -483,12 +506,15 @@ class _Discovery:
         return [self.literal(x, f, t, m) for x in routes_spring._items(e)]
 
     def code_reg(self, target: _Target, patterns: list, what: str, t, line: int, reason: str,
-                 doubtful: bool = False) -> None:
+                 doubtful: bool = False, scan: bool = False, fallback: str = "") -> None:
         for unit in self.units_of(t.file):
             _stack, boot, doubt = self.facts(unit)
             why = doubt or reason
             if not why and not boot:
                 why = "a registration bean registers only under Spring Boot"
+            if not why and scan:
+                why = self.unscanned(t, unit)
+            why = why or fallback
             for p in patterns or [None]:
                 self.regs.append(_Reg(target, p, f"{what} ({t.file}:{line})", t.file, line, unit, why,
                                       doubtful))
@@ -497,18 +523,32 @@ class _Discovery:
         return any(_simple(a.name) == name and self.index.resolve_type(a.name, f) is None
                    for a in node.annotations)
 
+    def gate(self, t: TypeDecl, m=None) -> str:
+        """The `@Profile` or `@Conditional*` that class `t` (or its method `m`) is registered under."""
+        chain = [t]
+        while chain[-1].outer and chain[-1].outer in self.by_name:
+            chain.append(self.by_name[chain[-1].outer][0])
+        anns = [*(m.annotations if m else []), *(a for c in chain for a in c.annotations),
+                *(a for c in self.index.supertypes(t) for a in c.annotations)]
+        hit = next((a for a in anns if _simple(a.name) == "Profile"
+                    or _simple(a.name).startswith("Conditional")), None)
+        if hit is None:
+            return ""
+        label = f"@{_simple(hit.name)}"
+        if _simple(hit.name) == "Profile":
+            f = self.index.file_of(t)
+            given = [self.literal(e, f, t) for e in routes_spring._items(hit.args.get("value") or {"k": "array"})]
+            label = " ".join([label, ", ".join(x for x in given if x)]).strip()
+        return f"registered only under a condition ({label})"
+
     def conditional(self, t: TypeDecl, m) -> str:
         """Why Spring may not register what the `@Bean` method `m` of `t` builds, or ""."""
         f = self.index.file_of(t)
         chain = [t]
         while chain[-1].outer and chain[-1].outer in self.by_name:
             chain.append(self.by_name[chain[-1].outer][0])
-        supers = [a for c in self.index.supertypes(t) for a in c.annotations]
-        anns = [*m.annotations, *(a for c in chain for a in c.annotations), *supers]
-        hit = next((a for a in anns if _simple(a.name) == "Profile"
-                    or _simple(a.name).startswith("Conditional")), None)
-        if hit is not None:
-            return f"registered only under a condition (@{_simple(hit.name)})"
+        if self.gate(t, m):
+            return self.gate(t, m)
         for node in (m, *chain):
             where = self.index.file_of(node) if isinstance(node, TypeDecl) else f
             for a in node.annotations:
@@ -723,13 +763,16 @@ class _Discovery:
             else:
                 reason = self.conditional(t, m)
             if disabled:
-                reason = reason or "the registration may be disabled"
+                on = all(a.get("k") == "lit" and a.get("v") is True
+                         for x in calls if x["name"] == "setEnabled" for a in x.get("args") or [])
+                reason = reason or ("registration changed in code" if on
+                                    else "the registration may be disabled")
             if not followed:
                 reason = reason or "the registration is not built in straight-line code: it cannot be followed"
             first = len(self.regs)
             for servlet in servlets or [None]:
                 self.code_reg(self.target(servlet, t, f, env), patterns, "ServletRegistrationBean",
-                              t, n["line"], reason, not followed)
+                              t, n["line"], reason, not followed, scan=True)
             if followed and m is not None and servlets:
                 self.wraps.append((t, m, servlets[-1], self.regs[first:]))
         for n in nodes:
@@ -812,9 +855,9 @@ class _Discovery:
 
     def bean_route(self, target: _Target, name: str | None, t: TypeDecl, line: int, reason: str) -> None:
         """Spring Boot registers a servlet that is a bean itself, under a path taken from its name."""
-        self.code_reg(target, [None if name is None else f"/{name}/"], "servlet bean", t, line,
-                      reason or "Spring Boot maps a servlet bean to /<name>/, or to / when it is the only one",
-                      True)
+        self.code_reg(target, [None if name is None else f"/{name}/"], "servlet bean", t, line, reason,
+                      True, scan=True,
+                      fallback="Spring Boot maps a servlet bean to /<name>/, or to / when it is the only one")
 
     def bean_servlets(self) -> None:
         """`@Bean` methods and component classes that are servlets."""
@@ -828,7 +871,7 @@ class _Discovery:
                 name = t.name if t.name[:2].isupper() and len(t.name) > 1 else t.name[:1].lower() + t.name[1:]
                 if "value" in ann.args:
                     name = self.literal(ann.args["value"], f, t)
-                self.bean_route(_Target("type", t.qualified, t), name, t, ann.line, "")
+                self.bean_route(_Target("type", t.qualified, t), name, t, ann.line, self.gate(t))
             for m in t.methods:
                 bean = next((a for a in m.annotations if _simple(a.name) == "Bean"), None)
                 if bean is None or not m.return_type or id(m) in wrapped:

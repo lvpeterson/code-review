@@ -409,3 +409,34 @@ def test_f2_f3_only_the_servlet_argument_itself_wraps(tmp_path):
         assert "/es/" in marks(boot(tmp_path / name, bean(EXTBEAN + reg))), name
 
 
+def test_n10_configuration_outside_the_scan(tmp_path):
+    code = "package y; import x.S; @Configuration class R { " + PLAIN + " }"
+    rs = boot(tmp_path, {**SF, "src/main/java/y/R.java": code})
+    assert "configuration not shown to be scanned" in rs[0].meta["auth_unresolved"]
+
+
+def test_n10b_narrowed_scan_and_no_main_class(tmp_path):
+    for name, app in {"n": 'package x; @SpringBootApplication(scanBasePackages = "x.web") class App {}',
+                      "none": "package x; class App {}"}.items():
+        rs = boot(tmp_path / name, {**bean(PLAIN), J + "App.java": app})
+        assert "configuration not shown to be scanned" in rs[0].meta["auth_unresolved"], name
+    app = "package x.main; import x.R; @SpringBootApplication @Import(R.class) class App {}"
+    rs = boot(tmp_path / "imported", {**bean(PLAIN, "@Configuration public"), J + "App.java": app})
+    assert marks(rs) == {"/a": (False, False)}
+
+
+def test_n10_component_servlet_outside_the_scan(tmp_path):
+    code = "package y; @Component " + S.split(";", 1)[1]
+    rs = boot(tmp_path, {"src/main/java/y/S.java": code})
+    assert "configuration not shown to be scanned" in rs[0].meta["auth_unresolved"]
+
+
+def test_n9_component_under_profile_names_it(tmp_path):
+    rs = boot(tmp_path, {J + "S.java": 'package x; @Component @Profile("dev") ' + S.split(";", 1)[1]})
+    assert "@Profile dev" in rs[0].meta["auth_unresolved"]
+
+
+def test_n2_set_enabled_true_is_a_change_not_a_disable(tmp_path):
+    body = 'ServletRegistrationBean b = new ServletRegistrationBean(new S(), "/a"); b.setEnabled(true); return b;'
+    reason = boot(tmp_path, bean(srb(body)))[0].meta["auth_unresolved"]
+    assert "registration changed in code" in reason and "disabled" not in reason
