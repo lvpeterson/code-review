@@ -92,6 +92,8 @@ _CHAIN_POSITION = {"servlet_filter": 2, "web_filter": 1}
 _AUTH_RE = re.compile(r"(?i)auth|token|jwt|login|session|principal|permission|role|credential"
                       r"|api[-_]?key|secur")
 
+_OCTAL_RE = re.compile(r"0[0-7_]*[0-7][lL]?")
+
 # Names a value may use without the repo declaring them, and only before a `.`.
 _JDK_QUALIFIERS = ("Objects", "String", "Boolean", "Optional", "Collections", "Map", "List", "Set",
                    "Arrays", "Math")
@@ -208,6 +210,23 @@ def _name(e) -> str | None:
 
 def _lit(e) -> bool:
     return isinstance(e, dict) and e.get("k") == "lit"
+
+
+def _int(e: dict) -> int | None:
+    """The value of an integer literal, or None when it is not exactly known.
+
+    The lowered literal keeps no `L` suffix for decimal, hex and binary forms, so a value that means
+    something else as `int` than as `long` (2^31 to 2^32 - 1) is not known."""
+    v = e.get("v")
+    if isinstance(v, int):
+        return v if 0 <= v < 2 ** 31 or 2 ** 32 <= v < 2 ** 63 else None
+    if isinstance(v, str) and _OCTAL_RE.fullmatch(v):      # the front end leaves octal as text
+        bits = 64 if v[-1] in "lL" else 32
+        value = int(v.replace("_", "").rstrip("lL"), 8)
+        if value >= 2 ** bits:
+            return None
+        return value - 2 ** bits if value >= 2 ** (bits - 1) else value
+    return None
 
 
 def _bool(v: bool) -> dict:
@@ -473,7 +492,7 @@ class _Method:
             if op in _COMPARE:
                 a, b = self._constant(e["l"]), self._constant(e["r"])
                 if a is not None and b is not None and a[0] == b[0] \
-                        and (op in ("==", "!=") or a[0] in ("int", "char")):
+                        and (op in ("==", "!=") or a[0] == "int"):
                     return _COMPARE[op](a[1], b[1])
             return None
         if k == "call" and e.get("name") == "isAuthenticated" and not e.get("args"):
@@ -506,7 +525,10 @@ class _Method:
                     or _strip(found[0].type) not in ("boolean", "int", "long", "char"):
                 return None
             e = found[0].init
-        if _lit(e) and e.get("t") in ("bool", "int", "char", "null"):
+        if _lit(e) and e.get("t") == "int":
+            value = _int(e)
+            return None if value is None else ("int", value)
+        if _lit(e) and e.get("t") in ("bool", "null"):
             return e["t"], e["v"]
         value = self._const(e)
         return None if value is None else ("bool", value)
@@ -520,8 +542,10 @@ class _Method:
             return True
         if k == "bin":
             return self._fixed(e.get("l"), seen) and self._fixed(e.get("r"), seen)
-        if k == "unary":
+        if k in ("unary", "cast"):
             return self._fixed(e.get("e"), seen)
+        if k == "cond":
+            return all(self._fixed(e.get(x), seen) for x in ("c", "a", "b"))
         found = None
         if k == "name" and e["id"] not in self.declared and e["id"] not in self.params \
                 and self._declared_field(e["id"]):
@@ -532,6 +556,17 @@ class _Method:
         if found is None or id(found[0]) in seen or not {"static", "final"} <= found[0].modifiers:
             return False
         return self._fixed(found[0].init, seen | {id(found[0])})
+
+    def _unfolded(self, e: dict) -> bool:
+        """Whether `e` compares constants only, with an outcome this walk cannot work out."""
+        if e.get("k") == "bin" and e.get("op") in _COMPARE:
+            operands = (e.get("l"), e.get("r"))
+        elif e.get("k") == "call" and e.get("name") in _STRING_TESTS and e.get("obj") is not None:
+            obj = e["obj"]
+            operands = tuple(e.get("args") or []) + (() if _name(obj) == "Objects" else (obj,))
+        else:
+            return False
+        return bool(operands) and all(self._fixed(x) for x in operands) and self._const(e) is None
 
     # -- what a name can be ------------------------------------------------
 
@@ -1500,6 +1535,9 @@ class _Method:
         foreign = next(filter(None, map(self._foreign, _values(self.body))), None)
         if foreign is not None:
             self.doubt.append(f"a value reads {foreign!r}, which is not declared where it can be seen")
+        if any(self._unfolded(d) for d in _walk(self.body)):
+            # a branch that may never be taken must not count as a denial
+            self.doubt.append("a comparison of constants whose outcome is not known")
         self.statements = {id(d.get("e")) for d in _walk(self.body) if d.get("k") == "expr"}
         if unsure is not None:
             self.doubt.append(f"which {unsure!r} a value reads is not certain")

@@ -568,3 +568,40 @@ def test_a_library_superclass_wins_over_an_in_repo_default(tmp_path):
         "G": f"class G extends LibBase implements HandlerInterceptor, Named {{ {_I[1]} {{ return getUser() != null; }} }}",
         "Named": 'interface Named { default String getUser() { return name(); } String name(); }'})
     assert g.verdict == "unknown", g.reason
+
+
+# -- fix round 3: only exact integers and booleans are folded ---------------------------------
+
+@pytest.mark.parametrize("expr,field,want", [
+    ("010 == 8", "", "never_denies"),
+    ("010 != 8", "", "may_deny"),
+    ("1_0 == 10", "", "never_denies"),
+    ("0x10 == 16", "", "never_denies"),
+    ("0b11 < 0b10", "", "may_deny"),
+    ("037777777777 < 0", "", "never_denies"),
+    ("10000000000L > 1L", "", "never_denies"),
+    ("M < 10", "static final int M = 010;", "never_denies"),
+    # int or long is not known for these: the lowered literal does not keep the suffix
+    ("0xFFFFFFFF > 0", "", "unknown"),
+    ("M > 0", "static final int M = 0xFFFFFFFF;", "unknown"),
+    ("'a' == 'b'", "", "unknown"),
+    ("'a' < 'b'", "", "unknown"),
+    ("1.5 > 1.0", "", "unknown"),
+    ('"a" == "b"', "", "unknown"),
+    ("C > 70000", "static final char C = (char) 70000;", "unknown"),
+])
+def test_constant_comparisons_of_literals(tmp_path, expr, field, want):
+    g = guard(tmp_path, f"return {expr};", head=_I[0], sig=_I[1], extra=field)
+    assert g.verdict == want, g.reason
+
+
+@pytest.mark.parametrize("cond,want", [
+    ("010 > 9", "never_denies"),
+    ("010 < 9", "may_deny"),
+    ("0xFFFFFFFF > 0", "unknown"),
+    ("'a' == 'b'", "unknown"),
+    ('!"a".equals("a")', "unknown"),
+])
+def test_a_constant_condition_in_a_filter(tmp_path, cond, want):
+    g = guard(tmp_path, f"if ({cond}) return; {_PASS_ON}")
+    assert g.verdict == want, g.reason
