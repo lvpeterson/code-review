@@ -39,6 +39,8 @@ def _cause(hit, cut: dict) -> str:
             return f"analysis was cut short in {name}: {reason}"
     if value.truncated:
         return "too many inputs reach this point to track them all"
+    if hit.sink.cls == "ssrf" and value.fixed_host and not value.via_unknown:
+        return "the host is fixed; the request controls the path or query"
     return ("part of the flow could not be followed (an unresolved call, unreadable code or an unknown "
             "receiver type)")
 
@@ -72,8 +74,6 @@ def _description(hit, cut: dict, certain: bool) -> str:
 
 def _title(sink, origins) -> str:
     title = _TITLES[sink.rule]
-    if sink.rule == "JAVA-SSRF-001":
-        return title
     if sink.rule == "JAVA-PATH-001" and any(o.kind == "archive" for o in origins):
         return f"{title} (zip slip)"
     owner = sink.type.rsplit(".", 1)[-1]

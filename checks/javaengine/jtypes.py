@@ -220,6 +220,17 @@ _returns(_CLASSIC, "org.apache.hc.core5.http.ClassicHttpRequest", "build")
 _returns(_ASYNC + "SimpleRequestBuilder", _ASYNC + "SimpleHttpRequest", "build")
 _returns(_ASYNC + "SimpleHttpRequest", _ASYNC + "SimpleHttpRequest", "create")
 
+_UCB = _WEB + "util.UriComponentsBuilder"
+_UC = _WEB + "util.UriComponents"
+_returns(_UCB, _UCB, "fromHttpUrl fromUriString fromUri fromPath newInstance path pathSegment queryParam"
+                     " queryParams queryParamIfPresent query replaceQuery replaceQueryParam replacePath fragment"
+                     " host scheme port userInfo uri uriComponents uriVariables encode cloneBuilder")
+_returns(_UCB, _UC, "build buildAndExpand")
+_returns(_UCB, _STR, "toUriString")
+_returns(_UC, _UC, "expand encode normalize")
+_returns(_UC, _URI, "toUri")
+_returns(_UC, _STR, "toUriString toString")
+
 _returns(_WS + "client.ClientBuilder", _WS + "client.Client", "newClient build")
 _returns(_WS + "client.ClientBuilder", _WS + "client.ClientBuilder", "newBuilder register property")
 _returns(_WS + "client.Client", _WS + "client.WebTarget", "target")

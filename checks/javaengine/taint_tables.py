@@ -327,6 +327,10 @@ PROPAGATORS: tuple[Propagator, ...] = tuple(
     + _flow("java.io.File", "<init>", _ARGS_RET)
     + _flow("java.io.File", "toPath", _RECV_RET)
     # URL construction.
+    + _flow("org.springframework.web.util.UriComponentsBuilder",
+            "path pathSegment queryParam queryParams queryParamIfPresent query replaceQuery replaceQueryParam"
+            " replacePath fragment host scheme port userInfo uri uriComponents uriVariables",
+            _ARGS_RECV, _ARGS_RET, _RECV_RET)
     + _flow("java.net.URI", "<init> create", _ARGS_RET)
     + _flow("java.net.URL", "<init>", _ARGS_RET)
 )

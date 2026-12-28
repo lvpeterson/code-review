@@ -79,7 +79,8 @@ def certain(hit: SinkHit, cut: dict) -> bool:
     """A flow that was followed all the way: from request input, through nothing unknown or cut."""
     value = hit.taint
     return (bool(value.origins) and all(o.kind in _CERTAIN_KINDS for o in value.origins)
-            and not value.via_unknown and not value.truncated and hit.method_key not in cut)
+            and not value.via_unknown and not value.truncated and hit.method_key not in cut
+            and not (hit.sink.cls == "ssrf" and value.fixed_host))
 
 
 class _Expired(Exception):
@@ -123,7 +124,8 @@ def _add(into: dict, key, value: Taint | None) -> None:
 def _shape(value: Taint | None) -> tuple | None:
     if value is None:
         return None
-    return (value.origins, value.cleansed, value.via_unknown, value.truncated, value.rewritten)
+    return (value.origins, value.cleansed, value.via_unknown, value.truncated, value.rewritten,
+            value.fixed_host, value.reshaped)
 
 
 def _signature(s: Summary) -> tuple:
@@ -197,8 +199,12 @@ def _compose(actual: Taint, path: Taint, between: tuple[Hop, ...]) -> Taint:
     """`actual` carried along the path a symbolic value took. A class cleaned before or on the path
     stays clean, unless the path rewrote the value after it; the flags add up."""
     before = actual.cleansed - {"path"} if path.rewritten else actual.cleansed
+    if path.reshaped:
+        before = before - {taint._HOST}
+    fixed = path.fixed_host or (actual.fixed_host and not path.reshaped)
     out = Taint(actual.origins, before | path.cleansed, actual.via_unknown or path.via_unknown,
-                actual.truncated or path.truncated, actual.hops, rewritten=actual.rewritten or path.rewritten)
+                actual.truncated or path.truncated, actual.hops, rewritten=actual.rewritten or path.rewritten,
+                fixed_host=fixed, reshaped=actual.reshaped or path.reshaped)
     for h in (*between, *path.hops):
         out = out.hop(h.file, h.line, h.text)
     return out
