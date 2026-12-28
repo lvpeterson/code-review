@@ -276,3 +276,23 @@ def test_ejb_on_the_resource_subclass_and_beside_a_plain_resource(tmp_path):
 def test_cdi_singleton_is_not_an_ejb(tmp_path):
     auth, fs = run(tmp_path, EJB_RES % "import jakarta.inject.Singleton;\n@Singleton ", RESTEASY, OFF)
     assert auth["a"]["state"] == "unprotected" and len(ids(fs, "JAVA-AUTHZ-003")) == 1
+
+
+BOOT = pom("org.springframework.boot:spring-boot-starter-web", "org.jboss.resteasy:resteasy-spring-boot-starter")
+BOOT_WAR = BOOT.replace("<project>", "<project><packaging>war</packaging>")
+
+
+@pytest.mark.parametrize("build,value", [(BOOT, "true"), (BOOT, "false"), (BOOT_WAR, "true"), (BOOT_WAR, "false")])
+def test_web_xml_enforcement_needs_a_war_deployment(tmp_path, build, value):
+    write_tree(tmp_path, {"pom.xml": build, "src/main/java/x/R.java": IMP + EJB_RES % "",
+                          WEB: ROLE_XML % value})
+    m = fresh_model(tmp_path)
+    rs = routes_jaxrs.discover(m)
+    fs = rules_auth.check(m, rs)
+    assert rs[0].meta["auth"]["state"] == "unknown" and not ids(fs, "JAVA-AUTHZ-003")
+    assert any("web.xml is ignored" in n for n in m.notes) == (build == BOOT)
+
+
+def test_web_xml_of_a_war_counts(tmp_path):
+    war = RESTEASY.replace("<project>", "<project><packaging>war</packaging>")
+    assert run(tmp_path, EJB_RES % "", war, {WEB: ROLE_XML % "true"})[0]["a"]["state"] == "protected"

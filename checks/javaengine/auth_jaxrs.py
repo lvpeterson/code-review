@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from core.fsutil import read_text_safe
 
-from checks.javaengine import auth, guards, quarkus, routes_jaxrs, units, webxml
+from checks.javaengine import auth, auth_servlet, guards, quarkus, routes_jaxrs, units, webxml
 from checks.javaengine.auth import AuthVerdict
 from checks.javaengine.ir import Method, TypeDecl, iter_types
 
@@ -213,6 +213,26 @@ def enforcement(model, unit_dir: str) -> tuple[str, str]:
     return cache[unit_dir]
 
 
+def _role_params(model, unit: str) -> tuple[list[str], bool]:
+    """(values of the role parameter in the descriptors that are certainly deployed, whether one that
+    could not be read or may not be deployed could say otherwise). Which descriptors are deployed
+    follows the unit classification used for web.xml security constraints."""
+    values, unread = [], False
+    disc = auth_servlet._disc(model)
+    stack, _boot, doubt = disc.facts(unit)
+    for w in auth_servlet._descriptors(model, unit):
+        if w.parsed and _ROLE_PARAM not in w.context_params:
+            continue
+        if stack == "embedded" and not doubt:
+            auth_servlet._note(model, f"{w.path} is ignored: {units.label(unit)} runs an embedded server, "
+                                      f"so its {_ROLE_PARAM} setting does not apply")
+        elif not w.parsed or w.fragment or disc.web_reason(w, unit):
+            unread = True
+        else:
+            values.append(w.context_params[_ROLE_PARAM].strip())
+    return values, unread
+
+
 def _enforcement(model, unit: str) -> tuple[str, str]:
     q = quarkus.load(model, unit)
     if q.present:
@@ -224,12 +244,7 @@ def _enforcement(model, unit: str) -> tuple[str, str]:
         return "on", f"{_ROLES_FEATURE} is registered"
     if _mentions(model, unit, _ROLES_FEATURE):
         return "unknown", f"{_ROLES_FEATURE} is registered conditionally or not by every application"
-    values, unread = [], False
-    for w in _web(model, unit):
-        if not w.parsed or w.fragment and _ROLE_PARAM in w.context_params:
-            unread = True
-        elif _ROLE_PARAM in w.context_params:
-            values.append(w.context_params[_ROLE_PARAM].strip())
+    values, unread = _role_params(model, unit)
     others = any(a.startswith(("jersey-", "cxf-")) or g.startswith(("org.glassfish.jersey", "com.sun.jersey",
                  "org.apache.cxf")) for g, a in _artifacts(model, unit))
     if values and not unread and not others and len(set(values)) == 1:
