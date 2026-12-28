@@ -241,16 +241,21 @@ def _returns(f: FunctionIR) -> list[dict]:
 
 def _results(e) -> list:
     """The expressions `e` may come out as, through `await`, `?:`, `||`, `??` and `&&`."""
-    if not isinstance(e, dict):
-        return []
-    k = e.get("k")
-    if k == "await":
-        return _results(e.get("e"))
-    if k == "cond":
-        return _results(e.get("then")) + _results(e.get("else"))
-    if k == "bin" and e.get("op") in ("||", "??", "&&"):
-        return _results(e.get("l")) + _results(e.get("r"))
-    return [e]
+    out, todo = [], [e]  # a stack: a chain of alternatives may be longer than the recursion limit
+    while todo:
+        e = todo.pop()
+        if not isinstance(e, dict):
+            continue
+        k = e.get("k")
+        if k == "await":
+            todo.append(e.get("e"))
+        elif k == "cond":
+            todo += [e.get("else"), e.get("then")]
+        elif k == "bin" and e.get("op") in ("||", "??", "&&"):
+            todo += [e.get("r"), e.get("l")]
+        else:
+            out.append(e)
+    return out
 
 
 def _wrapped_config(args: list):

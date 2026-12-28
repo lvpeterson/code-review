@@ -404,3 +404,148 @@ def test_many_header_aliases_are_read_quickly(tmp_path, js_mode):
     start = time.perf_counter()
     assert _scan(tmp_path / "many", files, routes_express) == {"/x": "protected"}
     assert time.perf_counter() - start < 6
+
+
+def _mounted(code, want="unknown"):
+    return _EXP + code + "\n" + _EUSE, want
+
+
+def test_a_mounted_function_is_a_middleware_whatever_it_calls_its_parameters(tmp_path, js_mode):
+    fill = "q.headers.authorization = 'Bearer abc'; "
+    one = "(q, s, n) => { " + fill + "n() }"
+    _check(tmp_path, {
+        "checked": _mounted("app.use((q, s, n) => { " + fill + "check(q, s, n) });"),
+        "then": _mounted("app.use((q, s, n) => { " + fill + "load().then(n, n) });"),
+        "immediate": _mounted("app.use((q, s, n) => { " + fill + "setImmediate(n) });"),
+        "called_with": _mounted("app.use((q, s, n) => { " + fill + "n(null, 1) });"),
+        "call_call": _mounted("app.use((q, s, n) => { " + fill + "n.call(null) });"),
+        "renamed": _mounted("app.use((q, s, n) => { " + fill + "const go = n; go() });"),
+        "named": _mounted("const mw = " + one + ";\napp.use('/', mw);"),
+        "array": _mounted("app.use([" + one + "]);"),
+        "named_array": _mounted("const mws = [" + one + "];\napp.use(mws);"),
+        "factory": _mounted("function make() { return " + one + " }\napp.use(make());"),
+        "all": _mounted("app.all('*', " + one + ");"),
+        "route": _mounted("app.post('/y', " + one + ", h);"),
+        "error_handler": _mounted("app.use((e, q, s, n) => { " + fill + "n() });"),
+        "parameter": _mounted("app.use(({ headers }, s, go) => { headers.authorization = 'Bearer abc'; go() });"),
+        "not_mounted": _mounted("const out = (q) => { " + fill + "return q };\nsend(out);", "protected"),
+        "interceptor": _mounted("const axios = require('axios');\naxios.interceptors.request.use((c) => "
+                                "{ c.headers.Authorization = 'Bearer abc'; return c });", "protected"),
+    }, routes_express)
+
+
+def test_a_method_name_alone_is_not_a_mutator(tmp_path, js_mode):
+    def injected(body, want="protected"):
+        return _mounted("module.exports = ({ users }) => { app.put('/u/:id', async (req, res) => { " + body
+                        + " }) };", want)
+
+    _check(tmp_path, {
+        "update": injected("await users.update(req, req.params.id, req.body)"),
+        "set": injected("users.set(req, req.query.k, 'x')"),
+        "merge": injected("users.merge(req, req.body)"),
+        "member_of_request": injected("await req.services.users.update(req, req.params.id, req.body)"),
+        "global": injected("Object.assign(req.headers, { authorization: 'abc' })", "unknown"),
+        "global_alias": injected("const merge = Object.assign; merge(req, { headers: { authorization: 'abc' } })",
+                                 "unknown"),
+        "package": injected("require('lodash').set(req, 'headers.authorization', 'abc')", "unknown"),
+        "given_headers": injected("users.merge(req.headers, req.body)", "unknown"),
+    }, routes_express)
+
+
+def test_an_object_from_a_call_holds_the_headers_like_a_literal(tmp_path, js_mode):
+    def proxy(make, want="protected", after=""):
+        return _mounted("const http = require('http'), url = require('url');\napp.use('/up', (req, res) => { "
+                        "const o = " + make + "; o.headers = req.headers; " + after + "http.request(o) });", want)
+
+    _check(tmp_path, {
+        "parsed": proxy("url.parse(T)"),
+        "copied": proxy("Object.assign({}, BASE)"),
+        "made": proxy("getCfg()"),
+        "constructed": proxy("new URL(T)"),
+        "written": proxy("url.parse(T)", "unknown", "o.headers.authorization = 'abc'; "),
+        "of_the_request": proxy("req.app.get('store')", "unknown"),
+        "module": proxy("require('./shared')", "unknown"),
+    }, routes_express)
+
+
+_PICK = ("const pick = (object, keys) => keys.reduce((obj, key) => { if (object && key in object) "
+         "{ obj[key] = object[key] } return obj }, {});\nmodule.exports = pick;\n")
+
+
+def test_what_object_assign_puts_on_the_request_is_read(tmp_path, js_mode):
+    def helpers(code, want="protected", body="Object.assign(req, helpers)"):
+        return _mounted(code + "\napp.use((req, res, next) => { " + body + "; next() });", want)
+
+    def validated(keys, want="protected", more="", check="pick"):
+        return ({"app.js": _EXP + "const validate = require('./validate');\napp.use(validate({}));\n" + _EUSE,
+                 "validate.js": "const Joi = require('joi');\nconst pick = require('./pick');\n"
+                 "module.exports = (schema) => (req, res, next) => { "
+                 f"const v = pick(schema, {keys}); const object = {check}(req, Object.keys(v)); "
+                 "const { value, error } = Joi.compile(v).prefs({ abortEarly: false }).validate(object); "
+                 "if (error) { return next(error) } " + more + "Object.assign(req, value); return next() };\n",
+                 "pick.js": _PICK}, want)
+
+    _check(tmp_path, {
+        "constant": helpers("const helpers = { ajax() { return true } };"),
+        "package_extend": helpers("const extend = require('extend'); const helpers = { ajax() { return true } };",
+                                  body="extend(req, helpers)"),
+        "with_headers": helpers("const helpers = { headers: { authorization: 'abc' } };", "unknown"),
+        "spread": helpers("const helpers = { ...other };", "unknown"),
+        "changed": helpers("const helpers = {};\nhelpers.headers = { authorization: 'abc' };", "unknown"),
+        "handed_on": helpers("const helpers = {};\nfill(helpers);", "unknown"),
+        "exported": helpers("const helpers = {};\nmodule.exports = helpers;", "unknown"),
+        "validated": validated("['params', 'query', 'body']"),
+        "validated_headers": validated("['headers', 'body']", "unknown"),
+        "validated_unread_keys": validated("process.env.K", "unknown"),
+        "validated_changed": validated("['body']", "unknown", "value.headers = { authorization: 'abc' }; "),
+        "validated_not_picked": validated("['body']", "unknown", check="merge"),
+        "validated_body": helpers("const schema = require('joi').object({});", "unknown",
+                                  "const { value } = schema.validate(req.body); Object.assign(req, value)"),
+    }, routes_express)
+
+
+def test_headers_given_to_a_class_of_the_project_are_followed(tmp_path, js_mode):
+    def case(cls, body="new C(req.headers)", want="protected"):
+        return _mounted(cls + "\napp.use((req, res, next) => { " + body + "; next() });", want)
+
+    audit = "class Audit { record(h) { log(h.host) } }\n"
+    _check(tmp_path, {
+        "reads": case("class C { constructor(h) { this.host = h.host } }"),
+        "boxed": case("class C { constructor(o) { this.host = o.headers.host } }",
+                      "new C({ headers: req.headers })"),
+        "no_constructor": case("class C {}"),
+        "stores": case("class C { constructor(h) { this.h = h } }", want="unknown"),
+        "writes": case("class C { constructor(h) { h.authorization = 'abc' } }", want="unknown"),
+        "base": case("class C extends B { constructor(h) { super(h) } }", want="unknown"),
+        "closure": case("class C { constructor(h) { this.get = () => h } }", want="unknown"),
+        "field": case(audit + "class S { audit = new Audit(); go(r) { this.audit.record(r.headers) } }",
+                      "new S().go(req)"),
+        "made_in_constructor": case(audit + "class S { constructor() { this.audit = new Audit() } "
+                                    "go(r) { this.audit.record(r.headers) } }", "new S().go(req)"),
+        "field_replaced": case(audit + "class S { audit = new Audit(); reset(o) { this.audit = o } "
+                               "go(r) { this.audit.record(r.headers) } }", "new S().go(req)", "unknown"),
+        "field_assigned": case(audit + "class S { audit = new Audit(); constructor(o) { Object.assign(this, o) } "
+                               "run = (req, res) => { this.audit.record(req.headers) } }\n"
+                               "app.get('/y', new S(opts).run);", "1", "unknown"),
+        "own_method": case("class S { hdr(h) { return h.host } run = (req, res, next) => "
+                           "{ req.x = this.hdr(req.headers); next() } }\nconst s = new S();\napp.get('/y', s.run);",
+                           "1"),
+        "returned": case("class S { same(h) { return h } run = (req, res, next) => "
+                         "{ const h = this.same(req.headers); h.authorization = 'abc'; next() } }\n"
+                         "const s = new S();\napp.get('/y', s.run);", "1", "unknown"),
+    }, routes_express)
+
+
+def test_a_constructor_parameter_that_is_a_property_is_not_followed(tmp_path, js_mode):
+    src = (_EXP + "class C { constructor(private readonly h: any) {} }\n"
+           "app.use((req: any, res: any, next: any) => { new C(req.headers); next() });\n" + _EUSE)
+    assert _scan(tmp_path, {"app.ts": src}, routes_express) == {"/x": "unknown"}
+
+
+def test_many_assigns_to_the_headers_are_read_quickly(tmp_path, js_mode):
+    one = "app.use((req, res, next) => { Object.assign(req.headers, extra); next() });\n"
+    files = {"app.js": _EXP + "const extra = { 'x-a': '1' };\n" + one * 1500 + _EUSE}
+    assert _scan(tmp_path / "warm", {"app.js": _EXP + _EUSE}, routes_express) == {"/x": "protected"}
+    start = time.perf_counter()
+    assert _scan(tmp_path / "many", files, routes_express) == {"/x": "protected"}
+    assert time.perf_counter() - start < 5

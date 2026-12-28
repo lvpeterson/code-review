@@ -1180,3 +1180,9 @@ def test_the_variable_form_reads_as_the_inline_form(tmp_path, js_mode, version, 
         found, _, _ = _run(tmp_path / folder, files, _next(version))
         states.append(sorted((path, state.state) for (path, _), (_, state) in found.items()))
     assert states[0] == states[1]
+
+
+def test_a_very_long_chain_of_alternatives_in_the_config_does_not_stop_the_scan(tmp_path, js_mode):
+    chain = " || ".join(["c"] * 1500)
+    files = _wrapped("sentry", "js", "const c = {};\nEXPORT WRAP(" + chain + ");\n")
+    assert _state(tmp_path, files, base=_next("15.5.18")) in ("protected", "unknown")

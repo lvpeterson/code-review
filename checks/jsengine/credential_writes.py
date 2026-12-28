@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 
+from checks.jsengine import classes
 from checks.jsengine.bindings import origins, resolve_function, resolve_value
 from checks.jsengine.common import is_generator, unrun
-from checks.jsengine.exprs import nodes
+from checks.jsengine.exprs import chain, hidden_writes, nodes
 from checks.jsengine.options import walk_parents
 
 _HEADERS = {"headers", "header"}
@@ -14,6 +15,14 @@ _HOLDERS = _HEADERS | {"cookies", "signedCookies", "query"}
 _SCHEME = re.compile(r"(?i)(bearer|basic|token|jwt|apikey|api-key) ")
 _ASSIGN = {"assign", "assignIn", "merge", "mergeWith", "extend", "defaults", "defaultsDeep"}
 _GETTERS = {"get", "header"}
+RESPONDERS = ("next", "nxt", "res", "response")  # parameters that stand beside a request
+_MOUNTS = {"use", "all", "get", "post", "put", "patch", "delete", "del", "head", "options"}
+# keys that lead to the headers when an object is assigned to a request or context
+_LEADS = _HEADERS | {"rawHeaders", "request", "req", "ctx", "__proto__"}
+_VALIDATE = {"validate", "validateAsync", "parse", "parseAsync", "attempt", "safeParse"}
+_SAME_KEYS = {"prefs", "preferences", "options", "unknown", "required", "strict", "strip"}
+# a TypeScript parameter property keeps what it is given
+_PROPERTY = re.compile(r"\b(private|public|protected|readonly|override)\s+[\w$]|@")
 _REQUEST = ((), ())  # a value: (the keys that lead into it, the properties of the request it then is)
 _APPS = {"npm:express#default", "npm:koa#default"}
 _LOGGING = {"trace", "debug", "info", "warn", "error", "fatal", "log", "verbose"}
@@ -70,6 +79,8 @@ class _File:
         self.project, self.model, self.rel, self.contexts = project, model, rel, contexts
         self._defs = None
         self._syms = None
+        self._members: dict = {}  # {sym: the assignments to its members, each with its function}
+        self._read = None  # the syms used in another way than as a source of `Object.assign`
 
     def path(self, e, fn) -> list | None:
         """The properties that lead from the incoming request or context to `e`; None when `e` is
@@ -112,6 +123,8 @@ class _File:
                     if k == "var" and n.get("sym"):
                         decls.setdefault(n["sym"], []).append(n)
                     target = n.get("pattern") if k == "var" else n.get("target") if k in ("assign", "assignx") else None
+                    if isinstance(target, dict) and target.get("k") == "member":
+                        self._members.setdefault((target.get("obj") or {}).get("sym"), []).append((n, g))
                     if not isinstance(target, dict):
                         continue
                     if target.get("k") == "name":
@@ -227,21 +240,230 @@ class _File:
         if k == "call" and (e.get("callee") or {}).get("prop") == "assign":
             return all(self.client_headers(a, fn, depth + 1) for a in e.get("args") or [])
         if k == "name" and e.get("sym"):
-            if any(self._sets_credential(g, e["sym"]) for g in self.model.ir[self.rel].functions):
+            if self._sets_credential(e["sym"]):
                 return False
             found = resolve_value(self.model, self.rel, e, fn)
             return found is not None and found[0] is not e and found[1] == self.rel \
                 and found[0].get("k") == "obj" and self.client_headers(found[0], found[2], depth + 1)
         return False
 
-    def _sets_credential(self, fn, sym) -> bool:
-        for n in nodes(fn.body):
-            target = n.get("target") or {}
-            if n.get("k") in ("assign", "assignx") and (target.get("obj") or {}).get("sym") == sym:
-                key = target.get("prop") or self._key(target.get("computed"), fn)
-                if (key is None or _lower(key) == "authorization") and not self.client_value(n.get("value"), fn):
-                    return True
+    def _sets_credential(self, sym) -> bool:
+        self._definitions()
+        for n, fn in self._members.get(sym, ()):
+            key = n["target"].get("prop") or self._key(n["target"].get("computed"), fn)
+            if (key is None or _lower(key) == "authorization") and not self.client_value(n.get("value"), fn):
+                return True
         return False
+
+    # -- what `Object.assign` puts on a request ------------------------------------
+
+    def _assigned(self, source, fn) -> list | None:
+        """The (key, value) that `source` gives a request: a constant object of the file, or what a
+        validation returns, its keys bounded by its input and schema. None when a key is not known or
+        may lead to the headers."""
+        sym = source.get("sym") if source.get("k") == "name" else None
+        if not sym or self._used(sym) or any(x.sym == sym for x in self.model.ir[self.rel].exports):
+            return None
+        decls, given, unpacked = (d.get(sym, []) for d in self._definitions())
+        if given or len(decls) + len(unpacked) != 1:
+            return None
+        init, taken = (decls[0].get("init"), None) if decls else (unpacked[0][1], unpacked[0][0])
+        while init and init.get("k") == "await":
+            init = init.get("e")
+        if not init:
+            return None
+        if init.get("k") == "obj" and taken is None:
+            props = init.get("props") or []
+            if any(p.get("spread") or p.get("key") is None or p["key"] in _LEADS for p in props):
+                return None
+            return [(p["key"], p.get("value")) for p in props]
+        callee, args = init.get("callee") or {}, init.get("args") or []
+        method = callee.get("prop")
+        wrapped = method in ("validate", "safeParse")  # the value is one member of the result
+        if init.get("k") != "call" or method not in _VALIDATE or not args or wrapped != bool(taken) \
+                or taken and not any((p.get("value") or {}).get("sym") == sym and p.get("key") in ("value", "data")
+                                     for p in taken.get("props") or []):
+            return None
+        schema, inputs = self._schema_keys(callee.get("obj"), fn), self._keys(args[0], fn)
+        if schema is None or inputs is None or (schema | inputs) & _LEADS:
+            return None
+        return [(key, None) for key in schema | inputs]
+
+    def _used(self, sym) -> bool:
+        if self._read is None:
+            bodies = [list(nodes(g.body)) for g in self.model.ir[self.rel].functions]
+            sources = {id(a) for g, body in zip(self.model.ir[self.rel].functions, bodies) for n in body
+                       if n.get("k") == "call" and (c := n.get("callee") or {}) and (c.get("prop") or c.get("id")) in _ASSIGN
+                       and self._outside(c, g, mutator=True) for a in (n.get("args") or [])[1:]}
+            # the names a declaration binds are no use of them
+            sources |= {id(m) for body in bodies for n in body if n.get("k") == "var"
+                        for m in nodes(n.get("pattern"))}
+            self._read = {n.get("sym") for body in bodies for n in body
+                          if n.get("k") == "name" and id(n) not in sources}
+        return sym in self._read
+
+    def _init(self, e, fn) -> tuple:
+        """The expression behind the name `e` and its function; `e` itself when it is no name."""
+        if isinstance(e, dict) and e.get("k") == "name":
+            found = resolve_value(self.model, self.rel, e, fn)
+            if found is None or found[1] != self.rel or self._members.get(e.get("sym")):
+                return None, fn
+            return found[0], found[2]
+        return e, fn
+
+    def _schema_keys(self, e, fn, depth=0) -> set | None:
+        """The keys a schema of a library allows: `Joi.object(..)`, `Joi.compile(..)`, `z.object(..)`."""
+        e, fn = self._init(e, fn)
+        if not isinstance(e, dict) or e.get("k") != "call" or depth > 4:
+            return None
+        callee, args = e.get("callee") or {}, e.get("args") or []
+        if callee.get("prop") in _SAME_KEYS:
+            return self._schema_keys(callee.get("obj"), fn, depth + 1)
+        if callee.get("prop") in ("object", "compile") and args and self._outside(callee, fn):
+            return self._keys(args[0], fn)
+        return None
+
+    def _keys(self, e, fn, depth=0) -> set | None:
+        """The keys the object `e` may have: a literal, `pick(x, [..])` or `Object.keys` of one."""
+        self._definitions()
+        e, fn = self._init(e, fn)
+        if not isinstance(e, dict) or depth > 4:
+            return None
+        if e.get("k") == "obj":
+            props = e.get("props") or []
+            if any(p.get("spread") or p.get("key") is None for p in props):
+                return None
+            return {p["key"] for p in props}
+        callee, args = e.get("callee") or {}, e.get("args") or []
+        if e.get("k") != "call" or len(args) != 2 or not self._is_pick(callee, fn):
+            return None
+        names, fn = self._init(args[1], fn)
+        if names and names.get("k") == "call" and (names.get("callee") or {}).get("prop") == "keys" \
+                and ((names["callee"].get("obj") or {}).get("id"), len(names.get("args") or [])) == ("Object", 1):
+            return self._keys(names["args"][0], fn, depth + 1)
+        if not names or names.get("k") != "arr" or any(x.get("k") != "str" for x in names.get("items") or []):
+            return None
+        return {x.get("v") for x in names.get("items") or []}
+
+    def _is_pick(self, callee, fn) -> bool:
+        """Is `callee` lodash `pick`, or a function of the project that copies the named keys:
+        `(object, keys) => keys.reduce((out, key) => { out[key] = object[key]; return out }, {})`?"""
+        hit = resolve_function(self.model, self.rel, callee, fn)
+        if not hit:
+            name = callee.get("prop") or callee.get("id")
+            return name == "pick" and self._from_package(callee, fn)
+        rel, g = hit
+        returned = [n.get("e") or {} for n in nodes(g.body) if n.get("k") == "return"]
+        if len(g.params) != 2 or len(returned) != 1:
+            return False
+        target, args = returned[0].get("callee") or {}, returned[0].get("args") or []
+        if target.get("prop") != "reduce" or (target.get("obj") or {}).get("id") != g.params[1].name \
+                or len(args) != 2 or args[0].get("k") != "func" or args[1].get("k") != "obj" or args[1].get("props"):
+            return False
+        step = self.model.ir[rel].function(args[0].get("ref"))
+        writes = [n.get("target") or {} for n in nodes(step.body) if n.get("k") in ("assign", "assignx")]
+        out, key = (p.name for p in step.params[:2])
+        given = [a for n in nodes(step.body) if n.get("k") in ("call", "new") for a in n.get("args") or []]
+        return not any(a.get("id") == out for a in given) and all(t.get("prop") is None and (t.get("obj") or {}).get("id") == out
+                   and (t.get("computed") or {}).get("id") == key for t in writes)
+
+    # -- what a call runs ----------------------------------------------------------
+
+    def _target(self, call, fn) -> tuple | None:
+        """(file, function) that `call` (or `new`) runs: a first-party function, or a constructor or
+        method of a class of the project. () when a class takes what it is given nowhere."""
+        callee = call.get("callee") or {}
+        hit = resolve_function(self.model, self.rel, callee, fn)
+        if hit:
+            return hit
+        if call.get("k") == "new":
+            return self._constructor(callee, fn)
+        obj, name = callee.get("obj") or {}, callee.get("prop")
+        cls = classes._enclosing(self.model, self.rel, fn) if name else None
+        if cls is None:
+            return None
+        if obj.get("k") == "name" and obj.get("id") == "this":
+            # an arrow function in a field is bound to its object, however it is handed on
+            bound = fn.arrow and any(x.get("name") == fn.name for x in cls.fields)
+            found = classes.member(self.model, self.rel, cls, name) \
+                if bound and not classes._overridden(self.model, self.rel, cls, name) \
+                else classes.this_member(self.model, self.rel, cls, name, fn)
+            if found[0] == "method":
+                return found[1], found[2]
+            if found[0] == "field" and found[2].get("k") == "func":
+                return found[1], self.model.ir[found[1]].function(found[2].get("ref"))
+        elif (obj.get("obj") or {}).get("id") == "this" and obj.get("prop"):
+            return self._method_of_field(cls, obj["prop"], name)
+        return None
+
+    def _class(self, callee, fn) -> tuple | None:
+        found = origins(self.model, self.rel, callee, fn)
+        return classes.find_class(self.model, found[0]) if len(found) == 1 else None
+
+    def _plain_class(self, rel, cls) -> bool:
+        return cls.extends is None and not cls.decorators and not hidden_writes(self.model) \
+            and not classes._subclasses(self.model, rel, cls) \
+            and classes._EVERY not in classes._self_writes(self.model, rel, cls) \
+            and not self._hands_on_this(rel, cls)
+
+    def _hands_on_this(self, rel, cls) -> bool:
+        """Does a method of `cls` use `this` in another way than to reach a member: what it is given
+        to, `Object.assign` among it, may replace one."""
+        for g in self.model.ir[rel].functions:
+            if classes._enclosing(self.model, rel, g) is cls:
+                for n, parent, _ in walk_parents(g.body):
+                    if n.get("k") == "name" and n.get("id") == "this" \
+                            and not (parent and parent.get("k") == "member" and parent.get("obj") is n):
+                        return True
+        return False
+
+    def _method_of_field(self, cls, field, name) -> tuple | None:
+        """The method `name` of the class of `this.field`, when `new` in the declaration or the
+        constructor of `cls` is all the field is ever given and only its members are called."""
+        f = self.model.ir[self.rel]
+        values = [(x.get("init"), f.function(f.top)) for x in cls.fields if x.get("name") == field]
+        for rel, other in self.model.ir.items():
+            for g in other.functions:
+                for n, parent, grand in walk_parents(g.body):
+                    target = n.get("target") or {}
+                    if n.get("k") in ("assign", "assignx") and target.get("prop") in (field, name):
+                        if rel != self.rel or target["prop"] != field or g.name is not None or g.class_ != cls.name:
+                            return None
+                        values.append((n.get("value"), g))
+                    elif n.get("k") == "member" and n.get("prop") == field \
+                            and not (parent and parent.get("k") in ("assign", "assignx") and parent.get("target") is n) \
+                            and not (grand and grand.get("k") == "call" and grand.get("callee") is parent):
+                        return None
+        if len(values) != 1 or not self._plain_class(self.rel, cls):
+            return None
+        value, g = values[0]
+        hit = self._class(value.get("callee") or {}, g) if value and value.get("k") == "new" else None
+        if not hit or not self._plain_class(*hit):
+            return None
+        rel, made = hit
+        own = [m for m in (self.model.ir[rel].function(x) for x in made.methods) if m and m.name == name]
+        return (rel, own[0]) if len(own) == 1 else None
+
+    def _constructor(self, callee, fn) -> tuple | None:
+        hit = self._class(callee, fn)
+        if not hit:
+            return None
+        rel, cls = hit
+        if cls.extends is not None or cls.decorators or hidden_writes(self.model):
+            return None
+        f = self.model.ir[rel]
+        own = [g for g in (f.function(m) for m in cls.methods) if g and g.name is None]  # the constructor is unnamed
+        if not own:
+            return ()
+        g = own[0]
+        if len(own) > 1 or any(n.get("k") == "func" or n.get("id") == "arguments"
+                               or n.get("k") == "return" and n.get("e") for n in nodes(g.body)):
+            return None
+        if rel.endswith(("ts", "tsx")):
+            lines = (self.model.root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+            if _PROPERTY.search("\n".join(lines[g.line - 1:g.end_line or g.line])):
+                return None
+        return rel, g
 
     # -- where the request goes --------------------------------------------------
 
@@ -301,7 +523,7 @@ class _File:
             if callee.get("prop") in _ASSIGN and args:
                 return again(args[0])
             if self.project.returns:
-                hit = resolve_function(self.model, self.rel, callee, fn)
+                hit = self._target(e, fn)
                 if hit:
                     return set(self.project.returns.get((hit[0], hit[1].id)) or ())
         return set()
@@ -355,21 +577,62 @@ class _File:
                 self.project.mixed.add(sym)
 
     def seed_servers(self) -> None:
-        """A middleware that takes its request apart, and what an HTTP server is given to run."""
-        functions = self.model.ir[self.rel].functions
-        for fn in functions:
-            if fn.params and fn.params[0].pattern                     and any(p.name in ("next", "nxt", "res", "response") for p in fn.params[1:]):
+        """A middleware that takes its request apart, and what an HTTP server or an app, router or
+        route is given to run, whatever its parameters are called."""
+        for fn in self.model.ir[self.rel].functions:
+            if fn.params and fn.params[0].pattern and any(p.name in RESPONDERS for p in fn.params[1:]):
                 self._bind_param(self.rel, fn, 0, {_REQUEST})
             for n in nodes(fn.body):
                 callee, args = n.get("callee") or {}, n.get("args") or []
                 name = callee.get("prop") or callee.get("id")
-                if n.get("k") != "call" or not (name == "createServer"
-                                                or name == "on" and args and args[0].get("v") == "request"):
+                if n.get("k") != "call":
+                    continue
+                server = name == "createServer" or name == "on" and args and args[0].get("v") == "request"
+                # `client.interceptors.request.use` is given what goes out
+                outgoing = chain(callee)[1][-3:] in (("interceptors", "request", "use"),
+                                                     ("interceptors", "response", "use"))
+                if not (server or callee.get("prop") in _MOUNTS and not outgoing):
                     continue
                 for a in args:
-                    hit = next(((self.rel, g) for g in functions if g.id == a.get("ref")), None)                         if a.get("k") == "func" else resolve_function(self.model, self.rel, a, fn)
-                    if hit:
-                        self._bind_param(*hit, 0, {_REQUEST})
+                    for rel, g in self._functions(a, fn):
+                        # of four parameters given to `use` the first is the error
+                        at = 1 if name == "use" and len(g.params) == 4 else 0
+                        self._bind_param(rel, g, at, {_REQUEST})
+
+    def _functions(self, e, fn, depth=0):
+        """(file, function) of every function `e` stands for: itself, by name, in an array, or
+        returned by a factory."""
+        if not isinstance(e, dict) or depth > 5:
+            return
+        k = e.get("k")
+        if k == "func":
+            yield self.rel, self.model.ir[self.rel].function(e.get("ref"))
+            return
+        parts = {"arr": e.get("items"), "spread": [e.get("e")], "cond": [e.get("then"), e.get("else")],
+                 "bin": [e.get("l"), e.get("r")]}.get(k)
+        if parts is not None:
+            for part in parts or []:
+                yield from self._functions(part, fn, depth + 1)
+            return
+        if k == "call":
+            callee = e.get("callee") or {}
+            if callee.get("prop") == "bind":
+                yield from self._functions(callee.get("obj"), fn, depth + 1)
+                return
+            hit = resolve_function(self.model, self.rel, callee, fn)
+            other = hit and self.project.files.get(hit[0])
+            for n in nodes(hit[1].body) if other else ():
+                if n.get("k") == "return":
+                    yield from other._functions(n.get("e"), hit[1], depth + 1)
+        elif k in ("name", "member"):
+            hit = resolve_function(self.model, self.rel, e, fn)
+            if hit:
+                yield hit
+                return
+            found = resolve_value(self.model, self.rel, e, fn, deep=True)
+            other = found and self.project.files.get(found[1])
+            if other and found[0] is not e and found[0].get("k") in ("arr", "call", "cond", "bin"):
+                yield from other._functions(found[0], found[2], depth + 1)
 
     def flow(self) -> None:
         """Follow the values through declarations, assignments, arguments and returns."""
@@ -384,7 +647,8 @@ class _File:
                     if target.get("k") != "member":
                         self._bind(target, found, fn)
                     elif self._local(target.get("obj")):  # an object built here holds it
-                        key = self._key(target.get("computed"), fn) if target.get("prop") is None                             else target["prop"]
+                        key = target["prop"] if target.get("prop") is not None \
+                            else self._key(target.get("computed"), fn)
                         self._bind(target["obj"], {((key, *box), path) for box, path in found}, fn)
                 elif k == "return" and n.get("e"):
                     found = self.held(n["e"], fn)
@@ -392,7 +656,7 @@ class _File:
                         self.project.add(self.project.returns, (self.rel, fn.id), found)
                 elif k in ("call", "new") and n.get("args"):
                     found = [self.held(a, fn) for a in n["args"]]
-                    hit = resolve_function(self.model, self.rel, n.get("callee") or {}, fn)                         if any(found) or self.project.values else None
+                    hit = self._target(n, fn) if any(found) or self.project.values else None
                     for i, values in enumerate(found if hit else []):
                         self._bind_param(*hit, i, values)
 
@@ -401,7 +665,19 @@ class _File:
         if not isinstance(e, dict) or e.get("k") != "name" or e.get("id") in self.contexts:
             return False
         decls = self._definitions()[0].get(e.get("sym"))
-        return bool(decls) and all((d.get("init") or {}).get("k") in (None, "obj") for d in decls)
+        return bool(decls) and all(self._new_object(d.get("init")) for d in decls)
+
+    def _new_object(self, init) -> bool:
+        """Is `init` nothing, a literal, or what a call or `new` gives: not a module, and not taken
+        from the request or context?"""
+        while init and init.get("k") == "await":
+            init = init.get("e")
+        if not init or init.get("k") in ("obj", "new"):
+            return True
+        root = init.get("callee") or {}
+        while root.get("k") in ("member", "call"):
+            root = root.get("obj") or root.get("callee") or {}
+        return init.get("k") == "call" and root.get("id") not in self.contexts | {"require"}
 
     def _from_package(self, e, fn) -> bool:
         def library(o):
@@ -411,41 +687,41 @@ class _File:
         found = origins(self.model, self.rel, e, fn)
         return bool(found) and all(library(o) for o in found)
 
-    def _outside(self, callee, fn) -> bool:
+    def _outside(self, callee, fn, mutator=False) -> bool:
         """Is `callee` code of a package or a global, or a logger or the response: nothing that makes
-        up a credential for this app?"""
+        up a credential for this app? With `mutator`, a member of the request or response is not."""
         root = callee
         while isinstance(root, dict) and root.get("k") in ("member", "call", "new", "await"):
             root = root.get("obj") or root.get("callee") or root.get("e")
         if callee.get("prop") in _LOGGING or (root or {}).get("k") != "name":
             return True
         name, sym = root.get("id"), root.get("sym")
-        if name in self.contexts | {"res", "response", "reply"} or not sym and name != "this":
+        if name in self.contexts | {"res", "response", "reply"}:
+            return not mutator
+        if not sym and name not in ("this", "super"):
             return True
         if (sym or "").startswith("npm:"):
             return True
+        if mutator:  # a second name for `Object.assign` and the like
+            decls, _, unpacked = (d.get(sym, []) for d in self._definitions())
+            for init in [d.get("init") for d in decls] + [init for _, init in unpacked]:
+                base = chain(init)[0] or {}
+                if base.get("id") in ("Object", "Reflect") and not base.get("sym"):
+                    return True
         return any(self._from_package(x, fn) for x in (callee.get("obj"), root) if x and x.get("id") != "this")
 
     # -- writes ------------------------------------------------------------------
-
-    def _fills(self, path: list, value, fn) -> bool:
-        """Does writing `value` at `path` of the request give it a credential it was not sent with?"""
-        p = _strip(path)
-        if not p:
-            return False
-        if p[0] not in _HEADERS:
-            return False
-        if len(p) == 1:
-            return not self.client_headers(value, fn)
-        return len(p) == 2 and (p[1] is None or _lower(p[1]) == "authorization") \
-            and not self.client_value(value, fn)
 
     def _write(self, path: tuple, value, fn) -> None:
         """`value` is written at `path` of the request."""
         p = _strip(list(path))
         if not p:
             return
-        if p[0] == "rawHeaders" or self._fills(p, value, fn):
+        # does it give the request a credential it was not sent with?
+        if p[0] == "rawHeaders" \
+                or p[0] in _HEADERS and len(p) == 1 and not self.client_headers(value, fn) \
+                or p[0] in _HEADERS and len(p) == 2 and (p[1] is None or _lower(p[1]) == "authorization") \
+                and not self.client_value(value, fn):
             self.project.hits = True
         holder = "headers" if p[0] == "header" else p[0]
         if holder not in _HOLDERS or len(p) > 2:
@@ -473,7 +749,10 @@ class _File:
                     if p:
                         self._write(p, source, fn)
                     elif source.get("k") != "obj":
-                        unsafe = True
+                        pairs = self._assigned(source, fn)
+                        unsafe = unsafe or pairs is None
+                        for key, value in pairs or []:
+                            self._write((key,), value, fn)
                     else:
                         for pr in source.get("props") or []:
                             if pr.get("spread") or pr.get("key") is None:
@@ -540,9 +819,9 @@ class _File:
         found = set()
         for a in args:
             found |= self.held(a.get("e") if a.get("k") == "spread" else a, fn)
-        if not found or resolve_function(self.model, self.rel, callee, fn):
+        if not found or self._target(call, fn) is not None:
             return  # nothing of the request, or followed into the function
-        if name in _MUTATORS and len(args) > 1:
+        if name in _MUTATORS and len(args) > 1 and self._outside(callee, fn, mutator=True):
             self._mutates(name, args, fn)
             if name in _ASSIGN and args[0].get("id") == "this" and self._escapes(found):
                 self.project.hits = True
