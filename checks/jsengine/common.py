@@ -11,6 +11,7 @@ from checks.jsengine.exprs import default_values, hidden_writes, is_name, prop_o
 from checks.jsengine.exprs import is_test_file as exprs_is_test_file
 from checks.jsengine.ir import iter_calls
 from checks.jsengine.project import read_jsonc
+from core.bodyscan import extract_request_field_names
 
 _LINE_SPLIT = re.compile(r"\r\n|\r|\n")
 _TEST_DIRS = {"__tests__", "__mocks__"}
@@ -52,6 +53,12 @@ def read_lines(model, rel: str) -> list[str]:
             text = raw.decode("cp1252", errors="replace")
         cache[rel] = _LINE_SPLIT.split(text)
     return cache[rel]
+
+
+def request_fields(model, rel: str, fn) -> list[str]:
+    """The request fields the source of `fn` (of `rel`) reads by name."""
+    lines = read_lines(model, rel)
+    return extract_request_field_names("\n".join(lines[fn.line - 1:fn.end_line or fn.line]))
 
 
 def call_sites(model, rel: str, fid: str) -> list:

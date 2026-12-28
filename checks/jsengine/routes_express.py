@@ -20,11 +20,10 @@ from typing import Callable
 
 from checks.jsengine import once
 from checks.jsengine.bindings import Origin, object_identity, origins
-from checks.jsengine.common import call_sites, is_test_file, read_lines, text_of, unrun
+from checks.jsengine.common import call_sites, is_test_file, request_fields, text_of, unrun
 from checks.jsengine.exprs import is_name, nodes
 from checks.jsengine.handlers import resolve_handler
 from checks.jsengine.ir import FunctionIR, iter_calls
-from core.bodyscan import extract_request_field_names
 from core.models import Route
 from core.paths import join_path_segments
 
@@ -602,8 +601,7 @@ def _build_route(model, spec, ev: RouterEvent, sub_path, prefixes, flags, unmoun
         start, end = f.line, f.end_line or f.line
         meta["handler_fid"] = f.id
         meta["api_surface"] = spec.api_surface(f)
-        lines = read_lines(model, source_file)
-        extra = extract_request_field_names("\n".join(lines[start - 1:end]))
+        extra = request_fields(model, source_file, f)
     else:
         meta["handler_unresolved"] = True
     mw = []

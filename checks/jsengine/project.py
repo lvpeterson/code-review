@@ -52,6 +52,7 @@ class ProjectModel:
     files: list[str] = field(default_factory=list)
     excluded: dict[str, int] = field(default_factory=dict)
     first_party_excluded: bool = False  # some excluded source file is not an installed package
+    excluded_files: list[str] = field(default_factory=list)  # those files, installed packages apart
     workspace_entries: dict[str, str] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     ir: dict[str, FileIR] = field(default_factory=dict)
@@ -120,14 +121,14 @@ def _links(folder: str, names: list[str]) -> list[str]:
     return out
 
 
-def _count_sources(path: Path) -> int:
+def _sources_under(path: Path) -> list[Path]:
     """Links are not entered: a node_modules folder links to the workspace's own packages."""
-    n = 0
+    out = []
     for folder, dirs, names in walk(path):
         linked = set(_links(folder, dirs))
         dirs[:] = [d for d in dirs if d not in linked]
-        n += sum(1 for f in names if _is_source(f))
-    return n
+        out += [Path(folder) / f for f in names if _is_source(f)]
+    return out
 
 
 def _exclusion_reason(path: Path) -> str | None:
@@ -157,9 +158,11 @@ def _walk(root: Path, model: ProjectModel) -> tuple[list[Path], list[Path], list
         keep = []
         for d in sorted(dirnames):
             if d in EXCLUDED_DIRS:
-                n = _count_sources(Path(dirpath) / d)
+                skipped = _sources_under(Path(dirpath) / d)
+                n = len(skipped)
                 if n and d not in THIRD_PARTY_DIRS:
                     model.first_party_excluded = True
+                    model.excluded_files += [_rel(root, p) for p in skipped]
                 if n:
                     model.excluded[R_DIR] = model.excluded.get(R_DIR, 0) + n
             else:
@@ -173,6 +176,7 @@ def _walk(root: Path, model: ProjectModel) -> tuple[list[Path], list[Path], list
                 if reason:
                     model.excluded[reason] = model.excluded.get(reason, 0) + 1
                     model.first_party_excluded = True
+                    model.excluded_files.append(_rel(root, p))
                 else:
                     sources.append(p)
             elif f in ("package.json", "jsconfig.json") or (
