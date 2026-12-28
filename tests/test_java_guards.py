@@ -1045,3 +1045,13 @@ def test_a_chain_of_ternary_locals_is_analysed_quickly(tmp_path):
     g = guard(tmp_path, f"boolean b0 = {_ADMIN_A}; {locs} return new AuthorizationDecision(b59);",
               head=_A[0], sig=_A[1])
     assert time.monotonic() - start < 2 and g.verdict == "may_deny", g.reason
+
+
+@pytest.mark.parametrize("ty", ["Principal", "JwtAuthenticationToken", "UserDetails"])
+def test_a_parameter_that_may_be_the_caller_is_not_a_request_value(tmp_path, ty):
+    write_tree(tmp_path / "v", {"src/main/java/x/G.java":
+        f"package x; class G {{ boolean can({ty} who) {{ return {_HOLDER}.getName().equals(who.getName()); }} }}"})
+    model = fresh_model(tmp_path / "v")
+    f, t = model.files[0], model.files[0].types[0]
+    verdict, reason = guards.check_method(model, f, t, t.methods[0], "boolean")
+    assert verdict == "unknown", reason

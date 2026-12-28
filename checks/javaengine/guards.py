@@ -100,6 +100,7 @@ _INT_RE = re.compile(r"(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)([lL]?)
 _ROLE_CALLS = ("hasRole", "hasAnyRole", "hasAuthority", "hasAnyAuthority")
 _RESOLVERS = ("AuthenticationTrustResolver", "AuthenticationTrustResolverImpl")
 _REQUESTS = ("request", "servlet", "ctx")     # values that come with the call, identity apart
+_CALLER_TYPES = ("Authentication", "Token", "Principal", "UserDetails", "SecurityContext")
 
 # Names a value may use without the repo declaring them, and only before a `.`.
 _JDK_QUALIFIERS = ("Objects", "String", "Boolean", "Optional", "Collections", "Map", "List", "Set",
@@ -919,8 +920,8 @@ class _Method:
             elif ty == "RequestAuthorizationContext" \
                     or (not ty and self.kind == "authorization_manager" and i == 1):
                 role = "ctx"
-            elif self.kind == "voter" and i == 2:
-                role = None                  # the attributes are configuration
+            elif (self.kind == "voter" and i == 2) or ty.endswith(_CALLER_TYPES):
+                role = None      # configuration, or maybe the caller: neither side of a comparison
             else:
                 role = "request"
             out[name] = role
