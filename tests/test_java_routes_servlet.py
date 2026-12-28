@@ -582,3 +582,59 @@ def test_r4_a_possible_registration_without_a_route_is_noted(tmp_path):
         model = fresh_model(root)
         routes_servlet.discover(model)
         assert [n for n in model.notes if "servlet registration" in n], name
+
+
+def reg(url="/a", name="r", head="@Bean"):
+    return f'{head} ServletRegistrationBean {name}() {{ return new ServletRegistrationBean(new S(), "{url}"); }} '
+
+
+def named(var, url, name):
+    return (f'@Bean ServletRegistrationBean {var}() {{ ServletRegistrationBean x = '
+            f'new ServletRegistrationBean(new S(), "{url}"); x.setName("{name}"); return x; }} ')
+
+
+def other(body):
+    return {J + "Q.java": f"package x; @Configuration class Q {{ {body} }}"}
+
+
+def z(body, head="@Component"):
+    return {J + "Z.java": f"package x; {head} class Z {{ {body} }}"}
+
+
+def certain(rs, path="/a"):
+    return "auth_unresolved" not in next(r for r in rs if r.path == path).meta
+
+
+def all_unknown(tmp_path, cases):
+    for name, files in cases.items():
+        rs = boot(tmp_path / name, {**SF, J + "T.java": TS, **files})
+        sure = [r.path for r in rs if "auth_unresolved" not in r.meta]
+        assert rs and not sure, (name, sure)
+
+
+def test_r5_web_servlet_class_under_its_own_condition(tmp_path):
+    app = {J + "App.java": "package x; @SpringBootApplication @ServletComponentScan class App {}"}
+    for name, head in {"profile": '@Profile("dev")', "conditional": '@ConditionalOnProperty("a")',
+                       "unknown": "@Mystery", "plain": ""}.items():
+        rs = boot(tmp_path / name, {**app, J + "W.java": ann('@WebServlet("/w") ' + head, "W")})
+        assert certain(rs, "/w") == (name == "plain"), name
+    rs = routes(tmp_path / "war", {J + "W.java": ann('@WebServlet("/w") @Profile("dev")', "W")})
+    assert not certain(rs, "/w")
+
+
+def test_r5_plain_registrations_stay_certain(tmp_path):
+    cases = {
+        "control": bean(reg()),
+        "two": bean(reg() + reg("/b", "q")),
+        "not a candidate": bean(reg(head="@Bean(autowireCandidate = false)")),
+        "lazy": bean(reg(), "@Configuration @Lazy"),
+        "set name": bean(named("a", "/a", "n")),
+        "filter bean": {**bean(reg()), **other("@Bean FilterRegistrationBean f() { return new FilterRegistrationBean(); }")},
+        "request method": {**bean(reg()), **z("String f(HttpServletRequest q) { return q.getMethod(); }")},
+        "comment": {**bean(reg()), **z('String u = "/a/*"; /* a BeanPostProcessor */ // getBean(')},
+        "local variable": bean('@Bean ServletRegistrationBean<S> r() { ServletRegistrationBean<S> x = '
+                               'new ServletRegistrationBean<>(new S(), "/a"); return x; }'),
+        "test code": {**bean(reg()), "src/test/java/x/K.java": "package x; class K { RegistrationBean b; }"},
+    }
+    for name, files in cases.items():
+        assert certain(boot(tmp_path / name, {**SF, **files})), name

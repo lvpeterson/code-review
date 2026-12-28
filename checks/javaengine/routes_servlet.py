@@ -68,6 +68,9 @@ _UNRELATED = frozenset(_OTHER_BEANS + (
 _UNRELATED_PACKAGES = ("java.", "javax.", "jakarta.", "org.springframework.", "org.springdoc.",
                        "springfox.", "io.swagger.", "com.fasterxml.")
 _SERVLET_ANNOTATIONS = ("WebServlet", "WebFilter", "WebListener", "ServletComponentScan")
+# annotations of a servlet class that do not decide whether it is registered
+_ON_SERVLET = _SERVLET_ANNOTATIONS + ("WebInitParam", "MultipartConfig", "ServletSecurity", "RunAs",
+                                      "DeclareRoles")
 _UNFOLLOWED_SOURCES = (".kt", ".groovy", ".scala")
 _COMPONENTS = frozenset(("Configuration", "Component", "Service", "Repository", "Controller",
                          "RestController", "SpringBootApplication", "SpringBootConfiguration"))
@@ -180,7 +183,7 @@ class _Enablers(security_spring._Builder):
     """The scan rule, for which the Servlet annotations are known ones."""
 
     def _spring(self, a, f) -> bool:
-        if _simple(a.name) in _SERVLET_ANNOTATIONS and self.index.resolve_type(a.name, f) is None:
+        if _simple(a.name) in (*_SERVLET_ANNOTATIONS, "Lazy") and self.index.resolve_type(a.name, f) is None:
             name = a.name if "." in a.name else next(
                 (i for i in f.imports if i.rsplit(".", 1)[-1] == a.name), "")
             if not name or name.startswith(("javax.", "jakarta.", "org.springframework.")):
@@ -358,6 +361,13 @@ class _Discovery:
         stack, boot, doubt = self.facts(unit)
         if doubt:
             return doubt
+        if self.gate(t):
+            return self.gate(t)
+        f = self.index.file_of(t)
+        for a in t.annotations:
+            if (_simple(a.name) not in (*_ON_SERVLET, *_PLAIN)
+                    or self.index.resolve_type(a.name, f) is not None):
+                return f"@{_simple(a.name)} on {t.name} may decide whether it is registered"
         if boot:
             carriers = self.scanners(unit, t.package)
             if not carriers:
