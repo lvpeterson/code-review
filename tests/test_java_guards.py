@@ -1151,3 +1151,43 @@ def test_a_deny_on_a_positive_test_alone_is_unknown(tmp_path, body):
 def test_a_deny_on_a_negated_test_is_evidence(tmp_path, body):
     g = _manager(tmp_path, body)
     assert g.verdict == "may_deny", g.reason
+
+
+def _can(root, params, expr):
+    write_tree(root, {"src/main/java/x/G.java": f"package x; class G {{ boolean can({params}) {{ {expr} }} }}"})
+    model = fresh_model(root)
+    f, t = model.files[0], model.files[0].types[0]
+    return guards.check_method(model, f, t, t.methods[0], "boolean")
+
+
+_WHO = f"{_HOLDER}.getName()"
+
+
+@pytest.mark.parametrize("params,expr", [
+    ("Jwt jwt", f"return {_WHO}.equals(jwt.getSubject());"),
+    ("Authentication a, Jwt jwt", "return a.getName().equals(jwt.getSubject());"),
+    ("OidcUser user", f"return {_WHO}.equals(user.getName());"),
+    ("OAuth2User user", f"return {_WHO}.equals(user.getName());"),
+    ("BearerToken t", f"return {_WHO}.equals(t.value());"),
+    ("@AuthenticationPrincipal User user", f"return {_WHO}.equals(user.getUsername());"),
+    ("@CurrentUser User user", f"return {_WHO}.equals(user.getUsername());"),
+    ('@CurrentSecurityContext(expression = "authentication.name") String who', f"return {_WHO}.equals(who);"),
+    ("Jwt jwt", f'return {_WHO}.equals(jwt.getClaims().get("sub"));'),
+    ("Jwt jwt, String k", f"return {_WHO}.equals(jwt.getClaims().get(k));"),
+    ("Jwt jwt", f"String s = jwt.getSubject(); return {_WHO}.equals(s);"),
+    ("Object o", f"return {_WHO}.equals(((Jwt) o).getSubject());"),
+    ("Jwt jwt", f"return {_WHO}.equals(subject(jwt));  }} String subject(Jwt j) {{ return j.getSubject();"),
+])
+def test_a_caller_object_is_not_a_request_value(tmp_path, params, expr):
+    verdict, reason = _can(tmp_path, params, expr)
+    assert verdict == "unknown", reason
+
+
+@pytest.mark.parametrize("params,expr", [
+    ('@PathVariable("id") String id', f"return {_WHO}.equals(id);"),
+    ("Authentication a, MethodInvocation inv", "return a.getName().equals(inv.getArguments()[0]);"),
+    ("Authentication a, Long id", "return ((JwtAuthenticationToken) a).getName().equals(id);"),
+])
+def test_a_path_value_or_argument_is_still_a_request_value(tmp_path, params, expr):
+    verdict, reason = _can(tmp_path, params, expr)
+    assert verdict == "may_deny", reason

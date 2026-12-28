@@ -100,7 +100,11 @@ _INT_RE = re.compile(r"(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)([lL]?)
 _ROLE_CALLS = ("hasRole", "hasAnyRole", "hasAuthority", "hasAnyAuthority")
 _RESOLVERS = ("AuthenticationTrustResolver", "AuthenticationTrustResolverImpl")
 _REQUESTS = ("request", "servlet", "ctx")     # values that come with the call, identity apart
-_CALLER_TYPES = ("Authentication", "Token", "Principal", "UserDetails", "SecurityContext")
+# The caller's own object, and whatever is read from one, is never the request side of a comparison.
+_BARRED = "barred"
+_CALLER_TYPES = ("Authentication", "Token", "Principal", "UserDetails", "SecurityContext", "Jwt",
+                 "OidcUser", "OAuth2User")
+_BARRED_ANNOTATIONS = frozenset(("AuthenticationPrincipal", "CurrentUser", "CurrentSecurityContext"))
 
 # Names a value may use without the repo declaring them, and only before a `.`.
 _JDK_QUALIFIERS = ("Objects", "String", "Boolean", "Optional", "Collections", "Map", "List", "Set",
@@ -851,7 +855,7 @@ class _Method:
     @_capped
     def _holds(self, e) -> str | None:
         """What `e` is: "auth", "supplier", "holder", "identity", "userprincipal", one of the
-        request's values (`_REQUESTS`), or None."""
+        request's values (`_REQUESTS`), a value that is no evidence (`_BARRED`), or None."""
         if not isinstance(e, dict):
             return None
         key = id(e)
@@ -868,9 +872,14 @@ class _Method:
                 return None if name in self.assigned else self.roles.get(name)
             return self._holds(self._local_init(name))
         if k == "cast":
-            return self._holds(e.get("e"))
+            base = self._holds(e.get("e"))
+            if base in (None,) + _REQUESTS and _strip(e.get("type")).endswith(_CALLER_TYPES):
+                return _BARRED
+            return base
         if k in ("field", "index"):
             base = self._holds(e.get("obj"))
+            if base == _BARRED:
+                return base
             if base in _REQUESTS:
                 return "request"
             return "identity" if base == "identity" and k == "field" else None
@@ -886,6 +895,8 @@ class _Method:
             return "auth"
         if base == "supplier" and name == "get" and not args:
             return "auth"
+        if base == _BARRED or _BARRED in given:
+            return _BARRED
         if base == "auth":
             return "identity" if name in ("getName", "getPrincipal") and not args else None
         if base == "identity":
@@ -910,8 +921,11 @@ class _Method:
 
     def _parameter_roles(self) -> dict:
         out: dict = {}
+        marks = {p.name: {a.name.rsplit(".", 1)[-1] for a in p.annotations} for p in self.m.params}
         for i, (name, ty) in enumerate(self.params.items()):
-            if ty == "Authentication":
+            if ty != "Authentication" and marks.get(name, set()) & _BARRED_ANNOTATIONS:
+                role = _BARRED
+            elif ty == "Authentication":
                 role = "auth"
             elif ty == "Supplier" or (not ty and self.kind == "authorization_manager" and i == 0):
                 role = "supplier"
@@ -920,8 +934,10 @@ class _Method:
             elif ty == "RequestAuthorizationContext" \
                     or (not ty and self.kind == "authorization_manager" and i == 1):
                 role = "ctx"
-            elif (self.kind == "voter" and i == 2) or ty.endswith(_CALLER_TYPES):
-                role = None      # configuration, or maybe the caller: neither side of a comparison
+            elif ty.endswith(_CALLER_TYPES):
+                role = _BARRED   # maybe the caller: neither side of a comparison
+            elif self.kind == "voter" and i == 2:
+                role = None      # configuration
             else:
                 role = "request"
             out[name] = role
