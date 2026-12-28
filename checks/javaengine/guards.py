@@ -2843,7 +2843,7 @@ def _manager_bean(model, wanted: TypeDecl | None, depth: int) -> Check:
     for f, t, m in _bean_methods(model):
         ret = _strip(m.return_type)
         resolved = model.index.resolve_type(ret, f)
-        if (wanted is None and ret in _MANAGER_TYPES) or fits(resolved):
+        if (wanted is None and resolved is None and ret.endswith("AuthorizationManager")) or fits(resolved):
             found.append((f, t, m))
     if len(found) != 1:
         return Check(UNKNOWN, "not exactly one authorization manager bean is in the scan")
