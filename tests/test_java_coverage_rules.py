@@ -199,3 +199,27 @@ def test_jaxrs_needs_server_signals(tmp_path, files, want):
     write_tree(tmp_path, files)
     got = frameworks.detect(fresh_model(tmp_path))
     assert [x for x in got if x != "java"] == want
+
+
+def test_spring_mvc_servlet_package_is_spring(tmp_path):
+    write_tree(tmp_path, {"src/main/java/A.java": "import org.springframework.web.servlet.mvc.Controller; class A {}"})
+    assert frameworks.detect(fresh_model(tmp_path)) == ["spring"]
+
+
+@pytest.mark.parametrize("name,files", [
+    ("Grails", {"grails-app/controllers/com/example/BookController.groovy": "package com.example\nclass BookController {}"}),
+    ("Grails", {"build.gradle": "dependencies {\n implementation 'org.grails:grails-web'\n}"}),
+    ("Embedded Jetty", {"src/main/java/A.java": "import org.eclipse.jetty.server.Server; class A {}"}),
+    ("Embedded Tomcat", {"src/main/java/A.java": "import org.apache.catalina.startup.Tomcat; class A {}"}),
+    ("Embedded Tomcat", {"src/main/java/A.java": "import org.apache.catalina.startup.*; class A {}"}),
+    ("http4k", {"src/main/kotlin/A.kt": "import org.http4k.routing.routes"}),
+    ("http4k", {"build.gradle": "dependencies {\n implementation 'org.http4k:http4k-server-jetty:5.0'\n}"}),
+])
+def test_more_unmodelled_frameworks(tmp_path, name, files):
+    _, fs = run(tmp_path, files)
+    assert [f.check_id for f in fs] == ["JAVA-FW-001"] and name in fs[0].description
+
+
+def test_http4k_client_is_not_a_server(tmp_path):
+    src = "import org.http4k.client.OkHttp; class A {}"
+    assert run(tmp_path, {"src/main/java/A.java": src})[1] == []

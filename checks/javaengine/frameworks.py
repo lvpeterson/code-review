@@ -54,7 +54,7 @@ _MODELLED = (
               ("org.springframework.boot", ("=spring-boot-starter-web", "spring-boot-starter-webmvc",
                                             "spring-boot-starter-data-rest")),
               ("org.springframework.data", ("spring-data-rest-webmvc",))),
-        imports=("org.springframework.web.bind.annotation", "org.springframework.web.servlet.function",
+        imports=("org.springframework.web.bind.annotation", "org.springframework.web.servlet",
                  "org.springframework.data.rest")),
     Row("webflux",
         deps=(("org.springframework", ("spring-webflux",)),
@@ -126,6 +126,11 @@ _UNMODELLED = (
     Row("Wicket", deps=(("org.apache.wicket", None),), imports=("org.apache.wicket",)),
     Row("Tapestry", deps=(("org.apache.tapestry", None),), imports=("org.apache.tapestry5",)),
     Row("GWT RPC", imports=("com.google.gwt.user.server.rpc",)),
+    Row("Grails", deps=(("org.grails.*", None), ("org.apache.grails.*", None)),
+        imports=("org.grails", "grails.artefact", "grails.boot", "grails.converters", "grails.rest")),
+    Row("Embedded Jetty", imports=("org.eclipse.jetty.server",)),
+    Row("Embedded Tomcat", imports=("org.apache.catalina.startup.Tomcat",)),
+    Row("http4k", deps=(("org.http4k", None),), imports=("org.http4k",), ignore=("org.http4k.client",)),
 )
 
 
@@ -277,6 +282,9 @@ def _scan(model) -> dict:
         for row in _UNMODELLED:
             if any(rel == c or rel.endswith("/" + c) for c in row.configs) and _production(model, rel):
                 out.setdefault(model.module_of(rel).dir, ({}, {}))[1].setdefault(row.name, (rel, 1))
+    for rel in sorted(model.all_files):     # Grails controllers need no import
+        if _inside(model, rel).startswith("grails-app/") and _production(model, rel):
+            out.setdefault(model.module_of(rel).dir, ({}, {}))[1].setdefault("Grails", (rel, 1))
     for w in descriptors:
         out.setdefault(w.module, ({}, {}))[0].setdefault("servlet", (w.path, 1))
     model.cache["framework_scan"] = out
