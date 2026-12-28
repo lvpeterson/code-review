@@ -78,6 +78,20 @@ to be unauthenticated" doesn't mean "safe to have no ownership check" or
 severity exists anywhere in the scan -- for wiring this into CI so a build
 actually fails on new findings instead of just printing them.
 
+Exit codes:
+
+- `0` -- the scan finished, and `--fail-on` (if given) was not met.
+- `1` -- `--fail-on` was met, or the target path does not exist.
+- `2` -- the scan could not start (a helper is missing, the target holds a link to a network host, or a bad
+  command line).
+- `3` -- the scan is incomplete: part of it failed. This wins over `1`, with or without `--fail-on`.
+
+In an incomplete scan the reports are still written and keep what the other parts found. Each failed part has its
+own result with a high `SCAN-FAIL-001` finding that names the step, the kind of error and what was not checked;
+other results of the same language can be missing findings too. SARIF says `executionSuccessful: false`, the last
+line on stderr starts with `SCAN INCOMPLETE:`, and the traceback is on stderr. Running out of memory or time
+still ends a scan with no report.
+
 A language that is present but uses no framework this scanner knows gets no
 framework rules. Every report then carries one `LANG-COV-001` finding for that
 language (medium, `REVIEW`), so a scan that analysed nothing does not look
@@ -182,6 +196,7 @@ core/
   rulescan.py                  line-regex rule engine + comment masking for the file-oriented (no-route) analyzers
   owasp_isr.py                 check id -> OWASP Top 10 Infrastructure Security Risks (2024) category
   coverage.py                  LANG-COV-001 -- a language that is present but that no analyzer covers
+  failures.py                  SCAN-FAIL-001 -- a part of the scan failed; the rest still runs and is reported
   owasp_web.py                 check id -> OWASP Web 2025 / Web 2021 / API 2023 categories + the central tag_results() fill
 checks/                    heuristics that build Finding objects from Route data
   idor.py                    IDOR-001 -- id-like path or query/body params (all languages)

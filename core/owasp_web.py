@@ -326,6 +326,7 @@ _add(["ORDS-EXPOSE-001"], "A01", "A01", "API3")
 _add(["ORDS-RES-001"], "A06", "A04", "API4")
 _add(["SQL-COV-001"], "A06", "A04", None)  # coverage gap, not a risk category; excluded from family coverage
 _add(["LANG-COV-001"], "A06", "A04", None)  # the same, for a language no analyzer covers (core/coverage.py)
+_add(["SCAN-FAIL-001"], "A06", "A04", None)  # the same, for a part of the scan that failed (core/failures.py)
 
 # ---------------------------------------------------------------------------
 # Infrastructure rules (Terraform, IAM policy JSON, GitLab CI, shell, repo

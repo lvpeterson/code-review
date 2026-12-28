@@ -10,6 +10,8 @@ Usage:
     python main.py <target_path> --fail-on medium   # exit 1 if any medium+ finding exists (CI use)
     python main.py <target_path> --allow-degraded   # .NET Framework: continue without the Roslyn helper
     python main.py <target_path> --sca              # + osv-scanner dependency CVEs (needs osv-scanner on PATH)
+
+Exit 3 means part of the scan failed and the reports are incomplete (see README.md).
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ from pathlib import Path
 
 from checks.dnl.helper import PreflightError
 from core.allowlist import apply_allowlist
+from core.failures import part
 from core.html_report import write_html
 from core.links import refusal, target_links
 from core.owasp_web import tag_results
@@ -91,9 +94,13 @@ def main() -> int:
         return 2
 
     if args.sca or args.sca_offline:
-        from checks import sca
-        results.append(sca.run(target_path, offline=args.sca_offline))
-        tag_results(results)  # the SCA findings arrive after enumerate_target tagged the rest
+        with part(results, "infra", "dependencies", "the --sca dependency check",
+                  "dependencies for known vulnerabilities"):
+            from checks import sca
+            results.append(sca.run(target_path, offline=args.sca_offline))
+        with part(results, "scanner", "OWASP tagging", "adding OWASP categories to findings",
+                  "the OWASP categories of the findings"):
+            tag_results(results)  # the SCA findings arrive after enumerate_target tagged the rest
 
     if args.allow_path:
         apply_allowlist(results, args.allow_path)
@@ -117,12 +124,18 @@ def main() -> int:
     for reason in degraded:
         print(f"DEGRADED: {reason}", file=sys.stderr)
 
+    failed = sum(1 for r in results if r.failed)
     if args.fail_on:
         worst = worst_severity(results)
         if worst and meets_or_exceeds(worst, args.fail_on):
             print(f"\nfail-on threshold '{args.fail_on}' met (worst finding: {worst})", file=sys.stderr)
-            return 1
+            if not failed:
+                return 1
 
+    if failed:
+        print(f"SCAN INCOMPLETE: {failed} part(s) of the scan failed; see SCAN-FAIL-001 in the report",
+              file=sys.stderr)
+        return 3
     return 0
 
 
