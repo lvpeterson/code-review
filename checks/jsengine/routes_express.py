@@ -78,6 +78,7 @@ class FrameworkSpec:
     mount_fns: frozenset = frozenset()  # npm symbols `f(prefix?, target)`
     compose_fns: frozenset = frozenset()  # npm symbols taking an array that runs in sequence
     own_prefix: Callable | None = None  # (ctx, Origin) -> [(text, flags)]
+    route_args: Callable | None = None  # (ctx, rel, fn, prop, args) -> the arguments route_shape reads
 
 
 def _express_shape(prop, args):
@@ -527,9 +528,12 @@ def _prefix_events(ctx, rel, fn, c, make):
     """`router.prefix(p)`: recorded for `own_prefix`."""
     args = c.get("args") or []
     routers, mixed, unres = _router_origins(ctx, rel, c["callee"]["obj"], fn)
+    several = bool(routers) and _one_of_several(ctx, rel, c["callee"]["obj"], fn)
     out = []
     for origin in routers or unres:
         text, flags = _path_one(args[0]) if args else (_DYNAMIC, {"path_dynamic": True})
+        if several:
+            flags = {**flags, "one_of_several": True}
         out.append(make(origin, mixed, "prefix", text, flags, [], unresolved=not routers))
     return out
 
@@ -670,6 +674,8 @@ def _route_events(ctx, rel, fn, c, prop, make):
     methods, mflags = None, {}
     routers, mixed, unres = _router_origins(ctx, rel, obj, fn)
     if routers or unres:
+        if spec.route_args is not None:
+            args = spec.route_args(ctx, rel, fn, prop, args)
         shape = spec.route_shape(prop, args)
         if shape is None:
             return []

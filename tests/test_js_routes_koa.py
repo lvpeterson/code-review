@@ -102,7 +102,8 @@ def test_live_mount_has_no_copy_flag(tmp_path, js_mode):
 
 
 def test_named_route_first_argument(tmp_path, js_mode):
-    routes = _routes(tmp_path, _IMP + "const r = new Router();\nr.get('user', '/users/:id', h);\n"
+    routes = _routes(tmp_path, _IMP + "const r = new Router();\nconst requireX = (ctx, next) => next();\n"
+                     "r.get('user', '/users/:id', h);\n"
                      "r.post('save', '/save', requireX, h);\nr.get('re', /^\\/z/, h);\nr.put('/plain', requireX, h);\n"
                      "app.use(r.routes());\n")
     assert sorted(r.path for r in routes if not r.meta.get("path_regex")) == ["/plain", "/save", "/users/:id"]
@@ -183,3 +184,14 @@ def test_koa_route_package_is_noted(tmp_path, js_mode):
                               "app.use(route.get('/x', h));\n"})
     discover(model)
     assert any("koa-route" in n for n in model.notes)
+
+
+@pytest.mark.parametrize("koa,router", [
+    ("import * as Koa from 'koa';", "import * as Router from 'koa-router';"),
+    ("import * as Koa from 'koa';", "import Router from '@koa/router';"),
+    ("import Koa from 'koa';", "import * as Router from '@koa/router';"),
+])
+def test_namespace_imports_that_are_constructed(tmp_path, js_mode, koa, router):
+    src = f"{koa}\n{router}\nconst app = new Koa();\nconst r = new Router();\nr.get('/x', (ctx) => {{}});\napp.use(r.routes());\n"
+    routes = discover(_model(tmp_path, {"app.ts": src}))[0]
+    assert [(r.path, r.meta.get("unmounted", False)) for r in routes] == [("/x", False)]

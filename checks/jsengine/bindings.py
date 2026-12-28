@@ -185,6 +185,11 @@ def _held(items, holder, value):
              and (o.kind == "obj" or o.kind == "new" and o.site is value) else o, p) for o, p in items]
 
 
+def _called(key: str) -> str:
+    """The symbol that is called or constructed: a namespace import that is, is the default export."""
+    return key[:-1] + "default" if key.startswith("npm:") and key.endswith("#*") else key
+
+
 def _unk(reason: str, file: str, line: int):
     return [(Origin("unknown", reason, file, line), None)]
 
@@ -217,7 +222,7 @@ def _eval(e, rel: str, fn, ctx: _Ctx, depth: int):
         out = []
         for o, _ in _eval(e["callee"], rel, fn, ctx, d):
             if o.kind in ("npm", "class", "func"):
-                out.append((Origin("new", o.key, rel, line, site=e), None))
+                out.append((Origin("new", _called(o.key), rel, line, site=e), None))
             else:
                 out.append((o, None))
         return _dedupe(out)
@@ -235,7 +240,8 @@ def _eval(e, rel: str, fn, ctx: _Ctx, depth: int):
         f = ctx.model.ir[rel].function(e.get("ref"))
         return [(Origin("func", e.get("ref", ""), rel, f.line if f else line), None)]
     if k == "obj":
-        return [(Origin("obj", f"{rel}#{line}", rel, line), e)]
+        # with the column: two literals on one line are not one object
+        return [(Origin("obj", f"{rel}#{line}:{e.get('col', 0)}", rel, line), e)]
     if k == "class":
         ref = e.get("ref", "")
         found = [c for c in ctx.model.ir[rel].classes if c.name == ref or ref == f"<anon>@{c.line}"]
@@ -497,7 +503,7 @@ def _eval_call(e, rel, fn, ctx, depth):
         elif o.kind == "npm" and o.key == _CREATE_MIDDLEWARE and len(args) == 1:
             out += _eval(args[0], rel, fn, ctx, depth)
         elif o.kind == "npm":
-            out.append((Origin("call", o.key, rel, line, site=e), None))
+            out.append((Origin("call", _called(o.key), rel, line, site=e), None))
         elif o.kind == "func":
             out += _call_func(o, rel, line, ctx, depth)
         elif o.kind == "unknown":

@@ -203,7 +203,7 @@ export function lowerFile(ts, S, entry, rel) {
         props.push({ key, computed, value: p.body ? { k: "func", line: line(p), ref: lowerFunction(p, null) } : unk(p), spread: false });
       } else props.push({ key, computed, value: unk(p), spread: false });
     }
-    return { k: "obj", line: line(n), props };
+    return { k: "obj", line: line(n), col: column(n), props };
   }
 
   function ex(n) {

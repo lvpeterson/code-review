@@ -40,7 +40,7 @@ Expr      name   {"k":"name","line","id":str,"sym":Sym|null,"type":str|null}
           str    {"k":"str","line","v":str}
           tpl    {"k":"tpl","line","parts":[str|Expr],"tag":Expr|null}
           num | bool | null | regex  {"k":..., "line", "v": ...}
-          obj    {"k":"obj","line","props":[{"key":str|null,"computed":Expr|null,"value":Expr,"spread":bool}]}
+          obj    {"k":"obj","line","col"?,"props":[{"key":str|null,"computed":Expr|null,"value":Expr,"spread":bool}]}
           arr    {"k":"arr","line","items":[Expr]}            -- spread items are {"k":"spread","e":Expr}
           jsx    {"k":"jsx","line","items":[Expr]}            -- see below
           func   {"k":"func","line","ref":fid}                 -- arrow/function/method literal; body is in File.functions
@@ -66,7 +66,7 @@ A `catch` whose parameter is a pattern starts with a `var` of that pattern and n
 
 A call written `f?.()` has `"optional": true`; other calls have no `optional`.
 
-`col` is the 1-based column of a call, in UTF-16 units; it may be absent from a call recovered around a
+`col` is the 1-based column of a call or of an object literal written as an expression, in UTF-16 units; it may be absent from a call recovered around a
 syntax error. `for await` puts an `await` around the iterated value in the loop's `head`.
 
 `static`, `accessor` (a getter, a setter or an `accessor` field) and `computed` (a computed name) are

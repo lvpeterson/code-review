@@ -144,8 +144,6 @@ A route may still be reported `protected` when it is not in these cases:
   every path;
 - a function assigns its own parameter and then uses it as the router or the path
   (`function f(r) { r = other; r.use(auth) }`): the engine reads what the function was called with;
-- an async setup function awaits something before it adds the guard, and the route is registered
-  outside that function, so the route is live first;
 - a source file the engine left out replaces a passport strategy, and is loaded through a tsconfig
   path alias, a package `#import`, `createRequire`, `module.require` or a renamed `require`;
 - a test-named file the engine left out replaces a login check, and is loaded through a renamed

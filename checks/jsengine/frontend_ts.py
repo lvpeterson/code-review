@@ -931,7 +931,7 @@ class _Lower:
                               "spread": False})
             else:
                 props.append({"key": None, "computed": None, "value": self.unk(p), "spread": False})
-        return {"k": "obj", "line": self.line(n), "props": props}
+        return {"k": "obj", "line": self.line(n), "col": self.column(n), "props": props}
 
     def items(self, n: Node, conv) -> list[dict]:
         items, have = [], False

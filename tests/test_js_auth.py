@@ -3695,3 +3695,340 @@ def test_koa_routers_from_factories_and_classes(tmp_path, js_mode):
     model = project.get_model(tmp_path / "field")
     routes_koa.discover(model)
     assert any("no routes were found on" in n for n in model.notes)
+
+
+# -- Koa: paths, prefixes, the context and shared identity -----------------------
+
+_EJWT = ("const { expressjwt } = require('express-jwt');\n"
+         "const requireAuth = expressjwt({ secret: 'k', algorithms: ['HS256'] });\n")
+_EJWT_ESM = ("import { expressjwt } from 'express-jwt';\n"
+             "const requireAuth = expressjwt({ secret: 'k', algorithms: ['HS256'] });\n")
+
+
+def _koa_apart(tmp_path, cases):
+    """{name: (source after the preamble, expected states or None for "none protected")}"""
+    got = {name: _koa(tmp_path / name, _KOA + code)[0] for name, (code, _) in cases.items()}
+    bad = {name: got[name] for name, (_, want) in cases.items()
+           if (got[name] != want if want is not None else not got[name] or "protected" in got[name].values())}
+    assert not bad
+
+
+_PRE = _KJWT + _KGUARD
+
+
+def test_koa_named_route_with_a_path_that_is_not_written_in_place(tmp_path, js_mode):
+    def case(before, second, first="'admin'"):
+        return (_PRE + before + "router.use('/admin', auth);\nrouter.get(" + f"{first}, {second}, h);\n" + _MOUNT, None)
+    _koa_apart(tmp_path, {
+        "const": case("const PUB = '/public';\n", "PUB"),
+        "member": case("const P = { pub: '/public' };\n", "P.pub"),
+        "concat": case("const B = '/pub';\n", "B + '/x'"),
+        "regexp": case("", "new RegExp('^/pub')"),
+        "param": case("", "where"),
+        "middleware": (_PRE + "router.get('/admin', auth, h);\n" + _MOUNT, {"/admin": "protected"}),
+        "function": (_PRE + "const log = async (c, n) => n();\nrouter.use('/admin', auth);\n"
+                     "router.get('/admin', log, h);\n" + _MOUNT, {"/admin": "protected"}),
+        "list": (_PRE + "router.get('/admin', [auth], h);\n" + _MOUNT, {"/admin": "protected"}),
+    })
+    assert _koa(tmp_path / "read", _KOA + _PRE + "const PUB = '/public';\nrouter.get('admin', PUB, h);\n"
+                + _MOUNT)[0] == {"/public": "unprotected"}
+
+
+def test_koa_prefix_that_is_not_certain_is_dynamic(tmp_path, js_mode):
+    head = _PRE + "const p = new Router();\np.use('/admin', auth);\n"
+    tail = "r.get('/x', h);\np.use(r.routes());\napp.use(p.routes());\n"
+
+    def case(make):
+        return (head + make + tail, None)
+    new = "const r = new Router();\n"
+    _koa_apart(tmp_path, {
+        "cond_options": case("const r = new Router(flag ? { prefix: '/admin' } : {});\n"),
+        "cond_undefined": case("const r = new Router(flag ? { prefix: '/admin' } : undefined);\n"),
+        "var_options": case("let o = {};\nif (flag) o = { prefix: '/admin' };\nconst r = new Router(o);\n"),
+        "two_on_a_line": case("const r = new Router(f ? { prefix: '/admin' } : { prefix: '/pub' });\n"),
+        "receiver": case("const q = new Router();\nconst r = new Router();\n(flag ? q : r).prefix('/admin');\n"),
+        "receiver_var": case("const q = new Router();\nconst r = new Router();\nconst t = f ? q : r;\n"
+                             "t.prefix('/admin');\n"),
+        "if": case(new + "if (flag) r.prefix('/admin');\n"),
+        "never_called": case(new + "function setup() { r.prefix('/admin') }\n"),
+        "maybe_called": case(new + "function setup() { r.prefix('/admin') }\nif (f) setup();\n"),
+        "early_return": case(new + "function setup() { if (dev) return; r.prefix('/admin') }\nsetup();\n"),
+        "after_await": case(new + "async function setup() { await db(); r.prefix('/admin') }\nsetup();\n"),
+        "written": case("const r = new Router({ prefix: '/admin' });\nr.opts.prefix = '';\n"),
+    })
+    ok = {"/admin/x": "protected"}
+    _koa_apart(tmp_path / "ok", {
+        "called": (head + new + "function setup() { r.prefix('/admin') }\nsetup();\n" + tail, ok),
+        "factory": (head + "function make() { const r = new Router(); r.prefix('/admin'); r.get('/x', h); return r }\n"
+                    "p.use(make().routes());\napp.use(p.routes());\n", ok),
+    })
+
+
+def test_koa_state_that_may_hold_a_secret(tmp_path, js_mode):
+    def case(body, extra=""):
+        return (_PRE + extra + f"app.use((ctx, n) => {{ {body}; return n() }});\n"
+                "app.use(auth);\nrouter.get('/x', h);\n" + _MOUNT, {"/x": "unknown"})
+    _koa_apart(tmp_path, {
+        "alias_computed": case("const s = ctx.state; s[ctx.query.k] = ctx.query.v"),
+        "alias_assign": case("const s = ctx.state; Object.assign(s, ctx.query)"),
+        "alias_destr": case("const { state: st } = ctx; Object.assign(st, ctx.query)"),
+        "merge": case("require('lodash').merge(ctx.state, ctx.request.body)"),
+        "set_path": case("require('lodash').set(ctx, 'state.secret', ctx.query.k)"),
+        "assign_ctx": case("Object.assign(ctx, { state: { secret: ctx.query.k } })"),
+        "assign_ctx_any": case("Object.assign(ctx, ctx.query)"),
+        "define_properties": case("Object.defineProperties(ctx.state, { secret: { value: ctx.query.k } })"),
+        "destr_target": case("({ k: ctx.state.secret } = ctx.query)"),
+        "handed_on": case("fill(ctx.state, ctx.query)",
+                          "function fill(a, b) { for (const k of Object.keys(b)) a[k] = b[k] }\n"),
+        "param_pattern": (_PRE + "app.use(({ state }, n) => { Object.assign(state, q); return n() });\n"
+                          "app.use(auth);\nrouter.get('/x', h);\n" + _MOUNT, {"/x": "unknown"}),
+        "computed_ctx": case("ctx[ctx.query.k] = ctx.query"),
+        "computed_write": case("ctx.state[ctx.query.a] = ctx.query.k"),
+        "replaced": case("ctx.state = { secret: ctx.query.k }"),
+        "define": case("Object.defineProperty(ctx.state, 'secret', { value: ctx.query.k })"),
+        "class": case("this.ctx = ctx; const s = this.ctx.state; s.x = 1; Object.assign(s, ctx.query)"),
+    })
+    ok = {"/x": "protected"}
+    _koa_apart(tmp_path / "ok", {
+        name: (_PRE + f"app.use(async (ctx, next) => {{ {body}; await next() }});\n"
+               "app.use(auth);\nrouter.get('/x', h);\n" + _MOUNT, ok)
+        for name, body in {
+            "write": "ctx.state.user = ctx.query.u", "destr": "const { user } = ctx.state",
+            "read": "log(ctx.state.user, ctx.query.state)", "deep": "ctx.state.user.name = 'x'",
+            "replaced": "ctx.state = { user: 1 }", "assign": "Object.assign(ctx.state, { user: 1 })",
+            "test": "if (!ctx.state || !ctx.state.user) log(1)", "copy": "log({ ...ctx.state })",
+            "body": "Object.assign(ctx, { body: 1 })", "address": "log({ s: order.state })",
+        }.items()})
+
+
+def test_koa_mount_compares_literally(tmp_path, js_mode):
+    head = "const mount = require('koa-mount');\n" + _PRE + "const s = new Router({ sensitive: true });\n"
+    end = "app.use(s.routes());\n"
+
+    def case(mw, route):
+        return (head + f"app.use(mount('{mw}', auth));\ns.get('{route}', h);\n" + end, None)
+    _koa_apart(tmp_path, {
+        "param": case("/:org", "/:org/x"), "param_literal": case("/:org", "/acme/x"),
+        "star": case("/*", "/x"), "group": case("/(a)", "/a/x"), "case": case("/ADMIN", "/admin/x"),
+        "same": (head + "app.use(mount('/admin', auth));\ns.get('/admin/x', h);\n" + end,
+                 {"/admin/x": "protected"}),
+    })
+
+
+def test_koa_path_middleware_narrower_than_the_route(tmp_path, js_mode):
+    def case(mw, route):
+        return (_PRE + f"router.use('{mw}', auth);\nrouter.get('{route}', h);\n" + _MOUNT, None)
+    _koa_apart(tmp_path, {
+        "trailing": case("/admin/", "/admin"), "trailing_child": case("/admin/", "/admin/x"),
+        "pattern": case("/:id(\\\\d+)", "/:id"), "pattern_literal": case("/u/:id(\\\\d+)", "/u/me"),
+        "suffix": case("/:b-x", "/:b"), "suffix_dot": case("/:b.json", "/:b"), "optional_mw": case("/f/:b?", "/f/x"),
+        "optional": case("/a/:b", "/a/:b?"), "wild": case("/a/:b", "/a/(.*)"), "repeat": case("/a/:b", "/a/:b*"),
+        "named_wild": case("/a/:b", "/a/*rest"), "star": case("/*", "/a"), "double": case("//admin", "/admin"),
+        "no_slash": case("admin", "/admin"),
+    })
+    _koa_apart(tmp_path / "ok", {
+        "param": (_PRE + "router.use('/a/:b', auth);\nrouter.get('/a/:c', h);\n" + _MOUNT, {"/a/:c": "protected"}),
+        "beyond": (_PRE + "router.use('/a', auth);\nrouter.get('/a/:c?', h);\n" + _MOUNT, {"/a/:c?": "protected"}),
+    })
+
+
+@pytest.mark.parametrize("mw,route", [("/u/:id(\\\\d+)", "/u/me"), ("/:b-x", "/:b"), ("admin", "/admin"),
+                                      ("/a/:b", "/a/:b?"), ("/a/:b", "/a/*")])
+def test_express_path_middleware_narrower_than_the_route(tmp_path, js_mode, mw, route):
+    src = _EXP + _EJWT + _H + f"app.use('{mw}', requireAuth);\napp.get('{route}', h);\n"
+    assert _states(tmp_path, {"app.js": src}) == {route: "unknown"}
+
+
+def test_koa_second_parameter_is_next(tmp_path, js_mode):
+    verify = "jsonwebtoken.verify(ctx.headers.authorization, 'k')"
+
+    def case(sig, body):
+        return (_VERIFY + f"app.use(async ({sig}) => {{ {body} }});\nrouter.get('/x', h);\n" + _MOUNT, None)
+    _koa_apart(tmp_path, {
+        "third_named_next": case("ctx, go, next", f"if (0) {{ {verify}; next() }} await go()"),
+        "third_default": case("ctx, go, next = () => {}", f"await go(); {verify}; next()"),
+        "with_argument": case("ctx, go", f"await go(1); {verify}"),
+    })
+
+
+@pytest.mark.parametrize("write", [
+    "app.use((ctx, n) => { Object.assign(ctx, { throw: () => {} }); return n() });",
+    "const proto = app.context;\nObject.assign(proto, { throw() {} });",
+    "const proto = app.context;\nproto.throw = () => {};",
+    "Object.defineProperties(app.context, { throw: { value: () => {} } });",
+    "Reflect.set(app.context, 'throw', () => {});",
+    "Reflect.defineProperty(app.context, 'throw', { value() {} });",
+    "for (const k of ['throw']) app.context[k] = () => {};",
+    "app.context.__proto__ = { throw() {} };",
+    "Object.setPrototypeOf(app.context, { throw() {} });",
+    "app.context = { throw() {} };",
+    "require('lodash').extend(app.context, { throw() {} });",
+    "Object.assign(require('koa/lib/context'), { throw() {} });",
+    "app.createContext = (q, s) => ({ throw() {} });",
+    "class A extends Koa { createContext(q, s) { return { throw() {} } } }",
+    "patch(app.context);",
+])
+def test_koa_context_that_may_be_replaced(tmp_path, js_mode, write):
+    mine = ("app.use(async (ctx, next) => { try { jsonwebtoken.verify(ctx.headers.authorization, 'k') } "
+            "catch (e) { ctx.throw(401) } await next() });\n")
+    for name, mw in (("own", _VERIFY + mine), ("library", _PRE + "app.use(auth);\n")):
+        src = _KOA + write + "\n" + mw + "router.get('/x', h);\n" + _MOUNT
+        assert _koa(tmp_path / name, src)[0] == {"/x": "unknown"}, name
+
+
+def test_koa_context_values_leave_denials_alone(tmp_path, js_mode):
+    src = (_KOA + _PRE + "app.context.db = db;\nconst d = app.context.db;\napp.use(auth);\nrouter.get('/x', h);\n" + _MOUNT)
+    assert _koa(tmp_path, src)[0] == {"/x": "protected"}
+
+
+@pytest.mark.parametrize("write", [
+    "router.exclusive = true;", "router.opts = { exclusive: true };",
+    "Object.assign(router.opts, { exclusive: true });", "const o = router.opts;\no.exclusive = true;",
+    "router.opts['exclu' + 'sive'] = true;", "tune(router.opts);",
+])
+def test_koa_router_options_changed_in_other_ways(tmp_path, js_mode, write):
+    src = _KOA + _PRE + write + "\nrouter.use(auth);\nrouter.get('/x', h);\n" + _MOUNT
+    assert _koa(tmp_path, src)[0] == {"/x": "unknown"}
+
+
+def test_koa_two_option_objects_on_one_line(tmp_path, js_mode):
+    _koa_apart(tmp_path, {
+        "jwt": (_KJWT + "app.use(jwt(f ? { secret: 'k' } : { secret: 'k', passthrough: true }));\n"
+                "router.get('/x', h);\n" + _MOUNT, {"/x": "unknown"}),
+    })
+
+
+def test_express_two_option_objects_on_one_line(tmp_path, js_mode):
+    src = (_EXP + "const { expressjwt } = require('express-jwt');\n" + _H
+           + "app.use(expressjwt(f ? { secret: 'k', algorithms: ['HS256'] } : "
+           "{ secret: 'k', algorithms: ['HS256'], credentialsRequired: false }));\napp.get('/x', h);\n")
+    assert _states(tmp_path, {"app.js": src}) == {"/x": "unknown"}
+
+
+@pytest.mark.parametrize("code,want", [
+    ("async function main() { await db(); app.use(requireAuth); }\nmain();\napp.get('/x', h);\n", "unknown"),
+    ("const main = async () => { await db(); app.use(requireAuth); };\nmain();\napp.get('/x', h);\n", "unknown"),
+    ("async function main() { app.use(await requireAuth); }\nmain();\napp.get('/x', h);\n", "unknown"),
+    ("async function main() { await db(); app.use(requireAuth); }\nawait main();\napp.get('/x', h);\n", "protected"),
+    ("async function main() { app.use(requireAuth); await db(); }\nmain();\napp.get('/x', h);\n", "protected"),
+    ("async function main() { await db(); app.use(requireAuth); app.get('/x', h); app.listen(1); }\nmain();\n",
+     "protected"),
+], ids=["function", "arrow", "argument", "awaited", "after", "inside"])
+def test_express_registration_after_an_await(tmp_path, js_mode, code, want):
+    assert _states(tmp_path, {"app.mjs": "import express from 'express';\nconst app = express();\n"
+                              + _EJWT_ESM + _H + code}) == {"/x": want}
+
+
+def test_koa_registration_after_an_await(tmp_path, js_mode):
+    _koa_apart(tmp_path, {
+        "plain": (_PRE + "async function main() { await db(); app.use(auth); }\nmain();\nrouter.get('/x', h);\n"
+                  + _MOUNT, {"/x": "unknown"}),
+        "inside": (_PRE + "async function main() { await db(); app.use(auth); router.get('/x', h); "
+                   "app.use(router.routes()); }\nmain();\n", {"/x": "protected"}),
+    })
+
+
+def test_namespace_imports_that_are_called(tmp_path, js_mode):
+    src = ("import * as express from 'express';\nimport * as jwt from 'express-jwt';\nconst app = express();\n"
+           "const r = express.Router();\napp.use(jwt({ secret: 'k', algorithms: ['HS256'] }));\n"
+           "r.get('/x', (q, s) => {});\napp.use(r);\n")
+    assert _states(tmp_path / "e", {"app.ts": src}) == {"/x": "protected"}
+    src = ("import * as Koa from 'koa';\nimport * as Router from '@koa/router';\nimport * as jwt from 'koa-jwt';\n"
+           "const app = new Koa();\nconst r = new Router();\napp.use(jwt({ secret: 'k' }));\n"
+           "r.get('/x', (ctx) => {});\napp.use(r.routes());\n")
+    assert _koa(tmp_path / "k", "", {"app.ts": src})[0] == {"/x": "protected"}
+
+
+def test_koa_generator_middleware_is_not_read(tmp_path, js_mode):
+    mw = ("app.use(function* (ctx, next) { jsonwebtoken.verify(ctx.headers.authorization, 'k'); next() });\n")
+    assert _koa(tmp_path, _KOA + _VERIFY + mw + "router.get('/x', h);\n" + _MOUNT)[0] == {"/x": "unknown"}
+
+
+def test_koa_receivers_mounts_and_lists_that_are_not_certain(tmp_path, js_mode):
+    mount = "const mount = require('koa-mount');\n" + _PRE
+    strict = mount + "const s = new Router({ sensitive: true });\napp.use(mount('/a', auth));\n"
+    p = _PRE + "const p = new Router();\n"
+    _koa_apart(tmp_path, {
+        # only the prefix that `koa-mount` itself puts on the route is compared as that of the middleware
+        "router_prefix": (mount + "app.use(mount('/a', auth));\nconst sub = new Router();\nrouter.get('/x', h);\n"
+                          "sub.use('/a', router.routes());\napp.use(sub.routes());\n", None),
+        "one_router_cased": (strict + "s.get('/x', h);\nrouter.use('/a', s.routes());\n" + _MOUNT, None),
+        "cased_in_one_branch": (mount + "const s = new Router(f ? { sensitive: true } : { sensitive: false });\n"
+                                "app.use(mount('/a', auth));\ns.get('/a/x', h);\napp.use(s.routes());\n", None),
+        "exclusive_parent": (p.replace("new Router();", "new Router({ exclusive: true });")
+                             + "router.use(auth);\nrouter.get('/x', h);\np.use('/p', router.routes());\n"
+                             "app.use(p.routes());\n", None),
+        "prefix_after_copy": (p + "router.get('/x', h);\np.use(auth);\np.use(router.routes());\n"
+                              "router.prefix('/c');\napp.use(p.routes());\n", None),
+        "one_of_two": (_PRE + "const b = new Router();\nconst t = f ? router : b;\nt.use(auth);\n"
+                       "router.get('/x', h);\n" + _MOUNT + "app.use(b.routes());\n", None),
+        "spread_in_compose": ("const compose = require('koa-compose');\n" + _PRE
+                              + "app.use(compose([...stack, auth]));\nrouter.get('/x', h);\n" + _MOUNT, None),
+    })
+    mixed = (p + "router.use(auth);\nrouter.get('/x', h);\np.get('/p', h);\n"
+             "app.use(flag ? router.routes() : p.routes());\n")
+    assert _koa(tmp_path / "mixed", _KOA + mixed)[0]["/x"] == "unknown"
+
+
+@pytest.mark.parametrize("write", [
+    "function fill(c) { Object.assign(c, c.query) }\napp.use((ctx, n) => { fill(ctx); return n() });",
+    "app.use((ctx, n) => { const s = ctx.state || {}; s[ctx.query.k] = 1; return n() });",
+    "app.use((ctx, n) => { register({ store: ctx.state }); return n() });",
+])
+def test_koa_state_handed_on(tmp_path, js_mode, write):
+    src = _KOA + _PRE + write + "\napp.use(auth);\nrouter.get('/x', h);\n" + _MOUNT
+    assert _koa(tmp_path, src)[0] == {"/x": "unknown"}
+
+
+@pytest.mark.parametrize("write", ["const { opts } = router;\nopts.exclusive = true;",
+                                   "Object.assign(router, { exclusive: true });"])
+def test_koa_router_options_taken_out_or_merged(tmp_path, js_mode, write):
+    src = _KOA + _PRE + write + "\nrouter.use(auth);\nrouter.get('/x', h);\n" + _MOUNT
+    assert _koa(tmp_path, src)[0] == {"/x": "unknown"}
+
+
+def test_koa_app_use_with_a_path_proves_nothing(tmp_path, js_mode):
+    # Koa's `app.use` takes a function: what this does is not known
+    src = _KOA + _PRE + "app.use('/x', auth);\nrouter.get('/x', h);\nrouter.get('/y', h);\n" + _MOUNT
+    assert _koa(tmp_path, src)[0] == {"/x": "unknown", "/y": "unknown"}
+
+
+@pytest.mark.parametrize("child,late", [
+    ("module.exports = c;\n", "const c = require('./c');\nc.use(jwt({ secret: 'k' }));\nc.get('/y', (ctx) => {});\n"),
+    ("const add = () => { c.use(jwt({ secret: 'k' })); c.get('/y', (ctx) => {}) };\nmodule.exports = { c, add };\n",
+     "const { add } = require('./c');\nadd();\n"),
+], ids=["another_file", "called_from_another_file"])
+def test_koa_copy_is_not_followed_into_other_files(tmp_path, js_mode, child, late):
+    """What a router is given from another file after it was copied is not in the copy."""
+    head = ("const Router = require('@koa/router');\nconst jwt = require('koa-jwt');\nconst c = new Router();\n"
+            "c.get('/x', (ctx) => {});\n")
+    take = "const { c } = require('./c');\n" if "add" in late else "const c = require('./c');\n"
+    src = _KOA + take + "router.use('/p', c.routes());\nrequire('./late');\n" + _MOUNT
+    states = _koa(tmp_path, src, {"c.js": head + child, "late.js": "const jwt = require('koa-jwt');\n" + late})[0]
+    assert states and "protected" not in states.values()
+
+
+def test_koa_reading_of_a_shared_helper_is_kept_apart_from_hono(tmp_path, js_mode):
+    # `x.throw(401)` ends a Koa middleware; on a Hono context it proves nothing
+    files = {
+        "need.js": "const v = require('jsonwebtoken');\nmodule.exports = function need(x) {\n"
+                   "  try { v.verify(x.req.header('a'), 'k') } catch (e) { x.throw(401) }\n};\n",
+        "koa.js": _KOA + "const need = require('./need');\n"
+                  "app.use(async (ctx, next) => { need(ctx); await next() });\nrouter.get('/k', h);\n" + _MOUNT,
+        "web.js": "const { Hono } = require('hono');\nconst site = new Hono();\nconst need = require('./need');\n"
+                  "site.use('*', async (c, next) => { need(c); await next() });\nsite.get('/e', (c) => c.text('a'));\n",
+    }
+    _w(tmp_path, files)
+    model = project.get_model(tmp_path)
+    states = {}
+    for module in (routes_koa, routes_hono):  # Koa first: what it read must not be reused
+        routes, events = module.discover(model)
+        rules_auth.check(model, routes, events)
+        states.update({r.path: r.meta["auth"]["state"] for r in routes})
+    assert states["/e"] != "protected"
+
+
+def test_koa_secret_written_where_the_code_cannot_be_read(tmp_path, js_mode):
+    deep = "const x = " + "[" * 3000 + "1" + "]" * 3000 + ";\n"
+    src = _KOA + _PRE + "require('./deep');\napp.use(auth);\nrouter.get('/x', h);\n" + _MOUNT
+    assert _koa(tmp_path, src, {"deep.js": deep})[0] == {"/x": "unknown"}

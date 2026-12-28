@@ -20,7 +20,7 @@ from typing import Literal
 
 from checks.jsengine import assumptions, casing, classes, flow, objuse, table_options, unless, writes
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, STATE_READERS, key_in, table_class
-from checks.jsengine.bindings import origins, resolve_value
+from checks.jsengine.bindings import origins, resolve_function, resolve_value
 from checks.jsengine.exprs import callee_name as _callee_name
 from checks.jsengine.exprs import hidden_writes, is_test_file as _is_test_file, proving
 from checks.jsengine.exprs import nodes as _nodes
@@ -30,6 +30,7 @@ from checks.jsengine.common import call_sites, is_generator, load_kind, text_of 
 from checks.jsengine.passport_reg import registrations
 from checks.jsengine.options import MAX_DEPTH as _MAX_DEPTH
 from checks.jsengine.options import plain_value as _plain_value
+from checks.jsengine.options import walk_parents
 from checks.jsengine.routes_express import RouterEvent, _literal_items
 from core.models import Route
 from core.paths import join_path_segments
@@ -111,45 +112,241 @@ def _may_hold_secret(e) -> bool:
     return any(p.get("spread") or p.get("key") in (None, "secret") for p in e.get("props") or [])
 
 
+# calls that change their first argument
+_ASSIGNERS = {"assign", "assignIn", "merge", "mergeWith", "extend", "defaults", "defaultsDeep",
+              "defineProperty", "defineProperties", "set", "setWith", "update", "updateWith", "setPrototypeOf"}
+_PATH_WRITERS = {"defineProperty", "set", "setWith", "update", "updateWith"}  # (target, key, value)
+# keys of a context that the proof of a denial relies on; None is a key that is not known
+_DENIAL_KEYS = {None, "__proto__", "throw", "assert", "status", "response"}
+_SECRET_KEYS = {None, "__proto__", "secret"}
+
+
+def _targets(t):
+    """The member expressions that an assignment to the target or pattern `t` writes."""
+    if not isinstance(t, dict):
+        return
+    k = t.get("k")
+    if k == "member":
+        yield t
+    elif k == "obj":
+        for p in t.get("props") or []:
+            yield from _targets(p.get("value"))
+    elif k == "arr":
+        for i in t.get("items") or []:
+            yield from _targets(i)
+    elif k == "spread":
+        yield from _targets(t.get("e"))
+    elif k == "assignx":
+        yield from _targets(t.get("target"))
+
+
+def _assigner(call) -> str | None:
+    callee = call.get("callee") or {}
+    name = callee.get("prop") if callee.get("k") == "member" else callee.get("id")
+    return name if name in _ASSIGNERS else None
+
+
+def _keys_given(name: str, args: list) -> list:
+    """[(key, value)] that the call `name(target, ...args)` writes; key None when not known."""
+    if name in _PATH_WRITERS:
+        if not args or args[0].get("k") != "str":
+            return [(None, None)]
+        head, _, rest = args[0].get("v", "").partition(".")
+        if rest:  # a path: `state.secret`
+            return [(head, {"k": "obj", "props": [{"key": rest.split(".")[0]}]})]
+        return [(head, args[1] if len(args) > 1 else None)]
+    if name == "setPrototypeOf":
+        return [(None, None)]
+    out = []
+    for a in args:
+        if a.get("k") != "obj":
+            return [(None, None)]
+        for p in a.get("props") or []:
+            out.append((None if p.get("spread") else p.get("key"), p.get("value")))
+    return out
+
+
+def _other_use(n, parent, grand, written) -> set:
+    """For a reference `n` to an object that must not change: the keys that may be written through
+    it, empty when it is only read. None stands for any key: aliased or handed on."""
+    if not isinstance(parent, dict):
+        return {None}
+    k = parent.get("k")
+    if k == "member" and parent.get("obj") is n:
+        return {parent.get("prop")} if id(parent) in written else set()
+    if k == "var" and parent.get("pattern") or k in ("unary", "expr", "loop"):
+        return set()
+    if k in ("assign", "assignx"):
+        if parent.get("target") is n or (parent.get("target") or {}).get("k") in ("obj", "arr"):
+            return set()  # a replacement is judged where it is made; a pattern only reads
+        return {None}
+    if (k == "bin" and (parent.get("op") in ("==", "===", "!=", "!==", "in", "instanceof")
+                        or parent.get("op") == "&&" and parent.get("l") is n)
+            or k == "if" and parent.get("cond") is n or k == "cond" and parent.get("test") is n
+            or k == "spread" or k is None and parent.get("spread")):
+        return set()  # a test or a copy
+    if k == "call" and _assigner(parent):
+        args = parent.get("args") or []
+        if args and args[0] is n:
+            return {key for key, _ in _keys_given(_assigner(parent), args[1:])}
+        if args and args[0].get("k") == "obj":
+            return set()  # copied into a new object
+    return {None}
+
+
+def _context_names(f) -> tuple[set, set]:
+    """(names that are surely taken for a context, names that may be one) in the file `f`."""
+    sure = {"ctx", "context"}
+    maybe = set()
+    for fn in f.functions:
+        first = fn.params[0].name if fn.params else None
+        if first:
+            maybe.add(first)
+            if _next_names(fn):
+                sure.add(first)
+    for fn in f.functions:
+        for n in _nodes(fn.body):
+            if n.get("k") == "var" and n.get("name") and (n.get("init") or {}).get("k") == "name":
+                for names in (sure, maybe):
+                    if n["init"].get("id") in names:
+                        names.add(n["name"])
+    return sure, maybe | sure
+
+
+def _passed_contexts(model, names: dict) -> None:
+    """Add to `names` ({file: (surely, maybe)}) the parameters of first-party functions that are
+    given a context, however they are named."""
+    for _ in range(3):  # a context handed on again
+        added = False
+        for rel, f in model.ir.items():
+            for fn in f.functions:
+                for c in iter_calls(fn):
+                    at = [i for i, a in enumerate(c.get("args") or [])
+                          if a.get("k") == "name" and a.get("id") in names[rel][0]]
+                    hit = resolve_function(model, rel, c.get("callee") or {}, fn) if at else None
+                    for i in at if hit else []:
+                        name = hit[1].params[i].name if i < len(hit[1].params) else None
+                        if name and name not in names[hit[0]][0]:
+                            names[hit[0]][0].add(name)
+                            names[hit[0]][1].add(name)
+                            added = True
+        if not added:
+            return
+
+
+def _is_context(e, names, fn) -> bool:
+    k = e.get("k")
+    if k == "name":
+        return e.get("id") in names or e.get("id") == "this" and is_generator(fn)
+    return k == "member" and e.get("prop") in ("ctx", "context")
+
+
+def _is_app_context(model, rel, fn, e) -> bool:
+    """Is `e` the `context` of a Koa app, the prototype of every `ctx`?"""
+    if e.get("k") != "member" or e.get("prop") != "context":
+        return False
+    base = e.get("obj") or {}
+    if base.get("k") == "member":
+        return base.get("prop") == "app"
+    if base.get("k") != "name" or base.get("id") == "this":
+        return False
+    return any(o.kind in ("param", "unknown") or o.kind == "new" and o.key == "npm:koa#default"
+               for o in origins(model, rel, base, fn))
+
+
+def _state_bindings(f, fn, loose):
+    """The names a pattern binds to the `state` of a context; "" when it is bound in another way."""
+    patterns = [p.pattern for p in fn.params[:1] if p.pattern]
+    patterns += [n["pattern"] for n in _nodes(fn.body) if n.get("k") == "var" and n.get("pattern")
+                 and n.get("init") and _is_context(n["init"], loose, fn)]
+    for pattern in patterns:
+        for p in pattern.get("props") or [] if pattern.get("k") == "obj" else []:
+            value = p.get("value") or {}
+            if p.get("spread"):
+                if fn.params and fn.params[0].pattern is not pattern:
+                    yield ""
+            elif p.get("key") == "state" and value.get("k") != "obj":
+                yield value.get("id", "") if value.get("k") == "name" else ""
+
+
+def _file_context_writes(model, rel, f, names) -> set:
+    out: set = set()
+    sure, loose = names
+    if any(i.spec.startswith("koa/lib/context") or i.spec == "koa/lib/application" for i in f.imports):
+        out.add("deny")
+    if any(fn.class_ and fn.name == "createContext" for fn in f.functions):
+        out.add("deny")
+
+    def state_use(keys):
+        if keys & _SECRET_KEYS:
+            out.add("secret")
+
+    for fn in f.functions:
+        refs = list(walk_parents(fn.body))
+        written = {id(t) for n, _, _ in refs if n.get("k") in ("assign", "assignx")
+                   for t in _targets(n.get("target"))}
+        for name in set(_state_bindings(f, fn, loose)):
+            if not name:
+                out.add("secret")
+                continue
+            for g in f.functions:
+                inner = list(walk_parents(g.body))
+                wrote = {id(t) for n, _, _ in inner if n.get("k") in ("assign", "assignx")
+                         for t in _targets(n.get("target"))}
+                if g is fn or fn.line <= g.line <= (fn.end_line or fn.line):
+                    for n, parent, grand in inner:
+                        if n.get("k") == "name" and n.get("id") == name:
+                            state_use(_other_use(n, parent, grand, wrote))
+        for n, parent, grand in refs:
+            k = n.get("k")
+            if k in ("assign", "assignx"):
+                for t in _targets(n.get("target")):
+                    base, prop = t.get("obj") or {}, t.get("prop")
+                    own = base.get("k") == "name" and base.get("id") == "this"
+                    whole = t is n.get("target")  # not a part of a pattern
+                    if (prop == "secret" and not own and _text(base) != "process.env"
+                            or prop is None and _state_holder(base)
+                            or prop == "state" and not own and (not whole or _may_hold_secret(n.get("value")))):
+                        out.add("secret")
+                    if prop in ("throw", "assert") and not own or prop == "createContext":
+                        out.add("deny")
+                    if prop is None and _is_context(base, sure, fn):
+                        out |= {"secret", "deny"}  # `ctx[key] = value`
+                    if _is_app_context(model, rel, fn, t):
+                        out.add("deny")
+            elif k == "call":
+                args = n.get("args") or []
+                name = _assigner(n)
+                if name and args and _is_context(args[0], sure, fn):
+                    for key, value in _keys_given(name, args[1:]):
+                        if key in _DENIAL_KEYS:
+                            out.add("deny")
+                        if key in (None, "__proto__") or key == "state" and _may_hold_secret(value):
+                            out.add("secret")
+            elif k == "member":
+                if n.get("prop") == "state" and _is_context(n.get("obj") or {}, loose, fn) and id(n) not in written:
+                    state_use(_other_use(n, parent, grand, written))
+                elif _is_app_context(model, rel, fn, n) and id(n) not in written:
+                    if _other_use(n, parent, grand, written) & _DENIAL_KEYS:
+                        out.add("deny")
+    return out
+
+
 def _context_writes(model) -> set:
-    """What the project writes that changes how Koa middleware denies: "secret" (`ctx.state.secret`
-    overrides the `secret` option of koa-jwt), "deny" (`throw` or `assert` of a context replaced)."""
+    """What the project does that changes how Koa middleware denies: "secret" (`ctx.state.secret`
+    overrides the `secret` option of koa-jwt: `ctx.state` is used in any way but reading a member or
+    writing a member of another name), "deny" (`throw`, `assert` or the status of a context may be
+    replaced: `app.context` or `ctx` written to or handed on)."""
     if "jsauth_context_writes" in model.cache:
         return model.cache["jsauth_context_writes"]
     out: set = set()
+    names = {rel: _context_names(f) for rel, f in model.ir.items()}
+    _passed_contexts(model, names)
     for rel, f in model.ir.items():
         if hidden_writes(model, rel):
             out |= {"secret", "deny"}
-        if unrun(model, rel):
-            continue
-        for fn in f.functions:
-            for n in _nodes(fn.body):
-                k = n.get("k")
-                if k in ("assign", "assignx"):
-                    t = n.get("target") or {}
-                    if t.get("k") != "member":
-                        continue
-                    base, prop = t.get("obj") or {}, t.get("prop")
-                    own = base.get("k") == "name" and base.get("id") == "this"
-                    if (prop == "secret" and not own and _text(base) != "process.env"
-                            or prop is None and _state_holder(base)
-                            or prop == "state" and not own and _may_hold_secret(n.get("value"))):
-                        out.add("secret")
-                    if prop in ("throw", "assert") and not own:
-                        out.add("deny")
-                elif k == "call":
-                    callee, args = n.get("callee") or {}, n.get("args") or []
-                    if (callee.get("prop") in ("assign", "defineProperty") and len(args) >= 2
-                            and args[0].get("k") == "member" and args[0].get("prop") == "context"):
-                        out.add("deny")  # `app.context` is the prototype of every `ctx`
-                    if (callee.get("prop") in ("assign", "defineProperty", "set") and len(args) >= 2
-                            and _state_holder(args[0])):
-                        if callee["prop"] == "assign":
-                            risky = any(_may_hold_secret(a) for a in args[1:])
-                        else:
-                            risky = args[1].get("k") != "str" or args[1].get("v") == "secret"
-                        if risky:
-                            out.add("secret")
+        if not unrun(model, rel):
+            out |= _file_context_writes(model, rel, f, names[rel])
     model.cache["jsauth_context_writes"] = out
     return out
 
@@ -163,6 +360,7 @@ def _pkg(key: str) -> str:
 
 
 _PASSPORT_PKGS = {"passport", "koa-passport"}
+_KOA_THROWERS = {"koa-jwt", "koa-basic-auth", "koa-passport"}
 
 
 def _top_fn(model, file: str):
@@ -224,6 +422,8 @@ def _weak_auth(model, origin) -> str | None:
             return "server state may be written in a file the engine does not analyse, or in a test file"
     if pkg == "koa-jwt" and "secret" in _context_writes(model):
         return "`ctx.state.secret` overrides the secret option, and the project may write it"
+    if pkg in _KOA_THROWERS and "deny" in _context_writes(model):
+        return "it denies with `ctx.throw`, and the project may replace that"
     fn = _top_fn(model, origin.file)
     args = site.get("args") or []
     if fn is None:
@@ -396,9 +596,11 @@ def _first_deny(model, rel, f: FunctionIR, nexts, hinted: bool):
     return min(hits) if hits else None
 
 
-def _next_names(f: FunctionIR) -> set[str]:
+def _next_names(f: FunctionIR, koa: bool = False) -> set[str]:
     """The parameters that are `next`: the one called next, the third of three, and the second of
-    two when it is called with no arguments (Hono and Koa)."""
+    two when it is called with no arguments (Hono). Koa passes `next` second, whatever the names."""
+    if koa:
+        return {p.name for p in f.params[1:2] if p.name}
     nexts = {p.name for p in f.params if p.name == "next"}
     if len(f.params) == 3 and f.params[2].name:
         nexts.add(f.params[2].name)
@@ -444,7 +646,7 @@ def _delegate_hook(model, rel, f, depth, style):
                 h = _first_party(model, o, f, rel)
                 if h is None or _analyze_fn(model, o.file, h, depth + 1).cls != "protective":
                     return ()
-                here = tuple(i for i, p in enumerate(h.params) if p.name in _next_names(h))
+                here = tuple(i for i, p in enumerate(h.params) if p.name in _next_names(h, _is_koa(model)))
             else:
                 return ()
             positions = here if positions is None else tuple(i for i in positions if i in here)
@@ -468,7 +670,7 @@ def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
     base = rel.rsplit("/", 1)[-1]
     hinted = bool((f.name and AUTH_NAME_HINT.search(f.name)) or AUTH_NAME_HINT.search(base))
     names = [p.name for p in f.params if p.name]
-    nexts = _next_names(f)
+    nexts = _next_names(f, _is_koa(model))
     if hidden_writes(model, rel):
         return _Cls("unknown", f"{where}: {rel} is nested too deeply to read in full, so the function or what "
                                f"it uses may be changed", files=[rel])
@@ -703,6 +905,17 @@ def _segs(p: str | None) -> list[str]:
 
 
 _SPECIAL = re.compile(r"[*?+()\[\]{}]")
+_PLAIN_PARAM = re.compile(r":\w+\Z")
+
+
+def _plain_segment(p: str) -> bool:
+    """Is middleware path segment `p` a literal or a `:name`?"""
+    return bool(_PLAIN_PARAM.match(p)) or ":" not in p and not _SPECIAL.search(p)
+
+
+def _loose_segment(s: str) -> bool:
+    """May route segment `s` stand for nothing, or for more than one segment?"""
+    return "*" in s or "?" in s or "{" in s or "}" in s or "(" in s and ".*" in s
 
 
 def _match_express(P: list[str], S: list[str], cased: bool = False) -> str:
@@ -712,8 +925,10 @@ def _match_express(P: list[str], S: list[str], cased: bool = False) -> str:
     out = "yes"
     for p, s in zip(P, S):
         if p.startswith(":"):
+            if not _PLAIN_PARAM.match(p) or _loose_segment(s):
+                out = "maybe"
             continue
-        if _SPECIAL.search(p):
+        if _SPECIAL.search(p) or ":" in p:
             out = "maybe"
         elif p.lower() != s.lower():
             return "no"
@@ -752,7 +967,10 @@ def _match(framework: str, ev: RouterEvent, path: str, dynamic: bool, cased: boo
     if ev.meta.get("path_dynamic") or ev.meta.get("path_regex") or dynamic:
         return "maybe"
     S = _segs(path)
-    return _match_hono(P, S) if framework == "hono" else _match_express(P, S, cased)
+    if framework == "hono":
+        return _match_hono(P, S)
+    found = _match_express(P, S, cased)
+    return "maybe" if found == "yes" and not ev.path.startswith("/") else found
 
 
 # -- resolution -----------------------------------------------------------------
@@ -865,16 +1083,28 @@ def _unconditional(fn: FunctionIR, c: dict) -> bool:
     return False
 
 
-def _may_be_skipped(fn: FunctionIR, c: dict) -> bool:
-    """May `fn` return or throw before it reaches the top-level statement of call `c`? In a method,
-    an `await` before it also lets the caller go on without it."""
-    leaves = ("return", "throw", "await") if fn.class_ else ("return", "throw")
+def _may_be_skipped(fn: FunctionIR, c: dict, awaited: bool = False) -> bool:
+    """May `fn` return or throw before it reaches the top-level statement of call `c`, or let its
+    caller go on without it by an `await` before the call? `awaited`: the module itself waits for
+    `fn` to finish (never taken so for a method)."""
+    leaves = ("return", "throw") if awaited and not fn.class_ else ("return", "throw", "await")
     for st in fn.body:
         if st.get("k") == "expr" and any(n is c for n in _nodes(st)):
-            return False
+            # what is awaited for an argument or the receiver is awaited before the call
+            return "await" in leaves and any(n.get("k") == "await" for n in _nodes([c.get("callee"), c.get("args")]))
         if any(n.get("k") in leaves for n in _nodes(st)):
             return True
     return False
+
+
+def _awaited(model, rel: str, fn: FunctionIR) -> bool:
+    """Is the only call of `fn` a top-level `await` of the module?"""
+    sites = call_sites(model, rel, fn.id)
+    if len(sites) != 1:
+        return False
+    _, sfn, c = sites[0]
+    return any(st.get("k") == "expr" and (st.get("e") or {}).get("k") == "await"
+               and any(n is c for n in _nodes(st)) for st in sfn.body) and _unconditional(sfn, c)
 
 
 def _abs_pos(model, ev: RouterEvent):
@@ -907,7 +1137,7 @@ def _order(model, u: RouterEvent, anchor: RouterEvent) -> str:
         return "unprovable"  # conditional, in a callback or loop: it may not run
     if u.fn_file == anchor.fn_file and u.fn.id == anchor.fn.id:
         return "before"
-    if u.fn.id != model.ir[u.fn_file].top and _may_be_skipped(u.fn, u.site):
+    if u.fn.id != model.ir[u.fn_file].top and _may_be_skipped(u.fn, u.site, _awaited(model, u.fn_file, u.fn)):
         return "unprovable"
     pu, pa = _abs_pos(model, u), _abs_pos(model, anchor)
     if pu is None or pa is None:
@@ -949,12 +1179,23 @@ def _copy_order(model, u: RouterEvent, mount: RouterEvent, order: str) -> str:
 
 def _match_koa(model, u: RouterEvent, remaining: str, dynamic: bool, chain, ev, level: int) -> str:
     """`_match` with what the Koa routers and `koa-mount` do differently."""
+    if u.path is not None and _segs(u.path) and not (u.meta.get("path_dynamic") or u.meta.get("path_regex")):
+        if "mounted_at" in u.meta:
+            # `koa-mount` compares the path as it is written, case included
+            M, S = _segs(u.path), _segs(remaining)
+            if any(":" in p or "*" in p or "(" in p for p in M):
+                return "maybe"
+            if S[:len(M)] != M and [x.lower() for x in S[:len(M)]] == [x.lower() for x in M]:
+                return "maybe"
+        elif (not u.path.startswith("/") or u.path.endswith("/") or "//" in u.path
+                or not all(map(_plain_segment, _segs(u.path)))):
+            return "maybe"
     m = _match("koa", u, remaining, dynamic, bool(u.meta.get("cased")))
     if m != "yes" or u.path is None:
         return m
     if "mounted_at" not in u.meta:
         # version 16 of @koa/router matches `use('/', mw)` against the root path only
-        if u.path == "*" or u.path == "/" and _segs(remaining):
+        if u.path == "/" and _segs(remaining):
             return "maybe"
         return m
     if not _segs(u.path):

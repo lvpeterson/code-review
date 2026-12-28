@@ -73,8 +73,8 @@ _HONO_JWT_APP = ("import { Hono } from 'hono';\nimport { jwt } from 'hono/jwt';\
 
 @pytest.mark.parametrize("framework, source, noted", [
     ("express", _JWT_APP % _JWT, True),
-    # the gap the note names first: the route is live before the guard, and still counts as protected
-    ("express", _JWT_APP % ("async function setup() {\n  await db.connect();\n  " + _JWT + "}\nsetup();\n"), True),
+    # the route is live before the guard: it is not counted as protected, so there is nothing to note
+    ("express", _JWT_APP % ("async function setup() {\n  await db.connect();\n  " + _JWT + "}\nsetup();\n"), False),
     ("hono", _HONO_JWT_APP, True),
     ("express", _JWT_APP % "", False),
     ("express", _JWT_APP % _JWT.replace("'k'", "process.env.S"), False),
@@ -85,7 +85,7 @@ def test_scan_note_names_the_known_gaps_when_a_route_is_protected(tmp_path, js_m
     notes = [n for n in _run(tmp_path, framework).notes if "counted as protected" in n]
     assert len(notes) == noted
     if noted:
-        assert "async setup function" in notes[0] and "languages/javascript/README.md" in notes[0]
+        assert "languages/javascript/README.md" in notes[0]
         assert "require('my-settings').prefix" in notes[0]
         assert "assigns another router to its own parameter" in notes[0]
         assert "renamed `module.require` or `import.meta`" in notes[0]
