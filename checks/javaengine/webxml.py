@@ -32,6 +32,8 @@ class FilterDef:
     patterns: list[str]
     servlet_names: list[str]
     line: int
+    request_patterns: list[str] = field(default_factory=list)   # url-patterns that see direct requests
+    plain: bool = True                                          # no init-param
 
 
 @dataclass
@@ -140,7 +142,8 @@ def _fill(w: WebXml, top: _El) -> None:
         by_name[name].patterns += el.texts("url-pattern")
     for el in top.all("filter"):
         name = el.one("filter-name") or ""
-        filters[name] = FilterDef(name, el.one("filter-class"), [], [], el.line)
+        filters[name] = FilterDef(name, el.one("filter-class"), [], [], el.line,
+                                  plain=not el.all("init-param"))
         w.filters.append(filters[name])
     for el in top.all("filter-mapping"):
         name = el.one("filter-name") or ""
@@ -149,6 +152,8 @@ def _fill(w: WebXml, top: _El) -> None:
             w.filters.append(filters[name])
         filters[name].patterns += el.texts("url-pattern")
         filters[name].servlet_names += el.texts("servlet-name")
+        if not el.all("dispatcher") or "REQUEST" in el.texts("dispatcher"):
+            filters[name].request_patterns += el.texts("url-pattern")
     for el in top.all("security-constraint"):
         auth = el.all("auth-constraint")
         roles = [r for a in auth for r in a.texts("role-name")] if auth else None

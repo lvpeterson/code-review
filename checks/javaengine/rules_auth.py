@@ -1,10 +1,11 @@
 """Auth findings: JAVA-AUTHZ-001 (route without effective auth), JAVA-AUTHZ-003 (method
 security annotation that is not enabled), JAVA-AUTHZ-008 (route excluded from Spring Security), JAVA-AUTHZ-005 (proxy self-invocation),
-JAVA-AUTHZ-002 (authorization check that never denies).
+JAVA-AUTHZ-002 (authorization check that never denies), JAVA-AUTHZ-007 (security constraint that leaves
+HTTP methods uncovered).
 """
 from __future__ import annotations
 
-from checks.javaengine import auth, guards, security_spring, units
+from checks.javaengine import auth, auth_servlet, guards, security_spring, units
 from checks.javaengine.findings import java_finding
 from checks.javaengine.ir import iter_methods, iter_types
 
@@ -62,6 +63,12 @@ def check(model, routes) -> list:
             out.extend(_method_security_findings(model, sec))
         except Exception as exc:  # noqa: BLE001
             _failed(model, "JAVA-AUTHZ-003 method security check", exc)
+    try:
+        out.extend(java_finding("JAVA-AUTHZ-007", severity, title, description, file, line,
+                                confidence=confidence)
+                   for severity, title, description, file, line, confidence in auth_servlet.verb_findings(model))
+    except Exception as exc:  # noqa: BLE001
+        _failed(model, "JAVA-AUTHZ-007 security constraint check", exc)
     try:
         out.extend(check_self_invocation(model))
     except Exception as exc:  # noqa: BLE001
@@ -164,7 +171,7 @@ def _route_findings(route, v) -> list:
             f"{verbs} {route.path} ({route.handler_name}): authentication could not be determined "
             f"({v.reason}). Review manually.",
             route.file, route.line, route=route, confidence="REVIEW"))
-    elif v.state == "public" and v.source.startswith("SecurityFilterChain "):
+    elif v.state == "public" and v.source and not v.source.startswith("@"):   # public by configuration
         out.append(java_finding(
             "JAVA-AUTHZ-001", "info", title,
             f"{verbs} {route.path} ({route.handler_name}) is explicitly public per {v.source}.",

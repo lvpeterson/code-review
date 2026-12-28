@@ -1493,7 +1493,8 @@ class _Discovery:
             out.append(Route(path=path, methods=list(verbs), handler_name=name, file=f.path, line=line,
                              raw_snippet=f"{reg.source} {name}", source_start_line=start,
                              source_end_line=end,
-                             meta={**meta, "handler": handler, "partial": bool(partial)}))
+                             meta={**meta, "handler": handler, "partial": bool(partial),
+                                   "servlet_class": t.qualified}))
         return out
 
     def run(self) -> list[Route]:

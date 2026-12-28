@@ -2749,7 +2749,7 @@ def _closure_target(model, e, f: FileIR, t: TypeDecl, m: Method, beans: list,
 
 
 def _filter_registrations(model) -> list[Registration]:
-    from checks.javaengine import security_spring      # imports this module in turn
+    from checks.javaengine import auth_servlet, security_spring      # import this module in turn
 
     found = [g for g in discover(model) if g.kind in _FILTER_KINDS]
     built: dict[str, list] = {}
@@ -2799,7 +2799,11 @@ def _filter_registrations(model) -> list[Registration]:
             exprs = [a.args[k] for k in ("value", "urlPatterns") if k in a.args]
             values = [model.index.string_values(e, f, t) for e in exprs]
             ok = bool(exprs) and all(v is not None for v in values)
-            add(g, [p for v in values for p in v] if ok else None, ok, "@WebFilter", t.file)
+            add(g, [p for v in values for p in v] if ok else None,
+                ok and auth_servlet.web_filter_certain(model, t), "@WebFilter", t.file)
+        if g.kind == "servlet_filter":
+            for patterns, certain, reason, module in auth_servlet.web_registrations(model, g, t):
+                out.append(Registration(g, patterns, [], certain, reason, module))
     for g, _, m in beans:
         if g.qualified not in built:
             add(g, None, True, "a filter bean", g.file)
@@ -2850,13 +2854,18 @@ def _servlet_match(pattern: str, path: str) -> bool:
     return path == pattern
 
 
-def _reaches(r: Registration, path: str) -> tuple[bool, bool]:
+def _reaches(r: Registration, path: str, kind: str | None = None) -> tuple[bool, bool]:
     """(may apply, surely applies) for one registration and path."""
     from checks.javaengine import security_spring as sec
 
     if r.guard.kind == "servlet_filter":
         if r.patterns is None:
             return True, True
+        if kind in ("prefix", "extension", "default"):   # the route is a set of paths
+            from checks.javaengine import auth_servlet
+
+            got = [auth_servlet.relation(p, path, kind) for p in r.patterns]
+            return any(x != "none" for x in got), "full" in got
         # a route template may stand for a path that the pattern names: it then only may apply
         hit = any(_servlet_match(p, path) for p in r.patterns)
         maybe = "{" in path or any(not p.startswith(("/", "*.")) for p in r.patterns)
@@ -2876,7 +2885,7 @@ def applying(model, route, unit_dirs: list[str] | None, kinds: set[str]) -> list
     for r in registrations(model):
         if r.guard.kind not in kinds or (unit_dirs is not None and r.module not in unit_dirs):
             continue
-        may, sure = (True, False) if unread else _reaches(r, path)
+        may, sure = (True, False) if unread else _reaches(r, path, route.meta.get("pattern_kind"))
         if may:
             out.append((r, sure and r.resolved))
     return out

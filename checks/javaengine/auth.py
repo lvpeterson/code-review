@@ -6,7 +6,7 @@ cannot decide is `unknown` (reported at confidence REVIEW), never `protected` or
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from checks.javaengine import guards, security_spring, units
 from checks.javaengine.ir import Annotation, FileIR, Method, TypeDecl, iter_types
@@ -684,7 +684,7 @@ def _replaced_in_config(model, method: str) -> str:
     return ""
 
 
-def _resolve_view(model, sec, route) -> AuthVerdict:
+def _resolve_view(model, sec, route, unit: str) -> AuthVerdict:
     mstate, msource, mreason = _method_verdict(model, sec, route)
     own = _replaced_in_config(model, "accessDecisionManager") if mstate in ("protected", "public") else ""
     if own:
@@ -710,7 +710,9 @@ def _resolve_view(model, sec, route) -> AuthVerdict:
         ignored = False if unresolved_path else _url_verdict(model, sec, route).ignored
         verdict = AuthVerdict("unknown", "", why, ignored)
     else:
-        u = _url_verdict(model, sec, route)
+        from checks.javaengine import auth_servlet      # imports this module in turn
+
+        u = auth_servlet.limit_url(model, sec, route, unit, _url_verdict(model, sec, route))
         if u.state == "protected":
             verdict = u
         elif mstate == "public" and u.state == "unknown" and (u.guarded or msource.endswith(_NEVER_DENIES)):
@@ -732,11 +734,129 @@ def _resolve_view(model, sec, route) -> AuthVerdict:
     return verdict
 
 
+# -- layers ---------------------------------------------------------------------
+
+def combine_layers(verdicts: list[AuthVerdict]) -> AuthVerdict:
+    """Independent protections of one request: any that protects is enough; failing that, any that
+    cannot be decided makes the whole unknown; else public if one of them declares it."""
+    ignored = any(v.ignored for v in verdicts)
+    guarded = any(v.guarded for v in verdicts)
+
+    def joined(vs) -> str:
+        return "; ".join(dict.fromkeys(v.reason for v in vs if v.reason))
+
+    hit = next((v for v in verdicts if v.state == "protected"), None)
+    if hit:
+        return AuthVerdict("protected", hit.source, hit.reason, ignored, guarded)
+    unknown = [v for v in verdicts if v.state == "unknown"]
+    if unknown:
+        return AuthVerdict("unknown", "", joined(unknown), ignored, guarded)
+    public = [v for v in verdicts if v.state == "public"]
+    if public:   # an annotation on the code speaks before configuration
+        hit = next((v for v in public if v.source.startswith("@")), public[0])
+        return AuthVerdict("public", hit.source, hit.reason, ignored, guarded)
+    return AuthVerdict("unprotected", next((v.source for v in verdicts if v.source), ""),
+                       joined(verdicts), ignored, guarded)
+
+
+_AUTH_CALLS = ("isUserInRole", "getUserPrincipal", "getRemoteUser", "authenticate")
+_MAX_HELPERS = 3
+
+
+def handler_checks(model, route) -> str | None:
+    """The in-method check the handler, or a method of its own classes it calls, makes."""
+    found = _locate(model, route)
+    if found is None or found[2] is None:
+        return None
+    t, f, own = found
+    chain = [t, *model.index.supertypes(t)]
+    todo, seen = [(own, t, f, 0)], {id(own)}
+    while todo:
+        m, owner, of, depth = todo.pop(0)
+        nodes = list(guards._walk(m.body or []))
+        sessions = {p.name for p in m.params if simple(p.type) == "HttpSession"}
+        sessions |= {x.name for c in chain for x in c.fields if simple(x.type) == "HttpSession"}
+        sessions |= {d.get("name") for d in nodes if d.get("k") == "local"
+                     and (simple(str(d.get("type"))) == "HttpSession"
+                          or (d.get("init") or {}).get("name") == "getSession")}
+        for d in nodes:
+            if d.get("k") != "call":
+                continue
+            name, obj = d.get("name"), d.get("obj") or {}
+            if name in _AUTH_CALLS:
+                return name
+            holder = obj.get("id") or obj.get("name")
+            if name == "getAttribute" and d.get("args") and (
+                    obj.get("name") == "getSession" or holder in sessions or "session" in str(holder).lower()):
+                values = model.index.string_values(d["args"][0], of, owner, m)
+                if values is None or any(guards._AUTH_RE.search(v) for v in values):
+                    return "a session attribute check"
+            if depth < _MAX_HELPERS and (not obj or obj.get("k") == "this"):
+                for c in chain:
+                    for x in c.methods:
+                        if x.name == name and id(x) not in seen:
+                            seen.add(id(x))
+                            todo.append((x, c, model.index.file_of(c), depth + 1))
+    return None
+
+
+def _url_layer(model, sec, route, unit: str) -> AuthVerdict:
+    """Spring URL rules and filters for a servlet or JAX-RS route, which has no method security."""
+    from checks.javaengine import auth_servlet
+
+    unresolved = bool(route.meta.get("path_unresolved")) or route.path == "<unresolved>"
+    if route.meta.get("auth_unresolved") or route.meta.get("partial") or unresolved:
+        ignored = False if unresolved else _url_verdict(model, sec, route).ignored
+        why = route.meta.get("auth_unresolved") or (
+            "handler overlaps a syntax error" if route.meta.get("partial") else "route path not resolvable")
+        return AuthVerdict("unknown", "", why, ignored)
+    return auth_servlet.limit_url(model, sec, route, unit, _url_verdict(model, sec, route))
+
+
+def _layered(model, sec, route, unit: str) -> AuthVerdict:
+    """The verdict of one unit: every layer, method by method, the least protected method decides."""
+    from checks.javaengine import auth_servlet
+
+    kind = route.meta.get("kind")
+    if kind not in auth_servlet.SERVLET_STACK:
+        return _resolve_view(model, sec, route, unit)
+    spring = kind in ("spring", "springdata")
+    unsure = route.meta.get("auth_unresolved") or route.meta.get("partial") \
+        or route.meta.get("path_unresolved") or route.path == "<unresolved>"
+    if unsure:   # nothing about paths or registration can be relied on
+        return _resolve_view(model, sec, route, unit) if spring else _url_layer(model, sec, route, unit)
+    verbs = auth_servlet.verbs_of(route)
+    container = {v: auth_servlet.container_verdict(model, unit, route, v) for v in verbs}
+    filters = auth_servlet.filter_layer(model, unit, route)
+    if spring and filters is None and not any(container.values()):
+        return _resolve_view(model, sec, route, unit)
+    got = []
+    for verb in verbs:
+        one = replace(route, methods=[verb])
+        layers = [_resolve_view(model, sec, one, unit) if spring else _url_layer(model, sec, one, unit),
+                  container[verb], filters]
+        if kind == "jaxrs" and (route.auth_decorators or route.explicit_access):
+            layers.append(AuthVerdict("unknown", "", "JAX-RS security annotations are not evaluated"))
+        got.append(combine_layers([v for v in layers if v is not None]))
+    worst = min(got, key=lambda v: _RANK[v.state])
+    out = AuthVerdict(worst.state, worst.source, worst.reason, any(v.ignored for v in got),
+                      any(v.guarded for v in got))
+    if out.state == "public" or (not spring and out.state == "unprotected"):
+        g = _guarded(model, sec, route, False, public=out.state == "public")
+        if g.state == "unknown":
+            out = AuthVerdict("unknown", "", g.reason, out.ignored, True)
+    if not spring and out.state == "unprotected":
+        check = handler_checks(model, route)
+        if check:
+            out = AuthVerdict("unknown", "", f"the handler makes its own check ({check})", out.ignored)
+    return out
+
+
 def resolve(model, sec, route) -> AuthVerdict:
     """The least protected verdict over every unit that deploys the route."""
     # a route exists where its controller is deployed, which may not be where the method is declared
     served = route.meta.get("controller_file") or route.file
-    got = [(u, _resolve_view(model, view, route)) for u, view in security_spring.views(model, sec, served)]
+    got = [(u, _layered(model, view, route, u)) for u, view in security_spring.views(model, sec, served)]
     unit, worst = min(got, key=lambda p: _RANK[p[1].state])  # ties: the first unit
     verdict = AuthVerdict(worst.state, worst.source, worst.reason, any(v.ignored for _, v in got))
     if len(got) > 1:
@@ -748,7 +868,7 @@ def resolve(model, sec, route) -> AuthVerdict:
     if _RANK[verdict.state] > _RANK["unknown"]:
         # A unit that only may deploy the code can lower a verdict to unknown, never below.
         for other, why, view in security_spring.possible_views(model, sec, served):
-            v = _resolve_view(model, view, route)
+            v = _layered(model, view, route, other)
             if _RANK[v.state] < _RANK[worst.state]:
                 reason = f"module {units.label(other)} may deploy this code ({why})"
                 if v.reason:
