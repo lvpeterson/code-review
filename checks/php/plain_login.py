@@ -1447,35 +1447,45 @@ def judged(project: Project) -> list[_Judged]:
         for _, value in _server_files(project, rel, guards)[1]:
             tail = value.replace("\\", "/").removeprefix("./")
             proof.writes.sent.before |= {r for r in project.files if r == tail or r.endswith("/" + tail)}
-    for page in found:
+    for at, page in enumerate(found):
         if budget.spent():
             out.append(_Judged(page, Login("unknown", "the time for the scan was spent"), [], []))
             continue
-        file = project.files[page.file]
-        result = proof.page(file)
-        units, keys, complete = reach.reach(page.file)
-        complete = complete and not any(u.unread for u in units)
-        steps = []
-        login, prepended = _server_files(project, page.file, guards)
-        if result is not None and result[0] == "proof":
-            before = [why for why in (proof.prepended(*p) for p in prepended[:3]) if why]
-            steps = [Step(UNKNOWN, why) for why in before] + [Step(PROOF, result[1])]
-            complete = not units[0].unread
-            steps += [Step(UNKNOWN, login)] if login and "handler" in login else []
-        else:
-            if result is not None and result[0] == "unknown":
-                steps.append(Step(UNKNOWN, result[1]))
-            elif result is not None and result[0] == "effect":
-                steps.append(Step(EFFECT, result[1]))
-            steps += [Step(UNKNOWN, why) for u in units for why in u.doubts][:3]
-            if result is not None and result[0] == "effect" \
-                    and (login or prepended or not complete or any(s.kind == UNKNOWN for s in steps)):
-                steps.insert(0, Step(UNKNOWN, f"{result[1]} comes before any login check that is understood"))
-            if login:
-                steps.append(Step(UNKNOWN, login))
-            steps += [Step(UNKNOWN, f"{where} runs code before each page") for where, _ in prepended[:1]]
-        out.append(_Judged(page, judge(steps, complete), units, keys))
+        try:
+            out.append(_judge_page(project, page, proof, reach, guards))
+        except RecursionError:
+            # what the judges have kept so far may be half done, so no later page is judged with it
+            out += [_Judged(p, Login("unknown", "some code is nested too deeply to follow"), [], [])
+                    for p in found[at:]]
+            break
     return out
+
+
+def _judge_page(project: Project, page: Page, proof: _Proof, reach: _Reach, guards: dict) -> _Judged:
+    file = project.files[page.file]
+    result = proof.page(file)
+    units, keys, complete = reach.reach(page.file)
+    complete = complete and not any(u.unread for u in units)
+    steps = []
+    login, prepended = _server_files(project, page.file, guards)
+    if result is not None and result[0] == "proof":
+        before = [why for why in (proof.prepended(*p) for p in prepended[:3]) if why]
+        steps = [Step(UNKNOWN, why) for why in before] + [Step(PROOF, result[1])]
+        complete = not units[0].unread
+        steps += [Step(UNKNOWN, login)] if login and "handler" in login else []
+    else:
+        if result is not None and result[0] == "unknown":
+            steps.append(Step(UNKNOWN, result[1]))
+        elif result is not None and result[0] == "effect":
+            steps.append(Step(EFFECT, result[1]))
+        steps += [Step(UNKNOWN, why) for u in units for why in u.doubts][:3]
+        if result is not None and result[0] == "effect" \
+                and (login or prepended or not complete or any(s.kind == UNKNOWN for s in steps)):
+            steps.insert(0, Step(UNKNOWN, f"{result[1]} comes before any login check that is understood"))
+        if login:
+            steps.append(Step(UNKNOWN, login))
+        steps += [Step(UNKNOWN, f"{where} runs code before each page") for where, _ in prepended[:1]]
+    return _Judged(page, judge(steps, complete), units, keys)
 
 
 def routes(found: list[_Judged]) -> list[Route]:

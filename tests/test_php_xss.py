@@ -104,6 +104,13 @@ PAGES = {
     # sinks
     "echo": (f"<?php echo {X};", CERTAIN_RAW),
     "echo two": (f"<?php echo 'a', {X};", CERTAIN_RAW),
+    "echo three, the middle": (f"<?php echo '<p>', {X}, '</p>';", CERTAIN_RAW),
+    "echo three, the first": (f"<?php echo {X}, 'a', 'b';", CERTAIN_RAW),
+    "echo five, the fourth": (f"<?php echo 'a', 'b', 'c', {X}, 'd';", CERTAIN_RAW),
+    "echo three, a link": (f"<?php echo '<a href=\"', {X}, '\">x</a>';", CERTAIN_RAW),
+    "echo three, escaped": (f"<?php echo '<p>', {H}, '</p>';", QUIET),
+    "echo three, a number": (f"<?php echo '<b>', (int) {X}, '</b>';", QUIET),
+    "echo five, escaped after a link": (f"<?php echo '<a href=\"/\">', {H}, '</a>', {H}, '.';", QUIET),
     "short echo": (f"<p><?= {X} ?></p>", CERTAIN_RAW),
     "short echo upper": (f"<p><?=\n  {X}\n?></p>", CERTAIN_RAW),
     "print": (f"<?php print {X};", CERTAIN_RAW),

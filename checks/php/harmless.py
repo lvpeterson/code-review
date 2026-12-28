@@ -343,7 +343,7 @@ class Settled:
         if self._written is None:
             self._written = {}
             for file in self.project.files.values():
-                if b"$_" not in file.tree.text and b"GLOBALS" not in file.tree.text \
+                if b"_" not in file.tree.text and b"GLOBALS" not in file.tree.text \
                         and b"HTTP_" not in file.tree.text:
                     continue
                 tree = file.tree
@@ -351,9 +351,9 @@ class Settled:
                 for node, depth in _preorder(tree.root):
                     del path[depth:]
                     path.append(node)
-                    if node.type != "variable_name":
+                    if node.type not in ("variable_name", "dynamic_variable_name"):
                         continue
-                    name = node_text(tree, node)[1:]
+                    name = node_text(tree, node).strip("${}'\" ")      # `${'_POST'}` too
                     if name not in SUPERGLOBALS:
                         continue
                     if self._to_unread(file, path) or self._only_trimmed(file, path):

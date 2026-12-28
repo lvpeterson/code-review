@@ -107,7 +107,8 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
 
 ## Cross-site scripting in plain PHP and HTML
 
-- **What prints:** `echo`, `print`, `<?=`, `printf`, `vprintf`, `exit`/`die`
+- **What prints:** `echo`, `print`, `<?=` (with one value: `<?= $a, $b ?>` is
+  listed as code that was not read), `printf`, `vprintf`, `exit`/`die`
   with a text, `print_r`, `var_dump` and `var_export` (not with a `true` second
   argument, which gives the text back), `fwrite`, `fputs` and
   `file_put_contents` to `php://output`, and `response()`, `new Response()` and
@@ -259,13 +260,10 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
   check stands in a file with the short tag `<?` and the server has
   `short_open_tag` off; `auto_append_file` prints something after a denial that
   ends in `return`; the password is checked against a made-up hash for unknown
-  users and the code writes the session for them too; the hash comes from the
-  client through an object that was filled from the request, `preg_match` or
-  `sscanf`, a closure by reference, a generator or a file; or the program fills
-  the password field through `${'_POST'}`. PHP-AUTHZ-004 at REVIEW may say that
-  a page goes on although its check ends in `return`. Code written to break the
-  scanner (hundreds of properties or password variables that name each other in
-  a chain) can stop the whole scan without a report.
+  users and the code writes the session for them too; or the hash comes from the
+  client through a file. PHP-AUTHZ-004 at REVIEW may say that
+  a page goes on although its check ends in `return`. When code is nested too
+  deeply to follow, that page and those after it are unknown.
 - **Missed:** a session key written by code in `vendor` or outside the project.
   A session key written by an unknown method that takes one element of the
   session by reference. A session key written by PHP in an included file with

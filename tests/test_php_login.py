@@ -952,3 +952,82 @@ def test_a_long_chain_asked_many_times_ends(tmp_path):
     result = scan(tmp_path, site)
     assert time.monotonic() - started < 10
     assert state(result) == "protected", why(result)
+
+
+KEYED = "session_start();\nrequire 'db.php';\n"
+ROW = "$u = $pdo->query('select 1')->fetch();\n"
+
+
+def verified(code, more=None):
+    """A page with a sound check, and another file that writes its key after the code given."""
+    return {**page("session_start();\n" + TEST + "echo 'x';\n"), "x.php": "<?php\n" + KEYED + code, **(more or {})}
+
+
+SENT_HASHES = {
+    "an object filled by a method": verified(
+        "require 'K.php';\n$k = new K;\n$k->load($_POST);\n"
+        "if (password_verify($_POST['p'], $k->hash)) $_SESSION['uid'] = 1;\n",
+        {"K.php": "<?php\nclass K {\n    public $hash;\n    function load($a) { foreach ($a as $x => $y) $this->$x = $y; }\n}\n"}),
+    "a property of $this": verified(
+        "require 'K.php';\n$k = new K;\n$k->load();\n"
+        "if (password_verify($_POST['p'], $k->hash)) $_SESSION['uid'] = 1;\n",
+        {"K.php": "<?php\nclass K {\n    public $hash;\n    function load() { $this->hash = $_POST['h']; }\n}\n"}),
+    "preg_match": verified(
+        "$raw = $_POST['h'];\npreg_match('/(.+)/', $raw, $m);\n"
+        "if (password_verify($_POST['p'], $m[1])) $_SESSION['uid'] = 1;\n"),
+    "a closure by reference": verified(
+        "$h = '';\n$f = function () use (&$h) { $h = $_POST['h']; };\n$f();\n"
+        "if (password_verify($_POST['p'], $h)) $_SESSION['uid'] = 1;\n"),
+    "a generator": verified(
+        "function g() { yield $_POST['h']; }\nforeach (g() as $h) {\n"
+        "    if (password_verify($_POST['p'], $h)) $_SESSION['uid'] = 1;\n}\n"),
+    "the password field is set by a computed name": verified(
+        ROW + "${'_POST'}['p'] = 'demo';\nif (password_verify($_POST['p'], $u['hash'])) $_SESSION['uid'] = 1;\n"),
+}
+
+
+@pytest.mark.parametrize("name", SENT_HASHES)
+def test_a_hash_from_the_client_is_no_login(tmp_path, name):
+    result = scan(tmp_path, SENT_HASHES[name])
+    assert state(result) != "protected", why(result)
+
+
+@pytest.mark.parametrize("code", [
+    ROW + "if (password_verify($_POST['p'], $u['hash'])) $_SESSION['uid'] = 1;\n",
+    "$u = $pdo->query('select 1')->fetchObject();\nif (password_verify($_POST['p'], $u->hash)) $_SESSION['uid'] = 1;\n",
+    ROW + "preg_match('/a/', 'abc', $m);\n$p = trim($_POST['p'] ?? '');\n"
+          "if (password_verify($p, $u['hash'])) $_SESSION['uid'] = 1;\n",
+])
+def test_a_hash_from_the_database_is_a_login(tmp_path, code):
+    result = scan(tmp_path, verified(code))
+    assert state(result) == "protected", why(result)
+
+
+LINKED = {
+    "properties": lambda n: "".join(f"$o->v{i} = $o->v{i + 1};\n" for i in range(n))
+    + "if (password_verify($_POST['p'], $o->v0)) $_SESSION['uid'] = 1;\n",
+    "password variables": lambda n: ROW + f"$p{n} = $_POST['p'];\n"
+    + "".join(f"$p{i} = $p{i + 1};\n" for i in reversed(range(n)))
+    + "if (password_verify($p0, $u['hash'])) $_SESSION['uid'] = 1;\n",
+    "constants": lambda n: "".join(f"define('C{i}', C{i + 1});\n" for i in range(n))
+    + "if (password_verify($_POST['p'], C0)) $_SESSION['uid'] = 1;\n",
+}
+
+
+@pytest.mark.parametrize("name", LINKED)
+@pytest.mark.parametrize("count", [300, 1000])
+def test_a_long_chain_never_stops_the_scan(tmp_path, name, count):
+    result = scan(tmp_path, verified(LINKED[name](count)))
+    assert state(result) != "protected", why(result)
+
+
+def test_code_too_deep_to_follow_makes_pages_unknown(tmp_path, monkeypatch):
+    from checks.php import plain_login
+
+    def deep(self, file):
+        raise RecursionError
+
+    monkeypatch.setattr(plain_login._Proof, "page", deep)
+    result = scan(tmp_path, {"p.php": ADMIN, "q.php": ADMIN})
+    assert {r.meta["auth"]["state"] for r in result.routes} == {"unknown"}
+    assert "nested too deeply" in why(result)

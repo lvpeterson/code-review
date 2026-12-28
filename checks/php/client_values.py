@@ -49,6 +49,8 @@ _PROPERTIES = frozenset({"member_access_expression", "nullsafe_member_access_exp
 _DEPTH = 6
 _NODES = 20_000         # of one question
 _SITES = 50             # calls of one function that are looked at
+_LINKS = 60             # questions that lead to one another: each takes several levels of Python's own stack
+_STEPS = 100            # the same for `surely_sent`
 
 
 class ClientValues:
@@ -78,6 +80,9 @@ class ClientValues:
             self.left = _NODES
             if self.budget is not None and self.budget.spent():
                 return True
+        if self.asking > _LINKS:
+            self._rough += 1
+            return True
         self.asking += 1
         try:
             return self._by_client(file, scope, node, seen)
@@ -147,8 +152,8 @@ class ClientValues:
         return False
 
     def _outside(self, name: str, seen: frozenset) -> bool:
-        """Whether some place puts a value of the client into a property of this name, of an object that is not
-        `$this`, or into a static one."""
+        """Whether some place puts a value of the client into a property of this name, of any object, or into a
+        static one."""
         if self._props is None:
             self._props = {}
             for file in self.project.files.values():
@@ -171,7 +176,7 @@ class ClientValues:
                             holder = part.child_by_field_name("object")
                             if part.type == "scoped_property_access_expression":
                                 key = "::" + node_text(file.tree, written).lstrip("$")
-                            elif holder is None or node_text(file.tree, holder) == "$this":
+                            elif holder is None:
                                 continue
                             else:
                                 key = node_text(file.tree, written) if written.type == "name" else ""
@@ -206,7 +211,7 @@ class ClientValues:
                               if i < len(values) and self.by_client(file, scope, values[i], seen))
             marked = seen | {func} | {(func, name) for name in given}
             if func not in self._returns:
-                self._returns[func] = [n.named_children[0] for n, _ in _preorder(body) if n.type == "return_statement"
+                self._returns[func] = [n for n, _ in _preorder(body) if n.type in ("return_statement", "yield_expression")
                                        and n.named_children and self.project.scope_at(inner, n) is func]
             return any(self.by_client(inner, func, value, marked) for value in self._returns[func])
         function = call.child_by_field_name("function")
@@ -332,7 +337,7 @@ class ClientValues:
     def _surely(self, file: PhpFile, scope: Func, node: Node | None, seen: set) -> bool:
         node = _bare(node)
         self._steps += 1
-        if node is None or self._steps > 400 or file.tree.is_unread(node):
+        if node is None or self._steps > _STEPS or file.tree.is_unread(node):
             return False
         tree = file.tree
         kind = node.type
@@ -588,6 +593,8 @@ class ClientValues:
                 parts = [c for c in node.named_children if c.type != "comment"]
                 if len(parts) > 2:
                     value, targets = parts[0], parts[1:-1]
+            elif kind == "by_ref" and node.parent.type == "anonymous_function_use_clause":
+                assigned.setdefault(node_text(tree, node).lstrip("& $"), []).append((file, scope, None))
             elif kind in ("member_call_expression", "scoped_call_expression"):
                 self._by_reference(file, scope, node, assigned)
             elif kind == "function_call_expression":
@@ -605,9 +612,9 @@ class ClientValues:
                     assigned.setdefault(node_text(tree, given[1])[1:], []).append((file, scope, None))
                 for at in tables.BY_REF.get(name, ()):
                     others = [g for i, g in enumerate(given) if i != at]
-                    if at < len(given) and others and self._request_text(tree, others):
+                    if at < len(given) and others:
                         assigned.setdefault(node_text(tree, given[at])[1:], []).extend(
-                            (file, scope, g) for g in others if "_" in node_text(tree, g))
+                            (file, scope, g) for g in others)
             elif kind == "dynamic_variable_name" and b"$_" in tree.text:
                 # `$$k = $v` with a name that is not written, in this scope
                 holder = node.parent

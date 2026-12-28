@@ -1818,11 +1818,15 @@ class _Walker(Sinks):
             self.apply(no if name == "abort_if" else yes, not self.try_depth)
 
     def on_echo_statement(self, node):
-        for child in _named(node):
-            for item in _named(child) if child.type == "sequence_expression" else (child,):
-                value = yield self.visit(item)
-                if item.type != "text_interpolation":
-                    self.emit(value, node, "echo")
+        todo = list(reversed(_named(node)))
+        while todo:
+            item = todo.pop()
+            if item.type == "sequence_expression":      # `a, b, c` is read as `a, (b, c)`
+                todo += reversed(_named(item))
+                continue
+            value = yield self.visit(item)
+            if item.type != "text_interpolation":
+                self.emit(value, node, "echo")
 
     def on_return_statement(self, node):
         child = _first(node)
