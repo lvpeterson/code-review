@@ -49,6 +49,7 @@ def test_app_says_what_was_not_checked(tmp_path, extra):
     ("tool", "#!/usr/bin/env php\n<?php echo 1;\n", True), ("tool", "#!/usr/bin/php8.3\n<?php\n", True),
     ("tool", "#!/bin/sh\necho php\n", False), ("LICENSE", "for php\n", False),
     ("a.inc", "<?php $a = 1;\n", True), ("a.inc", "<? $a = 1;\n", True), ("a.inc", "mov ax, bx\n", False),
+    ("a.inc", "<?//x\n", True), ("foo.module", "<?php\n", True), ("go.module", "x\n", False),
     ("a.inc", '<?xml version="1.0"?>\n', False), ("vendor/x/a.php", "<?php\n", False),
     ("node_modules/x/a.php", "<?php\n", False), ("composer.json", "{}", True), ("a.txt", "<?php\n", False),
 ])
@@ -60,7 +61,7 @@ def test_what_counts_as_php(tmp_path, name, content, php):
 def test_php_in_a_skipped_folder_is_detected_and_noted(tmp_path):
     _write(tmp_path, "build/page.php", "<?php echo $_GET['a'];\n")
     ((result, f),) = _cov(enumerate_target(tmp_path))
-    assert "0 PHP files" in f.description
+    assert "no PHP file was checked" in f.description and f.title.endswith("not checked")
     (note,) = [n for n in result.notes if "bin, build, dist or target" in n]
     assert "(1)" in note and "page.php" in note
 

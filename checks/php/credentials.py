@@ -1,7 +1,9 @@
 """SECRET-* over PHP and .env files.
 
-The shared rules read any `'password' => 'text'` as a credential. In PHP that is also how a validation rule, a cast, a
-form label or a translation is written, so those exact forms are left out here, and nothing that only looks like them.
+The token rules (SECRET-001..004) read the whole text. The two rules for a secret-sounding name with a value
+(SECRET-005, 006) get one line per name and value found here, for three reasons: their pattern takes far too long on
+long words, a rule looks at the first match of a line only, and PHP has forms the pattern does not know
+(`define('DB_PASSWORD', '...')`, `$config['password'] = '...'`).
 """
 from __future__ import annotations
 
@@ -9,55 +11,99 @@ import re
 from pathlib import Path
 
 from checks import secrets
-from checks.php.files import PhpFiles, collect, read
+from checks.php.files import PhpFiles, collect, read, scan_masked
 from core.models import Finding
-from core.rulescan import rel, scan_text
+from core.rulescan import dedupe, mask_comments, rel, scan_text
 
-_PAIR = re.compile(r"""(?P<q>['"])(?P<name>[\w.*-]{1,200})(?P=q)\s*=>\s*(?P<v>['"])(?P<value>[^'"\n]*)(?P=v)""")
+_GENERIC = frozenset({"SECRET-005", "SECRET-006"})
+_MAX_NAME = 200      # characters of a name (its end) and of a value (its start) that are judged
+# the lookbehind makes a search start at the first character of a word only, so a long word is read once
+_ASSIGNED = re.compile(r"""(?<![\w.-])(?P<name>[\w.-]+)["']?(?P<sep>\s*(?:\]\s*)?(?::=|=>|=|:))\s*"""
+                       r"""(?P<q>["'])(?P<value>[^"'\n]{4,})(?P=q)""")
+_DEFINED = re.compile(r"""(?i)\bdefine\s{0,20}\(\s{0,20}["'](?P<name>[\w.-]{1,200})["']\s{0,20},\s{0,20}"""
+                      r"""(?P<q>["'])(?P<value>[^"'\n]{4,})(?P=q)""")
+_SECRET_WORD = re.compile(secrets._SECRET_NAME, re.I)
+_ENV_LINE = re.compile(r"\s*(?:export\s+)?(?P<name>[\w.-]+)\s*=(?P<value>.*)")
 _CASTS = frozenset({"hashed", "encrypted"})
 _RULE = re.compile(r"(?:required|nullable|sometimes|filled|present|confirmed|string|current_password|bail)"
                    r"(?:\|[a-z_]+(?::[^|]*)?)*\Z")
 _LANG_FOLDERS = frozenset({"lang", "langs", "language", "languages", "translations", "locale", "locales", "i18n"})
 
 
-def _harmless(pair: re.Match, translated: bool) -> bool:
-    value = pair.group("value")
-    if value in _CASTS or _RULE.match(value):
-        return True
-    # a sentence or a label; a translation file has no other use for the value
-    return translated and (" " in value.strip() or _same(pair))
+def _harmless(name: str, value: str, translated: bool) -> bool:
+    """For `name => value`: a cast, a validation rule, or (in a translation file) a sentence or label."""
+    return value in _CASTS or bool(_RULE.match(value)) or (
+        translated and (" " in value.strip() or value.lower() == name.lower()))
 
 
-def _same(pair: re.Match) -> bool:
-    return pair.group("name").lower() == pair.group("value").lower()
+def _judge(items: list, file: str) -> list[Finding]:
+    """SECRET-005 and 006 for (line, name, value) items, each rewritten as one plain assignment."""
+    rules = [r for r in secrets.secret_rules() if r.id in _GENERIC]
+    items = [i for i in items if _SECRET_WORD.search(i[1][-_MAX_NAME:])]
+    text = "\n".join(f'{name[-_MAX_NAME:]} = "{value[:_MAX_NAME]}"' for _, name, value in items)
+    findings = scan_text(text, rules, file, "none")
+    for f in findings:
+        f.line = items[f.line - 1][0]
+    return findings
+
+
+def _named(masked: str, file: str) -> list[Finding]:
+    """SECRET-005 and 006 for every secret-sounding name that PHP code gives a literal."""
+    translated = bool(_LANG_FOLDERS & {p.lower() for p in Path(file).parts[:-1]})
+    sure, review = [], []        # (line, name, value)
+    for number, line in enumerate(masked.split("\n"), start=1):
+        for m in _ASSIGNED.finditer(line):
+            name, value, sep = m.group("name"), m.group("value"), m.group("sep")
+            if "]" in sep and re.search(r"\s", value.strip()):
+                continue         # $errors['password'] = 'Please enter a password'
+            if sep.endswith("=>") and _harmless(name, value, translated):
+                continue
+            # 'password' => 'password' is a field name as often as it is a default password
+            same = sep.endswith("=>") and name.lower() == value.lower()
+            (review if same else sure).append((number, name, value))
+        sure += [(number, m.group("name"), m.group("value")) for m in _DEFINED.finditer(line)]
+    out: dict[tuple, Finding] = {}
+    for items, certain in ((sure, True), (review, False)):
+        for f in _judge(items, file):
+            if not certain and f.check_id == "SECRET-006":
+                f.severity, f.confidence = "medium", "REVIEW"
+            out.setdefault((f.check_id, f.line), f)
+    return list(out.values())
+
+
+def scan_env_text(text: str, file: str) -> list[Finding]:
+    items = []
+    for number, line in enumerate(text.split("\n"), start=1):
+        m = _ENV_LINE.match(line)
+        if not m:
+            continue
+        value = m.group("value").strip()
+        if value[:1] in ("'", '"'):
+            value = value[1:].partition(value[0])[0]
+        else:
+            value = re.split(r"\s#", value, maxsplit=1)[0].strip()
+        items.append((number, m.group("name"), re.sub(r"[\"']", "x", value)))
+    return sorted(dedupe(scan_masked(mask_comments(text, "hash"), _token_rules(), file) + _judge(items, file)),
+                  key=lambda f: f.line)
+
+
+def _token_rules() -> list:
+    return [r for r in secrets.secret_rules() if r.id not in _GENERIC]
 
 
 def scan_php_text(text: str, file: str) -> list[Finding]:
-    """The harmless pairs are blanked before the scan: a rule looks at the first match of a line only, so one of them
-    could hide a real credential behind it."""
-    translated = bool(_LANG_FOLDERS & {p.lower() for p in Path(file).parts[:-1]})
-    text = _PAIR.sub(lambda m: " " * len(m.group()) if _harmless(m, translated) else m.group(), text)
-    # 'password' => 'password' is a field name as often as it is a default password: what only it causes is for review
-    sure = scan_text(_PAIR.sub(lambda m: " " * len(m.group()) if _same(m) else m.group(), text),
-                     secrets.secret_rules(), file, "hcl")
-    have = {(f.check_id, f.line) for f in sure}
-    review = [f for f in scan_text(text, secrets.secret_rules(), file, "hcl") if (f.check_id, f.line) not in have]
-    for f in review:
-        if f.check_id == "SECRET-006":
-            f.severity, f.confidence = "medium", "REVIEW"
-    return sorted(sure + review, key=lambda f: f.line)
+    masked = mask_comments(text, "hcl")
+    return sorted(scan_masked(masked, _token_rules(), file) + _named(masked, file), key=lambda f: f.line)
 
 
 def scan(root: Path, found: PhpFiles | None = None) -> tuple[list[Finding], list]:
     """(findings, [(path, why)] for the files that were not read in full)."""
     found = found or collect(root)
     findings, cut = [], []
-    for path in found.sources + found.env:
+    for i, path in enumerate(found.sources + found.env):
         text, why = read(path)
         if why:
             cut.append((path, why))
-        if path in found.env:
-            findings += scan_text(text, secrets.secret_rules(bare_assignments=True), rel(path, root), "hash")
-        else:
-            findings += scan_php_text(text, rel(path, root))
+        judge = scan_php_text if i < len(found.sources) else scan_env_text
+        findings += judge(text, rel(path, root))
     return findings, cut

@@ -38,13 +38,15 @@ def frameworks(found: PhpFiles) -> list[str]:
 def finding(root: Path, found: PhpFiles) -> Finding:
     n = len(found.sources)
     used = frameworks(found)
+    files = f"{n} PHP file{'' if n == 1 else 's'}{' (uses ' + ', '.join(used) + ')' if used else ''}"
+    ran = "only the hardcoded-credential and cryptography rules ran" if n else "no PHP file was checked"
     where = (found.composer or found.sources or found.skipped or [root])[0]
     return Finding(
         check_id="LANG-COV-001",
         severity="medium",
-        title="Language Coverage: php code was only checked for credentials and cryptography",
-        description=f"{n} PHP file{'' if n == 1 else 's'}{' (uses ' + ', '.join(used) + ')' if used else ''}: only the "
-                    "hardcoded-credential and cryptography rules ran. Not checked: routes, login and permission checks, "
+        title="Language Coverage: php code was " + ("only checked for credentials and cryptography" if n
+                                                    else "not checked"),
+        description=f"{files}: {ran}. Not checked: routes, login and permission checks, "
                     "injection (SQL, commands, file includes, unserialize), output escaping and templates, uploads, "
                     "outbound requests, configuration and Composer dependencies. The absence of other php findings "
                     "says nothing about its security. Review this code by hand.",
@@ -62,9 +64,10 @@ def _listed(root: Path, paths: list, total: int = 20) -> str:
 def notes(root: Path, found: PhpFiles, cut: list) -> list[str]:
     """`cut` holds (path, reason) for each file that was not read in full."""
     out = []
-    if found.skipped:
-        out.append(f"PHP files not checked, because their folder is named bin, build, dist or target "
-                   f"({len(found.skipped)}): {_listed(root, found.skipped)}.")
+    left = found.skipped + found.skipped_env
+    if left:
+        out.append(f"PHP or .env files not checked, because their folder is named bin, build, dist or target "
+                   f"({len(left)}): {_listed(root, left)}.")
     if cut:
         out.append(f"PHP or .env files not read in full ({len(cut)}): "
                    + "; ".join(f"{rel(p, root)} ({why})" for p, why in cut[:20])

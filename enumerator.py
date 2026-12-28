@@ -83,19 +83,22 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
         # One preparation (one helper run) serves every .NET package in this scan.
         prepared = _run_frameworks(target_path, language_name, frameworks, results, allow_degraded, prepared) or prepared
 
-    _drop_repeated_php_secrets(results)
+    _drop_repeated_php(results)
     tag_results(results)
     return results
 
 
-def _drop_repeated_php_secrets(results: list[ScanResult]) -> None:
+def _drop_repeated_php(results: list[ScanResult]) -> None:
     """php / code and crypto / php both run the credential rules, so that each is complete when it runs alone. In a
-    full scan a finding that both have stays in php / code only."""
-    seen = {(f.check_id, f.file, f.line) for r in results if (r.language, r.framework) == ("php", "code")
+    full scan a finding or note that both have stays in php / code only."""
+    code = [r for r in results if (r.language, r.framework) == ("php", "code")]
+    noted = {n for r in code for n in r.notes}
+    seen = {(f.check_id, f.file, f.line) for r in code
             for f in r.findings if f.check_id.startswith("SECRET-")}
     for r in results:
         if (r.language, r.framework) == ("crypto", "php"):
             r.findings = [f for f in r.findings if (f.check_id, f.file, f.line) not in seen]
+            r.notes = [n for n in r.notes if n not in noted]
 
 
 def _report_not_analysed(results: list[ScanResult], target_path: Path, language_name: str,

@@ -19,19 +19,24 @@ in `composer.lock`.
 
 ## Files
 
-- PHP: `.php`, `.phtml`, `.php3`-`.php8` in any case, `.inc` files with a PHP
-  open tag, and files without an extension whose first line runs `php`.
+- PHP: `.php`, `.phtml`, `.php3`-`.php8` in any case, `.inc`, `.module`, `.install`,
+  `.theme`, `.profile` and `.engine` files with a PHP open tag, and files without an extension whose first line runs `php`.
 - `.env` and `.env.*`, except `.example`, `.sample`, `.template` and `.dist`.
 - Not read: `vendor`, `node_modules` and the other folders every scanner skips.
-- PHP below a folder named `bin`, `build`, `dist` or `target` is not checked;
+- PHP in a file with any other extension (for example `.html`) is not noticed.
+- PHP and `.env` below a folder named `bin`, `build`, `dist` or `target` is not checked;
   a scan note lists it.
-- A file over 2 MB, a line over 10,000 characters and a file that cannot be
-  opened are named in a scan note. The rest of a word after 200 characters is
-  ignored without a note: no rule reads that far.
+- A file over 2 MB (read up to there) and a file that cannot be opened are
+  named in a scan note. Lines over 2,000 characters are matched in overlapping
+  pieces, so a single match longer than 300 characters can be missed there.
+- `.env` lines are never quoted in the HTML report.
 
-## Credentials in PHP arrays
+## Credentials in PHP
 
-These forms are not reported, because ordinary code is full of them:
+`$password = 'x'`, `'password' => 'x'`, `define('DB_PASSWORD', 'x')` and
+`$config['password'] = 'x'` are read. In the last form a value with a space in
+it is taken for a message (`$errors['password'] = '...'`) and not reported.
+These array forms are not reported, because ordinary code is full of them:
 
 - casts: `'password' => 'hashed'`, `'token' => 'encrypted'`
 - Laravel validation rules: `'password' => 'required|string|min:8'`

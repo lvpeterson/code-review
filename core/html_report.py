@@ -437,7 +437,10 @@ def _render_finding_snippet(finding: Finding, target_path: Path, language: str) 
 
     Python dependency and end-of-life findings get no snippet. In a setup.py the lines that
     may hold part of a secret URL are replaced, and in other Python files those with a URL
-    that has credentials: package index and repository URLs can carry them."""
+    that has credentials: package index and repository URLs can carry them. A .env file gets no
+    snippet either: the lines beside the flagged one are secrets as well."""
+    if Path(finding.file.replace("\\", "/")).name.startswith(".env"):
+        return ""
     if finding.check_id.startswith("PY-SCA-") or (finding.check_id == "CONFIG-003" and language == "python"):
         return ""
     start = finding.line - _SNIPPET_CONTEXT_LINES

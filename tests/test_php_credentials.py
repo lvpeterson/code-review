@@ -4,6 +4,7 @@ import time
 import pytest
 
 from checks.php import credentials, files
+from core.html_report import render_html
 from core.owasp_isr import isr_for
 from enumerator import enumerate_target
 
@@ -75,17 +76,70 @@ def test_real_credentials_are_kept(line, expected):
     assert expected in _secrets(line)
 
 
-def test_long_words_and_lines_are_bounded_and_noted(tmp_path):
-    _write(tmp_path, "word.php", "<?php\n$x = '" + "a" * 200_000 + "';\n$password = 'Sup3rS3cret';\n")
-    _write(tmp_path, "line.php", "<?php\n" + "md5(a) " * 20_000 + "\n$password = 'Sup3rS3cret';\n")
-    _write(tmp_path, "value.php", "<?php\n$password = '" + "b9" * 400 + "';\n")
+HOSTILE = {
+    "word": "$x = '" + "a" * 200_000 + "';", "pwd dots": "pwd." * 50_000, "passwords": ("password" * 24 + " ") * 1000,
+    "spaces": "password" + " " * 200_000, "word and spaces": ("password" + " " * 90) * 2000, "quotes": "'" * 200_000,
+    "arrows": "'password' => " * 14_000, "pairs": "'password' => 'hashed', " * 8000, "md5": "md5(" * 50_000,
+    "iv": "$" + "iv" * 100_000, "echo": "echo $a " * 25_000, "colons": "password:" * 20_000,
+    "values": ("$a = '" + "b" * 190 + "';\n") * 2500, "names": ("$" + "b" * 190 + " = 'xxxxxx';\n") * 2400,
+    "secret names": ("$" + "password" * 24 + " = 'xxxxxx';\n") * 2400,
+    "define": "define('password'," * 11_000, "openssl": "openssl_encrypt(" + "(a)," * 50_000,
+}
+
+
+@pytest.mark.parametrize("name", HOSTILE)
+def test_hostile_line_is_bounded_and_hides_nothing(tmp_path, name):
+    _write(tmp_path, "a.php", "<?php\n" + HOSTILE[name] + "\n$password = 'Sup3rS3cret';\n")
     start = time.perf_counter()
+    got = _all(enumerate_target(tmp_path), "SECRET-005")
+    assert time.perf_counter() - start < 10
+    assert ("php", "SECRET-005", HOSTILE[name].count("\n") + 3) in got
+
+
+def test_credentials_in_a_long_line_are_found(tmp_path):
+    line = "$a = 1; " * 1230 + "$password = 'Sup3rS3cret'; $k = 'AKIAABCDEFGHIJKLMNOP'; // " + "x" * 5000
+    assert {(i, n) for i, n, *_ in _secrets(line)} == {("SECRET-005", 2), ("SECRET-001", 2)}
+
+
+@pytest.mark.parametrize("line, ids", [
+    ("define('DB_PASSWORD', 'Sup3rS3cret');", ["SECRET-005"]), ('define( "DB_PASSWORD", "admin123" );', ["SECRET-006"]),
+    ("$config['password'] = 'Sup3rS3cret';", ["SECRET-005"]), ("$e['password'] = 'Please enter a password';", []),
+    ("define('DB_PASSWORD', getenv('DB_PASSWORD'));", []), ("// $password = 'Sup3rS3cret';", []),
+    ("$s = ['password' => 'The ghp_" + "a1" * 18 + " key'];", ["SECRET-003"]),
+])
+def test_php_forms(line, ids):
+    assert sorted(i for i, *_ in _secrets(line)) == ids
+
+
+def test_token_in_a_translation_is_found():
+    assert [i for i, *_ in _secrets("'token' => 'use ghp_" + "a1" * 18 + "',", "lang/en.php")] == ["SECRET-003"]
+
+
+@pytest.mark.parametrize("line, ids", [
+    ("DB_PASSWORD=Sup3r#S3cret", ["SECRET-005"]), ("export DB_PASSWORD='two words'", ["SECRET-005"]),
+    ('DB_PASSWORD="admin123" # local', ["SECRET-006"]), ("DB_PASSWORD=", []), ("DB_PASSWORD=${OTHER}", []),
+    ("DB_PASSWORD=it's\"odd", ["SECRET-005"]), ("KEY=AKIAABCDEFGHIJKLMNOP", ["SECRET-001"]), ("APP_NAME=Sup3rS3", []),
+])
+def test_env_forms(line, ids):
+    assert [f.check_id for f in credentials.scan_env_text(line, ".env")] == ids
+
+
+def test_env_lines_are_not_quoted_in_the_html_report(tmp_path):
+    _write(tmp_path, "a.php", "<?php\n")
+    _write(tmp_path, ".env", "APP_KEY=base64:Neighbour77\nDB_PASSWORD=Sup3rS3cretValue\n")
     results = enumerate_target(tmp_path)
-    assert time.perf_counter() - start < 20
-    got = sorted((f.file, f.line) for r in results for f in r.findings if f.check_id == "SECRET-005")
-    assert got == [("line.php", 3), ("value.php", 2), ("word.php", 3)]
-    (note,) = [n for r in results for n in r.notes if "not read in full" in n]
-    assert "line.php" in note and "value.php" not in note
+    assert _all(results, "SECRET-")
+    html = render_html(results, tmp_path)
+    assert "Sup3rS3cretValue" not in html and "Neighbour77" not in html
+
+
+def test_crypto_alone_has_the_notes_and_a_full_scan_has_them_once(tmp_path):
+    _write(tmp_path, "a.php", "<?php\n")
+    _write(tmp_path, "bin/b.php", "<?php\n")
+    _write(tmp_path, "build/.env", "A=1\n")
+    (alone,) = enumerate_target(tmp_path, force_language="crypto")
+    assert len(alone.notes) == 1 and "(2)" in alone.notes[0]
+    assert [n for r in enumerate_target(tmp_path) for n in r.notes] == alone.notes
 
 
 def test_large_file_is_noted(tmp_path):
