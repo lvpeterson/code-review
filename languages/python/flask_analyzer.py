@@ -302,10 +302,12 @@ class _Hook:
     confident: bool = True  # registered unconditionally and reachable from the app
     lowered: bool = False  # it would be read as denying, and a rule says that is not proven
     silent: bool = False  # not evidence at all: kept only to mark the routes it runs for
+    switched: bool = False  # whether it denies depends on a setting that was not read
 
     @property
     def source(self) -> str:
         twice = pyauth.TWICE_SOURCE if self.exempt.twice else ""
+        twice += pyauth.SWITCH_SOURCE if self.switched else ""
         return f"before_request '{self.name}' in {self.file}:{self.line}{twice}"
 
 
@@ -676,13 +678,13 @@ def _collect_hooks(project, reg, route_mods: dict) -> list:
         if mod.is_test:
             return  # hooks in test modules never count
         sym = sym or Symbol(mod.name, f"{fn.name}@{fn.lineno}", "function", fn)
-        unread = not pyauth.body_denies(project, sym)
-        other = unread and pyauth.may_deny(project, sym)
-        lowered = unread and pyauth.body_denies(project, sym, mode="blind")
+        sure, loose, lowered, switched = guards.reading(project, sym, _PROFILE)
+        unread = not sure
+        other = unread and not pyauth.body_denies(project, sym) and pyauth.may_deny(project, sym)
         silent = False
         if unread and not other and not pyauth.rests_on_unparsed(project, sym) \
                 and not pyauth.optional_unread(project, sym) and not pyauth.optional_unread(project, sym, loose=True) \
-                and not pyauth.body_denies(project, sym, mode="loose"):
+                and not loose:
             if not lowered:
                 return
             silent = True
@@ -690,15 +692,18 @@ def _collect_hooks(project, reg, route_mods: dict) -> list:
             else guards.scan_exempt(project, mod.name, sym, _PROFILE)
         if twice:  # the name it is registered by stands for more than one function
             exempt.unresolved = exempt.twice = True
-        register(mod, fn.name, fn.lineno, owner_dotted, attr, unconditional, exempt, lowered or exempt.twice, silent)
+        register(mod, fn.name, fn.lineno, owner_dotted, attr, unconditional, exempt, lowered or exempt.twice, silent,
+                 switched)
 
-    def register(mod, name, line, owner_dotted, attr, unconditional, exempt, lowered=False, silent=False):
+    def register(mod, name, line, owner_dotted, attr, unconditional, exempt, lowered=False, silent=False,
+                 switched=False):
         scope, key, owner = _hook_owner(project, reg, mod.name, owner_dotted, attr)
         confident = unconditional
         if owner is not None:
             roots = {owner[0]} | route_mods.get(owner, set())
             confident = confident and mod.name in guards.reachable(project, roots)
-        hooks.append(_Hook(name, mod.pf.rel.replace("\\", "/"), line, scope, key, exempt, confident, lowered, silent))
+        hooks.append(_Hook(name, mod.pf.rel.replace("\\", "/"), line, scope, key, exempt, confident, lowered, silent,
+                           switched))
 
     for mod in project.iter_modules(include_tests=True):
         top = {id(st) for st in mod.pf.tree.body}

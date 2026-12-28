@@ -478,12 +478,35 @@ def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
     return best
 
 
-def body_denies(project: PyProject, sym: Symbol, depth: int = 3, sure: bool = False, mode: str = "") -> bool:
+def body_denies(project: PyProject, sym: Symbol, depth: int = 3, sure: bool = False, mode: str = "",
+                skip: frozenset = frozenset()) -> bool:
     """True when `sym` visibly denies requests: strong evidence (here or in a callee),
     or weak evidence (a bare raise/abort) in the symbol's own body when its name is
     strictly auth-shaped. Validators and 404 helpers that only raise are not guards."""
-    s = deny_strength(project, sym, depth, sure=sure, mode=mode)
+    s = deny_strength(project, sym, depth, set(skip), sure=sure, mode=mode)
     return s == "strong" or (s == "weak" and bool(_is_strict_auth_name(_leaf(sym.qualname))))
+
+
+def reached(project: PyProject, sym: Symbol, depth: int = 3) -> list:
+    """`sym` and the project callees within reach of it, each as its calls run it."""
+    out = edge = [sym]
+    for _ in range(depth):
+        edge = [c for s in edge for c in called(project, s) if c.kind != "assign" and c not in out]
+        out = out + list(dict.fromkeys(edge))
+    return out
+
+
+def switched(project: PyProject, sym: Symbol) -> bool:
+    """A test that decides whether `sym` denies reads a setting the scan could not read."""
+    return sym.kind != "assign" and any(getattr(s.node, "_unread", False) for s in reached(project, sym))
+
+
+def gapped(project: PyProject, sym: Symbol) -> bool:
+    """`sym` is read differently by the rules on arguments and optional logins than without them."""
+    return sym.kind != "assign" and any(
+        s.spec or any(isinstance(n, ast.Call) and optional_login(project, s.module, n) != "no"
+                      for n in ast.walk(s.node))
+        for s in reached(project, sym))
 
 
 def unproven_order(project: PyProject, sym: Symbol) -> bool:
@@ -593,6 +616,7 @@ class Guard:
     # It would have been read as protecting, and a rule says that is not proven: rules that report on a
     # protected route still do, for review.
     lowered: bool = False
+    switched: bool = False  # unknown because it depends on a setting the scan could not read
 
 
 def unread_guard(name: str, symbol: Optional[Symbol] = None) -> Guard:
@@ -637,6 +661,7 @@ def rests_on_unparsed(project: PyProject, sym: Symbol, depth: int = 3, _seen: Op
 
 UNREAD_SOURCE = " could not be parsed and may add a guard"
 TWICE_SOURCE = " (it has more than one definition or file)"
+SWITCH_SOURCE = " (it depends on a setting the scan could not read)"
 
 _FROM = re.compile(r"^[ \t]*from[ \t]+(\.*)((?:\w[\w.]*)?)[ \t]+import[ \t]+(\([^()]{0,4000}\)|[^\n#()]+)", re.MULTILINE)
 _IMPORT = re.compile(r"^[ \t]*import[ \t]+(\w[\w., \t]*)", re.MULTILINE)
@@ -695,8 +720,9 @@ def unread_wiring(project: PyProject, marker: re.Pattern) -> list:
 
 
 def classify_guard(project: PyProject, module: str, dotted: str, known: set[str],
-                   call: Optional[ast.Call] = None) -> Guard:
-    """`call`: the guard is written as a call (a factory), whose arguments may switch its login off."""
+                   call: Optional[ast.Call]) -> Guard:
+    """`call`: the guard is written as a call (a factory), whose arguments may switch its login off; None only
+    for a bare name."""
     if _leaf(dotted) in PUBLIC_MARKERS:
         return Guard(dotted, "not_guard")
     return settle(project, module, dotted, _read_guard(project, module, dotted, known, call), frozenset(known))
@@ -718,7 +744,7 @@ def _read_guard(project: PyProject, module: str, dotted: str, known: set[str],
         # Denies only if a parameter is what the call does not give it: unknown, never "never denies".
         if optional_unread(project, run) or optional_unread(project, sym, loose=True) \
                 or body_denies(project, sym, mode="loose"):
-            return Guard(dotted, "unknown", run, lowered=lowered)
+            return Guard(dotted, "unknown", run, lowered=lowered, switched=switched(project, run))
         return Guard(dotted, "never" if _is_strict_auth_name(_leaf(sym.qualname)) else "not_guard", run,
                      lowered=lowered)
     if project.unparsed_origin(module, dotted):
@@ -753,6 +779,7 @@ class AuthResult:
     unread: list[str] = field(default_factory=list)  # names that are unknown because a file did not parse
     twice: list[str] = field(default_factory=list)  # names with more than one definition or file
     lowered: bool = False  # not protected only because a guard is not proven (`Guard.lowered`)
+    switched: list[str] = field(default_factory=list)  # names that depend on a setting that was not read
 
 
 def _join(names: list[str]) -> str:
@@ -774,8 +801,10 @@ def decide(route_guards: list[Guard], globals_: list[tuple[str, str]], lowered: 
         unread += [src for _v, src in globals_ if src.endswith(UNREAD_SOURCE)]
         twice = [g.name for g in route_guards if g.twice]
         twice += [src.partition(TWICE_SOURCE)[0] for _v, src in globals_ if TWICE_SOURCE in src]
+        switches = [g.name for g in route_guards if g.switched]
+        switches += [src.partition(SWITCH_SOURCE)[0] for _v, src in globals_ if SWITCH_SOURCE in src]
         return AuthResult(UNKNOWN, unresolved=_join(unresolved), guards=list(route_guards), unread=unread,
-                          twice=twice, lowered=lowered)
+                          twice=twice, lowered=lowered, switched=switches)
     return AuthResult(UNPROTECTED, guards=list(route_guards), lowered=lowered)
 
 
@@ -790,6 +819,8 @@ def apply(route: Route, result: AuthResult) -> None:
         route.meta["auth_twice"] = result.twice
     if result.lowered:
         route.meta["auth_lowered"] = True
+    if result.switched:
+        route.meta["auth_switch"] = result.switched
     route.auth_decorators = [g.name for g in result.guards if g.verdict == "protects"]
 
 
@@ -816,6 +847,10 @@ def missing_auth_findings(routes: list[Route]) -> list[Finding]:
                 text = ("This route is registered through a project helper, so its login check could not be "
                         "confirmed" + (f" (seen: {seen})" if seen else "") + ". Confirm it actually denies "
                         "unauthenticated requests.")
+            elif route.meta.get("auth_switch"):
+                text = (f"A login check on this route ({_join(route.meta['auth_switch'])}) depends on a setting "
+                        "the scan could not read, so whether it enforces authentication is unknown. Confirm that "
+                        "it denies unauthenticated requests with the setting as deployed.")
             elif route.meta.get("auth_twice"):
                 text = (f"A login check on this route ({_join(route.meta['auth_twice'])}) has more than one "
                         "definition or file that it may come from, so which code runs, and whether it denies, "

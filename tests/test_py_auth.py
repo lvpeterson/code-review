@@ -22,7 +22,7 @@ GUARDS = (
 
 def test_classify(tmp_path):
     p = _p(tmp_path, {"g.py": GUARDS, "v.py": "from g import *\nfrom ext import custom_auth, cached\n"})
-    v = lambda n: A.classify_guard(p, "v", n, KNOWN).verdict
+    v = lambda n: A.classify_guard(p, "v", n, KNOWN, None).verdict
     assert v("require_admin") == "protects"
     assert v("needs_token") == "protects"          # verifier call counts as deny
     assert v("via_helper") == "protects"           # deny found in a callee
@@ -35,15 +35,15 @@ def test_classify(tmp_path):
 
 def test_project_definition_beats_known_name(tmp_path):
     p = _p(tmp_path, {"d.py": "def login_required(f):\n    return f\n"})
-    assert A.classify_guard(p, "d", "login_required", KNOWN).verdict == "never"
+    assert A.classify_guard(p, "d", "login_required", KNOWN, None).verdict == "never"
 
 def test_rebound_known_name_is_not_trusted(tmp_path):
     p = _p(tmp_path, {"d.py": "login_required = make_guard()\n"})
-    assert A.classify_guard(p, "d", "login_required", KNOWN).verdict == "unknown"
+    assert A.classify_guard(p, "d", "login_required", KNOWN, None).verdict == "unknown"
 
 def test_public_marker_is_not_a_guard(tmp_path):
     p = _p(tmp_path, {"d.py": "x = 1\n"})
-    assert A.classify_guard(p, "d", "public", KNOWN).verdict == "not_guard"
+    assert A.classify_guard(p, "d", "public", KNOWN, None).verdict == "not_guard"
 
 def test_permission_class_and_status_denials(tmp_path):
     p = _p(tmp_path, {"d.py": (
@@ -51,7 +51,7 @@ def test_permission_class_and_status_denials(tmp_path):
         "class Allow:\n    def has_permission(self, request, view):\n        return True\n"
         "def resp(f):\n    def w():\n        return {}, 401\n    return w\n"
     )})
-    v = lambda n: A.classify_guard(p, "d", n, KNOWN).verdict
+    v = lambda n: A.classify_guard(p, "d", n, KNOWN, None).verdict
     assert v("Deny") == "protects"
     assert v("Allow") == "not_guard"
     assert v("resp") == "protects"
@@ -90,7 +90,7 @@ def test_apply_sets_decorators_and_source():
 
 def test_never_denies_finding(tmp_path):
     p = _p(tmp_path, {"g.py": GUARDS})
-    g = A.classify_guard(p, "g", "auth_logged", KNOWN)
+    g = A.classify_guard(p, "g", "auth_logged", KNOWN, None)
     fs = A.never_denies_findings([g, g], p)
     assert [(f.check_id, f.file, f.severity) for f in fs] == [("PY-AUTHZ-004", "g.py", "high")]
 
@@ -105,7 +105,7 @@ def test_weak_evidence_needs_auth_name(tmp_path):
         "class IsAdminPerm:\n    def helper(self):\n        raise ValueError('x')\n"
         "    def has_permission(self, request, view):\n        return True\n"
     )})
-    v = lambda n: A.classify_guard(p, "w", n, KNOWN).verdict
+    v = lambda n: A.classify_guard(p, "w", n, KNOWN, None).verdict
     assert v("validate_json") == "not_guard"
     assert v("decodes") == "not_guard"
     assert v("get_item_or_404") == "not_guard"
@@ -139,7 +139,7 @@ ROUND2 = (
 
 def test_round2_matchers(tmp_path):
     p = _p(tmp_path, {"r.py": ROUND2})
-    v = lambda n: A.classify_guard(p, "r", n, KNOWN).verdict
+    v = lambda n: A.classify_guard(p, "r", n, KNOWN, None).verdict
     for n in ("n1", "n2", "n3"):
         assert v(n) == "not_guard", n
     # resolved, no deny: "never" needs a strictly auth-shaped name
@@ -153,10 +153,10 @@ def test_round2_matchers(tmp_path):
 
 def test_never_uses_strict_name_unknown_uses_broad(tmp_path):
     p = _p(tmp_path, {"m.py": "def maybe_user(f):\n    return f\ndef require_login(f):\n    return f\n"})
-    assert A.classify_guard(p, "m", "maybe_user", KNOWN).verdict == "never"
-    assert A.classify_guard(p, "m", "require_login", KNOWN).verdict == "never"
+    assert A.classify_guard(p, "m", "maybe_user", KNOWN, None).verdict == "never"
+    assert A.classify_guard(p, "m", "require_login", KNOWN, None).verdict == "never"
     p2 = _p(tmp_path / "x", {"u.py": "from ext import require_json\n"})
-    assert A.classify_guard(p2, "u", "require_json", KNOWN).verdict == "unknown"
+    assert A.classify_guard(p2, "u", "require_json", KNOWN, None).verdict == "unknown"
 
 
 def test_round4_http_forbidden_family(tmp_path):
@@ -166,7 +166,7 @@ def test_round4_http_forbidden_family(tmp_path):
         "def gate(f):\n    def w(r):\n        if not r.ok:\n            raise web.HTTPUnauthorized()\n        return f(r)\n    return w\n"
         "def gate2(f):\n    def w(r):\n        raise web.HTTPForbidden()\n    return w\n"
     )})
-    v = lambda n: A.classify_guard(p, "h", n, KNOWN).verdict
+    v = lambda n: A.classify_guard(p, "h", n, KNOWN, None).verdict
     assert v("require_staff") == "protects"
     assert v("gate") == "protects"
     assert v("gate2") == "protects"
@@ -187,7 +187,7 @@ def test_round4_reraise_is_not_evidence(tmp_path):
         "def auth_b(f):\n    def w():\n        try:\n            return f()\n        except Exception as e:\n            raise RuntimeError('x') from e\n    return w\n"
         "def auth_c(f):\n    def w():\n        try:\n            return f()\n        except ValueError:\n            raise PermissionDenied()\n    return w\n"
     )})
-    v = lambda n: A.classify_guard(p, "x", n, KNOWN).verdict
+    v = lambda n: A.classify_guard(p, "x", n, KNOWN, None).verdict
     assert v("auth_a") == "never"
     assert v("auth_b") == "never"
     assert v("auth_c") == "protects"  # strong auth exception still counts
@@ -201,7 +201,7 @@ def test_round4_code_name_anchored(tmp_path):
         "def other_abort(f):\n    def w(r):\n        abort(HTTPStatus.NOT_FOUND)\n    return w\n"
         "def other_http(f):\n    def w(r):\n        raise HTTPException(status.HTTP_403_FORBIDDEN)\n    return w\n"
     )})
-    v = lambda n: A.classify_guard(p, "c", n, KNOWN).verdict
+    v = lambda n: A.classify_guard(p, "c", n, KNOWN, None).verdict
     assert A.deny_strength(p, p.resolve("c", "auth_cfg")) is None
     assert v("auth_cfg") == "never"
     assert A.deny_strength(p, p.resolve("c", "auth_abort")) == "strong"
@@ -218,7 +218,7 @@ def test_round4_unverified_jwt_is_not_evidence(tmp_path):
         "def auth_b(f):\n    def w(t):\n        jwt.decode(t, 'k', verify=False)\n        return f(t)\n    return w\n"
         "def auth_c(f):\n    def w(t):\n        jwt.decode(t, 'k', algorithms=['HS256'])\n        return f(t)\n    return w\n"
     )})
-    v = lambda n: A.classify_guard(p, "j", n, KNOWN).verdict
+    v = lambda n: A.classify_guard(p, "j", n, KNOWN, None).verdict
     assert v("auth_a") == "never"
     assert v("auth_b") == "never"
     assert v("auth_c") == "protects"
@@ -229,5 +229,5 @@ def test_round4_never_uses_resolved_leaf(tmp_path):
         "g.py": "def auth_logged(f):\n    return f\ndef plain(f):\n    return f\n",
         "v.py": "from g import auth_logged as deco, plain as auth_required\n",
     })
-    assert A.classify_guard(p, "v", "deco", KNOWN).verdict == "never"
-    assert A.classify_guard(p, "v", "auth_required", KNOWN).verdict == "not_guard"
+    assert A.classify_guard(p, "v", "deco", KNOWN, None).verdict == "never"
+    assert A.classify_guard(p, "v", "auth_required", KNOWN, None).verdict == "not_guard"

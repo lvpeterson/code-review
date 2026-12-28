@@ -3195,8 +3195,8 @@ class _Run:
                 dep = sym.qualname.rpartition(".")[0] if sym.kind == "method" else sym.qualname
                 if not self._credential_key(site):
                     return False
-                got = pyauth.classify_guard(self.project, sym.module, dep, set())
-                if got.twice:
+                got = pyauth.classify_guard(self.project, sym.module, dep, set(), None)
+                if got.twice or got.lowered and got.verdict != "protects" or got.verdict == "unknown":
                     self.doubted_login.add(site.id)
                 return got.verdict == "protects"
             f = f.caller
@@ -3565,7 +3565,7 @@ def _route_loads(project: PyProject, route, framework: str, sites: _Sites, hit) 
         unread = route.meta.get("auth_unread", ())
         state = route.meta.get("auth_normal", route.meta.get("auth_state"))  # as for a direct registration
         login = (state == pyauth.UNPROTECTED or bool(unread)) and run.login_lookup(site)
-        if login and state == pyauth.UNPROTECTED:
+        if login and state == pyauth.UNPROTECTED and not route.meta.get("auth_lowered"):
             continue  # AUTH-001 covers the open route; there is no user to own the row yet
         reached |= site.param_names
         verdict = run.ownership(site)
@@ -3576,7 +3576,7 @@ def _route_loads(project: PyProject, route, framework: str, sites: _Sites, hit) 
         if verdict == UNCLEAR:
             review.append("an access check is there but could not be read")
         if site.id in run.doubted_login:
-            review.append("this looks like a sign-in lookup, and its dependency has more than one definition or file")
+            review.append("this looks like a sign-in lookup, and its dependency has more than one definition or file, or is not proven to deny")
         # A login dependency says nothing about whose object it is; only a guard named like a check may.
         elif any({s.lower() for s in pyauth._NAME_SEGMENT.findall(n.rpartition(".")[2])}
                  & {"own", "owns", "owner", "ownership", "access", "permission", "permissions"} for n in unread):

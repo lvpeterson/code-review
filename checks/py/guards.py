@@ -1333,11 +1333,33 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
     return True
 
 
+def enforced(project, sym: Symbol, prof: Profile) -> bool:
+    """A hook or middleware denies. A callee the arguments change, or one with a verifier, counts only when
+    what it denies cannot be passed."""
+    skip = frozenset(
+        c for c in pyauth.reached(project, sym)[1:]
+        if (getattr(c.node, "_changed", False) or any(isinstance(n, ast.Call) and verifier_call(project, c.module, n, prof)
+                          for n in ast.walk(c.node)))
+        and not guard_sound(project, c, prof))
+    return pyauth.body_denies(project, sym, skip=skip)
+
+
+def reading(project, sym: Symbol, prof: Profile) -> tuple:
+    """(enforced, denies under some reading, lowered, switched) for a hook, middleware or dispatch: the one
+    place they are all read. Lowered: without the rules on arguments and optional logins it would protect."""
+    sure = enforced(project, sym, prof)
+    loose = sure or pyauth.body_denies(project, sym, mode="loose")
+    lowered = (not sure or pyauth.gapped(project, sym)) and pyauth.body_denies(project, sym, mode="blind")
+    return sure, loose, lowered, not sure and pyauth.switched(project, sym)
+
+
 def gate(project, guard, prof: Profile):
     """Downgrade a resolved "protects" guard to "unknown" unless its body is sound."""
     sym = guard.symbol
     if guard.verdict == "protects" and sym is not None and not guard_sound(project, sym, prof):
-        return pyauth.Guard(guard.name, "unknown", sym, twice=pyauth.shaky(project, sym), lowered=guard.lowered)
+        return pyauth.Guard(guard.name, "unknown", sym, twice=pyauth.shaky(project, sym),
+                            lowered=guard.lowered or pyauth.gapped(project, sym),
+                            switched=pyauth.switched(project, sym))
     return guard
 
 

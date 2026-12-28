@@ -1332,7 +1332,7 @@ class _Engine:
         if (isinstance(value, ast.Call) and dotted(value.func).rpartition(".")[2] in _SCHEMES) \
                 or (sym is None and leaf in _SCHEMES):
             return _data({REQUEST}, {param}, {"cred"})
-        verdict = pyauth.classify_guard(self.project, module, name, set()).verdict
+        verdict = pyauth.classify_guard(self.project, module, name, set(), None).verdict
         targets = pyentry._dep_target(self.project, module, call, ann)
         returned = []
         cls = sym if sym is not None and sym.kind == "class" else None

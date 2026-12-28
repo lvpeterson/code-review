@@ -614,7 +614,7 @@ class DjangoAnalyzer(BaseFrameworkAnalyzer):
         out: list = []
         for route in routes:
             res = resolver.resolve(route, self._infos.get(id(route)))
-            result = pyauth.decide(res.guards, resolver.globals_for(route, res))
+            result = pyauth.decide(res.guards, resolver.globals_for(route, res), resolver.lowered_for(route))
             pyauth.apply(route, result)
             # The object-level rule reads the permission classes and role guards of each route.
             get_project(self.target_path).__dict__.setdefault("_route_guards", {})[id(route)] = (route, result.guards)

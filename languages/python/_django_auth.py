@@ -503,10 +503,13 @@ class Mw:
     line: int
     exempt: guards.Exempt = field(default_factory=guards.Exempt)
     confident: bool = True
+    lowered: bool = False  # see `guards.reading`
+    switched: bool = False  # whether it denies depends on a setting that was not read
 
     @property
     def source(self) -> str:
         twice = pyauth.TWICE_SOURCE if self.exempt.twice else ""
+        twice += pyauth.SWITCH_SOURCE if self.switched else ""
         return f"middleware '{self.name}' in {self.file}:{self.line}{twice}"
 
 
@@ -569,10 +572,11 @@ def _middleware_entries(project, dotted: str, it: _MwItem, certain: bool) -> lis
         return out
     # Another definition of it, or of what it calls, may deny.
     other = twice and any(pyauth.may_deny(project, o) for o in every)
-    if not other and sym is not None and sym.kind == "class":
+    if not other and not out and sym is not None and sym.kind == "class":
         other = pyauth.may_deny(project, sym)
     if other:
-        return [Mw("unknown", leaf, it.file, it.line, guards.Exempt(unresolved=True, twice=True), False)]
+        return [Mw("unknown", leaf, it.file, it.line, guards.Exempt(unresolved=True, twice=True), False,
+                   any(m.lowered for m in out))]
     return out
 
 
@@ -586,23 +590,34 @@ def _read_middleware(project, dotted: str, sym: Optional[Symbol], it: _MwItem, c
         for ext in _external_bases(project, sym):
             if ext.rpartition(".")[2] == "LoginRequiredMiddleware":
                 return [Mw("unknown", leaf, it.file, it.line, confident=False)]
+        lowered = switched = some = False
         for m in _ENTRY_METHODS:
             entry = find_method(project, sym, m)
-            if entry is not None and pyauth.body_denies(project, entry):
+            if entry is None:
+                continue
+            sure, loose, low, switch = guards.reading(project, entry, PROFILE)
+            lowered, switched, some = lowered or low, switched or loose and switch, some or loose
+            if sure:
                 exempt = guards.scan_exempt(project, entry.module, entry, PROFILE)
                 if pyauth.leans(project, sym):
                     exempt.unresolved = exempt.twice = True
-                out.append(Mw("project", sym.qualname, it.file, it.line, exempt, certain))
+                out.append(Mw("project", sym.qualname, it.file, it.line, exempt, certain, low))
         if not out and pyauth.rests_on_unparsed(project, sym):
             return [Mw("unknown", leaf, it.file, it.line, confident=False)]
+        if not out and (some or lowered):
+            return [Mw("unknown", leaf, it.file, it.line, confident=False, lowered=lowered, switched=switched)]
         return out
     if sym is not None and sym.kind == "function":
         inner = _inner_middleware(sym.node)
         if inner is not None:
             isym = Symbol(sym.module, f"{sym.qualname}.{inner.name}@{inner.lineno}", "function", inner)
-            if pyauth.body_denies(project, isym):
+            sure, loose, lowered, switched = guards.reading(project, isym, PROFILE)
+            if sure:
                 out.append(Mw("project", sym.qualname, it.file, it.line,
-                              guards.scan_exempt(project, sym.module, isym, PROFILE), certain))
+                              guards.scan_exempt(project, sym.module, isym, PROFILE), certain, lowered))
+            elif loose or lowered:
+                out.append(Mw("unknown", leaf, it.file, it.line, confident=False, lowered=lowered,
+                              switched=switched))
         return out
     if sym is None and not dotted.startswith("django.") and leaf not in _BENIGN_MW and pyauth.is_auth_named(leaf):
         return [Mw("unknown", leaf, it.file, it.line, confident=False)]
@@ -734,7 +749,8 @@ class Resolver:
             return pyauth.Guard(dotted, "unknown"), False, False
         if leaf == "user_passes_test" and self.project.resolve(module, dotted, True) is None:
             return self._upt(module, call), False, False
-        g = guards.gate(self.project, pyauth.classify_guard(self.project, module, dotted, _DECORATOR_KNOWN), PROFILE)
+        g = guards.gate(self.project, pyauth.classify_guard(self.project, module, dotted, _DECORATOR_KNOWN, call),
+                        PROFILE)
         return g, False, False
 
     def _upt(self, module: str, call: Optional[ast.Call]) -> pyauth.Guard:
@@ -1058,8 +1074,10 @@ class Resolver:
                 m = _own_method(project, c, "dispatch")
                 if m is None:
                     continue
-                g = guards.gate(project, pyauth.Guard(m.qualname, "protects" if pyauth.body_denies(project, m)
-                                                      else "not_guard", m), PROFILE)
+                sure, loose, lowered, switched = guards.reading(project, m, PROFILE)
+                g = guards.gate(project, pyauth.Guard(m.qualname, "protects" if sure else "unknown" if loose
+                                                      else "not_guard", m, lowered=lowered and not sure,
+                                                      switched=switched), PROFILE)
                 if pyauth.leans(project, m):
                     g = pyauth.doubted([g])[0]
                 if g.verdict != "not_guard":
@@ -1155,6 +1173,10 @@ class Resolver:
 
     # -- global guards --
 
+    def lowered_for(self, route) -> bool:
+        """A middleware that runs for the route would protect it without the gap rules."""
+        return any(m.lowered and mw_effect(m, route.path) != "no" for m in self.mws)
+
     def globals_for(self, route, res: Resolution) -> list:
         out: list = []
         # Settings are loaded by name, never imported: any unparsed file with these may be them.
@@ -1176,6 +1198,7 @@ class Resolver:
                     out.append(("protects" if mw.confident else "unknown", mw.source))
             elif mw.kind == "unknown":
                 twice = pyauth.TWICE_SOURCE if mw.exempt.twice else ""
+                twice += pyauth.SWITCH_SOURCE if mw.switched else ""
                 out.append(("unknown", f"{mw.name} in {mw.file}:{mw.line}{twice}; not statically resolvable"))
             else:
                 effect = mw_effect(mw, route.path)

@@ -309,9 +309,10 @@ def _read_named_guard(project, module: str, dotted: str, depth: int, seen: froze
                 return pyauth.Guard(dotted, verdict)
             inner = dotted_name(value.func)
             if inner and sym not in seen:
-                g = _named_guard(project, sym.module, inner, depth - 1, seen | {sym})
+                g = _named_guard(project, sym.module, inner, depth - 1, seen | {sym}, value)
                 if g.verdict != "not_guard" or g.symbol is not None:
-                    return pyauth.Guard(dotted, g.verdict, g.symbol, g.unread, g.twice, g.was_never, g.lowered)
+                    return pyauth.Guard(dotted, g.verdict, g.symbol, g.unread, g.twice, g.was_never, g.lowered,
+                                        g.switched)
     if sym is not None and sym.kind == "class" and find_method(project, sym, "__call__") is None:
         init = find_method(project, sym, "__init__")
         if init is not None:
@@ -331,7 +332,9 @@ def _read_named_guard(project, module: str, dotted: str, depth: int, seen: froze
         if any(s.unread for s in subs) or _unread_params(project, sym.module, sym.node):
             return pyauth.unread_guard(dotted, sym)
         if g.verdict != "never" and any(s.verdict == "unknown" for s in subs):
-            return pyauth.Guard(dotted, "unknown", sym, twice=any(s.twice for s in subs))
+            return pyauth.Guard(dotted, "unknown", sym, twice=any(s.twice for s in subs),
+                                lowered=g.lowered or any(s.lowered for s in subs),
+                                switched=g.switched or any(s.switched for s in subs))
     return g
 
 
@@ -704,10 +707,13 @@ class _Mw:
     exempt: pyguards.Exempt
     confident: bool
     unknown: bool = False
+    lowered: bool = False  # see `guards.reading`
+    switched: bool = False  # whether it denies depends on a setting that was not read
 
     @property
     def source(self) -> str:
         twice = pyauth.TWICE_SOURCE if self.exempt.twice else ""
+        twice += pyauth.SWITCH_SOURCE if self.switched else ""
         return f"middleware '{self.name}' in {self.file}:{self.line}{twice}"
 
 
@@ -728,9 +734,13 @@ def _build_mws(project, reg: _Registry) -> list:
             continue
         if r.fn is not None:
             sym = Symbol(mod.name, f"{r.fn.name}@{r.fn.lineno}", "function", r.fn)
-            if pyauth.body_denies(project, sym):
+            sure, loose, lowered, switched = pyguards.reading(project, sym, _PROFILE)
+            if sure:
                 out.append(_Mw(r.fn.name, file, r.line, r.owner, "http",
-                               pyguards.scan_exempt(project, mod.name, sym, _PROFILE), confident))
+                               pyguards.scan_exempt(project, mod.name, sym, _PROFILE), confident, lowered=lowered))
+            elif loose or lowered:
+                out.append(_Mw(r.fn.name, file, r.line, r.owner, "http", pyguards.Exempt(), False, True,
+                               lowered, switched))
             elif pyauth.rests_on_unparsed(project, sym):
                 out.append(_Mw(r.fn.name, file, r.line, r.owner, "http", pyguards.Exempt(), False, True))
             elif pyauth.may_deny(project, sym):
@@ -740,14 +750,20 @@ def _build_mws(project, reg: _Registry) -> list:
         leaf = r.cls.rpartition(".")[2]
         cls = project.resolve(r.module, r.cls)
         twice = project.ambiguous(r.module, r.cls)
-        denies = cls is not None and cls.kind == "class" and pyauth.body_denies(project, cls)
+        denies = lowered = False
+        if cls is not None and cls.kind == "class":
+            denies, loose, lowered, switched = pyguards.reading(project, cls, _PROFILE)
+            if not denies and (loose or lowered):
+                out.append(_Mw(leaf, file, r.line, r.owner, "http", pyguards.Exempt(), False, True,
+                               lowered, switched))
+                continue
         if not denies and (twice and pyauth.any_denies(project, r.module, r.cls)
                            or cls is not None and cls.kind == "class" and pyauth.may_deny(project, cls)):
             out.append(_Mw(leaf, file, r.line, r.owner, "http",
                            pyguards.Exempt(unresolved=True, twice=True), False, True))
             continue
         if (cls is None and project.unparsed_origin(r.module, r.cls)) or (
-                cls is not None and cls.kind == "class" and not pyauth.body_denies(project, cls)
+                cls is not None and cls.kind == "class" and not denies
                 and pyauth.rests_on_unparsed(project, cls)):
             out.append(_Mw(leaf, file, r.line, r.owner, "http", pyguards.Exempt(), False, True))
             continue
@@ -758,13 +774,13 @@ def _build_mws(project, reg: _Registry) -> list:
         style, entry = "http", find_method(project, cls, "dispatch")
         if entry is None:
             style, entry = "asgi", find_method(project, cls, "__call__")
-        if entry is None or not pyauth.body_denies(project, cls):
+        if entry is None or not denies:
             continue
         emod = project.module(entry.module) or mod
         exempt = pyguards.scan_exempt(project, emod.name, entry, _PROFILE)
         if twice or pyauth.leans(project, cls):
             exempt.unresolved = exempt.twice = True
-        out.append(_Mw(cls.qualname, file, r.line, r.owner, style, exempt, confident))
+        out.append(_Mw(cls.qualname, file, r.line, r.owner, style, exempt, confident, lowered=lowered))
     return out
 
 
@@ -837,8 +853,9 @@ def _stacked_guards(project, module: str, decorators: list, skip_ids: set) -> tu
             public = True
             continue
         here = project.at(module, d.node, d.dotted)
+        call = d.node if isinstance(d.node, ast.Call) else None
         guards.append(pyguards.gate(
-            project, pyauth.classify_guard(project, here, d.dotted, KNOWN_AUTH_INDICATORS), _PROFILE))
+            project, pyauth.classify_guard(project, here, d.dotted, KNOWN_AUTH_INDICATORS, call), _PROFILE))
     return guards, public
 
 
@@ -1056,14 +1073,16 @@ class FastAPIAnalyzer(BaseFrameworkAnalyzer):
             if info is None:  # static mounts are public by design
                 continue
             globals_: list = []
+            lowered = False
             for mw in self._mws:
                 effect = _mw_effect(reg, mw, route, info)
+                lowered = lowered or effect != "no" and mw.lowered
                 if effect == "yes":
                     globals_.append(("protects", mw.source))
                 elif effect == "maybe":
                     globals_.append(("unknown", f"{mw.source}; scope or exemptions not statically resolvable"))
             globals_ += _unread_globals(self._ctx["project"], route)
-            result = pyauth.decide(info.guards, globals_)
+            result = pyauth.decide(info.guards, globals_, lowered)
             pyauth.apply(route, result)
             guards += result.guards
         return guards
