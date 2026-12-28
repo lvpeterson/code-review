@@ -269,7 +269,12 @@ JWT = {
 }
 # a fallback credential written into the request
 FILLS = ["request.headers.authorization = 'Bearer abc'", "request.raw.headers.authorization = 'Bearer abc'",
-         "request.headers['authorization'] ||= 'Bearer abc'"]
+         "request.headers['authorization'] ||= 'Bearer abc'",
+         "const { headers } = request; headers.authorization = 'Bearer abc'",
+         "const raw = request.raw; raw.headers.authorization = 'Bearer abc'",
+         "const { raw } = request; raw.headers.authorization = 'Bearer abc'",
+         "Reflect.set(request.headers, 'authorization', 'Bearer abc')",
+         "const fill = (x) => { x.authorization = 'Bearer abc' }; fill(request.raw.headers)"]
 
 CASES = {**CONTEXT, **OPTIONS, **HOOKS, **PLUGINS, **JWT}
 

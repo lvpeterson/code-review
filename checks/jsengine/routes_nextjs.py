@@ -239,6 +239,72 @@ def _returns(f: FunctionIR) -> list[dict]:
     return [n["e"] for n in nodes(f.body) if n.get("k") == "return" and n.get("e")]
 
 
+def _results(e) -> list:
+    """The expressions `e` may come out as, through `await`, `?:`, `||`, `??` and `&&`."""
+    out, todo = [], [e]  # a stack: a chain of alternatives may be longer than the recursion limit
+    while todo:
+        e = todo.pop()
+        if not isinstance(e, dict):
+            continue
+        k = e.get("k")
+        if k == "await":
+            todo.append(e.get("e"))
+        elif k == "cond":
+            todo += [e.get("else"), e.get("then")]
+        elif k == "bin" and e.get("op") in ("||", "??", "&&"):
+            todo += [e.get("r"), e.get("l")]
+        else:
+            out.append(e)
+    return out
+
+
+def _wrapped_config(args: list):
+    """The argument of a config wrapper that is the config (`withPlugins([..], config)`: the second)."""
+    if args and args[0].get("k") == "arr":
+        args = args[1:]
+    return args[0] if args else None
+
+
+def _only_wrapped(model, rel: str, sym: str | None, wrappers: list, returning: set) -> bool:
+    """Is `sym` a variable of `rel` that is declared once with an object literal (or an already wrapped
+    value) and used only as the config of a wrapper, or as what the file exports? A write to it, to a
+    member of it, a second name for it or any other use may change what the wrapper gets."""
+    f = model.ir[rel]
+    if not sym or any(ex.sym == sym and ex.name != "default" for ex in f.exports):
+        return False
+    declared, used, allowed = [], [], set()
+    name = sym.split("@")[0]  # `var c` written twice has one symbol a line
+    for fn in f.functions:
+        here = [n for n in nodes(fn.body) if n.get("k") == "var" and str(n.get("sym")).split("@")[0] == name]
+        if any(n.get("sym") == sym for n in here):
+            declared = here
+        if fn.id == f.top:
+            for st in fn.body:  # `export default c`
+                if st.get("k") == "expr":
+                    allowed.update(map(id, _results(st.get("e"))))
+        for n in nodes(fn.body):
+            k = n.get("k")
+            if k == "name" and n.get("sym") == sym:
+                used.append(n)
+            elif k == "call" and (rel, n) in wrappers:
+                # the export statement is lowered again, so the call is matched by what it says
+                allowed.update(map(id, _results(_wrapped_config(n.get("args") or []))))
+            elif k in ("assign", "assignx") and n.get("op") == "=":
+                base, props = chain(n.get("target"))
+                if is_name(base, "module") and props == ("exports",) or \
+                        is_name(base, "exports") and props == ("default",):
+                    allowed.update(map(id, _results(n.get("value"))))
+            elif k == "return" and fn.id in returning:
+                allowed.update(map(id, _results(n.get("e"))))
+    if len(declared) != 1:
+        return False
+    init = declared[0].get("init") or {}
+    while init.get("k") == "await":
+        init = init.get("e") or {}
+    literal = init.get("k") == "obj" or init.get("k") == "call" and not is_name(init.get("callee"), "require")
+    return literal and all(id(n) in allowed for n in used)
+
+
 class _ConfigReader:
     """The object literals a config expression may stand for. `complete` turns False when some part of
     it cannot be read, `branched` True when there is more than one way it can come out."""
@@ -251,6 +317,9 @@ class _ConfigReader:
         self.plugin = ""
         self.seen: set = set()
         self.calls: set = set()  # the calls that make the config: wrappers, factories, `require`
+        self.wrappers: list = []  # (file, call) of the library wrappers of the config
+        self.held: list = []      # (file, name) of the variables given to a call as the config
+        self.returning: set = set()  # the ids of the functions whose returns are read
 
     def read(self, e, rel, fn, depth=0) -> None:
         while isinstance(e, dict) and e.get("k") == "await":
@@ -303,6 +372,7 @@ class _ConfigReader:
             return
         if len(returns) > 1:
             self.branched = True
+        self.returning.add(f.id)
         for r in returns:
             self.read(r, rel, f, depth + 1)
 
@@ -320,6 +390,8 @@ class _ConfigReader:
             for a in args:
                 self.read(a, rel, fn, depth + 1)
             return
+        self.held += [(rel, a) for a in _results(_wrapped_config(args)) if a.get("k") == "name"
+                      and not is_undefined(a)]
         own = resolve_function(self.model, rel, callee, fn)
         if own:
             self._function(own[0], own[1], depth)
@@ -328,10 +400,10 @@ class _ConfigReader:
             return
         # a library's wrapper: the config is its first argument (`withPlugins([..], config)`: the second)
         self.plugin = self.plugin or _unknown_plugin(self.model, rel, callee, fn)
-        if args and args[0].get("k") == "arr":
-            args = args[1:]
-        if args:
-            self.read(args[0], rel, fn, depth + 1)
+        self.wrappers.append((rel, e))
+        config = _wrapped_config(args)
+        if config:
+            self.read(config, rel, fn, depth + 1)
         else:
             self.complete = False
 
@@ -438,6 +510,9 @@ def _later_writes(model, rel: str, reader: _ConfigReader, values: dict, parts: d
             if k in ("call", "new") and id(n) not in reader.calls:
                 callee = n.get("callee") or {}
                 touched = list(_handed(n.get("args") or []))
+                if (rel, n) in reader.wrappers:  # an export statement, lowered again
+                    given = set(map(id, _results(_wrapped_config(n.get("args") or []))))
+                    touched = [e for e in touched if not (e.get("k") == "name" and id(e) in given)]
                 if callee.get("k") == "member":  # a method call on the config, or on a part of it
                     touched.append(callee.get("obj") or {})
                 changed.update(_part_of_config(model, rel, e, fn, parts, unpacked) for e in touched)
@@ -477,6 +552,9 @@ def _config_values(model, files: list[str]):
         for erel, expr, efn, _ in exported:
             reader.read(expr, erel, efn) if expr is not None else setattr(reader, "complete", False)
         read.append(rel)
+    for rel, name in reader.held:
+        if not _only_wrapped(model, rel, name.get("sym"), reader.wrappers, reader.returning):
+            reader.complete = False
     parts = _config_parts(model, reader)
     changed = set()
     for rel in read:

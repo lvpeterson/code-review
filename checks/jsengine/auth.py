@@ -419,7 +419,7 @@ def _short_calls(f) -> dict:
 def _is_middleware(fn, calls: dict) -> bool:
     """Is the first parameter of `fn` an incoming request or context: is there a `next` or a response?
     A third parameter of another name is a `next` only when it is called like one."""
-    if len(fn.params) > 1 and fn.params[1].name in ("next", "nxt", "res", "response"):
+    if len(fn.params) > 1 and fn.params[1].name in credential_writes.RESPONDERS:
         return True
     for name in _next_names(fn) & {p.name for p in fn.params[1:]}:
         lines = calls.get(name, [])

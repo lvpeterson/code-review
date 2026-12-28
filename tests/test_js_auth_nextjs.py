@@ -3,6 +3,7 @@
 Every test runs on both frontends (js_mode).
 """
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -1085,3 +1086,103 @@ def test_the_note_counts_a_route_behind_an_unknown_plugin_as_review(tmp_path, js
     found = [n for n in model.notes if "covered only by Next.js middleware" in n]
     assert len(found) == 1 and "0 on a fixed Next.js version, 1 REVIEW" in found[0], model.notes
     assert "next-translate-plugin may turn on i18n (CVE-2026-44573" in found[0]
+
+
+# -- a config held in a variable and wrapped ----------------------------------------
+
+_WRAPS = {  # wrapper -> (import as ESM, as CommonJS, the wrapping of `%s`)
+    "sentry": ("import { withSentryConfig } from '@sentry/nextjs';\n",
+               "const { withSentryConfig } = require('@sentry/nextjs');\n", "withSentryConfig(%s, { silent: true })"),
+    "intl": ("import createNextIntlPlugin from 'next-intl/plugin';\n",
+             "const createNextIntlPlugin = require('next-intl/plugin');\n", "createNextIntlPlugin()(%s)"),
+    "mdx": ("import createMDX from '@next/mdx';\n",
+            "const createMDX = require('@next/mdx');\n", "createMDX()(%s)"),
+    "chain": ("import { withSentryConfig } from '@sentry/nextjs';\nimport createNextIntlPlugin from 'next-intl/plugin';\n",
+              "const { withSentryConfig } = require('@sentry/nextjs');\n"
+              "const createNextIntlPlugin = require('next-intl/plugin');\n",
+              "createNextIntlPlugin()(withSentryConfig(%s, {}))"),
+}
+_EXTS = ["mjs", "ts", "js"]
+
+
+def _wrapped(wrap: str, ext: str, body: str) -> dict:
+    """`body` after the imports of `wrap`; `WRAP(x)` wraps x and `EXPORT ` exports what follows."""
+    esm, cjs, shape = _WRAPS[wrap]
+    text = (cjs if ext == "js" else esm) + body.replace("EXPORT ", "module.exports = " if ext == "js"
+                                                        else "export default ")
+    text = re.sub(r"WRAP\((\w*)\)", lambda m: shape % m[1], text)
+    return {ROUTE: OPEN, "middleware.ts": NEXTAUTH, f"next.config.{ext}": text}
+
+
+@pytest.mark.parametrize("ext", _EXTS)
+@pytest.mark.parametrize("wrap", list(_WRAPS))
+@pytest.mark.parametrize("body", [
+    "const nextConfig = { reactStrictMode: true };\nEXPORT WRAP(nextConfig);\n",
+    "const nextConfig = { reactStrictMode: true };\nconst wrapped = WRAP(nextConfig);\nEXPORT wrapped;\n",
+], ids=["direct", "second_const"])
+def test_a_wrapped_config_held_in_a_variable(tmp_path, js_mode, ext, wrap, body):
+    assert _state(tmp_path, _wrapped(wrap, ext, body), base=_next("14.2.25")) == "protected"
+
+
+@pytest.mark.parametrize("body", [
+    "const nextConfig: NextConfig = {};\nEXPORT WRAP(nextConfig);\n",
+    "const nextConfig = {} satisfies NextConfig;\nEXPORT WRAP(nextConfig);\n",
+    "const nextConfig = {} as NextConfig;\nEXPORT WRAP(nextConfig);\n",
+])
+def test_a_typed_config_variable(tmp_path, js_mode, body):
+    assert _state(tmp_path, _wrapped("sentry", "ts", body), base=_next("15.5.18")) == "protected"
+
+
+_NOT_FOLLOWED = {
+    "member_write": "const c = {};\nc.reactStrictMode = true;\nEXPORT WRAP(c);\n",
+    "key_write": "const c = {};\nc.i18n = null;\nEXPORT WRAP(c);\n",
+    "nested_write": "const c = { experimental: {} };\nc.experimental.a = true;\nEXPORT WRAP(c);\n",
+    "assign": "const c = {};\nObject.assign(c, { a: 1 });\nEXPORT WRAP(c);\n",
+    "delete": "const c = { a: 1 };\ndelete c.a;\nEXPORT WRAP(c);\n",
+    "handed_on": "const c = {};\nchange(c);\nEXPORT WRAP(c);\n",
+    "alias": "const c = {};\nconst d = c;\nEXPORT WRAP(c);\n",
+    "through_an_alias": "const c = {};\nconst d = c;\nEXPORT WRAP(d);\n",
+    "in_another_object": "const c = {};\nconst d = { c };\nEXPORT WRAP(c);\n",
+    "reassigned": "let c = {};\nc = { a: 1 };\nEXPORT WRAP(c);\n",
+    "declared_twice": "var c = {};\nvar c = { a: 1 };\nEXPORT WRAP(c);\n",
+    "written_in_a_function": "const c = {};\nfunction f() { c.i18n = {}; }\nf();\nEXPORT WRAP(c);\n",
+    "options_too": "const c = {};\nchange({ x: c });\nEXPORT WRAP(c);\n",
+    "chosen": "const c = process.env.X ? { a: 1 } : {};\nEXPORT WRAP(c);\n",
+}
+
+
+@pytest.mark.parametrize("ext", _EXTS)
+@pytest.mark.parametrize("name", list(_NOT_FOLLOWED))
+def test_a_config_variable_that_is_changed_or_handed_on_is_unknown(tmp_path, js_mode, ext, name):
+    assert _state(tmp_path, _wrapped("sentry", ext, _NOT_FOLLOWED[name]), base=_next("15.5.18")) == "unknown"
+
+
+@pytest.mark.parametrize("ext", _EXTS)
+def test_an_imported_config_object_is_unknown(tmp_path, js_mode, ext):
+    head = "const c = require('./base');\n" if ext == "js" else "import c from './base';\n"
+    export = "module.exports = " if ext == "js" else "export default "
+    files = {**_wrapped("sentry", ext, head + "EXPORT WRAP(c);\n"), "base.js": export + "{};\n"}
+    assert _state(tmp_path, files, base=_next("15.5.18")) == "unknown"
+
+
+@pytest.mark.parametrize("version", ["14.2.25", "15.5.18"])
+@pytest.mark.parametrize("ext", _EXTS)
+@pytest.mark.parametrize("keys", [
+    "{ i18n: { locales: ['en'], defaultLocale: 'en' } }", "{ basePath: '/x' }", "{ trailingSlash: true }",
+    "{ ...require('somewhere') }", "{ async rewrites() { return load(); } }", "{ i18n: null }",
+    "{ output: 'export' }", "{ pageExtensions: ['ts', 'tsx'] }",
+])
+def test_the_variable_form_reads_as_the_inline_form(tmp_path, js_mode, version, ext, keys):
+    states = []
+    for folder, body in (("inline", "EXPORT WRAP(HERE);\n"), ("variable", "const c = HERE;\nEXPORT WRAP(c);\n")):
+        files = _wrapped("sentry", ext, body)
+        files[f"next.config.{ext}"] = files[f"next.config.{ext}"].replace("HERE", keys)
+        found, _, _ = _run(tmp_path / folder, files, _next(version))
+        states.append(sorted((path, state.state) for (path, _), (_, state) in found.items()))
+    assert states[0] == states[1]
+
+
+def test_a_very_long_chain_of_alternatives_in_the_config_does_not_stop_the_scan(tmp_path, js_mode):
+    chain = " || ".join(["c"] * 1500)
+    files = _wrapped("sentry", "js", "const c = {};\nEXPORT WRAP(" + chain + ");\n")
+    assert _state(tmp_path, files, base=_next("15.5.18")) in ("protected", "unknown")
