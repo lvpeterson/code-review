@@ -33,6 +33,7 @@ _DISPATCHERS = frozenset((
     "org.eclipse.jetty.servlet.DefaultServlet", "org.eclipse.jetty.ee10.servlet.DefaultServlet",
     "org.eclipse.jetty.jsp.JettyJspServlet",
 ))
+_CLASS_NAME = re.compile(r"[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+")
 _CONTAINER_NAMES = ("default", "jsp")   # servlets the container itself declares
 _BAD = re.compile(r"[\s*$\{\}#?;%\\@]|[^\x20-\x7e\u00a0-\uffff]")
 _WEB_ROOTS = ("WebContent", "web", "webapp", "war")   # web roots of builds we have no file for
@@ -361,13 +362,15 @@ class _Discovery:
         if not isinstance(e, dict) or depth > 4:
             return unknown
         k = e.get("k")
+        if k == "new" and _simple(e["type"]) == "ServletHolder" and e.get("args"):
+            return self.target(e["args"][-1], t, f, env, depth + 1)   # Jetty wraps the servlet
         if k in ("new", "class_lit"):
             if e.get("anon") and e["anon"] in self.by_name:
                 anon = self.by_name[e["anon"]][0]
                 return _Target("type", anon.qualified, anon)
             hit = self.index.resolve_type(e["type"], f)
             return _Target("type", hit.qualified, hit) if hit else _Target("ext", self.external(e["type"], f))
-        if k == "lit" and e.get("t") == "str" and "." in e["v"]:
+        if k == "lit" and e.get("t") == "str" and _CLASS_NAME.fullmatch(e["v"]):
             return self.find_class(e["v"], self.units_of(t.file)[0])[0]
         name = _var(e)
         if name is not None:
@@ -554,6 +557,13 @@ class _Discovery:
                    for c in [t, *self.index.supertypes(t)]
                    for n in [*c.implements, *(c.extends if c.kind == "interface" else [])])
 
+    def registration_classes(self) -> None:
+        """An in-repo subclass of the registration bean maps what its `super(...)` is given: not followed."""
+        for t in self.types:
+            if t.kind == "class" and self.chain(t)[1] == "ServletRegistrationBean":
+                self.code_reg(_Target("unknown", t.name), [None], "ServletRegistrationBean subclass",
+                              t, t.line, "registered by a subclass of the registration bean, which is not followed")
+
     def unmapped(self) -> None:
         """A servlet class with no mapping that was read is listed all the same."""
         mapped: set[int] = set()
@@ -665,6 +675,7 @@ class _Discovery:
         self.descriptors()
         self.code()
         self.bean_servlets()
+        self.registration_classes()
         self.unmapped()
         return self.routes()
 

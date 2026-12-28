@@ -131,3 +131,11 @@ def test_bean_mappings_changed_out_of_sight_stay_listed(tmp_path):
             " n.setUrlMappings(List.of(\"/new\")); n.addUrlMappings(new String[] {\"/arr\"}); return n; } }")
     rs = routes(tmp_path, {"pom.xml": "<project>" + BOOT, "src/main/java/x/S.java": S + code})
     assert sorted({r.path for r in rs}) == ["/arr", "/c", "/new", "<unresolved>"]
+
+
+def test_jetty_holder_path_spec_and_registration_subclass(tmp_path):
+    code = ('class I { void j(ServletContextHandler h) { h.addServlet(new ServletHolder(new S()), "/jh");\n'
+            ' h.addServlet(S.class, "*.do"); } }\n'
+            'class R extends ServletRegistrationBean { R() { super(new ExtServlet(), "/sub"); } }')
+    rs = routes(tmp_path, {"src/main/java/x/S.java": S + code})
+    assert sorted((r.path, r.handler_name) for r in rs) == [("<unresolved>", "R"), ("<unresolved>", "doGet")]
