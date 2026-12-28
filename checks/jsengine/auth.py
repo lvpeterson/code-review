@@ -46,6 +46,7 @@ class _Cls:
     reason: str
     never: list = field(default_factory=list)  # [(file, line, name, fid)] never_denies functions
     files: list = field(default_factory=list)  # files whose code decided the class
+    falsy: bool = False  # a guard that may refuse by what it returns, not only by throwing
 
 
 def _combine(items: list[_Cls]) -> _Cls:
@@ -443,9 +444,23 @@ def _fallback_credential(model) -> bool:
             names[rel][0].update(found)
             names[rel][1].update(found)
         _passed_contexts(model, names)
+        for rel, found in _nest_requests(model).items():
+            names[rel][0].update(found)
+        seen = model.cache["jsauth_written"] = set()
         model.cache["jsauth_fallback"] = credential_writes.written(
-            model, {r: n[0] for r, n in names.items()}, raw=requests)
+            model, {r: n[0] for r, n in names.items()}, raw=requests, seen=seen)
     return model.cache["jsauth_fallback"]
+
+
+def _nest_requests(model) -> dict:
+    """{file: the names of request parameters} in the files of NestJS: what a middleware class is
+    given first, and a parameter of a helper or strategy that is called `req` or `request`."""
+    out: dict = {}
+    for rel, f in model.ir.items():
+        if any(i.spec.startswith("@nestjs/") for i in f.imports):
+            out[rel] = {p.name for fn in f.functions for i, p in enumerate(fn.params)
+                        if p.name and (p.name in ("req", "request") or fn.name == "use" and i == 0)}
+    return out
 
 
 def _fastify_requests(model) -> dict:

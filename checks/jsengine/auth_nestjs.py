@@ -20,9 +20,9 @@ from __future__ import annotations
 import dataclasses
 import re
 
-from checks.jsengine import auth, flow, keys, passport_reg, verifiers
+from checks.jsengine import auth, flow, keys, objuse, passport_reg, verifiers
 from checks.jsengine.auth import AuthState, _Cls
-from checks.jsengine.bindings import origins, resolve_value
+from checks.jsengine.bindings import origins, resolve_objects, resolve_value
 from checks.jsengine.classes import classes_of, find_class
 from checks.jsengine.common import call_sites, read_lines, unrun
 from checks.jsengine.exprs import (assigned_names, chain, declared_names, falsy_literal, hidden_writes, is_name,
@@ -31,7 +31,7 @@ from checks.jsengine.ir import FunctionIR, iter_calls
 from checks.jsengine.options import UNREADABLE, option_sets
 from checks.jsengine.routes_nestjs import (_COMMON, _GUARDS, NestContext, _app_sites, _class_decos, _conditional,
                                            _Graph, _lineage, _methods, _mutated, _object, _origins, _returns,
-                                           _strings, _symbol, _top, _value, _Walker, NestApp, _scope)
+                                           _started_before, _starts, _strings, _symbol, _top, _value, _Walker, NestApp, _scope)
 from core.models import Route
 
 _CORE = "npm:@nestjs/core#"
@@ -42,13 +42,13 @@ _JWT_SERVICE = "npm:@nestjs/jwt#JwtService"
 _JWT_MODULE = "npm:@nestjs/jwt#JwtModule."
 _PASSPORT_MODULE = "npm:@nestjs/passport#PassportModule.register"
 _SET_METADATA = _COMMON + "SetMetadata"
+_METADATA_WRITES = {"defineMetadata", "deleteMetadata", "metadata"}
 _THROTTLER = "npm:@nestjs/throttler#ThrottlerGuard"
 _GUARD_NAMES = {"canActivate", "handleRequest", "getRequest", "getAuthenticateOptions"}
 _STRATEGY_OWN = {"authenticate", "success", "fail", "error", "pass", "redirect"}
 # decorators of these packages write metadata under keys of their own only
 _QUIET_PACKAGES = ("@nestjs/", "class-validator", "class-transformer")
 _FLAGS = ("decorator_unverified", "decorator_conflict", "base_unresolved", "method_dynamic", "router_unresolved")
-_HEADER_HOLDERS = {"headers", "cookies", "signedCookies"}
 _CREDENTIAL = re.compile(r"(?i)auth|token|key|secret|session|jwt|cookie|password|signature")
 _PROVIDER_KEYS = {"provide", "useClass", "useExisting", "useValue", "useFactory"}
 _FILLS = "the project writes a request's credentials itself, so they may be filled in"
@@ -57,6 +57,7 @@ _DEPTH = 6
 
 _ABSENT = ("absent",)
 _UNREAD = ("unread",)
+_UNDEFINED = ("undefined",)  # stored, so no base class is asked, but no value of the target
 
 
 def _unknown(why: str, files=()) -> _Cls:
@@ -76,6 +77,8 @@ class _Facts:
 
     def __init__(self, model):
         self.filled = None          # why the request may be filled in
+        self.password_filled = False
+        self.guards_key = False     # the metadata that lists a route's guards is written
         self.rewritten_providers = False
         self.patched: set = set()   # names of classes that are written
         self.patched_members = False
@@ -94,6 +97,10 @@ class _Facts:
             for cls in f.classes:
                 for d in [*cls.decorators, *(x for fid in cls.methods for x in (f.function(fid).decorators
                                                                                 if f.function(fid) else []))]:
+                    top = _scope(model, rel, cls.line)
+                    if d.get("args") and self._is_set_metadata(model, rel, top, d.get("callee") or {}) \
+                            and self._guards_key(model, rel, top, d["args"][0]):
+                        self.guards_key = True
                     for n in nodes([d.get("args") or []]):
                         if n.get("k") == "obj":
                             self._provider(model, rel, _scope(model, rel, cls.line), n)
@@ -101,6 +108,13 @@ class _Facts:
                             self._call(model, rel, _scope(model, rel, cls.line), n)
         if auth._fallback_credential(model):
             self.filled = auth._FILLED
+        for holder, key in model.cache.get("jsauth_written", ()):
+            if key is None or not _CREDENTIAL.search(str(key)):
+                continue
+            if holder == "body" and "password" in str(key).lower():
+                self.password_filled = True  # no credential of a token guard
+            else:
+                self.filled = self.filled or _FILLS
 
     def _node(self, model, rel, fn, n):
         k = n.get("k")
@@ -110,20 +124,6 @@ class _Facts:
                 self.patched.add(target.get("id"))
             if target.get("k") != "member":
                 return
-            base, props = chain(target)
-            names = list(props)
-            computed = target.get("computed") or {}
-            if computed:
-                names.append(computed.get("v") if computed.get("k") == "str" else None)
-            held = next((i for i, p in enumerate(names) if p in _HEADER_HOLDERS), None)
-            if held is not None and not (is_name(base) and base.get("id") in ("res", "response", "reply")):
-                key = names[held + 1] if len(names) > held + 1 else None
-                if names[held] != "headers" or key is None or _CREDENTIAL.search(str(key)):
-                    self.filled = _FILLS
-            elif any(p in ("query", "body") and i + 1 < len(names) and _CREDENTIAL.search(str(names[i + 1]))
-                     for i, p in enumerate(names)) and not (is_name(base) and base.get("id") in ("res", "response",
-                                                                                                "reply")):
-                self.filled = _FILLS
             if prop_of(target) in _PROVIDER_KEYS:
                 self.rewritten_providers = True
             obj = target.get("obj") or {}
@@ -135,6 +135,15 @@ class _Facts:
             self.patched.add(n["obj"].get("id"))
         elif k == "obj":
             self._provider(model, rel, fn, n)
+
+    def _is_set_metadata(self, model, rel, fn, callee) -> bool:
+        found = _origins(model, rel, callee, fn)
+        return len(found) == 1 and found[0].kind == "npm" and _symbol(found[0].key) == _SET_METADATA
+
+    def _guards_key(self, model, rel, fn, e) -> bool:
+        found = _origins(model, rel, e, fn)
+        return _strings(model, rel, e, fn) == ["__guards__"] \
+            or any(o.kind == "npm" and o.key.endswith("#GUARDS_METADATA") for o in found)
 
     def _provider(self, model, rel, fn, e):
         for p in e.get("props") or []:
@@ -154,11 +163,9 @@ class _Facts:
         prop = prop_of(callee)
         if prop == "connectMicroservice":
             self.hybrid = True
-        if prop in ("assign", "defineProperty", "set") and args:
-            base, props = chain(args[0])
-            if set(props) & _HEADER_HOLDERS and is_name(callee.get("obj")) \
-                    and callee["obj"].get("id") in ("Object", "Reflect"):
-                self.filled = _FILLS
+        if args and (prop in _METADATA_WRITES and is_name(callee.get("obj"), "Reflect")
+                     or self._is_set_metadata(model, rel, fn, callee)) and self._guards_key(model, rel, fn, args[0]):
+            self.guards_key = True
         if prop == "defineMetadata" and args:
             got = _strings(model, rel, args[0], fn)
             self.imperative.append(got[0] if len(got) == 1 else None)
@@ -220,25 +227,51 @@ def _declared_type(model, rel: str, m: FunctionIR, name: str) -> str | None:
     return hit.group(1) if hit else None
 
 
+def _param_token(model, rel: str, ctor: FunctionIR, p) -> str | None:
+    """The package symbol the container gives the constructor parameter `p`."""
+    token = None
+    for d in p.decorators:
+        found = _origins(model, rel, d.get("callee") or {}, _top(model, rel))
+        if len(found) == 1 and _symbol(found[0].key) == _COMMON + "Inject" and d.get("args"):
+            got = _origins(model, rel, d["args"][0], _top(model, rel))
+            token = _symbol(got[0].key) if len(got) == 1 and got[0].kind == "npm" else "?"
+    if token is None:
+        kind = _declared_type(model, rel, ctor, p.name)
+        token = _import_of(model, rel, kind) if kind else None
+    return _symbol(token) if token else None
+
+
+def _handed_up(model, subclasses: list, at: int, token: str | None) -> bool:
+    """Does every `super(..)` of the constructors of `subclasses` pass, at position `at`, a parameter
+    that the container gives `token`?"""
+    for rel, cls in reversed(subclasses):
+        ctor = _constructor(model, rel, cls)
+        if ctor is None:
+            continue
+        supers = [c for c in iter_calls(ctor) if is_name(c.get("callee"), "super")]
+        args = supers[0].get("args") or [] if len(supers) == 1 else []
+        if at >= len(args) or any(a.get("k") == "spread" for a in args):
+            return False
+        found = next((i for i, p in enumerate(ctor.params) if p.name and is_name(args[at], p.name)), None)
+        if found is None or _param_token(model, rel, ctor, ctor.params[found]) != token:
+            return False
+        at = found
+    return True
+
+
 def _injected(model, chain_: list, prop: str) -> str | None:
     """The package symbol of what `this.<prop>` is given by a constructor or a field of the classes
     `chain_`; None when it cannot be told, or when the code writes it."""
     symbols = set()
-    for rel, cls in chain_:
+    for depth, (rel, cls) in enumerate(chain_):
         ctor = _constructor(model, rel, cls)
-        for p in ctor.params if ctor else []:
+        for at, p in enumerate(ctor.params if ctor else []):
             if p.name != prop:
                 continue
-            token = None
-            for d in p.decorators:
-                found = _origins(model, rel, d.get("callee") or {}, _top(model, rel))
-                if len(found) == 1 and _symbol(found[0].key) == _COMMON + "Inject" and d.get("args"):
-                    got = _origins(model, rel, d["args"][0], _top(model, rel))
-                    token = _symbol(got[0].key) if len(got) == 1 and got[0].kind == "npm" else "?"
-            if token is None:
-                kind = _declared_type(model, rel, ctor, prop)
-                token = _import_of(model, rel, kind) if kind else None
-            symbols.add(_symbol(token) if token else None)
+            token = _param_token(model, rel, ctor, p)
+            if not _handed_up(model, chain_[:depth], at, token):
+                return None
+            symbols.add(token)
         for x in cls.fields:
             if x.get("name") == prop:
                 if x.get("init") is not None:
@@ -261,8 +294,20 @@ def _injected(model, chain_: list, prop: str) -> str | None:
 
 # -- JwtService --------------------------------------------------------------------
 
+def _aliased_part(model, rel, fn, e) -> bool:
+    """May the object inside another that `e` reads (`K.jwt` of `K.jwt.secret`) be changed under
+    another name?"""
+    base, props = chain(e)
+    if not is_name(base) or len(props) < 2 or None in props:
+        return False
+    return any(o.holder is not None and objuse.changed(model, o.holder, path=tuple(props[:-1]))
+               for o, _ in resolve_objects(model, rel, base, fn))
+
+
 def _literal_secret(model, rel, fn, e) -> tuple[bool, str | None]:
     """`keys.accepted`, with a member of a constant object that nothing changes read as its value."""
+    if isinstance(e, dict) and e.get("k") == "member" and _aliased_part(model, rel, fn, e):
+        return False, None
     if isinstance(e, dict) and e.get("k") == "member" and not keys._from_changed_object(model, rel, fn, e):
         got = resolve_value(model, rel, e, fn, deep=True)
         if got is not None and got[0].get("k") == "str" and got[0].get("v"):
@@ -386,9 +431,13 @@ class _NestGuard:
         self.skipped = False
         self.proofs: list = []
         self.verified_jwt = False
+        self.falsy = False  # a way out that does not refuse by throwing
         self.key = ("nest", tuple(id(c) for _, c in chain_), mode)
 
-    def term(self, *_):
+    def term(self, pr, e, awaited, seen, allow_call):
+        """`await super.canActivate(c)` is what proves it when its result is read."""
+        if awaited and allow_call and self.mode == "canActivate" and self._base_passes(e):
+            return "super.canActivate()", 0, True, None
         return None
 
     def strict_null(self, *_):
@@ -399,6 +448,9 @@ class _NestGuard:
 
     def unwrap(self, found):
         return found
+
+    def derives(self, f, a) -> bool:
+        return f.pr.derived(a, "token")
 
     def write(self, *_):
         return None
@@ -413,6 +465,12 @@ class _NestGuard:
         callee = e.get("callee") or {}
         return e.get("k") == "call" and callee.get("k") == "member" and callee.get("prop") == name \
             and is_name(callee.get("obj"), "super")
+
+    def _base_passes(self, call) -> bool:
+        """Is `call` `super.canActivate(<own context>)` of a base that is proven to refuse?"""
+        args = call.get("args") or []
+        return self._super(call, "canActivate") and self.parent is not None and self.parent.cls == "protective" \
+            and len(args) == 1 and bool(self.fn.params) and is_name(args[0], self.fn.params[0].name)
 
     def _jwt(self, f, call) -> str | None:
         callee = call.get("callee") or {}
@@ -438,14 +496,33 @@ class _NestGuard:
 
     def verification(self, f, call, awaited):
         if self.mode == "canActivate" and awaited and self._super(call, "canActivate"):
+            # a base that may return something falsy has refused when its result is dropped
             return "super.canActivate() completing without error" \
-                if self.parent is not None and self.parent.cls == "protective" else None
+                if self._base_passes(call) and not self.parent.falsy else None
         if self.only_super or self.mode == "handleRequest":
             return None
         callee = call.get("callee") or {}
         if callee.get("prop") == "verifyAsync" and not awaited:
             return None
-        return self._jwt(f, call)
+        return self._jwt(f, call) or self._own_method(f, call, awaited)
+
+    def _own_method(self, f, call, awaited) -> str | None:
+        """`this.<name>(..)` of a method of the guard or its base that ends only by proving or
+        throwing, read with the same interpreter."""
+        callee = call.get("callee") or {}
+        name = callee.get("prop")
+        if not name or not is_name(callee.get("obj"), "this") or name in _facts(self.model).jwt_fields:
+            return None
+        if any(x.get("name") == name or x.get("computed") for _, c in self.chain for x in c.fields):
+            return None
+        hit = next(((r, m) for r, c in self.chain if (m := _method(self.model, r, c, name)) is not None), None)
+        if hit is None or hit[1].decorators or hit[1].generator or hidden_writes(self.model, hit[0]):
+            return None
+        res = f._run_helper(hit[0], hit[1], call)
+        if res is None or not res.completes or res.unproven_completion or res.falsy_completion \
+                or res.term_completion or awaited != (hit[1].is_async or res.returns_promise):
+            return None
+        return f"this.{name}() completing without error"
 
     def _proof(self, f, e, p):
         if self.mode == "handleRequest":
@@ -455,8 +532,7 @@ class _NestGuard:
             return p
         if p or e is None:
             return p
-        if self.mode == "canActivate" and self.parent is not None and self.parent.cls == "protective" \
-                and self._super(unwrap_await(e)[0], "canActivate"):
+        if self.mode == "canActivate" and self._base_passes(unwrap_await(e)[0]):
             return "super.canActivate()"
         if self.only_super:
             return None
@@ -477,6 +553,9 @@ class _NestGuard:
     def completion(self, f, e, p) -> bool:
         if f.top_fn is not self.fn:
             return False
+        if literal_bool(e) is not True and not (e is not None and self._base_passes(unwrap_await(e)[0])
+                                                and not self.parent.falsy):
+            self.falsy = True
         refuses = falsy_literal(e) or e.get("k") == "num" and not e.get("v") \
             or e.get("k") == "str" and not e.get("v")
         if self.mode == "handleRequest":
@@ -633,8 +712,10 @@ def _literal_value(model, rel, e, fn, depth=0):
     k = e.get("k")
     if k in ("bool", "num", "str"):
         return ("lit", e.get("v"))
-    if k == "null" or is_name(e, "undefined"):
+    if k == "null":
         return ("lit", None)
+    if is_name(e, "undefined"):
+        return _UNDEFINED
     if k == "arr":
         items = e.get("items") or []
         return _UNREAD if any(i.get("k") == "spread" for i in items) else ("list", len(items))
@@ -668,7 +749,7 @@ def _set_on(model, decos: list, key) -> tuple:
                 return _UNREAD
             if got == key:
                 value = _literal_value(model, deco["file"], args[1], deco["scope"]) if len(args) > 1 \
-                    else ("lit", None)
+                    else _UNDEFINED
         elif symbol == _CORE + "Reflector.createDecorator":
             found = _origins(model, deco["file"], deco["callee"], deco["scope"])
             if len(found) != 1 or found[0].site is None:
@@ -679,6 +760,7 @@ def _set_on(model, decos: list, key) -> tuple:
             if made == key:
                 args = deco.get("args") or []
                 value = _literal_value(model, deco["file"], args[0], deco["scope"]) if args else ("obj",)
+                value = ("lit", None) if value == _UNDEFINED else value
         elif not symbol:
             return _UNREAD
         elif symbol.startswith("npm:"):
@@ -746,9 +828,22 @@ def _test(cond: dict, values: dict):
     return None
 
 
-def _decided(fn: FunctionIR, values: dict) -> FunctionIR:
-    """`fn` with the supported tests on the metadata of this route replaced by their results; the
-    `return true` of a test that holds is marked as a skip."""
+def _type_test(cond: dict, context: str, kind: str):
+    """True or False for `context.getType() === '..'` (or `!==`) on a route of `kind`, else None."""
+    op = cond.get("op")
+    if cond.get("k") != "bin" or op not in ("==", "===", "!=", "!=="):
+        return None
+    for a, b in ((cond.get("l") or {}, cond.get("r") or {}), (cond.get("r") or {}, cond.get("l") or {})):
+        callee = a.get("callee") or {}
+        if a.get("k") == "call" and callee.get("prop") == "getType" and is_name(callee.get("obj"), context) \
+                and not a.get("args") and b.get("k") == "str":
+            return (b.get("v") == kind) == (op in ("==", "==="))
+    return None
+
+
+def _decided(fn: FunctionIR, values: dict, kind: str) -> FunctionIR:
+    """`fn` with the supported tests on the metadata and the context type of this route replaced by
+    their results; the `return true` of a test that holds is marked as a skip."""
     def walk(node, skip):
         if isinstance(node, list):
             return [walk(x, skip) for x in node]
@@ -756,6 +851,8 @@ def _decided(fn: FunctionIR, values: dict) -> FunctionIR:
             return node
         if node.get("k") == "if":
             got = _test(node.get("cond") or {}, values)
+            if got is None and fn.params:
+                got = _type_test(node.get("cond") or {}, fn.params[0].name, kind)
             if got is not None:
                 return {**node, "cond": {"k": "bool", "line": node.get("line", 0), "v": got},
                         "then": walk(node.get("then") or [], skip or got), "else": walk(node.get("else") or [], skip)}
@@ -784,6 +881,16 @@ def _sets_itself(model, rel, cls) -> bool:
                               or n.get("k") == "return" and n.get("e")):
                 return True
     return False
+
+
+def _only_super(fn: FunctionIR) -> bool:
+    """Is `return super.canActivate(<own context>)` all `fn` does?"""
+    if len(fn.body) != 1 or fn.body[0].get("k") != "return" or not fn.params:
+        return False
+    call = unwrap_await(fn.body[0].get("e") or {})[0]
+    callee, args = call.get("callee") or {}, call.get("args") or []
+    return callee.get("prop") == "canActivate" and is_name(callee.get("obj"), "super") \
+        and len(args) == 1 and is_name(args[0], fn.params[0].name)
 
 
 def _never_denies(model, rel, fn: FunctionIR) -> bool:
@@ -867,7 +974,8 @@ def _judged(model, rel, fn: FunctionIR, chain_, parent, mode, made_with, only_su
     if filled:
         return _unknown(f"{where}: {filled}", files)
     why = ", ".join(dict.fromkeys(guard.proofs)) or "no way to let the request go on without proof"
-    return _Cls("protective", f"{where}: the request goes on only with {why}", files=files)
+    return _Cls("protective", f"{where}: the request goes on only with {why}", files=files,
+                falsy=mode == "canActivate" and guard.falsy)
 
 
 class _Route:
@@ -900,6 +1008,7 @@ class _Route:
                 if found != _ABSENT:
                     break
             values.append(_UNREAD if found == _ABSENT and self.broken else found)
+        values = [_ABSENT if v == _UNDEFINED else v for v in values]
         if key[0] == "str" and any(k is None or k == key[1] for k in _facts(model).imperative):
             return _UNREAD
         if how == "getAllAndMerge":
@@ -956,6 +1065,9 @@ def _extends(model, rel, cls):
                 seen.add(id(cls))
                 out.append(hit)
                 continue
+            value, vrel, _ = _value(model, rel, base, _top(model, rel))
+            if hit is None and value.get("k") == "call":  # `const Jwt = AuthGuard('jwt')`
+                return out, value, vrel
         return out, base, rel
     return out, None, rel
 
@@ -1043,6 +1155,9 @@ def _passport(model, names, app_providers) -> _Cls:
     files = [r for n in names for chain_, _ in strategies[n] for r, _ in chain_]
     if facts.filled:
         return _unknown(facts.filled, files)
+    if facts.password_filled and any(spec in ("passport-local", "passport-custom")
+                                     for name in names for _, spec in strategies[name]):
+        return _unknown(_FILLS, files)
     return _Cls("protective", f"AuthGuard({', '.join(map(repr, names))}) refuses a request without a user",
                 files=files)
 
@@ -1086,7 +1201,8 @@ class _Judge:
                 values[r, name] = value
         memo = model.cache.setdefault("jsauth_nest_guard", {})
         passport = base is not None and base.get("k") == "call"
-        key = (id(cls), repr(sorted(values.items())), made_with, self.providers if passport else None)
+        key = (id(cls), repr(sorted(values.items())), made_with, self.providers if passport else None,
+               self.route.kind)
         if key not in memo:
             memo[key] = self._classify(rel, cls, chain_, base, brel, values, made_with)
         return memo[key]
@@ -1130,8 +1246,12 @@ class _Judge:
             fn = _rewritten(own, own.params[0].name) if own.params and own.params[0].name else None
             if fn is None:
                 return _unknown(f"{where}: the parameter of canActivate cannot be read", files)
-            fn = _decided(fn, {name: v for (vr, name), v in values.items() if vr == r and v != _UNREAD})
+            fn = _decided(fn, {name: v for (vr, name), v in values.items() if vr == r and v != _UNREAD},
+                          self.route.kind)
+            prior = result
             result = _judged(model, r, fn, chain_, result, "canActivate", made_with, passport)
+            if result.cls != "protective" and prior is not None and prior.cls == "not_auth" and _only_super(own):
+                result = prior  # the base decides, and it lets this route through
             unread = [name for (vr, name), v in values.items() if vr == r and v == _UNREAD]
             if unread and result.cls != "protective":
                 name = unread[0].partition("#")[2].partition("@")[0]
@@ -1166,6 +1286,10 @@ class _Judge:
                     return _unknown(f"{where}: getRequest gives something other than the request", [r])
             if _method(model, r, c, "getAuthenticateOptions") is not None and not base.get("args"):
                 return _unknown(f"{where}: getAuthenticateOptions may choose the strategy", [r])
+            ctor = _constructor(model, r, c)
+            if not base.get("args") and ctor and any(is_name(x.get("callee"), "super") and x.get("args")
+                                                     for x in iter_calls(ctor)):
+                return _unknown(f"{where}: the options given to super() may choose the strategy", [r])
         return result
 
     def _package(self, symbol: str) -> _Cls:
@@ -1173,6 +1297,14 @@ class _Judge:
             return _Cls("not_auth", "ThrottlerGuard limits the rate and does not authenticate")
         package = symbol[4:].rpartition("#")[0]
         return _unknown(f"the guard {symbol.rpartition('#')[2]} of the package {package} is not analysed")
+
+    def guards(self, rel, e, fn) -> list:
+        """`expr` of a guard of a route: none is certain when the project writes the list of guards."""
+        found = self.expr(rel, e, fn)
+        if not _facts(self.model).guards_key:
+            return found
+        return [_unknown("the project writes the __guards__ metadata", c.files) if c.cls == "protective" else c
+                for c in found]
 
     def expr(self, rel, e, fn, depth=0, ignore_metadata=False) -> list:
         """[_Cls] of the guards the expression `e` stands for."""
@@ -1232,11 +1364,36 @@ class _Judge:
             a, rel, fn = _value(self.model, rel, a, fn)  # `const reflector = app.get(Reflector)`
         callee, args = a.get("callee") or {}, a.get("args") or []
         if a.get("k") == "call" and callee.get("prop") == "get" and len(args) == 1:
-            return True
+            found = _origins(self.model, rel, args[0], fn)
+            return len(found) == 1 and found[0].kind == "npm" \
+                and _symbol(found[0].key) in (_JWT_SERVICE, _CORE + "Reflector")
         if a.get("k") == "new":
             found = _origins(self.model, rel, callee, fn)
             return len(found) == 1 and found[0].kind == "npm" and _symbol(found[0].key) == _CORE + "Reflector"
         return False
+
+
+def _inside(model, rel, fn, given: list, depth=0):
+    """The expressions `given`, those held by array and object literals among them, and those a
+    first-party function that is called among them returns."""
+    for a in given:
+        if not isinstance(a, dict) or depth > _DEPTH:
+            continue
+        yield a
+        k = a.get("k")
+        if k == "arr":
+            yield from _inside(model, rel, fn, a.get("items") or [], depth + 1)
+        elif k == "obj":
+            yield from _inside(model, rel, fn, [p.get("value") for p in a.get("props") or [] if not p.get("spread")],
+                               depth + 1)
+        elif k == "call":
+            found = origins(model, rel, a.get("callee") or {}, fn)
+            if len(found) == 1 and found[0].kind == "func":
+                g = model.ir[found[0].file].function(found[0].key)
+                for r in _returns(g) if g else []:
+                    value = _value(model, found[0].file, r, g)[0]
+                    if value.get("k") == "arr":
+                        yield {"k": "returned", "of": value}
 
 
 def _handed(model, literal: dict) -> bool:
@@ -1255,8 +1412,10 @@ def _handed(model, literal: dict) -> bool:
                         given.append((n.get("callee") or {}).get("obj"))
                     elif n.get("k") in ("assign", "assignx"):
                         given = [n.get("value"), (n.get("target") or {}).get("obj")]
-                    for a in given:
-                        if isinstance(a, dict) and a.get("k") in ("name", "member"):
+                    for a in _inside(model, rel, fn, given):
+                        if a.get("k") == "returned":
+                            cache.add(id(a["of"]))
+                        elif a.get("k") in ("name", "member"):
                             value = _value(model, rel, a, fn)[0]
                             if value.get("k") == "arr":
                                 cache.add(id(value))
@@ -1431,19 +1590,42 @@ class _App:
             self.sure[rel, fn.id, id(node)] = self._runs_before_listening(rel, fn, node)
         return self.sure[rel, fn.id, id(node)]
 
+    def _in_try(self, rel, fn, node) -> bool:
+        """Is `node` a statement of a `try` of `fn`, so that the app does not listen when it is
+        skipped: the `catch` ends the process or rethrows, or `listen` comes after `node` in the
+        `try`, and nothing else starts the app?"""
+        starts = lambda stmts: any(n.get("k") == "call" and (prop_of(n.get("callee")) in ("listen", "init")
+                                                             or _starts(self.model, rel, fn, n))
+                                   for n in nodes(stmts))
+        for i, s in enumerate(fn.body):
+            if s.get("k") != "try" or not any(n is node for n in nodes(s.get("body"))):
+                continue
+            body, catch = s.get("body") or [], s.get("catch") or []
+            if not _plainly_runs(dataclasses.replace(fn, body=body), node) or starts(catch) \
+                    or starts(s.get("finally") or []) \
+                    or any(n.get("k") == "return" for n in nodes(fn.body[:i])):
+                return False
+            if catch and _ends(catch[-1]):
+                return True
+            at = next(j for j, x in enumerate(body) if any(n is node for n in nodes(x)))
+            return starts(body[at + 1:]) and not starts(fn.body[i + 1:])
+        return False
+
     def _runs_before_listening(self, rel, fn, node) -> bool:
         if self.create is None:
             return False
         crel, cfn, call = self.create
-        if not _plainly_runs(fn, node):
+        if not _plainly_runs(fn, node) and not self._in_try(rel, fn, node):
             return False
         if rel == crel and fn.id == cfn.id:
             return True
         sites = call_sites(self.model, rel, fn.id)
-        listens = [c.get("line", 0) for c in iter_calls(cfn) if prop_of(c.get("callee")) in ("listen", "init")]
+        at = lambda c: (c.get("line", 0), c.get("col", 0))
+        listens = [at(c) for c in iter_calls(cfn) if prop_of(c.get("callee")) in ("listen", "init")]
         for srel, sfn, site in sites:
             if srel != crel or sfn.id != cfn.id or id(site) in _conditional(self.model, srel, sfn) \
-                    or not _plainly_runs(sfn, site) or any(x <= site.get("line", 0) for x in listens):
+                    or not (_plainly_runs(sfn, site) or self._in_try(srel, sfn, site)) \
+                    or any(x <= at(site) for x in listens) or _started_before(self.model, srel, sfn, site):
                 return False
         return bool(sites)
 
@@ -1490,7 +1672,12 @@ class _App:
         if len(found) == 1 and found[0].kind == "class":
             hit = find_class(model, found[0])
             use = _method(model, hit[0], hit[1], "use") if hit else None
-            return use is not None and auth._analyze_fn(model, hit[0], use, 0).cls == "not_auth"
+            return use is not None and (_logs_only(model, hit[0], use, hit[1])
+                                        or auth._analyze_fn(model, hit[0], use, 0).cls == "not_auth")
+        if len(found) == 1 and found[0].kind == "func":
+            g = model.ir[found[0].file].function(found[0].key)
+            if g is not None and _logs_only(model, found[0].file, g, None):
+                return True
         return auth.classify_full(model, rel, a, fn).cls == "not_auth"
 
     def _app_use(self) -> list:
@@ -1523,8 +1710,78 @@ class _App:
         return out
 
 
+_LOGGER = "npm:@nestjs/common#Logger"
+
+
+def _new_logger(model, rel, e, fn) -> bool:
+    if not isinstance(e, dict) or e.get("k") != "new":
+        return False
+    found = _origins(model, rel, e.get("callee") or {}, fn)
+    return len(found) == 1 and found[0].kind == "npm" and _symbol(found[0].key) == _LOGGER
+
+
+def _is_logger(model, rel, e, fn, cls) -> bool:
+    """Is `e` a `Logger` of @nestjs/common: made here, held by a constant or by a field of `cls`?"""
+    if _new_logger(model, rel, e, fn):
+        return True
+    if e.get("k") == "name":
+        value, vrel, vfn = _value(model, rel, e, fn)
+        return _new_logger(model, vrel, value, vfn)
+    if cls is None or e.get("k") != "member" or not is_name(e.get("obj"), "this"):
+        return False
+    prop, top = e.get("prop"), _top(model, rel)
+    ctor = _constructor(model, rel, cls)
+    held = [_new_logger(model, rel, x.get("init"), top) for x in cls.fields if x.get("name") == prop]
+    held += [_param_token(model, rel, ctor, p) == _LOGGER for p in (ctor.params if ctor else []) if p.name == prop]
+    return held == [True]
+
+
+def _logs_only(model, rel, fn: FunctionIR, cls) -> bool:
+    """Is the middleware `fn` one that only logs: it always calls `next()`, and all else it does is
+    reading the request and writing to a logger, also when the response is finished?"""
+    names = [p.name for p in fn.params]
+    if len(names) < 3 or not all(names[:3]) or any(n.get("k") == "return" for n in nodes(fn.body)):
+        return False
+    req, res, next_ = names[:3]
+    passes = lambda e: (e or {}).get("k") == "call" and is_name(e.get("callee"), next_) and not e.get("args")
+    if sum(s.get("k") == "expr" and passes(s.get("e")) for s in fn.body) != 1:
+        return False
+    for n in flow.tree(model.ir[rel], fn):
+        k = n.get("k")
+        if k in ("assign", "assignx", "throw") or k == "unary" and n.get("op") in ("delete", "++", "--"):
+            return False
+        if k == "new":
+            if not (_new_logger(model, rel, n, fn) or is_name(n.get("callee"), "Date")):
+                return False
+        if k != "call" or passes(n):
+            continue
+        callee, args = n.get("callee") or {}, n.get("args") or []
+        obj, prop = callee.get("obj") or {}, callee.get("prop")
+        base = chain(callee)[0] or {}
+        if base.get("k") == "name" and base.get("id") in ("console", "Date", "JSON") and not base.get("sym"):
+            continue
+        if obj.get("k") == "name" and obj.get("id") in (req, res) and prop in ("get", "header", "getHeader"):
+            continue
+        if obj.get("k") == "new" and is_name(obj.get("callee"), "Date"):
+            continue
+        if is_name(obj, res) and prop == "on" and len(args) == 2 and args[1].get("k") == "func" \
+                and args[0].get("v") in ("finish", "close"):
+            continue
+        if not _is_logger(model, rel, obj, fn, cls):
+            return False
+    return True
+
+
 class _Root:
     name, line = "<bootstrap>", 0
+
+
+def _ends(s: dict) -> bool:
+    """Is the statement `s` a `throw` or `process.exit(..)`?"""
+    e = s.get("e") or {}
+    callee = e.get("callee") or {}
+    return s.get("k") == "throw" or s.get("k") == "expr" and callee.get("prop") == "exit" \
+        and is_name(callee.get("obj"), "process")
 
 
 def _plainly_runs(fn: FunctionIR, node: dict) -> bool:
@@ -1623,7 +1880,7 @@ def _resolve(model, route: Route, ctx: NestContext):
         skipped = []
 
         def judge_guard(rel, e, fn, label, into):
-            found = judge.expr(rel, e, fn)
+            found = judge.guards(rel, e, fn)
             for c in found:
                 into.add(c, label)
                 if c.cls == "not_auth" and "metadata" in c.reason:
@@ -1633,7 +1890,7 @@ def _resolve(model, route: Route, ctx: NestContext):
             label = f"@UseGuards({text(e)})"
             judge_guard(rel, e, fn, label, verdict)
             if not replaced:
-                for c in judge.expr(rel, e, fn):
+                for c in judge.guards(rel, e, fn):
                     own.add(c, label)
         if replaced and verdict.protective:
             verdict.unknown.append("a decorator above @UseGuards may replace the method and its guards")

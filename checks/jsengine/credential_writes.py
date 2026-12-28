@@ -6,7 +6,7 @@ import re
 
 from checks.jsengine import classes
 from checks.jsengine.bindings import origins, resolve_function, resolve_value
-from checks.jsengine.common import is_generator, unrun
+from checks.jsengine.common import is_generator, read_lines, unrun
 from checks.jsengine.exprs import chain, hidden_writes, nodes
 from checks.jsengine.options import walk_parents
 
@@ -79,6 +79,7 @@ class _File:
     def __init__(self, project, model, rel, contexts: set, raw: bool):
         self.project, self.model, self.rel, self.contexts = project, model, rel, contexts
         self.raw = raw  # is `request.raw` the request below it, as in Fastify?
+        self.nest = any(i.spec.startswith("@nestjs/") for i in model.ir[rel].imports)
         self._defs = None
         self._syms = None
         self._members: dict = {}  # {sym: the assignments to its members, each with its function}
@@ -390,6 +391,9 @@ class _File:
         if obj.get("k") == "name" and obj.get("id") == "this":
             # an arrow function in a field is bound to its object, however it is handed on
             bound = fn.arrow and any(x.get("name") == fn.name for x in cls.fields)
+            own = self._nest_method(cls, name) if self.nest else None
+            if own:
+                return own
             found = classes.member(self.model, self.rel, cls, name) \
                 if bound and not classes._overridden(self.model, self.rel, cls, name) \
                 else classes.this_member(self.model, self.rel, cls, name, fn)
@@ -398,8 +402,46 @@ class _File:
             if found[0] == "field" and found[2].get("k") == "func":
                 return found[1], self.model.ir[found[1]].function(found[2].get("ref"))
         elif (obj.get("obj") or {}).get("id") == "this" and obj.get("prop"):
-            return self._method_of_field(cls, obj["prop"], name)
+            return (self.nest and self._injected_method(cls, obj["prop"], name)) \
+                or self._method_of_field(cls, obj["prop"], name)
         return None
+
+    def _nest_method(self, cls, name) -> tuple | None:
+        """The method `name` written in `cls`, decorated as its class is in NestJS or not: a write is
+        looked for here, not a proof."""
+        return self._method_in(self.rel, cls, name)
+
+    def _injected_method(self, cls, field, name) -> tuple | None:
+        """The method `name` of the class of the project that is declared as the type of the
+        constructor parameter `field`: what the NestJS container gives."""
+        f = self.model.ir[self.rel]
+        for i in f.imports:
+            for n in i.names:
+                local = n.get("local")
+                other = self.model.ir.get(i.resolved)
+                if not local or other is None:
+                    continue
+                if self._declares(cls, field, local):
+                    for made in other.classes:
+                        if made.name == n.get("imported"):
+                            return self._method_in(i.resolved, made, name)
+        for made in f.classes:
+            if self._declares(cls, field, made.name):
+                return self._method_in(self.rel, made, name)
+        return None
+
+    def _declares(self, cls, field, kind) -> bool:
+        lines = read_lines(self.model, self.rel)
+        f = self.model.ir[self.rel]
+        pattern = r"\b%s\s*\??\s*:\s*%s\b" % (re.escape(str(field)), re.escape(str(kind)))
+        return any(g is not None and g.name in (None, "constructor") and g.line > 0
+                   and re.search(pattern, "\n".join(lines[g.line - 1:g.end_line or g.line]))
+                   for g in map(f.function, cls.methods))
+
+    def _method_in(self, rel, cls, name) -> tuple | None:
+        f = self.model.ir[rel]
+        found = [g for m in cls.methods if (g := f.function(m)) is not None and g.name == name]
+        return (rel, found[-1]) if found else None
 
     def _class(self, callee, fn) -> tuple | None:
         found = origins(self.model, self.rel, callee, fn)
@@ -525,6 +567,10 @@ class _File:
             return found
         if k == "call":
             callee, args = e.get("callee") or {}, e.get("args") or []
+            if self.nest and _of_context(callee, args):
+                return {_REQUEST}
+            if self.nest and callee.get("prop") == "getArgs" and not args:
+                return {(("0",), ())}
             if callee.get("prop") in _ASSIGN and args:
                 return again(args[0])
             if self.project.returns:
@@ -554,6 +600,9 @@ class _File:
             self.project.add(self.project.values, target["sym"], found)
         elif k == "assignx":
             self._bind(target.get("target"), found, fn)
+        elif k == "arr":  # `const [req] = context.getArgs()`
+            for i, item in enumerate(target.get("items") or []):
+                self._bind(item, _member(found, str(i), self.raw), fn)
         elif k == "obj":
             props = target.get("props") or []
             taken = {pr.get("key") for pr in props if not pr.get("spread")}
@@ -807,6 +856,14 @@ class _File:
         if target.get("k") != "member":
             return
         key = self._key(target.get("computed"), fn) if target.get("prop") is None else target["prop"]
+        obj = target.get("obj") or {}
+        if obj.get("prop") == "body" and _REQUEST in self.held(obj.get("obj"), fn) \
+                and not self.client_value(n.get("value"), fn):
+            self.project.written.add(("body", key))
+        # all cookies swapped for other ones, whatever made them
+        if key in ("cookies", "signedCookies") and _REQUEST in self.held(obj, fn) \
+                and not self.client_headers(n.get("value"), fn):
+            self.project.written.add(("replaced", key))
         headers = False  # is it the headers themselves that are replaced?
         for box, path in self.held(target.get("obj"), fn):
             if not box:
@@ -847,6 +904,17 @@ class _File:
             self.project.hits = True
 
 
+def _of_context(callee: dict, args: list) -> bool:
+    """Does the call hand out the request of a NestJS execution context, or the context of a resolver
+    that holds it?"""
+    prop, obj = callee.get("prop"), callee.get("obj") or {}
+    if prop == "getRequest":
+        return (obj.get("callee") or {}).get("prop") == "switchToHttp"
+    if prop == "getArgByIndex":
+        return bool(args) and args[0].get("v") == 0
+    return prop == "getContext" and not args
+
+
 def _member(found: set, key, raw: bool) -> set:
     """The member `key` (None: not known) of each of the values `found`."""
     out = set()
@@ -881,11 +949,16 @@ def _strip(path: list) -> list:
     return path[i:]
 
 
-def written(model, contexts: dict, raw: dict | None = None) -> bool:
+def written(model, contexts: dict, raw: dict | None = None, seen: set | None = None) -> bool:
     """Does the project fill in the `authorization` header of an incoming request? `contexts`:
     {file: the names that are taken for a request or context there}; `raw`: {file: ..} of the files
-    where the request also has a `raw` request."""
-    return _Project(model, contexts, raw or {}).run()
+    where the request also has a `raw` request. `seen` is given the (holder, key) of every header,
+    cookie, query and body value of a request that the project writes itself."""
+    project = _Project(model, contexts, raw or {})
+    hits = project.run()
+    if seen is not None:
+        seen |= project.written
+    return hits
 
 
 def reads(model, files) -> bool:

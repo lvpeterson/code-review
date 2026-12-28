@@ -452,29 +452,32 @@ def _follow(model, rel: str, name: str, path: tuple, seen: set) -> bool:
     return any(_changed_through(model, r, n, path, seen) for r, n in got)
 
 
-def changed(model, holder, is_function=None, strict=None) -> bool:
-    """May the object held by `holder` be changed, or handed to code that may change it?"""
+def changed(model, holder, is_function=None, strict=None, path: tuple = ()) -> bool:
+    """May the object held by `holder` be changed, or handed to code that may change it? `path`: the
+    keys of an object inside it that is asked about instead."""
     if hidden_writes(model):
         return True
     cache = model.cache.setdefault("jsobj_changed", {})
-    key = (holder, strict)
+    key = (holder, strict, path)
     if key in cache:
         return cache[key]
     cache[key] = True  # a cycle through this holder is not proof of anything
-    cache[key] = res = _changed(model, holder, _Seen(is_function, strict))
+    cache[key] = res = _changed(model, holder, _Seen(is_function, strict), path)
     return res
 
 
-def _changed(model, holder, seen: _Seen) -> bool:
+def _changed(model, holder, seen: _Seen, path: tuple = ()) -> bool:
     if holder[0] != "var":
         _, rel, exp = holder
-        return _follow(model, rel, exp, (), seen)
+        return _follow(model, rel, exp, path, seen)
     _, rel, name, line = holder
     sym = f"{rel}#{name}@{line}"
     for g, n, anc in refs(model, rel, outside=seen.strict != "code").get(name, []):
-        if n.get("sym") == sym and (not plain(model, rel, g, n, anc, seen.strict) or _handed_on(model, rel, n, anc, (), seen)):
+        if n.get("sym") == sym and (_use(model, rel, g, n, anc, path, seen) if path else
+                                    not plain(model, rel, g, n, anc, seen.strict)
+                                    or _handed_on(model, rel, n, anc, (), seen)):
             return True
     exported = [(rel, x.name) for x in model.ir[rel].exports
                 if x.sym == sym or (x.local == name and x.sym is None)]
     exported += [(r, x) for r, x in _sym_exports(model, sym) if r != rel]
-    return any(_follow(model, r, x, (), seen) for r, x in exported)
+    return any(_follow(model, r, x, path, seen) for r, x in exported)

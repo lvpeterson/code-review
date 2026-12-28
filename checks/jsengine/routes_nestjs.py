@@ -18,7 +18,7 @@ import fnmatch
 import re
 from dataclasses import dataclass, field
 
-from checks.jsengine.bindings import Origin, _Ctx, _parse_sym, origins, resolve_value
+from checks.jsengine.bindings import Origin, _Ctx, _parse_sym, origins, resolve_function, resolve_value
 from checks.jsengine.classes import base_origins, classes_of, find_class
 from checks.jsengine.common import call_sites, is_test_file, read_lines, request_fields, unrun
 from checks.jsengine.exprs import chain, nodes, prop_of, text
@@ -423,6 +423,81 @@ def _returned(f: FunctionIR) -> list:
     return out
 
 
+# what these globals are given stays as it is
+_PURE_GLOBALS = {"console", "Array", "String", "Number", "Boolean", "JSON", "Set", "Map", "Error"}
+
+
+def _used_params(f: FunctionIR, returns: list) -> set:
+    """The parameters of the factory `f` that what it returns names."""
+    named = {n.get("id") for e, _ in returns if e is not None for n in nodes(e) if n.get("k") == "name"}
+    return {p.name for p in f.params if p.name in named}
+
+
+def _params_kept(model, rel: str, f: FunctionIR, names: set, depth=0) -> bool:
+    """Do the parameters `names` of `f` keep what they were given: not assigned, declared again,
+    changed in place, or handed to code that may change them?"""
+    if not names:
+        return True
+    if depth > _DEPTH:
+        return False
+    names = set(names)
+    todo, inner = [f], []
+    while todo:
+        g = todo.pop()
+        inner.append(g)
+        todo += [h for n in nodes(g.body) if n.get("k") == "func" and (h := model.ir[rel].function(n.get("ref")))]
+    while True:  # another name of the same value
+        more = {n["name"] for g in inner for n in nodes(g.body) if n.get("k") == "var" and n.get("name")
+                and (n.get("init") or {}).get("k") == "name" and n["init"].get("id") in names} - names
+        if not more:
+            break
+        names |= more
+    given = set(f.params[i].name for i in range(len(f.params)) if f.params[i].name)
+    for g in inner:
+        if g is not f and names & {p.name for p in g.params}:
+            return False
+        for n in nodes(g.body):
+            k = n.get("k")
+            if k == "var":
+                if n.get("name") in given or any(m.get("id") in names for m in nodes(n.get("pattern"))):
+                    return False
+            elif k in ("assign", "assignx") or k == "unary" and n.get("op") in ("delete", "++", "--"):
+                if chain((n.get("target") if k != "unary" else n.get("e")) or {})[0].get("id") in names:
+                    return False
+            elif k in ("call", "new") and not _call_keeps(model, rel, g, n, names, depth):
+                return False
+    return True
+
+
+def _call_keeps(model, rel: str, g: FunctionIR, call: dict, names: set, depth: int) -> bool:
+    callee, args = call.get("callee") or {}, call.get("args") or []
+    base = chain(callee)[0] or {}
+    if prop_of(callee) in _MUTATORS | {"sort", "reverse", "fill", "copyWithin", "add", "delete", "clear", "set"} \
+            and base.get("id") in names:
+        return False
+    given = [i for i, a in enumerate(args) if (chain(a.get("e") if a.get("k") == "spread" else a)[0] or {}).get("id")
+             in names or a.get("k") in ("arr", "obj") and any(n.get("id") in names for n in nodes(a))]
+    if not given or base.get("k") == "name" and base.get("id") in _PURE_GLOBALS and not base.get("sym") \
+            and prop_of(callee) not in ("call", "apply"):
+        return True
+    found = _origins(model, rel, callee, g)
+    if found and all(o.key.startswith("npm:@nestjs/") for o in found):
+        return True
+    if len(found) != 1 or found[0].kind != "func" or any(a.get("k") in ("arr", "obj") for a in args):
+        return False
+    h = model.ir[found[0].file].function(found[0].key)
+    if h is None:
+        return False
+    taken = set()
+    for i in given:
+        # a rest parameter takes what is spread into it
+        at = min(i, len(h.params) - 1)
+        if at < 0 or not h.params[at].name:
+            return False
+        taken.add(h.params[at].name)
+    return _params_kept(model, found[0].file, h, taken, depth + 1)
+
+
 def _factory(model, o, f, rel, fn, args, deco, depth) -> list[_Deco]:
     """What the first-party decorator factory `f` applies."""
     env = {p.name: _closed(model, rel, a, fn) for p, a in zip(f.params, args) if p.name}
@@ -436,7 +511,8 @@ def _factory(model, o, f, rel, fn, args, deco, depth) -> list[_Deco]:
             out += _result(model, o.file, f, e, env, deco, depth, 0)
     for x in out:
         x.blind = x.blind or x.symbol == ""  # part of what it returns cannot be read
-    if len(returns) > 1 or any(nested for _, nested in returns):
+    if len(returns) > 1 or any(nested for _, nested in returns) \
+            or not _params_kept(model, o.file, f, _used_params(f, returns)):
         _doubted(out)
     known = any(x.symbol in _SYMS for x in out)
     if not out or any(x.symbol == "" for x in out):
@@ -1167,6 +1243,54 @@ def _find_apps(model):
     return apps, by_site, roots, calls
 
 
+_PURE_PACKAGES = ("@nestjs/", "class-validator", "class-transformer")
+
+
+def _starts(model, rel: str, fn: FunctionIR, c: dict, depth: int = 0) -> bool:
+    """May the call `c` of `fn` start an app: `listen()` / `init()` on it, or a helper that is given
+    it and does so or cannot be read?"""
+    callee = c.get("callee") or {}
+    if prop_of(callee) in ("listen", "init"):
+        return bool(_app_sites(model, rel, callee["obj"], fn)[0])
+    given, todo = [], list(c.get("args") or [])
+    while todo:
+        a = todo.pop()
+        if a.get("k") == "arr":
+            todo += a.get("items") or []
+        elif a.get("k") == "obj":
+            todo += [p.get("value") or {} for p in a.get("props") or []]
+        elif a.get("k") in ("name", "member"):
+            given.append(a)
+    if not any(_app_sites(model, rel, a, fn)[0] for a in given):
+        return False
+    base = chain(callee)[0] or {}
+    if base.get("k") == "name" and not base.get("sym") and base.get("id") in _PURE_GLOBALS:
+        return False
+    target = resolve_function(model, rel, callee, fn)
+    if target:
+        trel, g = target
+        if depth >= 3:
+            return True
+        todo = [g]
+        while todo:
+            g = todo.pop()
+            for n in nodes(g.body):
+                if n.get("k") == "func":
+                    todo.append(model.ir[trel].function(n.get("ref")))
+                elif n.get("k") in ("call", "new") and _starts(model, trel, g, n, depth + 1):
+                    return True
+        return False
+    found = _origins(model, rel, callee, fn)
+    return not (found and all(o.key.startswith("npm:") and o.key[4:].startswith(_PURE_PACKAGES) for o in found))
+
+
+def _started_before(model, rel: str, fn: FunctionIR, call: dict) -> bool:
+    """Is there a call above `call`, in `fn`, that may have started the app?"""
+    at = (call.get("line", 0), call.get("col", 0))
+    return any(c is not call and (c.get("line", 0), c.get("col", 0)) < at and _starts(model, rel, fn, c)
+               for c in iter_calls(fn))
+
+
 def _configure(model, apps, by_site, calls) -> dict:
     """{app id: _Config} from the calls made on each app."""
     configs = {a: _Config() for a in apps}
@@ -1193,7 +1317,8 @@ def _configure(model, apps, by_site, calls) -> dict:
             cfg = configs[a]
             late = line > listened.get((a, rel, fn.id), line) or (rel, fn.id) in callbacks
             if prop == "useGlobalGuards":
-                apps[a].global_guards += [(rel, x, fn, not doubt and not late and x.get("k") != "spread")
+                early = not late and not _started_before(model, rel, fn, c)
+                apps[a].global_guards += [(rel, x, fn, not doubt and early and x.get("k") != "spread")
                                           for x in args]
             elif late:
                 if prop == "setGlobalPrefix":

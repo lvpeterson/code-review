@@ -710,7 +710,7 @@ BAD = {
     "optional token": _guard(REQ + f"if (t) {{ {V}; }} return true;"),
     "dev bypass": _guard(REQ + f"if (process.env.DEV) {{ return true; }} {V}; return true;"),
     "header bypass": _guard(REQ + f"if (request.headers['x-internal']) {{ return true; }} {V}; return true;"),
-    "http only": _guard("if (context.getType() !== 'http') { return true; } " + OK),
+    "http only": _guard("if (context.getType() === 'http') { return true; } " + OK),
     "switch": _guard(REQ + f"switch (request.query.m) {{ case 'a': {V}; }} return true;"),
     "loop": _guard(REQ + f"for (const x of request.query.all) {{ {V}; }} return true;"),
     "jump": _guard(REQ + f"a: {{ if (t) break a; {V}; }} return true;"),
@@ -893,3 +893,307 @@ def test_adversarial_count():
 def test_never_protected(tmp_path, js_mode, name):
     got = _one(tmp_path, BAD[name])
     assert got.state != P, got.reasons
+
+
+# -- a base guard that refuses without throwing ------------------------------------
+
+def _sub(base_body, sub_body, mid=None, head="async canActivate(context)"):
+    """`H extends G` (through `M` when `mid` is given), the route behind `H`."""
+    more = f"class M extends G {{ async canActivate(context) {{ {mid} }} }}\n" if mid else ""
+    return _guard(base_body, head=head, after="@UseGuards(H)").replace(
+        "\n@Controller()", f"\n{more}@Injectable() class H extends {'M' if mid else 'G'} "
+        f"{{ async canActivate(context) {{ {sub_body} }} }}\n@Controller()")
+
+
+_TRY = REQ + f"try {{ await {V.replace('verify(', 'verifyAsync(')}; return true; }} catch {{ REFUSE }}"
+_FALSE, _THROW = _TRY.replace("REFUSE", "return false;"), _TRY.replace("REFUSE", "throw new UnauthorizedException();")
+_DROP = "await super.canActivate(context); return true;"
+_KEPT = "const ok = await super.canActivate(context); if (!ok) { return false; } return true;"
+
+
+def test_dropped_result_of_a_base_that_returns_false(tmp_path, js_mode):
+    _is(tmp_path / "d", _sub(_FALSE, _DROP), K)
+    _is(tmp_path / "w", _sub(_FALSE, "try { await super.canActivate(context); return true; } "
+                                     "catch { return false; }"), K)
+    _is(tmp_path / "t", _sub(_THROW, _DROP), P)
+    _is(tmp_path / "k", _sub(_FALSE, _KEPT), P)
+    _is(tmp_path / "r", _sub(_FALSE, "return super.canActivate(context);"), P)
+    mid = "try { return await super.canActivate(context); } catch { return false; }"
+    passport = "try { await super.canActivate(context); return true; } catch { return false; }"
+    _is(tmp_path / "m", _sub(_THROW, _DROP, mid=mid), K)
+    src = _guarded(f"async canActivate(c) {{ {passport.replace('context', 'c')} }}").replace(
+        "@UseGuards(JwtGuard)", "@Injectable() class H extends JwtGuard { async canActivate(c) "
+        "{ await super.canActivate(c); return true; } }\n@UseGuards(H)")
+    _is(tmp_path / "p", src, K)
+    _is(tmp_path / "plain", _guarded("async canActivate(c) { await super.canActivate(c); return true; }"), P)
+
+
+def test_super_can_activate_of_another_context(tmp_path, js_mode):
+    _is(tmp_path / "s", _guarded("canActivate(context) { return super.canActivate(this.other); }"), K)
+    _is(tmp_path / "a", _guarded("async canActivate(c) { await super.canActivate(fake); return true; }"), K)
+
+
+# -- a request filled in before the guard ------------------------------------------
+
+_FILLED_BY = {
+    "alias": "const h = req.headers; h.authorization = 'Bearer x';",
+    "destructured": "const { headers } = req; headers.authorization = 'Bearer x';",
+    "assign alias": "const h = req.headers; Object.assign(h, { authorization: 'Bearer x' });",
+    "assign headers": "Object.assign(req, { headers: { authorization: 'Bearer x' } });",
+    "helper": "fill(req.headers);",
+    "lodash": "_.set(req, 'headers.authorization', 'Bearer x');",
+    "api key": "req.headers['x-api-key'] = 'x';",
+    "cookie alias": "const c = req.cookies; c.jwt = 'x';",
+    "query": "req.query.access_token = 'x';",
+    "cookies replaced": "req.cookies = parse(x);",
+}
+_FILL = "import _ from 'lodash';\nfunction fill(h) { h.authorization = 'Bearer x'; }\n"
+_EARLY = {
+    "guard": "canActivate(context) { const req = context.switchToHttp().getRequest(); WRITE return true; }",
+    "index": "canActivate(context) { const req = context.getArgByIndex(0); WRITE return true; }",
+    "args": "canActivate(context) { const req = context.getArgs()[0]; WRITE return true; }",
+    "args taken apart": "canActivate(context) { const [req] = context.getArgs(); WRITE return true; }",
+    "gql": "canActivate(context) { const req = GqlExecutionContext.create(context).getContext().req; WRITE "
+           "return true; }",
+    "own helper": "getRequest(context) { return context.switchToHttp().getRequest(); }\n"
+                  "canActivate(context) { const req = this.getRequest(context); WRITE return true; }",
+}
+
+
+@pytest.mark.parametrize("write", list(_FILLED_BY))
+def test_request_filled_in_by_an_earlier_guard(tmp_path, js_mode, write):
+    for name, early in _EARLY.items():
+        src = _app(more=_FILL + f"@Injectable() class Fill {{ {early.replace('WRITE', _FILLED_BY[write])} }}\n",
+                   method="@UseGuards(Fill, TokenGuard)")
+        _is(tmp_path / name, src, K)
+
+
+@pytest.mark.parametrize("write", list(_FILLED_BY))
+def test_request_filled_in_by_middleware_and_interceptors(tmp_path, js_mode, write):
+    fill = _FILLED_BY[write]
+    mw = _app(more=_FILL + f"@Injectable() class M {{ use(request, response, done) {{ const req = request; {fill} "
+                           "done(); } }\n", method=USE).replace(
+        "class AppModule {}", "class AppModule { configure(consumer) { consumer.apply(M).forRoutes('*'); } }")
+    _is(tmp_path / "m", mw, K)
+    ic = _app(more=_FILL + "@Injectable() class I { intercept(context, next) { "
+                           f"const req = context.switchToHttp().getRequest(); {fill} return next.handle(); }} }}\n",
+              method=USE)
+    _is(tmp_path / "i", ic, K)
+
+
+def test_injected_service_that_fills_in_the_request(tmp_path, js_mode):
+    more = ("@Injectable() class Tokens { attach(r) { r.headers.authorization = 'x'; } }\n"
+            "@Injectable() class Fill { constructor(private tokens: Tokens) {}\n  canActivate(context) { "
+            "this.tokens.attach(context.switchToHttp().getRequest()); return true; } }\n")
+    _is(tmp_path, _app(more=more, method="@UseGuards(Fill, TokenGuard)", providers="Tokens"), K)
+
+
+def test_outgoing_and_body_writes_fill_in_nothing(tmp_path, js_mode):
+    quiet = ("const api = axios.create(); api.interceptors.request.use(config => { "
+             "config.headers.Authorization = 'Bearer ' + key; return config; });\n"
+             "export function post(options) { options.headers.authorization = key; options.query.token = key; }\n"
+             "export async function hashed(dto, req) { dto.body.token = key; }\n")
+    hashed = ("app.use(async (req, res, next) => { req.body.password = await hash(req.body.password); "
+              "next(); });")
+    files = {"apps/api/main.ts": _app(method=USE, setup=hashed), "apps/web/src/api.ts": "import axios from 'axios';\n"
+             + quiet}
+    got = _one(tmp_path / "w", files)
+    assert got.state == P, got.reasons
+    _is(tmp_path / "b", _app(method=USE, setup="app.use((req, res, next) => { req.body.token = key; next(); });"), K)
+
+
+def test_body_password_written_counts_for_the_local_strategy(tmp_path, js_mode, monkeypatch):
+    monkeypatch.setattr(assumptions, "ASSUME_ENV_SECRETS", True)
+    strategy = ("import { Strategy as Custom } from 'passport-custom';\n@Injectable() class L extends "
+                "PassportStrategy(Custom, 'key') { async validate(req) { if (req.body.password !== "
+                "process.env.API_KEY) { throw new UnauthorizedException(); } return { id: 1 }; } }\n")
+    def src(setup=""):
+        return _app(more=strategy, method="@UseGuards(AuthGuard('key'))", providers="L", setup=setup)
+    _is(tmp_path / "n", src(), P)
+    _is(tmp_path / "w", src("app.use((req, res, next) => { req.body.password = 'x'; next(); });"), K)
+
+
+# -- decorator factories that change their parameters ------------------------------
+
+_CHANGES = {
+    "assigned": "guards = [];",
+    "redeclared": "{ const guards = []; return applyDecorators(UseGuards(...guards)); }",
+    "pop": "guards.pop();",
+    "shift": "guards.shift();",
+    "length": "guards.length = 0;",
+    "splice": "guards.splice(0);",
+    "alias": "const g = guards; g.pop();",
+    "handed": "trim(guards);",
+    "unread": "_.remove(guards);",
+    "borrowed": "Array.prototype.pop.call(guards);",
+}
+
+
+@pytest.mark.parametrize("change", list(_CHANGES))
+def test_factory_that_changes_its_parameter(tmp_path, js_mode, change):
+    factory = ("import _ from 'lodash';\nfunction trim(x) { x.pop(); }\n"
+               f"const Auth = (...guards) => {{ {_CHANGES[change]} return applyDecorators(UseGuards(...guards)); }};\n")
+    _is(tmp_path, _app(more=factory, method="@Auth(TokenGuard)"), K)
+
+
+def test_factory_that_passes_its_parameters_on(tmp_path, js_mode):
+    factory = ("const Roles = (...r) => SetMetadata('roles', r);\n"
+               "const Auth = (...roles) => { console.log(roles); "
+               "return applyDecorators(Roles(...roles), SetMetadata('r', roles), UseGuards(TokenGuard)); };\n")
+    _is(tmp_path / "r", _app(more=factory, method="@Auth('admin')"), P)
+    plain = "const Auth = (...guards) => applyDecorators(UseGuards(...guards));\n"
+    _is(tmp_path / "p", _app(more=plain, method="@Auth(TokenGuard)"), P)
+
+
+# -- rare forms --------------------------------------------------------------------
+
+_BASE = """
+@Injectable() class Base {
+  constructor(protected readonly jwtService: JwtService, private reflector: Reflector) {}
+  canActivate(context) { %s }
+}
+""" % OK
+
+
+def test_injected_field_of_a_base_needs_the_same_argument(tmp_path, js_mode):
+    def src(ctor):
+        return _app(more=_BASE + f"@Injectable() class G extends Base {{ {ctor} }}\n", method="@UseGuards(G)")
+    _is(tmp_path / "s", src("constructor(j: JwtService, r: Reflector) { super(j, r); }"), P)
+    _is(tmp_path / "n", src(""), P)
+    _is(tmp_path / "o", src("constructor(j: Other, r: Reflector) { super(j, r); }"), K)
+    _is(tmp_path / "f", src("constructor(r: Reflector) { super(new Fake(), r); }"), K)
+
+
+def test_hand_made_guard_gets_the_package_service(tmp_path, js_mode):
+    _is(tmp_path / "g", _app(setup=ON), P)
+    _is(tmp_path / "o", _app(setup=ON.replace("app.get(JwtService)", "app.get(FakeJwt)"),
+                             more="class FakeJwt { verifyAsync() {} }\n"), K)
+
+
+def test_metadata_set_to_undefined_is_no_value(tmp_path, js_mode):
+    def src(value):
+        return _skip("v", "@SetMetadata('isPublic', %s)" % value).replace(
+            "@Controller()", "@Controller() @SetMetadata('isPublic', true)")
+    _is(tmp_path / "u", src("undefined"), U)
+    _is(tmp_path / "n", src("null"), P)
+
+
+@pytest.mark.parametrize("setup", [
+    "async function start(a) { await a.listen(3000); }\n  await start(app); " + ON,
+    "const start = async (a) => { await a.init(); };\n  await start(app); " + ON,
+    "await boot(app); " + ON,
+    "await app.listen(3000); " + ON,
+])
+def test_global_guard_after_the_app_listens(tmp_path, js_mode, setup):
+    src = _app(setup=setup)
+    if "function start" in setup:
+        src = src.replace(setup, setup.split("\n  ")[1]) + setup.split("\n  ")[0] + "\n"
+    _is(tmp_path, src, K)
+
+
+def test_helpers_and_packages_that_get_the_app_before_the_guard(tmp_path, js_mode):
+    setup = ("SwaggerModule.setup('api', app, SwaggerModule.createDocument(app, {})); describe(app); " + ON)
+    src = _app(setup=setup, more="import { SwaggerModule } from '@nestjs/swagger';\n"
+                                 "function describe(a) { a.setGlobalPrefix('v1'); }\n")
+    _is(tmp_path, src, P, path="/v1/a")
+
+
+def test_auth_guard_without_names_given_options_by_super(tmp_path, js_mode):
+    def src(ctor):
+        more = STRATEGY + f"@Injectable() class G extends AuthGuard() {{ {ctor} }}\n"
+        return _app(more=more, method="@UseGuards(G)", providers="JwtStrategy",
+                    imports="PassportModule.register({ defaultStrategy: 'jwt' })")
+    _is(tmp_path / "p", src(""), P)
+    _is(tmp_path / "o", src("constructor() { super({ defaultStrategy: 'x' }); }"), K)
+
+
+def test_secret_changed_under_another_name(tmp_path, js_mode):
+    def src(extra):
+        return _guard(OK.replace("constants.secret", "K.jwt.secret"),
+                      before="const K = { jwt: { secret: 's3cr3t' } };\n" + extra)
+    _is(tmp_path / "p", src(""), P)
+    _is(tmp_path / "w", src("const j = K.jwt; j.secret = '';"), K)
+
+
+@pytest.mark.parametrize("change", ["strip([list]);", "strip({ list });", "getList().pop();"])
+def test_guard_list_handed_inside_something(tmp_path, js_mode, change):
+    more = ("const list = [TokenGuard];\nfunction getList() { return list; }\n"
+            f"function strip(x) {{ x.list.pop(); }}\n{change}\n")
+    _is(tmp_path, _app(more=more, method="@UseGuards(...list)"), K)
+
+
+@pytest.mark.parametrize("write", [
+    "Reflect.defineMetadata('__guards__', [], C.prototype.a);",
+    "Reflect.deleteMetadata('__guards__', C);",
+    "const Off = () => SetMetadata('__guards__', []);",
+    "const off = (t) => { Reflect.metadata('__guards__', [])(t); };",
+])
+def test_guard_metadata_written(tmp_path, js_mode, write):
+    _is(tmp_path, _app(method=USE, module_more=write), K)
+
+
+# -- too much unknown --------------------------------------------------------------
+
+def test_context_type_is_decided_by_the_route(tmp_path, js_mode):
+    _is(tmp_path / "n", _guard("if (context.getType() !== 'http') { return true; } " + OK), P)
+    _is(tmp_path / "y", _guard("if (context.getType() === 'http') { return true; } " + OK), U)
+    _is(tmp_path / "g", _guard("if (context.getType<string>() === 'graphql') { return true; } " + OK), P)
+
+
+def test_base_held_in_a_constant_and_a_skipping_parent(tmp_path, js_mode):
+    held = "const Jwt = AuthGuard('jwt');\n@Injectable() class H extends Jwt {}\n"
+    _is(tmp_path / "j", _app(more=STRATEGY + held, method="@UseGuards(H)", providers="JwtStrategy"), P)
+    sub = "@Injectable() class H extends Skipping { canActivate(c) { return super.canActivate(c); } }\n"
+    src = _app(more=PUBLIC + sub, guards="@UseGuards(H)", body="@Public() @Get('a') a() {}\n@Get('b') b() {}")
+    assert _states(tmp_path / "s", src) == {"/a": U, "/b": P}
+
+
+_HELPER = ("private async validateToken(t: string) { try { return await " + V.replace("verify(", "verifyAsync(")
+           + "; } catch { throw new UnauthorizedException(); } }")
+
+
+@pytest.mark.parametrize("body", ["await this.validateToken(t); return true;",
+                                  "request.user = await this.validateToken(t); return true;",
+                                  "const p = await this.validateToken(t); request.user = p; return true;"])
+def test_own_method_that_verifies_and_throws(tmp_path, js_mode, body):
+    _is(tmp_path / "m", _guard(REQ + body, head="async canActivate(context)", members=_HELPER), P)
+    base = ("@Injectable() class B { constructor(protected readonly jwtService: JwtService) {} "
+            + _HELPER.replace("private", "protected") + " }\n")
+    src = _app(more=base + "@Injectable() class G extends B { async canActivate(context) { " + REQ + body + " } }\n",
+               method="@UseGuards(G)")
+    _is(tmp_path / "b", src, P)
+    _is(tmp_path / "u", _guard(REQ + body, head="async canActivate(context)",
+                               members=_HELPER.replace("throw new UnauthorizedException();", "return null;")
+                               .replace("try {", "if (!t) { return null; } try {")), K)
+
+
+def test_logger_middleware_is_not_auth(tmp_path, js_mode):
+    head = "import { Logger } from '@nestjs/common';\n@Injectable() class LM { private readonly logger = new Logger('H'); "
+    def src(body, mw=head):
+        return _app(more=mw + f"use(req, res, next) {{ {body} }} }}\n").replace(
+            "class AppModule {}", "class AppModule { configure(consumer) { consumer.apply(LM).forRoutes('*'); } }")
+    for name, body in {"console": "console.log(req.method); next();", "logger": "this.logger.log(req.method); next();",
+                       "made": "new Logger('x').log(req.url); next();",
+                       "finish": "const s = Date.now(); res.on('finish', () => { this.logger.log("
+                                 "`${req.get('user-agent')} ${res.statusCode} ${Date.now() - s}`); }); next();"}.items():
+        _is(tmp_path / name, src(body), U)
+    _is(tmp_path / "other", src("this.logger.log(1); check(req); next();"), K)
+    _is(tmp_path / "skips", src("if (req.headers.k) { this.logger.log(1); return next(); } check(req);"), K)
+    own = head.replace("new Logger('H')", "new Audit()")
+    _is(tmp_path / "own", src("this.logger.log(req.method); next();", own), K)
+
+
+@pytest.mark.parametrize("body, want", [
+    ("try { ON; await app.listen(3000); } catch (e) { process.exit(1); }", P),
+    ("try { ON; } catch (e) { throw e; }", P),
+    ("try { ON; await app.listen(3000); } catch (e) { console.log(e); }", P),
+    ("try { ON; } catch (e) { console.log(e); }", K),
+    ("try { check(); ON; } catch (e) { await app.listen(3000); }", K),
+    ("try { check(); ON; await app.listen(3000); } catch (e) { await app.listen(3001); }", K),
+    ("try { if (x) { ON; } } catch (e) { throw e; }", K),
+])
+def test_global_guard_inside_a_try(tmp_path, js_mode, body, want):
+    src = _app(setup=body.replace("ON;", ON))
+    if "app.listen" in body and "exit" not in body:
+        src = src.replace("  await app.listen(3000);\n}", "}")
+    _is(tmp_path, src, want)
