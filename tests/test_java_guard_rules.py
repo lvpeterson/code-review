@@ -170,3 +170,44 @@ def test_guard_failure_makes_routes_unknown(tmp_path, monkeypatch):
     rules_auth.check(m, rs)
     assert [r.meta["auth"]["state"] for r in rs] == ["unknown", "unknown"]
     assert any("guard analysis failed (ValueError" in n for n in m.notes)
+
+
+def one(root, files, ctl):
+    write_tree(root, {"src/main/java/x/C.java": ctl, **{f"src/main/java/x/{k}.java": "package x; " + v for k, v in files.items()}})
+    m = fresh_model(root)
+    rs = routes_spring.discover(m)
+    fs = rules_auth.check(m, rs)
+    return rs[0].meta["auth"], [f.check_id for f in fs]
+
+
+def meth(ann, cls="", extra="@EnableMethodSecurity(securedEnabled = true)", tail=""):
+    return f'package x; {extra} @RestController {cls} class C {tail} {{ {ann} @PostMapping("/p") public void a() {{}} }}'
+
+
+NEVER_BEAN = {"B": '@Component("authz") class B { boolean ok() { return true; } }'}
+
+
+def test_never_denying_check_does_not_override_other_annotations(tmp_path):
+    cases = {"post-over-class-pre": ('@PostAuthorize("@authz.ok()")', "@PreAuthorize(\"hasRole('A')\")", "protected"),
+             "pre-and-class-secured": ('@PreAuthorize("@authz.ok()")', '@Secured("ROLE_A")', "protected"),
+             "pre-and-class-unread": ('@PreAuthorize("@authz.ok()")', '@Secured(Ext.ROLE)', "unknown"),
+             "post-and-class-unread": ('@PostAuthorize("@authz.ok()")', "@PreAuthorize(Ext.RULE)", "unknown"),
+             "same-kind-replaced": ('@PreAuthorize("@authz.ok()")', "@PreAuthorize(\"hasRole('A')\")", "public")}
+    for name, (ann, cls, want) in cases.items():
+        got, ids = one(tmp_path / name, NEVER_BEAN, meth(ann, cls))
+        assert got["state"] == want and "JAVA-AUTHZ-002" in ids, (name, got, ids)
+
+
+def test_never_denying_check_and_annotations_up_the_hierarchy(tmp_path):
+    role = "@PreAuthorize(\"hasRole('A')\")"
+    cases = {"base-class": ({"P": role + " class P {}"}, meth('@PostAuthorize("@authz.ok()")', tail="extends P"), "protected"),
+             "interface": ({"I": '@Secured("ROLE_A") interface I {}'},
+                           meth('@PreAuthorize("@authz.ok()")', tail="implements I"), "protected"),
+             "overridden-method": ({"I": "interface I { " + role + " void a(); }"},
+                                   meth('@PostAuthorize("@authz.ok()")', tail="implements I"), "protected"),
+             "disagreeing": ({"P": role + " class P {}"},
+                             meth('@PostAuthorize("@authz.ok()")', '@PreAuthorize("permitAll()")', tail="extends P"),
+                             "unknown")}
+    for name, (files, ctl, want) in cases.items():
+        got, ids = one(tmp_path / name, {**NEVER_BEAN, **files}, ctl)
+        assert got["state"] == want and "JAVA-AUTHZ-002" in ids, (name, got, ids)

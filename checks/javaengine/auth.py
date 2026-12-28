@@ -14,6 +14,9 @@ from checks.javaengine.security_spring import simple, spel_verdict
 
 _FLAG_OF = {"PreAuthorize": "pre_post", "PostAuthorize": "pre_post",
             "Secured": "secured", "RolesAllowed": "jsr250"}
+# annotations of one slot replace each other (method over class); different slots combine
+_SLOT_OF = {"PreAuthorize": "pre", "PostAuthorize": "post", "Secured": "secured",
+            "RolesAllowed": "jsr250", "PermitAll": "jsr250", "DenyAll": "jsr250"}
 _PUBLIC_VERDICTS = {"permitAll", "anonymous", "access_permit"}
 _PROTECTED_VERDICTS = {"denyAll", "authenticated", "role"}
 _FALLBACK_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
@@ -306,8 +309,86 @@ def _hierarchy_verdict(model, sec, route) -> tuple[str, str, str] | None:
     return res
 
 
+def _slotted(model, anns: list[tuple[Annotation, FileIR]]) -> list[tuple[str, Annotation, FileIR]]:
+    """(slot, annotation, its file) for every security annotation in `anns`, composed ones included."""
+    return [(_SLOT_OF[name], inner, inner_f) for a, f in anns
+            for name, inner, inner_f in _effective(model, a, f) if name in _SLOT_OF]
+
+
+def _also_enforced(model, sec, route) -> tuple[str, str, str] | None:
+    """What the annotations that a method-level one does not replace say about the handler:
+    ('protected' | 'unknown', source, reason), or None when none of them enforces anything."""
+    decls = _declared(model, route.meta.get("declarations") or ())
+    maybes = _declared(model, route.meta.get("maybe_declarations") or ()) or []
+    if not decls:
+        found = _locate(model, route)
+        if found is None:
+            return None
+        t, f, own = found
+        chain = [(t, f)] + [(x, model.index.file_of(x)) for x in model.index.supertypes(t)]
+        decls = [(m, x, xf) for x, xf in chain for m in x.methods
+                 if own is not None and m.name == own.name and len(m.params) == len(own.params)]
+    cf = model.file(route.meta.get("controller_file") or "")
+    ctl = next((x for x in iter_types(cf) if x.qualified == route.meta.get("controller")), None) if cf else None
+    classes: dict[int, TypeDecl] = {}
+    for x in [ctl] + [t for _, t, _ in decls]:
+        if x is not None:
+            for c in [x] + model.index.supertypes(x):
+                classes.setdefault(id(c), c)
+    name = route.handler_name
+    protected: list[str] = []
+    unknown: list[str] = []
+
+    def judge(a, f, t, label) -> str:
+        state, source, reason = _level(model, sec, [(a, f)], t, None, label)
+        if state == "protected":
+            protected.append(source)
+        elif state == "unknown":
+            unknown.append(reason)
+        return state
+
+    claimed: set[str] = set()
+    for m, t, f in decls:  # the nearest declaration of a slot wins
+        got = _slotted(model, [(a, f) for a in m.annotations])
+        for slot, a, af in got:
+            if slot not in claimed:
+                judge(a, af, t, name)
+        claimed |= {slot for slot, _, _ in got}
+    for m, t, f in maybes:
+        for _, a, af in _slotted(model, [(a, f) for a in m.annotations]):
+            if _level(model, sec, [(a, af)], t, None, name)[0] in ("protected", "unknown"):
+                unknown.append(f"an overload of {name}() that may be the handler is secured")
+    by_slot: dict[str, list] = {}
+    for c in classes.values():
+        for slot, a, af in _slotted(model, [(a, model.index.file_of(c)) for a in c.annotations]):
+            if slot not in claimed:
+                by_slot.setdefault(slot, []).append((a, af, c))
+    for slot, group in by_slot.items():
+        states = [_level(model, sec, [(a, af)], c, None, c.name) for a, af, c in group]
+        kinds = {v[0] for v in states}
+        if kinds == {"protected"}:
+            protected.append(states[0][1])
+        elif kinds - {"public", "none"}:
+            unknown.append(next((v[2] for v in states if v[0] == "unknown"), "")
+                           or f"class-level security of {name}() disagrees up the hierarchy")
+    if protected:
+        return "protected", protected[0], ""
+    if unknown:
+        return "unknown", "", unknown[0]
+    return None
+
+
 def _method_verdict(model, sec, route) -> tuple[str, str, str]:
-    """(M state in protected|public|unknown|none, source, reason); method beats class."""
+    """(M state in protected|public|unknown|none, source, reason). A 'public' that rests on a
+    check which never denies gives way to any other annotation that still applies."""
+    got = _nearest_verdict(model, sec, route)
+    if got[0] == "public" and got[1].endswith(_NEVER_DENIES):
+        return _also_enforced(model, sec, route) or got
+    return got
+
+
+def _nearest_verdict(model, sec, route) -> tuple[str, str, str]:
+    """The verdict of the nearest annotated level; method beats class."""
     if route.meta.get("declarations"):
         got = _hierarchy_verdict(model, sec, route)
         if got is not None:
