@@ -23,10 +23,10 @@ from dataclasses import dataclass, field, replace
 from checks.php.flow import CANDIDATES, Hit, _named, _run, _soft, _Spent, _Walker, array_of, made, number
 from checks.php.parse import _preorder, node_text
 from checks.php.project import _BUILTIN_PREFIXES, _BUILTINS, _CALLS, _CLASSES, _INCLUDES, Budget, Func, Project
-from checks.php.tables import (BY_REF, BY_REF_REST, ENV_ARRAYS, NUMBER_TYPES, SERVER_ARRAYS, SQL_FACADE, SQL_METHODS,
-                               SQL_RAW_METHODS, SUPERGLOBALS, Use)
-from checks.php.values import (PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse, fold, is_number, join, lit,
-                               safe_for, safe_uses)
+from checks.php.tables import (BY_REF, BY_REF_REST, ENV_ARRAYS, NUMBER_TYPES, OBJECT_MARKS, SERVER_ARRAYS, SQL_FACADE,
+                               SQL_METHODS, SQL_RAW_METHODS, SUPERGLOBALS, Use)
+from checks.php.values import (PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse, escaped_uses, fold,
+                               is_number, join, lit, safe_for)
 
 DEPTH = 5               # calls followed from a function; CODE_REVIEW_PHP_DEPTH changes it
 _MOST_DEPTH = 1_000
@@ -40,6 +40,7 @@ _LINE = re.compile(r"\(line (\d+)\)")
 _NOT_SHARED = SUPERGLOBALS | SERVER_ARRAYS | ENV_ARRAYS | {"this", "GLOBALS", "_SESSION"}
 _SQL_USES = frozenset({Use.SQL, Use.SQL_QUOTED})
 _SEPARATE = frozenset({"function_definition", "method_declaration", "anonymous_class", *_CLASSES})
+_TOLD = OBJECT_MARKS | {"array", "num", "lost", "quotes", "dbconn", "process", "folded", "built", "generated"}
 
 
 def depth_limit() -> int:
@@ -107,7 +108,7 @@ def _general(value: Value, level: int) -> Value:
         return Value(PLAIN, marks=value.marks & {"quotes", "array", "callable"})
     if level > 1:
         return Value(value.state, value.source, safe=value.safe, maybe=value.maybe, params=value.params,
-                     marks=value.marks & {"array", "num", "lost", "quotes", "dbconn", "process", "folded", "built"})
+                     marks=value.marks & _TOLD)
     return value
 
 
@@ -486,6 +487,8 @@ class Engine:
             kind = (param.type or "").lower()
             if param.type in NUMBER_TYPES and not param.variadic:
                 value = number(value)
+            elif kind == "string":
+                value = caller.texted(value)
             elif kind == "closure":
                 value = Value(safe=frozenset({Use.CODE}))
             seeds[param.name] = value
@@ -593,10 +596,10 @@ class Engine:
     def replaced(self, walker: _Walker, name: str, key: str, value: Value) -> None:
         """The project gives this element of a superglobal (`*`: any) a value of its own."""
         if key != "*":
-            if value.state == TAINTED and not safe_uses(value) and not value.maybe:
+            if value.state == TAINTED and not escaped_uses(value) and not value.maybe:
                 return
         # for every key: only when what is put back is escaped or a number, not merely something not understood
-        elif value.state != TAINTED or not (safe_uses(value) or value.maybe and value.maybe <= _SQL_USES):
+        elif value.state != TAINTED or not (escaped_uses(value) or value.maybe and value.maybe <= _SQL_USES):
             return
         found = ("prop", "\0" + name, key)
         old = walker.writes.get(found)

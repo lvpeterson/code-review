@@ -23,8 +23,17 @@ class Use(Enum):
     INCLUDE = "INCLUDE"
     SERIAL = "SERIAL"
     TEMPLATE = "TEMPLATE"
-    HEADER = "HEADER"
+    HEADER = "HEADER"            # a redirect target
     LOG = "LOG"
+    UPLOAD = "UPLOAD"            # the name under which an upload is kept
+    PHAR = "PHAR"                # the start of a path, which may name a phar archive
+    LDAP = "LDAP"
+    XPATH = "XPATH"
+    MONGO = "MONGO"              # an element of a MongoDB filter, which may be an array of operators
+    VARS = "VARS"                # names of variables
+    SORT = "SORT"
+    XML = "XML"                  # a document parsed with entities or a DTD switched on
+    __hash__ = object.__hash__   # members are only equal to themselves, and sets of them are asked very often
 
 
 ALL_USES = frozenset(Use)
@@ -80,6 +89,10 @@ SETTING_CONSTANTS = frozenset({"__DIR__", "__FILE__", "__LINE__", "__CLASS__", "
                                "PHP_VERSION", "PHP_INT_MAX", "PHP_INT_MIN", "PHP_INT_SIZE", "PHP_OS",
                                "PHP_OS_FAMILY", "E_ALL", "E_ERROR"})
 URL_HELPERS = frozenset({"route", "url"})       # Laravel
+# folders that the program names itself: the function and the folder below the project it gives
+FOLDER_HELPERS = {"public_path": "/public/", "storage_path": "/", "base_path": "/", "resource_path": "/",
+                  "app_path": "/", "database_path": "/"}
+FOLDER_FUNCTIONS = frozenset({"sys_get_temp_dir", "getcwd"})
 
 # ---------------------------------------------------------------- what other built-in functions give back
 
@@ -198,3 +211,79 @@ CALLBACKS = {"call_user_func": 0, "call_user_func_array": 0, "forward_static_cal
              "array_walk_recursive": 1, "usort": 1, "uasort": 1, "uksort": 1, "preg_replace_callback": 1,
              "iterator_apply": 1}
 CALLERS = frozenset({"call_user_func", "call_user_func_array", "forward_static_call", "forward_static_call_array"})
+
+# ---------------------------------------------------------------- what is made up or changed on the way
+
+# names the program makes up itself: not the client's, whatever they are made of
+GENERATORS = frozenset({"random_bytes", "random_int", "uniqid", "time", "microtime", "hrtime", "rand", "mt_rand",
+                        "bin2hex", "md5", "sha1", "hash", "hash_hmac", "crc32", "tempnam"})
+GENERATOR_METHODS = frozenset({"random", "uuid", "ulid", "ordereduuid"})      # of `Str`
+# these take characters out. Not on the list of safe forms: what they give is never certain in the newer uses
+FILTERS = frozenset({"preg_replace", "preg_replace_callback", "str_replace", "str_ireplace", "strtr", "urlencode",
+                     "rawurlencode"})
+FILTER_DOUBT = frozenset({Use.LOG, Use.URL, Use.HEADER, Use.PATH_READ, Use.PATH_WRITE, Use.UPLOAD, Use.PHAR, Use.LDAP,
+                          Use.XPATH, Use.SORT, Use.REGEX})
+# string functions: what they give is no array
+TEXT_FUNCTIONS = frozenset({"trim", "ltrim", "rtrim", "strtolower", "strtoupper", "htmlspecialchars", "strip_tags",
+                            "addslashes", "substr", "mb_substr", "ucfirst", "basename", "strval"})
+# a value derived from another by one of these: a check of it casts doubt on the value it came from
+DERIVERS = frozenset({"parse_url", "pathinfo", "explode", "end", "strtolower", "strtoupper", "substr", "strrchr",
+                      "basename", "trim", "hash_hmac", "mb_strtolower"})
+# checks that are not on the list, of the first argument
+TEXT_CHECKS = frozenset({"strpos", "stripos", "str_starts_with", "str_ends_with", "str_contains", "strncmp", "substr",
+                         "mb_substr", "dirname", "basename"})
+SIGNATURE_CHECKS = frozenset({"hash_equals", "openssl_verify", "sodium_crypto_sign_verify_detached"})
+
+# ---------------------------------------------------------------- the other dangerous calls
+
+# file functions: name -> ((position of a path, "r" read or "w" written or removed), ...)
+FILE_FUNCTIONS = {
+    "file_get_contents": ((0, "r"),), "file": ((0, "r"),), "readfile": ((0, "r"),), "fopen": ((0, "r"),),
+    "highlight_file": ((0, "r"),), "show_source": ((0, "r"),), "php_strip_whitespace": ((0, "r"),),
+    "parse_ini_file": ((0, "r"),), "simplexml_load_file": ((0, "r"),), "opendir": ((0, "r"),),
+    "scandir": ((0, "r"),), "readgzfile": ((0, "r"),), "gzfile": ((0, "r"),), "gzopen": ((0, "r"),),
+    "copy": ((0, "r"), (1, "w")), "rename": ((0, "w"), (1, "w")), "unlink": ((0, "w"),), "rmdir": ((0, "w"),),
+    "mkdir": ((0, "w"),), "touch": ((0, "w"),), "file_put_contents": ((0, "w"),), "chmod": ((0, "w"),),
+    "chown": ((0, "w"),), "symlink": ((0, "r"), (1, "w")), "link": ((0, "r"), (1, "w"))}
+OPENERS = frozenset({"fopen", "gzopen"})        # their second argument says whether they write
+WRITE_MODE = re.compile(r"[waxc+]")
+FETCHERS = frozenset({"file_get_contents", "fopen"})    # these also fetch a URL
+# only ask about a file; with the others, what PHP 7 unpacks from a phar:// path. name -> position of the path
+FILE_QUESTIONS = {"file_exists": 0, "is_file": 0, "is_dir": 0, "filesize": 0, "filemtime": 0, "fileperms": 0,
+                  "stat": 0, "lstat": 0, "is_readable": 0, "is_writable": 0, "md5_file": 0, "sha1_file": 0,
+                  "hash_file": 1, "getimagesize": 0, "exif_read_data": 0, "mime_content_type": 0, "finfo_file": 1,
+                  "fileatime": 0, "filectime": 0, "filetype": 0, "fileowner": 0, "exif_imagetype": 0}
+URL_START = re.compile(r"\s*(?:(?:https?|ftps?):|//)", re.I)
+
+STORAGE_CLASSES = frozenset({"storage", "illuminate\\support\\facades\\storage"})
+STORAGE_METHODS = {"get": "r", "readstream": "r", "download": "r", "response": "r", "put": "w", "append": "w",
+                   "prepend": "w", "delete": "w", "writestream": "w", "deletedirectory": "w", "makedirectory": "w",
+                   "copy": "w", "move": "w"}
+# methods of an uploaded file that do not give what the client calls it
+UPLOAD_NOT_NAMES = frozenset({"hashname", "extension", "guessextension", "getmimetype", "getsize", "getrealpath",
+                              "getpathname", "path", "getclientsize", "isvalid", "geterror"})
+
+HTTP_CLASSES = frozenset({"guzzlehttp\\client", "guzzlehttp\\clientinterface",
+                          "symfony\\contracts\\httpclient\\httpclientinterface",
+                          "symfony\\component\\httpclient\\httpclient", "httpclient", "http",
+                          "illuminate\\support\\facades\\http"})
+HTTP_VERBS = frozenset({"get", "post", "put", "patch", "delete", "head", "getasync", "postasync", "putasync",
+                        "deleteasync", "baseurl"})
+HTTP_REQUESTS = frozenset({"request", "requestasync", "send"})      # the URL is their second argument
+# what a reply says about itself
+REPLY_NUMBERS = frozenset({"getstatuscode", "status", "successful", "ok", "failed"})
+REPLY_FUNCTIONS = frozenset({"curl_exec", "curl_multi_getcontent"})
+REPLY = "the reply "        # starts the label of what an outbound call answered
+
+LOG_METHODS = frozenset({"emergency", "alert", "critical", "error", "warning", "notice", "info", "debug", "log"})
+LOG_RECEIVERS = re.compile(r"(?:^|>|\$)(?:log|logger)(?:\(\))?$", re.I)
+PATTERN_FUNCTIONS = frozenset({"preg_match", "preg_match_all", "preg_replace", "preg_replace_callback", "preg_split",
+                               "preg_grep"})
+LDAP_FUNCTIONS = frozenset({"ldap_search", "ldap_list", "ldap_read"})       # the filter is their third argument
+MONGO_METHODS = frozenset({"find", "findone", "updateone", "updatemany", "deleteone", "deletemany", "replaceone",
+                           "countdocuments", "findoneandupdate", "findoneanddelete", "findoneandreplace",
+                           "aggregate"})
+ORDER_METHODS = frozenset({"orderby", "orderbydesc", "addorderby", "reorder"})
+XML_FLAGS = re.compile(r"\bLIBXML_(?:NOENT|DTDLOAD|DTDATTR|DTDVALID)\b")
+# marks that say what an object is, kept when values are put together
+OBJECT_MARKS = frozenset({"http", "phar", "storage", "doctrine", "mongo", "upload"})

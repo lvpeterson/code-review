@@ -1,8 +1,8 @@
-"""php / code: the checks that need no framework. So far these are the credential rules, the injection rules that
-follow values within and across functions, and the finding that says what was not checked."""
+"""php / code: the checks that need no framework. So far these are the credential rules, the rules that follow values
+within and across functions to dangerous calls, and the finding that says what was not checked."""
 from __future__ import annotations
 
-from checks.php import coverage, credentials, rules_taint
+from checks.php import coverage, credentials, rules_taint, rules_uses
 from checks.php.project import build
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
@@ -20,6 +20,7 @@ class PhpCodeAnalyzer(BaseFrameworkAnalyzer):
         self._found = project.found
         findings, self._cut = credentials.scan(self.target_path, self._found)
         followed, self._notes = rules_taint.scan(project)
+        followed += rules_uses.scan(project)
         return [coverage.finding(self.target_path, self._found)] + dedupe(findings) + followed
 
     def analyze(self) -> ScanResult:

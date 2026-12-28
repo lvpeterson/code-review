@@ -1,8 +1,8 @@
-# PHP: credentials, crypto and injection, so far
+# PHP: credentials, crypto and dangerous uses of input, so far
 
 PHP support is being built in parts (design:
 `docs/superpowers/specs/2026-12-27-php-design.md`). Today the scanner follows
-values within and across functions and files, to four kinds of dangerous call:
+values within and across functions and files to dangerous calls, and
 every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
 `REVIEW`) that says what was not checked.
 
@@ -56,15 +56,43 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
 - A check that is not on the design's list of safe forms (a comparison, `switch`,
   `preg_match`, a loose `in_array`) makes a finding `REVIEW`, not silent.
 
+## The other dangerous uses
+
+- **Certain or REVIEW.** A request value that reaches the call is certain. It
+  is REVIEW after a check or change that is not on the design's list: a
+  `realpath` or `strpos` test, a list of hosts, `parse_url`, `preg_replace` or
+  `str_replace` filtering, `basename` without a constant extension, a constant
+  relative address (`'view.php?id=' . $x`), a signature check before
+  `unserialize`. A value that could not be followed is REVIEW where it is part
+  of a built text, and as a whole for `unserialize`, templates and XML with
+  dangerous flags; otherwise a scan note counts it. Log messages report only
+  request values.
+- **Names the program makes up** (`uniqid`, `random_bytes`, `md5`, `time`,
+  `Str::uuid`, `hashName`) do not make a path or an upload name a finding.
+- **Replies of outbound calls** (cURL, `file_get_contents` of a constant URL,
+  `Http`, Guzzle, Symfony HttpClient) are followed like request values and
+  reported as PHP-CONSUME-001, whatever they reach.
+- **`phar://`** paths (DESER-001, REVIEW) only when `composer.json` allows PHP
+  below 8, or names no PHP version.
+- **Loose comparisons** (PHP-CMP-001) are read from the code: certain when one
+  side is request data, otherwise REVIEW.
+- **Code that was not read** gets line patterns for the main dangerous calls, at
+  REVIEW.
+- **Missed:** clients and builders that are not recognised (an HTTP client kept
+  in an untyped property of another class, other HTTP, LDAP, MongoDB or XML
+  libraries) and `where()` with a column that could not be followed.
+- A strict allow list that sets a fallback instead of leaving is REVIEW, not
+  quiet, as for the other rules.
+
 ## What runs
 
 | Section | Rules |
 |---|---|
-| `php / code` | `LANG-COV-001`; SQLI-001, CMD-001, PHP-INJ-001 (code), PHP-INJ-002 (include); SECRET-001..006 over PHP and `.env` files |
+| `php / code` | `LANG-COV-001`; SQLI-001, CMD-001, PHP-INJ-001 (code), PHP-INJ-002 (include), PHP-INJ-003 (LDAP, XPath, MongoDB), PHP-INJ-004 (variable overwrite), PHP-INJ-005 (templates); PATH-001, PHP-UPL-001, DESER-001, SSRF-001, XML-001, REDIRECT-001, SORT-001, PHP-CMP-001, PHP-LOG-001, PHP-RES-002, PHP-CONSUME-001; SECRET-001..006 over PHP and `.env` files |
 | `crypto / php` | PHP-001..015, see `languages/crypto/README.md` |
 
-Not checked: routes, login and permission checks, other injection, `unserialize`, file paths, templates and
-output escaping, uploads, outbound requests, redirects, configuration, Composer
+Not checked: routes, login and permission checks, mass assignment, output
+escaping and templates, sessions and error handling, configuration, Composer
 dependencies. Run `--sca` for known-vulnerable packages
 in `composer.lock`.
 

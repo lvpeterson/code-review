@@ -39,12 +39,15 @@ def finding(root: Path, found: PhpFiles) -> Finding:
     n = len(found.sources)
     used = frameworks(found)
     files = f"{n} PHP file{'' if n == 1 else 's'}{' (uses ' + ', '.join(used) + ')' if used else ''}"
-    ran = ("the hardcoded-credential rules ran; SQL queries, shell commands, code that is run from text and includes "
-           "were followed within and across functions and files, as far as a call or an include names one piece of the "
-           "project's code, to a limited depth and not back into functions that call each other (not every way a value "
-           "can travel is followed: see the scan notes and languages/php/README.md); SQL and commands are looked for "
-           "in the database, PDO and process calls that the rules know, so other wrappers and query-builder methods "
-           "are missed; and in a full scan the cryptography rules (section crypto / php) run"
+    ran = ("the hardcoded-credential rules ran; values were followed within and across functions and files, as far "
+           "as a call or an include names one piece of the project's code, to a limited depth and not back into "
+           "functions that call each other, to SQL queries, shell commands, code that is run from text, includes, file "
+           "paths, uploads, unserialize, outbound requests, XML parsing, redirects, LDAP, XPath and MongoDB queries, "
+           "variable names, templates made from text, log messages, regular expressions and the sort order of queries; "
+           "loose comparisons of passwords, tokens and hashes were looked for (not every way a value can travel is "
+           "followed: see the scan notes and languages/php/README.md); each of these is looked for in the calls that "
+           "the rules know, so other wrappers, libraries and query-builder methods are missed; and in a full scan the "
+           "cryptography rules (section crypto / php) run"
            if n else "no PHP file was checked")
     where = (found.composer or found.sources or found.skipped or [root])[0]
     return Finding(
@@ -52,10 +55,9 @@ def finding(root: Path, found: PhpFiles) -> Finding:
         severity="medium",
         title="Language Coverage: php code was " + ("only partly checked" if n
                                                     else "not checked"),
-        description=f"{files}: {ran}. Not checked: routes, login and permission checks, other injection "
-                    "(unserialize, LDAP, XPath, template source), file paths, output escaping and templates, uploads, "
-                    "outbound requests, redirects, configuration and Composer dependencies. The absence of other php "
-                    "findings says nothing about its security. Review this code by hand.",
+        description=f"{files}: {ran}. Not checked: routes, login and permission checks, mass assignment, output "
+                    "escaping and templates, sessions and error handling, configuration and Composer dependencies. The "
+                    "absence of other php findings says nothing about its security. Review this code by hand.",
         file=rel(where, root),
         line=1,
         confidence="REVIEW",

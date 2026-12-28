@@ -1,9 +1,10 @@
-"""SQLI-001, CMD-001, PHP-INJ-001 and PHP-INJ-002: what the value engine found, as findings and notes."""
+"""What the value engine found, as findings and notes: SQLI-001, CMD-001, PHP-INJ-001 and PHP-INJ-002 here, the
+other uses by the rules of `rules_uses`."""
 from __future__ import annotations
 
 import re
 
-from checks.php import tables
+from checks.php import files, rules_uses, tables
 from checks.php.flow import CANDIDATES, Hit, Use
 from checks.php.project import Budget, Project
 from checks.php.summaries import Engine, at, depth_limit
@@ -24,6 +25,8 @@ _RULES = {
 
 def level(hit: Hit) -> str | None:
     """"certain", "review", "counted" (only in a note) or None."""
+    if hit.use in rules_uses.RULES:
+        return rules_uses.level(hit)
     bad = judge(hit.value, hit.use)
     if not bad:
         return None
@@ -81,8 +84,20 @@ def _comma(source: str) -> str:
     return "," if ", " in source else ""
 
 
+def _rule(hit: Hit) -> rules_uses.Rule:
+    """The rule of a hit; a reply of an outbound call that reaches any use has a rule of its own."""
+    rule = rules_uses.RULES.get(hit.use)
+    if rule is None:
+        check_id, title, phrase = _RULES[hit.use]
+        rule = rules_uses.Rule(check_id, title, phrase, "high")
+    if rules_uses.reply_only(hit):
+        return rules_uses.CONSUME._replace(phrase=rule.phrase)
+    return rule
+
+
 def _text(hit: Hit, found: str, rel: str, sources: list) -> str:
-    rule = _RULES[hit.use]
+    phrase = _rule(hit).phrase
+    origin_of = "Data from" if rules_uses.reply_only(hit) else "Request data from"
     bad = judge(hit.value, hit.use)
     where = f"{hit.call} (line {hit.node.start_point[0] + 1})"
     if hit.chain:
@@ -92,15 +107,15 @@ def _text(hit: Hit, found: str, rel: str, sources: list) -> str:
         others = len(_reads(sources)) - 1
         more = f" (and {others} other source{'' if others == 1 else 's'})" if others else ""
         source = _near(sources[0], hit)
-        return f"Request data from {source}{more}{way or _comma(source)} reaches {where} as {rule[2]}."
+        return f"{origin_of} {source}{more}{way or _comma(source)} reaches {where} as {phrase}."
     tainted = next((leaf for leaf, _ in bad if leaf.state == TAINTED), None)
     if tainted is not None:
         source = _near(at(tainted.source or "the request", rel), hit)
-        return (f"Request data from {source}{way or _comma(source)} reaches {where} as {rule[2]} after a check, change "
+        return (f"{origin_of} {source}{way or _comma(source)} reaches {where} as {phrase} after a check, change "
                 "or call that may not be enough. Check it by hand.")
     params = sorted({p for leaf, _ in bad for p in leaf.params})
     origin = f" (parameter ${params[0]})" if params else ""
-    return f"A value that could not be followed{origin}{way} reaches {where} as {rule[2]}. Check where it comes from."
+    return f"A value that could not be followed{origin}{way} reaches {where} as {phrase}. Check where it comes from."
 
 
 def _finding(records: list, found: str) -> Finding:
@@ -109,9 +124,9 @@ def _finding(records: list, found: str) -> Finding:
     if found == "certain":
         records = [(h, rel) for h, rel in records if sources[0] in _sources(h, rel)]
     hit, rel = min(records, key=lambda r: (len(r[0].chain), r[0].chain, r[1], r[0].func.file))
-    check_id, title, _ = _RULES[hit.use]
+    rule = _rule(hit)
     certain = found == "certain"
-    return Finding(check_id=check_id, severity="high" if certain else "medium", title=title,
+    return Finding(check_id=rule.check_id, severity=rules_uses.severity_of(rule, hit, certain), title=rule.title,
                    description=_text(hit, found, rel, sources), file=hit.func.file, line=hit.node.start_point[0] + 1,
                    confidence=None if certain else "REVIEW")
 
@@ -131,20 +146,25 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
     engine = Engine(project, depth_limit(), Budget(SCAN_SECONDS))
     results, left = engine.run()
     sinks: dict = {}            # one dangerous call -> {level: [(hit, file of the function that was walked)]}
+    phar = files.php_below_8(project.found)     # PHP 8 unpacks no archive for a phar:// path
     for func, found in results.items():
         for hit in found.hits:
-            how = level(hit)
+            how = level(hit) if phar or hit.use is not Use.PHAR else None
             if how:
                 sink = (hit.func.file, hit.node.start_byte, hit.node.end_byte, hit.use)
                 sinks.setdefault(sink, {}).setdefault(how, []).append((hit, func.file))
-    findings, counted = [], []
+    findings, counted, others = [], [], []
     for sink in sorted(sinks, key=lambda s: (s[0], s[1], s[2], s[3].name)):
         ways = sinks[sink]
         how = next(h for h in ("certain", "review", "counted") if h in ways)
-        if how == "counted":
-            counted.append(f"{sink[0]}:{ways[how][0][0].node.start_point[0] + 1}")
-        else:
+        hit = ways[how][0][0]
+        if how != "counted":
             findings.append(_finding(ways[how], how))
+        elif sink[3] is Use.SQL:
+            counted.append(f"{sink[0]}:{hit.node.start_point[0] + 1}")
+        else:
+            others.append(f"{sink[0]}:{hit.node.start_point[0] + 1} ({rules_uses.RULES[sink[3]].check_id})")
+    findings = _once(findings)
     notes = []
     unread = [f"{rel}:{span.start_line} ({span.why})" for rel, span in project.unread]
     if unread:
@@ -166,4 +186,26 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
         word = "SQL query gets its whole text" if len(counted) == 1 else "SQL queries get their whole text"
         notes.append(f"{len(counted)} {word} from somewhere that was not followed, and got no finding: "
                      f"{_listed(counted)}.")
+    if others:
+        word = "other dangerous call gets" if len(others) == 1 else "other dangerous calls get"
+        notes.append(f"{len(others)} {word} a whole value from somewhere that was not followed, and got no finding: "
+                     f"{_listed(others)}.")
     return findings, notes
+
+
+def _once(findings: list) -> list:
+    """One finding of a rule for a line where two uses of it meet (`copy($a, $b)`); the four first rules keep all."""
+    own = {rule[0] for rule in _RULES.values()}
+    best: dict = {}
+    out = []
+    for f in findings:
+        if f.check_id in own:
+            out.append(f)
+            continue
+        key = (f.check_id, f.file, f.line)
+        if key not in best:
+            best[key] = len(out)
+            out.append(f)
+        elif out[best[key]].confidence == "REVIEW" and f.confidence is None:
+            out[best[key]] = f
+    return out

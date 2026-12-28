@@ -20,10 +20,11 @@ from tree_sitter import Node
 from checks.php import tables
 from checks.php.parse import _preorder, node_text
 from checks.php.project import Target, _Type
+from checks.php.sinks import GENERATED, Sinks, lead
 from checks.php.tables import ALL_USES, NUMBER_SAFE, Use
 from checks.php.values import (LOST, PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse, concat,
-                               const_text, fold, is_built, is_number, join, judge, lit, safe_for, safe_uses, soft_uses,
-                               worst)
+                               const_text, escaped_uses, fold, is_built, is_number, join, judge, lit, safe_for,
+                               safe_uses, soft_uses, worst)
 
 __all__ = ["Hit", "Use", "Value", "analyse", "follow", "judge", "safe_for", "values_of"]
 
@@ -314,7 +315,7 @@ def _soft(value: Value) -> Value:
     return value if value.state == PLAIN else replace(value, maybe=ALL_USES, fields=None, each=None, closed=False)
 
 
-class _Walker:
+class _Walker(Sinks):
     def __init__(self, project, file):
         self.project, self.file, self.tree = project, file, file.tree
         cache = project.__dict__.setdefault("_flow", {"constants": {}, "funcs": {}})   # shared by all functions
@@ -345,6 +346,8 @@ class _Walker:
         self.reads: set = set()             # (class, name) of the properties that were asked for
         self.declared_global: set = set()
         self.height, self.cut = 0, False
+        self.xml_flags: set = set()         # variables that were given a dangerous LIBXML flag
+        self.derived: dict = {}             # variable -> (key, node) of the value it was taken from
 
     def text(self, node: Node) -> str:
         return node_text(self.tree, node)
@@ -376,6 +379,8 @@ class _Walker:
                 value = Value(safe=frozenset({Use.CODE}), params=params)
             if param.variadic:
                 value = array_of(value)
+            if (param.type or "").lower() == "string":
+                value = self.texted(value)
             seed = self.seeded.get(param.name) if self.main else None
             if seed is not None:
                 value = replace(seed, params=params)
@@ -586,6 +591,8 @@ class _Walker:
             return lit("/")
         if written == "PHP_EOL":
             return lit("\n")
+        if written == "CURLOPT_URL":
+            return lit(written)     # so that an array of options keeps the address apart
         if written in tables.SETTING_CONSTANTS:
             return PLAIN_VALUE
         return self.constant(written)
@@ -712,7 +719,7 @@ class _Walker:
         """A superglobal was given other values: as a whole, or (`partial`) some of its elements. When those are safer
         than raw input, what is read from it later is no longer certain either way. What this function had assigned or
         checked of its elements may be replaced."""
-        if value.state != TAINTED or safe_uses(value):
+        if value.state != TAINTED or escaped_uses(value):
             self.write(f"\0{name}", PLAIN_VALUE)
         prefix = f"\0{name}\0"
         for key in sorted(k for k in self.elements if k.startswith(prefix) and k in self.env.data):
@@ -738,7 +745,10 @@ class _Walker:
         return Value(TAINTED, f"{label} (line {node.start_point[0] + 1})")
 
     def on_dynamic_variable_name(self, node):
-        yield self.other(node)
+        name = yield self.other(node)
+        inner = _first(node)
+        if inner is not None:
+            self.hit(Use.VARS, node, "a variable variable", (yield self.visit(inner)) if name is None else name)
         return UNKNOWN
 
     def _chain(self, node: Node) -> tuple[Node, list]:
@@ -845,6 +855,8 @@ class _Walker:
             yield self.visit(holder)
             return self.source(node)
         value = yield self.visit(holder)
+        if "mongo" in value.marks:
+            return value
         if name == "id" and written in ("$request->user()", "auth()->user()"):
             return PLAIN_VALUE
         if "num" in value.marks:        # an enum made of a request value
@@ -907,10 +919,34 @@ class _Walker:
         left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
         value = yield self.visit(right)
         yield self.assign(left, value)
+        self.noted(left, right)
         if node.start_byte in self.refilled:
             found = self.refilled[node.start_byte]
             self.refilled[node.start_byte] = value if found is None else join(found, value)
         return value
+
+    def noted(self, left: Node | None, right: Node | None) -> None:
+        """What a later check or call needs to know about how a variable was set."""
+        if left is None or right is None or left.type != "variable_name":
+            return
+        name = self.text(left)[1:]
+        if right.type in ("name", "binary_expression") and tables.XML_FLAGS.search(self.text(right)):
+            self.xml_flags.add(name)
+        self.derived.pop(name, None)
+        if right.type == "function_call_expression" and _short(self.text(right.child_by_field_name("function"))) \
+                in tables.DERIVERS:
+            found = self.origin(right)
+            if found is not None and found[0] != name:
+                self.derived[name] = found
+
+    def origin(self, node: Node) -> tuple | None:
+        """(the key, the node) of the first value inside an expression that a check can speak of."""
+        for part, _ in _preorder(node):
+            if part.type in ("subscript_expression", "variable_name"):
+                key = self._guard_key(part)
+                if key:
+                    return key, part
+        return None
 
     def assign(self, left: Node | None, value: Value, added: bool = False):
         if left is None:
@@ -957,7 +993,7 @@ class _Walker:
         elif kind == "by_ref":
             yield self.assign(_first(left), value)
         elif kind == "dynamic_variable_name":
-            yield self.other(left)
+            yield self.visit(left)
             self.clobber()
         else:
             yield self.visit(left)
@@ -1181,7 +1217,7 @@ class _Walker:
             return number(value)
         if cast in ("array", "object"):
             return value if "array" in value.marks else array_of(value)
-        return value
+        return self.texted(value) if cast in ("string", "binary") else value
 
     def on_parenthesized_expression(self, node):
         return (yield self.visit(_first(node)))
@@ -1206,12 +1242,25 @@ class _Walker:
         mark = self.env.mark()
         self.apply(yes, False)
         first = yield self.visit(body)
+        if self.picked(condition, body):
+            first = PLAIN_VALUE
         changes = self.env.changes(mark)
         self.env.revert(mark)
         self.apply(no, False)
         second = yield self.visit(node.child_by_field_name("alternative"))
         self.merge([changes], True)
         return join(first, second)
+
+    def picked(self, condition: Node | None, body: Node) -> bool:
+        """Whether `in_array(x, [constants], true) ? x : ...` gives x as written, also when x is read from the request
+        again."""
+        call = _bare(condition)
+        if call is None or call.type != "function_call_expression" or not self._calls(call, "in_array"):
+            return False
+        args = [_named(a)[-1] for a in _named(call.child_by_field_name("arguments")) if _named(a)]
+        return (len(args) == 3 and self.text(args[2]).lower() == "true" and args[1].type == "array_creation_expression"
+                and "$" not in self.text(args[1]) and "".join(self.text(args[0]).split())
+                == "".join(self.text(body).split()))
 
     def on_match_expression(self, node):
         yield self.visit(node.child_by_field_name("condition"))
@@ -1660,7 +1709,7 @@ class _Walker:
         if target is not None and target.type == "by_ref" and parts[0].type == "variable_name":
             name = _first(target)
             after = self.read(self.text(name)[1:]) if name is not None and name.type == "variable_name" else UNKNOWN
-            safer = after.state != TAINTED or safe_uses(after)      # the elements were replaced by safer ones
+            safer = after.state != TAINTED or escaped_uses(after)   # the elements were replaced by safer ones
             if safer and source.state == PLAIN and after.state != PLAIN:
                 safer = False
                 after = join(source, array_of(after))
@@ -1824,7 +1873,9 @@ class _Walker:
                             and not (right is not None and self._is_constant(right)):
                         left, right, operator = right, left, _MIRRORED.get(operator, operator)
                     call = left is not None and left.type == "function_call_expression"
-                    if call and right is not None and right.type == "boolean" and operator in _EQUALITY:
+                    if call and operator in _EQUALITY and any(self._calls(left, n) for n in tables.TEXT_CHECKS):
+                        yes, no = yield self.call_facts(left)
+                    elif call and right is not None and right.type == "boolean" and operator in _EQUALITY:
                         yes, no = yield self.call_facts(left)
                         if (self.text(right).lower() == "false") != (operator in ("!=", "!==", "<>")):
                             yes, no = no, yes
@@ -1866,6 +1917,15 @@ class _Walker:
         if node.type != "function_call_expression" or target.kind != "builtin" and name not in ("isset", "empty"):
             return [], []
         checked, strength = None, "maybe"
+        if name == "is_string":      # no array, and nothing else is learned
+            key = self._guard_key(args[0])
+            return ([(key, args[0], "text")] if key else []), []
+        if name in tables.TEXT_CHECKS or name in tables.SIGNATURE_CHECKS:
+            # whichever way it goes: nothing is certain about what was looked at
+            looked = args[:1] if name in tables.TEXT_CHECKS else args
+            found = [self.origin(a) for a in looked]
+            known = [(key, part, "maybe") for key, part in filter(None, found)]
+            return known, known
         if name == "in_array" and len(args) > 1:
             allowed = yield self.visit(args[1])
             if allowed.state == PLAIN:
@@ -1886,11 +1946,24 @@ class _Walker:
                 allowed = yield self.visit(parts[0])
                 checked = parts[1] if allowed.state == PLAIN else None
         key = self._guard_key(checked)
-        return ([(key, checked, strength)] if key else []), []
+        if key:
+            return [(key, checked, strength)], []
+        found = None if checked is None else self.origin(checked)        # `in_array(parse_url($u, ...), ...)`
+        return ([(*found, "maybe")] if found else []), []
 
     def apply(self, facts: list, counts: bool) -> None:
         """What a check says about a variable. It makes it harmless only when `counts`: the other way leaves."""
+        for key, _, _ in list(facts):       # a check of a part of a value casts doubt on the value
+            name = key[len(_ELEMENT):].split("\0")[0] if key.startswith(_ELEMENT) else key
+            if name in self.derived:
+                facts = [*facts, (*self.derived[name], "maybe")]
         for key, node, strength in facts:
+            if strength == "text":
+                if key in self.env.data:
+                    self.write(key, self.texted(self.read(key)))
+                elif key.startswith("\0"):
+                    self.write(key, self.texted(self.source(node)))
+                continue
             if self.engine and key.startswith("->$this->"):
                 self.engine.check(self, key[len("->$this->"):])
             if key.startswith(_ELEMENT):
@@ -2296,6 +2369,7 @@ class _Walker:
             if value is not None:
                 self.hit(use, node, label, value, kind)
 
+        self.other_function(name, node, values, list(nodes), arg)
         if name in tables.SQL_FUNCTIONS:
             for position in tables.SQL_FUNCTIONS[name]:
                 give(Use.SQL, position)
@@ -2432,6 +2506,19 @@ class _Walker:
             return array_of(value)
         if name in tables.STREAM_READERS and (first.const or "").lower() == "php://input":
             return self.source(node, "php://input")
+        if trusted and (name in tables.REPLY_FUNCTIONS
+                        or name in tables.FETCHERS and tables.URL_START.match(lead(first) or "")):
+            return self.reply(node, f"{name}()")
+        if name == "realpath" and trusted and all(
+                "base" in leaf.marks for leaf, _ in judge(first, Use.PATH_READ) if leaf.state == TAINTED):
+            out = changed(first)        # not on the list, but the path stayed in its folder
+            return replace(out, maybe=out.maybe | {Use.PATH_READ, Use.PHAR})
+        if name == "ldap_escape" and trusted:
+            return escaped(first, set(), {Use.LDAP})
+        if trusted and name in tables.FOLDER_FUNCTIONS:
+            return PLAIN_VALUE
+        if trusted and name in tables.FOLDER_HELPERS:
+            return concat([PLAIN_VALUE, lit(tables.FOLDER_HELPERS[name]), first]) if values else PLAIN_VALUE
         if name in ("app", "resolve") and (first.const or "").lower() == "db":
             return Value(marks=frozenset({"dbconn"}))
         if name == "request" and trusted:
@@ -2475,8 +2562,12 @@ class _Walker:
             if first.state == PLAIN or "num" in first.marks:
                 return first
             return replace(changed(first), marks=frozenset({"base"}))
-        if name in tables.URL_HELPERS and all(v.state == PLAIN for v in values):
-            return Value(PLAIN, safe=frozenset({Use.URL}))
+        if name in tables.URL_HELPERS:
+            if all(v.state == PLAIN for v in values):
+                return Value(PLAIN, safe=frozenset({Use.URL, Use.HEADER}))
+            start = lead(first) or ""
+            if name == "route" and first.state == PLAIN or start[:1] == "/" and start[1:2] != "/":
+                return _soft(made(values))      # an address of the application, but not with constants only
         if name in ("env", "getenv"):
             return self.environment(node, name, values)
         if name == "config":
@@ -2516,6 +2607,9 @@ class _Walker:
             return replace(PLAIN_VALUE, marks=first.marks & {"quotes"})
         if name == "array_fill" and len(values) > 2 and values[2].state == PLAIN:
             return array_of(replace(PLAIN_VALUE, marks=values[2].marks & {"quotes"}))
+        if name in tables.GENERATORS:
+            out = replace(made(values), state=UNKNOWN_STATE, source=None)
+            return replace(out, marks=out.marks | {"generated"})
         if name in tables.MEASURES:
             out = made(values)
             return replace(out, state=UNKNOWN_STATE, source=None)
@@ -2525,7 +2619,15 @@ class _Walker:
                 if name in ("urldecode", "rawurldecode", "stripslashes", "html_entity_decode"):
                     marks |= {"quotes"}
                 return Value(PLAIN, marks=marks | (first.marks & {"array"}))
+            if all(v.state == PLAIN or "generated" in v.marks for v in values):
+                return GENERATED
             out = changed(made(values))
+            if name in tables.FILTERS or name == "parse_url" or name == "pathinfo":
+                out = replace(out, maybe=out.maybe | tables.FILTER_DOUBT)
+            if name == "json_encode":
+                out = replace(out, safe=frozenset({Use.LOG}))
+            if name in tables.TEXT_FUNCTIONS:
+                out = replace(out, safe=out.safe | {Use.MONGO})
             return array_of(out) if name in ("explode", "str_split") else out
         return made(values)
 
@@ -2692,6 +2794,10 @@ class _Walker:
             self.hit(Use.CODE, node, "a call on a computed class", receiver, "method-name")
         text = "".join(self.text(holder).split()) if holder is not None else ""
         cls = _short(target.cls or text)
+        if target.kind != "project" and cls == "str" and method in tables.GENERATOR_METHODS:
+            return GENERATED
+        if target.kind == "builtin" and cls == "httpclient" and method in ("create", "createforbaseuri"):
+            return Value(marks=frozenset({"http"}))
         if target.kind != "project":
             facade = cls in tables.REQUEST_FACADES and self.project.cls(text.lstrip("\\")) is None
             if facade and method in tables.REQUEST_READERS:
@@ -2761,8 +2867,14 @@ class _Walker:
             if target.kind == "builtin" and _short(cls) == kind:
                 return escaped(first, safe)
             return escaped(first, set(), safe)
+        found = self.other_method(node, method, cls, receiver, holder, values, nodes, static)
+        if found is not None:
+            return found
         if method in tables.REQUEST_READERS and tables.REQUEST_RECEIVERS.fullmatch(receiver):
-            return self.source(node, f"{receiver}->{method}()")
+            out = self.source(node, f"{receiver}->{method}()")
+            if method == "file" or method == "get" and receiver.endswith("->files"):
+                return replace(out, marks=frozenset({"upload"}))
+            return replace(out, safe=frozenset({Use.MONGO})) if method in ("string", "str") else out
         if (method in tables.TYPED_READERS and tables.REQUEST_RECEIVERS.fullmatch(receiver)
                 and not target.candidates):
             return number(self.source(node, f"{receiver}->{method}()"))
@@ -2773,7 +2885,8 @@ class _Walker:
                 return PLAIN_VALUE
             if method == "getparameter" and receiver == "$this" and first is not None and first.state == PLAIN:
                 return PLAIN_VALUE
-        return made(everything, target.kind != "builtin" or not cls)
+        out = made(everything, target.kind != "builtin" or not cls)
+        return replace(out, marks=out.marks | {"doctrine"}) if "doctrine" in holder.marks else out
 
     def on_object_creation_expression(self, node):
         what = next((c for c in _named(node) if c.type not in ("arguments", "attribute_list")), None)
@@ -2792,6 +2905,8 @@ class _Walker:
         else:
             self.may_run("", values, nodes)
         result = made(values, target.kind != "builtin")
+        if target.kind != "project" and computed is None:
+            result = self.other_object(node, (target.cls or "").lstrip("\\").lower(), values, nodes, result)
         yield self.into(node, target, values, nodes, result)
         return result
 

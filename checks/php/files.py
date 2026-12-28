@@ -5,6 +5,7 @@ come back to the caller for the scan note.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -87,6 +88,48 @@ def read(path: Path) -> tuple[str, str | None]:
     if len(raw) > MAX_BYTES:
         raw, why = raw[:MAX_BYTES], "larger than 2 MB, the rest was not read"
     return raw.decode("utf-8", errors="replace"), why      # dropping bad bytes could join `?` and `>`
+
+
+_ALTERNATIVES = re.compile(r"\s*\|\|?\s*")
+_HYPHEN = re.compile(r"v?(\d[\d.]*)\s+-\s+v?(\d[\d.]*)")
+_PART = re.compile(r"(\^|~|>=|<=|!=|==|>|<|=)?\s*v?(\d+)((?:\.(?:\d+|[*xX]))*)(?:[-@][\w.]+)?")
+
+
+def _allows_below_8(alternative: str) -> bool:
+    """Whether one alternative of a version constraint, all of whose parts must hold, lets a version below 8 pass."""
+    span = _HYPHEN.fullmatch(alternative)
+    if span:
+        return int(span[1].split(".")[0]) < 8
+    parts = list(_PART.finditer(alternative))
+    if not parts or _PART.sub("", alternative).strip(" ,\t"):
+        return True     # not understood
+    for part in parts:
+        operator, major, rest = part[1] or "", int(part[2]), part[3].replace(".", "")
+        if operator in (">=", ">", "^", "~", "", "=", "==") and major >= 8:
+            return False
+        if operator == "<" and major < 5:
+            return False
+    return True
+
+
+def allows_php_below_8(constraint: str) -> bool:
+    """Whether a composer version constraint lets PHP 5 or 7 run the project. True when it is not understood."""
+    return any(_allows_below_8(a.strip()) for a in _ALTERNATIVES.split(constraint.strip()))
+
+
+def php_below_8(found: PhpFiles) -> bool:
+    """Whether composer.json allows PHP before 8, or does not say."""
+    wanted = []
+    for path in found.composer:
+        try:
+            data = json.loads(read(path)[0])
+        except (ValueError, RecursionError):
+            continue
+        require = data.get("require") if isinstance(data, dict) else None
+        constraint = require.get("php") if isinstance(require, dict) else None
+        if isinstance(constraint, str):
+            wanted.append(constraint)
+    return not wanted or any(map(allows_php_below_8, wanted))
 
 
 def scan_masked(masked: str, rules, file: str) -> list[Finding]:

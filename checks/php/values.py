@@ -9,7 +9,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
-from checks.php.tables import ALL_USES, CODE_OPTIONS, SAFE_PROGRAMS, SHELL_CODE, SHELLS, SQL_TEXT, Use
+from checks.php.tables import (ALL_USES, CODE_OPTIONS, OBJECT_MARKS, REPLY, SAFE_PROGRAMS, SHELL_CODE, SHELLS,
+                               SQL_TEXT, Use)
 
 TAINTED, PLAIN, UNKNOWN_STATE = "tainted", "plain", "unknown"
 _RANK = {PLAIN: 0, UNKNOWN_STATE: 1, TAINTED: 2}
@@ -20,7 +21,9 @@ _MERGE = 2_000      # constant pieces up to this length are joined into one
 _NONE = frozenset()
 _CONTEXT_USES = frozenset({Use.SQL, Use.SQL_QUOTED, Use.COMMAND})
 _SQL = frozenset({Use.SQL, Use.SQL_QUOTED})
-_PLACED = _CONTEXT_USES | {Use.URL, Use.PATH_READ, Use.INCLUDE, Use.REGEX}    # where the leaf stands counts
+_URLS = frozenset({Use.URL, Use.HEADER})     # an outbound request and a redirect
+_PLACED = _CONTEXT_USES | _URLS | {Use.PATH_READ, Use.INCLUDE, Use.REGEX, Use.PHAR}     # where the leaf stands counts
+_KEPT_MARKS = frozenset({"lost", "quotes", "dbconn", "process"}) | OBJECT_MARKS     # the last: what it can be asked
 
 
 @dataclass(frozen=True)
@@ -63,9 +66,9 @@ def _shared(values) -> dict:
     params, marks, source = _NONE, _NONE, None
     for value in values:
         params |= value.params
-        marks |= value.marks & {"lost", "quotes", "dbconn", "process"}     # the last two: what it can be asked
-        if source is None and value.state == TAINTED:
-            source = value.source
+        marks |= value.marks & _KEPT_MARKS
+        if value.state == TAINTED and (source is None or source.startswith(REPLY)):
+            source = value.source or source     # what the client sends goes before a reply
     return {"params": params, "marks": marks, "source": source}
 
 
@@ -175,9 +178,13 @@ def collapse(value: Value) -> Value:
     rest = [x for x in leaves if x.state != PLAIN and "num" not in x.marks] or leaves
     safe, marks = _kept(value), value.marks & {"array"}
     maybe = value.maybe
+    doubts = _doubts(value)
     for use in ALL_USES - safe:
         # nothing is certain where only unknown or doubted pieces are in the way, at the place they have in the whole
-        bad = _walk(value, use, _start(use), None, False)[0]
+        if use in _PLACED or use is Use.MONGO:
+            bad = _walk(value, use, _start(use), None, False)[0]
+        else:       # where a leaf stands does not count: one look at them answers for all such uses
+            bad = [(leaf, use in doubt or use in leaf.maybe) for leaf, doubt in doubts if use not in leaf.safe]
         if bad:
             if not any(leaf.state == TAINTED and not soft for leaf, soft in bad):
                 maybe |= {use}
@@ -193,6 +200,20 @@ def collapse(value: Value) -> Value:
     return Value(worst(rest), value.source, safe=safe, params=value.params, maybe=maybe,
                  marks=marks | {"folded"} | ({"built"} if built else set()), keys=value.keys, fields=value.fields,
                  each=value.each)
+
+
+def _doubts(value: Value) -> list:
+    """[(leaf that is not a constant, the uses that are doubted on the way to it)]."""
+    out, todo = [], [(value, _NONE)]
+    while todo:
+        current, doubt = todo.pop()
+        if current.maybe:
+            doubt = doubt | current.maybe
+        if current.parts:
+            todo.extend((part, doubt) for part in reversed(current.parts))
+        elif current.const is None and current.state != PLAIN:
+            out.append((current, doubt))
+    return out
 
 
 def _certain(value: Value, use: Use) -> bool:
@@ -229,14 +250,22 @@ def safe_uses(value: Value) -> frozenset:
             base |= "base" in leaf.marks
             escaped &= not _SQL.isdisjoint(leaf.safe - leaf.maybe)    # which of the two, the place says
     out.update(every - _PLACED - value.maybe)
+    if value.parts and not value.either:
+        out.add(Use.MONGO)      # a joined text is no array
     for use in uses & _PLACED:
-        if (use not in every and use is not Use.URL and not (base and use in (Use.PATH_READ, Use.INCLUDE))
+        if (use not in every and use not in _URLS and use is not Use.PHAR
+                and not (base and use in (Use.PATH_READ, Use.INCLUDE))
                 and not (escaped and use in _SQL)):
             continue
         bad, context = _walk(value, use, _start(use), None, False)
         if not bad and (use not in _CONTEXT_USES or context[0] == _start(use)[0]):
             out.add(use)
     return frozenset(out)
+
+
+def escaped_uses(value: Value) -> frozenset:
+    """`safe_uses`, without the one that every text has: whether something in the value was made harmless."""
+    return safe_uses(value) - {Use.MONGO}
 
 
 def soft_uses(value: Value) -> frozenset:
@@ -330,7 +359,7 @@ def _lex(use: Use, context: tuple, text: str) -> tuple:
             i += 1
         if not sql:
             tail = (tail + text)[-200:]
-    elif use is Use.URL:
+    elif use in _URLS:
         if tail != "\0fixed":
             if tail == "\0base":
                 tail = "\0fixed" if text[:1] in ("/", "?", "#") else "\0no"
@@ -342,6 +371,8 @@ def _lex(use: Use, context: tuple, text: str) -> tuple:
         tail = text[-200:]
     elif use is Use.REGEX:
         tail = tail or text[:1]
+    elif use is Use.PHAR:
+        tail = tail or text[:5].lower()
     return quote, tail
 
 
@@ -352,7 +383,9 @@ def _after_leaf(use: Use, context: tuple, leaf: Value) -> tuple:
         quote = "?"
     if use is Use.COMMAND:
         tail = (tail + "x")[-200:]
-    elif use is Use.URL:
+    elif use is Use.PHAR:
+        tail = tail or "plain" if leaf.state == PLAIN else tail or "?"
+    elif use in _URLS:
         if tail == "" and leaf.state == PLAIN:
             tail = "\0base"             # a host that the operator set
         elif tail not in ("\0fixed",):
@@ -378,7 +411,9 @@ def _leaf_safe(leaf: Value, use: Use, context: tuple, after: Value | None) -> tu
         return use in leaf.safe, soft
     if use is Use.COMMAND:
         return (use in leaf.safe and quote == "" and _has_program(tail) and not SHELL_CODE.search(tail)), soft
-    if use is Use.URL:
+    if use is Use.PHAR:       # only a path that the client begins, or one that says phar://, unpacks an archive
+        return use in leaf.safe or "base" in leaf.marks or tail not in ("", "phar:"), soft
+    if use in _URLS:
         if tail == "\0fixed":
             return True, soft
         return use in leaf.safe and tail == "", soft
@@ -411,6 +446,8 @@ def _walk(value: Value, use: Use, context: tuple, after: Value | None, soft: boo
     """([(leaf that is not safe where it stands, nothing certain)], the context after the value). The depth of a value
     is bounded, so this is."""
     soft = soft or use in value.maybe
+    if use is Use.MONGO and value.parts and not value.either:
+        return [], context
     if not value.parts:
         if value.const is not None:
             return [], _lex(use, context, value.const)
