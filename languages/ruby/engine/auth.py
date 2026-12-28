@@ -726,9 +726,70 @@ def _ids(p: str) -> str:
     return p.lstrip("*&").rstrip(":")
 
 
+_OPERATORS = frozenset({"&&", "||", "!", "and", "or", "not"})
+_SCALARS = ("str", "sym", "int", "float", "true", "false", "nil", "regex", "const")
+
+
+def _constant_data(e: Expr) -> bool:
+    """A literal or a constant: nothing of the request can be in it."""
+    if e.kind in _SCALARS:
+        return True
+    if e.kind not in ("array", "hash", "range") or any(k.startswith("<expr:") for k in e.kwargs):
+        return False
+    return all(_constant_data(x) for x in e.args + list(e.kwargs.values()))
+
+
+def _request_rooted(e: Expr | None, roots: set[str]) -> bool:
+    """`e` is a request object or a method chain on one (`r`, `r.subdomain.split`), or on a literal."""
+    while e is not None and e.kind == "call" and e.receiver is not None and e.name not in _OPERATORS:
+        e = e.receiver
+    if e is None:
+        return False
+    if e.kind == "lvar":
+        return e.value in roots
+    if e.kind == "call":
+        return e.receiver is None and e.name in roots and not e.args
+    return e.kind != "const" and _constant_data(e)
+
+
+def _is_request(e: Expr, roots: set[str]) -> bool:
+    """`e` is the object itself, not something read from it."""
+    name = e.value if e.kind == "lvar" else e.name if e.kind == "call" and e.receiver is None and not e.args else None
+    return e.kind == "self" or name in roots
+
+
+def _local_roots(stmts: list[Stmt], params: set[str]) -> set[str]:
+    """`params` (request objects) plus the locals only ever assigned a chain rooted in one."""
+    good, bad = set(params), set()
+    for st in walk_stmts(stmts):
+        if st.kind in ("assign", "opassign") and st.target is not None and st.target.kind == "lvar":
+            name = str(st.target.value)
+            (good if st.expr is not None and _request_rooted(st.expr, good) else bad).add(name)
+    return good - bad
+
+
+def _hands_over(e: Expr, roots: set[str]) -> bool:
+    """A call the engine does not follow that may be given the request: an argument that is not constant data, a
+    block or `&x`. Methods of the request itself (and of literals) may take values read from it."""
+    values = e.args + list(e.kwargs.values())
+    symbol_pass = e.block_pass is None or e.block_pass.kind == "sym"
+    if (symbol_pass and e.block is None and all(map(_constant_data, values))
+            and not any(k.startswith("<expr:") for k in e.kwargs)):
+        return False
+    return not (e.name not in ("call", "===") and symbol_pass and _request_rooted(e.receiver, roots)
+                and not any(_is_request(x, roots) for x in values))
+
+
+def _callee_roots(call: Expr, callee: MethodIR, roots: set[str]) -> set[str]:
+    """The callee's parameters that receive a request object (or a chain on one)."""
+    out = {_ids(p) for p, a in zip(callee.params, call.args) if _request_rooted(a, roots)}
+    return out | {k for k, a in call.kwargs.items() if _request_rooted(a, roots)}
+
+
 def _identity_reason(project: RubyProject, cls: str, m: MethodIR, singleton: bool, depth: int,
-                     seen: frozenset, has_args: bool = False) -> str | None:
-    """Why this constraint method may inspect identity or is not understood (None when provably identity-free)."""
+                     seen: frozenset, has_args: bool = False, roots: set[str] | None = None) -> str | None:
+    """Why this constraint method may inspect identity or is not understood (None when provably identity-free).
+    `roots`: the parameters that hold the request; None for `initialize`, which never sees it."""
     if m.partial:
         return f"method {m.name} is partially analyzed"
     locals_ = {_ids(p) for p in m.params}
@@ -741,6 +802,21 @@ def _identity_reason(project: RubyProject, cls: str, m: MethodIR, singleton: boo
             if e.block is not None:
                 locals_.update(_ids(p) for p in e.block.params)
     handled: set[int] = set()
+    if roots is not None:
+        roots = _local_roots(default_stmts(m) + m.body, roots)
+        for st in walk_stmts(default_stmts(m) + m.body):
+            # handing the request over by assignment (`Current.request = r`, `$r = r`), or to `===` through `when`
+            t = st.target
+            if (st.kind in ("assign", "opassign") and t is not None and st.expr is not None
+                    and not _constant_data(st.expr)
+                    and (t.kind in ("gvar", "cvar")
+                         or (t.kind == "call" and t.receiver is not None and t.receiver.kind != "self"
+                             and not _request_rooted(t.receiver, roots)))):
+                return "stores a value where code the scanner does not follow can read it"
+            if st.kind == "case" and st.expr is not None and _is_request(st.expr, roots) and not all(
+                    p.kind != "const" and _constant_data(p)
+                    for w in st.then if w.cond is not None for p in w.cond.args):
+                return "passes the request to a `when` pattern the scanner does not follow"
     for e in exprs:
         if e.kind == "call" and e.name == "[]" and e.receiver is not None and e.receiver.kind == "call" \
                 and e.receiver.name in ("headers", "env") and len(e.args) == 1:
@@ -781,13 +857,16 @@ def _identity_reason(project: RubyProject, cls: str, m: MethodIR, singleton: boo
                     continue
                 if depth >= _CONSTRAINT_DEPTH:
                     return f"calls {n} beyond the analysis depth"
-                why = _identity_reason(project, cls, callee, singleton, depth + 1, seen | {n}, has_args)
+                passed = None if roots is None else _callee_roots(e, callee, roots)
+                why = _identity_reason(project, cls, callee, singleton, depth + 1, seen | {n}, has_args, passed)
                 if why:
                     return f"{m.name} -> {why}"
                 continue
             if n in PURE_METHODS:
                 continue
             return f"calls unresolved method {n}"
+        elif roots is not None and n not in _OPERATORS and _hands_over(e, roots):
+            return f"may hand the request to code the scanner does not follow ({n})"
     if ivar_read and not singleton and m.name != "initialize":
         init = project.find_method(cls, "initialize")
         if init is not None:
@@ -810,7 +889,8 @@ def _constraint_object_identity(project: RubyProject, const: str, instance: bool
     m = project.find_method(cls, "matches?", not instance)
     if m is None:
         return "has no matches? method the router would call in the project"
-    why = _identity_reason(project, cls, m, not instance, 0, frozenset({"matches?"}), has_args)
+    why = _identity_reason(project, cls, m, not instance, 0, frozenset({"matches?"}), has_args,
+                           {_ids(p) for p in m.params})
     return None if why is None else f"inspects identity or is not understood ({why})"
 
 

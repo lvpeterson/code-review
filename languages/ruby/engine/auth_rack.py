@@ -532,6 +532,51 @@ def _mount_call(e: Expr) -> Expr | None:
     return None
 
 
+_SENDS = ("send", "__send__", "public_send")
+_UNRESOLVED_MOUNT = "Grape API mounted through a target the scanner cannot resolve"
+
+
+def _assigned_consts(project: RubyProject) -> set[str]:
+    """Last segment of every constant the project assigns (`T = ...`): a mount of one may be an alias of an API."""
+    out: set[str] = set()
+    for fir in project.files.values():
+        stmts = fir.top + [s for m in fir.top_methods for s in m.body]
+        for c in fir.classes:
+            stmts = stmts + c.body + c.concern_included
+            for m in c.methods + c.concern_class_methods:
+                stmts = stmts + m.body
+        for s in walk_stmts(stmts):
+            if s.kind in ("assign", "opassign") and s.target is not None:
+                out.update(str(x.value).split("::")[-1] for x in expr_tree(s.target) if x.kind == "const")
+    return out
+
+
+def _unresolvable_mount(project: RubyProject, e: Expr, nesting: list[str], apis: list[str],
+                        assigned: set[str]) -> bool:
+    """Whether `e` mounts something the engine cannot name: a variable or other expression, a constant alias, or a
+    `send` whose method or target is not literal. A constant the project never assigns is an external class."""
+    from languages.ruby.engine.grape_routes import _mount_pairs
+
+    def alias(name: str) -> bool:
+        return project.resolve_const(name, nesting) is None and any(p in assigned for p in name.split("::"))
+
+    if e.name in _SENDS and e.args and e.args[0].kind not in ("sym", "str"):
+        # which method is called is not known: it counts when a Grape API is the receiver or an argument
+        for x in ([e.receiver] if e.receiver is not None else []) + e.args[1:] + list(e.kwargs.values()):
+            if x.kind == "const":
+                name = str(x.value).lstrip(":")
+                if alias(name) or project.resolve_const(name, nesting) in apis:
+                    return True
+        return False
+    call = _mount_call(e)
+    if call is None:
+        return False
+    pairs = _mount_pairs(call)
+    if not pairs:
+        return bool(call.args or call.kwargs or call.block_pass is not None)
+    return any(target is None or alias(target) for target, _path in pairs)
+
+
 def _mounted_outside(project: RubyProject) -> dict[str, str]:
     """Grape API -> "file:line" of a `mount` of it that neither the Grape walker (a statement of a Grape class body,
     modules it includes counted) nor the Rails route walker follows: filters and a mount path we cannot see."""
@@ -553,6 +598,8 @@ def _mounted_outside(project: RubyProject) -> dict[str, str]:
         routes = project.cache["rb_rails_routes"] = rails_routes(project)
     drawn = {(r.file, r.line) for r in routes if r.ctx.get("mount")}
     hit = {}
+    assigned = _assigned_consts(project) if apis else set()
+    unresolved = None
     for rel, fir in sorted(project.files.items()):
         groups = [([], fir.top + [s for m in fir.top_methods for s in default_stmts(m) + m.body])]
         for c in fir.classes:
@@ -563,6 +610,9 @@ def _mounted_outside(project: RubyProject) -> dict[str, str]:
         for nesting, stmts in groups:
             for s in walk_stmts(stmts):
                 for e in stmt_exprs(s):
+                    if apis and e.kind == "call" and _unresolvable_mount(project, e, nesting, apis, assigned):
+                        unresolved = unresolved or f"{rel}:{e.line}"
+                        project.gap(rel, e.line, _UNRESOLVED_MOUNT)
                     call = _mount_call(e)
                     if call is None or id(e) in seen or (rel, e.line) in drawn:
                         continue
@@ -576,6 +626,7 @@ def _mounted_outside(project: RubyProject) -> dict[str, str]:
                                 hit[t] = f"{rel}:{e.line}"
                                 project.gap(rel, e.line, f"API {t} is also mounted outside a Grape class")
     project.cache["grape_mounted_outside"] = hit
+    project.cache["grape_mount_unresolved"] = unresolved
     return hit
 
 
@@ -690,6 +741,15 @@ def _in_block(stmts: list[Stmt], names: tuple[str, ...]) -> list[Expr]:
 _GRAPE_ORDER = {"before": 0, "before_validation": 1, "after_validation": 2}
 
 
+def _own_blocks(project: RubyProject, cls: str | None) -> set[int]:
+    """ids of the blocks written in `cls` itself, its superclasses and the modules they include."""
+    from languages.ruby.engine.grape_routes import _Walker, _deep_stmts
+    if cls is None:
+        return set()
+    return {id(x.expr.block) for _o, s, _f, _n in _Walker(project, [])._located(cls) for x in _deep_stmts([s])
+            if x.expr is not None and x.expr.block is not None}
+
+
 def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) -> AuthInfo:
     auth_src: list[str] = []
     reasons_auth: list[str] = []
@@ -699,11 +759,24 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
     helpers = _helper_map(route.helpers)
     forms = Forms(project, cls, "grape", helpers)
     proven: list = []
+    apis, todo = [], [route.api]      # the API and every API that mounts it
+    while todo:
+        c = todo.pop()
+        if c not in apis:
+            apis.append(c)
+            todo += _mounted_by(project).get(c, [])
+    outside = _mounted_outside(project)
+    hidden = [a for a in apis if a in outside]
+    # A mount we cannot see runs only the route API's own filters, not those of the APIs (or routes file) that mount
+    # it here: authenticators from those (`inherited`) do not count for such a route.
+    own = _own_blocks(project, cls)
+    inherited: set[str] = set()
 
     if mount_ctx:
         # route-level auth in front of a mounted API is never a proven form (no controller action to resolve)
         a, u, n = _route_context(SimpleNamespace(ctx=mount_ctx))
         auth_src += a
+        inherited.update(a)
         unknowns += u
         notes += n
 
@@ -736,6 +809,7 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
     ordered.sort(key=lambda t: (t[0], t[1]))
     for _rank, _i, blk, file, kind in ordered:
         desc = f"{kind} filter ({file}:{blk.line})"
+        foreign = id(blk) not in own
         if (len(blk.body) == 1 and blk.body[0].expr is not None and blk.body[0].expr.kind == "other"
                 and blk.body[0].expr.value == "unresolved-filter"):
             unknowns.append(f"{desc} is not a literal block")
@@ -745,6 +819,8 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
             src, why = _auth_dsl_authenticator(oa[0], f"{file}:{oa[0].line}", project)
             if src:
                 auth_src.append(src)
+                if foreign:
+                    inherited.add(src)
                 run.add(owner_summary(project, cls, blk, helpers, desc), desc)
                 continue
             if why:
@@ -762,6 +838,8 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
                             f"({check_taint(project, cls, blk, 'filter', helpers)})")
         elif v == DENIES:
             auth_src.append(desc)
+            if foreign:
+                inherited.add(desc)
             reasons_auth += rs
             if forms.block(blk, setters):
                 proven.append(desc)
@@ -770,7 +848,8 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
             msg = f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown")
             unknowns.append(SoftReason(msg, desc) if v == V_UNKNOWN and getattr(rs, "soft", False) else msg)
         run.add(fsum, desc)
-        setters |= forms.sets(blk.body)
+        if not (hidden and foreign):
+            setters |= forms.sets(blk.body)
 
     auth_src += dsl_src
     unknowns += dsl_unknowns
@@ -785,14 +864,14 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
     hit = _guard_behind_defaults(project, cls, route, helpers, unknowns, run)
     if hit is not None:
         auth_src.append(f"inline {route.file}:{hit}")
-    apis, todo = [], [route.api]      # the API and every API that mounts it
-    while todo:
-        c = todo.pop()
-        if c not in apis:
-            apis.append(c)
-            todo += _mounted_by(project).get(c, [])
-    outside = _mounted_outside(project)
-    unknowns += [f"API {a} is also mounted outside a Grape class ({outside[a]})" for a in apis if a in outside]
+    if hidden:
+        auth_src = [s for s in auth_src if s not in inherited]
+        proven = [s for s in proven if s not in inherited]
+        unknowns += [f"API {a} is also mounted outside a Grape class ({outside[a]})" for a in hidden]
+    unresolved = project.cache.get("grape_mount_unresolved")
+    if unresolved:      # it may be any API: no route's filters are known to be all that runs
+        auth_src, proven = [], []
+        unknowns.insert(0, f"{_UNRESOLVED_MOUNT} ({unresolved})")
     info = _finish(project, route, auth_src, reasons_auth, unknowns, notes, proven)
     return entry_gate(project, route, info, apis, "grape", helpers)
 

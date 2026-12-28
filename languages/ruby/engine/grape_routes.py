@@ -64,6 +64,7 @@ class _Ctx:
     route_params: tuple = ()
     param_sets: dict = field(default_factory=dict)
     dyn: str | None = None
+    foreign: bool = False         # inside `X.class_eval` or the like: a `mount` here is X's
 
 
 def _lit(e: Expr | None) -> str | None:
@@ -97,7 +98,20 @@ def _is_call(s: Stmt) -> bool:
     return s.kind == "expr" and e is not None and e.kind == "call" and e.receiver is None
 
 
+_EVALS = ("class_eval", "instance_eval", "class_exec", "instance_exec", "module_eval", "module_exec")
+
+
+def _foreign_eval(e: Expr) -> bool:
+    """`X.class_eval` / `instance_eval` / `*_exec` on an explicit receiver: its block's `self` is X, not the class the
+    call is written in, so a `mount` in it mounts into X."""
+    name = e.name
+    if name in ("send", "__send__", "public_send") and e.args and e.args[0].kind in ("sym", "str"):
+        name = str(e.args[0].value).lstrip(":")
+    return e.kind == "call" and e.receiver is not None and e.receiver.kind != "self" and name in _EVALS
+
+
 def _deep_stmts(stmts: list[Stmt]):
+    """Every statement of a class body, nested ones and blocks included, except blocks that belong to another class."""
     for s in stmts:
         yield s
         yield from _deep_stmts(s.then)
@@ -105,7 +119,7 @@ def _deep_stmts(stmts: list[Stmt]):
         yield from _deep_stmts(s.ensure)
         for r in s.rescues:
             yield from _deep_stmts(r.body)
-        if s.expr is not None and s.expr.block is not None:
+        if s.expr is not None and s.expr.block is not None and not _foreign_eval(s.expr):
             yield from _deep_stmts(s.expr.block.body)
 
 
@@ -214,7 +228,7 @@ class _Walker:
             for b in [s.then, s.orelse, s.ensure] + [r.body for r in s.rescues]:
                 self.body(b, ctx, stack)
         elif s.kind == "expr" and e is not None and e.kind == "call" and e.block is not None:
-            sub = replace(ctx, dyn=ctx.dyn or f"inside a {e.name} block")
+            sub = replace(ctx, dyn=ctx.dyn or f"inside a {e.name} block", foreign=ctx.foreign or _foreign_eval(e))
             self.body(e.block.body, sub, stack)
         else:
             # A DSL call wrapped in an assignment / return / other expression is not evaluated.
@@ -505,6 +519,9 @@ class _Walker:
 
     # ---- mount ----
     def mount(self, e: Expr, ctx: _Ctx, stack: tuple[str, ...]) -> None:
+        if ctx.foreign:
+            self.gap(e.line, "grape: mount inside another class's eval block not followed")
+            return
         pairs = _mount_pairs(e)
         if not pairs:
             self.gap(e.line, "grape: mount target not a constant")

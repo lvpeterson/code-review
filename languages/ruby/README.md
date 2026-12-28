@@ -334,7 +334,13 @@ header; a `current_*` / user / signed-in test or an authenticator call; dynamic 
 receiver or on `self`; or a header, env or cookie read through any receiver (`[]`, `fetch`, `dig`, `get_header`,
 `fetch_header`, `has_header?`, `key?`, `has_key?`, `values_at`, `fetch_values`) whose key is not a literal, checked two
 calls deep. When `.new` has arguments (positional, keyword or block), a `matches?` that reads an instance, class or
-global variable is not understood either, because the argument may be the check itself. Such a constraint, a class not
+global variable is not understood either, because the argument may be the check itself. A `matches?` is also not
+understood when it may hand the request to code the scanner does not follow: a call other than a followed method of
+the constraint itself that gets a block, `&x` (other than `&:name`) or an argument that is not a literal or a constant
+(`$check.call(r)`, `CHECK.call(r)`, `@check.call(r)`, `Gate.ok?(r.subdomain)`), a `case` on the request with a constant
+or other non-literal `when` pattern, or storing a non-constant value in a global, a class variable or another object's
+attribute. Methods called on the request itself or on a literal (`%w[a b].include?(r.subdomain)`) may take values read
+from the request, though not the request itself. Such a constraint, a class not
 in the project, a partial or dynamic class, or one with no matching `matches?` leaves the route `unknown`.
 
 Authorization evidence is recorded separately in `meta["auth"]["authorization"]`:
@@ -420,12 +426,20 @@ the first Ruby result. The engine records gaps for, among others:
   "needs review" costs less than a false "protected". The engine reports `unprotected` for an
   unresolved callback only under the callback rule above. The console prints a per-state route count (`auth states: ...`); the
   JSON, HTML and SARIF reports carry every analysis gap.
-- A Grape API mounted outside a Grape class body (an engine initializer, `class_eval`, `to_prepare`, a method or any
-  other block; a Rails `mount` in a routes file is followed and is not one) has filters and a mount path the engine
-  cannot see. Its routes, and those of every API mounted inside it, are never `unprotected`: without a trusted
-  authenticator of their own they are `unknown` with the reason `API <X> is also mounted outside a Grape class
-  (<file>:<line>)` and a gap. Their paths are still reported without the hidden mount path. A `mount` whose target is
-  not a constant naming the class (a variable, a loop element, a constant alias) is not traced.
+- A Grape API mounted by a `mount` the scanner does not follow as part of a Grape class (an engine initializer,
+  `to_prepare`, a method or any other code outside a Grape class body; `X.mount` with an explicit receiver; or a `mount`
+  inside `X.class_eval`, `instance_eval`, `class_exec` or `instance_exec`, also when written inside a Grape class body)
+  may run behind filters and a mount path the scanner cannot see. A Rails `mount` of the constant in a routes file is
+  followed and is not one. The routes of such an API, and of every API mounted inside it, are never `unprotected`. They
+  stay `protected` only through a trusted authenticator declared in the route's own API class (its superclasses and
+  included modules count); one declared by an API or routes file that mounts it elsewhere does not. Otherwise they are
+  `unknown` with the reason `API <X> is also mounted outside a Grape class (<file>:<line>)` and a gap. Their paths are
+  reported without the hidden mount path.
+- A `mount` whose target the scanner cannot name (a variable or loop element, any other expression that is not a
+  constant, such as `ActionCable.server` or `App.new`, a constant alias, or a `send` with a non-literal method or
+  target involving a Grape API) may mount any API: every Grape route in the project is then `unknown` with the reason
+  `Grape API mounted through a target the scanner cannot resolve (<file>:<line>)`, with a gap at the mount. A constant
+  the project never assigns is taken to be an external class.
 - Authentication enforced inside a delegate object (for example a Sinatra route that hands the request to an object taken
   from the Rack env) is not followed: the route is reported `unprotected` (RB-AUTHN-001) even if the delegate checks credentials.
 - A bare `redirect_to` / `raise` that does not depend on the caller (or a project method that only does that) is not an

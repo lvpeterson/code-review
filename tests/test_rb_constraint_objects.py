@@ -130,3 +130,66 @@ def test_constraints_option_with_args_read_by_matches_stays_unknown(tmp_path):
 def test_new_with_args_not_read_by_matches_still_follows_callbacks(tmp_path):
     body = '  def initialize(name)\n    @name = name\n  end\n' + API
     assert run(tmp_path, klass(body), ARGS % '"api"').state == UNPROTECTED
+
+
+# -- the request handed to code the engine does not follow ----------------------------------------------------------
+def _m(body, extra=""):
+    return extra + "  def matches?(r)\n    %s\n  end" % body
+
+
+GATE = {"app/lib/gate.rb": "class Gate\n  def self.ok?(r)\n    r.session[:u].present?\n  end\nend\n"}
+
+
+@pytest.mark.parametrize("body", [
+    _m("$check.call(r)"),
+    _m("CHECK.call(r)"),
+    _m("CHECK.(r)"),
+    _m("@@check.call(r)"),
+    _m("r.then(&CHECK)"),
+    _m("r.instance_exec(&$check)"),
+    _m("Gate.ok?(r)"),
+    _m("Gate.new(r).ok?"),
+    _m("Rails.configuration.x.gate.call(r)"),
+    _m("self.class.check.call(r)"),
+    _m("c = CHECK\n    c.call(r)"),
+    _m("Gate.ok?(r.subdomain)"),
+    _m("Gate.ok?(req: r)"),
+    _m("Gate.ok?(r => 1)"),
+    _m("Gate.ok?([r])"),
+    _m("[r].map(&CHECK).any?"),
+    _m("Gate.run { r.subdomain }"),
+    _m("r.env['gate'].allow?(r)"),
+    _m("CHECK === r"),
+    _m("case r\n    when CHECK then true\n    end"),
+    _m("Current.request = r\n    Gate.ok?"),
+    _m("$req = r\n    Gate.ok?"),
+    _m("check(CHECK, r)", "  def check(c, q)\n    c.allow?(q.subdomain)\n  end\n"),
+    _m("check(r)", "  def check(q)\n    Gate.ok?(q)\n  end\n"),
+    _m("@check.call(r)", "  def initialize\n    @check = Rails.configuration.x.gate\n  end\n"),
+])
+def test_request_passed_to_unfollowed_code_stays_unknown(tmp_path, body):
+    a = run(tmp_path, {**klass(body), **GATE})
+    assert a.state == UNKNOWN, a.reasons
+    assert any("route constraint SubdomainConstraint" in r for r in a.reasons), a.reasons
+    assert any("auth state unknown" in g.reason for g in get_project(tmp_path).gaps)
+
+
+def test_class_level_ivar_called_with_the_request_stays_unknown(tmp_path):
+    body = "  class << self\n    attr_accessor :check\n  end\n  def self.matches?(r)\n    @check.call(r)\n  end"
+    routes = "constraints SubdomainConstraint do\n  resources :posts\nend"
+    assert run(tmp_path, klass(body), routes).state == UNKNOWN
+
+
+@pytest.mark.parametrize("body", [
+    _m('r.subdomain == "api" && !r.xhr?'),
+    _m('%w[api www].include?(r.subdomain)'),
+    _m('"api" == r.subdomain'),
+    _m('/^api/.match?(r.host)'),
+    _m('r.subdomain.split(".").any? { |s| s.start_with?("a") }'),
+    _m('h = r.host\n    h.end_with?(".test")'),
+    _m('case r.subdomain\n    when "a" then true\n    end'),
+    _m('ok?(r)', "  def ok?(q)\n    q.subdomain == 'a'\n  end\n"),
+])
+def test_plain_request_tests_still_follow_callbacks(tmp_path, body):
+    a = run(tmp_path, klass(body))
+    assert a.state == UNPROTECTED, a.reasons

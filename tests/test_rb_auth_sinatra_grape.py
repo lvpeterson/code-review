@@ -240,7 +240,7 @@ def test_grape_oauth2_needs_wine_bouncer_and_attaches_to_next_route(tmp_path):
     reset_cache()
     files = {"app/api.rb": "class API < Grape::API\n  use ::WineBouncer::OAuth2\n" + body,
              "Gemfile": "gem 'wine_bouncer'\n"}
-    _, r = grp(tmp_path, {"Gemfile": "gem 'grape'\ngem 'devise'\n", **files})
+    _, r = grp(tmp_path, files)
     assert r["/a"].state == UNKNOWN and r["/b"].state == UNPROTECTED
 
 
@@ -383,8 +383,97 @@ def test_grape_api_mounted_only_in_classes_or_rails_routes_is_unchanged(tmp_path
     assert not any(OUTSIDE in g.reason for g in p.gaps)
 
 
+DEVISE = {"Gemfile": "gem 'grape'\ngem 'devise'\n"}
+AUTH = "    before { warden.authenticate! }\n"
+WIRE = "API::Open.class_eval do\n  mount API::Things\nend\n"
+
+
+def _at(r, path):
+    hit = [v for k, v in r.items() if k.endswith(path)]
+    assert hit, (path, r)
+    return hit
+
+
 def test_own_authenticator_still_protects_an_externally_mounted_api(tmp_path):
-    files = {"app/api/things.rb": _api("Things", "    before { warden.authenticate! }\n"),
+    files = {**DEVISE, "app/api/root.rb": _api("Root"), "app/api/things.rb": _api("Things", AUTH),
              "config/initializers/api.rb": "API::Root.class_eval do\n  mount API::Things\nend\n"}
-    _, r = grp(tmp_path, {"Gemfile": "gem 'grape'\ngem 'devise'\n", **files})
-    assert [v.state for v in r.values()] == [PROTECTED]
+    p, r = grp(tmp_path, files)
+    v = _at(r, "/things")[0]
+    assert v.state == PROTECTED and any("API API::Things " + OUTSIDE in n for n in v.notes), (v.reasons, v.notes)
+    assert [x.state for x in _at(r, "/root")] == [UNPROTECTED]
+
+
+@pytest.mark.parametrize("things", [AUTH, ""])
+def test_outside_mount_inherited_filter_does_not_protect(tmp_path, things):
+    files = {**DEVISE, "app/api/root.rb": _api("Root", AUTH + "    mount API::Things\n"),
+             "app/api/open.rb": _api("Open"), "app/api/things.rb": _api("Things", things),
+             "config/initializers/api.rb": WIRE}
+    p, r = grp(tmp_path, files)
+    v = _at(r, "/things")[0]
+    assert v.state == (PROTECTED if things else UNKNOWN), (v.reasons, v.notes)
+    assert [x.state for x in _at(r, "/root")] == [PROTECTED]
+    if not things:
+        assert any("API API::Things " + OUTSIDE in x for x in v.reasons)
+        assert any("auth state unknown" in g.reason for g in p.gaps)
+
+
+def test_outside_mount_rails_route_auth_does_not_protect(tmp_path):
+    files = {**DEVISE, "app/api/root.rb": _api("Root"), "app/api/open.rb": _api("Open"),
+             "app/api/things.rb": _api("Things"), "config/initializers/api.rb": WIRE}
+    for rel, t in files.items():
+        w(tmp_path, rel, t)
+    p = get_project(tmp_path)
+    route = [x for x in grape_routes(p) if x.api == "API::Things"][0]
+    ctx = {"auth": [{"mode": "authenticate", "scope": "user", "file": "config/routes.rb", "line": 3}],
+           "constraints": []}
+    assert resolve_grape(p, route, ctx).state == UNKNOWN
+
+
+@pytest.mark.parametrize("inner", [
+    "    API::Open.class_eval do\n      mount API::Things\n    end\n",
+    "    API::Open.instance_eval { mount API::Things }\n",
+    "    API::Open.class_exec { mount API::Things }\n",
+    "    API::Open.instance_exec { mount API::Things }\n",
+    "    API::Open.send(:class_eval) { mount API::Things }\n",
+    "    x = API::Open.class_eval do\n      mount API::Things\n    end\n",
+    "    [1].each { API::Open.class_eval { mount API::Things } }\n",
+])
+def test_foreign_eval_in_a_class_body_is_an_outside_mount(tmp_path, inner):
+    files = {**DEVISE, "app/api/root.rb": _api("Root", AUTH + inner), "app/api/open.rb": _api("Open"),
+             "app/api/things.rb": _api("Things")}
+    p, r = grp(tmp_path, files)
+    for v in _at(r, "/things"):
+        assert v.state == UNKNOWN and any("API API::Things " + OUTSIDE in x for x in v.reasons), v.reasons
+    assert any(OUTSIDE in g.reason and g.file == "app/api/root.rb" for g in p.gaps)
+
+
+UNRESOLVABLE = "Grape API mounted through a target the scanner cannot resolve"
+
+
+@pytest.mark.parametrize("wire", [
+    "[API::Things].each { |a| API::Root.mount a }\n",
+    "T = API::Things\nAPI::Root.mount T\n",
+    "T = API\nAPI::Root.mount T::Things\n",
+    "a = API::Things\nAPI::Root.mount(a => '/t')\n",
+    "API::Root.send(:mount, target)\n",
+    "API::Root.send(verb, API::Things)\n",
+    "API::Root.mount(*apps)\n",
+    "API::Root.mount(**apps)\n",
+    "Rails.application.routes.draw do\n  [API::Things].each { |a| mount a => '/x' }\nend\n",
+])
+def test_unresolvable_mount_target_makes_every_grape_route_unknown(tmp_path, wire):
+    files = {**DEVISE, "app/api/root.rb": _api("Root", AUTH), "app/api/things.rb": _api("Things"),
+             "config/initializers/api.rb": wire}
+    p, r = grp(tmp_path, files)
+    for path in ("/root", "/things"):
+        for v in _at(r, path):
+            assert v.state == UNKNOWN and any(UNRESOLVABLE in x for x in v.reasons), (path, v.state, v.reasons)
+    assert any(UNRESOLVABLE in g.reason and g.file == "config/initializers/api.rb" for g in p.gaps)
+
+
+@pytest.mark.parametrize("wire", [
+    "mount Sidekiq::Web => '/sidekiq'\n", "mount Vendor::Engine, at: '/v'\n", "disk.mount\n"])
+def test_external_constant_mount_is_not_unresolvable(tmp_path, wire):
+    files = {**DEVISE, "app/api/root.rb": _api("Root"), "config/initializers/api.rb": wire}
+    _, r = grp(tmp_path, files)
+    assert [v.state for v in _at(r, "/root")] == [UNPROTECTED]
