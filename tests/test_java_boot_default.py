@@ -404,3 +404,73 @@ def test_a_plain_webflux_app_keeps_its_stack(tmp_path):
         "org.springframework.boot:spring-boot-devtools", "io.micrometer:micrometer-registry-prometheus",
     ], SERVLET_OFF)
     assert got["state"] == "protected"
+
+
+# -- exclude items that are not class names --------------------------------------
+
+@pytest.mark.parametrize("value", ["$securityExclude", "<%= securityExclude %>", "#{securityExclude}",
+                                   "a.b.Vendor,$more"])
+@pytest.mark.parametrize("name", [PLAIN, "src/main/resources/application-open.properties"])
+def test_an_exclude_item_that_is_no_class_name_is_unknown(tmp_path, name, value):
+    got = auth(tmp_path, [BOOT, WEB], {name: f"spring.autoconfigure.exclude={value}\n"})
+    assert got["state"] == "unknown"
+
+
+def test_an_exclude_name_in_an_annotation_that_is_no_class_name_is_unknown(tmp_path):
+    got = auth(tmp_path, [BOOT, WEB], app('@SpringBootApplication(excludeName = "$securityExclude")'))
+    assert got["state"] == "unknown"
+
+
+def test_a_nested_class_name_is_a_class_name(tmp_path):
+    got = auth(tmp_path, [BOOT, WEB], {PLAIN: "spring.autoconfigure.exclude=a.b.Outer$Inner, c.Vendor_2\n"})
+    assert got["state"] == "protected"
+
+
+# -- config at the repository root ------------------------------------------------
+
+def submodule(root, extra):
+    return mixed(root, {"pom.xml": "<project><groupId>com.example</groupId><artifactId>top</artifactId>"
+                                   "<modules><module>app</module></modules></project>",
+                        "app/pom.xml": pom(BOOT, WEB), "app/src/main/java/x/C.java": CTL, **extra})
+
+
+@pytest.mark.parametrize("path", ["config/application.properties", "config/application-x.yml",
+                                  "config/eu/application.yaml", "application.properties"])
+def test_config_at_the_repository_root_that_may_exclude_is_unknown(tmp_path, path):
+    text = (f"spring.autoconfigure.exclude={OFF}\n" if path.endswith("properties")
+            else f"spring:\n  autoconfigure:\n    exclude: {OFF}\n")
+    got = submodule(tmp_path, {path: text})
+    assert got["state"] == "unknown" and path in got["reason"]
+
+
+def test_config_at_the_repository_root_without_an_exclusion_changes_nothing(tmp_path):
+    assert submodule(tmp_path, {"config/application.properties": "server.port=1\n"})["state"] == "protected"
+
+
+# -- imported config files --------------------------------------------------------
+
+EXCL = f"spring.autoconfigure.exclude={OFF}\n"
+
+
+@pytest.mark.parametrize("setting,path", [
+    ("spring.config.import=file:./etc/sec.properties", "etc/sec.properties"),
+    ("spring.config.import=optional:file:etc/sec.conf[.properties]", "etc/sec.conf"),
+    ("spring.config.import=classpath:custom/sec.properties", "src/main/resources/custom/sec.properties"),
+    ("spring.config.import[0]=classpath:/custom/sec.properties", "src/main/resources/custom/sec.properties"),
+    ("spring.config.location=file:./etc/sec.properties", "etc/sec.properties"),
+    ("spring.config.additional-location=optional:file:./etc/", "etc/application.properties"),
+    ("spring.config.additional-location=classpath:/x.properties,file:./etc/sec.properties", "etc/sec.properties"),
+])
+def test_an_imported_file_that_may_exclude_is_unknown(tmp_path, setting, path):
+    got = auth(tmp_path, [BOOT, WEB], {PLAIN: setting + "\n", path: EXCL})
+    assert got["state"] == "unknown" and path in got["reason"]
+
+
+@pytest.mark.parametrize("setting", [
+    "spring.config.import=file:./etc/sec.properties",
+    "spring.config.import=configserver:http://localhost:8888",
+    "spring.config.import=optional:file:./absent.properties",
+])
+def test_an_import_that_excludes_nothing_changes_nothing(tmp_path, setting):
+    got = auth(tmp_path, [BOOT, WEB], {PLAIN: setting + "\n", "etc/sec.properties": "server.port=1\n"})
+    assert got["state"] == "protected"

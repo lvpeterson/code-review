@@ -5,6 +5,7 @@ undecided, which the caller reports as `unknown`.
 """
 from __future__ import annotations
 
+import posixpath
 import re
 from bisect import bisect_left
 
@@ -72,11 +73,23 @@ _GROUP = "spring.profiles.group"
 _WEB_TYPE_KEY = "spring.main.web-application-type"
 _WEB_TYPE_MENTION = re.compile(r"web[-_]?application[-_]?type", re.I)
 _PLACEHOLDER = re.compile(r"\$\{|@[^@\s]+@")
+# `a.b.Outer$Inner`: what an exclude item looks like when no template or expression fills it in
+_CLASS_NAME = re.compile(r"[^\W\d][\w$]*(?:\.[^\W\d][\w$]*)*")
+# Spring reads these relative to the working directory, which may be the repository root.
+_ROOT_CONFIG = re.compile(r"(?:config/(?:[^/]+/)?)?application[^/]*\.(?:properties|yml|yaml)", re.I)
+_IMPORT_KEYS = ("spring.config.import", "spring.config.location", "spring.config.additional-location")
+_LOCAL_PATH = re.compile(r"(file|classpath\*?):(.*)", re.S)
 
 
 def unresolved(value: str) -> bool:
     """A placeholder of Spring or of build-time resource filtering."""
     return bool(_PLACEHOLDER.search(value))
+
+
+def unreadable_list(value: str) -> bool:
+    """Some item of an exclude list is not written as a class name."""
+    return unresolved(value) or any(
+        item.strip() and not _CLASS_NAME.fullmatch(item.strip()) for item in value.split(","))
 
 
 def config_of(model, mod):
@@ -221,6 +234,48 @@ def other_files(model, mod) -> list[str]:
     return out
 
 
+def _loaded(model, mod) -> set[str]:
+    base = model.root / mod.dir if mod.dir else model.root
+    return {appconfig._rel(path, model.root) for _, path, _ in appconfig._candidate_files(base)}
+
+
+def root_configs(model, mod) -> list[str]:
+    """`application*` files at the repository root or in its `config/`, not read for this module."""
+    if not mod.dir:
+        return []  # the root module's own files
+    loaded = _loaded(model, mod)
+    return [r for r in sorted(model.all_files) if _ROOT_CONFIG.fullmatch(r) and r not in loaded]
+
+
+def imported_configs(model, mod) -> list[str]:
+    """Files of the repository that the module's configuration imports with `file:` or `classpath:`."""
+    cfg = config_of(model, mod)
+    values = [cv.value for prefix in _IMPORT_KEYS for key in cfg.keys(prefix) for cv in cfg.all_values(key)]
+    found: dict[str, None] = {}
+    for item in (i.strip() for v in values for i in re.split(r"[,;]", v)):
+        match = _LOCAL_PATH.fullmatch(item.removeprefix("optional:"))
+        if not match or unresolved(item):
+            continue
+        kind, path = match.groups()
+        path = re.sub(r"\[\.\w+\]$", "", path.strip())  # the extension hint of `name[.properties]`
+        if kind != "file" or path.startswith("//"):
+            path = path.lstrip("/")
+        path = posixpath.normpath(path or ".")
+        for rel in sorted(model.all_files):
+            if any(name == path or (_CONFIG_NAME.search(name) and (posixpath.dirname(name) or ".") == path)
+                   for name in _names_of(mod, rel, kind)):
+                found.setdefault(rel)
+    return list(found)
+
+
+def _names_of(mod, rel: str, kind: str) -> list[str]:
+    """The paths a `file:` or `classpath:` location may call a repository file by."""
+    if kind == "file":  # relative to the working directory: the repository root or the module
+        return [rel, rel[len(mod.dir) + 1:]] if mod.dir and rel.startswith(f"{mod.dir}/") else [rel]
+    at = rel.rfind("resources/")
+    return [rel[at + len("resources/"):]] if at >= 0 else []
+
+
 # -- exclusions in configuration files -------------------------------------------
 
 def _profile_settings(cfg, prefix: str) -> list:
@@ -273,7 +328,7 @@ def config_excludes(model, mod, off: dict, undecided: list) -> None:
 
     def apply(cv) -> None:
         where = f"{cv.file}:{cv.line}"
-        if unresolved(cv.value):
+        if unreadable_list(cv.value):
             undecided.append(f"{EXCLUDE_KEY} ({where}) could not be resolved")
             return
         for item in cv.value.split(","):
@@ -286,7 +341,7 @@ def config_excludes(model, mod, off: dict, undecided: list) -> None:
         apply(cv)
     for key in cfg.keys(EXCLUDE_KEY):
         for cv in cfg.all_values(key):
-            if cv.profile is None or not (MENTIONS_DEFAULT.search(cv.value) or unresolved(cv.value)):
+            if cv.profile is None or not (MENTIONS_DEFAULT.search(cv.value) or unreadable_list(cv.value)):
                 continue
             applies = _profile_exclude(model, cfg, cv.profile)
             if applies == "on":
@@ -294,6 +349,12 @@ def config_excludes(model, mod, off: dict, undecided: list) -> None:
             elif applies == "unknown":
                 undecided.append(f"profile {cv.profile} may be active and exclude the default security "
                                  f"auto-configuration ({cv.file}:{cv.line})")
+    for rel in imported_configs(model, mod):
+        if may_exclude(read_text_safe(model.root / rel)):
+            undecided.append(f"imported config file {rel} may exclude auto-configurations")
+    for rel in root_configs(model, mod):
+        if may_exclude(read_text_safe(model.root / rel)):
+            undecided.append(f"config file at the repository root: {rel} may exclude auto-configurations")
     basic = cfg.get("security.basic.enabled")
     if basic is not None and basic.value.strip().lower() != "true":
         undecided.append(f"security.basic.enabled ({basic.file}:{basic.line}) may turn default security off")

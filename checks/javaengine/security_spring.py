@@ -1300,7 +1300,7 @@ class _Builder:
                     names.append(_simple(item["type"]))
                 continue
             values = self.index.string_values(item, f, t)
-            if values is None or any(boot_default.unresolved(v) for v in values):
+            if values is None or any(boot_default.unreadable_list(v) for v in values):
                 resolved = False
                 continue
             names += [p.strip().rsplit(".", 1)[-1] for v in values for p in v.split(",") if p.strip()]
