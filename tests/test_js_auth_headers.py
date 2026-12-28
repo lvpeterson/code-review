@@ -205,3 +205,62 @@ def test_fallback_credential_reached_another_way(tmp_path, js_mode):
         "passed_on": _koa_write("fill(ctx.request)", pre="function fill(r) {}\n", want="protected"),
         "or_inside_scheme": _koa_write("ctx.headers.authorization = 'Bearer ' + (ctx.query.t || 'abc')"),
     })
+
+
+def test_outgoing_calls_are_not_the_incoming_request(tmp_path, js_mode):
+    def case(code, want="protected"):
+        return _EXP + code + "\n" + _EUSE, want
+
+    _check(tmp_path, {
+        "token": case("function api(options, body, token) { options.headers.authorization = 'Bearer ' + token; "
+                      "return fetch(options.url, options) }"),
+        "callback": case("function api(options, data, cb) { options.headers.authorization = 'abc'; send(options, cb) }"),
+        "built": case("const api = (init, path, key) => { init.headers = mk(key); return fetch(path, init) };"),
+        "renamed_next": case("app.use((q, s, go) => { q.headers.authorization = 'abc'; go() });", "unknown"),
+        "renamed_next_later": case("app.use((q, s, go) => { q.headers.authorization = 'abc'; "
+                                   "setTimeout(() => { go() }, 1) });", "unknown"),
+    }, routes_express)
+
+
+def test_a_header_named_by_a_constant(tmp_path, js_mode):
+    def case(pre, key, want="protected"):
+        return (_EXP + pre + "app.use((req, res, next) => { req.headers[" + key + "] = 'abc'; next() });\n" + _EUSE,
+                want)
+
+    other, files = case("const { H } = require('./names');\n", "H"), {"names.js": "exports.H = 'x-request-id';\n"}
+    _check(tmp_path, {
+        "constant": case("const H = 'x-request-id';\n", "H"),
+        "imported": ({"app.js": other[0], **files}, "protected"),
+        "authorization": case("const H = 'Authorization';\n", "H", "unknown"),
+        "reassigned": case("let H = 'x-request-id';\nif (process.env.A) H = 'authorization';\n", "H", "unknown"),
+        "parameter": case("", "req.query.h", "unknown"),
+    }, routes_express)
+
+
+def test_a_token_variable_set_more_than_once(tmp_path, js_mode):
+    def case(body, want="unknown", pre=""):
+        return (_EXP + pre + "app.use((req, res, next) => { " + body
+                + "; req.headers.authorization = 'Bearer ' + t; next() });\n" + _EUSE, want)
+
+    _check(tmp_path, {
+        "client": case("let t = req.cookies.t; if (!t) t = req.query.t", "protected"),
+        "declared_first": case("let t; if (req.cookies.t) { t = req.cookies.t } else { t = req.query.t }", "protected"),
+        "literal_last": case("let t = req.cookies.t; if (!t) t = 'abc'"),
+        "literal_first": case("let t = 'abc'; if (req.query.t) t = req.query.t"),
+        "unpacked_first": case("let { t } = config; if (req.query.t) t = req.query.t"),
+        "unpacked_later": case("let t = req.cookies.t; if (!t) ({ t } = config); t = t"),
+        "array_later": case("let t = req.cookies.t; if (!t) [t] = config.tokens; if (!t) t = req.query.t"),
+        "loop": case("let t = req.cookies.t; for (t of tokens) { if (t) break }"),
+        "appended": case("let t = req.cookies.t; t += 'abc'"),
+        "outer": case("if (req.query.t) t = req.query.t", pre="let t = process.env.T;\n"),
+    }, routes_express)
+
+
+def test_many_header_copies_are_read_quickly(tmp_path, js_mode):
+    src = "".join(f"app.use((req, res, next) => {{ const t{i} = req.cookies.t; req.headers.authorization = "
+                  f"`Bearer ${{t{i}}}`; next() }});\n" for i in range(600))
+    files = {"app.js": _EXP + src + _EUSE}
+    assert _scan(tmp_path / "warm", {"app.js": _EXP + _EUSE}, routes_express) == {"/x": "protected"}
+    start = time.perf_counter()
+    assert _scan(tmp_path / "many", files, routes_express) == {"/x": "protected"}
+    assert time.perf_counter() - start < 6

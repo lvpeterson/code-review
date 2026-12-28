@@ -22,6 +22,7 @@ def _lower(p) -> str:
 class _File:
     def __init__(self, model, rel, contexts: set):
         self.model, self.rel, self.contexts = model, rel, contexts
+        self._defs = None
 
     def path(self, e, fn) -> list | None:
         """The properties that lead from the incoming request or context to `e`; None when `e` is
@@ -30,12 +31,43 @@ class _File:
         while isinstance(e, dict) and e.get("k") == "member":
             if e.get("prop") == "ctx":
                 return props[::-1]
-            props.append(e.get("prop"))
+            props.append(self._key(e.get("computed"), fn) if e.get("prop") is None else e["prop"])
             e = e.get("obj")
         if isinstance(e, dict) and e.get("k") == "name" \
                 and (e.get("id") in self.contexts or e.get("id") == "this" and is_generator(fn)):
             return props[::-1]
         return None
+
+    def _key(self, e, fn) -> str | None:
+        """The text of a computed key; None when it is not one readable string."""
+        found = resolve_value(self.model, self.rel, e, fn, deep=True) if isinstance(e, dict) else None
+        return found[0].get("v") if found and found[0].get("k") == "str" else None
+
+    def _definitions(self) -> tuple[dict, dict, dict]:
+        """({sym: its declarations}, {sym: the assignments to it}, {sym: the patterns that bind or set
+        it, each with the value it takes apart}) in the file."""
+        if self._defs is None:
+            decls, given, unpacked = self._defs = {}, {}, {}
+            for g in self.model.ir[self.rel].functions:
+                for p in g.params:
+                    for m in nodes(p.pattern) if p.pattern else ():
+                        if m.get("k") == "name" and m.get("sym"):
+                            unpacked.setdefault(m["sym"], []).append((p.pattern, None))
+                for n in nodes(g.body):
+                    k = n.get("k")
+                    if k == "var" and n.get("sym"):
+                        decls.setdefault(n["sym"], []).append(n)
+                    target = n.get("pattern") if k == "var" else n.get("target") if k in ("assign", "assignx") else None
+                    if not isinstance(target, dict):
+                        continue
+                    if target.get("k") == "name":
+                        given.setdefault(target.get("sym"), []).append(n)
+                    elif target.get("k") != "member":
+                        value = n.get("init") if k == "var" else None
+                        for m in nodes(target):
+                            if m.get("k") == "name" and m.get("sym"):
+                                unpacked.setdefault(m["sym"], []).append((target, value))
+        return self._defs
 
     # -- values ------------------------------------------------------------------
 
@@ -86,15 +118,20 @@ class _File:
         sym = e.get("sym")
         if not sym:
             return False
-        body = [n for g in self.model.ir[self.rel].functions for n in nodes(g.body)]
-        if any(n.get("k") in ("assign", "assignx") and (n.get("target") or {}).get("sym") == sym for n in body):
-            return False
-        for n in body:
-            if n.get("k") == "var" and n.get("pattern") and n.get("init"):
-                for p in n["pattern"].get("props") or [] if n["pattern"].get("k") == "obj" else []:
-                    if (p.get("value") or {}).get("sym") == sym:
-                        base = self.path(n["init"], fn)
-                        return base is not None and bool(_strip(base)) and _strip(base)[0] in _HOLDERS
+        decls, given, unpacked = (d.get(sym, []) for d in self._definitions())
+        if given:
+            # every value it ever holds has to come from the client
+            return len(decls) == 1 and not unpacked \
+                and all(n.get("op") in (None, "=", "||=", "??=") for n in given) \
+                and all(self.client_value(v, fn, depth + 1)
+                        for v in [d["init"] for d in decls if d.get("init")] + [n.get("value") for n in given])
+        if unpacked:
+            pattern, init = unpacked[0]
+            if len(unpacked) > 1 or not init or pattern.get("k") != "obj" \
+                    or not any((p.get("value") or {}).get("sym") == sym for p in pattern.get("props") or []):
+                return False
+            base = self.path(init, fn)
+            return base is not None and bool(_strip(base)) and _strip(base)[0] in _HOLDERS
         found = resolve_value(self.model, self.rel, e, fn)
         if found is None or found[0] is e or found[1] != self.rel:
             return False

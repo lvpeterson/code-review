@@ -13,6 +13,7 @@ to the route and combines the middleware that provably precedes it.
 """
 from __future__ import annotations
 
+import bisect
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -405,11 +406,27 @@ def _context_writes(model) -> set:
     return out
 
 
-def _is_middleware(fn) -> bool:
-    """Is the first parameter of `fn` an incoming request or context: is there a `next` or a response?"""
-    if _next_names(fn) & {p.name for p in fn.params[1:]}:
+def _short_calls(f) -> dict:
+    """{name: sorted lines of the functions of `f` that call it with at most one argument}."""
+    out = {}
+    for fn in f.functions:
+        for n in _nodes(fn.body):
+            if n.get("k") == "call" and (n.get("callee") or {}).get("k") == "name" and len(n.get("args") or []) < 2:
+                out.setdefault(n["callee"].get("id"), []).append(fn.line)
+    return {name: sorted(lines) for name, lines in out.items()}
+
+
+def _is_middleware(fn, calls: dict) -> bool:
+    """Is the first parameter of `fn` an incoming request or context: is there a `next` or a response?
+    A third parameter of another name is a `next` only when it is called like one."""
+    if len(fn.params) > 1 and fn.params[1].name in ("next", "nxt", "res", "response"):
         return True
-    return len(fn.params) > 1 and fn.params[1].name in ("next", "nxt", "res", "response")
+    for name in _next_names(fn) & {p.name for p in fn.params[1:]}:
+        lines = calls.get(name, [])
+        i = bisect.bisect_left(lines, fn.line)
+        if name == "next" or i < len(lines) and lines[i] <= (fn.end_line or fn.line):
+            return True
+    return False
 
 
 def _fallback_credential(model) -> bool:
@@ -417,8 +434,9 @@ def _fallback_credential(model) -> bool:
     if "jsauth_fallback" not in model.cache:
         names = {}
         for rel, f in model.ir.items():
+            calls = _short_calls(f)
             found = {"ctx"} | {fn.params[0].name for fn in f.functions
-                               if fn.params and fn.params[0].name and _is_middleware(fn)}
+                               if fn.params and fn.params[0].name and _is_middleware(fn, calls)}
             names[rel] = (found, set(found))
         _passed_contexts(model, names)
         model.cache["jsauth_fallback"] = credential_writes.written(model, {r: n[0] for r, n in names.items()})
