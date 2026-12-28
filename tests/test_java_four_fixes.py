@@ -318,7 +318,6 @@ def test_anonymous_customizer_bean_that_cannot_be_read(tmp_path, bean):
 @pytest.mark.parametrize("bean", [
     "@Bean Customizer<CsrfConfigurer<HttpSecurity>> csrf() { return c -> c.disable(); }",
     "@Bean Customizer<HeadersConfigurer<HttpSecurity>.FrameOptionsConfig> f() { return custom; }",
-    "@Bean Customizer<HttpSecurity> h() { return custom; }",
 ])
 def test_other_customizer_beans_change_nothing(tmp_path, bean):
     got = _bean_states(tmp_path, bean, "http.anonymous(a -> a.disable());")
@@ -342,7 +341,8 @@ def test_customizer_bean_of_unreadable_type(tmp_path, bean):
 
 @pytest.mark.parametrize("bean", UNTYPED_CUSTOMIZERS[:4])
 def test_unreadable_customizer_without_anything_anonymous(tmp_path, bean):
-    assert set(_bean_states(tmp_path, bean).values()) == {"protected"}
+    # Spring Security 6 applies no customizer bean by itself
+    assert set(_bean_states(tmp_path, bean, extra={"pom.xml": _boot_pom("3.5.0")}).values()) == {"protected"}
 
 
 def test_anonymous_customizer_bean_in_kotlin(tmp_path):
@@ -430,3 +430,209 @@ def test_typed_customize_through_an_interface_is_read(tmp_path):
 def test_generic_customizer_base_without_anything_anonymous(tmp_path):
     got = _bean_states(tmp_path, "", extra={J + "Base.java": ANON_BASE})
     assert set(got.values()) == {"protected"}
+
+
+# -- customizer beans that Spring Security 7 applies to every HttpSecurity -------
+
+CUSTOMIZED = "a customizer bean may change this chain's rules"
+
+
+def _boot_pom(version, props="", deps=""):
+    return ("<project><parent><groupId>org.springframework.boot</groupId>"
+            f"<artifactId>spring-boot-starter-parent</artifactId><version>{version}</version></parent>"
+            f"<groupId>com.example</groupId><artifactId>a</artifactId><version>1</version>"
+            f"<properties>{props}</properties><dependencies><dependency><groupId>org.springframework.boot</groupId>"
+            f"<artifactId>spring-boot-starter-security</artifactId></dependency>{deps}</dependencies></project>")
+
+
+def _gradle(version):
+    return (f"plugins {{ id 'java'\n id 'org.springframework.boot' version '{version}' }}\n"
+            "dependencies { implementation 'org.springframework.boot:spring-boot-starter-security' }\n")
+
+
+CHAIN = ('http.authorizeHttpRequests(a -> a.requestMatchers("/open").permitAll().anyRequest().authenticated());')
+TWO = _ctl('@PostMapping("/a") public void a() {} @PostMapping("/open") public void open() {}')
+REGISTRY = ("Customizer<AuthorizeHttpRequestsConfigurer<HttpSecurity>"
+            ".AuthorizationManagerRequestMatcherRegistry>")
+
+
+def _custom(tmp_path, bean="", extra=None, chain=CHAIN):
+    sec = _cfg(chain).replace("@Bean SecurityFilterChain", bean + " @Bean SecurityFilterChain")
+    files = {J + "C.java": TWO, J + "Sec.java": sec, **(extra or {})}
+    return _run(tmp_path, {k: v for k, v in files.items() if v is not None})
+
+
+APPLIED = [
+    f'@Bean {REGISTRY} z() {{ return a -> a.requestMatchers("/a").permitAll(); }}',
+    "@Bean Customizer<HttpSecurity> z() { return http -> http.authorizeHttpRequests(x -> x.anyRequest().permitAll()); }",
+    "@Bean Customizer<HttpBasicConfigurer<HttpSecurity>> z() { return custom; }",
+    "@Bean Customizer<FormLoginConfigurer<HttpSecurity>> z() { return c -> c.permitAll(); }",
+    "@Bean Customizer<OAuth2ResourceServerConfigurer<HttpSecurity>> z() { return custom; }",
+    "@Bean Customizer<SessionManagementConfigurer<HttpSecurity>> z() { return custom; }",
+    "@Bean Customizer<ExceptionHandlingConfigurer<HttpSecurity>> z() { return custom; }",
+    "@Bean Customizer<HttpSecurity.RequestMatcherConfigurer> z() { return custom; }",
+    "@Bean Customizer<ServerHttpSecurity.AuthorizeExchangeSpec> z() { return custom; }",
+    "@Bean Customizer<LogoutConfigurer<HttpSecurity>> z() { return custom; }",
+    "@Bean Customizer z() { return custom; }",
+    "@Bean Customizer<?> z() { return custom; }",
+    "@Bean Mine z() { return custom; } interface Mine extends Customizer<HttpSecurity> {}",
+    "@Bean Customizer<HeadersConfigurer<HttpSecurity>> z() { "
+    "return h -> h.disable().authorizeHttpRequests(x -> x.anyRequest().permitAll()); }",
+]
+
+
+@pytest.mark.parametrize("bean", APPLIED)
+@pytest.mark.parametrize("build", [None, _boot_pom("4.0.0")])
+def test_customizer_bean_leaves_the_chain_unknown(tmp_path, bean, build):
+    got = _custom(tmp_path, bean, {"pom.xml": build})
+    assert _states(got) == {"a": "unknown", "open": "unknown"}
+    assert CUSTOMIZED in got["a"]["reason"]
+
+
+@pytest.mark.parametrize("bean", [
+    "@Bean Customizer<HeadersConfigurer<HttpSecurity>> z() { return c -> c.disable(); }",
+    "@Bean Customizer<CorsConfigurer<HttpSecurity>> z() { return custom; }",
+    "@Bean Customizer<CsrfConfigurer<HttpSecurity>> z() { return c -> c.disable(); }",
+    "@Bean Customizer<ServerHttpSecurity.HeaderSpec> z() { return custom; }",
+    "@Bean Customizer<ServerHttpSecurity.CorsSpec> z() { return custom; }",
+    "@Bean Customizer<ServerHttpSecurity.CsrfSpec> z() { return custom; }",
+])
+def test_customizer_bean_that_cannot_change_access(tmp_path, bean):
+    assert _states(_custom(tmp_path, bean)) == {"a": "protected", "open": "public"}
+
+
+@pytest.mark.parametrize("build", [
+    {"pom.xml": _boot_pom("3.5.0")},
+    {"pom.xml": None, "build.gradle": _gradle("3.4.1")},
+])
+def test_spring_security_6_applies_no_customizer_bean(tmp_path, build):
+    got = _custom(tmp_path, APPLIED[1], build)
+    assert _states(got) == {"a": "protected", "open": "public"}
+
+
+@pytest.mark.parametrize("build", [
+    {"pom.xml": _boot_pom("3.5.0", "<spring-security.version>7.0.0</spring-security.version>")},
+    {"pom.xml": _boot_pom("3.5.0", deps="<dependency><groupId>org.springframework.security</groupId>"
+                          "<artifactId>spring-security-config</artifactId><version>${v}</version></dependency>")},
+    {"pom.xml": _boot_pom("${boot}")},
+    {"build.gradle": _gradle("4.0.0")},
+    {"build.gradle": _gradle("${bootVersion}")},
+    {"build.gradle": _gradle("3.4.1") + "apply from: 'versions.gradle'\n"},
+    {"build.gradle": _gradle("3.4.1") + "ext['spring-security.version'] = '7.0.0'\n"},
+    {"build.gradle": "// id 'org.springframework.boot' version '3.4.1'\n"},
+])
+def test_spring_security_version_that_cannot_be_told_applies_them(tmp_path, build):
+    got = _custom(tmp_path, APPLIED[1], build)
+    assert got["a"]["state"] == "unknown"
+
+
+@pytest.mark.parametrize("decl", [
+    "@Component class K implements Customizer<HttpSecurity> { public void customize(HttpSecurity h) {} }",
+    "@Component class K implements Mid { public void customize(HttpSecurity h) {} } "
+    "interface Mid extends Customizer<HttpSecurity> {}",
+    "@Component class K extends Base<HttpSecurity> {} "
+    "class Base<C> implements Customizer<C> { public void customize(C c) {} }",
+    "@Configuration class K implements Customizer<HttpBasicConfigurer<HttpSecurity>> { "
+    "public void customize(HttpBasicConfigurer<HttpSecurity> h) {} }",
+])
+def test_component_that_is_a_customizer_leaves_the_chain_unknown(tmp_path, decl):
+    got = _custom(tmp_path, extra={J + "K.java": "package com.example; " + decl})
+    assert _states(got) == {"a": "unknown", "open": "unknown"}
+
+
+@pytest.mark.parametrize("decl", [
+    # its own interface of the same name
+    "package com.example; @Component class K implements Customizer<HttpSecurity> {} interface Customizer<T> {}",
+    "package com.example; import org.springframework.cloud.client.circuitbreaker.Customizer; "
+    "@Configuration class K { @Bean Customizer<Factory> f() { return custom; } }",
+    # not a bean
+    "package com.example; class K implements Customizer<HttpSecurity> { public void customize(HttpSecurity h) {} }",
+    "package com.example; @Component class K implements Customizer<HeadersConfigurer<HttpSecurity>> "
+    "{ public void customize(HeadersConfigurer<HttpSecurity> h) { h.disable(); } }",
+])
+def test_other_classes_named_customizer_change_nothing(tmp_path, decl):
+    got = _custom(tmp_path, extra={J + "K.java": decl})
+    assert got["a"]["state"] == "protected"
+
+
+def test_imported_customizer_class_counts(tmp_path):
+    got = _custom(tmp_path, extra={
+        J + "K.java": "package com.example; class K implements Customizer<HttpSecurity> "
+                      "{ public void customize(HttpSecurity h) {} }",
+        J + "I.java": "package com.example; @Configuration @Import(K.class) class I {}"})
+    assert got["a"]["state"] == "unknown"
+
+
+def test_customizer_bean_with_boot_default_security(tmp_path):
+    got = _run(tmp_path, {J + "C.java": TWO, "pom.xml": _boot_pom("4.0.0"),
+                          J + "K.java": "package com.example; @Configuration class K { " + APPLIED[1] + " }"})
+    assert _states(got) == {"a": "unknown", "open": "unknown"}
+
+
+def test_customizer_bean_leaves_method_security_in_place(tmp_path):
+    got = _run(tmp_path, {J + "App.java": APP, J + "C.java": _ctl(
+        '@Secured("ROLE_A") @PostMapping("/a") public void a() {}'), J + "Sec.java": _cfg(CHAIN).replace("@Bean SecurityFilterChain", APPLIED[1] + " @Bean SecurityFilterChain")})
+    assert got["a"]["state"] == "protected"
+
+
+def test_customizer_bean_in_kotlin_and_in_tests(tmp_path):
+    kt = "@Bean fun z(): Customizer<HttpSecurity> = Customizer { }"
+    assert _custom(tmp_path / "a", extra={"src/main/kotlin/com/example/K.kt": kt})["a"]["state"] == "unknown"
+    test = "package com.example; @Configuration class T { " + APPLIED[1] + " }"
+    assert _custom(tmp_path / "b", extra={"src/test/java/com/example/T.java": test})["a"]["state"] == "protected"
+
+
+def _pom(artifact, parent="", extra=""):
+    return f"<project>{parent}<groupId>g</groupId><artifactId>{artifact}</artifactId><version>1</version>{extra}</project>"
+
+
+def _parent(artifact, version="1", group="g"):
+    return (f"<parent><groupId>{group}</groupId><artifactId>{artifact}</artifactId>"
+            f"<version>{version}</version></parent>")
+
+
+BOOT_PARENT = _parent("spring-boot-starter-parent", "3.5.0", "org.springframework.boot")
+STARTER = ("<dependencies><dependency><groupId>org.springframework.boot</groupId>"
+           "<artifactId>spring-boot-starter-security</artifactId></dependency></dependencies>")
+
+
+@pytest.mark.parametrize("parent, state", [("3.5.0", "protected"), ("4.0.0", "unknown"), (None, "unknown")])
+def test_version_of_a_parent_pom_beside_the_module(tmp_path, parent, state):
+    sec = _cfg(CHAIN).replace("@Bean SecurityFilterChain", APPLIED[1] + " @Bean SecurityFilterChain")
+    files = {"pom.xml": _pom("root", BOOT_PARENT, "<packaging>pom</packaging><modules><module>app</module></modules>"),
+             "app/pom.xml": _pom("app", _parent("base"), STARTER),
+             "app/" + J + "C.java": TWO, "app/" + J + "Sec.java": sec}
+    if parent:
+        files["base/pom.xml"] = _pom("base", _parent("spring-boot-starter-parent", parent, "org.springframework.boot"),
+                                     "<packaging>pom</packaging>")
+    assert _run(tmp_path, files)["a"]["state"] == state
+
+
+@pytest.mark.parametrize("files", [
+    {"build.gradle": _gradle("3.4.1") + "implementation group: 'org.springframework.security', "
+                     "name: 'spring-security-config', version: '7.0.0'\n"},
+    {"build.gradle": _gradle("3.4.1"), "gradle/libs.versions.toml":
+        '[versions]\nsec = "7.0.0"\n[libraries]\n'
+        'sec = { module = "org.springframework.security:spring-security-config", version.ref = "sec" }\n'},
+    {"build.gradle": _gradle("3.4.1"), "buildSrc/build.gradle":
+        "dependencies { implementation 'org.springframework.boot:spring-boot-gradle-plugin:4.0.0' }\n"},
+])
+def test_versions_set_elsewhere_in_a_gradle_build(tmp_path, files):
+    assert _custom(tmp_path, APPLIED[1], files)["a"]["state"] == "unknown"
+
+
+def test_customizer_returned_by_a_bean_declared_as_object(tmp_path):
+    got = _custom(tmp_path, "@Bean Object z() { return new K(); }", {J + "K.java":
+        "package com.example; class K implements Customizer<HttpSecurity> { public void customize(HttpSecurity h) {} }"})
+    assert got["a"]["state"] == "unknown"
+
+
+@pytest.mark.parametrize("files", [
+    {"build.gradle": "plugins { alias(libs.plugins.boot) }\n"
+                     "dependencies { implementation 'org.springframework.security:spring-security-config:6.3.0' }\n",
+     "gradle/libs.versions.toml": '[plugins]\nboot = { id = "org.springframework.boot", version = "4.0.0" }\n'},
+    # a jar that is versioned on its own says nothing about the configuration module
+    {"build.gradle": "dependencies { implementation 'org.springframework.security:spring-security-crypto:6.3.0' }\n"},
+])
+def test_an_old_jar_beside_an_unread_version(tmp_path, files):
+    assert _custom(tmp_path, APPLIED[1], files)["a"]["state"] == "unknown"

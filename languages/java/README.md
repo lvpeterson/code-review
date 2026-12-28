@@ -319,6 +319,15 @@ than assuming silence means "clean":
   annotations. Where they cannot be read as literals, every test but
   `denyAll` reads unknown. With a role hierarchy, role prefix or authority
   mapper in the module, every role test does.
+- **Customizer beans (the tree-sitter engine)** -- Spring Security 7 applies a
+  `Customizer<...>` bean, or a component that is one, to every `HttpSecurity`
+  before the chain's own calls. Unless the build files show Boot 2 or 3 (or
+  Security 5 or 6) and nothing later or unreadable, every route that a filter
+  chain or Boot default security judges then reads unknown; method annotations
+  still protect. Only headers, CORS and CSRF customizers are ignored. Not seen:
+  beans from libraries outside the scan, a version raised by an imported BOM or
+  a convention plugin outside `buildSrc` and `build-logic`, and a headers, CORS
+  or CSRF customizer that reaches `HttpSecurity` from a method reference.
 - **Method security (the tree-sitter engine)** -- annotations read as
   enforced only in a proven form: a Spring Boot app (`@SpringBootApplication`,
   or `@SpringBootConfiguration` with `@EnableAutoConfiguration`, on a main class

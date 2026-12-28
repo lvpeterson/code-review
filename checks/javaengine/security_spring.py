@@ -176,6 +176,7 @@ class ModuleSignals:
     anon: frozenset = frozenset()  # custom authorities of anonymous callers
     anon_unread: str = ""  # why some could not be read
     anon_widened: bool = False  # a role hierarchy, prefix or mapper is in the module
+    customizer: str = ""  # where a bean that may change the chains through `Customizer` is
 
 @dataclass
 class SecurityModel:
@@ -202,6 +203,7 @@ class SecurityModel:
     anon: frozenset = frozenset()
     anon_unread: str = ""
     anon_widened: bool = False
+    customized: str = ""  # why a customizer bean may change what the chains allow
 
 
 def build(model) -> SecurityModel:
@@ -337,6 +339,8 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
         ms, {}, "; ".join(dict.fromkeys(hidden)) or None, True, default_off=default_off, enabled=enabled,
         config_only=None if boot == "present" else enabled,
         stack=stack, no_web=no_web, dirs=visible,
+        customized=_customized(model, sigs + [sec.modules[d] for d in reached.uncertain if d in sec.modules],
+                               unit, visible),
         **_merge_anonymous(sigs + [sec.modules[d] for d in reached.uncertain if d in sec.modules]))
     return view
 
@@ -1146,6 +1150,8 @@ class _Builder:
                              _decide_method_security(everything, [m for s in everything for m in s.mains]),
                              signals, hidden or None, default_off=default_off,
                              enabled=frozenset().union(*(s.enabled for s in everything)),
+                             customized=next((c for d in signals if (c := _customized(
+                                 self.model, everything, d, [d]))), ""),
                              **_merge_anonymous(everything))
 
     def _signals(self, mod) -> ModuleSignals:
@@ -1164,6 +1170,7 @@ class _Builder:
                             [*self._method_security(files), *xml_ms], self._boot_mains(mod, files, others),
                             self._scan_filtered(files))
         sig.anon, sig.anon_unread, sig.anon_widened = _Anonymous(self).read(files, others)
+        sig.customizer = _Customizers(self).read(files, others)
         sig.method_security = _decide_method_security([sig], sig.mains)
         return sig
 
@@ -2088,8 +2095,9 @@ class _Anonymous:
         if t.kind == "interface" or "abstract" in t.modifiers:
             return
         index = self.b.index
-        clauses = [(x, c) for c in (t, *index.supertypes(t)) for x in (*c.extends, *c.implements)]
-        if not any(_simple(x) == "Customizer" for x, _ in clauses):
+        chain = (t, *index.supertypes(t))
+        clauses = [x for c in chain for x in (*c.extends, *c.implements)]
+        if not any(_simple(x) == "Customizer" for x in clauses):
             return
         typed = [m for m in t.methods if m.name == "customize" and len(m.params) == 1
                  and _simple(m.params[0].type) in ("AnonymousConfigurer", "AnonymousSpec")]
@@ -2098,10 +2106,14 @@ class _Anonymous:
                             f, t, m, _local_env(m), f"{f.path}:{m.line}")
         if typed:
             return
-        if any("AnonymousConfigurer" in x or "AnonymousSpec" in x for x, _ in clauses):
+        written = [(a, c) for c in chain
+                   if any(_simple(x) == "Customizer" for x in (*c.extends, *c.implements))
+                   for a in _declared_arguments(self.b, c)]
+        headers = " ".join(_header(self.b, c) for c in chain)
+        if "AnonymousConfigurer" in headers or "AnonymousSpec" in headers:
             self.doubt(f"{f.path}:{t.line}")
-        elif any(_simple(x) == "Customizer" and self._untyped_customizer(x, index.file_of(c))
-                 for x, c in clauses):
+        elif any(self._untyped_customizer(f"Customizer<{a}>" if a else "Customizer", index.file_of(c))
+                 for a, c in written):
             self.untyped = self.untyped or f"{f.path}:{t.line}"
 
     def dsl_bean(self, m: Method, f, t, env) -> None:
@@ -2244,6 +2256,255 @@ def _merge_anonymous(sigs: list[ModuleSignals]) -> dict:
     return {"anon": frozenset().union(*(s.anon for s in sigs)),
             "anon_unread": next((s.anon_unread for s in sigs if s.anon_unread), ""),
             "anon_widened": any(s.anon_widened for s in sigs)}
+
+
+# -- customizer beans -------------------------------------------------------
+
+# Spring Security 7 hands every `HttpSecurity` (and `ServerHttpSecurity`) bean, before the chain
+# method sees it, to each `Customizer<HttpSecurity>` bean and to each bean that fits one of its
+# `Customizer` methods (`HttpSecurityConfiguration.applyTopLevelCustomizers`). 6.x does not.
+# These settings only write response headers or turn requests away, so they let nobody reach a route.
+_NO_ACCESS = frozenset({"HeadersConfigurer", "CorsConfigurer", "CsrfConfigurer",
+                        "HeaderSpec", "CorsSpec", "CsrfSpec"})
+_ANON_DSL = frozenset({"AnonymousConfigurer", "AnonymousSpec"})  # read by `_Anonymous`
+_CUSTOMIZER = f"{_SPRING_SECURITY}.config.Customizer"
+_UNREAD_CUSTOMIZER = re.compile(r"\bCustomizer\s*<\s*([\w.]*)")
+
+
+def _erased(name: str) -> list[str]:
+    """The segments of a type name without its type arguments."""
+    out, depth = [], 0
+    for ch in name:
+        depth += (ch == "<") - (ch == ">")
+        if depth == 0 and ch != ">":
+            out.append(ch)
+    return "".join(out).strip().split(".")
+
+
+def _inert(arg: str) -> bool:
+    """A `Customizer` of the type argument `arg` cannot change who reaches a route."""
+    parts = _erased(arg)
+    return parts[-1] in _ANON_DSL or any(p in _NO_ACCESS for p in parts)
+
+
+def _header(b: "_Builder", t: TypeDecl) -> str:
+    """The declaration of `t` after its name, as written: `TypeDecl` keeps supertypes without
+    their type arguments. '' when it is not found."""
+    text = read_text_safe(b.model.root / b.index.file_of(t).path)
+    text = _BUILD_COMMENTS.sub(" ", "\n".join(text.split("\n")[t.line - 1:]))
+    start = re.search(rf"\b(?:class|interface|record|enum)\s+{re.escape(t.name)}(?!\w)", text)
+    return text[start.end():].partition("{")[0] if start else ""
+
+
+def _declared_arguments(b: "_Builder", t: TypeDecl) -> list[str]:
+    """The type argument of each `Customizer` in the header of `t`, '' for a raw one."""
+    header = _header(b, t)
+    out: list[str] = []
+    for found in re.finditer(r"\bCustomizer\b\s*", header):
+        i = j = found.end()
+        depth = 0
+        while header[i:i + 1] == "<" and j < len(header):
+            depth += (header[j] == "<") - (header[j] == ">")
+            if not depth:
+                break
+            j += 1
+        out.append(header[i + 1:j].strip())
+    return out or [""]
+
+
+def _leaves_its_setting(body) -> bool:
+    """Nothing is chained on `disable()` or `and()`, which return the `HttpSecurity` itself."""
+    for n in _nodes(body):
+        obj = n.get("obj") if isinstance(n, dict) and n.get("k") == "call" else None
+        while isinstance(obj, dict) and obj.get("k") == "call":
+            if obj.get("name") in ("disable", "and"):
+                return False
+            obj = obj.get("obj")
+    return True
+
+
+class _Customizers:
+    """Where one module declares a bean that may change the chains through `Customizer`."""
+
+    def __init__(self, bld: "_Builder") -> None:
+        self.b = bld
+
+    def spring(self, name: str, f) -> bool:
+        """`name`, written in `f`, may be Spring Security's `Customizer`."""
+        if _simple(name) != "Customizer":
+            return False
+        written = ".".join(_erased(name))
+        if "." in written:
+            return written == _CUSTOMIZER
+        imported = [i for i in f.imports if i.rsplit(".", 1)[-1] == "Customizer"]
+        if imported:
+            return _CUSTOMIZER in imported
+        return self.b.index.resolve_type("Customizer", f) is None
+
+    def arguments(self, name: str, f) -> list[str] | None:
+        """The type arguments of the `Customizer`s that the return type `name` is or extends, ''
+        for a raw one; None when it is none."""
+        if _simple(name) == "Customizer":
+            if not self.spring(name, f):
+                return None
+            return [name[name.index("<") + 1:name.rindex(">")].strip() if "<" in name else ""]
+        decl = self.b.index.resolve_type(_simple(name), f)
+        return None if decl is None else self.inherited(decl)
+
+    def inherited(self, t: TypeDecl) -> list[str] | None:
+        index = self.b.index
+        out = [a for c in (t, *index.supertypes(t))
+               if any(self.spring(x, index.file_of(c)) for x in (*c.extends, *c.implements))
+               for a in _declared_arguments(self.b, c)]
+        return out or None
+
+    def registered(self, t: TypeDecl, texts: str) -> bool:
+        """A class that may itself be a bean: annotated, or named by an import or XML."""
+        if t.kind == "interface" or "abstract" in t.modifiers:
+            return False
+        return bool(t.annotations) or re.search(
+            rf"\b{re.escape(t.name)}\.class\b|\b{re.escape(t.qualified)}[\"']", texts) is not None
+
+    def returned(self, m: Method, f) -> list[str] | None:
+        out = [a for s in _walk_stmts(m.body) if s["k"] == "return"
+               and isinstance(s.get("e"), dict) and s["e"].get("k") == "new"
+               for a in self.arguments(s["e"].get("type") or "", f) or []]
+        return out or None
+
+    def read(self, files: list[FileIR], others: list[str]) -> str:
+        """'path:line' of the first such bean in the production sources, or ''."""
+        root = self.b.model.root
+        production = [f for f in files if not _is_test_path(self.b._in_module(f))]
+        other = []
+        for rel in others:
+            d = self.b.model.module_of(rel).dir
+            if not _is_test_path(rel[len(d) + 1:] if d else rel):
+                other.append(rel)
+        texts = None
+        for f in production:
+            for t in iter_types(f):
+                for m in t.methods:
+                    if not any(_an(a) == "Bean" for a in m.annotations):
+                        continue
+                    args = self.arguments(m.return_type or "", f)
+                    if args is None:  # declared as something wider than what it returns
+                        args = self.returned(m, f)
+                    if args is not None and not (all(map(_inert, args)) and _leaves_its_setting(m.body)):
+                        return f"{f.path}:{m.line}"
+                args = self.inherited(t)
+                if args is None:
+                    continue
+                if texts is None:
+                    texts = "".join(read_text_safe(root / r) for r in
+                                    [*(x.path for x in production), *(r for r in other if r.endswith(".xml"))])
+                if self.registered(t, texts) and not (all(map(_inert, args)) and all(
+                        _leaves_its_setting(m.body)
+                        for c in (t, *self.b.index.supertypes(t)) for m in c.methods)):
+                    return f"{f.path}:{t.line}"
+        for rel in other:
+            if rel.endswith(_UNREAD_SOURCES):
+                if any(not _inert(a) for a in _UNREAD_CUSTOMIZER.findall(read_text_safe(root / rel))):
+                    return rel
+        return ""
+
+
+# -- the Spring Security version a build names ------------------------------
+
+_BUILD_FILES = ("pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+                "gradle.properties", "gradle/libs.versions.toml")
+_BUILD_COMMENTS = re.compile(r"<!--.*?-->|/\*.*?\*/|(?<![:\w\"'/])//[^\n]*", re.S)
+# what may set the version somewhere this does not read
+_VERSION_ELSEWHERE = re.compile(r"apply\s*\(?\s*from\b|resolutionStrategy|useVersion|"
+                                r"(?:group|module)\s*[:=]\s*[\"']org\.springframework\.security|"
+                                r"=\s*[\"']org\.springframework\.(?:boot|security)")  # a catalog entry
+_CONVENTIONS = ("buildSrc", "build-logic")  # convention plugins may set a version
+_POM_BLOCK = re.compile(r"<(parent|dependency|plugin)>(.*?)</\1>", re.S)
+_NAMED_VERSIONS = (
+    ("boot", re.compile(r"org\.springframework\.boot[\"']\s*\)?\s*version\s*\(?\s*[\"']?([^\"'\s)]*)")),
+    ("boot", re.compile(r"org\.springframework\.boot:[\w.-]+:([^\"'\s)]+)")),
+    ("security", re.compile(r"org\.springframework\.security:spring-security-(?:config|bom):([^\"'\s)]+)")),
+    ("other", re.compile(r"org\.springframework\.security:(?!spring-security-(?:config|bom):)[\w.-]+:([^\"'\s)]+)")),
+    ("security", re.compile(r"<spring-security\.version>\s*([^<]*?)\s*</")),
+    ("security", re.compile(r"(?i:spring[-_.]?security[-_.]?version)[\"'\]]*\s*(?:=|:|,)\s*[\"']?([^\"'\s)]*)")),
+    ("boot", re.compile(r"<spring-boot\.version>\s*([^<]*?)\s*</")),
+)
+# "other": a jar that can be versioned on its own, so an old one shows nothing
+_APPLIES_FROM = {"boot": 4, "security": 7, "other": 7}
+
+
+def _chain_text(model, mod_dir: str, build_file: str | None) -> str:
+    """The build files of a module and of the directories above it, comments removed."""
+    dirs = [mod_dir]
+    while dirs[-1]:
+        dirs.append(dirs[-1].rpartition("/")[0])
+    rels = [f"{d}/{n}" if d else n for d in [*dirs, *_CONVENTIONS] for n in _BUILD_FILES]
+    if build_file and build_file not in rels:
+        rels.append(build_file)
+    return "\n".join(_BUILD_COMMENTS.sub(" ", read_text_safe(model.root / r))
+                     for r in rels if (model.root / r).is_file())
+
+
+def _named_versions(text: str) -> list[tuple[str, str]]:
+    out = [(kind, v) for kind, rx in _NAMED_VERSIONS for v in rx.findall(text)]
+    for _, block in _POM_BLOCK.findall(text):
+        group = re.search(r"<groupId>\s*org\.springframework\.(boot|security)\s*</groupId>", block)
+        version = re.search(r"<version>\s*([^<]*?)\s*</version>", block)
+        if group and version:
+            kind = group.group(1)
+            if kind == "security" and not re.search(r"<artifactId>\s*spring-security-(?:config|bom)\s*<", block):
+                kind = "other"
+            out.append((kind, version.group(1)))
+    return out
+
+
+def _with_parent_poms(model, dirs: list[str]) -> list[str] | None:
+    """`dirs` and the modules that are their Maven parents, wherever they lie; None when a parent
+    other than Spring Boot's is not in the scan."""
+    by_dir = units.modules_by_dir(model)
+    out = list(dict.fromkeys(dirs))
+    for d in out:  # grows as parents are found
+        build = by_dir[d].build_file or ""
+        if not build.endswith("pom.xml"):
+            continue
+        text = _BUILD_COMMENTS.sub(" ", read_text_safe(model.root / build))
+        for tag, block in _POM_BLOCK.findall(text):
+            if tag != "parent" or re.search(r"<groupId>\s*org\.springframework\.boot\s*</groupId>", block):
+                continue
+            named = re.search(r"<artifactId>\s*([^<]*?)\s*</artifactId>", block)
+            found = [m.dir for m in model.modules if named and m.artifact_id == named.group(1)]
+            if not found:
+                return None
+            out += [x for x in found if x not in out]
+    return out
+
+
+def _before_customizer_beans(model, unit: str, dirs: list[str]) -> bool:
+    """The build shows a Spring Security that applies no customizer bean: the unit names a
+    Boot 2 or 3 or a Security 5 or 6 version, and nothing names a later or an unreadable one."""
+    by_dir = units.modules_by_dir(model)
+    old = False
+    own = _with_parent_poms(model, [unit])
+    every = _with_parent_poms(model, [unit, *dirs])
+    if own is None or every is None:
+        return False
+    for d in every:
+        text = _chain_text(model, d, by_dir[d].build_file)
+        if _VERSION_ELSEWHERE.search(text):
+            return False
+        for kind, version in _named_versions(text):
+            major = re.match(r"(\d+)\.", version)
+            if major is None or int(major.group(1)) >= _APPLIES_FROM[kind]:
+                return False
+            old = old or (d in own and kind != "other")
+    return old
+
+
+def _customized(model, sigs: list[ModuleSignals], unit: str, dirs: list[str]) -> str:
+    """Why a customizer bean may change the chains of `unit`, or ''."""
+    where = next((s.customizer for s in sigs if s.customizer), "")
+    if not where or _before_customizer_beans(model, unit, dirs):
+        return ""
+    return f"a customizer bean may change this chain's rules ({where})"
 
 
 def _unproven(e: _Enabler, main: _Main, filtered: str) -> str:

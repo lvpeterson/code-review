@@ -615,7 +615,10 @@ def _url_one(model, sec, route, path: str, method: str, reactive: bool) -> AuthV
                         + (f": {r.reason}" if r.reason else "") for r in bad) \
             or "an ignoring rule might match this path"
         return AuthVerdict("unknown", "", why)
-    if any(c.reactive == reactive for c in sec.chains):
+    chained = any(c.reactive == reactive for c in sec.chains)
+    if sec.customized and (chained or sec.starter):
+        return AuthVerdict("unknown", "", sec.customized)
+    if chained:
         owner, mrule, amb = security_spring.select(sec, path, method, reactive=reactive)
         if amb:
             return AuthVerdict("unknown", "", _ambiguity_reason(sec, owner, reactive))
