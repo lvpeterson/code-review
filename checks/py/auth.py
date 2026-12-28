@@ -295,7 +295,7 @@ def redefined_call(project: PyProject, sym: Symbol, call: ast.Call) -> bool:
     head, _, rest = name.partition(".")
     if sym.kind == "method" and head in ("self", "cls") and rest and "." not in rest:
         name = f"{sym.qualname.rpartition('.')[0]}.{rest}"
-    return project.redefined(sym.module, name)
+    return project.redefined(project.at(sym.module, call, name), name)
 
 
 def _deciders(node: ast.AST) -> list:

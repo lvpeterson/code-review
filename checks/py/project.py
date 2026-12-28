@@ -163,25 +163,22 @@ def _is_stub_def(node: ast.AST) -> bool:
     return False
 
 
-def _rebound(tree: ast.Module, pkg: str) -> dict:
-    """The names (and `Class.method`s) a module binds in more than one way at module level:
-    {name: {meaning key: (kind, payload)}} with kind "def" (node), "assign" (statement), "import" (target)
-    or "other". The same target imported twice, or the same value assigned twice, is one meaning."""
+def _meanings(statements: list, pkg: str) -> dict:
+    """What a block of statements binds, and a class body in it as `Class.name`: {name: {meaning key: (kind,
+    payload)}} with kind "def" (node), "assign" (statement), "import" (target) or "other". The same target
+    imported twice, or the same value assigned twice, is one meaning. Function bodies are not entered."""
     seen: dict = {}
 
     def add(name: str, key: tuple, kind: str, payload) -> None:
         if name != "_":
             seen.setdefault(name, {}).setdefault(key, (kind, payload))
 
-    def other(target: ast.AST, st: ast.AST) -> None:
-        for name in _stored(target):
-            add(name, ("o", id(st)), "other", None)
-
-    def assign(st: ast.AST, target: ast.AST, value: ast.AST, optional: set) -> None:
+    def assign(st: ast.AST, target: ast.AST, value: ast.AST, optional: set, prefix: str) -> None:
         if not isinstance(target, ast.Name):
-            other(target, st)
+            for name in _stored(target):
+                add(prefix + name, ("o", id(st)), "other", None)
         elif not (target.id in optional and isinstance(value, ast.Constant) and value.value is None):
-            add(target.id, ("a", _value_key(value)), "assign", st)  # not `except ImportError: name = None`
+            add(prefix + target.id, ("a", _value_key(value)), "assign", st)  # not `except ImportError: name = None`
 
     def walk(body: list, prefix: str, optional: set) -> None:
         for st in body:
@@ -206,24 +203,34 @@ def _rebound(tree: ast.Module, pkg: str) -> dict:
                 continue
             walk(getattr(st, "body", []), prefix, optional)
             walk(getattr(st, "orelse", []), prefix, optional)
-            if prefix:
-                continue  # in a class body only the methods count
             if isinstance(st, (ast.Import, ast.ImportFrom)):
                 for name, target in _imported(st, pkg):
                     if name != "*":
-                        add(name, ("i", target), "import", target)
+                        add(prefix + name, ("i", target), "import", target)
             elif isinstance(st, ast.Assign):
                 for t in st.targets:
-                    assign(st, t, st.value, optional)
+                    assign(st, t, st.value, optional, prefix)
             elif isinstance(st, ast.AnnAssign) and st.value is not None:
-                assign(st, st.target, st.value, optional)
+                assign(st, st.target, st.value, optional, prefix)
             elif isinstance(st, (ast.AugAssign, ast.For, ast.AsyncFor)):
-                other(st.target, st)
+                for name in _stored(st.target):
+                    add(prefix + name, ("o", id(st)), "other", None)
             elif isinstance(st, ast.Delete):
                 for t in st.targets:
-                    other(t, st)
+                    for name in _stored(t):
+                        add(prefix + name, ("o", id(st)), "other", None)
 
-    walk(tree.body, "", set())
+    walk(statements, "", set())
+    return seen
+
+
+def _rebound(tree: ast.Module, pkg: str) -> dict:
+    """The names (and `Class.name`s) a module binds in more than one way at module level or through `global`."""
+    seen = _meanings(tree.body, pkg)
+
+    def add(name: str, key: tuple, kind: str, payload) -> None:
+        seen.setdefault(name, {}).setdefault(key, (kind, payload))
+
     for fn in ast.walk(tree):
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
@@ -243,6 +250,51 @@ def _rebound(tree: ast.Module, pkg: str) -> dict:
                 if name in declared:
                     add(name, ("o", id(fn)), "other", None)
     return {name: meanings for name, meanings in seen.items() if len(meanings) > 1}
+
+
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _enclosing(tree: ast.AST) -> dict:
+    """{id(node): the functions whose body holds it, outermost first}. Decorators and defaults are outside."""
+    out: dict = {}
+    todo: list = [(tree, ())]
+    while todo:
+        node, chain = todo.pop()
+        body = {id(st) for st in node.body} if isinstance(node, _FUNCTIONS) else ()
+        for child in ast.iter_child_nodes(node):
+            inner = chain + (node,) if id(child) in body else chain
+            if inner:
+                out[id(child)] = inner
+            todo.append((child, inner))
+    return out
+
+
+def _locals(fn: ast.AST, pkg: str) -> dict:
+    """What a function binds for itself, parameters and every other kind of binding included."""
+    seen = _meanings(fn.body, pkg)
+    declared: set = set()
+    stored: list = []
+    todo: list = list(fn.body)
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (ast.Global, ast.Nonlocal)):
+            declared.update(n.names)
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            stored.append(n.id)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            stored.append(n.name)
+        if not isinstance(n, (*_FUNCTIONS, ast.ClassDef, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp,
+                              ast.GeneratorExp)):
+            todo.extend(ast.iter_child_nodes(n))
+    args = fn.args
+    for a in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
+        if a is not None:
+            seen.setdefault(a.arg, {}).setdefault(("p", id(a)), ("other", None))
+    for name in stored:
+        if name != "_":
+            seen.setdefault(name, {("o", id(fn)): ("other", None)})
+    return {name: meanings for name, meanings in seen.items() if name.split(".")[0] not in declared}
 
 
 class PyProject:
@@ -273,6 +325,9 @@ class PyProject:
         self._relmap: dict[str, dict] = {}  # module -> {target of a relative import: the file, by folder}
         self._suffix: Optional[dict] = None  # dotted path ending -> non-test files
         self._top: dict[str, set] = {}  # names a module binds by an import outside any function
+        self._scopes: dict[str, Module] = {}  # a module as a function body sees it (`at`)
+        self._enclosing: dict[str, dict] = {}
+        self._locals: dict[int, dict] = {}
         self._lookups: dict[tuple[str, str], tuple] = {}
         self._build()
 
@@ -674,7 +729,8 @@ class PyProject:
                 bind(node, False)
         # Imports inside functions (an app factory's `if` / `else`) count as well: the first one is kept above.
         for name, targets in sources.items():
-            if len(targets) > 1 and name not in syms and name not in self._rebound[mod.name]:
+            if len(targets) > 1 and name not in syms and name not in self._top[mod.name] \
+                    and name not in self._rebound[mod.name]:
                 self._rebound[mod.name][name] = {("i", t): ("import", t) for t in sorted(targets)}
         if from_star:
             self._library_stars[mod.name] = from_star
@@ -696,7 +752,71 @@ class PyProject:
     # -- queries ------------------------------------------------------
 
     def module(self, name: str) -> Optional[Module]:
-        return self.modules.get(name) or self._aliases.get(name)
+        return self.modules.get(name) or self._aliases.get(name) or self._scopes.get(name)
+
+    def at(self, module: str, node: Optional[ast.AST], dotted: Optional[str]) -> str:
+        """The module name to resolve `dotted` in, as written at `node`: where a function around `node` binds its
+        head, a view of the module with what those functions bind laid over it; `module` otherwise. A function
+        sees the names of the functions around it before the module's."""
+        real = module.partition("#")[0]
+        m = self.modules.get(real) or self._aliases.get(real)
+        if m is None or node is None or not dotted:
+            return module
+        chains = self._enclosing.get(m.name)
+        if chains is None:
+            chains = self._enclosing[m.name] = _enclosing(m.pf.tree)
+        chain = chains.get(id(node))
+        if not chain:
+            return module
+        pkg = m.name if m.is_package else m.name.rpartition(".")[0]
+        head = dotted.split(".")[0]
+        found: dict = {}
+        for fn in chain:
+            own = self._locals.get(id(fn))
+            if own is None:
+                own = self._locals[id(fn)] = _locals(fn, pkg)
+            found.update(own)
+        if head not in found:
+            return module
+        key = f"{m.name}#{id(chain[-1])}"
+        if key not in self._scopes:
+            self._add_scope(key, m, found)
+        return key
+
+    def _add_scope(self, key: str, m: Module, found: dict) -> None:
+        syms = dict(self._symbols[m.name])
+        binds = dict(self._bindings[m.name])
+        rebound = dict(self._rebound[m.name])
+        names = {name.split(".")[0] for name in found}
+        for table in (syms, binds, rebound):
+            for name in [n for n in table if n.split(".")[0] in names]:
+                del table[name]
+        for name, meanings in found.items():
+            if len(meanings) > 1:
+                rebound[name] = meanings
+            if "." in name:
+                continue
+            by_kind = {kind: payload for kind, payload in meanings.values()}
+            if "def" in by_kind:
+                node = by_kind["def"]
+                kind = "class" if isinstance(node, ast.ClassDef) else "function"
+                syms[name] = Symbol(key, name, kind, node)
+                for st in node.body if kind == "class" else ():
+                    if isinstance(st, _FUNCTIONS):
+                        syms[f"{name}.{st.name}"] = Symbol(key, f"{name}.{st.name}", "method", st)
+            elif "import" in by_kind:
+                binds[name] = by_kind["import"]
+            else:
+                node = by_kind.get("assign") or ast.Pass()  # a parameter, a loop variable: not readable
+                syms[name] = Symbol(key, name, "assign", node)
+        self._scopes[key] = Module(key, m.pf, m.is_test, m.is_package)
+        self._symbols[key], self._bindings[key], self._rebound[key] = syms, binds, rebound
+        self._stars[key] = self._stars[m.name]
+        self._top[key] = self._top[m.name]
+        if m.name in self._relmap:
+            self._relmap[key] = self._relmap[m.name]
+        if m.name in self._local:
+            self._local[key] = self._local[m.name]
 
     def module_for_rel(self, rel: str) -> Optional[Module]:
         return self._by_rel.get(rel.replace("\\", "/"))

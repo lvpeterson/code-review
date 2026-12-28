@@ -344,10 +344,12 @@ def _dep_guard(project, module: str, call: ast.Call, depth: int = 3,
     if isinstance(target, ast.Call):
         verdict = _scheme_verdict(project, module, target)
         d = dotted_name(target.func)
+        module = project.at(module, call, d)
         if verdict and d:
             return pyauth.Guard(d, verdict)
         return _named_guard(project, module, d, depth, seen, target) if d else pyauth.Guard("<expression>", "unknown")
     d = dotted_name(target)
+    module = project.at(module, call, d)
     return _named_guard(project, module, d, depth, seen) if d else pyauth.Guard("<expression>", "unknown")
 
 
@@ -366,6 +368,7 @@ def _deps_expr_guards(project, module: str, expr: Optional[ast.AST], certain: bo
         elts = expr.elts
     elif isinstance(expr, (ast.Name, ast.Attribute)):
         d = dotted_name(expr)
+        module = project.at(module, expr, d)
         sym = project.resolve(module, d) if d else None
         value = getattr(sym.node, "value", None) if sym is not None and sym.kind == "assign" else None
         if d and project.ambiguous(module, d) and any(
@@ -833,8 +836,9 @@ def _stacked_guards(project, module: str, decorators: list, skip_ids: set) -> tu
         if d.name in pyauth.PUBLIC_MARKERS:
             public = True
             continue
+        here = project.at(module, d.node, d.dotted)
         guards.append(pyguards.gate(
-            project, pyauth.classify_guard(project, module, d.dotted, KNOWN_AUTH_INDICATORS), _PROFILE))
+            project, pyauth.classify_guard(project, here, d.dotted, KNOWN_AUTH_INDICATORS), _PROFILE))
     return guards, public
 
 
@@ -958,7 +962,7 @@ def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
                             {id(d.node) for d in parse_decorators(sym.node)
                              if _route_deco(project, sym.module, d) is not None})
                         guards += stacked
-                if ename and project.ambiguous(mod.name, ename):
+                if ename and project.ambiguous(project.at(mod.name, endpoint, ename), ename):
                     guards = pyauth.doubted(guards)
                 for unread in (ename, owner_dotted):
                     if unread and project.unparsed_origin(mod.name, unread):

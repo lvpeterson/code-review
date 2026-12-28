@@ -3106,7 +3106,7 @@ def _frame_redefined(project: PyProject, frame) -> bool:
     if isinstance(call, ast.Call) and frame.caller is not None:
         target = call.args[0] if pyentry._is_depends(call) and call.args else call.func
         name = dotted(target)
-        if name and project.redefined(frame.caller.fn.module, name):
+        if name and project.redefined(project.at(frame.caller.fn.module, call, name), name):
             return True
     if fn.kind == "method":
         cls = enclosing_class(project, fn)

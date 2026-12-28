@@ -962,7 +962,7 @@ class Resolver:
             elif leaf == "action":
                 continue
             else:
-                g, p, l = self._classify(module, d, call)
+                g, p, l = self._classify(self.project.at(module, deco, d), d, call)
                 if g is not None:
                     res.guards.append(g)
                 res.public, res.login_not_required = res.public or p, res.login_not_required or l

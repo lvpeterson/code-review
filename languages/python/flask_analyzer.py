@@ -345,9 +345,10 @@ def _classify(project, module: str, exprs: list) -> tuple:
             public = True
             continue
         call = e if isinstance(e, ast.Call) else None
-        g = guards.gate(project, pyauth.classify_guard(project, module, d, KNOWN_AUTH_INDICATORS, call), _PROFILE)
+        here = project.at(module, e, d)
+        g = guards.gate(project, pyauth.classify_guard(project, here, d, KNOWN_AUTH_INDICATORS, call), _PROFILE)
         if g.verdict == "protects" and call is not None \
-                and pyauth.optional_login(project, module, call, guard=True) != "no":
+                and pyauth.optional_login(project, here, call, guard=True) != "no":
             g = pyauth.Guard(g.name, "unknown", g.symbol, lowered=True)  # an optional login lets everybody in
         found.append(g)
     return found, public
@@ -711,18 +712,19 @@ def _collect_hooks(project, reg, route_mods: dict) -> list:
             elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                   and node.func.attr in _HOOK_ATTRS and len(node.args) == 1):
                 owner, target = dotted_name(node.func.value), dotted_name(node.args[0])
-                sym = project.resolve(mod.name, target) if target else None
-                twice = bool(target) and project.ambiguous(mod.name, target)
+                here = project.at(mod.name, node.args[0], target)
+                sym = project.resolve(here, target, True) if target else None
+                twice = bool(target) and project.ambiguous(here, target)
                 if owner and sym is not None and sym.kind in ("function", "method"):
                     fsym = Symbol(sym.module, f"{sym.qualname}@{sym.node.lineno}", "function", sym.node)
-                    if twice and not pyauth.body_denies(project, fsym) and pyauth.any_denies(project, mod.name, target):
+                    if twice and not pyauth.body_denies(project, fsym) and pyauth.any_denies(project, here, target):
                         if not mod.is_test:
                             register(mod, target, node.lineno, owner, node.func.attr, id(node) in top_calls,
                                      guards.Exempt(unresolved=True, twice=True))
                         continue
-                    add(project.module(sym.module) or mod, sym.node, owner, node.func.attr,
+                    add(project.module(sym.module.partition("#")[0]) or mod, sym.node, owner, node.func.attr,
                         id(node) in top_calls, fsym, twice)
-                elif owner and target and not mod.is_test and project.unparsed_origin(mod.name, target):
+                elif owner and target and not mod.is_test and project.unparsed_origin(here, target):
                     register(mod, target, node.lineno, owner, node.func.attr, id(node) in top_calls,
                              guards.Exempt(unresolved=True))
     return hooks
@@ -949,7 +951,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                               [d.dotted for d in decos], sym, decided, base)
             expr = _arg_or_kw(node, 2, "view_func") if attr == "add_url_rule" else (node.args or [None])[0]
             referred = _expr_dotted(expr) if expr is not None else None
-            if referred and project.ambiguous(view_module, referred):
+            if referred and project.ambiguous(project.at(view_module, expr, referred), referred):
                 info.guards[:] = pyauth.doubted(info.guards)
             view = _expr_dotted(expr) if sym is None and expr is not None else None
             if view and project.unparsed_origin(view_module, view):
