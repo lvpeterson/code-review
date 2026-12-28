@@ -208,6 +208,13 @@ def test_security_differing_across_an_override_is_unknown(tmp_path):
     assert rs and all((r.auth_decorators, r.explicit_access, r.meta["auth_unresolved"]) == ([], None, DIFF) for r in rs)
 
 
+def test_a_located_base_with_a_subclass_of_other_security_is_unknown(tmp_path):
+    rs = java(tmp_path, '@Path("/r") class R { @Path("s") Base s() { return pick(); } }\n'
+                        'class Base { @GET @RolesAllowed("a") public void g() {} }\n'
+                        'class Sub extends Base { @Override @PermitAll public void g() {} }')
+    assert rs and all((r.auth_decorators, r.meta["auth_unresolved"]) == ([], DIFF) for r in rs)
+
+
 def test_equal_security_across_an_override_is_kept(tmp_path):
     rs = java(tmp_path, 'abstract class Base { @GET @RolesAllowed("a") public String x() { return ""; } }\n'
                         '@Path("/s") class R extends Base { @Override @RolesAllowed("a") public String x() { return "y"; } }')

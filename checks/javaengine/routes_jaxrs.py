@@ -924,10 +924,12 @@ class _Discovery:
 
         return said(d.method.annotations) or said(d.owner.annotations)
 
-    def differs(self, t: TypeDecl, res: _Res) -> bool:
-        """A declaration that overrides, or is overridden by, the handler says something else."""
+    def differs(self, t: TypeDecl, res: _Res, located: bool) -> bool:
+        """A declaration that overrides, or is overridden by, the handler says something else.
+        The object a locator returns may be of any subclass of `t`."""
         mine = [res.impl] + ([] if res.supplier is res.impl else [res.supplier])
-        for other in self.declared(t):
+        types = [t, *(self.index.implementations(t) if located else [])]
+        for other in (d for x in types for d in self.declared(x)):
             for d in mine:
                 if other.owner is not d.owner and self.may_override(d, other) \
                         and self.secured(d) != self.secured(other):
@@ -1062,7 +1064,7 @@ class _Discovery:
                     route.meta["path_unresolved"] = True
                 if verbs_unknown:
                     route.meta["methods_unresolved"] = True
-                if self.differs(t, res):
+                if self.differs(t, res, bool(sub.locators)):
                     self.unknown(route, _DIFFERS)
                 out.append(route)
         return out
