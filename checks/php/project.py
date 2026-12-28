@@ -319,6 +319,7 @@ class Project:
         self._mentioned: set[str] = set()               # in the services files
         self._rebinds = False
         self._include_path = False      # the project changes it
+        self._writes_private = False    # the project can write private properties from outside their class
         self._partial = False           # something was not read: it may bind, write or define anything
         self._global_writes: set[str] = set()
         self._globals_dynamic = False
@@ -370,9 +371,12 @@ class Project:
                     if rule[0] == "as" and rule[3] and rule[2] in self._byref:
                         self._byref[rule[3]] = self._byref[rule[2]]
         self._walk_others()
+        for file in self.files.values():    # by text: both can be reached through a variable or a callback
+            self._include_path = self._include_path or _SETS_INCLUDE_PATH.search(file.tree.text) is not None
+            self._writes_private = self._writes_private or _WRITES_PRIVATE.search(file.tree.text) is not None
         if self._partial:
             self._bound_all = self._globals_dynamic = self._dynamic_define = True
-            self._rebinds = self._include_path = True
+            self._rebinds = self._include_path = self._writes_private = True
         self._globals_written()
 
     def _through_link(self, rel: str, linked: dict[str, bool]) -> bool:
@@ -758,10 +762,7 @@ class Project:
                 return
             name = _short(_written(tree, function))
             args = [_value(a) for a in _arguments(node) if a.type == "argument"]
-            if name == "set_include_path" or (name in ("ini_set", "ini_alter") and args
-                                              and _literal(tree, args[0]) == "include_path"):
-                self._include_path = True
-            elif name == "define" and args:
+            if name == "define" and args:
                 constant = _literal(tree, args[0])
                 if constant is None:
                     self._dynamic_define = True
@@ -780,6 +781,11 @@ class Project:
         method = node_text(tree, written).lower()
         if method in ("bindto", "macro", "mixin") or method == "call" and self._calls_closure(tree, node):
             self._rebinds = True
+        if method == "bind" and node.type == "scoped_call_expression":
+            scope = node.child_by_field_name("scope")
+            named = scope is not None and scope.type in _NAMES
+            if not named or _short(self._class_name(_written(tree, scope), ctx) or "closure").lower() == "closure":
+                self._rebinds = True    # Closure::bind, also through an alias or a variable
         if method not in _BINDERS and not (services and method == "set"):
             return
         holder = node.child_by_field_name("object") or node.child_by_field_name("scope")
@@ -1470,7 +1476,7 @@ class Project:
         return found.get(name)
 
     def _follow_props(self, cls: Cls) -> dict[str, _Type]:
-        if cls.traits or cls.unread or cls.incomplete or self._rebinds or any(f.unread for f in cls.methods.values()):
+        if cls.traits or cls.unread or cls.incomplete or self._rebinds or self._writes_private or any(f.unread for f in cls.methods.values()):
             return {}
         file = self.files[cls.file]
         tree = file.tree
@@ -1781,14 +1787,16 @@ class Project:
             return None
         folders = includer.split("/")[:-1]
         if self._include_path and not ups and not path.startswith("./"):
-            # include_path is searched first: only the includer's own folder is still expected to win
-            return same[0] if "/".join(folders + parts) == same[0] else None
+            return None     # include_path is searched first, and its folders may be outside the project
         for depth in range(len(folders), -1, -1):
             start = folders[:depth]
             if ups <= len(start) and "/".join(start[:len(start) - ups] + parts) == same[0]:
                 return same[0]
         return None
 
+
+_SETS_INCLUDE_PATH = re.compile(rb"(?<!get_)include_path", re.I)
+_WRITES_PRIVATE = re.compile(rb"unserialize|\bReflection(?:Property|Class|Object)\b", re.I)
 
 _LAST: list = []        # the root object of the last project, and the project
 

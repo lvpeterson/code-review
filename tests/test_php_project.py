@@ -691,14 +691,39 @@ def test_a_nearer_file_that_is_no_php_counts(tmp_path):
     assert target_of(project, "admin/a.php") is None
 
 
-@pytest.mark.parametrize("setting", ["set_include_path('/opt');", "ini_set('include_path', '/opt');"])
+@pytest.mark.parametrize("setting", ["set_include_path('/opt');", "ini_set('include_path', '/opt');",
+                                     "call_user_func('set_include_path', '/opt');",
+                                     "$k = 'include_path'; ini_set($k, '/opt');"])
 def test_a_changed_include_path(tmp_path, setting):
     project = make(tmp_path, {"inc/a.php": "<?php require 'b.php';", "inc/b.php": "<?php\n",
                               "c.php": "<?php require 'only.php';", "lib/x.php": "<?php require 'c.php';",
                               "only.php": "<?php\n", "boot.php": "<?php " + setting})
-    assert target_of(project, "inc/a.php") == "inc/b.php"
-    assert target_of(project, "lib/x.php") is None
-    assert target_of(project, "c.php") == "only.php"
+    for includer in ("inc/a.php", "lib/x.php", "c.php"):
+        assert target_of(project, includer) is None
+
+
+def test_reading_the_include_path_changes_nothing(tmp_path):
+    project = make(tmp_path, {"a.php": "<?php echo get_include_path(); require 'b.php';", "b.php": "<?php\n"})
+    assert target_of(project, "a.php") == "b.php"
+
+
+OUTSIDE = "<?php class X { function q() {} } class Y { function q() {} } class A { private $db; " \
+          "function __construct() { $this->db = new X; } function go() { $this->db->q(); } }\n"
+REBOUND = "<?php class A { function m() {} function run() { return function () { $this->m(); }; } }\n"
+
+
+@pytest.mark.parametrize("text, call, other, kind", [
+    (OUTSIDE, "$this->db->q()", "", "project"),
+    (OUTSIDE, "$this->db->q()", "$p = new ReflectionProperty('A', 'db'); $p->setValue($a, new Y);", "unresolved"),
+    (OUTSIDE, "$this->db->q()", "unserialize($x);", "unresolved"),
+    (OUTSIDE, "$this->db->q()", "array_map('unserialize', $x);", "unresolved"),
+    (REBOUND, "$this->m()", "App::bind('x', 'y');", "project"),
+    (REBOUND, "$this->m()", "use Closure as C; C::bind($f, new B, B::class);", "unresolved"),
+    (REBOUND, "$this->m()", "$c = 'Closure'; $c::bind($f, new B);", "unresolved"),
+])
+def test_writes_and_rebinding_from_outside(tmp_path, text, call, other, kind):
+    project = make(tmp_path, {"a.php": text, "b.php": "<?php " + other})
+    assert resolve(project, "a.php", call).kind == kind
 
 
 def test_self_referencing_defines_are_cheap(tmp_path):
