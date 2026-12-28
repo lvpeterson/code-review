@@ -16,7 +16,7 @@ and a note says so.
 from __future__ import annotations
 
 from checks.jsengine import auth
-from checks.jsengine.bindings import origins, resolve_value
+from checks.jsengine.bindings import CREATIONS, origins, resolve_value
 from checks.jsengine.common import unrun
 from checks.jsengine.exprs import is_name, literal_bool
 from checks.jsengine.ir import iter_calls
@@ -39,6 +39,9 @@ def _is_app(o) -> bool:
 
 def _is_router(o) -> bool:
     return _is_app(o) or o.kind in ("new", "call") and o.key in ROUTER_KEYS
+
+
+CREATIONS.append(_is_router)
 
 
 def _register_methods(e):

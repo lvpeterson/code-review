@@ -383,6 +383,27 @@ def _member_of(o, payload, prop, rel, line, ctx, depth):
     return _unk(f"member {prop} of {o.kind}", rel, line)
 
 
+# (Origin) -> is it an app or router of a framework? Added by the route modules; the one kind of value
+# that is read from a `this.<name> =` of a constructor.
+CREATIONS: list = []
+
+
+def _creations(model):
+    """`made` for `classes.member`: is the value directly the creation of an app or a router?"""
+    def made(rel, fn, value) -> bool:
+        active = model.cache.setdefault("js_ctor_values", set())
+        if id(value) in active:
+            return False
+        active.add(id(value))
+        try:
+            found = origins(model, rel, value, fn)
+        finally:
+            active.discard(id(value))
+        return bool(found) and all(o.site is value and any(is_one(o) for is_one in CREATIONS) for o in found)
+
+    return made
+
+
 def _class_member(o, prop, rel, line, ctx, depth):
     """A member of a first-party class, or of an instance of one."""
     if o.kind == "new":
@@ -391,7 +412,8 @@ def _class_member(o, prop, rel, line, ctx, depth):
         if o.holder != _INLINE and objuse.changed(ctx.model, o.holder):
             return _unk("the instance is changed after it is created or handed to other code", rel, line)
     crel, cls = classes.find_class(ctx.model, o)
-    return _member_found(classes.member(ctx.model, crel, cls, prop, o.kind == "class"), prop, rel, line, ctx, depth)
+    found = classes.member(ctx.model, crel, cls, prop, o.kind == "class", _creations(ctx.model))
+    return _member_found(found, prop, rel, line, ctx, depth)
 
 
 def _member_found(found, prop, rel, line, ctx, depth):
@@ -409,7 +431,8 @@ def _member_found(found, prop, rel, line, ctx, depth):
         out = _eval(value, frel, ctx.model.ir[frel].function(ctx.model.ir[frel].top), ctx, depth + 1)
     finally:
         ctx.active.discard(key)
-    if any(o.kind in ("obj", "new") and o.holder is None for o, _ in out):
+    # "made" is an app or router, whose uses are what the route modules read
+    if kind != "made" and any(o.kind in ("obj", "new") and o.holder is None for o, _ in out):
         return _unk(f"the object in the field {prop} may be changed", rel, line)
     return out
 
@@ -470,7 +493,8 @@ def _eval_member(e, rel, fn, ctx, depth):
     if owner.get("k") == "name" and owner.get("id") == "this":
         cls = _own_class(ctx.model, rel, fn)
         if cls is not None and prop is not None:
-            return _member_found(classes.this_member(ctx.model, rel, cls, prop, fn), prop, rel, line, ctx, depth)
+            found = classes.this_member(ctx.model, rel, cls, prop, fn, _creations(ctx.model))
+            return _member_found(found, prop, rel, line, ctx, depth)
     found = _eval(owner, rel, fn, ctx, depth)
     if owner.get("k") == "new":
         found = [(replace(o, holder=_INLINE) if o.kind == "new" and o.site is owner else o, p) for o, p in found]

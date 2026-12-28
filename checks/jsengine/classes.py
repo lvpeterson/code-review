@@ -6,7 +6,8 @@ put something else there:
 
 * the class is aliased, handed to other code, or written (`C.x =`, `C.prototype.x =`, `Object.assign`),
 * an instance made anywhere in the project is changed or handed to other code,
-* the class assigns the name through `this` or `super`, or hands `this` on,
+* the class assigns the name through `this` or `super`, or hands `this` on (but see `_built`: a
+  value the caller accepts, given once by a constructor, is read like a field),
 * a getter or setter, a decorator, a computed member name, a constructor that returns a value or has
   a parameter of the name (a TypeScript parameter property sets it),
 * a base class that is not a first-party class, or more than MAX_BASES of them.
@@ -94,23 +95,28 @@ def method(model, rel: str, cls: ClassIR, name: str) -> tuple[str, FunctionIR] |
     return (found[1], found[2]) if found[0] == "method" else None
 
 
-def member(model, rel: str, cls: ClassIR, name: str, static: bool | None = None) -> tuple:
+def member(model, rel: str, cls: ClassIR, name: str, static: bool | None = None, made=None) -> tuple:
     """("method", file, function) | ("field", file, initialiser) | ("unknown", reason). With `static`,
-    only static members (True: read from the class) or instance members (False) are found."""
+    only static members (True: read from the class) or instance members (False) are found.
+    `made(file, constructor, value)` says which values a constructor may give a name (`_built`); such a
+    value is returned as ("made", file, value)."""
     lineage = _lineage(model, rel, cls)
     if lineage is None:
         return "unknown", f"a base class of {cls.name or 'the class'} cannot be followed"
     proof = model.cache.get("js_proving")
+    built = _built(model, lineage, cls, name, made) if made else None
     defs: list = []  # (level, kind, file, value)
     has_static = False
     for level, (r, c) in enumerate(lineage):
-        why = _refusal(model, r, c, name) or (proof and _proof_refusal(model, r, c))
+        why = _refusal(model, r, c, name, built is not None) or (proof and _proof_refusal(model, r, c))
         if why:
             return "unknown", why
         f = model.ir[r]
         here = [(level, "method", r, f.function(m)) for m in c.methods
                 if f.function(m) is not None and f.function(m).name == name]
         here += [(level, "field", r, x.get("init")) for x in c.fields if x.get("name") == name]
+        if built and level >= built[0]:  # a field without a value, before the constructor gives one
+            here = [(level, "field", r, built[1])] if level == built[0] else []
         if len(here) > 1:
             return "unknown", f"{name} is defined more than once"
         if here:
@@ -132,14 +138,14 @@ def member(model, rel: str, cls: ClassIR, name: str, static: bool | None = None)
             return "unknown", why
         if _needs_this(model, r, kind, value) and not _refs_ok(model, rel, cls, name):
             return "unknown", f"{name} reads `this` and is not only called on its own object or bound to it"
-    return kind, r, value
+    return "made" if built and value is built[1] else kind, r, value
 
 
-def this_member(model, rel: str, cls: ClassIR, name: str, fn: FunctionIR) -> tuple:
+def this_member(model, rel: str, cls: ClassIR, name: str, fn: FunctionIR, made=None) -> tuple:
     """`member` for `this.<name>` inside the method `fn` of `cls`: the object may be of a subclass,
     which must not define or assign the name."""
     static = bool(fn.name) and _is_static(model, rel, cls, fn.name)
-    found = member(model, rel, cls, name, static)
+    found = member(model, rel, cls, name, static, made)
     if found[0] == "unknown":
         return found
     why = _overridden(model, rel, cls, name)
@@ -148,6 +154,101 @@ def this_member(model, rel: str, cls: ClassIR, name: str, fn: FunctionIR) -> tup
     if model.cache.get("js_proving") and fn.name and not _refs_ok(model, rel, cls, fn.name):
         return "unknown", f"{fn.name} may run with another object as `this`"
     return found
+
+
+# -- a value given by a constructor -----------------------------------------------------------------
+
+def _built(model, lineage: list, cls: ClassIR, name: str, made) -> tuple | None:
+    """(level in `lineage`, value) when `this.<name> = value` in the constructor of that class is the
+    one write of the name in the class, its bases and its subclasses, runs on every construction,
+    before anything that may use the name, and `made` accepts the value. Writes from outside are
+    refused by `_refusal`."""
+    family = {id(c): (r, c) for r, c in [*lineage, *_subclasses(model, *lineage[0])]}
+    writes = [(r, c, n) for r, c in list(family.values()) for n in _writes(model, r, c, name)]
+    if len(writes) != 1:
+        return None
+    level = next((i for i, (_, c) in enumerate(lineage) if c is writes[0][1]), None)
+    if level is None:
+        return None
+    rel, definer, target = writes[0]
+    family.update((id(c), (r, c)) for r, c in _subclasses(model, rel, definer))
+    above = {id(c) for _, c in lineage[level:]}
+    for r, c in family.values():
+        if any(n == name for n, *_ in _members(model, r, c)):
+            fields = [x for x in c.fields if x.get("name") == name]
+            methods = [m for m in (model.ir[r].function(x) for x in c.methods) if m is not None and m.name == name]
+            # only a field without a value, declared by the class or a base of it
+            if methods or id(c) not in above or any(x.get("init") is not None or x.get("static") is not False
+                                                    for x in fields):
+                return None
+    ctor = _constructor(model, rel, definer)
+    body = ctor.body if ctor else []
+    at = next((i for i, st in enumerate(body)
+               if st.get("k") == "assign" and st.get("op") == "=" and st.get("target") is target), None)
+    if at is None:
+        return None
+    value = body[at].get("value") or {}
+    if value.get("k") not in ("call", "new") \
+            or any(n.get("k") in ("return", "throw") for n in nodes(body[:at])) \
+            or _used_before(model, lineage[level:], list(family.values()), ctor, body[:at] + [value], name):
+        return None
+    return (level, value) if made(rel, ctor, value) else None
+
+
+def _constructor(model, rel: str, c: ClassIR) -> FunctionIR | None:
+    found = (model.ir[rel].function(x) for x in c.methods)
+    return next((m for m in found if m is not None and m.name is None), None)
+
+
+def _writes(model, rel: str, c: ClassIR, name: str) -> list:
+    """The `this.<name>` and `super.<name>` expressions that the code of the class assigns."""
+    out = []
+    for n, anc in _this_uses(model, rel, c):
+        parent = anc[-1] if anc else {}
+        if parent.get("k") == "member" and parent.get("obj") is n and prop_of(parent) == name \
+                and _is_target(anc[:-1], parent):
+            out.append(parent)
+    return out
+
+
+def _used_before(model, up: list, family: list, ctor: FunctionIR, early: list, name: str) -> bool:
+    """May `this.<name>` be read before the constructor `ctor` of the class `up[0]` assigns it? Looks
+    at `early` (what the constructor runs before), its parameter defaults, the field initialisers of
+    the class and its bases, the constructors of the bases, and every method or getter of the family
+    that any of that reads from `this`."""
+    methods: dict = {}
+    for r, c in family:
+        for m in (model.ir[r].function(x) for x in c.methods):
+            if m is not None and m.name is not None:
+                methods.setdefault(m.name, []).append((r, m))
+
+    def code(r, fn):
+        return r, [fn.body, *(v for p in fn.params for v in default_values(p.pattern))]
+
+    rel = up[0][0]
+    todo = [(rel, [early, *(v for p in ctor.params for v in default_values(p.pattern))])]
+    todo += [(r, [x.get("init") for x in c.fields]) for r, c in up]
+    todo += [code(r, fn) for r, c in up[1:] for fn in [_constructor(model, r, c)] if fn]
+    seen: set = set()
+    while todo:
+        r, root = todo.pop()
+        for n in nodes(root):
+            k = n.get("k")
+            if k == "class":
+                return True
+            if k == "func":
+                fn = model.ir[r].function(n.get("ref"))
+                if fn is None:
+                    return True
+                todo.append(code(r, fn))
+            elif k == "member" and (n.get("obj") or {}).get("k") == "name" and n["obj"].get("id") in ("this", "super"):
+                prop = prop_of(n)
+                if prop is None or prop == name:
+                    return True
+                if prop in methods and prop not in seen:
+                    seen.add(prop)
+                    todo += [code(mr, m) for mr, m in methods[prop]]
+    return False
 
 
 def _overridden(model, rel: str, cls: ClassIR, name: str) -> str | None:
@@ -228,7 +329,8 @@ def _new_target(model, rel: str, c: ClassIR) -> bool:
     return cache[id(c)]
 
 
-def _refusal(model, rel: str, c: ClassIR, name: str) -> str | None:
+def _refusal(model, rel: str, c: ClassIR, name: str, built: bool = False) -> str | None:
+    """`built`: the one write of the name is the one `_built` accepted."""
     f = model.ir[rel]
     if c.decorators:
         return f"the class {c.name} has a decorator"
@@ -247,7 +349,7 @@ def _refusal(model, rel: str, c: ClassIR, name: str) -> str | None:
     if any(n == name and accessor for n, _, accessor, _, _ in members):
         return f"{name} is a getter or a setter"
     assigned = _self_writes(model, rel, c)
-    if _EVERY in assigned or name in assigned:
+    if _EVERY in assigned or name in assigned and not built:
         return f"{name} is reassigned"
     if not _intact(model, rel, c, strict=False):
         return (f"the class {c.name} or an instance of it is changed after it is created or handed to "
@@ -283,6 +385,14 @@ def _self_writes(model, rel: str, c: ClassIR) -> set:
     if key in cache:
         return cache[key]
     out: set = set()
+    for node, anc in _this_uses(model, rel, c):
+        _self_use(node, anc, out)
+    cache[key] = out
+    return out
+
+
+def _this_uses(model, rel: str, c: ClassIR) -> Iterator[tuple[dict, tuple]]:
+    """(`this` or `super` name, its ancestors) in the code written in the lines of the class."""
     end = c.end_line or c.line
     bodies = []
     for fn in model.ir[rel].functions:
@@ -300,11 +410,9 @@ def _self_writes(model, rel: str, c: ClassIR) -> set:
             if not isinstance(node, dict):
                 continue
             if node.get("k") == "name" and node.get("id") in ("this", "super"):
-                _self_use(node, anc, out)
+                yield node, anc
             sub = anc + (node,)
             stack.extend((v, sub) for v in node.values() if isinstance(v, (dict, list)))
-    cache[key] = out
-    return out
 
 
 def _self_use(n, anc, out: set) -> None:

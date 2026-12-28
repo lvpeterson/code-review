@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from checks.jsengine import objuse, once
-from checks.jsengine.bindings import Origin, object_identity, origins
+from checks.jsengine.bindings import CREATIONS, Origin, object_identity, origins
 from checks.jsengine.common import call_sites, is_test_file, request_fields, text_of, unrun
 from checks.jsengine.exprs import is_name, nodes
 from checks.jsengine.handlers import resolve_handler
@@ -89,6 +89,9 @@ def _express_shape(prop, args):
 
 def _express_is_router(o) -> bool:
     return o.kind == "call" and o.key in ROUTER_KEYS
+
+
+CREATIONS.append(_express_is_router)
 
 
 # -- expression helpers ---------------------------------------------------------
@@ -888,7 +891,7 @@ def _created(ctx) -> dict[str, tuple[str, int]]:
 
 def _note_unread_routers(ctx, events) -> None:
     """One note for the routers on which no route and no mount was found: kept in a way the engine does
-    not follow (a constructor, an array, a computed name...), handed to a library, or not used."""
+    not follow (an array, a computed name...), handed to a library, or not used."""
     read = {ev.router.split(">")[0] for evs in events.values() for ev in evs if ev.kind in ("route", "mount")}
     unread = sorted(at for key, at in _created(ctx).items() if key not in read)
     if not unread:

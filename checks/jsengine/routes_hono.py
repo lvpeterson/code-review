@@ -12,6 +12,7 @@ a mount event with no children and `child_unresolved` in its meta.
 """
 from __future__ import annotations
 
+from checks.jsengine.bindings import CREATIONS
 from checks.jsengine.routes_express import (
     VERBS, FrameworkSpec, RouterEvent, discover_routes,
 )
@@ -24,6 +25,9 @@ _ALL_METHODS = VERBS["all"]
 
 def _is_router(o) -> bool:
     return o.kind == "new" and o.key in HONO_KEYS
+
+
+CREATIONS.append(_is_router)
 
 
 def _methods(e):
