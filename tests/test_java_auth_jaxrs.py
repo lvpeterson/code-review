@@ -15,6 +15,9 @@ Q_NOSEC = pom("io.quarkus:quarkus-rest")
 Q_CLIENT = pom("io.quarkus:quarkus-rest", "io.quarkus:quarkus-oidc-client")
 JERSEY = pom("org.glassfish.jersey.containers:jersey-container-servlet")
 RESTEASY = pom("org.jboss.resteasy:resteasy-core")
+# a web.xml is only certainly deployed from a war
+JERSEY_WAR = JERSEY.replace("<project>", "<project><packaging>war</packaging>")
+RESTEASY_WAR = RESTEASY.replace("<project>", "<project><packaging>war</packaging>")
 IMP = "package x; import jakarta.ws.rs.*; import jakarta.annotation.security.*;\n"
 RES = '@Path("/r") class R { @RolesAllowed("admin") @POST public void a() {} @GET public void open() {} @PermitAll @GET @Path("/p") public void p() {} }\n'
 APP = "src/main/resources/application.properties"
@@ -48,7 +51,7 @@ def test_enforced_annotations(tmp_path):
 
 def test_unenforced_and_undecided_runtimes(tmp_path):
     off = {WEB: ROLE_XML % "false"}
-    auth, fs = run(tmp_path / "a", build=RESTEASY, extra=off)
+    auth, fs = run(tmp_path / "a", build=RESTEASY_WAR, extra=off)
     assert auth["a"]["state"] == "unprotected" and len(ids(fs, "JAVA-AUTHZ-003")) == 1
     auth, fs = run(tmp_path / "q", build=Q_NOSEC)
     assert auth["a"]["state"] == "unknown" and not ids(fs, "JAVA-AUTHZ-003")
@@ -67,8 +70,8 @@ def test_enforcement_forms(tmp_path):
         write_tree(tmp_path / name, {"pom.xml": build, "src/main/java/x/R.java": IMP + src, **(extra or {})})
         return auth_jaxrs.enforcement(fresh_model(tmp_path / name), "")[0]
 
-    assert state("on", RES, RESTEASY, {WEB: ROLE_XML % "true"}) == "on"
-    assert state("jersey_true", RES, JERSEY, {WEB: ROLE_XML % "true"}) == "unknown"
+    assert state("on", RES, RESTEASY_WAR, {WEB: ROLE_XML % "true"}) == "on"
+    assert state("jersey_true", RES, JERSEY_WAR, {WEB: ROLE_XML % "true"}) == "unknown"
     assert state("dw", "import io.dropwizard.core.Application; class A extends Application<C> {"
                  " public void run(C c, Environment env) { env.jersey().register(RolesAllowedDynamicFeature.class); } }",
                  pom("io.dropwizard:dropwizard-core")) == "on"
@@ -256,7 +259,7 @@ OFF = {WEB: ROLE_XML % "false"}
     "@jakarta.ejb.Stateless ",
 ])
 def test_ejb_resource_enforcement_is_never_off(tmp_path, head):
-    auth, fs = run(tmp_path, EJB_RES % head, RESTEASY, OFF)
+    auth, fs = run(tmp_path, EJB_RES % head, RESTEASY_WAR, OFF)
     assert auth["a"]["state"] == "unknown" and "EJB" in auth["a"]["reason"]
     assert not ids(fs, "JAVA-AUTHZ-003")
 
@@ -264,17 +267,17 @@ def test_ejb_resource_enforcement_is_never_off(tmp_path, head):
 def test_ejb_on_the_resource_subclass_and_beside_a_plain_resource(tmp_path):
     src = ('import jakarta.ejb.Stateless;\nclass Base { @RolesAllowed("a") @GET public void a() {} }\n'
            '@Stateless @Path("/r") class R extends Base {}\n')
-    auth, fs = run(tmp_path / "a", src, RESTEASY, OFF)
+    auth, fs = run(tmp_path / "a", src, RESTEASY_WAR, OFF)
     assert auth["a"]["state"] == "unknown" and not ids(fs, "JAVA-AUTHZ-003")
     src = EJB_RES % "import jakarta.ejb.Stateless;\n@Stateless " \
         + '@Path("/s") class S { @RolesAllowed("a") @GET public void b() {} }\n'
-    auth, fs = run(tmp_path / "b", src, RESTEASY, OFF)
+    auth, fs = run(tmp_path / "b", src, RESTEASY_WAR, OFF)
     assert auth["b"]["state"] == "unprotected" and len(ids(fs, "JAVA-AUTHZ-003")) == 1
     assert "on b " in ids(fs, "JAVA-AUTHZ-003")[0].description
 
 
 def test_cdi_singleton_is_not_an_ejb(tmp_path):
-    auth, fs = run(tmp_path, EJB_RES % "import jakarta.inject.Singleton;\n@Singleton ", RESTEASY, OFF)
+    auth, fs = run(tmp_path, EJB_RES % "import jakarta.inject.Singleton;\n@Singleton ", RESTEASY_WAR, OFF)
     assert auth["a"]["state"] == "unprotected" and len(ids(fs, "JAVA-AUTHZ-003")) == 1
 
 
@@ -300,6 +303,6 @@ def test_web_xml_of_a_war_counts(tmp_path):
 
 def test_authz003_needs_a_restricting_annotation(tmp_path):
     src = '@Path("/r") class R { @PermitAll @GET public void p() {} }\n'
-    assert not ids(run(tmp_path / "a", src, RESTEASY, OFF)[1], "JAVA-AUTHZ-003")
-    fs = run(tmp_path / "b", src.replace("@PermitAll", "@DenyAll"), RESTEASY, OFF)[1]
+    assert not ids(run(tmp_path / "a", src, RESTEASY_WAR, OFF)[1], "JAVA-AUTHZ-003")
+    fs = run(tmp_path / "b", src.replace("@PermitAll", "@DenyAll"), RESTEASY_WAR, OFF)[1]
     assert len(ids(fs, "JAVA-AUTHZ-003")) == 1

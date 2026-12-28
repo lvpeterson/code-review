@@ -172,12 +172,21 @@ def _moved_webapp(model, mod) -> str:
 
 
 def servlet_stack(model, unit_dir: str) -> str:
-    """"unclear" (a Boot war), "container" (web.xml and annotations are processed) or "embedded"."""
+    """"container" (web.xml and annotations are processed), "embedded", or "unclear": a Boot war, or
+    a jar build that also has a web.xml, which an embedded server may or may not load."""
     mod = units.modules_by_dir(model).get(unit_dir)
     war = bool(mod) and mod.packaging == "war"
     if _boot(model, unit_dir):
         return "unclear" if war else "embedded"
-    return "container" if war or _web_xmls(model, unit_dir) else "embedded"
+    if war:
+        return "container"
+    if not _web_xmls(model, unit_dir):
+        return "embedded"
+    return "unclear" if mod and mod.build_file else "container"
+
+
+_JAR_WEB_XML = ("jar packaging: whether web.xml is deployed (an embedded server may load it) "
+                "is not known")
 
 
 def _unit_doubt(model, unit: str) -> str:
@@ -376,7 +385,7 @@ class _Discovery:
         if boot:
             return ("Spring Boot war: web.xml is ignored when it is run with java -jar" if stack == "unclear"
                     else "Spring Boot with jar packaging: an executable jar ignores web.xml")
-        return ""
+        return _JAR_WEB_XML if stack == "unclear" else ""
 
     def annotation_reason(self, t: TypeDecl, name: str, unit: str) -> str:
         stack, boot, doubt = self.facts(unit)
@@ -396,6 +405,8 @@ class _Discovery:
             whys = [self.unscanned(c, unit) for c in carriers]
             if all(whys):
                 return f"@ServletComponentScan on {carriers[0].name}: {whys[0]}"
+        if stack == "unclear" and not boot:
+            return _JAR_WEB_XML
         if stack == "embedded":
             return "" if boot else "no war packaging or web.xml: whether @WebServlet is read is not known"
         module = self.model.module_of(t.file).dir

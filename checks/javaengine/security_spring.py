@@ -30,6 +30,9 @@ _SPRING_APPLICATION = "org.springframework.boot.SpringApplication"
 _LAUNCH = re.compile(r"\bSpringApplication\b|\bSpringApplicationBuilder\b|\brunApplication\b")
 _ALWAYS_CHAIN_LEVEL = {"securityMatcher", "securityMatchers", "antMatcher", "mvcMatcher",
                        "regexMatcher"}
+# matchers that compare the path as written, so `/a` does not match `/a/`
+_EXACT_NAMES = {"antMatchers", "regexMatchers", "antMatcher", "regexMatcher"}
+_EXACT_TYPES = {"AntPathRequestMatcher", "RegexRequestMatcher"}
 _VERBS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE"}
 _VERDICTS = {
     "permitAll": "permitAll", "denyAll": "denyAll", "authenticated": "authenticated",
@@ -96,6 +99,7 @@ class MatchRule:
     module: str = ""  # dir of the module whose source declares the rule
     custom_check: str = ""  # not empty: the verdict rests on a custom authorization manager
     needs: tuple | None = None  # "role": the authorities that pass it; None: unread
+    exact: bool = False  # ant/regex matcher: it does not match the trailing slash of the path
 
 
 @dataclass
@@ -114,6 +118,7 @@ class Chain:
     matchers_regex: bool = False     # `matchers` are regular expressions
     order_unknown: bool = False      # @Order present but not resolvable
     module: str = ""                 # dir of the module whose source declares the chain
+    matchers_exact: bool = False     # some of `matchers` are ant/regex matchers
 
 
 @dataclass
@@ -204,6 +209,7 @@ class SecurityModel:
     anon_unread: str = ""
     anon_widened: bool = False
     customized: str = ""  # why a customizer bean may change what the chains allow
+    slash_strict: bool = False  # the build proves Spring 6: no trailing-slash matching
 
 
 def build(model) -> SecurityModel:
@@ -341,6 +347,7 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
         stack=stack, no_web=no_web, dirs=visible,
         customized=_customized(model, sigs + [sec.modules[d] for d in reached.uncertain if d in sec.modules],
                                unit, visible),
+        slash_strict=_proven_spring6(model, unit, visible),
         **_merge_anonymous(sigs + [sec.modules[d] for d in reached.uncertain if d in sec.modules]))
     return view
 
@@ -446,6 +453,28 @@ def _ant(pattern: str, path: str) -> int:
     return result
 
 
+def _ant_exact(pattern: str, path: str) -> int:
+    """`AntPathMatcher` for a path ending in `/`, which it does not treat as the bare path."""
+    pat = _segments(pattern)
+    if pat and (pat[-1] == "**" or pat[-1].startswith("{*")) or pattern.endswith("/"):
+        return _ant(pattern, path)
+    if pat and pat[-1] == "*":  # a last `*` also matches the empty segment after the slash
+        head = "/" + "/".join(pat[:-1])
+        bare = path.rstrip("/") or "/"
+        return _ant(head, bare)
+    return _NO
+
+
+def _regex_exact(rx: str, path: str) -> int:
+    try:
+        pat = re.compile(rx)
+    except re.error:
+        return _MAYBE
+    if "{" in path:
+        return _MAYBE
+    return _YES if pat.fullmatch(path) else _NO
+
+
 def _regex(rx: str, path: str) -> int:
     try:
         pat = re.compile(rx)
@@ -454,13 +483,24 @@ def _regex(rx: str, path: str) -> int:
     if "{" in path:
         return _MAYBE
     bare = path.rstrip("/") or "/"
-    return _YES if any(pat.fullmatch(p) for p in (bare, bare + "/")) else _NO
+    hits = [bool(pat.fullmatch(p)) for p in ((bare,) if bare == "/" else (bare, bare + "/"))]
+    if all(hits):
+        return _YES
+    return _MAYBE if any(hits) else _NO  # whether the slash is there is not decided
 
 
-def _patterns_match(patterns: list[str], regex: bool, path: str) -> int:
+def _patterns_match(patterns: list[str], regex: bool, path: str, exact: bool = False,
+                    slash: bool = False) -> int:
+    """With `slash`, `path` is the trailing-slash form of a mapping: ant/regex matchers take it
+    as written, the MVC ones as the mapping itself."""
     best = _NO
     for p in patterns:
-        best = max(best, _regex(p, path) if regex else _ant(p, path))
+        if slash and exact:
+            got = _regex_exact(p, path) if regex else _ant_exact(p, path)
+        else:
+            seen = path.rstrip("/") or "/" if slash and not p.endswith("/") else path
+            got = _regex(p, seen) if regex else _ant(p, seen)
+        best = max(best, got)
     return best
 
 
@@ -478,7 +518,7 @@ def _method_match(methods: list[str] | None, method: str) -> int:
     return _NO if m in _VERBS else _MAYBE
 
 
-def _rule_match(r: MatchRule, path: str, method: str) -> int:
+def _rule_match(r: MatchRule, path: str, method: str, slash: bool = False) -> int:
     pm = _method_match(r.methods, method)
     if pm == _NO:
         return _NO
@@ -486,19 +526,29 @@ def _rule_match(r: MatchRule, path: str, method: str) -> int:
         return pm
     if not r.resolved:
         return min(_MAYBE, pm)
-    return min(_patterns_match(r.patterns, r.regex, path), pm)
+    return min(_patterns_match(r.patterns, r.regex, path, r.exact, slash), pm)
 
 
-def _chain_match(c: Chain, path: str) -> int:
+def _chain_match(c: Chain, path: str, slash: bool = False) -> int:
     if c.matchers is None:
         return _YES
-    m = _patterns_match(c.matchers, c.matchers_regex, path)
+    m = _patterns_match(c.matchers, c.matchers_regex, path, c.matchers_exact, slash)
     if not c.matchers_resolved:
         return max(m, _MAYBE)
     return m
 
 
-def select(sec: SecurityModel, path: str, method: str, *,
+def slash_variant(sec: SecurityModel, path: str) -> bool:
+    """Whether `path + "/"` must be judged too: Spring MVC 5 serves it for the same mapping, and
+    an ant or regex matcher of the servlet rules may not match it."""
+    if path == UNRESOLVED_PATH or path.endswith("/") or sec.slash_strict:
+        return False
+    chains = [c for c in sec.chains if not c.reactive]
+    return (any(r.exact for r in sec.ignoring) or any(c.matchers_exact for c in chains)
+            or any(r.exact for c in chains for r in c.rules))
+
+
+def select(sec: SecurityModel, path: str, method: str, *, slash: bool = False,
            reactive: bool | None = None) -> tuple[Chain | None, MatchRule | None, bool]:
     """(owning chain, first matching rule, ambiguous) for a request.
 
@@ -515,7 +565,7 @@ def select(sec: SecurityModel, path: str, method: str, *,
     ordered = [c for _, c in keyed]
     owner: Chain | None = None
     for pos, ch in enumerate(ordered):
-        m = _chain_match(ch, path)
+        m = _chain_match(ch, path, slash)
         if m == _NO:
             continue
         if m == _MAYBE or ch.order_unknown or not ch.resolvable:
@@ -524,13 +574,13 @@ def select(sec: SecurityModel, path: str, method: str, *,
             owner = ch
             for other in ordered[pos + 1:]:
                 if (not other.order_unknown and other.order == ch.order
-                        and _chain_match(other, path) != _NO):
+                        and _chain_match(other, path, slash) != _NO):
                     amb = True  # equal order: Spring's pick between them is not defined
             break
     if owner is None:
         return None, None, amb
     for r in owner.rules:
-        m = _rule_match(r, path, method)
+        m = _rule_match(r, path, method, slash)
         if m == _NO:
             continue
         if m == _MAYBE or not r.resolved:
@@ -540,7 +590,7 @@ def select(sec: SecurityModel, path: str, method: str, *,
     return owner, None, amb
 
 
-def ignored(sec: SecurityModel, path: str, method: str, *,
+def ignored(sec: SecurityModel, path: str, method: str, *, slash: bool = False,
             reactive: bool | None = None) -> tuple[MatchRule | None, bool]:
     """(first `ignoring` rule that definitely matches, an unresolved one might).
 
@@ -553,7 +603,7 @@ def ignored(sec: SecurityModel, path: str, method: str, *,
     path = _norm_path(path)
     amb = False
     for r in sec.ignoring:
-        m = _rule_match(r, path, method)
+        m = _rule_match(r, path, method, slash)
         if m == _NO:
             continue
         if m == _MAYBE or not r.resolved:
@@ -706,6 +756,7 @@ class _Spec:
     resolved: bool = True
     reason: str = ""
     line: int = 0
+    exact: bool = False
 
 
 @dataclass
@@ -725,6 +776,7 @@ class _Walk:
         self.matchers: list[str] | None = None
         self.matchers_resolved = True
         self.matchers_regex = False
+        self.matchers_exact = False
         self.groups = 0
         self.reasons: list[str] = []
         self.calls: list[dict] = []
@@ -882,6 +934,7 @@ class _Walk:
         if sp.patterns or self.matchers is None:
             self.matchers_regex = sp.regex if sp.patterns else self.matchers_regex
         self.matchers = (self.matchers or []) + sp.patterns
+        self.matchers_exact = self.matchers_exact or sp.exact
 
     def apply_registry(self, c: dict, st: _State, name: str, args: list[dict]) -> None:
         if name in _REGISTRY_MATCHERS or name in ("matchers", "anyRequest", "anyExchange",
@@ -919,7 +972,8 @@ class _Walk:
         self.rules.append(MatchRule(
             None if sp.kind == "any" else (sp.patterns if sp.resolved else []),
             sp.methods, verdict, self.t.file, sp.line, sp.regex, sp.resolved,
-            "" if sp.resolved else sp.reason, custom_check=self.checked, needs=self.needs))
+            "" if sp.resolved else sp.reason, custom_check=self.checked, needs=self.needs,
+            exact=sp.exact))
 
     def apply_web(self, c: dict, st: _State) -> None:
         name = c["name"]
@@ -935,7 +989,7 @@ class _Walk:
             sp = self.spec(name, c.get("args") or [], c)
             self.rules.append(MatchRule(sp.patterns if sp.resolved else [], sp.methods, "permitAll",
                                         self.t.file, sp.line, sp.regex, sp.resolved,
-                                        "" if sp.resolved else sp.reason))
+                                        "" if sp.resolved else sp.reason, exact=sp.exact))
 
     # -- verdicts
 
@@ -1014,6 +1068,7 @@ class _Walk:
                 else:
                     kinds.add("regex" if rx else "ant")
                     pairs.extend(items)
+                    sp.exact = sp.exact or self._exact_object(a)
                 continue
             vals = self.b.index.string_values(a, self.f, self.t, self.m)
             if vals is None:
@@ -1021,6 +1076,7 @@ class _Walk:
             else:
                 kinds.add("regex" if name.startswith("regex") else "ant")
                 pairs.extend((v, None) for v in vals)
+                sp.exact = sp.exact or name in _EXACT_NAMES
         if len(kinds) > 1:
             bad = bad or f"{name} mixes regex and ant matchers"
         sp.regex = "regex" in kinds
@@ -1036,6 +1092,12 @@ class _Walk:
         if not pairs and not method and sp.resolved:
             sp.resolved, sp.reason = False, f"{name} has no resolvable matcher arguments"
         return sp
+
+    @staticmethod
+    def _exact_object(a: dict) -> bool:
+        if a.get("k") == "new":
+            return _simple(a.get("type")) in _EXACT_TYPES
+        return a.get("name") in _EXACT_NAMES and _simple(_dotted(a.get("obj"))) in _EXACT_TYPES
 
     @staticmethod
     def _http_method(a) -> str | None:
@@ -1258,7 +1320,7 @@ class _Builder:
         reasons += w.reasons
         return Chain(name, t.file, m.line, order, w.matchers, w.rules, not reasons,
                      "; ".join(reasons), reactive, w.calls, w.matchers_resolved,
-                     w.matchers_regex, bool(order_err))
+                     w.matchers_regex, bool(order_err), matchers_exact=w.matchers_exact)
 
     # -- ignoring
 
@@ -1267,7 +1329,7 @@ class _Builder:
         if not cond:
             return rules
         reason = f"ignoring source {cond}"
-        out = [MatchRule([], r.methods, r.verdict, r.file, r.line, r.regex, False, reason)
+        out = [MatchRule([], r.methods, r.verdict, r.file, r.line, r.regex, False, reason, exact=r.exact)
                for r in rules]
         return out or [MatchRule([], None, "permitAll", t.file, m.line, resolved=False, reason=reason)]
 
@@ -2497,6 +2559,46 @@ def _before_customizer_beans(model, unit: str, dirs: list[str]) -> bool:
                 return False
             old = old or (d in own and kind != "other")
     return old
+
+
+_FRAMEWORK_VERSIONS = (
+    re.compile(r"org\.springframework:spring-[\w.-]+:([^\"'\s)]+)"),
+    re.compile(r"<spring(?:-framework)?\.version>\s*([^<]*?)\s*</"),
+    re.compile(r"(?<![\w.-])(?i:spring(?:[-_.]?framework)?[-_.]?version)[\"'\]]*\s*(?:=|:|,)\s*[\"']?([^\"'\s)]*)"),
+)
+
+
+def _framework_versions(text: str) -> list[str]:
+    out = [v for rx in _FRAMEWORK_VERSIONS for v in rx.findall(text)]
+    for _, block in _POM_BLOCK.findall(text):
+        if re.search(r"<groupId>\s*org\.springframework\s*</groupId>", block):
+            out += re.findall(r"<version>\s*([^<]*?)\s*</version>", block)
+    return out
+
+
+def _proven_spring6(model, unit: str, dirs: list[str]) -> bool:
+    """The build shows Spring Boot 3 / Framework 6 or later for the unit, and nothing older or
+    unreadable."""
+    by_dir = units.modules_by_dir(model)
+    own = _with_parent_poms(model, [unit])
+    every = _with_parent_poms(model, [unit, *dirs])
+    if own is None or every is None:
+        return False
+    proven = False
+    for d in every:
+        if by_dir[d].build_unreadable:
+            return False
+        text = _chain_text(model, d, by_dir[d].build_file)
+        if _VERSION_ELSEWHERE.search(text):
+            return False
+        found = [(3, v) for kind, v in _named_versions(text) if kind == "boot"]
+        found += [(6, v) for v in _framework_versions(text)]
+        for least, version in found:
+            major = re.match(r"(\d+)\.", version)
+            if major is None or int(major.group(1)) < least:
+                return False
+            proven = proven or d in own
+    return proven
 
 
 def _customized(model, sigs: list[ModuleSignals], unit: str, dirs: list[str]) -> str:

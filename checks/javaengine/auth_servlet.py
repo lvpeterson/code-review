@@ -618,7 +618,7 @@ def limit_url(model, sec, route, unit: str, u: AuthVerdict) -> AuthVerdict:
         return u
     stack, boot, _doubt = _disc(model).facts(unit)
     if not boot:
-        if stack == "container" and not _chain_mapped(model, unit, route):
+        if stack != "embedded" and not _chain_mapped(model, unit, route):
             return AuthVerdict("unknown", "", "no springSecurityFilterChain filter-mapping or "
                                "AbstractSecurityWebApplicationInitializer is shown to cover this route",
                                u.ignored)

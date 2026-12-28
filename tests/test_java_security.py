@@ -133,7 +133,7 @@ def test_ant_semantics_and_ambiguity(tmp_path):
 
 def test_regex_matchers_and_dispatcher_types(tmp_path):
     sec, c = _one(tmp_path, 'http.authorizeHttpRequests(a -> a.dispatcherTypeMatchers(DispatcherType.FORWARD).permitAll()'
-                  '.regexMatchers("/r/[0-9]+").denyAll().anyRequest().authenticated()); return http.build();')
+                  '.regexMatchers("/r/[0-9]+/?").denyAll().anyRequest().authenticated()); return http.build();')
     assert [r.verdict for r in c.rules] == ["denyAll", "authenticated"] and c.rules[0].regex
     assert S.select(sec, "/r/12", "GET")[1].verdict == "denyAll"
     assert S.select(sec, "/r/ab", "GET")[1].verdict == "authenticated"

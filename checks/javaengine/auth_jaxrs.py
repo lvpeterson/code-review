@@ -221,12 +221,13 @@ def _role_params(model, unit: str) -> tuple[list[str], bool]:
     disc = auth_servlet._disc(model)
     stack, _boot, doubt = disc.facts(unit)
     for w in auth_servlet._descriptors(model, unit):
-        if w.parsed and _ROLE_PARAM not in w.context_params:
+        overridden = _ROLE_PARAM in w.init_params  # which of them is read is not modelled
+        if w.parsed and _ROLE_PARAM not in w.context_params and not overridden:
             continue
         if stack == "embedded" and not doubt:
             auth_servlet._note(model, f"{w.path} is ignored: {units.label(unit)} runs an embedded server, "
                                       f"so its {_ROLE_PARAM} setting does not apply")
-        elif not w.parsed or w.fragment or disc.web_reason(w, unit):
+        elif not w.parsed or overridden or w.fragment or disc.web_reason(w, unit):
             unread = True
         else:
             values.append(w.context_params[_ROLE_PARAM].strip())

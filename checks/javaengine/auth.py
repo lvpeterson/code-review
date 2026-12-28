@@ -509,6 +509,12 @@ def _nearest_verdict(model, sec, route, slot: str) -> tuple[str, str, str]:
     for c in cands(False):
         groups.setdefault(_signature(c[0]), []).append(c)
     results = [verdict(g) for g in groups.values()]
+    if not results:  # nothing in the scan declares the method (an inherited repository method)
+        secured = any(_SLOT_OF.get(name) == slot for ct, cf in chain for a in ct.annotations
+                      for name, _, _ in _effective(model, a, cf))
+        if secured:
+            return "unknown", "", "repository method not declared in the scan"
+        return verdict([])
     if any(r[0] != results[0][0] for r in results):
         return "unknown", "", "ambiguous overload"
     return results[0]
@@ -555,6 +561,9 @@ def _ambiguity_reason(sec, owner, reactive: bool) -> str:
             if not r.resolved:
                 reasons.append(f"unresolved matcher in SecurityFilterChain {owner.name} "
                                f"({r.file}:{r.line})" + (f": {r.reason}" if r.reason else ""))
+    if not reasons and owner is not None and any(r.regex for r in owner.rules):
+        reasons.append(f"a regex matcher in SecurityFilterChain {owner.name} may not be decided: it can match "
+                       "only one of the path and its trailing-slash form")
     return "; ".join(dict.fromkeys(reasons)) or (
         "more than one SecurityFilterChain could own this path and Spring's pick is not decidable")
 
@@ -600,8 +609,28 @@ def _guarded(model, sec, route, reactive: bool, public: bool = False) -> AuthVer
     return AuthVerdict("unprotected", "", "no Spring Security and no auth annotation")
 
 
-def _url_one(model, sec, route, path: str, method: str, reactive: bool) -> AuthVerdict:
-    rule, amb = security_spring.ignored(sec, path, method, reactive=reactive)
+def _url_path(model, sec, route, path: str, method: str, reactive: bool) -> AuthVerdict:
+    """The verdict for a mapping: for an MVC one, the less protected of `path` and `path/`."""
+    got = _url_one(model, sec, route, path, method, reactive)
+    if reactive or route.meta.get("kind") not in (None, "spring", "springdata") \
+            or not security_spring.slash_variant(sec, path):
+        return got
+    other = _url_one(model, sec, route, path + "/", method, reactive, slash=True)
+    ignored = got.ignored or other.ignored
+    if _RANK[other.state] >= _RANK[got.state]:
+        return replace(got, ignored=ignored)
+    why = (f"Spring MVC 5 also serves {path}/ for this mapping, which an ant or regex matcher "
+           "does not treat like the bare path")
+    detail = other.reason or other.source
+    why = f"{why}: {detail}" if detail else why
+    # opening the slash form beside a restricted path declares nothing public about the handler
+    state = "unprotected" if other.state == "public" and got.state == "protected" else other.state
+    return replace(other, state=state, reason=why, ignored=ignored)
+
+
+def _url_one(model, sec, route, path: str, method: str, reactive: bool,
+             slash: bool = False) -> AuthVerdict:
+    rule, amb = security_spring.ignored(sec, path, method, reactive=reactive, slash=slash)
     if rule is not None:
         where = "anyRequest" if rule.patterns is None else ", ".join(rule.patterns)
         return AuthVerdict("unprotected", f"WebSecurity ignoring ({rule.file}:{rule.line}): {where}",
@@ -619,7 +648,7 @@ def _url_one(model, sec, route, path: str, method: str, reactive: bool) -> AuthV
     if sec.customized and (chained or sec.starter):
         return AuthVerdict("unknown", "", sec.customized)
     if chained:
-        owner, mrule, amb = security_spring.select(sec, path, method, reactive=reactive)
+        owner, mrule, amb = security_spring.select(sec, path, method, reactive=reactive, slash=slash)
         if amb:
             return AuthVerdict("unknown", "", _ambiguity_reason(sec, owner, reactive))
         if owner is None:
@@ -678,7 +707,7 @@ def _url_verdict(model, sec, route) -> AuthVerdict:
 
     reactive = route.meta.get("kind") == "webflux"
     verbs = auth_servlet.with_head(route, list(route.methods) or _FALLBACK_METHODS)
-    got = [_url_one(model, sec, route, route.meta.get("security_path", route.path), v, reactive) for v in verbs]
+    got = [_url_path(model, sec, route, route.meta.get("security_path", route.path), v, reactive) for v in verbs]
     worst = _least(route, verbs, got)
     return AuthVerdict(worst.state, worst.source, worst.reason, any(v.ignored for v in got),
                        any(v.guarded for v in got))

@@ -240,7 +240,7 @@ def test_get_only_url_rule_does_not_protect_a_get_handler(tmp_path):
     ("class Sec { @Bean SecurityFilterChain c(HttpSecurity http) { http.authorizeHttpRequests(a -> "
      'a.requestMatchers(HttpMethod.GET, "/x").authenticated().anyRequest().permitAll()); return http.build(); } } '),
     ('@EnableWebSecurity class Sec extends WebSecurityConfigurerAdapter { protected void configure(HttpSecurity http) '
-     'throws Exception { http.authorizeRequests().antMatchers(HttpMethod.GET, "/x").authenticated()'
+     'throws Exception { http.authorizeRequests().antMatchers(HttpMethod.GET, "/x/**").authenticated()'
      '.anyRequest().permitAll(); } } '),
 ])
 def test_a_get_matcher_of_a_boot_app_does_not_protect_head(tmp_path, sec):

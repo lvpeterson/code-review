@@ -33,9 +33,21 @@ _INITIALIZER = re.compile(r"(?<![\w$])(?:SpringBootServletInitializer|WebApplica
                           r"AbstractHttpSessionApplicationInitializer)(?![\w$])")
 _CAMEL = "Apache Camel"
 _CAMEL_HTTP = ("camel-servlet", "camel-platform-http", "camel-jetty", "camel-jetty9", "camel-undertow",
-               "camel-netty-http", "camel-netty4-http", "camel-rest", "camel-restlet")
+               "camel-netty-http", "camel-netty4-http", "camel-rest", "camel-restlet", "camel-cxf",
+               "camel-cxf-rest", "camel-cxf-soap", "camel-knative-http", "camel-websocket",
+               "camel-atmosphere-websocket", "camel-vertx-websocket", "camel-spark-rest", "camel-coap",
+               "camel-grpc")
 _CAMEL_BUILDER = re.compile(r"RouteBuilder(?![\w$])|org\.apache\.camel\.")
 _CAMEL_REST = re.compile(r"(?<![\w.$])(?:this\s*\.\s*)?(?:rest|restConfiguration)\s*\(")
+# endpoint schemes that listen for requests when a route consumes from them
+_CAMEL_SCHEMES = (r"(?:jetty|servlet|platform-http|undertow|netty-http|netty4-http|cxfrs|cxf|rest|restlet|"
+                  r"spark-rest|websocket|atmosphere-websocket|vertx-websocket|knative|coaps?(?:\+tcp)?|grpc):")
+_CAMEL_FROM = re.compile(r"(?<![\w$])fromF?\s*\(\s*\"" + _CAMEL_SCHEMES)
+_CAMEL_XML = re.compile(r"<(?:[\w-]+:)?(?:from\s[^>]*?(?<![\w-])uri\s*=\s*[\"']" + _CAMEL_SCHEMES
+                        + r"|rest(?=[\s/>]))")
+_CAMEL_YAML = re.compile(r"(?m)^[ \t-]*(?:from\s*:\s*(?:uri\s*:\s*)?|uri\s*:\s*)[\"']?" + _CAMEL_SCHEMES
+                         + r"|^-[ \t]*rest\s*:")
+_CAMEL_FILE = re.compile(r"camel|<(?:routes|rests|routeContext)[\s>]|(?m:^-[ \t]*(?:from|route|rest)\s*:)", re.I)
 _OTHER_LANGUAGES = {".kt": "Kotlin", ".groovy": "Groovy", ".scala": "Scala"}
 _WEB_ANNOTATION = re.compile(r"@(?:RestController|RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|"
                              r"PatchMapping|RepositoryRestResource|WebServlet|WebFilter|ApplicationPath)(?![\w$])")
@@ -304,9 +316,34 @@ def _scan(model) -> dict:
         if rest:
             found[1].setdefault(_CAMEL, (rel, code.count("\n", 0, rest.start()) + 1))
 
+    def camel(rel: str, text: str, pattern: re.Pattern) -> None:
+        hit = pattern.search(text)
+        if hit:
+            found = out.setdefault(model.module_of(rel).dir, ({}, {}))[1]
+            found.setdefault(_CAMEL, (rel, text.count("\n", 0, hit.start()) + 1))
+
     java = java_sources(model)
     for rel in java:
-        add(rel, _blank(read_text_safe(model.root / rel), _CODE_HIDDEN), True)
+        text = read_text_safe(model.root / rel)
+        add(rel, _blank(text, _CODE_HIDDEN), True)
+        kept = _blank(text, _CODE_HIDDEN, keep_strings=True)
+        if _CAMEL_BUILDER.search(kept):
+            camel(rel, kept, _CAMEL_FROM)
+    camel_modules = {m.dir for m in model.modules
+                     if any(g.startswith("org.apache.camel") for g, _ in _declared(m, uncertain=True))}
+    for rel in sorted(model.all_files):
+        suffix = posixpath.splitext(rel)[1]
+        if suffix not in (".xml", ".yaml", ".yml") or posixpath.basename(rel) == "pom.xml" \
+                or not _production(model, rel):
+            continue
+        text = read_text_safe(model.root / rel)
+        if model.module_of(rel).dir not in camel_modules and not _CAMEL_FILE.search(text):
+            continue
+        if suffix == ".xml":
+            if "camel" in text.lower() or re.search(r"<(?:routes|rests|routeContext)[\s>]", text):
+                camel(rel, _blank(text, _XML_COMMENT), _CAMEL_XML)
+        else:
+            camel(rel, text, _CAMEL_YAML)
     foreign = model.cache["framework_foreign"] = {}
     for rel in sorted(model.all_files):
         suffix = posixpath.splitext(rel)[1]
@@ -393,7 +430,7 @@ def web_signs(model, mod) -> tuple[list[str], tuple[str, int] | None]:
     webxmls = [r for r in mine if posixpath.basename(r) == "web.xml"]
     shaped = [r for r in mine if any(p.search(_inside(model, r)) for p in _SHAPES.values())]
     sources = [r for r in mine if r.endswith(_SOURCES)]
-    if not (sources or webxmls or shaped):
+    if not (sources or webxmls or shaped or mod.packaging == "war"):
         return [], None
     declared = _declared(mod, uncertain=True)
     matched = {row.name: a for row in _MODELLED for g, a in declared if _dep_matches(row, g, a)}

@@ -53,6 +53,7 @@ class WebXml:
     filters: list[FilterDef] = field(default_factory=list)
     constraints: list[Constraint] = field(default_factory=list)
     context_params: dict[str, str] = field(default_factory=dict)
+    init_params: list[str] = field(default_factory=list)   # names set on any servlet or filter
     metadata_complete: bool = False   # also True when the value is not "true" or "false"
     deny_uncovered: bool = False
     absolute_ordering: bool = False
@@ -161,6 +162,8 @@ def _fill(w: WebXml, top: _El) -> None:
             w.constraints.append(Constraint(res.texts("url-pattern"), res.texts("http-method") or None,
                                             res.texts("http-method-omission") or None,
                                             None if roles is None else list(roles), el.line))
+    for el in top.all("servlet") + top.all("filter"):
+        w.init_params += [p.one("param-name") or "" for p in el.all("init-param")]
     for el in top.all("context-param"):
         w.context_params[el.one("param-name") or ""] = el.one("param-value") or ""
     w.absolute_ordering = bool(top.all("absolute-ordering"))

@@ -23,12 +23,14 @@ from core.models import EntryPoint, Finding, Route, ScanResult
 _KINDS = ("spring", "webflux", "jaxrs", "servlet", "java")
 
 
-def _guarded(model, name: str, fn):
+def _guarded(model, name: str, fn, lost: str = ""):
     # One crashing rule module must not hide the others; say so in the report.
     try:
         return fn()
     except Exception as exc:  # noqa: BLE001
-        note = f"{name} failed ({type(exc).__name__}: {exc}); its findings are missing"
+        note = (f"{lost} failed ({type(exc).__name__}: {exc}): its routes are not listed and their "
+                "authentication was not checked") if lost else \
+            f"{name} failed ({type(exc).__name__}: {exc}); its findings are missing"
         if note not in model.notes:
             model.notes.append(note)
         reason = f"{name} failed ({type(exc).__name__})"
@@ -45,10 +47,21 @@ def _kind_of(route: Route) -> str:
 
 def _discover(model) -> list[Route]:
     """The routes of every extractor; one that crashes does not hide the others."""
-    return (_guarded(model, "routes_spring", lambda: routes_spring.discover(model))
-            + _guarded(model, "routes_spring", lambda: routes_spring.discover_functional(model))
-            + _guarded(model, "routes_jaxrs", lambda: routes_jaxrs.discover(model))
-            + _guarded(model, "routes_servlet", lambda: routes_servlet.discover(model)))
+    out: list[Route] = []
+    for name, key, label, discover in (
+            ("routes_spring", "routes_spring", "Spring MVC", routes_spring.discover),
+            ("routes_spring", "routes_functional", "functional", routes_spring.discover_functional),
+            ("routes_jaxrs", "routes_jaxrs", "JAX-RS", routes_jaxrs.discover),
+            ("routes_servlet", "routes_servlet", "Servlet", routes_servlet.discover)):
+        def run(discover=discover, key=key):
+            try:
+                return discover(model)
+            except Exception:
+                model.cache[key] = []  # later callers must not run into the same crash
+                raise
+
+        out += _guarded(model, name, run, f"route discovery ({label})")
+    return out
 
 
 def _results(model) -> dict:

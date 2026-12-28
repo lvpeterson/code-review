@@ -305,6 +305,19 @@ than assuming silence means "clean":
     getter of the repository can pass for a request value;
   - voters, bean checks and lambda managers have less test coverage than
     authorization manager classes.
+- **Apache Camel consumers (the tree-sitter engine)** -- Camel routes are not
+  listed. They are reported (`JAVA-FW-001`) from an HTTP component dependency,
+  the REST DSL, or an HTTP consumer URI written literally in `from(...)`,
+  `<from uri="...">` or YAML. A URI held in a constant or property, another
+  component, or a route in Kotlin or Groovy is not detected that way.
+- **`ServletContainerInitializer` (the tree-sitter engine)** -- one registered
+  only through `META-INF/services` is not followed: the routes it may
+  register or change read unknown, and ones it adds are not listed.
+- **Trailing slash (the tree-sitter engine)** -- unless the build shows Spring
+  Boot 3 or Framework 6, an exact ant or regex matcher is also judged against
+  the path with a trailing slash, which Spring MVC 5 serves. This assumes the
+  default path matching; a project that turns trailing-slash or suffix matching
+  on or off itself is not read.
 - **`@PostAuthorize` (the tree-sitter engine)** -- it runs after the action,
   so on a route that is not only GET, HEAD or OPTIONS (or whose method cannot
   be told), with nothing that is checked first (`@PreAuthorize`, `@Secured`,

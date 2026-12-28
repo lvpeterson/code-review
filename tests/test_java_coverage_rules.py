@@ -240,6 +240,7 @@ _BOOT = pom("org.springframework.boot", "spring-boot-starter-web")
     ({"src/main/java/x/A.java": "package x;\nimport org.springframework.web.servlet.mvc.Controller;\nclass A {}"},
      ("src/main/java/x/A.java", 2), "spring"),
     # web-app shape without a recognised framework
+    ({"pom.xml": _WAR}, ("pom.xml", 1), "war packaging"),
     ({"pom.xml": _WAR, "src/main/java/x/Plain.java": _PLAIN}, ("pom.xml", 1), "war packaging"),
     ({"build.gradle": "plugins { id 'war' }", "src/main/java/x/Plain.java": _PLAIN}, ("build.gradle", 1), "war packaging"),
     ({"src/main/webapp/index.jsp": "<html/>"}, ("src/main/webapp/index.jsp", 1), "src/main/webapp"),
@@ -254,7 +255,6 @@ def test_web_module_without_routes(tmp_path, files, at, says):
 
 @pytest.mark.parametrize("files", [
     {"pom.xml": _BOOT},                                             # aggregator or parent: no sources
-    {"pom.xml": _WAR},
     {"pom.xml": "<project/>", "src/main/java/x/Plain.java": _PLAIN},
     {"src/test/webapp/index.jsp": "x", "src/main/java/x/Plain.java": _PLAIN},
     {"pom.xml": _BOOT, "src/main/java/x/C.java": _VENDOR},          # routes were extracted
