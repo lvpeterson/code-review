@@ -458,6 +458,9 @@ def test_r3_registration_through_an_unreadable_type_is_listed(tmp_path):
         "setters": ('@Bean Mapped mm() { Mapped m = new Mapped(); m.setServlet(new S()); return m; }', ["<unresolved>"]),
         "param": ('@Bean Mapped mm(S s) { return new Mapped(s); }', ["<unresolved>"]),
         "factory": ('@Bean ServletRegistrationBean mm() { return Regs.make(new S(), "/m"); }', ["/m"]),
+        "cast": ('@Bean Mapped mm(Object o) { return new Mapped((Servlet) o, "x"); }', ["<unresolved>"]),
+        "ternary": ('@Bean Mapped mm() { return new Mapped(f ? null : new S()); }', ["<unresolved>"]),
+        "array": ('@Bean Mapped mm() { return new Mapped(new Servlet[] { new S() }); }', ["<unresolved>"]),
         "paths only": ('@Bean Mapped mm() { return new Mapped("com.example.Ext", "/m"); }', ["/m"]),
     }
     for name, (body, want) in cases.items():

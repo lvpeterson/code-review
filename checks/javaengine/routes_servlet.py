@@ -948,7 +948,13 @@ class _Discovery:
         if not isinstance(e, dict):
             return False
         k = e.get("k")
-        if k in ("new", "class_lit"):
+        if k == "cond":
+            return any(self.servlet_value(e.get(x), t, m, f, env) for x in ("a", "b"))
+        if k == "newarray" and any(self.servlet_value(x, t, m, f, env) for x in e.get("items") or []):
+            return True
+        if k == "cast" and self.servlet_value(e.get("e"), t, m, f, env):
+            return True
+        if k in ("new", "class_lit", "cast", "newarray"):
             types = [(e.get("type"), f)]
         elif _var(e) is not None:
             type_name, init = env.get(_var(e), (None, None))
