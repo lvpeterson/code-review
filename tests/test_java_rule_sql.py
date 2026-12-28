@@ -1,5 +1,9 @@
-"""JAVA-INJ-001: JDBC and template sinks, JPA, MyBatis `${}` and Spring Data `@Query` SpEL."""
+"""JAVA-INJ-001: JDBC and template sinks, JPA and MyBatis `${}`."""
 from __future__ import annotations
+
+import time
+
+import pytest
 
 from checks.javaengine import rules_taint
 from languages.java import engine_analyzers as E
@@ -154,13 +158,21 @@ def test_mybatis_call_in_service_and_recognition(tmp_path):
         ("S.java", line_of(service, "users.search"), None)]
 
 
-def test_mybatis_unknown_name_is_review_on_every_parameter(tmp_path):
+@pytest.mark.parametrize("params, expression, expected", [
+    ('@Param("a") String a, @Param("b") String b', "${prefix}", []),
+    ("String a", "${prefix}", ["REVIEW"]),
+    ('@Param("a") String a', "${schema}", ["REVIEW"]),
+    ("String a", "${@com.example.T@NAME}", []),
+    ('@Param("a") String a, @Param("b") String b', "${@com.example.T@NAME}", []),
+    ("String a", "${_parameter}", [None]),
+])
+def test_mybatis_names_that_are_not_parameters(tmp_path, params, expression, expected):
     mapper = cls('@Mapper\npublic interface UserMapper {\n'
-                 '  @Select("select ${prefix} from u where a = #{a}")\n'
-                 '  String get(@Param("a") String a, @Param("b") String b);\n}')
-    text = controller(handler('users.get("x", q);'))
+                 f'  @Select("select {expression} from u")\n  String get({params});\n}}')
+    args = '"x", q' if "," in params else "q"
+    text = controller(handler(f"users.get({args});"))
     found, _ = check(tmp_path, {"C.java": text, "UserMapper.java": mapper})
-    assert brief(found) == [(line_of(text, "users.get"), "REVIEW")]
+    assert [f.confidence for f in found] == expected
 
 
 def test_mybatis_provider_is_review(tmp_path):
@@ -189,21 +201,17 @@ def test_mybatis_statement_nothing_calls_by_method_is_noted(tmp_path):
     assert any("legacy.Users.find" in n for n in model.notes)
 
 
-def test_spring_data_query_spel_concat(tmp_path):
+def test_spring_data_query_spel_is_bound(tmp_path):
     repo = cls('public interface Users {\n'
                '  @Query(value = "select * from u where n like ?#{\'%\' + #name + \'%\'} and a = ?2", nativeQuery = true)\n'
                '  List<String> like(String name, String a);\n'
                '  @Query("from U u where u.n = :#{[0] + \'x\'}")\n'
                '  List<String> jpql(String name);\n'
-               '  @Query(value = "select * from u where n = ?1 and b = :b and c = :#{#c}", nativeQuery = true)\n'
-               '  String bound(String name, @Param("b") String b, String c);\n'
                '}')
-    text = controller(handler('users.like(q, "1");\n    users.like("1", q);\n    users.jpql(q);\n'
-                              '    st.executeQuery(users.bound(q, q, q));'), "  Users users;\n  Statement st;\n")
+    text = controller(handler('users.like(q, "1");\n    st.executeQuery(users.jpql(q));'),
+                      "  Users users;\n  Statement st;\n")
     found, _ = check(tmp_path, {"C.java": text, "Users.java": repo})
-    assert brief(found) == [(line_of(text, "users.like(q"), None), (line_of(text, "users.jpql"), None)]
-    assert found[0].title == "SQL injection via native @Query SpEL in Users.like"
-    assert found[1].title == "SQL injection via JPQL @Query SpEL in Users.jpql"
+    assert found == []
 
 
 def test_other_interface_without_implementation_stays_review(tmp_path):
@@ -229,3 +237,152 @@ def test_mybatis_text_that_cannot_be_read_is_review(tmp_path):
                          mapper_xml('  <select id="two">select <include refid="gone.cols"/></select>'))
     assert brief(found) == [(line_of(text, "users.one"), "REVIEW"), (line_of(text, "users.two"), "REVIEW")]
     assert any("gone.cols" in n for n in model.notes)
+
+
+# -- statement ids named as strings ------------------------------------
+
+FIND = '  <select id="find">select * from u order by ${name}</select>'
+IFACE = cls('public interface UserMapper {\n  String find(String name);\n}')
+SESSION = "  org.apache.ibatis.session.SqlSession session;\n"
+
+
+@pytest.mark.parametrize("interface", [True, False])
+def test_sqlsession_full_statement_id(tmp_path, interface):
+    text = controller(handler('session.selectList("com.example.UserMapper.find", q);\n'
+                              '    session.selectOne("com.example.UserMapper.find", "const");\n'
+                              '    session.selectList("com.example.UserMapper.other", q);'), SESSION)
+    java = {"C.java": text, **({"UserMapper.java": IFACE} if interface else {})}
+    found, _ = check(tmp_path, java, mapper_xml(FIND))
+    assert brief(found) == [(line_of(text, "selectList"), None)]
+    assert "${name}" in found[0].description
+
+
+@pytest.mark.parametrize("call", ["selectOne", "selectList", "selectMap", "selectCursor", "select", "insert",
+                                  "update", "delete"])
+def test_sqlsession_methods(tmp_path, call):
+    text = controller(handler(f'session.{call}("users.find", q, "k");'), SESSION)
+    found, _ = check(tmp_path, {"C.java": text}, mapper_xml(FIND, "users"))
+    assert brief(found) == [(line_of(text, "users.find"), None)]
+
+
+def test_sqlsession_template_dao(tmp_path):
+    dao = cls('public class UserDao {\n  org.mybatis.spring.SqlSessionTemplate s;\n'
+              '  public Object findUsers(String n) { return s.selectList("users.find", n); }\n}')
+    text = controller(handler('dao.findUsers(q);'), "  UserDao dao;\n")
+    found, _ = check(tmp_path, {"C.java": text, "UserDao.java": dao}, mapper_xml(FIND, "users"))
+    assert [(f.file.rsplit("/", 1)[-1], f.confidence) for f in found] == [("UserDao.java", None)]
+
+
+def test_sqlsession_dao_support(tmp_path):
+    dao = cls('public class UserDao extends org.mybatis.spring.support.SqlSessionDaoSupport {\n'
+              '  public Object findUsers(String n) { return getSqlSession().selectList("users.find", n); }\n}')
+    text = controller(handler('dao.findUsers(q);'), "  UserDao dao;\n")
+    found, _ = check(tmp_path, {"C.java": text, "UserDao.java": dao}, mapper_xml(FIND, "users"))
+    assert [(f.file.rsplit("/", 1)[-1], f.confidence) for f in found] == [("UserDao.java", None)]
+
+
+def test_sqlsession_annotation_statement_by_id(tmp_path):
+    mapper = cls('@Mapper\npublic interface UserMapper {\n  @Select("select ${a}")\n  String one(String a);\n}')
+    text = controller(handler('session.selectOne("com.example.UserMapper.one", q);'), SESSION)
+    found, _ = check(tmp_path, {"C.java": text, "UserMapper.java": mapper})
+    assert brief(found) == [(line_of(text, "selectOne"), None)]
+
+
+@pytest.mark.parametrize("fields, body", [
+    (SESSION, 'session.selectList("find", q);'),
+    ("  SqlSessionFactory factory;\n", 'var s = factory.openSession();\n    s.selectList("users.find", q);'),
+    ("  SqlSessionFactory factory;\n", 'var s = factory.openSession();\n    s.delete("users.find", q);'),
+    (SESSION, 'session.selectList(q.length() > 1 ? pick() : "x", q);'),
+    (SESSION + "  String id;\n", 'session.selectList(id, q);'),
+])
+def test_sqlsession_uncertain_statement_is_review(tmp_path, fields, body):
+    text = controller(handler(body), fields)
+    found, _ = check(tmp_path, {"C.java": text}, mapper_xml(FIND, "users"))
+    assert [f.confidence for f in found] == ["REVIEW"]
+
+
+def test_sqlsession_without_splices_or_taint_is_quiet(tmp_path):
+    text = controller(handler('session.selectList(id, q);\n    session.selectList("users.find", q);'),
+                      SESSION + "  String id;\n")
+    found, _ = check(tmp_path, {"C.java": text},
+                     mapper_xml('  <select id="find">select #{name}</select>', "users"))
+    assert found == []
+
+
+def test_mapper_list_on_unknown_receiver_is_review(tmp_path):
+    mapper = cls('@Mapper\npublic interface UserMapper {\n  String list(String n);\n}')
+    service = cls('public class S extends com.baomidou.ServiceImpl<UserMapper, Object> {\n'
+                  '  void run(String s) {\n    baseMapper.list(s);\n  }\n}')
+    text = controller(handler('svc.run(q);'), "  S svc;\n")
+    found, _ = check(tmp_path, {"C.java": text, "UserMapper.java": mapper, "S.java": service},
+                     mapper_xml('  <select id="list">select ${n}</select>'))
+    assert [(f.line, f.confidence) for f in found] == [(line_of(service, "baseMapper.list"), "REVIEW")]
+
+
+def test_base_mapper_receiver_takes_child_statement(tmp_path):
+    base = cls('public interface BaseMapper {\n  String find(String n);\n}')
+    child = cls('@Mapper\npublic interface UserMapper extends BaseMapper {\n}')
+    text = controller(handler('base.find(q);'), "  BaseMapper base;\n")
+    found, _ = check(tmp_path, {"C.java": text, "BaseMapper.java": base, "UserMapper.java": child},
+                     mapper_xml('  <select id="find">select ${n}</select>'))
+    assert brief(found) == [(line_of(text, "base.find"), "REVIEW")]
+
+
+def _one_mapper():
+    return cls('@Mapper\npublic interface UserMapper {\n  String find(String n);\n  String ok(String n);\n}')
+
+
+def test_deeply_nested_statement_is_review_and_others_survive(tmp_path):
+    xml = mapper_xml('<select id="find">' + '<if test="1">' * 2000 + '${n}' + '</if>' * 2000 + '</select>\n'
+                     '<select id="ok">select ${n}</select>')
+    text = controller(handler('users.find(q);\n    users.ok(q);'))
+    found, model = check(tmp_path, {"C.java": text, "UserMapper.java": _one_mapper()}, xml)
+    assert brief(found) == [(line_of(text, "users.find"), "REVIEW"), (line_of(text, "users.ok"), None)]
+    assert any("UserMapper.find" in n for n in model.notes)
+
+
+def test_doubling_include_chain_is_capped(tmp_path):
+    chain = "".join(f'<sql id="s{i}"><include refid="s{i + 1}"/><include refid="s{i + 1}"/></sql>\n'
+                    for i in range(40))
+    xml = mapper_xml(chain + '<sql id="s40">x</sql>\n<select id="find"><include refid="s0"/></select>')
+    text = controller(handler('users.find(q);'))
+    start = time.monotonic()
+    found, model = check(tmp_path, {"C.java": text, "UserMapper.java": _one_mapper()}, xml)
+    assert time.monotonic() - start < 2
+    assert brief(found) == [(line_of(text, "users.find"), "REVIEW")]
+    assert any("UserMapper.find" in n for n in model.notes)
+
+
+def test_statement_that_fails_does_not_drop_the_others(tmp_path, monkeypatch):
+    from checks.javaengine import mybatis
+
+    real = mybatis._Loader.expand
+
+    def broken(self, el, *args):
+        if el["attrs"].get("id") == "find":
+            raise RecursionError("boom")
+        return real(self, el, *args)
+
+    monkeypatch.setattr(mybatis._Loader, "expand", broken)
+    text = controller(handler('users.find(q);\n    users.ok(q);'))
+    found, _ = check(tmp_path, {"C.java": text, "UserMapper.java": _one_mapper()},
+                     mapper_xml('<select id="find">x</select>\n<select id="ok">select ${n}</select>'))
+    assert brief(found) == [(line_of(text, "users.find"), "REVIEW"), (line_of(text, "users.ok"), None)]
+
+
+def test_foreach_item_does_not_hide_a_parameter(tmp_path):
+    mapper = cls('@Mapper\npublic interface UserMapper {\n'
+                 '  String find(@Param("ids") List<String> ids, @Param("id") String id);\n}')
+    text = controller(handler('users.find(null, q);'))
+    found, _ = check(tmp_path, {"C.java": text, "UserMapper.java": mapper}, mapper_xml(
+        '<select id="find">select <foreach collection="ids" item="id">#{id}</foreach> order by ${id}</select>'))
+    assert brief(found) == [(line_of(text, "users.find"), None)]
+
+
+def test_selectkey_is_read(tmp_path):
+    mapper = cls('@Mapper\npublic interface UserMapper {\n  @Insert("insert into u values (1)")\n'
+                 '  @SelectKey(statement = "select ${a}", keyProperty = "id", before = true, resultType = int.class)\n'
+                 '  int add(String a);\n}')
+    text = controller(handler('users.add(q);'))
+    found, _ = check(tmp_path, {"C.java": text, "UserMapper.java": mapper})
+    assert brief(found) == [(line_of(text, "users.add"), None)]

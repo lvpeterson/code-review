@@ -1,12 +1,15 @@
 """SQL written outside the Java code of an interface method: MyBatis `${...}` (annotations and mapper
-XML) and Spring Data `@Query` SpEL concatenation.
+XML).
 
 Such a method has no body to walk, so it is a sink on the parameters its text splices in, at the
-call site. A method whose SQL was read returns a clean value (database results are clean); one whose
-SQL could not be read is left to the solver's default for an unresolved call."""
+call site. So is a `SqlSession` call that names the statement as a string. A method whose SQL was
+read returns a clean value (database results are clean); one whose SQL could not be read is left to
+the solver's default for an unresolved call. Spring Data `@Query` is treated as bound: Spring binds
+`?#{...}` and `:#{...}` results as parameters."""
 from __future__ import annotations
 
 import re
+from collections import deque
 from dataclasses import dataclass, field, replace
 from xml.parsers import expat
 
@@ -15,15 +18,19 @@ from checks.javaengine.project import _BUILD_OUT, _is_test_path
 from checks.javaengine.webxml import _without_doctype
 
 _MAX_XML = 5_000_000
+_MAX_DEPTH = 64             # element nesting, includes followed
+_MAX_ELEMENTS = 20_000      # elements expanded for one statement
 _SQL_ANNOTATIONS = ("Select", "Insert", "Update", "Delete")
 _PROVIDERS = tuple(x + "Provider" for x in _SQL_ANNOTATIONS)
 _STATEMENTS = ("select", "insert", "update", "delete")
 _DOLLAR = re.compile(r"\$\{([^}]*)\}")
 _HEAD = re.compile(r"\s*([A-Za-z_$0-9][\w$]*)(?:\s*\.\s*([A-Za-z_$][\w$]*))?")
 _POSITION = re.compile(r"(?:arg|param)?(\d+)\Z")
-_SPEL = re.compile(r"[?:]#\{")
 _QUOTED = re.compile(r"'(?:[^']|'')*'|\"[^\"]*\"")
-_SPEL_NAME = re.compile(r"#([A-Za-z_$][\w$]*)|\[(\d+)\]")
+_OGNL_NAME = re.compile(r"(?<![\w.])[A-Za-z_$][\w$]*")
+_OGNL_WORDS = frozenset("null true false new and or not eq neq gt lt gte lte in instanceof".split())
+_SESSION_TYPES = ("SqlSession", "SqlSessionTemplate", "SqlSessionManager")
+_SESSION_METHODS = frozenset("selectOne selectList selectMap selectCursor select insert update delete".split())
 
 
 @dataclass(frozen=True)
@@ -33,6 +40,7 @@ class Splice:
     title: str
     where: str
     review: str = ""
+    owner: str = ""              # the type the finding names; from the title when empty
 
 
 @dataclass
@@ -47,25 +55,109 @@ class Statement:
 class Statements:
     methods: dict[tuple[str, str], list[Statement]]
     notes: list[str]
+    ids: dict[str, list[Splice]] = field(default_factory=dict)    # "namespace.id" -> what it splices
+    index: object = None
 
-    def find(self, types: list[str], name: str, n: int) -> Statement | None:
-        """The statement behind a call of `name` with `n` arguments on the first of `types` that has one."""
-        for type_q in types:
-            for s in self.methods.get((type_q, name), ()):
-                if s.params is None or s.params == n or (s.varargs and n >= s.params - 1):
-                    return s
+    def note(self, text: str) -> None:
+        if text not in self.notes:
+            self.notes.append(text)
+
+    def add_id(self, statement_id: str, splices: list[Splice]) -> None:
+        """A statement as a `SqlSession` call names it: its parameter object is argument 1."""
+        if splices:
+            entry = self.ids.setdefault(statement_id.replace("$", "."), [])
+            entry[:] = dict.fromkeys([*entry, *(replace(x, args=(1,), owner="") for x in splices)])
+
+    def _on(self, type_q: str, name: str, n: int) -> Statement | None:
+        for s in self.methods.get((type_q, name), ()):
+            if s.params is None or s.params == n or (s.varargs and n >= s.params - 1):
+                return s
         return None
 
-    def by_name(self, name: str, n: int) -> Statement | None:
-        """For a receiver of unknown type: every statement of that method name, all needing review."""
-        review = f"the receiver type of {name}(...) could not be told, so it may not be this mapper"
+    def _merged(self, types: list[str], name: str, n: int, review: str) -> Statement | None:
+        """The splices of the statements of `name` on any of `types`, all needing review."""
         splices = []
-        for key in sorted(self.methods):
-            if key[1] == name:
-                found = self.find([key[0]], name, n)
-                if found is not None:
-                    splices += [replace(x, review=x.review or review) for x in found.splices]
-        return Statement(n, splices=splices) if splices else None
+        for type_q in types:
+            found = self._on(type_q, name, n)
+            if found is None:
+                continue
+            for x in found.splices:
+                args = x.args
+                if found.varargs and args is not None and found.params - 1 in args:
+                    args = tuple(dict.fromkeys([*args, *range(found.params - 1, n)]))
+                splices.append(replace(x, args=args, review=x.review or review))
+        return Statement(n, splices=list(dict.fromkeys(splices))) if splices else None
+
+    def find(self, types: list[str], name: str, n: int) -> Statement | None:
+        """The statement behind a call of `name` with `n` arguments on the first of `types` that has
+        one, else what the subtypes of those types splice (a base mapper runs the child statement)."""
+        for type_q in types:
+            found = self._on(type_q, name, n)
+            if found is not None:
+                return found
+        subtypes = []
+        for type_q in types:
+            decl = self.index._qualified.get(type_q)
+            if decl is not None:
+                subtypes += [s.qualified for s in self.index.implementations(decl)]
+        return self._merged(list(dict.fromkeys(subtypes)), name, n,
+                            f"{name}(...) is called on a base type, so a subtype's statement may not be the one run")
+
+    def by_name(self, name: str, n: int) -> Statement | None:
+        """For a receiver of unknown type: every statement of that method name."""
+        return self._merged(sorted(k[0] for k in self.methods if k[1] == name), name, n,
+                            f"the receiver type of {name}(...) could not be told, so it may not be this mapper")
+
+    # -- statement ids named as strings --------------------------------
+
+    def session_receiver(self, f, t, env, call: dict, hits: list) -> str:
+        """Whether a call's receiver is a MyBatis session: "yes", "other" or "unknown"."""
+        def session(decl) -> bool:
+            return any(_simple(x.partition("<")[0].strip()) in _SESSION_TYPES
+                       for d in (decl, *self.index.supertypes(decl)) for x in (*d.extends, *d.implements))
+
+        obj = call.get("obj")
+        if obj is None or obj.get("k") in ("this", "super"):
+            if session(t):
+                return "yes"
+            outside = any(self.index.resolve_type(x, self.index.file_of(d)) is None
+                          for d in (t, *self.index.supertypes(t)) for x in d.extends)
+            return "unknown" if outside and not hits else "other"
+        if obj.get("k") == "call" and obj.get("name") == "getSqlSession":
+            return "yes"
+        type_q = env.type_of(obj)
+        if type_q is None:
+            return "unknown"
+        decl = self.index._qualified.get(type_q)
+        if decl is not None:
+            return "yes" if session(decl) else "other"
+        return "yes" if _simple(type_q) in _SESSION_TYPES else "other"
+
+    def by_id(self, f, t, m, env, call: dict, hits: list) -> Statement | None:
+        """The statements a `SqlSession` style call may name with its first argument."""
+        name, args = call.get("name") or "", call.get("args") or []
+        if (not self.ids or name not in _SESSION_METHODS or len(args) < 2
+                or (name == "selectMap" and len(args) == 2)):        # (statement, mapKey)
+            return None
+        receiver = self.session_receiver(f, t, env, call, hits)
+        unsure = "" if receiver == "yes" else \
+            f"the receiver type of {name}(...) could not be told to be a SqlSession"
+        values = self.index.string_values(args[0], f, t, m)
+        found = []
+        if values is None:
+            if receiver != "other" and args[0].get("k") != "lit":
+                review = "the statement id is not a constant, so it may name a statement that splices ${}"
+                found = [Splice((1,), f"MyBatis statement id in SqlSession.{name}", "", review, "SqlSession")]
+            return Statement(None, splices=found) if found else None
+        for value in values:
+            value = value.replace("$", ".")
+            if value in self.ids:
+                found += [replace(x, review=x.review or unsure) for x in self.ids[value]]
+            elif "." not in value and receiver != "other":
+                review = f"the statement id '{value}' is not qualified by its namespace"
+                found += [replace(x, review=x.review or unsure or review)
+                          for key in sorted(self.ids) if key.rpartition(".")[2] == value for x in self.ids[key]]
+        return Statement(None, splices=list(dict.fromkeys(found))) if found else None
 
 
 def _simple(name: str) -> str:
@@ -99,7 +191,9 @@ class _Loader:
     def __init__(self, model) -> None:
         self.model = model
         self.index = model.index
-        self.out = Statements({}, [])
+        self.out = Statements({}, [], index=model.index)
+        self._found: dict[int, list] = {}     # text run -> its `${...}` matches
+        self._reads: dict[int, list] = {}     # `bind` element -> the names its value reads
         self.types = {}
         for f in model.files:
             for t in iter_types(f):
@@ -112,8 +206,9 @@ class _Loader:
         value = a.args.get("value") if a is not None else None
         return value.get("v") if isinstance(value, dict) and value.get("k") == "lit" else None
 
-    def bind(self, head: str, member: str | None, owner, m) -> tuple[tuple[int, ...] | None, str]:
-        """The parameters `${head.member}` can come from, and why that needs review when unsure."""
+    def bind(self, head: str, owner, m) -> tuple[tuple[int, ...] | None, str]:
+        """The parameters `${head}` can come from, and why that needs review when unsure. An empty
+        tuple: it names none, so it is a configuration variable and not call input."""
         names = [self.param_name(p) for p in m.params]
         if head in names:
             return (names.index(head),), ""
@@ -125,14 +220,16 @@ class _Loader:
         plain = [p.name for p in m.params]
         if head in plain:
             return (plain.index(head),), ""
-        if len(m.params) == 1 and (names[0] is None or head in ("_parameter", "value")):
+        if len(m.params) == 1 and head in ("_parameter", "value"):
             return (0,), ""
         for i, p in enumerate(m.params):
             base = p.type.partition("<")[0].strip()
             decl = self.index.resolve_type(base, self.index.file_of(owner))
             if decl is not None and self.index._find_field(decl, head) is not None:
                 return (i,), ""
-        return None, f"the scan cannot tell which parameter ${{{head}}} comes from"
+        if len(m.params) == 1:
+            return None, f"the scan cannot tell that ${{{head}}} is read from the parameter"
+        return (), ""
 
     # -- mapper interfaces ---------------------------------------------
 
@@ -167,29 +264,35 @@ class _Loader:
             entry = Statement(params, bool(m is not None and m.params and m.params[-1].varargs))
             found.append(entry)
         entry.read = entry.read or read
-        entry.splices += [s for s in splices if s not in entry.splices]
+        entry.splices = list(dict.fromkeys([*entry.splices, *splices]))
 
     def splice(self, expression: str, owner, m, title: str, where: str, aliases: dict) -> list[Splice]:
+        if expression.startswith("@") or expression == "_databaseId":     # OGNL static, built-in
+            return []
         found = _HEAD.match(expression)
-        head, member = (found[1], found[2]) if found else (expression.strip(), None)
-        heads, seen = [], set()
-        stack = [head]
+        head = found[1] if found else expression.strip()
+        params = set() if m is None else {x for p in m.params for x in (p.name, self.param_name(p))}
+        heads, seen = {}, set()
+        stack = deque([head])
         while stack:             # `foreach` items and `bind` names stand for what they were made from
-            name = stack.pop(0)
+            name = stack.popleft()
             if name in aliases and name not in seen:
                 seen.add(name)
-                stack += aliases[name]
-            elif name not in heads:
-                heads.append(name)
+                stack.extend(aliases[name])
+                if name in params:       # the alias has a parameter's name: it may be either
+                    heads[name] = None
+            else:
+                heads[name] = None
         out = []
-        for name in heads or [head]:
+        for name in heads:
             if m is None:
                 args, review = None, "no method is written for the statement"
             elif name in ("list", "array", "collection") and len(m.params) == 1:
                 args, review = (0,), ""
             else:
-                args, review = self.bind(name, member, owner, m)
-            out.append(Splice(args, title, f"{where} (${{{expression.strip()}}})", review))
+                args, review = self.bind(name, owner, m)
+            if args != ():
+                out.append(Splice(args, title, f"{where} (${{{expression.strip()}}})", review))
         return out
 
     # -- annotations ---------------------------------------------------
@@ -208,14 +311,25 @@ class _Loader:
             for m in t.methods:
                 if m.body is not None:
                     continue
-                if mapper:
-                    self.sql_annotation(f, t, m)
-                if spring:
-                    self.query_annotation(f, t, m)
+                try:
+                    if mapper:
+                        self.sql_annotation(f, t, m)
+                    if spring:
+                        self.query_annotation(f, t, m)
+                except Exception as exc:      # one method must not drop the others
+                    self.failed(t.qualified, m.name, m, f.path, m.line, exc)
 
-    def texts(self, a, f, t) -> tuple[str, bool]:
+    def failed(self, type_q: str, name: str, m, path: str, line: int, exc: Exception) -> None:
+        self.out.note(f"{path}:{line}: the statement {type_q}.{name} could not be processed "
+                      f"({type(exc).__name__}); calls to it are REVIEW")
+        splice = Splice(None, f"MyBatis ${{}} in {_simple(type_q)}.{name}", f"The statement is at {path}:{line}",
+                        "the statement could not be processed")
+        self.add(type_q, name, m, False, [splice])
+        self.out.add_id(f"{type_q}.{name}", [splice])
+
+    def texts(self, a, f, t, key: str = "value") -> tuple[str, bool]:
         """An annotation's SQL text, and whether all of it was read."""
-        value = a.args.get("value")
+        value = a.args.get(key)
         values = None if value is None else self.index.string_values(value, f, t)
         if values is not None:
             return " ".join(values), True
@@ -225,57 +339,33 @@ class _Loader:
         title = f"MyBatis ${{}} in {t.name}.{m.name}"
         for a in m.annotations:
             short = _simple(a.name)
-            if short in _SQL_ANNOTATIONS:
-                text, whole = self.texts(a, f, t)
-                splices = [s for x in _DOLLAR.findall(text)
-                           for s in self.splice(x, t, m, title, f"The statement is at {f.path}:{a.line}", {})]
+            if short in _SQL_ANNOTATIONS or short == "SelectKey":
+                text, whole = self.texts(a, f, t, "statement" if short == "SelectKey" else "value")
+                where = f"The statement is at {f.path}:{a.line}"
+                found = _DOLLAR.findall(text)
+                splices = [s for x in found for s in self.splice(x, t, m, title, where, {})]
+                by_id = [Splice((1,), title, f"{where} (${{{x.strip()}}})") for x in found
+                         if not x.strip().startswith("@") and x.strip() != "_databaseId"]
                 if not whole:
-                    self.out.notes.append(f"{f.path}:{a.line}: the SQL of {t.name}.{m.name} could not be read; "
-                                          "calls to it are REVIEW")
-                    splices.append(Splice(None, title, f"The statement is at {f.path}:{a.line}",
-                                          "the SQL text could not be read"))
+                    self.out.note(f"{f.path}:{a.line}: the SQL of {t.name}.{m.name} could not be read; "
+                                  "calls to it are REVIEW")
+                    unread = Splice(None, title, where, "the SQL text could not be read")
+                    splices.append(unread)
+                    by_id.append(unread)
                 self.add(t.qualified, m.name, m, whole, splices)
+                self.out.add_id(f"{t.qualified}.{m.name}", by_id)
             elif short in _PROVIDERS:
                 review = f"@{short} builds the SQL in code, so what it splices in is not known"
                 splice = Splice(None, f"MyBatis @{short} in {t.name}.{m.name}",
                                 f"The SQL comes from the @{short} at {f.path}:{a.line}", review)
                 self.add(t.qualified, m.name, m, True, [splice])
+                self.out.add_id(f"{t.qualified}.{m.name}", [splice])
 
     def query_annotation(self, f, t, m) -> None:
+        """A Spring Data `@Query` binds its parameters; the method only returns database results."""
         a = _annotation(m, "Query")
-        if a is None:
-            return
-        text, whole = self.texts(a, f, t)
-        native = a.args.get("nativeQuery")
-        kind = "native" if isinstance(native, dict) and native.get("v") is True else "JPQL"
-        title = f"{kind} @Query SpEL in {t.name}.{m.name}"
-        where = f"The query is at {f.path}:{a.line}"
-        names = [self.param_name(p) or p.name for p in m.params]
-        if not whole:
-            self.out.notes.append(f"{f.path}:{a.line}: the query of {t.name}.{m.name} could not be read in full")
-        splices = []
-        for start in _SPEL.finditer(text):
-            end, depth = start.end(), 1
-            while end < len(text) and depth:
-                depth += {"{": 1, "}": -1}.get(text[end], 0)
-                end += 1
-            body = _QUOTED.sub("''", text[start.end():end - 1])
-            if "+" not in body and "concat(" not in body:
-                continue
-            args, unknown = [], False
-            for name, position in _SPEL_NAME.findall(body):
-                i = names.index(name) if name in names else int(position) if position else None
-                if i is None or i >= len(m.params):
-                    unknown = True
-                elif i not in args:
-                    args.append(i)
-            spliced = f"{where} ({text[start.start():end]})"
-            if args:
-                splices.append(Splice(tuple(args), title, spliced))
-            if unknown:
-                splices.append(Splice(None, title, spliced,
-                                      "the scan cannot tell which parameter the expression reads"))
-        self.add(t.qualified, m.name, m, whole, splices)
+        if a is not None:
+            self.add(t.qualified, m.name, m, self.texts(a, f, t)[1], [])
 
     # -- mapper XML ----------------------------------------------------
 
@@ -300,51 +390,75 @@ class _Loader:
                 if b"<mapper" not in data and "<mapper".encode("utf-16-le") not in data:
                     continue
                 top = _tree(data)
-            except (OSError, expat.ExpatError, ValueError, LookupError) as exc:
-                self.out.notes.append(f"{rel}: could not be parsed ({exc}); MyBatis statements not read")
+            except Exception as exc:      # one file must not drop the others
+                self.out.note(f"{rel}: could not be parsed ({exc}); MyBatis statements not read")
                 continue
             if top["name"] == "mapper" and top["attrs"].get("namespace"):
                 out.append((rel, top["attrs"]["namespace"].strip(), top))
         return out
 
-    def expand(self, el: dict, rel: str, namespace: str, fragments: dict, properties: dict,
-               aliases: dict, seen: tuple) -> list[tuple[str, str, int]]:
-        """Every `${...}` of a statement as (expression, file, line), includes followed."""
-        found = []
-        for part in el["parts"]:
+    def expand(self, el: dict, rel: str, namespace: str, fragments: dict,
+               aliases: dict) -> tuple[list, bool]:
+        """Every `${...}` of a statement as (expression, file, line), includes followed, and whether
+        the depth or size cap cut it short. Iterative: nesting is not limited by the call stack."""
+        found: dict[tuple, None] = {}
+        capped, expanded = False, 0
+
+        def matches(run: tuple) -> list:
+            cached = self._found.get(id(run))
+            if cached is None:
+                text, line = run
+                cached = self._found[id(run)] = [(x[1].strip(), line + text.count("\n", 0, x.start()))
+                                                 for x in _DOLLAR.finditer(text)]
+            return cached
+
+        stack: list = []
+
+        def push(node: dict, home: str, space: str, properties: dict, seen: tuple, depth: int) -> None:
+            stack.extend((part, home, space, properties, seen, depth) for part in reversed(node["parts"]))
+
+        push(el, rel, namespace, {}, (), 1)
+        while stack:
+            part, home, space, properties, seen, depth = stack.pop()
             if not isinstance(part, dict):
-                text, line = part
-                for match in _DOLLAR.finditer(text):
-                    at = line + text.count("\n", 0, match.start())
-                    name = match[1].strip()
+                for name, line in matches(part):
                     if name in properties:       # an `include` property: its value is written in the XML
-                        found += [(x, rel, at) for x in _DOLLAR.findall(properties[name])]
+                        found.update(dict.fromkeys((x, home, line) for x in _DOLLAR.findall(properties[name])))
                     else:
-                        found.append((name, rel, at))
+                        found[(name, home, line)] = None
+                continue
+            expanded += 1
+            if expanded > _MAX_ELEMENTS:
+                return list(found), True
+            if depth > _MAX_DEPTH:
+                capped = True
                 continue
             attrs = part["attrs"]
             if part["name"] == "foreach" and attrs.get("item") and attrs.get("collection"):
-                aliases.setdefault(attrs["item"], []).append(attrs["collection"].partition(".")[0])
+                aliases.setdefault(attrs["item"], {})[attrs["collection"].partition(".")[0]] = None
             elif part["name"] == "bind" and attrs.get("name"):
-                read = re.findall(r"(?<![\w.])[A-Za-z_$][\w$]*", _QUOTED.sub("''", attrs.get("value", "")))
-                aliases.setdefault(attrs["name"], []).extend(read)
-            if part["name"] == "include":
-                ref = attrs.get("refid", "").strip()
-                key = ref if ref in fragments else f"{namespace}.{ref}"
-                if key not in fragments:
-                    self.out.notes.append(f"{rel}: <include refid=\"{ref}\"> has no <sql> fragment; "
-                                          "its text was not read")
-                    found.append((None, rel, part["line"]))
-                elif key not in seen:
-                    home, fragment = fragments[key]
-                    inner = dict(properties)
-                    inner.update({p["attrs"].get("name", ""): p["attrs"].get("value", "")
-                                  for p in part["parts"] if isinstance(p, dict) and p["name"] == "property"})
-                    found += self.expand(fragment, home, key.rpartition(".")[0], fragments, inner,
-                                         aliases, (*seen, key))
+                read = self._reads.get(id(part))
+                if read is None:
+                    text = _QUOTED.sub("''", attrs.get("value", ""))
+                    read = self._reads[id(part)] = list(dict.fromkeys(
+                        x for x in _OGNL_NAME.findall(text) if x not in _OGNL_WORDS))
+                aliases.setdefault(attrs["name"], {}).update(dict.fromkeys(read))
+            if part["name"] != "include":
+                push(part, home, space, properties, seen, depth + 1)
                 continue
-            found += self.expand(part, rel, namespace, fragments, properties, aliases, seen)
-        return found
+            ref = attrs.get("refid", "").strip()
+            key = ref if ref in fragments else f"{space}.{ref}"
+            if key not in fragments:
+                self.out.note(f"{home}: <include refid=\"{ref}\"> has no <sql> fragment; its text was not read")
+                found[(None, home, part["line"])] = None
+            elif key not in seen:
+                inner = dict(properties)
+                inner.update({p["attrs"].get("name", ""): p["attrs"].get("value", "")
+                              for p in part["parts"] if isinstance(p, dict) and p["name"] == "property"})
+                expanded += len(part["parts"])
+                other, fragment = fragments[key]
+                push(fragment, other, key.rpartition(".")[0], inner, (*seen, key), depth + 1)
+        return list(found), capped
 
     def declared(self, type_q: str, name: str) -> list:
         """The (declaring type, method) pairs a statement id names, inherited interface methods too."""
@@ -361,33 +475,46 @@ class _Loader:
         fragments = {f"{ns}.{el['attrs'].get('id')}": (rel, el) for rel, ns, top in mappers
                      for el in top["parts"] if isinstance(el, dict) and el["name"] == "sql"}
         for rel, namespace, top in mappers:
-            type_q = namespace.replace("$", ".")
             for el in top["parts"]:
                 if not isinstance(el, dict) or el["name"] not in _STATEMENTS:
                     continue
-                name = el["attrs"].get("id", "")
-                aliases: dict = {}
-                found = self.expand(el, rel, namespace, fragments, {}, aliases, ())
-                methods = self.declared(type_q, name)
-                unread = [(home, line) for x, home, line in found if x is None]
-                found = [x for x in found if x[0] is not None]
-                title = f"MyBatis ${{}} in {_simple(type_q)}.{name}"
-                if not methods:
-                    if found:
-                        self.out.notes.append(
-                            f"{rel}:{el['line']}: MyBatis ${{...}} in statement {namespace}.{name}, which has no "
-                            "mapper method in the scan; callers that name it as a string are not followed")
-                    if type_q not in self.types:
-                        continue
-                    methods = [(None, None)]
-                for owner, m in methods:
-                    splices = [s for x, home, line in found
-                               for s in self.splice(x, owner, m, title, f"The statement is at {home}:{line}",
-                                                    aliases)]
-                    splices += [Splice(None, title, f"The statement is at {home}:{line}",
-                                       "an <include> fragment of the statement was not found")
-                                for home, line in unread]
-                    self.add(type_q, name, m, True, splices)
+                type_q, name = namespace.replace("$", "."), el["attrs"].get("id", "")
+                try:
+                    self.statement(rel, namespace, type_q, name, el, fragments)
+                except Exception as exc:      # one statement must not drop the others
+                    methods = self.declared(type_q, name) or [(None, None)]
+                    for _, m in methods:
+                        self.failed(type_q, name, m, rel, el["line"], exc)
+
+    def statement(self, rel: str, namespace: str, type_q: str, name: str, el: dict, fragments: dict) -> None:
+        aliases: dict = {}
+        found, capped = self.expand(el, rel, namespace, fragments, aliases)
+        methods = self.declared(type_q, name)
+        unread = [(home, line) for x, home, line in found if x is None]
+        found = [x for x in found if x[0] is not None]
+        title = f"MyBatis ${{}} in {_simple(type_q)}.{name}"
+        extra = [Splice(None, title, f"The statement is at {home}:{line}",
+                        "an <include> fragment of the statement was not found") for home, line in unread]
+        if capped:
+            self.out.note(f"{rel}:{el['line']}: the statement {namespace}.{name} is too deeply nested or too "
+                          "large to expand in full; calls to it are REVIEW")
+            extra.append(Splice(None, title, f"The statement is at {rel}:{el['line']}",
+                                "the statement is too deeply nested or too large to expand in full"))
+        self.out.add_id(f"{namespace}.{name}", [
+            Splice((1,), title, f"The statement is at {home}:{line} (${{{x}}})")
+            for x, home, line in found if not x.startswith("@") and x != "_databaseId"] + extra)
+        if not methods:
+            if found:
+                self.out.note(
+                    f"{rel}:{el['line']}: MyBatis ${{...}} in statement {namespace}.{name}, which has no "
+                    "mapper method in the scan; only calls that name it as a string are followed")
+            if type_q not in self.types:
+                return
+            methods = [(None, None)]
+        for owner, m in methods:
+            splices = [s for x, home, line in found
+                       for s in self.splice(x, owner, m, title, f"The statement is at {home}:{line}", aliases)]
+            self.add(type_q, name, m, True, splices + extra)
 
 
 def _tree(data: bytes) -> dict:

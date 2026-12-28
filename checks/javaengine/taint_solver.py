@@ -442,8 +442,8 @@ class _Solver:
             receiver = env.type_of(obj)
         types = [x for x in (receiver, *[owner.qualified for owner, _ in hits]) if x]
         name, n = call.get("name") or "", len(call.get("args") or [])
-        if not types:
-            return None if name in taint._NAME_MATCH_SKIP else self.statements.by_name(name, n)
+        if not types:      # no skip list: only names the repo's own mappers splice into SQL match
+            return self.statements.by_name(name, n)
         return self.statements.find(types, name, n)
 
     def statement_hits(self, found: mybatis.Statement, f, t: TypeDecl, m: Method, call: dict,
@@ -463,7 +463,7 @@ class _Solver:
                 continue
             if splice.review:
                 value = _review(value)
-            owner = splice.title.rsplit(" ", 1)[-1].partition(".")[0]
+            owner = splice.owner or splice.title.rsplit(" ", 1)[-1].partition(".")[0]
             sink = Sink("sql", owner, name, splice.args, "JAVA-INJ-001", "high",
                         title=splice.title, where=splice.where, review=splice.review)
             out.append(SinkHit(sink, value, f.path, line, _Node(t, m).method_key))
@@ -472,14 +472,18 @@ class _Solver:
     def apply(self, f, t: TypeDecl, m: Method, env: TypeEnv, writes: dict, call: dict,
               recv: Taint | None, args: list) -> CallOutcome:
         hits, ctor = self.targets(f, t, m, env, call)
-        found = None if call.get("k") == "new" else self.statement(f, t, env, call, hits)
-        if found is None:
-            return self.apply_methods(f, t, m, env, writes, call, recv, args, hits, ctor)
-        sinks = self.statement_hits(found, f, t, m, call, args)
-        if found.read and not any(_solvable(meth) for _, meth in hits):
-            return CallOutcome(None, None, sinks, True)
-        out = self.apply_methods(f, t, m, env, writes, call, recv, args, hits, ctor)
-        out.sink_hits = [*out.sink_hits, *sinks]
+        found = named = None
+        if call.get("k") != "new":
+            found = self.statement(f, t, env, call, hits)
+            if not any(_solvable(meth) for _, meth in hits):     # a written method is walked instead
+                named = self.statements.by_id(f, t, m, env, call, hits)
+        if found is not None and found.read and not any(_solvable(meth) for _, meth in hits):
+            out = CallOutcome(None, None, [], True)
+        else:
+            out = self.apply_methods(f, t, m, env, writes, call, recv, args, hits, ctor)
+        for statements in (found, named):
+            if statements is not None:
+                out.sink_hits = [*out.sink_hits, *self.statement_hits(statements, f, t, m, call, args)]
         return out
 
     def apply_methods(self, f, t: TypeDecl, m: Method, env: TypeEnv, writes: dict, call: dict,
