@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import re
 
-from languages.ruby.engine.deny import (_index, _is_deny_status, _is_store_read, _Run, _status, _stmt_exits,
+from languages.ruby.engine.deny import (_index, _is_deny_status, _is_store_read, _Run, _status,
                                         _trusted_store_read, expr_tree, stmt_exprs, walk_stmts)
 from languages.ruby.engine.identity import engine
+from languages.ruby.engine.identity_sources import _irs
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import AUTHENTICATE_SCOPE_RE, USER_VALUE_RE
@@ -306,6 +307,145 @@ def entry_gate(project: RubyProject, route, info, roots: list, framework: str, h
     return info
 
 
+# -- redefined comparisons, framework code and Warden strategies (demote only) ----------------------------------------
+# A project definition of one of these may change what a guard or a credential comparison answers: F3, F5 unproven.
+_COMPARISONS = frozenset({"==", "!=", "eql?", "equal?", "!", "nil?", "blank?", "present?", "secure_compare"})
+# A project definition of one of these may change what Devise, Warden, the router or the callback chain does when a
+# proven form relies on it: every form is unproven. `current_user` is allowed as an F4 reader only.
+_FRAMEWORK_NAMES = frozenset({
+    "constraints", "constraints_for", "devise_controller?", "warden", "authenticate!", "authenticate?",
+    "authenticated?", "performed?", "process_action", "redirect_to", "head", "render", "halt", "error!", "throw",
+    "raise", "sign_in", "current_user"})
+# Changing anything under one of these modules (reopen, *_eval, mixin) unproves every form.
+_FRAMEWORKS = ("AbstractController", "ActionController", "ActionDispatch", "Devise", "Warden", "Rack", "Sinatra",
+               "Grape")
+_NAMERS = ("alias_method", "define_method", "define_singleton_method")
+_CHANGERS = frozenset(_MIXINS + _EVALS + _NAMERS + ("module_exec", "remove_method", "undef_method", "helpers",
+                                                     "register"))
+_SENDS = ("send", "__send__", "public_send")
+_STRATEGIES = ("Warden::Strategies", "Devise::Strategies")
+
+
+def _file_defs(fir):
+    """(MethodIR list, every statement) of one file, block bodies and `def`s inside any expression included."""
+    stmts = list(fir.top)
+    methods = list(fir.top_methods)
+    for c in fir.classes:
+        stmts += c.body + c.concern_included
+        methods += c.methods + c.concern_class_methods
+    for m in methods:
+        stmts += default_stmts(m) + m.body
+    return methods, list(walk_stmts(stmts))
+
+
+def _sent(x: Expr) -> tuple[str, list[Expr]]:
+    """(method, arguments) of a call, seen through `send`."""
+    if x.name in _SENDS and x.args and x.args[0].kind in ("sym", "str"):
+        return str(x.args[0].value), x.args[1:]
+    return x.name, x.args
+
+
+def _name_of(a: Expr | None) -> str | None:
+    """The literal method name an argument of `alias` / `define_method` gives, else None."""
+    if a is not None and a.kind in ("sym", "str") and isinstance(a.value, str):
+        return a.value.lstrip(":")
+    if a is not None and a.kind == "call" and a.receiver is None and not a.args:
+        return a.name          # bareword in `alias new old`
+    return None
+
+
+def _defined(project: RubyProject):
+    """(name, plain) for every method the project defines anywhere, in any way. `plain` is (params, defaults, body,
+    partial) of a `def`, None for an alias, a macro or a `define_method`. A name that cannot be read is None."""
+    for fir in _irs(project):
+        methods, stmts = _file_defs(fir)
+        for m in methods:
+            yield m.name, (m.params, m.defaults, m.body, m.partial)
+        for st in stmts:
+            for x in (x for e in stmt_exprs(st) for x in expr_tree(e)):
+                if x.kind == "lambda" and x.value == "def":
+                    b = x.block
+                    yield x.name, (b.params, b.defaults, b.body, False) if b is not None else None
+                elif x.kind == "other" and x.value == "alias" and x.args:
+                    if x.args[0].kind != "gvar":
+                        yield _name_of(x.args[0]), None
+                elif x.kind == "call":
+                    name, args = _sent(x)
+                    if name in _NAMERS:
+                        yield _name_of(args[0]) if args and args[0].kind in ("sym", "str") else None, None
+                    elif name in _DECLARERS:
+                        for a in args:
+                            if a.kind in ("sym", "str"):
+                                yield str(a.value).lstrip(":"), None
+
+
+def _framework_name(name: str) -> bool:
+    return any(_under(name, root) for root in _FRAMEWORKS)
+
+
+def _root_const(e: Expr | None) -> str | None:
+    """The constant a receiver names, also as `X.singleton_class`."""
+    while e is not None and e.kind == "call" and e.name == "singleton_class":
+        e = e.receiver
+    text = _const_text(e)
+    return None if text is None else text.lstrip(":")
+
+
+def _changes_framework(project: RubyProject) -> bool:
+    if any(_framework_name(c) for c in project.classes):
+        return True
+    for fir in _irs(project):
+        for st in _file_defs(fir)[1]:
+            for x in (x for e in stmt_exprs(st) for x in expr_tree(e)):
+                if x.kind != "call":
+                    continue
+                target = _root_const(x.receiver)
+                if target is not None and _framework_name(target) and _sent(x)[0] in _CHANGERS:
+                    return True
+                # `on_load(:action_controller)` runs its block inside ActionController::Base
+                if (x.name == "on_load" and x.block is not None and x.args
+                        and str(x.args[0].value).startswith(("action_controller", "action_dispatch"))
+                        and any(y.kind == "lambda" and y.value == "def"
+                                or y.kind == "call" and _sent(y)[0] in _CHANGERS
+                                for s in walk_stmts(x.block.body) for e in stmt_exprs(s) for y in expr_tree(e))):
+                    return True
+    return False
+
+
+def _redefines_comparisons(project: RubyProject) -> bool:
+    hit = project.cache.get("proven_comparisons")
+    if hit is None:
+        hit = project.cache["proven_comparisons"] = any(
+            name is None or name in _COMPARISONS for name, _ in _defined(project))
+    return hit
+
+
+def _warden_strategies(project: RubyProject) -> bool:
+    """The project registers a Warden strategy: code of its own decides who Warden / Devise say the caller is."""
+    hit = project.cache.get("proven_strategies")
+    if hit is None:
+        hit = any(_under(a.lstrip(":"), s) for c in project.classes for a in project.ancestors(c) for s in _STRATEGIES)
+        for fir in () if hit else _irs(project):
+            for st in _file_defs(fir)[1]:
+                for x in (x for e in stmt_exprs(st) for x in expr_tree(e)):
+                    if x.kind == "call" and _sent(x)[0] == "add" and _root_const(x.receiver) == _STRATEGIES[0]:
+                        hit = True
+        project.cache["proven_strategies"] = hit
+    return hit
+
+
+def _framework_redefined(project: RubyProject) -> bool:
+    """The project changes a framework method or module a proven form relies on."""
+    hit = project.cache.get("proven_framework")
+    if hit is None:
+        forms = Forms(project, None, "rails")
+        hit = _changes_framework(project) or any(
+            name in _FRAMEWORK_NAMES and not (name == "current_user" and forms.plain_reader(name, plain))
+            for name, plain in _defined(project))
+        project.cache["proven_framework"] = hit
+    return hit
+
+
 class Forms:
     def __init__(self, project: RubyProject, cls: str | None, framework: str, helpers: dict | None = None):
         self.project, self.cls, self.framework, self.helpers = project, cls, framework, helpers
@@ -334,6 +474,7 @@ class Forms:
     def devise(self, name: str) -> bool:
         """Devise defines its helpers in Rails controllers only."""
         return (self.framework == "rails" and self.run._has_devise() and self.gem(name)
+                and not _warden_strategies(self.project)
                 and _DEVISE_HELPERS not in _reopens(self.project))
 
     # -- F1 -----------------------------------------------------------------------------------------------------------
@@ -346,6 +487,8 @@ class Forms:
 
     # -- F2 -----------------------------------------------------------------------------------------------------------
     def warden_object(self, r: Expr | None) -> bool:
+        if _warden_strategies(self.project):
+            return False
         if _bare(r, "warden"):
             return _no_args(r) and self.gem("warden")
         if r is None or r.kind != "call" or r.name != "[]" or len(r.args) != 1 or r.args[0].value != "warden":
@@ -368,71 +511,39 @@ class Forms:
         return not any(_under(c, name) or parts[0] in c.split("::")[1:] or (len(parts) == 1 and _under(c, name))
                        for c in self.project.classes)
 
-    def digest_call(self, x: Expr, params: set) -> bool:
-        """A call (chain) on Digest::*, OpenSSL::* or BCrypt::Password with plain arguments."""
-        if x.kind != "call" or x.receiver is None or x.block is not None or x.block_pass is not None or x.safe_nav \
-                or x.kwargs:
-            return False
-        r = x.receiver
-        if r.kind == "const":
-            name = str(r.value).lstrip(":")
-            root = name.split("::")[0]
-            if not (root in ("Digest", "OpenSSL") or name == "BCrypt::Password") or not self.library(root):
-                return False
-        elif not self.digest_call(r, params):
-            return False
-        return all((a.kind == "lvar" and a.value in params) or self.fixed(a, params) for a in x.args)
-
-    def fixed(self, x: Expr, params: set) -> bool:
-        """A value the client does not choose: a literal, a constant, `ENV`, or a digest of one."""
-        if x.kind in ("str", "sym", "int"):
+    def credential(self, x: Expr) -> bool:
+        """A string literal, `ENV["LIT"]` or `ENV.fetch("LIT")`."""
+        if x.kind == "str":
             return True
-        if x.kind == "const":
-            name = str(x.value).lstrip(":")
-            return not any(c == name or c.endswith("::" + name) for c in self.project.classes)
-        if x.kind == "call" and _const_text(x.receiver) == "ENV" and x.block is None and x.block_pass is None \
-                and not x.kwargs and not x.safe_nav and self.library("ENV"):
-            return (x.name in ("[]", "fetch") and bool(x.args) and x.args[0].kind == "str"
-                    and len(x.args) <= (1 if x.name == "[]" else 2)
-                    and all(a.kind in ("str", "const") for a in x.args))
-        return (self.digest_call(x, params)
-                and not any(t.kind == "lvar" and t.value in params for t in expr_tree(x)))
+        return (x.kind == "call" and x.name in ("[]", "fetch") and _const_text(x.receiver) == "ENV" and x.block is None
+                and x.block_pass is None and not x.kwargs and not x.safe_nav and len(x.args) == 1
+                and x.args[0].kind == "str" and self.library("ENV"))
+
+    def compares_one(self, x: Expr | None, param: str) -> bool:
+        """`==` or a library `secure_compare` of the bare block parameter `param` with a credential."""
+        if x is None or x.kind != "call" or x.block is not None or x.block_pass is not None or x.safe_nav or x.kwargs:
+            return False
+        recv = _const_text(x.receiver)
+        if x.name == "secure_compare" and recv in ("ActiveSupport::SecurityUtils", "Rack::Utils") and self.library(recv):
+            sides = list(x.args)
+        elif x.name == "==" and x.receiver is not None:
+            sides = [x.receiver, *x.args]
+        else:
+            return False
+        if len(sides) != 2:
+            return False
+        return any(p.kind == "lvar" and p.value == param and self.credential(c) for p, c in (sides, sides[::-1]))
 
     def block_compares(self, b: Block | None) -> bool:
-        """The body is exactly one comparison, or `&&` of comparisons, of a block parameter (or its digest) with a
-        value the client does not choose, and every block parameter appears in it."""
-        if b is None or len(b.body) != 1 or b.defaults or b.body[0].kind != "expr" or b.body[0].expr is None:
+        """The body is exactly one comparison of the first block parameter `&&` one of the second."""
+        if (b is None or len(b.params) != 2 or b.defaults or len(b.body) != 1 or b.body[0].kind != "expr"
+                or _redefines_comparisons(self.project)):
             return False
-        if not b.params or any(not p or p[0] in "*&" or p.endswith(":") for p in b.params):
+        if any(not p or p[0] in "*&" or p.endswith(":") for p in b.params) or b.params[0] == b.params[1]:
             return False
-        params = set(b.params)
-        whole = b.body[0].expr
-
-        def supplied(x: Expr) -> bool:
-            if x.kind == "lvar":
-                return x.value in params
-            return self.digest_call(x, params) and any(t.kind == "lvar" and t.value in params for t in expr_tree(x))
-
-        def compares(x: Expr | None) -> bool:
-            if x is None or x.kind != "call" or x.block is not None or x.block_pass is not None or x.safe_nav \
-                    or x.kwargs:
-                return False
-            if x.name in ("&&", "and"):
-                return len(x.args) == 1 and compares(x.receiver) and compares(x.args[0])
-            recv = _const_text(x.receiver)
-            if x.name == "secure_compare" and recv in ("ActiveSupport::SecurityUtils", "Rack::Utils", "OpenSSL") \
-                    and self.library(recv):
-                sides = list(x.args)
-            elif x.name == "==" and x.receiver is not None:
-                sides = [x.receiver, *x.args]
-            else:
-                return False
-            if len(sides) != 2:
-                return False
-            a, c = sides
-            return (supplied(a) and self.fixed(c, params)) or (supplied(c) and self.fixed(a, params))
-
-        return params <= {t.value for t in expr_tree(whole) if t.kind == "lvar"} and compares(whole)
+        e = b.body[0].expr
+        return (e is not None and e.kind == "call" and e.name == "&&" and e.receiver is not None and len(e.args) == 1
+                and self.compares_one(e.receiver, b.params[0]) and self.compares_one(e.args[0], b.params[1]))
 
     def http_call(self, e: Expr) -> bool:
         return (e.kind == "call" and e.receiver is None and e.name in _HTTP_AUTH and self.gem(e.name)
@@ -440,7 +551,7 @@ class Forms:
 
     def basic_macro(self, kw: dict) -> bool:
         """`http_basic_authenticate_with name:, password:` with literal strings or constants."""
-        return self.gem("http_basic_authenticate_with") and all(
+        return self.gem("http_basic_authenticate_with") and not _redefines_comparisons(self.project) and all(
             k in kw and kw[k].kind in ("str", "const") for k in ("name", "password"))
 
     # -- F4 -----------------------------------------------------------------------------------------------------------
@@ -484,6 +595,14 @@ class Forms:
     def reader(self, name: str) -> bool:
         m = self.lookup(name)
         return isinstance(m, MethodIR) and self._plain(m) and self.assignment(m.body[0], ("||=",)) == "@" + name
+
+    def plain_reader(self, name: str, plain: tuple | None) -> bool:
+        """A definition given as (params, defaults, body, partial) is an F4 reader called `name`."""
+        if plain is None:
+            return False
+        params, defaults, body, partial = plain
+        return (not partial and not params and not defaults and len(body) == 1
+                and self.assignment(body[0], ("||=",)) == "@" + name)
 
     @staticmethod
     def _plain(m: MethodIR) -> bool:
@@ -533,14 +652,14 @@ class Forms:
         if n == "[]":
             return (_bare(r, "session") and _no_args(r) and self.gem("session") and len(e.args) == 1
                     and e.args[0].kind in ("sym", "str") and isinstance(e.args[0].value, str) and not e.kwargs)
-        if not (_bare(r, "warden") and _no_args(r) and self.gem("warden") and _literal_args(e)):
+        if not (_bare(r, "warden") and self.warden_object(r) and _literal_args(e)):
             return False
         return n == "authenticated?" or (n == "user" and _no_args(e))
 
     def guard(self, s: Stmt, setters: set) -> bool:
         """`DENY unless P`, `DENY if !P`, `DENY if P.nil?` / `P.blank?`."""
         inner = _single_if(s)
-        if inner is None or not self.deny(_value(inner)):
+        if inner is None or not self.deny(_value(inner)) or _redefines_comparisons(self.project):
             return False
         c = s.cond
         if s.negated:
@@ -603,7 +722,7 @@ class Forms:
 
 def gate(project: RubyProject, route, info, proven: bool):
     """Demote a PROTECTED result none of whose trusted authenticators is a proven form. Never anything else."""
-    if info.state != "protected" or proven:
+    if info.state != "protected" or (proven and not _framework_redefined(project)):
         return info
     info.reasons = [f"{NOT_PROVEN}: {info.source}"]
     info.state, info.source = "unknown", "none"

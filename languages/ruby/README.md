@@ -130,11 +130,11 @@ other earlier code, so it can also taint a proven one that runs after it.
   `M.find_by_id(S)`, optionally under `if S`, where `S` is `session[<literal>]`, `cookies.signed[<literal>]`,
   `cookies.encrypted[<literal>]` or a warden read, and the model does not override the finder.
 - **F5. HTTP auth.** `http_basic_authenticate_with` with literal or constant `name:` and `password:`;
-  `authenticate_or_request_with_http_basic` / `_token`, or Sinatra `use Rack::Auth::Basic`, with a block whose body is
-  exactly one `==` / `secure_compare` comparison, or a `&&` of them, that names every block parameter. Each comparison
-  sets a parameter (or its `Digest::*` / `OpenSSL::*` digest) against a literal, a constant, `ENV[...]` / `ENV.fetch`,
-  or a `Digest::*`, `OpenSSL::*` or `BCrypt::Password` call on those; `secure_compare` only as
-  `ActiveSupport::SecurityUtils`, `Rack::Utils` or `OpenSSL`. A project method or class in it is not proven.
+  `authenticate_or_request_with_http_basic` / `_token`, or Sinatra `use Rack::Auth::Basic`, with a block that takes two
+  parameters and whose body is exactly `U == A && P == B`: `U` and `P` are those parameters in order, bare; `A` and `B`
+  are string literals, `ENV["LIT"]` or `ENV.fetch("LIT")`. Either side may come first, and either comparison may be
+  `ActiveSupport::SecurityUtils.secure_compare` / `Rack::Utils.secure_compare` of the same two values. Nothing else
+  (no digest or BCrypt call, constant, number, symbol, method call, `and` or `&`).
 - **F6. One step of indirection.** A project method (or filter block) whose body is exactly one call to an F1 helper, or
   to a method that is itself an F2, F3 or F5 form. Deeper chains are `unknown`.
 
@@ -143,6 +143,24 @@ Nothing else is proven. In particular: inline guards in an action or route body,
 `http_basic` / `http_digest` / `auth` / `oauth2` DSL, `Rack::JWT::Auth` and Digest middleware, Sinatra `redirect`,
 policy and role checks, methods with several statements or with parameters, and anything reached through `send`,
 `method_missing`, `define_method`, a constant or a lambda.
+
+**Redefinitions that unprove forms for the whole project** (a method defined anywhere in the project, in any file,
+class or block, by `def`, `alias`, `alias_method`, `define_method`, `define_singleton_method` or a declaring macro such
+as `delegate` / `attr_reader`):
+
+- F3 and F5 are not proven when the project defines `==`, `!=`, `eql?`, `equal?`, `!`, `nil?`, `blank?`, `present?` or
+  `secure_compare`, or defines a method whose name cannot be read (`define_method(name)`).
+- No form is proven when the project defines `constraints`, `constraints_for`, `devise_controller?`, `warden`,
+  `authenticate!`, `authenticate?`, `authenticated?`, `performed?`, `process_action`, `redirect_to`, `head`, `render`,
+  `halt`, `error!`, `throw`, `raise`, `sign_in`, or a `current_user` that is not an F4 reader; or when it reopens,
+  evaluates code in, or mixes into anything under `AbstractController`, `ActionController`, `ActionDispatch`, `Devise`,
+  `Warden`, `Rack`, `Sinatra` or `Grape` (`on_load(:action_controller)` with a mixin or a `def` counts). Common
+  helper names such as `authenticate!` or `render` therefore make every route of the project `unknown`.
+- F1, F2 and the Devise and Warden predicates of F3 are not proven when the project registers a Warden strategy
+  (`Warden::Strategies.add`, or a class under `Warden::Strategies` / `Devise::Strategies`).
+
+Rails middleware (`config.middleware`, `config.ru`) is read as earlier code for Rails controllers and for Sinatra and
+Grape apps, which may be mounted behind it.
 
 **Framework entry points.** A route is `unknown` when a project class or module in the ancestry of its controller, app
 or API (or a route helper) defines or aliases `initialize`, `process`, `process_action`, `dispatch`, `send_action`,

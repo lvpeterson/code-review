@@ -116,7 +116,7 @@ def test_sinatra_class_use_basic_credential_blocks(tmp_path, blk, state):
     ("authenticate_or_request_with_http_basic", UNKNOWN),
     ("authenticate_or_request_with_http_token { |t, o| true }", UNKNOWN),
     ("authenticate_or_request_with_http_basic { |u, p| u == 'a' && p == ENV['P'] }", PROTECTED),
-    ("authenticate_or_request_with_http_token { |t| ActiveSupport::SecurityUtils.secure_compare(t, ENV['T']) }", PROTECTED),
+    ("authenticate_or_request_with_http_token { |t| ActiveSupport::SecurityUtils.secure_compare(t, ENV['T']) }", UNKNOWN),    # one parameter
     ("authenticate_or_request_with_http_token { |t, o| ActiveSupport::SecurityUtils.secure_compare(t, ENV['T']) }", UNKNOWN),
     ("authenticate_or_request_with_http_token { |t, o| User.find_by(token: t) }", UNKNOWN),
 ])
@@ -366,11 +366,11 @@ def test_bare_include_of_unknown_module_in_block_unknown(tmp_path):
     assert a.state == UNKNOWN
 
 
-def test_bare_include_of_harmless_module_in_block_stays_protected(tmp_path):
+def test_bare_include_of_harmless_module_into_the_framework_is_unknown(tmp_path):
     init = "ActiveSupport.on_load(:action_controller) do\n  include Open\nend\n"
     a = resolve(tmp_path, app=AUTH_APP, ctrl=IDX,
                 extra_files={"config/initializers/x.rb": init, "app/controllers/concerns/open.rb": HARMLESS})
-    assert a.state == PROTECTED
+    assert a.state == UNKNOWN
 
 
 def test_bare_include_in_block_targets_only_named_class(tmp_path):

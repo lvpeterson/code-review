@@ -422,7 +422,9 @@ def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
 
     # Identity set before a check makes the check untrusted: project middleware runs first, then the filters in
     # declaration order (a filter that may apply counts), then the route block.
-    run = middleware_running(project, [m[0] for m in app.middleware if m[0] != UNRESOLVED])
+    # (Rails middleware, config.ru included, also runs before an app mounted from Rails routes)
+    run = middleware_running(project, [m[0] for m in app.middleware if m[0] != UNRESOLVED]
+                             + rails_middleware_names(project))
     run.add_warden("warden hook", hook_taint(project))
     proven += basic          # Rack::Auth::Basic reads only the Authorization header, not the session
     setters: set = set()     # `@current_x` set by earlier filters

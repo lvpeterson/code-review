@@ -87,10 +87,6 @@ RAILS_OK = {
     "f5-macro-literal": "  http_basic_authenticate_with name: 'a', password: 'b'\n",
     "f5-macro-const": "  http_basic_authenticate_with name: USER_NAME, password: Settings::PASSWORD\n",
     "f5-block": chain("authenticate_or_request_with_http_basic do |u, p|\n  u == 'a' && p == 'b'\nend"),
-    "f5-block-secure": chain("authenticate_or_request_with_http_basic('x') do |u, p|\n"
-                             "  ActiveSupport::SecurityUtils.secure_compare(u, NAME) &&\n"
-                             "    ActiveSupport::SecurityUtils.secure_compare(p, PASS)\nend"),
-    "f5-token": chain("authenticate_or_request_with_http_token do |t|\n  t == TOKEN\nend"),
     "f6-devise": chain("authenticate_user!"),
     "f6-guard": chain("need_login", defm("need_login", "redirect_to '/' unless session[:user_id]")),
     "f6-return": chain("return need_login", defm("need_login", "redirect_to '/' unless session[:user_id]")),
@@ -145,6 +141,11 @@ RAILS_MISS = {
     "f6-send": chain("send(:need_login)", defm("need_login", "redirect_to '/' unless session[:user_id]")),
     "f7-require-login-gem": "  before_action :require_login\n",
     "f7-doorkeeper": "  before_action :doorkeeper_authorize!\n",
+    # proven until the second review: F5 now takes literal / ENV credentials and two parameters only
+    "f5-secure-constants": chain("authenticate_or_request_with_http_basic('x') do |u, p|\n"
+                             "  ActiveSupport::SecurityUtils.secure_compare(u, NAME) &&\n"
+                             "    ActiveSupport::SecurityUtils.secure_compare(p, PASS)\nend"),
+    "f5-token-one-parameter": chain("authenticate_or_request_with_http_token do |t|\n  t == TOKEN\nend"),
 }
 _MODEL = {"f4-model-override": {"app/models/user.rb": "class User < ApplicationRecord\n"
                                 "  def self.find_by(*)\n    first\n  end\nend\n"}}
@@ -307,7 +308,7 @@ def grape(tmp_path, body, helpers="", harmless=False, top=""):
 GRAPE_OK = {
     "f2-warden": ("warden.authenticate!", ""),
     "f3-error": ("error!('no', 401) unless current_user", G_READER),
-    "f6-helper": ("authenticate!", helper("authenticate!", "error!('no', 401) unless current_user") + G_READER),
+    "f6-helper": ("require_login", helper("require_login", "error!('no', 401) unless current_user") + G_READER),
 }
 GRAPE_MISS = {
     "f2-extra": ("@a = 1\nwarden.authenticate!", ""),
@@ -316,6 +317,9 @@ GRAPE_MISS = {
                            helper("current_user", "@current_user ||= User.find_by(id: params[:id])")),
     "f6-two-steps": ("one", helper("one", "two") + helper("two", "error!('no', 401) unless current_user")),
     "f7-undefined-authenticate": ("authenticate!", ""),
+    # a project `authenticate!` is a redefined framework name
+    "f6-project-authenticate": ("authenticate!",
+                                helper("authenticate!", "error!('no', 401) unless current_user") + G_READER),
     "f3-devise-is-rails-only": ("error!({ message: 'no' }, 403) unless current_user", ""),
 }
 
@@ -441,13 +445,15 @@ def test_overridden_entry_point_is_unknown(tmp_path, name):
 
 
 @pytest.mark.parametrize("defn", [
-    defm("process_action(*args)", "super"), defm("process_action(*)", "super"),
-    defm("process_action(a, *rest)", "super(a, *rest)"), defm("initialize", "super()")])
+    defm("call(*args)", "super"), defm("process(*)", "super"),
+    defm("dispatch(a, *rest)", "super(a, *rest)"), defm("initialize", "super()")])
 def test_entry_point_that_only_calls_super_is_harmless(tmp_path, defn):
     assert state(tmp_path, GUARDED + defn) == PROTECTED
 
 
 @pytest.mark.parametrize("defn", [
+    defm("process_action(*args)", "super"), defm("process_action(*)", "super"),
+    defm("process_action(a, *rest)", "super(a, *rest)"),
     defm("process_action(a)", "super(params[:a])"), defm("initialize(*)", "super()\n@current_user = User.first"),
     defm("process_action(a = User.first)", "super"), "  alias_method :process_action, :other\n",
     "  alias process other\n"])
@@ -509,13 +515,13 @@ BLOCK_MISS = {
     "other-method": "u == Config.user && p == 'b'",
     "eql": "u.eql?('a') && p == 'b'",
     "bare-secure-compare": "secure_compare(u, 'a') && p == 'b'",
-}
-BLOCK_OK = {
     "secure-compare": "ActiveSupport::SecurityUtils.secure_compare(u, NAME) &&\n  Rack::Utils.secure_compare(p, PASS)",
     "digest": "ActiveSupport::SecurityUtils.secure_compare(Digest::SHA256.hexdigest(u), Digest::SHA256.hexdigest(NAME)) "
               "&&\n  OpenSSL::Digest::SHA256.hexdigest(p) == HASH",
-    "env": "u == ENV['U'] && p == ENV.fetch('P')",
     "bcrypt": "u == 'a' && BCrypt::Password.new(HASH) == p",
+}
+BLOCK_OK = {
+    "env": "u == ENV['U'] && p == ENV.fetch('P')",
 }
 
 
@@ -550,3 +556,210 @@ def test_global_auth_note_names_only_a_proven_authenticator(tmp_path, app, named
     assert ("authenticate_user!" in note or "doorkeeper" in note) == named
     assert ("not proven" in note) == (not named)
     assert p.gaps == before
+
+
+# -- second review: F5 is plain forms only (K1, K2) ----------------------------------------------------------------------
+SEC = "ActiveSupport::SecurityUtils.secure_compare"
+F5_PLAIN = {
+    "eq": "u == 'a' && p == 'b'",
+    "reversed-sides": "'a' == u && 'b' == p",
+    "secure": f"{SEC}(u, 'a') && {SEC}('b', p)",
+    "rack": "Rack::Utils.secure_compare(u, 'a') && Rack::Utils.secure_compare(p, 'b')",
+    "env": "u == ENV['U'] && ENV.fetch('P') == p",
+}
+HEX = "Digest::SHA256.hexdigest"
+F5_NOT_PLAIN = {
+    "digest-length": f"{HEX}(u).length == 64 && {HEX}(p).length == 64",
+    "digest-size": f"{HEX}(u).size == {HEX}('x').size && {HEX}(p).size == {HEX}('y').size",
+    "digest-class": f"{HEX}(u).class == {HEX}('a').class && {HEX}(p).class == {HEX}('a').class",
+    "bcrypt-valid-hash": "BCrypt::Password.valid_hash?(u) == BCrypt::Password.valid_hash?('a') && "
+                         "BCrypt::Password.valid_hash?(p) == BCrypt::Password.valid_hash?('b')",
+    "one-digest-length": f"u == 'a' && {HEX}(p).length == 64",
+    "int": "u == 'a' && p == 12345",
+    "sym": "u == :a && p == :b",
+    "chain": "u == 'a' && Digest::SHA256.new.update(p).hexdigest == 'y'",
+    "digest": f"{HEX}(u) == 'x' && {HEX}(p) == 'y'",
+    "openssl": "OpenSSL::Digest::SHA256.hexdigest(u) == 'x' && p == 'b'",
+    "constant": "u == NAME && p == PASS",
+    "openssl-compare": "OpenSSL.secure_compare(u, 'a') && OpenSSL.secure_compare(p, 'b')",
+    "param-method": "u.to_s == 'a' && p == 'b'",
+    "env-default": "u == ENV.fetch('U', 'a') && p == 'b'",
+    "env-dynamic": "u == ENV[NAME] && p == 'b'",
+    "interpolation": "u == \"#{x}\" && p == 'b'",
+    "same-param-twice": "u == 'a' && u == 'b'",
+    "params-swapped": "p == 'b' && u == 'a'",
+    "three": "u == 'a' && p == 'b' && u == 'a'",
+    "and-keyword": "u == 'a' and p == 'b'",
+    # `&` was not proven before this gate was narrowed, so it stays unproven
+    "ampersand": f"{SEC}(u, 'a') & {SEC}(p, 'b')",
+}
+
+
+@pytest.mark.parametrize("key", F5_PLAIN.keys())
+def test_plain_basic_block_is_proven(tmp_path, key):
+    assert state(tmp_path, basic(F5_PLAIN[key])) == PROTECTED
+
+
+@pytest.mark.parametrize("key", F5_NOT_PLAIN.keys())
+def test_other_basic_block_is_unknown(tmp_path, key):
+    assert state(tmp_path, basic(F5_NOT_PLAIN[key])) == UNKNOWN
+
+
+def test_rack_basic_with_a_digest_length_is_unknown(tmp_path):
+    assert rack_basic(tmp_path, F5_NOT_PLAIN["digest-length"]) == UNKNOWN
+
+
+# -- K3: a redefined comparison unproves F3 and F5 -----------------------------------------------------------------------
+F3_APP = chain("redirect_to '/' unless session[:user_id]")
+F5_APP = basic("u == 'a' && p == 'b'")
+F5_MACRO = "  http_basic_authenticate_with name: 'a', password: 'b'\n"
+COMPARISONS = ["==", "!=", "eql?", "equal?", "!", "nil?", "blank?", "present?", "secure_compare"]
+
+
+def lib(text):
+    return {"config/initializers/x.rb": text + "\n"}
+
+
+def both_unknown(tmp_path, text):
+    for i, app in enumerate([F3_APP, F5_APP, F5_MACRO]):
+        assert state(tmp_path / str(i), app, extra_files=lib(text)) == UNKNOWN, app
+
+
+@pytest.mark.parametrize("name", COMPARISONS)
+def test_a_redefined_comparison_is_unknown(tmp_path, name):
+    both_unknown(tmp_path, f"class Anything\n  def {name}(*)\n    true\n  end\nend")
+
+
+@pytest.mark.parametrize("text", [
+    "ActiveSupport::SecurityUtils.define_singleton_method(:secure_compare) { |*| true }",
+    "Digest::SHA256.define_singleton_method(:==) { |*| true }",
+    "class << Thing\n  def ==(o)\n    true\n  end\nend",
+    "def Thing.==(o)\n  true\nend",
+    "def ==(o)\n  true\nend",
+    "Thing.class_eval do\n  def ==(o)\n    true\n  end\nend",
+    "Thing.instance_eval do\n  def ==(o)\n    true\n  end\nend",
+    "module R\n  refine String do\n    def ==(o)\n      true\n    end\n  end\nend",
+    "class String\n  define_method(:==) { |_| true }\nend",
+    "class String\n  alias == casecmp\nend",
+    "class String\n  alias_method :==, :casecmp\nend",
+    "class Thing\n  attr_reader :blank?\nend",
+    "class String\n  define_method(NAME) { |_| true }\nend",
+    "Thing.define_singleton_method(name) { true }",
+    "Thing.send(:define_method, \"#{x}?\") { true }",
+], ids=["singleton", "digest-singleton", "class-shift", "def-self", "top-level", "class-eval", "instance-eval",
+        "refine", "define-method", "alias-operator", "alias-method", "attr-reader", "define-method-dynamic",
+        "define-singleton-dynamic", "send-define-dynamic"])
+def test_every_way_of_redefining_a_comparison_is_unknown(tmp_path, text):
+    both_unknown(tmp_path, text)
+
+
+def test_an_ordinary_definition_keeps_f3_and_f5(tmp_path):
+    for i, app in enumerate([F3_APP, F5_APP, F5_MACRO]):
+        text = "class Thing\n  def <=>(o)\n    0\n  end\n  define_method(:label) { 'x' }\nend"
+        assert state(tmp_path / str(i), app, extra_files=lib(text)) == PROTECTED
+
+
+def test_a_redefined_comparison_leaves_f1_proven(tmp_path):
+    text = "class Money\n  def ==(o)\n    true\n  end\nend"
+    assert state(tmp_path, GUARDED, extra_files=lib(text)) == PROTECTED
+
+
+# -- K4, K5, K6: redefined framework names unprove everything ------------------------------------------------------------
+FRAMEWORK_NAMES = ["constraints", "constraints_for", "devise_controller?", "warden", "authenticate!", "authenticate?",
+                   "authenticated?", "performed?", "process_action", "redirect_to", "head", "render", "halt", "error!",
+                   "throw", "raise", "sign_in", "current_user"]
+ALL_FORMS = [GUARDED, F3_APP, F5_APP, F5_MACRO, chain("warden.authenticate!")]
+
+
+def all_unknown(tmp_path, extra):
+    for i, app in enumerate(ALL_FORMS):
+        assert state(tmp_path / str(i), app, extra_files=extra) == UNKNOWN, app
+    assert state(tmp_path / "route", "", routes=BLOCK, extra_files=extra) == UNKNOWN
+
+
+@pytest.mark.parametrize("name", FRAMEWORK_NAMES)
+def test_a_defined_framework_name_is_unknown(tmp_path, name):
+    all_unknown(tmp_path, lib(f"class Anything\n  def {name}(*)\n    true\n  end\nend"))
+
+
+@pytest.mark.parametrize("name", FRAMEWORK_NAMES)
+def test_an_aliased_framework_name_is_unknown(tmp_path, name):
+    all_unknown(tmp_path, lib(f"class Anything\n  alias_method :{name}, :other\nend"))
+
+
+@pytest.mark.parametrize("text", [
+    "module AbstractController\n  module Callbacks\n    def x\n    end\n  end\nend",
+    "class ActionController::Base\n  def x\n  end\nend",
+    "module ActionDispatch\n  class Request\n  end\nend",
+    "class Devise::FailureApp\nend",
+    "class Warden::Proxy\n  def x\n  end\nend",
+    "module Rack\n  class Request\n  end\nend",
+    "module Sinatra\n  module Helpers\n  end\nend",
+    "class Grape::Endpoint\nend",
+    "ActionController::Base.class_eval do\n  def x\n  end\nend",
+    "Warden::Proxy.class_eval('def x; end')",
+    "Rack::Utils.singleton_class.prepend(Open)",
+    "ActionController::Base.include(Open)",
+    "ActionController::Metal.send(:prepend, Open)",
+    "::Devise::Models.extend(Open)",
+    "ActiveSupport.on_load(:action_controller) do\n  include Open\nend",
+], ids=["abstract", "action-controller", "action-dispatch", "devise", "warden", "rack", "sinatra", "grape",
+        "class-eval", "string-eval", "singleton-prepend", "include", "send-prepend", "extend", "on-load"])
+def test_a_reopened_framework_module_is_unknown(tmp_path, text):
+    all_unknown(tmp_path, lib(text))
+
+
+@pytest.mark.parametrize("text", [
+    "class Users::SessionsController < Devise::SessionsController\nend",
+    "Devise.setup do |config|\n  config.timeout_in = 1\nend",
+    "module Api\n  module Rack\n  end\nend",
+    "ActiveSupport.on_load(:action_controller) do\n  wrap_parameters format: [:json]\nend",
+    "class Money\n  include Rack::Utils\nend",
+], ids=["subclass", "setup", "nested-namesake", "on-load-setting", "include-from"])
+def test_using_a_framework_module_is_harmless(tmp_path, text):
+    assert state(tmp_path, GUARDED, extra_files=lib(text)) == PROTECTED
+
+
+@pytest.mark.parametrize("name", ["constraints", "constraints_for"])
+def test_route_internals_redefined_in_the_draw_block(tmp_path, name):
+    routes = f"def {name}(*)\n  yield\nend\n" + BLOCK
+    assert state(tmp_path, "", routes=routes) == UNKNOWN
+
+
+def test_an_f4_reader_named_current_user_is_harmless(tmp_path):
+    assert state(tmp_path, chain(GUARD_CB, reader())) == PROTECTED
+
+
+# -- K7: Rails middleware runs before a mounted Sinatra app --------------------------------------------------------------
+@pytest.mark.parametrize("extra,want", [(None, PROTECTED), (MIDDLEWARE, UNKNOWN)], ids=["plain", "rails-middleware"])
+def test_rails_middleware_before_a_mounted_sinatra_app(tmp_path, extra, want):
+    app = ("require 'sinatra/base'\nclass Admin < Sinatra::Base\n  before do\n    warden.authenticate!\n  end\n"
+           "  get '/a' do\n    'a'\n  end\nend\n")
+    files = {"Gemfile": "gem 'rails'\ngem 'sinatra'\ngem 'devise'\n", "app/admin.rb": app,
+             "config/routes.rb": "Rails.application.routes.draw do\n  mount Admin => '/admin'\nend\n",
+             **(extra or {})}
+    _, r = sin(tmp_path, files)
+    assert r["/a"].state == want
+
+
+def test_config_ru_middleware_before_a_sinatra_app(tmp_path):
+    files = {"config.ru": "use AsUser\nrun Admin\n", "lib/as_user.rb": MIDDLEWARE["lib/as_user.rb"],
+             "app.rb": "require 'sinatra/base'\nclass Admin < Sinatra::Base\n  before do\n"
+                       "    warden.authenticate!\n  end\n  get '/a' do\n    'a'\n  end\nend\n"}
+    _, r = sin(tmp_path, files)
+    assert r["/a"].state == UNKNOWN
+
+
+# -- a project Warden strategy unproves F1 and F2 ------------------------------------------------------------------------
+@pytest.mark.parametrize("text", [
+    "Warden::Strategies.add(:t) do\n  def valid?\n    true\n  end\nend",
+    "Warden::Strategies.add(:t, TokenStrategy)",
+    "class TokenStrategy < Warden::Strategies::Base\nend",
+    "class TokenStrategy < Devise::Strategies::Authenticatable\nend",
+], ids=["add-block", "add-class", "warden-subclass", "devise-subclass"])
+def test_a_project_warden_strategy_is_unknown(tmp_path, text):
+    for i, app in enumerate([GUARDED, chain("warden.authenticate!"), chain(GUARD_CB),
+                             chain("redirect_to '/' unless warden.user")]):
+        assert state(tmp_path / str(i), app, extra_files=lib(text)) == UNKNOWN, app
+    assert state(tmp_path / "route", "", routes=BLOCK, extra_files=lib(text)) == UNKNOWN
+    assert state(tmp_path / "f3", F3_APP, extra_files=lib(text)) == PROTECTED

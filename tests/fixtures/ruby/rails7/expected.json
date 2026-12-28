@@ -33,6 +33,12 @@
     [
       "RB-AUTHN-002",
       "config/routes.rb",
+      5,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHN-002",
+      "config/routes.rb",
       6,
       "REVIEW"
     ],
@@ -41,6 +47,12 @@
       "config/routes.rb",
       9,
       null
+    ],
+    [
+      "RB-AUTHN-002",
+      "config/routes.rb",
+      9,
+      "REVIEW"
     ],
     [
       "RB-AUTHN-002",
@@ -61,10 +73,28 @@
       "REVIEW"
     ],
     [
+      "RB-AUTHN-002",
+      "config/routes.rb",
+      22,
+      "REVIEW"
+    ],
+    [
       "IDOR-001",
       "config/routes/admin.rb",
       2,
       null
+    ],
+    [
+      "RB-AUTHN-002",
+      "config/routes/admin.rb",
+      2,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHN-002",
+      "engines/billing/config/routes.rb",
+      2,
+      "REVIEW"
     ]
   ],
   "routes": {
@@ -84,20 +114,20 @@
     "PUT /users/password": "anonymous",
     "POST /users/password": "anonymous",
     "GET /": "anonymous",
-    "GET /posts": "protected",
-    "POST /posts": "protected",
-    "GET /posts/:id": "protected",
+    "GET /posts": "unknown",
+    "POST /posts": "unknown",
+    "GET /posts/:id": "unknown",
     "GET /widgets": "unknown",
-    "GET /profiles/:id": "protected",
-    "PATCH /profiles/:id": "protected",
-    "PUT /profiles/:id": "protected",
-    "GET /admin/users": "protected",
-    "DELETE /admin/users/:id": "protected",
+    "GET /profiles/:id": "unknown",
+    "PATCH /profiles/:id": "unknown",
+    "PUT /profiles/:id": "unknown",
+    "GET /admin/users": "unknown",
+    "DELETE /admin/users/:id": "unknown",
     "GET /mobile/items": "unknown",
     "POST /mobile/items": "unknown",
     "ANY /sidekiq": "unknown",
-    "GET /billing/invoices": "protected",
-    "GET /reports": "protected",
+    "GET /billing/invoices": "unknown",
+    "GET /reports": "unknown",
     "GET /api/status": "unprotected",
     "GET /api/things": "unknown",
     "POST /api/things": "unknown"
