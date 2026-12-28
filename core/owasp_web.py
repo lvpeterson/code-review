@@ -216,6 +216,7 @@ _add(["GO-SCA-003", "GO-SCA-004", "GO-SCA-005"], "A03", "A08", None)
 _add(["MASS-001"], "A06", "A04", "API3")
 # Injection family. API8 mirrors DNL-INJ-*; it only appears on an API surface.
 _add(["SQLI-001", "CMD-001", "SORT-001"], "A05", "A03", "API8")
+_add(["PHP-INJ-001", "PHP-INJ-002"], "A05", "A03", "API8")    # PHP engine (checks/php/)
 _add(["VALID-001", "VALID-002"], "A05", "A03", None)         # CWE-20 sits under Injection in both lists
 _add(["PATH-001", "REDIRECT-001"], "A01", "A01", None)       # as DNL-PATH-001 / DNL-REDIR-001
 # SSRF: merged into A01 in 2025, A10 in 2021. API7 is tagged unconditionally.

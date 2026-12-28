@@ -1,0 +1,186 @@
+"""Names the value engine knows: sources, dangerous calls and safe forms. Data only; `flow.py` reads it.
+
+The safe forms and the settings that are not client input are the design's lists. Adding one is a change of the
+design. A name here has its meaning only for code that is certainly not the project's.
+"""
+from __future__ import annotations
+
+import re
+from enum import Enum
+
+
+class Use(Enum):
+    SQL = "SQL"                 # SQL text outside quotes
+    SQL_QUOTED = "SQL_QUOTED"   # SQL text between quotes
+    COMMAND = "COMMAND"
+    HTML = "HTML"               # HTML text, and an attribute in double quotes
+    HTML_ATTR = "HTML_ATTR"     # an attribute in quotes of either kind
+    URL = "URL"
+    PATH_READ = "PATH_READ"
+    PATH_WRITE = "PATH_WRITE"
+    REGEX = "REGEX"
+    CODE = "CODE"
+    INCLUDE = "INCLUDE"
+    SERIAL = "SERIAL"
+    TEMPLATE = "TEMPLATE"
+    HEADER = "HEADER"
+    LOG = "LOG"
+
+
+ALL_USES = frozenset(Use)
+# What a number or a boolean is safe for. A number the client chose is still a name the client chose.
+NUMBER_SAFE = ALL_USES - {Use.PATH_WRITE}
+
+# ---------------------------------------------------------------- sources
+
+SUPERGLOBALS = frozenset({"_GET", "_POST", "_REQUEST", "_COOKIE", "_FILES", "HTTP_GET_VARS", "HTTP_POST_VARS",
+                          "HTTP_COOKIE_VARS", "HTTP_POST_FILES", "HTTP_RAW_POST_DATA"})
+# keys of $_SERVER and of the environment that the client sets
+REQUEST_KEY = re.compile(r"HTTP_\w*|REQUEST_URI|QUERY_STRING|PATH_INFO|PHP_SELF")
+SERVER_ARRAYS = frozenset({"_SERVER", "HTTP_SERVER_VARS"})
+ENV_ARRAYS = frozenset({"_ENV", "HTTP_ENV_VARS"})
+# the parts of an upload that the server makes up; the rest comes from the client
+UPLOAD_SERVER_KEYS = frozenset({"tmp_name", "size", "error"})
+SOURCE_FUNCTIONS = frozenset({"getallheaders", "apache_request_headers", "filter_input", "filter_input_array"})
+STREAM_READERS = frozenset({"file_get_contents", "fopen", "file", "stream_get_contents"})
+
+# methods that read the request: of `$request`, `request()` and their bags, and of the two facades
+REQUEST_READERS = frozenset({
+    "input", "get", "query", "post", "header", "cookie", "all", "only", "except", "json", "file", "route", "string",
+    "str", "getcontent", "toarray", "getpayload", "validated", "safe", "collect", "keys", "segment", "path", "url",
+    "fullurl", "getrequesturi", "getpathinfo", "getquerystring", "bearertoken", "useragent"})
+REQUEST_RECEIVERS = re.compile(r"(\$request|\$this->request|request\(\))(->(query|request|attributes|headers|cookies"
+                               r"|files|server))?")
+REQUEST_FACADES = frozenset({"request", "input"})
+# framework helpers that make a number or a boolean of a request value
+TYPED_READERS = frozenset({"integer", "float", "boolean", "getint", "getboolean"})
+
+# ---------------------------------------------------------------- safe forms
+
+NUMBER_CASTS = frozenset({"int", "integer", "float", "double", "real", "bool", "boolean"})
+NUMBER_FUNCTIONS = frozenset({"intval", "floatval", "doubleval", "boolval"})
+NUMBER_TYPES = frozenset({"int", "float", "bool"})
+INT_FILTERS = frozenset({"FILTER_VALIDATE_INT"})
+# filters that validate a number or a boolean but are not on the list: not certain either way
+OTHER_NUMBER_FILTERS = frozenset({"FILTER_VALIDATE_FLOAT", "FILTER_VALIDATE_BOOLEAN", "FILTER_VALIDATE_BOOL"})
+SQL_ESCAPERS = frozenset({"mysqli_real_escape_string", "mysqli_escape_string"})
+SQL_ESCAPE_METHODS = {"mysqli": frozenset({"real_escape_string", "escape_string"}), "pdo": frozenset({"quote"})}
+# escapers that are not on the list: inside quotes "cannot tell", outside them as if there were none
+OTHER_SQL_ESCAPERS = frozenset({"mysql_real_escape_string", "mysql_escape_string", "pg_escape_string",
+                                "sqlite_escape_string", "db2_escape_string"})
+OTHER_SQL_QUOTERS = frozenset({"pg_escape_literal", "pg_escape_identifier"})     # these add their own quotes
+HTML_ESCAPERS = frozenset({"htmlspecialchars", "htmlentities"})
+SHELL_ESCAPERS = frozenset({"escapeshellarg"})
+
+# ---------------------------------------------------------------- settings that are not the client's
+
+SETTING_FUNCTIONS = frozenset({"config", "env"})        # their second argument is what they may give instead
+SETTING_CONSTANTS = frozenset({"__DIR__", "__FILE__", "__LINE__", "__CLASS__", "__FUNCTION__", "__METHOD__",
+                               "__NAMESPACE__", "__TRAIT__", "DIRECTORY_SEPARATOR", "PATH_SEPARATOR", "PHP_EOL",
+                               "PHP_VERSION", "PHP_INT_MAX", "PHP_INT_MIN", "PHP_INT_SIZE", "PHP_OS",
+                               "PHP_OS_FAMILY", "E_ALL", "E_ERROR"})
+URL_HELPERS = frozenset({"route", "url"})       # Laravel
+
+# ---------------------------------------------------------------- what other built-in functions give back
+
+# a boolean or a small number, whatever they are given
+PREDICATES = frozenset({
+    "is_int", "is_integer", "is_long", "is_numeric", "is_string", "is_array", "is_bool", "is_float", "is_null",
+    "is_object", "is_scalar", "is_callable", "is_resource", "is_file", "is_dir", "is_readable", "is_writable",
+    "file_exists", "isset", "empty", "in_array", "array_key_exists", "function_exists", "class_exists",
+    "method_exists", "property_exists", "defined", "str_contains", "str_starts_with", "str_ends_with", "preg_match",
+    "ctype_digit", "ctype_alpha", "ctype_alnum", "ctype_xdigit", "password_verify", "hash_equals", "checkdate"})
+# text that only depends on the text given: plain when everything given is plain
+PURE = frozenset({
+    "trim", "ltrim", "rtrim", "strtolower", "strtoupper", "mb_strtolower", "mb_strtoupper", "ucfirst", "lcfirst",
+    "ucwords", "str_replace", "str_ireplace", "substr", "mb_substr", "str_pad", "str_repeat", "explode", "dirname",
+    "basename", "realpath", "nl2br", "addslashes", "strip_tags", "urlencode", "rawurlencode", "urldecode",
+    "rawurldecode", "stripslashes", "html_entity_decode", "htmlspecialchars", "htmlentities", "str_split", "strrev",
+    "substr_replace", "preg_replace", "array_keys", "array_values", "array_merge", "range", "array_fill",
+    "array_combine", "array_flip", "strval", "array_slice", "array_unique", "array_reverse", "array_filter",
+    "array_column", "preg_quote", "escapeshellarg", "escapeshellcmd", "json_encode", "nl_langinfo"})
+# these pick or move whole values and change none of them
+SELECTORS = frozenset({"array_values", "array_slice", "array_unique", "array_reverse", "array_filter", "array_pop",
+                       "array_shift", "current", "reset", "end", "next", "prev", "array_merge", "array_column",
+                       "strval", "array_merge_recursive", "array_replace", "array_diff", "array_intersect"})
+# numbers and digests: harmless in fact, but not on the list, so never certain and never safe
+MEASURES = frozenset({
+    "md5", "sha1", "hash", "hash_hmac", "crc32", "password_hash", "crypt", "bin2hex", "base64_encode", "strlen",
+    "mb_strlen", "count", "sizeof", "strpos", "stripos", "strrpos", "time", "microtime", "rand", "mt_rand",
+    "random_int", "abs", "round", "floor", "ceil", "number_format", "array_sum", "uniqid", "strtotime", "ord",
+    "substr_count", "str_word_count"})
+
+# functions that may replace a variable given to them: name -> the positions (None after the first listed one)
+BY_REF = {
+    "preg_match": (2,), "preg_match_all": (2,), "parse_str": (1,), "mb_parse_str": (1,), "exec": (1, 2),
+    "system": (1,), "passthru": (1,), "proc_open": (2,), "fsockopen": (2, 3), "pfsockopen": (2, 3),
+    "getimagesize": (1,), "getimagesizefromstring": (1,), "similar_text": (2,), "str_replace": (3,),
+    "str_ireplace": (3,), "preg_replace": (4,), "preg_replace_callback": (4,), "preg_replace_callback_array": (3,),
+    "curl_multi_exec": (1,), "curl_multi_info_read": (1,), "flock": (2,), "settype": (0,), "headers_sent": (0, 1),
+    "openssl_sign": (1,), "openssl_random_pseudo_bytes": (1,), "openssl_public_encrypt": (1,),
+    "openssl_private_encrypt": (1,), "openssl_public_decrypt": (1,), "openssl_private_decrypt": (1,),
+    "openssl_encrypt": (5,), "openssl_seal": (1, 2), "openssl_open": (1,), "openssl_x509_export": (1,),
+    "openssl_pkey_export": (1,), "openssl_csr_export": (1,), "openssl_pkcs12_read": (1,),
+    "xml_parse_into_struct": (2, 3), "mysqli_stmt_bind_result": (1,), "bind_result": (0,), "bindcolumn": (1,),
+    "bindparam": (1,), "mysqli_poll": (0, 1, 2), "stream_select": (0, 1, 2), "socket_select": (0, 1, 2),
+    "array_push": (0,), "array_unshift": (0,), "array_splice": (0,), "sscanf": (2,), "fscanf": (2,),
+    "msg_receive": (2, 4, 7), "dns_get_record": (2, 3), "getmxrr": (1, 2), "mb_convert_variables": (2,),
+    "apcu_fetch": (1,), "apc_fetch": (1,), "stream_socket_client": (1, 2), "stream_socket_server": (1, 2),
+    "stream_socket_accept": (2,), "pcntl_wait": (0,), "pcntl_waitpid": (1,), "ldap_get_option": (2,),
+    "ldap_parse_result": (2, 3, 4, 5, 6), "oci_bind_by_name": (2,), "sqlsrv_prepare": (), "socket_recv": (1,),
+    "socket_recvfrom": (1, 4, 5)}
+BY_REF_REST = frozenset({"sscanf", "fscanf", "bind_result", "mysqli_stmt_bind_result", "mb_convert_variables",
+                         "array_push", "array_unshift"})       # every argument from the listed one on
+# these can change any variable of the function
+CLOBBERS = frozenset({"extract", "eval", "import_request_variables"})
+
+# ---------------------------------------------------------------- dangerous calls
+
+# function -> the positions of its SQL text
+SQL_FUNCTIONS = {
+    "mysqli_query": (1,), "mysqli_real_query": (1,), "mysqli_multi_query": (1,), "mysqli_prepare": (1,),
+    "mysqli_execute_query": (1,), "mysqli_stmt_prepare": (1,), "mysql_query": (0,), "mysql_unbuffered_query": (0,),
+    "mysql_db_query": (1,), "sqlite_query": (0, 1), "sqlite_exec": (0, 1), "odbc_exec": (1,), "odbc_prepare": (1,),
+    "odbc_do": (1,), "oci_parse": (1,), "sqlsrv_query": (1,), "sqlsrv_prepare": (1,), "ibase_query": (0, 1),
+    "mssql_query": (0,), "cubrid_query": (0,), "db2_exec": (1,), "db2_prepare": (1,), "maxdb_query": (1,)}
+# the text is the last of these many arguments at most; the connection before it may be left out
+SQL_LAST = {"pg_query": 2, "pg_send_query": 2, "pg_query_params": -1, "pg_send_query_params": -1, "pg_prepare": -2}
+SQL_METHODS = frozenset({"query", "exec", "prepare", "real_query", "multi_query", "execute_query", "querysingle"})
+SQL_CLASSES = frozenset({"pdo", "mysqli", "mysqli_stmt", "sqlite3"})
+# names that are SQL on whatever they are called
+SQL_RAW_METHODS = frozenset({"whereraw", "orwhereraw", "orderbyraw", "selectraw", "havingraw", "orhavingraw",
+                             "fromraw", "groupbyraw", "createquery", "createnativequery"})
+# string expressions of a query builder; a use only when the text is built and looks like SQL
+SQL_EXPRESSION_METHODS = frozenset({"where", "andwhere", "orwhere", "having", "andhaving", "orhaving", "join",
+                                    "innerjoin", "leftjoin"})
+SQL_FACADE = frozenset({"raw", "select", "selectone", "statement", "unprepared", "insert", "update", "delete",
+                        "affectingstatement", "scalar", "cursor"})
+SQL_FACADE_CLASSES = frozenset({"db", "illuminate\\support\\facades\\db"})
+SQL_TEXT = re.compile(r"\b(select|insert\s+into|update|delete\s+from|replace\s+into|from|where|order\s+by|group\s+by"
+                      r"|drop|alter|create\s+table|union|values|limit|having)\b|[=<>]", re.I)
+SQL_NAMES = re.compile(r"(db|dbh|pdo|conn|con|connection|mysqli|sql|link|database|wpdb)$", re.I)
+
+COMMAND_FUNCTIONS = {"exec": (0,), "system": (0,), "passthru": (0,), "shell_exec": (0,), "popen": (0,),
+                     "proc_open": (0,), "pcntl_exec": (0, 1), "mail": (4,), "mb_send_mail": (4,)}
+MAIL_FUNCTIONS = frozenset({"mail", "mb_send_mail"})
+ARRAY_COMMANDS = frozenset({"proc_open"})       # an array is run without a shell
+PROCESS_CLASSES = frozenset({"process", "symfony\\component\\process\\process",
+                             "illuminate\\support\\facades\\process"})
+PROCESS_METHODS = frozenset({"run", "start", "fromshellcommandline"})
+# programs that cannot start another one or write where an argument says
+SAFE_PROGRAMS = frozenset({"ls", "cat", "head", "tail", "wc", "stat", "du", "df", "whoami", "id", "echo", "printf",
+                           "pwd", "uname", "ping", "dig", "nslookup", "host", "md5sum", "sha1sum", "sha256sum",
+                           "grep", "basename", "dirname", "uptime"})
+SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "cmd", "powershell", "pwsh", "php",
+                    "python", "python2", "python3", "perl", "ruby", "node", "nodejs", "lua"})
+CODE_OPTIONS = frozenset({"-c", "-r", "/c", "/k", "-e", "-command", "-encodedcommand", "-enc", "-eval", "--eval"})
+SHELL_CODE = re.compile(r"(?:^|[\s;&|(/\\\"'])(?:" + "|".join(sorted(SHELLS, key=len, reverse=True))
+                        + r")(?:\.exe)?[\"']?\s+(?:\S+\s+){0,3}?(?:-[a-z]{0,6}c|-r|-e|/c|/k|-command)\s+[\"']?$", re.I)
+
+CODE_FUNCTIONS = {"eval": (0,), "assert": (0,), "create_function": (0, 1)}
+# functions that run what they are given: name -> the position of the callback
+CALLBACKS = {"call_user_func": 0, "call_user_func_array": 0, "forward_static_call": 0, "forward_static_call_array": 0,
+             "register_shutdown_function": 0, "array_map": 0, "array_filter": 1, "array_reduce": 1, "array_walk": 1,
+             "array_walk_recursive": 1, "usort": 1, "uasort": 1, "uksort": 1, "preg_replace_callback": 1,
+             "iterator_apply": 1}
+CALLERS = frozenset({"call_user_func", "call_user_func_array", "forward_static_call", "forward_static_call_array"})

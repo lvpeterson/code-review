@@ -1,20 +1,22 @@
-# PHP: credential and crypto checks only, so far
+# PHP: credentials, crypto and injection inside one function, so far
 
 PHP support is being built in parts (design:
-`docs/superpowers/specs/2026-12-27-php-design.md`). Today the scanner does
-**not** analyse PHP code: every scan of a project with PHP carries one
-`LANG-COV-001` finding (medium, `REVIEW`) that says so.
+`docs/superpowers/specs/2026-12-27-php-design.md`). Today the scanner follows
+values **inside one function only**, to four kinds of dangerous call: every scan
+of a project with PHP carries one `LANG-COV-001` finding (medium, `REVIEW`)
+that says what was not checked.
 
 ## What runs
 
 | Section | Rules |
 |---|---|
-| `php / code` | `LANG-COV-001`; SECRET-001..006 over PHP and `.env` files |
+| `php / code` | `LANG-COV-001`; SQLI-001, CMD-001, PHP-INJ-001 (code), PHP-INJ-002 (include); SECRET-001..006 over PHP and `.env` files |
 | `crypto / php` | PHP-001..015, see `languages/crypto/README.md` |
 
-Not checked: routes, login and permission checks, injection, file includes,
-`unserialize`, templates and output escaping, uploads, outbound requests,
-configuration, Composer dependencies. Run `--sca` for known-vulnerable packages
+Not checked: routes, login and permission checks, values passed between
+functions or files, other injection, `unserialize`, file paths, templates and
+output escaping, uploads, outbound requests, redirects, configuration, Composer
+dependencies. Run `--sca` for known-vulnerable packages
 in `composer.lock`.
 
 ## Files

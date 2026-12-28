@@ -1,0 +1,382 @@
+"""Following values inside one function: how they travel, and what `safe_for` calls harmless.
+
+Each snippet ends in a query, a command, code or an include. "C" is a certain finding, "R" a REVIEW one, None nothing.
+"""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+
+from checks.php import project as php
+from checks.php.flow import Use, analyse, safe_for, values_of
+from checks.php.rules_taint import scan
+
+
+def make(tmp_path, code, **files):
+    (tmp_path / "a.php").write_text("<?php\n" + code, encoding="utf-8", newline="\n")
+    for name, text in files.items():
+        (tmp_path / f"{name}.php").write_text("<?php\n" + text, encoding="utf-8", newline="\n")
+    return php.build(Path(tmp_path))
+
+
+def verdict(tmp_path, code, **files):
+    findings = scan(make(tmp_path, code, **files))[0]
+    found = [f for f in findings if f.file == "a.php"]
+    if not found:
+        return None
+    return "R" if all(f.confidence == "REVIEW" for f in found) else "C"
+
+
+def q(expression):
+    return f"mysqli_query($c, {expression});\n"
+
+
+RAW = "$x = $_GET['a'];\n"
+SEL = '"SELECT * FROM t WHERE a = '
+
+TRAVEL = {
+    "assignment": RAW + "$y = $x;\n" + q(SEL + '" . $y'),
+    "interpolation": RAW + q(SEL + '$x"'),
+    "braces": "$r = $_GET;\n" + q(SEL + "{$r['a']}\""),
+    "heredoc": RAW + q("<<<SQL\nSELECT * FROM t\nWHERE a = $x\nSQL\n"),
+    "whole value": q("$_POST['q']"),
+    "compound": RAW + "$s = 'SELECT 1 WHERE a=';\n$s .= $x;\n" + q("$s"),
+    "array element": "$a = ['k' => $_GET['a']];\n" + q(SEL + "\" . $a['k']"),
+    "array append": "$a = [];\n$a[] = $_GET['a'];\n" + q(SEL + '" . implode(",", $a)'),
+    "array key": "$a = [];\n$a[$_GET['a']] = 1;\n" + q(SEL + '" . implode(",", array_keys($a))'),
+    "list": "list($x, $y) = [$_GET['a'], 1];\n" + q(SEL + '$x"'),
+    "short list": "[$x, $y] = explode(',', $_GET['a']);\n" + q(SEL + '$y"'),
+    "foreach": "foreach ($_POST['ids'] as $k => $v) {\n" + q(SEL + '$v"') + "}\n",
+    "foreach key": "foreach ($_POST as $k => $v) {\n" + q('"UPDATE t SET $k = 1"') + "}\n",
+    "match": "$x = match (1) { 1 => $_GET['a'], default => 'b' };\n" + q(SEL + '$x"'),
+    "ternary": "$x = rand() ? $_GET['a'] : 'b';\n" + q(SEL + '$x"'),
+    "short ternary": "$x = $_GET['a'] ?: 'b';\n" + q(SEL + '$x"'),
+    "coalesce": "$x = $_GET['a'] ?? 'b';\n" + q(SEL + '$x"'),
+    "coalesce assign": "$x = null;\n$x ??= $_GET['a'];\n" + q(SEL + '$x"'),
+    "pipe": "$x = $_GET['a'] |> trim(...);\n" + q(SEL + '$x"'),
+    "closure use": RAW + "$f = function () use ($x, $c) {\n" + q(SEL + '$x"') + "};\n",
+    "arrow": RAW + "$f = fn () => mysqli_query($c, 'SELECT ' . $x);\n",
+    "reference": "$y = 'a';\n$x = &$y;\n$y = $_GET['a'];\n" + q(SEL + '$y"'),
+    "property": "$this->v = $_GET['a'];\n" + q(SEL + '" . $this->v'),
+    "object property": "$d = json_decode(file_get_contents('php://input'));\n" + q(SEL + "'{$d->name}'\""),
+    "compact": RAW + "$a = compact('x');\n" + q(SEL + '" . $a["x"]'),
+    "call result": "$x = trim($_GET['a']);\n" + q(SEL + '$x"'),
+    "project call": "function h($v) { return $v; }\n$x = h($_GET['a']);\n" + q(SEL + '$x"'),
+    "sprintf": q("sprintf('SELECT * FROM t WHERE a = %s', $_GET['a'])"),
+    "implode": q('"SELECT * FROM t WHERE a IN (" . implode(",", $_GET["ids"]) . ")"'),
+    "array map": "$ids = array_map('trim', $_GET['ids']);\n" + q(SEL + '" . implode(",", $ids)'),
+    "server": q(SEL + "\" . $_SERVER['HTTP_HOST']"),
+    "server uri": q(SEL + "\" . $_SERVER['REQUEST_URI']"),
+    "headers": "$h = getallheaders();\n" + q(SEL + "\" . $h['X']"),
+    "filter_input": "$x = filter_input(INPUT_GET, 'a');\n" + q(SEL + '$x"'),
+    "request": "$x = $request->input('a');\n" + q(SEL + '$x"'),
+    "env request key": q(SEL + "\" . getenv('HTTP_X')"),
+    "default argument": q(SEL + "\" . config('a', $_GET['a'])"),
+    "env default": q(SEL + "\" . env('A', $_GET['a'])"),
+    "if join": "$x = 'a';\nif ($c) { $x = $_GET['a']; }\n" + q(SEL + '$x"'),
+    "else join": "if ($c) { $x = $_GET['a']; } else { $x = 'a'; }\n" + q(SEL + '$x"'),
+    "elseif join": "if ($c) { $x = 1; } elseif ($d) { $x = $_GET['a']; } else { $x = 2; }\n" + q(SEL + '$x"'),
+    "switch join": "$x = 1;\nswitch ($c) { case 1: $x = $_GET['a']; break; default: $x = 2; }\n" + q(SEL + '$x"'),
+    "loop carried": "$p = 'a';\nwhile ($c) {\n" + q(SEL + '$p"') + "$p = $_GET['a'];\n}\n",
+    "loop chain": "$a = 1; $b = 1; $d = 1;\nfor ($i = 0; $i < 3; $i++) { $d = $b; $b = $a; $a = $_GET['a']; }\n"
+                  + q(SEL + '$d"'),
+    "deep loop": "$p = 'a';\nwhile ($c) { while ($c) { while ($c) {\n" + q(SEL + '$p"') + "$p = $_GET['a'];\n} } }\n",
+    "break": "$x = 'a';\nwhile ($c) { if ($d) { $x = $_GET['a']; break; } }\n" + q(SEL + '$x"'),
+    "catch": "$x = 'a';\ntry { $x = $_GET['a']; f(); $x = 'b'; } catch (E $e) {\n" + q(SEL + '$x"') + "}\n",
+    "raw next to safe": RAW + q(SEL + '" . (int) $x . " AND b = " . $x'),
+    "safe joined with raw": RAW + "$y = intval($x) . $x;\n" + q(SEL + '$y"'),
+    "global": "function f() {\n global $x;\n $x = $_GET['a'];\n" + q(SEL + '$x"') + "}\n",
+    "static method form": "$x = $_GET['a'];\n$db = new mysqli();\n$db->query(\"SELECT $x\");\n",
+}
+
+
+@pytest.mark.parametrize("code", TRAVEL.values(), ids=TRAVEL)
+def test_travel(tmp_path, code):
+    assert verdict(tmp_path, code) == "C"
+
+
+UNKNOWN = {
+    "parameter": "function f($c, $x) {\n" + q(SEL + '$x"') + "}\n",
+    "database row": "$r = mysqli_fetch_assoc($res);\n" + q(SEL + "\" . $r['id']"),
+    "undefined at top": q(SEL + '$x"'),
+    "variable variable": "function f($c, $n) {\n $x = 'a';\n $$n = 1;\n" + q(SEL + '$x"') + "}\n",
+    "extract": "function f($c, $d) {\n $x = 'a';\n extract($d);\n" + q(SEL + '$x"') + "}\n",
+    "include scope": "$x = 'a';\ninclude 'b.php';\n" + q(SEL + '$x"'),
+    "parse_str": "function f($c, $s) {\n $x = 'a';\n parse_str($s);\n" + q(SEL + '$x"') + "}\n",
+    "by ref project": "function g(&$v) {}\nfunction f($c) {\n $x = 'a';\n g($x);\n" + q(SEL + '$x"') + "}\n",
+    "by ref builtin": "function f($c, $s) {\n $m = 'a';\n preg_match('/x/', $s, $m);\n" + q(SEL + '" . $m[0]') + "}\n",
+    "by ref unknown method": "function f($c, $s) {\n $s->bind_result($n);\n" + q(SEL + '$n"') + "}\n",
+    "global": "function f($c) {\n global $x;\n" + q(SEL + '$x"') + "}\n",
+    "static": "function f($c) {\n static $x = 'a';\n" + q(SEL + '$x"') + "}\n",
+    "reference": "function f($c, &$o) {\n $x = 'a';\n $o = &$x;\n g();\n" + q(SEL + '$x"') + "}\n",
+    "goto": "function f($c) {\n $x = 'a';\n l: goto l;\n" + q(SEL + '$x"') + "}\n",
+    "arithmetic": q(SEL + "\" . ($_GET['a'] + 1)"),
+    "digest": q(SEL + "'\" . md5($_GET['a']) . \"'\""),
+    "length": q(SEL + "\" . strlen($_GET['a'])"),
+    "sprintf number": q("sprintf('SELECT * FROM t WHERE a = %d', $_GET['a'])"),
+    "branch": "$x = 'a';\nif ($c) { $x = $unknown; }\n" + q(SEL + '$x"'),
+    "project result": "function h() { return 1; }\n$sql = h();\n" + q("$sql"),
+    "unresolved result": "$sql = $this->build();\n" + q("$sql"),
+    "env key": q(SEL + "\" . getenv($k)"),
+    "globals array": q(SEL + "\" . $GLOBALS['t']"),
+}
+
+
+@pytest.mark.parametrize("code", UNKNOWN.values(), ids=UNKNOWN)
+def test_unknown(tmp_path, code):
+    assert verdict(tmp_path, code, b="$y = 1;\n") == "R"
+
+
+QUIET = {
+    "constant": q('"SELECT 1"'),
+    "constants joined": "$t = 'users';\n" + q('"SELECT * FROM $t"'),
+    "defined": "define('P', 'wp_');\n" + q('"SELECT * FROM " . P . "users"'),
+    "class constant": "class A { const T = 'x';\n function f($c) {\n" + q('"SELECT * FROM " . self::T') + "}\n}\n",
+    "whole unknown query": "function f($c, $sql) {\n" + q("$sql") + "}\n",
+    "config": q(SEL + "\" . config('a') . env('B') . getenv('C') . $_ENV['D'] . __DIR__ . PHP_EOL"),
+    "auth id": q(SEL + '" . auth()->id() . Auth::id() . $request->user()->id'),
+    "local undefined": "function f($c) {\n" + q(SEL + "'$x'\"") + "}\n",
+    "overwritten": RAW + "$x = 'b';\n" + q(SEL + '$x"'),
+    "unset": RAW + "unset($x);\n$x = 'a';\n" + q(SEL + '$x"'),
+    "predicate": q(SEL + "\" . (int) isset($_GET['a']) . ($_GET['a'] == 1)"),
+    "constant lookup": "$m = ['a' => 'name', 'b' => 'date'];\n$col = $m[$_GET['s']] ?? 'name';\n"
+                       + q('"SELECT * FROM t ORDER BY $col"'),
+    "constant lookup class": "class A { const M = ['a' => 'name'];\n function f($c) {\n"
+                             + q('"SELECT * FROM t ORDER BY " . self::M[$_GET["s"]]') + "}\n}\n",
+    "match constants": "$col = match ($_GET['s']) { 'a' => 'name', default => 'id' };\n"
+                       + q('"SELECT * FROM t ORDER BY $col"'),
+    "ternary constants": "$d = $_GET['d'] == 'a' ? 'asc' : 'desc';\n" + q('"SELECT * FROM t ORDER BY id $d"'),
+    "pure of constants": "$t = strtolower('A');\n" + q('"SELECT * FROM " . trim($t)'),
+}
+
+
+@pytest.mark.parametrize("code", QUIET.values(), ids=QUIET)
+def test_quiet(tmp_path, code):
+    assert verdict(tmp_path, code) is None
+
+
+ESC = "mysqli_real_escape_string($c, $_GET['a'])"
+LIST = "['a', 'b']"
+GUARD = "$s = $_GET['s'];\nif (!in_array($s, " + LIST + ", true)) { die('no'); }\n"
+ORDER = '"SELECT * FROM t ORDER BY $s"'
+
+# (code, expected)
+SAFE = {
+    "int cast": (RAW + q(SEL + '" . (int) $x'), None),
+    "integer cast": (RAW + q(SEL + '" . (integer) $x'), None),
+    "float bool": (RAW + q(SEL + '" . (float) $x . (bool) $x'), None),
+    "intval floatval": (RAW + q(SEL + '" . intval($x) . floatval($x)'), None),
+    "int quoted": (RAW + q(SEL + "'\" . (int) $x . \"'\""), None),
+    "int command": ("system('kill ' . (int) $_GET['p']);\n", None),
+    "int code": ("eval('$v = ' . intval($_GET['p']) . ';');\n", None),
+    "int include": ("include 'pages/' . (int) $_GET['p'] . '.php';\n", None),
+    "int param": ("function f($c, int $x, ?float $y, bool $z) {\n" + q(SEL + '$x $y $z"') + "}\n", None),
+    "string param": ("function f($c, string $x) {\n" + q(SEL + '$x"') + "}\n", "R"),
+    "int param changed": ("function f($c, int $x) {\n $x = $_GET['a'];\n" + q(SEL + '$x"') + "}\n", "C"),
+    "framework int": (q(SEL + "\" . $request->integer('a') . $request->query->getInt('b')"), None),
+    "framework int, project's": ("class R { function integer($k) { return $_GET[$k]; } }\n"
+                                 + q(SEL + "\" . $request->integer($_GET['a'])"), "C"),
+    "project intval": ("namespace App;\nfunction intval($v) { return $v; }\n" + q(SEL + "\" . intval($_GET['a'])"),
+                       "C"),
+    "project escaper": ("function e($v) { return $v; }\n$y = e($_GET['a']);\n" + q(SEL + '$y"'), "C"),
+    "filter int": ("$x = filter_var($_GET['a'], FILTER_VALIDATE_INT);\n" + q(SEL + '$x"'), None),
+    "filter input int": ("$x = filter_input(INPUT_GET, 'a', FILTER_VALIDATE_INT);\n" + q(SEL + '$x"'), None),
+    "filter int constant default": ("$x = filter_var($_GET['a'], FILTER_VALIDATE_INT, ['options' => "
+                                    "['default' => 1]]);\n" + q(SEL + '$x"'), None),
+    "filter int default": ("$x = filter_var($_GET['a'], FILTER_VALIDATE_INT, ['options' => "
+                           "['default' => $_GET['b']]]);\n" + q(SEL + '$x"'), "C"),
+    "filter int options unknown": ("$x = filter_var($_GET['a'], FILTER_VALIDATE_INT, $o);\n" + q(SEL + '$x"'), "C"),
+    "filter url": ("$x = filter_var($_GET['a'], FILTER_VALIDATE_URL);\n" + q(SEL + "'$x'\""), "C"),
+    "enum from": ("enum S: string { case A = 'a'; }\n$x = S::from($_GET['a']);\n" + q(SEL + "'{$x->value}'\""), None),
+    "class from": ("class S { static function from($v) { return $v; } }\n$x = S::from($_GET['a']);\n"
+                   + q(SEL + '$x"'), "C"),
+    "in_array leaves": (GUARD + q(ORDER), None),
+    "in_array throws": ("$s = $_GET['s'];\nif (!in_array($s, " + LIST + ", true)) throw new E();\n" + q(ORDER), None),
+    "in_array returns": ("function f($c) {\n$s = $_GET['s'];\nif (false === in_array($s, " + LIST
+                         + ", true)) { return; }\n" + q(ORDER) + "}\n", None),
+    "in_array else leaves": ("$s = $_GET['s'];\nif (in_array($s, " + LIST + ", true)) {\n" + q(ORDER)
+                             + "} else { exit; }\n" + q(ORDER), None),
+    "in_array or die": ("$s = $_GET['s'];\nin_array($s, " + LIST + ", true) or die();\n" + q(ORDER), None),
+    "in_array or condition": ("$s = $_GET['s'];\nif (!$s || !in_array($s, " + LIST + ", true)) exit;\n"
+                              + q(ORDER), None),
+    "in_array on the superglobal": ("if (!in_array($_GET['s'], " + LIST + ", true)) exit;\n"
+                                    + q("\"SELECT * FROM t ORDER BY {$_GET['s']}\""), None),
+    "in_array and condition": ("$s = $_GET['s'];\nif ($d && !in_array($s, " + LIST + ", true)) exit;\n" + q(ORDER),
+                               "C"),
+    "in_array does not leave": ("$s = $_GET['s'];\nif (!in_array($s, " + LIST + ", true)) { header('x'); }\n"
+                                + q(ORDER), "C"),
+    "in_array throw in try": ("$s = $_GET['s'];\ntry { if (!in_array($s, " + LIST + ", true)) throw new E(); }\n"
+                              "catch (E $e) {}\n" + q(ORDER), "C"),
+    "in_array then changed": (GUARD + "$s = $_GET['s'];\n" + q(ORDER), "C"),
+    "in_array loose": ("$s = $_GET['s'];\nif (!in_array($s, " + LIST + ")) exit;\n" + q(ORDER), "R"),
+    "in_array client list": ("$s = $_GET['s'];\nif (!in_array($s, $_GET['l'], true)) exit;\n" + q(ORDER), "C"),
+    "in_array inside only": ("$s = $_GET['s'];\nif (in_array($s, " + LIST + ", true)) {\n" + q(ORDER) + "}\n", "R"),
+    "in_array inside, used after": ("$s = $_GET['s'];\nif (in_array($s, " + LIST + ", true)) { }\n" + q(ORDER), "C"),
+    "numeric guard": ("$s = $_GET['s'];\nif (!is_numeric($s)) exit;\n" + q(ORDER), "R"),
+    "escape in quotes": (q(SEL + "'\" . " + ESC + " . \"'\""), None),
+    "escape in double quotes": (q(SEL + '\\"" . ' + ESC + ' . "\\""'), None),
+    "escape unquoted": (q(SEL + '" . ' + ESC), "C"),
+    "escape in backticks": (q('"SELECT `" . ' + ESC + ' . "` FROM t"'), "C"),
+    "escape in comment": (q('"SELECT 1 -- \'" . ' + ESC), "C"),
+    "escape after closed quote": (q(SEL + "'b' AND c = \" . " + ESC), "C"),
+    "escape after escaped quote": (q(SEL + "'it\\\\'s \" . " + ESC + " . \"'\""), None),
+    "escape interpolated": ("$x = " + ESC + ";\n" + q(SEL + "'$x'\""), None),
+    "escape interpolated raw": ("$x = " + ESC + ";\n" + q(SEL + '$x"'), "C"),
+    "escape heredoc": ("$x = " + ESC + ";\n" + q("<<<SQL\nSELECT * FROM t WHERE a = '$x'\nSQL\n"), None),
+    "escape method": ("$db = new mysqli();\n$x = $db->real_escape_string($_GET['a']);\n$db->query(\"SELECT '$x'\");\n",
+                      None),
+    "escape sprintf": (q("sprintf(\"SELECT * FROM t WHERE a = '%s'\", " + ESC + ")"), None),
+    "escape sprintf unquoted": (q("sprintf('SELECT * FROM t WHERE a = %s', " + ESC + ")"), "C"),
+    "escape implode": ("$v = [];\nforeach ($_POST['v'] as $i) { $v[] = mysqli_real_escape_string($c, $i); }\n"
+                       + q("\"SELECT * FROM t WHERE a IN ('\" . implode(\"','\", $v) . \"')\""), None),
+    "escape implode unquoted": ("$v = [" + ESC + "];\n" + q(SEL + '" . implode(",", $v)'), "C"),
+    "escape compound": ("$s = \"SELECT * FROM t WHERE a = '\";\n$s .= " + ESC + ";\n$s .= \"'\";\n" + q("$s"), None),
+    "escape in loop": ("$s = 'SELECT 1';\nforeach ($_POST as $v) {\n $s .= \" OR a = '\" . "
+                       "mysqli_real_escape_string($c, $v) . \"'\";\n}\n" + q("$s"), None),
+    "escape in loop unquoted": ("$s = 'SELECT 1';\nforeach ($_POST as $v) {\n $s .= ' OR a = ' . "
+                                "mysqli_real_escape_string($c, $v);\n}\n" + q("$s"), "C"),
+    "escape branches": ("if ($d) { $w = \" a = '\" . " + ESC + " . \"'\"; } else { $w = ' 1'; }\n"
+                        + q('"SELECT * FROM t WHERE $w"'), None),
+    "int loop": ("$in = '';\nforeach ($_GET['i'] as $v) { $in .= (int) $v . ','; }\n" + q('"SELECT $in 0"'), None),
+    "int map": ("$i = array_map('intval', $_GET['i']);\n" + q('"SELECT " . implode(",", $i)'), None),
+    "int map arrow": ("$i = array_map(fn($v) => (int) $v, $_GET['i']);\n" + q('"SELECT " . implode(",", $i)'), None),
+    "int list": ("$i = [];\nforeach ($_GET['i'] as $v) { $i[] = (int) $v; }\n"
+                 + q('"SELECT " . implode(",", $i)'), None),
+    "pdo quote": ("$p = new PDO('x');\n$x = $p->quote($_GET['a']);\n$p->query(\"SELECT $x\");\n", None),
+    "pdo quote typed": ("function f(PDO $p) {\n $p->query('SELECT ' . $p->quote($_GET['a']));\n}\n", None),
+    "pdo quote inside quotes": ("$p = new PDO('x');\n$x = $p->quote($_GET['a']);\n$p->query(\"SELECT '$x'\");\n", "C"),
+    "quote of unknown object": ("$x = $db->quote($_GET['a']);\n" + q('"SELECT $x"'), "R"),
+    "mysql escape quoted": ("$x = mysql_real_escape_string($_GET['a']);\nmysql_query(\"SELECT '$x'\");\n", "R"),
+    "mysql escape unquoted": ("$x = mysql_real_escape_string($_GET['a']);\nmysql_query(\"SELECT $x\");\n", "C"),
+    "project escape": ("namespace A;\nfunction mysqli_real_escape_string($c, $v) { return $v; }\n"
+                       + q("\"SELECT '\" . mysqli_real_escape_string($c, $_GET['a']) . \"'\""), "C"),
+}
+CHANGED = {f"escaped then {name}": (f"$x = {call};\n" + q(SEL + "'$x'\""), "C") for name, call in {
+    "substr": f"substr({ESC}, 0, 5)", "replaced": f"str_replace('a', 'b', {ESC})",
+    "urldecode": f"urldecode({ESC})", "stripslashes": f"stripslashes({ESC})",
+    "decoded": f"html_entity_decode({ESC})", "trim": f"trim({ESC})", "sliced": f"{ESC}[0]",
+}.items()}
+NOT_SAFE = {f"{f} is not safe": (q(SEL + f"'\" . {f}($_GET['a']) . \"'\""), "C")
+            for f in ("addslashes", "strip_tags", "trim", "escapeshellcmd", "realpath", "htmlspecialchars", "clean",
+                      "escapeshellarg", "basename", "preg_quote")}
+NOT_SAFE["preg_replace filter"] = (q(SEL + "\" . preg_replace('/x/', '', $_GET['a'])"), "C")
+ARG = "escapeshellarg($_GET['a'])"
+COMMAND = {
+    "shellarg": (f"system('ping ' . {ARG});\n", None),
+    "shellarg option": (f"exec('convert --size=' . {ARG} . ' x');\n", None),
+    "shellarg interpolated": (f"$a = {ARG};\nexec(\"ls -l $a\");\n", None),
+    "shellarg backticks": (f"$a = {ARG};\n$o = `ls $a`;\n", None),
+    "shellarg in quotes": (f"system(\"ping '\" . {ARG} . \"'\");\n", "C"),
+    "shellarg in double quotes": (f"$a = {ARG};\nsystem('ping \"' . $a . '\"');\n", "C"),
+    "shellarg is the program": (f"system({ARG});\n", "C"),
+    "shellarg ends the program": (f"system('/usr/bin/' . {ARG});\n", "C"),
+    "shellarg after separator": (f"system('ls -l; ' . {ARG});\n", "C"),
+    "shellarg to a shell": (f"system('sh -c ' . {ARG});\n", "C"),
+    "shellarg for sql": (q(SEL + f"\" . {ARG}"), "C"),
+    "sql escape in command": (f"system(\"ping '\" . {ESC} . \"'\");\n", "C"),
+    "html escape in command": ("system('ping ' . htmlspecialchars($_GET['a']));\n", "C"),
+    "array safe program": ("proc_open(['/bin/ls', '-l', $_GET['a']], $d, $p);\n", None),
+    "array safe program exe": (
+        "new Symfony\\Component\\Process\\Process(['C:\\\\x\\\\ping.exe', $_GET['a']]);\n", None),
+    "array other program": ("proc_open(['git', 'log', $_GET['a']], $d, $p);\n", "R"),
+    "array shell": ("proc_open(['sh', '-c', $_GET['a']], $d, $p);\n", "C"),
+    "array interpreter": ("$cmd = ['python3', '-c', $_GET['a']];\nproc_open($cmd, $d, $p);\n", "C"),
+    "array client program": ("proc_open([$_GET['a']], $d, $p);\n", "C"),
+    "array constants": ("proc_open(['git', 'status'], $d, $p);\n", None),
+    "array built": ("$cmd = ['git'];\n$cmd[] = $_GET['a'];\nproc_open($cmd, $d, $p);\n", "R"),
+}
+
+
+@pytest.mark.parametrize("code, expected", {**SAFE, **CHANGED, **NOT_SAFE, **COMMAND}.values(),
+                         ids={**SAFE, **CHANGED, **NOT_SAFE, **COMMAND})
+def test_safe_forms(tmp_path, code, expected):
+    assert verdict(tmp_path, code) == expected
+
+
+# (code that sets $v, safe uses, unsafe uses)
+USES = {
+    "int": ("$v = (int) $_GET['a'];", [Use.SQL, Use.SQL_QUOTED, Use.COMMAND, Use.HTML, Use.HTML_ATTR, Use.URL,
+                                        Use.PATH_READ, Use.REGEX, Use.CODE, Use.INCLUDE], [Use.PATH_WRITE]),
+    "html": ("$v = htmlspecialchars($_GET['a']);", [Use.HTML], [Use.HTML_ATTR, Use.SQL, Use.COMMAND, Use.URL]),
+    "html quotes": ("$v = htmlentities($_GET['a'], ENT_QUOTES);", [Use.HTML, Use.HTML_ATTR], [Use.SQL, Use.CODE]),
+    "html no quotes": ("$v = htmlspecialchars($_GET['a'], ENT_NOQUOTES);", [], [Use.HTML, Use.HTML_ATTR]),
+    "e": ("$v = e($_GET['a']);", [Use.HTML], [Use.SQL, Use.URL]),
+    "basename path": ("$v = __DIR__ . '/f/' . basename($_GET['a']) . '.txt';", [Use.PATH_READ, Use.INCLUDE],
+                      [Use.PATH_WRITE, Use.SQL]),
+    "basename alone": ("$v = basename($_GET['a']);", [], [Use.PATH_READ, Use.INCLUDE]),
+    "basename no extension": ("$v = '/srv/f/' . basename($_GET['a']);", [], [Use.PATH_READ]),
+    "basename no folder": ("$v = basename($_GET['a']) . '.txt';", [], [Use.PATH_READ]),
+    "basename client folder": ("$v = $_GET['d'] . '/' . basename($_GET['a']) . '.txt';", [], [Use.PATH_READ]),
+    "basename interpolated": ("$n = basename($_GET['a']); $v = \"/srv/f/$n.txt\";", [Use.PATH_READ], [Use.PATH_WRITE]),
+    "realpath": ("$v = realpath($_GET['a']);", [], [Use.PATH_READ]),
+    "url": ("$v = 'https://example.org/p?x=' . $_GET['a'];", [Use.URL], [Use.SQL]),
+    "url no delimiter": ("$v = 'https://example.org' . $_GET['a'];", [], [Use.URL]),
+    "url no host": ("$v = 'https://' . $_GET['a'] . '/';", [], [Use.URL]),
+    "url slash": ("$v = '/' . $_GET['a'];", [], [Use.URL]),
+    "url whole": ("$v = $_GET['a'];", [], [Use.URL]),
+    "route": ("$v = route('home');", [Use.URL], []),
+    "route prefix": ("$v = url('/a') . '?x=' . $_GET['a'];", [Use.URL], []),
+    "route prefix bare": ("$v = url('/a') . $_GET['a'];", [], [Use.URL]),
+    "regex": ("$v = '/' . preg_quote($_GET['a'], '/') . '/';", [Use.REGEX], [Use.SQL]),
+    "regex no delimiter": ("$v = '~' . preg_quote($_GET['a']) . '~';", [], [Use.REGEX]),
+    "regex other delimiter": ("$v = '~' . preg_quote($_GET['a'], '/') . '~';", [], [Use.REGEX]),
+}
+
+
+@pytest.mark.parametrize("code, safe, unsafe", USES.values(), ids=USES)
+def test_uses(tmp_path, code, safe, unsafe):
+    project = make(tmp_path, code + "\n")
+    value = values_of(project.files["a.php"].top, project)["v"]
+    assert [u for u in safe if not safe_for(value, u)] == []
+    assert [u for u in unsafe if safe_for(value, u)] == []
+
+
+def test_hits_carry_parameters_and_the_function(tmp_path):
+    project = make(tmp_path, "function f($c, $x) {\n" + q(SEL + '$x"') + "}\n")
+    (func,) = project.files["a.php"].funcs[1:]
+    (hit,) = analyse(func, project)
+    assert hit.use is Use.SQL and hit.func is func and "x" in hit.value.params and hit.call == "mysqli_query()"
+
+
+def test_an_untouched_parameter_differs_from_a_changed_one(tmp_path):
+    project = make(tmp_path, "function f($x) {\n $same = $x;\n $cut = trim($x);\n}\n")
+    values = values_of(project.files["a.php"].funcs[1], project)
+    assert ("param", "x") in values["same"].marks and ("param", "x") not in values["cut"].marks
+    assert values["cut"].params == {"x"}
+
+
+def timed(tmp_path, code):
+    project = make(tmp_path, code)
+    start = time.perf_counter()
+    findings, notes = scan(project)
+    return time.perf_counter() - start, findings, notes
+
+
+HOSTILE = {
+    "long concatenation": "$s = 'SELECT '" + " . $_GET['a']" * 5000 + ";\n" + q("$s"),
+    "many appends": "$s = 'SELECT ';\n" + "$s .= $_GET['a'] . ',';\n" * 5000 + q("$s"),
+    "elseif chain": "if ($a) {}" + " elseif ($a) { $x = $_GET['a']; }" * 3000 + "\n" + q('"SELECT $x"'),
+    "many ifs": "".join(f"if ($c) {{ $v{i} = $_GET['a']; }}\n" for i in range(4000)) + q('"SELECT $v7"'),
+    "nested ifs": "if ($a) { " * 800 + "$x = $_GET['a'];" + " }" * 800 + "\n" + q('"SELECT $x"'),
+    "nested loops": "while ($a) { " * 40 + "$x = $_GET['a'];" + " }" * 40 + "\n" + q('"SELECT $x"'),
+    "nested parentheses": "$x = " + "(" * 3000 + "$_GET['a']" + ")" * 3000 + ";\n" + q('"SELECT $x"'),
+    "many variables and calls": "".join(f"extract($d); $v{i} = f($v{i});\n" for i in range(2000))
+                                + q('"SELECT " . $_GET["a"]'),
+}
+
+
+@pytest.mark.parametrize("code", HOSTILE.values(), ids=HOSTILE)
+def test_hostile_functions_are_bounded(tmp_path, code):
+    took, findings, notes = timed(tmp_path, code)
+    assert took < 8
+    assert findings or notes
+
+
+def test_a_spent_budget_is_noted(tmp_path, monkeypatch):
+    from checks.php import flow
+
+    monkeypatch.setattr(flow, "FUNCTION_STEPS", 50)
+    findings, notes = scan(make(tmp_path, "function f() {\n" + "$a = 1;\n" * 200 + "system($_GET['a']);\n}\n"))
+    assert any("not followed to the end" in n and "a.php" in n for n in notes)
