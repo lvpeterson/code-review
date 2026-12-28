@@ -153,6 +153,13 @@ SOURCES: tuple[Source, ...] = tuple(
     + _sources("org.apache.commons.compress.archivers.tar.TarArchiveEntry", "getName", "archive")
 )
 
+# Source names distinctive enough to count when the receiver type cannot be told (REVIEW).
+# "getInputStream" counts only in a file that also calls one of the others.
+UNKNOWN_RECEIVER_SOURCES = frozenset(
+    "getParameter getParameterValues getParameterMap getHeader getHeaders getQueryString getRequestURI"
+    " getRequestURL getPathInfo getCookies getInputStream getReader getPart getParts queryParam queryParams"
+    " pathVariable pathVariables getQueryParameters getPathParameters".split())
+
 # -- sinks ---------------------------------------------------------------
 
 _JDBC_TEMPLATE = ("query queryForObject queryForList queryForMap queryForRowSet queryForStream update"
@@ -290,6 +297,27 @@ PROPAGATORS: tuple[Propagator, ...] = tuple(
     # URL construction.
     + _flow("java.net.URI", "<init> create", _ARGS_RET)
     + _flow("java.net.URL", "<init>", _ARGS_RET)
+)
+
+# -- JDK container reads: what the container holds comes out ---------------
+
+_MAPS = tuple("java.util." + n for n in (
+    "Map HashMap LinkedHashMap TreeMap SortedMap Hashtable Properties concurrent.ConcurrentMap"
+    " concurrent.ConcurrentHashMap").split()) + ("org.springframework.util.MultiValueMap",
+                                                "org.springframework.util.LinkedMultiValueMap")
+_LISTS = ("java.util.List", "java.util.ArrayList", "java.util.LinkedList")
+_COLLECTIONS = _LISTS + tuple("java.util." + n for n in (
+    "Collection Set HashSet LinkedHashSet TreeSet SortedSet Queue Deque ArrayDeque").split())
+
+PROPAGATORS += tuple(
+    [row for t in _MAPS for row in _flow(t, "get values entrySet keySet", _RECV_RET)
+     + _flow(t, "getOrDefault", _RECV_RET, ("arg1", "ret"))]
+    + [row for t in _MAPS[-2:] for row in _flow(t, "getFirst", _RECV_RET)]
+    + [row for t in _LISTS for row in _flow(t, "get", _RECV_RET)]
+    + [row for t in _COLLECTIONS for row in _flow(t, "stream iterator toArray", _RECV_RET)]
+    + _flow("java.util.Iterator", "next", _RECV_RET)
+    + _flow("java.util.Optional", "get orElseThrow", _RECV_RET)
+    + _flow("java.util.Optional", "orElse orElseGet map", _RECV_RET, _ARGS_RET)
 )
 
 # -- calls whose result the walk cannot follow ----------------------------

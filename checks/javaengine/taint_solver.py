@@ -6,8 +6,8 @@ member again until no summary changes). A call to it then substitutes the actual
 real taint. Fields are project-wide: a field read gives a symbolic `field` origin that is resolved at
 the end against every write; when a field turns out to be tainted, the solver runs again so that
 reads of it outside its own class are seen. Calls with no written method that still move a field are
-followed too: Lombok setters and getters, and a record's implicit constructor (`bean_call`,
-`record_fields`). Methods no seed calls (a `run()` handed to a thread, a
+followed too: Lombok setters and getters, and the constructors of records and Lombok classes
+(`bean_call`, `record_fields`). Methods no seed calls (a `run()` handed to a thread, a
 listener, a scheduled method) are solved too when they, or a method they call, name a tainted field.
 
 Review marking: a method whose walk was cut (steps, recursion, loop, parse error) or whose recursive
@@ -35,6 +35,7 @@ _SYMBOLIC = ("param", "field")
 _ACCESSOR = re.compile(r"(set|get|is)([A-Z_$][\w$]*)\Z")
 _LOMBOK_CLASS = frozenset({"Data", "Getter", "Setter", "Value", "Builder"})
 _LOMBOK_FIELD = frozenset({"Getter", "Setter"})
+_CERTAIN_KINDS = frozenset({"request", "archive"})
 _PRIMITIVE_PARAMS = taint._NUMBERS | {"Boolean", "Byte", "Short", "Integer", "Long", "Float", "Double"}
 # Objects a callee cannot change for its caller (arrays of them can be changed).
 _IMMUTABLE = _PRIMITIVE_PARAMS | {"char", "Character", "String", "CharSequence", "java.lang.Character",
@@ -70,6 +71,13 @@ class SolveResult:
     hits: list[SinkHit]
     notes: list[str]
     cut_methods: dict[str, str]
+
+
+def certain(hit: SinkHit, cut: dict) -> bool:
+    """A flow that was followed all the way: from request input, through nothing unknown or cut."""
+    value = hit.taint
+    return (bool(value.origins) and all(o.kind in _CERTAIN_KINDS for o in value.origins)
+            and not value.via_unknown and not value.truncated and hit.method_key not in cut)
 
 
 class _Expired(Exception):
@@ -181,7 +189,7 @@ class _Solver:
         self.current: frozenset = frozenset()       # the recursive group being solved
         self.writes: dict[str, Taint] = {}          # field -> every value written, parameters removed
         self.live: set[str] = set()                 # fields known to hold taint
-        self.hits: dict[tuple, SinkHit] = {}
+        self.hits: dict[tuple, dict[tuple, SinkHit]] = {}    # sink line and rule -> distinct flows
         self.cut_methods: dict[str, str] = {}
         self.cut_names: dict[str, str] = {}
         self._own: dict[str, frozenset] = {}
@@ -546,18 +554,39 @@ class _Solver:
             value = replace(value, cleansed=ALL)
         return CallOutcome(value, None, [], True)
 
+    def lombok_parts(self, decl: TypeDecl, n: int) -> list:
+        """The fields a constructor Lombok writes takes as its `n` arguments, in order."""
+        if self.constructors(decl, n):
+            return []
+        names = {a.name.rsplit(".", 1)[-1] for a in decl.annotations}
+        implied = not any(m.is_constructor for m in decl.methods) and not any(
+            x.endswith("ArgsConstructor") for x in names)
+        own = [x for x in decl.fields if "static" not in x.modifiers]
+        found = []
+        if "AllArgsConstructor" in names or (implied and "Value" in names):
+            fixed = "Value" in names      # an initialised final field takes no argument
+            found.append([x for x in own if x.init is None or not (fixed or "final" in x.modifiers)])
+        if "RequiredArgsConstructor" in names or (implied and "Data" in names):
+            found.append([x for x in own if x.init is None and (
+                "final" in x.modifiers or any(a.name.rsplit(".", 1)[-1] == "NonNull" for a in x.annotations))])
+        return next((parts for parts in found if len(parts) == n), [])
+
     def record_fields(self, f, call: dict, args: list, writes: dict) -> None:
-        """`new R(a, b)` writes the component fields, unless a canonical constructor is written
-        (a compact one has no parameters and keeps the implicit writes)."""
+        """`new R(a, b)` writes the component fields of a record, unless a canonical constructor is
+        written (a compact one has no parameters and keeps the implicit writes), and the fields of a
+        class whose constructor Lombok writes."""
         decl = self.index.resolve_type(call.get("type") or "", f)
-        if decl is None or decl.kind != "record" or call.get("anon"):
+        if decl is None or decl.kind not in ("record", "class") or call.get("anon"):
             return
-        parts = decl.record_components
-        if parts and any(m.is_constructor and [p.type for p in m.params] == [p.type for p in parts]
-                         for m in decl.methods):
+        if decl.kind == "class":
+            parts = self.lombok_parts(decl, len(args))
+        else:
+            parts = decl.record_components
+        if decl.kind == "record" and parts and any(
+                m.is_constructor and [p.type for p in m.params] == [p.type for p in parts] for m in decl.methods):
             return
         for i, p in enumerate(parts):
-            value = _join(*args[i:]) if p.varargs else (args[i] if i < len(args) else None)
+            value = _join(*args[i:]) if getattr(p, "varargs", False) else (args[i] if i < len(args) else None)
             if value is not None and p.type not in _PRIMITIVE_PARAMS:
                 _add(writes, f"{decl.qualified}#{p.name}",
                      value.hop(f.path, call.get("line", 0), f"stored in {decl.name}.{p.name}"))
@@ -614,14 +643,29 @@ class _Solver:
     # -- the run -------------------------------------------------------
 
     def add_hit(self, hit: SinkHit) -> None:
-        key = (hit.file, hit.line, hit.sink.rule)
-        old = self.hits.get(key)
+        """Flows to one line are kept apart, so a certain one is not spoiled by one needing review."""
+        flows = self.hits.setdefault((hit.file, hit.line, hit.sink.rule), {})
+        shape = (hit.method_key, _shape(hit.taint))
+        old = flows.get(shape)
         if old is not None:
             sink = old.sink
             if taint._SEVERITY.get(hit.sink.severity, 0) > taint._SEVERITY.get(sink.severity, 0):
                 sink = hit.sink
             hit = replace(old, sink=sink, taint=Taint.merge(old.taint, hit.taint))
-        self.hits[key] = hit
+        flows[shape] = hit
+
+    def pick(self, flows: list[SinkHit]) -> SinkHit:
+        """The hit of one line: the first certain flow if there is one, else the first flow. It names
+        the inputs of every flow of its kind and takes the highest severity of all."""
+        good = [h for h in flows if certain(h, self.cut_methods)]
+        chosen = (good or flows)[0]
+        sink = max(flows, key=lambda h: taint._SEVERITY.get(h.sink.severity, 0)).sink
+        origins = set(chosen.taint.origins)
+        for h in good or flows:
+            for o in sorted(h.taint.origins, key=taint._origin_key):
+                if len(origins) < taint.MAX_ORIGINS:
+                    origins.add(o)
+        return replace(chosen, sink=sink, taint=replace(chosen.taint, origins=frozenset(origins)))
 
     def run_seed(self, seed: Seed) -> None:
         t = self.types.get((seed.file, seed.type_q))
@@ -711,10 +755,14 @@ class _Solver:
         return out
 
 
-def solve(model, seeds: list[Seed]) -> SolveResult:
+def solve(model, seeds: list[Seed], fields: dict[str, Taint] | None = None) -> SolveResult:
     """Every sink the seeds' taint reaches, one hit per file, line and rule. A hit with
-    `via_unknown`, `truncated` or a method in `cut_methods` needs review."""
+    `via_unknown`, `truncated` or a method in `cut_methods` needs review. `fields` ("Type#name") hold
+    taint from the start: the ones the framework fills from the request."""
     solver = _Solver(model)
+    for key, value in sorted((fields or {}).items()):
+        solver.writes[key] = value
+        solver.live.add(key)
     ordered = sorted(seeds, key=lambda s: (s.file, s.method.line, s.type_q, s.method.name))
     notes: list[str] = []
     done = 0
@@ -749,11 +797,13 @@ def solve(model, seeds: list[Seed]) -> SolveResult:
     fields = solver.resolve_fields()
     hits = []
     for key in sorted(solver.hits):
-        hit = solver.hits[key]
-        value = solver.resolve(hit.taint, fields)
-        if value is None or value.clean_for(hit.sink.cls):
-            continue
-        hits.append(replace(hit, taint=value))
+        flows = []
+        for hit in solver.hits[key].values():
+            value = solver.resolve(hit.taint, fields)
+            if value is not None and not value.clean_for(hit.sink.cls):
+                flows.append(replace(hit, taint=value))
+        if flows:
+            hits.append(solver.pick(flows))
     for key, name in sorted(solver.cut_names.items()):
         reason = solver.cut_methods[key]
         if reason == "no fixpoint":

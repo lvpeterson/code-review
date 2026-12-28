@@ -11,14 +11,7 @@ _TITLES = {
     "JAVA-PATH-001": "Path traversal",
     "JAVA-SSRF-001": "Server-side request forgery",
 }
-_CERTAIN_KINDS = frozenset({"request", "archive"})
 _UNRESOLVED = (" (unresolved)", " (reflection)")
-
-
-def _certain(hit, cut: dict) -> bool:
-    value = hit.taint
-    return (bool(value.origins) and all(o.kind in _CERTAIN_KINDS for o in value.origins)
-            and not value.via_unknown and not value.truncated and hit.method_key not in cut)
 
 
 def _method(key: str) -> str:
@@ -30,6 +23,9 @@ def _method(key: str) -> str:
 def _cause(hit, cut: dict) -> str:
     value = hit.taint
     for h in value.hops:
+        if h.text.endswith(" (unknown receiver)"):
+            call = h.text.removeprefix("source: ").removesuffix(" (unknown receiver)")
+            return f"the receiver type of {call} could not be told, so it may not be request input"
         for mark in _UNRESOLVED:
             if h.text.endswith(mark):
                 call = h.text[:-len(mark)].removeprefix("passes through ")
@@ -40,9 +36,6 @@ def _cause(hit, cut: dict) -> str:
             return f"analysis was cut short in {name}: {reason}"
     if value.truncated:
         return "too many inputs reach this point to track them all"
-    if cut:
-        key, reason = next(iter(cut.items()))
-        return f"analysis was cut short in {_method(key)}: {reason}"
     return ("part of the flow could not be followed (an unresolved call, unreadable code or an unknown "
             "receiver type)")
 
@@ -70,19 +63,34 @@ def _description(hit, cut: dict, certain: bool) -> str:
     return text
 
 
+def _routes_of(seeds: list, origins: list, handlers: dict):
+    """The route of a request parameter, else of the handler the source call sits in."""
+    keys = [(o.file, o.line, o.label) for o in origins]
+    found = next((handlers[k] for k in keys if k in handlers), None)
+    if found is not None:
+        return found
+    for file, line, _ in keys:
+        around = [(s.method.end_line - s.method.start_line, i) for i, s in enumerate(seeds)
+                  if s.route is not None and s.file == file and s.method.start_line <= line <= s.method.end_line]
+        if around:
+            return seeds[min(around)[1]].route
+    return None
+
+
 def check(model, routes: list) -> list:
     seeds = taint_sources.seeds(model, routes)
     handlers = {(o.file, o.line, o.label): s.route
                 for s in seeds if s.route is not None for v in s.params.values() for o in v.origins}
-    result = taint_solver.solve(model, seeds)
+    result = taint_solver.solve(model, seeds, taint_sources.field_taints(model))
     for note in result.notes:
         if note not in model.notes:
             model.notes.append(note)
     out = []
     for hit in result.hits:          # one per file, line and rule
-        certain = _certain(hit, result.cut_methods)
-        keys = sorted((o.file, o.line, o.label) for o in hit.taint.origins if o.kind == "request")
-        route = next((handlers[k] for k in keys if k in handlers), None)
+        certain = taint_solver.certain(hit, result.cut_methods)
+        origins = sorted((o for o in hit.taint.origins if o.kind == "request"),
+                         key=lambda o: (o.file, o.line, o.label))
+        route = _routes_of(seeds, origins, handlers)
         out.append(java_finding(
             hit.sink.rule, hit.sink.severity, _TITLES[hit.sink.rule],
             _description(hit, result.cut_methods, certain), hit.file, hit.line,

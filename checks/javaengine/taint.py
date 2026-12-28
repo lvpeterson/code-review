@@ -25,6 +25,7 @@ MAX_ORIGINS = 32
 
 _UNRESOLVED = " (unresolved)"
 _REFLECTION = " (reflection)"
+_UNKNOWN_RECEIVER = " (unknown receiver)"
 _IDENT = re.compile(r"[A-Za-z_$][\w$]*")
 _ASSIGNED = re.compile(r"(?:\bthis\s*\.\s*)?([A-Za-z_$][\w$]*)\s*(?:\[[^\]]*\]\s*)*"
                        r"(?:\+|-|\*|/|%|\||&|\^|<<|>>>?)?=(?!=)")
@@ -127,7 +128,7 @@ class Taint:
             return self
         if len(self.hops) < MAX_HOPS:
             return replace(self, hops=(*self.hops, new))
-        if text.endswith((_UNRESOLVED, _REFLECTION)):   # the review reason must survive the cap
+        if text.endswith((_UNRESOLVED, _REFLECTION, _UNKNOWN_RECEIVER)):   # the review reason must survive the cap
             return replace(self, hops=(*self.hops[:-1], new))
         return self
 
@@ -212,6 +213,21 @@ def _wrapped(e: dict | None) -> dict | None:
             break
         e = inner = e["args"][0]
     return inner
+
+
+def _asks_for_request(f: FileIR) -> bool:
+    """Whether the file makes a distinctive request source call other than `getInputStream`."""
+    wanted = taint_tables.UNKNOWN_RECEIVER_SOURCES - {"getInputStream"}
+    stack: list = [m.body for t in iter_types(f) for m in t.methods]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            if node.get("k") in ("call", "mref") and node.get("name") in wanted:
+                return True
+            stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
+    return False
 
 
 def _method_names(index) -> frozenset:
@@ -956,6 +972,13 @@ class _Walk:
             self.mutate(e, type_q, name, args, recv)
             return Taint.merge(recv, value)
 
+        if (not ctor and type_q is None and name in taint_tables.UNKNOWN_RECEIVER_SOURCES
+                and (name != "getInputStream" or _asks_for_request(self.f))):
+            origin = Origin("request", f"request.{name}", self.f.path, line)
+            hop = Hop(self.f.path, line, f"source: {name}(...){_UNKNOWN_RECEIVER}")
+            self.mutate(e, type_q, name, args, recv)
+            return Taint.merge(recv, Taint(frozenset({origin}), via_unknown=True, hops=(hop,)))
+
         sanitizers = [] if ctor else taint_tables.lookup_sanitizer(type_q, name, supers)
         if sanitizers or (not ctor and self.is_enum_value_of(e, type_q)):
             self.lib_calls.add(id(e))
@@ -1081,6 +1104,8 @@ class _Walk:
                     value = recv
                 elif i < len(args) and self.marker_allows(sink, exprs[i]):
                     value = args[i]
+                    if exprs[i].get("k") in ("lambda", "mref"):
+                        value = _unknown_taint(value)    # what a closure hands back is not the value itself
                 else:
                     continue
                 if value is not None and not value.clean_for(sink.cls):
@@ -1107,7 +1132,8 @@ class _Walk:
         return base in ("java.lang.String", "java.lang.CharSequence")
 
     def add_hit(self, sink: Sink, value: Taint, file: str, line: int, method_key: str) -> None:
-        key = (file, line, sink.rule, method_key)    # one hit per line and rule
+        # one hit per line and rule, and apart from it one for flows that need review
+        key = (file, line, sink.rule, method_key, value.via_unknown or value.truncated)
         old = self.hits.get(key)
         if old is not None:
             value = Taint.merge(old.taint, value)
@@ -1126,6 +1152,22 @@ class _Walk:
         if e.get("anon"):
             self.inner_class(e["anon"])
         return Taint.merge(outer, value)
+
+
+def _collapse(hits: dict[tuple, SinkHit]) -> list[SinkHit]:
+    """One hit per line and rule where a certain flow covers every input of the one needing review;
+    otherwise both stay, so a caller that passes a clean value into one still sees the other."""
+    out = dict(hits)
+    for key in sorted(hits):
+        certain = out.get((*key[:-1], False))
+        if not key[-1] or certain is None:
+            continue
+        review = out[key]
+        if not review.taint.truncated and review.taint.origins <= certain.taint.origins:
+            del out[key]
+            if _SEVERITY.get(review.sink.severity, 0) > _SEVERITY.get(certain.sink.severity, 0):
+                out[(*key[:-1], False)] = replace(certain, sink=review.sink)
+    return [out[k] for k in sorted(out)]
 
 
 def analyze_method(env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds: dict[str, Taint],
@@ -1148,7 +1190,7 @@ def analyze_method(env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds: dict[
     cut = cut or walk.cut
     if not cut and m.partial:
         cut = "parse error"
-    hits = [walk.hits[k] for k in sorted(walk.hits)]
+    hits = _collapse(walk.hits)
     writes = {k: walk.field_writes[k] for k in sorted(walk.field_writes)}
     after = {p.name: walk.state[p.name] for p in m.params if p.name in walk.state}
     return MethodFacts(walk.ret[0], hits, writes, cut, after)

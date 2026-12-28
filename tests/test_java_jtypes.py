@@ -313,7 +313,7 @@ def test_element_type(tmp_path):
     assert env.element_type("java.lang.String[][]") == "java.lang.String[]"
     assert env.element_type("List<String>") == "java.lang.String"
     assert env.element_type("java.util.Set<? extends File>") == "java.io.File"
-    assert env.element_type("Collection<Map<String, File>>") == "Map"
+    assert env.element_type("Collection<Map<String, File>>") == "java.util.Map"
     assert env.element_type("Iterable<String[]>") == "java.lang.String[]"
     for unknown in (None, "", "java.util.List", "List<?>", "List<? super File>", "Map<String, File>",
                     "Optional<String>", "java.lang.String"):
