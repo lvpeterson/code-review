@@ -170,13 +170,15 @@ def _login_note(project: PyProject, running) -> list:
              "`partial(suppress, ...)`, a helper that calls an object whose `__call__` swallows, a handler that calls a "
              "function which denies only under a setting, and in a hook an optional login inside a `try` whose outer "
              "handler denies can each leave a check counted that does not run",
-             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting"]
+             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting",
+             "a check in the else of a try whose handler lets the request through still counts as a check"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
             "A match on the user's organization, team or tenant counts as ownership, so a colleague's private record in the "
             "same organization can be open without a finding. So can a route whose ownership helper matches two files by the "
             "ending of their path alone. Check these by hand. The other way round, a token loader hook followed by a "
             "second hook that tests `getattr(g, \"user\", None)` or `g.get(\"user\")`, or by a check inside the view, is "
-            "listed for review."]
+            "listed for review. So is a route behind a hook or middleware that calls a helper which looks the user up "
+            "inside a `try`, or a `with` the scan cannot read through, and then denies."]
 
 
 def _imports_graphql(project: PyProject) -> bool:

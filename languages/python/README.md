@@ -54,12 +54,15 @@ project-level findings when nothing else does.
   returns or a helper's caller drops; `partial(suppress, ...)` around a check in
   a helper, hook or middleware; a helper that calls an object whose `__call__`
   swallows; a handler that calls a function which denies only under a setting;
+  a check in the `else` of a `try` whose handler lets the request through;
   in a hook, an optional login inside a `try` whose outer handler denies; and in
   a hook or middleware, a helper that reaches a swallowing check only under a
   setting.
   The other way round, a token loader hook followed by a second hook that tests
   `getattr(g, "user", None)` or `g.get("user")`, or by a check inside the view,
-  is listed for review.
+  is listed for review. So is a route behind a hook or middleware that calls a
+  helper which looks the user up inside a `try`, or a `with` the scan cannot read
+  through, and then denies.
 - **PY-AUTHZ-004** flags a guard that is auth-named but never denies.
 - **Unparsed files** (Python 2, syntax newer than the running interpreter) get
   `REVIEW` pattern checks and one note listing them; they are never analyzed
