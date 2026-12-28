@@ -1,5 +1,7 @@
 """A login check is proof only where it is plain which code runs and that it denies. Each row once showed an open
 route as protected, or is a correct form that must stay protected."""
+import ast
+
 import pytest
 
 from pytaint import run_results
@@ -25,6 +27,9 @@ def _files(framework, checks, use, extra=None):
 
 
 def _result(tmp_path, framework, files):
+    for name, text in files.items():
+        if name.endswith(".py"):
+            ast.parse(text)
     res = run_results(tmp_path, files, [framework])
     routes = {r.path.strip("/"): r for x in res for r in x.routes}
     found = [f for x in res for f in x.findings if f.check_id == "AUTH-001" and f.route and f.route.path.strip("/") == "p"]
@@ -136,3 +141,82 @@ def test_a_check_found_only_by_the_ending_of_its_path_is_not_proof(tmp_path, cas
 @pytest.mark.parametrize("statement", ["from common.auth import need\n", "from common.auth import *\n"])
 def test_the_same_file_beside_the_importer_stays_protected(tmp_path, framework, statement):
     _protected(tmp_path, framework, _files(framework, statement, _USE[framework], {"svc/common/auth.py": _LIB[framework]}))
+
+
+# -- A-2: an option value that something else may change ----------------------------------------
+
+def _option(framework, body, given="['login']", head="flags"):
+    """A check that decides on the option `head`, after `body` has run."""
+    pre = "".join(f"            {line}\n" for line in body.splitlines())
+    if framework == "fastapi":
+        checks = (f"def require_login({head}):\n    def dep(request: Request):\n{pre.replace('            ', '        ')}"
+                  "        if 'login' in MODES and not request.session.get('user'): raise HTTPException(401)\n"
+                  "    return dep\n")
+        use = f"u=Depends(require_login({given}))"
+    else:
+        arg, user, deny = ("", "session.get('user_id')", "abort(401)") if framework == "flask" \
+            else ("request, ", "request.user.is_authenticated", "raise PermissionDenied")
+        checks = (("" if framework == "flask" else _DJ) + (_F if framework == "flask" else "") +
+                  f"def require_login({head}):\n    def d(f):\n        def w({arg}*a, **k):\n{pre}"
+                  f"            if 'login' in MODES and not {user}: {deny}\n"
+                  f"            return f({arg}*a, **k)\n        return w\n    return d\n")
+        use = f"@require_login({given})\n"
+    return _files(framework, "def relax(x): x.clear()\n" + checks.replace("MODES", _MODES.get(head, head)), use)
+
+
+_MODES = {"opts": "opts['modes']"}
+_CHANGED = {
+    "second-name": "m = flags\nif DEBUG: m.remove('login')",
+    "helper": "if DEBUG: relax(flags)",
+    "handed-over-by-keyword": "if DEBUG: relax(x=flags)",
+    "in-a-list": "for m in [flags]: m.clear()",
+    "slice": "if DEBUG: flags[:] = []",
+    "del": "if DEBUG: del flags[0]",
+    "augmented": "if DEBUG: flags *= 0",
+    "bound-method": "drop = flags.remove\nif DEBUG: drop('login')",
+    "returned": "def get(): return flags\nif DEBUG: get().clear()",
+}
+_NESTED = {
+    "element": "if DEBUG: opts['modes'].clear()",
+    "element-second-name": "m = opts['modes']\nif DEBUG: m.clear()",
+    "element-by-get": "if DEBUG: opts.get('modes').clear()",
+    "element-handed-over": "if DEBUG: relax(opts['modes'])",
+    "element-augmented": "if DEBUG: opts['modes'] *= 0",
+    "handed-on": "if DEBUG: inner(**opts)",
+}
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("case", sorted(_CHANGED))
+def test_an_option_that_something_else_may_change_is_not_read(tmp_path, framework, case):
+    _not_protected(tmp_path, framework, _option(framework, _CHANGED[case]))
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("case", sorted(_NESTED))
+def test_a_value_inside_the_options_that_may_change_is_not_read(tmp_path, framework, case):
+    _not_protected(tmp_path, framework, _nested(framework, _NESTED[case]))
+
+
+def _nested(framework, body):
+    files = _option(framework, body, "modes=['login']", "opts")
+    return {name: text.replace("def require_login(opts)", "def require_login(**opts)") for name, text in files.items()}
+
+
+_READ = {
+    "none": "",
+    "len": "n = len(flags)",
+    "any": "n = any(flags)",
+    "compare": "n = 'x' in flags",
+    "loop": "for m in flags: str(m)",
+    "set": "n = set(flags)",
+    "join": "n = ', '.join(flags)",
+    "count": "n = flags.count('login')",
+    "truth": "if not flags: pass",
+}
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("case", sorted(_READ))
+def test_an_option_that_is_only_read_stays_protected(tmp_path, framework, case):
+    _protected(tmp_path, framework, _option(framework, _READ[case]))

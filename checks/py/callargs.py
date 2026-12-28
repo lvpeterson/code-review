@@ -29,8 +29,6 @@ _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 _OPS = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le,
         ast.Gt: operator.gt, ast.GtE: operator.ge, ast.Is: operator.is_, ast.IsNot: operator.is_not,
         ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b}
-_CHANGES = frozenset({"append", "extend", "insert", "remove", "pop", "clear", "add", "discard", "update", "setdefault",
-                      "popitem"})
 _NO = object()  # not a literal; as the value of an argument, not a switch
 
 
@@ -42,12 +40,18 @@ class _Unread(Exception):
     """A test reads a switch and cannot be computed."""
 
 
+class _List(tuple):
+    """A written list or set: held as a tuple, but the code that has it can change it."""
+
+
 def _literal(node: ast.AST):
     if isinstance(node, ast.Constant):
         return node.value
     if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
         out = tuple(_literal(e) for e in node.elts)
-        return _NO if _NO in out else out
+        if _NO in out:
+            return _NO
+        return out if isinstance(node, ast.Tuple) else _List(out)
     return _NO
 
 
@@ -161,7 +165,8 @@ def bind(project: PyProject, caller: Optional[Symbol], module: str, call: ast.Ca
         if isinstance(expr, ast.Name) and expr.id in outer:
             return outer[expr.id]
         if isinstance(expr, (ast.Tuple, ast.List)) and not any(isinstance(x, ast.Starred) for x in expr.elts):
-            return tuple(UNREAD if _literal(x) is _NO else _literal(x) for x in expr.elts)  # its length is known
+            items = tuple(UNREAD if _literal(x) is _NO else _literal(x) for x in expr.elts)  # its length is known
+            return items if isinstance(expr, ast.Tuple) else _List(items)
         return _NO if _plain(project, caller, module, expr) else UNREAD
 
     env: dict = {}
@@ -597,6 +602,82 @@ def _fills(env: dict, data: set, value: ast.expr) -> bool:
         and not _names(got) & env.keys() and bool(_names(got) & (_ROOTS | data))
 
 
+def _mutable(v) -> bool:
+    """The held value is, or holds, something that can be changed in place."""
+    return isinstance(v, (_List, _Kwargs)) or isinstance(v, tuple) and any(map(_mutable, v))
+
+
+def _items(v) -> tuple:
+    return tuple(v.values()) if isinstance(v, _Kwargs) else v if isinstance(v, tuple) else ()
+
+
+def _harmless(node: ast.AST, v, parents: dict) -> bool:
+    """`node` gives the mutable value `v`, and what is done with it here can only read it: it cannot be changed
+    through this use, or be reached under another name."""
+    p = parents.get(node)
+    deep = any(map(_mutable, _items(v)))  # a copy of it still hands out something that can be changed
+
+    def item(at: ast.expr, where: ast.AST) -> bool:
+        """`where` gives one value out of `v`."""
+        key, got = _literal(at), None
+        if isinstance(v, _Kwargs) and key is not _NO and isinstance(key, str):
+            got = v.get(key)
+        else:
+            got = next((x for x in _items(v) if _mutable(x)), None)
+        return not _mutable(got) or _harmless(where, got, parents)
+
+    if isinstance(p, ast.Subscript) and p.value is node:
+        if not isinstance(p.ctx, ast.Load):
+            return False
+        if isinstance(p.slice, ast.Slice):
+            return not deep or _harmless(p, v, parents)
+        return item(p.slice, p)
+    if isinstance(p, ast.Attribute):
+        call = parents.get(p)
+        if not (isinstance(call, ast.Call) and call.func is p):
+            return False  # a bound method kept, or an attribute that is not known
+        if p.attr == "get" and isinstance(v, _Kwargs) and call.args:
+            return item(call.args[0], call)
+        if p.attr in ("index", "count", "isdisjoint", "issubset", "issuperset", "keys"):
+            return True
+        return p.attr in ("copy", "union", "intersection", "difference", "items", "values") and not deep
+    if isinstance(p, (ast.Compare, ast.FormattedValue)) or isinstance(p, ast.UnaryOp) and isinstance(p.op, ast.Not):
+        return True
+    if isinstance(p, (ast.If, ast.While, ast.IfExp, ast.Assert)) and p.test is node:
+        return True
+    if isinstance(p, (ast.BoolOp, ast.IfExp)):
+        return _harmless(p, v, parents)  # the value goes on
+    if isinstance(p, (ast.For, ast.AsyncFor, ast.comprehension)):
+        return p.iter is node and not deep
+    if isinstance(p, ast.BinOp):
+        return not deep
+    if isinstance(p, ast.Starred):
+        return isinstance(p.ctx, ast.Load) and not deep
+    if isinstance(p, ast.keyword):
+        return p.arg is None and not deep  # `**name`: the callee gets a dict of its own
+    if isinstance(p, ast.Call) and node in p.args:
+        name = _dotted(p.func)
+        if name in ("len", "bool", "str", "repr", "any", "all", "isinstance", "print", "sum", "min", "max"):
+            return True
+        if name in ("set", "list", "tuple", "sorted", "frozenset", "enumerate", "reversed", "dict", "zip"):
+            return not deep
+        return isinstance(p.func, ast.Attribute) and p.func.attr == "join" and isinstance(p.func.value, ast.Constant)
+    return False
+
+
+def _only_read(fn: ast.AST, name: str, v, parents: dict) -> bool:
+    """Every use of `name` in `fn` only reads the value it holds."""
+    for n in ast.walk(fn):
+        if not isinstance(n, ast.Name) or n.id != name:
+            continue
+        if isinstance(n.ctx, ast.Load):
+            if not _harmless(n, v, parents):
+                return False
+        elif isinstance(parents.get(n), ast.AugAssign):
+            return False
+    return True
+
+
 def _settle(fn: ast.AST, env: dict) -> set:
     """Extend `env` with every name derived from a switch; return the function's other names."""
     params = set(_params(fn))
@@ -609,19 +690,10 @@ def _settle(fn: ast.AST, env: dict) -> set:
             data.add(name)
         else:
             env[name] = UNREAD
-    for name in [n for n, v in env.items() if isinstance(v, _Kwargs)]:
-        read = {id(n.func.value) for n in ast.walk(fn) if isinstance(n, ast.Call)
-                and isinstance(n.func, ast.Attribute) and n.func.attr == "get"}
-        read |= {id(n.value) for n in ast.walk(fn) if isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Load)}
-        read |= {id(k.value) for n in ast.walk(fn) if isinstance(n, ast.Call) for k in n.keywords if k.arg is None}
-        if any(isinstance(n, ast.Name) and n.id == name and id(n) not in read for n in ast.walk(fn)):
-            env[name] = UNREAD  # changed, or handed on to something that may change it
-    for n in ast.walk(fn):  # a list or dict changed in place
-        held = n.value if isinstance(n, ast.Subscript) and not isinstance(n.ctx, ast.Load) else \
-            n.func.value if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _CHANGES \
-            else None
-        if isinstance(held, ast.Name) and held.id in env:
-            env[held.id] = UNREAD
+    parents = {c: p for p in ast.walk(fn) for c in ast.iter_child_nodes(p)}
+    for name, v in list(env.items()):
+        if _mutable(v) and not _only_read(fn, name, v, parents):
+            env[name] = UNREAD  # something else may change it
     reads = {n: set().union(*map(_names, values)) for n, values in bound.items()}
     reader = _Reader(env, data, False)
     for _ in range(len(bound)):
@@ -636,7 +708,8 @@ def _settle(fn: ast.AST, env: dict) -> set:
                     got = reader.test(bound[name][0])
                 except _Unread:
                     pass
-            env[name] = got[1] if got[0] == "const" else UNREAD
+            v = got[1] if got[0] == "const" else UNREAD
+            env[name] = UNREAD if _mutable(v) and not _only_read(fn, name, v, parents) else v
             data.discard(name)
             reader.data.discard(name)
     return data
@@ -661,12 +734,21 @@ def _read(fn: ast.AST, env: dict) -> ast.AST:
     return node
 
 
+def _written_as(v):
+    """`v` as text that keeps a list apart from a tuple: they are read differently."""
+    if isinstance(v, _Kwargs):
+        return sorted((k, _written_as(x)) for k, x in v.items())
+    if isinstance(v, tuple):
+        return ["list" if isinstance(v, _List) else "tuple", *map(_written_as, v)]
+    return v
+
+
 def specialise(project: PyProject, target: Symbol, env: dict) -> Symbol:
     """`target` as it runs with `env`; `target` itself when no switch is read."""
     if not env or not isinstance(target.node, _FUNC):
         return target
     cache = project.__dict__.setdefault("_specialised", {})
-    spec = repr(sorted((k, sorted(v.items()) if isinstance(v, _Kwargs) else v) for k, v in env.items()))
+    spec = repr(sorted((k, _written_as(v)) for k, v in env.items()))
     key = (target.module, id(target.node), spec)
     got = cache.get(key)
     if got is None:
