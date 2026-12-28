@@ -14,6 +14,7 @@ from core.models import Route
 
 from checks.javaengine import project, routes_spring, units, webxml
 from checks.javaengine.ir import TypeDecl, iter_types, overlaps
+from checks.javaengine.project import _is_test_path
 
 UNRESOLVED = "<unresolved>"
 _BOOT = "org.springframework.boot"
@@ -44,6 +45,14 @@ _SAFE_SETTERS = ("setName", "setLoadOnStartup", "addInitParameter", "setInitPara
                  "setAsyncSupported", "setMultipartConfig", "setOrder")
 _LISTS = ("of", "asList", "singletonList", "singleton")
 _MAPPERS = ("addUrlMappings", "setUrlMappings")
+# calls that change what a registration bean registers, wherever they are made from
+_MUTATORS = ("setEnabled", "setServlet", "setFilter", *_MAPPERS)
+_READS = ("toString", "equals", "hashCode")
+_EDITS = ("add", "addAll", "remove", "removeAll", "removeIf", "retainAll", "clear")
+# registration beans that do not register a servlet
+_OTHER_BEANS = ("FilterRegistrationBean", "DelegatingFilterProxyRegistrationBean",
+                "ServletListenerRegistrationBean")
+_UNFOLLOWED_SOURCES = (".kt", ".groovy", ".scala")
 _COMPONENTS = frozenset(("Configuration", "Component", "Service", "Repository", "Controller",
                          "RestController", "SpringBootApplication"))
 # annotations that do not decide whether a class or a `@Bean` method is registered
@@ -220,6 +229,8 @@ class _Discovery:
         self._facts: dict[str, tuple] = {}
         self._scans: dict[str, list[str]] = {}
         self.remapped = False   # url mappings are changed somewhere that is not followed
+        # (file, where, the servlet may be replaced) for changes outside a bean's own method
+        self.changes: list[tuple[str, str, bool]] = []
 
     # -- units -------------------------------------------------------------
 
@@ -528,11 +539,126 @@ class _Discovery:
             used: set[int] = set()
             self.beans(t, m, f, body, nodes, env, used)
             self.programmatic(t, m, f, nodes, env, used)
+            self.outside(t, m, f, nodes)
+        self.changed_outside()
         if self.remapped:
             for reg in self.regs:
                 if reg.source.startswith("ServletRegistrationBean ("):
                     reg.reason = reg.reason or "url mappings are changed by code that is not followed"
                     reg.doubtful_path = True
+
+    # -- changes made from outside a bean's own method ------------------------
+
+    def registration_type(self, name: str, f) -> bool | None:
+        """Whether a declared type is a servlet registration bean; None when it cannot be told."""
+        base = name.split("<", 1)[0].strip()
+        simple = _simple(base)
+        if base.endswith("]") or simple in ("", "var", "Object"):
+            return None
+        hit = self.index.resolve_type(base, f)
+        if hit is None:
+            if simple in _OTHER_BEANS:
+                return False
+            if "Registration" in simple:
+                return True if simple.endswith("RegistrationBean") else None
+            imported = "." in base or any(i.rsplit(".", 1)[-1] == simple for i in f.imports)
+            return False if imported else None
+        top = self.chain(hit)[1] or ""
+        if top.endswith("RegistrationBean"):
+            return top not in _OTHER_BEANS
+        return False if hit.kind in ("class", "record", "enum") and "Registration" not in top else None
+
+    def receiver(self, e, t: TypeDecl, m, f, nodes) -> bool | None:
+        """`registration_type` of what `e` evaluates to."""
+        if not isinstance(e, dict):
+            return None
+        k = e.get("k")
+        types: list[tuple] = []
+        if k in ("new", "cast"):
+            given = e["type"] if isinstance(e["type"], list) else [e["type"]]
+            types = [(x, f) for x in given]
+        elif k == "name":
+            var = e["id"]
+            if any((x.get("k") == "lambda" and var in x.get("params", ()))
+                   or (x.get("k") == "instanceof" and var == x.get("bind")) for x in nodes):
+                return None
+            for x in nodes:
+                if x.get("k") == "local" and x.get("name") == var:
+                    init = x.get("init")
+                    if x["type"] == "var":
+                        types.append((init["type"] if isinstance(init, dict) and init.get("k") == "new"
+                                      else "var", f))
+                    else:
+                        types.append((x["type"], f))
+            types += [(p.type, f) for p in (m.params if m else []) if p.name == var]
+            if not types:
+                kind, text, where = self.index._lookup_var(var, f, t, m)
+                types = [(text or "var", where)] if kind else [(var, f)]
+        elif k == "field":
+            base = e.get("obj") or {}
+            owner = t if base.get("k") == "this" else None
+            if owner is None and base.get("k") == "name":
+                owner = self.index.resolve_type(base["id"], f)
+            found = self.index._find_field(owner, e["name"]) if owner is not None else None
+            if found is None:
+                return None
+            types = [(found[0].type, self.index.file_of(found[1]))]
+        elif k == "call":
+            hits = self.index.resolve_call(f, t, m, e) if m is not None else []
+            types = [(x.return_type or "var", self.index.file_of(o)) for o, x in hits]
+        states = [self.registration_type(x, where) for x, where in types]
+        if any(x is True for x in states):
+            return True
+        return False if states and all(x is False for x in states) else None
+
+    def outside(self, t: TypeDecl, m, f, nodes) -> None:
+        """Calls that may change a registration bean that this body did not itself build."""
+        module = self.model.module_of(t.file).dir
+        if _is_test_path(t.file[len(module) + 1:] if module else t.file):
+            return
+        assigned = {_var(x.get("target")) for x in nodes if x.get("k") == "assign"}
+        own = {x["name"] for x in nodes if x.get("k") == "local" and x["name"] not in assigned
+               and isinstance(x.get("init"), dict) and x["init"].get("k") == "new"
+               and _simple(x["init"].get("type")) == "ServletRegistrationBean"}
+
+        def other(e) -> bool:
+            return (isinstance(e, dict) and e.get("k") not in ("this", "super")
+                    and not (e.get("k") == "name" and e["id"] in own))
+
+        for x in nodes:
+            name, obj = x.get("name"), x.get("obj")
+            hit = False
+            if x.get("k") == "mref" and name in _MUTATORS:
+                hit = (self.registration_type(x["type"], f) if x.get("type")
+                       else self.receiver(obj, t, m, f, nodes)) is not False
+            elif not _is_call(x) or not other(obj):
+                continue
+            elif name in _MUTATORS:
+                hit = self.receiver(obj, t, m, f, nodes) is not False
+            elif name in _EDITS and _is_call(obj, "getUrlMappings"):
+                hit = other(obj.get("obj")) and self.receiver(obj["obj"], t, m, f, nodes) is not False
+            elif name == "getUrlMappings" or not (name.startswith(("get", "is")) or name in _READS
+                                                  or name in _SAFE_SETTERS):
+                hit = self.receiver(obj, t, m, f, nodes) is True
+            if hit:
+                replaced = name == "setServlet"
+                self.changes.append((t.file, f"{t.file}:{x.get('line', 0)}", replaced))
+
+    def changed_outside(self) -> None:
+        """Which bean a change reaches is not told apart: every registration bean it can reach."""
+        changes = list(self.changes)
+        for rel in self.model.all_files:
+            if (rel.endswith(_UNFOLLOWED_SOURCES) and not rel.endswith(".gradle.kts")
+                    and "ServletRegistrationBean" in read_text_safe(self.model.root / rel)):
+                changes.append((rel, rel, True))
+        for rel, where, replaced in changes:
+            units_ = set(self.units_of(rel))
+            for reg in self.regs:
+                if reg.source.startswith("ServletRegistrationBean (") and reg.unit in units_:
+                    reg.reason = reg.reason or (
+                        f"registration changed in code outside its @Bean method ({where})")
+                    if replaced:
+                        reg.target = _Target("unknown", "servlet")
 
     def straight(self, body, nodes, n, var) -> bool:
         """The bean `n` is built, changed and returned by top-level statements and nothing else."""

@@ -158,8 +158,11 @@ def bean(body, head="@Configuration", tail=""):
     return {**SF, J + "R.java": f"package x; {head} class R {{ {body} }} {tail}"}
 
 
+APP = "package x; @SpringBootApplication class App {}"
+
+
 def boot(root, files, pom="<project>" + BOOT):
-    return routes(root, {"pom.xml": pom, **files})
+    return routes(root, {"pom.xml": pom, J + "App.java": APP, **files})
 
 
 def marks(rs):
@@ -342,3 +345,51 @@ def test_build_unreadable_keeps_every_source(tmp_path):
     rs = routes_servlet.discover(model)
     assert marks(rs) == {"/s": (True, False), "/w": (True, False)}
     assert all("could not be fully read" in r.meta["auth_unresolved"] for r in rs)
+
+
+# -- fix round 2 ---------------------------------------------------------------
+
+PLAIN = srb('return new ServletRegistrationBean(new S(), "/a");')
+EXTBEAN = "@Bean ExtServlet es() { return new ExtServlet(); } "
+OWNBEAN = "@Bean S es() { return new S(); } "
+WRAPS = '@Bean ServletRegistrationBean q() { return new ServletRegistrationBean(es(), "/q"); }'
+
+
+def changed(root, extra="", files=None):
+    rs = boot(root, {**bean(PLAIN + " " + extra), **(files or {})})
+    return rs, next(r for r in rs if r.path == "/a")
+
+
+def test_n8_disabled_from_another_bean_method(tmp_path):
+    _, r = changed(tmp_path, "@Bean Object o() { r().setEnabled(false); return 1; }")
+    assert "changed in code" in r.meta["auth_unresolved"]
+
+
+def test_n8b_injected_bean_changed_elsewhere(tmp_path):
+    for i, code in enumerate((
+            "@Configuration class Z { @Autowired void off(ServletRegistrationBean r) { r.setEnabled(false); } }",
+            "@Component class Z { @Autowired ServletRegistrationBean r; @PostConstruct void off() { r.setEnabled(false); } }",
+            "@Component class Z implements BeanPostProcessor { public Object postProcessAfterInitialization(Object b, String n) {"
+            " if (b instanceof ServletRegistrationBean s) { s.setEnabled(false); } return b; } }",
+            "@Component class Z { @Autowired List<ServletRegistrationBean> all; @PostConstruct void off() {"
+            " all.forEach(x -> x.setEnabled(false)); } }",
+            "@Component class Z { @Autowired ServletRegistrationBean r; @PostConstruct void off() {"
+            " r.getUrlMappings().clear(); } }")):
+        _, r = changed(tmp_path / str(i), files={J + "Z.java": "package x; " + code})
+        assert "changed in code" in r.meta["auth_unresolved"], i
+
+
+def test_n8b_unrelated_setters_leave_the_registration_certain(tmp_path):
+    code = ("package x; import com.example.acc.Account; @Component class Z { Account a; User u;\n"
+            " void on(FilterRegistrationBean f) { a.setEnabled(false); u.setEnabled(true); f.setEnabled(false);"
+            " setEnabled(true); } void setEnabled(boolean b) {} }\n class User { void setEnabled(boolean b) {} }")
+    _, r = changed(tmp_path, files={J + "Z.java": code})
+    assert "auth_unresolved" not in r.meta
+
+
+def test_f4_servlet_replaced_from_elsewhere(tmp_path):
+    rs, r = changed(tmp_path, "@Bean Object o() { r().setServlet(new T()); return 1; }", {J + "T.java": TS})
+    assert "changed in code" in r.meta["auth_unresolved"] and r.handler_name == "servlet"
+    assert any(x.meta["handler"][0] == "x.S" for x in rs)   # the class stays listed
+
+
