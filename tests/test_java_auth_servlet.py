@@ -215,6 +215,9 @@ def test_an_own_head_handler_is_judged_on_its_own_route(tmp_path, src, web, own)
      '@RequestMapping(value = "/a/x", method = RequestMethod.HEAD, params = "p") void h() {} '),
     (SPRING_GET, DISP + con("/*", methods=GET_ONLY),
      '@RequestMapping(value = "/a/y", method = RequestMethod.HEAD) void h() {} '),
+    ('class B { @RequestMapping(value = "/a/x", method = RequestMethod.HEAD) public void h() {} } '
+     '@RestController @RequestMapping(params = "v") class C extends B { @GetMapping("/a/x") void g() {} %s}',
+     DISP + con("/*", methods=GET_ONLY), ""),
 ])
 def test_a_head_handler_that_may_not_take_the_request_does_not_count(tmp_path, src, web, own):
     assert verdicts(tmp_path, src % own, web)["GET"]["state"] != "protected"

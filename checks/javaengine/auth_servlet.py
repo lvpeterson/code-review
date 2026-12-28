@@ -447,7 +447,13 @@ def _takes_every_head(model, route) -> bool:
     declared = _declared(model, route.meta.get("declarations") or ())
     if not declared or route.meta.get("maybe_declarations"):
         return False
-    annotations = [a for m, t, _f in declared for a in (*m.annotations, *t.annotations)]
+    # a condition may sit on any class mapping of the controller's line, not only where it is declared
+    cf = model.file(route.meta.get("controller_file") or "")
+    ctl = next((x for x in iter_types(cf) if x.qualified == route.meta.get("controller")), None) if cf else None
+    if ctl is None:
+        return False
+    classes = [ctl, *model.index.supertypes(ctl), *(t for _m, t, _f in declared)]
+    annotations = [a for m, _t, _f in declared for a in m.annotations] + [a for t in classes for a in t.annotations]
     return not any(_CONDITIONS & set(a.args) for a in annotations)
 
 
