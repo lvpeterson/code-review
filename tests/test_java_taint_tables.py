@@ -85,7 +85,7 @@ def test_command_severities():
 def test_sources_sanitizers_propagators_and_unknown_calls():
     assert tt.lookup_source("java.util.zip.ZipEntry", "getName", [])[0].kind == "archive"
     assert tt.lookup_source("jakarta.servlet.http.Cookie", "getValue", [])[0].kind == "request"
-    assert tt.lookup_sanitizer("Integer", "parseInt", [])[0].cleans == tt.ALL
+    assert tt.lookup_sanitizer("java.lang.Integer", "parseInt", [])[0].cleans == tt.ALL
     assert tt.lookup_sanitizer("java.nio.file.Path", "getFileName", [])[0].cleans == frozenset({"path"})
     flows = {(p.src, p.dst) for p in tt.lookup_propagators("java.lang.StringBuilder", "append", [])}
     assert flows == {("args", "recv"), ("args", "ret"), ("recv", "ret")}
@@ -101,3 +101,126 @@ def test_rows_are_well_formed():
     for p in tt.PROPAGATORS:
         assert p.src in ("recv", "args") or p.src.startswith("arg")
         assert p.dst in ("ret", "recv")
+
+
+@pytest.mark.parametrize("template", [
+    "JdbcTemplate", "JdbcOperations", "namedparam.NamedParameterJdbcTemplate",
+    "namedparam.NamedParameterJdbcOperations"])
+def test_batch_update_checks_every_string_argument(template):
+    hit, = tt.lookup_sinks("org.springframework.jdbc.core." + template, "batchUpdate", [], False)
+    assert (hit.cls, hit.args, hit.detail) == ("sql", None, "strings")
+
+
+@pytest.mark.parametrize("method", ["copy", "move"])
+def test_copy_and_move_check_paths_only(method):
+    hit, = tt.lookup_sinks("java.nio.file.Files", method, [], False)
+    assert (hit.args, hit.detail) == ((0, 1), "paths")
+
+
+def test_files_writes_and_reads_are_sinks():
+    for method in ("setPosixFilePermissions", "setAttribute", "setOwner", "setLastModifiedTime"):
+        assert tt.lookup_sinks("java.nio.file.Files", method, [], False)[0].args == (0,), method
+    assert tt.lookup_sinks("java.nio.file.Files", "mismatch", [], False)[0].args == (0, 1)
+
+
+def test_archive_entry_and_argument_positions():
+    assert tt.lookup_source("org.apache.commons.compress.archivers.ArchiveEntry", "getName", [])[0].kind == "archive"
+    assert tt.lookup_sinks("org.apache.commons.exec.CommandLine", "parse", [], False)[0].args == (0, 1)
+    simple = "org.apache.hc.client5.http.async.methods.SimpleHttpRequest"
+    assert tt.lookup_sinks(simple, "create", [], False)[0].args == (1, 2)
+    assert tt.lookup_sinks(simple, "<init>", [], True)[0].args == (1, 2)
+    assert tt.lookup_sinks("org.apache.hc.core5.http.message.BasicClassicHttpRequest", "<init>", [], True)[0].args == (1, 2)
+
+
+def test_sanitizers_need_a_qualified_name():
+    for type_q, method in [("Integer", "parseInt"), ("UUID", "fromString"), ("FilenameUtils", "getName"),
+                           ("Path", "getFileName")]:
+        assert not tt.lookup_sanitizer(type_q, method, []), type_q
+    assert tt.lookup_sanitizer("com.example.SafeNames", "getName", ["org.apache.commons.io.FilenameUtils"])
+    # Sinks, sources and propagators keep the unique-simple-name fallback.
+    assert tt.lookup_sinks("JdbcTemplate", "query", [], False)
+    assert tt.lookup_source("ZipEntry", "getName", [])
+    assert tt.lookup_propagators("StringBuilder", "append", [])
+
+
+_W = "org.springframework.web."
+_JAXRS = "jakarta.ws.rs."
+_HC = "org.apache.hc.client5.http."
+
+
+@pytest.mark.parametrize("type_q,method,ctor,cls", [
+    # Sources.
+    ("jakarta.servlet.http.HttpServletRequest", "getParameter", False, "source"),
+    ("jakarta.servlet.http.HttpServletRequest", "getHeader", False, "source"),
+    ("jakarta.servlet.http.HttpServletRequest", "getCookies", False, "source"),
+    ("jakarta.servlet.http.HttpServletRequest", "getReader", False, "source"),
+    ("jakarta.servlet.http.Cookie", "getValue", False, "source"),
+    (_W + "multipart.MultipartFile", "getOriginalFilename", False, "source"),
+    (_W + "reactive.function.server.ServerRequest", "pathVariable", False, "source"),
+    (_W + "reactive.function.server.ServerRequest", "bodyToMono", False, "source"),
+    ("org.springframework.http.server.reactive.ServerHttpRequest", "getQueryParams", False, "source"),
+    (_W + "server.ServerWebExchange", "getFormData", False, "source"),
+    (_JAXRS + "core.UriInfo", "getQueryParameters", False, "source"),
+    (_JAXRS + "core.HttpHeaders", "getHeaderString", False, "source"),
+    (_JAXRS + "container.ContainerRequestContext", "getEntityStream", False, "source"),
+    ("java.util.jar.JarEntry", "getName", False, "source"),
+    # SQL.
+    ("java.sql.Statement", "addBatch", False, "sql"),
+    ("java.sql.Connection", "prepareCall", False, "sql"),
+    (JDBC, "update", False, "sql"),
+    ("org.springframework.jdbc.core.simple.JdbcClient", "sql", False, "sql"),
+    ("jakarta.persistence.EntityManager", "createNativeQuery", False, "sql"),
+    ("org.hibernate.Session", "createSQLQuery", False, "sql"),
+    ("org.jooq.impl.DSL", "condition", False, "sql"),
+    ("org.jooq.DSLContext", "fetch", False, "sql"),
+    ("org.jooq.DSLContext", "fetchOne", False, "sql"),
+    ("org.jooq.DSLContext", "fetchAny", False, "sql"),
+    ("org.jooq.DSLContext", "fetchSingle", False, "sql"),
+    ("org.jooq.DSLContext", "fetchOptional", False, "sql"),
+    ("org.jooq.DSLContext", "fetchStream", False, "sql"),
+    ("org.jooq.DSLContext", "fetchLazy", False, "sql"),
+    ("org.jooq.DSLContext", "fetchValue", False, "sql"),
+    ("org.jooq.DSLContext", "fetchMany", False, "sql"),
+    # Command.
+    ("java.lang.Runtime", "exec", False, "cmd"),
+    ("java.lang.ProcessBuilder", "<init>", True, "cmd"),
+    ("java.lang.ProcessBuilder", "command", False, "cmd"),
+    ("org.apache.commons.exec.CommandLine", "parse", False, "cmd"),
+    # Path.
+    ("java.io.FileOutputStream", "<init>", True, "path"),
+    ("java.io.RandomAccessFile", "<init>", True, "path"),
+    ("java.nio.file.Files", "newInputStream", False, "path"),
+    ("java.io.File", "delete", False, "path"),
+    ("java.io.File", "listFiles", False, "path"),
+    ("java.io.File", "renameTo", False, "path"),
+    ("org.springframework.core.io.ResourceLoader", "getResource", False, "path"),
+    ("org.springframework.core.io.FileSystemResource", "<init>", True, "path"),
+    ("jakarta.servlet.ServletContext", "getResourceAsStream", False, "path"),
+    (_W + "multipart.MultipartFile", "transferTo", False, "path"),
+    # SSRF.
+    (_W + "client.RestTemplate", "getForObject", False, "ssrf"),
+    (_W + "reactive.function.client.WebClient.RequestHeadersUriSpec", "uri", False, "ssrf"),
+    (_W + "reactive.function.client.WebClient.Builder", "baseUrl", False, "ssrf"),
+    ("java.net.URL", "openConnection", False, "ssrf"),
+    ("java.net.URL", "openStream", False, "ssrf"),
+    ("java.net.http.HttpRequest", "newBuilder", False, "ssrf"),
+    (_HC + "classic.methods.HttpGet", "<init>", True, "ssrf"),
+    (_HC + "classic.methods.HttpPost", "<init>", True, "ssrf"),
+    ("okhttp3.Request.Builder", "url", False, "ssrf"),
+    (_JAXRS + "client.Client", "target", False, "ssrf"),
+    (_HC + "async.methods.SimpleRequestBuilder", "get", False, "ssrf"),
+    (_HC + "async.methods.SimpleRequestBuilder", "post", False, "ssrf"),
+    (_HC + "async.methods.SimpleRequestBuilder", "put", False, "ssrf"),
+    (_HC + "async.methods.SimpleRequestBuilder", "delete", False, "ssrf"),
+    (_HC + "async.methods.SimpleRequestBuilder", "patch", False, "ssrf"),
+    (_HC + "async.methods.SimpleRequestBuilder", "head", False, "ssrf"),
+    (_HC + "async.methods.SimpleRequestBuilder", "options", False, "ssrf"),
+    (_HC + "async.methods.SimpleHttpRequest", "create", False, "ssrf"),
+    (_HC + "async.methods.SimpleHttpRequest", "<init>", True, "ssrf"),
+    ("org.apache.hc.core5.http.message.BasicClassicHttpRequest", "<init>", True, "ssrf"),
+])
+def test_spec_shapes_have_rows(type_q, method, ctor, cls):
+    if cls == "source":
+        assert tt.lookup_source(type_q, method, [])
+    else:
+        assert [s.cls for s in tt.lookup_sinks(type_q, method, [], ctor)] == [cls]

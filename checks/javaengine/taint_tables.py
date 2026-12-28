@@ -16,6 +16,13 @@ Keys are qualified type names. Conventions:
 Lookup rule: a qualified name matches exactly. A simple (unqualified) name,
 such as "Runtime" or "Request.Builder", matches only when exactly one table
 type has that simple name; between two types the lookup never guesses.
+Sanitizers are the exception: they match only on a qualified type or a qualified
+supertype, so a foreign class that shares a name never cleans.
+
+Known limit: existence and metadata reads (Files.exists, notExists, size,
+isDirectory, isRegularFile, isReadable, readAttributes, getAttribute,
+probeContentType, getLastModifiedTime, readSymbolicLink, isSameFile) are not
+sinks.
 """
 from __future__ import annotations
 
@@ -43,6 +50,14 @@ class Source:
 
 @dataclass(frozen=True)
 class Sink:
+    """detail narrows how a row is read:
+    "exec" / "argv" (command rows, see the module docstring);
+    "strings": only arguments typed String or of unknown type are checked,
+    others (List<Object[]>, setters) are skipped;
+    "paths": arguments typed InputStream or OutputStream (or a subtype the
+    tables know) are skipped, unknown-typed arguments are still checked.
+    """
+
     cls: str
     type: str
     method: str
@@ -81,8 +96,13 @@ def _cmd(type_q: str, method: str, args: tuple[int, ...] | None, severity: str, 
     return Sink("cmd", type_q, method, args, "JAVA-INJ-003", severity, method == "<init>", detail)
 
 
-def _path(type_q: str, methods: str, args: tuple[int, ...] = (0,)) -> list[Sink]:
-    return [Sink("path", type_q, m, args, "JAVA-PATH-001", "high", m == "<init>") for m in methods.split()]
+def _path(type_q: str, methods: str, args: tuple[int, ...] = (0,), detail: str = "") -> list[Sink]:
+    return [Sink("path", type_q, m, args, "JAVA-PATH-001", "high", m == "<init>", detail) for m in methods.split()]
+
+
+def _batch(type_q: str) -> list[Sink]:
+    # batchUpdate(String... sql): every String argument is SQL.
+    return [Sink("sql", type_q, "batchUpdate", None, "JAVA-INJ-001", "high", detail="strings")]
 
 
 def _ssrf(type_q: str, methods: str, args: tuple[int, ...] = (0,)) -> list[Sink]:
@@ -128,6 +148,7 @@ SOURCES: tuple[Source, ...] = tuple(
     # Zip slip: an entry name is attacker-controlled whatever opened the archive.
     + _sources("java.util.zip.ZipEntry", "getName", "archive")
     + _sources("java.util.jar.JarEntry", "getName", "archive")
+    + _sources("org.apache.commons.compress.archivers.ArchiveEntry", "getName", "archive")
     + _sources("org.apache.commons.compress.archivers.zip.ZipArchiveEntry", "getName", "archive")
     + _sources("org.apache.commons.compress.archivers.tar.TarArchiveEntry", "getName", "archive")
 )
@@ -135,47 +156,55 @@ SOURCES: tuple[Source, ...] = tuple(
 # -- sinks ---------------------------------------------------------------
 
 _JDBC_TEMPLATE = ("query queryForObject queryForList queryForMap queryForRowSet queryForStream update"
-                  " batchUpdate execute")
+                  " execute")
 _HIBERNATE = ("createQuery createNativeQuery createSQLQuery createSelectionQuery createMutationQuery"
               " createNativeMutationQuery")
 _FILES_ONE = ("readAllBytes readAllLines readString lines newInputStream newOutputStream newBufferedReader"
               " newBufferedWriter newByteChannel newDirectoryStream list walk walkFileTree find delete"
               " deleteIfExists write writeString createFile createDirectory createDirectories createTempFile"
-              " createTempDirectory")
-_FILES_TWO = "copy move createLink createSymbolicLink"
+              " createTempDirectory setPosixFilePermissions setAttribute setOwner setLastModifiedTime")
+_FILES_TWO = "createLink createSymbolicLink mismatch"
+_FILES_STREAMS = "copy move"  # copy also takes (InputStream, Path) and (Path, OutputStream)
 _REST_TEMPLATE = ("getForObject getForEntity postForObject postForEntity postForLocation exchange execute put"
                   " delete patchForObject headForHeaders optionsForAllow")
 _APACHE = "org.apache.hc.client5.http.classic.methods."
 _APACHE_VERBS = "get post put delete patch head options trace setUri"
+_APACHE_ASYNC = "org.apache.hc.client5.http.async.methods."
 
 SINKS: tuple[Sink, ...] = tuple(
     # SQL
     _sql("java.sql.Statement", "execute executeQuery executeUpdate executeLargeUpdate addBatch")
     + _sql("java.sql.Connection", "prepareStatement prepareCall nativeSQL")
     + _sql("org.springframework.jdbc.core.JdbcTemplate", _JDBC_TEMPLATE)
+    + _batch("org.springframework.jdbc.core.JdbcTemplate")
     + _sql("org.springframework.jdbc.core.JdbcOperations", _JDBC_TEMPLATE)
+    + _batch("org.springframework.jdbc.core.JdbcOperations")
     + _sql("org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate", _JDBC_TEMPLATE)
+    + _batch("org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate")
     + _sql("org.springframework.jdbc.core.namedparam.NamedParameterJdbcOperations", _JDBC_TEMPLATE)
+    + _batch("org.springframework.jdbc.core.namedparam.NamedParameterJdbcOperations")
     + _sql("org.springframework.jdbc.core.simple.JdbcClient", "sql")
     + _sql("jakarta.persistence.EntityManager", "createQuery createNativeQuery")
     + _sql("org.hibernate.Session", _HIBERNATE)
     + _sql("org.hibernate.StatelessSession", _HIBERNATE)
     + _sql("org.hibernate.SharedSessionContract", _HIBERNATE)
     + _sql("org.jooq.impl.DSL", "sql field condition query")
-    + _sql("org.jooq.DSLContext", "fetch execute resultQuery query")
+    + _sql("org.jooq.DSLContext", "fetch fetchOne fetchAny fetchSingle fetchOptional fetchStream fetchLazy"
+                                  " fetchValue fetchMany execute resultQuery query")
     # Command
     + [
         _cmd("java.lang.Runtime", "exec", (0,), "high", "exec"),
         _cmd("java.lang.ProcessBuilder", "<init>", None, "medium", "argv"),
         _cmd("java.lang.ProcessBuilder", "command", None, "medium", "argv"),
         _cmd("org.apache.commons.exec.CommandLine", "<init>", (0,), "high"),
-        _cmd("org.apache.commons.exec.CommandLine", "parse", (0,), "high"),
+        _cmd("org.apache.commons.exec.CommandLine", "parse", (0, 1), "high"),
         _cmd("org.apache.commons.exec.CommandLine", "addArgument", (0,), "medium", "argv"),
         _cmd("org.apache.commons.exec.CommandLine", "addArguments", (0,), "medium", "argv"),
     ]
     # Path: access calls only; building a path is a propagator.
     + _path("java.nio.file.Files", _FILES_ONE)
     + _path("java.nio.file.Files", _FILES_TWO, (0, 1))
+    + _path("java.nio.file.Files", _FILES_STREAMS, (0, 1), "paths")
     + _path("java.io.FileInputStream", "<init>")
     + _path("java.io.FileOutputStream", "<init>")
     + _path("java.io.FileReader", "<init>")
@@ -217,6 +246,10 @@ SINKS: tuple[Sink, ...] = tuple(
     + _ssrf(_APACHE + "HttpOptions", "<init>")
     + _ssrf(_APACHE + "RequestBuilder", _APACHE_VERBS)
     + _ssrf("org.apache.hc.core5.http.io.support.ClassicRequestBuilder", _APACHE_VERBS)
+    + _ssrf(_APACHE_ASYNC + "SimpleRequestBuilder", "get post put delete patch head options")
+    # (method, uri) or (method, host, path): the method is argument 0.
+    + _ssrf(_APACHE_ASYNC + "SimpleHttpRequest", "create <init>", (1, 2))
+    + _ssrf("org.apache.hc.core5.http.message.BasicClassicHttpRequest", "<init>", (1, 2))
     + _ssrf("okhttp3.Request.Builder", "url")
     + _ssrf("jakarta.ws.rs.client.Client", "target")
 )
@@ -321,13 +354,14 @@ def _by_simple_name() -> dict[str, str]:
 _UNIQUE_SIMPLE = _by_simple_name()
 
 
-def _lookup(index: dict, type_q: str | None, method: str, supers: Iterable[str]) -> list:
+def _lookup(index: dict, type_q: str | None, method: str, supers: Iterable[str],
+            simple_names: bool = True) -> list:
     out: list = []
     for name in (type_q, *supers):
         if not name:
             continue
         key = _canon(name)
-        if _simple(key) == key:
+        if simple_names and _simple(key) == key:
             key = _UNIQUE_SIMPLE.get(key, key)
         for row in index.get((key, method), ()):
             if row not in out:
@@ -346,7 +380,8 @@ def lookup_sinks(type_q: str | None, method: str, supers: Iterable[str] = (), ct
 
 
 def lookup_sanitizer(type_q: str | None, method: str, supers: Iterable[str] = ()) -> list[Sanitizer]:
-    return _lookup(_SANITIZER_INDEX, type_q, method, supers)
+    """Qualified names only: there is no simple-name fallback."""
+    return _lookup(_SANITIZER_INDEX, type_q, method, supers, simple_names=False)
 
 
 def lookup_propagators(type_q: str | None, method: str, supers: Iterable[str] = ()) -> list[Propagator]:
