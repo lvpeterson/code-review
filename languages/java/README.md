@@ -288,6 +288,22 @@ than assuming silence means "clean":
   never make a route protected either: where Spring Security decides nothing,
   or a URL rule or annotation reads public, a filter or interceptor on the
   path that may deny or cannot be judged makes the route unknown.
+  Whether a check can deny is judged from a short list: a role or authority
+  test, an anonymous rejection, a servlet principal, or an ownership comparison.
+  A negated test counts only when it guards a denial. In the ownership
+  comparison, an ownership check against a request parameter or path value
+  counts; it is only real if the handler acts on that same value. Headers,
+  cookies, session and request attributes, and caller objects (`Jwt`,
+  `Principal`, `@AuthenticationPrincipal` and the like) do not count.
+  Known gaps in that judgement:
+  - a role call on a receiver from outside the repository is trusted by its
+    name, when the repository declares no method of that name;
+  - a parameter that holds the caller but is not typed or annotated as one (a
+    domain `User`, an `Object principal`) is read as a request value;
+  - a caller value handed back through a lambda or a getter can pass for a
+    request value;
+  - voters, bean checks and lambda managers have less test coverage than
+    authorization manager classes.
 - **Method security (the tree-sitter engine)** -- annotations read as
   enforced only in a proven form: a Spring Boot app (`@SpringBootApplication`,
   or `@SpringBootConfiguration` with `@EnableAutoConfiguration`, on a main class
