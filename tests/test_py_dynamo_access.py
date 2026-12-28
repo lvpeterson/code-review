@@ -757,3 +757,56 @@ _WRITTEN_BACK = {
 @pytest.mark.parametrize("step", _WRITTEN_BACK.values(), ids=_WRITTEN_BACK)
 def test_a_loaded_row_with_its_key_kept_is_written_back_clean(tmp_path, step, extra):
     assert _found(tmp_path, _LOAD + step, _MERGE, extra) == []
+
+
+# -- fix round: only a known claim is the user's own ----------------------------------------------
+
+_OTHER_CLAIMS = ["custom:tenantid", "custom:organizationid", "custom:tid", "custom:merchant_id", "custom:shop_id",
+                 "custom:school_id", "custom:clinic_id", "custom:client_id", "custom:role"]
+
+
+@pytest.mark.parametrize("claim", _OTHER_CLAIMS)
+def test_any_other_claim_is_shared(tmp_path, claim):
+    key = f"{{'tenant_id': claims['{claim}'], 'user_id': body['user_id']}}"
+    _review(_found(tmp_path / "g", f"return table.get_item(Key={key})"))
+    _review(_found(tmp_path / "d", f"table.delete_item(Key={key})"))
+
+
+@pytest.mark.parametrize("name", ["employee_id", "patient_id", "student_id", "driver_id", "author_id", "profile_id",
+                                  "userEmail", "assignee"])
+def test_a_person_column_is_known_by_its_words(tmp_path, name):
+    _review(_found(tmp_path, f"table.delete_item(Key={{'tenant_id': claims['custom:tenant_id'], "
+                             f"'{name}': body['v']}})"))
+
+
+_PREFIXED = {
+    "user": "f\"USER#{body['u']}\"", "owner": "'OWNER#' + body['u']", "member": "f\"MEMBER#{body['u']}\"",
+}
+
+
+@pytest.mark.parametrize("value", _PREFIXED.values(), ids=_PREFIXED)
+def test_a_person_prefix_in_the_value_names_a_person(tmp_path, value):
+    _review(_found(tmp_path, "table.delete_item(Key={'tenant_id': claims['custom:tenant_id'], "
+                             f"'sk': {value}}})"))
+
+
+@pytest.mark.parametrize("call", [
+    "return table.query(KeyConditionExpression=Key('tenant_id').eq(claims['custom:tenant_id']), "
+    "FilterExpression=Attr('user_id').eq(body['u']))",
+    "return table.query(KeyConditionExpression=Key('tenant_id').eq(claims['custom:tenant_id']), "
+    "FilterExpression=Attr('status').eq('open') & Attr('patient_id').eq(body['u']))"], ids=["one", "and"])
+def test_an_attr_filter_is_read(tmp_path, call):
+    _review(_found(tmp_path, call))
+
+
+_OWN_CLAIMS = ["sub", "username", "cognito:username", "email", "uid", "user_id", "oid", "custom:user_id"]
+
+
+@pytest.mark.parametrize("claim", _OWN_CLAIMS)
+def test_an_own_id_claim_is_the_users(tmp_path, claim):
+    assert _found(tmp_path, f"table.delete_item(Key={{'pk': claims['{claim}'], 'user_id': body['u']}})") == []
+
+
+def test_a_tenant_beside_an_ordinary_id_or_prefix_stays_clean(tmp_path):
+    key = "{'tenant_id': claims['custom:tenantid'], 'sk': f\"ORDER#{oid}\"}"
+    assert _found(tmp_path, f"table.delete_item(Key={key})") == []

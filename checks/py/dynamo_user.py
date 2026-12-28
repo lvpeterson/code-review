@@ -14,6 +14,13 @@ from checks.py import dynamo_schema
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 _TENANT = frozenset({"tenant", "tenants", "account", "accounts", "org", "orgs", "organization", "organisation",
                      "company", "workspace", "team", "teams", "group", "groups"})
+# The claims (as `column` spells them) that name one user. Every other claim is many users'.
+_OWN_IDS = frozenset({"sub", "username", "email", "emailaddress", "uid", "userid", "user", "oid", "id", "upn",
+                      "usersub", "cognitosub", "preferredusername", "principalid", "cognitoidentityid", "userarn"})
+# Words that make a column one that says which person a row is for.
+_PERSON_WORDS = frozenset({"owner", "user", "username", "employee", "patient", "student", "driver", "author",
+                           "profile", "assignee", "member", "customer", "person", "recipient", "creator", "sub",
+                           "uid", "email"})
 # Columns that name the owner only when the value is the matching claim.
 _CLAIMED = {"username": frozenset({"username"}), "email": frozenset({"email"}), "uid": frozenset({"uid", "sub"}),
             "usersub": frozenset({"usersub", "sub"}), "cognitosub": frozenset({"cognitosub", "sub"})}
@@ -29,15 +36,20 @@ def column(name: str) -> str:
     return name.replace("_", "").lower()
 
 
+def _words(name: str) -> set:
+    return {w.lower() for w in pyauth._NAME_SEGMENT.findall(name.replace("_", " "))}
+
+
 def person(name: str) -> bool:
     """A column that says which person a row is for."""
-    return column(name) in PERSON_COLUMNS
+    words = _words(name)
+    return not words & _TENANT and bool(column(name) in PERSON_COLUMNS or words & _PERSON_WORDS)
 
 
 def shared(claims: frozenset) -> bool:
-    """Every id in the value is a tenant's or an account's, so many users have it."""
-    return bool(claims) and all(
-        any(w.lower() in _TENANT for w in pyauth._NAME_SEGMENT.findall(c.replace("_", " "))) for c in claims)
+    """No id in the value is known to be one user's: a tenant's, a role, anything else."""
+    # `cognito:username` is the claim `username`.
+    return bool(claims) and all(c != _UNNAMED and column(c.rpartition(":")[2]) not in _OWN_IDS for c in claims)
 
 
 def claimed(name: str, claims: frozenset) -> bool:

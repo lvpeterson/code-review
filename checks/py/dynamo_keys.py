@@ -320,18 +320,18 @@ def atoms(text: str) -> Optional[list]:
 
 class Part:
     def __init__(self, name: str, user: bool, client: bool, proven: bool, op: str = "eq",
-                 claims: frozenset = frozenset()):
+                 claims: frozenset = frozenset(), prefixed: bool = False):
         self.name, self.user, self.client, self.proven, self.op = name, user, client, proven, op
         self.claims = claims  # the claims the user's value is read from, where that is known
+        self.prefixed = prefixed  # the value starts `USER#`: a person's, whatever the column is called
 
 
 def foreign(parts: list, loose: bool = False) -> bool:
-    """The user is here only as a tenant or account, which many users share, and the client chooses
-    which person's row: in a column that names one, or (`loose`) in names that are not read."""
+    """The user is here only as a claim many users share, and the client chooses which person's row:
+    in a column or value that names one, or (`loose`) in names that are not read."""
     users = [p for p in parts if p.user and p.op == "eq"]
     return bool(users) and all(dynamo_user.shared(p.claims) for p in users) \
-        and (loose or any(p.client and dynamo_user.column(p.name) in dynamo_user.PERSON_COLUMNS
-                          and not dynamo_user.shared(frozenset({p.name})) for p in parts))
+        and (loose or any(p.client and (p.prefixed or dynamo_user.person(p.name)) for p in parts))
 
 
 def pins(parts: list, open_: bool, schema, owner_names: frozenset, loose: bool = False) -> Optional[str]:

@@ -2441,6 +2441,10 @@ class _Run:
                              if _sort_like(n) and self.user_value(frame, v) == YES
                              for v in self._key_like_values(frame, doc)),
                     *(v for n, nodes in doc.values.items() if schema and n == schema[0] for v in nodes.values())]
+        # A claim-keyed query whose filter alone takes the client's choice of person.
+        if _leaf(call) == "query" and any(p.client and (p.prefixed or dynamo_user.person(p.name))
+                                          for p in self._filter_parts(frame, call)):
+            args = [*args, *(k.value for k in call.keywords if k.arg == "FilterExpression")]
         return [a for a in args if REQ in self.marks(frame, a)]
 
     def _written_out_of_sight(self, frame, call: ast.Call, args: list) -> bool:
@@ -2543,7 +2547,8 @@ class _Run:
         if client is None:
             client = not proven or any(self._client_chosen(frame, v) for v in nodes)
         claims = self._claim_names(frame, nodes) if user else frozenset()
-        return dynamo_keys.Part(name, user, client, proven, op, claims)
+        prefixed = any(_person_prefix(self._bound(frame, v)) for v in nodes)
+        return dynamo_keys.Part(name, user, client, proven, op, claims, prefixed)
 
     def _open_partition(self, frame, call: ast.Call, item) -> bool:
         """The item is copied from elsewhere and a sort key is written over it, but not always a
@@ -2786,6 +2791,16 @@ class _Run:
             return None
         return [(self._column(frame, call, c) or "", list(doc.values[p].values()), op) for c, p, op in read]
 
+    def _filter_parts(self, frame, call: ast.Call) -> list:
+        """What a query's `FilterExpression` compares: a string, or `Attr(...)` read as `Key(...)` is."""
+        kw = {k.arg: k.value for k in call.keywords if k.arg}
+        if "FilterExpression" not in kw:
+            return []
+        condition = self._bound(frame, kw["FilterExpression"])
+        entries = self._string_entries(frame, call, condition, kw.get("ExpressionAttributeValues")) \
+            if isinstance(condition, ast.Constant) else self._query_entries(frame, call, condition)
+        return [self._part(frame, name, nodes, op=op) for name, nodes, op in entries or ()]
+
     def _query_pins(self, frame, call: ast.Call, args: list) -> Optional[str]:
         kw = {k.arg: k.value for k in call.keywords if k.arg}
         condition = self._bound(frame, args[0])
@@ -2798,9 +2813,7 @@ class _Run:
             return None
         parts = [self._part(frame, name, nodes, True, any(self._client_chosen(frame, v) for v in nodes), op)
                  for name, nodes, op in entries]
-        filtered = () if "FilterExpression" not in kw \
-            else self._string_entries(frame, call, kw["FilterExpression"], values) or ()
-        chosen = [self._part(frame, name, nodes, op=op) for name, nodes, op in filtered]
+        chosen = self._filter_parts(frame, call)
         if dynamo_keys.foreign(parts + [p for p in chosen if p.client]):
             return None
         why = dynamo_keys.pins(parts, False, schema, _OWNER_KEY_COLUMNS)
@@ -3591,6 +3604,15 @@ def _passed(frame, name: str) -> list:
     if name in pos and pos.index(name) < len(frame.call.args):
         passed.append(frame.call.args[pos.index(name)])
     return passed
+
+
+def _person_prefix(node) -> bool:
+    """`f"USER#{x}"`, `"OWNER#" + x`: the value names a person."""
+    if isinstance(node, ast.JoinedStr) and node.values:
+        node = node.values[0]
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        node = node.left
+    return isinstance(node, ast.Constant) and str(node.value).upper().startswith(("USER#", "OWNER#", "MEMBER#"))
 
 
 def _attr_name(node) -> str:
