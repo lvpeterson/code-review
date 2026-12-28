@@ -8,6 +8,9 @@ configuration source in code) leaves it unresolved, with a reason.
 
 Matching knows exact paths and `/p/*` prefixes only; any other form is unresolved. The path
 given to `permission_verdict` is the whole request path, `quarkus.http.root-path` included.
+
+Quarkus checks HTTP permissions only when a security extension is in the build. Unless one is
+certainly on the unit's runtime classpath, nothing here reads as protected.
 """
 from __future__ import annotations
 
@@ -48,7 +51,10 @@ _OUTSIDE = re.compile(
     r"|SMALLRYE_CONFIG_LOCATIONS"
     r"|-Dquarkus\.(?:http\.auth|http\.root-path|security\.jaxrs|config\.|profile)"
     r"|-Dsmallrye\.config\."
-    r"|QUARKUS_PROFILE(?![ \t]*[=:][ \t]*[\"']?prod(?![\w,\-]))")
+    r"|(?<!</)(?:QUARKUS_PROFILE|MP_CONFIG_PROFILE|mp\.config\.profile|quarkus\.profile)"
+    r"(?![ \t]*[=:>][ \t]*[\"']?prod(?![\w,\-]))")
+# A .env file may also spell a key as in the application files, or in lower case.
+_ENV_FILE_KEY = re.compile(r"(?i)quarkus[._]+(?:http[._]+(?:auth|root[._\-]*path)|security[._]+jaxrs)")
 _DEPLOY_SUFFIXES = (".env", ".yml", ".yaml", ".sh", ".properties", ".xml", ".conf", ".config",
                     ".json", ".toml", ".gradle", ".kts", ".cmd", ".bat", ".ps1", ".tpl")
 _MAX_DEPLOY_BYTES = 1_000_000
@@ -57,14 +63,21 @@ _CODE = re.compile(
     r"\b(?:ConfigSource|ConfigSourceProvider|ConfigSourceFactory|ConfigurableConfigSourceFactory"
     r"|ConfigSourceInterceptor|ConfigSourceInterceptorFactory|ConfigBuilderCustomizer"
     r"|SmallRyeConfigBuilderCustomizer)\b"
-    r"|@(?:[\w.]+\.)?ConfigProperties\b"
     r"|io\.quarkus\.vertx\.http\.(?:runtime\.)?security\.(?:HttpSecurity\b|\*)"
-    r"|setProperty\(\s*\"(?:quarkus|smallrye)\.")
+    r"|setProperty\(\s*\"(?:quarkus|smallrye|mp\.config)\.")
 _SERVICES = re.compile(
     r"META-INF/services/(?:org\.eclipse\.microprofile\.config\.|io\.smallrye\.config\.)")
 _REMOTE_SOURCES = ("quarkus-kubernetes-config", "quarkus-spring-cloud-config-client",
                    "quarkus-config-consul", "quarkus-config-etcd", "quarkus-config-jdbc",
                    "quarkus-config-zookeeper")
+# io.quarkus extensions that bring in quarkus-security, which provides the security capability.
+_SECURITY_EXTENSIONS = frozenset({
+    "quarkus-security", "quarkus-oidc", "quarkus-smallrye-jwt", "quarkus-elytron-security-properties-file",
+    "quarkus-elytron-security-jdbc", "quarkus-elytron-security-ldap", "quarkus-elytron-security-oauth2",
+    "quarkus-security-jpa", "quarkus-security-jpa-reactive", "quarkus-security-webauthn",
+    "quarkus-keycloak-authorization"})
+_NOT_ENFORCED = ("no security extension is shown to be present; "
+                 "Quarkus does not enforce HTTP permissions without one")
 _MAX_CASES = 500
 _OTHER = "\0"
 
@@ -92,6 +105,7 @@ class QuarkusAuth:
     default_roles: list[str] | None   # None: not set; []: set but unreadable
     proactive: bool | None
     reason: str                       # set: something may change any of the above
+    security: bool = False            # a security extension is certainly present
 
 
 @dataclass
@@ -169,7 +183,7 @@ def _read_entry(out: _Reading, cv, prefix: str, own: bool, yaml_read: bool) -> N
     value = cv.value.strip()
     plain = key.replace('"', "")
     if plain.startswith(("quarkus.config.locations", "quarkus.config.profile.", "smallrye.config."))\
-            or plain == "config_ordinal" or (plain == "quarkus.profile" and value != "prod") \
+            or plain == "config_ordinal" or (plain in ("quarkus.profile", "mp.config.profile") and value != "prod") \
             or (plain == "quarkus.vault.secret-config-kv-path"):
         out.reasons.append(f"{at}: {plain} brings in configuration that is not read")
         return
@@ -378,9 +392,53 @@ def _outside(model, dirs: list[str], artifacts: list[str]) -> list[str]:
                     continue
             except OSError:
                 continue
-            if _OUTSIDE.search(read_text_safe(path)):
+            text = read_text_safe(path)
+            env_file = name.startswith(".env") or name.endswith(".env")
+            if _OUTSIDE.search(text) or (env_file and _ENV_FILE_KEY.search(text)):
                 reasons.append(f"{rel}: sets Quarkus configuration outside the application files")
     return reasons
+
+
+# -- the security capability ---------------------------------------------------
+
+def _may_remove_security(exclusion) -> bool:
+    group, artifact = exclusion.group, exclusion.artifact
+    if group is not None and "${" not in group and group not in ("io.quarkus", "io.quarkus.security"):
+        return False
+    return artifact is None or "security" in artifact or "${" in artifact or artifact in _SECURITY_EXTENSIONS
+
+
+def _test_scoped(model) -> set[str]:
+    """Artifacts some POM declares for tests. The model leaves such a declaration out, so it does
+    not show that a child narrows what it inherits."""
+    found = set()
+    for rel in sorted(model.all_files):
+        if rel.rsplit("/", 1)[-1] != "pom.xml":
+            continue
+        text = re.sub(r"(?s)<!--.*?-->|<exclusions>.*?</exclusions>", "", read_text_safe(model.root / rel))
+        for block in re.findall(r"(?s)<dependency>(.*?)</dependency>", text):
+            artifact = re.search(r"<artifactId>\s*([\w.\-]+)\s*</artifactId>", block)
+            if artifact and re.search(r"<scope>\s*test\s*</scope>", block):
+                found.add(artifact.group(1))
+    return found
+
+
+def _secured(model, by_dir: dict, sure_dirs: list[str], dirs: list[str]) -> bool:
+    """A security extension is certainly on the runtime classpath: declared for it, not optional,
+    provided or conditional, and no exclusion or unread build can take it off."""
+    for d in dirs:
+        module = by_dir[d]
+        edges = [e for found in module.edge_exclusions.values() for e in found]
+        if module.build_unreadable or any(map(_may_remove_security, [*module.global_exclusions, *edges])):
+            return False
+    certain = _SECURITY_EXTENSIONS - _test_scoped(model)
+    for d in sure_dirs:
+        module = by_dir[d]
+        doubted = {dep[:2] for dep in module.uncertain_dependencies} | set(module.optional_dependencies)
+        if any(group == "io.quarkus" and artifact in certain and (group, artifact) not in doubted
+               for group, artifact, _ in module.effective_dependencies):
+            return True
+    return False
 
 
 # -- loading -------------------------------------------------------------------
@@ -438,7 +496,13 @@ def _load(model, unit_dir: str) -> QuarkusAuth:
         for p in permissions:
             p.resolved = False
             p.reason = "; ".join(x for x in (p.reason, reason) if x)
-    return QuarkusAuth(True, permissions, deny, roles, proactive, reason)
+    secured = _secured(model, by_dir, reached.dirs, dirs)
+    if not secured:
+        # none of these settings protects anything unless the check is installed
+        deny = None if deny else deny
+        roles = [] if roles is not None else None
+        proactive = None if proactive else proactive
+    return QuarkusAuth(True, permissions, deny, roles, proactive, reason, secured)
 
 
 # -- matching ------------------------------------------------------------------
@@ -582,4 +646,6 @@ def permission_verdict(q: QuarkusAuth, path: str, verb: str) -> AuthVerdict | No
         if head is None or head.state != "protected":
             return AuthVerdict("unknown", verdict.source,
                                "GET is restricted but HEAD, which runs the same handler, is not")
+    if verdict is not None and verdict.state == "protected" and not q.security:
+        return AuthVerdict("unknown", verdict.source, _NOT_ENFORCED)
     return verdict
