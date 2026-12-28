@@ -1,4 +1,6 @@
 """Handler verbs through composed annotations, inherited handlers and overloads."""
+import pytest
+
 from javaengine_util import write_tree, fresh_model
 from checks.javaengine import routes_spring, rules_auth
 
@@ -186,3 +188,100 @@ def test_overload_of_a_generic_base_method_does_not_replace_it(tmp_path):
     routes = _routes(tmp_path, src, PERMIT)
     base = [r for r in routes if r.meta["handler"][0] == "x.B"]
     assert base and base[0].meta["auth"]["state"] != "protected"
+
+
+# -- class-level and method-level verbs are united ----------------------------
+
+_GETOPEN = 'requestMatchers(HttpMethod.GET, "/**").permitAll().anyRequest().authenticated()'
+_POSTOPEN = 'requestMatchers(HttpMethod.POST, "/**").permitAll().anyRequest().authenticated()'
+
+
+@pytest.mark.parametrize("src, chain", [
+    ('@RestController @RequestMapping(method = RequestMethod.GET) class C { @PostMapping("/d") void a() {} }',
+     _GETOPEN),
+    ('@RestController @RequestMapping(method = RequestMethod.GET) class C { '
+     '@RequestMapping(value = "/d", method = RequestMethod.POST) void a() {} }', _GETOPEN),
+    ('@RestController @RequestMapping(method = RequestMethod.POST) class C { @GetMapping("/d") void a() {} }',
+     _POSTOPEN),
+    ('@RequestMapping(method = RequestMethod.GET) @interface R {} '
+     '@R interface I { @PostMapping("/d") default void a() {} } @RestController class C implements I {}', _GETOPEN),
+])
+def test_class_and_method_verbs_are_united(tmp_path, src, chain):
+    (r,) = _routes(tmp_path, src, chain)
+    assert (sorted(r.methods), r.meta.get("methods_unresolved")) == (["GET", "POST"], None)
+    assert r.meta["auth"]["state"] == "public"
+
+
+def test_unresolved_class_verb_is_unresolved(tmp_path):
+    (r,) = _routes(tmp_path, '@RestController @RequestMapping(method = K.VERB) class C { @PostMapping("/d") void a() {} }')
+    assert (r.methods, r.meta.get("methods_unresolved")) == (ALL_VERBS, True)
+
+
+def test_class_mapping_without_a_method_adds_no_verb(tmp_path):
+    (r,) = _routes(tmp_path, '@RestController @RequestMapping("/x") class C { @PostMapping("/d") void a() {} }',
+                   _GETOPEN)
+    assert (r.methods, r.meta["auth"]["state"]) == (["POST"], "protected")
+
+
+# -- generic API interfaces and bases ------------------------------------------
+
+_CRUD = '@PreAuthorize("isAuthenticated()") @PostMapping("/d") '
+
+
+@pytest.mark.parametrize("src", [
+    'interface I<T> { %s void a(T t); } '
+    '@RestController class C implements I<String> { @Override public void a(String t) {} }',
+    'class Dto {} class U extends Dto {} interface I<T extends Dto> { %s void a(T t); } '
+    '@RestController class C implements I<U> { @Override public void a(U u) {} }',
+    'class Dto {} abstract class B<T extends Dto> { %s public void a(T t) {} } '
+    '@RestController class C extends B<Dto> { @Override public void a(Dto u) {} }',
+    'interface I<T> { %s void a(T t); } abstract class B<T> implements I<T> { public void a(T t) {} } '
+    '@RestController class C extends B<String> { @Override public void a(String t) {} }',
+])
+def test_certain_generic_override_reads_the_declaration(tmp_path, src):
+    (r,) = _routes(tmp_path, src % _CRUD, PERMIT)
+    assert (r.path, r.meta.get("path_unresolved"), r.meta["auth"]["state"]) == ("/d", None, "protected")
+
+
+def test_two_competing_generic_overloads_stay_unknown(tmp_path):
+    src = ('interface I<T> { ' + _OPEN + '@PostMapping("/t") void a(T t); ' + _AUTHED
+           + '@PostMapping("/s") void a(String s); } '
+           '@RestController class C implements I<String> { public void a(String s) {} }')
+    routes = _routes(tmp_path, src, PERMIT)
+    assert sorted(r.path for r in routes) == ["/s", "/t"]
+    assert all(r.meta.get("path_unresolved") and r.meta["auth"]["state"] == "unknown" for r in routes)
+
+
+@pytest.mark.parametrize("src", [
+    # an overload beside a concrete generic base method, not an override of it
+    'class B<T> { @PreAuthorize("denyAll()") @PostMapping("/d") public void a(T t) {} } '
+    '@RestController class C extends B<String> { ' + _OPEN + 'public void a(Long l) {} }',
+    # the generic implementation in between is what runs for the interface's `a(T)`
+    'interface I<T> { @PostMapping("/d") void a(T t); } '
+    'class B<T> implements I<T> { @PreAuthorize("denyAll()") public void a(T t) {} } '
+    '@RestController class C extends B<String> { ' + _OPEN + 'public void a(Long l) {} }',
+    # `@Override` may belong to an interface outside the repository
+    'class B<T> { @PreAuthorize("denyAll()") @PostMapping("/d") public void a(T t) {} } '
+    '@RestController class C extends B<String> implements ext.Thing { @Override ' + _OPEN
+    + 'public void a(Long l) {} }',
+])
+def test_uncertain_generic_match_is_never_public(tmp_path, src):
+    routes = _routes(tmp_path, src, PERMIT)
+    states = {r.meta["handler"][0]: r.meta["auth"]["state"] for r in routes}
+    assert states["x.C"] == "unknown" and "public" not in states.values()
+
+
+# -- class-level security elsewhere in the hierarchy ---------------------------
+
+@pytest.mark.parametrize("src", [
+    _AUTHED + 'interface I {} ' + _B + '@RestController class C extends B implements I {}',
+    _AUTHED + 'interface I {} ' + _OPEN + _B + '@RestController class C extends B implements I {}',
+])
+def test_class_annotation_elsewhere_in_the_hierarchy_is_not_public(tmp_path, src):
+    (r,) = _routes(tmp_path, src, PERMIT)
+    assert r.meta["auth"]["state"] == "unknown"
+
+
+def test_no_class_annotation_anywhere_is_public(tmp_path):
+    (r,) = _routes(tmp_path, 'interface I {} ' + _B + '@RestController class C extends B implements I {}', PERMIT)
+    assert r.meta["auth"]["state"] == "public"

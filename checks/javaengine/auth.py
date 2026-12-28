@@ -222,15 +222,14 @@ def _hierarchy_verdict(model, sec, route) -> tuple[str, str, str] | None:
         far = of_type(declaring)
         if far[0] == "none":
             far = agreed(idx.supertypes(declaring))
-        if near[0] == "none":
-            if far[0] != "none":
-                return far
-            if agreed(idx.supertypes(ctl))[0] == "none":
-                return none
-        if near[0] == far[0]:
-            return near
-        return ("unknown", "", f"class-level security of {ctl.name} and of {declaring.name}, which "
-                               f"declares {name}(), disagree")
+        res = far if near[0] == "none" else near if near[0] == far[0] else None
+        if res is None:
+            return ("unknown", "", f"class-level security of {ctl.name} and of {declaring.name}, which "
+                                   f"declares {name}(), disagree")
+        # an annotation elsewhere in the hierarchy, not carried by the declaration, may still apply
+        if res[0] in ("none", "public") and agreed(idx.supertypes(ctl))[0] not in ("none", res[0]):
+            return "unknown", "", f"class-level security above {ctl.name} may apply to {name}()"
+        return res
 
     res = method_level(decls)
     fallback = class_level(decls[0][1]) if res[0] == "none" else None

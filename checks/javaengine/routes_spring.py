@@ -313,7 +313,7 @@ class _Discovery:
         return (d.owner.kind == "class" and not {"public", "protected"} & d.method.modifiers
                 and d.owner.package != group.exact[0].owner.package)
 
-    def _groups(self, classes, interfaces) -> tuple[list[_Group], list[_Decl]]:
+    def _groups(self, classes, interfaces, open_top: bool) -> tuple[list[_Group], list[_Decl]]:
         """(the overridable methods by signature, the private and static class methods)."""
         groups: list[_Group] = []
         alone: list[_Decl] = []
@@ -348,10 +348,44 @@ class _Discovery:
                 hits = list(candidates(d, lambda g: g.exact + g.maybe, {"same", "maybe"}))
                 for g in hits:
                     g.maybe.append(d)
+                if not hits and d.method.body is None:
+                    # its own type declares the same signature already: one method may implement both
+                    hits = [g for g in groups if id(g) in joined and g.exact[0].method.body is not None
+                            and g.exact[0].method.name == d.method.name
+                            and _compare(d.sig, g.exact[0].sig) == "maybe"]
+                    for g in hits:
+                        g.maybe.append(d)
                 if not hits:
                     new.append(_Group([d], []))
             groups.extend(new)
+        self._settle(classes + interfaces, groups, open_top)
         return groups, alone
+
+    def _settle(self, owners: list[TypeDecl], groups: list[_Group], open_top: bool) -> None:
+        """Make a type-variable match exact where only one method of that name and arity can be meant.
+
+        Either every such declaration is abstract (the one method has to implement it), or the method
+        says `@Override` and there is no type outside the repository it could override."""
+        closed = not open_top and all(
+            self.index.resolve_type(n, self.index.file_of(o)) is not None
+            for o in owners for n in [*o.implements, *(o.extends if o.kind == "interface" else [])])
+        arity = [(g.exact[0].method.name, len(g.exact[0].sig)) for g in groups]
+        for g, key in zip(groups, arity):
+            impl = g.exact[0]
+            if not g.maybe or open_top or impl.method.body is None or arity.count(key) != 1:
+                continue
+            if not any(self._own_mapping(d.method, d.owner) for d in g.maybe):
+                continue  # the override carries the mapping: its generic declarations stay candidates
+            if len({tuple(x[:2] for x in d.sig) for d in g.maybe}) != 1 \
+                    or {id(d.owner) for d in g.maybe} & {id(d.owner) for d in g.exact}:
+                continue
+            abstract = all(d.method.body is None for d in g.maybe)
+            override = closed and len(g.exact) == 1 and \
+                any(_short(a.name) == "Override" for a in impl.method.annotations)
+            if abstract or override:  # nearest first again
+                g.exact = sorted(g.exact + g.maybe,
+                                 key=lambda d: next(i for i, o in enumerate(owners) if o is d.owner))
+                g.maybe = []
 
     def _mapping_key(self, d: _Decl, own: tuple):
         """What a mapping says, to tell whether two declarations agree; None when unreadable."""
@@ -362,7 +396,7 @@ class _Discovery:
 
     def _handlers(self, t: TypeDecl) -> list[_Handler]:
         classes, interfaces, open_top = self._hierarchy(t)
-        groups, alone = self._groups(classes, interfaces)
+        groups, alone = self._groups(classes, interfaces, open_top)
         out: list[_Handler] = []
         emitted: set[tuple[int, int]] = set()
 
@@ -601,28 +635,24 @@ class _Discovery:
         margs = {**meta.args, **defaulted, **used}
         return self._method_sources(meta.name, margs, df, depth + 1)
 
+    def _verb_condition(self, ann: Annotation, owner: TypeDecl) -> list[str] | None:
+        """The verbs the `method` of one mapping names ([] when it names none), None when unresolved."""
+        sources = self._method_sources(ann.name, ann.args, self.index.file_of(owner))
+        if sources is None:
+            return None
+        items = _items(sources[0]) if sources else []
+        found = [_short(d).upper() for d in (_dotted(e) for e in items)
+                 if d and _short(d).upper() in _KNOWN_VERBS]
+        return None if len(found) < len(items) else found
+
     def _verbs(self, h: "_Handler", class_ann: Annotation | None,
                class_owner: TypeDecl | None) -> tuple[list[str], bool]:
-        """(verbs, method attribute present but not fully resolvable)."""
-        if h.kind != "RequestMapping":
-            return [_VERBS[h.kind]], False
-        for ann, owner in ((h.mapping, h.map_owner), (class_ann, class_owner)):
-            if ann is None:
-                continue
-            sources = self._method_sources(ann.name, ann.args, self.index.file_of(owner))
-            if sources is None:
-                return list(_HTTP), True
-            if not sources:
-                continue
-            items = _items(sources[0])
-            if not items:  # `method = {}`: every verb
-                return list(_HTTP), False
-            found = [_short(d).upper() for d in (_dotted(e) for e in items)
-                     if d and _short(d).upper() in _KNOWN_VERBS]
-            if len(found) < len(items) and (not found or _short(ann.name) not in _MAPPINGS):
-                return list(_HTTP), True
-            return list(dict.fromkeys(found)), len(found) < len(items)
-        return list(_HTTP), False
+        """(verbs, a `method` not fully resolvable). Spring unites the class's and the method's."""
+        own = [_VERBS[h.kind]] if h.kind != "RequestMapping" else self._verb_condition(h.mapping, h.map_owner)
+        cls = [] if class_ann is None else self._verb_condition(class_ann, class_owner)
+        if own is None or cls is None:
+            return list(_HTTP), True
+        return list(dict.fromkeys(own + cls)) or list(_HTTP), False
 
     def _media(self, ann: Annotation, key: str, owner: TypeDecl, m: Method) -> list[str]:
         if key not in ann.args:
