@@ -31,6 +31,7 @@ _DENY_UNANNOTATED = _JAXRS + "deny-unannotated-endpoints"
 _DEFAULT_ROLES = _JAXRS + "default-roles-allowed"
 _PROACTIVE = _HTTP + "proactive"
 _ROOT_PATH = "quarkus.http.root-path"
+_PLAIN_DEFAULT_ROLES = "quarkus.security.default-roles-allowed"
 _RESOURCES = "src/main/resources/"
 # Where a literal counts, with the ordinal of the source.
 _SOURCES = {_RESOURCES + "application.properties": 250, _RESOURCES + "application.yaml": 250,
@@ -47,14 +48,17 @@ _PATH_SEGMENT = re.compile(r"[A-Za-z0-9._~\-!&'()+,=:]+")
 
 # Other places that can set these keys: environment variables, system properties.
 _OUTSIDE = re.compile(
-    r"QUARKUS_(?:HTTP_AUTH|HTTP_ROOT_PATH|SECURITY_JAXRS|CONFIG_LOCATIONS|CONFIG_PROFILE_PARENT)"
+    r"QUARKUS_(?:HTTP_AUTH|HTTP_ROOT_PATH|SECURITY_JAXRS|SECURITY_DEFAULT_ROLES|REST_PATH|RESTEASY_PATH|"
+    r"RESTEASY_REACTIVE_PATH|CONFIG_LOCATIONS|CONFIG_PROFILE_PARENT)"
     r"|SMALLRYE_CONFIG_LOCATIONS"
-    r"|-Dquarkus\.(?:http\.auth|http\.root-path|security\.jaxrs|config\.|profile)"
+    r"|-Dquarkus\.(?:http\.auth|http\.root-path|security\.jaxrs|security\.default-roles|config\.|profile"
+    r"|(?:rest|resteasy|resteasy-reactive)\.path)"
     r"|-Dsmallrye\.config\."
     r"|(?<!</)(?:QUARKUS_PROFILE|MP_CONFIG_PROFILE|mp\.config\.profile|quarkus\.profile)"
     r"(?![ \t]*[=:>][ \t]*[\"']?prod(?![\w,\-]))")
 # A .env file may also spell a key as in the application files, or in lower case.
-_ENV_FILE_KEY = re.compile(r"(?i)quarkus[._]+(?:http[._]+(?:auth|root[._\-]*path)|security[._]+jaxrs)")
+_ENV_FILE_KEY = re.compile(r"(?i)quarkus[._]+(?:http[._]+(?:auth|root[._\-]*path)|security[._]+(?:jaxrs|default[._\-]*roles)"
+    r"|(?:rest|resteasy|resteasy[._\-]*reactive)[._]+path)")
 _DEPLOY_SUFFIXES = (".env", ".yml", ".yaml", ".sh", ".properties", ".xml", ".conf", ".config",
                     ".json", ".toml", ".gradle", ".kts", ".cmd", ".bat", ".ps1", ".tpl")
 _MAX_DEPLOY_BYTES = 1_000_000
@@ -143,7 +147,8 @@ def _segments(key: str) -> list[str] | None:
 
 def _relevant(key: str) -> bool:
     loose = re.sub(r"[_\-\"' ]", "", key.lower())
-    return loose.startswith(("quarkus.http.auth", "quarkus.security.jaxrs", "quarkus.http.rootpath"))
+    return loose.startswith(("quarkus.http.auth", "quarkus.security.jaxrs", "quarkus.http.rootpath",
+                             "quarkus.security.defaultrolesallowed"))
 
 
 def _profiles(raw: str) -> tuple[set[str], str]:
@@ -491,6 +496,8 @@ def _load(model, unit_dir: str) -> QuarkusAuth:
     if _DEFAULT_ROLES in settings:
         setting = settings[_DEFAULT_ROLES]
         roles = [] if setting.why or reason else list(setting.value)
+    elif _PLAIN_DEFAULT_ROLES in settings:
+        roles = []   # not verified to restrict endpoints: never read as protection
     if reason:
         deny = proactive = None
         for p in permissions:

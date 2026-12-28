@@ -37,6 +37,7 @@ class Guard:
     auth_related: bool
     populates_context: bool
     reason: str
+    server: bool = False      # a Quarkus `@ServerRequestFilter` method
 
 
 class _State(NamedTuple):
@@ -2313,6 +2314,31 @@ def classify(model, f: FileIR, t: TypeDecl, kind: str) -> Guard | None:
                  reason)
 
 
+_ASYNC = ("Uni", "CompletionStage", "CompletableFuture", "Multi", "Publisher")
+
+
+def _server_filters(model, f: FileIR, t: TypeDecl) -> list[Guard]:
+    """The `@ServerRequestFilter` methods of a class. They pass by returning nothing; a returned
+    value is a response, which ends the request."""
+    out = []
+    for m in t.methods:
+        if m.body is None or not any(a.name.rsplit(".", 1)[-1] == "ServerRequestFilter"
+                                     and model.index.resolve_type(a.name, f) is None for a in m.annotations):
+            continue
+        verdict, reason = check_method(model, f, t, m, "jaxrs_filter")
+        nothing = all(e is None or _lit(e) and e.get("t") == "null"
+                      or e.get("k") == "call" and e.get("name") == "empty"
+                      and _name(e.get("obj")) == "Optional" for e in _returns(m.body))
+        if any(word in _ASYNC for word in re.findall(r"\w+", m.return_type or "")):
+            verdict, reason = UNKNOWN, "it returns an asynchronous result, which may refuse the request"
+        elif not nothing and verdict == NEVER:
+            verdict, reason = UNKNOWN, "it returns a value, which ends the request with that response"
+        auth, populates = _facts([t])
+        out.append(Guard("jaxrs_filter", t.name, t.qualified, m.name, t.file, m.line, verdict, auth,
+                         populates, reason, True))
+    return out
+
+
 def discover(model) -> list[Guard]:
     """Every guard in the project, sorted by file and line."""
     cached = model.cache.get("guards")
@@ -2323,6 +2349,7 @@ def discover(model) -> list[Guard]:
                 if t.kind in ("interface", "annotation") or "abstract" in t.modifiers:
                     continue
                 names = _type_names(model, t)
+                cached.extend(_server_filters(model, f, t))
                 for kind, types in _KIND_TYPES.items():
                     if names.intersection(types):
                         try:
@@ -2357,6 +2384,7 @@ class Registration:
     resolved: bool                # False: it may or may not apply
     reason: str                   # how it is registered
     module: str
+    how: str = ""                 # JAX-RS filters: provider / server / listed / dynamic / external
 
 
 class Check(NamedTuple):
@@ -2833,11 +2861,75 @@ def _filter_registrations(model) -> list[Registration]:
     return out
 
 
+# -- JAX-RS request filters
+
+_JAXRS_REGISTER = ("register", "registerClasses", "registerInstances")
+
+
+def _jaxrs_registrations(model) -> list[Registration]:
+    """Where JAX-RS request filters are registered. Whether one certainly applies depends on the
+    deployment unit and is decided by `auth_jaxrs`."""
+    types = _by_qualified(model)
+    out: dict[tuple, Registration] = {}
+
+    def add(g: Guard, how: str, reason: str, path: str) -> None:
+        module = model.module_of(path).dir
+        out.setdefault((g.qualified, g.method, g.line, how, module),
+                       Registration(g, None, [], how in ("provider", "server"), reason, module, how))
+
+    mine = [g for g in discover(model) if g.kind == "jaxrs_filter"]
+    for g in mine:
+        t = types.get(g.qualified)
+        if t is None:
+            continue
+        if g.server:
+            add(g, "server", "@ServerRequestFilter", g.file)
+        elif any(a.name.rsplit(".", 1)[-1] == "Provider" and model.index.resolve_type(
+                a.name, model.index.file_of(t)) is None for a in t.annotations):
+            add(g, "provider", "@Provider", t.file)
+    for f, t, m in _sources(model):
+        dynamic = "DynamicFeature" in _type_names(model, t)
+        listing = m.name in ("getClasses", "getSingletons") and not m.params
+        for d in _walk(m.body):
+            if d.get("k") == "call" and d.get("name") in _JAXRS_REGISTER:
+                written = d.get("args") or []
+            elif listing and d.get("k") in ("class_lit", "new"):
+                written = [d]
+            else:
+                continue
+            line = d.get("line") or m.line
+            how = "dynamic" if dynamic else "listed"
+            reason = f"{'DynamicFeature' if dynamic else 'registration'} in {t.name}.{m.name} ({f.path}:{line})"
+            for e in written:
+                if not isinstance(e, dict):
+                    continue
+                if e.get("k") == "class_lit":
+                    name = _strip(e.get("type"))
+                    target = model.index.resolve_type(name, f)
+                else:
+                    name, target = _written_type(model, e, f, t, m)
+                found = [g for g in mine if target is not None and g.qualified == target.qualified
+                         and not g.server]
+                for g in found:
+                    add(g, how, reason, f.path)
+                # a filter whose code is not in the scan; the role feature is not a filter of its own
+                unread = target is None or bool(target.extends) and not found and any(
+                    model.index.resolve_type(x, model.index.file_of(target)) is None
+                    and _AUTH_RE.search(x) for x in target.extends)
+                if unread and name.rsplit(".", 1)[-1] != "RolesAllowedDynamicFeature":
+                    label = name if target is None else target.extends[0]
+                    g = _unread_guard("jaxrs_filter", label.rsplit(".", 1)[-1], f, line)
+                    if g is not None:
+                        add(g, "external", reason, f.path)
+    return list(out.values())
+
+
 def registrations(model) -> list[Registration]:
     """Every registration of a filter or interceptor, in a fixed order."""
     cached = model.cache.get("guard_registrations")
     if cached is None:
-        cached = _interceptor_registrations(model) + _filter_registrations(model)
+        cached = _interceptor_registrations(model) + _filter_registrations(model) \
+            + _jaxrs_registrations(model)
         cached.sort(key=lambda r: (r.guard.file, r.guard.line, r.guard.qualified, r.guard.kind,
                                    r.module, r.reason))
         model.cache["guard_registrations"] = cached

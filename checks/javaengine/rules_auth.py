@@ -5,7 +5,7 @@ HTTP methods uncovered).
 """
 from __future__ import annotations
 
-from checks.javaengine import auth, auth_servlet, guards, security_spring, units
+from checks.javaengine import auth, auth_jaxrs, auth_servlet, guards, routes_jaxrs, security_spring, units
 from checks.javaengine.findings import java_finding
 from checks.javaengine.ir import iter_methods, iter_types
 
@@ -62,6 +62,10 @@ def check(model, routes) -> list:
                 why = f"auth resolution failed: {type(exc).__name__}"
             v = _unknown_route(route, why)
         out.extend(_route_findings(route, v))
+    try:
+        out.extend(_unenforced_findings(model, routes))
+    except Exception as exc:  # noqa: BLE001
+        _failed(model, "JAVA-AUTHZ-003 JAX-RS annotation check", exc)
     if sec is not None:
         try:
             out.extend(_method_security_findings(model, sec))
@@ -190,12 +194,40 @@ def _route_findings(route, v) -> list:
     return out
 
 
+def _unenforced_findings(model, routes) -> list:
+    """JAVA-AUTHZ-003 for JAX-RS: once per unit whose runtime does not apply the annotations."""
+    first: dict[str, object] = {}
+    for r in sorted((r for r in routes if r.meta.get("kind") == "jaxrs" and r.auth_decorators),
+                    key=lambda r: (r.file, r.line, r.path)):
+        for unit in units.units_for(model, r.meta.get("controller_file") or r.file):
+            if auth_jaxrs.enforcement(model, unit)[0] == "off":
+                first.setdefault(unit, r)
+    out = []
+    for unit, r in sorted(first.items()):
+        listed = ", ".join(f"@{n}" for n in r.auth_decorators)
+        out.append(java_finding(
+            "JAVA-AUTHZ-003", "high", "Method security annotation is not enabled",
+            f"{listed} on {r.handler_name} and other JAX-RS resources of {units.label(unit)} is not enforced: "
+            f"{auth_jaxrs.enforcement(model, unit)[1]}.", r.file, r.line))
+    return out
+
+
+def _resource_types(model) -> set[tuple[str, str]]:
+    """(file, type) of the JAX-RS resources, whose @RolesAllowed is not Spring's to enable."""
+    out = {(x[0], x[1]) for r in routes_jaxrs.discover(model) for x in r.meta.get("declarations") or ()}
+    disc = routes_jaxrs._Discovery(model)
+    for f in model.files:
+        out |= {(f.path, t.qualified) for t in iter_types(f) if disc.ann(t.annotations, f, "Path")}
+    return out
+
+
 def _method_security_findings(model, sec) -> list:
     # Enabling is per deployment unit (a unit sees the @Enable* of what reaches it), so the
     # first use, the annotation names and the units with the flag off are kept per (module, flag).
     first: dict[tuple[str, str], tuple[str, int]] = {}
     seen: dict[tuple[str, str], list[str]] = {}
     off: dict[tuple[str, str], tuple[list, list]] = {}  # (units where off, units where unreadable)
+    resources = _resource_types(model)
     for f in model.files:
         mod = model.module_of(f.path).dir
         scopes = None
@@ -205,9 +237,11 @@ def _method_security_findings(model, sec) -> list:
             sites = [(a, t) for a in t.annotations]
             for m in t.methods:
                 sites += [(a, t) for a in m.annotations]
-            for a, _ in sites:
+            for a, owner in sites:
                 names = {n.rsplit(".", 1)[-1] for n in model.index.annotation_names(a, f)}
-                for flag, anns, _ in _GROUPS:
+                for flag, anns, _enable in _GROUPS:
+                    if flag == "jsr250" and (f.path, owner.qualified) in resources:
+                        continue
                     for name in anns:
                         if name not in names:
                             continue

@@ -826,13 +826,17 @@ def _url_layer(model, sec, route, unit: str) -> AuthVerdict:
         ignored = False if unresolved else _url_verdict(model, sec, route).ignored
         why = route.meta.get("auth_unresolved") or (
             "handler overlaps a syntax error" if route.meta.get("partial") else "route path not resolvable")
+        if route.meta.get("kind") == "jaxrs":
+            from checks.javaengine import auth_jaxrs      # imports this module in turn
+
+            why = "; ".join(x for x in (why, auth_jaxrs.interface_note(model, route)) if x)
         return AuthVerdict("unknown", "", why, ignored)
     return auth_servlet.limit_url(model, sec, route, unit, _url_verdict(model, sec, route))
 
 
 def _layered(model, sec, route, unit: str) -> AuthVerdict:
     """The verdict of one unit: every layer, method by method, the least protected method decides."""
-    from checks.javaengine import auth_servlet
+    from checks.javaengine import auth_jaxrs, auth_servlet
 
     kind = route.meta.get("kind")
     if kind not in auth_servlet.SERVLET_STACK:
@@ -853,8 +857,8 @@ def _layered(model, sec, route, unit: str) -> AuthVerdict:
         one = replace(route, methods=[verb], meta={**route.meta, "own_head": True})
         layers = [_resolve_view(model, sec, one, unit) if spring else _url_layer(model, sec, one, unit),
                   container[verb], filters]
-        if kind == "jaxrs" and (route.auth_decorators or route.explicit_access):
-            layers.append(AuthVerdict("unknown", "", "JAX-RS security annotations are not evaluated"))
+        if kind == "jaxrs":
+            layers.extend(auth_jaxrs.layers(model, unit, route, verb))
         got.append(combine_layers([v for v in layers if v is not None]))
     worst = _least(route, verbs, got)
     out = AuthVerdict(worst.state, worst.source, worst.reason, any(v.ignored for v in got),
