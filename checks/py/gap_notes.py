@@ -170,7 +170,8 @@ def _login_note(project: PyProject, running) -> list:
              "`partial(suppress, ...)`, a helper that calls an object whose `__call__` swallows, a handler that calls a "
              "function which denies only under a setting, and in a hook an optional login inside a `try` whose outer "
              "handler denies can each leave a check counted that does not run",
-             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting",
+             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting, or a "
+             "method that swallows its check in a subclass of the middleware class whose `dispatch` calls it",
              "a check in the else of a try whose handler lets the request through still counts as a check"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
             "A match on the user's organization, team or tenant counts as ownership, so a colleague's private record in the "

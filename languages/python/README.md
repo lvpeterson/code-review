@@ -57,7 +57,8 @@ project-level findings when nothing else does.
   a check in the `else` of a `try` whose handler lets the request through;
   in a hook, an optional login inside a `try` whose outer handler denies; and in
   a hook or middleware, a helper that reaches a swallowing check only under a
-  setting.
+  setting, or a method that swallows its check in a subclass of the middleware
+  class whose `dispatch` calls it.
   The other way round, a token loader hook followed by a second hook that tests
   `getattr(g, "user", None)` or `g.get("user")`, or by a check inside the view,
   is listed for review. So is a route behind a hook or middleware that calls a
