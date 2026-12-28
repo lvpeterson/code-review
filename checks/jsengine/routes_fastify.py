@@ -912,6 +912,8 @@ class _Walker:
         if prop in _METHODS:
             cid = self.instance(fr, callee.get("obj"))
             if cid is not None:
+                if any(n.get("k") == "await" for n in nodes(args)):
+                    fr.clock.suspend()
                 self.instance_call(fr, e, cid, prop, certain)
                 return
         if callee.get("k") == "func":
@@ -1597,14 +1599,18 @@ class _Walker:
                 value = found[0] if found else value
             if key == "ignorePattern" and (pattern := self._pattern(value)) is not None:
                 def skips(parts, pattern=pattern):
-                    if any(pattern.search(x) for x in parts[:-1]):
-                        return True
-                    stem, dot, ext = parts[-1].rpartition(".")
-                    names = [parts[-1]]
-                    if dot and ext in ("ts", "mts", "cts"):
-                        names.append(stem + "." + ext.replace("t", "j"))
-                    hits = {bool(pattern.search(n)) for n in names}
-                    return hits.pop() if len(hits) == 1 else None
+                    # a version of the plugin looks at the name or at the path from `dir`
+                    unsure = False
+                    for i, name in enumerate(parts):
+                        stem, dot, ext = name.rpartition(".")
+                        names = [name]
+                        if i == len(parts) - 1 and dot and ext in ("ts", "mts", "cts"):
+                            names.append(stem + "." + ext.replace("t", "j"))
+                        hits = {bool(pattern.search(x)) for n in names for x in (n, "/".join([*parts[:i], n]))}
+                        if hits == {True}:
+                            return True
+                        unsure = unsure or len(hits) > 1
+                    return None if unsure else False
             elif key == "maxDepth" and value.get("k") == "num" and str(value.get("v")).isdigit():
                 max_depth = int(str(value.get("v")))
             elif key == "overwriteHooks":
@@ -1853,7 +1859,9 @@ class _Walker:
     def _reaches(self, rel: str, fn: FunctionIR) -> bool:
         fr = _Frame(rel, fn, {p.name: None for p in fn.params if p.name}, frozenset())
         return any((c.get("callee") or {}).get("k") == "member" and c["callee"].get("prop") in _METHODS
-                   and self.instance(fr, c["callee"].get("obj")) is not None for c in iter_calls(fn))
+                   and self.instance(fr, c["callee"].get("obj")) is not None
+                   or any(a.get("k") == "member" and self.instance(fr, a) is not None for a in c.get("args") or [])
+                   for c in iter_calls(fn))
 
     # -- plugins that are started from outside the code -------------------------------------
 
@@ -1917,7 +1925,7 @@ class _Walker:
             started.append(pkg)
             for got in self._exported_plugins(rel):
                 _, at, g, _ = got
-                if (at, g.id) not in self.walked and g.params and g.params[0].name:
+                if g.params and g.params[0].name and f"start>{at}:{g.line}:{g.id}" not in self.out.contexts:
                     self._start(at, g, unsure, False)
         found, targets = [], set()
         for rel in sorted(self.model.ir):

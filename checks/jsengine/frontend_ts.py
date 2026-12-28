@@ -1897,6 +1897,10 @@ def _awaited_operand(f: _File, fn: Node) -> Node | None:
             or operand.type != "arguments" or len(_kids(operand)) != 1:
         return None
     up = fn.parent
+    outer = up.parent if up is not None else None
+    if outer is not None and (outer.type in ("member_expression", "subscript_expression")
+                              or outer.type == "call_expression" and outer.child_by_field_name("function") == up):
+        return None  # `await (g)(x).y`: the rest of the chain belongs to the operand too
     while up is not None and up.type not in ("arrow_function", "function_expression", "function_declaration",
                                              "method_definition", "generator_function"):
         up = up.parent
@@ -1913,6 +1917,9 @@ def _tree_call_key(f: _File, n: Node):
         start = turned[0]
         if turned[1][0].id == fn.id:
             fn = turned[0]
+    operand = _awaited_operand(f, fn) if n.type == "call_expression" and fn is not None else None
+    if operand is not None:
+        start = fn = operand
     while fn is not None and fn.type in ("parenthesized_expression", "non_null_expression", "as_expression"):
         fn = _first(fn)
     name = ""

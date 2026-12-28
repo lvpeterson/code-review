@@ -746,6 +746,8 @@ def _autoload(tmp_path, opts, files, tail=GET):
     (", indexPattern: /^main\\.js$/", {"r/main.js": _RT.format("/m"), "r/auth.js": _FPHOOK}),
     (", maxDepth: 1", {"r/a1/b/auth.js": _FPHOOK}),
     (", maxDepth: depth", {"r/auth.js": _FPHOOK}),
+    (", ignorePattern: /p\\/auth/", {"r/p/auth.js": _FPHOOK}),
+    (", ignorePattern: /^p\\/q/", {"r/p/q/auth.js": _FPHOOK}),
 ])
 def test_autoload_left_out_hook_file(tmp_path, js_mode, opts, files):
     assert _autoload(tmp_path, opts, files)["/a"] != P
@@ -973,6 +975,20 @@ def test_plugin_root_without_a_script(tmp_path, js_mode):
     assert _cli(tmp_path, "node server.js") == {"/": (P, False, True), "/users": (P, False, True)}
 
 
+def test_every_start_script_counts(tmp_path, js_mode):
+    guard = ("module.exports = async (f) => { f.addHook('onRequest', async (r) => { await r.jwtVerify() });\n"
+             "  f.register(require('@fastify/jwt'), { secret: 'k3y' }); f.register(require('./users')) };\n")
+    for order in (("app", "users"), ("users", "app")):
+        root = tmp_path / order[0]
+        _states(root, "", {
+            "app.js": guard, "users.js": "module.exports = async (f) => { f.get('/users', async () => 1) };\n",
+            "package.json": '{"scripts":{"a":"fastify start %s.js","b":"fastify start %s.js"},'
+                            '"dependencies":{"fastify":"^5"}}' % order})
+        model = project.get_model(root)
+        routes, ctx = discover(model)
+        assert {resolve(model, r, ctx).state for r in routes} == {P, U}
+
+
 # -- a hook that hands on to a decorator -------------------------------------------------------------
 @pytest.mark.parametrize("hook", [
     "app.addHook('onRequest', async (request, reply) => { await app.authenticate(request, reply) });\n" + GET,
@@ -1002,6 +1018,7 @@ def test_not_a_wrapper(tmp_path, js_mode, hook):
 # -- bearer keys that may be empty -------------------------------------------------------------------
 @pytest.mark.parametrize("key,state", [
     ("process.env.K || ''", K), ("process.env.K ?? ''", K), ("`${process.env.K}`", K), ("k", K),
+    ("process.env.K ? process.env.K : ''", K),
     ("process.env.K", P), ("`sk-${process.env.K}`", P), ("process.env.K || 'sk_9f8a7b6c'", P)])
 def test_bearer_key_that_may_be_empty(tmp_path, js_mode, monkeypatch, key, state):
     monkeypatch.setattr(assumptions, "ASSUME_ENV_SECRETS", True)
@@ -1065,3 +1082,42 @@ def test_instance_in_plugin_options_is_noted(tmp_path, js_mode):
 def test_changed_from_inside_is_not_followed(tmp_path, js_mode, src):
     head = "function routes(d) { d.app.get('/a', h) }\n" + _PUB
     assert P not in _states(tmp_path, head + src).values()
+
+
+# -- `await (f)(..)` is one call, where it is written ------------------------------------------------
+@pytest.mark.parametrize("body", [
+    "if (request.headers.authorization) { await (auth)(request, reply) }",
+    "try { await (auth)(request, reply) } catch (e) {}",
+    "x && await (auth)(request, reply)",
+    "x ? await (auth)(request, reply) : 0",
+    "await (auth)(request, reply).catch(() => {})",
+])
+def test_awaited_call_in_parentheses_is_not_doubled(tmp_path, js_mode, body):
+    assert _states(tmp_path, _hook(body)) != {"/a": P}
+
+
+def test_awaited_call_in_parentheses(tmp_path, js_mode):
+    assert _states(tmp_path, _hook("await (auth)(request, reply)")) == {"/a": P}
+
+
+def test_conditional_setup_in_parentheses(tmp_path, js_mode):
+    src = ("async function setup(a) { a.addHook('onRequest', auth) }\n"
+           "async function m() { if (x) { await (setup)(app) }\n" + GET + "}\nm();\n")
+    assert _states(tmp_path, src) != {"/a": P}
+
+
+def test_await_in_the_arguments_suspends(tmp_path, js_mode):
+    src = ("async function setup() { app.register(cors, { origin: await load() }); "
+           "app.decorate('authenticate', auth) }\nsetup();\napp.get('/a', { onRequest: app.authenticate }, h);\n")
+    assert _states(tmp_path, src) == {"/a": K}
+
+
+def test_instance_in_a_field_that_is_handed_on(tmp_path, js_mode):
+    files = {"app.js": "const Fastify = require('fastify');\nconst { U } = require('./u');\n"
+                       "class Server { constructor() { this.app = Fastify() }\n"
+                       "  async start() { await this.app.register(cors); this.routes() }\n"
+                       "  routes() { new U(this.app).add() } }\nnew Server().start();\n",
+             "u.js": "class U { constructor(app) { this.app = app } add() { this.app.get('/z', async () => 1) } }\n"
+                     "module.exports = { U };\n"}
+    got = _states(tmp_path, "", files)
+    assert got.get("/z") in (U, K), (got, project.get_model(tmp_path).notes)

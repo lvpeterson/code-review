@@ -512,6 +512,10 @@ def _may_be_empty(model, rel, fn, e, depth=0) -> bool:
     if not isinstance(e, dict) or depth > 4:
         return False
     k = e.get("k")
+    if k == "cond":
+        return any(isinstance(v, dict) and (v.get("k") == "str" and not v.get("v")
+                                            or _may_be_empty(model, rel, fn, v, depth + 1))
+                   for v in (e.get("then"), e.get("else")))
     if k == "name":
         found = resolve_value(model, rel, e, fn)
         return bool(found) and found[0] is not e and _may_be_empty(model, found[1], found[2], found[0], depth + 1)
