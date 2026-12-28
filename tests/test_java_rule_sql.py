@@ -165,6 +165,8 @@ def test_mybatis_call_in_service_and_recognition(tmp_path):
     ("String a", "${@com.example.T@NAME}", []),
     ('@Param("a") String a, @Param("b") String b', "${@com.example.T@NAME}", []),
     ("String a", "${_parameter}", [None]),
+    ('@Param("a") String a, @Param("b") String b', "${@com.example.T@quote(b)}", ["REVIEW"]),
+    ("String a", "${@com.example.T@quote(a)}", ["REVIEW"]),
 ])
 def test_mybatis_names_that_are_not_parameters(tmp_path, params, expression, expected):
     mapper = cls('@Mapper\npublic interface UserMapper {\n'

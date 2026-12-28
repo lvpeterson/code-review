@@ -267,8 +267,17 @@ class _Loader:
         entry.splices = list(dict.fromkeys([*entry.splices, *splices]))
 
     def splice(self, expression: str, owner, m, title: str, where: str, aliases: dict) -> list[Splice]:
-        if expression.startswith("@") or expression == "_databaseId":     # OGNL static, built-in
+        if expression == "_databaseId":     # built-in
             return []
+        if expression.startswith("@"):     # OGNL static member: a call on a parameter may pass it through
+            inner = expression[expression.find("(") + 1:] if "(" in expression else ""
+            names = [x for x in _OGNL_NAME.findall(inner) if x not in _OGNL_WORDS]
+            out = []
+            for name in dict.fromkeys(names):
+                for sp in self.splice(name, owner, m, title, where, aliases):
+                    out.append(replace(sp, where=f"{where} (${{{expression.strip()}}})",
+                                       review=sp.review or "the value passes through a static OGNL call the scan cannot read"))
+            return out
         found = _HEAD.match(expression)
         head = found[1] if found else expression.strip()
         params = set() if m is None else {x for p in m.params for x in (p.name, self.param_name(p))}
