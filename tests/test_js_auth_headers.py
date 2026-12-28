@@ -549,3 +549,20 @@ def test_many_assigns_to_the_headers_are_read_quickly(tmp_path, js_mode):
     start = time.perf_counter()
     assert _scan(tmp_path / "many", files, routes_express) == {"/x": "protected"}
     assert time.perf_counter() - start < 5
+
+
+def test_an_unread_setter_that_is_told_about_the_headers_may_write_them(tmp_path, js_mode):
+    def case(call, want):
+        return ({"app.js": _EXP + "const u = make();\n"
+                 f"app.use((req, res, next) => {{ {call}; next() }});\n" + _EUSE}, want)
+    _check(tmp_path, {
+        "merge_literal": case("u.merge(req, { headers: { authorization: 'Bearer abc' } })", "unknown"),
+        "merge_nested": case("u.extend(req, x, { headers: h })", "unknown"),
+        "set_path": case("u.set(req, 'headers.authorization', 'Bearer abc')", "unknown"),
+        "set_parts": case("u.set(req, ['headers', 'authorization'], 'Bearer abc')", "unknown"),
+        "merge_variable": case("const o = { headers: { authorization: 'Bearer abc' } }; u.merge(req, o)", "unknown"),
+        "set_variable": case("const k = 'headers'; u.set(req, k, { authorization: 'Bearer abc' })", "unknown"),
+        "client_value": case("u.set(req, 'headers.authorization', req.query.token)", "protected"),
+        "other_key": case("u.set(req, 'user', { id: 1 })", "protected"),
+        "service": case("u.update(req, req.params.id, req.body)", "protected"),
+    }, routes_express)

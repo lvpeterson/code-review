@@ -810,6 +810,13 @@ class _File:
                 and self._escapes(self.held(n.get("value"), fn)):
             self.project.hits = True
 
+    def _names_headers(self, args: list, fn) -> bool:
+        """Does an argument, or the value it is a name of, spell the headers as a key or at the start of a path?"""
+        held = [resolve_value(self.model, self.rel, a, fn) for a in args if a.get("k") == "name"]
+        return any(str(name).split(".")[0] in _HEADERS | {"rawHeaders"}
+                   for n in nodes([args, [h[0] for h in held if h]])
+                   for name in (n.get("key"), n.get("v") if n.get("k") == "str" else None))
+
     def _check_call(self, call, fn) -> None:
         callee, args = call.get("callee") or {}, call.get("args") or []
         name = callee.get("prop") if callee.get("k") == "member" else callee.get("id")
@@ -821,7 +828,9 @@ class _File:
             found |= self.held(a.get("e") if a.get("k") == "spread" else a, fn)
         if not found or self._target(call, fn) is not None:
             return  # nothing of the request, or followed into the function
-        if name in _MUTATORS and len(args) > 1 and self._outside(callee, fn, mutator=True):
+        # a setter that cannot be read counts when it is told about the headers
+        if name in _MUTATORS and len(args) > 1 and (self._outside(callee, fn, mutator=True)
+                                                    or self._names_headers(args[1:], fn)):
             self._mutates(name, args, fn)
             if name in _ASSIGN and args[0].get("id") == "this" and self._escapes(found):
                 self.project.hits = True
