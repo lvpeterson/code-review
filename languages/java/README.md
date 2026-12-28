@@ -280,13 +280,18 @@ Real gaps, not built this session, worth knowing about explicitly rather
 than assuming silence means "clean":
 
 - **Gradle packaging (the tree-sitter engine, `checks/javaengine/`)** --
-  `rename` and `shadowJar { relocate ... }` are taken as harmless, so a build
-  that renames or relocates the Spring Security jar or classes can still read
-  as protected. The other way round, some ordinary builds read as unknown: a
-  Kotlin fat jar written with `if (it.isDirectory) it else zipTree(it)`, a
-  `from` of a variable that holds the dependencies, and any mention of a
-  packaging task in a form the scanner does not read (the scan note gives the
-  file and line).
+  these can still read as protected when they drop Spring Security from the
+  artifact: a task of a custom type (a subclass of `Jar` or `BootJar` declared
+  in `buildSrc` or a plugin), a helper from such a class that is handed the
+  task inside an otherwise harmless value, a `Zip` task whose `.jar` name comes
+  from a variable, and a build that configures a sibling's task
+  (`project(':a').bootJar` marks the configuring module, not `a`). The other
+  way round, some ordinary builds read as unknown: a Kotlin fat jar written with
+  `if (it.isDirectory) it else zipTree(it)`, a `from` of a variable that holds
+  the dependencies, a task looked up by a computed name and then configured
+  (`tasks.named("compile${x}Java") { }`), a helper called with arguments inside
+  a packaging block, and any mention of a packaging task in a form the scanner
+  does not read (the scan note gives the file and line).
 - **Interface-based controllers** -- `@GetMapping` declared on an interface
   (common with OpenAPI-generated contracts), implemented by a class that
   just carries `@RestController` with no repeated mapping annotations on
