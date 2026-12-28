@@ -1241,6 +1241,76 @@ def _guard_gates(project, sym: Symbol, prof: Profile, core: ast.AST) -> bool:
     return False
 
 
+def _handed(fn: ast.AST) -> tuple:
+    """(the functions `fn` defines, every expression it may return), its own statements only."""
+    defs: dict = {}
+    out: list = []
+    todo = list(getattr(fn, "body", []))
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs[n.name] = n
+            continue
+        if isinstance(n, (ast.Lambda, ast.ClassDef)):
+            continue
+        if isinstance(n, ast.Return) and n.value is not None:
+            values = [n.value]
+            while values:
+                v = values.pop()
+                if isinstance(v, ast.IfExp):
+                    values += [v.body, v.orelse]
+                elif isinstance(v, ast.BoolOp):
+                    values += v.values
+                else:
+                    out.append(v)
+        todo.extend(ast.iter_child_nodes(n))
+    return defs, out
+
+
+def _hands_back_checks(project, sym: Symbol, prof: Profile, depth: int) -> bool:
+    """A decorator read with a switch: where it can hand back more than one thing, every one of them is a
+    function of its own that runs the check."""
+    own = sym.qualname.rpartition(".")[2]
+    strict = pyauth._is_strict_auth_name(own)
+
+    def made_from(v: ast.expr, seen: dict) -> list:
+        """The local functions the value `v` is made from."""
+        parts = [v] if isinstance(v, ast.Name) else [v.func, *v.args] if isinstance(v, ast.Call) else []
+        return [seen[p.id] for p in parts if isinstance(p, ast.Name) and p.id in seen]
+
+    def again(v: ast.expr) -> bool:  # `partial(need, ...)`: the same decorator once more
+        return isinstance(v, ast.Call) and any(isinstance(a, ast.Name) and a.id == own for a in v.args)
+
+    def decorates(defs: dict, seen: dict, values: list) -> bool:
+        return any(isinstance(v, ast.Name) and v.id in seen or made_from(v, defs) for v in values)
+
+    def every(fn: ast.AST, seen: dict, trail: tuple) -> bool:
+        defs, values = _handed(fn)
+        seen = {**seen, **defs}
+        if not decorates(defs, seen, values):
+            return True  # it hands back no function of its own: not a decorator
+        if len({ast.dump(v) for v in values}) == 1 and made_from(values[0], seen):
+            return all(every(d, seen, trail + (d,)) for d in made_from(values[0], seen) if d not in trail)
+        return all(again(v) or bool(made_from(v, seen)) and all(
+            runs(d, seen, trail + (d,)) for d in made_from(v, seen) if d not in trail) for v in values)
+
+    def runs(fn: ast.AST, seen: dict, trail: tuple) -> bool:
+        defs, values = _handed(fn)
+        if decorates(defs, {**seen, **defs}, values):
+            return every(fn, seen, trail)
+        inner = Symbol(sym.module, f"{sym.qualname}.{fn.name}@{fn.lineno}", "function", fn, sym.spec)
+        if not guard_sound(project, inner, prof, depth):
+            return False
+        strength = pyauth.deny_strength(project, inner)
+        if strength == "strong" or strength == "weak" and strict:
+            return True
+        return any(runs(seen[n.func.id], seen, trail + (seen[n.func.id],)) for n in ast.walk(fn)
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in seen
+                   and seen[n.func.id] not in trail)
+
+    return every(sym.node, {}, (sym.node,))
+
+
 _MAX_JUDGED = 400  # helpers judged for one guard
 
 
@@ -1296,6 +1366,8 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
             cache[key] = guard_sound(project, Symbol(sym.module, sym.qualname, sym.kind, written), prof, depth)
         if not cache[key]:
             return False
+    if sym.spec and not _hands_back_checks(project, sym, prof, depth):
+        return False
     denyish, swallows = _tools(project, sym, prof)
     module = sym.module
     bound = _bound_params(project, module, fn, prof.plain_params)

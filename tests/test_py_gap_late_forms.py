@@ -220,3 +220,55 @@ _READ = {
 @pytest.mark.parametrize("case", sorted(_READ))
 def test_an_option_that_is_only_read_stays_protected(tmp_path, framework, case):
     _protected(tmp_path, framework, _option(framework, _READ[case]))
+
+
+# -- A-3: every function a decorator can hand back ----------------------------------------------
+
+def _wrappers(framework, inner, tail, head="strict=True", given="strict=True"):
+    """A decorator factory: `inner` defines functions, `tail` hands one back."""
+    if framework == "fastapi":
+        check = "if strict and not request.session.get('user'): raise HTTPException(401)"
+        checks = (f"import os\nDEBUG = os.environ.get('D')\ndef require_login({head}):\n"
+                  + "".join(f"    {line}\n" for line in inner.replace("A, ", "").replace("CHECK", check)
+                            .replace("return await f(A)", "return request").replace("return f(A)", "return request").replace("(A)", "(request: Request)").splitlines())
+                  + "".join(f"    {line}\n" for line in tail.splitlines()))
+        return _files(framework, checks, f"u=Depends(require_login({given}))")
+    args, user, deny = ("*a, **k", "session.get('user_id')", "abort(401)") if framework == "flask" \
+        else ("request, *a, **k", "request.user.is_authenticated", "raise PermissionDenied")
+    check = f"if strict and not {user}: {deny}"
+    body = inner.replace("CHECK", check).replace("(A)", f"({args})").replace("request: Request", "request")
+    checks = ((_F if framework == "flask" else _DJ) + f"import os\nDEBUG = os.environ.get('D')\ndef require_login({head}):\n"
+              "    def d(f):\n" + "".join(f"        {line}\n" for line in body.splitlines())
+              + "".join(f"        {line}\n" for line in tail.splitlines()) + "    return d\n")
+    return _files(framework, checks, f"@require_login({given})\n")
+
+
+_W = "def w(A):\n    CHECK\n    return f(A)\n"
+_BARE = "def bare(A):\n    return f(A)\n"
+_AW = "async def aw(A):\n    CHECK\n    return await f(A)\n"
+_HANDED = {
+    "second-function": (_W + _BARE, "if DEBUG: return bare\nreturn w"),
+    "second-function-late": (_W + _BARE, "if not DEBUG: return w\nreturn bare"),
+    "either": (_W + _BARE, "return bare if DEBUG else w"),
+    "one-or-the-other": (_W + _BARE, "return DEBUG and bare or w"),
+    "unwrapped": (_W, "if DEBUG: return w.__wrapped__\nreturn w"),
+    "pair-with-one-open": (_W + "async def aw(A):\n    return await f(A)\n", "if DEBUG: return aw\nreturn w"),
+    "check-switched-off-in-one": (_W + "def lax(A):\n    if DEBUG:\n        CHECK\n    return f(A)\n",
+                                  "if DEBUG: return lax\nreturn w"),
+}
+_PAIR = {
+    "one": (_W, "return w"),
+    "sync-and-async": (_W + _AW, "if hasattr(f, 'x'): return aw\nreturn w"),
+}
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("case", sorted(_HANDED))
+def test_every_function_handed_back_has_to_run_the_check(tmp_path, framework, case):
+    _not_protected(tmp_path, framework, _wrappers(framework, *_HANDED[case]))
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("case", sorted(_PAIR))
+def test_wrappers_that_all_run_the_check_stay_protected(tmp_path, framework, case):
+    _protected(tmp_path, framework, _wrappers(framework, *_PAIR[case]))
