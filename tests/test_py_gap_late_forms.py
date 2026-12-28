@@ -640,3 +640,113 @@ def test_a_permission_that_swallows_its_own_raise_is_for_review(tmp_path):
     body = ("try:\n    if not request.user.is_authenticated:\n        raise NotAuthenticated()\n"
             "except Exception:\n    pass\nreturn True")
     _not_protected(tmp_path, "django", _drf(body))
+
+
+# -- N-1, N-3, N-4: a login in a decorator, dependency, helper, hook or middleware ---------------
+
+_WEB3 = ["flask", "fastapi", "django"]
+_DENIES = {"flask": "abort(401)", "fastapi": "raise HTTPException(401)", "django": "raise PermissionDenied"}
+_USER = {"flask": "session.get('user_id')", "fastapi": "request.session.get('user_id')",
+         "django": "request.user.is_authenticated"}
+_HEAD = {"flask": _F + "from flask import Flask, request, g\nimport jwt, logging\nlog = logging.getLogger(__name__)\n",
+         "fastapi": _API + "import jwt, logging\nlog = logging.getLogger(__name__)\n",
+         "django": _DJ + "from django.http import HttpResponse\nimport jwt, logging\nlog = logging.getLogger(__name__)\n"}
+_TOKEN_CALL = "jwt.decode(request.headers.get('Authorization', ''), 'k', algorithms=['HS256'])"
+
+
+def _indent(body, n):
+    return "".join(" " * n + line + "\n" for line in body.split("\n"))
+
+
+def _login(framework, place, body, pre=""):
+    """One route `p` guarded by `body`, written in a decorator or dependency, in a helper such a guard or a hook
+    calls, or in a hook or middleware. `pre` is module code before it."""
+    body, pre = (s.replace("{JW}", _TOKEN_CALL).replace("{D}", _DENIES[framework]).replace("{U}", _USER[framework])
+                 for s in (body, pre))
+    arg = "" if framework == "flask" else "request"
+    typed = "request: Request" if framework == "fastapi" else arg
+    if place.startswith("help-"):
+        pre, body = pre + f"def load({typed}):\n" + _indent(body, 4), f"load({arg})"
+        place = place[5:]
+    head = _HEAD[framework] + pre
+    if place == "guard":
+        if framework == "fastapi":
+            return _files(framework, pre.join([_HEAD[framework][len(_API):], ""]) + "def need(request: Request):\n"
+                          + _indent(body, 4) + "    return None\n", "user=Depends(need)")
+        passed = "request, *a, **k" if framework == "django" else "*a, **k"
+        checks = (head[len(_F if framework == "flask" else _DJ):] + "def need(f):\n    @wraps(f)\n"
+                  f"    def w({passed}):\n" + _indent(body, 8) + f"        return f({passed})\n    return w\n")
+        return _files(framework, (_F if framework == "flask" else _DJ) + checks, "@need\n")
+    if framework == "flask":
+        return {"svc/app.py": head + _FAPP + "@app.before_request\ndef gate():\n" + _indent(body, 4)
+                              + "@app.route('/p')\ndef p():\n    return 'x'\n"}
+    if framework == "fastapi":
+        return {"svc/app.py": head + "app = FastAPI()\n@app.middleware('http')\n"
+                              "async def gate(request: Request, call_next):\n" + _indent(body, 4)
+                              + "    return await call_next(request)\n@app.get('/p')\ndef p():\n    return 'x'\n"}
+    files = _files(framework, "", "")
+    files["svc/settings.py"] = "ROOT_URLCONF = 'urls'\nMIDDLEWARE = ['mw.Gate']\n"
+    files["svc/mw.py"] = (head + "class Gate:\n    def __init__(self, get_response):\n"
+                          "        self.get_response = get_response\n    def __call__(self, request):\n"
+                          + _indent(body, 8) + "        return self.get_response(request)\n")
+    return files
+
+
+_SOFT = "try:\n    {JW}\nexcept jwt.InvalidTokenError:\n    pass"
+_IN = _indent(_SOFT, 4)
+_INNER_TRY = {
+    "outer-finally": f"try:\n{_IN}finally:\n    log.info('done')",
+    "outer-raises": f"try:\n{_IN}except Exception:\n    log.exception('x')\n    raise",
+    "outer-else": f"try:\n    n = 1\nexcept ValueError:\n    raise\nelse:\n{_IN}",
+    "in-handler": f"try:\n    log.info('x')\nexcept ValueError:\n{_IN}",
+    "in-finally": f"try:\n    log.info('x')\nfinally:\n{_IN}",
+    "under-if": f"try:\n    if request.headers.get('Authorization'):\n{_indent(_SOFT, 8)}finally:\n    log.info('x')",
+    "return-none": "try:\n    try:\n        return {JW}\n    except jwt.InvalidTokenError:\n        return None\n"
+                   "finally:\n    log.info('x')",
+    "two-deep": f"try:\n    try:\n{_indent(_SOFT, 8)}    finally:\n        log.info('a')\nfinally:\n    log.info('b')",
+}
+_PLACES = ["guard", "help-guard", "hook", "help-hook"]
+
+
+@pytest.mark.parametrize("framework", _WEB3)
+@pytest.mark.parametrize("place", _PLACES)
+@pytest.mark.parametrize("case", sorted(_INNER_TRY))
+def test_a_login_swallowed_by_an_inner_try_is_for_review(tmp_path, framework, place, case):
+    _not_protected(tmp_path, framework, _login(framework, place, _INNER_TRY[case]))
+
+
+_TWO = "try:\n    {JW}\nexcept jwt.ExpiredSignatureError:\n    %s\nexcept jwt.InvalidTokenError:\n    %s"
+_ONE_LETS_THROUGH = {
+    "second-passes": _TWO % ("{D}", "log.info('anon')"),
+    "first-passes": _TWO % ("log.info('old')", "{D}"),
+    "denies-through-a-function": _TWO % ("deny()", "log.info('anon')"),
+}
+_DENY_FN = {"flask": "def deny():\n    abort(401)\n", "fastapi": "def deny():\n    raise HTTPException(401)\n",
+            "django": "def deny():\n    raise PermissionDenied\n"}
+_ALL_DENY = {
+    "two": _TWO % ("{D}", "{D}"),
+    "raise-again": _TWO % ("{D}", "raise"),
+    "functions": _TWO % ("deny()", "raise"),
+}
+
+
+@pytest.mark.parametrize("framework", _WEB3)
+@pytest.mark.parametrize("place", ["hook", "help-hook", "help-guard"])
+@pytest.mark.parametrize("case", sorted(_ONE_LETS_THROUGH))
+def test_a_denial_in_one_handler_while_another_lets_through(tmp_path, framework, place, case):
+    _not_protected(tmp_path, framework, _login(framework, place, _ONE_LETS_THROUGH[case], _DENY_FN[framework]))
+
+
+@pytest.mark.parametrize("framework", _WEB3)
+@pytest.mark.parametrize("place", ["hook", "help-hook", "help-guard"])
+@pytest.mark.parametrize("case", sorted(_ALL_DENY))
+def test_handlers_that_all_deny_stay_protected(tmp_path, framework, place, case):
+    _protected(tmp_path, framework, _login(framework, place, _ALL_DENY[case], _DENY_FN[framework]))
+
+
+@pytest.mark.parametrize("framework", _WEB3)
+def test_a_second_login_in_the_only_handler_is_still_heard(tmp_path, framework):
+    fallback = "def key():\n    if not {U}: {D}\n"
+    body = "try:\n    check_token()\nexcept jwt.InvalidTokenError:\n    key()"
+    pre = "def check_token():\n    jwt.decode('t', 'k', algorithms=['HS256'])\n" + fallback
+    _protected(tmp_path, framework, _login(framework, "help-guard", body, pre))

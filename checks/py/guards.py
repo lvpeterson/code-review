@@ -603,8 +603,12 @@ def hook_sound(project, module: str, sym: Symbol, positive_exits: set, prof: Pro
             soft += level == 1
             ok = all(visit(c, conds, bad or level == 2, in_handler, exit_ok) for c in n.body)
             soft -= level == 1
-            return ok and all(visit(c, conds, bad, in_handler, exit_ok)
-                              for c in [*n.handlers, *n.orelse, *n.finalbody])
+            for h in n.handlers:  # a denial in one is no evidence where another lets the request through
+                other = leaves(n.finalbody) or any(swallows(o, n.body) for o in n.handlers if o is not h)
+                soft += other
+                ok = ok and visit(h, conds, bad, in_handler, exit_ok)
+                soft -= other
+            return ok and all(visit(c, conds, bad, in_handler, exit_ok) for c in [*n.orelse, *n.finalbody])
         if isinstance(n, (ast.With, ast.AsyncWith)) and _may_end(project, module, n, sym=sym):
             return (all(visit(i, conds, bad, in_handler, exit_ok) for i in n.items)
                     and all(visit(c, conds, True, in_handler, exit_ok) for c in n.body))
@@ -1400,13 +1404,23 @@ def _guard_gates(project, sym: Symbol, prof: Profile, core: ast.AST) -> bool:
     callee with its own sound deny): it raises on failure, so presence checks around it are fine."""
     module = sym.module
     swallows = _tools(project, sym, prof)[1]
+
+    def heard(n: ast.AST):
+        """`n` and what it holds, less the denials that a `try`, at any depth, may end."""
+        yield n
+        lost: list = []
+        if isinstance(n, ast.Try):
+            ends = [h for h in n.handlers if swallows(h, n.body)]
+            if ends:
+                lost = [*n.body, *(h for h in n.handlers if ends != [h])]  # another handler lets through
+        for child in ast.iter_child_nodes(n):
+            if child not in lost:
+                yield from heard(child)
+
     for st in getattr(core, "body", []):
         if not isinstance(st, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Return, ast.Try)):
             continue
-        parts = [st]
-        if isinstance(st, ast.Try) and any(swallows(h, st.body) for h in st.handlers):
-            parts = [*st.handlers, *st.orelse, *st.finalbody]  # what the body denies may go unheard
-        for n in (x for part in parts for x in ast.walk(part)):
+        for n in heard(st):
             if isinstance(n, ast.Call) and pyauth.optional_login(project, module, n) == "no":
                 if _gates_caller(project, module, n, prof):
                     return True
