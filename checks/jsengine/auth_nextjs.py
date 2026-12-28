@@ -68,6 +68,7 @@ class _Verdict:
     protected: str = ""
     unknown: list = dataclasses.field(default_factory=list)
     files: list = dataclasses.field(default_factory=list)
+    notes: list = dataclasses.field(default_factory=list)  # reasons that change no state
 
 
 def never(model, ctx) -> list:
@@ -362,6 +363,24 @@ def _library_export(model, info, route_file: str, router: str, out: _Verdict) ->
             out.files.append(file)
 
 
+def _static_props_note(model, route_file: str, out: _Verdict) -> None:
+    """`getStaticProps` runs when the site is built: the page wrapper has no visitor to check there."""
+    if "getStaticProps" not in nx._exports_of(model, route_file).names:
+        return
+    found = nx._resolve_export(model, route_file, "getStaticProps")[2]
+    if found is None:
+        return
+    file, expr, fn = found
+    got = resolve_value(model, file, expr, fn, deep=True)
+    if got:
+        expr, file, fn = got
+    call, _ = unwrap_await(expr)
+    if isinstance(call, dict) and call.get("k") == "call" \
+            and _library(model, origins(model, file, call.get("callee") or {}, fn), {_PAGE_WRAPPER}):
+        out.notes.append(f"getStaticProps is wrapped by {text(call.get('callee'))}(), which checks no session there")
+        out.files.append(file)
+
+
 def _router(route: Route, info) -> str:
     """"app" or "pages": the router that serves the file."""
     parts = route.file[len(info.app_root) + 1 if info.app_root else 0:].split("/")
@@ -404,6 +423,7 @@ def _own_code(model, route: Route, info) -> _Verdict:
     if page and info.export == "default" and not component and _in_browser(model, handler.file):
         return out
     if component:
+        _static_props_note(model, route.file, out)
         if handler.wrappers:
             out.unknown.append("the page is wrapped by code that runs in the browser too")
         if nx._sets_initial_props(model, route.file) and not route.meta.get("static_page"):
@@ -834,7 +854,7 @@ def _resolve(model, route: Route, ctx) -> tuple[AuthState, bool | None]:
         flags.append("the URL of the route could not be verified (base path, i18n or a rewrite)")
     handler = _handler(model, route, info)
     files = list(handler.files)
-    reasons, unknown = [], list(handler.unknown)
+    reasons, unknown = list(handler.notes), list(handler.unknown)
     covering = ""
     if info.kind == "action":
         reasons.append("a server action is a route of its own: it is posted to whichever page uses it, so "

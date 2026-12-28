@@ -29,7 +29,7 @@ _ANY_METHOD = _METHODS[:5]
 _DEFAULT_EXTS = ["tsx", "ts", "jsx", "js"]
 _CONFIG = re.compile(r"^next\.config\.(js|mjs|cjs|ts|mts|cts)$")
 _SKIP_NORMALIZE = ("skipMiddlewareUrlNormalize", "skipProxyUrlNormalize")
-_CONFIG_KEYS = ("basePath", "pageExtensions", "rewrites", "i18n", *_SKIP_NORMALIZE)
+_CONFIG_KEYS = ("basePath", "pageExtensions", "rewrites", "i18n", "experimental", *_SKIP_NORMALIZE)
 _PAGE_SPECIALS = {"_app", "_document", "_error", "_middleware", "404", "500"}
 _METADATA = re.compile(r"^(sitemap|robots|manifest|(icon|apple-icon|opengraph-image|twitter-image)\d*)$")
 _INTERCEPT = re.compile(r"^(\(\.{1,3}\))+")
@@ -401,7 +401,7 @@ def _later_writes(model, rel: str, reader: _ConfigReader, values: dict, parts: d
             key = prop_of(target)
             if key in _CONFIG_KEYS:
                 values.setdefault(key, []).append((n.get("value") or {}, rel, fn))
-                if id(n) not in plain:
+                if id(n) not in plain and key != "experimental":  # read for one flag only
                     reader.branched = True
             elif key is None:
                 reader.complete = False
@@ -441,6 +441,25 @@ def _config_values(model, files: list[str]):
             if key in _CONFIG_KEYS:
                 values.setdefault(key, []).append((pr.get("value") or {}, rel, fn))
     return values, reader.complete, reader.branched, changed
+
+
+def _is_off(v: dict) -> bool:
+    return is_null(v) or is_undefined(v) or v.get("k") == "bool" and not v.get("v")
+
+
+def _experimental_skips(model, v: dict, rel: str, fn) -> bool:
+    """May this `experimental` value turn on a skip of URL normalization? One that cannot be read may."""
+    if v.get("k") == "name" and not is_undefined(v):
+        got = resolve_value(model, rel, v, fn, deep=True)
+        v = got[0] if got else v
+    if _is_off(v):
+        return False
+    if v.get("k") != "obj":
+        return True
+    if any(p.get("spread") or p.get("computed") is not None and p["computed"].get("k") != "str"
+           for p in v.get("props") or []):
+        return True
+    return any(key in _SKIP_NORMALIZE and not _is_off(pr.get("value") or {}) for key, pr in _props(v))
 
 
 def _rewrite_destinations(model, value, rel, fn) -> list[str] | None:
@@ -518,10 +537,9 @@ def _read_config(model, files: list[str], notes: _Notes) -> _Config:
 
     cfg.i18n = any(not (is_null(v) or is_undefined(v)) for v, _, _ in values.get("i18n", []))
     # anything but a literal `false` may turn it on, and so may a part of the config that is not read
-    cfg.raw_data_urls = not complete or any(
-        key in changed or any(not (is_null(v) or is_undefined(v) or v.get("k") == "bool" and not v.get("v"))
-                              for v, _, _ in values.get(key, []))
-        for key in _SKIP_NORMALIZE)
+    cfg.raw_data_urls = not complete or "experimental" in changed \
+        or any(key in changed or any(not _is_off(v) for v, _, _ in values.get(key, [])) for key in _SKIP_NORMALIZE) \
+        or any(_experimental_skips(model, *found) for found in values.get("experimental", []))
 
     if "rewrites" in changed or "*" in changed and values.get("rewrites"):
         notes.add("rewrites", files[0])

@@ -934,3 +934,71 @@ def test_a_middleware_export_that_is_written_again(tmp_path, js_mode):
           "export const config = { matcher: '/api/:path*' };\n"
           "Object.assign(module.exports, { middleware: () => {} });\n")
     assert _state(tmp_path, {ROUTE: OPEN, "middleware.ts": mw}) == "unknown"
+
+
+# -- parameter names, `experimental` flags, wrapper chains ---------------------------
+
+@pytest.mark.parametrize("name", ["userId", "user-id", "user.id", "\u00fcid"])
+def test_a_route_parameter_is_a_whole_segment_whatever_its_name(tmp_path, js_mode, name):
+    files = {"app/api/[%s]/route.ts" % name: OPEN, "middleware.ts": matcher("['/((?!api/admin$).*)']", PLAIN_MW)}
+    assert _state(tmp_path, files, "/api/:%s" % name) == "unknown"
+
+
+@pytest.mark.parametrize("config", [
+    "module.exports = { experimental: { skipMiddlewareUrlNormalize: true } };\n",
+    "module.exports = { experimental: { skipProxyUrlNormalize: true } };\n",
+    "const experimental = { skipProxyUrlNormalize: process.env.X === '1' };\nmodule.exports = { experimental };\n",
+    "module.exports = { experimental: { ...require('./flags') } };\n",
+    "module.exports = { experimental: require('./flags') };\n",
+    "module.exports = { experimental: { [process.env.K]: true } };\n",
+    "const c = { experimental: {} };\nc.experimental = require('./flags');\nmodule.exports = c;\n",
+    "const c = { experimental: {} };\nObject.assign(c.experimental, require('./flags'));\nmodule.exports = c;\n",
+    "const c = { experimental: {} };\nc.experimental.skipProxyUrlNormalize = true;\nmodule.exports = c;\n",
+])
+def test_raw_data_urls_set_under_experimental(tmp_path, js_mode, config):
+    files = {"pages/dash.tsx": PAGE_PROPS, "middleware.ts": NEXTAUTH, "next.config.js": config}
+    assert _state(tmp_path, files, "/dash") == "unknown"
+
+
+@pytest.mark.parametrize("config", [
+    "module.exports = { experimental: { skipMiddlewareUrlNormalize: false, scrollRestoration: true } };\n",
+    "const experimental = { scrollRestoration: true };\nmodule.exports = { experimental };\n",
+])
+def test_experimental_flags_that_change_nothing(tmp_path, js_mode, config):
+    files = {"pages/dash.tsx": PAGE_PROPS, "middleware.ts": NEXTAUTH, "next.config.js": config}
+    assert _state(tmp_path, files, "/dash") == "protected"
+
+
+@pytest.mark.parametrize("config", [
+    "module.exports = { basePath: '/docs', experimental: require('./flags') };\n",
+    "const c = { basePath: '/docs' };\nif (process.env.X) c.experimental = {};\nmodule.exports = c;\n",
+])
+def test_an_unreadable_experimental_leaves_the_base_path_known(tmp_path, js_mode, config):
+    files = {ROUTE: OPEN, "middleware.ts": NEXTAUTH, "next.config.js": config}
+    assert _state(tmp_path, files, "/docs/api/items") == "protected"
+
+
+_FAITHFUL = "export const keep = (h) => async (req) => h(req);\n"
+_OTHER = "export const swap = (h) => async (req) => h({ headers: {}, cookies: { a: 'b' } });\n"
+
+
+@pytest.mark.parametrize("chain", ["keep(swap(%s))", "swap(keep(%s))"])
+def test_a_faithful_wrapper_does_not_hide_one_that_passes_another_request(tmp_path, js_mode, chain):
+    use = ("import { keep } from '@/lib/keep';\nimport { swap } from '@/lib/swap';\n" + TOKEN_HEAD
+           + "export const GET = " + chain % TOKEN_INNER + ";\n")
+    files = {ROUTE: use, "lib/keep.ts": _FAITHFUL, "lib/swap.ts": _OTHER}
+    assert _state(tmp_path, files) != "protected"
+
+
+def test_two_faithful_wrappers_keep_the_check(tmp_path, js_mode):
+    use = ("import { keep } from '@/lib/keep';\n" + TOKEN_HEAD
+           + "export const GET = keep(keep(%s));\n" % TOKEN_INNER)
+    assert _state(tmp_path, {ROUTE: use, "lib/keep.ts": _FAITHFUL}) == "protected"
+
+
+@pytest.mark.parametrize("call", ["withPageAuthRequired()", "withPageAuthRequired({})"])
+def test_the_reason_names_a_page_wrapper_around_static_props(tmp_path, js_mode, call):
+    page = AUTH0 + "export const getStaticProps = %s;\nexport default function P() { return <p>x</p>; }\n" % call
+    state = _one(tmp_path, {"pages/items.tsx": page}, "/items")[1]
+    assert state.state == "unprotected"
+    assert "getStaticProps is wrapped by withPageAuthRequired(), which checks no session there" in state.reasons

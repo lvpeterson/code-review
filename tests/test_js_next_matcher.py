@@ -100,6 +100,18 @@ NO_DOT = r"/((?!.*\..*).*)"
     ("api/:path*", "/api", False, "maybe"),
     ("", "/", False, "maybe"),
     ("/(?<n>a)", "/a", False, "maybe"),
+    # a route parameter is a whole segment, whatever its name
+    ("/((?!api/admin$).*)", "/api/:user-id", False, "maybe"),
+    ("/((?!api/admin$).*)", "/api/:user.id", False, "maybe"),
+    ("/((?!api/admin$).*)", "/api/:\u00fcid", False, "maybe"),
+    ("/((?!api/admin$).*)", "/api/:id-x?", False, "maybe"),
+    ("/((?!api/a/b$).*)", "/api/:all-rest*", True, "maybe"),
+    ("/((?!api/a/b$).*)", "/api/:all.rest+", True, "maybe"),
+    ("/users/((?!zed).*)", "/users/:user-id", False, "maybe"),
+    ("/api/:path*", "/api/:user-id", False, "yes"),
+    ("/api/:name", "/api/:user.id", False, "yes"),
+    ("/((?!login).*)", "/users/:\u00fcid", False, "yes"),
+    ("/other", "/api/:user-id", False, "no"),
 ])
 def test_covers(matcher, path, catch_all, expected):
     assert covers(matcher, path, catch_all) == expected
@@ -161,6 +173,7 @@ def _fuzz_case(rnd):
             lambda: w(), lambda: w() + "/" + w(), lambda: w() + "/.*/" + w(), lambda: ".*" + w(),
             lambda: w() + ".*" + w(), lambda: w() + "-.*", lambda: "(?:%s|%s)-%s" % (w(), w(), w()),
             lambda: r".*\.(?:png|jpg)$", lambda: w() + "/$", lambda: w() + "$", lambda: "$",
+            lambda: w() + "/" + w() + "$",
             lambda: w() + "/.+\\.png", lambda: "%s/(?:%s|%s)" % (w(), w(), w()), lambda: "\\@" + w(),
             lambda: ".+/" + w()])()
 
@@ -172,7 +185,7 @@ def _fuzz_case(rnd):
     matcher += rnd.choice(["", "/" + group(), "/" + group(), "/:path*", "/:path+", "/:p", "/:p" + group(),
                            "/(.*)", "/"])
     parts = [rnd.choice(_WORDS + [":", ":", ":"]) for _ in range(rnd.randint(1, 3))]
-    parts = [f":q{i}" if p == ":" else p for i, p in enumerate(parts)]
+    parts = [f":q{rnd.choice(['', '-id', '.id', '\u00fc'])}{i}" if p == ":" else p for i, p in enumerate(parts)]
     catch_all = parts[-1].startswith(":") and rnd.random() < .5
     return matcher, "/" + "/".join(parts), catch_all
 
@@ -185,7 +198,7 @@ def _fuzz_urls(rnd, path, catch_all):
     for _ in range(150):
         segments = []
         for i, p in enumerate(parts):
-            segments.append(rnd.choice(pool) if p.startswith(":") else p)
+            segments.append(rnd.choice(rnd.choice([pool, _WORDS])) if p.startswith(":") else p)
             if catch_all and i == len(parts) - 1:
                 segments += [rnd.choice(pool) for _ in range(rnd.randint(0, 3))]
         out.append("/" + "/".join(segments))
@@ -205,5 +218,5 @@ def test_yes_holds_for_urls_the_way_next_matches_them():
             cases.append((matcher, urls, path, catch_all))
     assert len(cases) > 300
     out = subprocess.run([str(node), "-e", _PATH_TO_REGEXP], input=json.dumps([c[:2] for c in cases]),
-                         capture_output=True, text=True, check=True, timeout=60).stdout
+                         capture_output=True, text=True, encoding="utf-8", check=True, timeout=60).stdout
     assert [(c[0], c[2], c[3], missed) for c, missed in zip(cases, json.loads(out)) if missed] == []

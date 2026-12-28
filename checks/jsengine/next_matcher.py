@@ -19,7 +19,8 @@ _MAX_PATTERN = 600
 _MAX_QUANTIFIERS = 6
 _MAX_VALUES = 200
 _MAX_PATHS = 4000
-_PARAM = re.compile(r":([A-Za-z0-9_]+)")
+_PARAM = re.compile(r":([A-Za-z0-9_]+)")  # in a matcher
+_ROUTE_PARAM = re.compile(r"(?<![^/]):[^/]*")  # in a route path: the whole segment, whatever its name
 _HOLE, _REST = object(), object()  # a route parameter; a catch-all
 
 
@@ -272,12 +273,12 @@ def covers(matcher: str, route_path: str, catch_all: bool) -> Literal["yes", "no
     if built is None:
         return "maybe"
     regex, tokens = built
-    pieces = _PARAM.split(route_path)  # text, name, text, name, .., text
-    holes = len(pieces) // 2
+    texts = _ROUTE_PARAM.split(route_path)  # the text around the parameters
+    holes = len(texts) - 1
     if not holes:
         return "yes" if regex.fullmatch(route_path) else "no"
-    atoms = list(pieces[0])
-    for at, text in enumerate(pieces[2::2]):
+    atoms = list(texts[0])
+    for at, text in enumerate(texts[1:]):
         atoms += [_REST if catch_all and at == holes - 1 else _HOLE, *text]
     if _every(tokens, tuple(atoms)):
         return "yes"
@@ -285,6 +286,6 @@ def covers(matcher: str, route_path: str, catch_all: bool) -> Literal["yes", "no
     if len(values) > _MAX_VALUES or len(values) ** (holes - 1) * len(values + deeper) > _MAX_PATHS:
         return "maybe"
     for combo in itertools.product(*[values] * (holes - 1), values + deeper):
-        if regex.fullmatch(pieces[0] + "".join(v + t for v, t in zip(combo, pieces[2::2]))):
+        if regex.fullmatch(texts[0] + "".join(v + t for v, t in zip(combo, texts[1:]))):
             return "maybe"
     return "no"
