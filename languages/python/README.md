@@ -580,8 +580,10 @@ parent already shown to be owned, or a project helper doing one of these.
 Evidence that cannot be read gives REVIEW. A role or scope requirement, or a
 route with no authentication, lowers the finding one step; it does not clear it.
 
-A DynamoDB key or item clears a call only on a full proof. A handler the check
-cannot finish has all its DynamoDB calls listed as REVIEW. The user must be the
+A DynamoDB key or item clears a call only on a full proof. When the check
+cannot finish a handler, the DynamoDB calls that can be found from it are listed as
+REVIEW, and a scan note names the rule that failed; a call behind an object made at
+module level (`repo = Repo(table)`) may be missing from that list. The user must be the
 verified identity (authorizer claims, the session, the logged-in user, a FastAPI
 auth dependency), compared for equality, and the dict's final content for that
 name must be readable: a later `**x`, `update`, computed key, tuple, annotated,
@@ -599,8 +601,9 @@ transaction however they are put into the request. A write of client data found 
 the handler made it, and a use that is not known to be a pure read is REVIEW.
 Code that is not followed adds nothing only when all of these hold: nothing
 else in the whole call is client data, no argument is code of the project (a
-nested or imported function, a method, a `partial`, a lambda), and the receiver
-is a module or was never given client data. Otherwise it is REVIEW. So library
+nested or imported function, a method, a `partial`, a lambda, or a call that hands
+back one of these), and the receiver is a module or was never given client data. A
+list or dict that holds the item beside client data counts as client data. Otherwise it is REVIEW. So library
 code that keeps the request somewhere itself and is then given only the item is
 not seen. An import is a library's only when its first package name is not one
 the project has. Project code that is missing is REVIEW: a relative import, a
@@ -614,7 +617,8 @@ An item that comes from an object (a method's result, an attribute,
 `model_dump()`, `asdict()`, a builder chain) is REVIEW once the object, its
 constructor included, is given client data that can reach a key name or a name
 that is not read; client data stored under another readable name (`o.title`) does
-not count. A comprehension's variable stands for the elements of its list, and a
+not count. A model made from a loaded row (`o = Order(**row)`) is the exception: what
+changes it before `o.model_dump()` is written back is not seen. A comprehension's variable stands for the elements of its list, and a
 helper with one `return` is read for a batch or transaction entry.
 
 Claims that the
@@ -794,8 +798,9 @@ Object, property and function level authorization
 - `request.auth`, `jwt` current user helpers, `Security`, `get_list_or_404` and `find_by_id` style loads are not all sources.
 - `or_(owner == user, public == True)` and `filter(region=user.region)` count as limited to the user; `owner__in=[request.user, None]` counts as owned.
 - A plain `begins_with(sub)` condition counts as limited; `sub` in a non-key `Key` attribute or in an SQL comment reads as scoping.
+- Functions under the route decorators of Powertools' event handler (`@app.get(...)` of an `APIGatewayRestResolver`) are not read as handlers for whose data they reach, so a key the client chooses there gives no finding. A scan note says so.
 - DynamoDB PartiQL statements, `scan` and paginators are not read as keyed access; in web routes neither are `query`, `put_item`, `update_item`, `delete_item`, batches and transactions.
-- A DynamoDB key or item that a function changes without being given it (a module-level dict, a nested dict reached through a second name such as `c = event['requestContext']; c['authorizer'].update(body)`) is not followed. A method called on what another method returns (`Rec(sub).apply(body).save()`) is not followed at all, so a DynamoDB call inside it is not checked. Nor is what an object keeps when its own method sends it: a field set from the client by the constructor or from outside (`o.owner = body['u']` then `o.save()`), and nor is a method called on the result of a chain (`r = Rec(sub).apply(body)` then `r.save()`). Library code that kept the request and is given only the item (`app.apply(item)`) is not seen.
+- A DynamoDB key or item that a function changes without being given it (a module-level dict, a nested dict reached through a second name such as `c = event['requestContext']; c['authorizer'].update(body)`) is not followed. A method called on what another method returns (`Rec(sub).apply(body).save()`) is not followed at all, so a DynamoDB call inside it is not checked. What an object keeps is not always followed when its own method sends it: a field set from the client by the constructor or from outside (`o.owner = body['u']` then `o.save()`), or by a chain (`r = Rec(sub).apply(body)` then `r.save()`). Neither is a model made from a loaded row and changed (`o = Order(**row); o.owner = body['u']`, `o.model_copy(update=body)`, then `put_item(Item=o.model_dump())`). Library code that kept the request and is given only the item (`app.apply(item)`) is not seen.
 - A tenant or account claim beside a client value in a column that does not name a person (`sk`, `member`, `participant_id`, a composite such as `f'ITEM#{id}'`) is clean, as is a check of the loaded object's tenant on a client-chosen user's key.
 - Library code given only a key or item is trusted not to write client data into it; an absolute import the project does not have is taken for a library.
 - A loaded row written back with a key attribute of an ordinary name (`name`, `slug`) replaced is clean when neither a table definition nor the loading `Key` shows the key names.

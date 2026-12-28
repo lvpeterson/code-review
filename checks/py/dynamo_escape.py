@@ -62,7 +62,7 @@ class Writes:
         self._attributes: dict = {}  # id(function) -> {attribute name: its nodes}
         self._unfound = None
         self._hops = 0
-        self._trail: list = []  # the names whose uses are being walked: the dict's own
+        self._trail: list = []  # (frame, name, containers around the dict) of the uses being walked
         self._listed = None  # the request names already read, while what replaces an entry counts
         self._packaged = None
         self._upward = False  # walking a value the dict holds: only what is done to it counts
@@ -521,8 +521,9 @@ class Writes:
     def _harmless(self, frame, call: ast.Call) -> bool:
         """Library code can add only what the client chose elsewhere in its reach: nothing in the
         call but the dict's own name is client data, no argument is code of the project, and the
-        receiver is a module or was never given client data."""
-        own = {name for at, name in self._trail if at == id(frame)}
+        receiver is a module or was never given client data. A list or dict that holds the dict may
+        hold the client's data beside it, so its name is not the dict's own."""
+        own = {name for at, name, depth in self._trail if at == id(frame) and not depth}
         func = call.func
         if isinstance(func, ast.Attribute) and self._fed(frame, call, func.value, own):
             return False
@@ -543,7 +544,7 @@ class Writes:
         called = {id(n.func) for n in ast.walk(node) if isinstance(n, ast.Call)}
         inner = {id(n.value) for n in ast.walk(node) if isinstance(n, ast.Attribute)}
         for n in ast.walk(node):
-            if isinstance(n, ast.Lambda):
+            if isinstance(n, ast.Lambda) or isinstance(n, ast.Call) and self._makes_code(frame, n):
                 return True
             if id(n) in called or id(n) in inner:
                 continue
@@ -564,13 +565,25 @@ class Writes:
         binds = shape.bindings.get(name, ())
         if binds:
             return any(isinstance(v, ast.Lambda) or isinstance(v, ast.Call)
-                       and (self._called(frame, v.func) == "functools.partial" or self._callable_method(frame, v))
+                       and (self._called(frame, v.func) == "functools.partial" or self._callable_method(frame, v)
+                            or self._makes_code(frame, v))
                        for _s, v in binds)
         symbol = self.project.resolve(frame.fn.module, name)
         if symbol is not None:
             return symbol.kind in ("function", "method")
         target = self.project.binding(frame.fn.module, name)
         return target is not None and "." in target and self._projects(target)
+
+    def _makes_code(self, frame, call: ast.Call) -> bool:
+        """`call` of a project function hands back a lambda or a function defined in it: `merger(body)`."""
+        for child in self._kids(frame, call):
+            shape = self.shape_of(child.fn.node)
+            nested = {d.name for d in ast.walk(child.fn.node) if isinstance(d, _FUNC) and d is not child.fn.node}
+            for n in ast.walk(child.fn.node):
+                if isinstance(n, ast.Return) and shape.own(n) and (
+                        isinstance(n.value, ast.Lambda) or isinstance(n.value, ast.Name) and n.value.id in nested):
+                    return True
+        return False
 
     def _callable_method(self, frame, call: ast.Call) -> bool:
         return isinstance(call.func, ast.Name) and call.func.id == "getattr"
@@ -707,7 +720,7 @@ class Writes:
     def _use(self, frame, n, until, seen: set, root: bool, made=None, depth: int = 0) -> list:
         if not isinstance(n, ast.Name):
             return self._walk(frame, n, until, seen, root, made, depth)
-        self._trail.append((id(frame), n.id))
+        self._trail.append((id(frame), n.id, depth))
         try:
             return self._walk(frame, n, until, seen, root, made, depth)
         finally:

@@ -184,8 +184,11 @@ class Requests:
         """`read(node)` in another function; what it returns is at home there."""
         kept = self.frame, self.sym, self.shape, self.call
         self.frame, self.sym, self.shape, self.call = frame, frame.fn, self.shape_of(frame.fn.node), call
+        before = len(self.unread)
         try:
             out = read(node, depth + 1)
+            for n in self.unread[before:]:  # what was not read there is judged there
+                self.home.setdefault(id(n), (frame, call))
             for row in out:
                 for n in row if isinstance(row, tuple) else (row,):
                     for part in ast.walk(n) if n is not None else ():

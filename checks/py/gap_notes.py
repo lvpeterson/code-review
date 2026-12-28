@@ -120,7 +120,8 @@ def _dynamo_note(project: PyProject, running) -> list:
     if keyed:
         parts.append("A key or item that a function changes without being given it (a module-level dict), a call "
                      "inside a method called on what another method returns, a client value an object keeps and its "
-                     "own method sends (`Order(body['id']).save()`), library code that kept the request and is given "
+                     "own method sends (`Order(body['id']).save()`), a model made from a loaded row and changed "
+                     "before it is written back (`Order(**row)`), library code that kept the request and is given "
                      "only the item, or a tenant or account claim beside a client value in a column that does not "
                      "name a person (such as `sk`), can go unreported.")
     return [f"DynamoDB limits: {' '.join(parts)}"] if parts else []
@@ -174,25 +175,33 @@ def _login_note(project: PyProject, running) -> list:
             "ending of their path alone. Check these by hand."]
 
 
-def _imports_graphql(project: PyProject) -> bool:
+def _imports(project: PyProject, wanted) -> bool:
+    """The project imports one of the packages or modules `wanted`, or something inside one."""
     for mod in project.iter_modules():
-        if not any(name in mod.pf.text for name in _GRAPHQL):  # most files need no walk
+        if not any(name in mod.pf.text for name in wanted):  # most files need no walk
             continue
         for node in ast.walk(mod.pf.tree):
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
                 [node.module or ""] if isinstance(node, ast.ImportFrom) and not node.level else []
-            if any(name.partition(".")[0] in _GRAPHQL for name in names):
+            if any(name == w or name.startswith(w + ".") for name in names for w in wanted):
                 return True
     return False
 
 
 def _graphql_note(project: PyProject, running) -> list:
-    if not _imports_graphql(project):
+    if not _imports(project, _GRAPHQL):
         return []
     return ["GraphQL limits: this project imports a GraphQL library. Its resolvers and mutations are not listed as routes, "
             "and whether they check login and ownership was not checked. Review them by hand."]
 
 
+def _powertools_note(project: PyProject, running) -> list:
+    if "aws_lambda" not in running or not _imports(project, ("aws_lambda_powertools.event_handler",)):
+        return []
+    return ["Powertools limits: this project imports the Powertools event handler. Whose data the functions under its "
+            "route decorators (`@app.get(...)`) reach was not checked. Review them by hand."]
+
+
 def gap_notes(project: PyProject, running) -> list:
     return (_dynamo_note(project, running) + _lambda_note(project, running) + _route_note(project, running)
-            + _login_note(project, running) + _graphql_note(project, running))
+            + _login_note(project, running) + _graphql_note(project, running) + _powertools_note(project, running))

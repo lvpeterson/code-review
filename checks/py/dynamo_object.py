@@ -25,6 +25,7 @@ class Thing(NamedTuple):
     cls: object             # its class; None when the project's code for it is not found
     names: frozenset        # the names it is held under there
     calls: tuple            # its constructor and the methods of the chain
+    until: object = None    # the call that handed it to the helper that was read
 
 
 class Objects:
@@ -37,7 +38,7 @@ class Objects:
         self._scan(frame, node, until, set(), found, 0)
         out: list = []
         for thing, limit in found:
-            out += self._fed(thing, limit)
+            out += self._fed(thing, thing.until or limit)
         return bool(found), out
 
     def _scan(self, frame, node, until, seen: set, found: list, depth: int) -> None:
@@ -141,7 +142,7 @@ class Objects:
             for value in _passed(frame, name):
                 got = self._holder(frame.caller, value, depth + 1)
                 if got is not None:  # handed to this helper: what the caller did to it counts
-                    return got
+                    return got if got.until is not None else got._replace(until=frame.call)
         return None
 
     def _made(self, frame, call: ast.Call) -> tuple:

@@ -202,3 +202,23 @@ def test_graphql_note_when_a_library_is_imported(tmp_path, line):
                                   "NAME = 'strawberry'"])
 def test_no_graphql_note_without_a_library(tmp_path, text):
     assert not _notes(tmp_path, {"app.py": _APPS["flask"], "schema.py": f"{text}\n"}, ["flask"], _GQL)
+
+
+_POWERTOOLS = ("from aws_lambda_powertools.event_handler import APIGatewayRestResolver\n" + _HEAD
+               + "app = APIGatewayRestResolver()\n\n\n@app.get('/orders/<order_id>')\ndef order(order_id):\n"
+                 "    return table.get_item(Key={'order_id': order_id})['Item']\n\n\n"
+                 "def handler(event, context):\n    return app.resolve(event, context)\n")
+
+
+def test_powertools_routes_are_named_as_not_checked(tmp_path):
+    notes = _notes(tmp_path, {"app.py": _POWERTOOLS}, ["lambda"], "Powertools limits: ")
+    assert len(notes) == 1 and "was not checked" in notes[0], notes
+
+
+@pytest.mark.parametrize("code,frameworks", [
+    (_POWERTOOLS.replace("aws_lambda_powertools.event_handler", "local_tools.event_handler"), ["lambda"]),
+    ("from aws_lambda_powertools import Logger\n" + _HEAD + "def handler(event, context):\n    return 1\n", ["lambda"]),
+    (_POWERTOOLS, ["flask"]),
+], ids=["own_package", "logger_only", "no_lambda"])
+def test_no_powertools_note_without_its_event_handler(tmp_path, code, frameworks):
+    assert _notes(tmp_path, {"app.py": code}, frameworks, "Powertools limits: ") == []

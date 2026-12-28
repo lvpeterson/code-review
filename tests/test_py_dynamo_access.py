@@ -1528,3 +1528,86 @@ def test_a_method_of_a_project_object_that_is_not_found_is_for_review(tmp_path, 
 def test_a_method_a_library_base_gives_a_project_object_is_the_librarys(tmp_path):
     pre = "from marshmallow import Schema\nclass OrderSchema(Schema):\n    pass\n"
     assert _found(tmp_path, _APPLY % "OrderSchema().validate(item)", pre) == []
+
+# -- the final check -----------------------------------------------------------------------
+
+_FETCH = "def fetch(keys):\n    return dynamodb.batch_get_item(RequestItems={'orders': {'Keys': keys}})\n\n"
+_SEND = "def send(ops):\n    client.transact_write_items(TransactItems=ops)\n\n"
+_SAVE_ALL = ("def save_all(items):\n    dynamodb.batch_write_item(RequestItems={'orders': "
+             "[{'PutRequest': {'Item': i}} for i in items]})\n\n")
+_FETCH_REPO = "class Repo:\n    def fetch(self, keys):\n        return dynamodb.batch_get_item(RequestItems={'orders': {'Keys': keys}})\n\n"
+_BULK_HANDED = {
+    "keys": (_FETCH, "fetch(body['keys'])"),
+    "keyword": (_FETCH, "fetch(keys=body['keys'])"),
+    "name": (_FETCH, "keys = body['keys']\nfetch(keys)"),
+    "two_deep": (_FETCH + "def outer(k):\n    return fetch(k)\n\n", "outer(body['keys'])"),
+    "method": (_FETCH_REPO, "Repo().fetch(body['keys'])"),
+    "ops": (_SEND, "send(body['ops'])"),
+    "items": (_SAVE_ALL, "save_all(body['items'])"),
+}
+
+
+@pytest.mark.parametrize("pre,call", _BULK_HANDED.values(), ids=_BULK_HANDED)
+def test_a_client_list_handed_to_a_helper_that_sends_it_is_reported(tmp_path, pre, call):
+    _review(_found(tmp_path, call, pre=pre))
+
+
+def test_a_client_list_handed_to_a_helper_in_another_file_is_reported(tmp_path):
+    _review(_found(tmp_path, "fetch(body['keys'])", pre="from store import fetch\n",
+                   extra={"store.py": "import boto3\ndynamodb = boto3.resource('dynamodb')\n" + _FETCH}))
+
+
+@pytest.mark.parametrize("pre,call", [
+    (_FETCH, "fetch([{'user_id': sub, 'order_id': i} for i in body['ids']])"),
+    (_SEND, "send([{'Delete': {'TableName': 'orders', 'Key': {'user_id': {'S': sub}, 'order_id': {'S': oid}}}}])"),
+    (_SAVE_ALL, "save_all([{'user_id': sub, 'order_id': str(uuid.uuid4()), 'title': t} for t in body['titles']])"),
+], ids=["keys", "ops", "items"])
+def test_the_users_own_list_handed_to_a_helper_stays_clean(tmp_path, pre, call):
+    assert _found(tmp_path, call, pre=pre) == []
+
+
+_MERGER = ("import tool\nfrom concurrent.futures import ThreadPoolExecutor\n"
+           "def merger(b):\n    def f(i):\n        i.update(b)\n    return f\n\n"
+           "def merger2(b):\n    return lambda i: i.update(b)\n\n")
+_WITH_TITLE = "item = {'user_id': sub, 'order_id': str(uuid.uuid4()), 'title': body['title']}\n%s\ntable.put_item(Item=item)"
+_HOLDERS = {
+    "made_code": "with ThreadPoolExecutor() as ex:\n    list(ex.map(merger(body), [item]))",
+    "made_code_submit": "with ThreadPoolExecutor() as ex:\n    ex.submit(merger(body), item)",
+    "made_code_name": "f = merger(body)\nlist(map(f, [item]))",
+    "made_lambda": "list(map(merger2(body), [item]))",
+    "dict_holder": "ctx = {'item': item, 'body': body}\ntool.run(ctx)",
+    "list_holder": "parts = [item, body]\ntool.merge_all(parts)",
+    "star_holder": "parts = [item, body]\ntool.merge(*parts)",
+    "appended": "parts = [item]\nparts.append(body)\ntool.merge_all(parts)",
+}
+
+
+@pytest.mark.parametrize("step", _HOLDERS.values(), ids=_HOLDERS)
+def test_library_code_given_the_dict_and_client_data_in_one_holder_is_reported(tmp_path, step):
+    _review(_found(tmp_path, _WITH_TITLE % step, pre=_MERGER))
+
+
+@pytest.mark.parametrize("step", ["logger.info('saved', extra={'item': item})", "tool.validate(item)",
+                                  "tool.validate(item, SCHEMA)"], ids=["log", "validate", "schema"])
+def test_library_code_given_only_the_dict_stays_clean(tmp_path, step):
+    assert _found(tmp_path, _WITH_TITLE % step, pre=_MERGER + "SCHEMA = {'type': 'object'}\n") == []
+
+
+_MODEL = ("from pydantic import BaseModel\n\nclass Order(BaseModel):\n    user_id: str\n    order_id: str\n"
+          "    title: str = ''\n\n")
+_SAVE = "def save(o):\n    table.put_item(Item=o.model_dump())\n\n"
+_CHANGED = "o = Order(user_id=sub, order_id=str(uuid.uuid4()))\no.user_id = body['user_id']\nsave(o)"
+
+
+def test_a_model_changed_and_then_handed_to_a_helper_above_is_reported(tmp_path):
+    _review(_found(tmp_path, _CHANGED, pre=_MODEL + _SAVE))
+
+
+def test_a_model_changed_and_then_handed_to_a_helper_elsewhere_is_reported(tmp_path):
+    _review(_found(tmp_path, _CHANGED, pre="from store import save\n" + _MODEL,
+                   extra={"store.py": "import boto3\ntable = boto3.resource('dynamodb').Table('orders')\n" + _SAVE}))
+
+
+def test_a_model_changed_only_after_the_helper_sent_it_stays_clean(tmp_path):
+    assert _found(tmp_path, "o = Order(user_id=sub, order_id=str(uuid.uuid4()))\nsave(o)\no.user_id = body['user_id']",
+                  pre=_MODEL + _SAVE) == []
