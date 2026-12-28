@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from checks.jsengine.auth_tables import key_in
 from checks.jsengine.bindings import origins, resolve_value
+from checks.jsengine.exprs import nodes
 
 SWAGGER = "swagger"
 GRAPHQL = "graphql"
@@ -31,6 +32,8 @@ MOUNTS = {
 
 # the static files of a mount: part of it, not a check in front of it
 SERVES = frozenset(f"npm:swagger-ui-express#{n}" for n in ("serve", "serveFiles", "serveWithOptions"))
+
+_AROUND = ("call", "new", "cond", "bin", "member")
 
 KOA_SWAGGER = "npm:koa2-swagger-ui#koaSwagger"
 
@@ -76,6 +79,7 @@ def holds_files(model, file: str, expr: dict, fn, depth=0) -> bool:
         return True
     if k == "name":
         found = resolve_value(model, file, expr, fn)
-        if found is not None and found[0].get("k") == "arr":
+        if found is not None and found[0].get("k") in ("arr", *_AROUND):
             return holds_files(model, found[1], found[0], found[2], depth + 1)
-    return False
+    # `wrap(files)`, `on && files`, `files[0]`: what comes out of it may serve them
+    return k in _AROUND and any(n is not expr and serves(model, file, n, fn) for n in nodes(expr))

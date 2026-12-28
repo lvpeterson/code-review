@@ -84,6 +84,12 @@ def _note_openapi(model) -> None:
                 if (c.get("callee") or {}).get("prop") == "openapi" and len(args) > 1 \
                         and args[0].get("k") not in ("str", "tpl", "obj"):
                     found.append((rel, c.get("line", 0)))
+                if (c.get("callee") or {}).get("prop") in ("doc", "doc31") and len(args) > 1 \
+                        and args[0].get("k") == "str" and args[0]["v"].startswith("/") \
+                        and any(i.spec == _OPENAPI for i in model.ir[rel].imports):
+                    note = f"{rel}:{c.get('line', 0)} serves the API document at {args[0]['v']}; it is not listed or checked"
+                    if note not in model.notes:
+                        model.notes.append(note)
     if found:
         rel, line = min(found)
         routes = "1 route added with .openapi(..) is" if len(found) == 1 \

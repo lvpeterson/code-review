@@ -463,3 +463,28 @@ def test_inventory_of_a_use_does_not_count_as_a_route_of_the_router(tmp_path, js
                               "const { RegisterRoutes } = require('generated-routes');\nRegisterRoutes(app);\n"})
     routes_express.discover(model)
     assert any("no routes were found on 1 router" in n for n in model.notes)
+
+
+@pytest.mark.parametrize("files", [
+    "wrap(swaggerUi.serve)", "swaggerUi.serve.map(wrap)", "[].concat(swaggerUi.serve)", "held",
+    "process.env.DOCS ? swaggerUi.serve : []", "process.env.DOCS && swaggerUi.serve",
+    "swaggerUi.serve[0], swaggerUi.serve[1]",
+], ids=["call", "map", "concat", "variable", "cond", "and", "index"])
+def test_files_inside_another_expression(tmp_path, js_mode, files):
+    head = _X + "const wrap = require('./wrap');\nconst held = wrap(swaggerUi.serve);\n"
+    page = "app.get('/docs', requireAuth, swaggerUi.setup(doc));\n"
+    for name, src, state in (
+            ("open", f"app.use('/docs', {files});\n" + page, "unknown"),
+            ("guarded", f"app.use('/docs', requireAuth, {files});\n" + page, "protected"),
+            ("global", f"app.use(requireAuth);\napp.use('/docs', {files});\n" + page, "protected")):
+        routes = _express(tmp_path / name, head + src, **{"wrap.js": "module.exports = (x) => x;\n"})
+        assert [(r.path, r.meta["auth"]["state"]) for r in routes if r.meta.get("inventory")] == [("/docs", state)], name
+
+
+def test_openapi_document_is_noted(tmp_path, js_mode):
+    model = _model(tmp_path, {"app.js": (
+        "import { OpenAPIHono } from '@hono/zod-openapi';\nconst app = new OpenAPIHono();\n"
+        "app.get('/x', (c) => c.text('x'));\napp.doc('/doc', { openapi: '3.0.0' });\n")})
+    routes, _ = routes_hono.discover(model)
+    assert [r.path for r in routes] == ["/x"]
+    assert "app.js:4 serves the API document at /doc; it is not listed or checked" in model.notes
