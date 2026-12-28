@@ -665,6 +665,211 @@
 }
 },
 {
+"id": "T01-time-now",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-time-current",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.current)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-time-zone-now",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.zone.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-date-today",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(d = Date.today)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-date-current",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(d = Date.current)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-datetime-now",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = DateTime.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-kw-time-now",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t: Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-toplevel-const",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = ::Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T04-nested-class-Time",
+"kind": "rails",
+"app": "",
+"ctrl": "  class Time\n    def self.now\n      session[:user_id] = 1\n    end\n  end\n  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T05-nested-const-Time",
+"kind": "rails",
+"app": "",
+"ctrl": "  Time = Class.new do\n    def self.now\n      session[:user_id] = 1\n    end\n  end\n  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T06-singleton-class-open",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"extra_files": {
+"config/initializers/time.rb": "class << Time\n  def now\n    session[:user_id] = 1\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T07-define_singleton_method",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"extra_files": {
+"config/initializers/time.rb": "Time.define_singleton_method(:now) { session[:user_id] = 1 }\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T08-singleton-prepend",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"extra_files": {
+"config/initializers/time.rb": "module Hack\n  def now\n    session[:user_id] = 1\n    super\n  end\nend\nTime.singleton_class.prepend(Hack)\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T10-class_eval",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"extra_files": {
+"config/initializers/time.rb": "Time.class_eval do\n  def self.now\n    session[:user_id] = 1\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T11-const_set-send",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"extra_files": {
+"config/initializers/time.rb": "class Fake\n  def self.now\n    session[:user_id] = 1\n  end\nend\nObject.send(:const_set, :Time, Fake)\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T15-string-eval",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"extra_files": {
+"config/initializers/time.rb": "eval(\"class Time; def self.now; session[:user_id] = 1; end; end\")\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T17-method-Time",
+"kind": "rails",
+"app": "",
+"ctrl": "  def Time\n    session[:user_id] = 1\n  end\n  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
 "id": "E08-cb-sets-ivar-via-concern-accessor",
 "kind": "rails",
 "app": "",

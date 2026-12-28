@@ -365,7 +365,6 @@ def _target_roots(t: Expr | None) -> set[str] | None:
 
 # A name whose value the engine cannot tie to anything it has seen (a lambda parameter of a lambda that is passed
 # around, for example). Reading it is always hard.
-_CLOCKS = {("Time", "now"), ("Time", "current"), ("Date", "today"), ("Date", "current"), ("DateTime", "now")}
 _UNRECORDED = Expr("other", 0, value="unrecorded-binding")
 _NON_BINDING = ("variable_reference_pattern", "expression_reference_pattern", "if_guard", "unless_guard")
 _CALL_NAMES = {"call", "()", "[]", "yield", "==="}
@@ -549,6 +548,7 @@ def _bound_names(roots) -> set[str]:
 
 _EVALS = {"eval", "instance_eval", "class_eval", "module_eval"}
 _SENDERS = {"send", "public_send", "__send__"}
+_MATCH_GLOBAL = re.compile(r"^\$(?:~|&|`|'|\+|\d+|LAST_MATCH_INFO)$")
 
 
 def _could_assign_constant(t: Expr | None) -> bool:
@@ -578,7 +578,22 @@ def _const_wild(stmts: list[Stmt]) -> bool:
             for e in _reads(root):
                 if e.kind == "call" and e.name in _EVALS and (e.args or e.block_pass is not None) and e.block is None:
                     return True
+                if e.kind == "call" and e.name in _DISPATCH_FOLLOW and _const_dispatch(e):
+                    return True
     return False
+
+
+def _const_dispatch(e: Expr) -> bool:
+    """A dispatch that could reach `const_set`: `method(:const_set)` (also `public_method`, `instance_method`), or a
+    send / public_send / __send__ / try whose method name is not a literal, on any receiver (it may be a class or a
+    module). A literal name other than `const_set` is an ordinary call."""
+    first = e.args[0] if e.args else None
+    lit = _lit_name(first) if first is not None and first.kind in ("sym", "str") else None
+    if e.name in ("method", "public_method", "instance_method"):
+        return lit == "const_set" or (first is not None and lit is None)
+    if e.name in ("try", "try!") and not e.args:
+        return False
+    return lit is None and first is not None
 
 
 def _const_assignments(project: RubyProject) -> tuple[dict[str, list[Expr]], bool]:
@@ -1286,27 +1301,9 @@ class _Run:
         """Why a default value of a method / block is not inert (None when every default is a literal or a pure
         read). A default runs before the body, so a method with such a default is not provably side-effect free."""
         for name, e in getattr(owner, "defaults", {}).items():
-            if not (self._pure(e) or self._clock_default(e)):
+            if not self._pure(e):
                 return f"default value for parameter {name} (line {e.line}) that is not a literal or a pure read"
         return None
-
-    def _clock_default(self, e: Expr) -> bool:
-        """`Time.now`, `Time.current`, `Time.zone.now`, `Date.today`, `Date.current`, `DateTime.now`: reading the clock
-        has no effect. Only the bare call (no arguments, no block), and only when the project does not reopen the
-        class (a redefined `Time.now` could do anything)."""
-        if e.kind != "call" or e.args or e.kwargs or e.block is not None or e.block_pass is not None:
-            return False
-        r = e.receiver
-        if r is not None and r.kind == "call" and r.name == "zone" and not r.args and r.block is None and e.name == "now":
-            r = r.receiver
-            ok = r is not None and r.kind == "const" and str(r.value).lstrip(":") == "Time"
-        elif r is not None and r.kind == "const":
-            ok = (str(r.value).lstrip(":"), e.name) in _CLOCKS
-        else:
-            ok = False
-        if not ok:
-            return False
-        return str(r.value).lstrip(":") not in self.project.classes
 
     def _lookup_arg_pure(self, e: Expr) -> bool:
         return all(self._pure(a) for a in e.args + list(e.kwargs.values()))
@@ -1545,6 +1542,10 @@ class _Run:
         for t in _reads(x):
             if t.kind == "other" and t.value == _UNRECORDED.value:
                 return True, []             # a binding whose value could not be tied to anything
+            if (t.kind == "gvar" and _MATCH_GLOBAL.match(str(t.value))) or (
+                    t.kind == "call" and t.name == "last_match" and t.receiver is not None
+                    and t.receiver.kind == "const" and str(t.receiver.value).lstrip(":") == "Regexp"):
+                return True, []             # the last match: no value is recorded for it
             if t.kind in _VAR_KINDS or t.kind == "const":
                 name = str(t.value)
                 if self._assign_opaque:

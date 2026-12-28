@@ -1677,27 +1677,18 @@ CLOCKS = ["Time.now", "Time.current", "Time.zone.now", "Date.today", "Date.curre
 
 
 @pytest.mark.parametrize("clock", CLOCKS)
-def test_r5_a_clock_default_does_not_hide_an_inline_guard(tmp_path, clock):
+def test_r6_a_clock_default_is_an_ordinary_call_again(tmp_path, clock):
+    """Round 6 removed the round 5 clock exception (it could be bypassed by redefining Time): a call as a default is
+    not a pure read, whatever it is, so the result is the round 4 one."""
     ctrl = IDX + f"  def edit(t = {clock})\n    authenticate_user!\n  end\n"
-    assert resolve(tmp_path, action="edit", app="", ctrl=ctrl).state == PROTECTED
-
-
-@pytest.mark.parametrize("clock", CLOCKS)
-def test_r5_a_clock_default_on_an_unguarded_action_is_unprotected_not_unknown(tmp_path, clock):
-    ctrl = IDX + f"  def edit(t = {clock})\n    @x = 1\n  end\n"
-    assert resolve(tmp_path, action="edit", app="", ctrl=ctrl).state == UNPROTECTED
-
-
-@pytest.mark.parametrize("default", ["Time.now(1)", "Time.now { 1 }", "Time.at(0)", "Time.zone.now.utc", "Time.zone.local(1)",
-                                     "Date.parse('x')", "[1, 2].map(&:to_s)", "Time.now.to_s", "Date.today.foo",
-                                     "Time.zone.now(1)", "Time.now(in: 'x')"])
-def test_r5_other_calls_as_a_default_stay_as_they_were(tmp_path, default):
-    ctrl = IDX + f"  def edit(t = {default})\n    authenticate_user!\n  end\n"
     assert resolve(tmp_path, action="edit", app="", ctrl=ctrl).state == UNKNOWN
+    reset_cache()
+    ctrl = IDX + f"  def edit(t = {clock})\n    @x = 1\n  end\n"
+    assert resolve(tmp_path / "b", action="edit", app="", ctrl=ctrl).state == UNKNOWN
 
 
 @pytest.mark.parametrize("cls", ["Time", "Date", "DateTime"])
-def test_r5_a_project_that_reopens_the_clock_class_is_not_trusted(tmp_path, cls):
+def test_r6_a_project_that_reopens_the_clock_class_is_not_trusted(tmp_path, cls):
     clock = {"Time": "Time.now", "Date": "Date.today", "DateTime": "DateTime.now"}[cls]
     reopened = f"class {cls}\n  def self.now\n    session[:user_id] = 1\n  end\nend\n"
     ctrl = IDX + f"  def edit(t = {clock})\n    authenticate_user!\n  end\n"
@@ -1705,21 +1696,13 @@ def test_r5_a_project_that_reopens_the_clock_class_is_not_trusted(tmp_path, cls)
     assert got == UNKNOWN
 
 
-def test_r5_clock_defaults_in_sinatra_and_grape_route_blocks(tmp_path):
-    src = (BASE + "class App < Sinatra::Base\n  get '/a' do |t = Time.now|\n    halt 401 unless session[:uid]\n    'a'\n  end\n"
-           "  get '/b' do |t = Time.now(1)|\n    halt 401 unless session[:uid]\n    'b'\n  end\nend\n")
+def test_r6_clock_defaults_in_sinatra_and_grape_route_blocks_are_unknown(tmp_path):
+    src = (BASE + "class App < Sinatra::Base\n  get '/a' do |t = Time.now|\n    halt 401 unless session[:uid]\n    'a'\n  end\nend\n")
     _, res = sin(tmp_path / "s", {"app.rb": src})
-    assert res["/a"].state == PROTECTED and res["/b"].state == UNKNOWN
-    gsrc = ("class API < Grape::API\n  get :a do |t = Date.today|\n    authenticate!\n    1\n  end\n"
-            "  get :b do |t = Date.parse('x')|\n    authenticate!\n    1\n  end\nend\n")
+    assert res["/a"].state == UNKNOWN
+    gsrc = "class API < Grape::API\n  get :a do |t = Date.today|\n    authenticate!\n    1\n  end\nend\n"
     _, gres = grp(tmp_path / "g", {"Gemfile": "gem 'grape'\n", "app/api.rb": gsrc})
-    assert gres["/a"].state == PROTECTED and gres["/b"].state == UNKNOWN
-
-
-def test_r5_a_clock_default_on_an_identity_method_is_inert(tmp_path):
-    app = ("  before_action :must_be_in\n  def must_be_in\n    redirect_to('/login') unless current_user\n  end\n"
-           "  def current_user(t = Time.now)\n    @current_user ||= User.find_by(id: session[:user_id])\n  end\n")
-    assert resolve(tmp_path, app=app, ctrl=IDX).state == PROTECTED
+    assert gres["/a"].state == UNKNOWN
 
 
 CONST_BODY = "bounce if params[:n].to_i > MAX"
@@ -1800,3 +1783,32 @@ def test_r5_the_opaque_check_in_scan_is_reachable_and_tested(tmp_path):
     arg = Stmt("expr", 3, expr=Expr("call", 3, name="bounce", args=[Expr("call", 3, name="ghost")]))
     v3, rs3 = deny.classify_block(p, None, [opaque_write, arg])
     assert v3 == deny.UNKNOWN and not getattr(rs3, "soft", False)
+
+
+# =====================================================================================================
+# Round 6 (E3): dispatch on a class or module, and the match globals
+# =====================================================================================================
+@pytest.mark.parametrize("write", ["m = :const_set\n    Object.send(m, :OTHER, 1)",
+                                   "Object.method(:const_set).call(:OTHER, 1)",
+                                   "method(:const_set).call(:OTHER, 1)",
+                                   "Object.public_send(name, :OTHER, 1)",
+                                   "self.class.send(name, :OTHER, 1)",
+                                   "klass.__send__(meth, :OTHER, 1)"])
+def test_r6_non_literal_dispatch_on_a_class_or_a_const_set_method_makes_every_constant_hard(tmp_path, write):
+    extra = _const_extra(f"  def other_work\n    {write}\n  end\n")
+    assert cb_state(tmp_path, CONST_BODY, extra=extra).state == UNKNOWN, write
+
+
+@pytest.mark.parametrize("write", ["Object.send(:to_s)", "obj.send(:foo, 1)", "Object.method(:name).call"])
+def test_r6_literal_dispatch_leaves_constants_soft(tmp_path, write):
+    extra = _const_extra(f"  def other_work\n    {write}\n  end\n")
+    assert cb_state(tmp_path, CONST_BODY, extra=extra).state == UNPROTECTED, write
+
+
+@pytest.mark.parametrize("cond", ["$1", "$~", "$&", "Regexp.last_match", "Regexp.last_match(1)", "$~[:who]"])
+def test_r6_match_globals_in_a_condition_are_hard_without_a_recorded_value(tmp_path, cond):
+    assert cb_state(tmp_path, f"bounce if {cond}").state == UNKNOWN
+
+
+def test_r6_a_harmless_condition_next_to_match_globals_stays_soft(tmp_path):
+    assert cb_state(tmp_path, "bounce if params[:n].to_i > 3").state == UNPROTECTED
