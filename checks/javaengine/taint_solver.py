@@ -33,6 +33,7 @@ SCC_ROUNDS = taint.SCC_ROUNDS
 SOLVE_SECONDS = taint.SOLVE_SECONDS
 _FIELD_PASSES = 8          # reruns while new fields keep turning out tainted
 _SYMBOLIC = ("param", "field")
+_IMMUTABLE_HOLDERS = frozenset({"String", "Path", "File", "URI"})
 _ACCESSOR = re.compile(r"(set|get|is)([A-Z_$][\w$]*)\Z")
 _LOMBOK_CLASS = frozenset({"Data", "Getter", "Setter", "Value", "Builder"})
 _LOMBOK_FIELD = frozenset({"Getter", "Setter"})
@@ -166,6 +167,28 @@ def _mentions(t: TypeDecl, m: Method) -> set[str]:
     return found
 
 
+def _constant(e: dict | None) -> bool:
+    """Built from literals only: `"/srv"`, `Path.of("/srv", "files")`, `new File("/srv")`."""
+    stack = [e]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            return False
+        k = node.get("k")
+        if k == "lit":
+            continue
+        if k == "bin":
+            stack += [node.get("l"), node.get("r")]
+        elif k == "new" and (node.get("type") or "").rsplit(".", 1)[-1] in ("File", "URI") and not node.get("anon"):
+            stack += node.get("args") or []
+        elif k == "call" and ((node.get("obj") or {}).get("id"), node.get("name")) in (
+                ("Path", "of"), ("Paths", "get"), ("URI", "create")):
+            stack += node.get("args") or []
+        else:
+            return False
+    return True
+
+
 def _owner(field_key: str) -> str:
     return field_key.rsplit("#", 1)[0]
 
@@ -212,8 +235,12 @@ class _Solver:
         if found is None:
             return False
         fld, holder = found
-        if {"static", "final"} <= fld.modifiers and isinstance(fld.init, dict) and fld.init.get("k") == "lit":
-            return False
+        if "final" in fld.modifiers and isinstance(fld.init, dict):
+            # A constant of a type nothing can change never holds request data.
+            if "static" in fld.modifiers and fld.init.get("k") == "lit":
+                return False
+            if fld.type.rsplit(".", 1)[-1] in _IMMUTABLE_HOLDERS and _constant(fld.init):
+                return False
         if _INJECTED.intersection(x.name.rsplit(".", 1)[-1] for x in fld.annotations):
             return False
         base = fld.type.partition("<")[0].strip()
@@ -286,7 +313,7 @@ class _Solver:
         if on_call is None:
             def on_call(call, recv, args):
                 return self.apply(f, t, m, env, writes, call, recv, args)
-        facts = analyze_method(env, f, t, m, seeds, self.reader(t), on_call)
+        facts = analyze_method(env, f, t, m, seeds, self.reader(t), on_call, self.live.__contains__)
         for k, v in facts.field_writes.items():
             _add(writes, k, v)
         return facts, writes

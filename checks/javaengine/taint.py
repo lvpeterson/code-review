@@ -58,6 +58,12 @@ _WRAPPERS = frozenset({"PrintWriter", "PrintStream", "BufferedWriter", "OutputSt
                        "DataOutputStream", "ObjectOutputStream"})
 _WRITES = re.compile(r"(?:print|printf|println|format|write|append)(?:[A-Z]\w*)?\Z")
 _SEVERITY = {"low": 0, "medium": 1, "high": 2}
+_SHELLS = frozenset({"sh", "bash", "zsh", "/bin/sh", "/bin/bash", "cmd", "cmd.exe", "powershell", "pwsh",
+                     "powershell.exe"})
+_SHELL_FLAGS = frozenset({"-c", "/c", "-command"})
+# Calls a path definition may end with for a `startsWith` guard to count: method -> receiver type.
+_NORMALIZERS = {"normalize": "java.nio.file.Path", "toRealPath": "java.nio.file.Path",
+                "getCanonicalFile": "java.io.File", "getCanonicalPath": "java.io.File"}
 
 
 def _sink_rows(rows, key) -> dict[str, list[Sink]]:
@@ -104,6 +110,7 @@ class Taint:
     via_unknown: bool = False
     truncated: bool = False
     hops: tuple[Hop, ...] = ()
+    normal: bool = False     # held by a variable whose definition normalizes the path
 
     @staticmethod
     def merge(a: "Taint | None", b: "Taint | None") -> "Taint | None":
@@ -117,7 +124,7 @@ class Taint:
             origins = frozenset(sorted(origins, key=_origin_key)[:MAX_ORIGINS])
             truncated = True
         return Taint(origins, a.cleansed & b.cleansed, a.via_unknown or b.via_unknown, truncated,
-                     min(a.hops, b.hops, key=_hops_key))
+                     min(a.hops, b.hops, key=_hops_key), a.normal and b.normal)
 
     def clean_for(self, cls: str) -> bool:
         return cls in self.cleansed
@@ -193,7 +200,37 @@ def _merge_state(*states: dict) -> dict:
 
 def _shape(state: dict) -> dict:
     """What a loop must stop changing (hop trails do not count)."""
-    return {k: (v.origins, v.cleansed, v.via_unknown, v.truncated) for k, v in state.items()}
+    return {k: (v.origins, v.cleansed, v.via_unknown, v.truncated, v.normal) for k, v in state.items()}
+
+
+def _marked(value: Taint | None, normal: bool) -> Taint | None:
+    return value if value is None or value.normal == normal else replace(value, normal=normal)
+
+
+def _uncast(e: dict | None) -> dict | None:
+    while isinstance(e, dict) and e.get("k") == "cast":
+        e = e.get("e")
+    return e
+
+
+def _leaves(stmts: list | None) -> bool:
+    """Whether a block always ends in `throw`, `return` or `continue`, with no `break` out of it."""
+    last = stmts[-1] if stmts else None
+    while isinstance(last, dict) and last.get("k") == "block":
+        body = last.get("body") or []
+        last = body[-1] if body else None
+    if not isinstance(last, dict) or last.get("k") not in ("throw", "return", "continue"):
+        return False
+    stack: list = [stmts]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            if node.get("k") in ("break", "yield"):
+                return False
+            stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
+    return True
 
 
 def _dotted(e: dict | None) -> str:
@@ -241,7 +278,10 @@ def _method_names(index) -> frozenset:
 
 
 class _Walk:
-    def __init__(self, env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds, fields, on_call) -> None:
+    def __init__(self, env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds, fields, on_call,
+                 tainted_field=None) -> None:
+        self.tainted_field = tainted_field or (lambda key: True)
+        self.elements: dict[str, list] = {}      # variable -> the elements of its array or list
         self.env, self.f, self.t, self.m = env, f, t, m
         self.index = env.index
         self.fields, self.on_call = fields, on_call
@@ -288,6 +328,8 @@ class _Walk:
         self.env.pop()
 
     def declare(self, name: str, type_text: str, value: Taint | None, init: dict | None = None) -> None:
+        value = _marked(value, self.normalizes(init))
+        self.keep_elements(name, init)
         self.env.declare(name, type_text or "", init=init)
         scope = self.scopes[-1]
         if name not in scope:
@@ -417,11 +459,7 @@ class _Walk:
             self.eval(s.get("c"))
             self.eval(s.get("msg"))
         elif k == "if":
-            self.eval(s.get("c"))
-            start = dict(self.state)
-            then = self.branch(start, lambda: self.block(s.get("then")))
-            other = self.branch(start, lambda: self.block(s.get("else")))
-            self.state = _merge_state(then, other)
+            self.if_(s)
         elif k in ("while", "do", "for", "foreach"):
             self.loop(s)
         elif k == "switch":
@@ -441,6 +479,129 @@ class _Walk:
             self.inner_class(s.get("type"))
         elif k == "unknown":
             self.opaque_stmt(s, line)
+
+    def if_(self, s: dict) -> None:
+        cond = s.get("c")
+        self.eval(cond)
+        negated = isinstance(cond, dict) and cond.get("k") == "unary" and cond.get("op") == "!"
+        guard = self.guard(cond.get("e") if negated else cond)
+        start = dict(self.state)
+        passed = start if guard is None else {**start, guard[0]: guard[1]}    # where `startsWith` held
+        then = self.branch(start if negated else passed, lambda: self.block(s.get("then")))
+        other = self.branch(passed if negated else start, lambda: self.block(s.get("else")))
+        if guard is not None and negated and _leaves(s.get("then")):
+            self.state = other
+        else:
+            self.state = _merge_state(then, other)
+
+    # -- the path guard --------------------------------------------------
+
+    def normalizes(self, e: dict | None) -> bool:
+        """`e` ends with a call that resolves `..`: `normalize()`, `toRealPath()`, `getCanonical*()`."""
+        e = _uncast(e)
+        if not isinstance(e, dict) or e.get("k") != "call" or e.get("obj") is None:
+            return False
+        want = _NORMALIZERS.get(e.get("name") or "")
+        if want is None or (e["name"] != "toRealPath" and e.get("args")):
+            return False
+        return self.env.type_of(e["obj"]) == want
+
+    def guard(self, c: dict | None) -> tuple[str, Taint] | None:
+        """For `p.startsWith(base)` on a normalized local `p`, or `f.getCanonicalPath().startsWith(base)`
+        on a local File `f`: the variable and what it holds where the check passed."""
+        if not isinstance(c, dict) or c.get("k") != "call" or c.get("name") != "startsWith":
+            return None
+        args, obj = c.get("args") or [], c.get("obj")
+        if len(args) != 1 or not isinstance(obj, dict):
+            return None
+        canonical = (obj.get("k") == "call" and obj.get("name") == "getCanonicalPath" and not obj.get("args")
+                     and isinstance(obj.get("obj"), dict))
+        if canonical:
+            obj = obj["obj"]
+        if obj.get("k") != "name" or not self.declared(obj.get("id") or ""):
+            return None
+        name = obj["id"]
+        value = self.state.get(name)
+        if value is None:
+            return None
+        if canonical:
+            if self.env.type_of(obj) != "java.io.File":
+                return None
+        elif not value.normal or self.env.type_of(obj) not in ("java.nio.file.Path", "java.lang.String"):
+            return None
+        if args[0].get("k") == "lit" and not args[0].get("v"):
+            return None
+        base = self.eval(args[0])
+        if base is not None and not base.clean_for("path"):
+            # A base that may be request input proves nothing. A parameter counts as one.
+            if base.via_unknown or base.truncated or any(
+                    o.kind != "field" or self.tainted_field(o.label) for o in base.origins):
+                return None
+        return name, replace(value, cleansed=value.cleansed | {"path"})
+
+    # -- command severity ----------------------------------------------
+
+    def keep_elements(self, name: str, init: dict | None) -> None:
+        items = self.items_of(init)
+        if items is None:
+            self.elements.pop(name, None)
+        else:
+            self.elements[name] = items
+
+    def items_of(self, e: dict | None) -> list | None:
+        """The elements of an array or list expression, when they can be read."""
+        e = _uncast(e)
+        if not isinstance(e, dict):
+            return None
+        k = e.get("k")
+        if k in ("array", "newarray"):
+            return e.get("items")
+        if k == "name":
+            return self.elements.get(e.get("id") or "")
+        if (k == "call" and e.get("name") in ("of", "asList") and e.get("obj") is not None
+                and self.env.type_of(e["obj"]) in ("java.util.List", "java.util.Arrays")):
+            return e.get("args")
+        if k == "new" and (self.env.type_of(e) or "").endswith(".CommandLine"):
+            return list(e.get("args") or [])[:1]
+        if k == "call" and e.get("name") in ("addArgument", "addArguments"):
+            before = self.items_of(e.get("obj"))
+            return None if before is None else before + list(e.get("args") or [])[:1]
+        return None
+
+    def constant(self, e: dict) -> str | None:
+        """A string literal, or a final field initialised with one."""
+        if e.get("k") == "name" and not self.declared(e.get("id") or ""):
+            found = self.index._find_field(self.t, e.get("id") or "")
+            if found is not None and "final" in found[0].modifiers:
+                e = found[0].init or {}
+        return e.get("v") if e.get("k") == "lit" and e.get("t") == "str" else None
+
+    def shell_severity(self, items: list | None) -> str:
+        """High for a shell told to run a string, else medium."""
+        if not items:
+            return "medium"
+        words = [(self.constant(x) or "").lower() for x in items]
+        return "high" if words[0] in _SHELLS and _SHELL_FLAGS.intersection(words[1:]) else "medium"
+
+    def command_severity(self, sink: Sink, e: dict) -> str:
+        exprs = e.get("args") or []
+        if sink.method == "parse" or not exprs:
+            return sink.severity
+        first = self.env.type_of(exprs[0])
+        if sink.method in ("addArgument", "addArguments"):
+            return self.shell_severity(self.items_of(e))
+        if sink.method == "exec":
+            if (first or "").endswith("]") or exprs[0].get("k") in ("array", "newarray"):
+                return self.shell_severity(self.items_of(exprs[0]))
+            return sink.severity
+        if sink.type.endswith(".ProcessBuilder"):
+            if len(exprs) == 1:
+                if sink.ctor and first == "java.lang.String":
+                    return "high"
+                items = self.items_of(exprs[0])
+                return self.shell_severity(exprs if items is None else items)
+            return self.shell_severity(exprs)
+        return sink.severity
 
     def loop(self, s: dict) -> None:
         k = s["k"]
@@ -559,7 +720,7 @@ class _Walk:
         for name in dict.fromkeys(_IDENT.findall(text or "")):
             key = self.field_key(name)
             out = _join(out, self.state.get(name), self.read_field(key) if key else None)
-        out = _unknown_taint(out)
+        out = _marked(_unknown_taint(out), False)
         if out is not None:
             self.opaque_sinks(text, out, line)
         return out
@@ -689,6 +850,8 @@ class _Walk:
             key = None if self.declared(name) else self.field_key(name)
             if compound:
                 value = Taint.merge(self.read_name(name), value)
+            value = _marked(value, not compound and self.normalizes(e.get("value")))
+            self.keep_elements(name, None if compound else e.get("value"))
             if key:
                 self.write_field(key, value)
             else:
@@ -718,6 +881,7 @@ class _Walk:
 
     def taint_root(self, e: dict | None, value: Taint | None) -> None:
         """Store `value` in the variable or field a receiver chain starts from."""
+        value = _marked(value, False)
         if value is None:
             return
         while isinstance(e, dict):
@@ -1061,6 +1225,10 @@ class _Walk:
                 self.taint_root(x, recv)
         if obj is not None and _WRITES.match(name):
             self.write_through(obj, _join(*args))
+        if name in ("addArgument", "addArguments") and isinstance(obj, dict) and obj.get("k") == "name":
+            before = self.elements.get(obj.get("id") or "")
+            if before is not None and exprs:
+                self.elements[obj["id"]] = before + exprs[:1]
         if obj is None or not _MUTATOR.match(name) or type_q in _NOT_MUTATED:
             return
         # `ps.setString(1, q)` binds a parameter; it does not make the statement a tainted string.
@@ -1111,6 +1279,8 @@ class _Walk:
                 if value is not None and not value.clean_for(sink.cls):
                     found = Taint.merge(found, value)
             if found is not None:
+                if sink.rule == "JAVA-INJ-003":
+                    sink = replace(sink, severity=self.command_severity(sink, e))
                 if unknown_receiver:
                     found = _unknown_taint(found)
                 self.add_hit(sink, found, self.f.path, e.get("line", 0), self.method_key())
@@ -1172,10 +1342,12 @@ def _collapse(hits: dict[tuple, SinkHit]) -> list[SinkHit]:
 
 def analyze_method(env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds: dict[str, Taint],
                    fields: Callable[[str], Taint | None],
-                   on_call: Callable[[dict, Taint | None, list[Taint | None]], CallOutcome]) -> MethodFacts:
+                   on_call: Callable[[dict, Taint | None, list[Taint | None]], CallOutcome],
+                   tainted_field: Callable[[str], bool] | None = None) -> MethodFacts:
     """Walk `m` with `seeds` as the taint of its parameters. `on_call` sees every call and `new`;
-    an outcome with `resolved=False` leaves the call to the tables."""
-    walk = _Walk(env, f, t, m, seeds, fields, on_call)
+    an outcome with `resolved=False` leaves the call to the tables. `tainted_field` says whether a
+    field is known to hold taint; without it every field is taken to, so none vouches for a path base."""
+    walk = _Walk(env, f, t, m, seeds, fields, on_call, tainted_field)
     cut = ""
     env.push()
     try:

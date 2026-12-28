@@ -69,10 +69,12 @@ def _description(hit, cut: dict, certain: bool) -> str:
     return text
 
 
-def _title(sink) -> str:
+def _title(sink, origins) -> str:
     title = _TITLES[sink.rule]
-    if sink.rule != "JAVA-INJ-001":
+    if sink.rule == "JAVA-SSRF-001":
         return title
+    if sink.rule == "JAVA-PATH-001" and any(o.kind == "archive" for o in origins):
+        return f"{title} (zip slip)"
     owner = sink.type.rsplit(".", 1)[-1]
     call = sink.title or (f"new {owner}" if sink.ctor else f"{owner}.{sink.method}")
     return f"{title} via {call}"
@@ -107,7 +109,7 @@ def check(model, routes: list) -> list:
                          key=lambda o: (o.file, o.line, o.label))
         route = _routes_of(seeds, origins, handlers)
         out.append(java_finding(
-            hit.sink.rule, hit.sink.severity, _title(hit.sink),
+            hit.sink.rule, hit.sink.severity, _title(hit.sink, hit.taint.origins),
             _description(hit, result.cut_methods, certain), hit.file, hit.line,
             route=route, confidence=None if certain else "REVIEW"))
     return out

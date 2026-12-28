@@ -284,6 +284,7 @@ SANITIZERS: tuple[Sanitizer, ...] = tuple(
     + _clean("java.util.UUID", "fromString")
     + _clean("org.apache.commons.io.FilenameUtils", "getName", frozenset({"path"}))
     + _clean("java.nio.file.Path", "getFileName", frozenset({"path"}))
+    + _clean("java.io.File", "getName", frozenset({"path"}))
 )
 
 # -- propagators ---------------------------------------------------------
