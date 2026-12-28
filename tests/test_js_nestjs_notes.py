@@ -203,21 +203,21 @@ def _x(text, extra=""):
     (_x("Reflect.defineMetadata('method', 0, X.prototype.a);\n"), "Reflect.defineMetadata"),
     (_x("import { Crud } from '@nestjsx/crud';\n@Crud({})\nexport class Z {}\n"), "@Crud"),
     (_x("import { Crud } from '@dataui/crud';\n@Crud({})\nexport class Z {}\n"), "@Crud"),
-    ({**_app(), "main.ts": _main("  app.getHttpAdapter().get('/h', (q, s) => s.end());\n")}, "HTTP adapter"),
+    ({**_app(), "main.ts": _main("  app.getHttpAdapter().get('/h', (q, s) => s.end());\n")}, "getHttpAdapter"),
     ({**_app(), "main.ts": _main("  const s = app.getHttpAdapter().getInstance();\n  s.post('/h', h);\n")},
-     "HTTP adapter"),
+     "getHttpAdapter"),
     ({**_app(), "main.ts": _main("  app.use('/x', (q, s) => s.end());\n")}, "app.use"),
     ({**_app(), "main.ts": _main("  app.getHttpServer().on('request', h);\n")}, "getHttpServer"),
 ])
 def test_registration_without_decorators_is_noted(tmp_path, js_mode, files, what):
     model, _, _ = _check(tmp_path, files, ["GET /users"])
-    _noted(model, what, "1 ", ".ts:", "not listed")
+    _noted(model, what, "1 ", ".ts:", "which this scan does not")
 
 
 def test_middleware_without_a_path_is_not_noted(tmp_path, js_mode):
     files = {**_app(), "main.ts": _main("  app.use(helmet());\n  app.get(Service);\n")}
     model, _, _ = _check(tmp_path, files, ["GET /users"])
-    assert not any("not listed" in n for n in model.notes), model.notes
+    assert not any("does not list" in n for n in model.notes), model.notes
 
 
 def test_assigning_controllers_after_the_literal_is_noted(tmp_path, js_mode):

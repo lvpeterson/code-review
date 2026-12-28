@@ -18,10 +18,10 @@ import fnmatch
 import re
 from dataclasses import dataclass, field
 
-from checks.jsengine.bindings import Origin, origins, resolve_value
+from checks.jsengine.bindings import Origin, _Ctx, _parse_sym, origins, resolve_value
 from checks.jsengine.classes import base_origins, classes_of, find_class
 from checks.jsengine.common import call_sites, is_test_file, read_lines, request_fields, unrun
-from checks.jsengine.exprs import nodes, prop_of, text
+from checks.jsengine.exprs import chain, nodes, prop_of, text
 from checks.jsengine.ir import ClassIR, FunctionIR, iter_calls
 from checks.jsengine.project import read_jsonc
 from core.models import Route
@@ -49,6 +49,8 @@ _GUARDS = _COMMON + "UseGuards"
 _REGISTER_WHEN = "npm:@nestjs/config#ConditionalModule.registerWhen"
 _CRUD = ("npm:@nestjsx/crud#Crud", "npm:@dataui/crud#Crud")
 _ADAPTER_VERBS = {"get", "post", "put", "patch", "delete", "all", "options", "head", "use", "route", "register", "on"}
+_MUTATORS = {"push", "unshift", "pop", "shift", "splice", "fill", "copyWithin"}
+_SERVER_QUIET = {"address", "close", "setTimeout"}  # calls on the HTTP server that add no handler
 _NAMED = 20  # how many classes or methods a note names before it counts the rest
 _VALUES = _ROUTE_SYMS | set(_CLASS_KINDS) | {_COMMON + n for n in ("UseGuards", "SetMetadata", "Version", "Render")}
 _KIND_OF = {**{s: "http" for s in _HTTP}, **{s: "graphql" for s in _OPERATIONS}, _MESSAGE: "ws"}
@@ -356,20 +358,53 @@ def _changed(model, rel: str, e: dict) -> bool:
 
 
 def _unsure(model, rel, a, fn, depth=0) -> bool:
-    """May the guard argument `a` be left out?"""
+    """May the guard argument `a` be left out, or be another one? Certain is only what is there in
+    every case."""
     k = a.get("k")
-    if k == "cond" or k == "bin" and a.get("op") in ("&&", "||", "??"):
+    if k == "cond" or k == "bin" and a.get("op") in ("&&", "||", "??") or depth > _DEPTH:
         return True
-    if depth > _DEPTH:
-        return False
     if k == "arr":
         return any(_unsure(model, rel, i, fn, depth + 1) for i in a.get("items") or [])
     if k == "spread":
-        if _grown(model, rel, a["e"]) or _changed(model, rel, a["e"]):
-            return True
+        # only an array literal nothing changes says what is in it
         value, vrel, vfn = _value(model, rel, a["e"], fn)
-        return _unsure(model, vrel, value, vfn, depth + 1)
+        return value.get("k") != "arr" or id(value) in _mutated(model) or _unsure(model, vrel, value, vfn, depth + 1)
+    if k in ("name", "member"):
+        value, vrel, vfn = _value(model, rel, a, fn)
+        if value is not a:
+            return _unsure(model, vrel, value, vfn, depth + 1)
+        return len(_origins(model, rel, a, fn)) > 1
     return False
+
+
+def _mutated(model) -> dict:
+    """{id: literal} of the array literals that some code changes, under whatever name."""
+    found = model.cache.get("jsnest_mutated")
+    if found is None:
+        found = model.cache["jsnest_mutated"] = {}
+        for rel, f in model.ir.items():
+            for fn in f.functions:
+                targets = []
+                for c in iter_calls(fn):
+                    callee, args = c.get("callee") or {}, c.get("args") or []
+                    if prop_of(callee) in ("call", "apply") and args:  # `Array.prototype.push.call(list, x)`
+                        callee, target = callee["obj"], args[0]
+                    else:
+                        target = callee.get("obj")
+                    if prop_of(callee) in _MUTATORS:
+                        targets.append(target)
+                for n in nodes(fn.body):
+                    t = n.get("target") if n.get("k") in ("assign", "assignx") else \
+                        n.get("e") if n.get("k") == "unary" and n.get("op") == "delete" else None
+                    # `.length = ..`, `[i] = ..` and `delete [i]`
+                    if t and t.get("k") == "member" and (t.get("prop") is None or t["prop"] == "length"):
+                        targets.append(t["obj"])
+                for target in targets:
+                    if target.get("k") in ("name", "member"):
+                        value = _value(model, rel, target, fn)[0]
+                        if value.get("k") == "arr":
+                            found[id(value)] = value
+    return found
 
 
 def _returned(f: FunctionIR) -> list:
@@ -409,7 +444,7 @@ def _factory(model, o, f, rel, fn, args, deco, depth) -> list[_Deco]:
         if hidden and not known:
             out += [_Deco(s, deco, doubt=True) for s in hidden]
             known = True
-    if not known and any(x.blind for x in out):
+    if not known:
         named = _references(model, o.file, f, f.body) | _references(model, rel, fn, args)
         # the verb and the path of an HTTP route are not known: every method, a dynamic path
         guesses = {_COMMON + "All" if s in _HTTP else s for s in named}
@@ -1528,14 +1563,29 @@ def _operation(model, h: _Handler) -> tuple[str, dict]:
     return h.fn.name, {}
 
 
-def _number(e: dict) -> bool:
-    """Is `e` a port for certain: a literal, arithmetic, or `Number(..)` / `parseInt(..)`?"""
-    k = e.get("k")
+def _number(model, rel: str, e: dict, fn: FunctionIR, depth: int = 0, side: bool = False) -> bool:
+    """Is `e` a port for certain, never options: a number, or `||`, `??` or a conditional expression
+    of ports? A `side` of `||` or `??` may also be a string or an environment variable."""
+    if depth > _DEPTH:
+        return False
+    e, rel, fn = _value(model, rel, e, fn)
+    again = lambda x, s=side: _number(model, rel, x, fn, depth + 1, s)
+    k, op = e.get("k"), e.get("op")
     if k == "call":
         callee = e.get("callee") or {}
+        if prop_of(callee) == "parseInt":
+            callee = callee["obj"] if text(callee["obj"]) == "Number" else {}
         return callee.get("id") in ("Number", "parseInt") and not callee.get("sym")
-    return k == "num" or k == "unary" and e.get("op") == "+" \
-        or k == "bin" and e.get("op") in ("+", "-", "*", "/")
+    if k == "member" and side:
+        base, props = chain(e)
+        return base.get("id") == "process" and not base.get("sym") and len(props) == 2 and props[0] == "env"
+    if k == "cond":
+        return again(e["then"]) and again(e["else"])
+    if k == "bin" and op in ("||", "??"):
+        return again(e["l"], True) and again(e["r"], True)
+    if side and (k == "str" or k == "tpl" and not e.get("tag")):
+        return True
+    return k == "num" or k == "unary" and op == "+" or k == "bin" and op in ("+", "-", "*", "/")
 
 
 def _gateway(model, c: _Class):
@@ -1551,7 +1601,7 @@ def _gateway(model, c: _Class):
         value, vrel, vfn = _value(model, rel, a, fn)
         if value.get("k") == "obj":
             options = _object(model, vrel, value, vfn)
-        elif not _number(value) and (len(args) == 1 or a is args[1]):  # it may be the options
+        elif not _number(model, vrel, value, vfn) and (len(args) == 1 or a is args[1]):  # it may be the options
             return [(f"/ws/{_DYNAMIC}", {"path_dynamic": True}, {})]
     if options is None:
         return [("/ws", {}, {})]
@@ -1698,7 +1748,20 @@ def _adapter(model, rel, e, fn, depth=0) -> bool:
         return False
     if e.get("k") == "name":
         value, vrel, vfn = _value(model, rel, e, fn)
-        return value is not e and _adapter(model, vrel, value, vfn, depth + 1)
+        if value is not e:
+            return _adapter(model, vrel, value, vfn, depth + 1)
+        # `const a = this.host.httpAdapter`, `const { httpAdapter } = this.host`
+        ps = _parse_sym(e.get("sym"))
+        held = _Ctx(model).index(ps[1]).vars.get((ps[2], ps[3])) if ps and ps[0] == "src" and ps[1] in model.ir \
+            else None
+        if held is None:
+            return False
+        dfn, stmt, path = held
+        if path:
+            return path[-1] == "httpAdapter"
+        return bool(stmt.get("init")) and _adapter(model, ps[1], stmt["init"], dfn, depth + 1)
+    if e.get("k") == "await":
+        return _adapter(model, rel, e["e"], fn, depth + 1)
     if e.get("k") == "member":
         return prop_of(e) == "httpAdapter"
     if e.get("k") != "call":
@@ -1707,41 +1770,69 @@ def _adapter(model, rel, e, fn, depth=0) -> bool:
     return prop == "getHttpAdapter" or prop == "getInstance" and _adapter(model, rel, e["callee"]["obj"], fn, depth + 1)
 
 
-def _registration(model, rel, c, fn) -> str | None:
-    """What kind of route registration without a method decorator the call `c` is."""
+def _registration(model, rel, c, fn) -> tuple[str, str, str] | None:
+    """(one, several, how) when the call `c` registers routes without a method decorator."""
     callee, args = c.get("callee") or {}, c.get("args") or []
     while callee.get("k") == "await":
         callee = callee.get("e") or {}
     prop = prop_of(callee)
+    route = lambda how: ("route", "routes", how)
+    handler = lambda how: ("handler", "handlers", how)
     if callee.get("k") == "call":
         found = _origins(model, rel, callee.get("callee") or {}, fn)
         if args and len(found) == 1 and found[0].kind == "npm" and _symbol(found[0].key) in _SYMS:
             target = args[0]
             held = _origins(model, rel, target, fn)
             if prop_of(target) == "prototype" or len(held) == 1 and held[0].kind == "class":
-                return "routes registered by a direct call of a decorator"
+                return route("registered by a direct call of a decorator")
         return None
     if prop == "forRoutes":
         found = _origins(model, rel, callee, fn)
         if len(found) == 1 and found[0].key.startswith("npm:nest-router#RouterModule."):
-            return "RouterModule.forRoutes (nest-router) calls, whose path prefixes are"
+            return "path prefix", "path prefixes", "set with RouterModule.forRoutes() of nest-router"
     if prop == "defineMetadata" and text(callee.get("obj")) == "Reflect" and args:
         key = args[0].get("v") if args[0].get("k") == "str" else None
         if key is None:
             found = _origins(model, rel, args[0], fn)
             key = _symbol(found[0].key).rpartition("#")[2] if len(found) == 1 else ""
         if key in ("path", "method", "PATH_METADATA", "METHOD_METADATA"):
-            return "Reflect.defineMetadata calls with a path or method key, whose routes are"
+            return route("registered with Reflect.defineMetadata()")
     if prop == "getHttpServer":
-        return "uses of app.getHttpServer(), whose handlers are"
+        return "handler", "handlers", "possibly registered with app.getHttpServer()"
     if prop in _ADAPTER_VERBS and (len(args) > 1 or prop in ("route", "register", "use")) \
             and _adapter(model, rel, callee["obj"], fn):
-        return "routes registered on the HTTP adapter"
+        return route(f"registered with app.getHttpAdapter().{prop}()")
     if prop == "use" and len(args) > 1:
         first = args[0].get("k") in ("str", "tpl", "arr") or _strings(model, rel, args[0], fn)[:1] != [None]
         if first and _app_sites(model, rel, callee["obj"], fn)[0]:
-            return "app.use handlers with a path, which are"
+            return handler("registered with app.use() and a path")
     return None
+
+
+def _quiet_servers(model, rel: str) -> set[int]:
+    """The ids of the `getHttpServer()` calls of `rel` whose server is only read from, set on or
+    closed, so that nothing is registered on it."""
+    f = model.ir[rel]
+
+    def server(e) -> dict | None:
+        while isinstance(e, dict) and e.get("k") == "await":
+            e = e.get("e")
+        return e if isinstance(e, dict) and e.get("k") == "call" and prop_of(e.get("callee")) == "getHttpServer" \
+            else None
+
+    everything = [n for fn in f.functions for n in nodes(fn.body)]
+    callees = {id(c.get("callee")) for fn in f.functions for c in iter_calls(fn)}
+    harmless = [n for n in everything if n.get("k") == "member"
+                and (id(n) not in callees or prop_of(n) in _SERVER_QUIET)]
+    out = {id(server(m.get("obj"))) for m in harmless if server(m.get("obj"))}
+    read = {id(m.get("obj")) for m in harmless}
+    for s in everything:
+        call = server(s.get("init")) if s.get("k") == "var" and s.get("name") else None
+        sym = s.get("sym") if call else None
+        if sym and not any(x.sym == sym for x in f.exports) \
+                and all(id(n) in read for n in everything if n.get("k") == "name" and n.get("sym") == sym):
+            out.add(id(call))
+    return out
 
 
 def _note_registrations(model) -> None:
@@ -1749,21 +1840,22 @@ def _note_registrations(model) -> None:
     seen: dict = {}
     assigned = []
     for rel in sorted(model.ir):
-        if unrun(model, rel, is_test_file):
+        if unrun(model, rel):
             continue
         f = model.ir[rel]
         for cls in f.classes:
             if any(x.symbol in _CRUD for x in _class_decos(model, rel, cls)):
-                seen.setdefault("@Crud classes, whose generated routes are", []).append((rel, cls.line))
+                seen.setdefault(("class", "classes", "given generated routes by @Crud"), []).append((rel, cls.line))
             for n in nodes([d.get("args") or [] for d in cls.decorators]):  # `imports: [..forRoutes(..)]`
                 if n.get("k") == "call":
                     what = _registration(model, rel, n, _scope(model, rel, cls.line))
                     if what:
                         seen.setdefault(what, []).append((rel, n.get("line", 0)))
         nest = any(i.spec.startswith("@nestjs/") for i in f.imports)
+        quiet = _quiet_servers(model, rel)
         for fn in f.functions:
             for c in iter_calls(fn):
-                if c["k"] == "call":
+                if c["k"] == "call" and id(c) not in quiet:
                     what = _registration(model, rel, c, fn)
                     if what:
                         seen.setdefault(what, []).append((rel, c.get("line", 0)))
@@ -1772,10 +1864,13 @@ def _note_registrations(model) -> None:
                 if n.get("k") in ("assign", "assignx") and prop_of(target) == "controllers" \
                         and text(target.get("obj")) != "this":
                     assigned.append((rel, n.get("line", 0)))
-    for what, places in seen.items():
+    for (one, several, how), places in seen.items():
         rel, line = min(places)
-        end = f"{what} not listed"
-        _note(model, end, f"NestJS: {len(places)} (first {rel}:{line}) {end}")
+        count = f"1 {one} is" if len(places) == 1 else f"{len(places)} {several} are"
+        verb = "apply" if one == "path prefix" else "list"
+        note = f"NestJS: {count} {how}, which this scan does not {verb} (first: {rel}:{line})."
+        if note not in model.notes:
+            model.notes.append(note)
     if assigned:
         end = "controllers assigned after the object literal are not followed"
         _note(model, end, f"NestJS: {_named([f'{r}:{n}' for r, n in sorted(assigned)])}: {end}")
