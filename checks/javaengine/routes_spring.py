@@ -241,14 +241,15 @@ class _Discovery:
         routes: list[Route] = []
         beans = self._bean_types()
         outside: set[tuple] = set()  # abstract chains: the same route once
+        unlinked = self._unlinked_superclasses()
         for f in self.model.files:
             for t in iter_types(f):
                 if t.kind != "class" or not _CONTROLLERS & self._hierarchy_names(t):
                     continue
                 why = ""
                 if "abstract" in t.modifiers:  # never a bean: its concrete subclasses serve its routes
-                    if any(s.kind == "class" and "abstract" not in s.modifiers
-                           for s in self.index.implementations(t)):
+                    if t.name not in unlinked and any(s.kind == "class" and "abstract" not in s.modifiers
+                                                      for s in self.index.implementations(t)):
                         continue
                     why = _NO_SUBCLASS
                 elif not (_STEREOTYPES & self._names(self._type_pairs(t)) or id(t) in beans):
@@ -277,6 +278,12 @@ class _Discovery:
     def _hierarchy_names(self, t: TypeDecl) -> set[str]:
         """Annotation names of the type and everything above it."""
         return set().union(*(self._names(self._type_pairs(x)) for x in [t, *self.index.supertypes(t)]))
+
+    def _unlinked_superclasses(self) -> set[str]:
+        """Superclass names that resolve to nothing. The IR drops a qualifier (`extends Outer.B`), so
+        such a class may be a subclass of a repository type of that name."""
+        return {t.extends[0] for f in self.model.files for t in iter_types(f)
+                if t.kind == "class" and t.extends and self.index.resolve_type(t.extends[0], f) is None}
 
     def _bean_types(self) -> set[int]:
         """The types a `@Bean` method is declared to return."""

@@ -406,3 +406,17 @@ def test_subclass_in_another_module_is_judged_there(tmp_path):
     routes = routes_spring.discover(model)
     rules_auth.check(model, routes)
     assert _auth_of(routes) == [("/admin/d", "protected")]
+
+
+def test_a_subclass_the_engine_cannot_link_keeps_the_base_routes(tmp_path):
+    write_tree(tmp_path, {"src/main/java/x/O.java": "package x; public class O { @RestController "
+                          'public abstract static class B { @PostMapping("/d") public void a() {} } }',
+                          "src/main/java/x/C.java": 'package x; @RestController @RequestMapping("/one") '
+                                                    "class C extends O.B {}",
+                          "src/main/java/x/D.java": 'package x; import x.O.B; @RestController '
+                                                    '@RequestMapping("/two") class D extends B {}'})
+    model = fresh_model(tmp_path)
+    routes = routes_spring.discover(model)
+    rules_auth.check(model, routes)
+    assert ("/d", "unknown") in _auth_of(routes)
+    assert "/two/d" in [r.path for r in routes]
