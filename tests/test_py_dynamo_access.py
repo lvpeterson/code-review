@@ -477,3 +477,83 @@ def test_params_that_are_only_read_stay_clean(tmp_path):
             "logger.info(params['Key']['user_id'])\ntable.delete_item(**params)")
     got = _found(tmp_path / "a", call)
     assert got == _found(tmp_path / "b", "params = {'Key': {'user_id': sub}}\ntable.delete_item(**params)")
+
+
+# -- fix round: findings the code before this feature gave ---------------------------------------
+
+_ROWS = ("order = {'user_id': sub, 'order_id': str(uuid.uuid4()), 'title': body['title']}\n"
+         "audit = {'user_id': sub, 'order_id': 'AUDIT'}\n")
+_TAKEN_OUT = {
+    "loop": "rows = [order, audit]\nfor r in rows:\n    r.update(body['common'])",
+    "inline_loop": "for r in [order, audit]:\n    r.update(body['common'])",
+    "appended": "rows = []\nrows.append(order)\nfor r in rows:\n    r.update(body['common'])",
+    "helper": "rows = [order, audit]\napply_rows(rows, body)",
+    "values": "rows = {'o': order}\nfor r in rows.values():\n    r.update(body['common'])",
+    "items": "rows = {'o': order}\nfor k, r in rows.items():\n    r.update(body[k])",
+    "subscript": "rows = {'o': order, 'a': audit}\nrows['o'].update(body['common'])",
+    "key_loop": "rows = {'o': order, 'a': audit}\nfor k in rows:\n    rows[k].update(body['common'])",
+    "get": "rows = {'o': order}\nrows.get('o').update(body['common'])",
+    "pop": "rows = [order]\nrows.pop().update(body['common'])",
+    "comprehension": "rows = [order, audit]\n[r.update(body['common']) for r in rows]",
+    "enumerate": "for i, r in enumerate([order]):\n    r.update(body['common'])",
+    "enumerate_pair": "for pair in enumerate([order]):\n    pair[1].update(body['common'])",
+    "tuple": "for r in tuple([order]):\n    r.update(body['common'])",
+    "sorted": "for r in sorted([order], key=str):\n    r.update(body['common'])",
+    "list_index": "list([order])[0].update(body['common'])",
+    "copied_list": "rows = [order]\nmore = rows[:]\nmore[0].update(body['common'])",
+    "added_lists": "rows = [order] + [audit]\nrows[0].update(body['common'])",
+    "nested": "grid = [[order]]\nfor row in grid:\n    for r in row:\n        r.update(body['common'])",
+    "spread_container": "rows = {'o': order}\ncopied = {**rows}\ncopied['o'].update(body['common'])",
+    "next": "rows = [order]\nnext(iter(rows)).update(body['common'])",
+    "setdefault": "rows = {}\nrows.setdefault('o', order).update(body['common'])",
+    "zip": "for r, x in zip([order], body['l']):\n    r.update(x)",
+    "stored_then_loop": "rows = {}\nrows['o'] = order\nfor r in rows.values():\n    r.update(body['common'])",
+}
+_ROW_HELPERS = "def apply_rows(rows, fields):\n    for r in rows:\n        r.update(fields)\n"
+
+
+@pytest.mark.parametrize("step", _TAKEN_OUT.values(), ids=_TAKEN_OUT)
+def test_a_dict_taken_out_of_a_container_and_changed_is_reported(tmp_path, step):
+    _review(_found(tmp_path, _ROWS + step + "\ntable.put_item(Item=order)", _ROW_HELPERS))
+
+
+_HELD_READ = {
+    "loop_read": "for r in [order, audit]:\n    logger.info(r['order_id'])\n    print(r.get('title'))",
+    "length": "rows = [order, audit]\nif len(rows) > 1:\n    logger.info(rows)",
+    "sum": "total = 0\nfor r in [order]:\n    total += int(r['order_id'] == oid)",
+    "fixed_write": "for r in [order, audit]:\n    r['status'] = 'new'",
+    "value_read": "rows = {'o': order}\nlogger.info(rows['o']['title'].strip())",
+    "dumped": "rows = [order]\nlogger.info(json.dumps(rows))\nnames = [r['title'] for r in rows]",
+}
+
+
+@pytest.mark.parametrize("step", _HELD_READ.values(), ids=_HELD_READ)
+def test_a_dict_in_a_container_that_is_only_read_stays_clean(tmp_path, step):
+    assert _found(tmp_path, _ROWS + step + "\ntable.put_item(Item=order)", extra=_SCHEMA) == []
+
+
+_PARAMS = {
+    "get": "params = {'Key': key}\nparams.get('Key').update(body)\nreturn table.get_item(Key=key)",
+    "dict_keyword": "params = dict(Key=key)\nparams['Key'].update(body)\nreturn table.get_item(Key=key)",
+    "dict_keyword_spread": "params = dict(Key=key)\nparams['Key'].update(body)\ntable.delete_item(**params)",
+    "alias_in_loop": "for x in body['extra']:\n    table.delete_item(Key=key)\n    nxt = key\n"
+                     "    nxt['user_id'] = x['user_id']",
+}
+
+
+@pytest.mark.parametrize("step", _PARAMS.values(), ids=_PARAMS)
+def test_a_key_changed_through_params_or_a_second_name_is_reported(tmp_path, step):
+    _review(_found(tmp_path, "key = {'user_id': sub, 'order_id': oid}\n" + step, extra=_SCHEMA))
+
+
+@pytest.mark.parametrize("alg", ["body['alg']", "jwt.get_unverified_header(tok)['alg']"], ids=["body", "header"])
+def test_an_algorithm_the_client_chooses_is_not_verification(tmp_path, alg):
+    got = _found(tmp_path, "tok = event['headers']['authorization']\n"
+                           f"c = jwt.decode(tok, os.environ['K'], algorithms=[{alg}])\n"
+                           "table.delete_item(Key={'user_id': c['sub'], 'order_id': oid})", "import jwt\n")
+    assert got, got
+    sure = _found(tmp_path / "get", "tok = event['headers']['authorization']\n"
+                                    f"c = jwt.decode(tok, os.environ['K'], algorithms=[{alg}])\n"
+                                    "return table.get_item(Key={'user_id': c['sub'], 'order_id': oid})",
+                  "import jwt\n")
+    assert any(confidence in (None, "") for _s, confidence in sure), sure

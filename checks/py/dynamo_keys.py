@@ -249,7 +249,8 @@ class Reader:
             call = parent.get(id(up))
             func = getattr(call, "func", None)
             boto = isinstance(func, ast.Attribute) and func.attr in BOTO_CALLS and up.arg in _CALL_KEYWORDS
-            return up.arg is None or boto or pure(getattr(call, "func", None))
+            holds = isinstance(func, ast.Name) and func.id == "dict"  # `dict(Key=d)`
+            return up.arg is None or boto or pure(func) and not holds
         if isinstance(up, ast.Dict):
             return any(k is None and v is n for k, v in zip(up.keys, up.values))
         if isinstance(up, ast.Call):

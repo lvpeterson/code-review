@@ -17,6 +17,18 @@ _DROPS = frozenset({"pop", "popitem", "clear"})
 _ADDS = frozenset({"append", "insert", "extend", "add"})
 _NAMESPACE = frozenset({"locals", "vars", "eval", "exec"})
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
+# What a container may be asked without giving out what is in it.
+_ASKS = frozenset({"append", "insert", "extend", "add", "clear", "remove", "discard", "sort", "reverse", "index",
+                   "count", "keys", "update", "__contains__", "__len__"})
+_TAKES = frozenset({"get", "values", "items", "pop", "popitem", "copy", "setdefault", "__getitem__"})
+# The result holds what the argument holds.
+_REHOLDS = frozenset({"list", "tuple", "sorted", "set", "frozenset", "iter", "enumerate", "reversed", "dict", "zip",
+                      "filter", "copy.copy", "itertools.chain", "itertools.batched", "itertools.zip_longest"})
+_PAIRS = frozenset({"enumerate", "zip", "items", "zip_longest"})  # iterating gives the holder of the element
+_ANSWERS = frozenset({"len", "str", "repr", "print", "isinstance", "bool", "type", "any", "all", "json.dumps",
+                      "json.dump", "copy.deepcopy"})  # gives out nothing that is held
+_DEEP = 5
+_OWN = object()  # the name's own binding says which loops make it afresh
 _TESTS = (ast.Compare, ast.FormattedValue, ast.UnaryOp, ast.If, ast.While, ast.Assert, ast.Expr, ast.BinOp,
           ast.AugAssign, ast.Return, ast.Yield, ast.JoinedStr, ast.Slice)
 
@@ -54,46 +66,55 @@ class Writes:
 
     def nested(self, frame, name: str, until) -> list:
         """What code may write into the dicts that `name` holds (`**params`)."""
-        return self._holder(frame, name, until, set())
+        return self._name(frame, name, until, set(), False, depth=1)
 
     def through(self, frame, name: str) -> list:
         return self._name(frame, name, None, set(), False)
 
     # -- the dict's names --------------------------------------------------------------
+    # `depth` says how many containers are around the dict: 0, the value is the dict itself.
 
-    def _expr(self, frame, node, until, seen: set, root: bool) -> list:
+    def _expr(self, frame, node, until, seen: set, root: bool, depth: int = 0) -> list:
+        """The writes into the dicts found `depth` containers inside `node`."""
         if isinstance(node, ast.Name):
-            return self._name(frame, node.id, until, seen, root)
+            return self._name(frame, node.id, until, seen, root, depth=depth)
         out: list = []
-        parts: list = []
+        parts: list = []  # (node, depth)
         if isinstance(node, ast.Attribute):
             return self._attribute(frame, node, until, seen)
         if isinstance(node, ast.Dict):
-            parts = [v for k, v in zip(node.keys, node.values) if k is None]
+            parts = [(v, depth if k is None else depth - 1) for k, v in zip(node.keys, node.values)
+                     if k is None or depth]
+        elif isinstance(node, (ast.List, ast.Tuple, ast.Set)) and depth:
+            parts = [(e.value, depth) if isinstance(e, ast.Starred) else (e, depth - 1) for e in node.elts]
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)) and depth:
+            parts = [(node.elt, depth - 1)]
+        elif isinstance(node, ast.DictComp) and depth:
+            parts = [(node.value, depth - 1)]
         elif isinstance(node, ast.IfExp):
-            parts = [node.body, node.orelse]
+            parts = [(node.body, depth), (node.orelse, depth)]
         elif isinstance(node, ast.BoolOp):
-            parts = node.values
+            parts = [(v, depth) for v in node.values]
         elif isinstance(node, ast.BinOp):
-            parts = [node.left, node.right]
+            parts = [(node.left, depth), (node.right, depth)]
         elif isinstance(node, (ast.NamedExpr, ast.Await)):
-            parts = [node.value]
+            parts = [(node.value, depth)]
         elif isinstance(node, ast.Call):
             kids = self._kids(frame, node)
             for child in kids:
-                if (id(child), None) in seen:
+                if (id(child), None, depth) in seen:
                     continue
-                seen.add((id(child), None))
+                seen.add((id(child), None, depth))
                 shape = self.shape_of(child.fn.node)
                 for n in ast.walk(child.fn.node):
                     if isinstance(n, ast.Return) and n.value is not None and shape.own(n):
-                        out += self._expr(child, n.value, None, seen, False)
+                        out += self._expr(child, n.value, None, seen, False, depth)
             if not kids and self._copies(frame, node):
                 func = node.func
-                parts = [func.value] if isinstance(func, ast.Attribute) and func.attr == "copy" \
-                    and not node.args else node.args
-        for p in parts:
-            out += self._expr(frame, p, until, seen, False)
+                parts = [(p, depth) for p in ([func.value] if isinstance(func, ast.Attribute) and func.attr == "copy"
+                                              and not node.args else node.args)]
+        for p, d in parts:
+            out += self._expr(frame, p, until, seen, False, d)
         return [w._replace(hidden=True) for w in out]
 
     def _copies(self, frame, call: ast.Call) -> bool:
@@ -102,36 +123,39 @@ class Writes:
         return name in ("dict", "copy.copy", "copy.deepcopy") \
             or isinstance(func, ast.Attribute) and func.attr == "copy"
 
-    def _name(self, frame, name: str, until, seen: set, root: bool, callers: bool = True) -> list:
-        if (id(frame), name) in seen:
+    def _name(self, frame, name: str, until, seen: set, root: bool, callers: bool = True, depth: int = 0,
+              made=_OWN) -> list:
+        if (id(frame), name, depth) in seen:
             return []
-        seen.add((id(frame), name))
+        seen.add((id(frame), name, depth))
         shape, (uses, nested, _rebound) = self._index(frame)
         out: list = []
         if any(self._reaches_locals(shape, n) for spelled in _NAMESPACE & uses.keys() for n in uses[spelled]):
             out.append(UNREAD)
         binds = shape.bindings.get(name, ())
-        made = binds[0][0] if len(binds) == 1 else None
+        if made is _OWN:
+            made = binds[0][0] if len(binds) == 1 else None
         for n in uses.get(name, ()):
             inner = id(n) in nested
             if not inner and until is not None and not dynamo_keys.runs_before(shape, until, n, made):
                 continue
-            got = self._use(frame, n, until, seen, root and not inner)
+            got = self._at(frame, n, until, seen, root and not inner, depth, made)
             out += [UNREAD] * bool(got) if inner else got  # a nested function's values are not followed
         for statement, value in binds:
             if until is not None and statement.lineno > until.end_lineno \
                     and not dynamo_keys.runs_before(shape, until, statement, None):
                 continue
             if isinstance(statement, ast.AugAssign):
-                out += self._entries(frame, [statement.value], [], until, seen)
+                out += self._expr(frame, statement.value, until, seen, False, depth) if depth \
+                    else self._entries(frame, [statement.value], [], until, seen)
             elif value is not None:
-                out += self._expr(frame, value, until, seen, False)
+                out += self._expr(frame, value, until, seen, False, depth)
         args = getattr(frame.fn.node, "args", None)
         if callers and args is not None and frame.call is not None and frame.caller is not None \
                 and name in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}:
             for value in _passed(frame, name):
                 out += [w._replace(hidden=True)
-                        for w in self._expr(frame.caller, value, frame.call, seen, False)]
+                        for w in self._expr(frame.caller, value, frame.call, seen, False, depth)]
         return out
 
     def _attribute(self, frame, node: ast.Attribute, until, seen: set) -> list:
@@ -165,7 +189,16 @@ class Writes:
 
     # -- one use -----------------------------------------------------------------------
 
-    def _use(self, frame, n, until, seen: set, root: bool) -> list:
+    def _at(self, frame, n, until, seen: set, root: bool, depth: int, made=None) -> list:
+        """What can be written through the use `n` of a value that is `depth` containers around the dict."""
+        if depth > _DEEP:
+            return [UNREAD]
+        if depth:
+            return self._inside(frame, n, until, seen, depth, made)
+        return self._use(frame, n, until, seen, root, made)
+
+    def _use(self, frame, n, until, seen: set, root: bool, made=None) -> list:
+        """`n` is the dict itself."""
         shape = self.shape_of(frame.fn.node)
         parent = shape.parent
         up = parent.get(id(n))
@@ -173,7 +206,7 @@ class Writes:
                 and not (isinstance(up, ast.IfExp) and up.test is n):
             out: list = []
             if isinstance(up, ast.NamedExpr):
-                out = self._name(frame, up.target.id, until, seen, False)
+                out = self._name(frame, up.target.id, until, seen, False, made=made)
                 if out:
                     return out
             n, up = up, parent.get(id(up))
@@ -197,28 +230,161 @@ class Writes:
                 return [self._item(frame, call.args[0], call.args[1] if len(call.args) > 1 else None, True)]
             return [UNREAD]
         if isinstance(up, ast.keyword):
+            call = parent.get(id(up))
             if up.arg is None:
                 return []  # `**d` is a copy
-            return self._handed(frame, parent.get(id(up)), n, up.arg, until, seen)
+            if self._called(frame, call.func) == "dict":  # `dict(Key=d)` holds it
+                return self._inside(frame, call, until, seen, 1, made)
+            return self._handed(frame, call, n, up.arg, until, seen, 0)
         if isinstance(up, ast.Call):
-            return [] if up.func is n else self._handed(frame, up, n, None, until, seen)
+            return [] if up.func is n else self._handed(frame, up, n, None, until, seen, 0)
         if isinstance(up, ast.Dict):
             if any(k is None and v is n for k, v in zip(up.keys, up.values)) or any(k is n for k in up.keys):
                 return []
-            return self._held(frame, up, until, seen)
-        if isinstance(up, (ast.List, ast.Tuple, ast.Set)) or isinstance(up, (ast.ListComp, ast.GeneratorExp)):
-            return self._held(frame, up, until, seen)
+            return self._inside(frame, up, until, seen, 1, made)
+        if isinstance(up, (ast.List, ast.Tuple, ast.Set)):
+            return self._inside(frame, up, until, seen, 1, made)
+        if isinstance(up, (ast.ListComp, ast.SetComp, ast.GeneratorExp)) and up.elt is n \
+                or isinstance(up, ast.DictComp) and up.value is n:
+            return self._inside(frame, up, until, seen, 1, made)
         if isinstance(up, (ast.Assign, ast.AnnAssign)) and up.value is n:
-            targets = up.targets if isinstance(up, ast.Assign) else [up.target]
-            if not all(isinstance(t, ast.Name) for t in targets):
-                return [UNREAD]
-            return [w._replace(hidden=True)
-                    for t in targets for w in self._name(frame, t.id, until, seen, False)]
+            return self._stored(frame, up, until, seen, 0, made)
         if isinstance(up, (ast.For, ast.AsyncFor, ast.comprehension)) and up.iter is n:
             return []
         if isinstance(up, (ast.comprehension, ast.Subscript, ast.Starred)) or isinstance(up, _TESTS):
             return []
         return [UNREAD]
+
+    def _stored(self, frame, statement, until, seen: set, depth: int, made) -> list:
+        """The value, `depth` containers around the dict, is assigned."""
+        out: list = []
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        for t in targets:
+            if isinstance(t, ast.Name):
+                out += self._name(frame, t.id, until, seen, False, depth=depth, made=made)
+            elif isinstance(t, (ast.Tuple, ast.List)) and depth:
+                for e in t.elts:
+                    e = e.value if isinstance(e, ast.Starred) else e
+                    if not isinstance(e, ast.Name):
+                        return [UNREAD]
+                    for d in (depth - 1, depth):
+                        out += self._name(frame, e.id, until, seen, False, depth=d, made=made)
+            elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
+                out += self._name(frame, t.value.id, until, seen, False, depth=depth + 1, made=made)
+            else:
+                return [UNREAD]
+        return [w._replace(hidden=True) for w in out]
+
+    def _inside(self, frame, n, until, seen: set, depth: int, made=None) -> list:
+        """`n` holds the dict, `depth` containers around it. Whatever takes an element out is
+        followed as that element; what is not known to be a pure read is unread."""
+        shape = self.shape_of(frame.fn.node)
+        parent = shape.parent
+        up = parent.get(id(n))
+        if isinstance(up, ast.Attribute) and up.value is n:
+            call = parent.get(id(up))
+            if not (isinstance(call, ast.Call) and call.func is up):
+                return [UNREAD]
+            if up.attr in _ASKS:
+                return []
+            if up.attr in _TAKES:
+                held = depth if up.attr in ("values", "items", "copy") else depth - 1
+                out = self._at(frame, call, until, seen, False, held, made)
+                # `items()` gives pairs: the element is one container further in.
+                if up.attr == "items":
+                    out += self._pairs(frame, call, until, seen, depth, made)
+                return [w._replace(hidden=True) for w in out]
+            return [UNREAD]
+        if isinstance(up, ast.Subscript) and up.value is n:
+            if not isinstance(up.ctx, ast.Load):
+                return []  # it puts something else in
+            held = depth if isinstance(up.slice, ast.Slice) else depth - 1
+            return [w._replace(hidden=True) for w in self._at(frame, up, until, seen, False, held, made)]
+        if isinstance(up, (ast.For, ast.AsyncFor, ast.comprehension)) and up.iter is n:
+            return self._looped(frame, up.target, n, until, seen, depth, made)
+        if isinstance(up, ast.keyword):
+            call = parent.get(id(up))
+            if up.arg is None and self._boto(call.func):
+                return []
+            return self._given(frame, call, n, up.arg, until, seen, depth, made)
+        if isinstance(up, ast.Call):
+            return [] if up.func is n else self._given(frame, up, n, None, until, seen, depth, made)
+        if isinstance(up, ast.Starred):
+            return self._at(frame, up, until, seen, False, depth, made)
+        if isinstance(up, ast.Dict):
+            spread = any(k is None and v is n for k, v in zip(up.keys, up.values))
+            if any(k is n for k in up.keys):
+                return []
+            return self._at(frame, up, until, seen, False, depth if spread else depth + 1, made)
+        if isinstance(up, (ast.List, ast.Tuple, ast.Set)):
+            return self._at(frame, up, until, seen, False, depth if isinstance(n, ast.Starred) else depth + 1, made)
+        if isinstance(up, (ast.ListComp, ast.SetComp, ast.GeneratorExp)) and up.elt is n \
+                or isinstance(up, ast.DictComp) and up.value is n:
+            return self._at(frame, up, until, seen, False, depth + 1, made)
+        if isinstance(up, (ast.IfExp, ast.BoolOp, ast.NamedExpr, ast.Await, ast.BinOp)) \
+                and not (isinstance(up, ast.IfExp) and up.test is n):
+            out = self._name(frame, up.target.id, until, seen, False, depth=depth, made=made) \
+                if isinstance(up, ast.NamedExpr) else []
+            return out + self._at(frame, up, until, seen, False, depth, made)
+        if isinstance(up, (ast.Assign, ast.AnnAssign)) and up.value is n:
+            return self._stored(frame, up, until, seen, depth, made)
+        if isinstance(up, ast.AugAssign) and up.value is n and isinstance(up.target, ast.Name):
+            return self._name(frame, up.target.id, until, seen, False, depth=depth, made=made)
+        if isinstance(up, (ast.Compare, ast.FormattedValue, ast.UnaryOp, ast.If, ast.IfExp, ast.While, ast.Assert,
+                           ast.Expr, ast.Return, ast.Yield, ast.comprehension)):
+            return []
+        return [UNREAD]
+
+    def _looped(self, frame, target, iterated, until, seen: set, depth: int, made) -> list:
+        """The names a loop over a holder binds."""
+        pairs = isinstance(iterated, ast.Call) and _tail(iterated.func) in _PAIRS
+        if isinstance(target, ast.Name):
+            held = [depth - 1] + [depth] * pairs
+            names = [target.id]
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            held = [depth - 1, depth - 2] if pairs else [depth - 1, max(depth - 2, 0)]
+            names = [x.id for x in ast.walk(target) if isinstance(x, ast.Name)]
+            if any(isinstance(x, (ast.Attribute, ast.Subscript)) for x in ast.walk(target)):
+                return [UNREAD]
+        else:
+            return [UNREAD]
+        out: list = []
+        for name in names:
+            for d in dict.fromkeys(x for x in held if x >= 0):
+                out += self._name(frame, name, until, seen, False, depth=d, made=made)
+        return [w._replace(hidden=True) for w in out]
+
+    def _pairs(self, frame, call, until, seen: set, depth: int, made) -> list:
+        parent = self.shape_of(frame.fn.node).parent
+        up = parent.get(id(call))
+        if isinstance(up, (ast.For, ast.AsyncFor, ast.comprehension)) and up.iter is call:
+            return []  # `_looped` reads pairs
+        return self._at(frame, call, until, seen, False, depth + 1, made)
+
+    def _given(self, frame, call, n, keyword: Optional[str], until, seen: set, depth: int, made) -> list:
+        """A holder is an argument of `call`."""
+        func = call.func
+        if self._boto(func):
+            return []
+        name = self._called(frame, func)
+        if name == "next":
+            return self._at(frame, call, until, seen, False, max(depth - 2, 0), made)
+        if name in _REHOLDS:
+            more = 1 if name in ("enumerate", "zip", "itertools.zip_longest") else 0
+            parent = self.shape_of(frame.fn.node).parent
+            if more and isinstance(parent.get(id(call)), (ast.For, ast.AsyncFor, ast.comprehension)):
+                more = 0  # `_looped` reads pairs
+            return self._at(frame, call, until, seen, False, depth + more, made)
+        if not self._kids(frame, call):
+            if name in _ANSWERS or isinstance(func, ast.Attribute) and func.attr in dynamo_keys._LOGS:
+                return []
+            if isinstance(func, ast.Attribute) and func.attr in _ADDS and isinstance(func.value, ast.Name):
+                held = depth if func.attr == "extend" else depth + 1
+                return self._name(frame, func.value.id, until, seen, False, depth=held, made=made)
+        return self._handed(frame, call, n, keyword, until, seen, depth)
+
+    def _boto(self, func) -> bool:
+        return isinstance(func, ast.Attribute) and func.attr in BOTO_CALLS
 
     def _item(self, frame, key, value, hidden: bool) -> Write:
         name = dynamo_schema.literal(self.project, frame.fn, key)
@@ -252,8 +418,8 @@ class Writes:
             return ""
         return self.project.qualify(frame.fn.module, ".".join([func.id, *reversed(parts)]))
 
-    def _handed(self, frame, call, n, keyword: Optional[str], until, seen: set) -> list:
-        """The dict is an argument of `call`."""
+    def _handed(self, frame, call, n, keyword: Optional[str], until, seen: set, depth: int = 0) -> list:
+        """The dict, or a holder of it, is an argument of `call`."""
         func = call.func
         if isinstance(func, ast.Attribute) and func.attr in BOTO_CALLS:
             return []
@@ -261,10 +427,11 @@ class Writes:
         if not kids:
             if dynamo_keys.pure(func):
                 return []
-            if self._called(frame, func) == "dict.update" and call.args and call.args[0] is n:
+            if not depth and self._called(frame, func) == "dict.update" and call.args and call.args[0] is n:
                 return self._entries(frame, call.args[1:], call.keywords, until, seen)
-            if isinstance(func, ast.Attribute) and func.attr in _ADDS:
-                return self._held(frame, n, until, seen)
+            if not depth and isinstance(func, ast.Attribute) and func.attr in _ADDS \
+                    and isinstance(func.value, ast.Name):
+                return self._name(frame, func.value.id, until, seen, False, depth=1)
             return [UNREAD]
         out: list = []
         for child in kids:
@@ -283,11 +450,11 @@ class Writes:
                 out.append(UNREAD)
                 continue
             out += [w._replace(hidden=True)
-                    for w in self._name(child, name, None, seen, False, callers=False)]
+                    for w in self._name(child, name, None, seen, False, callers=False, depth=depth)]
             shape = self.shape_of(child.fn.node)
             if any(isinstance(r, ast.Return) and r.value is not None and shape.own(r)
                    and self._is(r.value, name) for r in ast.walk(child.fn.node)):
-                out += self._use(frame, call, until, seen, False)  # the result is the same dict
+                out += self._at(frame, call, until, seen, False, depth)  # the result is the same
         return out
 
     def _is(self, node, name: str) -> bool:
@@ -302,71 +469,9 @@ class Writes:
             return any(self._is(v, name) for v in node.values)
         return False
 
-    def _held(self, frame, node, until, seen: set) -> list:
-        """The dict is put inside `node`, a display or an argument of `append`: whoever gets that
-        gets the dict."""
-        shape = self.shape_of(frame.fn.node)
-        up = shape.parent.get(id(node))
-        if isinstance(up, ast.keyword):
-            up = shape.parent.get(id(up))
-        if isinstance(up, (ast.Dict, ast.List, ast.Tuple, ast.Set, ast.ListComp, ast.GeneratorExp, ast.Starred)):
-            return self._held(frame, up, until, seen)
-        if isinstance(up, ast.Call):
-            func = up.func
-            if isinstance(func, ast.Attribute) and func.attr in BOTO_CALLS or dynamo_keys.pure(func):
-                return []
-            if isinstance(func, ast.Attribute) and func.attr in _ADDS and isinstance(func.value, ast.Name):
-                return self._holder(frame, func.value.id, until, seen)
-            return [UNREAD]
-        if isinstance(up, (ast.Assign, ast.AnnAssign)):
-            targets = up.targets if isinstance(up, ast.Assign) else [up.target]
-            if not all(isinstance(t, ast.Name) for t in targets):
-                return [UNREAD]
-            return [w for t in targets for w in self._holder(frame, t.id, until, seen)]
-        if isinstance(up, ast.AugAssign) and isinstance(up.target, ast.Name):
-            return self._holder(frame, up.target.id, until, seen)
-        return [] if isinstance(up, _TESTS) else [UNREAD]
 
-    def _holder(self, frame, name: str, until, seen: set) -> list:
-        """A list or dict that has the dict in it: it may only be read or sent to DynamoDB."""
-        if (id(frame), name, "holder") in seen:
-            return []
-        seen.add((id(frame), name, "holder"))
-        shape, (uses, _nested, _rebound) = self._index(frame)
-        out: list = []
-        for n in uses.get(name, ()):
-            if until is not None and not dynamo_keys.runs_before(shape, until, n, None):
-                continue
-            up = shape.parent.get(id(n))
-            if isinstance(up, ast.Attribute) and up.value is n:
-                if up.attr not in _ADDS | dynamo_keys.DICT_READS | _DROPS:
-                    out.append(UNREAD)
-            elif isinstance(up, ast.Subscript) and up.value is n:
-                if isinstance(up.ctx, ast.Load) and not self._only_read(shape, up):
-                    out.append(UNREAD)
-            elif isinstance(up, ast.keyword) and up.arg is None:
-                continue
-            elif isinstance(up, (ast.keyword, ast.Call, ast.Assign, ast.AnnAssign, ast.Dict, ast.List, ast.Tuple)):
-                out += self._held(frame, n, until, seen)
-            elif not isinstance(up, _TESTS + (ast.For, ast.AsyncFor, ast.comprehension, ast.Subscript)):
-                out.append(UNREAD)
-        return out
-
-    def _only_read(self, shape, node) -> bool:
-        """`holder[k]`, one of the dicts inside, is read and not changed or handed on."""
-        up = shape.parent.get(id(node))
-        if isinstance(up, ast.Attribute):
-            return up.attr in dynamo_keys.DICT_READS
-        if isinstance(up, ast.Subscript) and up.value is node:
-            return isinstance(up.ctx, ast.Load) and self._only_read(shape, up)
-        if isinstance(up, ast.keyword):
-            call = shape.parent.get(id(up))
-            func = getattr(call, "func", None)
-            return up.arg is None or dynamo_keys.pure(func) \
-                or isinstance(func, ast.Attribute) and func.attr in BOTO_CALLS
-        if isinstance(up, ast.Call):
-            return dynamo_keys.pure(up.func)
-        return not isinstance(up, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
+def _tail(func) -> str:
+    return func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
 
 
 def _passed(frame, name: str) -> list:

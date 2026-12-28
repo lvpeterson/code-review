@@ -169,4 +169,4 @@ class Identity:
             return False
         if any(isinstance(n, ast.Constant) and str(n.value).lower() == "none" for n in ast.walk(algorithms)):
             return False
-        return "request" not in self.run.marks(frame, key)
+        return all("request" not in self.run.marks(frame, v) for v in (key, algorithms))
