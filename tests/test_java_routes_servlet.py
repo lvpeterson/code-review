@@ -656,3 +656,19 @@ def test_r5_reassigned_servlet_is_an_unknown_handler(tmp_path):
     for name, body in cases.items():
         rs = boot(tmp_path / name, {**bean(body), J + "T.java": TS, J + "U.java": u})
         assert next(r for r in rs if r.path == "/a").handler_name == "servlet", name
+
+
+def test_r5_no_web_server_leaves_registrations_unknown(tmp_path):
+    app = "package x; @SpringBootApplication @ServletComponentScan class App {{ {} }}"
+    w = {**bean(reg()), J + "W.java": ann('@WebServlet("/w")', "W"), J + "App.java": app.format("")}
+    run = "public static void main(String[] a) {{ new SpringApplicationBuilder(App.class).{}.run(a); }}"
+    cases = {
+        "properties": {"src/main/resources/application.properties": "spring.main.web-application-type=none\n"},
+        "profile yml": {"src/main/resources/application-batch.yml": "spring:\n  main:\n    web-application-type: NONE\n"},
+        "builder": {J + "App.java": app.format(run.format("web(WebApplicationType.NONE)"))},
+        "setter": {J + "Z.java": "package x; class Z { void f(SpringApplication s) { s.setWebApplicationType(NONE); } }"},
+    }
+    for name, files in cases.items():
+        rs = boot(tmp_path / name, {**w, **files})
+        assert not certain(rs) and not certain(rs, "/w"), name
+        assert "may not start a web server" in next(r for r in rs if r.path == "/a").meta["auth_unresolved"], name

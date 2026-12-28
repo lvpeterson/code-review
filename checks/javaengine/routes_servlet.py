@@ -72,6 +72,11 @@ _SERVLET_ANNOTATIONS = ("WebServlet", "WebFilter", "WebListener", "ServletCompon
 _ON_SERVLET = _SERVLET_ANNOTATIONS + ("WebInitParam", "MultipartConfig", "ServletSecurity", "RunAs",
                                       "DeclareRoles")
 _UNFOLLOWED_SOURCES = (".kt", ".groovy", ".scala")
+_JVM_SOURCES = (".java", *_UNFOLLOWED_SOURCES)
+_CONFIG_FILES = (".properties", ".yml", ".yaml")
+_NO_SERVER = re.compile(
+    r"(?i:web-?application-?type[\s'\"]*[=:][\s'\"]*none\b|web-?environment\s*[=:]\s*false\b)"
+    r"|WebApplicationType\s*\.\s*NONE\b|(?:\bweb|setWebApplicationType)\s*\(\s*NONE\b")
 _COMPONENTS = frozenset(("Configuration", "Component", "Service", "Repository", "Controller",
                          "RestController", "SpringBootApplication", "SpringBootConfiguration"))
 # annotations that do not decide whether a class or a `@Bean` method is registered
@@ -1145,6 +1150,27 @@ class _Discovery:
                                     for e in returned):
                 self.note(f"@Bean {m.name} builds a {_simple(declared)}", t, m.line)
 
+    # -- the unit as a whole -------------------------------------------------
+
+    def production(self, *suffixes: str):
+        """(path, text) of the non-test files with one of `suffixes`."""
+        for rel in self.model.all_files:
+            if not rel.endswith(suffixes) or rel.endswith(".gradle.kts"):
+                continue
+            module = self.model.module_of(rel).dir
+            if not _is_test_path(rel[len(module) + 1:] if module else rel):
+                yield rel, read_text_safe(self.model.root / rel)
+
+    def no_web_server(self) -> None:
+        """A Boot application told not to start a web server serves no servlet it registers."""
+        for rel, text in self.production(*_JVM_SOURCES, *_CONFIG_FILES):
+            if not _NO_SERVER.search(text):
+                continue
+            units_ = set(self.units_of(rel))
+            for reg in self.regs:
+                if reg.unit in units_ and not reg.source.startswith(("web.xml", "web-fragment.xml")):
+                    reg.reason = reg.reason or f"the app may not start a web server ({rel})"
+
     # -- servlet classes ---------------------------------------------------
 
     def chain(self, t: TypeDecl) -> tuple[list[TypeDecl], str | None]:
@@ -1289,6 +1315,7 @@ class _Discovery:
         self.registration_classes()
         self.other_registrations()
         self.unlisted_changes()
+        self.no_web_server()
         self.unmapped()
         return self.routes()
 
