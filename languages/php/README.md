@@ -13,8 +13,8 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
   or literal `include` is followed: into it with the arguments, and back with the
   return value, by-reference parameters, `global` variables and the variables an
   include shares. A finding is reported once, at the dangerous call; its text
-  names the first request value and how many others reach it, and the
-  functions passed.
+  names the first request value and how many others reach it, the functions
+  passed, and the files it is reached from (the first 20).
 - **Request input inside a called function** is seen where it reaches a
   dangerous call there, and where the function returns it or writes it to a
   by-reference parameter, a `global` variable or a property.
@@ -168,7 +168,7 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
 Not checked: the routes, login and permission checks of Laravel, Symfony and
 other frameworks, roles and ownership, mass assignment, Blade and Twig
 templates, CSRF protection, sessions and error handling, configuration,
-Composer dependencies.
+mail headers, links built from the `Host` header, Composer dependencies.
 Run `--sca` for known-vulnerable packages in `composer.lock`.
 
 ## Plain pages and their login

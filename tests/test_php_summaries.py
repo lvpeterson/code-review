@@ -61,6 +61,19 @@ def test_one_helper_many_callers(tmp_path):
     files = {"db": SINK, **{f"p{i:02}": f"run({GET}['k{i}']);\n" for i in range(20)}}
     (f,), _ = run(tmp_path, files)
     assert "$_GET['k0'] (p00.php line 2) (and 19 other sources)" in f.description
+    assert all(f"p{i:02}.php" in f.description for i in range(20))
+
+
+def test_every_page_behind_a_shared_reader_and_query_helper_is_named(tmp_path):
+    files = {"lib": fn("param", f"return {GET}[$k];\n", "$k"), "db": SINK,
+             **{f"v{i}": "run(param('id'));\n" for i in range(3)}}
+    (f,), _ = run(tmp_path, files)
+    assert f.file == "db.php" and "Reached from: v0.php, v1.php, v2.php." in f.description
+
+
+def test_pages_are_not_listed_when_the_text_names_the_only_one(tmp_path):
+    (f,), _ = run(tmp_path, {"db": SINK, "page": CALL})
+    assert "page.php" in f.description and "Reached from" not in f.description
 
 
 def test_the_result_does_not_depend_on_the_order_of_files(tmp_path):

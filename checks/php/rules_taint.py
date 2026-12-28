@@ -138,13 +138,17 @@ def _text(hit: Hit, found: str, rel: str, sources: list) -> str:
 def _finding(records: list, found: str) -> Finding:
     """One finding for a dangerous call, from all the ways a value was seen to reach it."""
     sources = sorted({s for hit, rel in records for s in _sources(hit, rel)}, key=_order)
+    places = sorted({rel for hit, rel in records if rel != hit.func.file})
     if found == "certain":
         records = [(h, rel) for h, rel in records if sources[0] in _sources(h, rel)]
     hit, rel = min(records, key=lambda r: (len(r[0].chain), r[0].chain, r[1], r[0].func.file))
     rule = _rule(hit)
     certain = found == "certain"
+    text = _text(hit, found, rel, sources)
+    if any(place not in text for place in places):
+        text += f" Reached from: {_listed(places)}."
     return Finding(check_id=rule.check_id, severity=rules_uses.severity_of(rule, hit, certain), title=rule.title,
-                   description=_text(hit, found, rel, sources), file=hit.func.file, line=hit.node.start_point[0] + 1,
+                   description=text, file=hit.func.file, line=hit.node.start_point[0] + 1,
                    confidence=None if certain else "REVIEW")
 
 
