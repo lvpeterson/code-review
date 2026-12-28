@@ -18,7 +18,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Literal
 
-from checks.jsengine import assumptions, casing, classes, flow, objuse, table_options, unless, writes
+from checks.jsengine import (assumptions, casing, classes, credential_writes, flow, objuse, table_options,
+                             unless, writes)
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, STATE_READERS, key_in, table_class
 from checks.jsengine.bindings import origins, resolve_function, resolve_value
 from checks.jsengine.exprs import callee_name as _callee_name
@@ -166,7 +167,7 @@ def _keys_given(name: str, args: list) -> list:
     return out
 
 
-def _other_use(n, parent, grand, written) -> set:
+def _other_use(n, parent, grand, written, reading=frozenset()) -> set:
     """For a reference `n` to an object that must not change: the keys that may be written through
     it, empty when it is only read. None stands for any key: aliased or handed on."""
     if not isinstance(parent, dict):
@@ -185,6 +186,8 @@ def _other_use(n, parent, grand, written) -> set:
             or k == "if" and parent.get("cond") is n or k == "cond" and parent.get("test") is n
             or k == "spread" or k is None and parent.get("spread")):
         return set()  # a test or a copy
+    if k == "call" and id(parent) in reading and any(a is n for a in parent.get("args") or []):
+        return set()
     if k == "call" and _assigner(parent):
         args = parent.get("args") or []
         if args and args[0] is n:
@@ -192,6 +195,45 @@ def _other_use(n, parent, grand, written) -> set:
         if args and args[0].get("k") == "obj":
             return set()  # copied into a new object
     return {None}
+
+
+def _replaced_globals(model) -> set:
+    """Which of `console` and `JSON` the project may replace or change: a name used in any way but
+    reading a member of it, or a member of it written."""
+    if "jsauth_replaced_globals" not in model.cache:
+        out = model.cache["jsauth_replaced_globals"] = set()
+        for f in model.ir.values():
+            out |= {n.get("local") for i in f.imports for n in i.names} & {"console", "JSON"}
+            for fn in f.functions:
+                out |= {p.name for p in fn.params} & {"console", "JSON"}
+                for n, parent, _ in walk_parents(fn.body):
+                    if n.get("k") == "var" and n.get("name") in ("console", "JSON"):
+                        out.add(n["name"])
+                    if n.get("k") == "name" and n.get("id") in ("console", "JSON") and not (
+                            (parent or {}).get("k") == "member" and parent.get("obj") is n):
+                        out.add(n["id"])
+                    elif n.get("k") in ("assign", "assignx"):
+                        for t in _targets(n.get("target")):
+                            out |= {x for x in ("console", "JSON")
+                                    if x in (t.get("prop"), (t.get("obj") or {}).get("id"),
+                                             (t.get("obj") or {}).get("prop"))}
+    return model.cache["jsauth_replaced_globals"]
+
+
+def _reading_calls(model, fn) -> set:
+    """The ids of the calls of `fn` that only read what they are given: the global `console.*`, and
+    `JSON.stringify` without a replacer function."""
+    out = set()
+    for n in _nodes(fn.body):
+        callee = n.get("callee") or {}
+        base = callee.get("obj") or {}
+        if n.get("k") != "call" or base.get("k") != "name" or base.get("sym") \
+                or base.get("id") in _replaced_globals(model):
+            continue
+        if base.get("id") == "console" or base.get("id") == "JSON" and callee.get("prop") == "stringify" \
+                and all(a.get("k") in ("null", "num", "str") for a in (n.get("args") or [])[1:]):
+            out.add(id(n))
+    return out
 
 
 def _context_names(f) -> tuple[set, set]:
@@ -255,7 +297,8 @@ def _is_app_context(model, rel, fn, e) -> bool:
 
 
 def _state_bindings(f, fn, loose):
-    """The names a pattern binds to the `state` of a context; "" when it is bound in another way."""
+    """(name, its node in the pattern) for what a pattern binds to the `state` of a context; the name
+    is "" when it is bound in another way."""
     patterns = [p.pattern for p in fn.params[:1] if p.pattern]
     patterns += [n["pattern"] for n in _nodes(fn.body) if n.get("k") == "var" and n.get("pattern")
                  and n.get("init") and _is_context(n["init"], loose, fn)]
@@ -264,9 +307,12 @@ def _state_bindings(f, fn, loose):
             value = p.get("value") or {}
             if p.get("spread"):
                 if fn.params and fn.params[0].pattern is not pattern:
-                    yield ""
+                    yield "", None
             elif p.get("key") == "state" and value.get("k") != "obj":
-                yield value.get("id", "") if value.get("k") == "name" else ""
+                if value.get("k") == "assignx":  # with a default
+                    value = value.get("target") or {}
+                if value.get("k") != "obj":
+                    yield value.get("id", "") if value.get("k") == "name" else "", value
 
 
 def _file_context_writes(model, rel, f, names) -> set:
@@ -285,18 +331,23 @@ def _file_context_writes(model, rel, f, names) -> set:
         refs = list(walk_parents(fn.body))
         written = {id(t) for n, _, _ in refs if n.get("k") in ("assign", "assignx")
                    for t in _targets(n.get("target"))}
-        for name in set(_state_bindings(f, fn, loose)):
+        reading = _reading_calls(model, fn)
+        bound = list(_state_bindings(f, fn, loose))
+        declared = {id(node) for _, node in bound}  # the name in its own pattern is no use of it
+        for name in {name for name, _ in bound}:
             if not name:
                 out.add("secret")
                 continue
             for g in f.functions:
+                if not (g is fn or fn.line <= g.line <= (fn.end_line or fn.line)):
+                    continue
                 inner = list(walk_parents(g.body))
                 wrote = {id(t) for n, _, _ in inner if n.get("k") in ("assign", "assignx")
                          for t in _targets(n.get("target"))}
-                if g is fn or fn.line <= g.line <= (fn.end_line or fn.line):
-                    for n, parent, grand in inner:
-                        if n.get("k") == "name" and n.get("id") == name:
-                            state_use(_other_use(n, parent, grand, wrote))
+                logs = _reading_calls(model, g)
+                for n, parent, grand in inner:
+                    if n.get("k") == "name" and n.get("id") == name and id(n) not in declared:
+                        state_use(_other_use(n, parent, grand, wrote, logs))
         for n, parent, grand in refs:
             k = n.get("k")
             if k in ("assign", "assignx"):
@@ -317,6 +368,9 @@ def _file_context_writes(model, rel, f, names) -> set:
             elif k == "call":
                 args = n.get("args") or []
                 name = _assigner(n)
+                # a merge into any `.state`, also of an object that is not known to be a context
+                if name and args and _state_holder(args[0]):
+                    state_use({key for key, _ in _keys_given(name, args[1:])})
                 if name and args and _is_context(args[0], sure, fn):
                     for key, value in _keys_given(name, args[1:]):
                         if key in _DENIAL_KEYS:
@@ -325,7 +379,7 @@ def _file_context_writes(model, rel, f, names) -> set:
                             out.add("secret")
             elif k == "member":
                 if n.get("prop") == "state" and _is_context(n.get("obj") or {}, loose, fn) and id(n) not in written:
-                    state_use(_other_use(n, parent, grand, written))
+                    state_use(_other_use(n, parent, grand, written, reading))
                 elif _is_app_context(model, rel, fn, n) and id(n) not in written:
                     if _other_use(n, parent, grand, written) & _DENIAL_KEYS:
                         out.add("deny")
@@ -349,6 +403,32 @@ def _context_writes(model) -> set:
             out |= _file_context_writes(model, rel, f, names[rel])
     model.cache["jsauth_context_writes"] = out
     return out
+
+
+def _is_middleware(fn) -> bool:
+    """Is the first parameter of `fn` an incoming request or context: is there a `next` or a response?"""
+    if _next_names(fn) & {p.name for p in fn.params[1:]}:
+        return True
+    return len(fn.params) > 1 and fn.params[1].name in ("next", "nxt", "res", "response")
+
+
+def _fallback_credential(model) -> bool:
+    """Does a middleware fill in the `authorization` header of the request with a value of its own?"""
+    if "jsauth_fallback" not in model.cache:
+        names = {}
+        for rel, f in model.ir.items():
+            found = {"ctx"} | {fn.params[0].name for fn in f.functions
+                               if fn.params and fn.params[0].name and _is_middleware(fn)}
+            names[rel] = (found, set(found))
+        _passed_contexts(model, names)
+        model.cache["jsauth_fallback"] = credential_writes.written(model, {r: n[0] for r, n in names.items()})
+    return model.cache["jsauth_fallback"]
+
+
+_FILLED = "the project fills in the request's `authorization` header, so a request without one may pass it"
+# table middleware that reads that header
+_HEADER_READERS = {"express-jwt", "koa-jwt", "express-basic-auth", "koa-basic-auth", "passport", "koa-passport",
+                   "@clerk/express"}
 
 
 def _memo(model, name: str) -> dict:
@@ -415,6 +495,8 @@ def _weak_auth(model, origin) -> str | None:
     if not site or site.get("k") != "call":
         return None
     pkg = _pkg(origin.key) if origin.key.startswith("npm:") else ""
+    if pkg in _HEADER_READERS and _fallback_credential(model):
+        return _FILLED
     if key_in(STATE_READERS, origin.key):
         if not assumptions.server_state_trusted():
             return assumptions.STATE_REASON
@@ -617,7 +699,11 @@ def _analyze_fn(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
     if key in memo:
         return memo[key]
     memo[key] = _Cls("unknown", "recursive middleware", files=[rel])  # cycle guard
-    memo[key] = res = _analyze_fn_body(model, rel, f, depth)
+    res = _analyze_fn_body(model, rel, f, depth)
+    if res.cls == "protective" and _fallback_credential(model) \
+            and credential_writes.reads(model, dict.fromkeys([rel, *res.files])):
+        res = _Cls("unknown", f"{f.name or '<anonymous>'} ({rel}:{f.line}): {_FILLED}", files=res.files)
+    memo[key] = res
     return res
 
 
