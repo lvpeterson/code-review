@@ -30,6 +30,8 @@ _RANK = {"unprotected": 0, "unknown": 1, "public": 2, "protected": 3}
 TRUST_AUTHZ_MAY_DENY = False
 NOT_TRUSTED = "custom authorization check not trusted yet (see README)"
 _NEVER_DENIES = " (its check never denies)"
+POST_REASON = "@PostAuthorize runs after the action"
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
 @dataclass
@@ -123,7 +125,7 @@ def _bean_verdict(model, call: str, dirs) -> tuple[str, str]:
 
 
 def _expr_verdict(model, name: str, ann: Annotation, f: FileIR, t: TypeDecl | None,
-                  m: Method | None, dirs=None) -> tuple[str, str]:
+                  m: Method | None, sec) -> tuple[str, str]:
     """('public' | 'unknown' | 'protected', reason) for a counted annotation's value. A 'public'
     with a reason comes from a bean check that never denies."""
     expr = ann.args.get("value")
@@ -138,18 +140,29 @@ def _expr_verdict(model, name: str, ann: Annotation, f: FileIR, t: TypeDecl | No
         if name in ("Secured", "RolesAllowed"):
             if v in _ANON_ROLES:
                 return "public", ""
+            needs = (v, "ROLE_" + v) if name == "RolesAllowed" and not v.startswith("ROLE_") else (v,)
+            why = security_spring.anonymous_passes(sec, needs)
+            if why:
+                out, reason = "unknown", reason or why
             continue
         verdict = spel_verdict(v)
         if verdict == "access_permit":
             return "public", ""
         if verdict == "unknown" and _BEAN_CALL.fullmatch(v):
-            got, why = _bean_verdict(model, v, dirs)
+            got, why = _bean_verdict(model, v, sec.dirs)
+            if got == "protected":
+                why = security_spring.anonymous_passes(sec, None)
+                got = "unknown" if why else got
             if got == "public":
                 hollow = _NEVER_DENIES
             elif got == "unknown":
                 out, reason = "unknown", reason or why
         elif verdict in ("unknown", "anonymous"):
             out = "unknown"
+        elif verdict in ("role", "authenticated"):
+            why = security_spring.anonymous_passes(sec, security_spring.spel_needs(v), verdict == "role")
+            if why:
+                out, reason = "unknown", reason or why
     if hollow and out == "protected" and len(values) == 1:
         return "public", hollow
     return ("unknown", reason) if hollow else (out, reason)
@@ -226,7 +239,7 @@ def _level(model, sec, anns: list[tuple[Annotation, FileIR]], t: TypeDecl | None
                     unknown = True
                     reason = reason or f"@{name} on {label}: {custom} changes how it is evaluated"
                 elif state == "on":
-                    v, why = _expr_verdict(model, name, inner, inner_f, t, m, sec.dirs)
+                    v, why = _expr_verdict(model, name, inner, inner_f, t, m, sec)
                     if v == "protected":
                         protected, source = True, f"@{name} on {label}"
                     elif v == "public":
@@ -426,6 +439,10 @@ def _method_verdict(model, sec, route) -> tuple[str, str, str]:
     method-over-class lookup. @EnableMethodSecurity applies all of them; legacy global method
     security applies only the first kind that has an annotation."""
     got = {s: _nearest_verdict(model, sec, route, s) for kind in _KINDS for s in kind}
+    safe = bool(route.methods) and not route.meta.get("methods_unresolved") \
+        and all(m.upper() in _SAFE_METHODS for m in route.methods)
+    if not safe and got["post"][0] == "protected":  # it cannot stop what the handler has done
+        got["post"] = ("unknown", "", POST_REASON)
 
     def under(mode: str) -> tuple[str, str, str]:
         if mode == "legacy":
@@ -598,7 +615,10 @@ def _url_one(model, sec, route, path: str, method: str, reactive: bool) -> AuthV
                         + (f": {r.reason}" if r.reason else "") for r in bad) \
             or "an ignoring rule might match this path"
         return AuthVerdict("unknown", "", why)
-    if any(c.reactive == reactive for c in sec.chains):
+    chained = any(c.reactive == reactive for c in sec.chains)
+    if sec.customized and (chained or sec.starter):
+        return AuthVerdict("unknown", "", sec.customized)
+    if chained:
         owner, mrule, amb = security_spring.select(sec, path, method, reactive=reactive)
         if amb:
             return AuthVerdict("unknown", "", _ambiguity_reason(sec, owner, reactive))
@@ -613,6 +633,10 @@ def _url_one(model, sec, route, path: str, method: str, reactive: bool) -> AuthV
                                               f"{NOT_TRUSTED}")
         if mrule.verdict in _PUBLIC_VERDICTS:
             return AuthVerdict("public", src)
+        if mrule.verdict in ("role", "authenticated"):
+            why = security_spring.anonymous_passes(sec, mrule.needs, mrule.verdict == "role")
+            if why:
+                return AuthVerdict("unknown", "", f"access rule in chain {owner.name}: {why}")
         if mrule.verdict in _PROTECTED_VERDICTS:
             return AuthVerdict("protected", src)
         return AuthVerdict("unknown", "", f"access rule in chain {owner.name} could not be evaluated")
@@ -627,6 +651,9 @@ def _url_one(model, sec, route, path: str, method: str, reactive: bool) -> AuthV
     if sec.starter:
         if sec.config_only is not None and not sec.config_only.issuperset(_annotated_stacks(sec, reactive)):
             return AuthVerdict("unknown", "", security_spring.NO_CONFIGURATION)
+        why = security_spring.anonymous_passes(sec, None, False)
+        if why:
+            return AuthVerdict("unknown", "", why)
         return AuthVerdict("protected", "Spring Boot default security")
     return _guarded(model, sec, route, reactive)
 
