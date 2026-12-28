@@ -336,7 +336,7 @@ class _Settings:
         if target is not None and _is_dev_settings(target.pf.rel):
             # Dev-only values never count, but where the file sets one again the shipped value is not proven.
             for k, v in self._state(target.name, stack).items():
-                if v.status != "absent":
+                if v.status != "absent" and (v.status, v.value) != (st[k].status, st[k].value):
                     st[k].shaky = True
             return
         if target is None or not top:
@@ -1149,7 +1149,8 @@ class Resolver:
         for node in mro:
             if node[0] == "p":
                 c = node[1]
-                if project.unproven_binding(c, "permission_classes"):
+                if project.unproven_binding(c, "permission_classes") \
+                        or project.assigned_to_class(c, "permission_classes"):
                     res.guards.append(pyauth.Guard("permission_classes", "unknown", twice=True, lowered=True))
                     return
                 for st in c.node.body:

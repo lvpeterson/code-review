@@ -145,7 +145,7 @@ _APPS = {
     "django": "from django.http import HttpResponse\ndef x(request):\n    return HttpResponse('ok')\n",
 }
 _ANY_WEB = ("shown as protected when it is not", "import path", "started from", "setattr", "library's attribute",
-            "class body")
+            "class body", "organization, team or tenant counts as ownership", "colleague's private record")
 _CLOSED = ("optional=True", "method_decorators", "MethodView", "dispatch_request", "main folder", "defined twice",
            "from another module", "inside a function", "role", "is_active")
 

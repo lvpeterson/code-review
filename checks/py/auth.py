@@ -590,6 +590,9 @@ def settle(project: PyProject, module: str, dotted: str, g: "Guard",
     """`g`, the verdict on the code that was read for `dotted`, checked against the other things it may be: a
     guard protects only when it is proven which code it is and that this code denies."""
     sym = g.symbol
+    if g.verdict == "never" and project.by_ending(module, dotted):
+        # a bare module name matched by the ending of a path alone: never a certain result
+        return Guard(g.name, "unknown", sym, twice=True, was_never=True, lowered=g.lowered)
     if g.verdict == "protects":
         if project.ambiguous(module, dotted) or sym is not None and leans(project, sym):
             return Guard(g.name, "unknown", sym, twice=True, lowered=True)

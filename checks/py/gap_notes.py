@@ -150,11 +150,12 @@ def _login_note(project: PyProject, running) -> list:
         return []
     parts = ["where a folder above the importing file holds a module, a file of the same name in another folder of the "
              "import path (PYTHONPATH, sys.path, or the folder the app is started from) is not looked for",
-             "a check replaced by setattr or __dict__, by assigning to a library's attribute "
-             "(`flask_login.login_required = ...`), or by a dependency_overrides mapping built elsewhere is read as written",
+             "a check replaced by setattr or __dict__, or by assigning to a library's attribute "
+             "(`flask_login.login_required = ...`), is read as written",
              "a name bound in a class body and used as a decorator in that class is read as the module's"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
-            "Check these by hand."]
+            "A match on the user's organization, team or tenant counts as ownership, so a colleague's private record in the "
+            "same organization can be open without a finding. Check these by hand."]
 
 
 def _imports_graphql(project: PyProject) -> bool:

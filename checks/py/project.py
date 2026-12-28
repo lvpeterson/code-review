@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import builtins
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
@@ -25,6 +26,7 @@ _VENV_NAMES = frozenset({"env", ".env"})
 _ROOT_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg", "manage.py")
 _MAX_HOPS = 10
 _MAX_TWINS = 8  # more files than this for one name: ambiguous, the rest are not read
+_BY_ENDING = "<by ending>"
 
 
 def _names(modules: str, names: str) -> dict[str, tuple[str, ...]]:
@@ -116,27 +118,49 @@ def _written(node: ast.AST) -> Optional[str]:
     return ".".join([node.id, *reversed(names)]) if isinstance(node, ast.Name) else None
 
 
+class _Target(str):
+    """What a name is bound to, with how many of its leading parts the statement imports as modules. 0: a plain
+    `import a.b`, whose paths are kept per module."""
+    mods = 0
+
+    def __new__(cls, target: str, mods: int) -> "_Target":
+        got = super().__new__(cls, target)
+        got.mods = mods
+        return got
+
+
+_ABOVE = re.compile(r"^__above\d+__(\.|$)")
+
+
+def _climb(node: ast.ImportFrom, pkg: str) -> list:
+    """The package a relative import starts from, as name parts. One that climbs to the top of the module name or
+    past it (the name starts at a marked folder) starts at a name no library has."""
+    parts = pkg.split(".") if pkg else []
+    up = node.level - 1
+    if up and up >= len(parts):
+        return [f"__above{up - len(parts) + 1}__"]
+    return parts[:len(parts) - up]
+
+
 def _imported(node: ast.AST, pkg: str) -> list:
     """(local name, dotted target) for each name an import statement binds; a star gives ("*", module)."""
     if isinstance(node, ast.Import):
-        return [(a.asname, a.name) if a.asname else (a.name.split(".")[0],) * 2 for a in node.names]
+        return [(a.asname, _Target(a.name, a.name.count(".") + 1)) if a.asname
+                else (a.name.split(".")[0], _Target(a.name.split(".")[0], 0)) for a in node.names]
     base = node.module or ""
     if node.level:
-        parts = pkg.split(".") if pkg else []
-        up = node.level - 1
-        if up > len(parts):
-            return []
-        parts = parts[:len(parts) - up]
+        parts = _climb(node, pkg)
         if base:
             parts.append(base)
         base = ".".join(parts)
+    mods = base.count(".") + 1 if base else 0
     out = []
     for a in node.names:
         if a.name == "*":
             if base:
                 out.append(("*", base))
         else:
-            out.append((a.asname or a.name, f"{base}.{a.name}" if base else a.name))
+            out.append((a.asname or a.name, _Target(f"{base}.{a.name}" if base else a.name, mods or 1)))
     return out
 
 
@@ -341,6 +365,9 @@ class PyProject:
         self._enclosing: dict[str, dict] = {}
         self._locals: dict[int, dict] = {}
         self._lookups: dict[tuple[str, str], tuple] = {}
+        self._dotted_imports: dict[str, set] = {}  # module -> the `a.b.c` of its plain imports
+        self._module_names: dict[str, set] = {}  # module -> what its body binds (`_may_bind`)
+        self.overrides_unread = False  # `dependency_overrides` is used in a way that does not show every key
         self._build()
         self._replacements()
 
@@ -458,6 +485,8 @@ class PyProject:
                     sym = self.resolve(self.at(mod.name, key, written), written, True)
                     if sym is not None:
                         found.append((sym.module.partition("#")[0], sym.qualname, node))
+            if "dependency_overrides" in mod.pf.text:
+                self.overrides_unread = self.overrides_unread or not self._overrides_read(mod)
         for module, name, node in found:
             meanings = self._rebound[module].setdefault(name, {})
             if not meanings:
@@ -469,6 +498,65 @@ class PyProject:
                     target = self._bindings[module][name]
                     meanings[("i", target)] = ("import", target)
             meanings[("r", id(node))] = ("other", None)
+
+    def _overrides_read(self, mod: Module) -> bool:
+        """Every use of `dependency_overrides` in `mod` shows which dependencies it replaces."""
+        def of_overrides(n) -> bool:
+            return isinstance(n, ast.Attribute) and n.attr == "dependency_overrides"
+
+        def named(key: Optional[ast.expr]) -> bool:
+            """A function or class, or an import: not a parameter, a loop variable or a built value."""
+            written = _written(key) if key is not None else None
+            if not written:
+                return False
+            here = self.at(mod.name, key, written)
+            sym = self.resolve(here, written, True)
+            if sym is None:
+                return self.binding(here, written.split(".")[0]) is not None
+            return "#" not in sym.module or sym.kind != "assign"
+
+        def mapping(value) -> bool:
+            return isinstance(value, ast.Dict) and all(named(k) for k in value.keys) or of_overrides(value)
+
+        seen: set = set()  # the uses that are accounted for
+        for node in ast.walk(mod.pf.tree):
+            used, ok = None, True
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                for t in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    if of_overrides(t):
+                        seen.add(id(t))
+                        if node.value is not None and not mapping(node.value):
+                            return False
+                        if of_overrides(node.value):
+                            seen.add(id(node.value))
+            elif isinstance(node, ast.Subscript) and of_overrides(node.value):
+                used, ok = node.value, isinstance(node.ctx, ast.Del) or isinstance(node.ctx, ast.Load) or named(node.slice)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and of_overrides(node.func.value):
+                method = node.func.attr
+                if method in ("clear", "pop", "get", "copy", "keys"):
+                    used = node.func.value
+                elif method == "update":
+                    used, ok = node.func.value, not node.keywords and all(mapping(a) for a in node.args)
+                    seen.update(id(a) for a in node.args if of_overrides(a))
+            if not ok:
+                return False
+            if used is not None:
+                seen.add(id(used))
+        return all(id(n) in seen for n in ast.walk(mod.pf.tree) if of_overrides(n))
+
+    def assigned_to_class(self, cls: Symbol, attr: str) -> bool:
+        """`SomeClass.<attr> = ...` written for `cls` outside its body, also through a module."""
+        hit = self.__dict__.get("_class_assigns")
+        if hit is None:
+            hit = self._class_assigns = set()
+            for mod in self.iter_modules():
+                for n in ast.walk(mod.pf.tree):
+                    if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load):
+                        name = _written(n.value)
+                        got = self.resolve(self.at(mod.name, n, name), name, True) if name else None
+                        if got is not None and got.kind == "class":
+                            hit.add((got.module, got.qualname, n.attr))
+        return (cls.module, cls.qualname, attr) in hit
 
     def _attribute_target(self, mod: Module, target: ast.Attribute, node: ast.AST) -> list:
         """[(module, name, statement)] for an assignment to an attribute that is a project module's or class's."""
@@ -525,12 +613,14 @@ class PyProject:
         return self._files_for(importer, name, guard, suffix)[0]
 
     def _files_for(self, importer: Module, name: str, guard: bool, suffix: bool = True) -> tuple:
-        """(files, the one to read when there are several and the name has no module of its own).
+        """(files, the one to read when there are several and the name has no module of its own, whether they are
+        matched by the ending of their path alone).
 
         Any folder above the importer may be on the run-time path, marker or not; a marked root nearest to the
         importer wins over the folders above it. With nothing there, any project file (tests left out) whose path
         ends in the dotted name may be it. A bare name could as well be a library, so from a package folder or by
-        its ending it is only taken for a guard (`guard`)."""
+        its ending it is only taken for a guard (`guard`). A name of the standard library is no exception: the
+        project's folder comes first on the path."""
         key = (importer.name, name, guard, suffix)
         hit = self._cand_cache.get(key)
         if hit is not None:
@@ -539,9 +629,9 @@ class PyProject:
         local = self._local.get(importer.name, {}).get(name)
         if name in relative:
             got = relative[name]
-            hit = ([got] if got is not None else [], None)
+            hit = ([got] if got is not None else [], None, False)
         elif local is not None:
-            hit = ([local], None)
+            hit = ([local], None, False)
         else:
             parts = tuple(name.split("."))
             here = tuple(importer.pf.rel.replace("\\", "/").split("/"))[:-1]
@@ -555,7 +645,7 @@ class PyProject:
             found: dict = {}  # rel -> (depth of the folder, marked root or script folder, the file)
             for base in [*(here[:i] for i in range(len(here) + 1)), script]:
                 marked = base in self._roots or bool(script) and base == script
-                if not marked and (library or lambda_code or bare and self._is_package_dir(base)):
+                if not marked and (lambda_code or bare and self._is_package_dir(base)):
                     continue
                 stem = "/".join(base + parts)
                 for rel in (stem + "/__init__.py", stem + ".py"):
@@ -567,12 +657,14 @@ class PyProject:
                 found = {rel: v for rel, v in found.items() if v[0] >= nearest}
             files = [v[2] for v in found.values()]
             first = next((v[2] for v in found.values() if v[1]), None)
-            if not files and suffix and not library and not lambda_code and (len(parts) > 1 or guard):
+            ending = False
+            if not files and suffix and (guard or not library) and not lambda_code and (len(parts) > 1 or guard):
                 files = [got for got in self._by_suffix(name) if got is not importer.pf and got is not importer
                          and getattr(got, "pf", None) is not importer.pf]
+                ending = bool(files)
             if first is None and guard:
                 first = next((f for f in files if isinstance(f, Module)), None)
-            hit = (files, first)
+            hit = (files, first, ending)
         self._cand_cache[key] = hit
         return hit
 
@@ -607,7 +699,7 @@ class PyProject:
             got = local.get(name)
             if got is not None:
                 return got
-        near, first = self._files_for(importer, name, guard)
+        near, first, _ = self._files_for(importer, name, guard)
         if len(near) == 1:
             return near[0] if isinstance(near[0], Module) else None  # None: that file did not parse
         got = self.module(name)
@@ -639,17 +731,23 @@ class PyProject:
             if not isinstance(node, ast.ImportFrom) or not node.level:
                 continue
             up = node.level - 1
-            if up > len(names) or up > len(here):
-                continue
-            base, folder = names[:len(names) - up], here[:len(here) - up]
-            if base:
-                table[".".join(base)] = at(folder)
+            # The level counts folders, whatever the module name is made of. A folder outside the scan is not read.
+            base, inside = _climb(node, pkg), up <= len(here)
+            climbs, folder = bool(up) and up >= len(names), here[:len(here) - up] if inside else ()
+
+            def put(key: list, found_in: tuple) -> Optional[object]:
+                got = table[".".join(key)] = at(found_in) if inside else None
+                return got
+
+            top = put(base, folder) if base else None
             for part in (node.module or "").split(".") if node.module else []:
                 base, folder = base + [part], folder + (part,)
-                table[".".join(base)] = at(folder)
+                top = put(base, folder)
             for a in node.names:
-                if a.name != "*":
-                    table[".".join(base + [a.name])] = at(folder + (a.name,))
+                got = put(base + [a.name], folder + (a.name,)) if a.name != "*" else None
+                if climbs and top is None and got is None:
+                    # never a library's name: what it is bound to is not known
+                    self._unresolved_mods.add(".".join(base + ([a.name] if a.name != "*" else [])))
         if table:
             self._relmap[mod.name] = table
 
@@ -762,7 +860,12 @@ class PyProject:
         from_star: dict[str, str] = {}  # names bound from _LIBRARY_STARS
         sources: dict[str, set] = {}  # name -> every target an import anywhere in the module gives it
 
+        paths = self._dotted_imports[mod.name] = set()
+
         def bind(node: ast.AST, top: bool) -> None:
+            if isinstance(node, ast.Import):
+                paths.update(a.name for a in node.names if not a.asname)
+
             def put(k: str, v: str) -> None:
                 if top:
                     binds[k] = v
@@ -908,6 +1011,7 @@ class PyProject:
         self._symbols[key], self._bindings[key], self._rebound[key] = syms, binds, rebound
         self._stars[key] = self._stars[m.name]
         self._top[key] = self._top[m.name]
+        self._dotted_imports[key] = self._dotted_imports[m.name]
         if m.name in self._relmap:
             self._relmap[key] = self._relmap[m.name]
         if m.name in self._local:
@@ -984,6 +1088,7 @@ class PyProject:
         """The unparsed file an import of `name` in `importer` loads, None when a parsed module answers."""
         if not self._unparsed_mods or self._find(importer, name) is not None:
             return None
+        name = _ABOVE.sub("", name)
         hit = self._unparsed_mods.get(name)
         if hit is not None:
             return hit
@@ -1047,7 +1152,7 @@ class PyProject:
     # -- names with more than one meaning -----------------------------
 
     def lookup(self, module: str, dotted: str) -> tuple:
-        """(ambiguous, redefined, outcomes) for `dotted` as seen from `module`. Ambiguous: some hop to it (a
+        """(ambiguous, redefined, outcomes, `by_ending`) for `dotted` as seen from `module`. Ambiguous: some hop to it (a
         re-export, a star import, the module lookup, the head of a dotted name) has more than one definition or
         file. Redefined: ambiguous, and it is a function, class or import that differs, not only an assigned
         value. Outcomes: every Symbol it may stand for, and the dotted name of every library one."""
@@ -1060,9 +1165,11 @@ class PyProject:
             if m is not None:
                 self._walk_name(m, tuple(dotted.split(".")), out, files, set(), 0)
             many = bool(files) or len(out) > 1
+            defined = [k for k in out if k[0] != "b"]
             hit = self._lookups[key] = (
-                many, bool(files) or len(out) > 1 and any(k[0] not in ("a", "o") for k in out),
-                [v for v in out.values() if v is not None])
+                many, any(f != _BY_ENDING for f in files)
+                or len(defined) > 1 and any(k[0] not in ("a", "o") for k in defined),
+                [v for v in out.values() if v is not None], _BY_ENDING in files)
         return hit
 
     def ambiguous(self, module: str, dotted: str) -> bool:
@@ -1070,6 +1177,10 @@ class PyProject:
 
     def redefined(self, module: str, dotted: str) -> bool:
         return self.lookup(module, dotted)[1]
+
+    def by_ending(self, module: str, dotted: str) -> bool:
+        """What `dotted` stands for is a file matched to a bare module name by the ending of its path alone."""
+        return self.lookup(module, dotted)[3]
 
     def _walk_name(self, m: Module, parts: tuple, out: dict, files: list, seen: set, hops: int) -> None:
         if hops > _MAX_HOPS or not parts or not all(parts) or (m.name, parts) in seen:
@@ -1131,10 +1242,65 @@ class PyProject:
         return any(sm is not None and (name in self._symbols[sm.name] or name in self._top[sm.name])
                    for sm in (self._find(pk, src, True) for src in self._stars[pk.name]))
 
-    def _package_step(self, m: Module, full: tuple) -> Optional[tuple]:
+    def _module_parts(self, m: Module, target: str, full: tuple) -> int:
+        """How many leading parts of `full` the import that bound `target` loads as modules."""
+        mods = getattr(target, "mods", 0)
+        if mods:
+            return mods
+        for path in self._dotted_imports.get(m.name, ()):
+            parts = path.split(".")
+            n = 0
+            while n < min(len(parts), len(full)) and parts[n] == full[n]:
+                n += 1
+            mods = max(mods, n)
+        return mods or 1
+
+    def _may_bind(self, mod: Module, name: str) -> bool:
+        """`from <mod> import name` may give something: the module body binds `name`, it is a submodule, or what
+        the module binds cannot be read off it, here or in what it star-imports."""
+        todo, seen = [mod], {mod.name}
+        while todo:  # not recursion: star imports can chain through many modules
+            m = todo.pop()
+            names = self._module_names.get(m.name)
+            if names is None:
+                pkg = m.name if m.is_package else m.name.rpartition(".")[0]
+                names = self._module_names[m.name] = {*_meanings(m.pf.tree.body, pkg), *self._top[m.name]}
+                for n in ast.walk(m.pf.tree):
+                    if isinstance(n, ast.Global):
+                        names.update(n.names)
+            if name in names or "__getattr__" in names or "globals()" in m.pf.text \
+                    or "sys.modules[__name__]" in m.pf.text:
+                return True
+            if m.is_package:
+                folder = m.pf.rel.replace("\\", "/").rpartition("/")[0]
+                stem = f"{folder}/{name}" if folder else name
+                if any(rel in self._by_rel or rel in self._unparsed_rels
+                       for rel in (stem + ".py", stem + "/__init__.py")) or (self.root / stem).is_dir():
+                    return True
+            for src in self._stars[m.name]:
+                sm = self._find(m, src, True)
+                if sm is None:
+                    if src not in _LIBRARY_STARS:
+                        return True
+                elif sm.name not in seen:
+                    seen.add(sm.name)
+                    todo.append(sm)
+        return False
+
+    def _matching(self, m: Module, full: tuple, i: int, guard: bool, suffix: bool = True) -> tuple:
+        """(whether several files match the module `full[:i]`, the files that count). Of several files, one counts
+        only if it may have the next name of the import, or did not parse. With none, the import is a library's."""
+        files = self._candidates(m, _dotted(full[:i]), guard, suffix)
+        if len(files) < 2 or i >= len(full):
+            return len(files) > 1, files
+        return True, [f for f in files if not isinstance(f, Module) or self._may_bind(f, full[i])]
+
+    def _package_step(self, m: Module, full: tuple, target: str) -> Optional[tuple]:
         """(package, how many parts name it) for the first package on the way to `full` that binds the next
-        part although a submodule of that name exists."""
-        for j in range(1, len(full)):
+        part although a submodule of that name exists. The module path of an import is never looked up in a
+        package: `from a.b import n` loads the module `a.b`, whatever `a` calls `b`. Only the step from it to
+        `n`, and the steps after that, are."""
+        for j in range(max(1, self._module_parts(m, target, full)), len(full)):
             pk = self._find(m, _dotted(full[:j]), True)
             if pk is None or not pk.is_package or pk.pf is m.pf:
                 continue
@@ -1145,7 +1311,7 @@ class PyProject:
     def _walk_target(self, m: Module, target: str, rest: tuple, out: dict, files: list, seen: set,
                      hops: int) -> None:
         full = tuple(target.split(".")) + rest
-        step = self._package_step(m, full)
+        step = self._package_step(m, full, target)
         if step is not None:
             pk, j = step
             had = len(out), len(files)
@@ -1157,10 +1323,16 @@ class PyProject:
             found = self._find(m, _dotted(full[:i]), True)
             if found is None:
                 continue
-            if any(len(self._candidates(m, _dotted(full[:j]), True, j == i)) > 1 for j in range(1, i + 1)):
+            several, matching = self._matching(m, full, i, True)
+            if several and not matching:
+                break  # none of these files has the name: the import is the library's
+            if len(matching) > 1 or any(len(self._candidates(m, _dotted(full[:j]), True, False)) > 1 for j in range(1, i)):
                 files.append(_dotted(full[:i]))
-            near = [c for c in self._candidates(m, _dotted(full[:i]), True) if isinstance(c, Module)]
-            for c in near[:_MAX_TWINS] if len(near) > 1 else [found]:
+            near = [c for c in matching if isinstance(c, Module)] if several else [found]
+            if not near:
+                files.append(_dotted(full[:i]))  # only a file that did not parse has it
+            before = set(out)
+            for c in near[:_MAX_TWINS]:
                 if i == len(full):
                     out[("m", c.name)] = None
                     continue
@@ -1168,6 +1340,14 @@ class PyProject:
                 self._walk_name(c, full[i:], out, files, seen, hops + 1)
                 if len(near) > 1 and len(out) == had:
                     out[("m", c.name)] = None
+            # A bare name matched by the ending of a path alone is as likely the library of that name.
+            if i == 1 and self._files_for(m, full[0], True)[2] and any(k[0] != "e" for k in set(out) - before):
+                out[("b", _dotted(full))] = _dotted(full)
+                files.append(_BY_ENDING)
+                if getattr(target, "mods", 0):
+                    files.append(_dotted(full))  # `from <name> import x`: the file may be another definition of x
+                # After a plain `import <name>`, `<name>.x(...)` in a body is not another definition: a guard that
+                # calls the library stays proven. The name itself is still ambiguous.
             return
         out[("e", _dotted(full))] = _dotted(full)
 
@@ -1180,6 +1360,12 @@ class PyProject:
             return None, False, []
         m = self.module(importer)
         near = [c for c in self._candidates(m, mod_name, True) if isinstance(c, Module)] if m is not None else []
+        if len(near) > 1:
+            near = [c for c in near if self._may_bind(c, name.split(".")[0])]
+            if not near:
+                return None, False, []
+            if found not in near:
+                found = near[0]
         mods = near[:_MAX_TWINS] if len(near) > 1 else [found]
         every = [o for c in mods for o in self.lookup(c.name, name)[2] if isinstance(o, Symbol)]
         return self.resolve(found.name, name, True), len(mods) > 1 or self.ambiguous(found.name, name), every
@@ -1206,7 +1392,7 @@ class PyProject:
         target = self._bindings[m.name].get(parts[0])
         if target is not None:
             full = tuple(target.split(".")) + parts[1:]
-            step = self._package_step(m, full)
+            step = self._package_step(m, full, target)
             if step is not None:
                 return self._resolve(step[0].name, full[step[1]:], seen, hops + 1, guard)
             for i in range(len(full), 0, -1):
@@ -1215,6 +1401,11 @@ class PyProject:
                 if found_mod is not None:
                     if i == len(full):
                         return None
+                    several, matching = self._matching(m, full, i, guard)
+                    if several and found_mod not in matching:
+                        found_mod = next((c for c in matching if isinstance(c, Module)), None)
+                        if found_mod is None:
+                            return None
                     return self._resolve(found_mod.name, full[i:], seen, hops + 1, guard)
             return None
         if not parts[0].startswith("_"):

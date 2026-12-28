@@ -27,7 +27,7 @@ from checks.py.registrars import DIRECT, scan as scan_registrars, view_target as
 from checks.py.restful import LIBRARY_VIEWS, bindings as list_bindings, list_runs, takes_verb_dict
 from checks.py.surface import HTTP_METHODS, return_kind
 from core.registry import register
-from languages.python._app_index import AppIndex
+from languages.python._app_index import AppIndex, object_doubt
 from languages.python._ast_utils import (
     dotted_name,
     literal,
@@ -88,6 +88,8 @@ class _Registry:
     vague: set = field(default_factory=set)  # keys whose prefix is not a literal somewhere
     # child key -> [(parent key, prefix override or None)]
     mounts: dict = field(default_factory=dict)
+    # child key -> the objects it may be mounted on, where the parent's name stands for more than one
+    doubts: dict = field(default_factory=dict)
 
 
 def _key(project, module: str, dotted: str) -> _Key:
@@ -181,8 +183,13 @@ def _collect(project) -> _Registry:
                     prefix = p if isinstance(p, str) else None
                 if _vague_prefix(node, mounting=attr):
                     reg.vague.add(_key(project, mod.name, child))
-                reg.mounts.setdefault(_key(project, mod.name, child), []).append(
-                    (_key(project, mod.name, parent), prefix or None))
+                above = object_doubt(project, mod.name, node, parent)
+                below = object_doubt(project, mod.name, node, child)
+                mount = (_key(project, mod.name, parent), prefix or None)
+                for key in {_key(project, mod.name, child), *(below[0] if below else ())}:
+                    reg.mounts.setdefault(key, []).append(mount)
+                    if above:
+                        reg.doubts.setdefault(key, set()).update(above[0])
     return reg
 
 
@@ -289,6 +296,7 @@ class _RouteInfo:
     endpoints: list = field(default_factory=list)
     endpoint_certain: bool = False
     chains: list = field(default_factory=list)
+    doubt: frozenset = frozenset()  # objects on the way that may be others (`object_doubt`)
 
 
 @dataclass
@@ -498,7 +506,7 @@ def _class_guards(project, cls, methods: list) -> tuple:
     return found, public
 
 
-def _obj_guards(project, reg, chains: list, methods: list) -> list:
+def _obj_guards(project, reg, chains: list, methods: list, doubt: frozenset = frozenset()) -> list:
     """Api/Namespace `decorators=` apply to every resource mounted under them."""
     shared = set.intersection(*(set(c) for c in chains)) if chains else set()
     out: list = []
@@ -510,7 +518,7 @@ def _obj_guards(project, reg, chains: list, methods: list) -> list:
                 continue
             seen.add(key)
             gs, _ = _attr_guards(project, obj.module, obj.decorators, methods)
-            out += gs if key in shared else _downgrade(gs)
+            out += gs if key in shared and key not in doubt else _downgrade(gs)
     return out
 
 
@@ -535,7 +543,9 @@ def _endpoints(reg, owner_key, chains: list, base) -> tuple:
     return list(dict.fromkeys(cands)), certain
 
 
-def _make_info(project, reg, module, owner_key, guard_exprs, all_names, sym, methods, base) -> _RouteInfo:
+def _make_info(project, reg, module, owner_key, guard_exprs, all_names, sym, methods, base,
+               owner: Optional[tuple] = None) -> _RouteInfo:
+    """`owner`: what `object_doubt` says of the name the route is registered on."""
     found, public = _classify(project, module, guard_exprs)
     public = public or any(n.rpartition(".")[2] in _PUBLIC_LEAVES for n in all_names)
     if sym is not None and sym.kind == "class":
@@ -543,9 +553,14 @@ def _make_info(project, reg, module, owner_key, guard_exprs, all_names, sym, met
         found += g
         public = public or p
     chains = _chains(reg, owner_key)
-    found += _obj_guards(project, reg, chains, methods)
+    doubt = set(owner[0] if owner else ())
+    for key in (k for chain in chains for k in chain):
+        doubt |= reg.doubts.get(key, set())
+    found += _obj_guards(project, reg, chains, methods, frozenset(doubt))
+    if owner and owner[1]:  # the other object may be an Api with `decorators=`
+        found.append(pyauth.Guard("<object>", "unknown", twice=True))
     eps, certain = _endpoints(reg, owner_key, chains, base)
-    return _RouteInfo(found, public, eps, certain, chains)
+    return _RouteInfo(found, public, eps, certain, chains, frozenset(doubt))
 
 
 def _as_view_name(project, module: str, expr, depth: int = 0):
@@ -674,7 +689,7 @@ def _hook_owner(project, reg, module: str, owner_dotted: str, attr: str):
 def _collect_hooks(project, reg, route_mods: dict) -> list:
     hooks: list = []
 
-    def add(mod, fn, owner_dotted, attr, unconditional, sym=None, twice=False):
+    def add(mod, fn, owner_dotted, attr, unconditional, sym=None, twice=False, at=None):
         if mod.is_test:
             return  # hooks in test modules never count
         sym = sym or Symbol(mod.name, f"{fn.name}@{fn.lineno}", "function", fn)
@@ -693,10 +708,12 @@ def _collect_hooks(project, reg, route_mods: dict) -> list:
         if twice:  # the name it is registered by stands for more than one function
             exempt.unresolved = exempt.twice = True
         register(mod, fn.name, fn.lineno, owner_dotted, attr, unconditional, exempt, lowered or exempt.twice, silent,
-                 switched)
+                 switched, at)
 
     def register(mod, name, line, owner_dotted, attr, unconditional, exempt, lowered=False, silent=False,
-                 switched=False):
+                 switched=False, at=None):
+        if at is not None and object_doubt(project, mod.name, at, owner_dotted):
+            exempt.unresolved = exempt.twice = lowered = True  # which object gets the hook is not known
         scope, key, owner = _hook_owner(project, reg, mod.name, owner_dotted, attr)
         confident = unconditional
         if owner is not None:
@@ -713,7 +730,7 @@ def _collect_hooks(project, reg, route_mods: dict) -> list:
                 for deco in parse_decorators(node):
                     owner, _, attr = deco.dotted.rpartition(".")
                     if owner and attr in _HOOK_ATTRS:
-                        add(mod, node, owner, attr, id(node) in top)
+                        add(mod, node, owner, attr, id(node) in top, at=deco.node)
             elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                   and node.func.attr in _HOOK_ATTRS and len(node.args) == 1):
                 owner, target = dotted_name(node.func.value), dotted_name(node.args[0])
@@ -725,13 +742,13 @@ def _collect_hooks(project, reg, route_mods: dict) -> list:
                     if twice and not pyauth.body_denies(project, fsym) and pyauth.any_denies(project, here, target):
                         if not mod.is_test:
                             register(mod, target, node.lineno, owner, node.func.attr, id(node) in top_calls,
-                                     guards.Exempt(unresolved=True, twice=True))
+                                     guards.Exempt(unresolved=True, twice=True), at=node)
                         continue
                     add(project.module(sym.module.partition("#")[0]) or mod, sym.node, owner, node.func.attr,
-                        id(node) in top_calls, fsym, twice)
+                        id(node) in top_calls, fsym, twice, at=node)
                 elif owner and target and not mod.is_test and project.unparsed_origin(here, target):
                     register(mod, target, node.lineno, owner, node.func.attr, id(node) in top_calls,
-                             guards.Exempt(unresolved=True))
+                             guards.Exempt(unresolved=True), at=node)
     return hooks
 
 
@@ -759,7 +776,8 @@ def _scope_applies(reg, hook: _Hook, chains: list) -> str:
 
 def _hook_effect(reg, hook: _Hook, route: Route, info: Optional[_RouteInfo]) -> str:
     """"yes": the hook certainly runs for this route; "no": certainly not; "maybe"."""
-    scope = _scope_applies(reg, hook, info.chains if info else [(None,)])
+    scope = "maybe" if info and hook.key in info.doubt else \
+        _scope_applies(reg, hook, info.chains if info else [(None,)])
     if scope == "no":
         return "no"
     ex = hook.exempt
@@ -953,7 +971,9 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                 base = explicit or name.lower()
             decided = [] if hidden else methods  # a dict of decorators cannot cover methods that are not known
             info = _make_info(project, reg, guard_module, owner_key, [d.node for d in decos],
-                              [d.dotted for d in decos], sym, decided, base)
+                              [d.dotted for d in decos], sym, decided, base,
+                              object_doubt(project, owner_module, node, owner_dotted)
+                              if owner_dotted and (via is None or via.owner_known) else None)
             expr = _arg_or_kw(node, 2, "view_func") if attr == "add_url_rule" else (node.args or [None])[0]
             referred = _expr_dotted(expr) if expr is not None else None
             if referred and project.ambiguous(project.at(view_module, expr, referred), referred):
@@ -1025,7 +1045,8 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                     explicit = _explicit_endpoint(ep_node)
                     info = _make_info(project, reg, mod.name, owner_key, guard_exprs,
                                       [d.dotted for d in others], sym, methods,
-                                      explicit if explicit is not None else node.name)
+                                      explicit if explicit is not None else node.name,
+                                      object_doubt(project, mod.name, deco.node, owner_dotted))
                     if project.unparsed_origin(mod.name, owner_dotted):
                         info.guards.append(pyauth.unread_guard(owner_dotted))
                     kind_word = "class" if is_cls else "def"
