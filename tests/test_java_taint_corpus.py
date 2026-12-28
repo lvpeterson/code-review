@@ -12,7 +12,7 @@ from tests.test_java_plan2_e2e import ALL
 CORPUS = Path(__file__).parent / "fixtures" / "java" / "taint_corpus"
 EXPECTED = json.loads((CORPUS / "expected.json").read_text(encoding="utf-8"))
 TAINT_RULES = ("JAVA-INJ-001", "JAVA-INJ-003", "JAVA-PATH-001", "JAVA-SSRF-001")
-STRICT = {"sql": False, "cmd": False, "path": False, "ssrf": False, "core": True}
+STRICT = {"sql": True, "cmd": False, "path": False, "ssrf": False, "core": True}
 
 
 def _param(case):

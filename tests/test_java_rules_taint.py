@@ -41,7 +41,7 @@ def test_direct_flow_is_certain_and_carries_the_route(tmp_path):
     found, _ = check(tmp_path, {"C.java": text})
     assert brief(found) == [("C.java", line_of(text, "executeQuery"), "JAVA-INJ-001", None)]
     f = found[0]
-    assert (f.title, f.severity, f.route.path) == ("SQL injection", "high", "/a")
+    assert (f.title, f.severity, f.route.path) == ("SQL injection via Statement.executeQuery", "high", "/a")
     assert "request parameter q" in f.description and "Path:" in f.description
     assert f"C.java:{line_of(text, 'executeQuery')}" in f.description
 

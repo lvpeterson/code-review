@@ -66,6 +66,11 @@ class Sink:
     severity: str
     ctor: bool = False
     detail: str = ""
+    # Rows built from a mapper or repository statement: what the finding says instead of
+    # "Type.method", where the text is, and why it needs review.
+    title: str = ""
+    where: str = ""
+    review: str = ""
 
 
 @dataclass(frozen=True)
@@ -98,6 +103,11 @@ def _cmd(type_q: str, method: str, args: tuple[int, ...] | None, severity: str, 
 
 def _path(type_q: str, methods: str, args: tuple[int, ...] = (0,), detail: str = "") -> list[Sink]:
     return [Sink("path", type_q, m, args, "JAVA-PATH-001", "high", m == "<init>", detail) for m in methods.split()]
+
+
+def _jooq(type_q: str, methods: str) -> list[Sink]:
+    # Only the String forms are templates: field(Name) and fetch(Table) are not.
+    return [Sink("sql", type_q, m, (0,), "JAVA-INJ-001", "high", detail="strings") for m in methods.split()]
 
 
 def _batch(type_q: str) -> list[Sink]:
@@ -195,9 +205,9 @@ SINKS: tuple[Sink, ...] = tuple(
     + _sql("org.hibernate.Session", _HIBERNATE)
     + _sql("org.hibernate.StatelessSession", _HIBERNATE)
     + _sql("org.hibernate.SharedSessionContract", _HIBERNATE)
-    + _sql("org.jooq.impl.DSL", "sql field condition query")
-    + _sql("org.jooq.DSLContext", "fetch fetchOne fetchAny fetchSingle fetchOptional fetchStream fetchLazy"
-                                  " fetchValue fetchMany execute resultQuery query")
+    + _jooq("org.jooq.impl.DSL", "sql field condition query")
+    + _jooq("org.jooq.DSLContext", "fetch fetchOne fetchAny fetchSingle fetchOptional fetchStream fetchLazy"
+                                   " fetchValue fetchMany execute resultQuery query")
     # Command
     + [
         _cmd("java.lang.Runtime", "exec", (0,), "high", "exec"),

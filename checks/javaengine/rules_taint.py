@@ -22,6 +22,8 @@ def _method(key: str) -> str:
 
 def _cause(hit, cut: dict) -> str:
     value = hit.taint
+    if hit.sink.review:
+        return hit.sink.review
     for h in value.hops:
         if h.text.endswith(" (unknown receiver)"):
             call = h.text.removeprefix("source: ").removesuffix(" (unknown receiver)")
@@ -55,12 +57,25 @@ def _description(hit, cut: dict, certain: bool) -> str:
     source = ", ".join(what[:3]) + (" and others" if len(what) > 3 else "") if what else "request input"
     owner = sink.type.rsplit(".", 1)[-1]
     call = f"new {owner}(...)" if sink.ctor else f"{owner}.{sink.method}(...)"
+    if sink.where:
+        call = f"{owner}.{sink.method}(...)"
     path = [f"{h.file}:{h.line} {h.text}" for h in value.hops]
     path.append(f"{hit.file}:{hit.line} reaches {call}")
     text = f"{source[0].upper()}{source[1:]} reaches {call}. Path: " + "; ".join(path) + "."
+    if sink.where:
+        text += f" {sink.where}."
     if not certain:
         text += f" Review: {_cause(hit, cut)}."
     return text
+
+
+def _title(sink) -> str:
+    title = _TITLES[sink.rule]
+    if sink.rule != "JAVA-INJ-001":
+        return title
+    owner = sink.type.rsplit(".", 1)[-1]
+    call = sink.title or (f"new {owner}" if sink.ctor else f"{owner}.{sink.method}")
+    return f"{title} via {call}"
 
 
 def _routes_of(seeds: list, origins: list, handlers: dict):
@@ -92,7 +107,7 @@ def check(model, routes: list) -> list:
                          key=lambda o: (o.file, o.line, o.label))
         route = _routes_of(seeds, origins, handlers)
         out.append(java_finding(
-            hit.sink.rule, hit.sink.severity, _TITLES[hit.sink.rule],
+            hit.sink.rule, hit.sink.severity, _title(hit.sink),
             _description(hit, result.cut_methods, certain), hit.file, hit.line,
             route=route, confidence=None if certain else "REVIEW"))
     return out

@@ -22,9 +22,10 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 
-from checks.javaengine import taint
+from checks.javaengine import mybatis, taint
 from checks.javaengine.ir import Method, TypeDecl
 from checks.javaengine.jtypes import TypeEnv
+from checks.javaengine.taint_tables import Sink
 from checks.javaengine.taint import (ALL, CallOutcome, Hop, MethodFacts, Origin, SinkHit, Taint,
                                      analyze_method)
 
@@ -193,6 +194,7 @@ class _Solver:
         self.cut_methods: dict[str, str] = {}
         self.cut_names: dict[str, str] = {}
         self._own: dict[str, frozenset] = {}
+        self.statements = mybatis.load(model)
 
     # -- types and fields ----------------------------------------------
 
@@ -428,9 +430,60 @@ class _Solver:
 
     # -- applying a summary at a call site -----------------------------
 
+    def statement(self, f, t: TypeDecl, env: TypeEnv, call: dict, hits: list) -> mybatis.Statement | None:
+        """The mapper or repository statement behind a call, if any."""
+        obj = call.get("obj")
+        if obj is None or obj.get("k") in ("this", "super"):
+            receiver = t.qualified
+        elif obj.get("k") == "call" and obj.get("name") == "getMapper" and len(obj.get("args") or []) == 1:
+            decl = self.index.resolve_type(obj["args"][0].get("type") or "", f)
+            receiver = None if decl is None else decl.qualified
+        else:
+            receiver = env.type_of(obj)
+        types = [x for x in (receiver, *[owner.qualified for owner, _ in hits]) if x]
+        name, n = call.get("name") or "", len(call.get("args") or [])
+        if not types:
+            return None if name in taint._NAME_MATCH_SKIP else self.statements.by_name(name, n)
+        return self.statements.find(types, name, n)
+
+    def statement_hits(self, found: mybatis.Statement, f, t: TypeDecl, m: Method, call: dict,
+                       args: list) -> list[SinkHit]:
+        out = []
+        name, line = call.get("name") or "", call.get("line", 0)
+        for splice in found.splices:
+            positions = range(len(args)) if splice.args is None else splice.args
+            values = []
+            for i in positions:
+                if found.varargs and i == found.params - 1:
+                    values += args[i:]
+                elif i < len(args):
+                    values.append(args[i])
+            value = _join(*values)
+            if value is None or value.clean_for("sql"):
+                continue
+            if splice.review:
+                value = _review(value)
+            owner = splice.title.rsplit(" ", 1)[-1].partition(".")[0]
+            sink = Sink("sql", owner, name, splice.args, "JAVA-INJ-001", "high",
+                        title=splice.title, where=splice.where, review=splice.review)
+            out.append(SinkHit(sink, value, f.path, line, _Node(t, m).method_key))
+        return out
+
     def apply(self, f, t: TypeDecl, m: Method, env: TypeEnv, writes: dict, call: dict,
               recv: Taint | None, args: list) -> CallOutcome:
         hits, ctor = self.targets(f, t, m, env, call)
+        found = None if call.get("k") == "new" else self.statement(f, t, env, call, hits)
+        if found is None:
+            return self.apply_methods(f, t, m, env, writes, call, recv, args, hits, ctor)
+        sinks = self.statement_hits(found, f, t, m, call, args)
+        if found.read and not any(_solvable(meth) for _, meth in hits):
+            return CallOutcome(None, None, sinks, True)
+        out = self.apply_methods(f, t, m, env, writes, call, recv, args, hits, ctor)
+        out.sink_hits = [*out.sink_hits, *sinks]
+        return out
+
+    def apply_methods(self, f, t: TypeDecl, m: Method, env: TypeEnv, writes: dict, call: dict,
+                      recv: Taint | None, args: list, hits: list, ctor: bool) -> CallOutcome:
         if call.get("k") == "new":
             self.record_fields(f, call, args, writes)
         elif not hits:
@@ -764,7 +817,7 @@ def solve(model, seeds: list[Seed], fields: dict[str, Taint] | None = None) -> S
         solver.writes[key] = value
         solver.live.add(key)
     ordered = sorted(seeds, key=lambda s: (s.file, s.method.line, s.type_q, s.method.name))
-    notes: list[str] = []
+    notes: list[str] = list(solver.statements.notes)
     done = 0
     try:
         for _ in range(_FIELD_PASSES):
