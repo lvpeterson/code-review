@@ -30,6 +30,9 @@ class Page(NamedTuple):
     methods: tuple
 
 
+_DEPTH = ""         # no file has this name: how many includes deep the question is
+
+
 def pages(project: Project) -> list[Page]:
     included = _included(project)
     known: dict = {}        # a file -> whether it only defines things
@@ -124,10 +127,13 @@ def _library(project: Project, file: PhpFile, node, known: dict) -> bool:
     if target not in project.files:
         return False
     if target not in known:
-        if len(known) > 2000:
+        depth = known.get(_DEPTH, 0)
+        if len(known) > 2000 or depth >= 50:
             return False
         known[target] = True        # files that include each other
+        known[_DEPTH] = depth + 1
         known[target] = _top(project, project.files[target], known)[2]
+        known[_DEPTH] = depth
     return known[target]
 
 

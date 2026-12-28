@@ -507,3 +507,21 @@ def test_long_lines_of_files_and_classes(tmp_path, files):
     start = time.perf_counter()
     assert len(scan(project)[0]) >= 400
     assert time.perf_counter() - start < 15
+
+
+def test_a_page_is_named_though_its_name_ends_another(tmp_path):
+    (f,), _ = run(tmp_path, {"b": SINK, "xa": CALL, "a": CALL})
+    assert "Reached from: a.php, xa.php." in f.description
+
+
+def test_two_functions_of_one_name_only_may_be_reached(tmp_path):
+    one = f"<?php\nfunction run($q) {{ global $c; mysqli_query($c, {SEL}' . $q); }}\n".replace(SEL, "'SELECT ")
+    for rel, text in {"a/db.php": one, "b/db.php": one,
+                      "p.php": f"<?php\nrequire 'b/db.php';\nrun({GET}['x']);\n",
+                      "q.php": f"<?php\nrequire 'b/db.php';\nrun({GET}['x']);\n"}.items():
+        (tmp_path / rel).parent.mkdir(exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    found, _ = scan(php.build(tmp_path))
+    assert found
+    for f in found:
+        assert f.confidence is None or " Reached from" not in f.description, f.description

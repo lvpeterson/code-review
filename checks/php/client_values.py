@@ -49,6 +49,7 @@ _PROPERTIES = frozenset({"member_access_expression", "nullsafe_member_access_exp
 _DEPTH = 6
 _NODES = 20_000         # of one question
 _SITES = 50             # calls of one function that are looked at
+_INCLUDED = 50          # files that one file includes, itself or through others
 _LINKS = 60             # questions that lead to one another: each takes several levels of Python's own stack
 _STEPS = 100            # the same for `surely_sent`
 
@@ -71,6 +72,8 @@ class ClientValues:
         self._rough = 0                     # answers that a limit or a cycle shaped
         self._props: dict | None = None     # property name -> [(file, value)]; None: a name that is not written
         self._spoken: set | None = None     # names that a string or an import could call
+        self._made: dict | None = None      # class name -> [(file, `new` of it)]; "": of a class that is not written
+        self._mentioned: set = set()        # class names that code hands on as text
         self._computed = 0                  # the most arguments of a call of a method whose name is not written
         self._steps = 0
 
@@ -166,6 +169,10 @@ class ClientValues:
                     elif node.type == "foreach_statement":
                         parts = [c for c in node.named_children if c.type != "comment"]
                         targets, value = parts[1:-1], parts[0] if parts else None
+                    elif node.type == "property_promotion_parameter":
+                        value = node.child_by_field_name("name")
+                        self._props.setdefault(node_text(file.tree, value).lstrip("&$"), []).append((file, value))
+                        continue
                     else:
                         continue
                     for target in targets:
@@ -294,17 +301,57 @@ class ClientValues:
         position = next((i for i, p in enumerate(scope.params) if p.name == name), None)
         if position is None:
             return False
-        if scope.closure or scope.name.lower() == "__construct":
+        if scope.closure:
             return True
-        sites = self._calls(scope.name.lower())
-        if not sites or scope.name.lower() in self._callables():
-            return True     # who calls it, and with what, is not seen
+        if scope.name.lower() == "__construct":
+            sites = self._made_of(scope) if not scope.params[position].variadic else []
+            if not sites or len(sites) > _SITES:
+                return True
+        else:
+            sites = self._calls(scope.name.lower())
+            if not sites or scope.name.lower() in self._callables():
+                return True     # who calls it, and with what, is not seen
         return any(any(a.type != "argument" or a.child_by_field_name("name") is not None for a in _arguments(call))
                    or any(c.type == "variadic_unpacking" for a in _arguments(call) for c in a.named_children)
                    or position < len(values)
                    and self.by_client(f, self.project.scope_at(f, call), values[position], seen)
                    for f, call in sites
                    for values in [[a.named_children[-1] for a in _arguments(call) if a.named_children]])
+
+    def _made_of(self, constructor: Func) -> list:
+        """[(file, call)] of all that may run this constructor; empty when some of it cannot be seen."""
+        if self._made is None:
+            self._made = {"": []}
+            for file in self.project.files.values():
+                for node, _ in _preorder(file.tree.root):
+                    if node.type == "object_creation_expression":
+                        written = next((c for c in node.named_children if c.type != "comment"), None)
+                        name = node_text(file.tree, written) if written is not None and written.type in _NAMES else ""
+                        name = name.rpartition("\\")[2].lower()
+                        self._made.setdefault("" if name in ("self", "static", "parent") else name, []).append(
+                            (file, node))
+                    elif node.type == "base_clause" and node.parent.type == "anonymous_class":
+                        # its arguments go to the constructor of the class it extends
+                        self._mentioned |= {node_text(file.tree, c).rpartition("\\")[2].lower()
+                                            for c in node.named_children}
+                    elif node.type == "class_constant_access_expression" and node.named_child_count == 2 \
+                            and node_text(file.tree, node.named_children[1]).lower() == "class":
+                        self._mentioned.add(node_text(file.tree, node.named_children[0]).rpartition("\\")[2].lower())
+                    elif node.type == "string_content":
+                        self._mentioned.add(node_text(file.tree, node).rpartition("\\")[2].lower())
+                    elif node.type == "namespace_use_clause" and node.named_child_count > 1:
+                        self._mentioned.add(node_text(file.tree, node.named_children[0]).rpartition("\\")[2].lower())
+        if constructor.cls is None or not constructor.cls.name or constructor.cls.kind != "class":
+            return []
+        family = {constructor.cls.name.rpartition("\\")[2].lower()}
+        parents = [(c.name.rpartition("\\")[2].lower(), c.parent.rpartition("\\")[2].lower())
+                   for found in self.project.classes.values() for c in found if c.parent]
+        while more := {name for name, parent in parents if parent in family} - family:
+            family |= more
+        if family & self._mentioned:
+            return []       # a container, `unserialize` or the like may make one
+        return [site for name in sorted(family | {""}) for site in self._made.get(name, ())] \
+            + self._calls("__construct")
 
     def _around_file(self, rel: str) -> list:
         """[(file, scope)] of what includes this file, itself or through other files, and of what runs before it."""
@@ -589,12 +636,23 @@ class ClientValues:
             if kind in ("assignment_expression", "augmented_assignment_expression",
                         "reference_assignment_expression"):
                 targets, value = [node.child_by_field_name("left")], node.child_by_field_name("right")
+                if kind == "reference_assignment_expression" and value is not None and value.type == "variable_name":
+                    # `$r = &$h`: what is put in `$r` later is in `$h` too
+                    assigned.setdefault(node_text(tree, value)[1:], []).append((file, scope, targets[0]))
             elif kind == "foreach_statement":
                 parts = [c for c in node.named_children if c.type != "comment"]
                 if len(parts) > 2:
                     value, targets = parts[0], parts[1:-1]
             elif kind == "by_ref" and node.parent.type == "anonymous_function_use_clause":
-                assigned.setdefault(node_text(tree, node).lstrip("& $"), []).append((file, scope, None))
+                name = node_text(tree, node).lstrip("& $")
+                body = node.parent.parent.child_by_field_name("body")
+                inner = self.project.scope_at(file, body) if body is not None else scope
+                if inner is scope or not inner.closure:
+                    assigned.setdefault(name, []).append((file, scope, None))
+                else:       # what the closure puts in it, seen from inside
+                    within, sent = self._assigned(file, inner)
+                    assigned.setdefault(name, []).extend(within.get(name, ()))
+                    anything = anything or sent
             elif kind in ("member_call_expression", "scoped_call_expression"):
                 self._by_reference(file, scope, node, assigned)
             elif kind == "function_call_expression":
@@ -622,9 +680,11 @@ class ClientValues:
                         and holder.child_by_field_name("left") == node and self.project.scope_at(file, node) is scope \
                         and not any(c.type == "string" for c in node.named_children):
                     anything = True
-            elif kind in _INCLUDES and scope is file.top and len(read) < 20:
+            elif kind in _INCLUDES and scope is file.top:
                 target = self.project.include_target(node, file)
                 if target in self.project.files and target not in read:
+                    if len(read) > _INCLUDED:
+                        return True
                     read.add(target)
                     other = self.project.files[target]
                     anything = self._collect(other, other.top, assigned, read) or anything

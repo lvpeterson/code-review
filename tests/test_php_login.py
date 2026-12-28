@@ -1031,3 +1031,100 @@ def test_code_too_deep_to_follow_makes_pages_unknown(tmp_path, monkeypatch):
     result = scan(tmp_path, {"p.php": ADMIN, "q.php": ADMIN})
     assert {r.meta["auth"]["state"] for r in result.routes} == {"unknown"}
     assert "nested too deeply" in why(result)
+
+
+FOUND = "$s = $pdo->prepare('select 1'); $s->execute([$_POST['name']]); $r = $s->fetch();\n"
+USER = "<?php\nclass User {\n    public $id, $hash;\n    function __construct($i, $h) { $this->id = $i; $this->hash = $h; }\n}\n"
+PROMOTED = "<?php\nclass User { function __construct(public $id, public $hash) {} }\n"
+PASSED = "if (password_verify($_POST['p'], $u->hash)) $_SESSION['uid'] = $u->id;\n"
+BY_REF = "$f = function ($n) use (&$h, $pdo) { %s };\n$f($_POST['h']);\nif (password_verify($_POST['p'], $h)) $_SESSION['uid'] = 1;\n"
+
+
+@pytest.mark.parametrize("code, user, expected", [
+    (FOUND + "$u = new User($r['id'], $r['hash']);\n" + PASSED, USER, "protected"),
+    (FOUND + "$u = new User($r['id'], $r['hash']);\n" + PASSED, PROMOTED, "protected"),
+    ("$u = new User(1, $_POST['h']);\n" + PASSED, USER, "unknown"),
+    ("$u = new User(1, $_POST['h']);\n" + PASSED, PROMOTED, "unknown"),
+    ("$u = new User(h: $_POST['h'], i: 1);\n" + PASSED, USER, "unknown"),
+    ("$a = [1, $_POST['h']]; $u = new User(...$a);\n" + PASSED, USER, "unknown"),
+    ("$c = 'User'; $u = new $c(1, $_POST['h']);\n" + PASSED, USER, "unknown"),
+    ("$u = make(User::class, $_POST);\n" + PASSED, USER, "unknown"),
+    ("$u = new Admin(1, $_POST['h']);\n" + PASSED, USER + "class Admin extends User {}\n", "unknown"),
+    ("$u = new Admin($_POST['h']);\n" + PASSED,
+     USER + "class Admin extends User { function __construct($x) { parent::__construct(1, $x); } }\n", "unknown"),
+    ("$u = User::make($_POST['h']);\n" + PASSED,
+     USER.rstrip("}\n") + "}\n    static function make($x) { return new static(1, $x); }\n}\n", "unknown"),
+    ("$u = new class(1, $_POST['h']) extends User {};\n" + PASSED, USER, "unknown"),
+    (PASSED.replace("$u->", "load()->"), USER, "unknown"),                 # nothing is seen to make one
+])
+def test_a_class_that_is_given_its_hash(tmp_path, code, user, expected):
+    result = scan(tmp_path, verified("require 'User.php';\n" + code, {"User.php": user}))
+    assert state(result) == expected, why(result)
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("$s = $pdo->prepare('select 1'); $s->execute([$n]); $h = $s->fetchColumn();", "protected"),
+    ("$h = $n;", "unknown"),
+    ("$h = $_POST['h'];", "unknown"),
+    ("$g = function () use (&$h) { $h = $_POST['h']; }; $g();", "unknown"),
+    ("extract($_POST);", "unknown"),
+    ("$r = &$h; $r = $_POST['h'];", "unknown"),
+])
+def test_a_closure_that_sets_the_hash(tmp_path, body, expected):
+    result = scan(tmp_path, verified(BY_REF % body))
+    assert state(result) == expected, why(result)
+
+
+@pytest.mark.parametrize("value, expected", [("$_POST['h']", "unknown"), ("$u['hash']", "protected")])
+def test_a_hash_set_through_a_reference(tmp_path, value, expected):
+    code = ROW + f"$h = '';\n$r = &$h;\n$r = {value};\nif (password_verify($_POST['p'], $h)) $_SESSION['uid'] = 1;\n"
+    result = scan(tmp_path, verified(code))
+    assert state(result) == expected, why(result)
+
+
+@pytest.mark.parametrize("count", [5, 25, 60])
+def test_a_hash_set_in_a_late_include(tmp_path, count):
+    more = {f"inc{i}.php": f"<?php\n$v{i} = 1;\n" for i in range(count)}
+    more["last.php"] = "<?php\n$h = $_POST['h'];\n"
+    code = "".join(f"require 'inc{i}.php';\n" for i in range(count)) + "require 'last.php';\n"
+    result = scan(tmp_path, verified(code + "if (password_verify($_POST['p'], $h)) $_SESSION['uid'] = 1;\n", more))
+    assert state(result) != "protected", why(result)
+
+
+EXTREME = {
+    "indexes": verified("if (md5($_POST" + "['m']" * 3000 + ") == $token) echo 1;\n"),
+    "terms": page("session_start();\nif (" + "1||" * 700 + "!isset($_SESSION['uid'])) { header('Location: login.php'); }\n"
+                  "echo 'x';\n"),
+    "negations": verified(ROW + "if (" + "!" * 1900 + "password_verify($_POST['p'], $u['hash'])) $_SESSION['uid'] = 1;\n"),
+    "includes": {**page("session_start();\n" + TEST + "echo 'x';\n"),
+                 **{f"c{i}.php": f"<?php\nrequire 'c{i + 1}.php';\n" for i in range(500)},
+                 "c500.php": "<?php\nfunction f() {}\n"},
+    "pieces": verified("$z = $_GET['a']" + ".'x'" * 20000 + ";\n" + ROW
+                       + "if (password_verify($_POST['p'], $u['hash'])) $_SESSION['uid'] = 1;\n"),
+}
+
+
+@pytest.mark.parametrize("name", EXTREME)
+def test_extreme_code_never_stops_or_holds_the_scan(tmp_path, name):
+    started = time.monotonic()
+    result = scan(tmp_path, EXTREME[name])
+    assert time.monotonic() - started < 60
+    assert result.routes and any(f.check_id == "LANG-COV-001" for f in result.findings)
+
+
+@pytest.mark.parametrize("where, name", [
+    ("checks.php.plain_login", "pages"), ("checks.php.plain_login", "SessionWrites"),
+    ("checks.php.plain_login", "_ignored_checks"), ("checks.php.plain_login", "findings"),
+    ("checks.php.rules_taint", "scan"), ("checks.php.rules_uses", "scan"), ("checks.php.credentials", "scan"),
+])
+def test_a_check_that_goes_too_deep_is_named_in_a_note(tmp_path, monkeypatch, where, name):
+    import importlib
+
+    def deep(*args, **kwargs):
+        raise RecursionError
+
+    monkeypatch.setattr(importlib.import_module(where), name, deep)
+    result = scan(tmp_path, {"p.php": ADMIN})
+    assert any("nested too deeply" in n for n in result.notes)
+    assert any(f.check_id == "LANG-COV-001" for f in result.findings)
+    assert "protected" not in {r.meta["auth"]["state"] for r in result.routes} or name != "SessionWrites"

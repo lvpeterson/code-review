@@ -228,7 +228,9 @@ class _Scope:
             name = self.text(node)[1:]
             return name in SUPERGLOBALS or name in self.from_client
         if node.type == "subscript_expression":
-            return self.client(next(iter(_named(node)), None))
+            while node is not None and node.type == "subscript_expression":
+                node = next(iter(_named(node)), None)
+            return node is not None and self.client(node)
         return node.type in ("member_call_expression", "scoped_call_expression", "function_call_expression",
                              "member_access_expression") and bool(_REQUEST_READ.match(self.text(node)))
 

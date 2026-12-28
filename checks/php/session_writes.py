@@ -56,7 +56,7 @@ def _fold(tree, node: Node) -> str | None:
         part = todo.pop()
         while part is not None and part.type == "parenthesized_expression" and part.named_children:
             part = part.named_children[0]
-        if part is None or len(out) > 40:
+        if part is None or len(out) > 40 or len(todo) > 200:
             return None
         if part.type == "binary_expression":
             operator = part.child_by_field_name("operator")
@@ -518,7 +518,7 @@ class SessionWrites:
 
     def _passes(self, file: PhpFile, condition: Node | None, when: bool) -> bool:
         """Whether the condition being `when` means that password_verify returned true."""
-        if condition is None or condition.end_byte - condition.start_byte > 2000:
+        if condition is None or condition.end_byte - condition.start_byte > 600:      # each `!` is a call deeper
             return False
         tree = file.tree
         kind = condition.type

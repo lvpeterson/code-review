@@ -145,8 +145,9 @@ def _finding(records: list, found: str) -> Finding:
     rule = _rule(hit)
     certain = found == "certain"
     text = _text(hit, found, rel, sources)
-    if any(place not in text for place in places):
-        text += f" Reached from: {_listed(places)}."
+    if not all(re.search(rf"(?<![\w./-]){re.escape(place)}(?![\w/-])", text) for place in places):
+        # which of two functions with one name is called is not known below "certain"
+        text += f" {'Reached' if certain else 'May be reached'} from: {_listed(places)}."
     return Finding(check_id=rule.check_id, severity=rules_uses.severity_of(rule, hit, certain), title=rule.title,
                    description=text, file=hit.func.file, line=hit.node.start_point[0] + 1,
                    confidence=None if certain else "REVIEW")

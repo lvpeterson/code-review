@@ -261,9 +261,15 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
   `short_open_tag` off; `auto_append_file` prints something after a denial that
   ends in `return`; the password is checked against a made-up hash for unknown
   users and the code writes the session for them too; or the hash comes from the
-  client through a file. PHP-AUTHZ-004 at REVIEW may say that
+  client through a file, an output argument that is a property or an element
+  (`preg_match($a, $_POST['h'], $this->m)`), a reference to a property, an arrow
+  function that is kept in a variable, or a name such as `${'_' . 'POST'}`. PHP-AUTHZ-004 at REVIEW may say that
   a page goes on although its check ends in `return`. When code is nested too
-  deeply to follow, that page and those after it are unknown.
+  deeply to follow, that page and those after it are unknown, and a scan note
+  names any other check that had to stop.
+- **Often unknown:** a class of the project that sets its own hash property,
+  unless only its constructor does and every `new` of it is seen; a page that
+  includes more than 50 files.
 - **Missed:** a session key written by code in `vendor` or outside the project.
   A session key written by an unknown method that takes one element of the
   session by reference. A session key written by PHP in an included file with

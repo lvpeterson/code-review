@@ -1190,7 +1190,7 @@ class _Reach(_Walk):
 def _asks_for_login(tree, condition: Node | None) -> bool:
     """Whether a condition is true for someone without a session: `!isset`, `empty`, `!` or `!=` of `$_SESSION`."""
     node = _bare(condition)
-    if node is None or node.end_byte - node.start_byte > 2000:
+    if node is None or node.end_byte - node.start_byte > 600:
         return False
     session = "$_SESSION" in node_text(tree, node)
     if node.type == "unary_op_expression" and node.children[0].type == "!":
@@ -1435,13 +1435,19 @@ class _Judged:
         self.functions = [k for k in keys if not isinstance(k, str)]
 
 
+_TOO_DEEP = "some code is nested too deeply to follow"
+
+
 def judged(project: Project) -> list[_Judged]:
     found = pages(project)
     if not found:
         return []
     budget = Budget(SCAN_SECONDS)
-    proof = _Proof(project, SessionWrites(project, budget))
-    reach = _Reach(project, proof.says)
+    try:
+        proof = _Proof(project, SessionWrites(project, budget))
+        reach = _Reach(project, proof.says)
+    except RecursionError:
+        return [_Judged(p, Login("unknown", _TOO_DEEP), [], []) for p in found]
     guards, out = {}, []
     for rel in project.files:
         for _, value in _server_files(project, rel, guards)[1]:
@@ -1455,8 +1461,7 @@ def judged(project: Project) -> list[_Judged]:
             out.append(_judge_page(project, page, proof, reach, guards))
         except RecursionError:
             # what the judges have kept so far may be half done, so no later page is judged with it
-            out += [_Judged(p, Login("unknown", "some code is nested too deeply to follow"), [], [])
-                    for p in found[at:]]
+            out += [_Judged(p, Login("unknown", _TOO_DEEP), [], []) for p in found[at:]]
             break
     return out
 
@@ -1565,4 +1570,9 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
         if other:
             notes[-1] += (f" Includes of files with another extension, whose PHP is not read, writes of the session "
                           f"included ({len(other)}): {', '.join(other[:5])}.")
-    return out + _ignored_checks(project), notes
+    try:
+        out += _ignored_checks(project)
+    except RecursionError:
+        notes.append("Some PHP code is nested too deeply to follow, so checks for a login that redirects and goes on "
+                     "(PHP-AUTHZ-004) were not made.")
+    return out, notes
