@@ -792,17 +792,17 @@ class _Walker(Sinks):
     def _scan_names(self, func) -> None:
         """Names that may be changed through another name, and whether the function jumps."""
         body = func.node
-        skip_to = 0
-        for node, _ in _preorder(body):
-            if node.start_byte < skip_to:
-                continue
+        todo = [body]       # not `_preorder`: a function inside is not walked, or deep nesting takes quadratic time
+        while todo:
+            node = todo.pop()
             kind = node.type
             if kind in _SCOPES and node != body:
-                skip_to = node.end_byte
                 uses = next((c for c in node.named_children if c.type == "anonymous_function_use_clause"), None)
                 if uses is not None:
                     self._alias([c for c in uses.named_children if c.type == "by_ref"])
-            elif kind in ("assignment_expression", "augmented_assignment_expression"):
+                continue
+            todo.extend(reversed(node.children))
+            if kind in ("assignment_expression", "augmented_assignment_expression"):
                 base, keys = self._chain(node.child_by_field_name("left"))
                 found = self._super(base, keys)
                 if found:

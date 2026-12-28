@@ -53,6 +53,9 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
   merge of two paths, only what holds for the whole array may be left.
   `array_merge`, `array_replace` and `+` keep an element apart only when the
   arrays that could give it were written out with constant keys.
+- After an `include` or `require`, the other variables of the including file are
+  no longer taken as known, even when the included file does not name them: a
+  text built before it and used after it is `REVIEW`.
 - A check that is not on the design's list of safe forms (a comparison, `switch`,
   `preg_match`, a loose `in_array`) makes a finding `REVIEW`, not silent.
 
@@ -89,7 +92,8 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
 - **Loose comparisons** (PHP-CMP-001) are read from the code: certain when one
   side is request data, otherwise REVIEW.
 - **Code that was not read** gets line patterns for the main dangerous calls, at
-  REVIEW.
+  REVIEW. They do not look inside strings, so a variable written into an SQL
+  text there is missed; the scan note still names the unread code.
 - **Missed:** clients and builders that are not recognised (an HTTP client kept
   in an untyped property of another class, a `Client` class that is not
   imported, other HTTP, LDAP, MongoDB or XML libraries) and `where()` with a
@@ -145,6 +149,8 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
 - **Certain on correct code** can happen where a request value goes into a
   method or function that is not the project's (an HTML purifier, a
   translator): the result is taken to hold the value.
+- **Twig** templates are not read, so what `render()` of a `Twig\Environment`
+  gives is a value that could not be followed (`REVIEW` where it is printed).
 - **Missed:** `setContent()`, `Response::make()` and `response()->make()`;
   `fputcsv` and `fpassthru` to `php://output`; `print_r` and its likes given as
   a callback; an HTML mail body; a buffer that is read back and never printed;
@@ -161,7 +167,8 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
 
 Not checked: the routes, login and permission checks of Laravel, Symfony and
 other frameworks, roles and ownership, mass assignment, Blade and Twig
-templates, sessions and error handling, configuration, Composer dependencies.
+templates, CSRF protection, sessions and error handling, configuration,
+Composer dependencies.
 Run `--sca` for known-vulnerable packages in `composer.lock`.
 
 ## Plain pages and their login

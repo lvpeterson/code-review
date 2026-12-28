@@ -209,6 +209,9 @@ class Sinks:
             return Value(marks=frozenset({"mongo"}))
         if method == "createquerybuilder":
             return Value(marks=frozenset({"doctrine"}))
+        # what a Twig template file prints of its values is not read: not the values as they are, and not proven safe
+        if method == "render" and ("twig" in holder.marks or cls == "twig\\environment"):
+            return Value()
         if method in ("where", "orwhere") and first is not None and first.state == TAINTED and not is_number(first):
             keys = first.keys if len(values) == 1 and first.keys is not None else first
             limited = nodes[0].end_byte - nodes[0].start_byte < _SHORT \
@@ -261,6 +264,8 @@ class Sinks:
             base = dict(values[0].fields or ()).get("base_uri") if values else None
             based = {"based"} if base is not None and base.state == PLAIN else set()
             return replace(result, marks=result.marks | {"http"} | based)
+        if cls == "twig\\environment":
+            return replace(result, marks=result.marks | {"twig"})
         if cls == "mongodb\\client" or cls == "mongodb\\driver\\manager":
             return Value(marks=frozenset({"mongo"}))
         if not values:

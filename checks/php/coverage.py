@@ -60,7 +60,8 @@ def finding(root: Path, found: PhpFiles) -> Finding:
                                                     else "not checked"),
         description=f"{files}: {ran}. Not checked: the routes, login and permission checks of Laravel, Symfony and "
                     "other frameworks, who may do what after logging in (roles and ownership), mass assignment, Blade "
-                    "and Twig templates, sessions and error handling, configuration and Composer dependencies. The "
+                    "and Twig templates, CSRF protection, sessions and error handling, configuration and "
+                    "Composer dependencies. The "
                     "absence of other php findings says nothing about its security. Review this code by hand.",
         file=rel(where, root),
         line=1,

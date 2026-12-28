@@ -249,6 +249,11 @@ call: a tainted argument stays tainted in the result, anything else is unknown.
 | redirect | added after the Task 5 review: a constant start of one `/` followed by a character that is not `/`, `\`, a space or a control character; or a constant relative file name with an extension, then `?` |
 | redirect | added after the Task 5 review: Laravel `route()` with a constant name and at most one more argument; `url()` of a path that starts as in the row above with `/` |
 | URL | added after the Task 5 review: a relative path that begins with a constant segment followed by `/`, `?` or `#`, given to a Guzzle client with a constant or configured `base_uri`, or after `Http::baseUrl()` of one |
+| URL attribute | added after Part 2 was built: `urlencode`, `rawurlencode` or `http_build_query` after a constant scheme and host, or a constant path |
+| script, outside a string | added after Part 2 was built: `json_encode` with `JSON_HEX_TAG`, or without `JSON_UNESCAPED_SLASHES` |
+| log message | added after Part 2 was built: `json_encode` |
+| HTML text, attribute | added after Part 2 was built: `trim`, `nl2br`, the case changes, `substr` and the like leave escaped text escaped |
+| path, upload name | added after Part 2 was built: a name the program makes up (`uniqid`, `random_bytes`, `md5`, `time`, `Str::uuid`) |
 
 `addslashes`, `strip_tags`, `filter_var(FILTER_VALIDATE_URL)`, `trim`,
 `escapeshellcmd`, `realpath` alone, custom `clean()` helpers and `preg_replace`
@@ -625,6 +630,20 @@ first places) and in the README:
 - calls followed five levels deep; how many values were cut off
 - bundled advisories: date, and "not complete, use `--sca`"
 - stored input printed later: raw output is REVIEW, its origin is not followed
+
+**Added after Part 2 was built** (README):
+
+- after an include, the other variables of the including file are no longer
+  taken as known: REVIEW
+- the line patterns for unread code do not look inside strings
+- what `render()` of a Twig environment gives is unknown, until Twig templates
+  are read (Part 4)
+- a session key written by `vendor` or outside code, by an unknown method that
+  takes one element of the session by reference, or by PHP in an included file
+  with another extension; what `__toString`, `__get`, `__set`, `ArrayAccess` and
+  iterators run
+- CSRF protection, settings, sessions, error handling and Composer are not
+  checked yet (Parts 5 and 6)
 
 **README only:** the safe-form list and login list in full, project middleware
 always unknown, custom voters, `can:` not counted, version defaults, settings

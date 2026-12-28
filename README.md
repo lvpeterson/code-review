@@ -84,7 +84,8 @@ language (medium, `REVIEW`), so a scan that analysed nothing does not look
 clean, and `--fail-on medium` or stricter fails on it. A few stray scripts or
 static `.js` files beside a covered application are enough to raise it. Go is the exception: every Go project
 gets the project-wide `go / config` analyzer, so Go raises no `LANG-COV-001` (its taint and route rules still
-need a known web framework). PHP always raises it for now: it has credential, crypto, dangerous-use and plain-page output and login rules, but no framework routes or login and no template checks.
+need a known web framework). PHP always raises it for now: it has credential, crypto, dangerous-use and plain-page output and login rules, but no framework routes or login, no Blade or Twig template checks, and no
+ownership, mass-assignment, settings or Composer checks.
 
 ### `--sarif`: for GitHub Code Scanning / VS Code's SARIF Viewer
 
@@ -207,7 +208,7 @@ checks/                    heuristics that build Finding objects from Route data
   repo_files.py                      REPO-* -- state files, keys, plans, .env in the tree
   secrets.py                         SECRET-* -- hardcoded credentials / default passwords (shared)
   crypto.py                          JC-*/JC-FIPS-*/PHP-* -- Java JCA + Bouncy Castle FIPS, PHP OpenSSL/key generation
-  php/                               PHP files, credential rules and the PHP coverage finding (see languages/php/README.md)
+  php/                               PHP parser, value engine, dangerous-use, output and plain-page login rules (see languages/php/README.md)
   java_crypto_ast.py                 javalang pass for JC-* -- resolves constants, fields, locals, call-site args to each crypto sink
   aws_lambda.py                      LMB-* -- Python Lambda handlers: event taint -> sinks, config checks
 languages/<lang>/
