@@ -100,11 +100,17 @@ _INT_RE = re.compile(r"(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)([lL]?)
 _ROLE_CALLS = ("hasRole", "hasAnyRole", "hasAuthority", "hasAnyAuthority")
 _RESOLVERS = ("AuthenticationTrustResolver", "AuthenticationTrustResolverImpl")
 _REQUESTS = ("request", "servlet", "ctx")     # values that come with the call, identity apart
-# The caller's own object, and whatever is read from one, is never the request side of a comparison.
+# The caller's own object, a header, cookie, session or request-attribute value, and whatever is
+# read from one of them, is never the request side of a comparison.
 _BARRED = "barred"
 _CALLER_TYPES = ("Authentication", "Token", "Principal", "UserDetails", "SecurityContext", "Jwt",
-                 "OidcUser", "OAuth2User")
-_BARRED_ANNOTATIONS = frozenset(("AuthenticationPrincipal", "CurrentUser", "CurrentSecurityContext"))
+                 "OidcUser", "OAuth2User", "HttpSession", "WebSession", "HttpHeaders", "Cookie")
+_BARRED_ANNOTATIONS = frozenset((
+    "AuthenticationPrincipal", "CurrentUser", "CurrentSecurityContext", "RequestHeader",
+    "SessionAttribute", "SessionAttributes", "RequestAttribute", "CookieValue", "HeaderParam",
+    "CookieParam"))
+# calls that read one of those values, on whatever receiver
+_BARRED_CALL = re.compile(r"Header|Cookie|Session|Attribute")
 
 # Names a value may use without the repo declaring them, and only before a `.`.
 _JDK_QUALIFIERS = ("Objects", "String", "Boolean", "Optional", "Collections", "Map", "List", "Set",
@@ -896,6 +902,8 @@ class _Method:
         if base == "supplier" and name == "get" and not args:
             return "auth"
         if base == _BARRED or _BARRED in given:
+            return _BARRED
+        if _BARRED_CALL.search(name):
             return _BARRED
         if base == "auth":
             return "identity" if name in ("getName", "getPrincipal") and not args else None

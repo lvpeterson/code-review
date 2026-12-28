@@ -1191,3 +1191,40 @@ def test_a_caller_object_is_not_a_request_value(tmp_path, params, expr):
 def test_a_path_value_or_argument_is_still_a_request_value(tmp_path, params, expr):
     verdict, reason = _can(tmp_path, params, expr)
     assert verdict == "may_deny", reason
+
+
+@pytest.mark.parametrize("params,expr", [
+    ("HttpServletRequest r", f'return {_WHO}.equals(r.getHeader("X-User"));'),
+    ("HttpServletRequest r", f'return {_WHO}.equals(r.getHeaders("X-User").nextElement());'),
+    ("ServerWebExchange x", f'return {_WHO}.equals(x.getRequest().getHeaders().getFirst("X-User"));'),
+    ('@RequestHeader("X-User") String u', f"return {_WHO}.equals(u);"),
+    ("@RequestHeader Map<String, String> h", f'return {_WHO}.equals(h.get("x-user"));'),
+    ("HttpHeaders h", f'return {_WHO}.equals(h.getFirst("x-user"));'),
+    ("HttpServletRequest r", f'return {_WHO}.equals(r.getSession().getAttribute("user"));'),
+    ("HttpServletRequest r", f'return {_WHO}.equals((String) r.getSession(false).getAttribute("user"));'),
+    ("HttpSession s", f'return {_WHO}.equals(s.getAttribute("user"));'),
+    ('@SessionAttribute("user") String u', f"return {_WHO}.equals(u);"),
+    ("HttpServletRequest r", f'return {_WHO}.equals(r.getAttribute("user"));'),
+    ("HttpServletRequest r", f"return {_WHO}.equals(r.getCookies()[0].getValue());"),
+    ('@CookieValue("u") String u', f"return {_WHO}.equals(u);"),
+    ("HttpServletRequest r", f'return {_WHO}.equals(WebUtils.getSessionAttribute(r, "user"));'),
+    ("HttpServletRequest r", f'return {_WHO}.equals(WebUtils.getCookie(r, "u").getValue());'),
+    ("HttpServletRequest r", f'return {_WHO}.equals(String.valueOf(r.getHeader("X-User")));'),
+    ("HttpServletRequest r", f'return {_WHO}.equals(Optional.ofNullable(r.getHeader("X-User")).orElse(""));'),
+    ("HttpServletRequest r", f'String u = r.getHeader("X-User"); return {_WHO}.equals(u);'),
+    ("HttpServletRequest r", f'return owns(r.getHeader("X-User"));  }} boolean owns(String u) {{ return {_WHO}.equals(u);'),
+    ("Authentication a, HttpServletRequest r", f'return Objects.equals(a.getName(), r.getHeader("X-User"));'),
+])
+def test_a_header_or_session_value_is_not_ownership_evidence(tmp_path, params, expr):
+    verdict, reason = _can(tmp_path, params, expr)
+    assert verdict == "unknown", reason
+
+
+@pytest.mark.parametrize("params,expr", [
+    ("HttpServletRequest r", f'return {_WHO}.equals(r.getParameter("user"));'),
+    ("HttpServletRequest r", f'return {_WHO}.equals(r.getPathInfo().substring(1));'),
+    ('@RequestParam("user") String u', f"return {_WHO}.equals(u);"),
+])
+def test_a_parameter_or_path_value_still_counts(tmp_path, params, expr):
+    verdict, reason = _can(tmp_path, params, expr)
+    assert verdict == "may_deny", reason
