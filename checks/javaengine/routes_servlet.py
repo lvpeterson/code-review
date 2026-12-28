@@ -491,7 +491,7 @@ class _Discovery:
     def bodies(self):
         for t in self.types:
             for m in t.methods:
-                if m.body is not None and not m.synthetic and not m.name.startswith("lambda$"):
+                if m.body is not None and m.synthetic in (None, "init"):   # init: initializer blocks
                     yield t, m, m.body
             for fld in t.fields:
                 if fld.init is not None:
@@ -621,22 +621,58 @@ class _Discovery:
             self.code_reg(known[-1] if known else _Target("unknown", "servlet"), mappings[id(n)],
                           "addServlet", t, n["line"], why)
 
+    def wrapped_beans(self) -> set[int]:
+        """Methods whose result a registration bean that certainly applies is given."""
+        sure = {(r.file, r.line) for r in self.regs
+                if r.source.startswith("ServletRegistrationBean (") and not r.reason}
+        out: set[int] = set()
+        for t, m, body in self.bodies():
+            for x in _walk(body):
+                if (m is None or x.get("k") != "new" or _simple(x.get("type")) != "ServletRegistrationBean"
+                        or (t.file, x["line"]) not in sure):
+                    continue
+                for call in _walk(x.get("args")):
+                    hits = self.index.resolve_call(self.index.file_of(t), t, m, call) if _is_call(call) else []
+                    if len(hits) == 1:
+                        out.add(id(hits[0][1]))
+        return out
+
+    def bean_route(self, target: _Target, name: str | None, t: TypeDecl, line: int, reason: str) -> None:
+        """Spring Boot registers a servlet that is a bean itself, under a path taken from its name."""
+        self.code_reg(target, [None if name is None else f"/{name}/"], "servlet bean", t, line,
+                      reason or "Spring Boot maps a servlet bean to /<name>/, or to / when it is the only one",
+                      True)
+
     def bean_servlets(self) -> None:
-        """A `@Bean` that is itself a servlet is registered by Spring Boot, under a name of its own."""
-        wrapped = {n["name"] for _t, _m, body in self.bodies() for x in _walk(body)
-                   if x.get("k") == "new" and _simple(x.get("type")) == "ServletRegistrationBean"
-                   for n in _walk(x.get("args")) if _is_call(n)}
+        """`@Bean` methods and component classes that are servlets."""
+        wrapped = self.wrapped_beans()
         for t in self.types:
             f = self.index.file_of(t)
+            boot = any(self.facts(unit)[1] for unit in self.units_of(t.file))
+            ann = next((a for a in t.annotations if _simple(a.name) in _COMPONENTS
+                        and self.index.resolve_type(a.name, f) is None), None)
+            if boot and ann and t.kind == "class" and "abstract" not in t.modifiers and self.is_servlet(t):
+                name = t.name if t.name[:2].isupper() and len(t.name) > 1 else t.name[:1].lower() + t.name[1:]
+                if "value" in ann.args:
+                    name = self.literal(ann.args["value"], f, t)
+                self.bean_route(_Target("type", t.qualified, t), name, t, ann.line, "")
             for m in t.methods:
-                kind = _simple(m.return_type)
-                if (not kind.endswith("Servlet") or m.name in wrapped
-                        or not any(_simple(a.name) == "Bean" for a in m.annotations)):
+                bean = next((a for a in m.annotations if _simple(a.name) == "Bean"), None)
+                if bean is None or not m.return_type or id(m) in wrapped:
+                    continue
+                hit = self.index.resolve_type(m.return_type.split("<", 1)[0].strip(), f)
+                if not (self.is_servlet(hit) if hit else _simple(m.return_type).endswith("Servlet")):
                     continue
                 target = self.declared(m.return_type, f)
-                if target.kind == "type":
-                    continue   # an in-repo class: listed by `unmapped` if nothing else maps it
-                self.code_reg(target, [None], "@Bean servlet", t, m.line, self.conditional(t, m))
+                name = m.name
+                for key in ("name", "value"):
+                    given = routes_spring._items(bean.args[key]) if key in bean.args else []
+                    if given:
+                        name = self.literal(given[0], f, t)
+                if boot:
+                    self.bean_route(target, name, t, m.line, self.conditional(t, m))
+                elif target.kind != "type":   # an in-repo class is listed by `unmapped`
+                    self.code_reg(target, [None], "servlet bean", t, m.line, self.conditional(t, m))
 
     # -- servlet classes ---------------------------------------------------
 

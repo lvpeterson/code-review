@@ -286,3 +286,34 @@ def test_p24_doctype_without_internal_subset_is_read(tmp_path):
     # an entity only the external DTD could define is never silently dropped from a path
     rs = routes(tmp_path / "b", {WEB: dtd + body.replace("/e", "/e&x;")})
     assert marks(rs) == {"<unresolved>": (True, True)}
+
+
+def test_p18_instance_initializer(tmp_path):
+    rs = routes(tmp_path, {J + "R.java": 'package x; class Q { ServletContext c; { c.addServlet("y", '
+                                         'new com.example.ext.E()).addMapping("/init"); } }'})
+    assert marks(rs) == {"/init": (True, False)}
+
+
+def test_p32_static_initializer(tmp_path):
+    rs = routes(tmp_path, {J + "R.java": 'package x; class Q { static ServletContext c; static { c.addServlet("y", '
+                                         'new com.example.ext.E()).addMapping("/sinit"); } }'})
+    assert marks(rs) == {"/sinit": (True, False)}
+
+
+def test_p26_p33_unresolved_call_does_not_wrap_a_bean(tmp_path):
+    files = {**bean("@Bean ExtServlet metrics() { return new ExtServlet(); }"),
+             J + "Q.java": 'package x; @Configuration class Q { @Bean ServletRegistrationBean other(Cfg c) {'
+                           ' return new ServletRegistrationBean(c.metrics(), "/q"); } }'}
+    rs = boot(tmp_path / "a", files)
+    assert marks(rs)["/metrics/"] == (True, True) and "/q" in marks(rs)
+    own = bean("@Bean ExtServlet metrics() { return new ExtServlet(); }"
+               ' @Bean ServletRegistrationBean other() { return new ServletRegistrationBean(metrics(), "/q"); }')
+    assert set(marks(boot(tmp_path / "b", own))) == {"/q", "<unresolved>"}   # the latter is S, unmapped
+
+
+def test_p29_bean_servlet_also_mapped_by_web_xml(tmp_path):
+    rs = boot(tmp_path, {**bean("@Bean S myBean() { return new S(); }"), WEB: xml("/w")},
+              "<project><packaging>war</packaging>" + BOOT)
+    assert marks(rs) == {"/myBean/": (True, True), "/w": (True, False)}
+    comp = {J + "S.java": "package x; @Component " + S.split(";", 1)[1], WEB: xml("/w")}
+    assert set(marks(boot(tmp_path / "c", comp))) == {"/s/", "/w"}
