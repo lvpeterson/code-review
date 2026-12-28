@@ -152,3 +152,8 @@ def test_in_repo_filter_that_is_not_read_is_unknown(tmp_path):
            "<filter-mapping><filter-name>f</filter-name><url-pattern>/*</url-pattern></filter-mapping>")
     auth = run(tmp_path, web, src=ADMIN + " class F extends com.example.ext.BaseSso {}")[0]
     assert auth["GET"]["state"] == "unknown"
+
+def test_boot_does_not_protect_by_the_annotation(tmp_path):
+    src = ('@ServletSecurity(@HttpConstraint(rolesAllowed = "admin")) ' + ADMIN
+           + " @ServletComponentScan @SpringBootApplication class App {}")
+    assert run(tmp_path, None, src=src, pom=BOOT)[0]["GET"]["state"] == "unknown"

@@ -297,11 +297,8 @@ def _annotation_active(model, t, unit: str) -> tuple[str, str]:
             return ("maybe", why or f"{w.path} sets metadata-complete") if why or w.fragment else ("no", "")
         if w.absolute_ordering and module != unit:
             return "maybe", f"absolute-ordering in {w.path}"
-    if boot:
-        carriers = disc.scanners(unit, t.package)
-        if not carriers or all(disc.unscanned(c, unit) for c in carriers):
-            return "maybe", "the Boot application is not shown to scan it"
-        return "yes", ""
+    if boot:   # a servlet handed over as an instance need not have its annotation processed
+        return "maybe", "whether the annotation applies to a servlet that Spring Boot registers is not known"
     if stack != "container":
         return "maybe", "no war packaging or web.xml: whether annotations are read is not known"
     return "yes", ""
@@ -587,8 +584,9 @@ def verb_findings(model) -> list[tuple]:
             deny_units.add(mod.dir)
             continue
         unclear = _disc(model).facts(mod.dir)[0] == "unclear"
-        everything = [c for w, _ in xmls for c in w.constraints]
         for w, why in xmls:
+            # a descriptor that may not be deployed does not cover what another one leaves out
+            everything = [c for o, doubt in xmls if o is w or not doubt for c in o.constraints]
             for c in w.constraints:
                 if c.roles is None or not (c.methods or c.omissions):
                     continue
