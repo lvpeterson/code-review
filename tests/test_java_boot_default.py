@@ -350,3 +350,14 @@ def test_a_normal_app_stays_protected(tmp_path):
         "src/test/resources/application.properties": "spring.autoconfigure.exclude=x\n",
         "src/main/resources/application.properties": "spring.profiles.active=@activated@\nserver.port=1\n"})
     assert got["state"] == "protected"
+
+
+def test_annotations_that_annotate_each_other_do_not_recurse(tmp_path):
+    got = auth(tmp_path, [BOOT, WEB], app("@A", "@B @interface A {} @A @interface B {} "))
+    assert got["state"] == "protected"
+
+
+def test_a_comment_that_names_the_property_changes_nothing(tmp_path):
+    got = auth(tmp_path, [BOOT, WEB], {APP: 'package x; /* see spring.autoconfigure.exclude */ class App { '
+                                           'String a = "//"; // spring.autoconfigure.exclude\n }'})
+    assert got["state"] == "protected"

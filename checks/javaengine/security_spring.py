@@ -1355,7 +1355,7 @@ class _Builder:
         self._annotation_excludes(files, off, undecided)
         boot_default.config_excludes(self.model, mod, off, undecided)
         for f in files:
-            if boot_default.EXCLUDE_KEY in read_text_safe(self.model.root / f.path):
+            if boot_default.EXCLUDE_KEY in boot_default.java_code(read_text_safe(self.model.root / f.path)):
                 undecided.append(f"{f.path} sets {boot_default.EXCLUDE_KEY} in code")
         for rel, text in boot_default.unread_configs(self.model, mod):
             if boot_default.may_exclude(text):
@@ -1459,18 +1459,20 @@ class _Builder:
         unres = {k for k in self._ms_unres if not enabled[k]}
         return MethodSecurity(pre, sec, jsr, source, not unres, unres)
 
-    def _enable_ann(self, a, f, wanted):
+    def _enable_ann(self, a, f, wanted, seen: set | None = None):
+        seen = set() if seen is None else seen
         if _an(a) in wanted:
             return a, f
         if _an(a) in ("Override", "Bean", "Configuration"):
             return None
         decl = self.index.resolve_type(a.name, f)
-        if decl is not None and decl.kind == "annotation":
+        if decl is not None and decl.kind == "annotation" and id(decl) not in seen:
+            seen.add(id(decl))
             df = self.index.file_of(decl)
             for inner in decl.annotations:
                 if _an(inner) in wanted:
                     return inner, df
-                got = self._enable_ann(inner, df, wanted) if _an(inner) != _an(a) else None
+                got = self._enable_ann(inner, df, wanted, seen)
                 if got is not None:
                     return got
         return None

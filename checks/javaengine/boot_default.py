@@ -67,6 +67,16 @@ def unread_configs(model, mod) -> list[tuple[str, str]]:
     return cache[mod.dir]
 
 
+# string and character literals (kept), then comments (dropped)
+_JAVA_TOKENS = re.compile(
+    r'''("""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/''', re.S)
+
+
+def java_code(text: str) -> str:
+    """Java source without its comments."""
+    return _JAVA_TOKENS.sub(lambda m: m.group(1) or " ", text)
+
+
 def may_exclude(text: str) -> bool:
     """The text of a configuration file can exclude auto-configurations."""
     return EXCLUDE_KEY in text or ("autoconfigure:" in text and "exclude" in text)
