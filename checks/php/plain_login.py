@@ -14,12 +14,14 @@ from collections import Counter
 from tree_sitter import Node
 
 from checks.php.files import read
+from checks.php.harmless import (CLIENT, HARMLESS_CALLS, HARMLESS_CLASSES, HARMLESS_METHODS, INERT, LOOKED_AT,
+                                 PURE_CALLS, PURE_METHODS, VALUE_CLASSES)
 from checks.php.login import EFFECT, PROOF, UNKNOWN, Login, Step, judge
 from checks.php.pages import Page, framework_files, pages
 from checks.php.parse import _preorder, node_text
 from checks.php.project import (_CALLS, _CLASSES, _INCLUDES, Budget, Func, PhpFile, Project, _arguments, _bare,
                                 _literal, _value)
-from checks.php.says import database_error, public, says_only
+from checks.php.says import Here, Says
 from checks.php.session_writes import SessionWrites
 from core.models import Finding, Route
 
@@ -40,32 +42,6 @@ _BLOCKS = frozenset({"compound_statement", "colon_block"})
 _EXITS = frozenset({"exit", "die"})
 _BLANK = "﻿ \t\r\n"
 
-# PHP's own functions that print nothing, keep nothing and read nothing a client must not: preparation before a check
-_HARMLESS = frozenset("""
-    abs addslashes array_combine array_flip array_key_exists array_keys array_merge array_slice array_values
-    base64_decode base64_encode basename boolval call_user_func_exists ceil checkdate class_alias class_exists
-    constant count ctype_alnum ctype_alpha ctype_digit date date_default_timezone_set define defined dirname
-    error_reporting explode extension_loaded file_exists floatval floor function_exists get_include_path getcwd
-    getenv gettype header header_remove headers_sent hash hash_equals hash_hmac headers_list htmlentities
-    htmlspecialchars http_build_query http_response_code implode in_array ini_get ini_set intval is_array is_bool
-    is_callable is_dir is_file is_int is_null is_numeric is_object is_readable is_string is_writable json_decode
-    json_encode lcfirst ltrim max mb_internal_encoding mb_regex_encoding mb_strlen mb_strtolower mb_strtoupper
-    mb_substr md5 method_exists microtime min mktime mysql_connect mysql_error mysql_pconnect mysql_select_db
-    mysql_set_charset mysqli_connect mysqli_connect_errno mysqli_connect_error mysqli_error mysqli_init
-    mysqli_report mysqli_select_db mysqli_set_charset number_format ob_start parse_ini_file parse_url
-    password_verify password_hash pathinfo pg_connect php_sapi_name phpversion property_exists putenv rawurlencode
-    realpath round rtrim session_cache_limiter session_destroy session_id session_name session_regenerate_id
-    session_set_cookie_params session_start session_status session_unset session_write_close set_error_handler
-    set_include_path set_time_limit setcookie setlocale sha1 spl_autoload_register sprintf str_pad str_repeat
-    str_replace str_split strcasecmp strcmp strip_tags stripos stripslashes strlen strpos strrchr strrpos strstr
-    strtolower strtotime strtoupper strval substr time trim ucfirst ucwords uniqid urlencode version_compare
-    func_get_args gettimeofday bin2hex random_bytes random_int openssl_random_pseudo_bytes""".split())
-# classes of PHP whose construction only prepares, and methods that only prepare
-_HARMLESS_CLASSES = frozenset({"pdo", "mysqli", "sqlite3", "datetime", "datetimeimmutable", "datetimezone",
-                               "stdclass", "arrayobject", "exception", "runtimeexception", "errorexception",
-                              "invalidargumentexception", "logicexception"})
-_HARMLESS_METHODS = frozenset({"set_charset", "setattribute", "getmessage", "getcode", "setfetchmode", "options",
-                               "real_escape_string", "format", "settimezone", "set_opt", "ssl_set"})
 # methods that read or change data: on an object that is not known they are taken to be a database's, when the
 # project has no method of the name
 _DATA_METHODS = frozenset({"query", "prepare", "execute", "exec", "fetch", "fetch_assoc", "fetch_array", "fetch_row",
@@ -85,14 +61,113 @@ _CLIENT = re.compile(r"\$(?:_GET|_POST|_REQUEST|_COOKIE|_FILES|HTTP_(?:GET|POST)
 _AUTH_SERVER = re.compile(r"PHP_AUTH|REMOTE_USER|AUTHORIZATION|AUTH_TYPE")
 _DENIED = re.compile(r"WWW-Authenticate|\b40[13]\b", re.I)
 _JSON_TYPE = re.compile(r"content-type\s*:\s*application/json", re.I)
+_HANDLER = re.compile(r"^(?![ \t]*[;#])[^\n]*?\bsession\.save_handler\b(?![ \t]*=?[ \t]*[\"']?files)", re.I | re.M)
 _SERVER_LOGIN = re.compile(r"^\s*(?:AuthType|Require\s+(?:valid-user|user|group))", re.I | re.M)
 # a line that is no comment and sets it; the value may be empty
 _PREPEND = re.compile(r"^(?![ \t]*[;#])[^\n]*?\bauto_prepend_file\b[ \t]*=?[ \t]*[\"']?([^\"'\s;]*)", re.I | re.M)
 # PHP runs what is given to these later, or at once: it is read as if it were called here
 _TAKERS = frozenset({"ob_start", "set_error_handler", "register_shutdown_function", "spl_autoload_register"})
 _HEADERS = frozenset({"header", "setcookie", "setrawcookie"})
-_TESTS = frozenset({"&&", "||", "and", "or", "xor", "==", "===", "!=", "!==", "<>", "<", ">", "<=", ">=", "<=>",
-                    "??"})
+# what may say who asks
+_KNOWS_WHO = frozenset({"_SESSION", "_COOKIE", "_SERVER", "_GET", "_POST", "_REQUEST", "GLOBALS", "HTTP_SESSION_VARS",
+                        "HTTP_COOKIE_VARS", "HTTP_GET_VARS", "HTTP_POST_VARS"})
+_KNOWS_WHO_CALLS = frozenset({"session_id", "session_is_registered", "getallheaders", "apache_request_headers",
+                              "password_verify", "hash_equals", "openssl_verify"})
+_PLAIN_SERVER = frozenset({"REQUEST_METHOD", "HTTPS", "HTTP_HOST", "SERVER_NAME", "SERVER_PORT", "SERVER_PROTOCOL",
+                           "REQUEST_URI", "QUERY_STRING", "PHP_SELF", "SCRIPT_NAME", "SCRIPT_FILENAME", "PATH_INFO",
+                           "DOCUMENT_ROOT", "REQUEST_TIME", "HTTP_USER_AGENT", "HTTP_ACCEPT", "HTTP_ACCEPT_LANGUAGE"})
+_SECRET_KEY = re.compile(r"pass|pwd|(?:^|_|api)pw(?:$|_)|token|secret|key|sig|auth|hash|code|^pin$|sid|session|jwt|otp"
+                         r"|nonce|csrf|cred", re.I)
+_SECRET_COLUMN = re.compile(r"\bwhere\b.*\b\w*(?:token|api_?key|secret|passw|pwd|session|sess_?id|auth|apikey)\w*"
+                            r"`?\s*=", re.I | re.S)
+_WORD = re.compile(r"[a-z][a-z_-]{0,15}|")
+_NOT_A_CLASS_NAME = re.compile(rb"\$_|\bglobal\b|\$GLOBALS|filter_input|php://|getallheaders"
+                               rb"|\$this\b|::\s*\$|\buse\s*\(")
+_METHOD_WORD = re.compile(r"GET|POST|PUT|DELETE|HEAD|PATCH|OPTIONS")
+_SELECTOR = re.compile(r"\b(?:action|act|do|mode|op|page|p|type|view|sort|order|tab|step|cmd|format|lang|filter|status"
+                       r"|section|method|task|show|m|a)\b")
+_WORDY = re.compile(r"[A-Za-z0-9]{4,}")
+_ESCAPES = frozenset({"htmlspecialchars", "htmlentities", "strip_tags", "nl2br", "urlencode", "rawurlencode", "e",
+                      "json_encode", "intval", "trim", "sprintf", "strtoupper", "strtolower", "ucfirst",
+                      "number_format", "date"})
+_PASSES = frozenset({"parenthesized_expression", "encapsed_string", "heredoc_body", "heredoc", "argument", "arguments",
+                     "cast_expression", "array_element_initializer", "array_creation_expression",
+                     "sequence_expression"})
+_CONDITIONS = frozenset({"binary_expression", "function_call_expression", "switch_statement", "match_expression"})
+
+
+def _error_object(tree, node: Node | None) -> bool:
+    """`$message`, `$e->getMessage()` in a handler: what PHP hands it."""
+    return node is not None and node.type == "member_call_expression" \
+        and node_text(tree, node.child_by_field_name("name")).lower() in ("getmessage", "getcode")
+
+
+def _picks(tree, node: Node, other: Node) -> bool:
+    """Whether a value that the client's is compared with is no secret: nothing, a yes or no, a small number, or a
+    word that picks what to do."""
+    kind = node.type
+    if kind in ("null", "boolean"):
+        return True
+    if kind in ("integer", "float"):
+        return node.end_byte - node.start_byte <= 2
+    if kind == "unary_op_expression":
+        return _picks(tree, node.named_children[-1], other)
+    if kind == "array_creation_expression":
+        return all(_picks(tree, _children(e)[-1], other) for e in _children(node))
+    text = _literal(tree, node)
+    if text is None:
+        return False
+    if len(text) <= 2 or _METHOD_WORD.fullmatch(text):
+        return True
+    return bool(_WORD.fullmatch(text)) and bool(_SELECTOR.search(node_text(tree, other)))
+
+
+def _tainted(tree, root: Node, params):
+    """A test of whether an expression of this file or function may hold what the client sent: what was read from the
+    request, what is assigned from that, a parameter, and a variable that is not set here."""
+    assigned: dict = {}
+    for node, _ in _preorder(root):
+        if node.type in ("assignment_expression", "augmented_assignment_expression",
+                         "reference_assignment_expression"):
+            left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+            if left is not None and right is not None and left.type in ("variable_name", "subscript_expression"):
+                while left.type == "subscript_expression" and left.named_children:
+                    left = left.named_children[0]
+                assigned.setdefault(node_text(tree, left), []).append(right)
+        elif node.type == "foreach_statement":
+            parts = _children(node)
+            for target in parts[1:-1]:
+                for part, _ in _preorder(target):
+                    if part.type == "variable_name":
+                        assigned.setdefault(node_text(tree, part), []).append(parts[0])
+    given = {"$" + p.name for p in params}
+    bad: set = set(given)
+
+    def direct(node: Node, names) -> bool:
+        for part, _ in _preorder(node):
+            if part.type == "variable_name":
+                name = node_text(tree, part)
+                if name[1:] in CLIENT or name in names:
+                    return True
+                if name == "$_SERVER":
+                    parent = part.parent
+                    key = _literal(tree, _children(parent)[-1]) if parent.type == "subscript_expression" else None
+                    if key not in ("REQUEST_METHOD", "HTTPS"):
+                        return True
+                elif name not in assigned and name not in ("$_SESSION", "$_ENV", "$this"):
+                    return True
+            elif part.type == "function_call_expression" and _named_call(tree, part) in ("filter_input",
+                                                                                         "getallheaders"):
+                return True
+            elif part.type == "string_content" and node_text(tree, part).startswith("php://input"):
+                return True
+        return False
+
+    for _ in range(3):
+        for name, values in assigned.items():
+            if name not in bad and len(values) < 50 and any(direct(v, bad) for v in values):
+                bad.add(name)
+    return lambda node: direct(node, bad)
 
 
 def _operator(tree, node: Node) -> str:
@@ -216,13 +291,18 @@ class _Walk:
             else:
                 func = self.project.function(name)
                 if func is None and self.project.is_php_function(name) \
-                        and (name in _HARMLESS or name == "ob_gzhandler"):
+                        and (name in HARMLESS_CALLS or name == "ob_gzhandler"):
                     return "harmless", None
         return ("project", func) if func is not None else unknown
 
-    def __init__(self, project: Project):
-        self.project = project
-        self.helpers: dict = {}
+    def __init__(self, project: Project, says: Says):
+        self.project, self.says = project, says
+        self.exiting: dict = {}         # (function, whether a throw counts) -> whether a call never comes back
+        texts = [f.tree.text.lower() for f in project.files.values()]
+        # what PHP calls without being asked to, when the project has it
+        self.magic_calls = any(b"__call" in t for t in texts)
+        self.magic = {name for name, mark in (("json_encode", b"jsonserialize"), ("count", b"countable"),
+                                              ("clone", b"__clone")) if any(mark in t for t in texts)}
 
     def call(self, node: Node, file: PhpFile, scope: Func) -> tuple:
         """("project", Func), ("harmless", None), ("effect", why), ("unknown", why) or ("exit", None)."""
@@ -246,18 +326,20 @@ class _Walk:
             short = target.name.rpartition("\\")[2]
             if not self.project.is_php_function(short) and short != "eval":
                 return unknown      # of code that was not read
-            return ("harmless", None) if short in _HARMLESS else effect
+            if short in self.magic:
+                return unknown
+            return ("harmless", None) if short in HARMLESS_CALLS else effect
         cls = (target.cls or "").lower().lstrip("\\")
         if target.kind == "builtin":
             if node.type == "object_creation_expression":
-                if cls in _HARMLESS_CLASSES or self.project.cls(cls) is not None:
+                if cls in HARMLESS_CLASSES or self.project.cls(cls) is not None:
                     return "harmless", None
                 return unknown
-            if cls in _HARMLESS_CLASSES:
-                return ("harmless", None) if target.name in _HARMLESS_METHODS else effect
+            if cls in HARMLESS_CLASSES:
+                return ("harmless", None) if target.name in HARMLESS_METHODS else effect
             return unknown
         if target.kind == "unresolved" and not target.candidates and node.type != "object_creation_expression":
-            if target.name in _HARMLESS_METHODS:
+            if target.name in HARMLESS_METHODS and not self.magic_calls:
                 return "harmless", None
             if target.name in _DATA_METHODS:
                 return effect
@@ -265,6 +347,12 @@ class _Walk:
 
     def always_exits(self, func: Func, throws: bool = False, seen: tuple = ()) -> bool:
         """Whether a call of it never comes back; `throws`: a throw counts too."""
+        key = (func, throws)
+        if key not in self.exiting:
+            self.exiting[key] = self._always_exits(func, throws, seen)
+        return self.exiting[key]
+
+    def _always_exits(self, func: Func, throws: bool, seen: tuple) -> bool:
         body = func.node.child_by_field_name("body")
         file = self.project.files[func.file]
         if func.unread or body is None or file.tree.is_unread(body):
@@ -294,12 +382,16 @@ class _At:
     """Where the proof walk is."""
 
     def __init__(self, file: PhpFile, scope: Func, kind: str, stack: tuple, calls: int, literal=frozenset(),
-                 public=frozenset(), mode=frozenset()):
+                 public=frozenset(), mode=frozenset(), own=frozenset()):
         self.file, self.scope, self.kind, self.stack, self.calls = file, scope, kind, stack, calls
         self.literal = literal      # parameters that hold a constant at this call
         self.public = public        # and those that hold nothing a client must not see
+        self.own = own              # and those that hold nothing the client sent
         self.mode = mode            # "denial": below a login check; "loader", "callback": given to PHP to run
         self.returned = 0           # the line of a `return` that may have ended this file or function
+
+    def here(self) -> Here:
+        return Here(self.file, self.scope, self.stack[0], self.literal, self.public, self.own)
 
 
 class _Proof(_Walk):
@@ -307,8 +399,9 @@ class _Proof(_Walk):
     "exit" (the request ends) or "return" (the file or function ends)."""
 
     def __init__(self, project: Project, writes: SessionWrites):
-        super().__init__(project)
+        super().__init__(project, Says(writes.settled))
         self.writes = writes
+        self.generators: dict = {}
         self.done: dict = {}        # an include or a function, walked once for all pages
         self.throws_count = not any(b"set_exception_handler" in f.tree.text.lower() for f in project.files.values())
         self.steps = 0
@@ -481,6 +574,13 @@ class _Proof(_Walk):
             line = part.start_point[0] + 1
             if tree.is_unread(part):
                 return "unknown", f"code that was not read ({at.file.rel}:{line})"
+            if kind not in INERT and kind not in LOOKED_AT:
+                return "unknown", f"{kind.replace('_', ' ')} before the login check ({at.file.rel}:{line})"
+            if kind == "method_declaration" or kind == "clone_expression" and "clone" in self.magic:
+                if kind == "method_declaration":
+                    skip = part.end_byte
+                    continue
+                return "unknown", f"what clone runs is not known ({at.file.rel}:{line})"
             if kind in _INCLUDES:
                 found = self.include(part, at, False, denial)
             elif kind in _CALLS:
@@ -492,12 +592,10 @@ class _Proof(_Walk):
                 body = part.child_by_field_name("body")
                 caught = max(caught, body.end_byte) if body is not None else caught
                 found = None
-            elif kind == "throw_expression" and not denial and "callback" not in at.mode and part.start_byte >= caught:
-                # an exception that nothing catches prints its message
-                made = _children(part)[0] if _children(part) else None
+            elif kind == "throw_expression" and not denial:
+                # an exception that nothing catches prints its message, and one that is caught may be printed there
                 found = None
-                if made is not None and made.type == "object_creation_expression" \
-                        and not all(says_only(tree, a, at.literal) for a in _arguments(made)):
+                if not self.thrown(part, at):
                     return "effect", f"the message of the exception at {at.file.rel}:{line}"
             elif kind in ("goto_statement", "named_label_statement", "yield_expression"):
                 return "unknown", f"a jump or yield at {at.file.rel}:{line}"
@@ -506,7 +604,7 @@ class _Proof(_Walk):
             elif kind == "php_tag" and node_text(tree, part) == "<?=" and not denial:
                 return "effect", f"the output at {at.file.rel}:{line}"
             elif kind in ("echo_statement", "print_intrinsic", "exit_statement"):
-                if not denial and not ((kind == "exit_statement" or here) and says_only(tree, part, at.literal)):
+                if not denial and not ((kind == "exit_statement" or here) and self.says.only(at.here(), part)):
                     return "effect", f"the output at {at.file.rel}:{line}"
                 found = None
             elif kind == "text" and not denial:
@@ -520,6 +618,19 @@ class _Proof(_Walk):
                     return "unknown", f"a login check that does not always run ({at.file.rel}:{line})"
                 return found
         return None
+
+    def thrown(self, node: Node, at: _At) -> bool:
+        """Whether the message of what is thrown says nothing but constants and why the database failed."""
+        made = _bare(_children(node)[0]) if _children(node) else None
+        here = at.here()
+        if made is not None and made.type == "object_creation_expression":
+            values = [_value(a) if a.type == "argument" else None for a in _arguments(made)]
+            if "callback" in at.mode:       # an error handler is given PHP's own words
+                params = frozenset(p.name for p in at.scope.params)
+                here = here._replace(literal=here.literal | params)
+            return all(self.says.only(here, v) or "callback" in at.mode and _error_object(at.file.tree, v)
+                       for v in values)
+        return "callback" in at.mode or self.says.holds_error(here, made)
 
     def invoked(self, node: Node, at: _At, direct: bool, denial: bool):
         """What a call does, its arguments apart."""
@@ -538,22 +649,39 @@ class _Proof(_Walk):
             return None if found is None or found[0] == "exit" else found
         what, value = self.call(node, at.file, at.scope)
         if what == "exit":
-            if not denial and not all(says_only(tree, a, at.literal) for a in _arguments(node)):
+            if not denial and not all(self.says.only(at.here(), a) for a in _arguments(node)):
                 return "effect", f"the output at {at.file.rel}:{line}"
             return "exit", ""
         if what == "project":
             return self.function(value, at, direct, node, "denial" if denial else None)
-        if name in _HEADERS and not denial and what == "harmless" \
-                and not all(public(self.project, at.file, at.scope, a, at.public) for a in _arguments(node)):
-            return "effect", f"a header that sends a value at {at.file.rel}:{line}"
+        if what == "harmless" and not denial:
+            if name in _HEADERS:
+                if not all(self.says.public(at.here(), _value(a)) for a in _arguments(node)):
+                    return "effect", f"a header that sends a value at {at.file.rel}:{line}"
+            elif name == "session_id":
+                if not all(self.says.public(at.here(), _value(a)) for a in _arguments(node)):
+                    return "effect", f"a session id that is set from a value, at {at.file.rel}:{line}"
+            elif self.needs_own(node, at, name) and not ("loader" in at.mode and self.loads_a_class(at)) \
+                    and not all(self.says.own(at.here(), _value(a), self.writes.sent) for a in _arguments(node)):
+                return "effect", f"a call that is given what may be the client's, at {at.file.rel}:{line}"
         return (what, value) if what in ("effect", "unknown") else None
+
+    def needs_own(self, node: Node, at: _At, name: str) -> bool:
+        """Whether a harmless call is harmless only with values that are not the client's."""
+        if node.type == "function_call_expression":
+            return name not in PURE_CALLS and name not in ("isset", "empty")
+        target = self.project.resolve_call(node, at.scope)
+        if node.type == "object_creation_expression":
+            return (target.cls or "").lower().lstrip("\\") not in VALUE_CLASSES
+        written = node.child_by_field_name("name")
+        return written is None or node_text(at.file.tree, written).lower() not in PURE_METHODS
 
     def include(self, node: Node, at: _At, direct: bool, denial: bool = False):
         line = node.start_point[0] + 1
         target = None if at.file.tree.is_unread(node) else self.project.include_target(node, at.file)
         file = self.project.files.get(target) if target is not None else None
         if file is None:
-            if "loader" in at.mode and not at.file.tree.is_unread(node):
+            if "loader" in at.mode and not at.file.tree.is_unread(node) and self.loads_a_class(at):
                 return None     # a class loader reads the file of the class
             return "unknown", f"an include that is not one file of the project ({at.file.rel}:{line})"
         if target in at.stack or len(at.stack) >= _DEPTH:
@@ -571,31 +699,50 @@ class _Proof(_Walk):
             return "unknown", f"the file with the login check is read {how} ({at.file.rel}:{line})"
         return found
 
+    def loads_a_class(self, at: _At) -> bool:
+        """Whether nothing in a class loader can be what the client sent, so that it includes by the class name."""
+        if at.scope is at.file.top:
+            return False
+        node = at.scope.node
+        if _NOT_A_CLASS_NAME.search(at.file.tree.text[node.start_byte:node.end_byte]):
+            return False
+        # nothing from outside: every call in it is one of PHP's own
+        return all(self.project.resolve_call(part, at.scope).kind == "builtin"
+                   and part.type == "function_call_expression" and _named_call(at.file.tree, part) != ""
+                   for part, _ in _preorder(node) if part.type in _CALLS)
+
     def bound(self, func: Func, call: Node | None, at: _At) -> tuple:
-        """(the parameters that hold a constant, those that hold nothing secret) at this call."""
+        """(the parameters that hold a constant, those that hold nothing secret, those that hold nothing the client
+        sent) at this call. What the call gives and whatever the function itself puts in one must all be so."""
+        none = frozenset(), frozenset(), frozenset()
         arguments = _arguments(call) if call is not None else None
         if arguments is None or any(a.type != "argument" or a.child_by_field_name("name") is not None
                                     for a in arguments):
-            return frozenset(), frozenset()
+            return none
         body = func.node.child_by_field_name("body")
         file = self.project.files[func.file]
-        written = {node_text(file.tree, left)[1:] for n, _ in _preorder(body)
-                   if n.type in ("assignment_expression", "augmented_assignment_expression")
-                   for left in [n.child_by_field_name("left")] if left is not None and left.type == "variable_name"}
-        constant, shown = set(), set()
+        constant, shown, own = set(), set(), set()
+        here = at.here()
+        inner = Here(file, func, at.stack[0])
         for i, param in enumerate(func.params):
-            if param.name in written or param.by_ref or param.variadic:
+            values, known = self.says.settled.local(file, body, param.name)
+            if param.by_ref or param.variadic or not known:
                 continue
+            put = [v for v, _ in values]
             if i < len(arguments):
-                value = _value(arguments[i])
-                if says_only(at.file.tree, value, at.literal):
-                    constant.add(param.name)
-                if public(self.project, at.file, at.scope, value, at.public):
-                    shown.add(param.name)
-            elif param.default is None or says_only(file.tree, param.default, frozenset()):
+                given, where = _value(arguments[i]), here
+            else:
+                given, where = param.default, inner
+            if (given is None or self.says.only(where, given)) and all(self.says.only(inner, v) for v in put):
                 constant.add(param.name)
+            if (given is None or self.says.public(where, given)) and all(self.says.public(inner, v) for v in put):
                 shown.add(param.name)
-        return frozenset(constant), frozenset(shown)
+            if (given is None or self.says.own(where, given, self.writes.sent)) \
+                    and all(self.says.own(inner, v, self.writes.sent) for v in put):
+                own.add(param.name)
+            if given is None and param.default is None and i >= len(arguments):
+                constant.discard(param.name)
+        return frozenset(constant), frozenset(shown), frozenset(own)
 
     def function(self, func: Func, at: _At, direct: bool, call: Node | None = None, mode: str | None = None):
         file = self.project.files[func.file]
@@ -603,18 +750,21 @@ class _Proof(_Walk):
         if func.unread or body is None or file.tree.is_unread(body):
             return "unknown", f"{func.qualname}() was not read"
         mark = func.qualname + "()"
-        if any(n.type == "yield_expression" and self.project.scope_at(file, n) is func for n, _ in _preorder(body)):
+        if func not in self.generators:
+            self.generators[func] = any(n.type == "yield_expression" and self.project.scope_at(file, n) is func
+                                        for n, _ in _preorder(body))
+        if self.generators[func]:
             return "unknown", f"{mark} is a generator, which a call does not run"
         if mark in at.stack or len(at.stack) >= _DEPTH:
             self.cut += 1
             return "unknown", f"calls that are too deep or call each other ({mark})"
-        literal, shown = self.bound(func, call, at)
+        literal, shown, own = self.bound(func, call, at)
         modes = at.mode | {mode} if mode else at.mode
-        inner = _At(file, func, "function", (*at.stack, mark), at.calls + 1, literal, shown, modes)
+        inner = _At(file, func, "function", (*at.stack, mark), at.calls + 1, literal, shown, modes, own)
         if body.type not in _BLOCKS:        # an arrow function: one expression
             found = self.inside(body, inner)
         else:
-            found = self.walked((func, at.calls > 0, literal, shown, modes), body, inner)
+            found = self.walked((func, at.calls > 0, literal, shown, own, modes), body, inner)
         if found is None or found[0] == "return":
             return None
         if found[0] == "proof" and (not direct or at.calls):
@@ -624,10 +774,10 @@ class _Proof(_Walk):
     def walked(self, key: tuple, node: Node, at: _At):
         if key in self.done:
             return self.done[key]
-        cut = self.cut
+        cut, asked = self.cut, self.says.settled.asked_top
         nodes = _children(node)
         found = self.statements(nodes, at, node.type in _BLOCKS and bool(nodes) and _exits(at.file.tree, nodes[-1]))
-        if cut == self.cut:
+        if cut == self.cut and asked == self.says.settled.asked_top:     # else it depends on the page
             self.done[key] = found
         return found
 
@@ -643,8 +793,8 @@ class _Unit:
 
 
 class _Reach(_Walk):
-    def __init__(self, project: Project):
-        super().__init__(project)
+    def __init__(self, project: Project, says: Says):
+        super().__init__(project, says)
         self.units: dict = {}
         self.conditions: dict = {}      # an `if` -> whether what it asks may be a check
 
@@ -684,6 +834,7 @@ class _Reach(_Walk):
         text = tree.text[root.start_byte:root.end_byte].decode("utf-8", errors="replace")
         client = _CLIENT.search(text) is not None
         redirect_only = self.redirects_without_exit(file, root)
+        tainted = _tainted(tree, root, scope.params if scope is not file.top else ())
         skip = 0
         path: list = []     # the node and all around it; asking the tree for a parent is slow in wide code
         for node, depth in _preorder(root):
@@ -715,10 +866,12 @@ class _Reach(_Walk):
                 out.doubts.append(f"a password or a secret decides what runs ({where})")
             elif kind == "variable_name":
                 name = node_text(tree, node)[1:]
-                if name in ("_SESSION", "_COOKIE", "_SERVER", "HTTP_SESSION_VARS", "HTTP_COOKIE_VARS"):
+                if name in _KNOWS_WHO:
                     why = self.tested(tree, path, name, redirect_only)
                     if why:
                         out.doubts.append(f"{why} ({where})")
+            if kind in _CONDITIONS and self.guesses(tree, node, tainted):
+                out.doubts.append(f"a password or a key may decide what runs ({where})")
             if kind in _CALLS and self.stops(node, file, scope) and self.gated(file, path):
                 out.doubts.append(f"the code stops on a condition that may be a check ({where})")
             elif kind == "exit_statement" or kind == "throw_expression" \
@@ -729,6 +882,8 @@ class _Reach(_Walk):
                     out.doubts.append(f"the code stops on a condition that may be a check ({where})")
             elif kind in ("string_content", "text"):
                 value = node_text(tree, node)
+                if _SECRET_COLUMN.search(value):
+                    out.doubts.append(f"a record is looked up by a secret ({where})")
                 if _SQL_CHANGE.search(value):
                     out.changes = True
                 if client and _SQL_RECORD.search(value):
@@ -772,7 +927,7 @@ class _Reach(_Walk):
         a function of the project that never comes back."""
         what, value = self.call(node, file, scope)
         if what == "exit":
-            return not database_error(file.tree, node)
+            return not self.says.database_error(Here(file, scope, file.rel), node)
         return what == "project" and self.always_exits(value, throws=True)
 
     def called(self, node: Node, file: PhpFile, scope: Func, client: bool, out: _Unit) -> None:
@@ -782,6 +937,11 @@ class _Reach(_Walk):
         method = node_text(tree, written).lower() if written is not None else ""
         if name in _FILE_CHANGE or name in _FILE_READ and client or method in _CHANGE_METHODS:
             out.changes = True
+        arguments = _arguments(node)
+        if name in _KNOWS_WHO_CALLS or name == "filter_input" and arguments \
+                and (node_text(tree, arguments[0]) in ("INPUT_COOKIE", "INPUT_SERVER", "INPUT_SESSION")
+                     or len(arguments) > 1 and _SECRET_KEY.search(node_text(tree, arguments[1])[:60])):
+            out.doubts.append(f"{name}() is asked who this is ({file.rel}:{node.start_point[0] + 1})")
         if name in ("header", "http_response_code"):
             arguments = _arguments(node)
             if arguments and _DENIED.search(node_text(tree, arguments[0])[:200]):
@@ -797,39 +957,92 @@ class _Reach(_Walk):
             out.next += self.project.resolve_call(node, scope).candidates
 
     def tested(self, tree, path: list, name: str, redirect_only: list) -> str | None:
-        """Why this read of the session, a cookie or the server may be part of a check."""
+        """Why this read of what may say who asks can be part of a check: None only where it is printed or written."""
         node, at = path[-1], len(path) - 1
         current = node
+        keys = []
         while at and path[at - 1].type == "subscript_expression" and path[at - 1].named_children[0] == current:
             current, at = path[at - 1], at - 1
+            index = _children(current)
+            keys.append(_literal(tree, index[-1]) if len(index) > 1 else None)
         if name == "_SERVER":
-            index = _children(current)[-1] if current != node else None
-            key = node_text(tree, index) if index is not None else ""
-            if _AUTH_SERVER.search(key):
-                return "the login of the web server is read"
-            if "REMOTE_ADDR" not in key:
+            key = keys[0] if keys else None
+            if key is not None and key in _PLAIN_SERVER:
                 return None
+            if key is not None and _AUTH_SERVER.search(key):
+                why = "the login of the web server is read"
+            else:
+                why = "$_SERVER may say who asks"
+        elif name in ("_GET", "_POST", "_REQUEST", "HTTP_GET_VARS", "HTTP_POST_VARS"):
+            if not keys or keys[0] is None or not _SECRET_KEY.search(keys[0]):
+                return None
+            why = f"a password or a key is taken from ${name}"
+        elif name == "GLOBALS":
+            if keys and keys[0] is not None and keys[0] not in ("_SESSION", "_COOKIE", "_SERVER"):
+                return None
+            why = "$GLOBALS may give the session"
+        else:
+            why = f"${name} is tested or kept, and that is none of the proofs"
         if any(start <= node.start_byte < end for start, end in redirect_only):
             return None
+        secret = name in ("_GET", "_POST", "_REQUEST", "HTTP_GET_VARS", "HTTP_POST_VARS")
         for out in range(at, 0, -1):
             parent = path[out - 1]
             kind = parent.type
             if at - out > _AROUND:
-                return f"${name} is read deep inside an expression"
-            if kind in ("echo_statement", "expression_statement", "encapsed_string", "heredoc_body"):
+                break
+            if kind in ("echo_statement", "print_intrinsic", "expression_statement", "unset_statement"):
                 return None
-            found = kind in ("return_statement", "conditional_expression", "match_expression",
-                             "match_conditional_expression", "switch_statement", "case_statement") \
-                or kind in ("if_statement", "else_if_clause", "while_statement") \
-                and parent.child_by_field_name("condition") == current \
-                or kind == "unary_op_expression" and parent.children[0].type == "!" \
-                or kind == "binary_expression" and _operator(tree, parent) in _TESTS \
-                or kind == "assignment_expression" and parent.child_by_field_name("right") == current \
-                or _named_call(tree, parent) in ("isset", "empty", "array_key_exists", "in_array", "hash_equals")
-            if found:
-                return f"${name} is tested or kept, and that is none of the proofs"
+            if kind == "text_interpolation" or kind == "program":
+                return None
+            if kind in ("assignment_expression", "augmented_assignment_expression") \
+                    and parent.child_by_field_name("left") == current or kind == "update_expression":
+                return None
+            if secret and (_named_call(tree, parent) in ("isset", "empty")):
+                return None     # that it was sent
+            escapes = kind == "function_call_expression" and _named_call(tree, parent) in _ESCAPES
+            if not (escapes or kind in _PASSES or kind == "binary_expression" and _operator(tree, parent) in (".", "??")
+                    or kind == "conditional_expression" and parent.child_by_field_name("condition") != current):
+                break
             current = parent
-        return None
+        return why
+
+    def guesses(self, tree, node: Node, tainted) -> bool:
+        """Whether a condition may let through only who knows something: it compares what the client sent, or what may
+        be it, with anything but a word that picks what to do."""
+        kind = node.type
+        if kind == "binary_expression":
+            if _operator(tree, node) not in ("==", "===", "!=", "!==", "<>"):
+                return False
+            sides = [_bare(node.child_by_field_name(f)) for f in ("left", "right")]
+        elif kind == "function_call_expression":
+            name = _named_call(tree, node)
+            if name not in ("strcmp", "strcasecmp", "strncmp", "in_array", "preg_match", "array_key_exists",
+                            "str_starts_with", "str_contains"):
+                return False
+            sides = [_bare(_value(a)) for a in _arguments(node) if a.type == "argument"][:2]
+            if name == "preg_match" and sides:
+                text = node_text(tree, sides[0])
+                return tainted(sides[-1]) and (_literal(tree, sides[0]) is None or bool(_WORDY.search(text[1:-1])))
+        elif kind == "switch_statement" or kind == "match_expression":
+            subject = _bare(node.child_by_field_name("condition"))
+            if subject is None or not tainted(subject):
+                return False
+            body = node.child_by_field_name("body")
+            cases = []
+            for arm in _children(body) if body is not None else ():
+                value = arm.child_by_field_name("value")
+                if value is not None:
+                    cases.append(value)
+                condition = arm.child_by_field_name("conditional_expressions")
+                if condition is not None:
+                    cases += _children(condition)
+            return any(not _picks(tree, _bare(c), subject) for c in cases)
+        else:
+            return False
+        if len(sides) != 2 or None in sides:
+            return False
+        return any(tainted(side) and not _picks(tree, other, side) for side, other in (sides, sides[::-1]))
 
     def gated(self, file: PhpFile, path: list) -> bool:
         """Whether this stops the code only on some condition that is more than what the request looks like."""
@@ -873,7 +1086,7 @@ class _Reach(_Walk):
         while node is not None and node.type == "assignment_expression":
             node = _bare(node.child_by_field_name("right"))
         name = _named_call(file.tree, node)
-        return bool(name) and self.project.is_php_function(name)
+        return bool(name) and name != "defined" and self.project.is_php_function(name)
 
     def shape(self, file: PhpFile, node: Node, only_if: bool) -> bool:
         """Whether a condition only asks what kind of request this is, or whether the database answered."""
@@ -902,8 +1115,8 @@ class _Reach(_Walk):
             return all(self.shape(file, s, only_if) for s in sides)
         for side, other in (sides, sides[::-1]):
             text = node_text(tree, side)
-            if "REQUEST_METHOD" in text and text.startswith("$_SERVER") or text == "PHP_SAPI" \
-                    or _named_call(tree, side) == "php_sapi_name":
+            if "REQUEST_METHOD" in text and text.startswith("$_SERVER") \
+                    or operator in ("==", "===") and (text == "PHP_SAPI" or _named_call(tree, side) == "php_sapi_name"):
                 return _literal(tree, other) is not None
             # `if ($_GET['action'] == 'delete')` picks what to do; `!=` turns people away
             if only_if and operator in ("==", "===") and text.startswith(("$_GET", "$_POST", "$_REQUEST")):
@@ -914,7 +1127,10 @@ class _Reach(_Walk):
         """The conditions of checks that send a `Location` header and go on: they stop no one (PHP-AUTHZ-004)."""
         out = []
         for node, _ in _preorder(root):
-            if node.type == "if_statement" and _ignored_redirect(self.project, file, node):
+            # a branch that returns or leaves a mark may well stop what follows
+            if node.type == "if_statement" and _ignored_redirect(self.project, file, node) and not any(
+                    p.type in ("return_statement", "assignment_expression", "augmented_assignment_expression")
+                    for p, _ in _preorder(node.child_by_field_name("body"))):
                 condition = node.child_by_field_name("condition")
                 out.append((condition.start_byte, condition.end_byte))
         return out
@@ -953,7 +1169,7 @@ def _ignored_redirect(project: Project, file: PhpFile, node: Node) -> bool:
             return False
         if part.type in _CALLS:
             name = _named_call(tree, part)
-            if name not in _HARMLESS:
+            if name not in HARMLESS_CALLS:
                 return False        # it may never return
             if name == "header":
                 arguments = _arguments(part)
@@ -981,7 +1197,7 @@ def _quiet(tree, node: Node) -> bool:
     if node.type != "expression_statement":
         return False
     return all(part.type not in _INCLUDES and part.type not in ("print_intrinsic", "throw_expression")
-               and (part.type not in _CALLS or _named_call(tree, part) in _HARMLESS)
+               and (part.type not in _CALLS or _named_call(tree, part) in HARMLESS_CALLS)
                for part, _ in _preorder(node))
 
 
@@ -1030,6 +1246,38 @@ class _Follows:
         return "effect" if "effect" in found else "exit" if "exit" in found else "nothing"
 
 
+def _read_elsewhere(project: Project, follows: "_Follows", file: PhpFile, check: Node) -> bool:
+    """Whether anything else in the file, in what includes it or in what it includes looks at the session, so that
+    something may well stop the request. True too when not all of that is known."""
+    files, todo = {file.rel: file}, [file]
+    for found in todo:      # what includes it
+        for other, _ in follows.included.get(found.rel, []):
+            if other.rel not in files and len(files) < 100:
+                files[other.rel] = other
+                todo.append(other)
+    todo = list(files.values())
+    for found in todo:      # and what all of them include
+        if b"include" not in found.tree.text.lower() and b"require" not in found.tree.text.lower():
+            continue
+        for node, _ in _preorder(found.tree.root):
+            if node.type not in _INCLUDES:
+                continue
+            other = project.files.get(project.include_target(node, found))
+            if other is None or len(files) >= 100:
+                return True
+            if other.rel not in files:
+                files[other.rel] = other
+                todo.append(other)
+    for found in files.values():
+        if b"_SESSION" not in found.tree.text:
+            continue
+        for node, _ in _preorder(found.tree.root):
+            if node.type == "variable_name" and node_text(found.tree, node) == "$_SESSION" \
+                    and not (found is file and check.start_byte <= node.start_byte < check.end_byte):
+                return True
+    return False
+
+
 def _ignored_checks(project: Project) -> list[Finding]:
     found = []
     for rel, file in sorted(project.files.items()):
@@ -1068,7 +1316,8 @@ def _ignored_checks(project: Project) -> list[Finding]:
             guarded = guarded or any(p.type == "variable_name" and node_text(tree, p) in assigned | {"$_SESSION"}
                                      for p, _ in _preorder(sibling))
             sibling = sibling.next_named_sibling
-        certain = not returns and not guarded and bool(keys & verified)
+        certain = not returns and not guarded and bool(keys & verified) \
+            and not _read_elsewhere(project, follows, file, node)
         rest = "." if certain else (". Whether this is a login check, and whether something after it stops the "
                                     "request, is not certain. Check it by hand.")
         out.append(Finding(
@@ -1112,6 +1361,8 @@ def _server_files(project: Project, rel: str, cache: dict) -> tuple[str | None, 
                     where = f"{folder + '/' if folder else ''}{name}"
                     if _SERVER_LOGIN.search(text):
                         found = found or f"{where} asks for a login"
+                    if _HANDLER.search(text):
+                        found = found or f"{where} sets a handler for the session"
                     runs += [(where, value) for value in _PREPEND.findall(text) if value.lower() not in ("", "none")]
             cache[folder] = found, runs
         login = login or cache[folder][0]
@@ -1134,8 +1385,10 @@ def judged(project: Project) -> list[_Judged]:
     found = pages(project)
     if not found:
         return []
-    proof, reach = _Proof(project, SessionWrites(project)), _Reach(project)
-    budget, guards, out = Budget(SCAN_SECONDS), {}, []
+    budget = Budget(SCAN_SECONDS)
+    proof = _Proof(project, SessionWrites(project, budget))
+    reach = _Reach(project, proof.says)
+    guards, out = {}, []
     for page in found:
         if budget.spent():
             out.append(_Judged(page, Login("unknown", "the time for the scan was spent"), [], []))
@@ -1150,6 +1403,7 @@ def judged(project: Project) -> list[_Judged]:
             before = [why for why in (proof.prepended(*p) for p in prepended[:3]) if why]
             steps = [Step(UNKNOWN, why) for why in before] + [Step(PROOF, result[1])]
             complete = not units[0].unread
+            steps += [Step(UNKNOWN, login)] if login and "handler" in login else []
         else:
             if result is not None and result[0] == "unknown":
                 steps.append(Step(UNKNOWN, result[1]))

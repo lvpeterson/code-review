@@ -390,7 +390,7 @@ TWINS = {
                        keyed("preg_replace('/x/i', 'y', 'x');\n" + HASHED)),
     "a constant variable name": (keyed("function f() { ${'_SESSION'}['uid'] = 1; }\nf();\n"),
                                  keyed("function f() { ${'x'}['uid'] = 1; }\nf();\n" + HASHED)),
-    "a computed function": (keyed("$f($_SESSION['uid']);\n"), keyed("$f($name);\n" + HASHED)),
+    "a computed function": (keyed("$f($_SESSION['uid']);\n"), keyed("$f = 'trim';\n$f($name);\n" + HASHED)),
     "a computed method": (keyed("$o->{$m}($_SESSION['uid']);\n"), keyed("$o->{$m}($name);\n" + HASHED)),
     "a computed class": (keyed("new $c($_SESSION['uid']);\n"), keyed("new $c($name);\n" + HASHED)),
     "preg_filter": (keyed("preg_filter('/a/', 'b', 'a', -1, $_SESSION['uid']);\n"),
@@ -508,3 +508,204 @@ def test_authz_004_of_an_included_check(tmp_path):
              "auth.php": "<?php\nif (!isset($_SESSION['uid'])) { header('Location: login.php'); }\n"}
     (found,) = [f for f in scan(tmp_path, files).findings if f.check_id == "PHP-AUTHZ-004"]
     assert (found.severity, found.confidence, found.file) == ("high", None, "auth.php")
+
+
+# ------------------------------------------------------------ round 2: only what is known to be harmless
+
+DIE_M = "if (!isset($_GET['id'])) "
+CONF = "require 'c.php';\n"
+
+
+def helper(body, call="fail(['e' => 'x']);"):
+    """A page whose helper says something before the check."""
+    return before(CONF + "function fail($m) { " + body + " }\n" + DIE_M + call + "\n", c="$conf = ['key' => 'k'];\n")
+
+
+SOUND_HELPER = helper("exit(json_encode($m));")
+
+ONLY_HARMLESS = {
+    # 1: every place that can set a printed value
+    "an element added": (helper("$m['c'] = $GLOBALS['conf']; exit(json_encode($m));"),
+                         helper("$m['c'] = 'no id'; exit(json_encode($m));")),
+    "a push": (helper("global $conf; $m[] = $conf['key']; exit(implode(',', $m));"),
+               helper("$m[] = 'no'; exit(implode(',', $m));")),
+    "a list target": (helper("global $conf; list($m) = array_values($conf); exit($m);"), SOUND_HELPER),
+    "a foreach target": (helper("global $conf; foreach ($conf as $m) {} exit($m);"), SOUND_HELPER),
+    "taken by reference": (helper("global $conf; $m = &$conf['key']; exit($m);"), SOUND_HELPER),
+    "declared global": (helper("global $m; exit($m);"), SOUND_HELPER),
+    "a reference parameter adds": (helper("add($m); exit(json_encode($m)); } function add(&$a) { $a['k'] = getenv('K');"),
+                                   helper("add($m); exit(json_encode($m)); } function add($a) { return $a;")),
+    "a closure by reference": (helper("$f = function () use (&$m) { $m = getenv('K'); }; $f(); exit($m);"),
+                               SOUND_HELPER),
+    "a variable variable": (helper("foreach ($GLOBALS['conf'] as $k => $v) $$k = $v; exit($m);"), SOUND_HELPER),
+    "extract in the helper": (helper("extract($GLOBALS['conf']); exit($m);"), SOUND_HELPER),
+    # 2: the same for headers
+    "a header query with an added element": (
+        before(CONF + "$q = ['r' => 'code'];\n$q['s'] = $conf['key'];\nif (isset($_GET['c'])) { header('Location: https://x.example/?' . http_build_query($q)); exit; }\n", c="$conf = ['key' => 'k'];\n"),
+        before("$q = ['r' => 'code'];\n$q['s'] = 'y';\nif (isset($_GET['c'])) { header('Location: https://x.example/?' . http_build_query($q)); exit; }\n")),
+    "a header variable from a loop": (before(CONF + "$u = '';\nforeach ($conf as $u) { header('X-A: ' . $u); }\n", c="$conf = ['key' => 'k'];\n"),
+                                      before("$u = 'a';\nheader('X-A: ' . $u);\n")),
+    "a header constant of a secret": (before("define('KEY', getenv('K'));\nheader('X-K: ' . KEY);\n"),
+                                      before("define('KEY', 'v1');\nheader('X-K: ' . KEY);\n")),
+    # 8: a call or constructor that is not known harmless, with a client value
+    "a database opened with the client's text": (before("$q = new PDO($_GET['d']);\n"), before("$q = new PDO('sqlite:x.db');\n")),
+    "a file asked for by the client": (before("if (file_exists($_GET['p'])) { $z = 1; }\n"),
+                                       before("if (file_exists('maintenance.flag')) { $z = 1; }\n")),
+    "a setting of the client": (before("ini_set('include_path', $_GET['p']);\n"), before("ini_set('display_errors', '0');\n")),
+    "a class the client names": (before("$x = class_exists($_GET['c']);\n"), before("$x = class_exists('PDO');\n")),
+    # 10: getCode() and ->error of a database object or a caught exception only
+    "getCode of an object of its own": (
+        before(CONF + "class I { function __construct(private $c) {} function getCode() { return $this->c; } }\n$i = new I($conf['key']);\nif (isset($_GET['i'])) die($i->getCode());\n", c="$conf = ['key' => 'k'];\n"),
+        before("try { $db = new PDO('sqlite:x'); } catch (PDOException $e) { die('down ' . $e->getCode()); }\n")),
+    "an error property of an array": (
+        before(CONF + "$o = (object) ['error' => $conf['key']];\nif (isset($_GET['i'])) die($o->error);\n", c="$conf = ['key' => 'k'];\n"),
+        before("$o = new mysqli('h');\nif ($o->connect_error) die($o->connect_error);\n")),
+    "a thrown secret that is caught": (
+        before(CONF + "try { throw new Exception($conf['key']); } catch (Exception $e) { die($e->getMessage()); }\n", c="$conf = ['key' => 'k'];\n"),
+        before("try { throw new Exception('closed'); } catch (Exception $e) { die($e->getMessage()); }\n")),
+    # 3: global $$k
+    "global variable variables": (
+        keyed("function regs() { foreach ($_REQUEST as $k => $v) { global $$k; $$k = $v; } }\nregs();\n"),
+        keyed("function regs() { foreach ($_REQUEST as $k => $v) { $$k = $v; } }\nregs();\n" + HASHED)),
+    # 7: a session handler of its own
+    "a session handler": (keyed("session_set_save_handler(new H);\n"), keyed("session_set_cookie_params(0);\n" + HASHED)),
+    "a session handler in a setting": (keyed("ini_set('session.save_handler', 'user');\n"),
+                                       keyed("ini_set('session.cookie_httponly', '1');\n" + HASHED)),
+    # 11: a function named by something that is not a constant
+    "a name joined with .=": (keyed("$f = 'session_';\n$f .= 'decode';\n$f($_POST['s']);\n"),
+                              keyed("$f = 'trim';\n$f($_POST['s']);\n" + HASHED)),
+    "a name from sprintf": (keyed("$f = sprintf('session_%s', 'decode');\n$f($_POST['s']);\n"),
+                            keyed("$f = fn($x) => $x;\n$f($_POST['s']);\n" + HASHED)),
+    "a name from match": (keyed("$f = match ($_GET['m']) { 'a' => 'session_decode', default => 'trim' };\n$f($_POST['s']);\n"),
+                          keyed("$f = match ($_GET['m']) { 'a' => 'ltrim', default => 'trim' };\n$f($_POST['s']);\n" + HASHED)),
+    "a name from the client": (keyed("echo call_user_func($_GET['f'], 'x');\n"),
+                               keyed("$do = ['a' => 'trim', 'b' => 'ltrim'];\necho call_user_func($do[$_GET['f']], 'x');\n" + HASHED)),
+    "a name with a prefix": (keyed("$fn = 'session_' . $_GET['op'];\n$fn('x');\n"),
+                             keyed("$fn = 'do_' . $_GET['op'];\n$fn('x');\n" + HASHED)),
+}
+
+
+@pytest.mark.parametrize("name", ONLY_HARMLESS)
+def test_only_what_is_known_to_be_harmless(tmp_path, name):
+    open_page, sound = ONLY_HARMLESS[name]
+    assert state(scan(tmp_path / "a", open_page)) != "protected"
+    result = scan(tmp_path / "b", sound)
+    assert state(result) == "protected", why(result)
+
+
+@pytest.mark.parametrize("loader", [
+    "$d = $_GET['d'];\nspl_autoload_register(function ($c) use ($d) { require $d . $c . '.php'; });\n",
+    "function pick($c) { return $_GET['d'] . $c; }\nspl_autoload_register(function ($c) { require pick($c); });\n",
+    "spl_autoload_register(function ($c) { require $_GET['d'] . $c . '.php'; });\n",
+])
+def test_a_class_loader_takes_no_folder_from_outside(tmp_path, loader):
+    assert state(scan(tmp_path, before(loader))) != "protected"
+
+
+# 4: a check that is not one of the proofs is never "unprotected"
+MAYBE_CHECKS = {
+    "return in main": "function main() { if (!isset($_SESSION['uid'])) { header('Location: login.php'); return; } mysql_query('delete from t'); }\nmain();\n",
+    "return false to a test": "function need() { if (!isset($_SESSION['uid'])) { header('Location: login.php'); return false; } return true; }\nif (need()) { mysql_query('delete from t'); }\n",
+    "a flag in the branch": "$ok = 1;\nif (!isset($_SESSION['uid'])) { header('Location: login.php'); $ok = 0; }\nif ($ok) { mysql_query('delete from t'); }\n",
+    "a password wraps the page": "if ($_POST['password'] == $conf['key']) { mysql_query('delete from t'); }\n",
+    "md5 of a password": "$pass = 'x';\nif (isset($_POST['pw']) && md5($_POST['pw']) == $pass) { mysql_query('delete from t'); }\n",
+    "a constant": "if (($_POST['pw'] ?? '') === ADMIN_PASS) { mysql_query('delete from t'); }\n",
+    "a word that is a secret": "if ($_GET['k'] == 's3cr3t-9f') { mysql_query('delete from t'); }\n",
+    "a token looked up": "$q = $db->prepare('select * from u where tok=?'); $q->execute([$_COOKIE['tok']]); $u = $q->fetch();\nif ($u) { mysql_query('delete from t'); }\n",
+    "a key looked up": "$q = $db->prepare('select 1 from k where k=?'); $q->execute([$_GET['key']]);\nif ($q->fetch()) { mysql_query('delete from t'); }\n",
+    "the session id": "$q = $db->prepare('select * from s where id=?'); $q->execute([session_id()]);\nif ($q->fetch()) { mysql_query('delete from t'); }\n",
+    "a request header": "$q = $db->prepare('select * from u where t=?'); $q->execute([$_SERVER['HTTP_X_API_KEY']]);\nif ($q->fetch()) { mysql_query('delete from t'); }\n",
+    "all headers": "$h = getallheaders();\nif (($h['X-Key'] ?? '') === $conf['key']) { mysql_query('delete from t'); }\n",
+    "a filtered session cookie": "$rows = $db->query(\"select * from n where session_id = '\" . $sid . \"'\");\nforeach ($rows as $r) { mysql_query('delete from t'); }\n",
+    "a helper compares": "function ok($k) { return $k === getenv('K'); }\nif (ok($_GET['x'])) { mysql_query('delete from t'); }\n",
+}
+
+
+@pytest.mark.parametrize("name", MAYBE_CHECKS)
+def test_never_unprotected_where_a_check_may_be(tmp_path, name):
+    result = scan(tmp_path, page(MAYBE_CHECKS[name]))
+    assert state(result) == "unknown", why(result)
+
+
+@pytest.mark.parametrize("body", [
+    "if (isset($_GET['id']) && $_GET['action'] == 'delete') { mysql_query('delete from t where id=' . (int) $_GET['id']); }\n",
+    "session_start();\n$_SESSION['seen'] = 1;\necho htmlspecialchars($_SESSION['seen']), $_SERVER['REQUEST_URI'];\n",
+    "if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_POST['password'])) { echo 'thanks'; }\n",
+])
+def test_an_open_page_stays_unprotected(tmp_path, body):
+    result = scan(tmp_path, page(body))
+    assert state(result) == "unprotected", why(result)
+
+
+# 5: certain only when nothing else looks at the session
+@pytest.mark.parametrize("files", [
+    {"auth.php": "<?php\n@IGNORED", "p.php": "<?php\nrequire 'auth.php';\nif (isset($_SESSION['uid'])) {\n" + BODY + "}\n"},
+    {"auth.php": "<?php\n@IGNORED", "p.php": "<?php\nrequire 'auth.php';\nif (empty($_SESSION['uid'])) exit;\n" + BODY},
+    {"p.php": "<?php\n$in = isset($_SESSION['uid']);\n@IGNOREDif ($in) { echo 'x'; }\n"},
+    {"p.php": "<?php\n@IGNOREDinclude 'tpl.php';\n", "tpl.php": "<?php if (isset($_SESSION['uid'])): ?><b>x</b><?php endif; ?>"},
+])
+def test_authz_004_is_review_when_the_session_is_read_elsewhere(tmp_path, files):
+    ignored = "if (!isset($_SESSION['uid'])) { header('Location: login.php'); }\n"
+    found = scan(tmp_path, {k: v.replace("@IGNORED", ignored) for k, v in files.items()}).findings
+    assert [f.confidence for f in found if f.check_id == "PHP-AUTHZ-004"] == ["REVIEW"]
+
+
+# 6 and 12: no file makes the question long
+def chain(n):
+    return "$h0 = 'a';\n" + "".join(f"$h{i + 1} = $h{i} . $h{i};\n" for i in range(n)) \
+        + f"if (password_verify($_POST['p'], $h{n})) {{ $_SESSION['uid'] = 1; }}\n"
+
+
+SLOW = {
+    "a chain of doubles": keyed(chain(30)),
+    "variables that name each other": keyed("".join(
+        f"$v{i} = " + " . ".join(f"$v{j}" for j in range(12) if j != i) + ";\n" for i in range(12))
+        + "if (password_verify($_POST['p'], $v0)) { $_SESSION['uid'] = 1; }\n"),
+    "many headers": page("session_start();\n$u = 'a';\n" + "header('X: ' . $u);\n" * 1500 + TEST),
+    "many calls of a long helper": page("session_start();\nfunction big($x) {\n" + "$a = $x;\n" * 2000 + "}\n"
+                                        + "".join(f"big({i});\n" for i in range(1000)) + TEST),
+}
+
+
+@pytest.mark.parametrize("name", SLOW)
+def test_no_question_takes_long(tmp_path, name):
+    started = time.monotonic()
+    result = scan(tmp_path, SLOW[name])
+    assert time.monotonic() - started < 20
+    assert state(result) == ("unknown" if name.startswith(("a chain", "variables")) else "protected")
+
+
+# 9 and 10: pages that only run something
+@pytest.mark.parametrize("text", [
+    "<?php\n$o = `mysqldump app > x.sql`;\n", "<?php\ndefine('V', shell_exec('git pull'));\n", "<?php\n`ls`;\n",
+    "<?php\nreturn shell_exec('id');\n", "<?php\ndefine('V', new Job);\n", "<?php\ndefine('V', unlink('x'));\n",
+])
+def test_a_file_that_only_runs_something_is_a_page(tmp_path, text):
+    assert [r.path for r in scan(tmp_path, {"x.php": text}, login=False).routes] == ["/x.php"]
+
+
+def test_a_file_of_settings_is_no_page(tmp_path):
+    files = {"x.php": "<?php\ndefine('ROOT', realpath(__DIR__));\n$a = ['b' => 'x'];\n"}
+    assert not scan(tmp_path, files, login=False).routes
+
+
+# the table of what may stand before a check: every kind of the grammar is in it, or is looked at by name, or is unknown
+def test_every_kind_of_code_is_placed():
+    import tree_sitter_php
+    from tree_sitter import Language
+    from checks.php import harmless
+    grammar = Language(tree_sitter_php.language_php())
+    named = {grammar.node_kind_for_id(i) for i in range(grammar.node_kind_count) if grammar.node_kind_is_named(i)}
+    placed = harmless.INERT | harmless.LOOKED_AT
+    assert not harmless.INERT & harmless.LOOKED_AT
+    assert named - placed == {"sentinel_error", "goto_statement", "named_label_statement", "yield_expression",
+                              "shell_command_expression", "operation"} - placed
+
+
+@pytest.mark.parametrize("call", [
+    "mail('a@b.example', 's', 'b');", "file_put_contents('x', 'y');", "unlink('x');", "system('ls');",
+    "$x = unserialize($s);", "array_map('f', []);", "mysql_query('delete from t');", "eval('1;');",
+    "ob_end_flush();", "printf('%s', 1);", "readfile('x');", "curl_exec($c);", "fwrite($h, 'x');", "usleep(1);",
+])
+def test_a_call_that_is_not_in_the_table_is_never_protected(tmp_path, call):
+    assert state(scan(tmp_path, before(call + "\n"))) == "unknown"

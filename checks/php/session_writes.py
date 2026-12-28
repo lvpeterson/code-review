@@ -13,16 +13,23 @@ from tree_sitter import Node
 from checks.php import tables
 from checks.php.client_values import ClientValues
 from checks.php.files import read
+from checks.php.harmless import Settled
 from checks.php.parse import _preorder, node_text
-from checks.php.project import _CALLS, _FUNCTIONS, PhpFile, Project, _arguments, _literal
+from checks.php.project import _CALLS, _FUNCTIONS, Budget, Func, PhpFile, Project, _arguments, _literal
 
 # what a file must hold for any write below to be in it
 _MARKS = re.compile(rb"_SESSION|GLOBALS|session_decode|session_register|\bextract\b|parse_str|\beval\b|\$\$|\$\{"
                     rb"|import_request_variables|create_function|\bassert\b|preg_replace|preg_filter|ereg_replace"
-                    rb"|[\"']\s*\.\s*[\"']", re.I)
+                    rb"|[\"']\s*\.\s*[\"']|session_set_save_handler|session_module_name|session\.save_handler"
+                    # what may call a function by a name that is not written
+                    rb"|\$\w+\s*\(|[\])}]\s*\(|call_user_func|forward_static|array_map|array_filter|array_reduce"
+                    rb"|array_walk|usort|uasort|uksort|preg_replace_callback|iterator_apply", re.I)
 _ALL_CALLS = frozenset({"extract", "eval", "session_decode", "session_register", "import_request_variables"})
 # a string that names one of these can be called: `$f = 'extract'; $f($_POST);`
-_CALLABLE = _ALL_CALLS | {"parse_str", "mb_parse_str", "create_function"}
+_CALLABLE = _ALL_CALLS | {"parse_str", "mb_parse_str", "create_function", "session_set_save_handler",
+                           "session_module_name"}
+# a handler of the project's own decides what a session holds
+_HANDLERS = frozenset({"session_set_save_handler", "session_module_name"})
 _REPLACERS = frozenset({"preg_replace", "preg_filter", "mb_ereg_replace", "mb_eregi_replace"})
 _WRITES = re.compile(r"_SESSION|GLOBALS|session_decode|session_register|extract|parse_str|import_request", re.I)
 _ALIASED = re.compile(rb"\buse\s+(?:function\b|[\\\w]*\{[^}]*\bfunction\b)", re.I)
@@ -78,9 +85,11 @@ class Write(NamedTuple):
 
 
 class SessionWrites:
-    def __init__(self, project: Project):
+    def __init__(self, project: Project, budget: Budget | None = None):
         self.project = project
-        self.sent = ClientValues(project)
+        self.sent = ClientValues(project, budget)
+        self.settled = Settled(project, self)
+        self._assigned: dict = {}           # (file, start of the scope) -> name -> what is put into it
         self.writes: list[Write] = []
         self._guards: dict = {}             # block -> where its first password guard starts
         self.unsure: list[str] = []         # why code that was not read may write it
@@ -141,15 +150,157 @@ class SessionWrites:
                         self._add(file, path[:found[1] + 1], found[0], jumps)
                 # `$$name` cannot reach a superglobal inside a function
                 elif kind == "dynamic_variable_name" and name is None \
-                        and self.project.scope_at(file, node) is file.top and self._access(file, path, False, True):
+                        and (path[-2].type == "global_declaration"      # `global $$k;` brings in any global
+                             or self.project.scope_at(file, node) is file.top
+                             and self._access(file, path, False, True)):
                     self._add(file, path, None, jumps)
             elif kind == "function_call_expression":
-                if self._runs_anything(file, node, aliased):
+                called = self._called_name(file, node, aliased)
+                if called in _HANDLERS or called == "ini_set" and self._sets_handler(file, node):
+                    self.unsure.append(f"a session handler of the project's own decides what the session holds "
+                                       f"({file.rel}:{node.start_point[0] + 1})")
+                if self._runs_anything(file, node, aliased) or self._unknown_call(file, node):
                     self._add(file, path, None, jumps)
             elif kind in ("string", "encapsed_string", "binary_expression"):
                 text = _fold(tree, node)
                 if text is not None and text.lstrip("\\").lower() in _CALLABLE and self._may_be_called(path):
                     self._add(file, path, None, jumps)
+
+    def _called_name(self, file: PhpFile, node: Node, aliased: bool) -> str:
+        function = node.child_by_field_name("function")
+        if function is None or function.type not in ("name", "qualified_name", "relative_name"):
+            return ""
+        if aliased:
+            target = self.project.resolve_call(node, self.project.scope_at(file, node))
+            if target.kind == "builtin":
+                return target.name.lstrip("\\").lower()
+        return node_text(file.tree, function).lstrip("\\").lower()
+
+    def _sets_handler(self, file: PhpFile, node: Node) -> bool:
+        given = [a.named_children[-1] for a in _arguments(node) if a.named_children]
+        return bool(given) and (_literal(file.tree, given[0]) or "session.save_handler") == "session.save_handler"
+
+    # ------------------------------------------------------------ calls by a name that is not written
+
+    def _unknown_call(self, file: PhpFile, node: Node) -> bool:
+        """Whether a call runs a function whose name is not known from constants: it may be `session_decode`."""
+        function = node.child_by_field_name("function")
+        if function is None:
+            return False
+        arguments = _arguments(node)
+        values = [a.named_children[-1] for a in arguments if a.named_children]
+        if function.type in ("name", "qualified_name", "relative_name"):
+            name = node_text(file.tree, function).rpartition("\\")[2].lower()
+            at = tables.CALLBACKS.get(name)
+            if at is None or name in _REPLACERS or len(values) < 2 and name.startswith(("call_", "forward_")):
+                return False
+            if not isinstance(at, int) or at >= len(values):
+                return False
+            function = values[at]
+            if function.type == "null":
+                return False
+        elif not values:
+            return False        # nothing to read a session from, and nothing to extract
+        scope = self.project.scope_at(file, node)
+        self._left = 200
+        return not self._named(file, scope, function, set())
+
+    def _named(self, file: PhpFile, scope: Func, node: Node | None, seen: set) -> bool:
+        """Whether what is called is known not to be one of the functions that write any variable."""
+        self._left -= 1
+        if node is None or self._left < 0:
+            return False
+        tree = file.tree
+        kind = node.type
+        if kind == "parenthesized_expression":
+            return self._named(file, scope, node.named_children[0] if node.named_children else None, seen)
+        if kind in ("anonymous_function", "arrow_function", "object_creation_expression", "null", "integer",
+                    "boolean"):
+            return True
+        if kind == "array_creation_expression":
+            return len(node.named_children) == 2        # a method
+        if kind == "function_call_expression":          # `strlen(...)`, a callable of a written function
+            written = node.child_by_field_name("function")
+            arguments = node.child_by_field_name("arguments")
+            return written is not None and written.type in ("name", "qualified_name") and arguments is not None \
+                and any(c.type == "variadic_placeholder" for c in arguments.named_children) \
+                and node_text(tree, written).lstrip("\\").lower() not in _CALLABLE
+        if kind in ("member_call_expression", "scoped_call_expression"):
+            return False
+        text = _fold(tree, node)
+        if text is not None:
+            return text.lstrip("\\").lower() not in _CALLABLE
+        if kind in ("encapsed_string", "binary_expression"):
+            start, end = self._edges(tree, node)
+            start = start.lstrip("\\").lower()
+            return bool(start) and not any(c.startswith(start) or start.startswith(c) for c in _CALLABLE) \
+                or bool(end) and not any(c.endswith(end.lower()) or end.lower().endswith(c) for c in _CALLABLE)
+        if kind == "conditional_expression":
+            return all(self._named(file, scope, node.child_by_field_name(f) or node.child_by_field_name("condition"),
+                                   seen) for f in ("body", "alternative"))
+        if kind == "match_expression":
+            block = node.child_by_field_name("body")
+            arms = [a.child_by_field_name("return_expression") for a in (block.named_children if block else ())
+                    if a.type != "comment"]
+            return bool(arms) and all(self._named(file, scope, a, seen) for a in arms)
+        if kind == "subscript_expression" and node.named_children:
+            return self._elements(file, scope, node.named_children[0], seen)
+        if kind == "variable_name":
+            return self._variable(file, scope, node_text(tree, node)[1:], seen, self._named)
+        return False
+
+    def _edges(self, tree, node: Node) -> tuple[str, str]:
+        """(the written start, the written end) of a built string."""
+        parts, todo = [], [node]
+        while todo and len(parts) < 40:
+            part = todo.pop()
+            if part.type == "binary_expression" and node_text(tree, part.child_by_field_name("operator")) == ".":
+                todo += [part.child_by_field_name("right"), part.child_by_field_name("left")]
+            elif part.type in ("string", "encapsed_string"):
+                parts += [node_text(tree, c) if c.type == "string_content" else None for c in part.named_children]
+            else:
+                parts.append(None)
+        if todo:
+            return "", ""
+        return (parts[0] if parts else None) or "", (parts[-1] if parts else None) or ""
+
+    def _elements(self, file: PhpFile, scope: Func, base: Node, seen: set) -> bool:
+        """Whether every element of an array is known not to be one of them."""
+        def element(file, scope, value, seen) -> bool:
+            if value.type == "array_creation_expression":
+                return all(e.named_children and element(file, scope, e.named_children[-1], seen)
+                           for e in value.named_children if e.type != "comment")
+            return self._named(file, scope, value, seen)
+        if base.type != "variable_name":
+            return False
+        return self._variable(file, scope, node_text(file.tree, base)[1:], seen, element)
+
+    def _variable(self, file: PhpFile, scope: Func, name: str, seen: set, holds) -> bool:
+        key = (file.rel, scope.node.start_byte, name)
+        if key in seen:
+            return True
+        seen.add(key)
+        if len(seen) > 20 or name in ("_GET", "_POST", "_REQUEST", "_COOKIE", "_SERVER", "_SESSION", "GLOBALS"):
+            return False
+        position = next((i for i, p in enumerate(scope.params) if p.name == name), None) \
+            if scope is not file.top else None
+        values, known, _ = self.settled.lookup(file, scope, file.rel, name)
+        if not known or not values and position is None \
+                or holds == self._named and self.settled.built(file, scope, file.rel, name):
+            return False
+        if not all(value is not None and holds(where, self.project.scope_at(where, value), value, seen)
+                   for value, where in values):
+            return False
+        if position is None:
+            return True
+        sites = [] if scope.closure else self.sent._calls(scope.name.lower())
+        if not sites or len(sites) >= 50:
+            return False
+        for other, call in sites:
+            given = [a.named_children[-1] for a in _arguments(call) if a.named_children]
+            if position >= len(given) or not holds(other, self.project.scope_at(other, call), given[position], seen):
+                return False
+        return True
 
     def _runs_anything(self, file: PhpFile, node: Node, aliased: bool) -> bool:
         """Whether a call by name may write any variable: `extract`, `eval`, or code in a string."""
@@ -400,7 +551,15 @@ class SessionWrites:
         values = [a.named_children[-1] for a in _arguments(condition) if a.type == "argument" and a.named_children]
         # a password written in the code is anyone's, and so is a hash that the client hands in
         return len(values) == 2 and _fold(tree, values[0]) is None \
+            and not self._written_out(file, scope, values[0]) \
             and not self.sent.by_client(file, scope, values[1])
+
+    def _written_out(self, file: PhpFile, scope: Func, password: Node) -> bool:
+        """Whether a variable holds nothing but a text of the code."""
+        if password.type != "variable_name":
+            return False
+        values, known, _ = self.settled.lookup(file, scope, file.rel, node_text(file.tree, password)[1:])
+        return known and bool(values) and all(v is not None and _fold(f.tree, v) is not None for v, f in values)
 
     def _goes(self, file: PhpFile, body: Node | None) -> bool:
         """Whether a branch never goes on to the statement after its `if`."""

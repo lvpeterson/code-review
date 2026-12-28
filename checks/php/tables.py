@@ -156,6 +156,7 @@ MEASURES = frozenset({
 
 # functions that may replace a variable given to them: name -> the positions (None after the first listed one)
 BY_REF = {
+    "xmlrpc_decode_request": (1,),
     "preg_match": (2,), "preg_match_all": (2,), "parse_str": (1,), "mb_parse_str": (1,), "exec": (1, 2),
     "system": (1,), "passthru": (1,), "proc_open": (2,), "fsockopen": (2, 3), "pfsockopen": (2, 3),
     "getimagesize": (1,), "getimagesizefromstring": (1,), "similar_text": (2,), "str_replace": (3,),

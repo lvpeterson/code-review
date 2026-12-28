@@ -17,6 +17,9 @@ _PRINTS = frozenset({"printf", "vprintf", "print_r", "var_dump", "readfile", "fp
 _FRONT = re.compile(rb"bootstrap/app\.php|autoload_runtime\.php|Illuminate\\(?:Contracts\\)?(?:Http|Foundation)"
                     rb"|Symfony\\Component\\HttpKernel|\bApp\\Kernel\b|\bnew\s+\\?AppKernel\b")
 _SETTINGS = frozenset({"getenv", "dirname", "define", "array"})
+# functions that only compute, which a `define` of settings may call
+_COMPUTES = _SETTINGS | frozenset({"realpath", "rtrim", "trim", "ltrim", "str_replace", "basename", "strtolower",
+                                   "sprintf", "explode", "intval", "constant", "defined"})
 _DEFINITIONS = frozenset({"function_definition", "namespace_use_declaration", "const_declaration", "comment",
                           "php_tag", "empty_statement", "declare_statement", *_CLASSES})
 
@@ -143,7 +146,8 @@ def _only_defines(tree, node) -> bool:
         return False
     if inner.type == "function_call_expression":
         function = inner.child_by_field_name("function")
-        return function is not None and node_text(tree, function).lstrip("\\").lower() == "define"
+        return function is not None and node_text(tree, function).lstrip("\\").lower() == "define" \
+            and not _calls(inner.child_by_field_name("arguments"), _COMPUTES, tree)
     return inner.type == "assignment_expression" and not _calls(inner)
 
 
@@ -153,6 +157,6 @@ def _calls(node, harmless=frozenset(), tree=None) -> bool:
             function = part.child_by_field_name("function")
             if tree is None or function is None or node_text(tree, function).lower() not in harmless:
                 return True
-        elif part.type == "object_creation_expression" or part.type in _INCLUDES:
+        elif part.type in ("object_creation_expression", "shell_command_expression") or part.type in _INCLUDES:
             return True
     return False
