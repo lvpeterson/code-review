@@ -327,6 +327,7 @@ class Project:
         self._contexts: dict[Cls, Context] = {}         # where each class is written
         self._anonymous: dict[tuple, Cls] = {}          # (file, start byte) -> the class without a name
         self._flat: dict[Cls, tuple] = {}
+        self._found: dict[tuple, tuple] = {}        # (class, method) -> what `_find` answers
         self._candidates_of: dict[tuple, tuple] = {}
         self._families: dict[str, dict] = {}
         self._reached: dict[tuple, object] = {}         # (class, method) -> what subclasses give, or why not
@@ -1195,27 +1196,38 @@ class Project:
     def _find(self, cls: Cls, name: str) -> tuple:
         """(what, value): ("found", (Func, visibility, class it is in)), ("none", None), ("outside", the class that
         is not the project's) or ("unsure", None)."""
-        seen = set()
-        while cls not in seen:
-            seen.add(cls)
+        # the answer holds for every class that was passed on the way up, so a long line is walked once
+        seen: dict[Cls, None] = {}
+        answer = None
+        while answer is None and cls not in seen:
+            answer = self._found.get((cls, name))
+            if answer is not None:
+                break
+            seen[cls] = None
             own = cls.methods.get(name)
             if own is not None:
-                return "found", (own, own.visibility, cls)
+                answer = "found", (own, own.visibility, cls)
+                break
             given, unknown = self._flattened(cls)
             entry = given.get(name)
             if entry is _AMBIGUOUS:
                 break
             if entry is not None:
-                return "found", (*entry, cls)
-            if unknown or cls.incomplete:
+                answer = "found", (*entry, cls)
+            elif unknown or cls.incomplete:
                 break
-            if cls.parent is None:
-                return "none", None
-            parent = self.cls(cls.parent)
-            if parent is None:
-                return ("outside", cls.parent) if self._external(cls.parent) else ("unsure", None)
-            cls = parent
-        return "unsure", None
+            elif cls.parent is None:
+                answer = "none", None
+            else:
+                parent = self.cls(cls.parent)
+                if parent is None:
+                    answer = ("outside", cls.parent) if self._external(cls.parent) else ("unsure", None)
+                else:
+                    cls = parent
+        answer = answer or ("unsure", None)
+        for passed in seen:
+            self._found[(passed, name)] = answer
+        return answer
 
     def _allowed(self, visibility: str, owner: Cls, scope: Func) -> bool:
         if visibility == "public":

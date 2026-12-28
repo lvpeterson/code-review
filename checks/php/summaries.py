@@ -7,6 +7,8 @@ open. It is kept by (function, what is known of the inputs), so callers that giv
 
 Every function is also walked on its own, parameters unknown. Properties are the one thing that does not travel with a
 call: all writes to them are collected over the whole project, and the functions that read one are walked again.
+Keys of superglobals that the project gives other values than raw input are collected the same way, under the name
+"\\0_GET" (and so on) in the place of the class.
 
 Calls are followed `DEPTH` deep and not back into a group of functions that call each other. A call that is not
 followed, and one that may run one of several functions, is never certain and never safe.
@@ -20,10 +22,11 @@ from dataclasses import dataclass, field, replace
 
 from checks.php.flow import CANDIDATES, Hit, _named, _run, _soft, _Spent, _Walker, array_of, made, number
 from checks.php.parse import _preorder, node_text
-from checks.php.project import _CALLS, _CLASSES, _INCLUDES, Budget, Func, Project
-from checks.php.tables import BY_REF, BY_REF_REST, ENV_ARRAYS, NUMBER_TYPES, SERVER_ARRAYS, SUPERGLOBALS, Use
-from checks.php.values import (PLAIN, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse, fold, is_number, join, lit,
-                               safe_for)
+from checks.php.project import _BUILTIN_PREFIXES, _BUILTINS, _CALLS, _CLASSES, _INCLUDES, Budget, Func, Project
+from checks.php.tables import (BY_REF, BY_REF_REST, ENV_ARRAYS, NUMBER_TYPES, SERVER_ARRAYS, SQL_FACADE, SQL_METHODS,
+                               SQL_RAW_METHODS, SUPERGLOBALS, Use)
+from checks.php.values import (PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse, fold, is_number, join, lit,
+                               safe_for, safe_uses)
 
 DEPTH = 5               # calls followed from a function; CODE_REVIEW_PHP_DEPTH changes it
 _MOST_DEPTH = 1_000
@@ -35,6 +38,7 @@ _DEEP = 20              # with this many calls left or more, how many are left i
 _PASSES = 3             # over the functions that read properties
 _LINE = re.compile(r"\(line (\d+)\)")
 _NOT_SHARED = SUPERGLOBALS | SERVER_ARRAYS | ENV_ARRAYS | {"this", "GLOBALS", "_SESSION"}
+_SQL_USES = frozenset({Use.SQL, Use.SQL_QUOTED})
 _SEPARATE = frozenset({"function_definition", "method_declaration", "anonymous_class", *_CLASSES})
 
 
@@ -49,7 +53,8 @@ def depth_limit() -> int:
 @dataclass
 class Summary:
     returns: Value = field(default_factory=lambda: lit(""))
-    # ("ref", parameter), ("global", name), ("var", name shared by an include), ("prop", class, name) -> value
+    # ("ref", parameter), ("global", name), ("var", name shared by an include), ("prop", class, name) -> value;
+    # ("add", class, name) for what is added to a property rather than assigned to it
     writes: dict = field(default_factory=dict)
     hits: list = field(default_factory=list)        # of `flow.Hit`, also those in the functions called from here
     height: int = 0                 # how deep the calls below went
@@ -74,6 +79,9 @@ def at(source: str | None, rel: str) -> str | None:
 
 def _map(value: Value, source, params, level: int = 0) -> Value:
     """The value with other sources and parameters. Elements of arrays deep inside arrays are forgotten."""
+    if (value.source is None and not value.params and not value.marks and not value.parts and value.keys is None
+            and value.items is None and value.fields is None and value.each is None):
+        return value        # there is nothing to change, which is most of what files that include each other share
     parts = tuple(_map(p, source, params, level) for p in value.parts)
     deeper = level < _NESTING
 
@@ -118,6 +126,11 @@ def _depends(value: Value) -> bool:
     return False
 
 
+def _own(value: Value) -> bool:
+    """A value that the program wrote itself, other than the empty one that stands for "none yet"."""
+    return value.state == PLAIN and value.const != ""
+
+
 def _outermost(func: Func) -> Func:
     while func.closure and func.outer is not None:
         func = func.outer
@@ -128,16 +141,20 @@ class Engine:
     def __init__(self, project: Project, depth: int, budget: Budget | None = None):
         self.project, self.depth, self.budget = project, depth, budget
         self.table: dict | None = None      # (class, property) -> everything written to it
+        self.assigned: dict = {}            # the same without what was added to what it held
         self.memo: dict = {}                # function -> {inputs: [(depth left, Summary)]}
         self.places: set = set()            # "file:line" of the calls that were not followed
         self.unfinished: set = set()        # "file:line" of the functions whose walk ran out
         self.unsure_classes: set = set()    # a method was not walked to the end
         self.checked: set = set()           # (class, property) that some check looks at
+        self.mixed: set = set()             # (class, property) that a caller also gave a value of the program's own
+        self.appended: set = set()          # (class, property) that something is added to
         self.late: set = set()              # files with a call that was not followed, the time being spent
         self.incomplete = False             # some function was not walked at all
         self._components: dict = {}         # function -> the number of its group of mutual callers
         self._edges: dict = {}
         self._shared: dict = {}
+        self._named_in: dict = {}
         self._doubtful: dict = {}
         self._values: dict = {}             # (class, property) -> what reading it gives, under `table`
 
@@ -159,12 +176,15 @@ class Engine:
                 walked |= found.closures
         self.incomplete = bool(left)
         table: dict = {}
+        assigned: dict = {}
         for turn in range(_PASSES):
-            table, before = self._collect(results), table
-            changed = {key for key in table.keys() | before.keys() if table.get(key) != before.get(key)}
+            before, before_assigned = table, assigned
+            table, assigned = self._collect(results, ("prop", "add")), self._collect(results, ("prop",))
+            changed = {key for now, old in ((table, before), (assigned, before_assigned))
+                       for key in now.keys() | old.keys() if now.get(key) != old.get(key)}
             if turn and not changed:
                 break
-            self.table, self._values = table, {}
+            self.table, self.assigned, self._values = table, assigned, {}
             again = [f for f, found in results.items()
                      if (any(key[:2] in changed for key in found.reads) if turn
                          else any(self._property(*key) is not None for key in found.reads))]
@@ -172,7 +192,7 @@ class Engine:
                 break
             for groups in self.memo.values():       # what read a property was worked out without it
                 for key, entries in list(groups.items()):
-                    groups[key] = [e for e in entries if not e[1].reads]
+                    groups[key] = [e for e in entries if all(self._property(*read) is None for read in e[1].reads)]
             for func in again:
                 if self._spent():
                     left.append(func.file)
@@ -183,16 +203,16 @@ class Engine:
     def _spent(self) -> bool:
         return self.budget is not None and self.budget.spent()
 
-    def _collect(self, results: dict) -> dict:
+    def _collect(self, results: dict, kinds: tuple) -> dict:
         table: dict = {}
         for func, found in results.items():
             for key, value in found.writes.items():
-                if key[0] != "prop":
+                if key[0] not in kinds:
                     continue
                 kept = f", kept in ->{key[2]}"
                 value = _map(value, lambda s: s if ", kept in " in s else (at(s, func.file) + kept)[:200],
                              lambda p: p)
-                table[key[1:]] = fold(join(table[key[1:]], value)) if key[1:] in table else value
+                table[key[1:]] = join(table[key[1:]], value) if key[1:] in table else value
         return table
 
     # ------------------------------------------------------------ one walk
@@ -242,7 +262,7 @@ class Engine:
                     if quoted or _depends(h.value)]
             returns = _map(returns, given, lambda p: p)
             writes = {key: _map(value, here, lambda p: p) for key, value in writes.items()
-                      if key[0] != "prop" or _depends(value)}
+                      if key[0] not in ("prop", "add") or _depends(value)}
         return Summary(returns, writes, hits, walker.height, walker.cut, frozenset(walker.reads), unfinished,
                        frozenset(closures))
 
@@ -261,7 +281,22 @@ class Engine:
         names: set = set()
         seen, todo = {rel}, [rel]
         while todo:
-            file = self.project.files[todo.pop()]
+            own, targets = self._names_in(todo.pop())
+            names |= own
+            for target in targets:
+                if target not in seen:
+                    seen.add(target)
+                    todo.append(target)
+        found = self._shared[rel] = frozenset(names - _NOT_SHARED)
+        return found
+
+    def _names_in(self, rel: str) -> tuple:
+        """(the variables a file names outside every function, the files it includes there)."""
+        found = self._named_in.get(rel)
+        if found is None:
+            names: set = set()
+            targets: dict = {}
+            file = self.project.files[rel]
             skip_to = 0
             for node, _ in _preorder(file.tree.root):
                 if node.start_byte < skip_to:
@@ -272,10 +307,9 @@ class Engine:
                     names.add(node_text(file.tree, node)[1:])
                 elif node.type in _INCLUDES:
                     target = self.project.include_target(node, file)
-                    if target is not None and target not in seen:
-                        seen.add(target)
-                        todo.append(target)
-        found = self._shared[rel] = frozenset(names - _NOT_SHARED)
+                    if target is not None:
+                        targets[target] = None
+            found = self._named_in[rel] = frozenset(names), tuple(targets)
         return found
 
     # ------------------------------------------------------------ one call
@@ -367,10 +401,12 @@ class Engine:
             if not safe_for(value, hit.use):
                 self._add(caller, replace(hit, value=value, chain=(name, *hit.chain)[:_CHAIN]))
         for written, value in entry.writes.items():
-            if written[0] == "prop":
+            if written[0] in ("prop", "add"):
                 value = _soft(real(value)) if soft else real(value)
                 old = caller.writes.get(written)
-                caller.writes[written] = value if old is None else fold(join(old, value))
+                caller.writes[written] = value if old is None else join(old, value)
+                if _depends(entry.writes[written]) and _own(value):
+                    self.mixed.add(written[1:])
         if soft:
             return None
 
@@ -387,6 +423,9 @@ class Engine:
             elif written[0] in ("global", "var"):
                 outputs.append((written[1], real(value), None))
         return known(real(entry.returns)), outputs
+
+    def not_followed(self, walker: _Walker, node) -> None:
+        self.places.add(f"{walker.file.rel}:{node.start_point[0] + 1}")
 
     def check(self, walker: _Walker, name: str) -> None:
         """A check looks at `$this->name`: what was written to it may not be what is used."""
@@ -405,7 +444,7 @@ class Engine:
         caller.deep_count[sink] = caller.deep_count.get(sink, 0) + 1
         if caller.deep_count[sink] > _PER_SINK:
             last = next(k for k in reversed(caller.deep) if k[:4] == sink)
-            hit = replace(hit, value=fold(join(caller.deep.pop(last).value, hit.value)))
+            hit = replace(hit, value=join(caller.deep.pop(last).value, hit.value))
             key = last
         caller.deep[key] = hit
 
@@ -539,12 +578,42 @@ class Engine:
             cls = parent
         return cls.name.lower()
 
-    def write(self, walker: _Walker, cls, name: str, value: Value) -> None:
+    def write(self, walker: _Walker, cls, name: str, value: Value, added: bool = False) -> None:
         if cls.kind == "trait":
             return
-        key = ("prop", self._family(cls), name)
+        key = ("add" if added else "prop", self._family(cls), name)
+        if added:
+            self.appended.add(key[1:])
         old = walker.writes.get(key)
-        walker.writes[key] = value if old is None else fold(join(old, value))
+        walker.writes[key] = value if old is None else join(old, value)
+        mine = walker.func.cls
+        if _own(value) and (mine is None or self._family(mine) != key[1]):
+            self.mixed.add(key[1:])
+
+    def replaced(self, walker: _Walker, name: str, key: str, value: Value) -> None:
+        """The project gives this element of a superglobal (`*`: any) a value of its own."""
+        if key != "*":
+            if value.state == TAINTED and not safe_uses(value) and not value.maybe:
+                return
+        # for every key: only when what is put back is escaped or a number, not merely something not understood
+        elif value.state != TAINTED or not (safe_uses(value) or value.maybe and value.maybe <= _SQL_USES):
+            return
+        found = ("prop", "\0" + name, key)
+        old = walker.writes.get(found)
+        walker.writes[found] = value if old is None else join(old, value)
+
+    def is_replaced(self, walker: _Walker, name: str, key: str) -> bool:
+        walker.reads.add(("\0" + name, key, ""))
+        return self.table is not None and ("\0" + name, key) in self.table
+
+    def base(self, walker: _Walker, name: str) -> Value | None:
+        """What `$this->name` holds by its default and by plain assignment."""
+        cls = walker.func.cls
+        if cls.kind == "trait" or walker.func.static or self.project._rebound(walker.func):
+            return None
+        family = self._family(cls)
+        walker.reads.add((family, name, cls.name.lower()))
+        return self._value_of(family, name, cls.name.lower(), self.assigned)
 
     def prop(self, walker: _Walker, name: str) -> Value | None:
         """What `$this->name` holds as far as the whole project says; None: nothing is known of it."""
@@ -556,19 +625,22 @@ class Engine:
         return self._property(family, name, func.cls.name.lower())
 
     def _property(self, family: str, name: str, cls_name: str) -> Value | None:
+        if family.startswith("\0"):
+            return PLAIN_VALUE if self.table is not None and (family, name) in self.table else None
         if self.table is None:
             return None
         key = (family, name, cls_name)
         if key not in self._values:
-            self._values[key] = self._value_of(family, name, cls_name)
+            self._values[key] = self._value_of(family, name, cls_name, self.table)
         return self._values[key]
 
-    def _value_of(self, family: str, name: str, cls_name: str) -> Value | None:
+    def _value_of(self, family: str, name: str, cls_name: str, table: dict) -> Value | None:
         cls = self.project.cls(cls_name)
         if cls is None:
             return None
-        written = self.table.get((family, name))
-        if written is not None and (family, name) in self.checked:
+        written = table.get((family, name))
+        if written is not None and ((family, name) in self.checked
+                                    or (family, name) in self.mixed and (family, name) not in self.appended):
             written = _soft(written)
         declared = self.project._prop(cls, name)
         closed = (declared is not None and declared.visibility == "private" and not declared.static
@@ -660,7 +732,28 @@ class Engine:
                     spoil(value)
                 for value in _outputs(tree, node):
                     spoil(value)
+                for value in self._given_away(file, node):
+                    if member(value) is not None:
+                        spoil(value)
         return _EVERY if dynamic else frozenset(out)
+
+
+    def _given_away(self, file, node) -> list:
+        """The arguments of a call of a function or method that is neither PHP's own nor the project's: it may take
+        them by reference."""
+        if node.type == "object_creation_expression":
+            return []
+        target = self.project.resolve_call(node, self.project.scope_at(file, node))
+        if target.func is not None or target.candidates or target.kind not in ("builtin", "unresolved"):
+            return []
+        name = target.name.lower()
+        if node.type == "function_call_expression":
+            if not name or name in _BUILTINS or name.startswith(_BUILTIN_PREFIXES):
+                return []
+        elif name in SQL_METHODS | SQL_RAW_METHODS | SQL_FACADE:
+            return []
+        found = node.child_by_field_name("arguments")
+        return [_named(a)[-1] for a in _named(found) if a.type == "argument" and _named(a)]
 
 
 def _outputs(tree, node) -> list:

@@ -260,8 +260,11 @@ CHANGED = {f"escaped then {name}": (f"$x = {call};\n" + q(SEL + "'$x'\""), "C") 
     "decoded": f"html_entity_decode({ESC})", "trim": f"trim({ESC})", "sliced": f"{ESC}[0]",
 }.items()}
 NOT_SAFE = {f"{f} is not safe": (q(SEL + f"'\" . {f}($_GET['a']) . \"'\""), "C")
-            for f in ("addslashes", "strip_tags", "trim", "escapeshellcmd", "realpath", "htmlspecialchars", "clean",
+            for f in ("strip_tags", "trim", "escapeshellcmd", "realpath", "htmlspecialchars", "clean",
                       "escapeshellarg", "basename", "preg_quote")}
+NOT_SAFE["addslashes in quotes is soft"] = (q(SEL + "'\" . addslashes($_GET['a']) . \"'\""), "R")
+NOT_SAFE["addslashes outside quotes"] = (q(SEL + "\" . addslashes($_GET['a'])"), "C")
+NOT_SAFE["addslashes in a command"] = ("system('ls ' . addslashes($_GET['a']));\n", "C")
 NOT_SAFE["preg_replace filter"] = (q(SEL + "\" . preg_replace('/x/', '', $_GET['a'])"), "C")
 ARG = "escapeshellarg($_GET['a'])"
 COMMAND = {

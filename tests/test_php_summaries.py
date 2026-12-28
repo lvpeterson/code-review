@@ -64,13 +64,23 @@ def test_one_helper_many_callers(tmp_path):
 
 
 def test_the_result_does_not_depend_on_the_order_of_files(tmp_path):
-    files = {"db": SINK, **{f"p{i}": f"run({GET}['k{i}']);\n" for i in range(5)},
-             "s": "class S { private $q;\n function a($x) { $this->q = $x; }\n function b() { global $c;\n"
-                  + q("$this->q") + "}\n}\n$s = new S();\n$s->a(" + GET + "['z']);\n"}
-    one = make(tmp_path, files)
-    first = scan(one)
-    one.files = dict(reversed(one.files.items()))
-    assert scan(one) == first
+    """The same project twice, with names that are walked in the opposite order."""
+    def results(names, root):
+        cls = ("class S { private $q = '1';\n function a($x) { $this->q = $x; }\n function b() { global $c;\n"
+               + q(SEL + '" . $this->q') + "}\n}\n")
+        files = {names["db"]: SINK, names["class"]: cls, names["keep"]: "$_" + "GET['id'] = (int) $_" + "GET['id'];\n",
+                 names["read"]: q(SEL + '" . ' + GET + "['id']"),
+                 names["set"]: f"$s = new S();\n$s->a({GET}['z']);\n",
+                 names["call"]: CALL, names["const"]: "run('1');\n$s = new S();\n$s->a('2');\n$s->b();\n"}
+        root.mkdir()
+        back = {f"{new}.php": old for old, new in names.items()}
+        return sorted((back[f.file], f.line, f.check_id, f.confidence or "") for f in run(root, files)[0])
+
+    keys = ("db", "class", "keep", "read", "set", "call", "const")
+    one = results({k: f"a{i}_{k}" for i, k in enumerate(keys)}, tmp_path / "one")
+    two = results({k: f"z{len(keys) - i}_{k}" for i, k in enumerate(keys)}, tmp_path / "two")
+    assert one == two
+    assert [(name, how) for name, _, _, how in one] == [("class", "REVIEW"), ("db", ""), ("read", "REVIEW")]
 
 
 # name -> (files, what is found, as (file, "C" or "R"))
@@ -305,3 +315,181 @@ def test_two_hundred_files(tmp_path):
     findings, _ = run(tmp_path, files)
     assert time.perf_counter() - start < 60
     assert len(findings) == 200 and all(f.confidence is None for f in findings)
+
+
+# ---------------------------------------------------------------- each correct project has an unsafe twin
+
+M = "class M {{ private $f;\n function set($v) {{ $this->f = {}; }}\n function run() {{ {} }}\n}}\n"
+ARG, ESC = "escapeshellarg($v)", "mysqli_real_escape_string($c, $v)"
+CMD, QUOTED = SYSTEM + '("convert " . $this->f);', 'global $c; mysqli_query($c, "SELECT \'" . $this->f . "\'");'
+USE = f"$m = new M;\n$m->set({GET}['a']);\n$m->run();\n"
+
+
+def prop(value, sink, extra=""):
+    return {"m": M.format(value, sink).replace(" function run", f"{extra} function run"), "p": USE}
+
+
+FRAG = ("class W {{ private $w{};\n function add($v) {{ global $c; {} }}\n function run() {{ global $c;\n" + q("{}")
+        + "}}\n}}\n$w = new W;\n$w->add(" + GET + "['a']);\n$w->run();\n")
+WHERE = '"SELECT * FROM t WHERE " . $this->w'
+JOINED = '"SELECT * FROM t WHERE " . implode(" AND ", $this->w)'
+DOT, PUSH = '$this->w .= " AND a=\'" . {} . "\'";', '$this->w[] = "a=\'" . {} . "\'";'
+SIBLING = ("class B {{ protected $w;\n function count() {{ return mysql_query(\"SELECT * FROM t WHERE \" . $this->w); }}"
+           "\n}}\nclass F extends B {{ function __construct() {{ $this->w = '1'; }} }}\n"
+           "class S extends B {{ function __construct() {{ $this->w = \"a='\" . {} . \"'\"; }} }}\n")
+CALLED = ("class F {{ private $w;\n public function add($v = '') {{ $this->w .= \" AND a='\" . {} . \"'\"; }}\n"
+          " public function run() {{ $this->w = '1'; {} mysql_query(\"SELECT * FROM t WHERE \" . $this->w); }}\n}}\n")
+RAW = GET + "['w']"
+FIELD = ("class Field {{ private $v{};\n function __construct($v) {{ $this->v = $v; }}\n"
+         " function order() {{ mysql_query(\"SELECT * FROM t ORDER BY \" . $this->v); }}\n}}\n")
+NUM = "function must_num($v) {{ {} }}\n"
+ID = 'mysql_query("SELECT * FROM t WHERE id=$id");\n'
+GIVEN = f"$id = {GET}['id'];\n"
+
+
+def guard(body, call="must_num($id);"):
+    return {"p": NUM.format(body) + GIVEN + call + "\n" + ID}
+
+
+ORDER = 'mysql_query("SELECT * FROM t ORDER BY $col");\n'
+INTS = ("$ids = " + GET + "['ids'];\nforeach ($ids as $k => $v) {{ $ids[$k] = {}; }}\n"
+        "mysql_query(\"SELECT * FROM t WHERE id IN (\" . implode(',', $ids) . \")\");\n")
+CAST = "$_" + "GET['id'] = {};\n"
+SHOW = {"h": "function show() { " + 'mysql_query("SELECT * FROM t WHERE id=" . ' + GET + "['id']); }\n"}
+C_, R_ = "C", "R"
+
+PAIRS = {
+    # 1: what a property holds keeps its escaping
+    "escaped for a command": (prop(ARG, CMD), []),
+    "one writer does not escape": ({**prop(ARG, CMD, " function raw($v) { $this->f = $v; }\n"),
+                                    "q": f"(new M)->raw({GET}['b']);\n"}, [("m.php", C_)]),
+    "escaped for a command, used in SQL": (prop(ARG, QUOTED), [("m.php", C_)]),
+    "escaped, then quoted": (prop(ESC.replace("($c,", "($GLOBALS['c'],"), QUOTED), []),
+    "escaped, put outside quotes": (prop(ESC, QUOTED.replace("'\" . $this->f . \"'\"", "\" . $this->f")),
+                                    [("m.php", C_)]),
+    "appended and escaped": ({"w": FRAG.format(" = '1'", DOT.format(ESC), WHERE)}, []),
+    "appended raw": ({"w": FRAG.format(" = '1'", DOT.format("$v"), WHERE)}, [("w.php", C_)]),
+    "elements escaped": ({"w": FRAG.format(" = []", PUSH.format(ESC), JOINED)}, []),
+    "elements raw": ({"w": FRAG.format(" = []", PUSH.format("$v"), JOINED)}, [("w.php", C_)]),
+    "sibling writes a constant": ({"m": SIBLING.format("mysql_real_escape_string(" + GET + "['q'])")},
+                                  [("m.php", R_)]),
+    "sibling writes beside raw": ({"m": SIBLING.format(GET + "['q']")}, [("m.php", C_)]),
+    # 2: a method that is run through a callable
+    "callable that casts": ({"f": CALLED.format("(int) $v", "call_user_func([$this, 'add'], " + RAW + ");")}, []),
+    **{f"run by {name}": ({"f": CALLED.format(RAW, call)}, [("f.php", C_)]) for name, call in {
+        "call_user_func": "call_user_func([$this, 'add']);",
+        "call_user_func_array": "call_user_func_array([$this, 'add'], []);",
+        "array_walk": "array_walk($x, [$this, 'add']);", "array_map": "array_map([$this, 'add'], [1]);",
+        "usort": "usort($x, [$this, 'add']);", "iterator_apply": "iterator_apply($x, [$this, 'add']);",
+        "shutdown": "register_shutdown_function([$this, 'add']);",
+        "a closure": "array_walk($x, function () { $this->add(); });"}.items()},
+    # what runs is not known: that is a finding of its own, and the property is what the class writes to it
+    **{f"run by {name}": ({"f": CALLED.format(RAW, call)}, [("f.php", R_), ("f.php", C_)]) for name, call in {
+        "a callable not known": "call_user_func($this->cb);", "a computed call": "$f = $this->cb; $f();"}.items()},
+    # 3: a value that the program also sets itself
+    "superglobal cast elsewhere": ({**SHOW, "p": CAST.format("(int) $_" + "GET['id']") + "show();\n"},
+                                   [("h.php", R_)]),
+    "superglobal trimmed elsewhere": ({**SHOW, "p": CAST.format("trim($_" + "GET['id'])") + "show();\n"},
+                                      [("h.php", C_)]),
+    "cast in an included file": ({"init": CAST.format("(int) $_" + "GET['id']"),
+                                  "p": "include 'init.php';\n" + q(SEL + '" . ' + GET + "['id']")}, [("p.php", R_)]),
+    "another key cast": ({"init": CAST.format("(int) $_" + "GET['id']").replace("['id']", "['n']"),
+                          "p": "include 'init.php';\n" + q(SEL + '" . ' + GET + "['id']")}, [("p.php", C_)]),
+    "every key escaped elsewhere": ({"init": "foreach ($_" + "GET as $k => $v) { $_" + "GET[$k] = "
+                                             "mysql_real_escape_string($v); }\n",
+                                     "p": "include 'init.php';\n" + q(SEL + "'\" . " + GET + "['id'] . \"'\"")},
+                                    [("p.php", R_)]),
+    "cast here after the read": ({"p": q(SEL + '" . ' + GET + "['id']") + CAST.format("(int) $_" + "GET['id']")},
+                                 [("p.php", C_)]),
+    "one object gets a constant": ({"h": FIELD.format(""), "p": f"$u = new Field({GET}['q']);\n"
+                                    "$s = new Field('id'); $s->order();\n"}, [("h.php", R_)]),
+    "every object gets input": ({"h": FIELD.format(""), "p": f"$u = new Field({GET}['q']);\n"
+                                 f"$s = new Field({GET}['z']); $s->order();\n"}, [("h.php", C_)]),
+    "only the default is constant": ({"h": FIELD.format(" = 'id'"), "p": f"(new Field({GET}['q']))->order();\n"},
+                                     [("h.php", C_)]),
+    # 4: the project's own checks
+    "guard that dies": (guard("if (!is_numeric($v)) die();"), [("p.php", R_)]),
+    "guard that throws": (guard("if (!is_numeric($v)) throw new Exception();"), [("p.php", R_)]),
+    "whitelist guard": (guard("if (!in_array($v, ['1'], true)) exit;"), [("p.php", R_)]),
+    "guard with or": (guard("ctype_digit($v) or die();"), [("p.php", R_)]),
+    "guard through a guard": ({"p": NUM.format("if (!is_numeric($v)) die();") + "function both($w) { must_num($w); }\n"
+                               + GIVEN + "both($id);\n" + ID}, [("p.php", R_)]),
+    "guard method": ({"p": "class C { function assertInt($v) { if (!ctype_digit($v)) { exit; } }\n"
+                           " function show() { $id = " + GET + "['id']; $this->assertInt($id); " + ID + "} }\n"},
+                     [("p.php", R_)]),
+    "a check that answers": (guard("return ctype_digit($v);", "if (!must_num($id)) die();"), [("p.php", R_)]),
+    "the answer is ignored": (guard("return ctype_digit($v);"), [("p.php", C_)]),
+    "the answer is ignored, may exit": (guard("if ($v === 'x') die(); if (!$v) return false; return true;"),
+                                        [("p.php", C_)]),
+    "helper tests nothing": (guard("if (!is_numeric($v)) echo 'no';"), [("p.php", C_)]),
+    "helper dies on a failed query": (guard('mysql_query("SELECT 1") or die(); echo $v;'), [("p.php", C_)]),
+    # 5: elements keep their own values
+    "destructured": ({"p": "[$x, $col] = [" + GET + "['q'], 'id'];\n" + ORDER}, []),
+    "destructured, the other one": ({"p": "[$col, $x] = [" + GET + "['q'], 'id'];\n" + ORDER}, [("p.php", C_)]),
+    "destructured by name": ({"p": "function p() { return ['q' => " + GET + "['q'], 'col' => 'id']; }\n"
+                                   "['col' => $col] = p();\n" + ORDER}, []),
+    "destructured by the raw name": ({"p": "function p() { return ['q' => " + GET + "['q'], 'col' => 'id']; }\n"
+                                           "['q' => $col] = p();\n" + ORDER}, [("p.php", C_)]),
+    "element of a returned list": ({"p": "function p() { return [" + GET + "['q'], 'id']; }\n$r = p();\n"
+                                         "$col = $r[1];\n" + ORDER}, []),
+    "all made ints": ({"p": INTS.format("(int) $v")}, []),
+    "all trimmed": ({"p": INTS.format("trim($v)")}, [("p.php", C_)]),
+    "some made ints": ({"p": INTS.format("(int) $v").replace("$ids[$k]", "if ($v) $ids[$k]")}, [("p.php", C_)]),
+    # 9: a property given to code that is not the project's
+    "not given away": ({"c": "class C { private $w = '1';\n function go() { mysql_query(\"SELECT \" . $this->w); "
+                             "strlen($this->w); } }\n"}, []),
+    "given to a vendor method": ({"c": "class C { private $w = '1';\n function load($lib) { $lib->fill($this->w); }\n"
+                                       " function go() { mysql_query(\"SELECT \" . $this->w); } }\n"},
+                                 [("c.php", R_)]),
+    "given to a vendor function": ({"c": "class C { private $w = '1';\n function load() { vendor_fill($this->w); }\n"
+                                         " function go() { mysql_query(\"SELECT \" . $this->w); } }\n"},
+                                   [("c.php", R_)]),
+}
+
+
+@pytest.mark.parametrize("files, expected", PAIRS.values(), ids=PAIRS)
+def test_pairs(tmp_path, files, expected):
+    assert found(tmp_path, files) == expected
+
+
+def test_too_many_candidates_are_counted(tmp_path):
+    classes = "".join(f"class R{i} {{ function go($v) {{}} }}\n" for i in range(4))
+    _, notes = run(tmp_path, {"a": classes, "b": f"$o->go({GET}['a']);\n"})
+    assert any("Calls that were not followed" in n and "b.php:2" in n for n in notes)
+
+
+def test_one_read_returned_two_ways_is_one_source(tmp_path):
+    code = (f"function p() {{ return {GET}['a']; }}\nfunction r() {{ return p(); }}\n"
+            f"function run($v) {{ {SYSTEM}(\"ls \" . $v); }}\nrun(p());\nrun(r());\n")
+    (f,), _ = run(tmp_path, {"a": code})
+    assert "other source" not in f.description
+    (f,), _ = run(tmp_path, {"a": code + f"run({GET}['b']);\n"})
+    assert "(and 1 other source)" in f.description
+
+
+# what is added to a property is judged after what the class put there, and does not get lost when nothing else did
+BUILT = ("class K {{ {} $cmd{};\n function add($p) {{ $this->cmd .= \" \" . {}; }}\n function run() {{ " + SYSTEM
+         + "($this->cmd); }}\n}}\n$k = new K;\n$k->add(" + GET + "['p']);\n$k->run();\n")
+
+
+@pytest.mark.parametrize("visibility, default, added, expected", [
+    ("private", " = 'ls'", "escapeshellarg($p)", []),
+    ("private", " = 'ls'", "$p", [("k.php", "C")]),
+    ("public", "", "$p", [("k.php", "C")]),
+])
+def test_added_to_a_property(tmp_path, visibility, default, added, expected):
+    assert found(tmp_path, {"k": BUILT.format(visibility, default, added)}) == expected
+
+
+@pytest.mark.parametrize("files", [
+    {f"i{i}": f"$v{i} = {GET}['a'];\n" + (f"include 'i{i + 1}.php';\n" if i < 399 else "") + q(f"$v{i}")
+     for i in range(400)},
+    {"a": "class C0 { protected $p; function s($v) { $this->p = $v; } }\n" + "".join(
+        f"class C{i} extends C{i - 1} {{ function m{i}() {{ $this->s({GET}['a']); {q('$this->p')} }} }}\n"
+        for i in range(1, 401))},
+], ids=["chained includes", "deep subclasses"])
+def test_long_lines_of_files_and_classes(tmp_path, files):
+    project = make(tmp_path, files)
+    start = time.perf_counter()
+    assert len(scan(project)[0]) >= 400
+    assert time.perf_counter() - start < 15

@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 
 from checks.php import tables
-from checks.php.flow import Hit, Use
+from checks.php.flow import CANDIDATES, Hit, Use
 from checks.php.project import Budget, Project
 from checks.php.summaries import Engine, at, depth_limit
 from checks.php.values import TAINTED, const_text, is_built, judge
@@ -61,6 +61,15 @@ def _sources(hit: Hit, rel: str) -> list[str]:
             if leaf.state == TAINTED and not soft]
 
 
+def _reads(sources: list) -> list:
+    """One source for each read of the request, however many ways it came."""
+    out: dict = {}
+    for source in sources:
+        found = _PLACE.search(source)
+        out.setdefault(source[:found.end()] if found else source, source)
+    return list(out.values())
+
+
 def _near(source: str, hit: Hit) -> str:
     """Without the file when that is the one of the call and nothing was passed on the way."""
     plain = not hit.chain and ", " not in source
@@ -80,7 +89,7 @@ def _text(hit: Hit, found: str, rel: str, sources: list) -> str:
         where = f"{hit.call} ({hit.func.file} line {hit.node.start_point[0] + 1})"
     way = f", passed to {' and then '.join(hit.chain)}," if hit.chain else ""
     if found == "certain":
-        others = len(sources) - 1
+        others = len(_reads(sources)) - 1
         more = f" (and {others} other source{'' if others == 1 else 's'})" if others else ""
         source = _near(sources[0], hit)
         return f"Request data from {source}{more}{way or _comma(source)} reaches {where} as {rule[2]}."
@@ -150,7 +159,8 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
                      f"{_listed(left)}.")
     if engine.places:
         places = sorted(engine.places, key=_place)
-        notes.append(f"Calls are followed {engine.depth} deep and not back into functions that call each other. "
+        notes.append(f"Calls are followed {engine.depth} deep, not back into functions that call each other, and into "
+                     f"at most {CANDIDATES} functions where one of several may run. "
                      f"Calls that were not followed to the end ({len(places)}): {_listed(places)}.")
     if counted:
         word = "SQL query gets its whole text" if len(counted) == 1 else "SQL queries get their whole text"

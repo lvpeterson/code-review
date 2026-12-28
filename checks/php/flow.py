@@ -50,6 +50,11 @@ _NUMERIC = {"==": lambda a, b: a == b, "===": lambda a, b: a == b, "!=": lambda 
             ">": lambda a, b: a > b, "<=": lambda a, b: a <= b, ">=": lambda a, b: a >= b}
 # written-out values that a comparison or a `case` label may name
 _CONSTANTS = frozenset({"string", "integer", "float", "class_constant_access_expression", "name"})
+# functions that only test or measure what they are given
+_CHECKS = frozenset({"in_array", "preg_match", "filter_var", "array_key_exists", "isset", "empty", "strlen",
+                     "mb_strlen", "count", "array_search", "strpos", "stripos", "str_starts_with", "str_ends_with",
+                     "str_contains", "trim", "strtolower", "strtoupper", "intval", "array_keys", "file_exists",
+                     "checkdate", "strtotime", "preg_match_all", "strspn"})
 CALLEE_DEPTH = 4        # functions that never return because of the functions they call
 _COMPARE = frozenset({"==", "===", "!=", "!==", "<>", "<", ">", "<=", ">=", "<=>", "&&", "||", "and", "or", "xor",
                       "instanceof"})
@@ -237,6 +242,8 @@ def field_of(value: Value, key: str | None) -> Value:
         for name, found in value.fields:
             if name == key:
                 return found
+    if key is not None and value.items is not None and key.isdigit() and int(key) < len(value.items):
+        return value.items[int(key)]
     return element(value)
 
 
@@ -350,6 +357,8 @@ class _Walker:
         self.top = func.node.type == "program"
         self.loop_depth = self.try_depth = 0
         self.jumped, self.kept = False, {}      # after a break or continue, what a write would not have reached
+        self.assigns: set = set()               # (superglobal, key or "*") that this function assigns
+        self.refilled: dict = {}                # start byte of `$a[$k] = ...` that fills `$a` again -> what it gets
         self.objects: set = set()               # variables whose properties were written here
         self.elements: set = set()              # keys of superglobal elements that were written here
         self.aliased: set = set()
@@ -387,12 +396,19 @@ class _Walker:
     def returned(self, value: Value) -> None:
         """Where the function ends: what it gives, and what the variables the caller sees hold."""
         self.returns = value if self.returns is None else join(self.returns, value)
-        for name in self.out_names:
+        earlier = self.returns is not value      # there was a way out before this one
+        for name in [n for n in self.env.data if n in self.out_names]:
             found = self.read(name)
             entry = self.env.data.get(name)
             if entry is not None and entry[0].state == TAINTED and entry[1] >= self._epoch(name):
                 found = entry[0]        # not joined with unknown: it is by reference, so that others see it
-            self.outputs[name] = join(self.outputs[name], found) if name in self.outputs else found
+            if name in self.outputs:
+                found = join(self.outputs[name], found)
+            elif earlier:
+                found = join(found, UNKNOWN)        # on an earlier way out it was not set
+            self.outputs[name] = found
+        for name in [n for n in self.outputs if n not in self.env.data]:
+            self.outputs[name] = join(self.outputs[name], UNKNOWN)
 
     def _scan_names(self, func) -> None:
         """Names that may be changed through another name, and whether the function jumps."""
@@ -407,6 +423,12 @@ class _Walker:
                 uses = next((c for c in node.named_children if c.type == "anonymous_function_use_clause"), None)
                 if uses is not None:
                     self._alias([c for c in uses.named_children if c.type == "by_ref"])
+            elif kind in ("assignment_expression", "augmented_assignment_expression"):
+                base, keys = self._chain(node.child_by_field_name("left"))
+                found = self._super(base, keys)
+                if found:
+                    first = self._key(found[1][0]) if found[1] else None
+                    self.assigns.add((found[0], "*" if first is None else first))
             elif kind == "reference_assignment_expression":
                 self._alias([node.child_by_field_name("left"), node.child_by_field_name("right")])
             elif kind in ("by_ref", "global_declaration"):
@@ -674,7 +696,7 @@ class _Walker:
         name = self.text(node)[1:]
         if name in tables.SUPERGLOBALS or name in tables.SERVER_ARRAYS:
             value = array_of(self.source(node))
-            value = _soft(value) if f"\0{name}" in self.env.data else value
+            value = _soft(value) if f"\0{name}" in self.env.data or self.replaced_elsewhere(name, None) else value
             prefix = f"\0{name}\0"
             for key in sorted(k for k in self.elements if k.startswith(prefix) and k in self.env.data):
                 value = replace(value, fields=with_field(value, key[len(prefix):], self.read(key)))
@@ -783,7 +805,16 @@ class _Walker:
         value = self.source(node)
         if f"\0{name}" in self.env.data:       # its values were replaced in this function
             value = _soft(value)
+        elif self.replaced_elsewhere(name, first):
+            value = _soft(value)
         return value if len(keys) > 1 or keys and name != "_FILES" else array_of(value)
+
+    def replaced_elsewhere(self, name: str, key: str | None) -> bool:
+        """Whether code other than this function gives this key of a superglobal a value of its own."""
+        if not self.engine:
+            return False
+        return any((name, k) not in self.assigns and self.engine.is_replaced(self, name, k)
+                   for k in ({key, "*"} if key is not None else {"*"}))
 
     def on_member_access_expression(self, node):
         holder = _bare(node.child_by_field_name("object"))
@@ -801,7 +832,9 @@ class _Walker:
             value = self.read(key)
             if own and self.env.data[key][1] < self._epoch(key):
                 known = self.engine.prop(self, name)
-                value = value if known is None else join(value, known)
+                if known is not None:       # what may have been written since is all in there
+                    held = self.env.data[key][0]
+                    value = join(join(held, known), UNKNOWN) if self.unstructured else join(held, known)
             return value
         if own:
             known = self.engine.prop(self, name)
@@ -874,9 +907,12 @@ class _Walker:
         left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
         value = yield self.visit(right)
         yield self.assign(left, value)
+        if node.start_byte in self.refilled:
+            found = self.refilled[node.start_byte]
+            self.refilled[node.start_byte] = value if found is None else join(found, value)
         return value
 
-    def assign(self, left: Node | None, value: Value):
+    def assign(self, left: Node | None, value: Value, added: bool = False):
         if left is None:
             return
         kind = left.type
@@ -886,6 +922,8 @@ class _Walker:
                 self.clobber()
             elif name in tables.SUPERGLOBALS:
                 self.rewrite(name, value)
+                if self.engine:
+                    self.engine.replaced(self, name, "*", value)
             else:
                 self.write(name, value)
         elif kind == "subscript_expression":
@@ -906,7 +944,7 @@ class _Walker:
                     kind = self.project._type_of(self.tree, holder, self.func)
                     cls = self.project.cls(kind.cls) if kind is not None and kind.cls else None
                 if cls is not None:
-                    self.engine.write(self, cls, self.text(name), value)
+                    self.engine.write(self, cls, self.text(name), value, added)
             if holder.type == "variable_name" and value.state == TAINTED:
                 var = self.text(holder)[1:]
                 if var != "this":
@@ -914,12 +952,8 @@ class _Walker:
         elif kind == "scoped_property_access_expression":
             self.write("->::" + "".join(self.text(left).split()), value)
         elif kind in ("list_literal", "array_creation_expression"):
-            part = element(value)
-            for child in _named(left):
-                if child.type == "array_element_initializer":
-                    child = _named(child)[-1] if _named(child) else None
-                if child is not None and child.type not in ("string", "integer"):
-                    yield self.assign(child, part)
+            for child, key in self._targets(left):
+                yield self.assign(child, field_of(value, key))
         elif kind == "by_ref":
             yield self.assign(_first(left), value)
         elif kind == "dynamic_variable_name":
@@ -928,6 +962,25 @@ class _Walker:
         else:
             yield self.visit(left)
             self.clobber()
+
+    def _targets(self, left: Node) -> list:
+        """[(what gets an element, the key of that element when it is written out)] of `[$a, 'k' => $b] = ...`."""
+        groups: list = [[]]
+        for child in left.children:
+            if child.type == ",":
+                groups.append([])
+            elif child.type == "array_element_initializer":
+                groups[-1] += child.children
+            elif child.type not in ("comment", "list", "[", "]", "(", ")"):
+                groups[-1].append(child)
+        out = []
+        for position, group in enumerate(groups):
+            named = [c for c in group if c.is_named and c.type != "comment"]
+            if not named:
+                continue
+            keyed = any(c.type == "=>" for c in group)
+            out.append((named[-1], self._key(named[0]) if keyed else str(position)))
+        return out
 
     def assign_element(self, left: Node, value: Value):
         base, keys = self._chain(left)
@@ -940,13 +993,21 @@ class _Walker:
             first = self._key(rest[0]) if rest else None
             if first is not None and len(rest) == 1:
                 self.write(f"\0{name}\0{first}", value)
+                if self.engine:
+                    self.engine.replaced(self, name, first, value)
             else:       # a key that is not written out, or a part of an element
                 self.rewrite(name, value, partial=True, only=first)
+                if self.engine:
+                    self.engine.replaced(self, name, "*" if first is None else first, value)
             return
         if base is None:
             return
         if base.type != "variable_name":
-            yield self.assign(base, array_of(join((yield self.visit(base)), value)))
+            old = yield self.visit(base)
+            added = keys[-1] is None and self.own_property(base) is not None
+            if added:
+                old = self.held_before(base, old)
+            yield self.assign(base, array_of(join(old, value)), added)
             return
         name = self.text(base)[1:]
         if name == "GLOBALS":
@@ -978,16 +1039,37 @@ class _Walker:
     def on_augmented_assignment_expression(self, node):
         left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
         old = yield self.visit(left)
-        value = yield self.visit(right)
         operator = _operator(node)
+        added = operator == ".=" and self.own_property(left) is not None
+        if added:
+            old = self.held_before(left, old)
+        value = yield self.visit(right)
         if operator == ".=":
             out = concat([old, value])
         elif operator == "??=":
             out = join(old, value)
         else:
             out = self.arithmetic(old, value)
-        yield self.assign(left, out)
+        yield self.assign(left, out, added)
         return out
+
+    def own_property(self, target: Node | None) -> str | None:
+        """The name of `$this->name`, when calls are followed."""
+        if not self.engine or target is None or target.type != "member_access_expression" or self.func.cls is None:
+            return None
+        holder, name = target.child_by_field_name("object"), target.child_by_field_name("name")
+        if holder is None or name is None or name.type != "name" or self.text(holder) != "$this":
+            return None
+        return self.text(name)
+
+    def held_before(self, target: Node, read: Value) -> Value:
+        """What `$this->name` held when something is added to it. When this function has not set it, that is what the
+        class and the plain assignments put there; what others add is a part of the property by itself."""
+        name = self.own_property(target)
+        if f"->$this->{name}" in self.env.data:
+            return read
+        found = self.engine.base(self, name)
+        return read if found is None else found
 
     def on_reference_assignment_expression(self, node):
         left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
@@ -1173,7 +1255,8 @@ class _Walker:
             self.hit(Use.INCLUDE, node, self.text(node).split()[0].split("(")[0] + "()", value)
         shared = {}
         if target is not None and self.engine:
-            shared = {name: self.read(name) for name in self.engine.shared_names(target)}
+            names = self.engine.shared_names(target)    # what was never set here is not set there either
+            shared = {name: self.read(name) for name in [n for n in self.env.data if n in names]}
         self.clobber()      # the file that is read shares the variables
         if target is None or not self.engine:
             return UNKNOWN
@@ -1566,7 +1649,14 @@ class _Walker:
         if target is not None and target.type == "pair":
             key, target = _named(target)[0], _named(target)[-1]
         item = element(source)
+        refills = self._refills(node)
+        if refills:
+            self.refilled[refills[1].start_byte] = None
         yield self.loop(node, [body] if body is not None else [], (key, keys_of(source), target, item))
+        if refills:
+            filled = self.refilled.pop(refills[1].start_byte)
+            if filled is not None:      # nothing else is left in it
+                self.write(refills[0], replace(array_of(filled), keys=fold(keys_of(source))))
         if target is not None and target.type == "by_ref" and parts[0].type == "variable_name":
             name = _first(target)
             after = self.read(self.text(name)[1:]) if name is not None and name.type == "variable_name" else UNKNOWN
@@ -1577,6 +1667,28 @@ class _Walker:
             else:
                 after = join(source, array_of(UNKNOWN))
             yield self.assign(parts[0], forget(_soft(source)) if safer else after)
+
+    def _refills(self, node: Node) -> tuple | None:
+        """(the array, the assignment) of `foreach ($a as $k => $v) { ...; $a[$k] = ...; }`: every element of `$a` is
+        given a new value, whatever happens before."""
+        parts = [c for c in _named(node)]
+        body = node.child_by_field_name("body")
+        parts = [c for c in parts if body is None or c.start_byte != body.start_byte]
+        if len(parts) != 2 or parts[0].type != "variable_name" or parts[1].type != "pair" or body is None:
+            return None
+        array, key = self.text(parts[0]), self.text(_named(parts[1])[0])
+        statements = _named(body) if body.type in ("compound_statement", "colon_block") else [body]
+        found = None
+        for statement in statements:
+            child = _bare(_first(statement)) if statement.type == "expression_statement" else None
+            if child is None or child.type != "assignment_expression":
+                return None
+            left = child.child_by_field_name("left")
+            if left.type == "subscript_expression" and self.text(left).replace(" ", "") == f"{array}[{key}]":
+                found = child
+            elif left.type != "variable_name" or self.text(left) in (array, key):
+                return None
+        return (array[1:], found) if found is not None else None
 
     def loop(self, node: Node, parts: list, each: tuple | None):
         """Runs the parts until nothing changes any more."""
@@ -1726,7 +1838,8 @@ class _Walker:
                     elif operator in _EQUALITY and self._is_constant(right) and self._guard_key(left):
                         known = [(self._guard_key(left), left, "maybe")]
                         yes, no = (known, []) if operator.startswith("=") else ([], known)
-            elif node is not None and node.type == "function_call_expression":
+            elif node is not None and node.type in ("function_call_expression", "member_call_expression",
+                                                    "scoped_call_expression"):
                 yes, no = yield self.call_facts(node)
             results.append((yes, no))
         return results[0]
@@ -1737,14 +1850,20 @@ class _Walker:
 
     def call_facts(self, node: Node):
         function = node.child_by_field_name("function")
-        if function is None or function.type not in _NAMES:
+        if node.type == "function_call_expression" and (function is None or function.type not in _NAMES):
             return [], []
-        name = _short(self.text(function))
+        name = _short(self.text(function)) if function is not None else ""
         args = [_named(a)[-1] for a in _named(node.child_by_field_name("arguments")) if a.type == "argument" and
                 _named(a)]
         if not args:
             return [], []
-        if self.project.resolve_call(node, self.func).kind != "builtin" and name not in ("isset", "empty"):
+        target = self.project.resolve_call(node, self.func)
+        if target.kind == "project" and target.func is not None:
+            # a check of the project's own: not on the list, so whichever way it goes nothing is certain
+            tested = self.guards_of(target.func)[1]
+            known = [(self._guard_key(a), a, "maybe") for i, a in enumerate(args) if i in tested and self._guard_key(a)]
+            return known, known
+        if node.type != "function_call_expression" or target.kind != "builtin" and name not in ("isset", "empty"):
             return [], []
         checked, strength = None, "maybe"
         if name == "in_array" and len(args) > 1:
@@ -1797,6 +1916,140 @@ class _Walker:
                 value = self.read(key) if known is None else known
             self.write(key, _soft(value))
 
+    # ------------------------------------------------------------ the project's own checks
+
+    def guarded(self, node: Node, func, nodes: list) -> None:
+        """What was passed to a function that tests it and can end the request is not certain after the call."""
+        stops, _, answers = self.guards_of(func)
+        if not stops:
+            return
+        parent = node.parent
+        while parent is not None and parent.type in ("parenthesized_expression", "error_suppression_expression"):
+            parent = parent.parent
+        if answers and parent is not None and parent.type == "expression_statement":
+            return          # it says no by answering, and the answer is thrown away
+        self.apply([(self._guard_key(a), a, "maybe") for i, a in enumerate(nodes)
+                    if i in stops and self._guard_key(a)], False)
+
+    def guards_of(self, func) -> tuple:
+        """(the parameters that `func` tests before it may end the request, those it tests at all and answers about,
+        whether it can answer no), the parameters by position."""
+        cache = self.project._flow.setdefault("guards", {})
+        found = cache.get(func)
+        if found is not None:
+            return found
+        depth = self.project._flow.get("guard_depth", 0)
+        file = self.project.files[func.file]
+        body = func.node.child_by_field_name("body")
+        if (depth >= CALLEE_DEPTH or func.unread or body is None or file.tree.is_unread(body)
+                or func.node.type not in ("function_definition", "method_declaration")):
+            return frozenset(), frozenset(), False
+        cache[func] = frozenset(), frozenset(), False       # while it is worked out: it may call itself
+        self.project._flow["guard_depth"] = depth + 1
+        walker = _Walker(self.project, file)
+        walker.func = func
+        cache[func] = walker._guards(func, body)
+        self.project._flow["guard_depth"] = depth
+        return cache[func]
+
+    def _guards(self, func, body: Node) -> tuple:
+        places = {p.name: i for i, p in enumerate(func.params)}
+        conditions, returned, stops, handed, answers = [], [], False, set(), False
+        skip_to = 0
+        for node, _ in _preorder(body):
+            if node.start_byte < skip_to:
+                continue
+            kind = node.type
+            if kind in _SCOPES:
+                skip_to = node.end_byte
+            elif kind in ("if_statement", "else_if_clause", "switch_statement", "conditional_expression",
+                          "match_expression"):
+                conditions.append(node.child_by_field_name("condition"))
+            elif kind == "binary_expression" and _operator(node) in ("||", "or", "&&", "and"):
+                if self._stops(node.child_by_field_name("right")):
+                    conditions.append(node.child_by_field_name("left"))
+            elif kind == "return_statement" and _first(node) is not None:
+                value = _bare(_first(node))
+                if value.type == "boolean":
+                    answers |= self.text(value).lower() == "false"
+                elif value.type in ("binary_expression", "unary_op_expression", "function_call_expression"):
+                    returned.append(value)
+            if self._stops(node, here=True):
+                stops = True
+            if kind in ("function_call_expression", "member_call_expression", "scoped_call_expression"):
+                target = self.project.resolve_call(node, func)
+                if kind == "function_call_expression" and self._calls(node, "abort_unless"):
+                    first = next((a for a in _named(node.child_by_field_name("arguments")) if _named(a)), None)
+                    conditions.append(_named(first)[-1] if first is not None else None)
+                    stops = True
+                elif target.kind == "project" and target.func is not None:
+                    inner = self.guards_of(target.func)[0]
+                    args = [_named(a)[-1] for a in _named(node.child_by_field_name("arguments"))
+                            if a.type == "argument" and _named(a)]
+                    for i, arg in enumerate(args):
+                        if i in inner and arg.type == "variable_name" and self.text(arg)[1:] in places:
+                            handed.add(places[self.text(arg)[1:]])
+                            stops = True
+        tested: set = set()
+        for condition in conditions:
+            tested |= self._tested(condition, places)
+        answered: set = set()
+        for value in returned:
+            found = self._tested(value, places)
+            if found and (value.type != "function_call_expression" or self._is_check(value)):
+                answered |= found
+                answers = True
+        if answers:
+            answered |= tested
+        return frozenset(tested | handed if stops else ()), frozenset(answered), answers
+
+    def _is_check(self, call: Node) -> bool:
+        function = call.child_by_field_name("function")
+        if function is None or function.type not in _NAMES:
+            return False
+        name = _short(self.text(function))
+        return name.startswith(("is_", "ctype_")) or name in _CHECKS
+
+    def _tested(self, condition: Node | None, places: dict) -> set:
+        """The parameters that a condition looks at itself, or through something that only tests or measures."""
+        out: set = set()
+        todo = [condition] if condition is not None else []
+        while todo:
+            node = todo.pop()
+            if node.type == "variable_name":
+                if self.text(node)[1:] in places:
+                    out.add(places[self.text(node)[1:]])
+                continue
+            if node.type == "function_call_expression" and not self._is_check(node):
+                function = node.child_by_field_name("function")
+                if function is None or self.project.resolve_call(node, self.func).kind != "project":
+                    continue
+            elif node.type in ("member_call_expression", "scoped_call_expression"):
+                if self.project.resolve_call(node, self.func).kind != "project":
+                    continue
+            elif node.type == "assignment_expression":
+                continue
+            todo += _named(node)
+        return out
+
+    def _stops(self, node: Node | None, here: bool = False) -> bool:
+        """Whether the node, or with `here` the node itself, ends the request or throws."""
+        if node is None:
+            return False
+        for part, depth in _preorder(node):
+            kind = part.type
+            if kind in ("exit_statement", "throw_expression") or kind == "name" and self.text(part).lower() in _EXITS \
+                    and part.parent.type == "expression_statement":
+                return True
+            if kind == "function_call_expression":
+                function = part.child_by_field_name("function")
+                if function is not None and function.type in _NAMES \
+                        and _short(self.text(function)) in _EXITS | {"abort", "abort_if", "wp_die"}:
+                    return True
+            if here:
+                break
+        return False
+
     # ------------------------------------------------------------ calls
 
     def arguments(self, node: Node):
@@ -1831,6 +2084,8 @@ class _Walker:
             marks = {"callable"} | ({("call", name)} if name and target.func is None else set())
             return Value(PLAIN, marks=frozenset(marks))
         if not by_name:
+            if self.engine and (self.func.cls is not None or self.objects):
+                self.bump(_PROPS)       # what runs is not known
             self.call_value(node, callee, values)
             self.changes_arguments(node, "", target, values, nodes)
             return (yield self.into(node, target, values, nodes, made(values + [callee], True)))
@@ -1850,6 +2105,8 @@ class _Walker:
         result = yield self.gives(node, name, target, values, nodes)
         if project_code or self.touched(nodes):
             self.bump(_PROPS)
+        else:
+            self.may_run(name, values, nodes)
         self.changes_arguments(node, name, target, values, nodes)
         if self.engine and not project_code and name in tables.CALLBACKS:
             result = yield self.callback(node, name, values, nodes, result)
@@ -1857,6 +2114,8 @@ class _Walker:
 
     def into(self, node: Node, target, values: list, nodes: list, result: Value, holder: Value | None = None):
         """What a call gives when it runs code of the project: what the summary of that code says."""
+        if target.kind in ("project", "closure") or target.candidates:
+            self.bump(_PROPS)       # it may write properties, however much of it is followed
         if target.kind == "closure" and self.engine and target.func is not None:
             captured = self.captured.get(target.func.node.start_byte)
             if captured is None:
@@ -1866,11 +2125,15 @@ class _Walker:
         else:
             if target.kind != "unresolved" or not target.candidates:
                 return result
-            if self.engine and not target.cut and len(target.candidates) <= CANDIDATES:
+            if self.engine and (target.cut or len(target.candidates) > CANDIDATES):
+                self.engine.not_followed(self, node)
+            elif self.engine:
                 for func in target.candidates:
                     yield self.engine.follow(self, node, func, values, nodes, soft=True, holder=holder)
             return _soft(result)        # a way through "one of these" is never certain
         got = yield self.engine.follow(self, node, target.func, values, nodes, holder=holder, captured=captured)
+        if target.kind == "project":
+            self.guarded(node, target.func, nodes)
         if got is None:
             return _soft(result)
         returns, outputs = got
@@ -1880,6 +2143,24 @@ class _Walker:
             elif self.top or name in self.declared_global:
                 self.write(name, value)
         return returns
+
+    def may_run(self, name: str, values: list, nodes: list) -> None:
+        """A call that is given something it may run: a method run that way changes the object unseen."""
+        if not self.engine or self.func.cls is None and not self.objects:
+            return
+        at = tables.CALLBACKS.get(name)
+        if at is not None and len(values) > at and values[at].const is None:
+            self.bump(_PROPS)
+            return
+        for i, value in enumerate(values):
+            if "callable" in value.marks:
+                self.bump(_PROPS)
+                return
+            if value.items is not None and len(value.items) == 2 or "::" in (value.const or ""):
+                found = self.callable_target(value, nodes[i] if i < len(nodes) else None)
+                if found is not None and found.kind != "builtin":
+                    self.bump(_PROPS)
+                    return
 
     def callback(self, node: Node, name: str, values: list, nodes: list, result: Value):
         """A function of the project that is named to a function which calls it."""
@@ -2180,6 +2461,8 @@ class _Walker:
             return escaped(first, {Use.HTML}, {Use.HTML_ATTR})
         if name in tables.SHELL_ESCAPERS:
             return escaped(first, {Use.COMMAND})
+        if name == "addslashes" and first.state != PLAIN and "num" not in first.marks:
+            return escaped(first, set(), {Use.SQL_QUOTED})
         if name == "preg_quote":
             delimiter = values[1].const if len(values) > 1 else None
             if first.state == PLAIN or "num" in first.marks:
@@ -2353,6 +2636,8 @@ class _Walker:
                 return array_of(number(items[0]))
             if name in tables.SHELL_ESCAPERS:
                 return array_of(escaped(items[0], {Use.COMMAND}))
+            if name == "addslashes" and items[0].state != PLAIN:
+                return array_of(escaped(items[0], set(), {Use.SQL_QUOTED}))
             if name in tables.HTML_ESCAPERS:
                 return array_of(escaped(items[0], {Use.HTML}, {Use.HTML_ATTR}))
             if name == "strval":
@@ -2382,6 +2667,8 @@ class _Walker:
         if (text == "$this" or target.kind == "project" or any(self.text(n) == "$this" for n in nodes)
                 or self.touched([holder, *nodes])):
             self.bump(_PROPS)
+        else:
+            self.may_run(method, values, nodes)
         return (yield self.into(node, target, values, nodes, result, None if text == "$this" else receiver))
 
     on_nullsafe_member_call_expression = on_member_call_expression
@@ -2417,6 +2704,8 @@ class _Walker:
         self.changes_arguments(node, method, target, values, nodes)
         if target.kind != "builtin" or self.touched(nodes):
             self.bump(_PROPS)
+        else:
+            self.may_run(method, values, nodes)
         return (yield self.into(node, target, values, nodes, result))
 
     def _backed_enum(self, written: str) -> bool:
@@ -2500,6 +2789,8 @@ class _Walker:
         self.changes_arguments(node, "__construct", target, values, nodes)
         if target.kind == "project":
             self.bump(_PROPS)
+        else:
+            self.may_run("", values, nodes)
         result = made(values, target.kind != "builtin")
         yield self.into(node, target, values, nodes, result)
         return result

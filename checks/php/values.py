@@ -93,8 +93,9 @@ def concat(values) -> Value:
 def _covers(wide: Value, narrow: Value) -> bool:
     """Whether a folded leaf already says all that the other value would add."""
     return (not wide.parts and "folded" in wide.marks and _RANK[narrow.state] <= _RANK[wide.state]
-            and wide.safe <= safe_uses(narrow) and narrow.params <= wide.params and narrow.maybe <= wide.maybe
-            and narrow.marks & {"lost", "array"} <= wide.marks)
+            and wide.safe <= _kept(narrow) and narrow.params <= wide.params and narrow.maybe <= wide.maybe
+            and narrow.marks & {"lost", "array"} <= wide.marks
+            and not any(use not in wide.safe and _certain(narrow, use) for use in wide.maybe))
 
 
 def _empty(value: Value) -> bool:
@@ -172,18 +173,44 @@ def collapse(value: Value) -> Value:
         return value
     leaves = list(_leaves(value))
     rest = [x for x in leaves if x.state != PLAIN and "num" not in x.marks] or leaves
-    maybe, marks = value.maybe, value.marks & {"array"}
+    safe, marks = _kept(value), value.marks & {"array"}
+    maybe = value.maybe
+    for use in ALL_USES - safe:
+        # nothing is certain where only unknown or doubted pieces are in the way, at the place they have in the whole
+        bad = _walk(value, use, _start(use), None, False)[0]
+        if bad:
+            if not any(leaf.state == TAINTED and not soft for leaf, soft in bad):
+                maybe |= {use}
+        elif any(use in leaf.maybe for leaf in leaves):
+            maybe |= {use}
     # a quote or comment that the whole leaves open changes what follows it; pairs that close do not
     open_ = any(_walk(value, use, _start(use), None, False)[1][0] for use in (Use.SQL, Use.COMMAND))
     for leaf in leaves:
-        maybe |= leaf.maybe
         marks |= leaf.marks & ({"lost", "quotes"} if open_ else {"lost"})
     if SQL_TEXT.search(const_text(value)):
         marks |= {"sql"}
     built = not value.either or "built" in value.marks or any(c.parts and not c.either for c in value.parts)
-    return Value(worst(rest), value.source, safe=safe_uses(value), params=value.params, maybe=maybe,
+    return Value(worst(rest), value.source, safe=safe, params=value.params, maybe=maybe,
                  marks=marks | {"folded"} | ({"built"} if built else set()), keys=value.keys, fields=value.fields,
                  each=value.each)
+
+
+def _certain(value: Value, use: Use) -> bool:
+    return any(leaf.state == TAINTED and not soft for leaf, soft in _walk(value, use, _start(use), None, False)[0])
+
+
+def _kept(value: Value) -> frozenset:
+    """The uses that one leaf, standing for this value, is safe for. Where it is put is judged when it is used, so a
+    value that is one of several is safe for what each of them is safe for as a leaf."""
+    if value.either and value.parts:
+        out = ALL_USES
+        for choice in value.parts:
+            out &= _kept(choice)
+        return out - value.maybe
+    if (value.parts or value.state == PLAIN or value.const is not None
+            or any(isinstance(m, tuple) and m[0] == "delim" for m in value.marks)):
+        return safe_uses(value)
+    return value.safe - value.maybe
 
 
 def safe_uses(value: Value) -> frozenset:
