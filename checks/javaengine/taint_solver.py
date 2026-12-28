@@ -5,7 +5,9 @@ Each method reached from a seed is walked once with symbolic parameter origins, 
 member again until no summary changes). A call to it then substitutes the actual arguments, and the seeds are walked with their
 real taint. Fields are project-wide: a field read gives a symbolic `field` origin that is resolved at
 the end against every write; when a field turns out to be tainted, the solver runs again so that
-reads of it outside its own class are seen. Methods no seed calls (a `run()` handed to a thread, a
+reads of it outside its own class are seen. Calls with no written method that still move a field are
+followed too: Lombok setters and getters, and a record's implicit constructor (`bean_call`,
+`record_fields`). Methods no seed calls (a `run()` handed to a thread, a
 listener, a scheduled method) are solved too when they, or a method they call, name a tainted field.
 
 Review marking: a method whose walk was cut (steps, recursion, loop, parse error) or whose recursive
@@ -15,6 +17,7 @@ passes its receiver and arguments through, so a part of the method the walk neve
 clean anything. Sinks in such an unreached part are not found, and the note says so."""
 from __future__ import annotations
 
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -29,6 +32,9 @@ SCC_ROUNDS = taint.SCC_ROUNDS
 SOLVE_SECONDS = taint.SOLVE_SECONDS
 _FIELD_PASSES = 8          # reruns while new fields keep turning out tainted
 _SYMBOLIC = ("param", "field")
+_ACCESSOR = re.compile(r"(set|get|is)([A-Z_$][\w$]*)\Z")
+_LOMBOK_CLASS = frozenset({"Data", "Getter", "Setter", "Value", "Builder"})
+_LOMBOK_FIELD = frozenset({"Getter", "Setter"})
 _PRIMITIVE_PARAMS = taint._NUMBERS | {"Boolean", "Byte", "Short", "Integer", "Long", "Float", "Double"}
 # Objects a callee cannot change for its caller (arrays of them can be changed).
 _IMMUTABLE = _PRIMITIVE_PARAMS | {"char", "Character", "String", "CharSequence", "java.lang.Character",
@@ -417,6 +423,12 @@ class _Solver:
     def apply(self, f, t: TypeDecl, m: Method, env: TypeEnv, writes: dict, call: dict,
               recv: Taint | None, args: list) -> CallOutcome:
         hits, ctor = self.targets(f, t, m, env, call)
+        if call.get("k") == "new":
+            self.record_fields(f, call, args, writes)
+        elif not hits:
+            outcome = self.bean_call(f, t, env, writes, call, recv, args)
+            if outcome is not None:
+                return outcome
         ready, accessors, unfollowed = [], [], False
         for owner, meth in hits:
             key = _key(owner, meth)
@@ -491,7 +503,64 @@ class _Solver:
             ret = Taint.merge(ret, value)
         if unfollowed:
             ret = Taint.merge(ret, _review(_join(recv, *args)))
+        # A no-argument method of a tainted object (a getter of a request object) hands out its taint.
+        if recv is not None and not args and any(x.return_type not in (*_PRIMITIVE_PARAMS, "void")
+                                                 for _, x, _ in ready):
+            ret = Taint.merge(ret, recv)
         return CallOutcome(ret, recv_after, sinks, True, tuple(after))
+
+    # -- methods the compiler or Lombok writes -------------------------
+
+    def bean_call(self, f, t: TypeDecl, env: TypeEnv, writes: dict, call: dict, recv: Taint | None,
+                  args: list) -> CallOutcome | None:
+        """A Lombok setter or getter as the field write or read it is; None for any other call."""
+        found = _ACCESSOR.match(call.get("name") or "")
+        if found is None or len(args) != (1 if found[1] == "set" else 0):
+            return None
+        obj = call.get("obj")
+        if obj is None or obj.get("k") in ("this", "super"):
+            decl = t
+        else:
+            decl = self.index._qualified.get(env.type_of(obj) or "")
+        if decl is None:
+            return None
+        rest = found[2]
+        names = [rest[0].lower() + rest[1:], rest, *([call["name"]] if found[1] == "is" else [])]
+        hit = next((x for x in (self.index._find_field(decl, n) for n in names) if x is not None), None)
+        if hit is None:
+            return None
+        fld, holder = hit
+        if not (_LOMBOK_CLASS.intersection(a.name.rsplit(".", 1)[-1] for a in holder.annotations)
+                or _LOMBOK_FIELD.intersection(a.name.rsplit(".", 1)[-1] for a in fld.annotations)):
+            return None
+        key = f"{holder.qualified}#{fld.name}"
+        number = fld.type in _PRIMITIVE_PARAMS
+        line = call.get("line", 0)
+        if found[1] == "set":
+            value = None if number else args[0]
+            if value is not None:
+                _add(writes, key, value.hop(f.path, line, f"stored in {holder.name}.{fld.name}"))
+            return CallOutcome(_join(recv, value), value, [], True)    # the holder is tainted too
+        value = _join(recv, self.reader(t)(key))
+        if value is not None and number:
+            value = replace(value, cleansed=ALL)
+        return CallOutcome(value, None, [], True)
+
+    def record_fields(self, f, call: dict, args: list, writes: dict) -> None:
+        """`new R(a, b)` writes the component fields, unless a canonical constructor is written
+        (a compact one has no parameters and keeps the implicit writes)."""
+        decl = self.index.resolve_type(call.get("type") or "", f)
+        if decl is None or decl.kind != "record" or call.get("anon"):
+            return
+        parts = decl.record_components
+        if parts and any(m.is_constructor and [p.type for p in m.params] == [p.type for p in parts]
+                         for m in decl.methods):
+            return
+        for i, p in enumerate(parts):
+            value = _join(*args[i:]) if p.varargs else (args[i] if i < len(args) else None)
+            if value is not None and p.type not in _PRIMITIVE_PARAMS:
+                _add(writes, f"{decl.qualified}#{p.name}",
+                     value.hop(f.path, call.get("line", 0), f"stored in {decl.name}.{p.name}"))
 
     def substitute(self, value: Taint | None, meth: Method, own: frozenset, caller_own: frozenset,
                    recv: Taint | None, args: list, between: tuple) -> Taint | None:
@@ -585,6 +654,7 @@ class _Solver:
                     for name in _mentions(t, m):
                         users.setdefault(name, []).append(key)
         names = sorted({k.rpartition("#")[2] for k in self.live})
+        names += [prefix + n[0].upper() + n[1:] for n in names for prefix in ("get", "is")]   # Lombok getters
         seen, found = set(names), set()
         while names:
             self.check_time()

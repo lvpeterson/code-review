@@ -16,21 +16,21 @@ from __future__ import annotations
 from pathlib import Path
 
 from checks.javaengine import (entry_points, frameworks, project, routes_jaxrs, routes_servlet,
-                               routes_spring, rules_auth, rules_coverage)
+                               routes_spring, rules_auth, rules_coverage, rules_taint)
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
 
 _KINDS = ("spring", "webflux", "jaxrs", "servlet", "java")
 
 
-def _guarded(model, name: str, fn, lost: str = ""):
+def _guarded(model, name: str, fn, lost: str = "", missing: str = "its findings are missing"):
     # One crashing rule module must not hide the others; say so in the report.
     try:
         return fn()
     except Exception as exc:  # noqa: BLE001
         note = (f"{lost} failed ({type(exc).__name__}: {exc}): its routes are not listed and their "
                 "authentication was not checked") if lost else \
-            f"{name} failed ({type(exc).__name__}: {exc}); its findings are missing"
+            f"{name} failed ({type(exc).__name__}: {exc}); {missing}"
         if note not in model.notes:
             model.notes.append(note)
         reason = f"{name} failed ({type(exc).__name__})"
@@ -82,6 +82,8 @@ def _results(model) -> dict:
         for r in routes:    # the auth rules crashed: a route without a verdict is not a clean one
             r.meta.setdefault("auth", {"state": "unknown", "source": "",
                                        "reason": "authentication was not resolved", "ignored": False})
+        findings += _guarded(model, "rules_taint", lambda: rules_taint.check(model, routes),
+                             missing="taint analysis failed and no injection finding was checked")
     findings += _guarded(model, "rules_coverage", lambda: rules_coverage.check(model, routes))
     for f in findings:
         by_kind[_kind_of(f.route) if f.route is not None else owner][1].append(f)
