@@ -397,3 +397,8 @@ def test_walk_is_deterministic(tmp_path):
     first, second = analyze(built), analyze(built)
     assert first.sink_hits == second.sink_hits and len(first.sink_hits) == 3
     assert list(first.field_writes) == list(second.field_writes) == ["com.example.App#a", "com.example.App#b"]
+
+
+def test_common_names_are_not_sinks_on_unknown_receivers(tmp_path):
+    facts = run(tmp_path, "var params = make(); Object v = params.get(q); params.put(q, q); params.delete(q);")
+    assert rules(facts) == []

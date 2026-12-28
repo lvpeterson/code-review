@@ -170,6 +170,12 @@ def _join(*values: Taint | None) -> Taint | None:
     return out
 
 
+# Sink method names too common on ordinary objects (maps, lists, HTTP verbs, factories) to match by
+# name alone when the receiver type is unknown: `params.get(q)` is not an HTTP request.
+_NAME_MATCH_SKIP = frozenset({"get", "put", "post", "delete", "patch", "head", "options", "of", "create",
+                              "uri", "url", "target", "copy", "move", "list", "lines", "walk", "write"})
+
+
 def _unknown_taint(t: Taint | None) -> Taint | None:
     return None if t is None else replace(t, via_unknown=True)
 
@@ -1063,7 +1069,7 @@ class _Walk:
         exprs = e.get("args") or []
         rows = taint_tables.lookup_sinks(type_q, name, supers, ctor=ctor)
         unknown_receiver = type_q is None and not ctor
-        if unknown_receiver:   # by name, when the call has every argument the row checks
+        if unknown_receiver and name not in _NAME_MATCH_SKIP:   # by name, when the call has every argument the row checks
             rows = [r for r in _SINKS_BY_NAME.get(name, ()) if r.args is None or all(i < len(args) for i in r.args)]
         for sink in rows:
             positions = range(len(args)) if sink.args is None else sink.args
