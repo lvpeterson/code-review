@@ -198,9 +198,13 @@ def check_self_invocation(model) -> list:
                     found: set[str] = set()
                     targets = idx.resolve_call(f, t, m, call)
                     # Spring also reads the annotations of the declarations an inherited body implements
-                    if targets and not any(owner is t for owner, _ in targets):
+                    if targets:
+                        # for the class's own body only interface declarations count: an
+                        # overridden superclass method passes no annotation on
+                        own = any(owner is t for owner, _ in targets)
                         targets = targets + [(s, d) for s in chain[1:] for d in s.methods
-                                             if d.name == call["name"] and d.synthetic != "element"
+                                             if (not own or s.kind == "interface")
+                                             and d.name == call["name"] and d.synthetic != "element"
                                              and len(d.params) == len(targets[0][1].params)
                                              and not any(d is x for _, x in targets)]
                     for owner, target in targets:

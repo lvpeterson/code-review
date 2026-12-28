@@ -206,3 +206,21 @@ def test_catalog_alias_keeps_its_exclusions(tmp_path):
     (edge,) = m.modules[0].edge_exclusions.values()
     assert [(e.group, e.artifact, e.certain) for e in edge] == [("g", "m", True)]
     assert m.modules[0].global_exclusions == []
+
+
+def test_self_invocation_keeps_the_interface_annotation_on_an_own_override(tmp_path):
+    from checks.javaengine import rules_auth
+
+    write_tree(tmp_path, {"src/main/java/x/A.java":
+        "package x; interface I { @Transactional void go(); } "
+        "class C implements I { public void go() {} void h() { go(); } }"})
+    assert len(rules_auth.check_self_invocation(fresh_model(tmp_path))) == 1
+
+
+def test_self_invocation_own_override_without_interface_annotation(tmp_path):
+    from checks.javaengine import rules_auth
+
+    write_tree(tmp_path, {"src/main/java/x/A.java":
+        "package x; interface I { void go(); } class B { @Transactional public void go(int i) {} } "
+        "class C extends B implements I { public void go() {} void h() { go(); } }"})
+    assert rules_auth.check_self_invocation(fresh_model(tmp_path)) == []

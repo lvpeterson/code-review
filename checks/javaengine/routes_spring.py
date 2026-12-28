@@ -386,33 +386,77 @@ class _Discovery:
         if partner is None or partner.name in seen or partner is element:
             return "" if partner is not None else None
         got = self._alias_target(partner, elements, f, decl, (*seen, element.name))
-        return None if got == "" and partner.name == "path" else got  # mirrors a convention override
+        # mirrors a convention override
+        return None if got == "" and partner.name in ("path", "method") else got
 
     @staticmethod
     def _non_empty(e: dict) -> bool:
         return any(not (x.get("k") == "lit" and x.get("v") == "") for x in _items(e))
 
-    def _verbs(self, h: "_Handler", class_ann: Annotation | None) -> tuple[list[str], bool]:
+    def _method_sources(self, name: str, args: dict, f: FileIR, depth: int = 0) -> list | None:
+        """The expressions that give the `method` of a mapping annotation used with `args` ([] when
+        none does), or None when that cannot be told. Like paths: the use-site value through
+        `@AliasFor`, else the element's default, else the meta-annotation's own `method`."""
+        if _short(name) in _MAPPINGS:
+            return [args["method"]] if "method" in args else []
+        decl = self.index.resolve_type(name, f)
+        if decl is None or decl.kind != "annotation" or depth > 3:
+            return None
+        df = self.index.file_of(decl)
+        start = min([decl.line] + [a.line for a in decl.annotations])
+        if overlaps(df.error_regions, start, decl.end_line):
+            return None
+        meta = next((a for a in decl.annotations if _short(a.name) in _MAPPINGS), None) or \
+            next((a for a in decl.annotations if self._meta_mapping(a, df) is not None), None)
+        if meta is None:
+            return None
+        elements = {m.name: m for m in decl.methods if m.synthetic == "element"}
+        used: dict[str, dict] = {}  # meta attribute -> the expression that overrides it
+        defaulted: dict[str, dict] = {}
+        for key in list(args) + [k for k in elements if k not in args]:
+            element = elements.get(key)
+            if element is None:
+                if key == "method":
+                    return None
+                continue  # a path attribute aliased past this level
+            target = self._alias_target(element, elements, df, decl)
+            if target is None:
+                return None
+            if key in args:
+                if target:
+                    used.setdefault(target, args[key])
+                elif key == "method":
+                    return None  # a convention override, which depends on the Spring version
+            elif element.default is not None:
+                if target and (target not in defaulted or not _items(defaulted[target])):
+                    defaulted[target] = element.default
+                elif not target and key == "method" and _items(element.default):
+                    return None
+        # a mirrored default does not add to what the use site set
+        margs = {**meta.args, **defaulted, **used}
+        return self._method_sources(meta.name, margs, df, depth + 1)
+
+    def _verbs(self, h: "_Handler", class_ann: Annotation | None,
+               class_owner: TypeDecl | None) -> tuple[list[str], bool]:
         """(verbs, method attribute present but not fully resolvable)."""
         if h.kind != "RequestMapping":
             return [_VERBS[h.kind]], False
-        first = h.mapping
-        if h.composed:
-            meta = self._meta_mapping(h.mapping, self.index.file_of(h.map_owner))
-            if meta is None:
-                return list(_HTTP), True
-            first = meta[0]
-        if h.composed and "method" in h.mapping.args:  # a use-site override of the meta-annotation's verbs
-            return list(_HTTP), True
-        for a in (first, class_ann):
-            if a is None or "method" not in a.args:
+        for ann, owner in ((h.mapping, h.map_owner), (class_ann, class_owner)):
+            if ann is None:
                 continue
-            items = _items(a.args["method"])
+            sources = self._method_sources(ann.name, ann.args, self.index.file_of(owner))
+            if sources is None:
+                return list(_HTTP), True
+            if not sources:
+                continue
+            items = _items(sources[0])
+            if not items:  # `method = {}`: every verb
+                return list(_HTTP), False
             found = [_short(d).upper() for d in (_dotted(e) for e in items)
                      if d and _short(d).upper() in _KNOWN_VERBS]
-            if found:
-                return list(dict.fromkeys(found)), len(found) < len(items)
-            return list(_HTTP), True
+            if len(found) < len(items) and (not found or _short(ann.name) not in _MAPPINGS):
+                return list(_HTTP), True
+            return list(dict.fromkeys(found)), len(found) < len(items)
         return list(_HTTP), False
 
     def _media(self, ann: Annotation, key: str, owner: TypeDecl, m: Method) -> list[str]:
@@ -447,7 +491,7 @@ class _Discovery:
                     join_path_segments(*ctx, *rest, cp, mp) for cp in class_paths for mp in mpaths))
                 sec_paths = {join_path_segments(*ctx, *rest, cp, mp): join_path_segments(*rest, cp, mp)
                              for cp in class_paths for mp in mpaths}
-            verbs, verbs_unresolved = self._verbs(h, class_ann)
+            verbs, verbs_unresolved = self._verbs(h, class_ann, class_owner)
             mpairs = [(a, hf) for a in m.annotations]
             if h.inherited is not None:
                 mpairs += [(a, self.index.file_of(h.map_owner)) for a in h.inherited.annotations]
