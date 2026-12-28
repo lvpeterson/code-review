@@ -14,7 +14,7 @@ from xml.parsers import expat
 
 from core.fsutil import read_text_safe
 
-from checks.javaengine import boot_default, units
+from checks.javaengine import boot_default, guards, units
 from checks.javaengine import config as appconfig
 from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types
 
@@ -78,6 +78,7 @@ class MatchRule:
     resolved: bool = True
     reason: str = ""
     module: str = ""  # dir of the module whose source declares the rule
+    custom_check: str = ""  # not empty: the verdict rests on a custom authorization manager
 
 
 @dataclass
@@ -143,6 +144,7 @@ class SecurityModel:
     config_only: frozenset | None = None
     stack: str = ""       # "servlet" / "reactive" when certain
     no_web: bool = True   # no web artifact in sight at all
+    dirs: list[str] | None = None  # module dirs a scoped view reaches; None: all of them
 
 
 def build(model) -> SecurityModel:
@@ -277,7 +279,7 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
         chains, ignoring, starter, "; ".join(dict.fromkeys(externals)) or None,
         ms, {}, "; ".join(dict.fromkeys(hidden)) or None, True, default_off=default_off, enabled=enabled,
         config_only=None if boot == "present" else enabled,
-        stack=stack, no_web=no_web)
+        stack=stack, no_web=no_web, dirs=visible)
     return view
 
 
@@ -665,6 +667,7 @@ class _Walk:
         self.reasons: list[str] = []
         self.calls: list[dict] = []
         self.known: set[str] = set()
+        self.checked = ""     # the custom manager behind the last verdict
 
     # -- flags and statements
 
@@ -748,6 +751,9 @@ class _Walk:
         if self.kind == "web":
             self.apply_web(c, st)
             return
+        if name == "accessDecisionManager":
+            self.flag("accessDecisionManager(...) replaces how access rules are decided; "
+                      "its voters are not evaluated")
         mode = st.mode
         if name == "and" and not args:
             self.check_pending(st)
@@ -850,7 +856,7 @@ class _Walk:
         self.rules.append(MatchRule(
             None if sp.kind == "any" else (sp.patterns if sp.resolved else []),
             sp.methods, verdict, self.t.file, sp.line, sp.regex, sp.resolved,
-            "" if sp.resolved else sp.reason))
+            "" if sp.resolved else sp.reason, custom_check=self.checked))
 
     def apply_web(self, c: dict, st: _State) -> None:
         name = c["name"]
@@ -871,6 +877,7 @@ class _Walk:
     # -- verdicts
 
     def verdict(self, name: str, args: list[dict]) -> str:
+        self.checked = ""
         if name in _VERDICTS:
             return _VERDICTS[name]
         if name != "access" or len(args) != 1:
@@ -881,9 +888,28 @@ class _Walk:
             arg = _normalize(arg["args"][0], self.env)
         vals = self.b.index.string_values(arg, self.f, self.t, self.m)
         if not vals:
-            return "unknown"
+            return self.manager(arg)
+        self.b.model.cache.setdefault("access_expressions", []).extend(
+            (v, self.f.path, self.m.line) for v in vals)
         found = {_spel_verdict(v) for v in vals}
         return found.pop() if len(found) == 1 else "unknown"
+
+    def manager(self, arg) -> str:
+        """The verdict of an `access(<manager>)` that is not a SpEL string."""
+        try:
+            got = guards.access_manager(self.b.model, self.f, self.t, self.m, arg)
+        except Exception as exc:  # noqa: BLE001 -- one manager must not lose the security model
+            self.b.model.cache.setdefault("guard_errors", []).append(exc)
+            return "unknown"
+        if got.verdict == guards.NEVER:
+            if not got.populates:
+                self.b.model.cache.setdefault("never_denies", []).append(
+                    (got.file, got.line, got.label, f"passed to access() in {self.t.name}.{self.m.name}"))
+            return "access_permit"
+        if got.verdict == guards.MAY:
+            self.checked = got.label
+            return "role"
+        return "unknown"
 
     # -- matcher arguments
 

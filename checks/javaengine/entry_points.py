@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from core.models import EntryPoint
 
+from checks.javaengine import guards
 from checks.javaengine.config import normalize_key
 from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_methods, iter_types
 
@@ -84,17 +85,6 @@ def _text(e) -> str:
     if k == "array":
         return ",".join(x for x in (_text(i) for i in e.get("items", [])) if x)
     return ""
-
-
-def _walk(node):
-    if isinstance(node, list):
-        for x in node:
-            yield from _walk(x)
-    elif isinstance(node, dict):
-        yield node
-        for v in node.values():
-            if isinstance(v, (dict, list)):
-                yield from _walk(v)
 
 
 def _real(m: Method) -> bool:
@@ -221,31 +211,13 @@ class _Scan:
 
     def _registrations(self) -> list[tuple[TypeDecl, list[str]]]:
         regs: list[tuple[TypeDecl, list[str]]] = []
-        for f in self.model.files:
-            for t in iter_types(f):
-                for m in t.methods:
-                    if m.name != "addInterceptors" or not _real(m):
-                        continue
-                    for node in _walk(m.body):
-                        if node.get("k") != "call" or node.get("name") != "addPathPatterns":
-                            continue
-                        target = self._registered(node.get("obj"), f, t, m)
-                        if target is None:
-                            continue
-                        vals: list[str] = []
-                        for arg in node.get("args") or []:
-                            vals.extend(self._values(arg, f, t, m))
-                        regs.append((target, vals))
+        for c in guards.interceptor_calls(self.model):
+            f, t, m = c["f"], c["t"], c["m"]
+            args = [a for u in c["chain"] if u.get("name") == "addPathPatterns" for a in u.get("args") or []]
+            target = self._interceptor_type(c["target"], f, t, m) if args else None
+            if target is not None:
+                regs.append((target, [v for a in args for v in self._values(a, f, t, m)]))
         return regs
-
-    def _registered(self, chain, f: FileIR, t: TypeDecl, m: Method) -> TypeDecl | None:
-        """Interceptor type of the `addInterceptor(...)` at the root of a builder chain."""
-        while isinstance(chain, dict) and chain.get("k") == "call":
-            if chain.get("name") == "addInterceptor":
-                args = chain.get("args") or []
-                return self._interceptor_type(args[0], f, t, m) if args else None
-            chain = chain.get("obj")
-        return None
 
     def _interceptor_type(self, arg, f: FileIR, t: TypeDecl, m: Method) -> TypeDecl | None:
         if not isinstance(arg, dict):

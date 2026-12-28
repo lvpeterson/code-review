@@ -8,18 +8,22 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from checks.javaengine import security_spring, units
+from checks.javaengine import guards, security_spring, units
 from checks.javaengine.ir import Annotation, FileIR, Method, TypeDecl, iter_types
 from checks.javaengine.security_spring import simple, spel_verdict
 
 _FLAG_OF = {"PreAuthorize": "pre_post", "PostAuthorize": "pre_post",
             "Secured": "secured", "RolesAllowed": "jsr250"}
-_FILTER_BASES = {"OncePerRequestFilter", "GenericFilterBean", "Filter", "HandlerInterceptor",
-                 "WebFilter"}
 _PUBLIC_VERDICTS = {"permitAll", "anonymous", "access_permit"}
 _PROTECTED_VERDICTS = {"denyAll", "authenticated", "role"}
 _FALLBACK_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 _RANK = {"unprotected": 0, "unknown": 1, "public": 2, "protected": 3}
+
+# Whether a `may_deny` from guards.py on an authorization manager, voter, bean check or permission
+# evaluator may make a route protected. Off: each of those reads unknown (see the Java README).
+TRUST_AUTHZ_MAY_DENY = False
+NOT_TRUSTED = "custom authorization check not trusted yet (see README)"
+_NEVER_DENIES = " (its check never denies)"
 
 
 @dataclass
@@ -28,6 +32,7 @@ class AuthVerdict:
     source: str
     reason: str = ""
     ignored: bool = False
+    guarded: bool = False  # unknown because a filter or interceptor may enforce auth
 
 
 def _short(name: str) -> str:
@@ -66,28 +71,82 @@ def _effective(model, a: Annotation, f: FileIR, depth: int = 0):
             yield from _effective(model, inner, df, depth + 1)
 
 
+def _arguments(call: str) -> int:
+    """How many arguments the SpEL call `@bean.method(...)` passes."""
+    inside = call[call.index("(") + 1:-1]
+    if not inside.strip():
+        return 0
+    n, depth, quote = 1, 0, ""
+    for ch in inside:
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and not depth:
+            n += 1
+    return n
+
+
+def _guard_failed(model, exc: Exception) -> str:
+    model.cache.setdefault("guard_errors", []).append(exc)
+    return f"guard analysis failed: {type(exc).__name__}"
+
+
+def _bean_verdict(model, call: str, dirs) -> tuple[str, str]:
+    """(protected | public | unknown, reason) for a lone `@bean.method(...)`."""
+    bean, method = call[1:call.index("(")].split(".")
+    try:
+        got = guards.bean_check(model, bean, method, _arguments(call), dirs)
+    except Exception as exc:  # noqa: BLE001
+        return "unknown", _guard_failed(model, exc)
+    if isinstance(got, str):
+        return "unknown", f"bean check @{bean}.{method} could not be decided: {got}"
+    if all(c.verdict == guards.NEVER for c in got):
+        return "public", ""
+    if all(c.verdict == guards.MAY for c in got):
+        if TRUST_AUTHZ_MAY_DENY:
+            return "protected", ""
+        model.cache["untrusted_check"] = True
+        return "unknown", f"bean check @{bean}.{method}: {NOT_TRUSTED}"
+    why = next((c.reason for c in got if c.verdict == guards.UNKNOWN), "its methods do not agree")
+    return "unknown", f"bean check @{bean}.{method} could not be decided: {why}"
+
+
 def _expr_verdict(model, name: str, ann: Annotation, f: FileIR, t: TypeDecl | None,
-                  m: Method | None) -> str:
-    """'public' | 'unknown' | 'protected' for a counted annotation's value."""
+                  m: Method | None, dirs=None) -> tuple[str, str]:
+    """('public' | 'unknown' | 'protected', reason) for a counted annotation's value. A 'public'
+    with a reason comes from a bean check that never denies."""
     expr = ann.args.get("value")
     values = model.index.string_values(expr, f, t, m) if expr is not None else None
     if values is None:
         # Unresolvable value (a constant outside the repository could be "permitAll()"):
         # undecidable, never protective.
-        return "unknown"
-    out = "protected"
+        return "unknown", ""
+    out, reason, hollow = "protected", "", ""
     for v in values:
         v = v.strip()
         if name in ("Secured", "RolesAllowed"):
             if v in _ANON_ROLES:
-                return "public"
+                return "public", ""
             continue
         verdict = spel_verdict(v)
         if verdict == "access_permit":
-            return "public"
-        if verdict in ("unknown", "anonymous") and not _BEAN_CALL.fullmatch(v):
-            out = "unknown"  # not decidable here; a lone bean call is custom logic (plan 2)
-    return out
+            return "public", ""
+        if verdict == "unknown" and _BEAN_CALL.fullmatch(v):
+            got, why = _bean_verdict(model, v, dirs)
+            if got == "public":
+                hollow = _NEVER_DENIES
+            elif got == "unknown":
+                out, reason = "unknown", reason or why
+        elif verdict in ("unknown", "anonymous"):
+            out = "unknown"
+    if hollow and out == "protected" and len(values) == 1:
+        return "public", hollow
+    return ("unknown", reason) if hollow else (out, reason)
 
 
 def _flag_state(ms, flag: str) -> str:
@@ -105,14 +164,16 @@ def _level(model, sec, anns: list[tuple[Annotation, FileIR]], t: TypeDecl | None
             if name in _FLAG_OF:
                 state = _flag_state(ms, _FLAG_OF[name])
                 if state == "on":
-                    v = _expr_verdict(model, name, inner, inner_f, t, m)
+                    v, why = _expr_verdict(model, name, inner, inner_f, t, m, sec.dirs)
                     if v == "protected":
                         protected, source = True, f"@{name} on {label}"
                     elif v == "public":
-                        public, source = True, source or f"@{name} on {label}"
+                        public = True
+                        source = f"@{name} on {label}{why}" if why else source or f"@{name} on {label}"
                     else:
                         unknown = True
-                        reason = reason or f"@{name} expression on {label} could not be evaluated"
+                        reason = reason or (f"@{name} on {label}: {why}" if why else
+                                            f"@{name} expression on {label} could not be evaluated")
                 elif state == "unreadable":
                     unknown = True
                     reason = reason or (f"@{name} on {label}: the method-security enabling "
@@ -323,24 +384,6 @@ def _recorded_verdict(sec, route) -> tuple[str, str, str]:
 
 # -- URL-level verdict ----------------------------------------------------------
 
-def _filters(model) -> list[str]:
-    out = model.cache.get("auth_filters")
-    if out is None:
-        out = []
-        for f in model.files:
-            for t in iter_types(f):
-                if t.kind == "annotation":
-                    continue
-                names = {simple(n) for n in [*t.extends, *t.implements]}
-                for s in model.index.supertypes(t):
-                    names |= {simple(n) for n in [*s.extends, *s.implements]}
-                if names & _FILTER_BASES and t.name not in out:
-                    out.append(t.name)
-        out.sort()
-        model.cache["auth_filters"] = out
-    return out
-
-
 def _chain_source(chain, rule) -> str:
     what = "anyRequest" if rule.patterns is None else ", ".join(rule.patterns)
     return f"SecurityFilterChain {chain.name} ({chain.file}:{chain.line}): {what} {rule.verdict}"
@@ -384,7 +427,22 @@ def _annotated_stacks(sec, reactive: bool) -> tuple[str, ...]:
     return security_spring.STACKS
 
 
-def _url_one(model, sec, path: str, method: str, reactive: bool) -> AuthVerdict:
+def _guarded(model, sec, route, reactive: bool) -> AuthVerdict:
+    """The verdict when Spring Security decides nothing: the filters and interceptors in the way."""
+    kinds = {"web_filter"} if reactive else {"servlet_filter", "interceptor"}
+    try:
+        found = guards.applying(model, route, sec.dirs, kinds)
+    except Exception as exc:  # noqa: BLE001
+        return AuthVerdict("unknown", "", _guard_failed(model, exc), guarded=True)
+    why = [f"{g.kind} {g.name} ({g.file}:{g.line}) may enforce auth: {g.reason}"
+           for g in (r.guard for r, _ in found)
+           if g.auth_related and not g.populates_context and g.verdict != guards.NEVER]
+    if why:
+        return AuthVerdict("unknown", "", "; ".join(dict.fromkeys(why)), guarded=True)
+    return AuthVerdict("unprotected", "", "no Spring Security and no auth annotation")
+
+
+def _url_one(model, sec, route, path: str, method: str, reactive: bool) -> AuthVerdict:
     rule, amb = security_spring.ignored(sec, path, method, reactive=reactive)
     if rule is not None:
         where = "anyRequest" if rule.patterns is None else ", ".join(rule.patterns)
@@ -408,6 +466,10 @@ def _url_one(model, sec, path: str, method: str, reactive: bool) -> AuthVerdict:
         if mrule is None:
             return AuthVerdict("unknown", "", f"no matcher in chain {owner.name} covers this path")
         src = _chain_source(owner, mrule)
+        if mrule.custom_check and not TRUST_AUTHZ_MAY_DENY:
+            model.cache["untrusted_check"] = True
+            return AuthVerdict("unknown", "", f"access({mrule.custom_check}) in chain {owner.name}: "
+                                              f"{NOT_TRUSTED}")
         if mrule.verdict in _PUBLIC_VERDICTS:
             return AuthVerdict("public", src)
         if mrule.verdict in _PROTECTED_VERDICTS:
@@ -417,24 +479,24 @@ def _url_one(model, sec, path: str, method: str, reactive: bool) -> AuthVerdict:
         return AuthVerdict("unknown", "", sec.external_config)
     off = _boot_off(sec)
     if off is not None:
-        return off
+        if off.state != "unprotected":
+            return off
+        guarded = _guarded(model, sec, route, reactive)
+        return guarded if guarded.state == "unknown" else off
     if sec.starter:
         if sec.config_only is not None and not sec.config_only.issuperset(_annotated_stacks(sec, reactive)):
             return AuthVerdict("unknown", "", security_spring.NO_CONFIGURATION)
         return AuthVerdict("protected", "Spring Boot default security")
-    fl = _filters(model)
-    if fl:
-        return AuthVerdict("unknown", "", f"custom filter {', '.join(fl)} may enforce auth; "
-                                          "not analyzed until plan 2")
-    return AuthVerdict("unprotected", "", "no Spring Security and no auth annotation")
+    return _guarded(model, sec, route, reactive)
 
 
 def _url_verdict(model, sec, route) -> AuthVerdict:
     reactive = route.meta.get("kind") == "webflux"
     verbs = list(route.methods) or _FALLBACK_METHODS
-    got = [_url_one(model, sec, route.meta.get("security_path", route.path), v, reactive) for v in verbs]
+    got = [_url_one(model, sec, route, route.meta.get("security_path", route.path), v, reactive) for v in verbs]
     worst = min(got, key=lambda v: _RANK[v.state])  # the least protected method decides
-    return AuthVerdict(worst.state, worst.source, worst.reason, any(v.ignored for v in got))
+    return AuthVerdict(worst.state, worst.source, worst.reason, any(v.ignored for v in got),
+                       any(v.guarded for v in got))
 
 
 # -- public entry point ---------------------------------------------------------
@@ -443,8 +505,23 @@ def _undecided(u: AuthVerdict) -> str:
     return f"URL-level verdict undecidable: {u.reason}" if u.state == "unknown" and u.reason else ""
 
 
+def _own_method_manager(model) -> str:
+    """The class that replaces the AccessDecisionManager of method security, if any."""
+    for f in model.files:
+        for t in iter_types(f):
+            chain = [t, *model.index.supertypes(t)]
+            if any(simple(n) == "GlobalMethodSecurityConfiguration" for c in chain for n in c.extends) \
+                    and any(x.name == "accessDecisionManager" for c in chain for x in c.methods):
+                return t.name
+    return ""
+
+
 def _resolve_view(model, sec, route) -> AuthVerdict:
     mstate, msource, mreason = _method_verdict(model, sec, route)
+    own = _own_method_manager(model) if mstate in ("protected", "public") else ""
+    if own:
+        mstate, mreason = "unknown", (f"{own} replaces the AccessDecisionManager of method security; "
+                                      "its voters are not evaluated")
     unresolved_path = bool(route.meta.get("path_unresolved")) or route.path == "<unresolved>"
     if route.meta.get("auth_unresolved"):  # it cannot be told under what this handler is served
         ignored = False if unresolved_path else _url_verdict(model, sec, route).ignored
@@ -461,6 +538,9 @@ def _resolve_view(model, sec, route) -> AuthVerdict:
     else:
         u = _url_verdict(model, sec, route)
         if u.state == "protected":
+            verdict = u
+        elif mstate == "public" and u.state == "unknown" and (u.guarded or msource.endswith(_NEVER_DENIES)):
+            # a filter may still deny, or the only check there is never does: nothing is declared
             verdict = u
         elif mstate == "public":
             # An explicit developer declaration wins over an undecidable URL verdict.

@@ -279,6 +279,14 @@ read anywhere). Worth checking by hand:
 Real gaps, not built this session, worth knowing about explicitly rather
 than assuming silence means "clean":
 
+- **Custom authorization checks (the tree-sitter engine)** -- a route that
+  rests on a custom `AuthorizationManager` (`access(...)`), an
+  `AccessDecisionVoter`, a bean check (`@PreAuthorize("@bean.check(#id)")`)
+  or a `PermissionEvaluator` (`hasPermission`) reads as unknown for now,
+  never protected, and the scan adds a note saying so. A check that can never
+  deny is still reported (`JAVA-AUTHZ-002`). Custom filters and interceptors
+  never make a route protected either: where Spring Security decides nothing,
+  one that may enforce auth makes the route unknown.
 - **Gradle packaging (the tree-sitter engine, `checks/javaengine/`)** --
   these can still read as protected when they drop Spring Security from the
   artifact: a helper method of a custom task class (declared in `buildSrc` or

@@ -2297,3 +2297,612 @@ def discover(model) -> list[Guard]:
         cached.sort(key=lambda g: (g.file, g.line, g.qualified, g.kind))
         model.cache["guards"] = cached
     return list(cached)
+
+
+# ---------------------------------------------------------------- registrations and references
+# Which requests a filter or interceptor sees, and which implementation a bean check or an
+# `access(...)` manager names. Nothing here judges a guard: that is the walk above.
+
+_STEREOTYPES = frozenset(("Component", "Service", "Repository", "Controller", "RestController",
+                          "Configuration", "Named"))
+_FILTER_KINDS = ("servlet_filter", "web_filter")
+_ADD_FILTER = ("addFilter", "addFilterBefore", "addFilterAfter", "addFilterAt")
+_MANAGER_TYPES = ("AuthorizationManager", "ReactiveAuthorizationManager")
+
+
+@dataclass
+class Registration:
+    guard: Guard
+    patterns: list[str] | None    # None: every path
+    excludes: list[str]
+    resolved: bool                # False: it may or may not apply
+    reason: str                   # how it is registered
+    module: str
+
+
+class Check(NamedTuple):
+    """The verdict on one bean check method or one `access(...)` manager."""
+    verdict: str
+    reason: str
+    label: str = ""
+    file: str = ""
+    line: int = 0
+    populates: bool = False
+
+
+def _sources(model):
+    """(file, type, method) for every written method; lambda bodies are part of their method."""
+    for f in model.files:
+        for t in iter_types(f):
+            for m in t.methods:
+                if m.synthetic is None and m.body is not None:
+                    yield f, t, m
+
+
+def _by_qualified(model) -> dict:
+    out = model.cache.get("guard_qualified")
+    if out is None:
+        out = model.cache["guard_qualified"] = {}
+        for f in model.files:
+            for t in iter_types(f):
+                out.setdefault(t.qualified, t)
+    return out
+
+
+def _ann_names(model, annotations, f: FileIR) -> set[str]:
+    return {n.rsplit(".", 1)[-1] for a in annotations for n in model.index.annotation_names(a, f)}
+
+
+def _conditional(model, t: TypeDecl, m: Method | None = None) -> bool:
+    names = _ann_names(model, list(t.annotations) + list(m.annotations if m else []),
+                       model.index.file_of(t))
+    return any(n == "Profile" or n.startswith("Conditional") for n in names)
+
+
+def _concrete(t: TypeDecl | None) -> bool:
+    return t is not None and t.kind not in ("interface", "annotation") and "abstract" not in t.modifiers
+
+
+def _returns(body) -> list:
+    """The values returned by a method body itself (lambda and anonymous class bodies apart)."""
+    out, todo = [], [body or []]
+    while todo:
+        n = todo.pop()
+        if isinstance(n, list):
+            todo.extend(reversed(n))
+        elif isinstance(n, dict) and n.get("k") != "lambda":
+            if n.get("k") == "return":
+                out.append(n.get("e"))
+            else:
+                todo.extend(reversed([v for v in n.values() if isinstance(v, (dict, list))]))
+    return out
+
+
+def _new_type(model, e, f: FileIR) -> TypeDecl | None:
+    """The exact in-repo type a `new` expression creates."""
+    if not isinstance(e, dict) or e.get("k") != "new":
+        return None
+    if e.get("anon"):
+        return _by_qualified(model).get(e["anon"])
+    return model.index.resolve_type(e.get("type") or "", f)
+
+
+def _written_type(model, e, f: FileIR, t: TypeDecl, m: Method, depth: int = 0):
+    """(type text, in-repo type | None) of the object `e` stands for, as far as it is written."""
+    if not isinstance(e, dict) or depth > 3:
+        return "", None
+    k = e.get("k")
+    if k == "new":
+        return _strip(e.get("type")), _new_type(model, e, f)
+    if k == "cast":
+        return _written_type(model, e.get("e"), f, t, m, depth + 1)
+    name = e.get("id") if k == "name" else None
+    if k == "field" and (e.get("obj") or {}).get("k") == "this":
+        name = e.get("name")
+    if name:
+        for d in _walk(m.body or []):
+            if d.get("k") == "local" and d.get("name") == name:
+                got = _written_type(model, d.get("init"), f, t, m, depth + 1)
+                if got[1] is not None:
+                    return got
+                ty = _strip(d.get("type"))
+                return (got if ty in ("", "var") else (ty, model.index.resolve_type(ty, f)))
+        ty = next((p.type for p in m.params if p.name == name), None)
+        ty = ty or next((x.type for x in t.fields if x.name == name), None)
+        ty = _strip(ty)
+        return ty, model.index.resolve_type(ty, f) if ty else None
+    if k == "call" and (e.get("obj") is None or e["obj"].get("k") == "this"):
+        hits = [x for x in t.methods if x.name == e.get("name") and x.synthetic is None]
+        if len(hits) == 1:
+            made = [_new_type(model, r, f) for r in _returns(hits[0].body)]
+            if len(made) == 1 and made[0] is not None:
+                return made[0].name, made[0]
+            ty = _strip(hits[0].return_type)
+            return ty, model.index.resolve_type(ty, f)
+    return "", None
+
+
+def _produced(model, f: FileIR, m: Method) -> list[TypeDecl]:
+    """The in-repo types a `@Bean` method may hand out."""
+    out = [_new_type(model, r, f) for r in _returns(m.body)]
+    out.append(model.index.resolve_type(_strip(m.return_type), f))
+    return [x for x in out if x is not None]
+
+
+def _bean_methods(model) -> list:
+    out = model.cache.get("guard_bean_methods")
+    if out is None:
+        out = model.cache["guard_bean_methods"] = [
+            (f, t, m) for f, t, m in _sources(model)
+            if "Bean" in _ann_names(model, m.annotations, f)]
+    return out
+
+
+def _is_component(model, t: TypeDecl) -> bool:
+    return bool(_ann_names(model, t.annotations, model.index.file_of(t)) & _STEREOTYPES)
+
+
+def is_bean(model, t: TypeDecl) -> bool:
+    made = model.cache.get("guard_beans")
+    if made is None:
+        made = model.cache["guard_beans"] = {id(x) for f, _, m in _bean_methods(model)
+                                             for x in _produced(model, f, m)}
+    return id(t) in made or _is_component(model, t)
+
+
+def referenced(model, t: TypeDecl) -> bool:
+    """Whether the type is a bean or is created somewhere in the project."""
+    news = model.cache.get("guard_news")
+    if news is None:
+        news = model.cache["guard_news"] = set()
+        for f, _, m in _sources(model):
+            news |= {id(x) for d in _walk(m.body) if (x := _new_type(model, d, f)) is not None}
+        for f in model.files:
+            for x in iter_types(f):
+                for fl in x.fields:
+                    news |= {id(y) for d in _walk(fl.init) if (y := _new_type(model, d, f)) is not None}
+    return id(t) in news or is_bean(model, t)
+
+
+# -- interceptors
+
+def interceptor_calls(model) -> list[dict]:
+    """Every `addInterceptor(...)` in an `addInterceptors` method, with the builder calls on it."""
+    cached = model.cache.get("interceptor_calls")
+    if cached is not None:
+        return cached
+    cached = model.cache["interceptor_calls"] = []
+    for f, t, m in _sources(model):
+        if m.name != "addInterceptors":
+            continue
+        calls = [d for d in _walk(m.body) if d.get("k") == "call"]
+        above: dict[int, list] = {}
+        for c in calls:
+            cur = c.get("obj")
+            while isinstance(cur, dict) and cur.get("k") == "call":
+                if cur.get("name") == "addInterceptor":
+                    above.setdefault(id(cur), []).append(c)
+                cur = cur.get("obj")
+        statements = {id(d.get("e")) for d in _walk(m.body) if d.get("k") == "expr"}
+        top = {id(s.get("e")) for s in m.body if s.get("k") == "expr"}
+        for c in calls:
+            if c.get("name") != "addInterceptor" or not c.get("args"):
+                continue
+            chain = above.get(id(c), [])
+            outer = next((u for u in chain if id(u) in statements), None) or (c if not chain else None)
+            cached.append({"target": c["args"][0], "chain": chain, "f": f, "t": t, "m": m,
+                           "held": outer is None or id(outer) not in statements,
+                           "conditional": outer is None or id(outer) not in top})
+    return cached
+
+
+def _texts(model, args: list, f: FileIR, t: TypeDecl, m: Method) -> tuple[list[str], bool]:
+    """(the path patterns written in `args`, whether all of them could be read)."""
+    out, ok = [], True
+    for a in args:
+        if a.get("k") == "call" and a.get("name") in ("of", "asList") \
+                and _name(a.get("obj")) in ("List", "Set", "Arrays"):
+            got, good = _texts(model, a.get("args") or [], f, t, m)
+            out += got
+            ok = ok and good
+            continue
+        values = model.index.string_values(a, f, t, m=m)
+        if values is None:
+            ok = False
+        else:
+            out += values
+    return out, ok
+
+
+def _unread_guard(kind: str, name: str, f: FileIR, line: int) -> Guard | None:
+    """A registered guard whose code is not in the repository, when its name is about access."""
+    if not name or not _AUTH_RE.search(name):
+        return None
+    return Guard(kind, name, name, _KIND_METHODS[kind][0][0], f.path, line, UNKNOWN, True, False,
+                 "its code is not in the scan")
+
+
+def _guards_of(model, kinds: tuple, name: str, target: TypeDecl | None, f: FileIR, line: int) -> list:
+    if target is not None:
+        found = [g for g in discover(model) if g.qualified == target.qualified and g.kind in kinds]
+        if found:
+            return found
+        name = target.name
+    got = _unread_guard(kinds[0], name, f, line)
+    return [got] if got else []
+
+
+def _interceptor_registrations(model) -> list[Registration]:
+    out = []
+    for c in interceptor_calls(model):
+        f, t, m = c["f"], c["t"], c["m"]
+        name, target = _written_type(model, c["target"], f, t, m)
+        line = c["target"].get("line") or m.line
+        include = [a for u in c["chain"] if u["name"] == "addPathPatterns" for a in u.get("args") or []]
+        exclude = [a for u in c["chain"] if u["name"] == "excludePathPatterns" for a in u.get("args") or []]
+        patterns, ok = _texts(model, include, f, t, m)
+        excludes, ok_excluded = _texts(model, exclude, f, t, m)
+        resolved = ok and ok_excluded and not c["held"] and not c["conditional"] \
+            and not _conditional(model, t, m) \
+            and all(u["name"] in ("addPathPatterns", "excludePathPatterns", "order") for u in c["chain"])
+        every = not include or not ok or c["held"]
+        if c["held"] or any(u["name"] == "pathMatcher" for u in c["chain"]):
+            every, excludes = True, []
+        for g in _guards_of(model, ("interceptor",), name, target, f, line):
+            out.append(Registration(g, None if every else patterns, excludes, resolved,
+                                    f"addInterceptor in {t.name}.addInterceptors ({f.path}:{line})",
+                                    model.module_of(f.path).dir))
+    return out
+
+
+# -- filters
+
+def _registration_beans(model) -> list[dict]:
+    """What each method that builds a `FilterRegistrationBean` does with it."""
+    out = []
+    for f, t, m in _sources(model):
+        nodes = list(_walk(m.body))
+        news = [d for d in nodes if d.get("k") == "new"
+                and _strip(d.get("type")).endswith("FilterRegistrationBean")]
+        calls: dict[str, list] = {}
+        for d in nodes:
+            if d.get("k") == "call":
+                calls.setdefault(d.get("name"), []).append(d)
+        returned = _strip(m.return_type).endswith("FilterRegistrationBean")
+        if not news and not (returned and "setFilter" in calls):
+            continue
+        targets = [d["args"][0] for d in news if d.get("args")]
+        targets += [c["args"][0] for c in calls.get("setFilter", []) if c.get("args")]
+        adds = calls.get("addUrlPatterns", []) + calls.get("setUrlPatterns", [])
+        patterns, ok = _texts(model, [a for c in adds for a in c.get("args") or []], f, t, m)
+        enabled = [c["args"][0] for c in calls.get("setEnabled", []) if c.get("args")]
+        off = [a for a in enabled if _lit(a) and a.get("v") is False]
+        # several beans in one method, or a condition around a call, cannot be told apart
+        branches = any(d.get("k") in ("if", "for", "foreach", "while", "do", "switch", "try", "cond")
+                       for d in nodes)
+        sure = len(news) <= 1 and not branches and not _conditional(model, t, m)
+        by_name = any(n in calls for n in ("addServletNames", "setServletNames",
+                                           "addServletRegistrationBeans",
+                                           "setServletRegistrationBeans"))
+        out.append({"f": f, "t": t, "m": m, "targets": targets,
+                    "patterns": patterns if adds and ok and sure else None,
+                    "resolved": ok and sure and not by_name and len(off) == len(enabled) == 0,
+                    "disabled": sure and bool(off) and len(off) == len(enabled)})
+    return out
+
+
+def _filter_registrations(model) -> list[Registration]:
+    from checks.javaengine import security_spring      # imports this module in turn
+
+    found = [g for g in discover(model) if g.kind in _FILTER_KINDS]
+    built: dict[str, list] = {}
+    external: list = []
+    for b in _registration_beans(model):
+        for target in b["targets"]:
+            name, t = _written_type(model, target, b["f"], b["t"], b["m"])
+            if t is not None:
+                built.setdefault(t.qualified, []).append(b)
+            if t is None or not any(g.qualified == t.qualified for g in found):
+                external.append((b, name or (t.name if t else ""), t))
+    out = []
+
+    def add(g, patterns, resolved, reason, path):
+        out.append(Registration(g, patterns, [], resolved, reason, model.module_of(path).dir))
+
+    def from_bean(g, b):
+        line = b["m"].line
+        add(g, b["patterns"], b["resolved"],
+            f"FilterRegistrationBean in {b['t'].name}.{b['m'].name} ({b['f'].path}:{line})", b["f"].path)
+
+    types = _by_qualified(model)
+    for g in found:
+        t = types.get(g.qualified)
+        if t is None:
+            continue
+        if g.qualified in built:
+            for b in built[g.qualified]:
+                if not b["disabled"]:
+                    from_bean(g, b)
+        elif is_bean(model, t):
+            add(g, None, True, "a filter bean", t.file)
+        for a in t.annotations:
+            if a.name.rsplit(".", 1)[-1] != "WebFilter" or model.index.resolve_type(a.name, model.index.file_of(t)):
+                continue
+            f = model.index.file_of(t)
+            exprs = [a.args[k] for k in ("value", "urlPatterns") if k in a.args]
+            values = [model.index.string_values(e, f, t) for e in exprs]
+            ok = bool(exprs) and all(v is not None for v in values)
+            add(g, [p for v in values for p in v] if ok else None, ok, "@WebFilter", t.file)
+    for b, name, t in external:
+        if not b["disabled"]:
+            for g in _guards_of(model, ("servlet_filter",), name, t, b["f"], b["m"].line):
+                if t is None or g.qualified not in built or not any(x.guard is g for x in out):
+                    from_bean(g, b)
+    chains = security_spring.build(model).chains
+    for f, t, m in _sources(model):
+        for d in _walk(m.body):
+            if d.get("k") != "call" or d.get("name") not in _ADD_FILTER or not d.get("args"):
+                continue
+            name, target = _written_type(model, d["args"][0], f, t, m)
+            line = d.get("line") or m.line
+            anything = any(c.file == f.path and c.line == m.line and c.matchers is None
+                           and c.matchers_resolved for c in chains)
+            for g in _guards_of(model, _FILTER_KINDS, name, target, f, line):
+                add(g, None, anything, f"{d['name']} in {t.name}.{m.name} ({f.path}:{line})", f.path)
+    return out
+
+
+def registrations(model) -> list[Registration]:
+    """Every registration of a filter or interceptor, in a fixed order."""
+    cached = model.cache.get("guard_registrations")
+    if cached is None:
+        cached = _interceptor_registrations(model) + _filter_registrations(model)
+        cached.sort(key=lambda r: (r.guard.file, r.guard.line, r.guard.qualified, r.guard.kind,
+                                   r.module, r.reason))
+        model.cache["guard_registrations"] = cached
+    return list(cached)
+
+
+def _servlet_match(pattern: str, path: str) -> bool:
+    if pattern == "/*":
+        return True
+    if pattern.endswith("/*"):
+        return path == pattern[:-2] or path.startswith(pattern[:-1])
+    if pattern.startswith("*."):
+        return path.endswith(pattern[1:])
+    return path == pattern
+
+
+def _reaches(r: Registration, path: str) -> tuple[bool, bool]:
+    """(may apply, surely applies) for one registration and path."""
+    from checks.javaengine import security_spring as sec
+
+    if r.guard.kind == "servlet_filter":
+        if r.patterns is None:
+            return True, True
+        # a route template may stand for a path that the pattern names: it then only may apply
+        hit = any(_servlet_match(p, path) for p in r.patterns)
+        maybe = "{" in path or any(not p.startswith(("/", "*.")) for p in r.patterns)
+        return hit or maybe, hit
+    best = sec._YES if r.patterns is None else max((sec._ant(p, path) for p in r.patterns), default=sec._NO)
+    out = max((sec._ant(p, path) for p in r.excludes), default=sec._NO)
+    if best == sec._NO or out == sec._YES:
+        return False, False
+    return True, best == sec._YES and out == sec._NO
+
+
+def applying(model, route, unit_dirs: list[str] | None, kinds: set[str]) -> list[tuple[Registration, bool]]:
+    """(registration, whether it surely applies) for the guards a route's requests may pass."""
+    path = route.meta.get("security_path", route.path)
+    unread = path == "<unresolved>" or bool(route.meta.get("path_unresolved"))
+    out = []
+    for r in registrations(model):
+        if r.guard.kind not in kinds or (unit_dirs is not None and r.module not in unit_dirs):
+            continue
+        may, sure = (True, False) if unread else _reaches(r, path)
+        if may:
+            out.append((r, sure and r.resolved))
+    return out
+
+
+# -- bean checks
+
+def _decapitalize(name: str) -> str:
+    return name if len(name) > 1 and name[:2].isupper() else name[:1].lower() + name[1:]
+
+
+def _named_beans(model, name: str, unit_dirs) -> tuple[list[TypeDecl], str]:
+    """(the classes a bean called `name` may be, why that cannot be told)."""
+    out: list[TypeDecl] = []
+
+    def here(path: str) -> bool:
+        return unit_dirs is None or model.module_of(path).dir in unit_dirs
+
+    for f in model.files:
+        for t in iter_types(f):
+            if not _concrete(t) or not here(f.path) or not _is_component(model, t):
+                continue
+            values = [a.args["value"] for a in t.annotations if "value" in a.args
+                      and _ann_names(model, [a], f) & _STEREOTYPES]
+            names = [model.index.string_values(v, f, t) for v in values]
+            if any(n is None for n in names):
+                return [], f"the bean name of {t.name} could not be read"
+            if name in ([x for n in names for x in n] or [_decapitalize(t.name)]):
+                out.append(t)
+    for f, t, m in _bean_methods(model):
+        if not here(f.path):
+            continue
+        anns = [a for a in m.annotations if a.name.rsplit(".", 1)[-1] == "Bean"]
+        exprs = [a.args[k] for a in anns for k in ("value", "name") if k in a.args]
+        names = [model.index.string_values(e, f, t) for e in exprs]
+        if any(n is None for n in names):
+            return [], f"a bean name of {t.name}.{m.name} could not be read"
+        if name not in ([x for n in names for x in n] or [m.name]):
+            continue
+        made = _returns(m.body)
+        x = _new_type(model, made[0], f) if len(made) == 1 else None
+        if not _concrete(x):
+            return [], f"the class of bean {name} ({t.name}.{m.name}) is not written"
+        out.append(x)
+    out = list({id(x): x for x in out}.values())
+    return out, "" if out else f"no bean named {name} in the scan"
+
+
+def bean_check(model, bean: str, method: str, arity: int, unit_dirs=None) -> list[Check] | str:
+    """The verdict of every method `@bean.method(...)` may run, or why that cannot be told."""
+    types, why = _named_beans(model, bean, unit_dirs)
+    if why:
+        return why
+    out = []
+    for t in types:
+        chain = [t] + model.index.supertypes(t)
+        for c in chain:
+            cf = model.index.file_of(c)
+            if c.kind != "interface" and any(model.index.resolve_type(n, cf) is None for n in c.extends):
+                return f"{c.name} extends a class that is not in the scan"
+        chain = [c for c in chain if c.kind != "interface"] + [c for c in chain if c.kind == "interface"]
+        found: dict[tuple, tuple] = {}
+        for c in chain:
+            for x in c.methods:
+                if x.name != method or x.is_constructor or x.synthetic is not None:
+                    continue
+                if any(p.varargs for p in x.params):
+                    return f"{c.name}.{method} takes a variable number of arguments"
+                if len(x.params) == arity:
+                    key = tuple(_strip(p.type) for p in x.params)
+                    if key not in found or found[key][1].body is None:
+                        found[key] = (c, x)
+        if not found:
+            return f"{t.name} has no method {method} with {arity} arguments"
+        for c, x in found.values():
+            if x.body is None or _strip(x.return_type) not in ("boolean", "Boolean"):
+                return f"{c.name}.{method} has no body that returns a boolean"
+            verdict, reason = check_method(model, model.index.file_of(t), t, x, "boolean")
+            out.append(Check(verdict, reason, f"{t.name}.{method}", c.file, x.line,
+                             _facts([c])[1]))
+    return out
+
+
+# -- `access(...)` managers
+
+def _manager_class(model, t: TypeDecl) -> Check:
+    f = model.index.file_of(t)
+    if not _type_names(model, t).intersection(_MANAGER_TYPES):
+        return Check(UNKNOWN, f"{t.name} is not seen to be an authorization manager")
+    chain = [t] + model.index.supertypes(t)
+    for c in chain:
+        cf = model.index.file_of(c)
+        if c.kind != "interface" and any(model.index.resolve_type(n, cf) is None for n in c.extends):
+            return Check(UNKNOWN, f"{c.name} extends a class that is not in the scan")
+    chain = [c for c in chain if c.kind != "interface"] + [c for c in chain if c.kind == "interface"]
+    results = []
+    for name, counts in _KIND_METHODS["authorization_manager"]:   # which one runs depends on the version
+        for c in chain:
+            hits = [x for x in c.methods if x.name == name and len(x.params) in counts
+                    and x.body is not None and "static" not in x.modifiers]
+            if hits:
+                results += [(check_method(model, f, t, x, "authorization_manager"), c, x) for x in hits]
+                break
+    if not results:
+        return Check(UNKNOWN, f"{t.name} has no authorization method with a body")
+    (verdict, reason), c, x = results[0]
+    if any(r[0][0] != verdict for r in results):
+        verdict, reason = UNKNOWN, f"the authorization methods of {t.name} do not agree"
+    return Check(verdict, reason, t.name, c.file, x.line, _facts(chain)[1])
+
+
+def _injected(model, t: TypeDecl, name: str) -> bool:
+    """Whether the field `name` only ever receives the constructor parameter of the same name."""
+    fl = next((x for x in t.fields if x.name == name), None)
+    if fl is None or fl.init is not None or _ann_names(model, fl.annotations, model.index.file_of(t)) - {"Autowired"}:
+        return False
+    for m in t.methods:
+        for d in _walk(m.body or []):
+            if d.get("k") != "assign":
+                continue
+            target = d.get("target") or {}
+            if name in (target.get("id"), target.get("name")):
+                value = d.get("value") or {}
+                if not (m.is_constructor and value.get("k") == "name" and value.get("id") == name
+                        and any(p.name == name and not p.annotations for p in m.params)):
+                    return False
+    return True
+
+
+def _manager_bean(model, wanted: TypeDecl | None, depth: int) -> Check:
+    """The one bean that can be injected as an authorization manager."""
+    def fits(t: TypeDecl | None) -> bool:
+        if t is None:
+            return False
+        if wanted is not None:
+            return wanted is t or wanted in model.index.supertypes(t)
+        return bool(_type_names(model, t).intersection(_MANAGER_TYPES))
+
+    found: list = [(None, t, None) for f in model.files for t in iter_types(f)
+                   if _concrete(t) and fits(t) and _is_component(model, t)]
+    for f, t, m in _bean_methods(model):
+        ret = _strip(m.return_type)
+        resolved = model.index.resolve_type(ret, f)
+        if (wanted is None and ret in _MANAGER_TYPES) or fits(resolved):
+            found.append((f, t, m))
+    if len(found) != 1:
+        return Check(UNKNOWN, "not exactly one authorization manager bean is in the scan")
+    f, t, m = found[0]
+    if _conditional(model, t, m):
+        return Check(UNKNOWN, "the authorization manager bean is conditional")
+    if m is None:
+        return _manager_class(model, t)
+    made = _returns(m.body)
+    if len(made) != 1:
+        return Check(UNKNOWN, f"{t.name}.{m.name} does not return one manager")
+    return access_manager(model, f, t, m, made[0], depth + 1)
+
+
+def access_manager(model, f: FileIR, t: TypeDecl, m: Method, e, depth: int = 0) -> Check:
+    """The verdict on the manager object `e`, written in method `m` of `t`."""
+    unread = Check(UNKNOWN, "the authorization manager could not be identified")
+    if not isinstance(e, dict) or depth > 3:
+        return unread
+    k = e.get("k")
+    if k == "lambda":
+        if len(e.get("params") or []) != 2:
+            return unread
+        verdict, reason = check_lambda(model, f, t, m, e, "authorization_manager")
+        closure = next((x for x in t.methods if x.name == e.get("method")), None)
+        populates = closure is not None and any(
+            d.get("name") in ("setAuthentication", "setContext") for d in _walk(closure.body)
+            if d.get("k") == "call")
+        return Check(verdict, reason, f"lambda in {t.name}.{m.name}", t.file, e.get("line") or m.line,
+                     populates)
+    if k == "new":
+        made = _new_type(model, e, f)
+        return _manager_class(model, made) if _concrete(made) else unread
+    if k == "call":
+        if not (e.get("obj") is None or e["obj"].get("k") == "this") or e.get("args") \
+                or model.index.implementations(t):
+            return unread
+        hits = [x for x in t.methods if x.name == e.get("name") and x.synthetic is None]
+        made = _returns(hits[0].body) if len(hits) == 1 else []
+        return access_manager(model, f, t, hits[0], made[0], depth + 1) if len(made) == 1 else unread
+    this = k == "field" and (e.get("obj") or {}).get("k") == "this"
+    name = e.get("name") if this else e.get("id") if k == "name" else None
+    if not name or any(d.get("k") == "local" and d.get("name") == name for d in _walk(m.body or [])):
+        return unread                            # a local that is not a plain alias
+    param = None if this else next((p for p in m.params if p.name == name), None)
+    fl = None if param else next((x for x in t.fields if x.name == name), None)
+    if param is None and fl is None:
+        return unread
+    if fl is not None and "final" in fl.modifiers and isinstance(fl.init, dict) and fl.init.get("k") == "new":
+        return access_manager(model, f, t, m, fl.init, depth + 1)
+    text = _strip(param.type if param else fl.type)
+    declared = model.index.resolve_type(text, f)
+    if _concrete(declared):
+        if model.index.implementations(declared):
+            return Check(UNKNOWN, f"{declared.name} has subclasses")
+        return _manager_class(model, declared)
+    injected = (not param.annotations and "Bean" in _ann_names(model, m.annotations, f)) if param \
+        else _injected(model, t, name)
+    if injected and (declared is not None and declared.kind == "interface"
+                     or declared is None and text in _MANAGER_TYPES):
+        return _manager_bean(model, declared, depth)
+    return unread

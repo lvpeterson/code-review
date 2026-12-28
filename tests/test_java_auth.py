@@ -62,6 +62,12 @@ def test_boot_default_external_config_and_no_security(tmp_path):
     assert rs["x"].meta["auth"]["state"] == "unprotected" and fs[0].severity == "medium" and fs[0].confidence is None
     rs, fs = _run(tmp_path / "c", {"src/main/java/com/x/C.java": ctl,
                                    "src/main/java/com/x/F.java": "package com.x; class F extends OncePerRequestFilter {}"})
+    # plan 2 task 6: a filter with no registration (and no code) does not apply
+    assert rs["x"].meta["auth"]["state"] == "unprotected" and fs[0].confidence is None
+    body = ("protected void doFilterInternal(HttpServletRequest a, HttpServletResponse b, FilterChain c) "
+            "{ if (a.getUserPrincipal() == null) return; c.doFilter(a, b); }")
+    rs, fs = _run(tmp_path / "d", {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/F.java":
+                  "package com.x; @Component class AuthFilter extends OncePerRequestFilter { %s }" % body})
     assert rs["x"].meta["auth"]["state"] == "unknown" and fs[0].confidence == "REVIEW"
 
 
@@ -177,7 +183,7 @@ def test_generic_supertype_overload_disagreeing_is_ambiguous(tmp_path):
     assert "ambiguous overload" in rs["put"].meta["auth"]["reason"]
 
 
-def test_undecidable_expressions_are_unknown_bean_call_is_protected(tmp_path):
+def test_undecidable_expressions_and_unresolved_bean_calls_are_unknown(tmp_path):
     exprs = {"a": "hasRole('A') or 1==1", "b": "not hasRole('A')", "c": "hasRole('A') or !hasRole('B')",
              "d": "@authz.check(#id)", "e": "hasRole('A')"}
     body = "".join(f'  @PreAuthorize("{e}") @GetMapping("/{n}") public String {n}() {{ return ""; }}\n'
@@ -185,7 +191,8 @@ def test_undecidable_expressions_are_unknown_bean_call_is_protected(tmp_path):
     ctl = "package com.x; @RestController class C {\n" + body + "}"
     rs, _ = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": ENABLE})
     got = {n: rs[n].meta["auth"]["state"] for n in exprs}
-    assert got == {"a": "unknown", "b": "unknown", "c": "unknown", "d": "protected", "e": "protected"}
+    # plan 2 task 6: a lone bean call is analysed; no bean `authz` is in the scan
+    assert got == {"a": "unknown", "b": "unknown", "c": "unknown", "d": "unknown", "e": "protected"}
 
 
 def test_anonymous_roles_are_public(tmp_path):

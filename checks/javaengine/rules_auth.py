@@ -1,9 +1,10 @@
 """Auth findings: JAVA-AUTHZ-001 (route without effective auth), JAVA-AUTHZ-003 (method
-security annotation that is not enabled), JAVA-AUTHZ-008 (route excluded from Spring Security), JAVA-AUTHZ-005 (proxy self-invocation).
+security annotation that is not enabled), JAVA-AUTHZ-008 (route excluded from Spring Security), JAVA-AUTHZ-005 (proxy self-invocation),
+JAVA-AUTHZ-002 (authorization check that never denies).
 """
 from __future__ import annotations
 
-from checks.javaengine import auth, security_spring, units
+from checks.javaengine import auth, guards, security_spring, units
 from checks.javaengine.findings import java_finding
 from checks.javaengine.ir import iter_methods, iter_types
 
@@ -65,7 +66,79 @@ def check(model, routes) -> list:
         out.extend(check_self_invocation(model))
     except Exception as exc:  # noqa: BLE001
         _failed(model, "JAVA-AUTHZ-005 self-invocation check", exc)
+    try:
+        out.extend(_never_deny_findings(model))
+    except Exception as exc:  # noqa: BLE001
+        _failed(model, "JAVA-AUTHZ-002 guard check", exc)
+    for exc in model.cache.get("guard_errors", [])[:1]:
+        _failed(model, "guard analysis", exc)
+    try:
+        _untrusted_note(model)
+    except Exception as exc:  # noqa: BLE001
+        _failed(model, "guard analysis", exc)
     return out
+
+
+_NOTE = ("custom authorization managers, voters, bean checks and permission evaluators are not "
+         "trusted yet: what rests on them reads unknown (see the Java README)")
+_CHECK_KINDS = ("authorization_manager", "voter", "permission_evaluator")
+
+
+def _untrusted_note(model) -> None:
+    if auth.TRUST_AUTHZ_MAY_DENY or _NOTE in model.notes:
+        return
+    if model.cache.get("untrusted_check") or any(g.kind in _CHECK_KINDS for g in guards.discover(model)):
+        model.notes.append(_NOTE)
+
+
+def _bean_check_uses(model):
+    """Every `@bean.method(...)` written in a method-security annotation or an access() string."""
+    texts = list(model.cache.get("access_expressions", []))
+    for f in model.files:
+        for t in iter_types(f):
+            sites = [(a, t, None) for a in t.annotations] if t.kind != "annotation" else []
+            sites += [(a, t, m) for m in t.methods for a in m.annotations]
+            for a, owner, m in sites:
+                for name, inner, inner_f in auth._effective(model, a, f):
+                    if name not in ("PreAuthorize", "PostAuthorize") or "value" not in inner.args:
+                        continue
+                    values = model.index.string_values(inner.args["value"], inner_f, owner, m)
+                    texts += [(v, f.path, a.line) for v in values or []]
+    for text, path, line in texts:
+        for call in auth._BEAN_CALL.findall(text):
+            yield call, path, line
+
+
+def _never_deny_findings(model) -> list:
+    """JAVA-AUTHZ-002, once per check that is in use and can never deny."""
+    found: dict[tuple[str, int], tuple[str, str]] = {}
+
+    def add(file: str, line: int, label: str, how: str) -> None:
+        found.setdefault((file, line), (label, how))
+
+    for r in guards.registrations(model):
+        g = r.guard
+        if g.verdict == guards.NEVER and g.auth_related and not g.populates_context:
+            where = "every path" if r.patterns is None else ", ".join(r.patterns)
+            add(g.file, g.line, f"{g.kind} {g.name}", f"registered by {r.reason} for {where}")
+    types = {t.qualified: t for f in model.files for t in iter_types(f)}
+    for g in guards.discover(model):
+        t = types.get(g.qualified)
+        if g.kind in _CHECK_KINDS and g.verdict == guards.NEVER and not g.populates_context \
+                and t is not None and guards.referenced(model, t):
+            add(g.file, g.line, f"{g.kind} {g.name}", "declared as a bean or created in the project")
+    for file, line, label, how in model.cache.get("never_denies", []):
+        add(file, line, f"authorization manager {label}", how)
+    for call, path, line in _bean_check_uses(model):
+        bean, method = call[1:call.index("(")].split(".")
+        got = guards.bean_check(model, bean, method, auth._arguments(call))
+        if not isinstance(got, str) and all(c.verdict == guards.NEVER and not c.populates for c in got):
+            for c in got:
+                add(c.file, c.line, f"bean check {c.label}", f"referenced as {call} ({path}:{line})")
+    return [java_finding(
+        "JAVA-AUTHZ-002", "high", "Authorization check never denies",
+        f"The {label} can never deny a request; it is {how}. What relies on it is not protected.",
+        file, line) for (file, line), (label, how) in sorted(found.items())]
 
 
 def _route_findings(route, v) -> list:

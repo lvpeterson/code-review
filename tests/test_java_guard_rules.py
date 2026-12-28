@@ -1,0 +1,172 @@
+from javaengine_util import write_tree, fresh_model
+from checks.javaengine import auth, routes_spring, rules_auth
+
+CTL = 'package x; @RestController class C { @PostMapping("/admin/x") public void a() {} @GetMapping("/open") public void o() {} }'
+REQ = "HttpServletRequest q, HttpServletResponse s"
+
+
+def run(root, files):
+    write_tree(root, {"src/main/java/x/C.java": CTL, **{f"src/main/java/x/{k}.java": "package x; " + v for k, v in files.items()}})
+    m = fresh_model(root)
+    rs = routes_spring.discover(m)
+    fs = rules_auth.check(m, rs)
+    return {r.path: r.meta["auth"] for r in rs}, [f for f in fs if f.check_id == "JAVA-AUTHZ-002"]
+
+
+INTERCEPTOR = "class AuthInterceptor implements HandlerInterceptor { public boolean preHandle(%s, Object h) { %s } }"
+REG = "class W implements WebMvcConfigurer { public void addInterceptors(InterceptorRegistry r) { r.addInterceptor(new AuthInterceptor()).addPathPatterns(\"/admin/**\"); } }"
+
+
+def test_denying_interceptor_makes_only_its_paths_unknown(tmp_path):
+    got, f2 = run(tmp_path, {"I": INTERCEPTOR % (REQ, "return q.getUserPrincipal() != null;"), "W": REG})
+    assert got["/admin/x"]["state"] == "unknown" and "AuthInterceptor" in got["/admin/x"]["reason"]
+    assert got["/open"]["state"] == "unprotected" and f2 == []
+
+
+def test_never_denying_interceptor_is_reported_and_protects_nothing(tmp_path):
+    got, f2 = run(tmp_path, {"I": INTERCEPTOR % (REQ, "return true;"), "W": REG})
+    assert got["/admin/x"]["state"] == "unprotected"
+    assert [(f.severity, f.confidence) for f in f2] == [("high", None)] and "AuthInterceptor" in f2[0].description
+
+
+BODY = "protected void doFilterInternal(HttpServletRequest a, HttpServletResponse b, FilterChain c) { if (x) return; c.doFilter(a, b); }"
+
+
+def test_unregistered_disabled_and_unrelated_filters_do_not_count(tmp_path):
+    cases = {"a": {"F": "class AuthFilter extends OncePerRequestFilter { %s }" % BODY},
+             "b": {"F": "@Component class AuthFilter extends OncePerRequestFilter { %s }" % BODY,
+                   "R": "class R { @Bean FilterRegistrationBean<AuthFilter> r(AuthFilter f) { var b = new FilterRegistrationBean<>(f); b.setEnabled(false); return b; } }"},
+             "c": {"F": "@Component class GzipFilter extends OncePerRequestFilter { %s }" % BODY}}
+    for name, files in cases.items():
+        assert run(tmp_path / name, files)[0]["/open"]["state"] == "unprotected", name
+
+
+def test_registered_filters_make_their_paths_unknown(tmp_path):
+    filt = "class AuthFilter extends OncePerRequestFilter { %s }" % BODY
+    reg = ("class R { @Bean FilterRegistrationBean<AuthFilter> r() { var b = new FilterRegistrationBean<>(new AuthFilter()); "
+           "%s return b; } }")
+    cases = {"component": ({"F": "@Component " + filt}, ("unknown", "unknown")),
+             "bean-method": ({"F": filt, "R": "class R { @Bean AuthFilter r() { return new AuthFilter(); } }"}, ("unknown", "unknown")),
+             "patterns": ({"F": filt, "R": reg % 'b.addUrlPatterns("/admin/*");'}, ("unknown", "unprotected")),
+             "set-patterns": ({"F": filt, "R": reg % 'b.setUrlPatterns(List.of("/admin/*"));'}, ("unknown", "unprotected")),
+             "computed": ({"F": filt, "R": reg % 'b.addUrlPatterns(paths());'}, ("unknown", "unknown")),
+             "web-filter": ({"F": '@WebFilter("/admin/*") ' + filt}, ("unknown", "unprotected"))}
+    for name, (files, want) in cases.items():
+        got = run(tmp_path / name, files)[0]
+        assert (got["/admin/x"]["state"], got["/open"]["state"]) == want, (name, got)
+
+
+def test_interceptor_excludes_and_held_registrations(tmp_path):
+    interceptor = INTERCEPTOR % (REQ, "return q.getUserPrincipal() != null;")
+    reg = "class W implements WebMvcConfigurer { public void addInterceptors(InterceptorRegistry r) { %s } }"
+    cases = {"excluded": ('r.addInterceptor(new AuthInterceptor()).excludePathPatterns("/open");', ("unknown", "unprotected")),
+             "held": ('var x = r.addInterceptor(new AuthInterceptor()); x.addPathPatterns("/admin/**");', ("unknown", "unknown")),
+             "none": ("", ("unprotected", "unprotected"))}
+    for name, (body, want) in cases.items():
+        got = run(tmp_path / name, {"I": interceptor, "W": reg % body})[0]
+        assert (got["/admin/x"]["state"], got["/open"]["state"]) == want, (name, got)
+
+
+def test_context_populating_filter_is_not_a_finding(tmp_path):
+    _, f2 = run(tmp_path, {"F": "@Component class JwtFilter extends OncePerRequestFilter { protected void doFilterInternal(HttpServletRequest a, "
+                                "HttpServletResponse b, FilterChain c) { SecurityContextHolder.getContext().setAuthentication(x); c.doFilter(a, b); } }"})
+    assert f2 == []
+
+
+def secured(root, expr, bean):
+    write_tree(root, {
+        "src/main/java/x/C.java": f'package x; @EnableMethodSecurity @RestController class C {{ @PreAuthorize("{expr}") @PostMapping("/p") public void a() {{}} }}',
+        "src/main/java/x/B.java": "package x; " + bean})
+    m = fresh_model(root)
+    rs = routes_spring.discover(m)
+    fs = rules_auth.check(m, rs)
+    return rs[0].meta["auth"]["state"], [f.check_id for f in fs]
+
+
+BEAN = '@Component("authz") class B { boolean ok(Long id) { %s } }'
+# an identity test guards.py accepts as evidence (`id != null` is not one since task 5)
+OWNS = "return SecurityContextHolder.getContext().getAuthentication().getName().equals(id);"
+
+
+def test_spel_bean_checks_are_analysed(tmp_path, monkeypatch):
+    assert secured(tmp_path / "off", "@authz.ok(#id)", BEAN % OWNS)[0] == "unknown"
+    monkeypatch.setattr(auth, "TRUST_AUTHZ_MAY_DENY", True)
+    assert secured(tmp_path / "a", "@authz.ok(#id)", BEAN % OWNS)[0] == "protected"
+    state, ids = secured(tmp_path / "b", "@authz.ok(#id)", BEAN % "return true;")
+    assert state == "public" and "JAVA-AUTHZ-002" in ids
+    assert secured(tmp_path / "c", "@elsewhere.ok(#id)", BEAN % "return false;")[0] == "unknown"
+
+
+def test_access_manager_lambda(tmp_path, monkeypatch):
+    chain = ("class S { @Bean SecurityFilterChain c(HttpSecurity http) { http.authorizeHttpRequests(a -> "
+             "a.anyRequest().access((auth, ctx) -> new AuthorizationDecision(%s))); return http.build(); } }")
+    role = 'ctx.getRequest().isUserInRole("A")'
+    got, f2 = run(tmp_path / "a", {"S": chain % "true"})
+    assert got["/open"]["state"] == "public" and len(f2) == 1
+    got, _ = run(tmp_path / "off", {"S": chain % role})
+    assert got["/open"]["state"] == "unknown" and auth.NOT_TRUSTED in got["/open"]["reason"]
+    monkeypatch.setattr(auth, "TRUST_AUTHZ_MAY_DENY", True)
+    got, f2 = run(tmp_path / "b", {"S": chain % role})
+    assert got["/open"]["state"] == "protected" and f2 == []
+    # Anonymous tokens are "authenticated": this manager proves nothing.
+    got, _ = run(tmp_path / "c", {"S": chain % "auth.get().isAuthenticated()"})
+    assert got["/open"]["state"] == "unknown"
+
+
+def test_access_manager_class_and_bean(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth, "TRUST_AUTHZ_MAY_DENY", True)
+    manager = ("class M implements AuthorizationManager<RequestAuthorizationContext> { public AuthorizationDecision "
+               "check(Supplier<Authentication> a, RequestAuthorizationContext c) { return new AuthorizationDecision(%s); } }")
+    chain = ("class S { %s @Bean SecurityFilterChain c(HttpSecurity http%s) { http.authorizeHttpRequests(a -> "
+             "a.anyRequest().access(%s)); return http.build(); } }")
+    role = 'c.getRequest().isUserInRole("A")'
+    cases = {"new": (chain % ("", "", "new M()"), ""), "param": (chain % ("", ", M m", "m"), ""),
+             "field": (chain % ("private final M m = new M();", "", "m"), ""),
+             "bean": (chain % ("", ", AuthorizationManager<RequestAuthorizationContext> m", "m"), "@Component ")}
+    for name, (config, mark) in cases.items():
+        for body, want in ((role, "protected"), ("true", "public")):
+            got, f2 = run(tmp_path / f"{name}-{want}", {"S": config, "M": mark + manager % body})
+            assert got["/open"]["state"] == want, (name, body, got)
+            assert len(f2) == (want == "public"), (name, body, f2)
+
+
+def test_custom_decision_managers_are_not_trusted(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth, "TRUST_AUTHZ_MAY_DENY", True)
+    chain = ("class S { @Bean SecurityFilterChain c(HttpSecurity http) { http.authorizeRequests()"
+             ".accessDecisionManager(adm()).anyRequest().authenticated(); return http.build(); } }")
+    assert run(tmp_path / "url", {"S": chain})[0]["/open"]["state"] == "unknown"
+    cfg = ('class G extends GlobalMethodSecurityConfiguration { protected AccessDecisionManager accessDecisionManager() '
+           '{ return adm(); } }')
+    write_tree(tmp_path / "m", {
+        "src/main/java/x/C.java": 'package x; @EnableGlobalMethodSecurity(securedEnabled = true) @RestController class C '
+                                  '{ @Secured("ROLE_A") @PostMapping("/p") public void a() {} }',
+        "src/main/java/x/G.java": "package x; " + cfg})
+    m = fresh_model(tmp_path / "m")
+    rs = routes_spring.discover(m)
+    rules_auth.check(m, rs)
+    assert rs[0].meta["auth"]["state"] == "unknown"
+
+
+def test_scan_note_for_untrusted_checks(tmp_path):
+    write_tree(tmp_path, {"src/main/java/x/C.java": CTL, "src/main/java/x/V.java":
+                          "package x; @Component class V implements AccessDecisionVoter<Object> { public int vote("
+                          "Authentication a, Object o, Collection<ConfigAttribute> c) { return ACCESS_GRANTED; } }"})
+    m = fresh_model(tmp_path)
+    fs = rules_auth.check(m, routes_spring.discover(m))
+    assert sum("not trusted yet" in n for n in m.notes) == 1
+    assert [f.check_id for f in fs if f.check_id == "JAVA-AUTHZ-002"] == ["JAVA-AUTHZ-002"]
+
+
+def test_guard_failure_makes_routes_unknown(tmp_path, monkeypatch):
+    from checks.javaengine import guards
+
+    def boom(model):
+        raise ValueError("x")
+
+    monkeypatch.setattr(guards, "registrations", boom)
+    write_tree(tmp_path, {"src/main/java/x/C.java": CTL})
+    m = fresh_model(tmp_path)
+    rs = routes_spring.discover(m)
+    rules_auth.check(m, rs)
+    assert [r.meta["auth"]["state"] for r in rs] == ["unknown", "unknown"]
+    assert any("guard analysis failed (ValueError" in n for n in m.notes)
