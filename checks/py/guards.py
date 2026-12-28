@@ -376,20 +376,48 @@ def _suppresses(project, module: str, w: ast.AST) -> bool:
     return False
 
 
+def _library(project, module: str, e: ast.expr, depth: int = 5) -> bool:
+    """`e` is read from an installed library, and is not `suppress`: a name imported from one, or what such a
+    name makes."""
+    while isinstance(e, ast.Call) or isinstance(e, ast.Attribute) and not dotted_name(e):
+        e = e.func if isinstance(e, ast.Call) else e.value
+    written = dotted_name(e)
+    if not written or depth <= 0:
+        return False
+    here = project.at(module, e, written)
+    full = project.qualify(here, written).split(".")
+    if full[-1] == "suppress":
+        return False
+    parts = written.split(".")
+    for i in range(len(parts), 0, -1):
+        sym = project.resolve(here, ".".join(parts[:i]))
+        if sym is not None:
+            value = getattr(sym.node, "value", None) if sym.kind == "assign" else None
+            return value is not None and _library(project, sym.module, value, depth - 1)
+    if written == "open":
+        return True
+    return project.binding(here, parts[0]) is not None and not project.local_unresolved(here, written) \
+        and not any(project.module(".".join(full[:i])) for i in range(1, len(full)))
+
+
 def _lets_through(project, module: str, e: ast.expr, depth: int = 3) -> bool:
     """The context manager `e` cannot end what is raised inside it: a library's, or a project one that is
     proven to hand the exception on."""
     written = dotted_name(e.func if isinstance(e, ast.Call) else e)
     if not written:
-        return True
-    sym = project.resolve(project.at(module, e, written), written)
+        return _library(project, module, e)
+    here = project.at(module, e, written)
+    if project.ambiguous(here, written):
+        return False
+    sym = project.resolve(here, written)
     if sym is None:
-        return True
+        return _library(project, module, e)
     if depth <= 0:
         return False
     if sym.kind == "assign":
         value = getattr(sym.node, "value", None)
-        return not isinstance(value, ast.Call) or _lets_through(project, sym.module, value, depth - 1)
+        return isinstance(value, (ast.Call, ast.Name, ast.Attribute)) \
+            and _lets_through(project, sym.module, value, depth - 1)
 
     def returned(fn: ast.AST) -> list:
         return [n.value for n in ast.walk(fn) if isinstance(n, ast.Return)]

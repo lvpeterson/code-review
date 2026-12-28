@@ -516,3 +516,42 @@ def test_a_setting_taken_by_name_from_a_proven_file_is_read(tmp_path, case):
     files = _settings(_BY_NAME[case])
     files["svc/common/conf.py"] = files.pop("legacy/common/conf.py")
     _protected(tmp_path, "django", files)
+
+
+# -- B-3: a context manager passes the error on only where that is proven -----------------------
+
+_CMS = ("import contextlib, threading\nfrom contextlib import suppress, nullcontext\nfrom opentelemetry import trace\n"
+        "from flask_sqlalchemy import SQLAlchemy\nfrom sqlalchemy.orm import sessionmaker\n"
+        "tracer = trace.get_tracer(__name__)\ndb = SQLAlchemy()\nLOCK = threading.Lock()\nSessionLocal = sessionmaker()\n"
+        "NOERR = suppress(Exception)\ndef quietly():\n    return suppress(Exception)\n"
+        "class Tool:\n    def quiet(self):\n        return suppress(Exception)\ntool = Tool()\n")
+_CM_ENDS = {
+    "local-name": "cm = suppress(Exception)\nwith cm:\n    if not {U}: {D}",
+    "module-constant": "with NOERR:\n    if not {U}: {D}",
+    "returns-suppress": "with quietly():\n    if not {U}: {D}",
+    "conditional": "with (quietly() if CFG else nullcontext()):\n    if not {U}: {D}",
+    "project-object": "with tool.quiet():\n    if not {U}: {D}",
+    "unread-name": "with request.thing:\n    if not {U}: {D}",
+    "subscript": "with LOCKS['a']:\n    if not {U}: {D}",
+}
+_CM_STILL = {
+    "span": "with tracer.start_as_current_span('a'):\n    if not {U}: {D}",
+    "transaction": "with db.session.begin():\n    if not {U}: {D}",
+    "lock": "with LOCK:\n    if not {U}: {D}",
+    "library-call": "with nullcontext():\n    if not {U}: {D}",
+    "file": "with open('a') as fh:\n    if not {U}: {D}",
+    "session-factory": "with SessionLocal() as s:\n    if not {U}: {D}",
+    "local-session": "s = SessionLocal()\nwith s.begin():\n    if not {U}: {D}",
+}
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("case", sorted(_CM_ENDS))
+def test_a_context_manager_that_is_not_proven_to_pass_the_error_on(tmp_path, framework, case):
+    _not_protected(tmp_path, framework, _narrow(framework, _FIRST + _CM_ENDS[case], "enabled=True", _CMS))
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("case", sorted(_CM_STILL))
+def test_a_library_context_manager_keeps_the_check(tmp_path, framework, case):
+    _protected(tmp_path, framework, _narrow(framework, _FIRST + _CM_STILL[case], "enabled=True", _CMS))
