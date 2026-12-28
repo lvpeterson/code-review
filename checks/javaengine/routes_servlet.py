@@ -780,12 +780,11 @@ class _Discovery:
 
     def changed_outside(self) -> None:
         """Which bean a change reaches is not told apart: every registration bean it can reach."""
-        changes = list(self.changes)
         for rel in self.model.all_files:
             if (rel.endswith(_UNFOLLOWED_SOURCES) and not rel.endswith(".gradle.kts")
                     and "ServletRegistrationBean" in read_text_safe(self.model.root / rel)):
-                changes.append((rel, rel, True))
-        for rel, where, replaced in changes:
+                self.changes.append((rel, rel, True))
+        for rel, where, replaced in self.changes:
             units_ = set(self.units_of(rel))
             for reg in self.regs:
                 if reg.source.startswith("ServletRegistrationBean (") and reg.unit in units_:
@@ -1031,8 +1030,41 @@ class _Discovery:
                 return True
         return False
 
+    def values(self, e, nodes, seen: frozenset = frozenset()) -> list[dict]:
+        """What a returned expression may be: a local's every value, both sides of a ternary."""
+        if not isinstance(e, dict):
+            return []
+        if e.get("k") == "cond":
+            return [*self.values(e.get("a"), nodes, seen), *self.values(e.get("b"), nodes, seen)]
+        if e.get("k") == "cast":
+            return self.values(e.get("e"), nodes, seen)
+        if e.get("k") == "name" and e["id"] not in seen:
+            var = e["id"]
+            local = [x for x in nodes if x.get("k") == "local" and x.get("name") == var]
+            if local:
+                given = [x.get("init") for x in local]
+                given += [x.get("value") for x in nodes
+                          if x.get("k") == "assign" and _var(x.get("target")) == var]
+                return [v for g in given for v in self.values(g, nodes, seen | {var})]
+        return [e]
+
+    def note(self, what: str, t, line: int) -> None:
+        text = f"{t.file}:{line}: {what}: it may be a servlet registration, and no route is listed for it"
+        if text not in self.model.notes:
+            self.model.notes.append(text)
+
+    def unlisted_changes(self) -> None:
+        """A change that reaches no listed registration is noted."""
+        listed = ("ServletRegistrationBean (", "ServletRegistrationBean subclass (", "@Bean registration (")
+        for rel, where, _replaced in self.changes:
+            units_ = set(self.units_of(rel))
+            if not any(r.source.startswith(listed) and r.unit in units_ for r in self.regs):
+                text = f"{where}: a servlet registration may be changed here, and no route is listed for it"
+                if text not in self.model.notes:
+                    self.model.notes.append(text)
+
     def other_registrations(self) -> None:
-        """A `@Bean` of a type that may register a servlet, given a servlet or a path: listed."""
+        """A `@Bean` of a type that may register a servlet: what it is given, or returns unread."""
         for t, m, body in self.bodies():
             f = self.index.file_of(t)
             if (m is None or not m.return_type
@@ -1041,11 +1073,8 @@ class _Discovery:
             nodes = list(_walk(body))
             env = {p.name: (p.type, None) for p in m.params}
             env.update({n["name"]: (n["type"], n.get("init")) for n in nodes if n.get("k") == "local"})
-            returned = []
-            for x in nodes:
-                if x.get("k") == "return" and isinstance(x.get("e"), dict):
-                    e = x["e"]
-                    returned.append(env.get(_var(e), (None, None))[1] or e)
+            returned = [v for x in nodes if x.get("k") == "return"
+                        for v in self.values(x.get("e"), nodes)]
             built = [e["type"] for e in returned if e.get("k") == "new"]
             # beans() lists what is plainly a ServletRegistrationBean; a lambda is code read here
             if returned and all(e.get("k") == "lambda" or (
@@ -1058,12 +1087,27 @@ class _Discovery:
                 continue   # a servlet bean, listed as one
             if not any(self.may_register(x, f) for x in [m.return_type, *built]):
                 continue
-            args = [a for x in nodes if x.get("k") in ("new", "call") for a in x.get("args") or []]
-            paths = list(dict.fromkeys(
-                p for a in args for p in self.items(a, f, t, m) if p is not None and p.startswith(("/", "*"))))
-            if paths or any(self.servlet_value(a, t, m, f, env) for a in args):
-                self.code_reg(_Target("unknown", _simple(declared)), paths, "@Bean registration", t, m.line,
+            def given(where) -> tuple[list, bool]:
+                """(the path literals, whether a servlet is passed) by the calls under `where`."""
+                args = [a for x in _walk(where) if x.get("k") in ("new", "call") for a in x.get("args") or []]
+                paths = [p for a in args for p in self.items(a, f, t, m)
+                         if p is not None and p.startswith(("/", "*"))]
+                return list(dict.fromkeys(paths)), any(self.servlet_value(a, t, m, f, env) for a in args)
+
+            target = _Target("unknown", _simple(declared))
+            paths, servlet = given(body)
+            listed = bool(paths) or servlet
+            if listed:
+                self.code_reg(target, paths, "@Bean registration", t, m.line,
                               "registration through a type the scan cannot read", True)
+            # a returned value that is not built here and is handed nothing that shows what it maps
+            if any(e.get("k") not in ("new", "lambda", "mref", "lit") and given(e) == ([], False)
+                   for e in returned):
+                self.code_reg(target, [None], "@Bean registration", t, m.line,
+                              "registration built where the scan cannot read it", True)
+            elif not listed and any(e.get("k") == "new" and self.may_register(e["type"], f)
+                                    for e in returned):
+                self.note(f"@Bean {m.name} builds a {_simple(declared)}", t, m.line)
 
     # -- servlet classes ---------------------------------------------------
 
@@ -1208,6 +1252,7 @@ class _Discovery:
         self.bean_servlets()
         self.registration_classes()
         self.other_registrations()
+        self.unlisted_changes()
         self.unmapped()
         return self.routes()
 

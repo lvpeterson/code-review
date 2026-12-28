@@ -540,3 +540,44 @@ def test_r4_a_bean_post_processor_leaves_registrations_unknown(tmp_path):
     z = "package x; @Component class Z implements BeanPostProcessor {}"
     r = next(r for r in boot(tmp_path, {**bean(PLAIN), J + "Z.java": z}) if r.path == "/a")
     assert "auth_unresolved" in r.meta
+
+
+BUILT = "registration built where the scan cannot read it"
+
+
+def test_r4_registration_built_out_of_sight_is_listed(tmp_path):
+    cases = {
+        "call": "@Bean ServletRegistrationBean mm() { return Regs.servlet(); }",
+        "library": "@Bean Mapped mm() { return Regs.servlet(); }",
+        "subclass": "@Bean Sub mm() { return Regs.servlet(); }",
+        "object": "@Bean Object mm() { return Regs.servlet(); }",
+        "param": "@Bean ServletRegistrationBean mm(ServletRegistrationBean x) { return x; }",
+        "field": "ServletRegistrationBean f; @Bean ServletRegistrationBean mm() { return this.f; }",
+        "local": "@Bean ServletRegistrationBean mm() { var b = Regs.servlet(); return b; }",
+        "reassigned": "@Bean ServletRegistrationBean mm() { ServletRegistrationBean b = "
+                      "new ServletRegistrationBean(); b = Regs.servlet(); return b; }",
+        "one branch": '@Bean ServletRegistrationBean mm() { if (f) return new ServletRegistrationBean(new S(), "/b");'
+                      " return Regs.servlet(); }",
+    }
+    for name, body in cases.items():
+        rs = boot(tmp_path / name, with_r(body))
+        found = [r for r in rs if BUILT in r.meta.get("auth_unresolved", "")]
+        assert [(r.path, bool(r.meta.get("path_unresolved"))) for r in found] == [("<unresolved>", True)], name
+
+
+def test_r4_known_unrelated_returns_are_not_listed(tmp_path):
+    body = ("@Bean SecurityFilterChain c(HttpSecurity h) { return h.build(); }\n"
+            "@Bean FilterRegistrationBean f() { return Regs.filter(); }\n"
+            "@Bean ServletContextInitializer i() { return c -> {}; }")
+    assert not [r for r in boot(tmp_path, bean(body)) if BUILT in r.meta.get("auth_unresolved", "")]
+
+
+def test_r4_a_possible_registration_without_a_route_is_noted(tmp_path):
+    for name, files in {"built": with_r("@Bean Mapped mm() { return new Mapped(); }"),
+                        "change": {**SF, J + "Z.java": "package x; class Z { void on(com.acme.Mapped m)"
+                                   " { m.setEnabled(false); } }"}}.items():
+        root = tmp_path / name
+        write_tree(root, {"pom.xml": "<project>" + BOOT, J + "App.java": APP, **files})
+        model = fresh_model(root)
+        routes_servlet.discover(model)
+        assert [n for n in model.notes if "servlet registration" in n], name
