@@ -71,7 +71,8 @@ Re-verify them before quoting in a report.
 
 ## php
 
-Detected when any `.php`/`.phtml`/`.inc` uses OpenSSL, sodium, `rand`/`mt_rand`, `mcrypt`, `crypt`, `password_hash` or `hash_hmac`.
+Runs on every project with PHP files (which files: `languages/php/README.md`). In a full scan the SECRET-* findings of
+PHP files are listed under `php / code`; with `--language crypto` they are listed here.
 
 | id | what |
 |---|---|
