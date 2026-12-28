@@ -714,3 +714,46 @@ _OWN_BATCHES = {
 @pytest.mark.parametrize("call", _OWN_BATCHES.values(), ids=_OWN_BATCHES)
 def test_batches_of_the_callers_own_keys_stay_clean(tmp_path, call):
     assert _found(tmp_path, call, _BATCHES, _SCHEMA) == []
+
+
+# -- fix round: a loaded row changed and written back ---------------------------------------------
+
+_LOAD = "item = table.get_item(Key={'user_id': sub, 'order_id': oid})['Item']\n"
+_REPLACED = {
+    "update": "item.update(body)\ntable.put_item(Item=item)",
+    "spread": "table.put_item(Item={**item, **body})",
+    "rebound_spread": "item = {**item, **body}\ntable.put_item(Item=item)",
+    "loop": "for k in body:\n    item[k] = body[k]\ntable.put_item(Item=item)",
+    "key_attribute": "item['user_id'] = body['user_id']\ntable.put_item(Item=item)",
+    "sort_key": "item['order_id'] = body['order_id']\ntable.put_item(Item=item)",
+    "helper": "fill(item, body)\ntable.put_item(Item=item)",
+    "helper_returns": "table.put_item(Item=merge(item, body))",
+    "spread_key": "table.put_item(Item={**item, 'user_id': body['u']})",
+    "delete_by_overwritten": "item['user_id'] = body['user_id']\n"
+                             "table.delete_item(Key={'user_id': item['user_id'], 'order_id': oid})",
+}
+_MERGE = _SER + "def merge(a, b):\n    return {**a, **b}\n"
+
+
+@pytest.mark.parametrize("extra", [{}, _SCHEMA], ids=["no_schema", "schema"])
+@pytest.mark.parametrize("step", _REPLACED.values(), ids=_REPLACED)
+def test_a_loaded_row_whose_key_the_client_can_replace_is_reported(tmp_path, step, extra):
+    got = _found(tmp_path, _LOAD + step, _MERGE, extra)
+    assert got, got
+
+
+_WRITTEN_BACK = {
+    "title": "item['title'] = body['title']\ntable.put_item(Item=item)",
+    "title_update": "item.update({'title': body['title']})\ntable.put_item(Item=item)",
+    "title_spread": "table.put_item(Item={**item, 'title': body['title']})",
+    "fixed": "item['status'] = 'done'\ntable.put_item(Item=item)",
+    "unchanged": "table.put_item(Item=item)",
+    "checked": "if item['user_id'] != sub:\n    return {'statusCode': 403}\nitem['title'] = body['title']\n"
+               "table.put_item(Item=item)",
+}
+
+
+@pytest.mark.parametrize("extra", [{}, _SCHEMA], ids=["no_schema", "schema"])
+@pytest.mark.parametrize("step", _WRITTEN_BACK.values(), ids=_WRITTEN_BACK)
+def test_a_loaded_row_with_its_key_kept_is_written_back_clean(tmp_path, step, extra):
+    assert _found(tmp_path, _LOAD + step, _MERGE, extra) == []

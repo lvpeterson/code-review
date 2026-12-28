@@ -2931,6 +2931,85 @@ class _Run:
                 return True
         return False
 
+    def _loaded(self, frame, node) -> bool:
+        return any(m.startswith("load:") for m in vf.expr_marks(self.project, self.flow, frame, node))
+
+    def _key_replaced(self, frame, call: ast.Call, args: list) -> bool:
+        """What the client chose was written over a key attribute of the loaded row the call sends."""
+        if self.writes is None:
+            return False
+        if _leaf(call) != "put_item":  # a key read from the row: only what was written over it
+            return any(self._overwritten(frame, n) for a in args for n in ast.walk(a))
+        keys: set = set(self._schema(frame, call) or ())
+        for site in self.flow.loads:
+            sent = next((k.value for k in getattr(site.node, "keywords", ()) if k.arg == "Key"), None)
+            if sent is not None and any(f"load:{site.id}" in self.marks(frame, a) for a in args):
+                doc = self._reader(site.frame, site.node).doc(sent)
+                keys |= set(doc.values) if doc is not None else set()
+        keys.discard(None)
+
+        def key(name: str) -> bool:
+            if keys:
+                return name in keys
+            return _is_id(name) or _sort_like(name) or name.lower() in _PRIMARY_KEYS | _OWNER_KEY_COLUMNS \
+                or dynamo_user.person(name)
+
+        return any(self._replaced(frame, a, call, key, set()) for a in args)
+
+    def _replaced(self, frame, node, call: ast.Call, key, seen: set) -> bool:
+        """The dict `node`, made from a loaded row, can have a key attribute the client chose."""
+        node = _strip_await(node)
+        if (id(frame), id(node)) in seen:
+            return False
+        seen.add((id(frame), id(node)))
+        if isinstance(node, ast.Dict):
+            got = False
+            for k, v in zip(node.keys, node.values):
+                if k is None:
+                    inner = self._replaced(frame, v, call, key, seen)
+                    if self._loaded(frame, v):
+                        got = inner  # the row's own keys are written over what came before
+                    else:
+                        got = got or inner or self._client_chosen(frame, v)
+                else:
+                    name = self._reader(frame, call).name(k)
+                    if name is None or key(name):
+                        got = self._client_chosen(frame, v)
+            return got
+        if isinstance(node, ast.Name):
+            if any(w.client and (w.name is None or key(w.name)) for w in self.writes.of(frame, node, call)):
+                return True
+            values = [v for _s, v in _bindings_of(_shape(self.project, frame.fn.node), node.id) if v is not None]
+            if any(self._replaced(frame, v, call, key, seen) for v in values):
+                return True
+            args = getattr(frame.fn.node, "args", None)
+            if args is not None and frame.call is not None and frame.caller is not None \
+                    and node.id in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}:
+                return any(self._replaced(frame.caller, v, frame.call, key, seen) for v in _passed(frame, node.id))
+            return False
+        if isinstance(node, (ast.IfExp, ast.BoolOp)):
+            parts = [node.body, node.orelse] if isinstance(node, ast.IfExp) else node.values
+            return any(self._replaced(frame, v, call, key, seen) for v in parts)
+        if not isinstance(node, ast.Call) or isinstance(node.func, ast.Attribute) \
+                and node.func.attr in dynamo_keys.BOTO_CALLS:
+            return False
+        kids = [k for k in self.children.get((id(frame), id(node)), ()) if isinstance(k.fn.node, _FUNC)]
+        for child in kids:
+            shape = _shape(self.project, child.fn.node)
+            if any(isinstance(r, ast.Return) and r.value is not None and shape.own(r)
+                   and self._replaced(child, r.value, call, key, seen) for r in ast.walk(child.fn.node)):
+                return True
+        if kids:
+            return False
+        for k in node.keywords:  # `dict(row, user_id=x)`
+            if k.arg is not None and key(k.arg) and self._client_chosen(frame, k.value):
+                return True
+        parts = [*node.args, *(k.value for k in node.keywords if k.arg is None)]
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "copy":
+            parts.append(node.func.value)
+        return any(self._replaced(frame, a, call, key, seen)
+                   or not self._loaded(frame, a) and self._client_chosen(frame, a) for a in parts)
+
     def unrecorded_access(self, verdicts: dict) -> list:
         """(frame, call, severity) for each keyed call by a client id that no load site answers for."""
         loads = {id(site.node) for site in self.flow.loads}
@@ -2947,16 +3026,19 @@ class _Run:
                         out.append((f, n, severity))
                     continue
                 args = self.key_arguments(f, n)
-                if not args or any(m.startswith("load:") for a in args
-                                   for m in vf.expr_marks(self.project, self.flow, f, a)):
+                if not args:
                     continue
-                client = self.client_key(f, n, args)
+                loaded = any(self._loaded(f, a) for a in args)
+                # A loaded row is the handler's own, unless the client can write over its key.
+                if loaded and not self._key_replaced(f, n, args):
+                    continue
+                client = args if loaded else self.client_key(f, n, args)
                 severity = self.access(f, n, args) if client else ""
                 if not severity:
                     continue
                 origins = frozenset().union(*(vf.expr_origins(self.project, self.flow, f, a) for a in client))
                 # A load of the same ids is already reported, or its check covers this call.
-                if origins and any(origins <= site.param_names
+                if origins and not loaded and any(origins <= site.param_names
                                    and (verdicts.get(site.id) != OWNED
                                         or _behind(self.guarded.get(site.id, {}), f, n))
                                    for site in self.flow.loads):

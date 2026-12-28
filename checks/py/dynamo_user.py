@@ -29,6 +29,11 @@ def column(name: str) -> str:
     return name.replace("_", "").lower()
 
 
+def person(name: str) -> bool:
+    """A column that says which person a row is for."""
+    return column(name) in PERSON_COLUMNS
+
+
 def shared(claims: frozenset) -> bool:
     """Every id in the value is a tenant's or an account's, so many users have it."""
     return bool(claims) and all(
