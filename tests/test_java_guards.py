@@ -475,3 +475,15 @@ def test_many_returns_are_analysed_quickly(tmp_path, head, body, field):
 def test_a_field_written_from_an_inner_class_is_unknown(tmp_path, extra):
     g = guard(tmp_path, "return ok;", head=_I[0], sig=_I[1], extra=extra)
     assert g.verdict == "unknown", g.reason
+
+
+# -- fix round 2: two compile-time constants compared are not a denial -------------------------
+
+@pytest.mark.parametrize("expr", [
+    "N == 2", '"a".equals(A)', "A.equals(B)", "Objects.equals(A, B)", "G.N != M",
+])
+def test_comparing_two_constants_is_not_a_denial(tmp_path, expr):
+    fields = ('static final int N = 1 + 1; static final int M = N; static final String A = "a"; '
+              'static final String B = "a" + "";')
+    g = guard(tmp_path, f"return {expr};", head=_I[0], sig=_I[1], extra=fields)
+    assert g.verdict == "unknown", g.reason

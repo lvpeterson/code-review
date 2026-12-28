@@ -511,6 +511,28 @@ class _Method:
         value = self._const(e)
         return None if value is None else ("bool", value)
 
+    def _fixed(self, e, seen: frozenset = frozenset()) -> bool:
+        """Whether `e` is a compile-time constant: comparing two of them always ends the same way."""
+        if not isinstance(e, dict):
+            return False
+        k = e.get("k")
+        if k == "lit":
+            return True
+        if k == "bin":
+            return self._fixed(e.get("l"), seen) and self._fixed(e.get("r"), seen)
+        if k == "unary":
+            return self._fixed(e.get("e"), seen)
+        found = None
+        if k == "name" and e["id"] not in self.declared and e["id"] not in self.params \
+                and self._declared_field(e["id"]):
+            found = self._field(e["id"])
+        elif k == "field":
+            owner = self.index.resolve_type(_dotted(e.get("obj")) or "", self.f)
+            found = self.index._find_field(owner, e.get("name")) if owner is not None else None
+        if found is None or id(found[0]) in seen or not {"static", "final"} <= found[0].modifiers:
+            return False
+        return self._fixed(found[0].init, seen | {id(found[0])})
+
     # -- what a name can be ------------------------------------------------
 
     @_memo
@@ -1278,7 +1300,7 @@ class _Method:
             op = e.get("op")
             if op in ("==", "!=", "<", ">", "<=", ">="):
                 left, right = e["l"], e["r"]
-                if (_lit(left) and _lit(right)) or left == right:
+                if (self._fixed(left) and self._fixed(right)) or left == right:
                     return _UNK
                 for a, b in ((left, right), (right, left)):
                     if _lit(a) and a.get("t") == "null" and _name(b) in self.params:
@@ -1330,11 +1352,11 @@ class _Method:
                     return _DENY
                 return _PASS if all(g == _PASS for g in got) else _UNK
             obj, name, args = e.get("obj"), e.get("name"), e.get("args") or []
-            if name in _STRING_TESTS and obj is not None and self._harmless(e) \
-                    and not (_lit(obj) and all(_lit(a) for a in args)):
+            if name in _STRING_TESTS and obj is not None and _name(obj) != "Objects" and self._harmless(e) \
+                    and not (self._fixed(obj) and all(self._fixed(a) for a in args)):
                 return _DENY
             if _name(obj) == "Objects" and name in ("equals", "nonNull", "isNull") \
-                    and self._harmless(e) and not all(_lit(a) for a in args):
+                    and self._harmless(e) and not all(self._fixed(a) for a in args):
                 return _DENY
             return _UNK
         return _UNK
