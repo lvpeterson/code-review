@@ -277,3 +277,123 @@ def test_dead_boot_class_of_a_library_does_not_enable_for_the_app(tmp_path):
         "app/src/main/java/com/example/App.java": "package com.example; @SpringBootApplication public class App "
                                                   "{ " + _main("SpringApplication.run(App.class, a);") + " }"})
     assert got["a"]["state"] == "unknown"
+
+
+# -- top-level Customizer beans ------------------------------------------------
+
+def _bean_cfg(bean, http=""):
+    return _cfg(http + URLS).replace("@Bean SecurityFilterChain", bean + " @Bean SecurityFilterChain")
+
+
+def _bean_states(tmp_path, bean, http="", extra=None):
+    return _states(_run(tmp_path, {J + "C.java": URL_CTL, J + "Sec.java": _bean_cfg(bean, http),
+                                   **(extra or {})}))
+
+
+ANON_HELD = {"guest": "unknown", "authority": "unknown", "any": "unknown", "spel": "unknown",
+             "admin": "protected", "other": "protected"}
+ANON_TYPE = "Customizer<AnonymousConfigurer<HttpSecurity>>"
+
+
+@pytest.mark.parametrize("ret", [
+    ANON_TYPE,
+    "org.springframework.security.config.Customizer<AnonymousConfigurer<HttpSecurity>>",
+])
+def test_anonymous_customizer_bean_is_read(tmp_path, ret):
+    assert _bean_states(tmp_path, f'@Bean {ret} anon() {{ return a -> a.authorities("ROLE_GUEST"); }}') == ANON_HELD
+
+
+@pytest.mark.parametrize("bean", [
+    f"@Bean {ANON_TYPE} anon() {{ return Sec::x; }} "
+    'static void x(AnonymousConfigurer<HttpSecurity> c) { c.authorities("ROLE_GUEST"); }',
+    f"@Bean {ANON_TYPE} anon() {{ return custom; }}",
+    f'@Bean {ANON_TYPE} anon() {{ if (flag) {{ return custom; }} return a -> a.principal("x"); }}',
+    "@Bean Customizer<ServerHttpSecurity.AnonymousSpec> anon() { return custom; }",
+])
+def test_anonymous_customizer_bean_that_cannot_be_read(tmp_path, bean):
+    got = _bean_states(tmp_path, bean)
+    assert got["guest"] == "unknown" and got["authority"] == "unknown"
+
+
+@pytest.mark.parametrize("bean", [
+    "@Bean Customizer<CsrfConfigurer<HttpSecurity>> csrf() { return c -> c.disable(); }",
+    "@Bean Customizer<HeadersConfigurer<HttpSecurity>.FrameOptionsConfig> f() { return custom; }",
+    "@Bean Customizer<HttpSecurity> h() { return custom; }",
+])
+def test_other_customizer_beans_change_nothing(tmp_path, bean):
+    got = _bean_states(tmp_path, bean, "http.anonymous(a -> a.disable());")
+    assert set(got.values()) == {"protected"}
+
+
+UNTYPED_CUSTOMIZERS = [
+    "@Bean Customizer any() { return custom; }",
+    "@Bean Customizer<?> any() { return custom; }",
+    "@Bean Customizer<? extends Object> any() { return custom; }",
+    "@Bean <T> Customizer<T> any() { return custom; }",
+    "@Bean Mine any() { return custom; } interface Mine extends Customizer<AnonymousConfigurer<HttpSecurity>> {}",
+]
+
+
+@pytest.mark.parametrize("bean", UNTYPED_CUSTOMIZERS)
+def test_customizer_bean_of_unreadable_type(tmp_path, bean):
+    got = _bean_states(tmp_path, bean, "http.anonymous(a -> a.disable());")
+    assert set(got.values()) == {"unknown"}
+
+
+@pytest.mark.parametrize("bean", UNTYPED_CUSTOMIZERS[:4])
+def test_unreadable_customizer_without_anything_anonymous(tmp_path, bean):
+    assert set(_bean_states(tmp_path, bean).values()) == {"protected"}
+
+
+def test_anonymous_customizer_bean_in_kotlin(tmp_path):
+    kt = ("@Bean fun anon(): Customizer<AnonymousConfigurer<HttpSecurity>> = "
+          'Customizer { it.authorities("ROLE_GUEST") }')
+    got = _bean_states(tmp_path, "", extra={"src/main/kotlin/com/example/K.kt": kt})
+    assert got["guest"] == "unknown"
+
+
+# -- folders named test --------------------------------------------------------
+
+XML_ANON = ('<beans xmlns:s="http://www.springframework.org/schema/security">'
+            '<s:http><s:anonymous granted-authority="ROLE_GUEST"/></s:http></beans>')
+
+
+@pytest.mark.parametrize("rel", ["src/main/resources/test/sec.xml", "src/main/kotlin/com/example/test/Sec.kt"])
+def test_production_folder_named_test_is_read(tmp_path, rel):
+    text = XML_ANON if rel.endswith(".xml") else (
+        'fun c(http: HttpSecurity) { http { anonymous { authorities = x } } }')
+    got = _run(tmp_path, {J + "App.java": APP, J + "C.java": METHOD_CTL, rel: text})
+    assert got["pre"]["state"] == "unknown"
+
+
+@pytest.mark.parametrize("files", [
+    {"src/test/resources/sec.xml": XML_ANON},
+    {"pom.xml": "<project><groupId>com.example</groupId><artifactId>r</artifactId><version>1</version>"
+                "<packaging>pom</packaging><modules><module>app</module></modules></project>",
+     "app/pom.xml": "<project><groupId>com.example</groupId><artifactId>app</artifactId>"
+                    "<version>1</version></project>",
+     "app/src/test/resources/sec.xml": XML_ANON},
+])
+def test_test_sources_of_other_languages_are_ignored(tmp_path, files):
+    prefix = "app/" if "app/pom.xml" in files else ""
+    got = _run(tmp_path, {prefix + J + "App.java": APP, prefix + J + "C.java": METHOD_CTL, **files})
+    assert got["pre"]["state"] == "protected"
+
+
+# -- SpringApplication.from ----------------------------------------------------
+
+@pytest.mark.parametrize("main", [
+    _main("SpringApplication.from(com.example.other.Other::main).run(a);"),
+    _main("SpringApplication.from(App::main).with(Extra.class).run(a);"),
+    _main("org.springframework.boot.SpringApplication.from(com.example.other.Other::main).run(a);"),
+])
+def test_application_from_is_a_launch_naming_no_class(tmp_path, main):
+    assert _launch(tmp_path, _boot(main)) == "unknown"
+
+
+def test_component_that_is_the_anonymous_customizer(tmp_path):
+    # no `@Bean` method: the class is the bean, and what it hands the configurer to is not read
+    src = (f"package com.example; @Component class K implements {ANON_TYPE} {{ "
+           "public void customize(AnonymousConfigurer<HttpSecurity> c) { helper.set(c); } }")
+    got = _bean_states(tmp_path, "", extra={J + "K.java": src})
+    assert got["guest"] == "unknown"

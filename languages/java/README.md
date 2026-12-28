@@ -313,7 +313,8 @@ than assuming silence means "clean":
   security configuration gives anonymous callers authorities of its own
   (`anonymous(a -> a.authorities(...))`, an `AnonymousAuthenticationFilter`
   or `AnonymousAuthenticationProvider` bean, XML
-  `<anonymous granted-authority>`), a role or authority test for one of them
+  `<anonymous granted-authority>`, or a top-level
+  `@Bean Customizer<AnonymousConfigurer<...>>`), a role or authority test for one of them
   is no evidence of identity and reads unknown, in URL rules and in method
   annotations. Where they cannot be read as literals, every test but
   `denyAll` reads unknown. With a role hierarchy, role prefix or authority

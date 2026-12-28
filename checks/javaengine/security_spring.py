@@ -1907,8 +1907,10 @@ def _launch_classes(n: dict, static: bool, builders: set[str]) -> list[str] | No
     args = n.get("args") or []
     if k == "call":
         obj = _dotted(n.get("obj"))
-        if n.get("name") == "run" and (_simple(obj) == "SpringApplication"
-                                       or (n.get("obj") is None and static)):
+        ours = _simple(obj) == "SpringApplication" or (n.get("obj") is None and static)
+        if n.get("name") == "from" and ours:
+            return []  # the class is run by the `main` referred to, which names it elsewhere
+        if n.get("name") == "run" and ours:
             args = args[:1]
         elif n.get("name") not in ("sources", "child", "parent") or not args:
             return None
@@ -1933,13 +1935,15 @@ def _launch_classes(n: dict, static: bool, builders: set[str]) -> list[str] | No
 
 # -- custom anonymous authorities --------------------------------------------
 
-_ANON_TEXT = re.compile(r"\banonymous\b|AnonymousAuth")
+_ANON_TEXT = re.compile(r"\banonymous\b|Anonymous(?:Auth|Configurer|Spec)")
 _HTTP_TEXT = re.compile(r"\b(?:HttpSecurity|ServerHttpSecurity|AnonymousConfigurer|AnonymousSpec)\b")
 # what can hand the holder of one authority another one, or rename what a role test looks for
 _WIDENS = re.compile(r"\b(?:RoleHierarchy\w*|GrantedAuthorityDefaults|GrantedAuthoritiesMapper|rolePrefix)\b")
 _ANON_FILTER = "AnonymousAuthenticationFilter"
 _ANON_PROVIDER = "AnonymousAuthenticationProvider"
 _ANON_SETTERS = ("authenticationFilter", "authenticationProvider")
+# the DSL types a `Customizer<...>` bean is applied by
+_DSL_TYPE = re.compile(r"(?:Configurer|Config|Spec|Registry|HttpSecurity)$")
 _SPEL_HAS = re.compile(r"has(Role|AnyRole|Authority|AnyAuthority)\(([^()]*)\)")
 
 
@@ -2000,6 +2004,8 @@ class _Anonymous:
         self.unread = ""
         self.filter_read = False
         self.provider = ""
+        self.untyped = ""  # a Customizer bean that may be the anonymous one
+        self.mentioned = False
 
     def doubt(self, where: str) -> None:
         self.unread = self.unread or f"the anonymous authorities set at {where} could not be read"
@@ -2041,6 +2047,7 @@ class _Anonymous:
         if (not f.parsed or f.error_regions) and _ANON_TEXT.search(text):
             self.doubt(f.path)
         http = bool(_HTTP_TEXT.search(text))
+        self.mentioned = self.mentioned or bool(_ANON_TEXT.search(text))
         todo = list(iter_types(f))
         while todo:
             t = todo.pop()
@@ -2059,6 +2066,13 @@ class _Anonymous:
                             n.get("k") == "new" and _simple(n.get("type")) == _ANON_FILTER
                             for n in nodes if isinstance(n, dict)):
                         self.doubt(f"{f.path}:{m.line}")
+                    self.dsl_bean(m, f, t, env)
+                if m is not None and m.name == "customize" and len(m.params) == 1 and _simple(
+                        m.params[0].type) in ("AnonymousConfigurer", "AnonymousSpec") and any(
+                        _simple(x) == "Customizer" for x in t.implements):
+                    # a component that is itself the bean: its method is read as the lambda
+                    self.customizer({"k": "lambda", "params": [m.params[0].name], "body": m.body},
+                                    f, t, m, env, f"{f.path}:{m.line}")
                 names = {p.name for p in (m.params if m is not None else ())
                          if _simple(p.type) in ("AnonymousConfigurer", "AnonymousSpec")}
                 for n in nodes:
@@ -2071,6 +2085,35 @@ class _Anonymous:
                         todo.append(n)
                     else:
                         self.node(n, f, t, m, env, names, http)
+
+    def dsl_bean(self, m: Method, f, t, env) -> None:
+        """Spring Security 7 applies a `@Bean Customizer<T>` to the `HttpSecurity` method that
+        takes one, so an anonymous one is read like the argument of `anonymous(...)`."""
+        rt, where = m.return_type or "", f"{f.path}:{m.line}"
+        if "AnonymousConfigurer" in rt or "AnonymousSpec" in rt:
+            for s in _walk_stmts(m.body):
+                if s["k"] == "return" and s.get("e"):
+                    self.customizer(s["e"], f, t, m, env, where)
+        elif self._untyped_customizer(rt, f):
+            self.untyped = self.untyped or where
+
+    def _untyped_customizer(self, rt: str, f) -> bool:
+        """The return type `rt` is a Customizer of a type that cannot be read."""
+        index = self.b.index
+        if _simple(rt) != "Customizer":
+            decl = index.resolve_type(_simple(rt), f)
+            return decl is not None and any(
+                _simple(x) == "Customizer" for c in (decl, *index.supertypes(decl))
+                for x in (*c.extends, *c.implements))
+        if "<" not in rt:
+            return True
+        arg = rt[rt.index("<") + 1:rt.rindex(">")].strip()
+        name = _simple(arg)
+        if "?" in arg.split("<")[0]:
+            return True
+        # what is left unknown is a type variable
+        return not (_DSL_TYPE.search(name) or index.resolve_type(name, f) is not None
+                    or any(i.rsplit(".", 1)[-1] == name for i in f.imports))
 
     def node(self, n: dict, f, t, m, env, names: set[str], http: bool) -> None:
         k, line = n.get("k"), n.get("line", 0)
@@ -2160,16 +2203,20 @@ class _Anonymous:
         for f in production:
             self.java(f)
         for rel in others:
-            if _is_test_path(rel) or "test" in rel.split("/")[:-1]:
+            d = self.b.model.module_of(rel).dir
+            if _is_test_path(rel[len(d) + 1:] if d else rel):
                 continue
             if rel.lower().endswith(".xml"):
                 self.xml(rel)
             elif rel.endswith(_UNREAD_SOURCES):
                 text = read_text_safe(self.b.model.root / rel)
+                self.mentioned = self.mentioned or bool(_ANON_TEXT.search(text))
                 if _ANON_TEXT.search(text) and (_HTTP_TEXT.search(text) or "AnonymousAuth" in text):
                     self.doubt(rel)
         if self.provider and not self.filter_read:
             self.doubt(self.provider)
+        if self.untyped and (self.mentioned or self.authorities or self.unread):
+            self.doubt(self.untyped)
         widened = any(_WIDENS.search(read_text_safe(self.b.model.root / rel))
                       for rel in [*(f.path for f in production), *(r for r in others if r.endswith(".xml"))])
         return frozenset(self.authorities), self.unread, widened
