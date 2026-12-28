@@ -482,7 +482,8 @@ def _tools(project, sym: Symbol, prof: Profile):
         callee = pyauth.at_call(project, sym, call)
         if pyauth.optional_login(project, sym.module, call) != "no":
             return False
-        return callee is not None and callee.kind != "assign" and pyauth.deny_strength(project, callee, 2) == "strong"
+        return callee is not None and callee.kind != "assign" and pyauth.deny_strength(project, callee, 2) == "strong" \
+            and not _softly(project, callee, prof)
 
     def denyish(n: ast.AST, in_handler: bool) -> bool:
         if isinstance(n, ast.Call):
@@ -513,20 +514,21 @@ def _tools(project, sym: Symbol, prof: Profile):
         return isinstance(n, (ast.Raise, ast.Assert)) \
             or isinstance(n, ast.Call) and resolve_call(project, sym, n) is not None
 
-    def swallows(h: ast.ExceptHandler, guarded: list) -> bool:
-        """A handler ends a denial unless it is proven to raise or deny on every path. Nothing is asked of a
-        narrow one that neither raises nor denies, around a body with no raise and no project call: what a
-        library's `abort` or verifier raises is not caught by another kind of exception."""
+    def swallows(h: ast.ExceptHandler, guarded: list) -> int:
+        """A handler ends a denial unless it is proven to raise or deny on every path, whatever it catches. 0: it
+        is proven. 2: what is denied in the body goes unheard. 1: a narrow handler that neither raises nor
+        denies, around a body with no raise and no project call: a denial in the body is no evidence, and one that
+        follows the `try` still counts (an optional login, then a real check)."""
         if _ends(h.body, refuses) is True:
-            return False
+            return 0
         types = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
         broad = any(t is None or (dotted_name(t) or "").rpartition(".")[2] in prof.broad_exc for t in types)
         raises = any(isinstance(x, ast.Raise) or denyish(x, True) for st in h.body for x in ast.walk(st))
         if not (raises or broad or any(may_skip(x) for st in guarded for x in ast.walk(st))):
-            return False
+            return 1
         if raises or not broad:
             _ended(project).add(sym)
-        return True
+        return 2
 
     def leaves(final: list) -> bool:
         if _ends(final, refuses) is not False:
@@ -549,12 +551,15 @@ def hook_sound(project, module: str, sym: Symbol, positive_exits: set, prof: Pro
 
     denyish, swallows, leaves = _tools(project, sym, prof)
     groups: list = []
+    soft = 0  # inside a `try` of which a narrow handler ends a denial
 
     def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool, exit_ok: bool = False) -> bool:
+        nonlocal soft
         if denyish(n, in_handler):
             if bad or not all(_test_ok(project, module, c.test, auth_vars, prof) for c in conds):
                 return False
-            groups.append(list(conds))
+            if not soft:
+                groups.append(list(conds))
         elif (isinstance(n, ast.Return) and n is not tail and id(n) not in positive_exits and not exit_ok
               and not any(denyish(c, in_handler) for c in ast.walk(n))):
             return False
@@ -566,10 +571,12 @@ def hook_sound(project, module: str, sym: Symbol, positive_exits: set, prof: Pro
                     and all(visit(c, conds + [SimpleNamespace(test=n.test, neg=True)], bad, in_handler, exit_ok)
                             for c in n.orelse))
         if isinstance(n, ast.Try):
-            swallow = any(swallows(h, n.body) for h in n.handlers) or leaves(n.finalbody)
-            return (all(visit(c, conds, bad or swallow, in_handler, exit_ok) for c in n.body)
-                    and all(visit(c, conds, bad, in_handler, exit_ok)
-                            for c in [*n.handlers, *n.orelse, *n.finalbody]))
+            level = max([swallows(h, n.body) for h in n.handlers] + [2 * leaves(n.finalbody)])
+            soft += level == 1
+            ok = all(visit(c, conds, bad or level == 2, in_handler, exit_ok) for c in n.body)
+            soft -= level == 1
+            return ok and all(visit(c, conds, bad, in_handler, exit_ok)
+                              for c in [*n.handlers, *n.orelse, *n.finalbody])
         if isinstance(n, (ast.With, ast.AsyncWith)) and _may_end(project, module, n, sym=sym):
             return (all(visit(i, conds, bad, in_handler, exit_ok) for i in n.items)
                     and all(visit(c, conds, True, in_handler, exit_ok) for c in n.body))
@@ -1364,10 +1371,14 @@ def _guard_gates(project, sym: Symbol, prof: Profile, core: ast.AST) -> bool:
     """A top-level statement of the guard's core body verifies the caller (a verifier call, or a
     callee with its own sound deny): it raises on failure, so presence checks around it are fine."""
     module = sym.module
+    swallows = _tools(project, sym, prof)[1]
     for st in getattr(core, "body", []):
         if not isinstance(st, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Return, ast.Try)):
             continue
-        for n in ast.walk(st):
+        parts = [st]
+        if isinstance(st, ast.Try) and any(swallows(h, st.body) for h in st.handlers):
+            parts = [*st.handlers, *st.orelse, *st.finalbody]  # what the body denies may go unheard
+        for n in (x for part in parts for x in ast.walk(part)):
             if isinstance(n, ast.Call) and pyauth.optional_login(project, module, n) == "no":
                 if _gates_caller(project, module, n, prof):
                     return True
@@ -1517,6 +1528,8 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
     envs = [getattr(fn, "_env", {})]  # the switches, as the function being visited sees them
     unrun = 0  # inside a loop that is not proven to run
     looped = False  # a deny stands there
+    soft = 0  # inside a `try` of which a narrow handler ends a denial
+    softened = False  # a deny stands there
 
     def runs(loop: ast.AST) -> bool:
         """The body of `loop` is reached and none of it is skipped."""
@@ -1532,12 +1545,14 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
         return bool(_str_set(project, module, loop.iter))
 
     def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool) -> bool:
-        nonlocal unrun, looped
+        nonlocal unrun, looped, soft, softened
         if denyish(n, in_handler):
             if bad or any(_nonauth_test(project, module, c.test, prof, safe) for c in conds):
                 return False
             if unrun:
                 looped = True  # it is no evidence
+            elif soft:
+                softened = True  # nor is this
             else:
                 deny_nodes.extend(c.test for c in conds)
                 if in_handler and not conds:
@@ -1571,9 +1586,11 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
                     and all(visit(c, body_c, bad, in_handler) for c in n.body)
                     and all(visit(c, else_c, bad, in_handler) for c in n.orelse))
         if isinstance(n, ast.Try):
-            swallow = any(swallows(h, n.body) for h in n.handlers) or leaves(n.finalbody)
-            return (all(visit(c, conds, bad or swallow, in_handler) for c in n.body)
-                    and all(visit(c, conds, bad, in_handler) for c in [*n.handlers, *n.orelse, *n.finalbody]))
+            level = max([swallows(h, n.body) for h in n.handlers] + [2 * leaves(n.finalbody)])
+            soft += level == 1
+            ok = all(visit(c, conds, bad or level == 2, in_handler) for c in n.body)
+            soft -= level == 1
+            return ok and all(visit(c, conds, bad, in_handler) for c in [*n.handlers, *n.orelse, *n.finalbody])
         if isinstance(n, (ast.With, ast.AsyncWith)) and _may_end(project, module, n, sym=sym):
             return (all(visit(i, conds, bad, in_handler) for i in n.items)
                     and all(visit(c, conds, True, in_handler) for c in n.body))
@@ -1612,15 +1629,31 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
         sound_group = any(all(ev.cond_fires(c.test, c.neg) for c in g) for g in groups)
         if not sound_group and not _guard_gates(project, sym, prof, core):
             return False
-    elif looped and not _guard_gates(project, sym, prof, _core_fn(fn)):
+    elif (looped or softened) and not _guard_gates(project, sym, prof, _core_fn(fn)):
         _ended(project).add(sym)
-        return False  # the only deny may never run
+        if not looped:
+            _soft(project).add(sym)
+        return False  # the only deny may never run, or may go unheard
     if depth > 0:
         for callee in pyauth.called(project, sym):
             if (callee.kind in ("function", "method") and pyauth.deny_strength(project, callee, 2) == "strong"
                     and not guard_sound(project, callee, prof, depth - 1, seen)):
-                return False
+                if callee not in _soft(project):
+                    return False
+                if not groups:  # no check of its own stands beside the one that goes unheard
+                    _soft(project).add(sym)
+                    return False
     return True
+
+
+def _soft(project) -> set:
+    """The functions that deny only where a narrow handler ends it: no proof on their own, and nothing against a
+    real check beside a call of them."""
+    return project.__dict__.setdefault("_soft_denials", set())
+
+
+def _softly(project, sym: Symbol, prof: Profile) -> bool:
+    return not guard_sound(project, sym, prof) and sym in _soft(project)
 
 
 def enforced(project, sym: Symbol, prof: Profile) -> bool:
@@ -1630,7 +1663,7 @@ def enforced(project, sym: Symbol, prof: Profile) -> bool:
         c for c in pyauth.reached(project, sym)[1:]
         if (getattr(c.node, "_changed", False) or any(isinstance(n, ast.Call) and verifier_call(project, c.module, n, prof)
                           for n in ast.walk(c.node)))
-        and not guard_sound(project, c, prof))
+        and not guard_sound(project, c, prof) or _softly(project, c, prof))
     return pyauth.body_denies(project, sym, skip=skip)
 
 

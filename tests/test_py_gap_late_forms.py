@@ -1,6 +1,7 @@
 """A login check is proof only where it is plain which code runs and that it denies. Each row once showed an open
 route as protected, or is a correct form that must stay protected."""
 import ast
+import time
 
 import pytest
 
@@ -356,3 +357,125 @@ def test_a_route_for_review_keeps_its_admin_finding(tmp_path, handler):
     res = run_results(tmp_path, {"app.py": app, "requirements.txt": "fastapi\n"}, ["fastapi"])
     assert [r.meta["auth_state"] for x in res for r in x.routes] == ["unknown"]
     assert {"AUTH-001", "PY-AUTHZ-003"} <= {f.check_id for x in res for f in x.findings}
+
+
+# -- B-1: a handler that does not deny ends the denial, whatever it catches ------------------------
+
+_NARROW = "import jwt, logging\nlog = logging.getLogger(__name__)\n"
+_DECODE = "jwt.decode(request.headers.get('a'), 'k', algorithms=['HS256'])"
+
+
+def _narrow(framework, body, given="enabled=False", pre=""):
+    """`_guarded` with a library's verifier in reach."""
+    files = _guarded(framework, body, given)
+    name = "svc/views.py" if framework == "django" else "svc/app.py"
+    head = _API if framework == "fastapi" else ""
+    text = files[name]
+    at = text.index("def require_login(") if "def require_login(" in text else len(head)
+    files[name] = text[:at] + _NARROW + pre + text[at:]
+    return files
+
+
+_B1_ENDED = {
+    "library-error-logged": f"try:\n    {_DECODE}\nexcept jwt.InvalidTokenError:\n    log.warning('anonymous')",
+    "header-that-is-missing": "try:\n    uid = int(request.headers['X'])\n    if not {U}: {D}\n"
+                              "except (KeyError, ValueError):\n    pass",
+    "error-read-only-on-one-path": f"try:\n    {_DECODE}\nexcept jwt.ExpiredSignatureError:\n    if request.headers: {{D}}",
+}
+
+
+def _in_a_helper(framework, body):
+    """A check that only calls a helper, whose body is `body`."""
+    user, deny = {"flask": ("session.get('user_id')", "abort(401)"),
+                  "fastapi": ("request.session.get('user')", "raise HTTPException(401)"),
+                  "django": ("request.user.is_authenticated", "raise PermissionDenied")}[framework]
+    helper = _NARROW + "def check(request):\n" + "".join(
+        f"    {line}\n" for line in body.replace("{U}", user).replace("{D}", deny).splitlines())
+    if framework == "fastapi":
+        checks = helper + "def need(request: Request):\n    check(request)\n"
+    else:
+        arg = "" if framework == "flask" else "request"
+        checks = ((_F + "from flask import request\n" if framework == "flask" else _DJ) + helper
+                  + f"def need(f):\n    @wraps(f)\n    def w({arg}):\n        check({arg or 'request'})\n"
+                  f"        return f({arg})\n    return w\n")
+    return _files(framework, checks, _USE[framework])
+
+
+_B1_STILL = {
+    "expired-and-invalid": f"try:\n    {_DECODE}\nexcept jwt.ExpiredSignatureError:\n    {{D}}\n"
+                           "except jwt.InvalidTokenError:\n    raise\nif not {U}: {D}",
+    "returns-401": f"try:\n    {_DECODE}\nexcept jwt.InvalidTokenError:\n    return 'no', 401\nif not {{U}}: {{D}}",
+    "redirects": f"try:\n    {_DECODE}\nexcept jwt.InvalidTokenError:\n    return redirect('/login')\nif not {{U}}: {{D}}",
+    "logs-then-raises": f"try:\n    {_DECODE}\nexcept jwt.InvalidTokenError:\n    log.warning('bad')\n    raise\n"
+                        "if not {U}: {D}",
+    "try-finally": "if not {U}: {D}\ntry:\n    if not {U}: {D}\nfinally:\n    log.debug('done')",
+    "optional-login-then-check": f"try:\n    who = {_DECODE}\nexcept jwt.InvalidTokenError:\n    who = None\n"
+                                 "if not {U}: {D}",
+}
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("case", sorted(_B1_ENDED))
+def test_a_handler_for_one_kind_of_error_ends_a_denial(tmp_path, framework, case):
+    _not_protected(tmp_path, framework, _in_a_helper(framework, _B1_ENDED[case]))
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("case", sorted(_B1_STILL))
+def test_a_handler_that_answers_or_raises_keeps_the_check(tmp_path, framework, case):
+    _protected(tmp_path, framework, _narrow(framework, _B1_STILL[case], "enabled=True"))
+
+
+_LOADED = ("def load(request):\n    try:\n        request.who = " + _DECODE
+           + "\n    except jwt.InvalidTokenError:\n        request.who = None\n")
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+def test_a_loader_that_sets_nothing_before_a_real_check_stays_protected(tmp_path, framework):
+    _protected(tmp_path, framework, _narrow(framework, "load(request)\n" + _FIRST, "enabled=True", _LOADED))
+
+
+def _loader_hook(framework, catch):
+    body = ("    try:\n        request.who = jwt.decode(request.headers.get('a'), 'k', algorithms=['HS256'])\n"
+            f"    except {catch}:\n        request.who = None\n")
+    if framework == "flask":
+        return {"svc/app.py": "from flask import Flask, request\nimport jwt\napp = Flask(__name__)\n"
+                              "@app.before_request\ndef load():\n" + body + "@app.route('/p')\ndef p(): return 'x'\n"}
+    if framework == "fastapi":
+        return {"svc/app.py": _API + "import jwt\napp = FastAPI()\n@app.middleware('http')\n"
+                              "async def load(request: Request, call_next):\n" + body
+                              + "    return await call_next(request)\n@app.get('/p')\ndef p(): return 'x'\n"}
+    return _files(framework, "", "", {
+        "svc/settings.py": "ROOT_URLCONF = 'urls'\nMIDDLEWARE = ['mw.G']\n",
+        "svc/mw.py": "import jwt\nclass G:\n    def __init__(self, g): self.g = g\n    def __call__(self, request):\n"
+                     + body.replace("\n    ", "\n        ").replace("    try", "        try", 1)
+                     + "        return self.g(request)\n"})
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+def test_a_hook_that_only_loads_the_user_is_not_a_login(tmp_path, framework):
+    _not_protected(tmp_path, framework, _loader_hook(framework, "jwt.InvalidTokenError"))
+
+
+def test_a_hook_that_loads_the_user_and_then_checks_stays_protected(tmp_path):
+    files = _loader_hook("flask", "jwt.InvalidTokenError")
+    files["svc/app.py"] = files["svc/app.py"].replace("from flask import Flask, request", "from flask import Flask, request, abort, g")\
+        .replace("request.who = ", "g.user = ").replace("g.user = None\n", "g.user = None\n    if g.user is None: abort(401)\n")
+    _protected(tmp_path, "flask", files)
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+def test_a_check_a_helper_does_under_a_narrow_handler_is_not_proof_in_a_hook(tmp_path, framework):
+    helper = ("def check(request):\n    try:\n        uid = int(request.headers['X'])\n"
+              "        if not request.session.get('user'): raise PermissionError\n"
+              "    except (KeyError, ValueError):\n        pass\n")
+    files = _loader_hook(framework, "jwt.InvalidTokenError")
+    name = "svc/mw.py" if framework == "django" else "svc/app.py"
+    text = files[name]
+    start = text.index("    try:") if framework == "flask" else text.index("try:") - 8 if framework == "django" \
+        else text.index("    try:")
+    end = text.index("request.who = None\n") + len("request.who = None\n")
+    at = text.index("class G") if framework == "django" else text.index("app = ")
+    files[name] = text[:at] + helper + text[at:start] + ("        " if framework == "django" else "    ") \
+        + "check(request)\n" + text[end:]
+    _not_protected(tmp_path, framework, files)
