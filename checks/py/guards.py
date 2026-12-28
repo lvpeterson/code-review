@@ -1725,8 +1725,11 @@ def _may_swallow(project, sym: Symbol, prof: Profile) -> bool:
 def enforced(project, sym: Symbol, prof: Profile) -> bool:
     """A hook or middleware denies. A callee the arguments change, or one with a verifier, counts only when
     what it denies cannot be passed."""
+    roots = [sym]
+    if sym.kind == "class":  # a class does not follow `self.x(...)`: its request methods do
+        roots += filter(None, (find_method(project, sym, n) for n in ("dispatch", "__call__")))
     skip = frozenset(
-        c for c in pyauth.reached(project, sym)[1:]
+        c for c in dict.fromkeys(c for r in roots for c in pyauth.reached(project, r)[1:])
         if (getattr(c.node, "_changed", False) or _may_swallow(project, c, prof)
             or any(isinstance(n, ast.Call) and verifier_call(project, c.module, n, prof) for n in ast.walk(c.node)))
         and not guard_sound(project, c, prof) or _softly(project, c, prof))

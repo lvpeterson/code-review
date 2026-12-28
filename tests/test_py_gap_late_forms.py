@@ -791,3 +791,76 @@ def test_a_correct_helper_beside_a_suppressed_call_stays_protected(tmp_path, fra
     body = "with suppress(Exception):\n    note()\nif not {U}: {D}"
     pre = "from contextlib import suppress\ndef note():\n    log.info('x')\n"
     _protected(tmp_path, framework, _login(framework, "help-hook", body, pre))
+
+
+# -- F-1: a middleware class whose own method swallows the check ----------------------------------
+
+_MW = ("import jwt, logging\nfrom contextlib import suppress\nfrom fastapi import FastAPI, HTTPException, Request\n"
+       "from starlette.middleware.base import BaseHTTPMiddleware\nlog = logging.getLogger(__name__)\n")
+_JWT = "jwt.decode(request.headers['a'], 'k', algorithms=['HS256'])"
+_SESS = "if not request.session.get('user'): raise HTTPException(401)"
+
+
+def _method(name, body, kind="async "):
+    return f"    {kind}def {name}(self, request):\n" + _indent(body, 8)
+
+
+def _dispatch(body):
+    return ("    async def dispatch(self, request, call_next):\n" + _indent(body, 8)
+            + "        return await call_next(request)\n")
+
+
+def _mw(cls, pre="", base="(BaseHTTPMiddleware)"):
+    return {"svc/app.py": _MW + pre + f"class Gate{base}:\n" + cls + "app = FastAPI()\napp.add_middleware(Gate)\n"
+                          "@app.get('/p')\ndef p():\n    return 'x'\n"}
+
+
+def _loads(body, kind="async "):
+    call = "await self.load(request)" if kind else "self.load(request)"
+    return _mw(_dispatch(call) + _method("load", body, kind))
+
+
+_BROAD = "try:\n    " + _JWT + "\nexcept Exception:\n    log.info('x')"
+_ASGI = ("    def __init__(self, app):\n        self.app = app\n    async def __call__(self, scope, receive, send):\n"
+         "        request = Request(scope)\n")
+_OPEN_METHOD = {
+    "broad": _loads(_BROAD),
+    "sync": _loads(_BROAD, ""),
+    "session": _loads("try:\n    " + _SESS + "\nexcept Exception:\n    log.info('x')"),
+    "suppress": _loads("with suppress(Exception):\n    " + _JWT),
+    "deeper": _mw(_dispatch("await self.load(request)") + _method("load", "await self.read(request)")
+                  + _method("read", _BROAD)),
+    "one-handler-lets-through": _loads("try:\n    " + _JWT + "\nexcept jwt.ExpiredSignatureError:\n"
+                                       "    raise HTTPException(401)\nexcept jwt.InvalidTokenError:\n"
+                                       "    request.state.user = None"),
+    "named-authenticate": _mw(_dispatch("await self.authenticate(request)") + _method(
+        "authenticate", "try:\n    " + _JWT + "\nexcept jwt.InvalidTokenError:\n    pass")),
+    "plain-asgi": _mw(_ASGI + "        self.load(request)\n        await self.app(scope, receive, send)\n"
+                      + _method("load", _BROAD, ""), base=""),
+    "inherited-dispatch": _mw("    pass\n", "class Base(BaseHTTPMiddleware):\n" + _dispatch("await self.load(request)")
+                              + _method("load", _BROAD), "(Base)"),
+    # Neither `dispatch` nor `__call__`: what the whole class calls is still looked at.
+    "neither-method": _mw(_method("process_request", "check(request)", ""),
+                          "def check(request):\n    try:\n        " + _JWT + "\n    except Exception:\n        pass\n", ""),
+}
+_CHECKED_METHOD = {
+    "handlers-deny": _loads("try:\n    " + _JWT + "\nexcept jwt.ExpiredSignatureError:\n    raise HTTPException(401)\n"
+                            "except Exception:\n    raise HTTPException(401)"),
+    "log-then-raise": _loads("try:\n    " + _JWT + "\nexcept Exception:\n    log.info('x')\n    raise"),
+    "deny-if-missing": _loads(_SESS),
+    "touch-after": _loads(_SESS + "\ntry:\n    log.info('x')\nexcept Exception:\n    pass"),
+    "exempt-path": _mw(_dispatch("if request.url.path != '/health':\n    await self.load(request)")
+                       + _method("load", _SESS)),
+    "in-dispatch": _mw(_dispatch(_SESS)),
+    "plain-call": _mw("    async def __call__(self, request):\n        " + _SESS + "\n", base=""),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_OPEN_METHOD))
+def test_a_middleware_method_that_swallows_its_check_is_not_proof(tmp_path, case):
+    _not_protected(tmp_path, "fastapi", _OPEN_METHOD[case])
+
+
+@pytest.mark.parametrize("case", sorted(_CHECKED_METHOD))
+def test_a_correct_middleware_method_stays_protected(tmp_path, case):
+    _protected(tmp_path, "fastapi", _CHECKED_METHOD[case])
