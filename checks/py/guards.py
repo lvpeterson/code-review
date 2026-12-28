@@ -1952,6 +1952,53 @@ class _HandsBack:
         return run is not None and self._function(run.node, run, [])
 
 
+class _Made(_HandsBack):
+    """The same reading for a dependency made by a call: what the call hands back is run by the framework, so a
+    function there is proven only when `denies` says that it, as a dependency, runs the check."""
+
+    def __init__(self, project, prof: Profile, known: set, denies: Callable):
+        super().__init__(project, prof, known)
+        self.denies = denies
+
+    def runs(self, node: ast.AST, sym: Symbol) -> bool:
+        key = ("runs", id(node))
+        if key not in self.memo:
+            self.memo[key] = self.denies(node, sym)
+        return self.memo[key]
+
+    def _function(self, node: ast.AST, sym: Symbol, scopes: list):
+        return self.decorated(node, sym, scopes, self.runs(node, sym))  # run, not called for what it returns
+
+    def value(self, v: Optional[ast.AST], sym: Symbol, scopes: list, seen: set):
+        if isinstance(v, (ast.Name, ast.Attribute)) \
+                and not (isinstance(v, ast.Name) and any(v.id in names for names in scopes)):
+            d = dotted_name(v)
+            if d and self.project.ambiguous(sym.module, d):
+                return False
+            held = self.project.resolve(sym.module, d) if d else None
+            if held is not None and held.kind == "assign":  # `admin = require('admin')`, then `return admin`
+                if held in seen:
+                    return self._loop(held)
+                at = Symbol(held.module, held.qualname, held.kind, held.node)
+                return self.value(getattr(held.node, "value", None), at, [], seen | {held})
+        return super().value(v, sym, scopes, seen)
+
+
+def makes_a_check(project, prof: Profile, known: set, denies: Callable, module: str, call: ast.Call,
+                  sym: Symbol) -> bool:
+    """Whether `call`, written in `module` for the project function or class `sym`, hands back on every path
+    something that runs a check."""
+    judge = _Made(project, prof, known, denies)
+    site = (Symbol(module, "<dependency>", "function", call), [], set())
+    try:
+        if sym.kind == "class":
+            return judge._instance(sym, call, site) is True
+        run = callargs.specialise(project, sym, callargs.bind(project, None, module, call, sym))
+        return judge._called(run.node, run, [], call, site, judge._bound(sym, call.func, site[0])) is True
+    except RecursionError:
+        return False
+
+
 def always_wraps(project, sym: Symbol, prof: Profile, known: set, plain: bool = False) -> bool:
     """A login decorator, or a class used as one, never hands back a function that runs no check. `plain`: it is
     written without a call, so it runs with its default options."""
