@@ -1674,26 +1674,34 @@ def _names_of(tree: list) -> BuildNames:
     return out
 
 
+_COMPUTING = frozenset({"named", "getByName", "findByName", "getByPath", "findByPath", "getAt"})
+_ARCHIVE_NAMES = frozenset({"archiveExtension", "extension", "archiveFileName", "archiveName"})
+_GETTING = {"Jar": "jar", "BootJar": "bootJar", "War": "war", "BootWar": "bootWar", "ShadowJar": "shadowJar"}
+
+
 class _Net:
     def __init__(self, declared: set, judged: set, catalogs: frozenset, custom: BuildNames) -> None:
         self.strong = _NET_STRONG | custom.named("strong")
         self.names = _NET_NAMES | custom.named("strong", "weak")
+        self.zips = custom.named("zip")
         self.declared = declared
         self.judged = judged          # first-token positions of the statements the packaging reader judged
         self.catalogs = catalogs
         self.found: list[tuple[str, int]] = []      # (task name, position)
 
     def walk(self, stmts: list, plugins: bool = False) -> None:
-        work = [(s, plugins) for s in reversed(stmts)]
+        work = [(s, plugins, False) for s in reversed(stmts)]
         while work:
-            st, inside = work.pop()
+            st, inside, in_tasks = work.pop()
             if not st.toks:
                 continue
+            self.computed(st.toks, in_tasks)
             self.statement(st, inside)
             inside = inside or _bare(st.toks, "plugins")
+            in_tasks = in_tasks or _net_text(st.toks[0]) == "tasks"
             inner = [Stmt(t.inner, st.blocks) for t in st.toks if t.kind == "str" and t.inner]
             inner += [s for t in st.toks if t.kind == "block" for s in st.blocks[t.index].stmts]
-            work += [(s, inside) for s in reversed(inner)]
+            work += [(s, inside, in_tasks) for s in reversed(inner)]
 
     def mentions(self, T: list, plugins: bool) -> list[int]:
         out = []
@@ -1774,6 +1782,8 @@ class _Net:
         if T[0].kind == "id" and T[0].name in ("import", "package"):
             return
         self.all_tasks(T)
+        self.blocks = st.blocks
+        self.zip_artifact(T)
         hits = self.mentions(T, plugins)
         if not hits:
             return
@@ -1783,6 +1793,81 @@ class _Net:
         if i < len(T) and self.form(st, i, hits):
             return
         self.found.append((_net_text(T[hits[0]]).rsplit(":", 1)[-1], T[hits[0]].pos))
+
+    def computed(self, T: list, in_tasks: bool) -> None:
+        """A task looked up by a name that is not a literal, then configured or kept: it may be a packaging task."""
+        n = len(T)
+        if n > _MAX_STMT:
+            return
+        for i, t in enumerate(T):
+            if t.kind != "id":
+                continue
+            end = None                          # the index behind a lookup with a computed name
+            if t.name == "tasks" and i + 2 < n and _is_open(T[i + 1], "["):
+                m = _match(T, i + 1)
+                if m is not None and not (m == i + 3 and T[i + 2].kind == "str" and not T[i + 2].interp):
+                    end = m + 1
+            elif t.name == "tasks" and i + 2 < n and _is_op(T[i + 1], ".") and T[i + 2].kind == "str" and T[i + 2].interp:
+                end = i + 3
+            elif t.name in _COMPUTING and (in_tasks and (not i or not _is_op(T[i - 1], "."))
+                                           or i >= 2 and _is_op(T[i - 1], ".", "?.") and _net_text(T[i - 2]) == "tasks"):
+                end = self.computed_call(T, i)
+            if end is not None and self.configured(T, i, end):
+                self.found.append(("(computed name)", t.pos))
+
+    @staticmethod
+    def computed_call(T: list, i: int) -> int | None:
+        """The index behind `named(x)` and the like at T[i] when the name is not a literal string, else None."""
+        seg, end = _pkg_segment(T, i, False)
+        a, n = i + 1, len(T)
+        if a < n and _is_op(T[a], "<"):
+            while a < n and not _is_open(T[a], "("):
+                a += 1
+        if a >= n or _pkg_by_types(seg.types, False) == "other":
+            return None                          # `named(x, Test)`: a task of another kind
+        if _is_open(T[a], "("):
+            m = _match(T, a)
+            if m is None or m == a + 1:
+                return None
+            first, stop, a = a + 1, m + 1, m
+        elif T[a].kind in ("id", "str"):
+            first, stop = a, end = a, end
+        else:
+            return None
+        literal = T[first].kind == "str" and not T[first].interp \
+            and (first + 1 >= n or T[first + 1].kind in ("close", "block") or _is_op(T[first + 1], ","))
+        return None if literal else stop
+
+    def configured(self, T: list, i: int, end: int) -> bool:
+        n = len(T)
+        if self.only_read(T, end - 1):
+            return False
+        rest = end
+        while rest < n and (T[rest].kind == "close" or _is_op(T[rest], "!!", "?")):
+            rest += 1
+        member = rest < n and (_is_op(T[rest], ".", "?.") or _net_text(T[rest]) == "as")
+        if _net_text(T[0]) in ("if", "while"):
+            return member                       # a block behind the condition is not a configuration of the task
+        used = member or (rest < n and T[rest].kind == "block")
+        return used or not any(_net_text(t) in _NET_REF_VERBS for t in T[:i])
+
+    def zip_artifact(self, T: list) -> None:
+        """A `Zip` or `Tar` task that names its file `.jar` / `.war`, or unpacks a packaging task's file: another artifact."""
+        if len(T) > _MAX_STMT or not any(_net_text(t) in self.zips | {"Zip", "Tar"} for t in T):
+            return
+        work = [(T, self.blocks)]
+        while work:
+            toks, blocks = work.pop()
+            for k, t in enumerate(toks):
+                if t.kind == "block":
+                    work += [(s.toks, s.blocks) for s in blocks[t.index].stmts]
+                elif t.kind == "id" and t.name in _ARCHIVE_NAMES:
+                    if any(x.kind == "str" and x.value.lower().rsplit(".", 1)[-1] in ("jar", "war") for x in toks[k + 1:k + 6]):
+                        self.found.append(("Zip", t.pos))
+                elif t.kind == "id" and t.name == "zipTree" and k + 1 < len(toks):
+                    m = _match(toks, k + 1) if _is_open(toks[k + 1], "(") else None
+                    if any(_net_text(x) in self.names | _NET_STRONG for x in toks[k + 1:m or len(toks)]):
+                        self.found.append(("Zip", t.pos))
 
     def all_tasks(self, T: list) -> None:
         """A closure held in a variable, or a loop, that reaches every task or every task of a type."""
@@ -1856,7 +1941,13 @@ class _Net:
             return None
         name = T[j].name
         names: list = []
-        if name == "task" and not declares:
+        if name == "getting":
+            seg, end = _pkg_segment(T, j, False)
+            var = _net_text(T[i + 1]) if declares else ""
+            if not var or [_GETTING[x] for x in seg.types if x in _GETTING] != [var]:
+                return None                             # only a variable with the task's own name
+            names, new = seg.types, True
+        elif name == "task" and not declares:
             seg, end = _pkg_segment(T, j, False)
             if j + 1 < n and T[j + 1].kind in ("id", "str"):
                 _, end = _pkg_segment(T, j + 1, False)

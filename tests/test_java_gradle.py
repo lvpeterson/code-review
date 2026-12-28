@@ -716,3 +716,73 @@ def test_a_rename_or_relocate_of_security_is_unknown(tmp_path, key):
 ])
 def test_an_unrelated_rename_or_relocate_changes_nothing(tmp_path, body):
     assert gradle_app(tmp_path, body) == ("protected", [])
+
+
+# -- computed task names ----------------------------------------------------------------------------------------------
+_COMPUTED = {
+    "concat": (_DEPS + "tasks.getByName('boot' + 'Jar').classpath = deps", False),
+    "index": (_DEPS + 'def p = \'boot\'\ntasks["${p}Jar"].classpath = deps', False),
+    "named-block": ("def p = slim()\ntasks.named(p) { %s }" % _X, False),
+    "find": (_DEPS + "def p = slim()\ntasks.findByName(p)?.classpath = deps", False),
+    "get-at": (_DEPS + "def p = slim()\ntasks.getAt(p).classpath = deps", False),
+    "stored": (_DEPS + "def p = slim()\ndef t = tasks.getByName(p)\nt.classpath = deps", False),
+    "property": (_DEPS + 'def p = \'boot\'\ntasks."${p}Jar".classpath = deps', False),
+    "inside-tasks": ("def p = slim()\ntasks { named(p) { %s } }" % _X, False),
+    "cast": (_DEPS + "def p = slim()\n(tasks.getByName(p) as BootJar).classpath = deps", False),
+}
+
+
+@pytest.mark.parametrize("key", _COMPUTED)
+def test_a_computed_task_name_that_is_configured_is_unknown(tmp_path, key):
+    check_unknown(tmp_path, _COMPUTED[key])
+
+
+@pytest.mark.parametrize("body", [
+    "def p = 'test'\ntasks.build { dependsOn tasks.named(p) }",
+    "def p = slim()\nif (tasks.findByName(p)) { println 'x' }",
+    "def p = 'test'\ntasks.named(p, Test) { useJUnitPlatform() }",
+    "tasks.named('test') { useJUnitPlatform() }",
+])
+def test_a_computed_task_name_that_is_only_used_changes_nothing(tmp_path, body):
+    assert gradle_app(tmp_path, body) == ("protected", [])
+
+
+# -- Kotlin `by tasks.getting` ----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("body", [
+    'val jar by tasks.getting(Jar::class) { manifest { attributes("a" to "b") } }',
+    'val jar by tasks.getting(Jar::class) { enabled = false }',
+    'val bootJar by tasks.getting(BootJar::class) { mainClass.set("x.App") }\nbootJar.enabled = false',
+])
+def test_a_getting_delegate_with_the_tasks_own_name_is_read(tmp_path, body):
+    assert gradle_app(tmp_path, body, True) == ("protected", [])
+
+
+@pytest.mark.parametrize("body", [
+    'val j by tasks.getting(Jar::class) { enabled = false }',
+    'val jar by tasks.getting(BootJar::class) { enabled = false }',
+    'val bootJar by tasks.getting(BootJar::class) { exclude("**/spring-security*.jar") }',
+    'val bootJar by tasks.getting(BootJar::class) { }\nbootJar.exclude("**/spring-security*.jar")',
+    'val d = slim()\nval jar by tasks.getting(Jar::class) { from(d) }',
+])
+def test_a_getting_delegate_that_may_drop_content_is_unknown(tmp_path, body):
+    check_unknown(tmp_path, (body, True))
+
+
+# -- a different artifact ---------------------------------------------------------------------------------------------
+_ZIPS = {
+    "extension": (_DEPS + "bootJar { enabled = false }\ntask fat(type: Zip) { from deps\n archiveExtension = 'jar' }", False),
+    "extension-later": (_DEPS + "task fat(type: Zip) { from deps }\nfat.archiveExtension = 'war'", False),
+    "repack": ("tasks.register('strip', Zip) { from zipTree(bootJar.archiveFile.get()) }", False),
+    "tar": ("task fat(type: Tar) { from zipTree(jar.archiveFile) }", False),
+    "kotlin": ('tasks.register<Zip>("fat") { archiveExtension.set("jar") }', True),
+}
+
+
+@pytest.mark.parametrize("key", _ZIPS)
+def test_a_zip_that_makes_another_jar_is_unknown(tmp_path, key):
+    check_unknown(tmp_path, _ZIPS[key])
+
+
+def test_a_distribution_zip_changes_nothing(tmp_path):
+    body = "tasks.register('dist', Zip) { from(tasks.jar)\n from(bootJar.archiveFile) }"
+    assert gradle_app(tmp_path, body) == ("protected", [])
