@@ -1,5 +1,6 @@
 """JS-CFG-001: CORS configured to allow any origin (bare `cors()`, `origin: '*'`,
-`origin: true`, or an origin function that reflects the request origin).
+`origin: true`, or an origin function that reflects the request origin). `@koa/cors` defaults to `*`; before version 4, and with
+`credentials`, it answers with the request's own origin.
 
 Options the engine cannot read (a param, a call result, a spread) are reported at
 REVIEW confidence, never skipped."""
@@ -10,7 +11,8 @@ from checks.jsengine.findings import js_finding
 from checks.jsengine.ir import iter_calls
 from core.models import Finding
 
-_CORS = {"npm:cors#default", "npm:hono/cors#cors"}
+_KOA_CORS = "npm:@koa/cors#default"
+_CORS = {"npm:cors#default", "npm:hono/cors#cors", _KOA_CORS}
 _TITLE = "CORS allows any origin"
 
 
@@ -108,7 +110,18 @@ def _origin_verdict(model, file, fn, obj, ofile) -> str:
     return "review"
 
 
-def _evaluate(model, file, fn, call) -> tuple[str, bool] | None:
+def _reflected(obj) -> bool:
+    """@koa/cors: `credentials` (or what may be) with no `origin` answers with the request's origin."""
+    known, origin = _prop(obj, "origin")
+    if origin is not None or not known:
+        return False
+    known, creds = _prop(obj, "credentials")
+    if creds is None:
+        return not known
+    return not (creds.get("k") == "bool" and creds.get("v") is False)
+
+
+def _evaluate(model, file, fn, call, koa=False) -> tuple[str, bool] | None:
     """(verdict, credentials) or None when the call is not flagged."""
     args = call.get("args") or []
     if not args:
@@ -117,6 +130,8 @@ def _evaluate(model, file, fn, call) -> tuple[str, bool] | None:
     if len(resolved) != 1 or resolved[0][0].kind != "obj" or resolved[0][1] is None:
         return "review", False
     origin, obj = resolved[0]
+    if koa and _reflected(obj):
+        return "reflected", True
     verdict = _origin_verdict(model, file, fn, obj, origin.file)
     if verdict == "ok":
         return None
@@ -134,7 +149,7 @@ def check(model) -> list[Finding]:
                 found = bindings.origins(model, rel, call["callee"], fn)
                 if len(found) != 1 or found[0].kind != "npm" or found[0].key not in _CORS:
                     continue
-                res = _evaluate(model, rel, fn, call)
+                res = _evaluate(model, rel, fn, call, found[0].key == _KOA_CORS)
                 if res is None:
                     continue
                 verdict, creds = res
@@ -142,6 +157,9 @@ def check(model) -> list[Finding]:
                 if review:
                     desc = ("The CORS options could not be resolved to a literal, so the engine "
                             "could not tell whether any origin is allowed. Verify manually.")
+                elif verdict == "reflected":
+                    desc = ("The CORS configuration reflects the request's origin, with credentials enabled: "
+                            "any site can make requests with the user's cookies.")
                 else:
                     desc = ("The CORS configuration allows requests from any origin"
                             + (" with credentials enabled." if creds else "."))

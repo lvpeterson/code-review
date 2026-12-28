@@ -55,7 +55,7 @@ def event_never_denies(model, events: dict[str, list[RouterEvent]]) -> list[tupl
             args = ev.args if ev.kind == "use" else ev.args[:-1]
             for a in args:
                 try:
-                    c = auth.classify_full(model, ev.file, a, ev.fn)
+                    c = auth.classify_full(model, ev.file, a, ev.fn, koa=ev.koa)
                 except RecursionError:
                     auth.too_deep(model, ev.file, ev.line)
                     continue

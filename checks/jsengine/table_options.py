@@ -40,6 +40,10 @@ OPTIONS: dict[str, dict] = {
     "npm:@clerk/express#requireAuth": {"signInUrl": PLAIN, "signUpUrl": PLAIN},
     "npm:express-basic-auth#default": {"users": KEY, "challenge": PLAIN, "realm": PLAIN,
                                        "unauthorizedResponse": PLAIN},
+    "npm:koa-jwt#default": {"secret": KEY, "algorithms": ALGS, "audience": PLAIN, "issuer": PLAIN,
+                            "key": PLAIN,  # where on `ctx.state` the payload is put
+                            "cookie": PLAIN, "tokenKey": PLAIN, "debug": PLAIN, "passthrough": FALSE},
+    "npm:koa-basic-auth#default": {"name": PLAIN, "pass": KEY, "realm": PLAIN},
     "npm:hono/jwt#jwt": {"secret": KEY, "alg": ALGS, **_HONO_TOKEN},
     "npm:hono/jwk#jwk": {"jwks_uri": KEY, "alg": ALGS, "allow_anon": FALSE, **_HONO_TOKEN},
     "npm:hono/basic-auth#basicAuth": {"username": PLAIN, "password": KEY, "realm": PLAIN},
@@ -48,6 +52,8 @@ OPTIONS: dict[str, dict] = {
 _EVERY_ARGUMENT = {"npm:hono/basic-auth#basicAuth"}  # basicAuth(user, ...moreUsers)
 _STRING_ARGUMENT = {"npm:connect-ensure-login#ensureLoggedIn"}  # ensureLoggedIn('/login')
 _WEAK_WHEN = {"credentialsRequired": False, "passthrough": True, "authRequired": False, "allow_anon": True}
+# without these the middleware is not known to check anything it was told
+_REQUIRED = {"npm:koa-jwt#default": ("secret",), "npm:koa-basic-auth#default": ("name", "pass")}
 
 
 def _entry(key: str):
@@ -121,6 +127,8 @@ def refusal(model, origin, fn) -> str | None:
         return "it is called with an argument the engine does not read"
     elif len(args) > 1 and entry not in _EVERY_ARGUMENT:
         return "it is called with more arguments than the engine reads"
+    if entry in _REQUIRED and not args:
+        return f"it is given no {' and '.join(_REQUIRED[entry])}"
     for a in args:
         if a.get("k") == "spread":
             return "options could not be read"
@@ -131,6 +139,9 @@ def refusal(model, origin, fn) -> str | None:
                 return "options could not be read"
             if UNREADABLE in opts:
                 return "an options variable is changed after it is defined or handed to other code"
+            missing = [n for n in _REQUIRED.get(entry, ()) if n not in opts]
+            if missing:
+                return f"it is given no {' and '.join(missing)}"
             for name, value in opts.items():
                 if literal_bool(value) is not None and _WEAK_WHEN.get(name) is literal_bool(value):
                     return f"{name} is {str(literal_bool(value)).lower()}, so requests without credentials pass"

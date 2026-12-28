@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable
 
-from checks.jsengine import once
+from checks.jsengine import objuse, once
 from checks.jsengine.bindings import Origin, object_identity, origins
 from checks.jsengine.common import call_sites, is_test_file, request_fields, text_of, unrun
 from checks.jsengine.exprs import is_name, nodes
@@ -57,6 +57,8 @@ class RouterEvent:
     children: list[str] = field(default_factory=list)  # mount events: child router identities
     meta: dict = field(default_factory=dict)  # path_regex, path_dynamic, router_ambiguous
     site: dict | None = field(default=None, compare=False, repr=False)  # the registering call expr
+    koa: bool = False  # the event belongs to a framework whose middleware takes a context and `next`
+    own: str = ""  # the prefix the router gives its own routes and what is mounted on it
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,10 @@ class FrameworkSpec:
     derive_prop: str | None = None  # method returning a new identity with a prefix (Hono `basePath`)
     passthrough: frozenset = frozenset()  # methods that return their receiver (Hono chaining)
     route_chain: bool = False  # `<r>.route(p).get(a)` chains (Express)
+    mount_via: frozenset = frozenset()  # methods whose result mounts their receiver (`router.routes()`)
+    mount_fns: frozenset = frozenset()  # npm symbols `f(prefix?, target)`
+    compose_fns: frozenset = frozenset()  # npm symbols taking an array that runs in sequence
+    own_prefix: Callable | None = None  # (ctx, Origin) -> [(text, flags)]
 
 
 def _express_shape(prop, args):
@@ -314,6 +320,10 @@ def _is_middleware_origin(ctx, o) -> bool:
     """Is `o` shown to be something `use` runs: a function, a router, or what a package gives?"""
     if o.kind in ("func", "class") or ctx.spec.is_router(o):
         return True
+    if o.kind == "method" and o.base is not None and ctx.spec.mount_via:
+        # `router.routes()`, `router.allowedMethods()`, `jwt(..).unless(..)`
+        return (ctx.spec.is_router(o.base) and o.key in ctx.spec.mount_via | {"allowedMethods"}
+                or o.key == "unless" and o.base.key.startswith("npm:"))
     return o.kind in ("npm", "call", "new") and o.key.startswith("npm:") and not _is_value_read(o.key)
 
 
@@ -379,6 +389,7 @@ def _on_its_line(ctx, origin) -> str:
 def _identity(ctx, origin) -> str:
     """The identity of the router, noting those that may be more than one object."""
     key = _on_its_line(ctx, origin)
+    ctx.model.cache.setdefault("js_router_origins", {})[key] = origin
     if once.shared(ctx.model, origin):
         ctx.model.cache.setdefault("js_shared_routers", {})[key] = origin
     return key
@@ -413,7 +424,8 @@ def _maker(ctx, rel, fn, line, order, site=None):
         if unresolved:
             meta["router_unresolved"] = True
         ev = RouterEvent(_identity(ctx, origin), order, kind, path, ev_args, rel, line, rel, fn,
-                         verb=verb, methods=methods, children=children or [], meta=meta, site=site)
+                         verb=verb, methods=methods, children=children or [], meta=meta, site=site,
+                         koa=bool(ctx.spec.mount_via))
         return ev, ctx.spec.is_app(origin)
     return make
 
@@ -423,6 +435,10 @@ def _events_for_call(ctx, rel, fn, c, prop, order):
     spec = ctx.spec
     if prop == spec.derive_prop:
         return _derive_events(ctx, rel, fn, c, prop, make)
+    if prop == "use" and (spec.mount_via or spec.mount_fns or spec.compose_fns):
+        return _composed_use_events(ctx, rel, fn, c, make, order)
+    if prop == "prefix" and spec.own_prefix is not None:
+        return _prefix_events(ctx, rel, fn, c, make)
     if prop == "use" or prop == spec.mount_prop:
         return _use_events(ctx, rel, fn, c, prop, make)
     return _route_events(ctx, rel, fn, c, prop, make)
@@ -507,6 +523,145 @@ def _use_events(ctx, rel, fn, c, prop, make):
     return out
 
 
+def _prefix_events(ctx, rel, fn, c, make):
+    """`router.prefix(p)`: recorded for `own_prefix`."""
+    args = c.get("args") or []
+    routers, mixed, unres = _router_origins(ctx, rel, c["callee"]["obj"], fn)
+    out = []
+    for origin in routers or unres:
+        text, flags = _path_one(args[0]) if args else (_DYNAMIC, {"path_dynamic": True})
+        out.append(make(origin, mixed, "prefix", text, flags, [], unresolved=not routers))
+    return out
+
+
+# -- `use` where a mount is what a call returns (Koa) --------------------------
+
+def _package_call(o, keys) -> bool:
+    return o.kind == "call" and o.key in keys
+
+
+def _mount_prefix(e) -> tuple[str, dict]:
+    """The prefix argument of a mount function; a trailing slash changes what it matches."""
+    text, flags = _path_one(e)
+    if flags or not text.startswith("/") or text != "/" and text.endswith("/"):
+        return _DYNAMIC, {"path_dynamic": True}
+    return text, {}
+
+
+def _literal_items(model, rel, e):
+    """The items of the array a compose function is given: written in the call, or held in a variable
+    that nothing else refers to. None otherwise."""
+    if e.get("k") == "name":
+        found = objuse.private(model, rel, e)
+        if found is None or len(found[1]) != 1:
+            return None
+        e = found[0]
+    if e.get("k") != "arr":
+        return None
+    items = e.get("items") or []
+    return None if any(i.get("k") == "spread" for i in items) else items
+
+
+def _expand(ctx, rel, fn, e, depth=0):
+    """What the middleware expression `e` of a `use` does, in the order it runs:
+    ("mount", [child origins], [(prefix text, flags)], mixed) or ("mw", expr, [(prefix, flags)])."""
+    spec = ctx.spec
+    found = origins(ctx.model, rel, e, fn)
+    if depth < 4 and found:
+        via = [o for o in found if o.kind == "method" and o.key in spec.mount_via and o.base is not None]
+        kids = []
+        for o in via:
+            kids += _classify(ctx, [o.base])[0]
+        if kids:
+            return [("mount", list(dict.fromkeys(kids)), [], len(via) != len(found) or len(kids) > 1)]
+        if len(found) == 1 and found[0].file == rel and found[0].site is not None:
+            args = found[0].site.get("args") or []
+            if _package_call(found[0], spec.mount_fns) and args:
+                prefix = _mount_prefix(args[0]) if len(args) > 1 else ("/", {})
+                target = args[1] if len(args) > 1 else args[0]
+                inner = _expand(ctx, rel, fn, target, depth + 1)
+                apps = [o for o in _router_origins(ctx, rel, target, fn)[0] if spec.is_app(o)]
+                if apps:  # a mount function takes an app as well as middleware
+                    inner = [("mount", apps, [], False)]
+                return [(x[0], x[1], [prefix] + x[2], *x[3:]) if x[0] == "mw" else
+                        ("mount", x[1], [prefix] + x[2], x[3]) for x in inner]
+            if _package_call(found[0], spec.compose_fns) and args:
+                items = _literal_items(ctx.model, rel, args[0])
+                if items is not None:
+                    parts = [x for i in items for x in _expand(ctx, rel, fn, i, depth + 1)]
+                    if any(x[0] == "mount" for x in parts):
+                        return parts
+    return [("mw", e, [])]
+
+
+def _composed_use_events(ctx, rel, fn, c, make, order):
+    """One event for each thing a `use` call runs, so that middleware before a router in one call
+    covers it and middleware after does not."""
+    spec = ctx.spec
+    args = c.get("args") or []
+    routers, mixed, unres = _router_origins(ctx, rel, c["callee"]["obj"], fn)
+    if not args or not routers and not unres:
+        return []
+    alts = [(None, {}, args)]
+    if _is_path_like(args[0]) and not _middleware_list(ctx, rel, fn, args):
+        alts = [(t, f, args[1:]) for t, f in _paths(args[0])]
+    elif len(args) >= 2 and args[0].get("k") != "spread":
+        pa = _prefix_alts(ctx, rel, fn, args[0])
+        if pa:
+            alts = [(None, {}, args) if x is _MW else (x[0], x[1], args[1:]) for x in pa]
+    one_of_several = bool(routers) and _one_of_several(ctx, rel, c["callee"]["obj"], fn)
+    out = []
+    for origin in routers or unres:
+        app = spec.is_app(origin)
+        for text, flags, rest in alts:
+            if app:  # `app.use` takes one middleware; further arguments are ignored
+                rest = args[:1]
+                if text is not None:
+                    text, flags = _DYNAMIC, {"path_dynamic": True}
+            items = [x for a in rest for i in ((a.get("items") or []) if a.get("k") == "arr" else [a])
+                     for x in _expand(ctx, rel, fn, i)]
+            for n, item in enumerate(items):
+                made = _use_item(ctx, origin, mixed, not routers, text, flags, item, one_of_several, make)
+                if made is not None:
+                    ev = made[0]
+                    ev.order = order + (n, len(out))
+                    out.append(made)
+    return out
+
+
+def _use_item(ctx, origin, mixed, unresolved, text, flags, item, one_of_several, make):
+    kind, what, prefixes = item[0], item[1], item[2]
+    fl = dict(flags)
+    joined = text
+    if prefixes:
+        for _, f in prefixes:
+            fl.update(f)
+        joined = join_path_segments(*[t for t in [text, *[p for p, _ in prefixes]] if t])
+        if fl.get("path_dynamic"):
+            joined = _DYNAMIC
+    if kind == "mw":
+        if unresolved:
+            return None  # an unresolved receiver: only a mounted router has registration shape
+        if prefixes:
+            fl["mounted_at"] = joined
+            # inside a router it compares the whole request path, not the path below the router
+            if not ctx.spec.is_app(origin) and any(t != "/" for t, _ in prefixes):
+                fl["path_dynamic"] = True
+        if one_of_several:
+            fl["one_of_several"] = True
+        return make(origin, mixed, "use", joined, fl, [what])
+    if item[3]:
+        fl["router_ambiguous"] = True
+    if prefixes:
+        fl["by_mount_fn"] = True
+    elif not ctx.spec.is_app(origin):
+        fl["copies"] = True  # a router takes a copy of what the child has now
+    ev, is_app = make(origin, mixed, "mount", joined if joined is not None else "/", fl, [],
+                      children=[_identity(ctx, k) for k in what], unresolved=unresolved)
+    ev.args = [{"k": "null", "line": ev.line}]  # the mounted router is not middleware of the mount
+    return ev, is_app
+
+
 def _route_events(ctx, rel, fn, c, prop, make):
     """Verb calls: direct on a router, or on a `route()` chain."""
     spec = ctx.spec
@@ -545,16 +700,35 @@ def _route_events(ctx, rel, fn, c, prop, make):
 
 # -- composition ----------------------------------------------------------------
 
-def _chains(router, parents, shared, seen=()):
+def _chains(router, parents, shared, own, seen=()):
     """[(prefix entries [(text, flags)], root identity)] from root down. Where a router may be more
-    than one object, its mounts are not followed: it is the root."""
+    than one object, its mounts are not followed: it is the root. `own` is {router: its own prefix
+    entries}."""
     ups = parents.get(router)
+    mine = own.get(router, [])
     if not ups or router in seen or router in shared:
-        return [([], router)]
+        return [(list(mine), router)]
     out = []
     for parent, ev in ups:
-        for pre, root in _chains(parent, parents, shared, seen + (router,)):
-            out.append((pre + [(ev.path or "/", ev.meta)], root))
+        for pre, root in _chains(parent, parents, shared, own, seen + (router,)):
+            out.append((pre + [(ev.path or "/", ev.meta)] + mine, root))
+    return out
+
+
+def _own_prefixes(ctx, events) -> dict:
+    """{router identity: the prefix entries of the router itself}, noted on its events."""
+    out: dict = {}
+    if ctx.spec.own_prefix is None:
+        return out
+    for key, evs in events.items():
+        origin = ctx.model.cache.get("js_router_origins", {}).get(key)
+        if origin is None:
+            continue
+        got = ctx.spec.own_prefix(ctx, origin, [e for e in evs if e.kind == "prefix"])
+        if got:
+            out[key] = got
+            for e in evs:
+                e.own = got[0][0]
     return out
 
 
@@ -645,11 +819,12 @@ def discover_routes(model, spec: FrameworkSpec) -> tuple[list[Route], dict[str, 
     found = model.cache.get("js_shared_routers", {})
     ctx = _Ctx(model, spec)
     shared = set(found) - once.own_copies(model, found, events, lambda evs: _same_for_every_call(ctx, evs))
+    own = _own_prefixes(ctx, events)
     pathless = model.cache.setdefault("js_pathless_routes", set())
     routes: list[Route] = []
     listed: set = set()
     for ev in route_events:
-        for prefixes, root in _chains(ev.router, parents, shared):
+        for prefixes, root in _chains(ev.router, parents, shared, own):
             if root in shared:  # listed once, whatever the number of mounts
                 path = join_path_segments(*[p for p, _ in prefixes], ev.path or "/")
                 if (id(ev), path) not in listed:

@@ -14,6 +14,7 @@ to the route and combines the middleware that provably precedes it.
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -25,11 +26,11 @@ from checks.jsengine.exprs import hidden_writes, is_test_file as _is_test_file, 
 from checks.jsengine.exprs import nodes as _nodes
 from checks.jsengine.exprs import prop_of as _prop_of
 from checks.jsengine.ir import FunctionIR, iter_calls
-from checks.jsengine.common import call_sites, is_generator, load_kind, text_of as _text
+from checks.jsengine.common import call_sites, is_generator, load_kind, text_of as _text, unrun
 from checks.jsengine.passport_reg import registrations
 from checks.jsengine.options import MAX_DEPTH as _MAX_DEPTH
 from checks.jsengine.options import plain_value as _plain_value
-from checks.jsengine.routes_express import RouterEvent
+from checks.jsengine.routes_express import RouterEvent, _literal_items
 from core.models import Route
 from core.paths import join_path_segments
 
@@ -82,6 +83,76 @@ def _sequence(items: list[_Cls]) -> _Cls:
 # -- expression helpers ---------------------------------------------------------
 
 # -- classification -------------------------------------------------------------
+
+@contextmanager
+def _dialect(model, koa: bool):
+    """Judge middleware as Koa's (a context and `next`, `ctx.throw`, `koa-compose`) while inside."""
+    before = model.cache.get("jsauth_koa", False)
+    model.cache["jsauth_koa"] = koa
+    try:
+        yield
+    finally:
+        model.cache["jsauth_koa"] = before
+
+
+def _is_koa(model) -> bool:
+    return model.cache.get("jsauth_koa", False)
+
+
+def _state_holder(e) -> bool:
+    return isinstance(e, dict) and (e.get("k") == "name" and e.get("id") == "state"
+                                    or e.get("k") == "member" and e.get("prop") == "state")
+
+
+def _may_hold_secret(e) -> bool:
+    """May an object written as or into `ctx.state` carry a `secret`?"""
+    if not isinstance(e, dict) or e.get("k") != "obj":
+        return True
+    return any(p.get("spread") or p.get("key") in (None, "secret") for p in e.get("props") or [])
+
+
+def _context_writes(model) -> set:
+    """What the project writes that changes how Koa middleware denies: "secret" (`ctx.state.secret`
+    overrides the `secret` option of koa-jwt), "deny" (`throw` or `assert` of a context replaced)."""
+    if "jsauth_context_writes" in model.cache:
+        return model.cache["jsauth_context_writes"]
+    out: set = set()
+    for rel, f in model.ir.items():
+        if hidden_writes(model, rel):
+            out |= {"secret", "deny"}
+        if unrun(model, rel):
+            continue
+        for fn in f.functions:
+            for n in _nodes(fn.body):
+                k = n.get("k")
+                if k in ("assign", "assignx"):
+                    t = n.get("target") or {}
+                    if t.get("k") != "member":
+                        continue
+                    base, prop = t.get("obj") or {}, t.get("prop")
+                    own = base.get("k") == "name" and base.get("id") == "this"
+                    if (prop == "secret" and not own and _text(base) != "process.env"
+                            or prop is None and _state_holder(base)
+                            or prop == "state" and not own and _may_hold_secret(n.get("value"))):
+                        out.add("secret")
+                    if prop in ("throw", "assert") and not own:
+                        out.add("deny")
+                elif k == "call":
+                    callee, args = n.get("callee") or {}, n.get("args") or []
+                    if (callee.get("prop") in ("assign", "defineProperty") and len(args) >= 2
+                            and args[0].get("k") == "member" and args[0].get("prop") == "context"):
+                        out.add("deny")  # `app.context` is the prototype of every `ctx`
+                    if (callee.get("prop") in ("assign", "defineProperty", "set") and len(args) >= 2
+                            and _state_holder(args[0])):
+                        if callee["prop"] == "assign":
+                            risky = any(_may_hold_secret(a) for a in args[1:])
+                        else:
+                            risky = args[1].get("k") != "str" or args[1].get("v") == "secret"
+                        if risky:
+                            out.add("secret")
+    model.cache["jsauth_context_writes"] = out
+    return out
+
 
 def _memo(model, name: str) -> dict:
     return model.cache.setdefault(name, {})
@@ -151,6 +222,8 @@ def _weak_auth(model, origin) -> str | None:
             return assumptions.STATE_REASON
         if writes.unread_writes(model):
             return "server state may be written in a file the engine does not analyse, or in a test file"
+    if pkg == "koa-jwt" and "secret" in _context_writes(model):
+        return "`ctx.state.secret` overrides the secret option, and the project may write it"
     fn = _top_fn(model, origin.file)
     args = site.get("args") or []
     if fn is None:
@@ -224,6 +297,38 @@ def _strings(e):
             yield from (p for p in n.get("parts") or [] if isinstance(p, str))
 
 
+def _context_deny(n: dict, context: str) -> str | None:
+    """`ctx.throw(401)`, `ctx.assert(x, 401)` and `ctx.status = 401` on the context parameter."""
+    def on_context(t, *props):
+        base = t.get("obj") or {}
+        if base.get("k") == "member" and base.get("prop") == "response":
+            base = base.get("obj") or {}
+        return t.get("k") == "member" and t.get("prop") in props and base.get("k") == "name" \
+            and base.get("id") == context
+
+    if n.get("k") == "call":
+        callee, args = n.get("callee") or {}, n.get("args") or []
+        if on_context(callee, "throw") and args and _is_deny_status(args[0]):
+            return "throw(401/403)"
+        if on_context(callee, "assert") and len(args) > 1 and _is_deny_status(args[1]):
+            return "assert(..., 401/403)"
+    elif n.get("k") == "assign" and on_context(n.get("target") or {}, "status") and _is_deny_status(n.get("value")):
+        return "status = 401/403"
+    return None
+
+
+def _only_next(body, nexts) -> bool:
+    """Is `body` nothing but calls of `next`?"""
+    def is_next(s):
+        e = s.get("e") or {}
+        if e.get("k") == "await":
+            e = e.get("e") or {}
+        callee = e.get("callee") or {}
+        return s.get("k") in ("expr", "return") and e.get("k") == "call" and callee.get("k") == "name" \
+            and callee.get("id") in nexts
+    return bool(body) and all(is_next(s) for s in body)
+
+
 def _deny_hit(n: dict) -> str | None:
     """A description when node `n` is a way to deny the request, else None."""
     k = n.get("k")
@@ -274,9 +379,18 @@ def _first_deny(model, rel, f: FunctionIR, nexts, hinted: bool):
     """(line, description) of the first deny form anywhere in the function, nested functions included."""
     found = list(flow.tree(model.ir[rel], f))
     catch = {n["param"] for n in found if n.get("k") == "try" and n.get("param")}
+    context, answers = None, set()
+    if _is_koa(model):
+        context = f.params[0].name if f.params else None
+        # a `catch` around nothing but `next()` turns what runs later into a response: it checks nothing
+        answers = {id(x) for n in found if n.get("k") == "try" and _only_next(n.get("body"), nexts)
+                   for x in _nodes(n.get("catch"))}
     hits = []
     for n in found:
-        d = _deny_hit(n) or ("next(error)" if hinted and _error_next(n, nexts, catch) else None)
+        if id(n) in answers:
+            continue
+        d = _deny_hit(n) or (context and _context_deny(n, context)) \
+            or ("next(error)" if hinted and _error_next(n, nexts, catch) else None)
         if d:
             hits.append((n.get("line", 0), d))
     return min(hits) if hits else None
@@ -297,7 +411,7 @@ def _next_names(f: FunctionIR) -> set[str]:
 
 def _analyze_fn(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
     memo = _memo(model, "jsauth_fn")
-    key = (rel, f.id, hidden_writes(model))
+    key = (rel, f.id, hidden_writes(model), _is_koa(model))
     if key in memo:
         return memo[key]
     memo[key] = _Cls("unknown", "recursive middleware", files=[rel])  # cycle guard
@@ -363,10 +477,14 @@ def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
                                 f"it only runs after an error, so it cannot protect a route",
                     files=[rel])
     reqs = set(names) - nexts
-    style = "context" if len(f.params) == 2 else "express"
+    koa = _is_koa(model)
+    if koa and is_generator(f):
+        return _Cls("unknown", f"{where} is a generator, which is not analysed", files=[rel])
+    style = "context" if koa or len(f.params) == 2 else "express"
     env = flow.Env(style=style, req=frozenset(names[:1]),
                    res=frozenset(names[1:2]) if style == "express" else frozenset(),
-                   delegate=_delegate_hook(model, rel, f, depth, style))
+                   delegate=_delegate_hook(model, rel, f, depth, style),
+                   koa=koa and "deny" not in _context_writes(model))
     res = flow.run(model, rel, f, sinks=frozenset(nexts), env=env)
     return _refusals(res, _verdict(model, rel, f, depth, style, res, where, hinted, reqs, nexts))
 
@@ -496,10 +614,28 @@ def _classify_unless(model, o, depth: int, path: str | None) -> _Cls:
     return _Cls("protective", f"{base.reason}; .unless does not list {path}")
 
 
+def _classify_compose(model, o, depth: int) -> _Cls:
+    """`compose([a, b])` runs its items one after another."""
+    args = (o.site or {}).get("args") or []
+    fn = _top_fn(model, o.file)
+    items = _literal_items(model, o.file, args[0]) if args and fn is not None else None
+    if items is None or depth > _MAX_DEPTH:
+        return _Cls("unknown", "compose(..) of a list that cannot be read")
+    return _sequence([_classify(model, o.file, i, fn) for i in items])
+
+
 def _classify_origin(model, o, depth: int, path: str | None = None) -> _Cls:
     if (o.kind == "method" and o.key == "unless" and o.base is not None and o.base.kind == "call"
             and table_class(o.base.key) == "protective"):
+        if _pkg(o.base.key) == "koa-jwt":
+            return _Cls("unknown", f"{o.base.key}: which requests .unless skips is not read")
         return _classify_unless(model, o, depth, path)
+    if _is_koa(model):
+        if o.kind == "method" and o.key == "allowedMethods" and o.base is not None \
+                and o.base.key.startswith(("npm:@koa/router#", "npm:koa-router#")):
+            return _Cls("not_auth", "allowedMethods() does not authenticate")
+        if o.kind == "call" and o.key == "npm:koa-compose#default":
+            return _classify_compose(model, o, depth)
     if o.kind in ("npm", "call", "new") and o.key.startswith("npm:"):
         tc = table_class(o.key)
         if tc == "protective":
@@ -533,7 +669,7 @@ def _classify_origin(model, o, depth: int, path: str | None = None) -> _Cls:
 def _classify(model, file: str, expr: dict, fn: FunctionIR, path: str | None = None) -> _Cls:
     """`path` is the full path of the route being resolved, when it is known."""
     memo = _memo(model, "jsauth_expr")
-    key = (file, id(expr), path, hidden_writes(model))
+    key = (file, id(expr), path, hidden_writes(model), _is_koa(model))
     if key in memo:
         return memo[key]
     k = expr.get("k")
@@ -554,9 +690,10 @@ def classify(model, file: str, expr: dict, fn: FunctionIR) -> tuple[MwClass, str
     return r.cls, r.reason
 
 
-def classify_full(model, file: str, expr: dict, fn: FunctionIR) -> _Cls:
+def classify_full(model, file: str, expr: dict, fn: FunctionIR, *, koa: bool = False) -> _Cls:
     """`classify` plus the never_denies functions involved (for JS-AUTHZ-002)."""
-    return _classify(model, file, expr, fn)
+    with _dialect(model, koa):
+        return _classify(model, file, expr, fn)
 
 
 # -- path matching --------------------------------------------------------------
@@ -780,6 +917,59 @@ def _order(model, u: RouterEvent, anchor: RouterEvent) -> str:
     return "before"
 
 
+def _joined(chain: list[RouterEvent], ev: RouterEvent, start: int, first: str = "") -> str:
+    """The path of the route of `ev` as the router at `chain[start]` sees it, without that router's
+    own prefix (`first` puts one in front)."""
+    parts = [first]
+    for i in range(start, len(chain)):
+        parts += [chain[i].path or "/", (chain[i + 1] if i + 1 < len(chain) else ev).own]
+    return join_path_segments(*parts, ev.path or "/")
+
+
+def level_is_router(model, u: RouterEvent) -> bool:
+    """Is `u` registered on a router, not on an app?"""
+    origin = model.cache.get("js_router_origins", {}).get(u.router)
+    return origin is None or origin.key != "npm:koa#default"
+
+
+def _copy_order(model, u: RouterEvent, mount: RouterEvent, order: str) -> str:
+    """`order` of `use` event `u`, given that the routes were copied where `mount` stands."""
+    if order == "after":
+        return order
+    copied = _order(model, u, mount)
+    if copied == "cross_file":
+        # the file that makes the router runs in full before another file can mount it
+        home = model.cache.get("js_router_origins", {}).get(u.router)
+        if home is not None and u.fn_file == home.file and u.fn.id == model.ir[u.fn_file].top:
+            return order
+    if copied in ("after", "unprovable"):
+        return copied
+    return order if order != "before" else copied
+
+
+def _match_koa(model, u: RouterEvent, remaining: str, dynamic: bool, chain, ev, level: int) -> str:
+    """`_match` with what the Koa routers and `koa-mount` do differently."""
+    m = _match("koa", u, remaining, dynamic, bool(u.meta.get("cased")))
+    if m != "yes" or u.path is None:
+        return m
+    if "mounted_at" not in u.meta:
+        # version 16 of @koa/router matches `use('/', mw)` against the root path only
+        if u.path == "*" or u.path == "/" and _segs(remaining):
+            return "maybe"
+        return m
+    if not _segs(u.path):
+        return m
+    # `koa-mount` is case sensitive and routers are not: `/Admin/x` may get past the middleware
+    for j in range(level, len(chain)):
+        prefix = [chain[level].path or "/"]
+        for k in range(level + 1, j + 1):
+            prefix += [chain[k].own, chain[k].path or "/"]
+        if chain[j].meta.get("by_mount_fn") and _segs(join_path_segments(*prefix)) == _segs(u.path):
+            return m
+    routers = [x for x in chain[level:] + [ev] if level_is_router(model, x)]
+    return m if all(x.meta.get("strict_case") for x in routers) else "maybe"
+
+
 def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
                 events: dict[str, list[RouterEvent]]) -> _Walk:
     framework = route.meta.get("framework", "express")
@@ -787,21 +977,27 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
     w = _Walk()
     # what `.unless` compares: the whole path of the route, only when all of it is known
     known = not (dynamic or _caps(route))
-    full = join_path_segments(*[(x.path or "/") for x in chain], ev.path or "/") if known else None
-    levels = [(m.router, m, join_path_segments(*[(x.path or "/") for x in chain[i:]], ev.path or "/"))
-              for i, m in enumerate(chain)]
+    full = _joined(chain, ev, 0, (chain[0] if chain else ev).own) if known else None
+    levels = [(m.router, m, _joined(chain, ev, i)) for i, m in enumerate(chain)]
     levels.append((ev.router, ev, ev.path or "/"))
-    for router, anchor, remaining in levels:
+    exclusive = any(x.meta.get("exclusive") for x in chain + [ev])
+    for level, (router, anchor, remaining) in enumerate(levels):
+        copies = [m for m in chain[:level] if m.meta.get("copies")]
         for u in events.get(router, []):
             if u.kind != "use":
                 continue
-            m = _match(framework, u, remaining, dynamic, casing.case_sensitive(model))
+            if framework == "koa":
+                m = _match_koa(model, u, remaining, dynamic, chain, ev, level)
+            else:
+                m = _match(framework, u, remaining, dynamic, casing.case_sensitive(model))
             where = f"use({u.path!r}) at {u.file}:{u.line}" if u.path is not None else f"use at {u.file}:{u.line}"
             if m == "no":
                 for e in _mw_exprs(u.args):
                     w.reasons.append(f"{where}: {_text(e)} does not cover {remaining}")
                 continue
             order = _order(model, u, anchor)
+            for copy in copies:
+                order = _copy_order(model, u, copy, order)
             w.files.append(u.file)
             for e in _mw_exprs(u.args):
                 c = _classify(model, u.file, e, u.fn, full)
@@ -813,7 +1009,9 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
                     continue
                 w.reasons.append(f"{where}: {text} is {c.cls} ({c.reason})")
                 if c.cls == "protective":
-                    if u.meta.get("one_of_several"):
+                    if exclusive and level_is_router(model, u):
+                        w.unknown.append(f"{where}: {text}: with `exclusive`, router middleware may be left out")
+                    elif u.meta.get("one_of_several"):
                         w.unknown.append(f"{where}: {text}: the receiver may be another router than "
                                          f"this one")
                     elif _doubtful(model, u.file, route):
@@ -852,6 +1050,10 @@ def _caps(route: Route) -> list[str]:
         out.append("the mount prefix could not be verified (the root app is unresolved)")
     if m.get("router_ambiguous"):
         out.append("the receiver may be a router or something else")
+    if m.get("added_after_mount"):
+        out.append("the route is added after the router was copied into its parent, so it may not be served there")
+    if m.get("prefix_after_mount"):
+        out.append("the prefix is set after the router was copied into its parent, so the path may differ")
     return out
 
 
@@ -887,9 +1089,9 @@ def _resolve(model, route: Route, events) -> tuple[AuthState, list[str]]:
         return AuthState("unknown", "route registration not found",
                          ["the route's registration event could not be located"]), []
     chains = _chains(ev.router, _parents(events))
-    exact = [c for c in chains
-             if join_path_segments(*[(x.path or "/") for x in c], ev.path or "/") == route.path]
-    walks = [_walk_chain(model, route, ev, c, events) for c in exact or chains]
+    exact = [c for c in chains if _joined(c, ev, 0, (c[0] if c else ev).own) == route.path]
+    with _dialect(model, ev.koa):
+        walks = [_walk_chain(model, route, ev, c, events) for c in exact or chains]
     reasons = list(dict.fromkeys(r for w in walks for r in w.reasons))
     unknown = list(dict.fromkeys(u for w in walks for u in w.unknown))
     caps = _caps(route)

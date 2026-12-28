@@ -78,6 +78,7 @@ class Env:
     bad_all: bool = False
     guard: object = None  # guards.py: what else is a sink, a term or the end of a path
     client: frozenset = frozenset()  # with `guard`: parameters that received only what the client sent
+    koa: bool = False  # `ctx.throw(..)` ends the path and `ctx.assert(x, ..)` requires `x` (req: `ctx`)
 
 
 @dataclass(frozen=True)
@@ -382,6 +383,11 @@ class Flow:
             self.top_expr(s["e"], p)
             if self.env.guard is not None and self.env.guard.ends(self, s["e"]):
                 return False, p
+            if self.env.koa:
+                ends, got = self._context_exit(s["e"])
+                if ends:
+                    return False, p
+                p = p or got
             return True, p or self._proof_of(s["e"])
         if k == "var":
             init = s.get("init")
@@ -403,7 +409,7 @@ class Flow:
             e = s.get("e")
             if e is not None:
                 self.top_expr(e, p, ret=True)
-            if self.scope.top:
+            if self.scope.top and not (self.env.koa and self._context_exit(e)[0]):
                 self.record_completion(e, p)
             return False, p
         if k == "throw":
@@ -429,6 +435,33 @@ class Flow:
             return self.block(s.get("body"), p)
         self.ev(s, p)
         return True, p
+
+    def _context_call(self, e, name):
+        """The call `e` when it is `<context>.<name>(..)` on this function's own context."""
+        call, _ = unwrap_await(e)
+        if not isinstance(call, dict) or call.get("k") != "call":
+            return None
+        callee = call.get("callee") or {}
+        base = callee.get("obj") or {}
+        if callee.get("k") == "member" and callee.get("prop") == name and is_name(base) \
+                and base.get("id") in self.scope.req:
+            return call
+        return None
+
+    def _context_exit(self, e):
+        """(does the path end, what is proven after it) for a whole statement `e`: `ctx.throw(..)`,
+        `ctx.assert(x, ..)`, `x || ctx.throw(..)` and `x && ctx.throw(..)`."""
+        if not isinstance(e, dict):
+            return False, None
+        if self._context_call(e, "throw"):
+            return True, None
+        call = self._context_call(e, "assert")
+        if call:
+            args = call.get("args") or []
+            return False, self.pr.imp(args[0], True) if args else None
+        if e.get("k") == "bin" and e.get("op") in ("||", "&&") and self._context_call(e.get("r"), "throw"):
+            return False, self.pr.imp(e.get("l"), e["op"] == "||")
+        return False, None
 
     def _proof_of(self, e):
         v = self.verified(e) if e is not None else None
@@ -683,7 +716,7 @@ class Flow:
         client = self.env.guard.client_params(self, h, call) if self.env.guard is not None else frozenset()
         key = (rel, h.id, tuple(sorted(req)), tuple(sorted(res)), tuple(sorted(derived)), client, self.env.style,
                self.env.poison, self.env.bad, self.env.bad_all, self.depth,
-               self.env.guard.key if self.env.guard is not None else None)
+               self.env.guard.key if self.env.guard is not None else None, self.env.koa)
         memo = self.model.cache.setdefault("jsflow_helpers", {})
         if (rel, h.id) in self.stack or (rel, h.id) == (self.rel, self.top_fn.id):
             return None
@@ -691,7 +724,8 @@ class Flow:
             out = memo[key]
         else:
             env = Env(self.env.style, frozenset(req), frozenset(res), frozenset(derived), poison=self.env.poison,
-                      bad=self.env.bad, bad_all=self.env.bad_all, guard=self.env.guard, client=client)
+                      bad=self.env.bad, bad_all=self.env.bad_all, guard=self.env.guard, client=client,
+                      koa=self.env.koa)
             memo[key] = None  # a cycle through the same call shape finds no proof
             out = memo[key] = run(self.model, rel, h, sinks=frozenset(), env=env, _depth=self.depth + 1,
                                   _stack=self.stack + ((self.rel, self.top_fn.id),))

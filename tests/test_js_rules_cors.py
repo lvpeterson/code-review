@@ -112,3 +112,20 @@ def test_specific_regex_and_star_array_element_not_flagged(tmp_path, js_mode):
 def test_two_calls_on_one_line_each_evaluated(tmp_path, js_mode):
     f = _run(tmp_path, {"a.js": _EX + "app.use(cors({ origin: 'https://x.example' })); app.use(cors());\n"})
     assert len(f) == 1 and f[0].line == 4
+
+
+_KOA = "const Koa = require('koa');\nconst cors = require('@koa/cors');\nconst app = new Koa();\n"
+
+
+def test_koa_cors_default_is_flagged(tmp_path, js_mode):
+    f = _one(tmp_path, _KOA + "app.use(cors());\n")
+    assert (f.check_id, f.severity, f.line) == ("JS-CFG-001", "medium", 4)
+    assert "any origin" in f.description
+
+
+def test_koa_cors_credentials_without_origin_is_reflected(tmp_path, js_mode):
+    f = _run(tmp_path, {"a.js": _KOA + "app.use(cors({ credentials: true }));\napp.use(cors({ credentials: flag }));\n"
+                        "app.use(cors({ allowMethods: 'GET' }));\n"})
+    assert [(x.line, x.severity) for x in f] == [(4, "high"), (5, "high"), (6, "medium")]
+    assert "reflect" in f[0].description and "reflect" in f[1].description and "reflect" not in f[2].description
+    assert not _run(tmp_path / "b", {"b.js": _KOA + "app.use(cors({ origin: 'https://a.example', credentials: true }));\n"})
