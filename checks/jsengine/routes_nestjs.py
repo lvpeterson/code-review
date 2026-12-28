@@ -6,7 +6,8 @@ The rules follow what the published packages do. A controller is served when a m
 gateways: `providers`). Base class routes are registered on every concrete controller; an override
 without a decorator has no route. Where something cannot be read the route is listed and flagged
 (`path_dynamic`, `method_dynamic`, `prefix_unverified`, `router_unresolved`, `base_unresolved`,
-`decorator_unverified`, `decorator_conflict`), never dropped.
+`decorator_unverified`, `decorator_conflict`, `conditional` for a module that may be off), never
+dropped. What cannot be listed at all gets a scan note.
 
 Nothing here says anything about authentication. `decorators` and `NestContext` are what the guard
 rules build on.
@@ -43,6 +44,12 @@ _OPERATIONS = {_GQL + n for n in ("Query", "Mutation", "Subscription")}
 _MESSAGE = _WS + "SubscribeMessage"
 _CLASS_KINDS = {_COMMON + "Controller": "http", _GQL + "Resolver": "graphql", _WS + "WebSocketGateway": "ws"}
 _ROUTE_SYMS = _HTTP | _OPERATIONS | {_MESSAGE}
+_SYMS = _ROUTE_SYMS | set(_CLASS_KINDS)
+_GUARDS = _COMMON + "UseGuards"
+_REGISTER_WHEN = "npm:@nestjs/config#ConditionalModule.registerWhen"
+_CRUD = ("npm:@nestjsx/crud#Crud", "npm:@dataui/crud#Crud")
+_ADAPTER_VERBS = {"get", "post", "put", "patch", "delete", "all", "options", "head", "use", "route", "register", "on"}
+_NAMED = 20  # how many classes or methods a note names before it counts the rest
 _VALUES = _ROUTE_SYMS | set(_CLASS_KINDS) | {_COMMON + n for n in ("UseGuards", "SetMetadata", "Version", "Render")}
 _KIND_OF = {**{s: "http" for s in _HTTP}, **{s: "graphql" for s in _OPERATIONS}, _MESSAGE: "ws"}
 _ROUTE_NAMES = {s.rpartition("#")[2]: s for s in _ROUTE_SYMS | set(_CLASS_KINDS)}
@@ -262,13 +269,25 @@ class _Deco:
     symbol: str
     deco: dict       # the decorator, with "file" and "scope": where its expressions are written
     doubt: bool = False  # the symbol is only a guess from the name
+    maybe: bool = False  # applied on a branch that may not run
+    blind: bool = False  # a factory gives back something that cannot be followed
 
 
 def decorators(model, file: str, items: list[dict], fn: FunctionIR) -> list[tuple[str, dict]]:
     """`(npm symbol or "<file>#<fid>", decorator)` for the decorators `items`, written in `fn` of
     `file`, in source order; a first-party decorator made with `applyDecorators(...)` gives the ones
     it applies, an unresolved one has the symbol "". Each returned dict holds `file` and `scope`, the
-    function its expressions are written in."""
+    function its expressions are written in.
+
+    A decorator that may not run (a factory with several returns, a return inside `if`, `switch`,
+    `try` or a loop, `&&`, `||`, a conditional expression, arguments that depend on one) also has the
+    symbol "": it proves nothing. Its dict then holds `conditional: True` and `symbol_if_run`."""
+    return [("", {**x.deco, "conditional": True, "symbol_if_run": x.symbol}) if x.maybe else (x.symbol, x.deco)
+            for d in items for x in _expand(model, file, d, fn)]
+
+
+def _every(model, file: str, items: list[dict], fn: FunctionIR) -> list[tuple[str, dict]]:
+    """Like `decorators`, with the ones that may not run under their own symbol: inputs are inputs."""
     return [(x.symbol, x.deco) for d in items for x in _expand(model, file, d, fn)]
 
 
@@ -293,13 +312,15 @@ def _applied(model, rel, fn, callee, args, deco, depth) -> list[_Deco]:
         name = sym.rpartition("#")[2]
         if name in _ROUTE_NAMES and not spec.startswith("@nestjs/") and _alias(model, spec):
             return [_Deco(_ROUTE_NAMES[name], deco, doubt=True)]
-        return [_Deco(sym, deco)]
+        return [_Deco(sym, deco, maybe=sym == _GUARDS and any(_unsure(model, rel, a, fn) for a in args))]
     if o.kind == "call" and _symbol(o.key) == _COMMON + "applyDecorators" and o.site and depth < _DEPTH:
-        return _composed(model, o.file, _scope(model, o.file, o.line), o.site, {}, depth)  # `const A = applyDecorators()`
+        out = _composed(model, o.file, _scope(model, o.file, o.line), o.site, {}, depth)  # `const A = applyDecorators()`
+        return _doubted(out) if _reassigned(model, rel, callee, fn, o) else out
     # `const X = SetMetadata(..)`, used as `@X`; other values (`createParamDecorator`) keep their own name
     if o.kind == "call" and o.site and not args and depth < _DEPTH and _symbol(o.key) in _VALUES:
-        return _applied(model, o.file, _scope(model, o.file, o.line), o.site["callee"], o.site.get("args") or [],
-                        {**o.site, "file": o.file, "scope": _scope(model, o.file, o.line)}, depth + 1)
+        out = _applied(model, o.file, _scope(model, o.file, o.line), o.site["callee"], o.site.get("args") or [],
+                       {**o.site, "file": o.file, "scope": _scope(model, o.file, o.line)}, depth + 1)
+        return _doubted(out) if _reassigned(model, rel, callee, fn, o) else out
     if o.kind == "call" and o.key.startswith("npm:") and _symbol(o.key) not in _VALUES:
         return [_Deco(_symbol(o.key), deco)]
     if o.kind == "func" and depth < _DEPTH:
@@ -312,36 +333,192 @@ def _applied(model, rel, fn, callee, args, deco, depth) -> list[_Deco]:
     return [_Deco("", deco)]
 
 
+def _doubted(out: list) -> list:
+    for x in out:
+        x.maybe = True
+    return out
+
+
+def _reassigned(model, rel, e, fn, o: Origin) -> bool:
+    """Is the name `e` bound to more than the one call `o` names?"""
+    if e.get("k") != "name":
+        return False
+    got = resolve_value(model, rel, e, fn, deep=True)
+    return got is None or got[0] is not o.site
+
+
+def _changed(model, rel: str, e: dict) -> bool:
+    """Are items taken out of the array the name `e` holds?"""
+    if e.get("k") != "name" or rel not in model.ir:
+        return False
+    return any(prop_of(c.get("callee")) in ("pop", "shift", "splice") and c["callee"]["obj"].get("id") == e.get("id")
+               for fn in model.ir[rel].functions for c in iter_calls(fn))
+
+
+def _unsure(model, rel, a, fn, depth=0) -> bool:
+    """May the guard argument `a` be left out?"""
+    k = a.get("k")
+    if k == "cond" or k == "bin" and a.get("op") in ("&&", "||", "??"):
+        return True
+    if depth > _DEPTH:
+        return False
+    if k == "arr":
+        return any(_unsure(model, rel, i, fn, depth + 1) for i in a.get("items") or [])
+    if k == "spread":
+        if _grown(model, rel, a["e"]) or _changed(model, rel, a["e"]):
+            return True
+        value, vrel, vfn = _value(model, rel, a["e"], fn)
+        return _unsure(model, vrel, value, vfn, depth + 1)
+    return False
+
+
+def _returned(f: FunctionIR) -> list:
+    """[(expression or None, inside a branch)] for every `return` of `f`."""
+    out, stack = [], [(s, False) for s in reversed(f.body)]
+    while stack:
+        s, nested = stack.pop()
+        if s.get("k") == "return":
+            out.append((s.get("e"), nested))
+            continue
+        below = nested or s.get("k") in ("if", "loop", "switch", "try")
+        for key in ("then", "else", "body", "catch", "finally"):
+            stack.extend((x, below and key != "finally") for x in reversed(s.get(key) or []))
+        for case in s.get("cases") or []:
+            stack.extend((x, True) for x in reversed(case.get("body") or []))
+    return out
+
+
 def _factory(model, o, f, rel, fn, args, deco, depth) -> list[_Deco]:
     """What the first-party decorator factory `f` applies."""
-    out, followed = [], False
     env = {p.name: _closed(model, rel, a, fn) for p, a in zip(f.params, args) if p.name}
     for i, p in enumerate(f.params):
         if p.name and _is_rest(model, o.file, f, p.name):
             env[p.name] = {"k": "arr", "line": f.line, "items": [_closed(model, rel, a, fn) for a in args[i:]]}
-    for e in _returns(f):
-        while e.get("k") == "await":
-            e = e["e"]
-        if e.get("k") != "call":
-            continue
-        inner = _origins(model, o.file, e["callee"], f)
-        if len(inner) != 1:
-            continue
-        if inner[0].kind == "npm" and _symbol(inner[0].key) == _COMMON + "applyDecorators":
-            followed = True
-            out += _composed(model, o.file, f, e, env, depth)
-        elif inner[0].kind == "npm" or inner[0].kind == "func":
-            followed = True
-            call = _substitute(e, env)
-            out += _applied(model, o.file, f, call["callee"], call.get("args") or [],
-                            {**call, "file": o.file, "scope": f}, depth + 1)
+    out: list = []
+    returns = _returned(f)
+    for e, _ in returns:
+        if e is not None:
+            out += _result(model, o.file, f, e, env, deco, depth, 0)
+    for x in out:
+        x.blind = x.blind or x.symbol == ""  # part of what it returns cannot be read
+    if len(returns) > 1 or any(nested for _, nested in returns):
+        _doubted(out)
+    known = any(x.symbol in _SYMS for x in out)
     if not out or any(x.symbol == "" for x in out):
         hidden = _mentions(model, o.file, f)
-        if hidden and not any(x.symbol in _ROUTE_SYMS or x.symbol in _CLASS_KINDS for x in out):
+        if hidden and not known:
             out += [_Deco(s, deco, doubt=True) for s in hidden]
-    if followed and out:
-        return out
+            known = True
+    if not known and any(x.blind for x in out):
+        named = _references(model, o.file, f, f.body) | _references(model, rel, fn, args)
+        # the verb and the path of an HTTP route are not known: every method, a dynamic path
+        guesses = {_COMMON + "All" if s in _HTTP else s for s in named}
+        out += [_Deco(s, deco, doubt=True, blind=True) for s in sorted(guesses)]
     return out or [_Deco(f"{o.file}#{o.key.rpartition('#')[2]}", deco)]
+
+
+def _result(model, rel, f, e, env, deco, depth, hops) -> list[_Deco]:
+    """What the value `e`, returned by the factory `f` of `rel`, applies."""
+    blind = [_Deco("", deco, blind=True)]
+    again = lambda x, r=rel, g=f, n=env: _result(model, r, g, x, n, deco, depth, hops + 1)
+    if hops > _DEPTH or depth > _DEPTH:
+        return blind
+    k = e.get("k")
+    if k in ("await", "assignx"):
+        return again(e["e" if k == "await" else "value"])
+    if k == "cond":
+        return _doubted(again(e["then"]) + again(e["else"]))
+    if k == "bin" and e.get("op") in ("&&", "||", "??"):
+        return _doubted((again(e["l"]) if e["op"] != "&&" else []) + again(e["r"]))
+    if k in ("str", "num", "bool", "null", "tpl", "obj", "arr", "regex", "class") \
+            or k == "name" and e.get("id") == "undefined":
+        return []
+    if k == "func":
+        return blind if _applies_unread(model, rel, model.ir[rel].function(e.get("ref"))) else []
+    if k == "call":
+        call = _substitute(e, env)  # `verb(p)` with `Get` passed for `verb`
+        inner = _origins(model, rel, call["callee"], f)
+        kind = inner[0].kind if len(inner) == 1 else ""
+        if kind == "npm" and _symbol(inner[0].key) == _COMMON + "applyDecorators":
+            return _composed(model, rel, f, e, env, depth)
+        if kind in ("npm", "func"):
+            return _applied(model, rel, f, call["callee"], call.get("args") or [],
+                            {**call, "file": rel, "scope": f}, depth + 1)
+        if text(e["callee"]).startswith("Reflect."):
+            return []
+        return blind
+    if k in ("name", "member"):
+        found = _origins(model, rel, e, f)
+        if len(found) == 1 and found[0].kind == "func":
+            g = model.ir[found[0].file].function(found[0].key)
+            return blind if _applies_unread(model, found[0].file, g) else []
+        if found and all(x.kind == "call" and x.site is not None for x in found):
+            out: list = []
+            for x in found:
+                g = _scope(model, x.file, x.line)
+                local = x.file == rel and f.line <= x.line <= (f.end_line or f.line)
+                out += again(x.site, x.file, g, env if local else {})
+            if len(found) > 1 or _reassigned(model, rel, e, f, found[0]):
+                _doubted(out)
+            return out
+        got = resolve_value(model, rel, e, f, deep=True)
+        if got is not None and got[0] is not e:
+            return again(got[0], got[1], got[2], {})
+    return blind
+
+
+def _applies_unread(model, rel: str, g: FunctionIR | None) -> bool:
+    """Does the hand-written decorator `g` apply a decorator that cannot be read (`M[m](p)(t, k)`)?"""
+    todo, done = [g], set()
+    while todo:
+        g = todo.pop()
+        if g is None or g.id in done:
+            continue
+        done.add(g.id)
+        for n in nodes(g.body):
+            if n.get("k") == "func":
+                todo.append(model.ir[rel].function(n.get("ref")))
+            elif n.get("k") == "call" and (n.get("callee") or {}).get("k") == "call":
+                found = _origins(model, rel, n["callee"]["callee"], g)
+                if len(found) != 1 or found[0].kind not in ("npm", "func"):
+                    return True
+                if found[0].kind == "func":
+                    h = model.ir[found[0].file].function(found[0].key)
+                    if h and _references(model, found[0].file, h, h.body):
+                        return True
+    return False
+
+
+def _references(model, rel: str, fn: FunctionIR, root) -> set[str]:
+    """The nest route and class decorators that `root`, written in `fn` of `rel`, can get at: called
+    or only named, directly, through a table or through a first-party function."""
+    out: set = set()
+    todo, done = [(rel, fn, root, 0)], set()
+    while todo:
+        r, g, tree, depth = todo.pop()
+        for n in nodes(tree):
+            k = n.get("k")
+            if k == "func" and depth < _DEPTH:
+                h = model.ir[r].function(n.get("ref"))
+                if h and (r, h.id) not in done:
+                    done.add((r, h.id))
+                    todo.append((r, h, h.body, depth + 1))
+            if k not in ("name", "member"):
+                continue
+            for o in _origins(model, r, n, g):
+                if o.kind == "npm" and _symbol(o.key) in _SYMS:
+                    out.add(_symbol(o.key))
+                elif o.kind == "func" and depth < _DEPTH and (o.file, o.key) not in done:
+                    done.add((o.file, o.key))
+                    h = model.ir[o.file].function(o.key)
+                    if h:
+                        todo.append((o.file, h, h.body, depth + 1))
+            if k == "name" and depth < _DEPTH:
+                got = resolve_value(model, r, n, g, deep=True)
+                if got and got[0] is not n and got[0].get("k") in ("obj", "arr") and id(got[0]) not in done:
+                    done.add(id(got[0]))
+                    todo.append((got[1], got[2], got[0], depth + 1))
+    return out
 
 
 def _is_rest(model, rel: str, f: FunctionIR, name: str) -> bool:
@@ -356,15 +533,27 @@ def _composed(model, rel, fn, call, env, depth) -> list[_Deco]:
     out = []
     for a in call.get("args") or []:
         if a.get("k") == "spread":
-            items = _value(model, rel, a["e"], fn)
-            if items[0].get("k") != "arr" or _grown(model, items[1], a["e"]):
-                out.append(_Deco("", {"callee": a["e"], "args": [], "line": a.get("line", 0), "file": rel,
+            e = a["e"]
+            if e.get("k") in ("cond", "bin") and depth < _DEPTH:
+                branches = [e[x] for x in ("then", "else", "l", "r") if isinstance(e.get(x), dict)]
+                out += _doubted(_composed(model, rel, fn, {"args": [{**a, "e": b} for b in branches]}, env,
+                                          depth + 1))
+                continue
+            items = _value(model, rel, e, fn)
+            if items[0].get("k") != "arr" or _grown(model, items[1], e):
+                out.append(_Deco("", {"callee": e, "args": [], "line": a.get("line", 0), "file": rel,
                                       "scope": fn}))
             if items[0].get("k") == "arr" and depth < _DEPTH:
-                out += _composed(model, items[1], items[2], {"args": items[0]["items"]}, env, depth + 1)
+                got = _composed(model, items[1], items[2], {"args": items[0]["items"]}, env, depth + 1)
+                out += _doubted(got) if _changed(model, items[1], e) else got
             continue
         a = _substitute(a, env)
-        if a.get("k") == "call":
+        k = a.get("k")
+        if k in ("cond", "bin") and depth < _DEPTH:
+            branches = [a["then"], a["else"]] if k == "cond" else \
+                [a["r"]] if a.get("op") == "&&" else [a["l"], a["r"]]
+            out += _doubted(_composed(model, rel, fn, {"args": branches}, env, depth + 1))
+        elif k == "call":
             out += _applied(model, rel, fn, a["callee"], a.get("args") or [], {**a, "file": rel, "scope": fn},
                             depth + 1)
         else:
@@ -430,11 +619,12 @@ class _Handler:
 class _Class:
     rel: str
     cls: ClassIR
-    kind: str | None
-    owner: _Deco | None          # the class decorator that names the path, its own or inherited
+    owners: dict                 # kind -> (class decorator, its own or inherited; two of the kind)
     handlers: list
     broken: bool                 # a base class cannot be read
-    conflict: bool
+
+    def owner(self, kind: str) -> _Deco | None:
+        return self.owners.get(kind, (None, False))[0]
 
 
 def _class_decos(model, rel: str, cls: ClassIR) -> list:
@@ -481,12 +671,14 @@ def _read_class(model, rel: str, cls: ClassIR) -> _Class:
     if id(cls) in cache:
         return cache[id(cls)]
     lineage, broken = _lineage(model, rel, cls)
-    owner, conflict = None, False
+    owners: dict = {}
     for r, c in lineage:
-        owners = [x for x in _class_decos(model, r, c) if x.symbol in _CLASS_KINDS]
-        if owners:
-            owner, conflict = owners[-1], len(owners) > 1
-            break
+        here: dict = {}
+        for x in _class_decos(model, r, c):
+            if x.symbol in _CLASS_KINDS:
+                here.setdefault(_CLASS_KINDS[x.symbol], []).append(x)
+        for kind, found in here.items():
+            owners.setdefault(kind, (found[-1], len(found) > 1))
     handlers, seen = [], set()
     for r, c in lineage:
         for name, (m, decos) in _methods(model, r, c).items():
@@ -497,10 +689,13 @@ def _read_class(model, rel: str, cls: ClassIR) -> _Class:
                 continue
             routes = [x for x in decos if x.symbol in _ROUTE_SYMS]
             if routes:
-                handlers.append(_Handler(_KIND_OF[routes[-1].symbol], r, m, decos, routes[-1]))
+                # the topmost registers; one that is only a guess does not hide a readable one below it
+                taken = [routes[-1]]
+                if routes[-1].blind:
+                    taken += [x for x in routes if not x.blind][-1:]
+                handlers += [_Handler(_KIND_OF[x.symbol], r, m, decos, x) for x in taken]
     handlers.sort(key=lambda h: (h.rel, h.fn.line))
-    kind = _CLASS_KINDS[owner.symbol] if owner else None
-    cache[id(cls)] = _Class(rel, cls, kind, owner, handlers, broken, conflict)
+    cache[id(cls)] = _Class(rel, cls, owners, handlers, broken)
     return cache[id(cls)]
 
 
@@ -517,11 +712,14 @@ class _Graph:
     mounts: dict = field(default_factory=dict)       # id(module cls) -> [paths]
     router_unread: bool = False
     graphql: list = field(default_factory=list)      # (path | None, use global prefix | None)
+    off: bool = False                                # some import depends on a condition
+    conditional: set = field(default_factory=set)    # (part, id(cls)) reached only through such a one
 
 
 class _Walker:
-    def __init__(self, model, graph: _Graph, meta: dict):
+    def __init__(self, model, graph: _Graph, meta: dict, plain: bool = False):
         self.model, self.graph, self.meta = model, graph, meta
+        self.plain = plain  # leave out what a condition may switch off
         self.todo: list = []
         self.done: set = set()
         self.dynamic: set = set()
@@ -610,6 +808,11 @@ class _Walker:
     def reference(self, owner, part, rel, e, fn, env, depth) -> None:
         model = self.model
         found = _origins(model, rel, e, fn)
+        # a constant that holds a package call (`const r = RouterModule.register([..])`)
+        if found and depth < _DEPTH and all(o.kind == "call" and o.site is not None for o in found):
+            for o in found:
+                self.call(owner, part, o.file, o.site, _scope(model, o.file, o.line), {}, depth + 1)
+            return None
         if len(found) == 1 and found[0].kind == "class":
             hit = find_class(model, found[0])
             if hit:
@@ -696,6 +899,9 @@ class _Walker:
             for r in _returns(target[1]):
                 self.items(owner, part, target[0], r, target[1], env, depth)
             return None
+        if sym == _REGISTER_WHEN and args:
+            self.graph.off = True
+            return None if self.plain else self.items(owner, part, rel, args[0], fn, env, depth)
         if sym == _REGISTER:
             return self.routes(rel, args[0] if args else e, fn, "", depth)
         if sym in _GRAPHQL_MODULE:
@@ -1174,7 +1380,7 @@ def _dto(model, rel: str, cls: ClassIR, type_name: str, depth: int = 0) -> dict 
             if x.get("static") or x.get("computed"):
                 continue
             names = []
-            for sym, _ in decorators(model, r, x.get("decorators") or [], _scope(model, r, c.line)):
+            for sym, _ in _every(model, r, x.get("decorators") or [], _scope(model, r, c.line)):
                 if sym.startswith("npm:class-validator#"):
                     names.append(sym.rpartition("#")[2])
             out[x["name"]] = sorted(names)
@@ -1186,7 +1392,7 @@ def _parameters(model, rel: str, cls: ClassIR, m: FunctionIR):
     names, dto = [], {}
     scope = _scope(model, rel, cls.line)
     for p in m.params:
-        for sym, d in decorators(model, rel, p.decorators, scope):
+        for sym, d in _every(model, rel, p.decorators, scope):
             kind = _INPUTS.get(sym)
             if kind is None:
                 continue
@@ -1254,10 +1460,11 @@ class _Builder:
 
 def _flags_of(c: _Class, h: _Handler) -> dict:
     routes = [x for x in h.decos if x.symbol in _ROUTE_SYMS]
+    owner, twice = c.owners.get(h.kind, (None, False))
     return {
         "base_unresolved": c.broken,
-        "decorator_conflict": len(routes) > 1 or c.conflict,
-        "decorator_unverified": h.route.doubt or bool(c.owner and c.owner.doubt),
+        "decorator_conflict": len(routes) > 1 or twice,
+        "decorator_unverified": h.route.doubt or bool(owner and owner.doubt),
     }
 
 
@@ -1266,7 +1473,7 @@ def _http_specs(model, h: _Handler):
     d, rel, fn = h.route.deco, h.route.deco["file"], h.route.deco["scope"]
     args = d.get("args") or []
     name = h.route.symbol.rpartition("#")[2]
-    flags: dict = {}
+    flags: dict = {"method_dynamic": True} if h.route.blind else {}
     path = args[0] if args else None
     if name in _VERBS:
         methods = _VERBS[name]
@@ -1296,6 +1503,8 @@ def _http_specs(model, h: _Handler):
 
 def _operation(model, h: _Handler) -> tuple[str, dict]:
     """(GraphQL field, flags)."""
+    if h.route.blind:
+        return _DYNAMIC, {"path_dynamic": True}
     d, rel, fn = h.route.deco, h.route.deco["file"], h.route.deco["scope"]
     args = d.get("args") or []
     if args and args[0].get("k") in ("str", "tpl"):
@@ -1319,19 +1528,30 @@ def _operation(model, h: _Handler) -> tuple[str, dict]:
     return h.fn.name, {}
 
 
+def _number(e: dict) -> bool:
+    """Is `e` a port for certain: a literal, arithmetic, or `Number(..)` / `parseInt(..)`?"""
+    k = e.get("k")
+    if k == "call":
+        callee = e.get("callee") or {}
+        return callee.get("id") in ("Number", "parseInt") and not callee.get("sym")
+    return k == "num" or k == "unary" and e.get("op") == "+" \
+        or k == "bin" and e.get("op") in ("+", "-", "*", "/")
+
+
 def _gateway(model, c: _Class):
     """[(path, flags, extra meta)] of a gateway: `/ws` and its namespace."""
-    args = (c.owner.deco.get("args") or []) if c.owner else []
-    if not c.owner:
-        return [("/ws", {}, {})]
-    rel, fn = c.owner.deco["file"], c.owner.deco["scope"]
+    owner = c.owner("ws")
+    if not owner:
+        doubt = any(_may_route(model, x) for x in _class_decos(model, c.rel, c.cls))
+        return [("/ws", {"path_dynamic": doubt}, {})]
+    args = owner.deco.get("args") or []
+    rel, fn = owner.deco["file"], owner.deco["scope"]
     options = None
     for a in args:
         value, vrel, vfn = _value(model, rel, a, fn)
         if value.get("k") == "obj":
             options = _object(model, vrel, value, vfn)
-        elif value.get("k") != "num" and (len(args) > 1 and a is args[1] or len(args) == 1
-                                          and value.get("k") not in ("member", "name", "bin", "call")):
+        elif not _number(value) and (len(args) == 1 or a is args[1]):  # it may be the options
             return [(f"/ws/{_DYNAMIC}", {"path_dynamic": True}, {})]
     if options is None:
         return [("/ws", {}, {})]
@@ -1347,7 +1567,7 @@ def _gateway(model, c: _Class):
 
 
 def _message(model, h: _Handler) -> tuple[str, dict]:
-    args = h.route.deco.get("args") or []
+    args = [] if h.route.blind else h.route.deco.get("args") or []
     if args:
         got = _strings(model, h.route.deco["file"], args[0], h.route.deco["scope"])
         if args[0].get("k") != "arr" and len(got) == 1 and got[0] is not None:
@@ -1365,7 +1585,7 @@ def _method_versions(model, h: _Handler):
 
 def _emit_http(model, build: _Builder, c: _Class, h: _Handler, app: NestApp | None, cfg: _Config,
                mounts: list, extra: dict) -> None:
-    cpaths, cversion, host = _controller_paths(model, c.owner)
+    cpaths, cversion, host = _controller_paths(model, c.owner("http"))
     base = {**_flags_of(c, h), **extra}
     mversion = _method_versions(model, h)
     for mpath, methods, mflags in _http_specs(model, h):
@@ -1391,7 +1611,7 @@ def _emit_http(model, build: _Builder, c: _Class, h: _Handler, app: NestApp | No
 
 
 def _emit(model, build: _Builder, c: _Class, app: NestApp | None, cfg: _Config, graph: _Graph | None,
-          modules: set, extra: dict) -> None:
+          modules: set, extra: dict, kinds: set) -> None:
     mounts = []
     if graph is not None:
         for mid in sorted(modules, key=lambda i: graph.modules[i][0] + str(graph.modules[i][1].line)):
@@ -1400,9 +1620,11 @@ def _emit(model, build: _Builder, c: _Class, app: NestApp | None, cfg: _Config, 
             extra = {**extra, "prefix_unverified": True}
     mounts = list(dict.fromkeys(mounts)) or [""]
     for h in c.handlers:
-        if h.kind == "http" and c.kind in ("http", None):
+        if h.kind not in kinds:
+            continue
+        if h.kind == "http":
             _emit_http(model, build, c, h, app, cfg, mounts, extra)
-        elif h.kind == "graphql" and c.kind in ("graphql", None):
+        elif h.kind == "graphql":
             fieldname, flags = _operation(model, h)
             for path, use in (graph.graphql if graph and graph.graphql else [("/graphql", False)]):
                 f = {**_flags_of(c, h), **extra, **flags}
@@ -1413,7 +1635,7 @@ def _emit(model, build: _Builder, c: _Class, app: NestApp | None, cfg: _Config, 
                 if use is None or use and cfg.prefix_doubt:
                     f["prefix_unverified"] = True
                 build.add(c, h, f"{_join(prefix, path)}#{fieldname}", ["POST"], f, app.id if app else None, {})
-        elif h.kind == "ws" and c.kind in ("ws", None):
+        else:
             message, flags = _message(model, h)
             for path, pflags, more in _gateway(model, c):
                 f = {**_flags_of(c, h), **extra, **flags, **pflags}
@@ -1432,7 +1654,7 @@ def _decorated(model):
         for _, base in _lineage(model, rel, cls)[0][1:]:
             bases.add(id(base))
         c = _read_class(model, rel, cls)
-        if c.handlers or c.kind or c.broken and c.owner:
+        if c.handlers or c.owners:
             found[id(cls)] = c
     return found, bases, skipped
 
@@ -1450,19 +1672,113 @@ def _may_route(model, x: _Deco) -> bool:
     return bool(spec) and _alias(model, spec)
 
 
+def _named(names: list) -> str:
+    more = len(names) - _NAMED
+    return ", ".join(names[:_NAMED]) + (f" and {more} more" if more > 0 else "")
+
+
 def _note_unresolved(model, found) -> None:
-    unread = set()
+    unread = {}
     for c in found.values():
-        if c.kind is None:
+        if not c.owners:
             continue
         for r, cls in _lineage(model, c.rel, c.cls)[0]:
             for _, (m, decos) in _methods(model, r, cls).items():
-                if not any(x.symbol in _ROUTE_SYMS for x in decos) and any(_may_route(model, x) for x in decos):
-                    unread.add((r, m.line))
+                if any(x.blind for x in decos) or not any(x.symbol in _ROUTE_SYMS for x in decos) \
+                        and any(_may_route(model, x) for x in decos):
+                    unread[r, m.line] = f"{r}:{m.line} {cls.name}.{m.name}"
     if unread:
-        rel, line = min(unread)
-        end = "have a decorator that cannot be resolved; a route it registers is not listed"
-        _note(model, end, f"NestJS: {len(unread)} methods (for example {rel}:{line}) {end}")
+        end = "a decorator of each cannot be resolved; a route it registers is not listed or is flagged"
+        _note(model, end, f"NestJS methods {_named([unread[k] for k in sorted(unread)])}: {end}")
+
+
+def _adapter(model, rel, e, fn, depth=0) -> bool:
+    """Is `e` the HTTP adapter of an app, or the server under it?"""
+    if depth > _DEPTH:
+        return False
+    if e.get("k") == "name":
+        value, vrel, vfn = _value(model, rel, e, fn)
+        return value is not e and _adapter(model, vrel, value, vfn, depth + 1)
+    if e.get("k") == "member":
+        return prop_of(e) == "httpAdapter"
+    if e.get("k") != "call":
+        return False
+    prop = prop_of(e.get("callee"))
+    return prop == "getHttpAdapter" or prop == "getInstance" and _adapter(model, rel, e["callee"]["obj"], fn, depth + 1)
+
+
+def _registration(model, rel, c, fn) -> str | None:
+    """What kind of route registration without a method decorator the call `c` is."""
+    callee, args = c.get("callee") or {}, c.get("args") or []
+    while callee.get("k") == "await":
+        callee = callee.get("e") or {}
+    prop = prop_of(callee)
+    if callee.get("k") == "call":
+        found = _origins(model, rel, callee.get("callee") or {}, fn)
+        if args and len(found) == 1 and found[0].kind == "npm" and _symbol(found[0].key) in _SYMS:
+            target = args[0]
+            held = _origins(model, rel, target, fn)
+            if prop_of(target) == "prototype" or len(held) == 1 and held[0].kind == "class":
+                return "routes registered by a direct call of a decorator"
+        return None
+    if prop == "forRoutes":
+        found = _origins(model, rel, callee, fn)
+        if len(found) == 1 and found[0].key.startswith("npm:nest-router#RouterModule."):
+            return "RouterModule.forRoutes (nest-router) calls, whose path prefixes are"
+    if prop == "defineMetadata" and text(callee.get("obj")) == "Reflect" and args:
+        key = args[0].get("v") if args[0].get("k") == "str" else None
+        if key is None:
+            found = _origins(model, rel, args[0], fn)
+            key = _symbol(found[0].key).rpartition("#")[2] if len(found) == 1 else ""
+        if key in ("path", "method", "PATH_METADATA", "METHOD_METADATA"):
+            return "Reflect.defineMetadata calls with a path or method key, whose routes are"
+    if prop == "getHttpServer":
+        return "uses of app.getHttpServer(), whose handlers are"
+    if prop in _ADAPTER_VERBS and (len(args) > 1 or prop in ("route", "register", "use")) \
+            and _adapter(model, rel, callee["obj"], fn):
+        return "routes registered on the HTTP adapter"
+    if prop == "use" and len(args) > 1:
+        first = args[0].get("k") in ("str", "tpl", "arr") or _strings(model, rel, args[0], fn)[:1] != [None]
+        if first and _app_sites(model, rel, callee["obj"], fn)[0]:
+            return "app.use handlers with a path, which are"
+    return None
+
+
+def _note_registrations(model) -> None:
+    """One note for each way of registering routes that is not read."""
+    seen: dict = {}
+    assigned = []
+    for rel in sorted(model.ir):
+        if unrun(model, rel, is_test_file):
+            continue
+        f = model.ir[rel]
+        for cls in f.classes:
+            if any(x.symbol in _CRUD for x in _class_decos(model, rel, cls)):
+                seen.setdefault("@Crud classes, whose generated routes are", []).append((rel, cls.line))
+            for n in nodes([d.get("args") or [] for d in cls.decorators]):  # `imports: [..forRoutes(..)]`
+                if n.get("k") == "call":
+                    what = _registration(model, rel, n, _scope(model, rel, cls.line))
+                    if what:
+                        seen.setdefault(what, []).append((rel, n.get("line", 0)))
+        nest = any(i.spec.startswith("@nestjs/") for i in f.imports)
+        for fn in f.functions:
+            for c in iter_calls(fn):
+                if c["k"] == "call":
+                    what = _registration(model, rel, c, fn)
+                    if what:
+                        seen.setdefault(what, []).append((rel, c.get("line", 0)))
+            for n in nodes(fn.body) if nest else ():
+                target = n.get("target") or {}
+                if n.get("k") in ("assign", "assignx") and prop_of(target) == "controllers" \
+                        and text(target.get("obj")) != "this":
+                    assigned.append((rel, n.get("line", 0)))
+    for what, places in seen.items():
+        rel, line = min(places)
+        end = f"{what} not listed"
+        _note(model, end, f"NestJS: {len(places)} (first {rel}:{line}) {end}")
+    if assigned:
+        end = "controllers assigned after the object literal are not followed"
+        _note(model, end, f"NestJS: {_named([f'{r}:{n}' for r, n in sorted(assigned)])}: {end}")
 
 
 def _notes(model, found, built: set, bases: set, skipped: int) -> None:
@@ -1485,15 +1801,16 @@ def _notes(model, found, built: set, bases: set, skipped: int) -> None:
     if lazy:
         end = "what a lazy module adds is not followed (LazyModuleLoader)"
         _note(model, end, f"NestJS: {end}")
-    broken = sorted(f"{c.rel}:{c.cls.line} {c.cls.name}" for c in found.values() if c.broken)
+    in_order = sorted(found.values(), key=lambda c: (c.rel, c.cls.line))
+    broken = [f"{c.rel}:{c.cls.line} {c.cls.name}" for c in in_order if c.broken]
     if broken:
         end = "the base class cannot be read, so routes it declares are not listed"
-        _note(model, end, f"NestJS classes {', '.join(broken[:5])}{' ..' if len(broken) > 5 else ''}: {end}")
-    loose = sorted(f"{c.rel}:{c.cls.line} {c.cls.name}" for c in found.values()
-                   if c.handlers and id(c.cls) not in built and id(c.cls) not in bases)
+        _note(model, end, f"NestJS classes {_named(broken)}: {end}")
+    loose = [f"{c.rel}:{c.cls.line} {c.cls.name}" for c in in_order
+             if c.handlers and id(c.cls) not in built and id(c.cls) not in bases]
     if loose:
         end = "have route decorators but are no controller, resolver or gateway, and were not listed"
-        _note(model, end, f"{len(loose)} classes ({loose[0]}) {end}")
+        _note(model, end, f"{len(loose)} classes ({_named(loose)}) {end}")
     if skipped:
         _note(model, _TEST_NOTE, f"{skipped} {_TEST_NOTE}")
 
@@ -1513,6 +1830,15 @@ def discover(model) -> tuple[list[Route], NestContext]:
             walker.items(root, "imports", rel, args[0], fn, {}, 0)
         walker.run()
         app.modules = list(graph.modules.values())
+        if graph.off:  # walk again without the conditions: what only they reach may be off
+            sure = _Graph(NestApp(app.id, app.file, app.line))
+            again = _Walker(model, sure, {(root[0], root[1].name): {"imports": [], "controllers": [],
+                                                                    "providers": []}}, plain=True)
+            if args:
+                again.items(root, "imports", rel, args[0], fn, {}, 0)
+            again.run()
+            graph.conditional = {("http", i) for i in graph.controllers if i not in sure.controllers} \
+                | {("other", i) for i in graph.providers if i not in sure.providers}
     module_meta.pop(("", "<bootstrap>"), None)
     configs = _configure(model, apps, by_site, calls)
     found, bases, skipped = _decorated(model)
@@ -1525,29 +1851,34 @@ def discover(model) -> tuple[list[Route], NestContext]:
     build = _Builder(model)
     built: set = set()
     for cid, c in sorted(found.items(), key=lambda kv: (kv[1].rel, kv[1].cls.line)):
-        kinds = {c.kind} if c.kind else {h.kind for h in c.handlers}
-        reached = []
-        for aid, graph in graphs.items():
-            if cid in graph.controllers and "http" in kinds:
-                reached.append((graph, graph.controllers[cid][2]))
-            elif cid in graph.providers and kinds & {"graphql", "ws"}:
-                reached.append((graph, set()))
+        # each class decorator is a way in of its own: `controllers` for HTTP, `providers` for the rest
+        groups = [{k} for k in sorted(c.owners)] or [{h.kind for h in c.handlers}]
+        own = {_CLASS_KINDS[x.symbol] for x in _class_decos(model, c.rel, c.cls) if x.symbol in _CLASS_KINDS}
         doubt = not apps or any(a.unresolved for a in apps.values())
-        # a base class is served through its subclasses; where the graph is not fully read it may be listed
-        own = any(x.symbol in _CLASS_KINDS for x in _class_decos(model, c.rel, c.cls))
-        if not reached and (c.kind is None or cid in bases and not (doubt and own)):
-            continue
-        built.add(cid)
-        for graph, modules in reached:
-            extra = {} if c.kind else {"decorator_unverified": True}
-            _emit(model, build, c, graph.app, configs[graph.app.id], graph, modules, extra)
-        if not reached:
-            extra = {"router_unresolved" if doubt else "unmounted": True}
-            if any(cfg.prefix or cfg.versioning for cfg in configs.values()) and doubt:
-                extra["prefix_unverified"] = True
-            _emit(model, build, c, None, _Config(), None, set(), extra)
+        for kinds in groups:
+            reached = []
+            for graph in graphs.values():
+                if cid in graph.controllers and "http" in kinds:
+                    reached.append((graph, graph.controllers[cid][2], "http"))
+                elif cid in graph.providers and kinds & {"graphql", "ws"}:
+                    reached.append((graph, set(), "other"))
+            # a base class is served through its subclasses; where the graph is not fully read it may be listed
+            if not reached and (not c.owners or cid in bases and not (doubt and kinds & own)):
+                continue
+            built.add(cid)
+            for graph, modules, part in reached:
+                extra = {} if c.owners else {"decorator_unverified": True}
+                if (part, cid) in graph.conditional:
+                    extra["conditional"] = True
+                _emit(model, build, c, graph.app, configs[graph.app.id], graph, modules, extra, kinds)
+            if not reached:
+                extra = {"router_unresolved" if doubt else "unmounted": True}
+                if any(cfg.prefix or cfg.versioning for cfg in configs.values()) and doubt:
+                    extra["prefix_unverified"] = True
+                _emit(model, build, c, None, _Config(), None, set(), extra, kinds)
     _notes(model, found, built, bases, skipped)
     _note_unresolved(model, found)
+    _note_registrations(model)
     if not apps and any(c.handlers for c in found.values()):
         end = "no NestFactory.create call was found, so which controllers are served is not known"
         _note(model, end, f"NestJS: {end}")
