@@ -86,8 +86,6 @@ _C1_OK = {
     "only_file_in_a_folder_without_marker": ("fastapi", {
         "a/pyproject.toml": "", "b/requirements.txt": "", "b/app/__init__.py": "", "b/app/g.py": _F,
         "b/app/main.py": _fast_app("from app.g import guard")}),
-    "shared_library_folder_strict": ("flask", {
-        "libs/common/g.py": _S, "services/b/app.py": _flask_app("from common.g import guard")}),
     "service_marker_hides_neighbours_and_root": ("flask", {
         "common/g.py": _OPEN, "a/common/g.py": _OPEN, "b/pyproject.toml": "", "b/common/g.py": _S,
         "b/x/app.py": _flask_app("from common.g import guard")}),
@@ -95,8 +93,6 @@ _C1_OK = {
         "pyproject.toml": "", "app/__init__.py": "", "app/g.py": _OPEN, "services/x/pyproject.toml": "",
         "services/x/app/__init__.py": "", "services/x/app/g.py": _S,
         "services/x/app/main.py": _flask_app("from app.g import guard")}),
-    "tests_folder_copy": ("flask", {
-        "tests/common/g.py": _OPEN, "libs/common/g.py": _S, "services/b/app.py": _flask_app("from common.g import guard")}),
     "library_import_with_no_twin": ("flask", {
         "app/__init__.py": "", "app/app.py": _flask_app("from flask_login import login_required", "@login_required")}),
 }
@@ -106,6 +102,22 @@ _C1_OK = {
 def test_c1_correct_layouts_stay_protected(tmp_path, case):
     framework, files = _C1_OK[case]
     _protected(tmp_path, files, framework)
+
+
+# Found only by the ending of its path: an installed package may have the same name, so it is for review.
+_C1_ENDING = {
+    "shared_library_folder_strict": ("flask", {
+        "libs/common/g.py": _S, "services/b/app.py": _flask_app("from common.g import guard")}),
+    "tests_folder_copy": ("flask", {
+        "tests/common/g.py": _OPEN, "libs/common/g.py": _S, "services/b/app.py": _flask_app("from common.g import guard")}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_C1_ENDING))
+def test_c1_a_strict_file_found_only_by_its_ending_is_for_review(tmp_path, case):
+    framework, files = _C1_ENDING[case]
+    routes = [r for res in run_results(tmp_path, files, [framework]) for r in res.routes]
+    assert routes and all(r.meta["auth_state"] == "unknown" for r in routes), [r.meta for r in routes]
 
 
 def test_c1_a_module_named_like_a_library_in_a_package_is_not_read_for_the_library(tmp_path):

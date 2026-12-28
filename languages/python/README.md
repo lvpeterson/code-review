@@ -669,7 +669,7 @@ The same holds where its denial rests on such a function, class or dependency, a
 Which file an import loads:
 
 - Every folder above the importing file may be on the run-time path. The nearest folder with a `pyproject.toml`, `setup.py`, `setup.cfg` or `manage.py` hides the folders above it. A folder named like a standard-library module is searched like any other.
-- With no file there, a project file (tests left out) whose path ends in the dotted name is read; a bare name is read that way only for a check, and is then for review, never certain.
+- With no file there, a project file (tests left out) whose path ends in the dotted name is read. A check found only that way is for review: an installed package may have the same name. A bare name is read that way only for a check.
 - Of several files that match, one counts only if it may have the imported name. With none, the import is the library's.
 - `from package.module import name` loads the module; only `name` is looked up in what `package/module` binds, and a package's own binding comes before its submodule of that name.
 - A relative import counts folders. One that climbs out of the scan, or past the marked folder to a file that is not there, is read as unknown.
@@ -684,7 +684,7 @@ Correct code that is shown for review:
 - a project function named like a library's and matched by the ending of its path alone, such as `app/ext/flask_login.py` with its own `login_required`;
 - a guard that calls, after `import x`, a name that one project file `x.py` elsewhere in the repository also defines can be read from that file.
 
-An ownership helper that only matches by ending, in two files, gives no finding at all, not even a review.
+On a route that is for review, PY-AUTHZ-004 (a guard that never denies) is not reported when the guard has two candidate files or the route has the name of its dependency; the route itself is still reported as AUTH-001.
 
 Each of the following errs on the unsafe side. A scan note on every Flask, FastAPI and Django project repeats them, except the
 flask-restful one and the GraphQL one, which has its own note.
@@ -692,6 +692,10 @@ flask-restful one and the GraphQL one, which has its own note.
 - Flask, FastAPI and Django: where a folder above the importing file holds a module, a second file of that name in another folder of the run-time import path (`PYTHONPATH`, `sys.path`, the folder the app is started from) is not looked for, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a check replaced by `setattr` or `__dict__`, or by assigning to a library's attribute (`flask_login.login_required = ...`), is read as written, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a name bound in a class body and used as a decorator in that class is read as the module's, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: a decorator that hands back the bare function on a setting (`if settings.DEBUG: return f`) is read as always wrapping it, unless it also takes a switch, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: in a `before_request` hook or middleware, options changed in place before the test, a user replaced by a constant (`if user is None: user = "anon"`), a check skipped for a request header, and a check defined inside a helper and never called are not all seen, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: an app object bound twice in the same words (`app = Flask(__name__)`, a hook, then `app = Flask(__name__)` again) is read as one app, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: an ownership helper that matches two files only by the ending of its path gives no finding at all, not even a review.
 - Flask: flask-restful `method_decorators = {'get': [...]}` is read as covering `get`; a HEAD request looks up `head`, so it runs `get` without the list (the body is not sent).
 - Flask, FastAPI and Django: a match on the user's organization, team or tenant counts as ownership. The check stops there: a route that lets one member open a colleague's private record of the same organization is not reported.
 - GraphQL, any framework: resolvers and mutations are not listed as routes, and the scanner does not check whether they verify login or ownership. A scan note says so when a file that is not a test imports a known GraphQL library (graphene, Strawberry, Ariadne, Tartiflette, graphql-core or their framework packages); with another library nothing is said.

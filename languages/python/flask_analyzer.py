@@ -1115,7 +1115,7 @@ class FlaskAnalyzer(BaseFrameworkAnalyzer):
             if reg is not None:
                 for hook in self._hooks:
                     effect = _hook_effect(reg, hook, route, info)
-                    lowered = lowered or effect != "no" and hook.lowered
+                    lowered = lowered or effect != "no" and (hook.lowered or info is not None and hook.key in info.doubt)
                     if hook.silent:
                         continue
                     if effect == "yes":

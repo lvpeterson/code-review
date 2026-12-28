@@ -29,6 +29,8 @@ _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 _OPS = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le,
         ast.Gt: operator.gt, ast.GtE: operator.ge, ast.Is: operator.is_, ast.IsNot: operator.is_not,
         ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b}
+_CHANGES = frozenset({"append", "extend", "insert", "remove", "pop", "clear", "add", "discard", "update", "setdefault",
+                      "popitem"})
 _NO = object()  # not a literal; as the value of an argument, not a switch
 
 
@@ -368,7 +370,9 @@ class _Reader:
         try:
             if isinstance(e, ast.Compare) and len(e.ops) == 1:
                 a, b = self.value(e.left), self.value(e.comparators[0])
-                return _NO if a is _NO or b is _NO else _OPS[type(e.ops[0])](a, b)
+                if a is _NO or b is _NO or isinstance(a, tuple) and isinstance(b, tuple):
+                    return _NO  # a list and a tuple are both held as a tuple here, and are not equal in Python
+                return _OPS[type(e.ops[0])](a, b)
             if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "get" \
                     and e.args and isinstance(e.func.value, ast.Name):
                 held = self.env.get(e.func.value.id)
@@ -450,6 +454,8 @@ class _Reader:
                         st = copy.copy(st)
                         st.test = got
             self.direct = True
+            if not self.maybe and self._left_early(st):
+                raise _Unread
             if isinstance(st, _FUNC):
                 new = copy.copy(st)
                 shadowed = set(_params(st))
@@ -487,6 +493,14 @@ class _Reader:
             out.append(new)
         return self._returned(out, unsure), unsure
 
+    def _left_early(self, st: ast.stmt) -> bool:
+        """What a switch decides in `st` can be left without a denial: a handler goes on, or a loop is broken off."""
+        if isinstance(st, ast.Try):
+            return any(map(self.reads, st.body)) and any(
+                not any(isinstance(n, ast.Raise) for n in ast.walk(h)) for h in st.handlers)
+        return isinstance(st, (ast.For, ast.AsyncFor, ast.While)) and self.reads(st) \
+            and any(isinstance(n, ast.Break) for n in ast.walk(st))
+
     def _returned(self, out: list, unsure: bool) -> list:
         """A function defined here is not what is handed back when the reading stopped early, the name is
         bound again, or what is returned depends on a switch."""
@@ -497,6 +511,9 @@ class _Reader:
         if unsure or self.maybe and any(isinstance(n, ast.Return) and n.value is not None and self.reads(n.value)
                                         for s in rest for n in ast.walk(s)):
             return rest
+        if any(isinstance(n, ast.Return) and n is not s and not (n.value is not None and _names(n.value) & defs)
+               for s in rest for n in ast.walk(s)):
+            return rest  # on some path what is handed back is not the wrapper
         rebound = defs & {n.id for s in rest for n in ast.walk(s)
                           if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
         return [s for s in out if not (isinstance(s, _FUNC) and s.name in rebound)]
@@ -592,6 +609,19 @@ def _settle(fn: ast.AST, env: dict) -> set:
             data.add(name)
         else:
             env[name] = UNREAD
+    for name in [n for n, v in env.items() if isinstance(v, _Kwargs)]:
+        read = {id(n.func.value) for n in ast.walk(fn) if isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute) and n.func.attr == "get"}
+        read |= {id(n.value) for n in ast.walk(fn) if isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Load)}
+        read |= {id(k.value) for n in ast.walk(fn) if isinstance(n, ast.Call) for k in n.keywords if k.arg is None}
+        if any(isinstance(n, ast.Name) and n.id == name and id(n) not in read for n in ast.walk(fn)):
+            env[name] = UNREAD  # changed, or handed on to something that may change it
+    for n in ast.walk(fn):  # a list or dict changed in place
+        held = n.value if isinstance(n, ast.Subscript) and not isinstance(n.ctx, ast.Load) else \
+            n.func.value if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _CHANGES \
+            else None
+        if isinstance(held, ast.Name) and held.id in env:
+            env[held.id] = UNREAD
     reads = {n: set().union(*map(_names, values)) for n, values in bound.items()}
     reader = _Reader(env, data, False)
     for _ in range(len(bound)):

@@ -343,7 +343,7 @@ def _dep_guard(project, module: str, call: ast.Call, depth: int = 3,
     """The guard a `Depends(x)` / `Security(x)` call introduces; None when it names no callable."""
     g = _read_dep_guard(project, module, call, depth, seen)
     # An override this scan cannot tie to a dependency may replace any of them.
-    return _downgrade([g])[0] if g is not None and project.overrides_unread else g
+    return pyauth.doubted([g])[0] if g is not None and project.overrides_unread else g
 
 
 def _read_dep_guard(project, module: str, call: ast.Call, depth: int, seen: frozenset) -> Optional[pyauth.Guard]:
@@ -1096,7 +1096,7 @@ class FastAPIAnalyzer(BaseFrameworkAnalyzer):
             lowered = False
             for mw in self._mws:
                 effect = _mw_effect(reg, mw, route, info)
-                if effect != "maybe" and mw.owner in info.doubt:  # which object it is added to is not known
+                if effect != "no" and mw.owner in info.doubt:
                     effect, lowered = "maybe", True
                 lowered = lowered or effect != "no" and mw.lowered
                 if effect == "yes":

@@ -594,7 +594,8 @@ def settle(project: PyProject, module: str, dotted: str, g: "Guard",
         # a bare module name matched by the ending of a path alone: never a certain result
         return Guard(g.name, "unknown", sym, twice=True, was_never=True, lowered=g.lowered)
     if g.verdict == "protects":
-        if project.ambiguous(module, dotted) or sym is not None and leans(project, sym):
+        if project.ambiguous(module, dotted) or project.by_tail(module, dotted) \
+                or sym is not None and leans(project, sym):
             return Guard(g.name, "unknown", sym, twice=True, lowered=True)
         if sym is not None and unproven_order(project, sym):
             return Guard(g.name, "unknown", sym, lowered=True)
@@ -763,7 +764,8 @@ def _read_guard(project: PyProject, module: str, dotted: str, known: set[str],
         # syntax, skipped directory): a known library name must not be trusted.
         if leaf in NON_AUTH_DECORATORS:
             return Guard(dotted, "not_guard")
-        return Guard(dotted, "unknown" if (is_auth_named(leaf) or leaf in known or dotted in known) else "not_guard")
+        return Guard(dotted, "unknown" if (is_auth_named(leaf) or leaf in known or dotted in known) else "not_guard",
+                     lowered=leaf in known or dotted in known)
     if leaf in known or dotted in known:
         return Guard(dotted, "protects")
     if leaf in NON_AUTH_DECORATORS:
@@ -796,7 +798,7 @@ def decide(route_guards: list[Guard], globals_: list[tuple[str, str]], lowered: 
     for verdict, source in globals_:
         if verdict == "protects":
             return AuthResult(PROTECTED, source=source, guards=list(route_guards))
-    lowered = lowered or any(g.lowered for g in route_guards)
+    lowered = lowered or any(g.lowered or g.twice for g in route_guards) or any(TWICE_SOURCE in s for _v, s in globals_)
     unresolved = [g.name for g in route_guards if g.verdict == "unknown"]
     unresolved += [src for v, src in globals_ if v == "unknown"]
     if unresolved:

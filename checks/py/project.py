@@ -27,6 +27,7 @@ _ROOT_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg", "manage.py")
 _MAX_HOPS = 10
 _MAX_TWINS = 8  # more files than this for one name: ambiguous, the rest are not read
 _BY_ENDING = "<by ending>"
+_BY_TAIL = "<by the ending of a dotted path>"
 
 
 def _names(modules: str, names: str) -> dict[str, tuple[str, ...]]:
@@ -362,6 +363,7 @@ class PyProject:
         self._rebound: dict[str, dict] = {}
         self._cand_cache: dict[tuple, tuple] = {}
         self._relmap: dict[str, dict] = {}  # module -> {target of a relative import: the file, by folder}
+        self._tails: set = set()  # (module, name) found only by the ending of a dotted path
         self._suffix: Optional[dict] = None  # dotted path ending -> non-test files
         self._top: dict[str, set] = {}  # names a module binds by an import outside any function
         self._scopes: dict[str, Module] = {}  # a module as a function body sees it (`at`)
@@ -1167,6 +1169,9 @@ class PyProject:
             m = self.module(module)
             if m is not None:
                 self._walk_name(m, tuple(dotted.split(".")), out, files, set(), 0)
+            if _BY_TAIL in files:
+                self._tails.add(key)
+                files = [f for f in files if f != _BY_TAIL]
             many = bool(files) or len(out) > 1
             defined = [k for k in out if k[0] != "b"]
             hit = self._lookups[key] = (
@@ -1184,6 +1189,11 @@ class PyProject:
     def by_ending(self, module: str, dotted: str) -> bool:
         """What `dotted` stands for is a file matched to a bare module name by the ending of its path alone."""
         return self.lookup(module, dotted)[3]
+
+    def by_tail(self, module: str, dotted: str) -> bool:
+        """What `dotted` stands for was found only by the ending of a dotted path: an installed package may have it."""
+        self.lookup(module, dotted)
+        return (module, dotted) in self._tails
 
     def _walk_name(self, m: Module, parts: tuple, out: dict, files: list, seen: set, hops: int) -> None:
         if hops > _MAX_HOPS or not parts or not all(parts) or (m.name, parts) in seen:
@@ -1343,6 +1353,8 @@ class PyProject:
                 self._walk_name(c, full[i:], out, files, seen, hops + 1)
                 if len(near) > 1 and len(out) == had:
                     out[("m", c.name)] = None
+            if i > 1 and self._files_for(m, _dotted(full[:i]), True)[2]:
+                files.append(_BY_TAIL)
             # A bare name matched by the ending of a path alone is as likely the library of that name.
             if i == 1 and self._files_for(m, full[0], True)[2] and any(k[0] != "e" for k in set(out) - before):
                 out[("b", _dotted(full))] = _dotted(full)

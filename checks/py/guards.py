@@ -1241,15 +1241,33 @@ def _guard_gates(project, sym: Symbol, prof: Profile, core: ast.AST) -> bool:
     return False
 
 
+_MAX_JUDGED = 400  # helpers judged for one guard
+
+
 def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Optional[set] = None) -> bool:
-    """`_judged`, once for each symbol in a chain of calls: helpers may call each other. Too deep to judge is
-    not sound."""
+    """`_judged`, once for each symbol in a chain of calls: helpers may call each other. Too deep to judge, or too
+    many ways through such helpers, is not sound."""
     judging = project.__dict__.setdefault("_judging", set())
+    count = project.__dict__.setdefault("_judged_count", {"calls": 0, "loops": 0})
     if sym in judging:
+        count["loops"] += 1
         return True
+    done, key = project.__dict__.setdefault("_judged_once", {}), (sym, id(prof), depth)
+    if _seen is None and key in done:
+        return done[key]
+    if not judging:
+        count["calls"] = 0
+    count["calls"] += 1
+    if count["calls"] > _MAX_JUDGED:
+        return False
+    loops = count["loops"]
     judging.add(sym)
     try:
-        return _judged(project, sym, prof, depth, _seen)
+        got = _judged(project, sym, prof, depth, _seen)
+        # A yes that rests on a helper still being judged holds for this chain of calls only.
+        if _seen is None and (not got or count["loops"] == loops or len(judging) == 1):
+            done[key] = got
+        return got
     except RecursionError:
         return False
     finally:

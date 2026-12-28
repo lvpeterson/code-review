@@ -3529,7 +3529,10 @@ def _is_check_name(name: str) -> bool:
 
 def _role_guarded(project: PyProject, route, guards: tuple) -> bool:
     """A resolved role, staff, superuser or scope check guards the route."""
-    names = [a for a in route.auth_decorators] + [g.name for g in guards if g.verdict == "protects"]
+    names = [a for a in route.auth_decorators] + [
+        g.name for g in guards if g.verdict == "protects" or g.verdict == "unknown" and g.lowered]
+    if route.meta.get("auth_lowered"):
+        names += str(route.meta.get("auth_unresolved", "")).split(", ")
     for name in names:
         leaf = name.rpartition(".")[2]
         if {s.lower() for s in pyauth._NAME_SEGMENT.findall(leaf)} & _ROLE_SEGMENTS:
