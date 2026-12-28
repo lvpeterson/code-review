@@ -1059,6 +1059,8 @@ class Writes:
         """A call of the project's own code that was not followed: missing, unparsed, past the
         value flow's limits, a method the class does not show, or a callable held in a local."""
         func = call.func
+        if isinstance(func, ast.Attribute) and self._instance(frame, func.value):
+            return True
         symbol = resolve_call(self.project, frame.fn, call) if isinstance(func, (ast.Name, ast.Attribute)) else None
         if symbol is not None and symbol.kind == "class":  # its own constructor can keep the dict
             return f"{symbol.qualname}.__init__" in self.project.symbols(symbol.module) \
@@ -1073,6 +1075,22 @@ class Writes:
         elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "self":
             return True
         return symbol is not None and symbol.kind in ("function", "method")
+
+    def _instance(self, frame, node) -> bool:
+        """`node` is an object of a class the project has: its methods are the project's code."""
+        if isinstance(node, ast.Name):
+            values = [v for _s, v in self.shape_of(frame.fn.node).bindings.get(node.id, ())]
+            if not values:
+                got = dynamo_schema.bound(self.project, frame.fn, node)
+                values = [] if got is None else [got[0]]
+        else:
+            values = [node]
+        for value in values:
+            if isinstance(value, ast.Call) and isinstance(value.func, (ast.Name, ast.Attribute)):
+                symbol = resolve_call(self.project, frame.fn, value)
+                if symbol is not None and symbol.kind == "class":
+                    return True
+        return False
 
     def _in_project(self, frame, func) -> bool:
         """`func`, or what it is a method of, is imported from a package the project has, and was not

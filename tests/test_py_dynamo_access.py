@@ -1509,3 +1509,16 @@ def test_a_thousand_names_or_parts_do_not_raise(tmp_path, value):
 def test_a_row_of_the_users_own_key_saved_with_a_new_title_stays_clean(tmp_path, call):
     pre = "def load(u, o):\n    return table.get_item(Key={'user_id': u, 'order_id': o}).get('Item')\n"
     assert _found(tmp_path, call, pre, _SCHEMA) == []
+
+
+_APPLY = "item = {'user_id': sub, 'order_id': str(uuid.uuid4())}\n%s\ntable.put_item(Item=item)"
+
+
+@pytest.mark.parametrize("call, pre", [
+    ("M().apply(item)", "from tool import Base\nclass M(Base):\n    pass\n"),
+    ("m = M()\nm.apply(item)", "from .tool import Base\nclass M(Base):\n    pass\n"),
+    ("m.apply(item)", "from .tool import Base\nclass M(Base):\n    pass\nm = M()\n"),
+    ("M().apply(item)", "class M:\n    def __getattr__(self, n):\n        return lambda i: i.update(body)\n")],
+    ids=["library_base", "missing_base", "module_instance", "dynamic"])
+def test_a_method_of_a_project_object_that_is_not_found_is_for_review(tmp_path, call, pre):
+    _review(_found(tmp_path, _APPLY % call, pre))
