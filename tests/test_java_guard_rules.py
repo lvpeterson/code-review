@@ -438,3 +438,19 @@ def test_a_registration_changed_inside_a_lambda_is_unknown(tmp_path):
     for i, body in enumerate(bodies):
         got, _ = run(tmp_path / str(i), {"F": "@Component " + AUTHF % DENY, "S": reg % body})
         assert got["/open"]["state"] == "unknown", (body, got)
+
+
+def test_handler_implementing_the_interface_makes_annotations_unknown(tmp_path):
+    bean = "class S { @Bean static MethodSecurityExpressionHandler h() { return new H(); } }"
+    ev = ("public EvaluationContext createEvaluationContext(Supplier<Authentication> a, MethodInvocation i) "
+          "{ return null; }")
+    cases = {"direct": {"H": "class H implements MethodSecurityExpressionHandler { %s }" % ev},
+             "generic": {"H": "class H extends AbstractSecurityExpressionHandler<MethodInvocation> "
+                              "implements MethodSecurityExpressionHandler { %s }" % ev},
+             "through": {"H": "class H implements M { %s }" % ev,
+                         "M": "interface M extends MethodSecurityExpressionHandler {}"},
+             "base": {"H": "class H extends B { %s }" % ev,
+                      "B": "abstract class B implements MethodSecurityExpressionHandler {}"}}
+    for name, files in cases.items():
+        got, _ = one(tmp_path / name, {"S": bean, **files}, meth(AUTHN, extra="@EnableMethodSecurity"))
+        assert got["state"] == "unknown", (name, got)

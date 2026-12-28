@@ -286,7 +286,17 @@ than assuming silence means "clean":
   never protected, and the scan adds a note saying so. A check that can never
   deny is still reported (`JAVA-AUTHZ-002`). Custom filters and interceptors
   never make a route protected either: where Spring Security decides nothing,
-  one that may enforce auth makes the route unknown.
+  or a URL rule or annotation reads public, a filter or interceptor on the
+  path that may deny or cannot be judged makes the route unknown.
+- **Method security (the tree-sitter engine)** -- under
+  `@EnableMethodSecurity` every enabled annotation kind applies; under legacy
+  `@EnableGlobalMethodSecurity` or XML `<global-method-security>` only the
+  first kind present does (pre/post, then `@Secured`, then JSR-250). Where it
+  cannot be told which applies (both, a conditional enabler, unread
+  configuration) and the two would differ, the route is unknown. So is a
+  custom `MethodSecurityExpressionHandler` (subclass or implementation that
+  changes evaluation), for `@PreAuthorize`/`@PostAuthorize`, and a custom
+  metadata source, access decision manager or `protect-pointcut`.
 - **Gradle packaging (the tree-sitter engine, `checks/javaengine/`)** --
   these can still read as protected when they drop Spring Security from the
   artifact: a helper method of a custom task class (declared in `buildSrc` or

@@ -168,7 +168,7 @@ def _custom_handler(model, dirs) -> str:
             continue
         for t in iter_types(f):
             chain = [t, *model.index.supertypes(t)]
-            handler = any(simple(n).endswith(_HANDLER) for c in chain for n in c.extends)
+            handler = any(simple(n).endswith(_HANDLER) for c in chain for n in (*c.extends, *c.implements))
             found = handler and any(x.name in _HANDLER_HOOKS for c in chain for x in c.methods)
             if not found:  # a trust resolver set on a handler, its own or one it builds
                 nodes = list(guards._walk([x.body for x in t.methods] + [x.init for x in t.fields]))
