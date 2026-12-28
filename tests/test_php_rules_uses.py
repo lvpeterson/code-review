@@ -506,6 +506,12 @@ FIXES = {
                                "curl_setopt_array($c, $o);", "certain"),
     "curl options, constant address": ("SSRF-001", "curl_setopt_array($c, [CURLOPT_URL => 'https://a.example/', "
                                        f"CURLOPT_POSTFIELDS => {POST}['b']]);", "quiet"),
+    "curl options, added with +=": ("SSRF-001", f"$o = [CURLOPT_HEADER => 0]; $o += [CURLOPT_URL => {GET}['u']]; "
+                                    "curl_setopt_array($c, $o);", "certain"),
+    "curl options, += keeps the first": ("SSRF-001", "$o = [CURLOPT_URL => 'https://a.example/']; "
+                                         f"$o += [CURLOPT_URL => {GET}['u']]; curl_setopt_array($c, $o);", "quiet"),
+    "curl options, += on unknown": ("SSRF-001", f"$o = $base; $o += [CURLOPT_URL => {GET}['u']]; "
+                                    "curl_setopt_array($c, $o);", "review"),
     "curl options over defaults": ("SSRF-001", f"curl_setopt_array($c, $base + [CURLOPT_URL => {GET}['u']]);",
                                    "review"),
     "the last class list wins": ("DESER-001", f"unserialize({GET}['a'], ['allowed_classes' => false, "

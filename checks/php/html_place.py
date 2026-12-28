@@ -48,6 +48,7 @@ _SKIPPED = re.compile(r"""(?:[\s/]+(?!(?i:type|http-equiv)(?![^\s/>=]))[^\s/>=]+
                       r"""|(?=\s*[^\s=])(?=[\s/>])))+""")                                 # or none
 _BLANK = re.compile(r"\s*")
 _UNQUOTED_END = re.compile(r"[\s>]")
+_END_COMMENT = re.compile(r"--!?>")
 _END_SCRIPT = re.compile(r"</script(?=[\s/>])", re.I)
 _END_STYLE = re.compile(r"</style(?=[\s/>])", re.I)
 _END_RAW = {name: re.compile(f"</{name}(?=[\\s/>])", re.I) for name in _RAW_TEXT}
@@ -89,11 +90,11 @@ def feed(state: State, text: str) -> State:
                 break
             state, i = _closed(state), end
         elif mode == "comment":
-            at = s.find("-->", i)
-            if at < 0:
-                state = state._replace(rest=s[max(i, size - 2):])
+            found = _END_COMMENT.search(s, i)
+            if not found:
+                state = state._replace(rest=s[max(i, size - 3):])
                 break
-            state, i = START, at + 3
+            state, i = START, found.end()
         elif mode == "bogus":
             at = s.find(">", i)
             if at < 0:
@@ -125,9 +126,7 @@ def _open(state: State, s: str, at: int) -> tuple:
     """What a `<` in text starts."""
     head = s[at:at + 4]
     if head == "<!--":
-        if s.startswith("<!-->", at):
-            return state, at + 5
-        return State("comment"), at + 4
+        return State("comment"), at + 2      # its own dashes may belong to the end: <!-->, <!--->
     if "<!--".startswith(head):        # "<", "<!", "<!-" at the end
         return state._replace(rest=head), len(s)
     if head[1] in "!?":

@@ -1472,7 +1472,7 @@ class _Walker(Sinks):
         elif operator == "??=":
             out = join(old, value)
         else:
-            out = self.arithmetic(old, value)
+            out = self.plus(old, value) if operator == "+=" else self.arithmetic(old, value)
         yield self.assign(left, out, added)
         if left.type == "variable_name" and tables.XML_FLAGS.search(self.text(right)):
             self.xml_flags.add(self.text(left)[1:])
@@ -1583,13 +1583,17 @@ class _Walker(Sinks):
             return PLAIN_VALUE
         if operator == "|>":
             return self.piped(node, left, right_node, right)
-        if operator == "+" and ("array" in left.marks or "array" in right.marks):
-            fields, closed = merged_fields([left, right], False)
-            address = dict(right.fields or ()).get("CURLOPT_URL")
-            if address is not None and "CURLOPT_URL" not in dict(fields or ()):     # the left may name another
-                fields = (*(fields or ()), ("CURLOPT_URL", _soft(address)))
-            return replace(array_of(join(left, right)), fields=fields, closed=closed)
-        return self.arithmetic(left, right)
+        return self.plus(left, right) if operator == "+" else self.arithmetic(left, right)
+
+    def plus(self, left: Value, right: Value) -> Value:
+        """`+` and `+=`: of two arrays the first wins, anything else is a sum."""
+        if "array" not in left.marks and "array" not in right.marks:
+            return self.arithmetic(left, right)
+        fields, closed = merged_fields([left, right], False)
+        address = dict(right.fields or ()).get("CURLOPT_URL")
+        if address is not None and "CURLOPT_URL" not in dict(fields or ()):     # the left may name another
+            fields = (*(fields or ()), ("CURLOPT_URL", _soft(address)))
+        return replace(array_of(join(left, right)), fields=fields, closed=closed)
 
     def perhaps(self, walk):
         """Runs what is run only on some ways: a header that it alone sends is not sure to be sent."""

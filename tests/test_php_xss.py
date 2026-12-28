@@ -41,6 +41,7 @@ PLACES = [
     ("<script>a()</SCRIPT >", Place.TEXT), ('<script src="', Place.ATTR_URL), ("<scripts>", Place.TEXT),
     ("<style>a { color: ", Place.STYLE), ("<style></style>", Place.TEXT), ("<!-- ", Place.COMMENT),
     ("<!-- <script> ", Place.COMMENT), ("<!-- a -->", Place.TEXT), ('<!-- <a href="', Place.COMMENT),
+    ("<!-- a --!><script>", Place.SCRIPT), ("<!---><script>", Place.SCRIPT), ("<!-- a --! <script>", Place.COMMENT),
     ("<!---->", Place.TEXT), ("<textarea>", Place.TEXT), ('<textarea><a href="', Place.TEXT),
     ("<textarea></textarea><a href=\"", Place.ATTR_URL), ("<title><!-- ", Place.TEXT), ("<title></title>", Place.TEXT),
     ('<textarea name="', Place.ATTR_QUOTED), ("<script><!-- ", Place.SCRIPT),
