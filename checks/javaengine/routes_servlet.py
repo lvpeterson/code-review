@@ -257,6 +257,7 @@ class _Discovery:
         self._facts: dict[str, tuple] = {}
         self._scans: dict[str, list[tuple]] = {}
         self._mains: dict[str, list] = {}
+        self._assigned: set[str] | None = None
         self.remapped = False   # url mappings are changed somewhere that is not followed
         # (file, where, the servlet may be replaced) for changes outside a bean's own method
         self.changes: list[tuple[str, str, bool]] = []
@@ -624,6 +625,7 @@ class _Discovery:
             self.beans(t, m, f, body, nodes, env, used)
             self.programmatic(t, m, f, nodes, env, used)
             self.outside(t, m, f, nodes)
+        self.post_processors()
         self.changed_outside()
         if self.remapped:
             for reg in self.regs:
@@ -633,8 +635,9 @@ class _Discovery:
 
     # -- changes made from outside a bean's own method ------------------------
 
-    def registration_type(self, name: str, f) -> bool | None:
-        """Whether a declared type is a servlet registration bean; None when it cannot be told."""
+    def registration_type(self, name: str, f) -> bool | str | None:
+        """Whether a declared type is a servlet registration bean; None when it cannot be told, and
+        "like" for a type outside the repository that may be one."""
         base = name.split("<", 1)[0].strip()
         simple = _simple(base)
         if base.endswith("]") or simple in ("", "var", "Object"):
@@ -646,13 +649,35 @@ class _Discovery:
             if "Registration" in simple:
                 return True if simple.endswith("RegistrationBean") else None
             imported = "." in base or any(i.rsplit(".", 1)[-1] == simple for i in f.imports)
-            return False if imported else None
+            if not imported:
+                return None
+            return "like" if self.foreign(base, f) else False
         top = self.chain(hit)[1] or ""
         if top.endswith("RegistrationBean"):
             return top not in _OTHER_BEANS
-        return False if hit.kind in ("class", "record", "enum") and "Registration" not in top else None
+        if hit.kind not in ("class", "record", "enum") or "Registration" in top:
+            return None
+        chain = self.chain(hit)[0]
+        return "like" if top and self.foreign(top, self.index.file_of(chain[-1])) else False
 
-    def receiver(self, e, t: TypeDecl, m, f, nodes) -> bool | None:
+    def foreign(self, name: str, f) -> bool:
+        """A type outside the repository, the JDK and Spring that is not known to be unrelated."""
+        full = self.external(name, f)
+        return (_simple(name) not in _UNRELATED and not _simple(name).endswith("Servlet")
+                and not full.startswith(_UNRELATED_PACKAGES))
+
+    def never_assigned(self, name: str, t: TypeDecl) -> bool:
+        """A field of `t` that nothing injects or assigns: it holds no bean."""
+        fld = next((x for x in t.fields if x.name == name), None)
+        if (fld is None or fld.init is not None or fld.annotations
+                or any(_simple(a.name) not in _COMPONENTS for a in t.annotations)):
+            return False
+        if self._assigned is None:
+            self._assigned = {v for _t, _m, body in self.bodies() for x in _walk(body)
+                              if x.get("k") == "assign" and (v := _var(x.get("target")))}
+        return name not in self._assigned
+
+    def receiver(self, e, t: TypeDecl, m, f, nodes) -> bool | str | None:
         """`registration_type` of what `e` evaluates to."""
         if not isinstance(e, dict):
             return None
@@ -675,12 +700,16 @@ class _Discovery:
                     else:
                         types.append((x["type"], f))
             types += [(p.type, f) for p in (m.params if m else []) if p.name == var]
+            if not types and self.never_assigned(var, t):
+                return False
             if not types:
                 kind, text, where = self.index._lookup_var(var, f, t, m)
                 types = [(text or "var", where)] if kind else [(var, f)]
         elif k == "field":
             base = e.get("obj") or {}
             owner = t if base.get("k") == "this" else None
+            if owner is not None and self.never_assigned(e["name"], t):
+                return False
             if owner is None and base.get("k") == "name":
                 owner = self.index.resolve_type(base["id"], f)
             found = self.index._find_field(owner, e["name"]) if owner is not None else None
@@ -693,7 +722,9 @@ class _Discovery:
         states = [self.registration_type(x, where) for x, where in types]
         if any(x is True for x in states):
             return True
-        return False if states and all(x is False for x in states) else None
+        if states and all(x is False for x in states):
+            return False
+        return "like" if "like" in states else None
 
     def outside(self, t: TypeDecl, m, f, nodes) -> None:
         """Calls that may change a registration bean that this body did not itself build."""
@@ -712,6 +743,14 @@ class _Discovery:
         for x in nodes:
             name, obj = x.get("name"), x.get("obj")
             hit = False
+            if x.get("k") in ("instanceof", "class_lit") and isinstance(x.get("type"), str):
+                if self.registration_type(x["type"], f) is True:
+                    self.changes.append((t.file, f"{t.file}:{x.get('line', 0)}", False))
+            if x.get("k") in ("call", "new"):   # a registration handed to other code
+                for a in x.get("args") or []:
+                    if ((_var(a) is not None or _is_call(a)) and other(a)
+                            and self.receiver(a, t, m, f, nodes) in (True, "like")):
+                        self.changes.append((t.file, f"{t.file}:{x.get('line', 0)}", False))
             if x.get("k") == "mref" and name in _MUTATORS:
                 hit = (self.registration_type(x["type"], f) if x.get("type")
                        else self.receiver(obj, t, m, f, nodes)) is not False
@@ -727,6 +766,17 @@ class _Discovery:
             if hit:
                 replaced = name == "setServlet"
                 self.changes.append((t.file, f"{t.file}:{x.get('line', 0)}", replaced))
+
+    def post_processors(self) -> None:
+        """A bean post processor is handed every bean, the registration beans among them."""
+        for t in self.types:
+            module = self.model.module_of(t.file).dir
+            if _is_test_path(t.file[len(module) + 1:] if module else t.file):
+                continue
+            names = [*t.implements, *(m.return_type or "" for m in t.methods
+                                      if any(_simple(a.name) == "Bean" for a in m.annotations))]
+            if any(_simple(n).endswith("PostProcessor") for n in names):
+                self.changes.append((t.file, f"{t.file}:{t.line}", False))
 
     def changed_outside(self) -> None:
         """Which bean a change reaches is not told apart: every registration bean it can reach."""

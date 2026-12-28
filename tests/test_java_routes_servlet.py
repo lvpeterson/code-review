@@ -510,3 +510,33 @@ def test_r4_servlet_component_scan_must_be_proven(tmp_path):
         assert ("auth_unresolved" in r.meta) == (name in bad), name
         if name in bad:
             assert "not shown to be scanned" in r.meta["auth_unresolved"], name
+
+
+def with_r(extra, head="package x; import com.acme.Mapped; "):
+    return {**SF, J + "R.java": f"{head}@Configuration class R {{ {PLAIN} {extra} }}",
+            J + "Sub.java": "package x; class Sub extends com.acme.Mapped {}"}
+
+
+def test_r4_change_through_another_registration_type_from_outside(tmp_path):
+    cases = {
+        "qualified": "@Autowired com.acme.Mapped m; @PostConstruct void off() { m.setEnabled(false); }",
+        "imported": '@Autowired Mapped m; @PostConstruct void off() { m.addUrlMappings("/z"); }',
+        "constructor": "private final Mapped m; R(Mapped x) { m = x; } void off() { this.m.setEnabled(false); }",
+        "bean param": "@Bean Object o(Mapped m) { m.setEnabled(false); return 1; }",
+        "cast": "@Bean Object o(Object b) { ((Mapped) b).setEnabled(false); return 1; }",
+        "mref": "@Autowired Mapped m; void f() { g(m::setEnabled); }",
+        "subclass of a library type": "@Autowired Sub m; void off() { m.setEnabled(false); }",
+        "passed on": "@Autowired Mapped m; void off() { Regs.tune(m); }",
+        "bean passed on": "@Bean Object o() { Regs.tune(r()); return 1; }",
+        "looked up": "@Bean Object o(Ctx c) { c.each(ServletRegistrationBean.class); return 1; }",
+    }
+    for name, extra in cases.items():
+        rs = boot(tmp_path / name, with_r(extra))
+        r = next(r for r in rs if r.path == "/a")
+        assert "changed in code" in r.meta.get("auth_unresolved", ""), name
+
+
+def test_r4_a_bean_post_processor_leaves_registrations_unknown(tmp_path):
+    z = "package x; @Component class Z implements BeanPostProcessor {}"
+    r = next(r for r in boot(tmp_path, {**bean(PLAIN), J + "Z.java": z}) if r.path == "/a")
+    assert "auth_unresolved" in r.meta
