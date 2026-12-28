@@ -220,7 +220,7 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
   A session key written by an unknown method that takes one element of the
   session by reference. A session key written by PHP in an included file with
   another extension (the scan note counts these includes). What `__toString`,
-  `__get`, `ArrayAccess` and iterators run. What a `__destruct` does, and what
+  `__get`, `__set`, `ArrayAccess` and iterators run. What a `__destruct` does, and what
   the files an autoloader reads do when loaded. A login set up in the web
   server's configuration. Changes of data are recognised from the SQL text, file
   functions and method names such as `save` and `delete`.
