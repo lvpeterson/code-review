@@ -155,6 +155,7 @@ _CLEAN_HANDLING = {
     "deep_copied": "other = copy.deepcopy(D)\napply_fields(other, body)",
     "spread": "other = {**D, **body}",
     "claims_logged": "log_claims(claims)\nenrich(claims)",
+    "vars_of_another": "seen = vars(context)",
     "after_the_call": "",
 }
 _READERS = _HELPERS + """

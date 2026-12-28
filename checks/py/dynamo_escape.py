@@ -108,7 +108,7 @@ class Writes:
         seen.add((id(frame), name))
         shape, (uses, nested, _rebound) = self._index(frame)
         out: list = []
-        if _NAMESPACE & uses.keys():
+        if any(self._reaches_locals(shape, n) for spelled in _NAMESPACE & uses.keys() for n in uses[spelled]):
             out.append(UNREAD)
         binds = shape.bindings.get(name, ())
         made = binds[0][0] if len(binds) == 1 else None
@@ -157,6 +157,11 @@ class Writes:
                 elif isinstance(up, ast.Assign):
                     out += self._expr(frame, up.value, until, seen, False)
         return [w._replace(hidden=True) for w in out]
+
+    def _reaches_locals(self, shape, n: ast.Name) -> bool:
+        """`locals()`, `eval` or `exec` can change any local; `vars(x)` only reads `x`."""
+        up = shape.parent.get(id(n))
+        return n.id != "vars" or not (isinstance(up, ast.Call) and up.func is n and up.args)
 
     # -- one use -----------------------------------------------------------------------
 

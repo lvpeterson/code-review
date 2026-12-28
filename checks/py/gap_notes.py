@@ -116,8 +116,9 @@ def _dynamo_note(project: PyProject, running) -> list:
         parts.append("In web routes only get_item is checked for whose data it reaches, not query, put_item, "
                      "update_item, delete_item, batch or transact calls.")
     if keyed:
-        parts.append("A key or item passed to a project function before the call, or a tenant or account claim "
-                     "beside a client-chosen user column, can go unreported.")
+        parts.append("A key or item that a function changes without being given it (a module-level dict, another "
+                     "object's attribute), or a tenant or account claim beside a client value in a column that does "
+                     "not name a person (such as `sk`), can go unreported.")
     return [f"DynamoDB limits: {' '.join(parts)}"] if parts else []
 
 

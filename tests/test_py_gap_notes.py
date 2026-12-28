@@ -85,7 +85,7 @@ def test_one_note_with_the_count_and_first_places(tmp_path, frameworks):
 def test_keyed_calls_get_the_caveat_and_no_count(tmp_path, call):
     notes = _notes(tmp_path, _lambda(call), ["lambda"], _DYN)
     assert len(notes) == 1, notes
-    assert "passed to a project function" in notes[0] and "tenant or account claim" in notes[0]
+    assert "changes without being given it" in notes[0] and "tenant or account claim" in notes[0]
     assert "were not checked" not in notes[0] and "web routes" not in notes[0]
 
 
