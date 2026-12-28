@@ -934,7 +934,7 @@ class _Method:
         try:
             self.roles = self._parameter_roles()
             what = {"authorization_manager": "decision", "voter": "vote"}.get(self.kind, "bool")
-            return self._guarded(self.body, True, what, True)
+            return self._guarded(self.body, True, what)
         finally:
             self.anon, self.consts = anon, consts
 
@@ -978,82 +978,77 @@ class _Method:
             and _strip(e.get("type")) == "AuthorizationDecision" \
             and self.index.resolve_type("AuthorizationDecision", self.f) is None
 
-    def _value_tested(self, e, pos: bool, what: str, alone: bool) -> bool:
-        """Whether the returned `e` grants only past an identity test. `alone`: no other way grants."""
+    def _value_tested(self, e, pos: bool, what: str) -> bool:
+        """Whether the returned `e` grants only past an identity test."""
         if not isinstance(e, dict):
             return False
-        key = ("value", id(e), pos, what, alone)
+        key = ("value", id(e), pos, what)
         if key not in self.tested:
             self.tested[key] = False        # a value built from itself is not evidence
-            self.tested[key] = self._test_value(e, pos, what, alone)
+            self.tested[key] = self._test_value(e, pos, what)
         return self.tested[key]
 
     @_capped
-    def _test_value(self, e: dict, pos: bool, what: str, alone: bool) -> bool:
+    def _test_value(self, e: dict, pos: bool, what: str) -> bool:
         if self._never_grants(e, pos, what):
             return True
         k = e.get("k")
         if k == "cond":
             fixed = self._const(e["c"])
             if fixed is not None:
-                return self._value_tested(e["a" if fixed else "b"], pos, what, alone)
+                return self._value_tested(e["a" if fixed else "b"], pos, what)
             no_a = self._never_grants(e["a"], pos, what)
             no_b = self._never_grants(e["b"], pos, what)
-            return (no_a or self._tested(e["c"], True, alone and no_b)
-                    or self._value_tested(e["a"], pos, what, alone and no_b)) \
-                and (no_b or self._tested(e["c"], False, alone and no_a)
-                     or self._value_tested(e["b"], pos, what, alone and no_a))
+            return (no_a or self._tested(e["c"], True) or self._value_tested(e["a"], pos, what)) \
+                and (no_b or self._tested(e["c"], False) or self._value_tested(e["b"], pos, what))
         name = _name(e)
         if name is not None:
-            return self._value_tested(self._local_init(name), pos, what, alone)
+            return self._value_tested(self._local_init(name), pos, what)
         if k == "call" and self._targets(e):
-            return self._helper_tested(e, pos, what, alone)
+            return self._helper_tested(e, pos, what)
         if what == "bool":
-            return self._tested(e, pos, alone)
+            return self._tested(e, pos)
         if what == "decision":
             if self._is_decision(e):
-                return self._value_tested(e["args"][0], True, "bool", alone)
+                return self._value_tested(e["args"][0], True, "bool")
             if k == "call" and _name(e.get("obj")) == "Mono" and e.get("name") == "just" \
                     and len(e.get("args") or []) == 1:
-                return self._value_tested(e["args"][0], pos, what, alone)
+                return self._value_tested(e["args"][0], pos, what)
         return False
 
-    def _tested(self, e, pos: bool, alone: bool) -> bool:
-        """Whether `e` having the value `pos` implies an identity test was passed. `alone`: there
-        is no other way to grant, so a negated role or ownership test counts."""
+    def _tested(self, e, pos: bool) -> bool:
+        """Whether `e` having the value `pos` implies an identity test was passed. A role or
+        ownership test counts only when it holds: passing because it fails is no evidence."""
         if not isinstance(e, dict):
             return False
-        key = (id(e), pos, alone)
+        key = (id(e), pos)
         if key not in self.tested:
             self.tested[key] = False        # a value built from itself is not evidence
-            self.tested[key] = self._test(e, pos, alone)
+            self.tested[key] = self._test(e, pos)
         return self.tested[key]
 
     @_capped
-    def _test(self, e: dict, pos: bool, alone: bool) -> bool:
+    def _test(self, e: dict, pos: bool) -> bool:
         value = self._const(e)
         if value is not None:
             return value != pos             # never comes out this way
         k = e.get("k")
         if k == "unary":
-            return e.get("op") == "!" and self._tested(e.get("e"), not pos, alone)
+            return e.get("op") == "!" and self._tested(e.get("e"), not pos)
         if k == "cond":
             fixed = self._const(e["c"])
             if fixed is not None:
-                return self._tested(e["a" if fixed else "b"], pos, alone)
-            return (self._tested(e["c"], True, False) or self._tested(e["a"], pos, False)) \
-                and (self._tested(e["c"], False, False) or self._tested(e["b"], pos, False))
+                return self._tested(e["a" if fixed else "b"], pos)
+            return (self._tested(e["c"], True) or self._tested(e["a"], pos)) \
+                and (self._tested(e["c"], False) or self._tested(e["b"], pos))
         if k == "name":
-            return self._tested(self._local_init(e["id"]), pos, alone)
+            return self._tested(self._local_init(e["id"]), pos)
         if k == "bin":
             op = e.get("op")
             if op in ("&&", "||"):
                 if (op == "&&") == pos:     # both sides hold
-                    return self._tested(e["l"], pos, alone) or self._tested(e["r"], pos, alone)
-                left, right = self._const(e["l"]), self._const(e["r"])
-                only = left is not None or right is not None
-                return self._tested(e["l"], pos, alone and only) \
-                    and self._tested(e["r"], pos, alone and only)
+                    return self._tested(e["l"], pos) or self._tested(e["r"], pos)
+                return self._tested(e["l"], pos) and self._tested(e["r"], pos)
             if op in ("==", "!="):
                 for a, b in ((e["l"], e["r"]), (e["r"], e["l"])):
                     if _lit(a) and a.get("t") == "null":
@@ -1064,7 +1059,7 @@ class _Method:
                 and self.index.resolve_type("AnonymousAuthenticationToken", self.f) is None \
                 and self._holds(e.get("e")) == "auth"
         if k == "call":
-            return self._test_call(e, pos, alone)
+            return self._test_call(e, pos)
         return False
 
     def _principal(self, e) -> bool:
@@ -1074,35 +1069,33 @@ class _Method:
             and e.get("name") in ("getUserPrincipal", "getRemoteUser") \
             and self._holds(e.get("obj")) == "servlet"
 
-    def _test_call(self, e: dict, pos: bool, alone: bool) -> bool:
+    def _test_call(self, e: dict, pos: bool) -> bool:
         obj, name, args = e.get("obj"), e.get("name"), e.get("args") or []
         if self._targets(e):
             # a method of the repo is judged by what it does, whatever it is called
-            return self._helper_tested(e, pos, "bool", alone)
+            return self._helper_tested(e, pos, "bool")
         if obj is None:
             return False
-        direct = pos or alone
         if (name in _ROLE_CALLS or name == "isUserInRole") and not self._framework(obj) \
                 and name in self._repo_bodies():
             return False      # it may be the repo's own method, which answers anything
         if name in _ROLE_CALLS:
-            return direct and bool(args) and all(map(self._right, args))
+            return pos and bool(args) and all(map(self._right, args))
         if name == "isUserInRole":
-            return direct and len(args) == 1 and self._right(args[0])
+            return pos and len(args) == 1 and self._right(args[0])
         if name in ("isAnonymous", "isAuthenticated") and len(args) == 1:
             made = obj.get("k") == "new" and not obj.get("anon") \
                 and _strip(obj.get("type")) == "AuthenticationTrustResolverImpl"
             return (made or self._type_of(obj) in _RESOLVERS) and self._holds(args[0]) == "auth" \
                 and pos == (name == "isAuthenticated") and not self._own_resolver()
         if name in ("anyMatch", "allMatch", "noneMatch") and len(args) == 1:
-            wanted = (not pos or alone) if name == "noneMatch" else direct
-            return wanted and self._authorities(obj, True) and self._matches(args[0])
+            return pos != (name == "noneMatch") and self._authorities(obj, True) and self._matches(args[0])
         if name == "contains" and len(args) == 1 and self._authorities(obj, False):
             a = args[0]
             if a.get("k") == "new" and _strip(a.get("type")) == "SimpleGrantedAuthority" \
                     and not a.get("anon") and len(a.get("args") or []) == 1:
                 a = a["args"][0]
-            return direct and self._right(a)
+            return pos and self._right(a)
         if name in ("equals", "equalsIgnoreCase"):
             if _name(obj) == "Objects" and len(args) == 2:
                 a, b = args
@@ -1110,7 +1103,7 @@ class _Method:
                 a, b = obj, args[0]
             else:
                 return False
-            return direct and any(self._holds(x) == "identity" and self._holds(y) in _REQUESTS
+            return pos and any(self._holds(x) == "identity" and self._holds(y) in _REQUESTS
                                   for x, y in ((a, b), (b, a)))
         return False
 
@@ -1193,7 +1186,7 @@ class _Method:
                 return False
         return True
 
-    def _helper_tested(self, e: dict, pos: bool, what: str, alone: bool) -> bool:
+    def _helper_tested(self, e: dict, pos: bool, what: str) -> bool:
         """Every body an in-repo call may run is judged like the guard itself."""
         obj, args = e.get("obj"), e.get("args") or []
         if obj is not None and obj.get("k") not in ("this", "super") \
@@ -1204,33 +1197,20 @@ class _Method:
             if not self._walkable(owner, meth) or len(meth.params) != len(args) \
                     or any(p.varargs for p in meth.params):
                 return False
-            key = ("tested", id(owner), id(meth), pos, what, alone, given, self.depth)
+            key = ("tested", id(owner), id(meth), pos, what, given, self.depth)
             if key not in self.memo:
                 sub = self._callee_walk(owner, meth, "boolean")
                 sub.roles = dict(zip([p.name for p in meth.params], given))
                 self.memo[key] = not any(d.get("k") == "unknown" for d in _walk(sub.body)) \
-                    and sub._guarded(sub.body, pos, what, alone)
+                    and sub._guarded(sub.body, pos, what)
             if not self.memo[key]:
                 return False
         return True
 
-    def _guarded(self, body: list, pos: bool, what: str, alone: bool) -> bool:
+    def _guarded(self, body: list, pos: bool, what: str) -> bool:
         """Whether every `return` of `body` that can grant is behind an identity test."""
-        returns = [d for d in _own(body) if d.get("k") in ("return", "throw")]
-        if not returns:
+        if not any(d.get("k") in ("return", "throw") for d in _own(body)):
             return False
-
-        def grants(node) -> bool:
-            key = ("grants", id(node), pos, what)
-            if key not in self.memo:
-                self.memo[key] = any(
-                    d.get("k") == "return" and not self._never_grants(d.get("e"), pos, what)
-                    for d in _own(node))
-            return self.memo[key]
-
-        only = alone and sum(
-            d.get("k") == "return" and not self._never_grants(d.get("e"), pos, what)
-            for d in returns) == 1
 
         def exits(stmts: list) -> bool:
             return any(
@@ -1239,51 +1219,46 @@ class _Method:
                 or (s.get("k") in ("block", "sync") and exits(s["body"]))
                 for s in stmts)
 
-        def walk(stmts: list, tested: bool, after: bool, level: int) -> bool:
+        def walk(stmts: list, tested: bool, level: int) -> bool:
             if level > _MAX_DEPTH:
                 raise _TooDeep
-            later = [after] * (len(stmts) + 1)
-            for i in range(len(stmts) - 1, -1, -1):
-                later[i] = later[i + 1] or grants(stmts[i])
-            for i, s in enumerate(stmts):
-                k, then_after = s.get("k"), later[i + 1]
+            for s in stmts:
+                k = s.get("k")
                 if k == "return":
-                    if not (tested or self._value_tested(s.get("e"), pos, what, only)):
+                    if not (tested or self._value_tested(s.get("e"), pos, what)):
                         return False
                 elif k == "if":
                     then, other = s["then"], s["else"] or []
                     fixed = self._const(s["c"])
                     if fixed is not None:
                         live = then if fixed else other
-                        if not walk(live, tested, then_after, level + 1):
+                        if not walk(live, tested, level + 1):
                             return False
                         if exits(live):
                             break
                         continue
-                    if not walk(then, tested or self._tested(s["c"], True, only),
-                                then_after, level + 1):
+                    if not walk(then, tested or self._tested(s["c"], True), level + 1):
                         return False
-                    if not walk(other, tested or self._tested(s["c"], False, only),
-                                then_after, level + 1):
+                    if not walk(other, tested or self._tested(s["c"], False), level + 1):
                         return False
                     # past an early exit the condition is known
                     if exits(then) and not tested:
-                        tested = self._tested(s["c"], False, only)
+                        tested = self._tested(s["c"], False)
                     if exits(other) and not tested:
-                        tested = self._tested(s["c"], True, only)
+                        tested = self._tested(s["c"], True)
                 elif k in ("block", "sync", "labeled"):
-                    if not walk(s["body"], tested, then_after, level + 1):
+                    if not walk(s["body"], tested, level + 1):
                         return False
                 elif k == "try":
                     inner = [s.get("resources") or [], s["body"], s.get("fin") or []]
                     inner += [c["body"] for c in s.get("catches") or []]
-                    if not all(walk(x, tested, True, level + 1) for x in inner):
+                    if not all(walk(x, tested, level + 1) for x in inner):
                         return False
                 elif k in ("while", "do", "for", "foreach"):
-                    if not walk(s["body"], tested, True, level + 1):
+                    if not walk(s["body"], tested, level + 1):
                         return False
                 elif k == "switch":
-                    if not all(walk(c["body"], tested, True, level + 1)
+                    if not all(walk(c["body"], tested, level + 1)
                                for c in s["cases"] if isinstance(c.get("body"), list)):
                         return False
                 elif k not in ("expr", "local", "throw", "break", "continue", "assert", "yield",
@@ -1291,7 +1266,7 @@ class _Method:
                     return False
             return True
 
-        return walk(body, False, False, 0)
+        return walk(body, False, 0)
 
     # -- calls -------------------------------------------------------------
 

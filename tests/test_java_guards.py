@@ -1111,3 +1111,43 @@ def test_a_framework_role_test_counts_beside_a_look_alike(tmp_path, value):
     sig = _A[1].replace("Ctx c", "RequestAuthorizationContext c")
     g = files_guard(tmp_path, {"G": f"{_A[0]} {{ {sig} {{ return new AuthorizationDecision({value}); }} }}", **_UTIL})
     assert g.verdict == "may_deny", g.reason
+
+
+_BANNED = f'{_RA}.anyMatch(g -> g.getAuthority().equals("ROLE_BANNED"))'
+_BANNED_HELPER = ("boolean banned(Authentication u) { return u.getAuthorities().stream()"
+                  '.anyMatch(g -> g.getAuthority().equals("ROLE_BANNED")); }')
+
+
+@pytest.mark.parametrize("value,extra", [
+    ('!c.getRoot().hasRole("BANNED")', ""),
+    ('!c.getRequest().isUserInRole("BANNED")', ""),
+    (f"!{_BANNED}", ""),
+    (_BANNED.replace("anyMatch", "noneMatch"), ""),
+    ('!a.get().getAuthorities().contains(new SimpleGrantedAuthority("ROLE_BANNED"))', ""),
+    ("!banned(a.get())", _BANNED_HELPER),
+    (f"!{_NAME}.equals({_PATH})", ""),
+    ('c.getRoot().hasRole("BANNED") ? false : true', ""),
+])
+def test_a_grant_on_a_negated_test_is_unknown(tmp_path, value, extra):
+    g = _manager(tmp_path, f"return new AuthorizationDecision({value});", extra)
+    assert g.verdict == "unknown", g.reason
+
+
+@pytest.mark.parametrize("body", [
+    f"if ({_BANNED}) {_DENY_D} {_GRANT_D}",
+    f'if (c.getRoot().hasRole("BANNED")) {_DENY_D} {_GRANT_D}',
+    f"if ({_NAME}.equals({_PATH})) {_DENY_D} {_GRANT_D}",
+])
+def test_a_deny_on_a_positive_test_alone_is_unknown(tmp_path, body):
+    g = _manager(tmp_path, body)
+    assert g.verdict == "unknown", g.reason
+
+
+@pytest.mark.parametrize("body", [
+    f'if (!c.getRoot().hasRole("A")) {_DENY_D} {_GRANT_D}',
+    f"return new AuthorizationDecision(!{_ADMIN_A.replace('anyMatch', 'noneMatch')});",
+    f"if (!{_NAME}.equals({_PATH})) {_DENY_D} {_GRANT_D}",
+])
+def test_a_deny_on_a_negated_test_is_evidence(tmp_path, body):
+    g = _manager(tmp_path, body)
+    assert g.verdict == "may_deny", g.reason
