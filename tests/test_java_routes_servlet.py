@@ -393,3 +393,19 @@ def test_f4_servlet_replaced_from_elsewhere(tmp_path):
     assert any(x.meta["handler"][0] == "x.S" for x in rs)   # the class stays listed
 
 
+def test_e1_e2_f1_wrapped_only_through_a_proxied_configuration(tmp_path):
+    cases = {"e1": (OWNBEAN, "@Configuration(proxyBeanMethods = false)"), "e2": (EXTBEAN, "@Component"),
+             "f1": (EXTBEAN, "@Configuration(proxyBeanMethods = false)")}
+    for name, (servlet, head) in cases.items():
+        assert "/es/" in marks(boot(tmp_path / name, bean(servlet + WRAPS, head))), name
+    assert "/es/" not in marks(boot(tmp_path / "e0", bean(OWNBEAN + WRAPS)))
+    assert "/es/" not in marks(boot(tmp_path / "sb", bean(EXTBEAN + WRAPS, "@SpringBootConfiguration")))
+    assert "/es/" in marks(boot(tmp_path / "static", bean(EXTBEAN.replace("@Bean", "@Bean static") + WRAPS)))
+
+
+def test_f2_f3_only_the_servlet_argument_itself_wraps(tmp_path):
+    for name, args in {"f2": 'new Wrapper(es()), "/q"', "f3": "new Other(), es().path()"}.items():
+        reg = "@Bean ServletRegistrationBean q() { return new ServletRegistrationBean(%s); }" % args
+        assert "/es/" in marks(boot(tmp_path / name, bean(EXTBEAN + reg))), name
+
+

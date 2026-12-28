@@ -54,7 +54,7 @@ _OTHER_BEANS = ("FilterRegistrationBean", "DelegatingFilterProxyRegistrationBean
                 "ServletListenerRegistrationBean")
 _UNFOLLOWED_SOURCES = (".kt", ".groovy", ".scala")
 _COMPONENTS = frozenset(("Configuration", "Component", "Service", "Repository", "Controller",
-                         "RestController", "SpringBootApplication"))
+                         "RestController", "SpringBootApplication", "SpringBootConfiguration"))
 # annotations that do not decide whether a class or a `@Bean` method is registered
 _PLAIN = _COMPONENTS | frozenset((
     "Bean", "Order", "Primary", "Lazy", "Role", "DependsOn", "Deprecated", "SuppressWarnings",
@@ -231,6 +231,8 @@ class _Discovery:
         self.remapped = False   # url mappings are changed somewhere that is not followed
         # (file, where, the servlet may be replaced) for changes outside a bean's own method
         self.changes: list[tuple[str, str, bool]] = []
+        # (class, method, servlet argument, registrations) of each plainly built registration bean
+        self.wraps: list[tuple] = []
 
     # -- units -------------------------------------------------------------
 
@@ -724,9 +726,12 @@ class _Discovery:
                 reason = reason or "the registration may be disabled"
             if not followed:
                 reason = reason or "the registration is not built in straight-line code: it cannot be followed"
+            first = len(self.regs)
             for servlet in servlets or [None]:
                 self.code_reg(self.target(servlet, t, f, env), patterns, "ServletRegistrationBean",
                               t, n["line"], reason, not followed)
+            if followed and m is not None and servlets:
+                self.wraps.append((t, m, servlets[-1], self.regs[first:]))
         for n in nodes:
             if _is_call(n) and n["name"] in _MAPPERS and id(n) not in used:
                 self.remapped = True
@@ -769,20 +774,40 @@ class _Discovery:
             self.code_reg(known[-1] if known else _Target("unknown", "servlet"), mappings[id(n)],
                           "addServlet", t, n["line"], why)
 
+    def proxied(self, t: TypeDecl) -> bool:
+        """Calls between the `@Bean` methods of `t` are sure to return the one bean."""
+        f = self.index.file_of(t)
+        for a in t.annotations:
+            if (_simple(a.name) in ("Configuration", "SpringBootApplication", "SpringBootConfiguration")
+                    and self.index.resolve_type(a.name, f) is None):
+                flag = a.args.get("proxyBeanMethods")
+                return flag is None or (flag.get("k") == "lit" and flag.get("v") is True)
+        return False
+
     def wrapped_beans(self) -> set[int]:
-        """Methods whose result a registration bean that certainly applies is given."""
-        sure = {(r.file, r.line) for r in self.regs
-                if r.source.startswith("ServletRegistrationBean (") and not r.reason}
+        """`@Bean` methods whose one bean is the servlet of a registration that certainly applies."""
         out: set[int] = set()
-        for t, m, body in self.bodies():
-            for x in _walk(body):
-                if (m is None or x.get("k") != "new" or _simple(x.get("type")) != "ServletRegistrationBean"
-                        or (t.file, x["line"]) not in sure):
-                    continue
-                for call in _walk(x.get("args")):
-                    hits = self.index.resolve_call(self.index.file_of(t), t, m, call) if _is_call(call) else []
-                    if len(hits) == 1:
-                        out.add(id(hits[0][1]))
+        for t, m, servlet, regs in self.wraps:
+            if not _is_call(servlet) or any(r.reason for r in regs):
+                continue
+            f = self.index.file_of(t)
+            hits = self.index.resolve_call(f, t, m, servlet)
+            if len(hits) != 1:
+                continue
+            owner, callee = hits[0]
+            obj = servlet.get("obj")
+            if obj is None or obj.get("k") == "this":
+                holder = t
+            else:   # a configuration class handed to this method is the proxy
+                type_name = next((p.type for p in m.params if p.name == _var(obj)), None)
+                holder = self.index.resolve_type(type_name, f) if type_name else None
+            if holder is None or (owner is not holder and owner not in self.index.supertypes(holder)):
+                continue
+            of = self.index.file_of(owner)
+            if (self.proxied(holder) and not {"static", "private", "final"} & callee.modifiers
+                    and self.has_annotation(callee, "Bean", of)
+                    and all(_simple(a.name) in _PLAIN for a in callee.annotations)):
+                out.add(id(callee))
         return out
 
     def bean_route(self, target: _Target, name: str | None, t: TypeDecl, line: int, reason: str) -> None:
