@@ -20,7 +20,7 @@ from typing import Optional
 
 from checks import idor as idor_checks
 from checks.py import auth as pyauth
-from checks.py import dynamo_escape, dynamo_keys, dynamo_schema
+from checks.py import dynamo_bulk, dynamo_escape, dynamo_keys, dynamo_schema
 from checks.py import entry as pyentry
 from checks.py import rulebase
 from checks.py import valueflow as vf
@@ -1685,6 +1685,7 @@ class _Run:
         self.restated: dict = {}  # load mark -> columns its DynamoDB key was given the user in
         self.writes = None  # what other code writes into a dict; set for Lambda handlers
         self._rewritten: dict = {}
+        self._anchors: dict = {}  # id of a call a batch stands for -> (that call, the batch)
         self.read_open = self.perm_unsure = False  # a permission that lets every object be read
         self.lenient = self.refused = False  # see `ownership`
         self._judging: set = set()  # load sites whose verdict is being worked out (cycle guard)
@@ -2453,8 +2454,28 @@ class _Run:
                     dicts += inner.values
             elif k.arg in ("ExpressionAttributeValues", "ExpressionAttributeNames"):
                 dicts.append(k.value)
-        return any(w.client and w.hidden for d in dicts for w in self.writes.of(frame, d, call)) \
+        return any(w.client and w.hidden for d in dicts for w in self.writes.of(frame, d, self._anchor(call))) \
             or any(self._overwritten(frame, n) for d in dicts for n in ast.walk(d))
+
+    def _anchor(self, call: ast.Call) -> ast.Call:
+        """The call in the source: itself, or the batch a single-item call stands for."""
+        got = self._anchors.get(id(call))
+        return got[1] if got else call
+
+    def _bulk_access(self, frame, call: ast.Call) -> str:
+        """The worst severity of the entries of a batch or transaction, "" when each is the user's."""
+        requests = dynamo_bulk.Requests(self.project, frame.fn, _shape(self.project, frame.fn.node), call)
+        found = [""]
+        for single, node in requests.entries:
+            self._anchors[id(single)] = (single, call)  # kept: `dynamo_schema` caches by id
+            self.project.__dict__.setdefault("_dynamo_singles", []).append(single)
+            if self.client_key(frame, single, [node]):
+                found.append(self.access(frame, single, [node]))
+        if any(self._client_chosen(frame, node) or self.writes is not None
+               and any(w.client and w.hidden for w in self.writes.of(frame, node, call))
+               for node in requests.unread):
+            found.append("medium")
+        return max(found, key=("", "low", "medium", "high").index)
 
     def _overwritten(self, frame, node, seen: Optional[set] = None) -> bool:
         """`node` is read from a dict (the verified claims) under a name the client may write."""
@@ -2566,6 +2587,7 @@ class _Run:
         return None
 
     def _reader(self, frame, call: ast.Call) -> dynamo_keys.Reader:
+        call = self._anchor(call)
         other = None if self.writes is None else lambda use: self.writes.of_use(frame, use, call)
         return dynamo_keys.Reader(self.project, frame.fn, _shape(self.project, frame.fn.node), call, other)
 
@@ -2862,6 +2884,11 @@ class _Run:
                 continue
             for n in ast.walk(f.fn.node):
                 if not isinstance(n, ast.Call) or id(n) in loads:
+                    continue
+                if _leaf(n) in dynamo_bulk.CALLS and isinstance(n.func, ast.Attribute):
+                    severity = self._bulk_access(f, n)
+                    if severity:
+                        out.append((f, n, severity))
                     continue
                 args = self.key_arguments(f, n)
                 if not args or any(m.startswith("load:") for a in args

@@ -93,7 +93,7 @@ def _dynamo_calls(project: PyProject) -> tuple:
             if leaf == "scan" and service is None and not words & _SCAN_KEYWORDS \
                     and not _a_table(project, sym, func.value):
                 continue
-            unread.add((mod.pf.rel.replace("\\", "/"), call.lineno, call.col_offset))
+            unread.add((mod.pf.rel.replace("\\", "/"), call.lineno, call.col_offset, leaf))
     return uses, sorted(unread), keyed
 
 
@@ -102,14 +102,19 @@ def _dynamo_note(project: PyProject, running) -> list:
     if not uses:
         return []
     parts: list = []
+    bulk = False
+    if "aws_lambda" in running:  # a Lambda handler's batches and transactions are checked
+        bulk = any(leaf in _BULK for _file, _line, _col, leaf in unread)
+        unread = [row for row in unread if row[3] not in _BULK]
     if unread:
-        shown = ", ".join(f"{file}:{line}" for file, line, _col in unread[:5])
-        parts.append(f"{len(unread)} DynamoDB {'call' if len(unread) == 1 else 'calls'} (batch, transact, PartiQL, "
-                     f"scan or paginator) {'was' if len(unread) == 1 else 'were'} not checked for whose data "
+        shown = ", ".join(f"{file}:{line}" for file, line, _col, _leaf in unread[:5])
+        kinds = "PartiQL, scan or paginator" if "aws_lambda" in running \
+            else "batch, transact, PartiQL, scan or paginator"
+        parts.append(f"{len(unread)} DynamoDB {'call' if len(unread) == 1 else 'calls'} ({kinds}) {'was' if len(unread) == 1 else 'were'} not checked for whose data "
                      f"{'it reaches' if len(unread) == 1 else 'they reach'}: {shown}{', ...' if len(unread) > 5 else ''}.")
-    if _WEB & set(running) and keyed - {"get_item"}:
+    if _WEB & set(running) and (keyed - {"get_item"} or bulk):
         parts.append("In web routes only get_item is checked for whose data it reaches, not query, put_item, "
-                     "update_item or delete_item.")
+                     "update_item, delete_item, batch or transact calls.")
     if keyed:
         parts.append("A key or item passed to a project function before the call, or a tenant or account claim "
                      "beside a client-chosen user column, can go unreported.")

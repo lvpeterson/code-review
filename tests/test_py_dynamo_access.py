@@ -184,3 +184,102 @@ def test_client_data_beside_a_read_helper_keeps_the_proof(tmp_path):
     call = "item = {'user_id': sub, 'id': str(uuid.uuid4()), 'note': body['note']}\n%stable.put_item(Item=item)"
     assert _found(tmp_path / "a", call % "stamp(item)\n", _READERS, {"main.tf": _tf("user_id", "id")}) \
         == _found(tmp_path / "b", call % "", _READERS, {"main.tf": _tf("user_id", "id")}) == []
+
+
+# -- 2: batch and transact calls -------------------------------------------------------------
+
+_BULK = {
+    "batch_get": "dynamodb.batch_get_item(RequestItems={'orders': {'Keys': [{'order_id': oid}]}})",
+    "batch_get_typed": "client.batch_get_item(RequestItems={'orders': {'Keys': [{'order_id': {'S': oid}}]}})",
+    "batch_get_comprehension": "dynamodb.batch_get_item(RequestItems={'orders': "
+                               "{'Keys': [{'order_id': i} for i in body['ids']]}})",
+    "batch_get_built": "keys = []\nfor i in body['ids']:\n    keys.append({'order_id': i})\n"
+                       "request = {'orders': {'Keys': keys}}\ndynamodb.batch_get_item(RequestItems=request)",
+    "batch_get_unread_keys": "dynamodb.batch_get_item(RequestItems={'orders': {'Keys': body['keys']}})",
+    "batch_get_unread_request": "dynamodb.batch_get_item(RequestItems=body['r'])",
+    "batch_get_built_elsewhere": "dynamodb.batch_get_item(RequestItems=build(body['ids']))",
+    "batch_get_table_variable": "name = os.environ['T']\ndynamodb.batch_get_item(RequestItems="
+                                "{name: {'Keys': [{'order_id': oid}]}})",
+    "batch_put": "dynamodb.batch_write_item(RequestItems={'orders': [{'PutRequest': {'Item': {'id': oid}}}]})",
+    "batch_delete": "client.batch_write_item(RequestItems={'orders': "
+                    "[{'DeleteRequest': {'Key': {'order_id': {'S': oid}}}}]})",
+    "batch_delete_comprehension": "dynamodb.batch_write_item(RequestItems={'orders': "
+                                  "[{'DeleteRequest': {'Key': {'order_id': i}}} for i in body['ids']]})",
+    "batch_put_updated": "item = {'user_id': sub}\nitem.update(body)\n"
+                         "dynamodb.batch_write_item(RequestItems={'orders': [{'PutRequest': {'Item': item}}]})",
+    "transact_get": "client.transact_get_items(TransactItems=[{'Get': {'TableName': 'orders', "
+                    "'Key': {'order_id': {'S': oid}}}}])",
+    "transact_delete": "client.transact_write_items(TransactItems=[{'Delete': {'TableName': 'orders', "
+                       "'Key': {'order_id': {'S': oid}}}}])",
+    "transact_update": "client.transact_write_items(TransactItems=[{'Update': {'TableName': 'orders', "
+                       "'Key': {'order_id': {'S': oid}}, 'UpdateExpression': 'SET a = :a'}}])",
+    "transact_put_second": "client.transact_write_items(TransactItems=[{'Put': {'TableName': 'log', "
+                           "'Item': {'id': {'S': str(uuid.uuid4())}}}}, {'Put': {'TableName': 'orders', "
+                           "'Item': {'id': {'S': oid}}}}])",
+    "transact_appended": "ops = []\nfor i in body['ids']:\n    ops.append({'Delete': {'TableName': 'orders', "
+                         "'Key': {'order_id': {'S': i}}}})\nclient.transact_write_items(TransactItems=ops)",
+    "transact_unread": "client.transact_write_items(TransactItems=body['ops'])",
+    "transact_unread_entry": "client.transact_write_items(TransactItems=[make(oid)])",
+    "resource_meta_client": "dynamodb.meta.client.transact_write_items(TransactItems=[{'Delete': "
+                            "{'TableName': 'orders', 'Key': {'order_id': oid}}}])",
+}
+
+
+@pytest.mark.parametrize("call", _BULK.values(), ids=_BULK)
+def test_batch_and_transact_calls_by_a_client_key_are_reported(tmp_path, call):
+    _review(_found(tmp_path, call))
+
+
+_BULK_CLEAN = {
+    "own_keys": "dynamodb.batch_get_item(RequestItems={'orders': {'Keys': [{'user_id': sub}]}})",
+    "own_keys_typed": "client.batch_get_item(RequestItems={'orders': {'Keys': [{'user_id': {'S': sub}}]}})",
+    "own_and_chosen": "dynamodb.batch_get_item(RequestItems={'orders': "
+                      "{'Keys': [{'user_id': sub, 'order_id': i} for i in body['ids']]}})",
+    "own_built": "keys = []\nfor i in body['ids']:\n    keys.append({'user_id': sub, 'order_id': i})\n"
+                 "dynamodb.batch_get_item(RequestItems={'orders': {'Keys': keys}})",
+    "server_keys": "dynamodb.batch_get_item(RequestItems={'orders': {'Keys': [{'id': 'settings'}]}})",
+    "server_unread": "dynamodb.batch_write_item(RequestItems=build())",
+    "own_delete": "client.batch_write_item(RequestItems={'orders': "
+                  "[{'DeleteRequest': {'Key': {'user_id': {'S': sub}, 'order_id': {'S': oid}}}}]})",
+    "own_transact": "client.transact_write_items(TransactItems=[{'Delete': {'TableName': 'orders', "
+                    "'Key': {'user_id': {'S': sub}, 'order_id': {'S': oid}}}}])",
+    "condition": "client.transact_write_items(TransactItems=[{'Delete': {'TableName': 'orders', "
+                 "'Key': {'order_id': {'S': oid}}, 'ConditionExpression': 'owner = :u', "
+                 "'ExpressionAttributeValues': {':u': {'S': sub}}}}])",
+}
+
+
+@pytest.mark.parametrize("call", _BULK_CLEAN.values(), ids=_BULK_CLEAN)
+def test_batch_and_transact_calls_by_the_users_key_are_clean(tmp_path, call):
+    assert _found(tmp_path, call) == []
+
+
+@pytest.mark.parametrize("name", ["resource", "client", "condition"])
+def test_a_bulk_entry_is_judged_with_the_tables_schema(tmp_path, name):
+    key = "'Key': {'order_id': oid, 'customer': sub}"
+    call = {"resource": "dynamodb.batch_get_item(RequestItems={'orders': {'Keys': [{'order_id': oid, "
+                        "'customer': sub}]}})",
+            "client": "client.transact_write_items(TransactItems=[{'Delete': {'TableName': 'orders', %s}}])" % key,
+            "condition": "client.transact_write_items(TransactItems=[{'Delete': {'TableName': 'orders', %s, "
+                         "'ConditionExpression': Attr('customer').eq(sub)}}])" % key}[name]
+    assert _found(tmp_path / "good", call, extra={"main.tf": _tf("customer", "order_id")}) == []
+    _review(_found(tmp_path / "bad", call, extra={"main.tf": _tf("order_id", "customer")}))
+
+
+def test_a_bulk_put_of_the_users_item_is_judged_like_a_put(tmp_path):
+    item = "{'user_id': sub, 'id': body['id']}"
+    single = _found(tmp_path / "a", f"table.put_item(Item={item})")
+    bulk = _found(tmp_path / "b", "dynamodb.batch_write_item(RequestItems={'orders': "
+                                  f"[{{'PutRequest': {{'Item': {item}}}}}]}})")
+    assert single == bulk != []
+
+
+def test_the_note_no_longer_lists_batch_and_transact_as_unchecked(tmp_path):
+    from checks.py.project import clear_project_cache
+    from tests.pytaint import run_results
+    code = ("import boto3\nclient = boto3.client('dynamodb')\ndef handler(event, context):\n"
+            "    client.batch_get_item(RequestItems={})\n    client.execute_statement(Statement='x')\n")
+    clear_project_cache()
+    notes = [n for r in run_results(tmp_path, {"fn.py": code}, ["lambda"]) for n in r.notes]
+    note = next(n for n in notes if n.startswith("DynamoDB limits"))
+    assert "1 DynamoDB call (PartiQL, scan or paginator)" in note, note
