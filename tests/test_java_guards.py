@@ -432,3 +432,22 @@ def test_a_private_field_of_a_base_class_is_not_visible(tmp_path):
 def test_a_negated_constant_comparison_folds(tmp_path, expr, want):
     g = guard(tmp_path, f"return {expr};", head=_I[0], sig=_I[1])
     assert g.verdict == want, g.reason
+
+
+# -- fix round 2: an interface that extends a library type -----------------------------------
+
+def test_a_method_inherited_from_a_library_interface_is_unknown(tmp_path):
+    g = files_guard(tmp_path, {
+        "G": f"{_F[0]} {{ Checker checker; {_F[1]} {{ checker.run(); {_PASS_ON} }} }}",
+        "Checker": "interface Checker extends Runnable {}",
+        "Noop": "class Noop implements Checker { public void run() { } }",
+        "Cfg": "class Cfg { Checker strict() { return () -> { throw new RuntimeException(); }; } }"})
+    assert g.verdict == "unknown", g.reason
+
+
+def test_an_in_repo_interface_with_a_named_implementation_is_decided(tmp_path):
+    g = files_guard(tmp_path, {
+        "G": f"{_F[0]} {{ Checker checker; {_F[1]} {{ checker.run(); {_PASS_ON} }} }}",
+        "Checker": "interface Checker { void run(); }",
+        "Noop": "class Noop implements Checker { public void run() { } }"})
+    assert g.verdict == "never_denies", g.reason

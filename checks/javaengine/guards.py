@@ -676,10 +676,22 @@ class _Method:
         recv = self.index._receiver_type(obj, self.f, self.t, self.m)
         if recv is None or recv.kind != "interface":
             return False
+        line = [recv] + self.index.supertypes(recv)
+        declared = any(x.name == name and len(x.params) == n and "static" not in x.modifiers
+                       for c in line for x in c.methods)
+        if not declared and any(
+                self.index.resolve_type(p, self.index.file_of(c)) is None
+                for c in line for p in c.extends + c.implements):
+            return True      # the method comes from a library type: anything may implement it
+        if any(sub.kind != "interface" and "abstract" not in sub.modifiers and not any(
+                x.name == name and len(x.params) == n and x.body is not None
+                for c in [sub] + self.index.supertypes(sub) for x in c.methods)
+               for sub in self.index.implementations(recv)):
+            return True      # an implementation inherits the method from outside the repo
         arities, mref, beans = _closures(self.model)
         if any(self.index.resolve_type(ty, f) is recv for ty, f in beans):
             return True
-        abstract = {(x.name, len(x.params)) for c in [recv] + self.index.supertypes(recv)
+        abstract = {(x.name, len(x.params)) for c in line
                     for x in c.methods if x.body is None and "static" not in x.modifiers}
         abstract -= {("equals", 1), ("hashCode", 0), ("toString", 0)}
         return abstract == {(name, n)} and (mref or n in arities)
