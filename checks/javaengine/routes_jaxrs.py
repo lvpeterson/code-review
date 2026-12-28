@@ -37,6 +37,8 @@ _CLIENTS = {"RegisterRestClient", "FeignClient"}
 _OUTSIDE = "endpoint declared in a type outside the scan"
 _DIFFERS = "security annotations differ across an override"
 _CLASS_DIFFERS = "class-level security differs between the resource class and the declaring class"
+_CLASS_DENY = "class-level @DenyAll is not applied by every runtime"
+_NO_CONCRETE = "no concrete implementation in the scan"
 _JAXRS_IMPORTS = (*_PREFIXES, "org.jboss.resteasy.reactive.")
 _SPEC = ("java.", "javax.", "jakarta.")   # the JDK and the specification APIs declare no endpoint
 _FRAMEWORK = ("jakarta.", "javax.", "java.security.", "io.vertx.", "io.quarkus.", "org.jboss.",
@@ -700,7 +702,7 @@ class _Discovery:
                 found = self.resource(t, t, sub, [t], reached, [0])
                 if lost:
                     for r in found:
-                        r.meta["auth_unresolved"] = "no concrete implementation in the scan"
+                        r.meta["auth_unresolved"] = _NO_CONCRETE
                 add(found)
         unlisted: list[tuple[TypeDecl, list]] = []
         skipped: dict[str, list[TypeDecl]] = {}
@@ -786,7 +788,11 @@ class _Discovery:
             out.extend(found)
             if unknown or (not found and not cycle):
                 lost = _Sub([None], locators, True, partial, chain)
-                out.extend(self.routes_for(root, t, res, lost, list(_FALLBACK), True))
+                routes = self.routes_for(root, t, res, lost, list(_FALLBACK), True)
+                if types and all(x.kind == "interface" or "abstract" in x.modifiers for x in types):
+                    for r in routes:  # the locator's own annotations say nothing about the object
+                        self.unknown(r, _NO_CONCRETE)
+                out.extend(routes)
         return out
 
     def one_answer(self, found: list[Route]) -> None:
@@ -950,6 +956,12 @@ class _Discovery:
         access = next((a for a in ("DenyAll", "PermitAll") if a in found), None)
         return sorted(found), access
 
+    def class_denies(self, res: _Res) -> bool:
+        """The running method says nothing and its class says `@DenyAll`, which Jersey's role
+        filter applies only on methods."""
+        d = res.impl
+        return not self.said(d.method.annotations, d.owner) and "DenyAll" in self.type_names(d.owner)
+
     def said(self, annotations, owner: TypeDecl) -> frozenset:
         """The security annotations among `annotations`, with their values."""
         f = self.index.file_of(owner)
@@ -987,7 +999,7 @@ class _Discovery:
             theirs = self.secured(other)
             if theirs == runs:
                 continue
-            if theirs or (located and other.owner not in above
+            if theirs or (other.owner not in above
                           and (other.owner.kind != "interface" or other.method.body is not None)):
                 return True
         return False
@@ -1152,6 +1164,8 @@ class _Discovery:
                     route.meta["methods_unresolved"] = True
                 if self.differs(t, res, bool(sub.locators)):
                     self.unknown(route, _DIFFERS)
+                elif self.class_denies(res):
+                    self.unknown(route, _CLASS_DENY)
                 elif other := self.class_differs(t, res, bool(sub.locators)):
                     self.unknown(route, _CLASS_DIFFERS)
                     self.note(f"{other.qualified}: inherited methods of {impl.owner.qualified} with no "

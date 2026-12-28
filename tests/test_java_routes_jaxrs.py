@@ -357,3 +357,53 @@ def test_a_located_interface_type_is_not_a_resource_class(tmp_path):
                         'interface Api { @GET void g(); }\n'
                         '@RolesAllowed("a") class Impl implements Api { public void g() {} }')
     assert auth(rs) == [(["RolesAllowed"], None, None)]
+
+
+ITEM = {"src/main/java/x/Item.java": "package x; public class Item {}"}
+
+
+@pytest.mark.parametrize("src", [
+    'abstract class Base<T> { @POST @RolesAllowed("a") public void c(T x) {} }\n'
+    '@Path("/s") class R extends Base<Item> { public void c(Item x) {} }',
+    'interface Api<T> { @POST @RolesAllowed("a") void c(T x); }\n'
+    '@Path("/s") class R implements Api<Item> { public void c(Item x) {} }',
+    'abstract class Base<T> { @POST @DenyAll public void c(T x) {} }\n'
+    '@Path("/s") class R extends Base<Item> { public void c(Item x) {} }',
+    '@DenyAll abstract class Base<T> { @POST public void c(T x) {} }\n'
+    '@Path("/s") class R extends Base<Item> { public void c(Item x) {} }',
+    'abstract class Base<T extends Number> { @POST @RolesAllowed("a") public void c(T x) {} }\n'
+    '@Path("/s") class R extends Base<Integer> { public void c(Integer x) {} }',
+    # accepted: a real overload cannot be told from an override here
+    'abstract class Base<T> { @POST @RolesAllowed("a") public void c(T x) {} }\n'
+    '@Path("/s") class R extends Base<Item> { public void c(String x) {} }',
+], ids=["class", "interface", "deny-method", "deny-class", "bounded", "overload"])
+def test_an_unannotated_generic_override_without_override_is_unknown(tmp_path, src):
+    assert auth(java(tmp_path, src, ITEM)) == [([], None, DIFF)]
+
+
+CLASS_DENY = "class-level @DenyAll is not applied by every runtime"
+
+
+@pytest.mark.parametrize("src", [
+    '@DenyAll @Path("/s") class R { @GET public void g() {} }',
+    '@DenyAll abstract class Base { @GET public void g() {} }\n@DenyAll @Path("/s") class R extends Base {}',
+    '@DenyAll @RolesAllowed("a") @Path("/s") class R { @GET public void g() {} }',
+    '@Path("/r") class R { @Path("s") Sub s() { return new Sub(); } }\n@DenyAll class Sub { @GET public void g() {} }',
+], ids=["own", "inherited", "with-roles", "located"])
+def test_a_class_level_deny_all_is_unknown(tmp_path, src):
+    assert auth(java(tmp_path, src)) == [([], None, CLASS_DENY)]
+
+
+def test_a_method_level_deny_all_or_method_security_under_class_deny_all_is_kept(tmp_path):
+    rs = java(tmp_path / "a", '@Path("/s") class R { @GET @DenyAll public void g() {} }')
+    assert auth(rs) == [(["DenyAll"], "DenyAll", None)]
+    rs = java(tmp_path / "b", '@DenyAll @Path("/s") class R { @GET @RolesAllowed("a") public void g() {} }')
+    assert auth(rs) == [(["RolesAllowed"], None, None)]
+
+
+@pytest.mark.parametrize("base", ["abstract class Base { @GET public void g() {} }", "abstract class Base {}",
+                                  "interface Base {}"], ids=["methods", "empty", "interface"])
+def test_a_locator_of_a_type_with_no_concrete_class_is_unknown(tmp_path, base):
+    rs = java(tmp_path, '@Path("/r") class R { @RolesAllowed("a") @Path("s") Base s() { return pick(); } }\n' + base)
+    lost = [r for r in rs if r.path == "<unresolved>"]
+    assert auth(lost) == [([], None, "no concrete implementation in the scan")]

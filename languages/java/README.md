@@ -330,6 +330,8 @@ than assuming silence means "clean":
   on a base resource class reads unknown for inherited methods unless the
   subclass repeats it. Runtimes disagree on whether the declaring class or the
   resource class applies, so the scan does not call such a route protected.
+  A class-level `@DenyAll` reads unknown too: Jersey's role filter applies
+  `@DenyAll` only on methods.
 - **Gradle packaging (the tree-sitter engine, `checks/javaengine/`)** --
   these can still read as protected when they drop Spring Security from the
   artifact: a helper method of a custom task class (declared in `buildSrc` or
