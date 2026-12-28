@@ -59,7 +59,7 @@ _XML_BEAN = re.compile(r"<(?:\w+:)?bean\b[^>]*?\s(?:id|name)\s*=\s*[\"']([^\"']+
 _HANDLES = re.compile(
     r"(?<!Filter)(?<!FilterProxy)(?<!ServletListener)RegistrationBean|ServletContextInitializer"
     r"|BeanPostProcessor|PostProcessorAdapter|BeanDefinitionRegistryPostProcessor|addInitializers"
-    r"|register(?:Bean|BeanDefinition|Singleton)\b|\bgetBean(?:sOfType|sWithAnnotation|Provider)?\s*\("
+    r"|register(?:Bean|BeanDefinition|Singleton)\b|\bgetBean(?:sOfType|sWithAnnotation|Provider)?\s*(?:<[^()\n]*>\s*)?\("
     r"|\bget(?:Declared)?Method\s*\((?!\s*\))|\bget(?:Declared)?Methods\s*\(")
 # beans that can register servlets in code of their own
 _REGISTRARS = ("ServletContextInitializer", "WebServerFactoryCustomizer",
@@ -87,7 +87,7 @@ _UNFOLLOWED_SOURCES = (".kt", ".groovy", ".scala")
 _JVM_SOURCES = (".java", *_UNFOLLOWED_SOURCES)
 _CONFIG_FILES = (".properties", ".yml", ".yaml")
 _NO_SERVER = re.compile(
-    r"(?i:web-?application-?type[\s'\"]*[=:][\s'\"]*none\b|web-?environment\s*[=:]\s*false\b)"
+    r"(?i:web-?application-?type[\s'\"]*[=:,][\s'\"]*none\b|web-?environment\s*[=:]\s*false\b)"
     r"|WebApplicationType\s*\.\s*NONE\b|(?:\bweb|setWebApplicationType)\s*\(\s*NONE\b")
 _COMPONENTS = frozenset(("Configuration", "Component", "Service", "Repository", "Controller",
                          "RestController", "SpringBootApplication", "SpringBootConfiguration"))

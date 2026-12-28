@@ -666,6 +666,8 @@ def test_r5_no_web_server_leaves_registrations_unknown(tmp_path):
         "properties": {"src/main/resources/application.properties": "spring.main.web-application-type=none\n"},
         "profile yml": {"src/main/resources/application-batch.yml": "spring:\n  main:\n    web-application-type: NONE\n"},
         "builder": {J + "App.java": app.format(run.format("web(WebApplicationType.NONE)"))},
+        "default properties": {J + "Z.java": 'package x; class Z { Object p = java.util.Map.of('
+                                             '"spring.main.web-application-type", "none"); }'},
         "setter": {J + "Z.java": "package x; class Z { void f(SpringApplication s) { s.setWebApplicationType(NONE); } }"},
     }
     for name, files in cases.items():
@@ -707,6 +709,7 @@ def test_r5_registration_handling_elsewhere_leaves_plain_ones_unknown(tmp_path):
         "initializer field": {**plain, **z("@Autowired ServletContextInitializer i; void f() { Lib.tune(i); }")},
         "declared as initializer": bean('@Bean ServletContextInitializer r() { return new ServletRegistrationBean(new S(), "/a"); }'),
         "adapter": {**plain, J + "Z.java": "package x; @Component class Z extends InstantiationAwareBeanPostProcessorAdapter {}"},
+        "kotlin get bean": {**plain, "src/main/kotlin/x/K.kt": 'package x\nclass K(c: Ctx) { val x = c.getBean<Any>("r") }'},
         "get bean": {**plain, **z('@Autowired Ctx c; void f() { Lib.tune(c.getBean("r")); }')},
         "reflection": {**plain, **z('void f(Object o) throws Exception { o.getClass().getDeclaredMethod("x", int.class); }')},
         "registered by name": {**plain, **z("void f(Ctx c) { c.registerBeanDefinition(\"r\", d); }")},
