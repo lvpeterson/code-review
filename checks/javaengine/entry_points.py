@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from core.models import EntryPoint
 
-from checks.javaengine import guards
+from checks.javaengine import guards, webxml
 from checks.javaengine.config import normalize_key
 from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_methods, iter_types
 
@@ -29,8 +29,10 @@ _ANNOTATION_KEYS = {
 
 # Class-based kinds: (kind, supertype names, handler method names tried in order).
 _CLASS_KINDS = (
-    ("Filter", {"OncePerRequestFilter", "GenericFilterBean", "Filter", "WebFilter"},
+    ("Filter", {"OncePerRequestFilter", "GenericFilterBean", "Filter", "WebFilter", "HttpFilter",
+                "GenericFilter"},
      ("doFilterInternal", "doFilter", "filter")),
+    ("ContainerRequestFilter", {"ContainerRequestFilter"}, ("filter",)),
     ("HandlerInterceptor", {"HandlerInterceptor", "AsyncHandlerInterceptor"}, ("preHandle",)),
     ("QuartzJob", {"Job", "QuartzJobBean"}, ("execute", "executeInternal")),
     ("WebSocketHandler", {"WebSocketHandler", "TextWebSocketHandler", "BinaryWebSocketHandler",
@@ -105,6 +107,9 @@ class _Scan:
                 out.append(self._ep(hit[0], hit[1], m))
             if "Bean" in {a.name for a in m.annotations}:
                 out.extend(self._bean(m))
+            if any(_short(a.name) == "ServerRequestFilter" and self.index.resolve_type(a.name, self.f) is None
+                   for a in m.annotations):     # Quarkus: a request filter written as a method
+                out.append(self._ep("ContainerRequestFilter", self._name_binding(m), m))
         if self.t.kind not in ("interface", "annotation"):
             names = self._super_names()
             for kind, supers, handlers in _CLASS_KINDS:
@@ -179,18 +184,49 @@ class _Scan:
 
     def _class_detail(self, kind: str) -> str:
         if kind == "Filter":
-            ann = next((a for a in self.t.annotations if a.name == "WebFilter"), None)
-            if ann is not None:
-                for key in ("urlPatterns", "value"):
-                    if key in ann.args:
-                        vals = self._values(ann.args[key], self.f, self.t)
-                        if vals:
-                            return f"urlPatterns={','.join(vals)}"
-            return ""
+            return self._filter_detail()
+        if kind == "ContainerRequestFilter":
+            return self._name_binding()
         if kind == "HandlerInterceptor":
             vals = self._interceptor_patterns()
             return f"addPathPatterns={','.join(vals)}" if vals else ""
         return ""
+
+    def _filter_detail(self) -> str:
+        """Where the filter is mapped, from `@WebFilter`, every registration and `web.xml`."""
+        patterns: list[str] = []
+        names: list[str] = []
+        ann = next((a for a in self.t.annotations if _short(a.name) == "WebFilter"), None)
+        if ann is not None:
+            for key in ("urlPatterns", "value"):
+                if key in ann.args:
+                    patterns += self._values(ann.args[key], self.f, self.t)
+        try:
+            for r in guards.registrations(self.model):
+                if r.guard.qualified == self.t.qualified and r.guard.kind in ("servlet_filter", "web_filter"):
+                    patterns += r.patterns or []
+        except Exception as exc:  # noqa: BLE001 -- the entry points themselves are still listed
+            note = f"filter registrations could not be read ({type(exc).__name__}); filter details may be incomplete"
+            if note not in self.model.notes:
+                self.model.notes.append(note)
+        for w in webxml.load(self.model):
+            for fd in w.filters:
+                if (fd.cls or "").replace("$", ".") == self.t.qualified:
+                    patterns += fd.patterns
+                    names += fd.servlet_names
+        out = [f"{key}={','.join(dict.fromkeys(vals))}"
+               for key, vals in (("urlPatterns", patterns), ("servletNames", names)) if vals]
+        return "; ".join(out)
+
+    def _name_binding(self, m: Method | None = None) -> str:
+        """The repository's `@NameBinding` annotations on the filter class (and on `m`)."""
+        out: list[str] = []
+        for a in [*self.t.annotations, *(m.annotations if m else [])]:
+            decl = self.index.resolve_type(a.name, self.f)
+            if decl is not None and decl.kind == "annotation" \
+                    and any(_short(x.name) == "NameBinding" for x in decl.annotations):
+                out.append(decl.name)
+        return f"nameBinding={','.join(out)}" if out else ""
 
     def _values(self, expr, f: FileIR, t: TypeDecl, m: Method | None = None) -> list[str]:
         vals = self.index.string_values(expr, f, t, m=m)

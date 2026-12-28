@@ -144,7 +144,7 @@ class EntryPoint:
     # "MessageMapping" | "QueryMapping" | "MutationMapping" | "SubscriptionMapping" | "SchemaMapping" |
     # "ServiceActivator" | "InboundChannelAdapter" | "ReadOperation" | "WriteOperation" | "DeleteOperation" |
     # "ManagedOperation" | "Filter" | "HandlerInterceptor" | "CloudStreamFunction" | "QuartzJob" |
-    # "WebSocketHandler" | "CommandLineRunner" | "ApplicationRunner"
+    # "WebSocketHandler" | "CommandLineRunner" | "ApplicationRunner" | "ContainerRequestFilter"
     detail: str  # e.g. a cron expression, a topic/queue/destination name, an event type -- "" if not resolvable
     handler_name: str
     file: str

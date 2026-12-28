@@ -18,6 +18,8 @@ Changed expectations (old test -> new behaviour, and why):
   (`@SpringBootApplication @EnableMethodSecurity(jsr250Enabled = true)`); without it JAVA-AUTHZ-001 is present, because an
   unenforced annotation must not read as protected.
 - @PermitAll (`:960`, `:1004`): an explicit public declaration, no JAVA-AUTHZ-001 (unchanged).
+- Route-less trees: the self-invocation and entry-point cases add a Spring web dependency, because
+  findings and entry points without a route belong to the first framework detected in the scan.
 - Entry point position (`test_entry_points.py:33`): `line` is the method-name line and
   `source_start_line` is the first annotation line.
 - Self-invocation (`test_spring_vuln_checks.py:60/79/98`): PROXY-001 is JAVA-AUTHZ-005, run through
@@ -44,6 +46,13 @@ def _write(tmp_path: Path, name: str, content: str) -> None:
 def _analyzer(tmp_path: Path) -> SpringEngineAnalyzer:
     project.clear_cache()
     return SpringEngineAnalyzer(tmp_path)
+
+
+def _spring_app(tmp_path: Path) -> None:
+    """Identify a tree without routes as a Spring app, so this analyzer owns its findings and
+    entry points."""
+    _write(tmp_path, "pom.xml", "<project><dependencies><dependency><groupId>org.springframework.boot</groupId>"
+                                "<artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>")
 
 
 def _controller(body: str, header: str = "", extra_imports: str = "") -> str:
@@ -270,6 +279,7 @@ def test_class_level_permit_all_covers_every_method(tmp_path):
 # -- self-invocation ---------------------------------------------------------
 
 def test_bare_self_invocation_bypasses_transactional(tmp_path):
+    _spring_app(tmp_path)
     _write(tmp_path, "OrderService.java",
            "package com.example;\nimport org.springframework.transaction.annotation.Transactional;\n\n"
            "public class OrderService {\n    @Transactional\n    void chargeCard() {}\n"
@@ -279,6 +289,7 @@ def test_bare_self_invocation_bypasses_transactional(tmp_path):
 
 
 def test_this_qualified_self_invocation_bypasses_preauthorize(tmp_path):
+    _spring_app(tmp_path)
     _write(tmp_path, "OrderService.java",
            "package com.example;\nimport org.springframework.security.access.prepost.PreAuthorize;\n\n"
            "public class OrderService {\n    @PreAuthorize(\"hasRole('ADMIN')\")\n    void deleteAll() {}\n"
@@ -288,6 +299,7 @@ def test_this_qualified_self_invocation_bypasses_preauthorize(tmp_path):
 
 
 def test_call_from_a_different_class_is_not_flagged(tmp_path):
+    _spring_app(tmp_path)
     _write(tmp_path, "OrderService.java",
            "package com.example;\nimport org.springframework.transaction.annotation.Transactional;\n\n"
            "public class OrderService {\n    @Transactional\n    void chargeCard() {}\n}\n")
@@ -300,6 +312,7 @@ def test_call_from_a_different_class_is_not_flagged(tmp_path):
 # -- entry points ------------------------------------------------------------
 
 def _entry(tmp_path, name: str, source: str, kind: str):
+    _spring_app(tmp_path)
     _write(tmp_path, name, source)
     result = _analyzer(tmp_path).analyze()
     return next(ep for ep in result.entry_points if ep.kind == kind)
@@ -366,6 +379,7 @@ def test_custom_actuator_read_operation_is_detected_with_no_detail(tmp_path):
 
 
 def test_plain_method_is_not_an_entry_point(tmp_path):
+    _spring_app(tmp_path)
     _write(tmp_path, "Jobs.java",
            "package com.example;\npublic class Jobs {\n    public void notAnEntryPoint() {}\n}\n")
     assert _analyzer(tmp_path).analyze().entry_points == []

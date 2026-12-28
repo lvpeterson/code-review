@@ -28,7 +28,7 @@ def test_fixture_app_end_to_end():
 
 
 def test_webflux_analyzer_gets_only_webflux_routes(tmp_path):
-    (tmp_path / "pom.xml").write_text("<project><dependencies><dependency><artifactId>spring-boot-starter-webflux</artifactId></dependency></dependencies></project>", encoding="utf-8")
+    (tmp_path / "pom.xml").write_text("<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-webflux</artifactId></dependency></dependencies></project>", encoding="utf-8")
     src = tmp_path / "src/main/java/com/x"; src.mkdir(parents=True)
     (src / "R.java").write_text('package com.x; @RestController class R { @GetMapping("/r") Mono<String> r() { return null; } }', encoding="utf-8")
     project.clear_cache()
@@ -55,15 +55,15 @@ def test_missing_grammar_is_reported(tmp_path, monkeypatch):
 
 
 def test_entry_points_follow_the_owning_analyzer(tmp_path):
-    (tmp_path / "pom.xml").write_text("<project><dependencies><dependency><artifactId>spring-boot-starter-webflux</artifactId></dependency></dependencies></project>", encoding="utf-8")
+    (tmp_path / "pom.xml").write_text("<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-webflux</artifactId></dependency></dependencies></project>", encoding="utf-8")
     (tmp_path / "J.java").write_text('class J { @Scheduled(cron = "0 0 * * * *") void run() {} }', encoding="utf-8")
     project.clear_cache()
     assert WebFluxEngineAnalyzer(tmp_path).analyze().entry_points != []
     assert SpringEngineAnalyzer(tmp_path).analyze().entry_points == []
 
 
-_FLUX_POM = "<project><dependencies><dependency><artifactId>spring-boot-starter-webflux</artifactId></dependency></dependencies></project>"
-_WEB_POM = _FLUX_POM.replace("<dependencies>", "<dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency>")
+_FLUX_POM = "<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-webflux</artifactId></dependency></dependencies></project>"
+_WEB_POM = _FLUX_POM.replace("<dependencies>", "<dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>")
 _SELF = ("package com.x;\n"
          "class S { @Transactional void b() {} void a() { b(); } }\n"
          "class M { @PreAuthorize(\"hasRole('A')\") String m() { return \"\"; } }\n")

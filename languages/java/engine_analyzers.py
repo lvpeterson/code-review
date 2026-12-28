@@ -1,23 +1,26 @@
-"""Tree-sitter Java engine analyzers for Spring MVC / Spring Data REST (`spring`) and
-WebFlux (`webflux`).
+"""Tree-sitter Java engine analyzers: Spring MVC / Spring Data REST (`spring`), WebFlux
+(`webflux`), JAX-RS (`jaxrs`), servlets (`servlet`) and the fallback (`java`).
 
 Not registered yet: the legacy `spring_analyzer.py` stays the live analyzer until the plan 4
 switch-over, where `@register` decorators are added here and the old module is retired.
 
-Both analyzers share one ProjectModel; route discovery and the rule modules run once per
-model and the results are cached on `model.cache["engine_results"]`.
+All analyzers share one ProjectModel; route discovery and the rule modules run once per
+model and the results are cached on `model.cache["engine_results"]`. Each route is in exactly one
+result, by its kind. Findings without a route, entry points and project-wide parse problems go to
+one owner: the first framework `frameworks.detect` finds (spring, webflux, jaxrs, servlet), else
+`java`. So a scan with no build file in which nothing Spring is detected reports them under `java`,
+not `spring`; an app is identified as Spring by a Spring web dependency, import or route.
 """
 from __future__ import annotations
 
 from pathlib import Path
 
-from checks.javaengine import entry_points, project, routes_spring, rules_auth
+from checks.javaengine import (entry_points, frameworks, project, routes_jaxrs, routes_servlet,
+                               routes_spring, rules_auth, rules_coverage)
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
 
-_KINDS = ("spring", "webflux")
-_WEB_ARTIFACTS = ("spring-webmvc", "spring-boot-starter-web")
-_FLUX_ARTIFACTS = ("spring-webflux", "spring-boot-starter-webflux")
+_KINDS = ("spring", "webflux", "jaxrs", "servlet", "java")
 
 
 def _guarded(model, name: str, fn):
@@ -36,39 +39,41 @@ def _guarded(model, name: str, fn):
 
 
 def _kind_of(route: Route) -> str:
-    return "webflux" if route.meta.get("kind") == "webflux" else "spring"
+    kind = route.meta.get("kind")
+    return kind if kind in _KINDS else "spring"       # springdata, or no kind
 
 
-def _owner(model, routes_by_kind: dict[str, list[Route]]) -> str:
-    """Analyzer that reports route-less findings and entry points: spring unless the project is
-    recognisably WebFlux-only (WebFlux routes or a WebFlux dependency, and no Spring MVC)."""
-    if routes_by_kind["spring"] or any(model.has_artifact(a) for a in _WEB_ARTIFACTS):
-        return "spring"
-    if routes_by_kind["webflux"] or any(model.has_artifact(a) for a in _FLUX_ARTIFACTS):
-        return "webflux"
-    return "spring"
+def _discover(model) -> list[Route]:
+    """The routes of every extractor; one that crashes does not hide the others."""
+    return (_guarded(model, "routes_spring", lambda: routes_spring.discover(model))
+            + _guarded(model, "routes_spring", lambda: routes_spring.discover_functional(model))
+            + _guarded(model, "routes_jaxrs", lambda: routes_jaxrs.discover(model))
+            + _guarded(model, "routes_servlet", lambda: routes_servlet.discover(model)))
 
 
-def _results(model) -> dict[str, tuple[list[Route], list[Finding]]]:
-    """{kind: (routes, findings)} for spring / webflux, computed once per model."""
+def _results(model) -> dict:
+    """{"owner": kind, "by_kind": {kind: (routes, findings)}}, computed once per model."""
     cached = model.cache.get("engine_results")
     if cached is not None:
         return cached
-    out: dict[str, tuple[list[Route], list[Finding]]] = {k: ([], []) for k in _KINDS}
-    if model.unavailable:
-        model.cache["engine_results"] = out
-        return out
-    routes = (_guarded(model, "routes_spring", lambda: routes_spring.discover(model))
-              + _guarded(model, "routes_spring", lambda: routes_spring.discover_functional(model)))
+    by_kind: dict[str, tuple[list[Route], list[Finding]]] = {k: ([], []) for k in _KINDS}
+    routes = [] if model.unavailable else _discover(model)
     for r in routes:
-        out[_kind_of(r)][0].append(r)
-    owner = _owner(model, {k: out[k][0] for k in _KINDS})
-    findings = _guarded(model, "rules_auth", lambda: rules_auth.check(model, routes))
+        by_kind[_kind_of(r)][0].append(r)
+    detected = [n for n in _guarded(model, "frameworks", lambda: frameworks.detect(model)) if n != "deps"]
+    # a route-less finding always has an owner, also when nothing at all is detected
+    owner = next(iter(detected or [k for k in _KINDS if by_kind[k][0]]), "java")
+    findings: list[Finding] = []
+    if not model.unavailable:
+        findings += _guarded(model, "rules_auth", lambda: rules_auth.check(model, routes))
+        for r in routes:    # the auth rules crashed: a route without a verdict is not a clean one
+            r.meta.setdefault("auth", {"state": "unknown", "source": "",
+                                       "reason": "authentication was not resolved", "ignored": False})
+    findings += _guarded(model, "rules_coverage", lambda: rules_coverage.check(model, routes))
     for f in findings:
-        kind = _kind_of(f.route) if f.route is not None else owner
-        out[kind][1].append(f)
-    model.cache["engine_results"] = out
-    return out
+        by_kind[_kind_of(f.route) if f.route is not None else owner][1].append(f)
+    cached = model.cache["engine_results"] = {"owner": owner, "by_kind": by_kind}
+    return cached
 
 
 class _EngineAnalyzer(BaseFrameworkAnalyzer):
@@ -85,15 +90,14 @@ class _EngineAnalyzer(BaseFrameworkAnalyzer):
         return self._model
 
     def find_routes(self) -> list[Route]:
-        return list(_results(self.model)[self.framework][0])
+        return list(_results(self.model)["by_kind"][self.framework][0])
 
     def run_baseline_checks(self, routes_: list[Route]) -> list[Finding]:
-        return list(_results(self.model)[self.framework][1])
+        return list(_results(self.model)["by_kind"][self.framework][1])
 
     def _entry_points(self) -> list[EntryPoint]:
         model = self.model
-        res = _results(model)
-        if _owner(model, {k: res[k][0] for k in _KINDS}) != self.framework:
+        if _results(model)["owner"] != self.framework:
             return []
         return list(_guarded(model, "entry_points", lambda: entry_points.find(model)))
 
@@ -127,3 +131,15 @@ class SpringEngineAnalyzer(_EngineAnalyzer):
 
 class WebFluxEngineAnalyzer(_EngineAnalyzer):
     framework = "webflux"
+
+
+class JaxRsEngineAnalyzer(_EngineAnalyzer):
+    framework = "jaxrs"
+
+
+class ServletEngineAnalyzer(_EngineAnalyzer):
+    framework = "servlet"
+
+
+class JavaEngineAnalyzer(_EngineAnalyzer):
+    framework = "java"
