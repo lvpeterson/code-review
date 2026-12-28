@@ -273,6 +273,15 @@ def _ambiguity_reason(sec, owner, reactive: bool) -> str:
         "more than one SecurityFilterChain could own this path and Spring's pick is not decidable")
 
 
+def _stacks(sec, reactive: bool) -> tuple[str, ...]:
+    """The stacks a route may run on: the servlet one wins when the unit has Spring MVC."""
+    if sec.mvc:
+        return ("servlet",)
+    if reactive or sec.flux:
+        return ("reactive",)
+    return ("servlet", "reactive")  # cannot be told
+
+
 def _url_one(model, sec, path: str, method: str, reactive: bool) -> AuthVerdict:
     rule, amb = security_spring.ignored(sec, path, method, reactive=reactive)
     if rule is not None:
@@ -304,7 +313,15 @@ def _url_one(model, sec, path: str, method: str, reactive: bool) -> AuthVerdict:
         return AuthVerdict("unknown", "", f"access rule in chain {owner.name} could not be evaluated")
     if sec.external_config:
         return AuthVerdict("unknown", "", sec.external_config)
+    stacks = _stacks(sec, reactive)
+    off = next((sec.default_off[s] for s in stacks if s in sec.default_off), "")
+    if off:
+        if sec.enabled.intersection(stacks):
+            return AuthVerdict("unknown", "", f"{off}; a security annotation may still create a default chain")
+        return AuthVerdict("unprotected", "", off)
     if sec.starter:
+        if sec.config_only is not None and stacks[0] not in sec.config_only:
+            return AuthVerdict("unknown", "", security_spring.NO_CONFIGURATION)
         return AuthVerdict("protected", "Spring Boot default security")
     fl = _filters(model)
     if fl:

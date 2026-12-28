@@ -10,9 +10,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
+from xml.parsers import expat
 
 from core.fsutil import read_text_safe
 
+from checks.javaengine import config as appconfig
 from checks.javaengine import units
 from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types
 
@@ -42,7 +44,36 @@ _NO, _MAYBE, _YES = 0, 1, 2
 _SECURITY_TOKENS = re.compile(
     r"\b(?:SecurityFilterChain|SecurityWebFilterChain|HttpSecurity|ServerHttpSecurity|"
     r"WebSecurity|WebSecurityCustomizer|EnableMethodSecurity|EnableGlobalMethodSecurity|"
-    r"EnableReactiveMethodSecurity|EnableWebSecurity|WebSecurityConfigurerAdapter)\b")
+    r"EnableReactiveMethodSecurity|EnableWebSecurity|WebSecurityConfigurerAdapter|"
+    r"EnableWebFluxSecurity|DefaultSecurityFilterChain|SpringBootApplication|"
+    r"EnableAutoConfiguration)\b")
+
+# -- when the Spring Boot default chain applies
+_STACKS = ("servlet", "reactive")
+# The auto-configurations that create the default chain, by stack.
+_DEFAULT_CONFIGS = {
+    "SecurityAutoConfiguration": "servlet",
+    "ServletWebSecurityAutoConfiguration": "servlet",
+    "SpringBootWebSecurityAutoConfiguration": "servlet",
+    "ReactiveSecurityAutoConfiguration": "reactive",
+    "ReactiveWebSecurityAutoConfiguration": "reactive",
+}
+_MENTIONS_DEFAULT = re.compile(r"\b(?:%s)\b" % "|".join(_DEFAULT_CONFIGS))
+_BOOT_APPS = ("SpringBootApplication", "EnableAutoConfiguration")
+_EXCLUDE_ARGS = ("exclude", "excludeName")
+_EXCLUDE_KEY = "spring.autoconfigure.exclude"
+_ENABLERS = {"EnableWebSecurity": "servlet", "EnableWebFluxSecurity": "reactive"}
+_SECURITY_NS = "http://www.springframework.org/schema/security"
+_UNREAD_SOURCES = (".kt", ".groovy", ".scala")
+_UNREAD_SECURITY = re.compile(
+    r"\b(?:SecurityFilterChain|SecurityWebFilterChain|HttpSecurity|ServerHttpSecurity|"
+    r"WebSecurityCustomizer|WebSecurityConfigurerAdapter)\b")
+_BUILD_OUTPUT = {"target", "build", "out", ".gradle", "bin"}
+_TEST_PATH = re.compile(r"(?:^|/)src/(?:test|it|integrationTest)/|^tests?/")
+_RESOURCE_PATH = re.compile(r"(?:^|/)src/main/resources/")
+_MVC = {"spring-webmvc", "spring-boot-starter-web", "spring-boot-starter-webmvc"}
+_FLUX = {"spring-webflux", "spring-boot-starter-webflux"}
+NO_CONFIGURATION = "spring-security-config is a dependency but no security configuration was found"
 
 
 @dataclass
@@ -98,6 +129,9 @@ class ModuleSignals:
     external_config: str | None
     method_security: MethodSecurity
     hidden_config: str | None = None  # syntax errors may have hidden security configuration
+    # stack ("servlet" / "reactive") -> why a production setting turns its default chain off
+    default_off: dict[str, str] = field(default_factory=dict)
+    enabled: frozenset = frozenset()  # stacks with an unconditional @Enable(WebFlux)Security
 
 
 @dataclass
@@ -114,6 +148,13 @@ class SecurityModel:
     hidden_config: str | None = None
     scoped_view: bool = False
     _views: dict = field(default_factory=dict, repr=False)
+    default_off: dict[str, str] = field(default_factory=dict)
+    enabled: frozenset = frozenset()
+    # not None: the default chain rests on spring-security-config and annotations alone,
+    # so it exists only for these stacks
+    config_only: frozenset | None = None
+    mvc: bool = False   # the unit has Spring MVC / WebFlux dependencies
+    flux: bool = False
 
 
 def build(model) -> SecurityModel:
@@ -125,20 +166,21 @@ def build(model) -> SecurityModel:
 
 # -- module scoping ------------------------------------------------------------
 
-_STARTERS = {"spring-boot-starter-security", "spring-security-config"}
+_BOOT_STARTER = "spring-boot-starter-security"
+_CONFIG_ARTIFACT = "spring-security-config"
 _BOOT = "org.springframework.boot"
 _SPRING_SECURITY = "org.springframework.security"
 
 
-def _starter_reach(model, reached, unit: str) -> tuple[str, str]:
-    """('present' | 'maybe' | 'dropped' | 'none', reason) for the security starter in a unit."""
+def _starter_reach(model, reached, unit: str, wanted: str) -> tuple[str, str]:
+    """('present' | 'maybe' | 'dropped' | 'none', reason) for a security dependency in a unit."""
     by_dir = units.modules_by_dir(model)
     maven = (by_dir[unit].build_file or "").endswith("pom.xml")
     state, why = "none", ""
     for d, paths in reached.paths.items():
         mod = by_dir[d]
         for group, artifact, _ in mod.effective_dependencies:
-            if artifact not in _STARTERS:
+            if artifact != wanted:
                 continue
             if d != unit and units.is_optional(mod, group, artifact):
                 state = "dropped" if state == "none" else state
@@ -198,15 +240,28 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
     externals += [x for x in (_unknown_parent(by_dir[d]) for d in visible) if x]
     chains = [c for c in sec.chains if c.module in reached.paths]
     ignoring = [r for r in sec.ignoring if r.module in reached.paths]
-    starter, why = _starter_reach(model, reached, unit)
-    if starter == "maybe":
-        externals.append(why)
-    elif starter == "dropped" and chains:
+    boot, boot_why = _starter_reach(model, reached, unit, _BOOT_STARTER)
+    config, config_why = _starter_reach(model, reached, unit, _CONFIG_ARTIFACT)
+    enabled = frozenset().union(*(s.enabled for s in sigs))
+    starter = boot == "present" or (config == "present" and bool(enabled))
+    if not starter and boot == "maybe":
+        externals.append(boot_why)
+    if boot != "present" and config == "maybe":
+        externals.append(config_why)
+    if boot != "present" and config == "present" and not enabled:
+        externals.append(NO_CONFIGURATION)
+    states = {boot, config}
+    if "dropped" in states and not states & {"present", "maybe"} and chains:
         hidden.append(f"the security dependency does not reach {units.label(unit)}; "
                       "its filter chains may not apply")
     auto = _autoconfigure_excluded(model, reached)
     if auto:
         externals.append(auto)
+    default_off: dict[str, str] = {}
+    for s in sigs:
+        for stack, why in s.default_off.items():
+            default_off.setdefault(stack, why)
+    artifacts = {a for d in visible for _, a, _ in by_dir[d].effective_dependencies}
     maybe = []
     for mod in model.modules:
         if mod.dir not in reached.uncertain:
@@ -214,7 +269,11 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
         sig = sec.modules.get(mod.dir)
         if mod.build_unreadable:
             maybe.append(_unread_build(mod))
-        if mod.build_unreadable or _unknown_parent(mod) or (sig and (
+        if sig and sig.default_off:
+            externals += [f"module {units.label(mod.dir)} may be deployed here ({reached.uncertain[mod.dir]}): {w}"
+                          for w in dict.fromkeys(sig.default_off.values())]
+        if mod.build_unreadable or _unknown_parent(mod) or any(
+                a in (_BOOT_STARTER, _CONFIG_ARTIFACT) for _, a, _ in mod.effective_dependencies) or (sig and (
                 sig.starter or sig.external_config or sig.hidden_config or sig.method_security.source)) or any(
                 c.module == mod.dir for c in sec.chains) or any(r.module == mod.dir for r in sec.ignoring):
             maybe.append(f"module {units.label(mod.dir)} may provide security configuration "
@@ -224,8 +283,10 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
         ms.resolved = not ms.unresolved_flags
         hidden += maybe
     view = sec._views[unit] = SecurityModel(
-        chains, ignoring, starter == "present", "; ".join(dict.fromkeys(externals)) or None,
-        ms, {}, "; ".join(dict.fromkeys(hidden)) or None, True)
+        chains, ignoring, starter, "; ".join(dict.fromkeys(externals)) or None,
+        ms, {}, "; ".join(dict.fromkeys(hidden)) or None, True, default_off=default_off, enabled=enabled,
+        config_only=None if boot == "present" else enabled,
+        mvc=bool(_MVC & artifacts), flux=bool(_FLUX & artifacts))
     return view
 
 
@@ -986,15 +1047,25 @@ class _Builder:
         external = "; ".join(dict.fromkeys(
             p for s in everything if s.external_config for p in s.external_config.split("; ")))
         hidden = "; ".join(dict.fromkeys(s.hidden_config for s in everything if s.hidden_config))
+        default_off: dict[str, str] = {}
+        for s in everything:
+            for stack, why in s.default_off.items():
+                default_off.setdefault(stack, why)
         return SecurityModel(chains, ignoring, any(s.starter for s in everything),
                              external or None,
                              _merge_method_security([s.method_security for s in everything]),
-                             signals, hidden or None)
+                             signals, hidden or None, default_off=default_off,
+                             enabled=frozenset().union(*(s.enabled for s in everything)))
 
     def _signals(self, mod) -> ModuleSignals:
         files = [f for f in self.model.files if self.model.module_of(f.path).dir == mod.dir]
-        hidden = self._hidden_config(files)
+        others = self._other_files(mod)
+        xml = self._xml_security(others)
+        unread, mentioned = self._unread_sources(others)
+        hidden = "; ".join(x for x in (self._hidden_config(files), *xml, *unread) if x) or None
         external = self._external_config(files, mod)
+        default_off, undecided = self._default_off(files, mod, others)
+        external = "; ".join(dict.fromkeys(x for x in (external, *mentioned, *undecided) if x)) or None
         if hidden:
             external = "; ".join(x for x in (external, hidden) if x)
         ms = self._method_security(files)
@@ -1002,7 +1073,8 @@ class _Builder:
             ms.unresolved_flags |= {k for k in ("pre_post", "secured", "jsr250")
                                     if not getattr(ms, k)}
             ms.resolved = not ms.unresolved_flags
-        return ModuleSignals(self._starter(mod), external, ms, hidden)
+        enabled = self._enabled(files)
+        return ModuleSignals(self._starter(mod, enabled), external, ms, hidden, default_off, enabled)
 
     def _hidden_config(self, files: list[FileIR]) -> str | None:
         """Unparsed files and files with syntax errors may have lost security configuration to
@@ -1044,7 +1116,7 @@ class _Builder:
 
     def _conditional(self, f, t, m) -> str | None:
         """Reason when the method, its type or an enclosing type is @Profile/@Conditional*."""
-        anns = list(m.annotations)
+        anns = list(m.annotations) if m is not None else []
         cur, seen = t, set()
         while cur is not None and id(cur) not in seen:
             seen.add(id(cur))
@@ -1194,8 +1266,213 @@ class _Builder:
 
     # -- signals
 
-    def _starter(self, mod) -> bool:
-        return any(dep[1] in _STARTERS for dep in mod.effective_dependencies)
+    def _starter(self, mod, enabled: frozenset) -> bool:
+        artifacts = {dep[1] for dep in mod.effective_dependencies}
+        return _BOOT_STARTER in artifacts or (_CONFIG_ARTIFACT in artifacts and bool(enabled))
+
+    # -- the default chain
+
+    def _expand(self, a, f, t):
+        """`a` and the annotations it is composed of: (annotation, file, type, depth)."""
+        todo, seen = [(a, f, t, 0)], set()
+        while todo:
+            cur, cf, ct, depth = todo.pop(0)
+            yield cur, cf, ct, depth
+            decl = self.index.resolve_type(cur.name, cf)
+            if decl is None or decl.kind != "annotation" or id(decl) in seen:
+                continue
+            seen.add(id(decl))
+            df = self.index.file_of(decl)
+            todo += [(inner, df, decl, depth + 1) for inner in decl.annotations]
+
+    def _annotated(self, files: list[FileIR]):
+        for f in files:
+            for t in iter_types(f):
+                if t.kind == "annotation":
+                    continue  # a declared meta-annotation counts only where it is used
+                for a in t.annotations:
+                    yield f, t, a
+
+    def _enabled(self, files: list[FileIR]) -> frozenset:
+        out = set()
+        for f, t, a in self._annotated(files):
+            for cur, _cf, _ct, _d in self._expand(a, f, t):
+                if _an(cur) in _ENABLERS and not self._conditional(f, t, None):
+                    out.add(_ENABLERS[_an(cur)])
+        return frozenset(out)
+
+    def _class_names(self, e, f, t) -> tuple[list[str], bool]:
+        """(simple names the expression lists, False when part of it cannot be read)."""
+        items = e.get("items", []) if isinstance(e, dict) and e.get("k") == "array" else [e]
+        names: list[str] = []
+        resolved = True
+        for item in items:
+            if isinstance(item, dict) and item.get("k") == "class_lit":
+                if self.index.resolve_type(item["type"], f) is None:  # not the repository's own class
+                    names.append(_simple(item["type"]))
+                continue
+            values = self.index.string_values(item, f, t)
+            if values is None or any("${" in v for v in values):
+                resolved = False
+                continue
+            names += [p.strip().rsplit(".", 1)[-1] for v in values for p in v.split(",") if p.strip()]
+        return names, resolved
+
+    def _mentions_default(self, e, f, t) -> bool:
+        return any(n in _DEFAULT_CONFIGS for n in self._class_names(e, f, t)[0])
+
+    def _annotation_excludes(self, files: list[FileIR], off: dict, undecided: list) -> None:
+        for f, t, a in self._annotated(files):
+            expanded = list(self._expand(a, f, t))
+            sources = [x for x in expanded if _an(x[0]) in _BOOT_APPS]
+            where = f"{f.path}:{a.line}"
+            if not sources:
+                if any(k in a.args and self._mentions_default(a.args[k], f, t) for k in _EXCLUDE_ARGS):
+                    undecided.append(f"@{_an(a)} ({where}) may exclude the default security auto-configuration")
+                continue
+            composed = expanded[0] not in sources
+            if composed:
+                sources.append(expanded[0])
+            found: list[tuple[str, str]] = []
+            unread = False
+            for ann, af, at, _depth in sources:
+                for key in _EXCLUDE_ARGS:
+                    if key not in ann.args:
+                        continue
+                    names, resolved = self._class_names(ann.args[key], af, at)
+                    found += [(n, _an(ann)) for n in names if n in _DEFAULT_CONFIGS]
+                    if not resolved:
+                        unread = True
+                        undecided.append(f"{key} of @{_an(ann)} ({where}) could not be resolved")
+            if composed:
+                other = any(self._mentions_default(v, f, t) for k, v in a.args.items() if k not in _EXCLUDE_ARGS)
+                declared = self.index.resolve_type(a.name, f)
+                text = read_text_safe(self.model.root / declared.file) if declared and not found else ""
+                if other or _MENTIONS_DEFAULT.search(text):
+                    unread = True
+                    undecided.append(f"@{_an(a)} ({where}) may exclude the default security auto-configuration")
+            if not found:
+                continue
+            cond = self._conditional(f, t, None)
+            for name, annotation in found:
+                if cond:
+                    undecided.append(f"{name} is excluded at {where} by a type that {cond}")
+                elif not unread:
+                    off.setdefault(_DEFAULT_CONFIGS[name], f"Spring Boot default security is off: {name} "
+                                                           f"is excluded by @{annotation} ({where})")
+
+    def _activated_profiles(self) -> set[str]:
+        """Profile names any configuration may switch on."""
+        cached = self.model.cache.get("activated_profiles")
+        if cached is None:
+            cached = self.model.cache["activated_profiles"] = set()
+            for mod in self.model.modules:
+                cfg = self._config(mod)
+                keys = ["spring.profiles.active", "spring.profiles.include", "spring.profiles.default"]
+                keys += cfg.keys("spring.profiles.group")
+                for key in keys:
+                    for cv in cfg.all_values(key):
+                        cached.update(re.findall(r"[\w\-]+", cv.value))
+        return cached
+
+    def _config(self, mod):
+        return self.model.config_for(f"{mod.dir}/x" if mod.dir else "x")
+
+    def _config_excludes(self, mod, off: dict, undecided: list) -> None:
+        cfg = self._config(mod)
+        for cv in cfg.get_list(_EXCLUDE_KEY) or []:
+            where = f"{cv.file}:{cv.line}"
+            if "${" in cv.value:
+                undecided.append(f"{_EXCLUDE_KEY} ({where}) could not be resolved")
+                continue
+            name = cv.value.strip().rsplit(".", 1)[-1]
+            if name in _DEFAULT_CONFIGS:
+                off.setdefault(_DEFAULT_CONFIGS[name], f"Spring Boot default security is off: {name} "
+                                                       f"is excluded by {_EXCLUDE_KEY} ({where})")
+        for key in cfg.keys(_EXCLUDE_KEY):
+            for cv in cfg.all_values(key):
+                if cv.profile is None or not (_MENTIONS_DEFAULT.search(cv.value) or "${" in cv.value):
+                    continue
+                if set(re.findall(r"[\w\-]+", cv.profile)) & self._activated_profiles():
+                    undecided.append(f"profile {cv.profile} may be active and exclude the default security "
+                                     f"auto-configuration ({cv.file}:{cv.line})")
+        basic = cfg.get("security.basic.enabled")
+        if basic is not None and basic.value.strip().lower() != "true":
+            undecided.append(f"security.basic.enabled ({basic.file}:{basic.line}) may turn default security off")
+
+    def _default_off(self, files: list[FileIR], mod, others: list[str]) -> tuple[dict, list[str]]:
+        off: dict[str, str] = {}
+        undecided: list[str] = []
+        self._annotation_excludes(files, off, undecided)
+        self._config_excludes(mod, off, undecided)
+        for f in files:
+            if _EXCLUDE_KEY in read_text_safe(self.model.root / f.path):
+                undecided.append(f"{f.path} sets {_EXCLUDE_KEY} in code")
+        # settings the loader does not read: other files on the classpath, and skipped YAML
+        base = self.model.root / mod.dir if mod.dir else self.model.root
+        loaded = {appconfig._rel(path, self.model.root) for _, path, _ in appconfig._candidate_files(base)}
+        skipped = {n.split(":", 1)[0] for n in self._config(mod).notes}
+        extra = [r for r in others if r.endswith((".properties", ".yml", ".yaml"))
+                 and _RESOURCE_PATH.search(r) and r not in loaded]
+        for rel in [*extra, *sorted(skipped)]:
+            if _MENTIONS_DEFAULT.search(read_text_safe(self.model.root / rel)):
+                undecided.append(f"{rel} names a default security auto-configuration and was not analyzed")
+        return off, undecided
+
+    # -- files other than the parsed Java sources
+
+    def _other_files(self, mod) -> list[str]:
+        """Non-test, non-build-output files of the module, plus its source roots' resources."""
+        by_module = self.model.cache.get("security_files")
+        if by_module is None:
+            by_module = self.model.cache["security_files"] = {}
+            for rel in self.model.all_files:
+                if rel.endswith(".java"):
+                    continue
+                owner = self.model.module_of(rel).dir
+                inner = rel[len(owner) + 1:] if owner else rel
+                if "/" in inner and inner.split("/", 1)[0] in _BUILD_OUTPUT:
+                    continue
+                if not _TEST_PATH.search(inner):
+                    by_module.setdefault(owner, []).append(rel)
+        out = list(by_module.get(mod.dir, []))
+        for root in mod.source_roots:
+            beside = root.rpartition("/")[0]
+            beside = f"{beside}/resources/" if beside else "resources/"
+            out += [r for r in self.model.all_files if r.startswith(beside) and r not in out]
+        return out
+
+    def _xml_security(self, files: list[str]) -> list[str]:
+        out = []
+        for rel in files:
+            if not rel.lower().endswith(".xml"):
+                continue
+            try:
+                data = (self.model.root / rel).read_bytes()
+            except OSError:
+                continue
+            plain = data.replace(b"\0", b"")  # UTF-16 and UTF-32
+            at = plain.find(_SECURITY_NS.encode())
+            if at < 0:
+                continue
+            line = _security_element_line(data, plain.count(b"\n", 0, at) + 1)
+            if line:
+                out.append(f"Spring Security XML configuration in {rel}:{line} is not modelled")
+        return out
+
+    def _unread_sources(self, files: list[str]) -> tuple[list[str], list[str]]:
+        """(configuration that may hide chains, mentions of the default auto-configurations)
+        in sources of languages that are not parsed."""
+        hidden, mentioned = [], []
+        for rel in files:
+            if not rel.endswith(_UNREAD_SOURCES):
+                continue
+            text = read_text_safe(self.model.root / rel)
+            if _UNREAD_SECURITY.search(text):
+                hidden.append(f"security configuration in {rel} is not analyzed")
+            elif _MENTIONS_DEFAULT.search(text):
+                mentioned.append(f"{rel} names a default security auto-configuration and is not analyzed")
+        return hidden, mentioned
 
     def _external_config(self, files: list[FileIR], mod) -> str | None:
         reasons: list[str] = []
@@ -1280,6 +1557,25 @@ class _Builder:
         if _an(a) == "EnableMethodSecurity":
             return flag("prePostEnabled", True), flag("securedEnabled", False), flag("jsr250Enabled", False)
         return flag("prePostEnabled", False), flag("securedEnabled", False), flag("jsr250Enabled", False)
+
+
+def _security_element_line(data: bytes, fallback: int) -> int:
+    """Line of the first element or attribute in the Spring Security namespace, 0 when the
+    document declares it and uses nothing; `fallback` when the XML cannot be parsed."""
+    parser = expat.ParserCreate(namespace_separator="}")
+    found: list[int] = []
+    prefix = _SECURITY_NS + "}"
+
+    def start(name, attrs) -> None:
+        if not found and any(n.startswith(prefix) for n in (name, *attrs)):
+            found.append(parser.CurrentLineNumber)
+
+    parser.StartElementHandler = start
+    try:
+        parser.Parse(data, True)
+    except Exception:  # noqa: BLE001 -- malformed or in an unknown encoding
+        return found[0] if found else fallback
+    return found[0] if found else 0
 
 
 def _merge_method_security(parts: list[MethodSecurity]) -> MethodSecurity:

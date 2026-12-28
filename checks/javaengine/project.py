@@ -135,6 +135,7 @@ class ProjectModel:
     counts: dict[str, int]
     cache: dict = field(default_factory=dict)  # lazily filled by later tasks
     unavailable: str | None = None
+    all_files: list[str] = field(default_factory=list)  # every walked file, tests and build output too
     _by_path: dict[str, FileIR] = field(init=False, repr=False, default_factory=dict)
     _by_depth: list[Module] = field(init=False, repr=False, default_factory=list)
 
@@ -1488,4 +1489,4 @@ def _build(root: Path) -> ProjectModel:
                              f"{', '.join(partial) if partial else 'none'}")
 
     return ProjectModel(root=root, modules=modules, files=files, notes=notes,
-                        counts=counts, unavailable=unavailable)
+                        counts=counts, unavailable=unavailable, all_files=all_files)

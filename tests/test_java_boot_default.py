@@ -1,0 +1,183 @@
+import pytest
+from javaengine_util import write_tree, fresh_model
+from checks.javaengine import routes_spring, rules_auth
+
+CTL = 'package x; @RestController class C { @PostMapping("/admin") public void a() {} }'
+BOOT, CFG = "org.springframework.boot:spring-boot-starter-security", "org.springframework.security:spring-security-config"
+WEB, FLUX = "org.springframework.boot:spring-boot-starter-web", "org.springframework.boot:spring-boot-starter-webflux"
+APP = "src/main/java/x/App.java"
+CHAIN = ("package x; class S { @Bean SecurityFilterChain c(HttpSecurity http) { "
+         "http.authorizeHttpRequests(a -> a.anyRequest().authenticated()); return http.build(); } }")
+NS = "http://www.springframework.org/schema/security"
+
+
+def pom(*deps):
+    body = "".join("<dependency><groupId>{}</groupId><artifactId>{}</artifactId></dependency>".format(*d.split(":"))
+                   for d in deps)
+    return f"<project><dependencies>{body}</dependencies></project>"
+
+
+def auth(root, dep, files):
+    deps = [dep] if isinstance(dep, str) else dep
+    write_tree(root, {"pom.xml": pom(*deps), "src/main/java/x/C.java": CTL, **files})
+    m = fresh_model(root)
+    rs = routes_spring.discover(m)
+    rules_auth.check(m, rs)
+    return rs[0].meta["auth"]
+
+
+def app(annotation, extra=""):
+    return {APP: f"package x; {extra}{annotation} class App {{}}"}
+
+
+def test_starter_gives_the_default_and_bare_config_does_not(tmp_path):
+    assert auth(tmp_path / "a", BOOT, {})["state"] == "protected"
+    assert auth(tmp_path / "b", CFG, {})["state"] == "unknown"
+    assert auth(tmp_path / "c", CFG, {"src/main/java/x/S.java": "package x; @EnableWebSecurity class S {}"})["state"] == "protected"
+
+
+@pytest.mark.parametrize("files", [
+    {"src/main/java/x/App.java": "package x; @SpringBootApplication(exclude = SecurityAutoConfiguration.class) class App {}"},
+    {"src/main/java/x/App.java": 'package x; @EnableAutoConfiguration(excludeName = {"o.s.SecurityAutoConfiguration"}) class App {}'},
+    {"src/main/resources/application.yml": "spring:\n  autoconfigure:\n    exclude:\n      - o.s.SecurityAutoConfiguration\n"},
+])
+def test_excluded_auto_configuration_is_unprotected(tmp_path, files):
+    got = auth(tmp_path, BOOT, files)
+    assert got["state"] == "unprotected" and "SecurityAutoConfiguration" in got["reason"]
+
+
+def test_unresolvable_exclude_is_unknown(tmp_path):
+    got = auth(tmp_path, BOOT, {"src/main/java/x/App.java":
+                                "package x; @SpringBootApplication(excludeName = ext.Names.ALL) class App {}"})
+    assert got["state"] == "unknown"
+
+
+def test_dev_profile_exclude_does_not_count(tmp_path):
+    got = auth(tmp_path, BOOT, {"src/main/resources/application-dev.properties":
+                                "spring.autoconfigure.exclude=o.s.SecurityAutoConfiguration\n"})
+    assert got["state"] == "protected"
+
+
+@pytest.mark.parametrize("xml", [
+    '<beans xmlns:s="http://www.springframework.org/schema/security"><s:http security="none" pattern="/**"/></beans>',
+    '<beans xmlns:s="http://www.springframework.org/schema/security"><broken',
+])
+def test_xml_security_is_unknown_even_beside_a_java_chain(tmp_path, xml):
+    got = auth(tmp_path, BOOT, {
+        "src/main/resources/security.xml": xml,
+        "src/main/java/x/S.java": "package x; class S { @Bean SecurityFilterChain c(HttpSecurity http) { "
+                                  "http.authorizeHttpRequests(a -> a.anyRequest().authenticated()); return http.build(); } }"})
+    assert got["state"] == "unknown" and "security.xml" in got["reason"]
+
+
+def test_excluded_reactive_auto_configuration_is_unprotected_on_webflux(tmp_path):
+    got = auth(tmp_path, [BOOT, FLUX], app("@SpringBootApplication(exclude = ReactiveSecurityAutoConfiguration.class)"))
+    assert got["state"] == "unprotected" and "ReactiveSecurityAutoConfiguration" in got["reason"]
+
+
+@pytest.mark.parametrize("web,name", [(FLUX, "SecurityAutoConfiguration"), (WEB, "ReactiveSecurityAutoConfiguration")])
+def test_the_other_stacks_exclusion_changes_nothing(tmp_path, web, name):
+    got = auth(tmp_path, [BOOT, web], app(f"@SpringBootApplication(exclude = {name}.class)"))
+    assert got["state"] == "protected"
+
+
+def test_unknown_stack_takes_both_exclusions(tmp_path):
+    got = auth(tmp_path, BOOT, app("@SpringBootApplication(exclude = ReactiveSecurityAutoConfiguration.class)"))
+    assert got["state"] == "unprotected"
+
+
+@pytest.mark.parametrize("path,text", [
+    ("src/main/resources/application.properties",
+     "spring.autoconfigure.exclude=a.b.Other,o.s.SecurityAutoConfiguration\n"),
+    ("src/main/resources/application.properties", "spring.autoconfigure.exclude[0]=o.s.SecurityAutoConfiguration\n"),
+    ("config/application-prod.yml", "spring.autoconfigure.exclude: [o.s.SecurityAutoConfiguration]\n"),
+    (APP, 'package x; @SpringBootApplication(excludeName = {Names.OFF}) class App {} '
+          'class Names { static final String OFF = "o.s." + "SecurityAutoConfiguration"; }'),
+    (APP, "package x; @SpringBootApplication(exclude = {Other.class, o.s.SecurityAutoConfiguration.class}) class App {}"),
+    (APP, "package x; @MyApp class App {} @SpringBootApplication(exclude = SecurityAutoConfiguration.class) "
+          "@interface MyApp {}"),
+    (APP, "package x; @MyApp(exclude = SecurityAutoConfiguration.class) class App {} @SpringBootApplication "
+          "@interface MyApp {}"),
+])
+def test_other_exclusion_spellings_are_unprotected(tmp_path, path, text):
+    assert auth(tmp_path, BOOT, {path: text})["state"] == "unprotected"
+
+
+@pytest.mark.parametrize("files", [
+    {"src/main/resources/application.properties": "spring.autoconfigure.exclude=${OFF:}\n"},
+    {"src/main/resources/application.yml": "a: &x 1\nspring.autoconfigure.exclude: o.s.SecurityAutoConfiguration\n"},
+    {"src/main/resources/off.properties": "spring.autoconfigure.exclude=o.s.SecurityAutoConfiguration\n",
+     "src/main/resources/application.properties": "spring.config.import=classpath:off.properties\n"},
+    {"src/main/resources/application.properties": "spring.profiles.active=open\n",
+     "src/main/resources/application-open.properties": "spring.autoconfigure.exclude=o.s.SecurityAutoConfiguration\n"},
+    {"src/main/resources/application.properties": "security.basic.enabled=false\n"},
+    app("@MyApp(skip = SecurityAutoConfiguration.class)", "@SpringBootApplication @interface MyApp {} "),
+    app("@Vendor(exclude = SecurityAutoConfiguration.class)"),
+    app('@Profile("x") @SpringBootApplication(exclude = SecurityAutoConfiguration.class)'),
+    app("@SpringBootApplication(exclude = SecurityAutoConfiguration.class) @EnableWebSecurity"),
+    {APP: 'package x; class App { static void main(String[] a) { '
+          'System.setProperty("spring.autoconfigure.exclude", a[0]); } }'},
+    {"src/main/kotlin/x/App.kt": "@SpringBootApplication(exclude = [SecurityAutoConfiguration::class]) class App"},
+    {"src/main/kotlin/x/App.kt":
+     "@SpringBootApplication(exclude = arrayOf(SecurityAutoConfiguration::class)) class App"},
+    {"src/main/kotlin/x/S.kt": "class S { @Bean fun c(http: HttpSecurity): SecurityFilterChain = http.build() }"},
+])
+def test_what_cannot_be_decided_is_unknown(tmp_path, files):
+    assert auth(tmp_path, BOOT, files)["state"] == "unknown"
+
+
+@pytest.mark.parametrize("annotation,web,state", [
+    ("@EnableWebSecurity", FLUX, "unknown"), ("@EnableWebFluxSecurity", FLUX, "protected"),
+    ("@EnableWebFluxSecurity", WEB, "unknown"), ('@Profile("x") @EnableWebSecurity', WEB, "unknown"),
+    ("@Secured2", WEB, "protected"),
+])
+def test_bare_config_needs_the_annotation_of_its_stack(tmp_path, annotation, web, state):
+    got = auth(tmp_path, [CFG, web], app(annotation, "@EnableWebSecurity @interface Secured2 {} "))
+    assert got["state"] == state
+
+
+@pytest.mark.parametrize("path,xml", [
+    ("src/main/webapp/WEB-INF/sec.xml", f'<http xmlns="{NS}" pattern="/**" security="none"/>'),
+    ("context.xml", f'<b:beans xmlns:b="urn:b" xmlns:zz="{NS}">\n<zz:http/></b:beans>'),
+])
+def test_xml_with_other_prefixes_is_unknown(tmp_path, path, xml):
+    got = auth(tmp_path, BOOT, {path: xml})
+    assert got["state"] == "unknown" and path in got["reason"]
+
+
+def test_utf16_xml_is_read(tmp_path):
+    write_tree(tmp_path, {"pom.xml": pom(BOOT), "src/main/java/x/C.java": CTL})
+    (tmp_path / "s.xml").write_text(f'<http xmlns="{NS}"/>', encoding="utf-16")
+    assert auth(tmp_path, BOOT, {})["state"] == "unknown"
+
+
+def test_xml_that_only_mentions_the_namespace_or_is_test_or_build_output_is_ignored(tmp_path):
+    used = f'<http xmlns="{NS}"/>'
+    got = auth(tmp_path, BOOT, {"src/main/resources/a.xml": f"<beans><!-- {NS} --></beans>",
+                                "src/test/resources/b.xml": used, "target/classes/c.xml": used})
+    assert got["state"] == "protected"
+
+
+@pytest.mark.parametrize("certain,state", [(True, "unprotected"), (False, "unknown")])
+def test_an_exclusion_applies_through_the_units_closure(tmp_path, certain, state):
+    dep = "<dependency><groupId>com.example</groupId><artifactId>lib</artifactId></dependency>"
+    if not certain:
+        dep = f"<profiles><profile><id>p</id><dependencies>{dep}</dependencies></profile></profiles>"
+    else:
+        dep = f"<dependencies>{dep}</dependencies>"
+    boot = pom(BOOT, WEB).replace("<project>", "").replace("</project>", "")
+    gav = "<groupId>com.example</groupId><artifactId>{}</artifactId>"
+    write_tree(tmp_path, {
+        "pom.xml": "<project>" + gav.format("root") + "<modules><module>app</module><module>lib</module></modules></project>",
+        "app/pom.xml": "<project>" + gav.format("app") + boot.replace("</dependencies>", "") +
+                       (dep[len("<dependencies>"):] if certain else "</dependencies>" + dep) + "</project>",
+        "lib/pom.xml": "<project>" + gav.format("lib") + "</project>",
+        "lib/src/main/java/y/Off.java":
+            "package y; @EnableAutoConfiguration(exclude = SecurityAutoConfiguration.class) class Off {}",
+        "app/src/main/java/x/C.java": CTL,
+        "app/src/main/java/x/App.java": "package x; @SpringBootApplication class App {}",
+    })
+    m = fresh_model(tmp_path)
+    rs = routes_spring.discover(m)
+    rules_auth.check(m, rs)
+    assert rs[0].meta["auth"]["state"] == state
