@@ -13,7 +13,7 @@ from core.models import Route
 from core.paths import join_path_segments
 
 from checks.javaengine import units, webxml
-from checks.javaengine.ir import TypeDecl, iter_types, overlaps
+from checks.javaengine.ir import Method, TypeDecl, iter_types, overlaps
 
 UNRESOLVED = "<unresolved>"
 _PACKAGES = ("javax.ws.rs", "jakarta.ws.rs")
@@ -34,6 +34,25 @@ _INJECTED_TYPES = {"UriInfo", "HttpHeaders", "Request", "SecurityContext", "Http
 _SECURITY = {"RolesAllowed", "PermitAll", "DenyAll", "Authenticated", "PermissionsAllowed",
              "Secured", "PreAuthorize", "RolesRequired", "ScopesAllowed"}
 _CLIENTS = {"RegisterRestClient", "FeignClient"}
+_OUTSIDE = "endpoint declared in a type outside the scan"
+_DIFFERS = "security annotations differ across an override"
+_JAXRS_IMPORTS = (*_PREFIXES, "org.jboss.resteasy.reactive.")
+_SPEC = ("java.", "javax.", "jakarta.")   # the JDK and the specification APIs declare no endpoint
+_FRAMEWORK = ("jakarta.", "javax.", "java.security.", "io.vertx.", "io.quarkus.", "org.jboss.",
+              "org.eclipse.microprofile.", "org.glassfish.", "com.sun.")
+_PRIMITIVES = {"boolean", "byte", "char", "short", "int", "long", "float", "double"}
+# supertype names that need no import
+_JAVA_LANG = {"Object", "Record", "Enum", "Cloneable", "Comparable", "AutoCloseable", "Runnable",
+              "Iterable", "CharSequence", "Thread", "Throwable", "Exception", "RuntimeException", "Error"}
+# the same for names an on-demand JDK or JAX-RS import brings in
+_WILDCARD_API = {"Serializable", "Externalizable", "Closeable", "Comparator", "Callable", "Function",
+                 "Supplier", "Consumer", "Predicate", "Iterator", "ArrayList", "HashMap", "HashSet",
+                 "LinkedHashMap", "AbstractMap", "AbstractList", "AbstractSet", "Application",
+                 "ExceptionMapper", "MessageBodyReader", "MessageBodyWriter", "ContextResolver",
+                 "ParamConverter", "ParamConverterProvider", "ContainerRequestFilter",
+                 "ContainerResponseFilter", "ClientRequestFilter", "ClientResponseFilter",
+                 "ReaderInterceptor", "WriterInterceptor", "DynamicFeature", "Feature",
+                 "StreamingOutput", "WebApplicationException"}
 _SPRING = {"Controller", "RestController"}
 _JERSEY_CONFIGS = {"ResourceConfig", "DefaultResourceConfig", "PackagesResourceConfig"}
 _DISPATCHERS = {
@@ -83,6 +102,15 @@ def _short(name: str) -> str:
 
 def _simple(name: str | None) -> str:
     return _short((name or "").split("<", 1)[0].replace("[]", "").replace("...", "").strip())
+
+
+def _bare(e):
+    """A lowered expression without its line numbers."""
+    if isinstance(e, dict):
+        return {k: _bare(v) for k, v in sorted(e.items()) if k not in ("ln", "line")}
+    if isinstance(e, list):
+        return [_bare(v) for v in e]
+    return e
 
 
 def _walk(n, skip=()):
@@ -149,6 +177,7 @@ class _Sub:
     locators: list = field(default_factory=list)
     unresolved: bool = False
     partial: bool = False
+    chain: tuple = ()      # each locator's parameter types and line: overloads are distinct
 
 
 class _Discovery:
@@ -321,9 +350,8 @@ class _Discovery:
         return bool(re.search(r"<[^(){};]*\b" + re.escape(base) + r"\b[^(){};]*>\s*(extends|implements|\{)",
                               text))
 
-    def same_method(self, a: _Decl, b: _Decl) -> bool:
-        """`a`, the nearer declaration, overrides `b`. A type variable counts only with `@Override`:
-        else it may be an overload, which must not take or hide the other's annotations."""
+    def may_override(self, a: _Decl, b: _Decl) -> bool:
+        """`a` may be the same method as `b` at run time: equal parameter types, or a type variable."""
         x, y = a.method, b.method
         if x.name != y.name or len(x.params) != len(y.params):
             return False
@@ -334,31 +362,43 @@ class _Discovery:
                 if None in hits or hits[0] is hits[1]:
                     continue
                 return False
-            if not (any(_short(n.name) == "Override" for n in x.annotations)
-                    and (self.type_variable(p.type, a) or self.type_variable(q.type, b))):
+            if {p.type, q.type} & _PRIMITIVES \
+                    or not (self.type_variable(p.type, a) or self.type_variable(q.type, b)):
                 return False
         return True
 
-    def methods(self, t: TypeDecl) -> list[_Res]:
-        """The resource methods and locators of `t`."""
+    def same_method(self, a: _Decl, b: _Decl) -> bool:
+        """`a`, the nearer declaration, overrides `b`. A type variable counts only with `@Override`:
+        else it may be an overload, which must not take or hide the other's annotations."""
+        if not self.may_override(a, b):
+            return False
+        return any(_short(n.name) == "Override" for n in a.method.annotations) or all(
+            _simple(p.type) == _simple(q.type) and p.type.count("[]") == q.type.count("[]")
+            for p, q in zip(a.method.params, b.method.params))
+
+    def declared(self, t: TypeDecl):
+        """Every method of `t` and its supertypes that can override or be overridden."""
         classes, interfaces, _ = self.chain(t)
-        groups: list[list[_Decl]] = []
-        ambiguous: set[int] = set()
         for owner in classes + interfaces:
             for i, m in enumerate(owner.methods):
-                if (m.is_constructor or m.synthetic or m.name.startswith("lambda$")
+                if not (m.is_constructor or m.synthetic or m.name.startswith("lambda$")
                         or {"static", "private"} & m.modifiers):
-                    continue
-                d = _Decl(owner, m, i)
-                hits = [g for g in groups if not any(x.owner is owner for x in g)
-                        and self.same_method(g[0], d)]
-                if not hits:
-                    groups.append([d])
-                    continue
-                if len(hits) > 1:
-                    ambiguous.update(id(g) for g in hits)
-                for g in hits:
-                    g.append(d)
+                    yield _Decl(owner, m, i)
+
+    def methods(self, t: TypeDecl) -> list[_Res]:
+        """The resource methods and locators of `t`."""
+        groups: list[list[_Decl]] = []
+        ambiguous: set[int] = set()
+        for d in self.declared(t):
+            hits = [g for g in groups if not any(x.owner is d.owner for x in g)
+                    and self.same_method(g[0], d)]
+            if not hits:
+                groups.append([d])
+                continue
+            if len(hits) > 1:
+                ambiguous.update(id(g) for g in hits)
+            for g in hits:
+                g.append(d)
         out: list[_Res] = []
         for g in groups:
             impl = next((d for d in g if d.method.body is not None), g[0])
@@ -477,12 +517,15 @@ class _Discovery:
         # nothing but the collections themselves: an empty answer means scanning
         return False if any(not x.endswith(("Set", "List")) for x in listed) else None
 
-    def config_value(self, unit: str, key: str) -> tuple[bool, str | None]:
-        """(present, value or None when it cannot be read)."""
-        cv = self.model.config_for(f"{unit}/x" if unit else "x").get(key)
+    def config_value(self, unit: str, key: str) -> tuple[bool, str | None, bool]:
+        """(present, value or None when it cannot be read, profiles make it uncertain)."""
+        config = self.model.config_for(f"{unit}/x" if unit else "x")
+        cv, every = config.get(key), config.all_values(key)
+        doubt = any(x.profile is not None for x in every) and not (
+            any(x.profile is None for x in every) and len({x.value for x in every}) == 1)
         if cv is None:
-            return False, None
-        return True, None if "${" in cv.value else cv.value
+            return False, None, doubt
+        return True, None if "${" in cv.value else cv.value, doubt
 
     def code_deployment(self, unit: str) -> str:
         """Why the deployment of a unit is not the plain one, or ""."""
@@ -537,20 +580,39 @@ class _Discovery:
 
     def _prefix(self, unit: str, resource: TypeDecl) -> list[_Prefix]:
         boot = any(g == "org.springframework.boot" for g, _ in self.artifacts(unit))
-        context, unsure = "", False
-        for key in ["quarkus.http.root-path"] + (["server.servlet.context-path"] if boot else []):
-            present, value = self.config_value(unit, key)
+        unsure = False
+        parts: list[str | None] = []
+        keys = ["quarkus.http.root-path", "quarkus.servlet.context-path"]
+        if boot:
+            keys += ["server.context-path", "server.servlet.context-path"]
+        read = {}
+        for key in keys:
+            present, value, doubt = self.config_value(unit, key)
+            unsure = unsure or doubt
             if present:
-                context = value
+                read[key] = value
+        if "quarkus.servlet.context-path" in read:  # only a servlet container serves under it
+            names = {a for _, a in self.artifacts(unit)}
+            unsure = unsure or "quarkus-undertow" not in names or bool(
+                names & {"quarkus-rest", "quarkus-resteasy-reactive"})
+        old, new = "server.context-path", "server.servlet.context-path"
+        if old in read and new in read:
+            unsure = unsure or read[old] != read[new]
+            del read[old]
+        parts = list(read.values())
+        context = None if None in parts else join_path_segments(*parts) if len(parts) > 1 \
+            else "".join(parts)
         if self.model.config_for(f"{unit}/x" if unit else "x").notes:
             unsure = True  # a skipped document may set a prefix
         apps = self.apps(unit)
         if not apps and any(self.is_application(t) for t in self.types):
             unsure = True  # an application in a module this one is not linked to
-        configured = [v for present, v in (self.config_value(unit, k) for k in _CONFIG_KEYS) if present]
+        app_keys = [self.config_value(unit, k) for k in _CONFIG_KEYS]
+        configured = [v for present, v, _ in app_keys if present]
         mapped, doubt = self.descriptor_paths(unit, apps)
         unsure = unsure or doubt or bool(mapped and boot) or bool(self.code_deployment(unit))
-        present, jersey = self.config_value(unit, "spring.jersey.application-path")
+        present, jersey, doubt = self.config_value(unit, "spring.jersey.application-path")
+        unsure = unsure or doubt or any(d for _, _, d in app_keys)
         spring = [jersey] if present else []
         fallback = configured or mapped or spring or [""]
         overrides = configured + mapped + spring
@@ -593,7 +655,9 @@ class _Discovery:
 
         def add(found: list[Route]) -> None:
             for r in found:
-                key = (r.path, tuple(r.methods), r.file, r.line, r.meta["resource"])
+                key = (r.path, tuple(r.methods), r.file, r.line, r.meta["resource"],
+                       tuple(r.meta["locators"]), r.handler_name, r.meta.pop("_identity"),
+                       tuple(r.auth_decorators), r.meta.get("auth_unresolved"))
                 if key not in seen:
                     seen.add(key)
                     routes.append(r)
@@ -625,13 +689,22 @@ class _Discovery:
                     for r in found:
                         r.meta["auth_unresolved"] = "no concrete implementation in the scan"
                 add(found)
-        for t in pending:  # verb methods with no `@Path` in sight
-            if id(t) in reached or not any(self.verbs(r.supplier)[0] for r in self.methods(t)):
+        unlisted: list[tuple[TypeDecl, list]] = []
+        for t in pending:  # no `@Path` in sight
+            if id(t) in reached:
                 continue
-            if self.chain(t)[2] or self.other_language:  # the `@Path` may be where we cannot look
+            verbs = [r.supplier for r in self.methods(t) if self.verbs(r.supplier)[0]]
+            # the `@Path` may be where we cannot look
+            if verbs and (self.chain(t)[2] or self.other_language) \
+                    or "$" not in t.qualified and self.outside(t):
                 sub = _Sub([None], [], True, self.header_partial(t))
                 add(self.resource(t, t, sub, [t], reached, [0]))
-            else:
+            elif verbs:
+                unlisted.append((t, verbs))
+        listed = {x for r in routes for x in r.meta["declarations"]}
+        for t, verbs in unlisted:
+            if any((self.index.file_of(d.owner).path, d.owner.qualified, d.index) not in listed
+                   for d in verbs):
                 self.note(f"{t.file}:{t.line}: {t.name} has resource methods but no @Path and no "
                           "locator returns it; not listed")
         return routes
@@ -654,15 +727,19 @@ class _Discovery:
         external = self.chain(t)[2]
         if external:
             self.note(f"{t.file}:{t.line}: {t.name} extends or implements {', '.join(external)}, not in "
-                      "the scan; resource methods declared there are not listed")
-        for res in self.methods(t):
+                      "the scan; what is declared there cannot be read")
+        found_here = self.methods(t)
+        if self.outside(t):
+            out += self.outside_routes(root, t, sub, found_here)
+        for res in found_here:
             d = res.supplier
             a = self.ann(d.method.annotations, self.index.file_of(d.owner), "Path")
             value = "" if a is None else self.path_value(a, d.owner, d.method)
             verbs, verbs_unknown = self.verbs(d)
             partial = (sub.partial or res.impl.method.partial or d.method.partial
                        or self.header_partial(d.owner) or self.header_partial(res.impl.owner))
-            here = _Sub(sub.segments + [value], sub.locators, sub.unresolved or res.uncertain, partial)
+            here = _Sub(sub.segments + [value], sub.locators, sub.unresolved or res.uncertain, partial,
+                        sub.chain)
             if verbs:
                 count[0] += 1
                 out.extend(self.routes_for(root, t, res, here, verbs, verbs_unknown))
@@ -671,7 +748,9 @@ class _Discovery:
                 continue
             types, unknown, unsure = self.returned(res.impl)
             locators = sub.locators + [(t.qualified, res.impl.method.name)]
-            inner = _Sub(here.segments, locators, here.unresolved or unsure, partial)
+            m = res.impl.method
+            chain = sub.chain + ((t.qualified, m.name, tuple(p.type for p in m.params), m.line),)
+            inner = _Sub(here.segments, locators, here.unresolved or unsure, partial, chain)
             found: list[Route] = []
             cycle = False
             for x in types:
@@ -683,7 +762,7 @@ class _Discovery:
                     found.extend(self.resource(root, x, inner, stack + [x], reached, count))
             out.extend(found)
             if unknown or (not found and not cycle):
-                lost = _Sub([None], locators, True, partial)
+                lost = _Sub([None], locators, True, partial, chain)
                 out.extend(self.routes_for(root, t, res, lost, list(_FALLBACK), True))
         return out
 
@@ -755,7 +834,7 @@ class _Discovery:
                 fields, paths = self.bean(p.type, f)
                 extra += fields or ([] if paths else [p.name])
                 bound += paths
-            elif names & {"Context", "Suspended", "Auth"} or _simple(p.type) in _INJECTED_TYPES:
+            elif names & {"Context", "Suspended", "Auth"} or self.injected(p.type, impl.owner):
                 continue
             elif quarkus and p.name in template_names:
                 bound.append(p.name)
@@ -763,6 +842,19 @@ class _Discovery:
                 extra.append(p.name)
                 body.append((p.name, _simple(p.type), bool({"Valid", "Validated"} & names)))
         return extra, bound, body
+
+    def injected(self, type_name: str, owner: TypeDecl) -> bool:
+        """The type is the framework's own, not one of the repository with the same name."""
+        name, simple = type_name.split("<", 1)[0].strip(), _simple(type_name)
+        f = self.index.file_of(owner)
+        if simple not in _INJECTED_TYPES or self.index.resolve_type(name, f) is not None:
+            return False
+        if "." in name:
+            return name.startswith(_FRAMEWORK)
+        single = [i for i in f.imports if not i.endswith(".*") and _short(i) == simple]
+        if single:
+            return single[0].startswith(_FRAMEWORK)
+        return any(i.endswith(".*") and i.startswith(_FRAMEWORK) for i in f.imports)
 
     def members(self, t: TypeDecl) -> tuple[list[str], list[str]]:
         """(parameter members, path parameter members) injected into a class or its supertypes."""
@@ -822,6 +914,88 @@ class _Discovery:
         access = next((a for a in ("DenyAll", "PermitAll") if a in found), None)
         return sorted(found), access
 
+    def secured(self, d: _Decl) -> frozenset:
+        """The security annotations, with their values, of a method, else of its class."""
+        f = self.index.file_of(d.owner)
+
+        def said(annotations):
+            return frozenset((_short(a.name), repr(_bare(a.args))) for a in annotations
+                             if {_short(n) for n in self.index.annotation_names(a, f)} & _SECURITY)
+
+        return said(d.method.annotations) or said(d.owner.annotations)
+
+    def differs(self, t: TypeDecl, res: _Res) -> bool:
+        """A declaration that overrides, or is overridden by, the handler says something else."""
+        mine = [res.impl] + ([] if res.supplier is res.impl else [res.supplier])
+        for other in self.declared(t):
+            for d in mine:
+                if other.owner is not d.owner and self.may_override(d, other) \
+                        and self.secured(d) != self.secured(other):
+                    return True
+        return False
+
+    # -- types outside the scan --------------------------------------------
+
+    def outside(self, t: TypeDecl) -> list[str]:
+        """Supertypes not in the scan that may declare endpoints of `t`."""
+        classes, interfaces, external = self.chain(t)
+        files = [self.index.file_of(x) for x in classes + interfaces]
+        if not (self.class_paths(t) or any(i.startswith(_JAXRS_IMPORTS)
+                                           for f in files for i in f.imports)):
+            return []
+        if self.is_application(t) or (not self.class_paths(t) and "Provider" in self.type_names(t)):
+            return []
+        return [n for n in external if not self.spec_type(n, files)]
+
+    def spec_type(self, name: str, files: list) -> bool:
+        """A supertype of the JDK or of a specification API."""
+        name = name.split("<", 1)[0].strip()
+        if name.startswith(_SPEC):
+            return True
+        head = name.split(".", 1)[0]
+        single = [i for f in files for i in f.imports if not i.endswith(".*") and _short(i) == head]
+        if single:
+            return all(i.startswith(_SPEC) for i in single)
+        return head in _JAVA_LANG or head in _WILDCARD_API and any(
+            i.endswith(".*") and i.startswith(_SPEC) for f in files for i in f.imports)
+
+    def outside_routes(self, root: TypeDecl, t: TypeDecl, sub: _Sub, found: list) -> list[Route]:
+        """Methods that may implement an endpoint declared outside the scan, and, for a `@Path`
+        class, whatever it inherits from there."""
+        def shape(m):
+            return (m.name, tuple(_simple(p.type) for p in m.params))
+
+        routed = [res for res in found if self.verbs(res.supplier)[0] or self.ann(
+            res.supplier.method.annotations, self.index.file_of(res.supplier.owner), "Path")]
+        listed = {shape(d.method) for res in routed for d in (res.impl, res.supplier)}
+        todo: list[_Decl] = []
+        for d in self.declared(t):
+            m = d.method
+            if d.owner.kind == "interface" or m.body is None or shape(m) in listed:
+                continue
+            if shape(m) in (("toString", ()), ("hashCode", ()), ("equals", ("Object",))):
+                continue
+            if {"public", "protected"} & m.modifiers \
+                    or any(_short(a.name) == "Override" for a in m.annotations):
+                listed.add(shape(m))
+                todo.append(d)
+        if self.class_paths(t):
+            todo.append(_Decl(t, Method("<inherited>", [], None, [], set(), None, t.line, t.line,
+                                        t.line), -1))
+        out: list[Route] = []
+        for d in todo:
+            here = _Sub(sub.segments + [None], sub.locators, True,
+                        sub.partial or d.method.partial or self.header_partial(d.owner), sub.chain)
+            routes = self.routes_for(root, t, _Res(d, d), here, list(_FALLBACK), True)
+            for r in routes:
+                self.unknown(r, _OUTSIDE)
+            out += routes
+        return out
+
+    def unknown(self, r: Route, reason: str) -> None:
+        r.auth_decorators, r.explicit_access = [], None
+        r.meta["auth_unresolved"] = reason
+
     def routes_for(self, root: TypeDecl, t: TypeDecl, res: _Res, sub: _Sub, verbs: list,
                    verbs_unknown: bool) -> list[Route]:
         impl, d = res.impl, res.supplier
@@ -876,7 +1050,9 @@ class _Discovery:
                           "locators": list(sub.locators), "controller": t.qualified,
                           "controller_file": t.file,
                           "declarations": [(self.index.file_of(x.owner).path, x.owner.qualified, x.index)
-                                           for x in ([impl] if d is impl else [impl, d])]},
+                                           for x in ([impl] if d is impl else [impl, d])
+                                           if x.index >= 0],
+                          "_identity": (sub.chain, tuple(p.type for p in m.params))},
                 )
                 if secure is not None:
                     route.meta["security_path"] = secure
@@ -886,5 +1062,7 @@ class _Discovery:
                     route.meta["path_unresolved"] = True
                 if verbs_unknown:
                     route.meta["methods_unresolved"] = True
+                if self.differs(t, res):
+                    self.unknown(route, _DIFFERS)
                 out.append(route)
         return out
