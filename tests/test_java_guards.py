@@ -1228,3 +1228,21 @@ def test_a_header_or_session_value_is_not_ownership_evidence(tmp_path, params, e
 def test_a_parameter_or_path_value_still_counts(tmp_path, params, expr):
     verdict, reason = _can(tmp_path, params, expr)
     assert verdict == "may_deny", reason
+
+
+@pytest.mark.parametrize("params,expr,others", [
+    ("Optional<Jwt> j", f"return {_WHO}.equals(j.get().getSubject());", {}),
+    ("DecodedJWT j", f"return {_WHO}.equals(j.getSubject());", {}),
+    ("Claims j", f"return {_WHO}.equals(j.getSubject());", {}),
+    ("AppUser u", f"return {_WHO}.equals(u.getUsername());",
+     {"AppUser": "class AppUser implements UserDetails { String n; }"}),
+    ("Admin u", f"return {_WHO}.equals(u.getUsername());",
+     {"AppUser": "class AppUser implements UserDetails { }", "Admin": "class Admin extends AppUser { }"}),
+])
+def test_a_parameter_that_is_a_caller_by_its_supertype_is_not_a_request_value(tmp_path, params, expr, others):
+    files = {"G": f"class G {{ boolean can({params}) {{ {expr} }} }}", **others}
+    write_tree(tmp_path, {f"src/main/java/x/{k}.java": f"package x;\n{v}" for k, v in files.items()})
+    model = fresh_model(tmp_path)
+    f, t = next((f, t) for f in model.files for t in f.types if t.name == "G")
+    verdict, reason = guards.check_method(model, f, t, t.methods[0], "boolean")
+    assert verdict == "unknown", reason

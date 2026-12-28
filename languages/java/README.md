@@ -300,8 +300,8 @@ than assuming silence means "clean":
     name, when the repository declares no method of that name;
   - a parameter that holds the caller but is not typed or annotated as one (a
     domain `User`, an `Object principal`) is read as a request value;
-  - a caller value handed back through a lambda or a getter can pass for a
-    request value;
+  - a caller, header or session value handed back through a lambda or a
+    getter of the repository can pass for a request value;
   - voters, bean checks and lambda managers have less test coverage than
     authorization manager classes.
 - **Method security (the tree-sitter engine)** -- annotations read as

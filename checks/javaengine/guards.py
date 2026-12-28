@@ -104,7 +104,7 @@ _REQUESTS = ("request", "servlet", "ctx")     # values that come with the call, 
 # read from one of them, is never the request side of a comparison.
 _BARRED = "barred"
 _CALLER_TYPES = ("Authentication", "Token", "Principal", "UserDetails", "SecurityContext", "Jwt",
-                 "OidcUser", "OAuth2User", "HttpSession", "WebSession", "HttpHeaders", "Cookie")
+                 "OidcUser", "OAuth2User", "DecodedJWT", "Claims", "HttpSession", "WebSession", "HttpHeaders", "Cookie")
 _BARRED_ANNOTATIONS = frozenset((
     "AuthenticationPrincipal", "CurrentUser", "CurrentSecurityContext", "RequestHeader",
     "SessionAttribute", "SessionAttributes", "RequestAttribute", "CookieValue", "HeaderParam",
@@ -879,7 +879,7 @@ class _Method:
             return self._holds(self._local_init(name))
         if k == "cast":
             base = self._holds(e.get("e"))
-            if base in (None,) + _REQUESTS and _strip(e.get("type")).endswith(_CALLER_TYPES):
+            if base in (None,) + _REQUESTS and self._caller_typed(e.get("type")):
                 return _BARRED
             return base
         if k in ("field", "index"):
@@ -927,9 +927,23 @@ class _Method:
         # read from the request's own values, or an entity loaded by one of them
         return "request" if base in _REQUESTS or any(g in _REQUESTS for g in given) else None
 
+    def _caller_typed(self, ty: str | None) -> bool:
+        """Whether a type, a type argument or a supertype of one is the caller's (or a header's)."""
+        for word in re.findall(r"\w+", ty or ""):
+            if word.endswith(_CALLER_TYPES):
+                return True
+            found = self.index.resolve_type(word, self.f)
+            if found is not None and any(
+                    _strip(n).endswith(_CALLER_TYPES)
+                    for c in [found] + self.index.supertypes(found)
+                    for n in list(c.extends) + list(c.implements)):
+                return True
+        return False
+
     def _parameter_roles(self) -> dict:
         out: dict = {}
         marks = {p.name: {a.name.rsplit(".", 1)[-1] for a in p.annotations} for p in self.m.params}
+        written = {p.name: p.type for p in self.m.params}       # with its type arguments
         for i, (name, ty) in enumerate(self.params.items()):
             if ty != "Authentication" and marks.get(name, set()) & _BARRED_ANNOTATIONS:
                 role = _BARRED
@@ -942,7 +956,7 @@ class _Method:
             elif ty == "RequestAuthorizationContext" \
                     or (not ty and self.kind == "authorization_manager" and i == 1):
                 role = "ctx"
-            elif ty.endswith(_CALLER_TYPES):
+            elif self._caller_typed(written.get(name)):
                 role = _BARRED   # maybe the caller: neither side of a comparison
             elif self.kind == "voter" and i == 2:
                 role = None      # configuration
