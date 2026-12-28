@@ -249,7 +249,7 @@ def test_grape_mount_ctx_inherited(tmp_path):
     route = grape_routes(p)[0]
     ctx = {"auth": [{"mode": "authenticate", "scope": "user", "file": "config/routes.rb", "line": 3}],
            "constraints": [], "defaults": {}, "mount": None}
-    assert resolve_grape(p, route, mount_ctx=ctx).state == PROTECTED
+    assert resolve_grape(p, route, mount_ctx=ctx).state == UNKNOWN
     assert resolve_grape(p, route, mount_ctx=None).state == UNPROTECTED
 
 

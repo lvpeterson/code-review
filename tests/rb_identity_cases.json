@@ -1362,8 +1362,11 @@
 "app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  use Rack::Auth::Basic do |u, p|\n    u == 'x'\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
 },
 "fam": "ordinary",
-"exp": {
+"walker": {
 "/a": "protected"
+},
+"exp": {
+"/a": "unknown"
 }
 },
 {

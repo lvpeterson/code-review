@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 
 from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, Reasons, SoftReason, classify_block,
                                         default_problem,
@@ -40,7 +41,7 @@ from languages.ruby.engine.identity import (Running, check_taint, block_summary,
 from languages.ruby.engine.identity_sources import hook_taint, middleware_running, rails_middleware_names
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
-from languages.ruby.engine.proven import Forms, gate
+from languages.ruby.engine.proven import Forms, entry_gate, gate
 from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, DYNAMIC_DISPATCH, IDENTITY_SETTERS,
                                           KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS, PURE_METHODS, SIGNED_IN_PRED_RE, USER_VALUE_RE,
                                           auth_like)
@@ -920,6 +921,19 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
     unknowns += r_unk
     notes += r_notes
 
+    run = middleware_running(project, rails_middleware_names(project))
+    run.add_warden("warden hook", hook_taint(project))
+    route_why = run.why(slots_of(project, names=("authenticate_user!",)))
+    if route_why:
+        # project middleware (and Warden hooks) run before the route-level `authenticate` block
+        kept = []
+        for a in auth_src:
+            if a.startswith(("route authenticate", "route authenticated")):
+                unknowns.append(f"{a}: not trusted, earlier code may establish identity ({route_why})")
+            else:
+                kept.append(a)
+        auth_src[:] = kept
+
     if getattr(route, "kind", None) == "mounted-app":
         # A mounted Rack app has no controller: its auth comes from the route context only.
         if not auth_src:
@@ -934,18 +948,6 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
         evs, hiding = _class_events(project, cls)
         active, removed, skip_unk = _replay(evs, name)
         unknowns += skip_unk
-        run = middleware_running(project, rails_middleware_names(project))
-        run.add_warden("warden hook", hook_taint(project))
-        route_why = run.why(slots_of(project, names=("authenticate_user!",)))
-        if route_why:
-            # project middleware (and Warden hooks) run before the route-level `authenticate` block
-            kept = []
-            for a in auth_src:
-                if a.startswith(("route authenticate", "route authenticated")):
-                    unknowns.append(f"{a}: not trusted, earlier code may establish identity ({route_why})")
-                else:
-                    kept.append(a)
-            auth_src[:] = kept
         setters: set = set()     # `@current_x` set by earlier callbacks
         for c in active:
             if c.name is None:
@@ -1040,9 +1042,11 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
     if hiding:
         notes += hiding
     trusted = ([] if hiding else cls_auth) + auth_src
-    for a in auth_src:
+    # route-level auth is proven only in front of a controller action that was found
+    resolved = getattr(route, "kind", None) != "mounted-app" and cls is not None and action.method is not None
+    for a in auth_src if resolved else []:
         m = _ROUTE_DEVISE_RE.match(a)
-        if m and forms.devise_helper(f"authenticate_{m.group(1)}!"):
+        if m and forms.devise_route(m.group(1)):
             proven_other = True
     proven = proven_other or (proven_cls and not hiding)
     assumed: list[str] = []
@@ -1073,7 +1077,7 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
     info = AuthInfo(state, first if state == PROTECTED else "none", reasons, notes, authz, skipped, assumed)
     if state == UNKNOWN:
         project.gap(getattr(route, "file", ""), getattr(route, "line", 0), f"auth state unknown: {reasons[0]}")
-    return gate(project, route, info, proven)
+    return entry_gate(project, route, gate(project, route, info, proven), [cls], "rails")
 
 
 def resolve_rails_safe(project: RubyProject, route, action) -> AuthInfo:
@@ -1088,8 +1092,26 @@ def resolve_rails_safe(project: RubyProject, route, action) -> AuthInfo:
         return info
 
 
+def _proven_note(project: RubyProject, cls: str, forms: Forms, name: str, ev) -> bool:
+    """A route of `cls` that relies on callback `name` would be PROTECTED: a proven form, and nothing before it (or
+    around the callbacks) says otherwise."""
+    if name == "http_basic_authenticate_with":
+        ok = forms.basic_macro(ev.creds)
+    else:
+        ok = forms.callback(name, set())
+    if not ok:
+        return False
+    seen = len(project.gaps)          # a probe: it reports nothing
+    route = SimpleNamespace(ctx={}, kind="action", action="index", controller=None, file="", line=0)
+    info = resolve_rails(project, route, SimpleNamespace(cls=cls, method=None, framework=None))
+    for g in project.gaps[seen:]:
+        project._gap_keys.discard((g.file, g.line, g.reason))
+    del project.gaps[seen:]
+    return info.state == PROTECTED
+
+
 def rails_auth_note(project: RubyProject) -> tuple[str, int, str] | None:
-    """The unconditional ApplicationController authenticator, or None."""
+    """The unconditional ApplicationController authenticator, named only when it is proven, or None."""
     cls = "ApplicationController"
     info = project.classes.get(cls)
     if info is None or info.partial:
@@ -1101,6 +1123,8 @@ def rails_auth_note(project: RubyProject) -> tuple[str, int, str] | None:
         skipped = {n for ev in evs if ev.op == "skip" for n in ev.names}
         if any(ev.op == "skip" and (ev.odd or not ev.names) for ev in evs):
             return None
+        forms = Forms(project, cls, "rails")
+        unproven = None
         for i, ev in enumerate(evs):
             if ev.op == "add" and any(o.op == "add" and o.kind == ev.kind and set(o.names) & set(ev.names)
                                       for o in evs[i + 1:]):
@@ -1111,10 +1135,12 @@ def rails_auth_note(project: RubyProject) -> tuple[str, int, str] | None:
                 if n in skipped:
                     continue
                 if _cb_verdict(project, cls, n, ev.file, ev.line)[0] == "auth":
-                    return ev.file, ev.line, f"{ev.macro} {n}"
+                    if _proven_note(project, cls, forms, n, ev):
+                        return ev.file, ev.line, f"{ev.macro} {n}"
+                    unproven = unproven or (ev.file, ev.line, "authenticator is not proven (see the route states)")
+        return unproven
     except Exception:  # noqa: BLE001
         return None
-    return None
 
 
 # Public names for the callback model (the analyzers use them for param collection).

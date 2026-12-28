@@ -124,7 +124,8 @@ def test_grape_inherits_mount_auth(tmp_path):
     _w(tmp_path, files)
     grape = GrapeAnalyzer(tmp_path).analyze()
     r = [r for r in grape.routes if r.path == "/api/things"][0]
-    assert r.meta["auth"]["state"] == "protected"
+    # route-level auth over a mounted API has no controller action to vouch for: not proven
+    assert r.meta["auth"]["state"] == "unknown"
 
 
 def test_sinatra_routes_and_meta(tmp_path):

@@ -93,7 +93,7 @@ Every route has `Route.meta["auth"] = {"state", "source", "reasons", "notes",
 | `protected` | a plain, proven authenticator applies unconditionally | one of the forms F1-F6 below, and everything that runs before it passes the handle rule below. `Route.auth_decorators` is set to the source. |
 | `anonymous` | an explicit opt-out | the only authenticators are skipped for the action, or the route is a stock Devise controller (no project class). `Route.explicit_access = "PermitAll"`. |
 | `unprotected` | nothing auth-like applies and nothing unknown applies | every callback, filter, constraint and middleware in scope was evaluated and none authenticates, or the only unknowns are unresolved callbacks with nothing auth-like about them (callback rule below). |
-| `unknown` | cannot be decided | an authenticator that is not on the proven list (`authenticator form not on the proven list: <source>`), a lambda / proc / block callback, a conditional callback (`if:` / `unless:`), a callback whose method is not in the repo (gem concern), a project method that only sometimes denies -- each of these only when something about it is auth-like or it could deny (see the callback rule) --, a dynamic class (`method_missing`, `define_method`), a callback declared in a block, a partial (syntax-error) class or file, a missing or unresolvable controller, a project that redefines the authenticator via a non-literal `alias` / `define_method`, a mounted Rack app with no authenticating route context, an unresolved resolver exception. Always paired with an analysis gap. |
+| `unknown` | cannot be decided | an authenticator that is not on the proven list (`authenticator form not on the proven list: <source>`), a lambda / proc / block callback, a conditional callback (`if:` / `unless:`), a callback whose method is not in the repo (gem concern), a project method that only sometimes denies -- each of these only when something about it is auth-like or it could deny (see the callback rule) --, a dynamic class (`method_missing`, `define_method`), a callback declared in a block, a partial (syntax-error) class or file, a missing or unresolvable controller (also under a route `authenticate` block), an overridden framework entry point, a project that redefines the authenticator via a non-literal `alias` / `define_method`, a mounted Rack app with no authenticating route context, an unresolved resolver exception. Always paired with an analysis gap. |
 
 ### Proven forms: the only authenticators that count as `protected`
 
@@ -107,7 +107,11 @@ other earlier code, so it can also taint a proven one that runs after it.
 
 - **F1. Devise helpers.** `authenticate_<scope>!` (a gem name) as a callback, or a Rails route `authenticate :scope do` /
   `authenticated :scope do` block, when `devise` is in the Gemfile. A scope containing `_from_`, `_with_`, `_by_`,
-  `_if_` or `_unless_` (`authenticate_user_from_token!`) is not a Devise helper.
+  `_if_` or `_unless_` (`authenticate_user_from_token!`) is not a Devise helper. Devise forms (this one and the Devise
+  predicates in F3) count only for Rails routes, and not when the project reopens or changes
+  `Devise::Controllers::Helpers`. A route block counts only in front of a controller action that was found (not a
+  mounted Rack app or Grape API, a missing or gem controller, or an action with no method), and only when the project
+  defines no `authenticate` / `authenticated` method anywhere and never touches `ActionDispatch::Routing`.
 - **F2. Warden.** `warden.authenticate!`, `env['warden'].authenticate!` or `request.env['warden'].authenticate!` with
   literal or no arguments, as a callback or a Sinatra / Grape `before` filter.
   Forms in this list that the resolvers do not read as a deny in the first place (the `env['warden']` spellings,
@@ -126,10 +130,11 @@ other earlier code, so it can also taint a proven one that runs after it.
   `M.find_by_id(S)`, optionally under `if S`, where `S` is `session[<literal>]`, `cookies.signed[<literal>]`,
   `cookies.encrypted[<literal>]` or a warden read, and the model does not override the finder.
 - **F5. HTTP auth.** `http_basic_authenticate_with` with literal or constant `name:` and `password:`;
-  `authenticate_or_request_with_http_basic` / `_token` whose block ends in an equality (`==`, `eql?`, `equal?`,
-  `secure_compare`, `fixed_length_secure_compare`) or a `&&` of equalities, each between a block parameter (or a
-  constant's digest of it) and a literal string, a constant or a call on a constant, with no early exit; or Sinatra
-  `use Rack::Auth::Basic` with such a block.
+  `authenticate_or_request_with_http_basic` / `_token`, or Sinatra `use Rack::Auth::Basic`, with a block whose body is
+  exactly one `==` / `secure_compare` comparison, or a `&&` of them, that names every block parameter. Each comparison
+  sets a parameter (or its `Digest::*` / `OpenSSL::*` digest) against a literal, a constant, `ENV[...]` / `ENV.fetch`,
+  or a `Digest::*`, `OpenSSL::*` or `BCrypt::Password` call on those; `secure_compare` only as
+  `ActiveSupport::SecurityUtils`, `Rack::Utils` or `OpenSSL`. A project method or class in it is not proven.
 - **F6. One step of indirection.** A project method (or filter block) whose body is exactly one call to an F1 helper, or
   to a method that is itself an F2, F3 or F5 form. Deeper chains are `unknown`.
 
@@ -138,6 +143,14 @@ Nothing else is proven. In particular: inline guards in an action or route body,
 `http_basic` / `http_digest` / `auth` / `oauth2` DSL, `Rack::JWT::Auth` and Digest middleware, Sinatra `redirect`,
 policy and role checks, methods with several statements or with parameters, and anything reached through `send`,
 `method_missing`, `define_method`, a constant or a lambda.
+
+**Framework entry points.** A route is `unknown` when a project class or module in the ancestry of its controller, app
+or API (or a route helper) defines or aliases `initialize`, `process`, `process_action`, `dispatch`, `send_action`,
+`run_callbacks`, `call`, `call!`, `perform_action`, `method_missing` or `respond_to_missing?` (Sinatra also `dispatch!`,
+`route!`, `invoke`, `filter!`, `process_route`), unless that method's body is only `super` or `super(<its parameters>)`.
+
+The report's "Global auth mechanism detected" note names an `ApplicationController` authenticator only when it is
+proven; otherwise it says the authenticator is not proven.
 
 ### Callback rule: unresolved callbacks with nothing auth-like
 

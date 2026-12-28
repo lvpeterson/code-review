@@ -361,9 +361,9 @@ def test_mounted_app_does_not_resolve_a_controller(tmp_path):
     assert not any("controller class" in g.reason for g in p.gaps)
 
 
-def test_mounted_app_in_authenticate_block_is_protected(tmp_path):
+def test_mounted_app_in_authenticate_block_is_unknown(tmp_path):
     _, info = _mount_info(tmp_path, "authenticate :user do\n  mount Sidekiq::Web => '/sidekiq'\nend")
-    assert info.state == PROTECTED
+    assert info.state == UNKNOWN
 
 
 def test_skip_after_action_does_not_make_auth_unknown(tmp_path):

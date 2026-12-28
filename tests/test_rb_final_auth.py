@@ -81,7 +81,7 @@ def test_rack_basic_do_blocks_unknown(tmp_path, blk):
     "User.find_by(name: u)&.authenticate(p)",
 ])
 def test_rack_basic_checking_block_protected(tmp_path, body):
-    want = UNKNOWN if "find_by" in body else PROTECTED      # a record lookup is not a comparison
+    want = PROTECTED if body.startswith("u ==") else UNKNOWN    # one comparison naming both parameters
     assert sin_ru(tmp_path, f"use Rack::Auth::Basic, 'r' do |u, p|\n  {body}\nend\n").state == want
 
 
@@ -100,7 +100,8 @@ def test_grape_http_basic_credential_blocks(tmp_path, blk, state):
 @pytest.mark.parametrize("blk,state", [
     ("{ |u, p| true }", UNKNOWN),
     ("{ |u, p| u.present? }", UNKNOWN),
-    ("{ |u, p| u == 'a' }", PROTECTED),
+    ("{ |u, p| u == 'a' }", UNKNOWN),                          # `p` is never compared
+    ("{ |u, p| u == 'a' && p == 'b' }", PROTECTED),
 ])
 def test_sinatra_class_use_basic_credential_blocks(tmp_path, blk, state):
     src = (f"require 'sinatra/base'\nclass App < Sinatra::Base\n  use Rack::Auth::Basic, 'r' {blk}\n"
@@ -115,7 +116,8 @@ def test_sinatra_class_use_basic_credential_blocks(tmp_path, blk, state):
     ("authenticate_or_request_with_http_basic", UNKNOWN),
     ("authenticate_or_request_with_http_token { |t, o| true }", UNKNOWN),
     ("authenticate_or_request_with_http_basic { |u, p| u == 'a' && p == ENV['P'] }", PROTECTED),
-    ("authenticate_or_request_with_http_token { |t, o| ActiveSupport::SecurityUtils.secure_compare(t, ENV['T']) }", PROTECTED),
+    ("authenticate_or_request_with_http_token { |t| ActiveSupport::SecurityUtils.secure_compare(t, ENV['T']) }", PROTECTED),
+    ("authenticate_or_request_with_http_token { |t, o| ActiveSupport::SecurityUtils.secure_compare(t, ENV['T']) }", UNKNOWN),
     ("authenticate_or_request_with_http_token { |t, o| User.find_by(token: t) }", UNKNOWN),
 ])
 def test_rails_credential_blocks(tmp_path, call, state):
@@ -308,13 +310,12 @@ def test_rack_basic_param_vs_param_unknown(tmp_path, body):
 
 
 @pytest.mark.parametrize("body", [
-    "u == 'a'", "u == ENV['U'] && p == ENV['P']", "u == @user", "u == ADMIN", "u == Rails.application.credentials.u",
+    "u == 'a'", "u == 'a' && p == 'b'", "u == ENV['U'] && p == ENV['P']", "u == @user", "u == ADMIN", "u == Rails.application.credentials.u",
     "User.find_by(name: u)&.authenticate(p)", "authenticate(u, p)", "u == p && p == 'x'",
 ])
 def test_rack_basic_param_vs_external_protected(tmp_path, body):
-    # only an equality with a literal, a constant or a call on one is a proven form
-    unproven = ("@user" in body or "authenticate" in body or "u == p" in body)
-    want = UNKNOWN if unproven else PROTECTED
+    # only equalities of both parameters with literals, constants or ENV are proven
+    want = PROTECTED if "p == 'b'" in body or "ENV" in body else UNKNOWN
     assert sin_ru(tmp_path, f"use Rack::Auth::Basic, 'r' do |u, p|\n  {body}\nend\n").state == want
 
 

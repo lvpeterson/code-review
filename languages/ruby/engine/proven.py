@@ -9,16 +9,13 @@ import re
 from languages.ruby.engine.deny import (_index, _is_deny_status, _is_store_read, _Run, _status, _stmt_exits,
                                         _trusted_store_read, expr_tree, stmt_exprs, walk_stmts)
 from languages.ruby.engine.identity import engine
-from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import AUTHENTICATE_SCOPE_RE, USER_VALUE_RE
 
 NOT_PROVEN = "authenticator form not on the proven list"
 
 _HTTP_AUTH = {"authenticate_or_request_with_http_basic", "authenticate_or_request_with_http_token"}
-_EQUALS = {"==", "eql?", "equal?"}
-_SECURE_COMPARE = {"secure_compare", "fixed_length_secure_compare"}
-_REQUEST_DATA = {"params", "request", "headers", "cookies", "session", "env"}
 _DECLARERS = {"delegate", "attr", "attr_reader", "attr_accessor", "mattr_reader", "mattr_accessor", "cattr_reader",
               "cattr_accessor", "thread_mattr_reader", "thread_mattr_accessor", "def_delegator", "def_delegators",
               "def_instance_delegator", "def_instance_delegators", "attribute"}
@@ -80,10 +77,233 @@ def _single_if(s: Stmt) -> Stmt | None:
     return None
 
 
-def _const_rooted(e: Expr) -> bool:
-    while e.kind == "call" and e.receiver is not None:
-        e = e.receiver
-    return e.kind == "const"
+# -- project-wide definitions that unprove a form ---------------------------------------------------------------------
+_ROUTE_HELPERS = ("authenticate", "authenticated")
+_MAPPER = "ActionDispatch::Routing"
+_DEVISE_HELPERS = "Devise::Controllers::Helpers"
+
+
+def _all_stmts(project: RubyProject):
+    for f in project.files.values():
+        stmts = list(f.top)
+        methods = list(f.top_methods)
+        for c in f.classes:
+            stmts += c.body + c.concern_included
+            methods += c.methods + c.concern_class_methods
+        for m in methods:
+            stmts += default_stmts(m) + m.body
+        yield from walk_stmts(stmts)
+
+
+def _const_text(e: Expr | None) -> str | None:
+    return str(e.value).lstrip(":") if e is not None and e.kind == "const" else None
+
+
+def _under(name: str, prefix: str) -> bool:
+    return name == prefix or name.startswith(prefix + "::")
+
+
+def _reopens(project: RubyProject) -> frozenset:
+    """Which of the router mapper / Devise controller helpers the project reopens or changes."""
+    hit = project.cache.get("proven_reopens")
+    if hit is None:
+        out = {p for p in (_MAPPER, _DEVISE_HELPERS) if any(_under(c, p) for c in project.classes)}
+        for st in _all_stmts(project):
+            for e in stmt_exprs(st):
+                for x in expr_tree(e):
+                    text = _const_text(x) or (x.value if x.kind == "str" and isinstance(x.value, str) else None)
+                    if text is not None and _under(text.lstrip(":"), _MAPPER):
+                        out.add(_MAPPER)
+                    if x.kind == "str" and isinstance(x.value, str) and _under(x.value.lstrip(":"), _DEVISE_HELPERS):
+                        out.add(_DEVISE_HELPERS)
+                    # `include Devise::Controllers::Helpers` is ordinary; a call ON the module changes it
+                    text = _const_text(x.receiver) if x.kind == "call" else None
+                    if text is not None and _under(text, _DEVISE_HELPERS):
+                        out.add(_DEVISE_HELPERS)
+        hit = project.cache["proven_reopens"] = frozenset(out)
+    return hit
+
+
+def _route_helpers_untouched(project: RubyProject) -> bool:
+    """Nothing in the project may replace the `authenticate` / `authenticated` route helpers."""
+    hit = project.cache.get("proven_route_helpers")
+    if hit is None:
+        idx = _index(project)
+        aliases = engine(project).aliases
+        declared = _declared_names(project)
+        hit = not (idx.wild or _MAPPER in _reopens(project) or any(
+            idx.defs.get(n) or n in idx.tricky or n in declared or n in aliases for n in _ROUTE_HELPERS))
+        for st in _all_stmts(project) if hit else ():
+            for e in stmt_exprs(st):
+                for x in expr_tree(e):
+                    if (x.kind == "call" and x.name in ("send", "__send__", "public_send") and len(x.args) > 1
+                            and str(x.args[0].value) in ("define_method", "alias_method")
+                            and str(x.args[1].value) in _ROUTE_HELPERS):
+                        hit = False
+        project.cache["proven_route_helpers"] = hit
+    return hit
+
+
+# -- framework entry points -------------------------------------------------------------------------------------------
+_ENTRY = frozenset({"initialize", "process", "process_action", "dispatch", "send_action", "run_callbacks", "call",
+                    "call!", "perform_action", "method_missing", "respond_to_missing?"})
+_SINATRA_ENTRY = _ENTRY | {"dispatch!", "route!", "invoke", "filter!", "process_route"}
+_MIXINS = ("include", "prepend", "extend")
+_EVALS = ("class_eval", "class_exec", "module_eval", "instance_eval", "instance_exec")
+
+
+def _only_super(m: MethodIR) -> bool:
+    """The body is exactly `super`, or `super(<its own parameters>)`."""
+    if m.partial or m.defaults or len(m.body) != 1 or m.body[0].kind != "expr" or m.body[0].expr is None:
+        return False
+    e = m.body[0].expr
+    if e.kind == "other":
+        return e.value == "super" and not e.args
+    if e.kind != "call" or e.name != "super" or e.receiver is not None or e.block is not None:
+        return False
+
+    def is_local(x: Expr, name: str) -> bool:
+        return x.kind == "lvar" and x.value == name
+
+    def is_splat(x: Expr, kind: str, name: str) -> bool:
+        if x.kind != "other" or x.value != kind:
+            return False
+        return not x.args if not name else len(x.args) == 1 and is_local(x.args[0], name)
+
+    positional = [p for p in m.params if not p.endswith(":") and not p.startswith(("**", "&"))]
+    keywords = [p[:-1] for p in m.params if p.endswith(":")]
+    double = [p[2:] for p in m.params if p.startswith("**")]
+    block = [p[1:] for p in m.params if p.startswith("&")]
+    if len(e.args) != len(positional) or not all(
+            is_splat(a, "splat", p[1:]) if p.startswith("*") else is_local(a, p) for a, p in zip(e.args, positional)):
+        return False
+    rest = dict(e.kwargs)
+    if not all(k in rest and is_local(rest.pop(k), k) for k in keywords):
+        return False
+    if len(rest) != len(double) or not all(is_splat(v, "hash_splat", n) for v, n in zip(rest.values(), double)):
+        return False
+    return e.block_pass is None or bool(block) and is_local(e.block_pass, block[0])
+
+
+def _mixed_in(x: Expr) -> tuple[str, list[Expr]] | None:
+    """(name, arguments) of an include / prepend / extend call, also through `send`."""
+    name, args = x.name, list(x.args)
+    if name in ("send", "__send__", "public_send") and args and str(args[0].value) in _MIXINS:
+        name, args = str(args[0].value), args[1:]
+    return (name, args) if name in _MIXINS else None
+
+
+def _definitions(stmts: list[Stmt]):
+    """(name, how) of the methods `stmts` define other than by a plain `def` in a class body."""
+    for st in walk_stmts(stmts):
+        for e in stmt_exprs(st):
+            for x in expr_tree(e):
+                if x.kind == "other" and x.value == "alias" and x.args:
+                    a = x.args[0]
+                    yield (a.name if a.kind == "call" else str(a.value).lstrip(":")), "alias"
+                elif x.kind == "lambda" and x.value == "def":
+                    yield x.name, "nested def"
+                elif x.kind == "call" and (x.name in _DECLARERS or x.name in ("alias_method", "define_method")):
+                    names = x.args if x.name in _DECLARERS else x.args[:1]
+                    for a in names:
+                        if a.kind in ("sym", "str"):
+                            yield str(a.value).lstrip(":"), x.name
+
+
+def _outside(project: RubyProject) -> list[tuple[str, list[str], list[Stmt]]]:
+    """(target, modules mixed in, statements of an eval block) for every change made to a named constant from
+    outside its body, and for `on_load(:action_controller)` blocks (target "*controller")."""
+    hit = project.cache.get("proven_outside")
+    if hit is None:
+        hit = []
+        for st in _all_stmts(project):
+            for e in stmt_exprs(st):
+                for x in expr_tree(e):
+                    if x.kind != "call":
+                        continue
+                    target = _const_text(x.receiver)
+                    if target is not None:
+                        target = project.resolve_const(target, []) or target
+                        mix = _mixed_in(x)
+                        if mix:
+                            hit.append((target, [t for t in map(_const_text, mix[1]) if t], []))
+                        elif x.name in _EVALS and x.block is not None:
+                            hit.append((target, _mixins_in(x.block.body), x.block.body))
+                    elif (x.name == "on_load" and x.block is not None and x.args
+                          and str(x.args[0].value).startswith("action_controller")):
+                        hit.append(("*controller", _mixins_in(x.block.body), x.block.body))
+        project.cache["proven_outside"] = hit
+    return hit
+
+
+def _mixins_in(stmts: list[Stmt]) -> list[str]:
+    out: list[str] = []
+    for st in walk_stmts(stmts):
+        for e in stmt_exprs(st):
+            for x in expr_tree(e):
+                mix = _mixed_in(x) if x.kind == "call" else None
+                if mix:
+                    out += [t for t in map(_const_text, mix[1]) if t]
+    return out
+
+
+def entry_override(project: RubyProject, roots: list[str], framework: str, helpers: dict | None = None) -> str | None:
+    """Why project code may run before (or instead of) the callbacks: a framework entry point defined or aliased
+    anywhere in the ancestry of `roots` (or in a route helper) with more than a call of `super`."""
+    names = _SINATRA_ENTRY if framework == "sinatra" else _ENTRY
+    for n, m in (helpers or {}).items():
+        if n in names and not _only_super(m):
+            return f"helper {n}"
+    key = ("proven_entry", tuple(roots), framework)      # one walk per controller / app / API
+    if key not in project.cache:
+        project.cache[key] = _ancestry_override(project, roots, framework, names)
+    return project.cache[key]
+
+
+def _ancestry_override(project: RubyProject, roots: list[str], framework: str, names: frozenset) -> str | None:
+    todo = list(roots)
+    seen: set[str] = set()
+    while todo:
+        name = todo.pop()
+        full = project.resolve_const(name, []) or name
+        if full in seen:
+            continue
+        seen.add(full)
+        todo += project.ancestors(full)
+        for target, mods, stmts in _outside(project):
+            if target == full or (target == "*controller" and framework == "rails"):
+                todo += mods
+                for n, how in _definitions(stmts):
+                    if n in names:
+                        return f"{how} {n} on {full}"
+        info = project.classes.get(full)
+        if info is None:
+            continue
+        todo += info.extends
+        for d in info.defs:
+            for m in d.methods + d.concern_class_methods:
+                if m.name in names and not _only_super(m):
+                    return f"{full}#{m.name} ({m.file}:{m.line})"
+            stmts = d.body + d.concern_included
+            for m in d.methods + d.concern_class_methods:
+                stmts = stmts + default_stmts(m) + m.body
+            todo += _mixins_in(stmts)
+            for n, how in _definitions(stmts):
+                if n in names:
+                    return f"{how} {n} in {full}"
+    return None
+
+
+def entry_gate(project: RubyProject, route, info, roots: list, framework: str, helpers: dict | None = None):
+    """Any state other than UNKNOWN becomes UNKNOWN when a framework entry point is overridden."""
+    why = entry_override(project, [r for r in roots if r], framework, helpers)
+    if why is None or info.state == "unknown":
+        return info
+    info.reasons = [f"framework entry point overridden: {why}"]
+    info.state, info.source = "unknown", "none"
+    info.skipped, info.assumed = [], []
+    project.gap(getattr(route, "file", ""), getattr(route, "line", 0), f"auth state unknown: {info.reasons[0]}")
+    return info
 
 
 class Forms:
@@ -112,11 +332,17 @@ class Forms:
         return self.lookup(name) is None
 
     def devise(self, name: str) -> bool:
-        return self.run._has_devise() and self.gem(name)
+        """Devise defines its helpers in Rails controllers only."""
+        return (self.framework == "rails" and self.run._has_devise() and self.gem(name)
+                and _DEVISE_HELPERS not in _reopens(self.project))
 
     # -- F1 -----------------------------------------------------------------------------------------------------------
     def devise_helper(self, name: str) -> bool:
         return bool(AUTHENTICATE_SCOPE_RE.match(name)) and not _NOT_A_SCOPE.search(name) and self.devise(name)
+
+    def devise_route(self, scope: str) -> bool:
+        """A Rails `authenticate :scope` / `authenticated :scope` route block."""
+        return self.devise_helper(f"authenticate_{scope}!") and _route_helpers_untouched(self.project)
 
     # -- F2 -----------------------------------------------------------------------------------------------------------
     def warden_object(self, r: Expr | None) -> bool:
@@ -136,58 +362,77 @@ class Forms:
                 and not e.safe_nav and _literal_args(e) and self.warden_object(e.receiver))
 
     # -- F5 -----------------------------------------------------------------------------------------------------------
+    def library(self, name: str) -> bool:
+        """`name` is the library's constant: no project class is it, lies under it or can shadow it."""
+        parts = name.split("::")
+        return not any(_under(c, name) or parts[0] in c.split("::")[1:] or (len(parts) == 1 and _under(c, name))
+                       for c in self.project.classes)
+
+    def digest_call(self, x: Expr, params: set) -> bool:
+        """A call (chain) on Digest::*, OpenSSL::* or BCrypt::Password with plain arguments."""
+        if x.kind != "call" or x.receiver is None or x.block is not None or x.block_pass is not None or x.safe_nav \
+                or x.kwargs:
+            return False
+        r = x.receiver
+        if r.kind == "const":
+            name = str(r.value).lstrip(":")
+            root = name.split("::")[0]
+            if not (root in ("Digest", "OpenSSL") or name == "BCrypt::Password") or not self.library(root):
+                return False
+        elif not self.digest_call(r, params):
+            return False
+        return all((a.kind == "lvar" and a.value in params) or self.fixed(a, params) for a in x.args)
+
+    def fixed(self, x: Expr, params: set) -> bool:
+        """A value the client does not choose: a literal, a constant, `ENV`, or a digest of one."""
+        if x.kind in ("str", "sym", "int"):
+            return True
+        if x.kind == "const":
+            name = str(x.value).lstrip(":")
+            return not any(c == name or c.endswith("::" + name) for c in self.project.classes)
+        if x.kind == "call" and _const_text(x.receiver) == "ENV" and x.block is None and x.block_pass is None \
+                and not x.kwargs and not x.safe_nav and self.library("ENV"):
+            return (x.name in ("[]", "fetch") and bool(x.args) and x.args[0].kind == "str"
+                    and len(x.args) <= (1 if x.name == "[]" else 2)
+                    and all(a.kind in ("str", "const") for a in x.args))
+        return (self.digest_call(x, params)
+                and not any(t.kind == "lvar" and t.value in params for t in expr_tree(x)))
+
     def block_compares(self, b: Block | None) -> bool:
-        """The last expression is a comparison, or `&&` of comparisons, of a block parameter with something the client
-        does not choose; the block cannot leave early and never reassigns a parameter."""
-        if b is None or not b.body or b.defaults:
+        """The body is exactly one comparison, or `&&` of comparisons, of a block parameter (or its digest) with a
+        value the client does not choose, and every block parameter appears in it."""
+        if b is None or len(b.body) != 1 or b.defaults or b.body[0].kind != "expr" or b.body[0].expr is None:
             return False
-        params = {p for p in b.params if p and p[0] not in "*&" and not p.endswith(":")}
-        if not params:
+        if not b.params or any(not p or p[0] in "*&" or p.endswith(":") for p in b.params):
             return False
-        for st in walk_stmts(b.body):
-            if _stmt_exits(st) and not (st is b.body[-1] and st.kind == "expr"):
-                return False
-            if st.target is not None and str(st.target.value) in params:
-                return False
-        last = b.body[-1]
-        if last.kind != "expr" or last.expr is None or _stmt_exits(last):
-            return False
+        params = set(b.params)
+        whole = b.body[0].expr
 
-        def mentions(x: Expr) -> bool:
-            return any(t.kind == "lvar" and t.value in params for t in expr_tree(x))
-
-        def supplied(x: Expr) -> bool:       # a parameter, or `Const.digest(param)`
+        def supplied(x: Expr) -> bool:
             if x.kind == "lvar":
                 return x.value in params
-            return x.kind == "call" and not x.name.endswith("?") and x.name != "!" and _const_rooted(x) \
-                and any(a.kind == "lvar" and a.value in params for a in x.args)
-
-        def expected(x: Expr) -> bool:       # a literal, a constant or a call on one; never request data
-            if mentions(x) or x.kind in ("nil", "true", "false"):
-                return False
-            if any(t.kind == "call" and t.receiver is None and t.name in _REQUEST_DATA for t in expr_tree(x)):
-                return False
-            return x.kind == "str" or _const_rooted(x)
+            return self.digest_call(x, params) and any(t.kind == "lvar" and t.value in params for t in expr_tree(x))
 
         def compares(x: Expr | None) -> bool:
-            if x is None or x.kind != "call" or x.block is not None or x.safe_nav:
+            if x is None or x.kind != "call" or x.block is not None or x.block_pass is not None or x.safe_nav \
+                    or x.kwargs:
                 return False
             if x.name in ("&&", "and"):
                 return len(x.args) == 1 and compares(x.receiver) and compares(x.args[0])
-            if x.name in _SECURE_COMPARE:
-                if x.receiver is None and not self.gem(x.name):
-                    return False
+            recv = _const_text(x.receiver)
+            if x.name == "secure_compare" and recv in ("ActiveSupport::SecurityUtils", "Rack::Utils", "OpenSSL") \
+                    and self.library(recv):
                 sides = list(x.args)
-            elif x.name in _EQUALS and x.receiver is not None:
+            elif x.name == "==" and x.receiver is not None:
                 sides = [x.receiver, *x.args]
             else:
                 return False
             if len(sides) != 2:
                 return False
             a, c = sides
-            return (supplied(a) and expected(c)) or (supplied(c) and expected(a))
+            return (supplied(a) and self.fixed(c, params)) or (supplied(c) and self.fixed(a, params))
 
-        return compares(last.expr)
+        return params <= {t.value for t in expr_tree(whole) if t.kind == "lvar"} and compares(whole)
 
     def http_call(self, e: Expr) -> bool:
         return (e.kind == "call" and e.receiver is None and e.name in _HTTP_AUTH and self.gem(e.name)

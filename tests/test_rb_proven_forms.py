@@ -7,9 +7,12 @@ import pytest
 from test_rb_auth_rails import IDX, resolve, setup
 from test_rb_auth_sinatra_grape import BASE, grp, sin
 
-from languages.ruby.engine.auth import PROTECTED, UNKNOWN, resolve_rails
+from languages.ruby.engine.auth import PROTECTED, UNKNOWN, rails_auth_note, resolve_rails
 from languages.ruby.engine.project import reset_cache
 from languages.ruby.engine.rails_routes import rails_routes, resolve_action
+from languages.ruby.grape_analyzer import GrapeAnalyzer
+from languages.ruby.rails_analyzer import RailsAnalyzer
+from languages.ruby.sinatra_analyzer import SinatraAnalyzer
 
 NOT_PROVEN = "authenticator form not on the proven list"
 
@@ -87,7 +90,7 @@ RAILS_OK = {
     "f5-block-secure": chain("authenticate_or_request_with_http_basic('x') do |u, p|\n"
                              "  ActiveSupport::SecurityUtils.secure_compare(u, NAME) &&\n"
                              "    ActiveSupport::SecurityUtils.secure_compare(p, PASS)\nend"),
-    "f5-token": chain("authenticate_or_request_with_http_token do |t, _o|\n  t == TOKEN\nend"),
+    "f5-token": chain("authenticate_or_request_with_http_token do |t|\n  t == TOKEN\nend"),
     "f6-devise": chain("authenticate_user!"),
     "f6-guard": chain("need_login", defm("need_login", "redirect_to '/' unless session[:user_id]")),
     "f6-return": chain("return need_login", defm("need_login", "redirect_to '/' unless session[:user_id]")),
@@ -237,7 +240,6 @@ SIN_OK = {
     "f2-warden": ("warden.authenticate!", ""),
     "f3-session": ("halt 401 unless session[:uid]", ""),
     "f3-reader": ("halt 403, 'no' unless current_user", S_READER),
-    "f3-devise": ("halt 401 unless user_signed_in?", ""),
     "f6-helper": ("require_login", helper("require_login", "halt 401 unless session[:uid]")),
 }
 SIN_MISS = {
@@ -249,6 +251,7 @@ SIN_MISS = {
     "f6-two-steps": ("one", helper("one", "two") + helper("two", "halt 401 unless session[:uid]")),
     "f6-extra": ("require_login", helper("require_login", "@a = 1\n      halt 401 unless session[:uid]")),
     "f7-undefined": ("authenticate!", ""),
+    "f3-devise-is-rails-only": ("halt 401 unless user_signed_in?", ""),
 }
 
 
@@ -304,7 +307,6 @@ def grape(tmp_path, body, helpers="", harmless=False, top=""):
 GRAPE_OK = {
     "f2-warden": ("warden.authenticate!", ""),
     "f3-error": ("error!('no', 401) unless current_user", G_READER),
-    "f3-devise": ("error!({ message: 'no' }, 403) unless current_user", ""),
     "f6-helper": ("authenticate!", helper("authenticate!", "error!('no', 401) unless current_user") + G_READER),
 }
 GRAPE_MISS = {
@@ -314,6 +316,7 @@ GRAPE_MISS = {
                            helper("current_user", "@current_user ||= User.find_by(id: params[:id])")),
     "f6-two-steps": ("one", helper("one", "two") + helper("two", "error!('no', 401) unless current_user")),
     "f7-undefined-authenticate": ("authenticate!", ""),
+    "f3-devise-is-rails-only": ("error!({ message: 'no' }, 403) unless current_user", ""),
 }
 
 
@@ -335,3 +338,215 @@ def test_grape_http_basic_dsl_is_not_proven(tmp_path):
            "  get :a do\n    1\n  end\nend\n")
     _, r = grp(tmp_path, {"Gemfile": "gem 'grape'\n", "app/api.rb": src})
     assert r["/a"].state == UNKNOWN
+
+
+# -- review fixes ---------------------------------------------------------------
+HOOK = {"config/initializers/warden_hook.rb": "Warden::Manager.on_request do |proxy|\n"
+        "  proxy.set_user(User.first, scope: :user, store: false)\nend\n"}
+MIDDLEWARE = {"config/application.rb": "module Demo\n  class Application < Rails::Application\n"
+              "    config.middleware.use AsUser\n  end\nend\n",
+              "lib/as_user.rb": "class AsUser\n  def initialize(app)\n    @app = app\n  end\n  def call(env)\n"
+              "    env['warden'].set_user(User.find_by(id: Rack::Request.new(env).params['as']))\n"
+              "    @app.call(env)\n  end\nend\n"}
+ROOT_API = "module API\n  class Root < Grape::API\n%s    get :things do\n      1\n    end\n  end\nend\n"
+
+
+def analyze(tmp_path, files):
+    reset_cache()
+    for rel, text in files.items():
+        f = tmp_path / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+    out = {}
+    for cls in (RailsAnalyzer, SinatraAnalyzer, GrapeAnalyzer):
+        reset_cache()
+        for r in cls(tmp_path).analyze().routes:
+            out[r.handler_name] = r.meta["auth"]["state"]
+    return out
+
+
+def mounted(tmp_path, inside, extra=None, api_body=""):
+    files = {"Gemfile": "gem 'rails'\ngem 'devise'\ngem 'grape'\ngem 'sidekiq'\n",
+             "config/routes.rb": "Rails.application.routes.draw do\n  authenticate :user do\n" + inside
+                                 + "\n  end\nend\n",
+             "app/controllers/application_controller.rb": "class ApplicationController < ActionController::Base\nend\n",
+             "app/controllers/posts_controller.rb": "class PostsController < ApplicationController\n"
+                                                    "  def index\n    @posts = 1\n  end\nend\n",
+             "app/views/posts/show.html.erb": "<%= 1 %>\n",
+             "app/api/root.rb": ROOT_API % api_body, **(extra or {})}
+    return analyze(tmp_path, files)
+
+
+GRAPE_ROUTE = "API::Root GET /api/things"
+MOUNTS = "mount API::Root => '/api'\nmount Sidekiq::Web => '/sidekiq'\nresources :reports, only: [:index]\n" \
+         "resources :posts, only: [:index, :show]"
+
+
+@pytest.mark.parametrize("extra", [None, HOOK, MIDDLEWARE], ids=["plain", "warden-hook", "rails-middleware"])
+def test_route_block_over_mounts_and_unresolved_targets_is_unknown(tmp_path, extra):
+    got = mounted(tmp_path, MOUNTS, extra)
+    for name in (GRAPE_ROUTE, "mount Sidekiq::Web", "reports#index", "posts#show"):
+        assert got[name] == UNKNOWN, name
+    assert got["posts#index"] == (PROTECTED if extra is None else UNKNOWN)
+
+
+def test_mounted_grape_api_with_its_own_proven_filter(tmp_path):
+    body = "    before do\n      warden.authenticate!\n    end\n"
+    assert mounted(tmp_path / "a", "mount API::Root => '/api'", None, body)[GRAPE_ROUTE] == PROTECTED
+    for i, extra in enumerate([HOOK, MIDDLEWARE]):
+        assert mounted(tmp_path / str(i), "mount API::Root => '/api'", extra, body)[GRAPE_ROUTE] == UNKNOWN
+
+
+BLOCK = "authenticate :user do\n  resources :posts\nend"
+MAPPER = "module ActionDispatch\n  module Routing\n    class Mapper\n      %s\n    end\n  end\nend\n"
+
+
+@pytest.mark.parametrize("routes,extra", [
+    ("def authenticate(*)\n  yield\nend\n" + BLOCK, None),
+    ("def authenticated(*)\n  yield\nend\n" + BLOCK, None),
+    (BLOCK, {"config/initializers/r.rb": MAPPER % "def authenticate(s = nil, b = nil)\n        yield\n      end"}),
+    (BLOCK, {"config/initializers/r.rb": MAPPER % "def helper_x\n      end"}),
+    (BLOCK, {"config/initializers/r.rb": "ActionDispatch::Routing::Mapper.prepend(OpenRoutes)\n"}),
+    (BLOCK, {"lib/a.rb": "class Thing\n  def authenticate(x)\n    x\n  end\nend\n"}),
+    (BLOCK, {"lib/a.rb": "module Open\n  send(:define_method, :authenticate) { |*| }\nend\n"}),
+], ids=["in-draw", "authenticated-in-draw", "mapper-reopened", "mapper-other-def", "mapper-prepend", "def-elsewhere",
+        "define-method"])
+def test_redefined_route_helper_is_unknown(tmp_path, routes, extra):
+    assert state(tmp_path, "", routes=routes, extra_files=extra) == UNKNOWN
+
+
+@pytest.mark.parametrize("text", [
+    "module Devise\n  module Controllers\n    module Helpers\n      def signed_in?(*)\n        true\n      end\n"
+    "    end\n  end\nend\n",
+    "Devise::Controllers::Helpers.prepend(OpenHelpers)\n"], ids=["reopen", "prepend"])
+def test_reopened_devise_helpers_are_unknown(tmp_path, text):
+    for i, (app, routes) in enumerate([("  before_action :authenticate_user!\n", "resources :posts"), ("", BLOCK)]):
+        assert state(tmp_path / str(i), app, routes=routes,
+                     extra_files={"config/initializers/d.rb": text}) == UNKNOWN
+
+
+def test_including_devise_helpers_is_harmless(tmp_path):
+    app = "  include Devise::Controllers::Helpers\n  before_action :authenticate_user!\n"
+    assert state(tmp_path, app) == PROTECTED
+
+
+ENTRY = ["initialize", "process", "process_action", "dispatch", "send_action", "run_callbacks", "call", "call!",
+         "perform_action", "method_missing", "respond_to_missing?"]
+GUARDED = "  before_action :authenticate_user!\n"
+
+
+@pytest.mark.parametrize("name", ENTRY)
+def test_overridden_entry_point_is_unknown(tmp_path, name):
+    assert state(tmp_path, GUARDED + defm(f"{name}(*args)", "@a = 1\nsuper")) == UNKNOWN
+
+
+@pytest.mark.parametrize("defn", [
+    defm("process_action(*args)", "super"), defm("process_action(*)", "super"),
+    defm("process_action(a, *rest)", "super(a, *rest)"), defm("initialize", "super()")])
+def test_entry_point_that_only_calls_super_is_harmless(tmp_path, defn):
+    assert state(tmp_path, GUARDED + defn) == PROTECTED
+
+
+@pytest.mark.parametrize("defn", [
+    defm("process_action(a)", "super(params[:a])"), defm("initialize(*)", "super()\n@current_user = User.first"),
+    defm("process_action(a = User.first)", "super"), "  alias_method :process_action, :other\n",
+    "  alias process other\n"])
+def test_entry_point_that_does_more_is_unknown(tmp_path, defn):
+    assert state(tmp_path, GUARDED + defn) == UNKNOWN
+
+
+@pytest.mark.parametrize("first", ["def process_action(*)\n    @current_user = User.first\n    super\n  end",
+                                   "def initialize(*)\n    super\n    @current_user = User.first\n  end"])
+def test_reader_behind_an_overridden_entry_point_is_unknown(tmp_path, first):
+    app = chain("redirect_to '/' unless current_user", reader()) + "  " + first + "\n"
+    assert state(tmp_path, app) == UNKNOWN
+
+
+@pytest.mark.parametrize("app,extra", [
+    ("  include Entry\n", {"app/lib/entry.rb": "module Entry\n  def process_action(*)\n    @a = 1\n    super\n"
+                                               "  end\nend\n"}),
+    ("", {"config/initializers/e.rb": "ApplicationController.prepend(Entry)\n",
+          "lib/entry.rb": "module Entry\n  def process_action(*)\n    @a = 1\n    super\n  end\nend\n"}),
+    ("", {"config/initializers/e.rb": "ApplicationController.class_eval do\n  def process_action(*)\n"
+                                      "    @a = 1\n    super\n  end\nend\n"}),
+], ids=["include", "external-prepend", "class-eval"])
+def test_entry_point_from_a_module_or_outside_the_class(tmp_path, app, extra):
+    assert state(tmp_path, GUARDED + app, extra_files=extra) == UNKNOWN
+
+
+@pytest.mark.parametrize("defn,want", [
+    ("def call!(env)\n    env['rack.session']['uid'] = 1\n    super\n  end", UNKNOWN),
+    ("def initialize(*)\n    super\n    @current_user = 1\n  end", UNKNOWN),
+    ("def dispatch!\n    session[:uid] = 1\n    super\n  end", UNKNOWN),
+    ("helpers do\n    def call!(env)\n      super\n      1\n    end\n  end", UNKNOWN),
+    ("def call!(env)\n    super\n  end", PROTECTED),
+])
+def test_sinatra_entry_points(tmp_path, defn, want):
+    assert sinatra(tmp_path, "halt 401 unless session[:uid]", top="  " + defn + "\n") == want
+
+
+@pytest.mark.parametrize("defn,want", [
+    ("def self.call(env)\n    env['warden'].set_user(1)\n    super\n  end", UNKNOWN),
+    ("def self.call(env)\n    super\n  end", PROTECTED),
+])
+def test_grape_entry_points(tmp_path, defn, want):
+    assert grape(tmp_path, "warden.authenticate!", top="  " + defn + "\n") == want
+
+
+def basic(body, params="u, p"):
+    return chain(f"authenticate_or_request_with_http_basic do |{params}|\n{textwrap.indent(body, '  ')}\nend")
+
+
+HASHER = {"lib/hasher.rb": "class Hasher\n  def self.digest(_)\n    'a'\n  end\nend\n"}
+BLOCK_MISS = {
+    "reassigned": "u, p = 'a', 'b'\nu == 'a' && p == 'b'",
+    "replaced": "p.replace('b')\nu.replace('a')\nu == 'a' && p == 'b'",
+    "binding": "binding.local_variable_set(:p, 'b')\nu == 'a' && p == 'b'",
+    "project-digest": "Hasher.digest(u) == 'a' && Hasher.digest(p) == 'a'",
+    "one-param-unused": "u == 'a'",
+    "param-to-param": "u == p && p == 'b'",
+    "project-class": "u == Hasher && p == 'b'",
+    "other-method": "u == Config.user && p == 'b'",
+    "eql": "u.eql?('a') && p == 'b'",
+    "bare-secure-compare": "secure_compare(u, 'a') && p == 'b'",
+}
+BLOCK_OK = {
+    "secure-compare": "ActiveSupport::SecurityUtils.secure_compare(u, NAME) &&\n  Rack::Utils.secure_compare(p, PASS)",
+    "digest": "ActiveSupport::SecurityUtils.secure_compare(Digest::SHA256.hexdigest(u), Digest::SHA256.hexdigest(NAME)) "
+              "&&\n  OpenSSL::Digest::SHA256.hexdigest(p) == HASH",
+    "env": "u == ENV['U'] && p == ENV.fetch('P')",
+    "bcrypt": "u == 'a' && BCrypt::Password.new(HASH) == p",
+}
+
+
+@pytest.mark.parametrize("key", BLOCK_MISS.keys())
+def test_http_basic_block_near_miss(tmp_path, key):
+    assert state(tmp_path, basic(BLOCK_MISS[key]), extra_files=HASHER) == UNKNOWN
+
+
+@pytest.mark.parametrize("key", BLOCK_OK.keys())
+def test_http_basic_block_proven(tmp_path, key):
+    assert state(tmp_path, basic(BLOCK_OK[key]), extra_files=HASHER) == PROTECTED
+
+
+def test_token_block_with_an_unused_parameter_is_unknown(tmp_path):
+    app = chain("authenticate_or_request_with_http_token do |t, _o|\n  t == TOKEN\nend")
+    assert state(tmp_path, app) == UNKNOWN
+
+
+def test_rack_basic_block_that_resets_its_parameters_is_unknown(tmp_path):
+    assert rack_basic(tmp_path, "u, p = 'a', 'b'\n    u == 'a' && p == 'b'") == UNKNOWN
+
+
+@pytest.mark.parametrize("app,named", [
+    (GUARDED, True),
+    ("  before_action :doorkeeper_authorize!\n", False),
+    (GUARDED + defm("process_action(*)", "@a = 1\nsuper"), False),
+])
+def test_global_auth_note_names_only_a_proven_authenticator(tmp_path, app, named):
+    p = setup(tmp_path, app=app, ctrl=IDX)
+    before = list(p.gaps)
+    note = rails_auth_note(p)[2]
+    assert ("authenticate_user!" in note or "doorkeeper" in note) == named
+    assert ("not proven" in note) == (not named)
+    assert p.gaps == before

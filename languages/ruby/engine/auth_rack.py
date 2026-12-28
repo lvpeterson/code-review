@@ -42,10 +42,11 @@ from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, Sof
 from languages.ruby.engine.frontend import parse_source
 from languages.ruby.engine.identity import (Running, check_taint, guard_defaults_summary, owner_summary, slots_of,
                                             stmts_summary)
-from languages.ruby.engine.identity_sources import grape_middleware_names, hook_taint, middleware_running
+from languages.ruby.engine.identity_sources import (grape_middleware_names, hook_taint, middleware_running,
+                                                    rails_middleware_names)
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
-from languages.ruby.engine.proven import Forms, gate
+from languages.ruby.engine.proven import Forms, entry_gate, gate
 from languages.ruby.engine.tables import KNOWN_AUTH_MIDDLEWARE
 
 UNRESOLVED = "{unresolved}"
@@ -471,7 +472,8 @@ def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
     hit = _guard_behind_defaults(project, cls, route, helpers, unknowns, run)
     if hit is not None:
         auth_src.append(f"inline {route.file}:{hit}")
-    return _finish(project, route, auth_src, reasons_auth, unknowns, notes, proven)
+    info = _finish(project, route, auth_src, reasons_auth, unknowns, notes, proven)
+    return entry_gate(project, route, info, [cls], "sinatra", helpers)
 
 
 def resolve_sinatra_safe(project: RubyProject, app, route) -> AuthInfo:
@@ -636,11 +638,10 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
     helpers = _helper_map(route.helpers)
     forms = Forms(project, cls, "grape", helpers)
     proven: list = []
-    mounted: list = []
 
     if mount_ctx:
+        # route-level auth in front of a mounted API is never a proven form (no controller action to resolve)
         a, u, n = _route_context(SimpleNamespace(ctx=mount_ctx))
-        mounted = a
         auth_src += a
         unknowns += u
         notes += n
@@ -654,13 +655,10 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
     # Grape runs every `before` filter, then every `before_validation`, then `after_validation`; inside one kind in
     # declaration order (outer scopes and parent APIs first). Identity set by an earlier one makes a later check
     # untrusted.
-    run = middleware_running(project, grape_middleware_names(project, route.api, _mounted_by(project)))
+    # Rails middleware (none for a plain Grape app without config.ru) runs before a mounted API
+    run = middleware_running(project, grape_middleware_names(project, route.api, _mounted_by(project))
+                             + rails_middleware_names(project))
     run.add_warden("warden hook", hook_taint(project))
-    if not run.univ:
-        for a in mounted:
-            m = re.match(r"route authenticated? :(\w+) ", a)
-            if m and forms.devise_helper(f"authenticate_{m.group(1)}!"):
-                proven.append(a)
     # the auth DSL runs before the filters: its blocks are ordinary earlier code
     dsl_src: list[str] = []
     dsl_unknowns: list[str] = []
@@ -726,7 +724,14 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
     hit = _guard_behind_defaults(project, cls, route, helpers, unknowns, run)
     if hit is not None:
         auth_src.append(f"inline {route.file}:{hit}")
-    return _finish(project, route, auth_src, reasons_auth, unknowns, notes, proven)
+    info = _finish(project, route, auth_src, reasons_auth, unknowns, notes, proven)
+    apis, todo = [], [route.api]      # the API and every API that mounts it
+    while todo:
+        c = todo.pop()
+        if c not in apis:
+            apis.append(c)
+            todo += _mounted_by(project).get(c, [])
+    return entry_gate(project, route, info, apis, "grape", helpers)
 
 
 def resolve_grape_safe(project: RubyProject, route, mount_ctx: dict | None = None) -> AuthInfo:

@@ -82,6 +82,7 @@ def test_global_before_action_auth_is_detected(tmp_path):
         "  before_action :authenticate_user!\n"
         "end\n",
     )
+    _write(tmp_path, "Gemfile", "gem 'devise'\n")      # the note names proven authenticators only
     result = RailsAnalyzer(tmp_path).analyze()
     assert result.global_auth_source is not None
     assert "application_controller.rb" in result.global_auth_source[0]
