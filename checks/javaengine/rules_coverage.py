@@ -107,11 +107,18 @@ def _framework_findings(model, routes: list[Route]) -> list[Finding]:
         for name, file, line in others:
             out.append(_framework(f"{name} is used in {where}. The scanner does not model it, so its routes "
                                   f"and their protections are not listed. {ran}", file, line))
-        if others or mod.dir in routed:
+        where = where[0].upper() + where[1:]
+        foreign = frameworks.other_language_web(model, mod.dir)
+        if foreign:
+            languages = "/".join(dict.fromkeys(lang for _, _, lang in foreign))
+            none = "" if mod.dir in routed else " It has no routes listed at all."
+            out.append(_framework(f"{where} has web code in {len(foreign)} {languages} file(s), which are not "
+                                  "analysed, so their routes and protections are not listed. Review them by "
+                                  f"hand.{none}", *foreign[0][:2]))
+        if foreign or others or mod.dir in routed:
             continue
         signs, anchor = frameworks.web_signs(model, mod)
         anchor = mains.get(mod.dir) or anchor
-        where = where[0].upper() + where[1:]
         if signs:
             text = (f"{where} looks like a web application ({', '.join(signs)}), but no routes were "
                     "extracted from it.")

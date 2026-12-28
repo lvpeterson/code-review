@@ -270,3 +270,32 @@ def test_main_only_module_says_other_modules_have_routes(tmp_path):
     assert "Other modules of this scan have routes" in fs[0].description
     _, fs = run(tmp_path / "b", {"src/main/java/x/App.java": _MAIN})
     assert "Other modules" not in fs[0].description
+
+
+@pytest.mark.parametrize("path,src,lang", [
+    ("src/main/kotlin/x/K.kt", "package x\nimport org.springframework.web.bind.annotation.*", "Kotlin"),
+    ("src/main/groovy/x/G.groovy", "package x\nimport jakarta.ws.rs.Path", "Groovy"),
+    ("src/main/scala/x/S.scala", "package x\nimport javax.servlet.http.HttpServlet", "Scala"),
+    ("src/main/java/x/K.kt", "package x\n@GetMapping(\"/k\") fun k() = 1", "Kotlin"),
+])
+def test_other_language_web_code_is_reported_beside_java_routes(tmp_path, path, src, lang):
+    _, fs = run(tmp_path, {"src/main/java/x/C.java": _VENDOR, path: src})
+    assert [(f.check_id, f.file, f.line) for f in fs] == [("JAVA-FW-001", path, 2)]
+    assert lang in fs[0].description and "not analysed" in fs[0].description
+
+
+def test_other_language_without_routes_gets_one_finding(tmp_path):
+    _, fs = run(tmp_path, {"pom.xml": _BOOT, "src/main/kotlin/x/K.kt":
+                           "import org.springframework.web.bind.annotation.RestController\nfun main() {}"})
+    assert [(f.check_id, f.file) for f in fs] == [("JAVA-FW-001", "src/main/kotlin/x/K.kt")]
+    assert "no routes" in fs[0].description
+
+
+@pytest.mark.parametrize("path,src", [
+    ("src/main/kotlin/x/K.kt", "// import jakarta.ws.rs.Path\nval s = \"@GetMapping\""),
+    ("src/main/kotlin/x/K.kt", "import javax.ws.rs.client.Client"),
+    ("src/test/kotlin/x/K.kt", "import jakarta.ws.rs.Path"),
+    ("build.gradle.kts", "import org.springframework.web.bind.annotation.RestController"),
+])
+def test_other_language_without_web_code_is_quiet(tmp_path, path, src):
+    assert run(tmp_path, {"src/main/java/x/C.java": _VENDOR, path: src})[1] == []

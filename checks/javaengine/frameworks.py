@@ -20,6 +20,9 @@ _ORDER = ("spring", "webflux", "jaxrs", "servlet")
 _NOT_SERVER = {"client", "test", "tests", "testing", "testtools", "tck"}
 _SOURCES = (".java", ".kt", ".scala", ".groovy", ".jsp", ".jspx")
 _SHAPE_DIRS = ("src/main/webapp/", "grails-app/")
+_OTHER_LANGUAGES = {".kt": "Kotlin", ".groovy": "Groovy", ".scala": "Scala"}
+_WEB_ANNOTATION = re.compile(r"@(?:RestController|RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|"
+                             r"PatchMapping|RepositoryRestResource|WebServlet|WebFilter|ApplicationPath)(?![\w$])")
 _SCALA = re.compile(r"_\d+(?:\.\d+)*$")
 
 
@@ -274,9 +277,19 @@ def _scan(model) -> dict:
     java = java_sources(model)
     for rel in java:
         add(rel, _blank(read_text_safe(model.root / rel), _CODE_HIDDEN), True)
+    foreign = model.cache["framework_foreign"] = {}
     for rel in sorted(model.all_files):
-        if rel.endswith((".kt", ".scala", ".groovy")) and _production(model, rel):
-            add(rel, _blank(read_text_safe(model.root / rel), _CODE_HIDDEN), False)
+        suffix = posixpath.splitext(rel)[1]
+        if suffix not in _OTHER_LANGUAGES or not _production(model, rel):
+            continue
+        text = _blank(read_text_safe(model.root / rel), _CODE_HIDDEN)
+        add(rel, text, False)
+        lines = list(_MODELLED_PREFIXES.find(text).values())
+        annotation = _WEB_ANNOTATION.search(text)
+        if annotation:
+            lines.append(text.count("\n", 0, annotation.start()) + 1)
+        if lines:
+            foreign.setdefault(model.module_of(rel).dir, []).append((rel, min(lines), _OTHER_LANGUAGES[suffix]))
     descriptors = webxml.load(model)
     for w in descriptors:
         add(w.path, _blank(read_text_safe(model.root / w.path), _XML_COMMENT), False)
@@ -366,6 +379,12 @@ def web_signs(model, mod) -> tuple[list[str], tuple[str, int] | None]:
     anchors += [(r, 1) for r in webxmls + shaped]
     anchors += [(r, 1) for r in [mod.build_file] + sources if r]
     return what, next((a for a in anchors if a), None)
+
+
+def other_language_web(model, module_dir: str) -> list[tuple[str, int, str]]:
+    """(file, line, language) for each non-Java production file naming a modelled web API: not analysed."""
+    _scan(model)
+    return model.cache["framework_foreign"].get(module_dir, [])
 
 
 def unmodelled(model, module_dir: str) -> list[tuple[str, str, int]]:
