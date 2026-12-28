@@ -1,0 +1,893 @@
+"""NestJS auth on the JS IR; every test runs on both frontends (js_mode)."""
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from checks.jsengine import assumptions, project
+from checks.jsengine.auth_nestjs import never, resolve
+from checks.jsengine.routes_nestjs import discover
+
+P, U, K = "protected", "unprotected", "unknown"
+
+_PKG = json.dumps({"name": "a", "dependencies": {k: "1" for k in (
+    "@nestjs/common", "@nestjs/core", "@nestjs/graphql", "@nestjs/websockets", "@nestjs/passport", "@nestjs/jwt",
+    "@nestjs/throttler", "@nestjs/config", "@nestjs/swagger", "@nestjs/platform-express", "passport",
+    "passport-jwt", "passport-local", "passport-custom", "passport-headerapikey", "passport-http-bearer",
+    "nest-keycloak-connect", "nest-access-control", "nest-casl", "@thallesp/nestjs-better-auth")}})
+
+PRE = """import { Controller, Get, Post, Module, UseGuards, SetMetadata, Injectable, Inject, UnauthorizedException,
+  ForbiddenException, applyDecorators } from '@nestjs/common';
+import { NestFactory, APP_GUARD, Reflector } from '@nestjs/core';
+import { Resolver, Query, GqlExecutionContext } from '@nestjs/graphql';
+import { WebSocketGateway, SubscribeMessage } from '@nestjs/websockets';
+import { AuthGuard, PassportStrategy, PassportModule } from '@nestjs/passport';
+import { JwtService, JwtModule } from '@nestjs/jwt';
+import { Strategy, ExtractJwt } from 'passport-jwt';
+import { ThrottlerGuard } from '@nestjs/throttler';
+const constants = { secret: 'k3y-k3y' };
+
+@Injectable()
+class TokenGuard {
+  constructor(private readonly jwtService: JwtService) {}
+  async canActivate(context) {
+    const request = context.switchToHttp().getRequest();
+    const token = this.extract(request);
+    if (!token) { throw new UnauthorizedException(); }
+    try {
+      request['user'] = await this.jwtService.verifyAsync(token, { secret: constants.secret });
+    } catch {
+      throw new UnauthorizedException();
+    }
+    return true;
+  }
+  private extract(request) { return request.headers.authorization?.split(' ')[1]; }
+}
+"""
+
+PUBLIC = """
+export const IS_PUBLIC = 'isPublic';
+export const Public = () => SetMetadata(IS_PUBLIC, true);
+@Injectable()
+class Skipping {
+  constructor(private reflector: Reflector, private jwtService: JwtService) {}
+  canActivate(context) {
+    const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC, [context.getHandler(), context.getClass()]);
+    if (isPublic) { return true; }
+    const request = context.switchToHttp().getRequest();
+    this.jwtService.verify(request.headers.authorization, { secret: constants.secret });
+    return true;
+  }
+}
+"""
+
+STRATEGY = """
+@Injectable()
+class JwtStrategy extends PassportStrategy(Strategy) {
+  constructor() {
+    super({ jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(), ignoreExpiration: false,
+            secretOrKey: constants.secret });
+  }
+  async validate(payload) { return { id: payload.sub }; }
+}
+"""
+
+
+def _app(more="", guards="", method="", body="@Get('a') a() {}", providers="", imports="", setup="",
+         create="AppModule", module_more="", controller="@Controller()"):
+    """One file: the guards of `more`, a controller `C`, its module and the bootstrap."""
+    return PRE + more + f"""
+{guards}
+{controller}
+class C {{
+  {method}
+  {body}
+}}
+{module_more}
+@Module({{ controllers: [C], providers: [{providers}], imports: [{imports}] }})
+class AppModule {{}}
+async function bootstrap() {{
+  const app = await NestFactory.create({create});
+  {setup}
+  await app.listen(3000);
+}}
+bootstrap();
+"""
+
+
+def _write(root: Path, files):
+    if isinstance(files, str):
+        files = {"main.ts": files}
+    for rel, text in {"package.json": _PKG, **files}.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+
+def _resolve(root: Path, files):
+    _write(root, files)
+    project.reset_cache()
+    model = project.get_model(root)
+    routes, ctx = discover(model)
+    states = {r.path: resolve(model, r, ctx) for r in routes}
+    return model, routes, ctx, states
+
+
+def _states(root: Path, files):
+    return {p: s.state for p, s in _resolve(root, files)[3].items()}
+
+
+def _one(root: Path, files, path="/a"):
+    return _resolve(root, files)[3][path]
+
+
+def _is(root, files, want, path="/a"):
+    got = _one(root, files, path)
+    assert got.state == want, got.reasons
+
+
+USE = "@UseGuards(TokenGuard)"
+
+
+# -- the plan's list -------------------------------------------------------------
+
+def test_use_guards_on_method_class_and_base(tmp_path, js_mode):
+    src = _app(body=f"{USE} @Get('a') a() {{}}\n@Get('b') b() {{}}")
+    assert _states(tmp_path / "m", src) == {"/a": P, "/b": U}
+    assert _states(tmp_path / "c", _app(guards=USE)) == {"/a": P}
+    base = f"{USE}\nclass Base {{}}\n"
+    src = _app(more=base).replace("class C {", "class C extends Base {")
+    assert _states(tmp_path / "b", src) == {"/a": P}
+
+
+def test_overriding_method_does_not_inherit_guards(tmp_path, js_mode):
+    base = f"class Base {{ {USE} @Get('a') a() {{}}\n {USE} @Get('b') b() {{}} }}\n"
+    src = _app(more=base, body="@Get('a') a() { return super.a(); }").replace("class C {", "class C extends Base {")
+    assert _states(tmp_path, src) == {"/a": U, "/b": P}
+
+
+def test_app_guard_in_reachable_module_only(tmp_path, js_mode):
+    guard = "{ provide: APP_GUARD, useClass: TokenGuard }"
+    assert _states(tmp_path / "in", _app(providers=guard)) == {"/a": P}
+    other = f"@Module({{ providers: [{guard}] }})\nclass Unused {{}}\n"
+    assert _states(tmp_path / "out", _app(module_more=other)) == {"/a": U}
+    feature = f"@Module({{ providers: [{guard}] }})\nclass Feature {{}}\n"
+    assert _states(tmp_path / "f", _app(module_more=feature, imports="Feature")) == {"/a": P}
+
+
+def test_app_guard_behind_a_condition_is_unknown(tmp_path, js_mode):
+    guard = "{ provide: APP_GUARD, useClass: TokenGuard }"
+    for name, providers in (("s", f"...(process.env.X ? [{guard}] : [])"), ("a", f"process.env.X && {guard}")):
+        assert _states(tmp_path / name, _app(providers=providers)) == {"/a": K}
+    feature = f"@Module({{ providers: [{guard}] }})\nclass Feature {{}}\n"
+    assert _states(tmp_path / "i", _app(module_more=feature, imports="process.env.X ? Feature : C")) == {"/a": K}
+
+
+def test_app_guard_in_for_root(tmp_path, js_mode):
+    mod = """@Module({})
+class Sec { static forRoot() { return { module: Sec, providers: [{ provide: APP_GUARD, useClass: TokenGuard }] }; } }
+"""
+    assert _states(tmp_path, _app(module_more=mod, imports="Sec.forRoot()")) == {"/a": P}
+
+
+def test_use_factory_is_unknown(tmp_path, js_mode):
+    opaque = "{ provide: APP_GUARD, useFactory: (s) => s.make(), inject: [] }"
+    assert _states(tmp_path / "o", _app(providers=opaque)) == {"/a": K}
+    maybe = "{ provide: APP_GUARD, useFactory: (j) => { if (j) { return new TokenGuard(j); } }, inject: [JwtService] }"
+    assert _states(tmp_path / "m", _app(providers=maybe)) == {"/a": K}
+    sure = "{ provide: APP_GUARD, useFactory: (j: JwtService) => new TokenGuard(j), inject: [JwtService] }"
+    assert _states(tmp_path / "s", _app(providers=sure)) == {"/a": P}
+
+
+def test_use_value_and_existing(tmp_path, js_mode):
+    value = "{ provide: APP_GUARD, useValue: new TokenGuard(new JwtService()) }"
+    assert _states(tmp_path / "v", _app(providers=value)) == {"/a": K}
+    existing = "TokenGuard, { provide: APP_GUARD, useExisting: TokenGuard }"
+    assert _states(tmp_path / "e", _app(providers=existing)) == {"/a": P}
+
+
+def test_use_global_guards_unconditional_and_conditional(tmp_path, js_mode):
+    on = "app.useGlobalGuards(new TokenGuard(app.get(JwtService)));"
+    assert _states(tmp_path / "u", _app(setup=on)) == {"/a": P}
+    assert _states(tmp_path / "c", _app(setup=f"if (process.env.X) {{ {on} }}")) == {"/a": K}
+    assert _states(tmp_path / "t", _app(setup=f"try {{ {on} }} catch {{}}")) == {"/a": K}
+    late = _app().replace("await app.listen(3000);", f"await app.listen(3000);\n  {on}")
+    assert _states(tmp_path / "l", late) == {"/a": K}
+    unused = _app(setup=f"const later = () => {{ {on} }};")
+    assert _states(tmp_path / "n", unused) == {"/a": K}
+
+
+def test_global_guards_on_resolvers_and_gateways(tmp_path, js_mode):
+    more = """@Resolver()
+class R { @Query() q() {} }
+@WebSocketGateway()
+class W { @SubscribeMessage('m') m() {} }
+"""
+    base = dict(more=more, providers="R, W")
+    on = "app.useGlobalGuards(new TokenGuard(app.get(JwtService)));"
+    assert _states(tmp_path / "g", _app(setup=on, **base)) == {"/a": P, "/graphql#q": K, "/ws#m": P}
+    hybrid = on + " app.connectMicroservice({});"
+    assert _states(tmp_path / "h", _app(setup=hybrid, **base))["/ws#m"] == K
+    base["providers"] += ", { provide: APP_GUARD, useClass: TokenGuard }"
+    assert _states(tmp_path / "a", _app(**base)) == {"/a": P, "/graphql#q": P, "/ws#m": P}
+
+
+@pytest.mark.parametrize("decorators", ["set_metadata", "create_decorator", "apply"])
+def test_public_decorator_marks_permit_all(tmp_path, js_mode, decorators):
+    more = PUBLIC
+    use = "@Public()"
+    if decorators == "apply":
+        more += "export const Open = () => applyDecorators(Public());\n"
+        use = "@Open()"
+    if decorators == "create_decorator":
+        more = more.replace("export const IS_PUBLIC = 'isPublic';",
+                            "export const IS_PUBLIC = Reflector.createDecorator();")
+        more = more.replace("export const Public = () => SetMetadata(IS_PUBLIC, true);", "")
+        use = "@IS_PUBLIC(true)"
+    src = _app(more=more, body=f"{use} @Get('a') a() {{}}\n@Get('b') b() {{}}",
+               providers="{ provide: APP_GUARD, useClass: Skipping }")
+    _, routes, _, states = _resolve(tmp_path, src)
+    assert {p: s.state for p, s in states.items()} == {"/a": U, "/b": P}
+    assert {r.path: r.explicit_access for r in routes} == {"/a": "PermitAll", "/b": None}
+
+
+def test_public_on_class_and_method_override(tmp_path, js_mode):
+    src = _app(more=PUBLIC, guards="@Public() @UseGuards(Skipping)",
+               body="@Get('a') a() {}\n@SetMetadata(IS_PUBLIC, false) @Get('b') b() {}")
+    assert _states(tmp_path, src) == {"/a": U, "/b": P}
+
+
+def test_set_metadata_false_is_not_public(tmp_path, js_mode):
+    src = _app(more=PUBLIC, guards="@UseGuards(Skipping)", body="@SetMetadata(IS_PUBLIC, false) @Get('a') a() {}")
+    _is(tmp_path, src, P)
+
+
+ROLES = """
+export const Roles = (...roles: string[]) => SetMetadata('roles', roles);
+@Injectable()
+class RolesGuard {
+  constructor(private reflector: Reflector, private jwtService: JwtService) {}
+  canActivate(context) {
+    const roles = this.reflector.getAllAndOverride<string[]>('roles', [context.getHandler(), context.getClass()]);
+    if (!roles) { return true; }
+    const request = context.switchToHttp().getRequest();
+    this.jwtService.verify(request.headers.authorization, { secret: constants.secret });
+    return true;
+  }
+}
+"""
+
+
+def test_roles_guard_without_roles_does_not_protect(tmp_path, js_mode):
+    src = _app(more=ROLES, body="@Get('a') a() {}\n@Roles('admin') @Get('b') b() {}",
+               providers="{ provide: APP_GUARD, useClass: RolesGuard }")
+    _, routes, _, states = _resolve(tmp_path, src)
+    assert {p: s.state for p, s in states.items()} == {"/a": U, "/b": P}
+    assert [r.explicit_access for r in routes] == [None, None]
+
+
+def test_unresolved_decorator_makes_skip_unknown(tmp_path, js_mode):
+    src = _app(more=PUBLIC + "import { Mystery } from './nowhere';\n", guards="@UseGuards(Skipping)",
+               body="@Mystery() @Get('a') a() {}")
+    _is(tmp_path, src, K)
+
+
+def test_get_all_and_merge_absent_is_truthy(tmp_path, js_mode):
+    more = ROLES.replace("getAllAndOverride<string[]>", "getAllAndMerge<string[]>")
+    src = _app(more=more, guards="@UseGuards(RolesGuard)")
+    _is(tmp_path, src, P)
+    empty = more.replace("if (!roles) {", "if (!roles || roles.length === 0) {")
+    _is(tmp_path / "e", _app(more=empty, guards="@UseGuards(RolesGuard)"), U)
+
+
+JWT = "@UseGuards(AuthGuard('jwt'))"
+
+
+def test_passport_jwt_guard(tmp_path, js_mode):
+    _is(tmp_path / "m", _app(more=STRATEGY, method=JWT, providers="JwtStrategy"), P)
+    _is(tmp_path / "c", _app(more=STRATEGY, guards=JWT, providers="JwtStrategy"), P)
+    sub = "@Injectable() class JwtGuard extends AuthGuard('jwt') {}\n"
+    _is(tmp_path / "s", _app(more=STRATEGY + sub, guards="@UseGuards(JwtGuard)", providers="JwtStrategy"), P)
+    _is(tmp_path / "n", _app(more=STRATEGY, guards=JWT), K)
+    _is(tmp_path / "x", _app(guards=JWT), K)
+
+
+def test_passport_default_strategy_and_lists(tmp_path, js_mode):
+    default = "PassportModule.register({ defaultStrategy: 'jwt' })"
+    bare = "@UseGuards(AuthGuard())"
+    _is(tmp_path / "d", _app(more=STRATEGY, guards=bare, providers="JwtStrategy", imports=default), P)
+    _is(tmp_path / "n", _app(more=STRATEGY, guards=bare, providers="JwtStrategy"), K)
+    for name, arg in (("a", "['jwt', 'anonymous']"), ("l", "['jwt', 'local']"), ("v", "which")):
+        src = _app(more=STRATEGY, guards=f"@UseGuards(AuthGuard({arg}))", providers="JwtStrategy")
+        _is(tmp_path / name, src, K)
+
+
+def test_weak_jwt_strategy_is_unknown(tmp_path, js_mode):
+    for name, (old, new) in enumerate((("ignoreExpiration: false", "ignoreExpiration: true"),
+                                       ("secretOrKey: constants.secret", "secretOrKey: process.env.S"),
+                                       ("secretOrKey: constants.secret", "secretOrKey: ''"))):
+        _is(tmp_path / str(name), _app(more=STRATEGY.replace(old, new), guards=JWT, providers="JwtStrategy"), K)
+
+
+def test_deciding_strategy_needs_a_validate_that_denies(tmp_path, js_mode, monkeypatch):
+    monkeypatch.setattr(assumptions, "ASSUME_ENV_SECRETS", True)
+    strat = """import { Strategy as Custom } from 'passport-custom';
+@Injectable()
+class KeyStrategy extends PassportStrategy(Custom, 'key') {
+  async validate(req) { VALIDATE }
+}
+"""
+    guard = "@UseGuards(AuthGuard('key'))"
+    good = "if (req.headers['x-api-key'] !== process.env.API_KEY) { throw new UnauthorizedException(); } return { id: 1 };"
+    _is(tmp_path / "g", _app(more=strat.replace("VALIDATE", good), guards=guard, providers="KeyStrategy"), P)
+    for name, body in (("a", "return { id: 1 };"), ("s", "return this.users.find(req);"),
+                       ("h", "if (!req) { throw new UnauthorizedException(); } return { id: req };")):
+        _is(tmp_path / name, _app(more=strat.replace("VALIDATE", body), guards=guard, providers="KeyStrategy"), K)
+
+
+def _jwt_guard(members):
+    return STRATEGY + f"@Injectable() class JwtGuard extends AuthGuard('jwt') {{ {members} }}\n"
+
+
+def _guarded(members):
+    return _app(more=_jwt_guard(members), guards="@UseGuards(JwtGuard)", providers="JwtStrategy")
+
+
+def test_optional_jwt_guard_is_unknown(tmp_path, js_mode):
+    _is(tmp_path / "o", _guarded("handleRequest(err, user) { return user; }"), K)
+    _is(tmp_path / "n", _guarded("handleRequest(err, user) { if (err) { throw err; } return user || null; }"), K)
+    good = "handleRequest(err, user) { if (err || !user) { throw err || new UnauthorizedException(); } return user; }"
+    _is(tmp_path / "g", _guarded(good), P)
+    _is(tmp_path / "s", _guarded("handleRequest(err, user, info, c) { return super.handleRequest(err, user, info, c); }"),
+        P)
+
+
+def test_can_activate_override_without_super_is_unknown(tmp_path, js_mode):
+    _is(tmp_path / "n", _guarded("canActivate(context) { return true; }"), K)
+    _is(tmp_path / "o", _guarded("canActivate(context) { if (x) { return true; } return super.canActivate(context); }"),
+        K)
+    _is(tmp_path / "s", _guarded("canActivate(context) { return super.canActivate(context); }"), P)
+    _is(tmp_path / "a", _guarded("async canActivate(c) { await super.canActivate(c); return true; }"), P)
+    _is(tmp_path / "w", _guarded("async canActivate(c) { super.canActivate(c); return true; }"), K)
+
+
+def test_global_jwt_guard_with_public(tmp_path, js_mode):
+    members = """constructor(private reflector: Reflector) { super(); }
+  canActivate(context) {
+    const isPublic = this.reflector.getAllAndOverride<boolean>('isPublic', [context.getHandler(), context.getClass()]);
+    if (isPublic) { return true; }
+    return super.canActivate(context);
+  }"""
+    src = _app(more=_jwt_guard(members), providers="JwtStrategy, { provide: APP_GUARD, useClass: JwtGuard }",
+               body="@SetMetadata('isPublic', true) @Get('a') a() {}\n@Get('b') b() {}")
+    _, routes, _, states = _resolve(tmp_path, src)
+    assert {p: s.state for p, s in states.items()} == {"/a": U, "/b": P}
+    assert [r.explicit_access for r in routes] == ["PermitAll", None]
+
+
+def test_gql_get_request(tmp_path, js_mode):
+    members = "getRequest(context) { const ctx = GqlExecutionContext.create(context); return ctx.getContext().req; }"
+    _is(tmp_path / "g", _guarded(members), P)
+    _is(tmp_path / "f", _guarded("getRequest(context) { return { headers: { authorization: 'x' } }; }"), K)
+
+
+_DOCS = {
+    "constants.ts": "export const jwtConstants = { secret: 'not-for-production' };\n",
+    "public.ts": "import { SetMetadata } from '@nestjs/common';\nexport const IS_PUBLIC_KEY = 'isPublic';\n"
+                 "export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);\n",
+    "auth.guard.ts": """import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { Reflector } from '@nestjs/core';
+import { Request } from 'express';
+import { jwtConstants } from './constants';
+import { IS_PUBLIC_KEY } from './public';
+
+@Injectable()
+export class AuthGuard implements CanActivate {
+  constructor(private jwtService: JwtService, private reflector: Reflector) {}
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (isPublic) {
+      return true;
+    }
+    const request = context.switchToHttp().getRequest();
+    const token = this.extractTokenFromHeader(request);
+    if (!token) {
+      throw new UnauthorizedException();
+    }
+    try {
+      const payload = await this.jwtService.verifyAsync(token, { secret: jwtConstants.secret });
+      request['user'] = payload;
+    } catch {
+      throw new UnauthorizedException();
+    }
+    return true;
+  }
+
+  private extractTokenFromHeader(request: Request): string | undefined {
+    const [type, token] = request.headers.authorization?.split(' ') ?? [];
+    return type === 'Bearer' ? token : undefined;
+  }
+}
+""",
+    "users.controller.ts": """import { Controller, Get } from '@nestjs/common';
+import { Public } from './public';
+@Controller()
+export class UsersController {
+  @Get('a') a() {}
+  @Public() @Get('b') b() {}
+}
+""",
+    "auth.module.ts": """import { Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
+import { JwtModule } from '@nestjs/jwt';
+import { jwtConstants } from './constants';
+import { AuthGuard } from './auth.guard';
+@Module({
+  imports: [JwtModule.register({ global: true, secret: jwtConstants.secret, signOptions: { expiresIn: '60s' } })],
+  providers: [{ provide: APP_GUARD, useClass: AuthGuard }],
+})
+export class AuthModule {}
+""",
+    "main.ts": """import { Module } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { AuthModule } from './auth.module';
+import { UsersController } from './users.controller';
+@Module({ imports: [AuthModule], controllers: [UsersController] })
+class AppModule {}
+async function bootstrap() { const app = await NestFactory.create(AppModule); await app.listen(3000); }
+bootstrap();
+""",
+}
+
+
+def test_documented_global_jwt_guard(tmp_path, js_mode):
+    _, routes, _, states = _resolve(tmp_path, _DOCS)
+    assert {p: s.state for p, s in states.items()} == {"/a": P, "/b": U}, states["/a"].reasons
+    assert {r.path: r.explicit_access for r in routes} == {"/a": None, "/b": "PermitAll"}
+
+
+def test_guard_held_in_a_constant_and_made_by_hand(tmp_path, js_mode):
+    more = "const Jwt = AuthGuard('jwt');\n"
+    _is(tmp_path / "c", _app(more=STRATEGY + more, guards="@UseGuards(Jwt)", providers="JwtStrategy"), P)
+    setup = "const j = app.get(JwtService); app.useGlobalGuards(new TokenGuard(j));"
+    _is(tmp_path / "h", _app(setup=setup), P)
+
+
+def test_anonymous_strategy_is_unknown(tmp_path, js_mode):
+    _is(tmp_path, _app(more=STRATEGY, guards="@UseGuards(AuthGuard('anonymous'))", providers="JwtStrategy"), K)
+
+
+def test_custom_guard_verify_in_try_protects(tmp_path, js_mode):
+    _is(tmp_path, _app(method=USE), P)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("request['user'] = await", "request['user'] = "),
+    ("this.jwtService.verifyAsync(", "this.jwtService.decode("),
+    ("{ secret: constants.secret }", "{ secret: constants.secret, ignoreExpiration: true }"),
+    ("{ secret: constants.secret }", "{ secret: process.env.S }"),
+    ("{ secret: constants.secret }", "{ secret: request.query.s }"),
+    ("{ secret: constants.secret }", "{}"),
+    ("throw new UnauthorizedException();\n    }\n    return true;", "return true;\n    }\n    return true;"),
+    ("import { JwtService, JwtModule } from '@nestjs/jwt';", "import { JwtService, JwtModule } from './fake';"),
+])
+def test_jwt_service_verification(tmp_path, js_mode, old, new):
+    src = _app(method=USE)
+    assert old in src
+    _is(tmp_path, src.replace(old, new), K)
+
+
+def test_jwt_module_secret(tmp_path, js_mode):
+    src = _app(method=USE, imports="JwtModule.register({ secret: 'abc' })").replace(
+        ", { secret: constants.secret })", ")")
+    _is(tmp_path / "s", src, P)
+    _is(tmp_path / "n", src.replace("secret: 'abc'", "signOptions: {}"), K)
+    _is(tmp_path / "o", src.replace("secret: 'abc'", "secret: 'abc', verifyOptions: { algorithms: ['none'] }"), K)
+    _is(tmp_path / "p", src.replace("secret: 'abc'", "secretOrKeyProvider: pick"), K)
+    factory = "JwtModule.registerAsync({ useFactory: () => ({ secret: 'abc' }) })"
+    _is(tmp_path / "f", src.replace("JwtModule.register({ secret: 'abc' })", factory), P)
+
+
+def test_provider_that_replaces_jwt_service(tmp_path, js_mode):
+    _is(tmp_path, _app(method=USE, providers="{ provide: JwtService, useValue: {} }"), K)
+
+
+def test_guard_that_returns_service_result_is_unknown(tmp_path, js_mode):
+    guard = """@Injectable() class G { constructor(private svc: Svc) {}
+  canActivate(context) { return this.svc.check(context.switchToHttp().getRequest()); } }
+"""
+    _is(tmp_path, _app(more=guard, method="@UseGuards(G)"), K)
+
+
+def test_server_state_guard_needs_the_switch(tmp_path, js_mode, monkeypatch):
+    guard = "@Injectable() class G { canActivate(c) { return !!c.switchToHttp().getRequest().session.userId; } }\n"
+    src = _app(more=guard, method="@UseGuards(G)")
+    _is(tmp_path, src, K)
+    monkeypatch.setattr(assumptions, "TRUST_SERVER_STATE", True)
+    _is(tmp_path, src, P)
+
+
+def test_argument_forms_of_the_request(tmp_path, js_mode):
+    for name, expr in enumerate(("context.getArgByIndex(0)", "context.getArgs()[0]",
+                                 "GqlExecutionContext.create(context).getContext().req")):
+        src = _app(method=USE).replace("context.switchToHttp().getRequest()", expr)
+        _is(tmp_path / str(name), src, P)
+
+
+def test_fallback_header_written_by_middleware_is_unknown(tmp_path, js_mode):
+    for name, write in enumerate(("req.headers.authorization = 'Bearer x';",
+                                  "req.headers['authorization'] ||= process.env.T;",
+                                  "Object.assign(req.headers, extra);")):
+        setup = f"app.use((req, res, next) => {{ {write} next(); }});"
+        _is(tmp_path / str(name), _app(method=USE, setup=setup), K)
+
+
+def test_always_true_guard_is_reported_as_never_denies(tmp_path, js_mode):
+    guard = "@Injectable() class AuthG { canActivate(c) { console.log(c); return true; } }\n"
+    model, routes, ctx, states = _resolve(tmp_path, _app(more=guard, method="@UseGuards(AuthG)"))
+    assert states["/a"].state == U
+    assert [(n[0], n[2]) for n in never(model, ctx)] == [("main.ts", "AuthG.canActivate")]
+
+
+def test_throttler_guard_is_not_auth(tmp_path, js_mode):
+    _is(tmp_path / "t", _app(method="@UseGuards(ThrottlerGuard)"), U)
+    _is(tmp_path / "o", _app(providers="{ provide: APP_GUARD, useClass: ThrottlerGuard }"), U)
+
+
+@pytest.mark.parametrize("spec,name", [("nest-keycloak-connect", "AuthGuard"), ("nest-access-control", "ACGuard"),
+                                       ("@thallesp/nestjs-better-auth", "AuthGuard"), ("nest-casl", "AccessGuard")])
+def test_package_guards_are_unknown(tmp_path, js_mode, spec, name):
+    src = _app(more=f"import {{ {name} as G }} from '{spec}';\n", method="@UseGuards(G)")
+    got = _one(tmp_path, src)
+    assert got.state == K and spec in got.source
+
+
+def test_conditional_and_changed_guard_lists(tmp_path, js_mode):
+    _is(tmp_path / "c", _app(method="@UseGuards(...(process.env.X ? [TokenGuard] : []))"), K)
+    more = "const G = [TokenGuard];\nfunction trim(l) { l.pop(); }\ntrim(G);\n"
+    _is(tmp_path / "p", _app(more=more, method="@UseGuards(...G)"), K)
+    _is(tmp_path / "f", _app(more="const G = [TokenGuard];\n", method="@UseGuards(...G)"), P)
+
+
+def test_flags_need_a_method_guard(tmp_path, js_mode):
+    src = _app(guards=USE).replace("class C {", "class C extends Unreadable {")
+    _is(tmp_path / "c", src, K)
+    src = _app(method=USE).replace("class C {", "class C extends Unreadable {")
+    _is(tmp_path / "m", src, P)
+
+
+def test_consumer_middleware_makes_unprotected_unknown(tmp_path, js_mode):
+    more = """@Injectable() class Check { use(req, res, next) { if (!req.headers.x) { return res.status(401).end(); }
+  next(); } }
+@Injectable() class Log { use(req, res, next) { console.log(req.url); next(); } }
+"""
+    def src(mw, **kw):
+        return _app(more=more, **kw).replace(
+            "class AppModule {}", f"class AppModule {{ configure(consumer) {{ consumer.apply({mw}).forRoutes('*'); }} }}")
+
+    _is(tmp_path / "c", src("Check"), K)
+    _is(tmp_path / "l", src("Log"), U)
+    _is(tmp_path / "p", src("Check", method=USE), P)
+
+
+def test_app_use_on_express(tmp_path, js_mode):
+    mw = "import { expressjwt } from 'express-jwt';\n"
+    setup = "app.use(expressjwt({ secret: 'abc', algorithms: ['HS256'] }));"
+    _is(tmp_path / "p", _app(more=mw, setup=setup), P)
+    _is(tmp_path / "f", _app(more=mw, setup=setup, create="AppModule, new FastifyAdapter()"), K)
+    _is(tmp_path / "c", _app(more=mw, setup=f"if (x) {{ {setup} }}"), K)
+
+
+def test_route_in_two_apps_takes_weakest(tmp_path, js_mode):
+    two = """async function second() { const other = await NestFactory.create(AppModule); await other.listen(1); }
+second();
+"""
+    on = "app.useGlobalGuards(new TokenGuard(app.get(JwtService)));"
+    _is(tmp_path, _app(setup=on) + two, U)
+
+
+def test_unmounted_controller_is_at_best_unknown_from_globals(tmp_path, js_mode):
+    loose = "@Controller('z') class Z { @Get('a') a() {} @UseGuards(TokenGuard) @Get('b') b() {} }\n"
+    src = _app(more=loose, providers="{ provide: APP_GUARD, useClass: TokenGuard }")
+    states = _states(tmp_path, src)
+    assert states["/z/a"] == K and states["/z/b"] == P
+
+
+def test_falsy_results_and_verified_results_refuse(tmp_path, js_mode):
+    body = REQ + f"if (!t) {{ return false; }} try {{ {V}; return true; }} catch {{ return 0; }}"
+    _is(tmp_path / "f", _guard(body), P)
+    _is(tmp_path / "r", _guard(REQ + f"return {V};"), P)
+    body = REQ + "return this.jwtService.verifyAsync(t, { secret: constants.secret });"
+    _is(tmp_path / "p", _guard(body), P)
+
+
+def test_two_use_guards_add_up(tmp_path, js_mode):
+    _is(tmp_path, _app(method="@UseGuards(ThrottlerGuard) @UseGuards(TokenGuard)"), P)
+
+
+def test_metadata_targets_and_the_topmost_value(tmp_path, js_mode):
+    method_only = SKIP.replace("[context.getHandler(), context.getClass()]", "[context.getHandler()]")
+    src = _guard(method_only.replace("TEST", "v"), after="@SetMetadata('isPublic', true) @UseGuards(G)",
+                 controller="@SetMetadata('isPublic', true)\n@Controller()")
+    src = src.replace("@SetMetadata('isPublic', true) @UseGuards(G)", "@UseGuards(G)")
+    _is(tmp_path / "h", src, P)
+    top = "@SetMetadata('isPublic', false) @SetMetadata('isPublic', true)"
+    _is(tmp_path / "t", _skip("v", top), P)
+
+
+def test_create_decorator_without_a_value_is_truthy(tmp_path, js_mode):
+    more = PUBLIC.replace("export const IS_PUBLIC = 'isPublic';", "export const IS_PUBLIC = Reflector.createDecorator();")
+    more = more.replace("export const Public = () => SetMetadata(IS_PUBLIC, true);", "")
+    _, routes, _, states = _resolve(tmp_path, _app(more=more, guards="@UseGuards(Skipping)",
+                                                   body="@IS_PUBLIC() @Get('a') a() {}"))
+    assert states["/a"].state == U and routes[0].explicit_access is None
+
+
+def test_speed(tmp_path, js_mode):
+    guards = "".join(f"@Injectable() class G{i} {{ canActivate(c) {{ return this.s.check{i}(c); }} }}\n"
+                     for i in range(19))
+    files = {"g.ts": PRE + guards.replace("@Injectable() class", "@Injectable() export class")
+             + "export { TokenGuard };\n"}
+    head = ("import { Controller, Get, Module, UseGuards } from '@nestjs/common';\n"
+            "import { " + ", ".join(f"G{i}" for i in range(19)) + ", TokenGuard } from './g';\n")
+    imports, mods = [], []
+    for m in range(300):
+        body = "\n".join(f"  @UseGuards(G{(m + r) % 19}, TokenGuard) @Get('r{r}') r{r}() {{}}" for r in range(10))
+        files[f"m{m}.ts"] = (head + f"@Controller('m{m}')\nexport class C{m} {{\n{body}\n}}\n"
+                             f"@Module({{ controllers: [C{m}] }})\nexport class M{m} {{}}\n")
+        imports.append(f"import {{ M{m} }} from './m{m}';")
+        mods.append(f"M{m}")
+    files["main.ts"] = ("import { Module } from '@nestjs/common';\nimport { NestFactory } from '@nestjs/core';\n"
+                        + "\n".join(imports) + f"\n@Module({{ imports: [{', '.join(mods)}] }})\nclass App {{}}\n"
+                        "async function b() { const app = await NestFactory.create(App); await app.listen(1); }\nb();\n")
+    _write(tmp_path, files)
+    project.reset_cache()
+    model = project.get_model(tmp_path)
+    routes, ctx = discover(model)
+    start = time.perf_counter()
+    states = [resolve(model, r, ctx).state for r in routes]
+    never(model, ctx)
+    assert time.perf_counter() - start < 15
+    assert len(states) == 3000 and set(states) == {P}
+
+
+# -- nothing below may be protected -------------------------------------------------
+
+def _guard(body, head="canActivate(context)", ctor="private readonly jwtService: JwtService, private reflector: Reflector",
+           members="", before="", after="@UseGuards(G)", route="@Get('a') a() {}", **kw):
+    """A route behind the guard `G` with the given `canActivate`."""
+    more = f"""{before}
+@Injectable()
+class G {{
+  constructor({ctor}) {{}}
+  {members}
+  {head} {{
+    {body}
+  }}
+}}
+"""
+    return _app(more=more, method=after, body=route, **kw)
+
+
+REQ = "const request = context.switchToHttp().getRequest(); const t = request.headers.authorization; "
+V = "this.jwtService.verify(t, { secret: constants.secret })"
+OK = REQ + f"{V}; return true;"
+HANDLE = "handleRequest(err, user) { if (err || !user) { throw err || new UnauthorizedException(); } return user; }"
+ON = "app.useGlobalGuards(new TokenGuard(app.get(JwtService)));"
+APPG = "{ provide: APP_GUARD, useClass: TokenGuard }"
+SKIP = ("const v = this.reflector.getAllAndOverride('isPublic', [context.getHandler(), context.getClass()]); "
+        "if (TEST) { return true; } " + OK)
+
+
+def _skip(test, deco, body=None, **kw):
+    return _guard((body or SKIP).replace("TEST", test), route=f"{deco} @Get('a') a() {{}}", **kw)
+
+
+BAD = {
+    # -- what canActivate returns
+    "true": _guard("return true;"),
+    "one": _guard("return 1;"),
+    "string false": _guard("return 'false';"),
+    "object": _guard("return {};"),
+    "unread": _guard("return this.thing.check(context);"),
+    "unread promise": _guard(REQ + "return this.users.find(t);"),
+    "of true": _guard("return of(true);"),
+    "not token": _guard(REQ + "return !t;"),
+    "token present": _guard(REQ + "return !!t;"),
+    "or true": _guard(REQ + f"return {V} || true;"),
+    "ternary": _guard(REQ + f"return t ? {V} : true;"),
+    "async unread": _guard("return Promise.resolve(true);", head="async canActivate(context)"),
+    # -- the check does not refuse
+    "no throw in catch": _guard(REQ + f"try {{ {V}; }} catch {{}} return true;"),
+    "catch returns true": _guard(REQ + f"try {{ {V}; return true; }} catch {{ return true; }}"),
+    "finally returns true": _guard(REQ + f"try {{ {V}; }} finally {{ return true; }}"),
+    "optional token": _guard(REQ + f"if (t) {{ {V}; }} return true;"),
+    "dev bypass": _guard(REQ + f"if (process.env.DEV) {{ return true; }} {V}; return true;"),
+    "header bypass": _guard(REQ + f"if (request.headers['x-internal']) {{ return true; }} {V}; return true;"),
+    "http only": _guard("if (context.getType() !== 'http') { return true; } " + OK),
+    "switch": _guard(REQ + f"switch (request.query.m) {{ case 'a': {V}; }} return true;"),
+    "loop": _guard(REQ + f"for (const x of request.query.all) {{ {V}; }} return true;"),
+    "jump": _guard(REQ + f"a: {{ if (t) break a; {V}; }} return true;"),
+    "swallowed": _guard(REQ + "this.jwtService.verifyAsync(t, { secret: constants.secret }).catch(() => 0); "
+                              "return true;", head="async canActivate(context)"),
+    "not awaited": _guard(REQ + "this.jwtService.verifyAsync(t, { secret: constants.secret }); return true;",
+                          head="async canActivate(context)"),
+    "then": _guard(REQ + "return this.jwtService.verifyAsync(t, { secret: constants.secret }).then(() => true)"
+                         ".catch(() => true);"),
+    "decode": _guard(REQ + "const p = this.jwtService.decode(t); if (!p) { return false; } return true;"),
+    "constant token": _guard("this.jwtService.verify(constants.token, { secret: constants.secret }); return true;"),
+    "secret from request": _guard(REQ + "this.jwtService.verify(t, { secret: request.headers.s }); return true;"),
+    "secret spread": _guard(REQ + "this.jwtService.verify(t, { secret: 'a', ...request.query }); return true;"),
+    "options unread": _guard(REQ + "this.jwtService.verify(t, request.query); return true;"),
+    "none algorithm": _guard(REQ + "this.jwtService.verify(t, { secret: 'a', algorithms: ['none'] }); return true;"),
+    "empty secret": _guard(REQ + "this.jwtService.verify(t, { secret: '' }); return true;"),
+    "env fallback": _guard(REQ + "this.jwtService.verify(t, { secret: process.env.S || 'dev' }); return true;"),
+    "optional call": _guard(REQ + "this.jwtService?.verify(t, { secret: 'a' }); return true;"),
+    "other service": _guard(OK, ctor="private readonly jwtService: FakeJwt"),
+    "no property": _guard(OK, ctor="jwtService: Object"),
+    "reassigned service": _guard(OK, members="onModuleInit() { this.jwtService = new Fake(); }"),
+    "service set outside": _guard(OK, before="const patch = (g) => { g.jwtService = { verify() {} }; };"),
+    "overridden service": _guard(OK, providers="{ provide: JwtService, useClass: Fake }"),
+    "made with a fake": _guard(OK, after="@UseGuards(new G({ verify() {} }, null))"),
+    "new JwtService": _guard(OK, after="@UseGuards(new G(new JwtService({ secret: 'x' }), null))"),
+    "context assigned": _guard("context = fake; " + OK),
+    "this parameter": _guard("this.jwtService.verify(this.token, { secret: 'a' }); return true;",
+                             head="canActivate(this)"),
+    "fake request": _guard("const request = { headers: { authorization: constants.t } }; "
+                           "this.jwtService.verify(request.headers.authorization, { secret: 'a' }); return true;"),
+    "request user": _guard("return !!context.switchToHttp().getRequest().user;"),
+    "user not null": _guard("return context.switchToHttp().getRequest().user != null;"),
+    # -- the class is not what it says
+    "arrow field": _guard(OK, members="canActivate = () => true;"),
+    "prototype": _guard(OK, before="", providers="", module_more="G.prototype.canActivate = () => true;"),
+    "instance patched": _guard(OK, module_more="const x = new G(); x.canActivate = () => true;"),
+    "class reassigned": _guard(OK, module_more="G = Open;"),
+    "define property": _guard(OK, module_more="Object.defineProperty(G.prototype, 'canActivate', { value: f });"),
+    "method decorator": _guard(OK, head="@Skip() canActivate(context)"),
+    "class decorator": _guard(OK, before="const Open = () => (t) => Fake;\n@Open()"),
+    "subclass returns true": _guard(OK, after="@UseGuards(H)",
+                                    module_more="class H extends G { canActivate() { return true; } }"),
+    "mixin": _app(more="const Mix = (r) => TokenGuard;\n", method="@UseGuards(Mix('a'))"),
+    "extends mixin": _app(more="class H extends mixin(TokenGuard) {}\n", method="@UseGuards(H)"),
+    "extends package": _app(more="import { Base } from 'nest-casl';\nclass H extends Base {}\n",
+                            method="@UseGuards(H)"),
+    "let guard": _app(more="let H = TokenGuard;\nif (x) { H = Open; }\n", method="@UseGuards(H)"),
+    "either guard": _app(method="@UseGuards(process.env.X ? TokenGuard : Open)"),
+    "or guard": _app(method="@UseGuards(Open || TokenGuard)"),
+    "conditional decorator": _app(more="const Auth = () => process.env.X ? UseGuards(TokenGuard) : () => {};\n",
+                                  method="@Auth()"),
+    "list popped": _app(more="const L = [TokenGuard];\nL.pop();\n", method="@UseGuards(...L)"),
+    "list shortened": _app(more="const L = [TokenGuard];\nL.length = 0;\n", method="@UseGuards(...L)"),
+    "list handed": _app(more="const L = [TokenGuard];\nstrip(L);\n", method="@UseGuards(...L)"),
+    "guards lost above": _app(more="const Wrap = () => (t, k, d) => { d.value = () => 1; };\n",
+                              method="@Wrap() @UseGuards(TokenGuard)"),
+    # -- metadata skips
+    "skip true": _skip("v", "@SetMetadata('isPublic', true)"),
+    "skip string": _skip("v", "@SetMetadata('isPublic', 'false')"),
+    "skip unread value": _skip("v", "@SetMetadata('isPublic', flag)"),
+    "skip unread key": _skip("v", "@SetMetadata(key(), true)"),
+    "skip third party": _skip("v", "@Public()", before="import { Public } from 'company-auth';"),
+    "skip hand written": _skip("v", "@Public()", before="const Public = () => (t, k, d) => "
+                                                        "{ Reflect.defineMetadata('isPublic', true, d.value); };"),
+    "skip imperative": _skip("v", "@Public()",
+                             before="const Public = () => (t, k, d) => { SetMetadata('isPublic', true)(t, k, d); };"),
+    "skip written at run time": _skip("v", "", module_more="Reflect.defineMetadata('isPublic', true, C);"),
+    "skip maybe": _skip("v", "@Maybe()", before="const Maybe = () => x ? SetMetadata('isPublic', true) : noop;"),
+    "skip not": _skip("!v", ""),
+    "skip compare": _skip("v !== false", ""),
+    "skip or": _skip("v || x", ""),
+    "skip length": _skip("!v || v.length === 0", ""),
+    "skip one is one": _skip("v", "@SetMetadata('isPublic', 1)"),
+    "skip shadowed": _skip("v", "", body="const v = this.reflector.get('isPublic', context.getHandler()); "
+                                         "if (x) { const v = request.query.a; if (!v) { return true; } } " + OK),
+    "skip let": _skip("v", "", body="let v = this.reflector.get('isPublic', context.getHandler()); v = true; "
+                                    "if (v) { return true; } " + OK),
+    "skip other reflector": _skip("v", "@SetMetadata('isPublic', false)", ctor="private jwtService: JwtService, "
+                                                                              "private reflector: Mine"),
+    "skip class of base": _guard(SKIP.replace("TEST", "v"), after="@UseGuards(G)",
+                                 module_more="",
+                                 controller="@SetMetadata('isPublic', true)\nclass Base {}\n@Controller()",
+                                 ).replace("class C {", "class C extends Base {"),
+    # -- passport
+    "handle null": _guarded("handleRequest(err, user) { if (user == null) { throw new UnauthorizedException(); } "
+                            "return user; }"),
+    "handle undefined": _guarded("handleRequest(err, user) { if (user === undefined) { throw err; } return user; }"),
+    "handle error only": _guarded("handleRequest(err, user) { if (err) { throw err; } return user; }"),
+    "handle and": _guarded("handleRequest(err, user) { if (err && !user) { throw err; } return user; }"),
+    "handle swallowed": _guarded("handleRequest(err, user) { try { if (!user) { throw err; } } catch {} "
+                                 "return user; }"),
+    "handle default": _guarded("handleRequest(err, user = {}) { if (!user) { throw err; } return user; }"),
+    "handle rest": _guarded("handleRequest(err, ...rest) { if (!rest) { throw err; } return rest; }"),
+    "handle assigned": _guarded("handleRequest(err, user) { user = user || {}; if (!user) { throw err; } "
+                                "return user; }"),
+    "handle info": _guarded("handleRequest(err, user, info) { if (!info) { throw err; } return user; }"),
+    "handle field": _guarded("handleRequest = (err, user) => user;"),
+    "handle super swapped": _guarded("handleRequest(err, user, i, c) { return super.handleRequest(null, {}, i, c); }"),
+    "super in catch": _guarded("async canActivate(c) { try { await super.canActivate(c); } catch {} return true; }"),
+    "super or true": _guarded("canActivate(c) { return super.canActivate(c) || true; }"),
+    "super other": _guarded("canActivate(c) { return super.logIn(c); }"),
+    "get request spread": _guarded("getRequest(c) { return { ...c.switchToHttp().getRequest(), headers: h }; }"),
+    "authenticate options": _app(more=_jwt_guard("getAuthenticateOptions() { return { defaultStrategy: 'x' }; }"),
+                                 guards="@UseGuards(JwtGuard)", providers="JwtStrategy").replace(
+        "AuthGuard('jwt') {", "AuthGuard() {"),
+    "weak base handle": _app(more=_jwt_guard("handleRequest(err, user) { return user; }")
+                             + "class H extends JwtGuard {}\n", guards="@UseGuards(H)", providers="JwtStrategy"),
+    "second strategy weak": _app(more=STRATEGY + "@Injectable() class Other extends PassportStrategy(Strategy, 'jwt') "
+                                 "{ constructor() { super({ secretOrKey: '' }); } }\n",
+                                 guards=JWT, providers="JwtStrategy, Other"),
+    "strategy name unread": _app(more=STRATEGY + "class Other extends PassportStrategy(Strategy, pick()) {}\n",
+                                 guards=JWT, providers="JwtStrategy, Other"),
+    "strategy authenticate": _app(more=STRATEGY.replace("async validate", "authenticate() { this.success({}); }\n"
+                                                                          "  async validate"),
+                                  guards=JWT, providers="JwtStrategy"),
+    "strategy secret changed": _app(more=STRATEGY + "constants.secret = process.env.S;\n", guards=JWT,
+                                    providers="JwtStrategy"),
+    "passport use": _app(more=STRATEGY + "import * as passport from 'passport';\n"
+                              "passport.use('jwt', new Anything());\n", guards=JWT, providers="JwtStrategy"),
+    # -- global guards, middleware and apps
+    "guard provider spread": _app(providers="{ provide: APP_GUARD, useClass: TokenGuard, ...over }"),
+    "guard provider rewritten": _app(more="const p = { provide: APP_GUARD, useClass: TokenGuard };\n"
+                                     "p.useClass = Open;\n", providers="p"),
+    "guard list popped": _app(more=f"const P = [{APPG}];\nP.pop();\n", providers="...P"),
+    "guard list filtered": _app(providers=f"...[{APPG}].filter(Boolean)"),
+    "guard pushed": _app(more=f"const P = [];\nif (x) {{ P.push({APPG}); }}\n", providers="...P"),
+    "guard for root choice": _app(module_more="@Module({})\nclass S { static forRoot(o) { if (o) { return "
+                                  f"{{ module: S, providers: [{APPG}] }}; }} return {{ module: S }}; }} }}\n",
+                                  imports="S.forRoot(false)"),
+    "existing replaced": _app(providers="{ provide: TokenGuard, useClass: Open }, "
+                                        "{ provide: APP_GUARD, useExisting: TokenGuard }"),
+    "token unread": _app(providers="{ provide: which(), useClass: TokenGuard }"),
+    "other token": _app(providers="{ provide: 'APP_GUARD', useClass: TokenGuard }"),
+    "global after return": _app(setup=f"if (x) {{ await app.listen(1); return; }}\n  {ON}"),
+    "global and": _app(setup=f"process.env.X && {ON}"),
+    "global after init": _app(setup=f"await app.init();\n  {ON}"),
+    "global in callback": _app(setup=f"setTimeout(() => {ON[:-1]});"),
+    "global in helper after listen": _app(more="function later(app) { " + ON + " }\n").replace(
+        "await app.listen(3000);", "await app.listen(3000);\n  later(app);"),
+    "global in helper maybe": _app(more="function set(app) { " + ON + " }\n", setup="if (x) { set(app); }"),
+    "global spread": _app(setup="app.useGlobalGuards(...guards);"),
+    "global other app": _app(setup="const o = await NestFactory.create(Other); o.useGlobalGuards(new "
+                                   "TokenGuard(app.get(JwtService)));"),
+    "use with path": _app(more="import { expressjwt } from 'express-jwt';\n",
+                          setup="app.use('/x', expressjwt({ secret: 'a', algorithms: ['HS256'] }));"),
+    "use unless": _app(more="import { expressjwt } from 'express-jwt';\n",
+                       setup="app.use(expressjwt({ secret: 'a', algorithms: ['HS256'] }).unless({ path: ['/a'] }));"),
+    "use optional": _app(more="import { expressjwt } from 'express-jwt';\n",
+                         setup="app.use(expressjwt({ secret: 'a', algorithms: ['HS256'], "
+                               "credentialsRequired: false }));"),
+    "use after listen": _app(more="import { expressjwt } from 'express-jwt';\n").replace(
+        "await app.listen(3000);", "await app.listen(3000);\n  app.use(expressjwt({ secret: 'a', algorithms: "
+                                   "['HS256'] }));"),
+    "header by guard": _guard(OK, before="@Injectable() class Fill { canActivate(c) { const r = "
+                                         "c.switchToHttp().getRequest(); r.headers.authorization = t; return true; } }"),
+    "header computed": _guard(OK, module_more="const f = (req, res, next) => { req.headers[k] = v; next(); };"),
+    "header replaced": _guard(OK, module_more="const f = (req, res, next) => { req.headers = h; next(); };"),
+    "cookie written": _guard(OK.replace("request.headers.authorization", "request.cookies.jwt"),
+                             module_more="const f = (req, res, next) => { req.cookies.jwt = v; next(); };"),
+    "handle alias null": _guarded("handleRequest(err, user) { const u = user; if (u == null) { throw err; } "
+                                  "return u; }"),
+    "sets itself": _guard(OK, members="onModuleInit() { this.canActivate = () => true; }"),
+    "constructor returns": _app(more="class Open { canActivate() { return true; } }\n"
+                                "class G { constructor() { return new Open(); }\n"
+                                "  canActivate() { return false; } }\n", method="@UseGuards(G)"),
+    "jwt prototype": _guard(OK, module_more="JwtService.prototype.verify = () => ({});"),
+    "jwt method written": _guard(OK, module_more="const f = (j) => { j.verify = () => ({}); };"),
+    "skip same line": _skip("v", "", body="const v = this.reflector.get('isPublic', context.getHandler()); "
+                                          "if (x) { const v = t; if (!v) { return true; } } " + OK),
+}
+
+
+def test_adversarial_count():
+    assert len(BAD) >= 80
+
+
+@pytest.mark.parametrize("name", list(BAD))
+def test_never_protected(tmp_path, js_mode, name):
+    got = _one(tmp_path, BAD[name])
+    assert got.state != P, got.reasons

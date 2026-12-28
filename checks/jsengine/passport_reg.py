@@ -98,7 +98,7 @@ def _extract_jwt(model, rel, fn, e) -> bool:
                                and "ExtractJwt." in o.key for o in found)
 
 
-def _jwt_refusal(model, rel, fn, args) -> str | None:
+def _jwt_refusal(model, rel, fn, args, accepted=keys.accepted) -> str | None:
     if not args:
         return "passport-jwt has no options"
     for opts in option_sets(model, rel, args[0], fn):
@@ -111,7 +111,7 @@ def _jwt_refusal(model, rel, fn, args) -> str | None:
             return f"the passport-jwt option {other[0]} is not one the engine reads"
         if "secretOrKey" not in opts:
             return "passport-jwt has no secretOrKey"
-        ok, reason = keys.accepted(model, rel, fn, opts["secretOrKey"])
+        ok, reason = accepted(model, rel, fn, opts["secretOrKey"])
         if not ok:
             return reason or "secretOrKey is empty, a function or cannot be read"
         if "jwtFromRequest" not in opts or not _extract_jwt(model, rel, fn, opts["jwtFromRequest"]):
