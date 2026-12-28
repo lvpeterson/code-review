@@ -22,6 +22,9 @@ from checks.javaengine.ir import FileIR, iter_types
 # Build-output names are pruned only as direct children of a module dir (they are
 # also legal Java package names deeper down), so the walk must not drop them.
 _BUILD_OUT = {"target", "build", "out", ".gradle", "bin"}
+# skipped names that are also legal Java package names
+_PACKAGE_LIKE = {"vendor", "dist", "obj", "venv", "node_modules"}
+_SOURCE_TREE = re.compile(r"/(?:src/main/(?:java|kotlin|groovy|scala|resources|webapp)|grails-app)/")
 _TEST_ROOTS = ("src/test", "src/it", "src/integrationTest")
 _TEST_DIR_NAMES = {"test", "tests"}
 _GRADLE_SCRIPTS = {"build.gradle.kts", "settings.gradle.kts"}
@@ -463,16 +466,38 @@ def _is_test_path(rel_in_module: str) -> bool:
     return len(parts) > 1 and parts[0] in _TEST_DIR_NAMES
 
 
+def _in_source_tree(rel: str, name: str, declared: set[str]) -> bool:
+    """True when the directory `rel` may be a Java package: under (or on the way to) a source root."""
+    if any(rel.startswith(d + "/") or (d + "/").startswith(rel + "/") for d in declared):
+        return True
+    padded = f"/{rel}"
+    if _SOURCE_TREE.search(padded):
+        return True
+    # Ant and Eclipse layouts keep packages straight under src/
+    inside = padded.partition("/src/")[2]
+    return name != "node_modules" and "/" in inside and inside.split("/", 1)[0] != "main"
+
+
 def _walk(root: Path) -> list[str]:
     """All files under root as POSIX relative paths, with build output pruned. core.fsutil.walk reads each real
-    folder once, so linked workspace folders cannot make the scan run without end."""
+    folder once, so linked workspace folders cannot make the scan run without end. Vendored-code names are
+    pruned only outside source trees, where they cannot be package names."""
     skip = _SKIP_DIRS - _BUILD_OUT
     found: list[str] = []
+    declared: set[str] = set()     # <sourceDirectory> of the POMs walked so far
     for dirpath, dirnames, filenames in walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in skip)
         base = Path(dirpath).relative_to(root).as_posix()
-        for name in sorted(filenames):
-            found.append(name if base == "." else f"{base}/{name}")
+        base = "" if base == "." else base
+        prefix = f"{base}/" if base else ""
+        if "pom.xml" in filenames:
+            pom = _parse_pom(Path(dirpath) / "pom.xml")
+            source = _pom_source_dir(pom) if pom is not None else None
+            target = _rel_join(base, source) if source else None
+            if target:
+                declared.add(target)
+        dirnames[:] = sorted(d for d in dirnames if d not in skip
+                             or (d in _PACKAGE_LIKE and _in_source_tree(prefix + d, d, declared)))
+        found += [prefix + name for name in sorted(filenames)]
     return found
 
 

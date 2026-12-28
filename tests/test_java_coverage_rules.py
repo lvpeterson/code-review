@@ -152,3 +152,32 @@ def test_missing_grammar_is_a_finding(tmp_path, monkeypatch):
     assert ids(fs) == [("JAVA-PARSE-001", "high", "REVIEW")] and "tree-sitter-java" in fs[0].description
     _, fs = run(tmp_path / "b", {"pom.xml": "<project/>"})
     assert [(f.check_id, f.file, f.line) for f in fs] == [("JAVA-PARSE-001", "pom.xml", 1)]
+
+
+_VENDOR = ('package com.example.vendor; import org.springframework.web.bind.annotation.*; '
+           '@RestController class C { @GetMapping("/v") void a() {} }')
+
+
+@pytest.mark.parametrize("path", [
+    "src/main/java/com/example/vendor/C.java",
+    "app/src/main/java/com/example/dist/obj/venv/node_modules/C.java",
+    "src/com/example/vendor/C.java",
+])
+def test_package_named_like_a_skipped_dir_is_listed(tmp_path, path):
+    write_tree(tmp_path, {path: _VENDOR})
+    m = fresh_model(tmp_path)
+    assert [f.path for f in m.files] == [path]
+    assert [r.path for r in routes_spring.discover(m)] == ["/v"]
+
+
+def test_declared_source_dir_is_not_skipped(tmp_path):
+    pom_xml = "<project><build><sourceDirectory>vendor/java</sourceDirectory></build></project>"
+    write_tree(tmp_path, {"pom.xml": pom_xml, "vendor/java/com/example/C.java": _VENDOR})
+    assert [f.path for f in fresh_model(tmp_path).files] == ["vendor/java/com/example/C.java"]
+
+
+def test_vendored_trees_outside_sources_stay_skipped(tmp_path):
+    write_tree(tmp_path, {p: "x" for p in (
+        "vendor/a.java", "node_modules/a.java", "web/dist/a.js", "src/main/frontend/node_modules/a.js",
+        "src/web/node_modules/a.js", "src/main/webapp/vendor/a.js", "keep.txt")})
+    assert fresh_model(tmp_path).all_files == ["keep.txt", "src/main/webapp/vendor/a.js"]
