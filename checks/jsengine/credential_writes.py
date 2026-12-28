@@ -49,6 +49,7 @@ class _Project:
         self.values: dict = {}  # {sym: the values it may hold}
         self.returns: dict = {}  # {(rel, function id): the values it may return}
         self.mixed: set = set()  # parameters that are also given something else
+        self.nest = any(i.spec.startswith("@nestjs/") for f in model.ir.values() for i in f.imports)
         self.named_returns: dict = {}  # {name: what the functions of NestJS files with that name return}
         self.named_given: dict = {}  # {(name, position): what calls nothing resolves have given them}
         self.methods: dict = {}  # {(rel, class id): {name: its method}}
@@ -891,8 +892,9 @@ class _File:
         if holder not in _HOLDERS or len(p) > 2:
             return
         if len(p) == 2:
-            # `authorization` among the headers is judged above
-            if not (holder == "headers" and p[1] and _lower(p[1]) == "authorization") \
+            # `authorization` among the headers is judged above; in a NestJS project a cookie of that
+            # name is a value like any other
+            if not (p[1] and _lower(p[1]) == "authorization" and (holder == "headers" or not self.project.nest)) \
                     and not self.client_value(value, fn):
                 self.project.written.add((holder, _name(holder, p[1])))
         elif isinstance(value, dict) and value.get("k") == "obj":
