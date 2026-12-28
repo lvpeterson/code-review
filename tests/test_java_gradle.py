@@ -643,3 +643,76 @@ def test_a_custom_task_name_is_shared_with_applied_scripts(tmp_path, parent, scr
 ])
 def test_an_unused_custom_packaging_task_changes_nothing(tmp_path, body):
     assert gradle_app(tmp_path, body) == ("protected", [])
+
+
+# -- helpers called inside packaging values ---------------------------------------------------------------------------
+_H = "def slim(t) { t.%s; '1' }\n" % _X
+_HELPERS = {
+    "def-local": (_H + "bootJar { def x = slim(it) }", False),
+    "classpath": ("def filterSec(c) { c.filter { !it.name.contains('security') } }\n"
+                  "bootJar { classpath = filterSec(classpath) }", False),
+    "depends-on": (_H + "bootJar { dependsOn slim(it) }", False),
+    "depends-on-this": (_H + "bootJar { dependsOn slim(this) }", False),
+    "main-class": (_H + "bootJar { mainClass = slim(it) }", False),
+    "version": (_H + "bootJar { archiveVersion = slim(it) }", False),
+    "version-delegate": (_H + "bootJar { archiveVersion = slim(delegate) }", False),
+    "manifest": (_H + "bootJar { manifest { attributes 'a': slim(it) } }", False),
+    "interpolation": (_H + 'bootJar { archiveFileName = "a-${slim(it)}.jar" }', False),
+    "enabled": (_H + "bootJar { enabled = slim(it) }", False),
+    "weak-jar": (_H + "jar { archiveVersion = slim(it) }", False),
+    "outside-block": (_H + "bootJar.archiveVersion = slim(bootJar)", False),
+    "other-argument": ("def pick(x) { x }\nbootJar { archiveVersion = pick('1') }", False),
+    "ext-closure": ("ext.slim = { it.classpath = files(); '1' }\nbootJar { archiveVersion = ext.slim(it) }", False),
+    "ext-block": ("ext {\n slim = { it.classpath = files(); '1' }\n}\nbootJar { archiveVersion = slim(it) }", False),
+    "closure-call": ("def slim = { it.classpath = files(); '1' }\nbootJar { archiveVersion = slim.call(it) }", False),
+    "closure-passed": ("def slim = { classpath = files() }\nbootJar { dependsOn it.with(slim) }", False),
+    "no-arg-mentions-task": ("def slim() { bootJar.classpath = files(); '1' }\njar { archiveVersion = slim() }", False),
+    "kotlin": ('fun slim(t: Any): String { return "1" }\ntasks.bootJar { mainClass.set(slim(this)) }', True),
+}
+
+
+@pytest.mark.parametrize("key", _HELPERS)
+def test_a_helper_that_may_receive_the_task_is_unknown(tmp_path, key):
+    check_unknown(tmp_path, _HELPERS[key])
+
+
+def test_a_helper_declared_in_the_parent_script_counts_in_an_applied_one(tmp_path):
+    check_unknown(tmp_path, ("ext.slim = { it.classpath = files() }\napply from: 'p.gradle'", False),
+                  {"p.gradle": "bootJar { archiveVersion = slim(it) }\n"})
+
+
+def test_a_helper_without_arguments_changes_nothing(tmp_path):
+    body = "def v() { '1' }\njar { archiveVersion = v() }\nbootJar { archiveVersion = v()\n archiveClassifier = \"${v()}\" }"
+    assert gradle_app(tmp_path, body) == ("protected", [])
+
+
+# -- rename and relocate ----------------------------------------------------------------------------------------------
+_RENAMES = {
+    "rename-regex": ("bootJar { rename '(.*)security(.*).jar', '$1.bin' }", False),
+    "rename-name": ("bootJar { rename 'spring-security-web-(.*)', 'x-$1' }", False),
+    "rename-starter": ("war { rename('spring-boot-starter-security', 'x') }", False),
+    "rename-all": ('tasks.bootJar { rename("(.*)", "a-$1") }', True),
+    "rename-closure": ("bootJar { rename { it.replace('security', 'x') } }", False),
+    "rename-variable": ("def p = slim()\nbootJar { rename p, 'x' }", False),
+    "rename-member": ("bootJar.rename '(.*).jar', '$1.bin'", False),
+    "rename-jar-block": ("jar { from(configurations.runtimeClasspath.collect { zipTree(it) })\n"
+                         " rename '(.*)security(.*)', 'x' }", False),
+    "relocate": ("shadowJar { relocate 'org.springframework.security', 'x.sec' }", False),
+    "relocate-parent": ("shadowJar { relocate 'org.springframework', 'x.s' }", False),
+    "relocate-child": ("shadowJar { relocate('org.springframework.security.web', 'x.s') }", False),
+    "relocate-slashes": ("shadowJar { relocate 'org/springframework/security', 'x/s' }", False),
+    "relocate-variable": ("def p = slim()\nshadowJar { relocate p, 'x' }", False),
+}
+
+
+@pytest.mark.parametrize("key", _RENAMES)
+def test_a_rename_or_relocate_of_security_is_unknown(tmp_path, key):
+    check_unknown(tmp_path, _RENAMES[key])
+
+
+@pytest.mark.parametrize("body", [
+    "shadowJar { relocate 'com.google', 'x.google'\n relocate('org.springframework.boot.loader', 'x.l') }",
+    "bootJar { rename 'application-prod.properties', 'application.properties' }",
+])
+def test_an_unrelated_rename_or_relocate_changes_nothing(tmp_path, body):
+    assert gradle_app(tmp_path, body) == ("protected", [])

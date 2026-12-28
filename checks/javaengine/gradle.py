@@ -1553,6 +1553,8 @@ _KINDS = ("strong", "weak", "zip")           # strongest first
 class BuildNames:
     """Names a build declares: its own packaging tasks (and the variables that hold them), by kind."""
     tasks: dict = field(default_factory=dict)       # name -> "strong" / "weak" (a plain Jar) / "zip"
+    methods: set = field(default_factory=set)       # functions the build declares
+    closures: set = field(default_factory=set)      # variables and `ext` properties that hold a closure
 
     def add(self, name: str, kind: str) -> None:
         if name in _NET_NAMES or name in ("", "it", "this", "project", "tasks"):
@@ -1564,6 +1566,8 @@ class BuildNames:
     def merge(self, other: "BuildNames") -> None:
         for name, kind in other.tasks.items():
             self.add(name, kind)
+        self.methods |= other.methods
+        self.closures |= other.closures
 
     def named(self, *kinds: str) -> frozenset:
         return frozenset(n for n, k in self.tasks.items() if k in kinds)
@@ -1607,28 +1611,67 @@ def _note_names(T: list, out: BuildNames) -> None:
                 out.add(T[v].name, kind)
 
 
+_NOT_A_TYPE = frozenset({"task", "if", "for", "while", "switch", "catch", "new", "return"})
+_CLOSURE_MAKERS = frozenset({"Action", "closureOf", "delegateClosureOf", "KotlinClosure1", "KotlinClosure2", "extra"})
+
+
+def _note_callables(T: list, in_ext: bool, out: BuildNames) -> None:
+    n = len(T)
+    words = [_net_text(t) for t in T]
+    for k in range(n - 2):                      # `def slim(t) {`, `String slim(t) {`, `fun BootJar.slim() = ...`
+        if T[k].kind != "id" or not _is_open(T[k + 1], "("):
+            continue
+        m = _match(T, k + 1)
+        if m is None or m + 1 >= n:
+            continue
+        body = T[m + 1].kind == "block" or words[m + 1] == "throws"
+        if "fun" in words[:k] and (body or _is_op(T[m + 1], "=", ":")):
+            out.methods.add(T[k].name)
+        elif body and k and (T[k - 1].kind == "id" and T[k - 1].name not in _NOT_A_TYPE or _is_op(T[k - 1], ">")
+                             or T[k - 1].kind == "close"):
+            out.methods.add(T[k].name)
+    if words[:2] == ["ext", ""] and n > 3 and words[2] == "set" or words[:1] == ["set"] and in_ext:
+        for k in range(n - 1):                  # `ext.set('slim', { })`
+            if _is_open(T[k], "(") and T[k + 1].kind == "str" and any(t.kind == "block" for t in T[k:]):
+                out.closures.add(T[k + 1].value)
+                break
+    eq = next((k for k, t in enumerate(T) if _is_op(t, "=") or (t.kind == "id" and t.name == "by")), None)
+    if not eq or eq + 1 >= n:
+        return
+    holds = T[eq + 1].kind == "block" or (words[eq + 1] in _CLOSURE_MAKERS and any(t.kind == "block" for t in T[eq:])) \
+        or any(t.kind == "op" and t.text == "&" for t in T[eq:])
+    if not holds:
+        return
+    if T[0].kind == "id" and T[0].name in _DECL_KEYWORDS and n > 1 and T[1].kind == "id":
+        out.closures.add(T[1].name)
+    elif in_ext or {"ext", "extra"}.intersection(words[:eq]) or T[0].name[:1].isupper() if T[0].kind == "id" else False:
+        k = eq - 1
+        while k >= 0 and T[k].kind == "close":
+            k -= 1
+        if k >= 0 and T[k].kind in ("id", "str"):
+            out.closures.add(_net_text(T[k]))
+
+
 def build_names(text: str, kotlin: bool = False) -> BuildNames:
     """The names one build or applied script declares. Never raises on odd input; a too deep file declares none."""
     lexed = tokenize(_strip_bom(text), kotlin)
+    return BuildNames() if lexed.deep else _names_of(build_tree(lexed.tokens))
+
+
+def _names_of(tree: list) -> BuildNames:
+    """The names declared in the statements. A statement too long to be read declares none."""
     out = BuildNames()
-    if lexed.deep:
-        return out
-    for st in _all_stmts(build_tree(lexed.tokens)):
-        _note_names(st.toks, out)
-    return out
-
-
-def _all_stmts(stmts: list):
-    """Every statement, nested blocks and `${...}` code included."""
-    work = list(reversed(stmts))
+    work = [(s, False) for s in tree]
     while work:
-        st = work.pop()
+        st, in_ext = work.pop()
         if not st.toks:
             continue
-        yield st
-        inner = [Stmt(t.inner, st.blocks) for t in st.toks if t.kind == "str" and t.inner]
-        inner += [s for t in st.toks if t.kind == "block" for s in st.blocks[t.index].stmts]
-        work += reversed(inner)
+        if len(st.toks) <= _MAX_STMT:
+            _note_names(st.toks, out)
+            _note_callables(st.toks, in_ext, out)
+        in_ext = in_ext or _net_text(st.toks[0]) in ("ext", "extra")
+        work += [(s, in_ext) for t in st.toks if t.kind == "block" for s in st.blocks[t.index].stmts]
+    return out
 
 
 class _Net:
@@ -1980,6 +2023,78 @@ class _Net:
                             or t.name not in _NET_SOURCES and not _NET_TASK_SOURCE.fullmatch(t.name)):
                         return False
         return True
+
+
+_PKG_SECURITY = "org.springframework.security"
+_EXT_RECEIVERS = frozenset({"ext", "extra"})
+
+
+def _calls_helper(T: list, k: int, names: BuildNames) -> bool:
+    """True when T[k], a name the build declares as a function or closure, may be handed the task there: it is called
+    with arguments, or (a closure) passed on as a value."""
+    name, n = T[k].name, len(T)
+    prev = T[k - 1] if k else None
+    nxt = T[k + 1] if k + 1 < n else None
+    if prev is not None and prev.kind == "id" and prev.name in _DECL_KEYWORDS | {"fun"}:
+        return False
+    if nxt is not None and _is_op(nxt, ":", "="):
+        return False
+    a = k + 1
+    if nxt is not None and _is_op(nxt, ".") and k + 2 < n and _net_text(T[k + 2]) in ("call", "doCall"):
+        a = k + 3
+    if a < n and _is_open(T[a], "("):
+        m = _match(T, a)
+        return m is None or m > a + 1 or (m + 1 < n and T[m + 1].kind == "block")
+    if a < n and (T[a].kind in ("str", "num", "block") or (T[a].kind == "id" and T[a].name not in _PKG_WORDS)):
+        return True
+    if name not in names.closures or (nxt is not None and _is_op(nxt, ".")):
+        return False
+    return not (prev is not None and _is_op(prev, ".", "?.") and (k < 2 or _net_text(T[k - 2]) not in _EXT_RECEIVERS))
+
+
+def _renames_security(T: list, k: int) -> bool:
+    """`rename` or `relocate` at T[k] whose pattern is not a literal, or may move a security jar or class."""
+    n = len(T)
+    a = k + 1
+    if a < n and _is_open(T[a], "("):
+        a += 1
+    if a >= n or T[a].kind != "str" or T[a].interp or (a + 1 < n and _is_op(T[a + 1], "+", ".")):
+        return a < n and not _is_op(T[a], *_ASSIGN)
+    pattern = _lit(T[a])
+    if any(w in pattern.lower() for w in ("spring-security", "spring-boot-starter-security")):
+        return True
+    if T[k].name == "relocate":
+        p = pattern.replace("/", ".").strip(".")
+        return _PKG_SECURITY.startswith(p) or p.startswith(_PKG_SECURITY)
+    if not (re.search(r"[*+?()\[\]{}|^$\\.]", pattern) or any(w in pattern.lower() for w in ("spring", "security", "jar"))):
+        return False                            # a plain short word, as in `rename 'a', 'b'`
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        return True
+    return any(rx.search(x.rsplit("/", 1)[-1]) for x in _pkg_subjects(False) if x.endswith(".jar"))
+
+
+def _pkg_unsafe_call(st, names: BuildNames) -> int | None:
+    """The position of the first helper call, `rename` or `relocate` in a packaging statement (its blocks and `${}` code
+    included) that may change what is packaged."""
+    helpers = names.methods | names.closures
+    work = [(st.toks, st.blocks)]
+    while work:
+        T, blocks = work.pop()
+        if len(T) > _MAX_STMT:
+            return T[0].pos
+        for k, t in enumerate(T):
+            if t.kind == "block":
+                work += [(s.toks, s.blocks) for s in blocks[t.index].stmts]
+            elif t.kind == "str" and t.inner:
+                work.append((t.inner, blocks))
+            elif t.kind == "id":
+                if t.name in ("rename", "relocate") and _renames_security(T, k):
+                    return t.pos
+                if t.name in helpers and _calls_helper(T, k, names):
+                    return t.pos
+    return None
 
 
 def _dep_head(h: str) -> bool:
@@ -3129,6 +3244,10 @@ class _Analyzer:
         ref = _pkg_ref(T, in_tasks, self._pkg_alias)
         if ref is None:
             return
+        pos = _pkg_unsafe_call(st, self.custom)
+        if pos is not None:
+            name = next((_net_text(t) for t in T if _net_text(t) in _NET_NAMES | set(self.custom.tasks)), "jar")
+            self.unsafe.append((name, pos))
         if ref.alias is not None and ref.rest is None:
             self._pkg_alias[ref.alias] = (ref.weak, ref.classes)
         if ref.rest is not None and ref.name is not None and ref.name not in self._pkg_alias and self._declared(ref.name):
@@ -3147,9 +3266,10 @@ class _Analyzer:
         """Every mention of a packaging task that no known form covers leaves the packaged jars unknown."""
         net = _Net(self.declared, self._pkg_done, self.catalogs, self.custom)
         net.walk(tree)
-        if net.found:
-            self._emit_global(_Ctx(), net.found[0][1], None, None, False, None)
-        self.unread_tasks = list(dict.fromkeys((name, self._line(pos)) for name, pos in net.found))
+        found = self.unsafe + net.found
+        if found:
+            self._emit_global(_Ctx(), found[0][1], None, None, False, None)
+        self.unread_tasks = list(dict.fromkeys((name, self._line(pos)) for name, pos in found))
 
     def _pkg_body(self, stmts: list, env: _PkgEnv, ctx: _Ctx) -> None:
         for st in stmts:
@@ -4129,17 +4249,19 @@ def scan_build(text: str, kotlin: bool = False, catalogs=("libs",), names: Build
     lexed = tokenize(text, kotlin)
     a = _Analyzer(text, frozenset(catalogs), lexed.balanced)
     a.declared = _declared_names(lexed.tokens)
-    a.custom = build_names(text, kotlin)
-    if names is not None:
-        a.custom.merge(names)
-    for name, kind in a.custom.tasks.items():
-        if kind != "zip":
-            a._pkg_alias[name] = (kind == "weak", True)
+    a.unsafe = []
+    a.custom = BuildNames()
     if lexed.deep:
         a.issues.append(f"nesting is deeper than {_MAX_DEPTH} levels; the file is read as unbalanced")
         a.flat(lexed.tokens)
     else:
         tree = build_tree(lexed.tokens)
+        a.custom = _names_of(tree)
+        if names is not None:
+            a.custom.merge(names)
+        for name, kind in a.custom.tasks.items():
+            if kind != "zip":
+                a._pkg_alias[name] = (kind == "weak", True)
         a.walk(tree, _Ctx())
         if lexed.balanced:
             a.packaging_net(tree)

@@ -1122,7 +1122,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     def safe_scan(rel: str, raw: str, catalogs: tuple[str, ...], kts: bool):
         """The scan of one build file, or the note saying why it could not be scanned."""
         try:
-            extra = {"names": build_names} if build_names.tasks else {}
+            extra = {"names": build_names} if build_names != gradle.BuildNames() else {}
             return gradle.scan_build(raw, kts, catalogs, **extra)
         except Exception as exc:        # a scanner bug must not take the whole project model down
             return f"{rel}: could not be scanned ({type(exc).__name__}); its dependencies are unknown"
