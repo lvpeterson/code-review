@@ -1,4 +1,5 @@
-"""The installed `next` version of one app, read from its lock file (CVE-2025-29927).
+"""The installed `next` version of one app, read from its lock file, and whether a published middleware
+bypass is known to reach it (CVE-2025-29927 and later ones).
 
 `installed()` gives a version only when nothing leaves it in doubt. Anything unexpected -- a second kind of
 lock file, an alias, a link, an override that disagrees, a stale or unreadable file -- gives no version and
@@ -12,17 +13,33 @@ import os
 import re
 import stat
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from core.fsutil import is_link
 
 MAX_BYTES = 32 * 1024 * 1024
-FIXED = "12.3.5, 13.5.9, 14.2.25, 15.2.3 and later of those majors, and every version from 16.0.0"
-_FIXES = {12: (3, 5), 13: (5, 9), 14: (2, 25), 15: (2, 3)}
+# The advisories by which a request goes around middleware on ordinary setups, as read on CHECKED
+# (affected from, up to the first release without it):
+#   CVE-2024-51479  9.5.5 to 14.2.15       path-based checks
+#   CVE-2025-29927  12.0.0 to 12.3.5, 13.0.0 to 13.5.9, 14.0.0 to 14.2.25, 15.0.0 to 15.2.3
+#   CVE-2026-44575  15.2.0 to 15.5.16, 16.0.0 to 16.2.5   App Router `.rsc` URLs
+#   CVE-2026-45109  15.2.0 to 15.5.18, 16.0.0 to 16.2.6   the same with Turbopack
+#   CVE-2026-44574  15.4.0 to 15.5.16, 16.0.0 to 16.2.5   dynamic routes
+# Those that need a special setup never leave a route protected, so they set no version here but for
+# CVE-2026-64642 (`i18n` with one locale, Turbopack), which 16.2.11 also covers: CVE-2026-44573 and
+# CVE-2026-64642 need `i18n`, CVE-2026-154809 a matcher with `has` or `missing`.
+CHECKED = "2026-12-28"
+_FIRST_FIXED = {14: (2, 25), 15: (5, 18), 16: (2, 11)}  # 13.x and older have no release without them
+_NO_ADVISORY = 17  # no advisory names this major or a later one
+FIXED = (", ".join(f"{major}.{a}.{b}" for major, (a, b) in list(_FIRST_FIXED.items())[:-1])
+         + " and {}.{}.{} in their majors, none in 13.x or older, and releases from {}.0.0 have no known bypass "
+           "as of {}".format(max(_FIRST_FIXED), *_FIRST_FIXED[max(_FIRST_FIXED)], _NO_ADVISORY, CHECKED))
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?", re.ASCII)
 _KINDS = {"package-lock.json": "npm", "npm-shrinkwrap.json": "npm", "pnpm-lock.yaml": "pnpm",
           "yarn.lock": "yarn", "bun.lock": "bun", "bun.lockb": "bun"}
 _DEPS = ("dependencies", "devDependencies", "optionalDependencies")
 _NEXT_KEY = re.compile(r"(?:^|/|>)next(?:@|$)")
+_CATALOG = re.compile(r"catalog:[\w.-]*", re.ASCII)
 
 
 class _Unreadable(Exception):
@@ -30,12 +47,33 @@ class _Unreadable(Exception):
 
 
 def fixed(version: str) -> bool:
-    """A release with the fix. A pre-release or build suffix is not shown to be one."""
+    """A release that no listed advisory reaches. A pre-release or build suffix is not shown to be one."""
     m = _VERSION.fullmatch(version)
     if not m or m.group(4) or m.group(5):
         return False
     major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    return major >= 16 or major in _FIXES and (minor, patch) >= _FIXES[major]
+    return major >= _NO_ADVISORY or major in _FIRST_FIXED and (minor, patch) >= _FIRST_FIXED[major]
+
+
+def unlisted(version: str) -> bool:
+    """A release of a major no advisory names: nothing is known against it, which is not a fix."""
+    return fixed(version) and int(version.split(".")[0]) >= _NO_ADVISORY
+
+
+def line_fix(version: str) -> str:
+    """What the release line of a plain version offers."""
+    major = int(version.split(".")[0])
+    if major >= _NO_ADVISORY:
+        return f"releases from {_NO_ADVISORY}.0.0 have no known bypass as of {CHECKED}"
+    if major not in _FIRST_FIXED:
+        return f"{major}.x has no fixed version"
+    return "the first fixed version of {0}.x is {0}.{1}.{2}".format(major, *_FIRST_FIXED[major])
+
+
+def _exact(spec: str) -> str | None:
+    """The one version a request names (`14.2.25`, `=14.2.25`), None for anything else."""
+    version = spec.removeprefix("=")
+    return version if _VERSION.fullmatch(version) else None
 
 
 def installed(root: Path, app: str) -> tuple[str | None, str]:
@@ -96,7 +134,8 @@ def _map(data, key) -> dict:
     return value
 
 
-_LINE = re.compile(r"""( *)('(?:[^']|'')*'|"[^"\\]*"|[^\s'"#&*!|>{\[\-?<][^:]*?|-[^\s:][^:]*?):(?: +(.*?))? *""")
+# matched against a line without its trailing spaces: no two parts can share a run of spaces
+_LINE = re.compile(r"""( *)('(?:[^']|'')*'|"[^"\\]*"|[^\s'"#&*!|>{\[\-?<][^:]*?|-[^\s:][^:]*?):(?: +([^ ].*))?""")
 
 
 def _scalar(text: str) -> str:
@@ -120,7 +159,7 @@ def _yaml(text: str, wanted: tuple, name: str) -> dict:
         indented = line[0] in " \t"
         if skipping and (indented or bare.startswith("- ")):
             continue
-        m = _LINE.fullmatch(line)
+        m = _LINE.fullmatch(line.rstrip(" "))
         if not m:
             raise _Unreadable(f"{name} has a line that could not be read")
         indent, key, value = len(m.group(1)), _scalar(m.group(2)), m.group(3)
@@ -180,7 +219,8 @@ def _spec(manifest: dict) -> str | None:
     if not specs:
         return None
     spec = specs[0]
-    if any(s != spec for s in specs) or not isinstance(spec, str) or ":" in spec or "/" in spec:
+    if any(s != spec for s in specs) or not isinstance(spec, str) or "/" in spec \
+            or ":" in spec and not _CATALOG.fullmatch(spec):
         raise _Unreadable("package.json asks for `next` by an alias, a path, a URL or in two ways")
     return spec
 
@@ -231,11 +271,18 @@ def _project(root: Path, app: str):
 # Each reader gives the version the lock records for the app at `rel` below the lock's folder, None when the
 # lock does not list that app.
 
+def _other_scope(url: str) -> bool:
+    """Does the path of a tarball URL name `@scope/next`, another package than `next`?"""
+    parts = unquote(urlsplit(url).path).split("/")
+    return any(a.startswith("@") and b == "next" for a, b in zip(parts, parts[1:]))
+
+
 def _registry(version, resolved) -> str:
     if not isinstance(version, str) or not _VERSION.fullmatch(version):
         raise _Unreadable("the `next` entry of the lock file is not a plain version")
     if resolved is not None and not (isinstance(resolved, str) and resolved.startswith(("https://", "http://"))
-                                     and resolved.split("#")[0].endswith(f"/next-{version}.tgz")):
+                                     and resolved.split("#")[0].endswith(f"/next-{version}.tgz")
+                                     and not _other_scope(resolved)):
         raise _Unreadable("`next` does not come from a registry")
     return version
 
@@ -255,11 +302,11 @@ def _npm(path: Path, rel: str, specs: set, folder: Path) -> str | None:
         version = _npm_entry(_map(data, "dependencies").get("next"))
         # v1 does not record what was asked for: hold the version against package.json
         for spec in specs:
-            m = re.fullmatch(r"([\^~]?)(\d+)\.(\d+)\.(\d+)", spec, re.ASCII)
+            m = re.fullmatch(r"([\^~=]?)(\d+)\.(\d+)\.(\d+)", spec, re.ASCII)
             have = _VERSION.fullmatch(version)
             want = tuple(int(x) for x in m.groups()[1:]) if m else None
             got = tuple(int(x) for x in have.groups()[:3])
-            keep = {"": 3, "~": 2, "^": 1}[m.group(1)] if m else 0
+            keep = {"": 3, "=": 3, "~": 2, "^": 1}[m.group(1)] if m else 0
             if not m or got < want or got[:keep] != want[:keep]:
                 raise _Unreadable(f"{path.name} may be older than package.json")
         return version
@@ -284,10 +331,30 @@ def _npm(path: Path, rel: str, specs: set, folder: Path) -> str | None:
     raise _Unreadable(f"{path.name} has no `next` entry for the app")
 
 
+def _catalog(spec: str, data: dict, folder: Path, version: str) -> None:
+    """Give up unless the lock and pnpm-workspace.yaml agree that the catalog `spec` names gave `version`."""
+    name = spec.removeprefix("catalog:") or "default"
+    text = _text(folder / "pnpm-workspace.yaml")
+    workspace = {} if text is None else _yaml(text, ("catalog", "catalogs"), "pnpm-workspace.yaml")
+    named = _map(workspace, "catalogs")
+    if name == "default" and "catalog" in workspace:
+        if "default" in named:
+            raise _Unreadable("pnpm-workspace.yaml has two default catalogs")
+        entries = _map(workspace, "catalog")
+    else:
+        entries = _map(named, name)
+    wanted = entries.get("next")
+    locked = _map(_map(_map(data, "catalogs"), name), "next")
+    if not isinstance(wanted, str) or locked.get("specifier") != wanted or locked.get("version") != version \
+            or _exact(wanted) not in (None, version):
+        raise _Unreadable("the catalog of the lock file and pnpm-workspace.yaml do not agree on `next`")
+
+
 def _pnpm(path: Path, rel: str, specs: set, folder: Path) -> str | None:
     text = _text(path)
-    data = _yaml(text, ("lockfileVersion", "importers", "specifiers", "overrides", "patchedDependencies", *_DEPS),
-                 path.name)
+    catalog = next((s for s in specs if _CATALOG.fullmatch(s)), None)
+    data = _yaml(text, ("lockfileVersion", "importers", "specifiers", "overrides", "patchedDependencies", *_DEPS,
+                        *(("catalogs",) if catalog else ())), path.name)
     kind = data.get("lockfileVersion")
     if not isinstance(kind, str) or kind.split(".")[0] not in ("5", "6", "7", "9"):
         raise _Unreadable(f"{path.name} has an unknown lockfileVersion")
@@ -323,8 +390,10 @@ def _pnpm(path: Path, rel: str, specs: set, folder: Path) -> str | None:
     if len(versions) != 1:
         raise _Unreadable(f"{path.name} does not give one version of `next` for the app")
     version = versions.pop()
-    if not asked <= specs or any(v != version for v in values):
+    if not asked <= ({catalog} if catalog else specs) or any(v != version for v in values):
         raise _Unreadable(f"{path.name} records another request for `next` than package.json")
+    if catalog:
+        _catalog(catalog, data, folder, version)
     return version
 
 
@@ -346,6 +415,7 @@ def _member(folder: Path, rel: str) -> bool:
 def _yarn(path: Path, rel: str, specs: set, folder: Path) -> str | None:
     entries: list = []  # (descriptors, fields)
     for line in _text(path).replace("\r\n", "\n").split("\n"):
+        line = line.rstrip(" ")
         if not line.strip() or line.startswith("#"):
             continue
         if line[0] != " ":
@@ -353,12 +423,12 @@ def _yarn(path: Path, rel: str, specs: set, folder: Path) -> str | None:
                 raise _Unreadable(f"{path.name} has a line that could not be read")
             entries.append(([d.strip().strip('"') for d in line[:-1].split(",")], {}))
             continue
-        m = re.fullmatch(r"""  (version|resolved|resolution):? +"?([^"]*)"? *""", line)
+        m = re.fullmatch(r"""  (version|resolved|resolution):? "?([^"]*)"?""", line)
         if m:
             if not entries or m.group(1) in entries[-1][1]:
                 raise _Unreadable(f"{path.name} gives a field twice")
             entries[-1][1][m.group(1)] = m.group(2)
-        elif line.startswith("\t"):
+        elif line.startswith("\t") or re.match(r"  (?:version|resolved|resolution)(?![\w-])", line):
             raise _Unreadable(f"{path.name} has a line that could not be read")
     berry = any(d == ["__metadata"] for d, _ in entries)
     if rel:
@@ -384,10 +454,28 @@ def _yarn(path: Path, rel: str, specs: set, folder: Path) -> str | None:
 _READERS = {"npm": _npm, "pnpm": _pnpm, "yarn": _yarn}
 
 
+def _applied(kind: str, folder: Path, spec: str) -> set:
+    """The override values that the tool of the lock in `folder` puts in place of an app's own request for
+    `next`. A tool reads them at the lock's folder only; npm records the request as written."""
+    if kind == "npm":
+        return set()
+    manifest = _json(folder / "package.json") or {}
+    blocks = [_map(manifest, "resolutions")]
+    keys = {"next", f"next@{spec}", f"next@npm:{spec}"}
+    if kind == "yarn":
+        keys.add("**/next")
+    else:
+        blocks.append(_map(_map(manifest, "pnpm"), "overrides"))
+        text = _text(folder / "pnpm-workspace.yaml")
+        if text is not None:
+            blocks.append(_map(_yaml(text, ("overrides",), "pnpm-workspace.yaml"), "overrides"))
+    return {block[k] for block in blocks for k in keys if isinstance(block.get(k), str)}
+
+
 def _installed(root: Path, app: str) -> tuple[str, str]:
     folders, package, spec, values = _project(root, app)
-    # an override stands for the request: the lock may then record its value
-    specs = {spec, *values} if all(isinstance(v, str) for v in values) else {spec}
+    exact = _exact(spec)
+    stale = False  # an exact request that neither the version found nor an applied override gives
     found: list = []  # (version, file), nearest first
     locked = False
     for folder in folders:
@@ -401,20 +489,25 @@ def _installed(root: Path, app: str) -> tuple[str, str]:
         if package != folder and folder not in package.parents:
             raise _Unreadable(f"{names[0]} lies below the app's package.json")
         rel = "" if package == folder else package.relative_to(folder).as_posix()
-        read = [(_READERS[_KINDS[n]](folder / n, rel, specs, folder), n) for n in names]
+        kind = kinds.pop()
+        if _CATALOG.fullmatch(spec) and kind != "pnpm":
+            raise _Unreadable(f"{names[0]} cannot say what `{spec}` stands for")
+        applied = _applied(kind, folder, spec)
+        read = [(_READERS[kind](folder / n, rel, {spec, *applied}, folder), n) for n in names]
         listed = [(v, n) for v, n in read if v is not None]
+        stale = stale or any(exact not in (None, v) and v not in applied for v, _ in listed)
         if len(listed) != len(read) and (listed or not found):
             raise _Unreadable(f"{' or '.join(names)} does not list the app")
         found += listed  # a lock further up that does not list the app says nothing about it
     if not locked:
-        if not _VERSION.fullmatch(spec):
+        if not exact:
             raise _Unreadable("there is no lock file and package.json does not ask for exactly one version")
-        found.append((spec, "package.json"))
+        found.append((exact, "package.json"))
     versions = {v for v, _ in found}
     if len(versions) > 1:
         raise _Unreadable("the lock files give different versions of `next`")
     version, source = found[0]
-    if not values and _VERSION.fullmatch(spec) and spec != version:
+    if stale:
         raise _Unreadable(f"{source} may be older than package.json")
     if any(v != version for v in values):
         raise _Unreadable("an override or resolution of `next` disagrees")

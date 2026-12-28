@@ -10,7 +10,7 @@ import pytest
 from checks.jsengine import auth_nextjs, project, rules_auth
 from checks.jsengine.routes_nextjs import discover
 
-PKG = {"package.json": '{"name": "web", "dependencies": {"next": "15.3.0", "next-auth": "4.0.0"}}'}
+PKG = {"package.json": '{"name": "web", "dependencies": {"next": "15.5.18", "next-auth": "4.0.0"}}'}
 PKG16 = {"package.json": '{"name": "web", "dependencies": {"next": "^16.0.0"}}'}
 DB = {"lib/db.ts": "import { PrismaClient } from '@prisma/client';\nexport const db = new PrismaClient();\n"}
 HEAD = "import { getServerSession } from 'next-auth';\nimport { db } from '@/lib/db';\n"
@@ -259,15 +259,15 @@ def test_where_next_runs_middleware(tmp_path, js_mode, files, expected):
 
 
 @pytest.mark.parametrize("version,expected", [
-    ("16.0.0", "protected"), ("^16.1.0", "protected"), (">=16", "protected"), ("16.x", "protected"),
+    ("16.2.11", "protected"), ("^16.1.0", "protected"), (">=16", "protected"), ("16.x", "protected"),
     ("^15.0.0", "unknown"), (">=15", "unknown"), ("^15 || ^16", "unknown"), ("latest", "unknown"),
     ("catalog:", "unknown"), ("*", "unknown")])
 def test_proxy_runs_from_next_16(tmp_path, js_mode, version, expected):
     base = {"package.json": '{"name": "web", "dependencies": {"next": "%s"}}' % version}
     files = {ROUTE: OPEN, "proxy.ts": NEXTAUTH}
-    if expected == "protected" and version != "16.0.0":  # a range names no installed version: the lock file does
+    if expected == "protected" and version != "16.2.11":  # a range names no installed version: the lock file does
         files["package-lock.json"] = json.dumps({"lockfileVersion": 3, "packages": {
-            "": {"dependencies": {"next": version}}, "node_modules/next": {"version": "16.1.0"}}})
+            "": {"dependencies": {"next": version}}, "node_modules/next": {"version": "16.2.11"}}})
     assert _state(tmp_path, files, base=base) == expected
 
 
@@ -427,8 +427,8 @@ def test_client_components_and_children_never_protect(tmp_path, js_mode, page):
 
 def test_middleware_of_another_app_does_not_count(tmp_path, js_mode):
     states, _, _ = _run(tmp_path, {
-        "apps/a/package.json": '{"name": "a", "dependencies": {"next": "15.3.0"}}',
-        "apps/b/package.json": '{"name": "b", "dependencies": {"next": "15.3.0"}}',
+        "apps/a/package.json": '{"name": "a", "dependencies": {"next": "15.5.18"}}',
+        "apps/b/package.json": '{"name": "b", "dependencies": {"next": "15.5.18"}}',
         "apps/a/middleware.ts": NEXTAUTH,
         "apps/a/app/api/one/route.ts": "export async function GET() { return Response.json(db.all()); }\n",
         "apps/b/app/api/two/route.ts": "export async function GET() { return Response.json(db.all()); }\n",
@@ -493,9 +493,10 @@ def test_finding_is_review_when_the_guard_file_is_approximate(tmp_path, js_mode)
 
 # -- the note about middleware-only routes ----------------------------------------
 
-NOTE = ("REVIEW (the installed version is affected or could not be read). Some Next.js versions let a visitor skip "
-        "middleware (CVE-2025-29927); fixed in 12.3.5, 13.5.9, 14.2.25, 15.2.3 and later of those majors, and every "
-        "version from 16.0.0.")
+NOTE = ("REVIEW (the installed version is affected or could not be read). CVE-2025-29927 and later middleware "
+        "bypasses let a visitor skip middleware; first fixed: 14.2.25, 15.5.18 and 16.2.11 in their majors, none in "
+        "13.x or older, and releases from 17.0.0 have no known bypass as of 2026-12-28. Newer advisories may exist "
+        "(checked 2026-12-28): check for updates.")
 
 
 def note(count: int) -> str:
@@ -506,8 +507,8 @@ def note(count: int) -> str:
 def test_one_note_counts_the_middleware_only_routes_of_all_apps(tmp_path, js_mode):
     one = "export async function GET() { return Response.json(db.all()); }\n"
     states, model, context = _run(tmp_path, {
-        "apps/a/package.json": '{"name": "a", "dependencies": {"next": "15.3.0"}}',
-        "apps/b/package.json": '{"name": "b", "dependencies": {"next": "15.3.0"}}',
+        "apps/a/package.json": '{"name": "a", "dependencies": {"next": "15.5.18"}}',
+        "apps/b/package.json": '{"name": "b", "dependencies": {"next": "15.5.18"}}',
         "apps/a/middleware.ts": NEXTAUTH, "apps/b/middleware.ts": NEXTAUTH,
         "apps/a/app/api/one/route.ts": one, "apps/a/app/api/own/route.ts": GUARDED,
         "apps/b/app/api/two/route.ts": one, "apps/b/app/api/three/route.ts": one,

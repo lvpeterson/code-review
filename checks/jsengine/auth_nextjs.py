@@ -44,8 +44,9 @@ _NEXT_AUTH_SKIPS = ("/api/auth", "/_next", "/favicon.ico")  # compared as text p
 _CONTEXT_PARTS = {"req", "res", "cookies", "params", "query", "resolvedUrl", "locale", "locales", "defaultLocale"}
 _GETTER_HELPERS = 2
 
-_NOTE_TAIL = (" REVIEW (the installed version is affected or could not be read). Some Next.js versions let a visitor "
-              f"skip middleware (CVE-2025-29927); fixed in {next_version.FIXED}.")
+_ADVISED = f"Newer advisories may exist (checked {next_version.CHECKED}): check for updates"
+_NOTE_TAIL = (". CVE-2025-29927 and later middleware bypasses let a visitor skip middleware; first fixed: "
+              f"{next_version.FIXED}. {_ADVISED}.")
 
 
 @dataclass
@@ -722,11 +723,10 @@ def _matched(mw: _Middleware, config, path: str, catch_all: bool) -> str:
         return "yes"
     if mw.matchers == "maybe":
         return "maybe"
+    if None in mw.matchers:  # `has`, `missing`: CVE-2026-154809, whatever the other entries cover
+        return "maybe"
     answers = []
     for pattern in mw.matchers:
-        if pattern is None:
-            answers.append("maybe")
-            continue
         got = covers(pattern, path, catch_all)  # i18n apps: every route path is in doubt already
         if config.base and path == "/" and pattern != "/" and got == "yes" \
                 and covers(config.base + pattern, config.base, False) != "yes":
@@ -818,21 +818,28 @@ def _layouts(model, rel: str) -> list[str]:
 
 # -- resolution -------------------------------------------------------------------
 
-def _count(model, route: Route, fixed: bool | None) -> None:
-    """Keep the one note about routes that only middleware covers. `fixed` is None for every other route."""
+def _count(model, route: Route, version: str | None) -> None:
+    """Keep the one note about routes that only middleware covers. `version` is the installed next version
+    of such a route ("" when none could be read), None for every other route."""
     seen = model.cache.setdefault("jsnext_middleware_only", {})
     key = (route.file, route.line, route.path, tuple(route.methods))
-    if fixed is None:
+    if version is None:
         route.meta.pop("middleware_only", None)
         seen.pop(key, None)
     else:
         route.meta["middleware_only"] = True
-        seen[key] = fixed
+        seen[key] = version
     model.notes[:] = [n for n in model.notes if not n.endswith(_NOTE_TAIL)]
     if seen:
+        good = [v for v in seen.values() if next_version.fixed(v)]
+        new = sum(map(next_version.unlisted, good))
+        unlisted = f"{new} on a release from 17.0.0 with no known bypass as of {next_version.CHECKED}, " if new else ""
+        found = "".join(f"; next {v}: {next_version.line_fix(v)}" if v else "; no installed next version could be read"
+                        for v in sorted(set(seen.values())) if not next_version.fixed(v))
         model.notes.append(f"{len(seen)} {'route is' if len(seen) == 1 else 'routes are'} covered only by Next.js "
-                           f"middleware: {sum(seen.values())} on a fixed Next.js version, "
-                           f"{len(seen) - sum(seen.values())}{_NOTE_TAIL}")
+                           f"middleware: {len(good) - new} on a fixed Next.js version, {unlisted}"
+                           f"{len(seen) - len(good)} REVIEW (the installed version is affected or could not be read"
+                           f"{found}){_NOTE_TAIL}")
 
 
 def _installed_next(model, app_root: str) -> tuple[str | None, str]:
@@ -842,7 +849,15 @@ def _installed_next(model, app_root: str) -> tuple[str | None, str]:
     return cache[app_root]
 
 
-def _resolve(model, route: Route, ctx) -> tuple[AuthState, bool | None]:
+def _shortfall(version: str | None, where: str) -> str:
+    """Why the installed version does not keep a middleware-only route protected."""
+    if not version:
+        return f"no installed next version could be read ({where}); first fixed: {next_version.FIXED}"
+    short = "is a pre-release or build" if "-" in version or "+" in version else "is not a fixed version"
+    return f"next {version} ({where}) {short}; {next_version.line_fix(version)}"
+
+
+def _resolve(model, route: Route, ctx) -> tuple[AuthState, str | None]:
     info = ctx.routes.get(id(route))
     if info is None:
         why = "route registration not found"
@@ -880,17 +895,15 @@ def _resolve(model, route: Route, ctx) -> tuple[AuthState, bool | None]:
     files = list(dict.fromkeys(files))
     if handler.protected or covering:
         source = handler.protected or covering
-        fixed = None
+        installed = None
         if not handler.protected:  # only middleware: a visitor can skip it on an affected version
             version, where = _installed_next(model, info.app_root)
-            fixed = version is not None and next_version.fixed(version)
-            if not fixed:
-                found = f"next {version} ({where}) is not a fixed version" if version \
-                    else f"no installed next version could be read ({where})"
-                why = (f"only Next.js middleware protects this route and CVE-2025-29927 can skip it: {found}; "
-                       f"fixed in {next_version.FIXED}")
-                return AuthState("unknown", why, list(dict.fromkeys([why] + reasons)), files), False
-        return AuthState("protected", source, list(dict.fromkeys([source] + reasons)), files), fixed
+            installed = version or ""
+            if not next_version.fixed(installed):
+                why = ("only Next.js middleware protects this route and CVE-2025-29927 and later middleware "
+                       f"bypasses can skip it: {_shortfall(version, where)}. {_ADVISED}")
+                return AuthState("unknown", why, list(dict.fromkeys([why] + reasons)), files), installed
+        return AuthState("protected", source, list(dict.fromkeys([source] + reasons)), files), installed
     if unknown or flags or route.meta.get("handler_unresolved"):
         why = (unknown + flags + ["the handler could not be read"])[0]
         return AuthState("unknown", why, reasons or [why], files), None
@@ -903,11 +916,11 @@ def resolve(model, route: Route, ctx) -> AuthState:
         route.meta["auth_severity"] = "low"
     try:
         with proving(model):
-            state, fixed = _resolve(model, route, ctx)
+            state, installed = _resolve(model, route, ctx)
     except RecursionError:  # evaluating deeply nested code: no verdict, and the other routes go on
         why = too_deep(model, route.file, route.line)
-        state, fixed = AuthState("unknown", why, [why], [route.file]), None
+        state, installed = AuthState("unknown", why, [why], [route.file]), None
     if state.state == "unprotected" and route.meta.get("static_page"):
         route.explicit_access = "PermitAll"  # the page shows the same to everybody: nothing to protect
-    _count(model, route, fixed)
+    _count(model, route, installed)
     return record(route, state, [state.source] if state.state == "protected" else [])
