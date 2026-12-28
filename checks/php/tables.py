@@ -159,7 +159,7 @@ BY_REF = {
     "preg_match": (2,), "preg_match_all": (2,), "parse_str": (1,), "mb_parse_str": (1,), "exec": (1, 2),
     "system": (1,), "passthru": (1,), "proc_open": (2,), "fsockopen": (2, 3), "pfsockopen": (2, 3),
     "getimagesize": (1,), "getimagesizefromstring": (1,), "similar_text": (2,), "str_replace": (3,),
-    "str_ireplace": (3,), "preg_replace": (4,), "preg_replace_callback": (4,), "preg_replace_callback_array": (3,),
+    "str_ireplace": (3,), "preg_replace": (4,), "preg_filter": (4,), "preg_replace_callback": (4,), "preg_replace_callback_array": (3,),
     "curl_multi_exec": (1,), "curl_multi_info_read": (1,), "flock": (2,), "settype": (0,), "headers_sent": (0, 1),
     "openssl_sign": (1,), "openssl_random_pseudo_bytes": (1,), "openssl_public_encrypt": (1,),
     "openssl_private_encrypt": (1,), "openssl_public_decrypt": (1,), "openssl_private_decrypt": (1,),

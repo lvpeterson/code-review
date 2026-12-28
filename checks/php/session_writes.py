@@ -11,14 +11,23 @@ from typing import NamedTuple
 from tree_sitter import Node
 
 from checks.php import tables
+from checks.php.client_values import ClientValues
 from checks.php.files import read
 from checks.php.parse import _preorder, node_text
 from checks.php.project import _CALLS, _FUNCTIONS, PhpFile, Project, _arguments, _literal
 
 # what a file must hold for any write below to be in it
 _MARKS = re.compile(rb"_SESSION|GLOBALS|session_decode|session_register|\bextract\b|parse_str|\beval\b|\$\$|\$\{"
-                    rb"|import_request_variables", re.I)
+                    rb"|import_request_variables|create_function|\bassert\b|preg_replace|preg_filter|ereg_replace"
+                    rb"|[\"']\s*\.\s*[\"']", re.I)
 _ALL_CALLS = frozenset({"extract", "eval", "session_decode", "session_register", "import_request_variables"})
+# a string that names one of these can be called: `$f = 'extract'; $f($_POST);`
+_CALLABLE = _ALL_CALLS | {"parse_str", "mb_parse_str", "create_function"}
+_REPLACERS = frozenset({"preg_replace", "preg_filter", "mb_ereg_replace", "mb_eregi_replace"})
+_WRITES = re.compile(r"_SESSION|GLOBALS|session_decode|session_register|extract|parse_str|import_request", re.I)
+_ALIASED = re.compile(rb"\buse\s+(?:function\b|[\\\w]*\{[^}]*\bfunction\b)", re.I)
+_MODIFIERS = re.compile(r"[^a-zA-Z0-9\s\\]([a-zA-Z]*)$")
+_SUPER = frozenset({"_SESSION", "HTTP_SESSION_VARS", "GLOBALS"})
 _BY_REF_METHODS = frozenset({"bindparam", "bindcolumn", "bind_result", "bindresult"})
 # a value under one of these is only read
 _READERS = frozenset({
@@ -33,6 +42,34 @@ _LISTS = frozenset({"program", "compound_statement", "colon_block", "case_statem
                     "default_statement"})
 
 
+def _fold(tree, node: Node) -> str | None:
+    """The text of a string, or of strings that are joined, or None."""
+    out, todo = [], [node]
+    while todo:
+        part = todo.pop()
+        while part is not None and part.type == "parenthesized_expression" and part.named_children:
+            part = part.named_children[0]
+        if part is None or len(out) > 40:
+            return None
+        if part.type == "binary_expression":
+            operator = part.child_by_field_name("operator")
+            if operator is None or operator.type != ".":
+                return None
+            todo += [part.child_by_field_name("right"), part.child_by_field_name("left")]
+        elif part.type in ("string", "encapsed_string"):
+            for child in part.named_children:
+                text = node_text(tree, child)
+                if child.type == "string_content":
+                    out.append(text)
+                elif child.type == "escape_sequence" and len(text) == 2 and text[1] in "\\'\"$":
+                    out.append(text[1])
+                else:
+                    return None
+        else:
+            return None
+    return "".join(out)
+
+
 class Write(NamedTuple):
     key: str | None     # None: any key
     file: str
@@ -43,6 +80,7 @@ class Write(NamedTuple):
 class SessionWrites:
     def __init__(self, project: Project):
         self.project = project
+        self.sent = ClientValues(project)
         self.writes: list[Write] = []
         self._guards: dict = {}             # block -> where its first password guard starts
         self.unsure: list[str] = []         # why code that was not read may write it
@@ -87,28 +125,84 @@ class SessionWrites:
     def _file(self, rel: str, file: PhpFile) -> None:
         tree = file.tree
         jumps = b"goto" in tree.text.lower()
+        aliased = _ALIASED.search(tree.text) is not None
         path: list = []     # the node and all around it; asking the tree for a parent is slow in wide code
         for node, depth in _preorder(tree.root):
             del path[depth:]
             path.append(node)
             kind = node.type
-            if kind == "variable_name":
-                name = node_text(tree, node)[1:]
-                if name in ("_SESSION", "HTTP_SESSION_VARS", "GLOBALS"):
+            if kind in ("variable_name", "dynamic_variable_name"):
+                name = node_text(tree, node)[1:] if kind == "variable_name" else None
+                if name is None and node.named_children:
+                    name = _fold(tree, node.named_children[-1])
+                if name in _SUPER:
                     found = self._access(file, path, name == "GLOBALS")
                     if found is not None:
                         self._add(file, path[:found[1] + 1], found[0], jumps)
-            elif kind == "dynamic_variable_name":
                 # `$$name` cannot reach a superglobal inside a function
-                if self.project.scope_at(file, node) is file.top and self._access(file, path, False, True):
+                elif kind == "dynamic_variable_name" and name is None \
+                        and self.project.scope_at(file, node) is file.top and self._access(file, path, False, True):
                     self._add(file, path, None, jumps)
             elif kind == "function_call_expression":
-                function = node.child_by_field_name("function")
-                if function is None:
-                    continue
-                name = node_text(tree, function).lstrip("\\").lower()
-                if name in _ALL_CALLS or name in ("parse_str", "mb_parse_str") and len(_arguments(node)) < 2:
+                if self._runs_anything(file, node, aliased):
                     self._add(file, path, None, jumps)
+            elif kind in ("string", "encapsed_string", "binary_expression"):
+                text = _fold(tree, node)
+                if text is not None and text.lstrip("\\").lower() in _CALLABLE and self._may_be_called(path):
+                    self._add(file, path, None, jumps)
+
+    def _runs_anything(self, file: PhpFile, node: Node, aliased: bool) -> bool:
+        """Whether a call by name may write any variable: `extract`, `eval`, or code in a string."""
+        tree = file.tree
+        function = node.child_by_field_name("function")
+        if function is None or function.type not in ("name", "qualified_name", "relative_name"):
+            return False
+        name = node_text(tree, function).lstrip("\\").lower()
+        if aliased:
+            target = self.project.resolve_call(node, self.project.scope_at(file, node))
+            if target.kind == "builtin":
+                name = target.name.lstrip("\\")
+        arguments = _arguments(node)
+        if name in _ALL_CALLS or name in ("parse_str", "mb_parse_str") and len(arguments) < 2:
+            return True
+        values = [a.named_children[-1] for a in arguments if a.type == "argument" and a.named_children]
+        if not values:
+            return False
+        texts = [_fold(tree, v) for v in values]
+        if name == "create_function":
+            return any(t is None or _WRITES.search(t) is not None for t in texts)
+        if name == "assert":        # a string is code, up to PHP 7
+            first = values[0]
+            if texts[0] is not None:
+                return _WRITES.search(texts[0]) is not None
+            return first.type in ("variable_name", "encapsed_string", "subscript_expression") \
+                or first.type == "binary_expression" and node_text(tree, first.child_by_field_name("operator")) == "."
+        if name in _REPLACERS:
+            if name.startswith("mb_"):
+                return len(texts) > 3 and (texts[3] is None or "e" in texts[3])
+            found = _MODIFIERS.search(texts[0]) if texts[0] else None
+            return found is not None and "e" in found.group(1)
+        return False
+
+    def _may_be_called(self, path: list) -> bool:
+        """Whether a string stands where it can be kept and called: not where it is only compared or is a key."""
+        for at in range(len(path) - 1, max(0, len(path) - 6), -1):
+            node, parent = path[at], path[at - 1]
+            kind = parent.type
+            if kind == "array_element_initializer" and len(parent.named_children) > 1 \
+                    and parent.named_children[0] == node:
+                return False        # a key
+            if kind in ("parenthesized_expression", "array_element_initializer", "array_creation_expression",
+                        "conditional_expression"):
+                continue
+            if kind == "binary_expression":
+                operator = parent.child_by_field_name("operator")
+                if operator is not None and operator.type == "??":
+                    continue
+                return False
+            return kind in ("argument", "assignment_expression", "return_statement", "property_element",
+                            "const_element", "static_variable_declaration", "arrow_function")
+        return True
 
     def _add(self, file: PhpFile, path: list, key: str | None, jumps: bool) -> None:
         node = path[-1]
@@ -200,15 +294,28 @@ class SessionWrites:
             return True
         at = given.index(argument) if argument in given else 0
         written = call.child_by_field_name("function") or call.child_by_field_name("name")
+        if call.type == "object_creation_expression":
+            written = call.named_children[0] if call.named_children else None
+            named = written is not None and written.type in ("name", "qualified_name", "anonymous_class",
+                                                            "relative_name")
+        else:
+            named = written is not None and written.type in ("name", "qualified_name", "relative_name")
+        if call.type == "scoped_call_expression":
+            holder = call.child_by_field_name("scope")
+            named = named and holder is not None and holder.type in ("name", "qualified_name", "relative_name",
+                                                                    "relative_scope")
         name = node_text(tree, written).rpartition("\\")[2].lower() if written is not None else ""
         if call.type == "function_call_expression" and name in ("isset", "empty", "unset"):
             return False
         target = self.project.resolve_call(call, self.project.scope_at(file, call))
         if target.func is not None and target.kind in ("project", "closure"):
             params = target.func.params
-            named = argument.child_by_field_name("name") is not None
-            return any(p.by_ref for i, p in enumerate(params) if named or i == at or p.variadic and i <= at)
+            by_name = argument.child_by_field_name("name") is not None
+            return any(p.by_ref for i, p in enumerate(params) if by_name or i == at or p.variadic and i <= at)
+        if not named:
+            return True     # what is called cannot be named, so nothing says it takes a copy
         if call.type == "function_call_expression" and target.kind == "builtin":
+            name = target.name.rpartition("\\")[2]      # `use function array_push as add`
             if name in tables.REORDERS or name in ("array_push", "array_unshift", "array_shift", "array_pop",
                                                    "array_splice", "shuffle", "reset", "end", "next", "prev",
                                                    "each", "current", "key", "array_walk", "array_walk_recursive",
@@ -287,7 +394,13 @@ class SessionWrites:
         function = condition.child_by_field_name("function")
         if function is None or node_text(tree, function).lstrip("\\").lower() != "password_verify":
             return False
-        return self.project.resolve_call(condition, self.project.scope_at(file, condition)).kind == "builtin"
+        scope = self.project.scope_at(file, condition)
+        if self.project.resolve_call(condition, scope).kind != "builtin":
+            return False
+        values = [a.named_children[-1] for a in _arguments(condition) if a.type == "argument" and a.named_children]
+        # a password written in the code is anyone's, and so is a hash that the client hands in
+        return len(values) == 2 and _fold(tree, values[0]) is None \
+            and not self.sent.by_client(file, scope, values[1])
 
     def _goes(self, file: PhpFile, body: Node | None) -> bool:
         """Whether a branch never goes on to the statement after its `if`."""

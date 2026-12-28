@@ -16,6 +16,7 @@ _PRINTS = frozenset({"printf", "vprintf", "print_r", "var_dump", "readfile", "fp
 # boots Laravel or Symfony: the routes are the framework's, the file is no page
 _FRONT = re.compile(rb"bootstrap/app\.php|autoload_runtime\.php|Illuminate\\(?:Contracts\\)?(?:Http|Foundation)"
                     rb"|Symfony\\Component\\HttpKernel|\bApp\\Kernel\b|\bnew\s+\\?AppKernel\b")
+_SETTINGS = frozenset({"getenv", "dirname", "define", "array"})
 _DEFINITIONS = frozenset({"function_definition", "namespace_use_declaration", "const_declaration", "comment",
                           "php_tag", "empty_statement", "declare_statement", *_CLASSES})
 
@@ -28,6 +29,7 @@ class Page(NamedTuple):
 
 def pages(project: Project) -> list[Page]:
     included = _included(project)
+    known: dict = {}        # a file -> whether it only defines things
     out = []
     for rel, file in sorted(project.files.items()):
         if not _EXTENSIONS.search(rel) or rel.lower().endswith(".blade.php"):
@@ -37,16 +39,20 @@ def pages(project: Project) -> list[Page]:
             continue
         parts = rel.split("/")
         root = next((i for i, part in enumerate(parts[:-1]) if part.lower() in WEB_ROOTS), None)
-        read, prints, defines = _top(file)
-        if defines:
+        # below a web root an include is something done, whatever it reads
+        read, prints, defines = _top(project, file, known if root is None else None)
+        if defines or root is None and rel in included and not read & _REQUEST:
             continue
-        if root is None:
-            if not (read or prints) or rel in included and not read & _REQUEST:
-                continue
         address = "/" + "/".join(parts if root is None else parts[root + 1:])
         methods = ("GET", "POST") if re.search(rb"\$(?:_POST|_REQUEST|_FILES|HTTP_POST_VARS)\b", text) else ("GET",)
         out.append(Page(rel, address, methods))
     return out
+
+
+def framework_files(project: Project) -> list[str]:
+    """The files that boot Laravel or Symfony, which are not judged as pages."""
+    return [rel for rel, file in sorted(project.files.items())
+            if _EXTENSIONS.search(rel) and _FRONT.search(file.tree.text)]
 
 
 def _included(project: Project) -> set[str]:
@@ -64,11 +70,13 @@ def _included(project: Project) -> set[str]:
     return out
 
 
-def _top(file: PhpFile) -> tuple[set, bool, bool]:
+def _top(project: Project, file: PhpFile, known: dict | None) -> tuple[set, bool, bool]:
     """(the superglobals the code outside every function reads, whether it prints, whether it only defines things)."""
     tree = file.tree
     read: set = set()
     prints, defines = False, True
+    declares = False        # a function or class of its own
+    includes: list = []     # its `require` statements
     skip = 0
     path: list = []         # the node and all around it; asking the tree for a parent is slow in wide code
     for node, depth in _preorder(tree.root):
@@ -78,6 +86,7 @@ def _top(file: PhpFile) -> tuple[set, bool, bool]:
             continue
         kind = node.type
         if kind in _DEFINITIONS and kind != "declare_statement" or kind in ("anonymous_function", "arrow_function"):
+            declares = declares or kind == "function_definition" or kind in _CLASSES
             skip = node.end_byte
             continue
         if kind == "variable_name":
@@ -93,8 +102,30 @@ def _top(file: PhpFile) -> tuple[set, bool, bool]:
             prints = prints or name in _PRINTS
         if defines and depth and path[-2].type in ("program", "compound_statement") \
                 and not _only_defines(tree, node):
-            defines = False
-    return read, prints, defines and not read and not prints
+            inner = node.named_children[0] if node.type == "expression_statement" and node.named_children else None
+            if inner is not None and inner.type in _INCLUDES:
+                includes.append(inner)
+            else:
+                defines = False
+    defines = defines and not read and not prints
+    if defines and includes and not declares:
+        defines = known is not None and all(_library(project, file, node, known) for node in includes)
+    return read, prints, defines
+
+
+def _library(project: Project, file: PhpFile, node, known: dict) -> bool:
+    """Whether what an include reads only defines things, so reading it does nothing."""
+    if "vendor" in node_text(file.tree, node).replace("\\", "/").split("/"):
+        return True
+    target = project.include_target(node, file)
+    if target not in project.files:
+        return False
+    if target not in known:
+        if len(known) > 2000:
+            return False
+        known[target] = True        # files that include each other
+        known[target] = _top(project, project.files[target], known)[2]
+    return known[target]
 
 
 def _only_defines(tree, node) -> bool:
@@ -106,7 +137,8 @@ def _only_defines(tree, node) -> bool:
     if kind == "text":
         return not node_text(tree, node).strip("﻿ \t\r\n")
     if kind == "return_statement":
-        return inner is None or not _calls(inner)
+        # `return ['key' => getenv('KEY')];` is a file of settings
+        return inner is None or not _calls(inner, _SETTINGS, tree)
     if kind != "expression_statement" or inner is None:
         return False
     if inner.type == "function_call_expression":
@@ -115,6 +147,12 @@ def _only_defines(tree, node) -> bool:
     return inner.type == "assignment_expression" and not _calls(inner)
 
 
-def _calls(node) -> bool:
-    return any(n.type.endswith("call_expression") or n.type == "object_creation_expression" or n.type in _INCLUDES
-               for n, _ in _preorder(node))
+def _calls(node, harmless=frozenset(), tree=None) -> bool:
+    for part, _ in _preorder(node):
+        if part.type.endswith("call_expression"):
+            function = part.child_by_field_name("function")
+            if tree is None or function is None or node_text(tree, function).lower() not in harmless:
+                return True
+        elif part.type == "object_creation_expression" or part.type in _INCLUDES:
+            return True
+    return False

@@ -282,7 +282,9 @@ def test_route_marks(tmp_path):
 @pytest.mark.parametrize("body, confidence", [
     ("if (!isset($_SESSION['uid'])) {\n    header('Location: login.php');\n}\n" + BODY, None),
     ("if (empty($_SESSION['uid'])) header('location: /');\n" + BODY, None),
-    ("if (!$_SESSION['admin']) { header('Location: /'); }\necho 'x';\n", None),
+    ("if (!$_SESSION['uid']) { header('Location: /'); }\necho 'x';\n", None),
+    # no login writes this key after a password, so it may not be a login check
+    ("if (!$_SESSION['admin']) { header('Location: /'); }\necho 'x';\n", "REVIEW"),
     ("if (!isset($_SESSION['uid'])) { header('Location: /'); }\nif (isset($_SESSION['uid'])) { echo 'x'; }\n", "REVIEW"),
 ])
 def test_authz_004(tmp_path, body, confidence):
@@ -337,3 +339,172 @@ def test_hostile_input_ends_in_time(tmp_path, name):
     started = time.monotonic()
     scan(tmp_path, {**page("session_start();\n" + TEST + WIDE[name]), "q.php": "<?php\n" + WIDE[name] + "echo 1;\n"})
     assert time.monotonic() - started < 40
+
+
+HASHED = "if (password_verify($_POST['p'], $hash)) { $_SESSION['uid'] = 1; }\n"
+CFG = "<?php\n$conf = ['key' => 'k'];\n"
+CHECKED = "session_start();\n" + TEST + BODY
+
+
+def before(code, **files):
+    """A page that does `code` and then has a sound check."""
+    return {**page("session_start();\n" + code + TEST + BODY), **{k + ".php": "<?php\n" + v for k, v in files.items()}}
+
+
+def prepended(text, ini="auto_prepend_file = pre.php\n"):
+    return {**page(CHECKED), ".user.ini": ini, "pre.php": "<?php\n" + text}
+
+
+# (never protected, the sound page next to it)
+TWINS = {
+    "die with data": (before("require 'c.php';\nif (isset($_GET['d'])) die($conf['key']);\n", c=CFG[6:]),
+                      before("if (isset($_GET['d'])) die('closed');\n")),
+    "or die with data": (before("$ok = isset($_GET['x']) or die($conf);\n"),
+                         before("$c = mysqli_connect('h') or die('down: ' . mysqli_connect_error());\n")),
+    "a helper that dies with data": (
+        before("require 'f.php';\nif (isset($_GET['d'])) { out($_SERVER); }\n",
+               f="function out($x) { die(json_encode($x)); }\n"),
+        before("require 'f.php';\n$c = mysqli_connect('h') or fail('down');\n",
+               f="function fail($x) { http_response_code(500); die(json_encode(['e' => $x])); }\n")),
+    "die of the environment": (before("if ($_GET['d']) { die(getenv('DB_PASSWORD')); }\n"),
+                               before("if ($_GET['d']) { die(); }\n")),
+    "a constant printed": (before("if ($_GET['d']) { echo DB_PASSWORD; exit; }\n"),
+                           before("if ($_GET['d']) { echo 'closed'; exit; }\n")),
+    "a thrown message": (before("require 'c.php';\nif ($_GET['d']) { throw new RuntimeException($conf['key']); }\n",
+                                c=CFG[6:]),
+                         before("if ($_GET['d']) { throw new RuntimeException('closed'); }\n")),
+    "a header with a secret": (before("if ($_GET['d']) { header('X-K: ' . getenv('K')); exit; }\n"),
+                               before("if (!isset($_SERVER['HTTPS'])) { header('Location: https://' . $_SERVER['HTTP_HOST']); exit; }\n")),
+    "a session write by name": (keyed("$f = 'session_decode';\n$f($_POST['s']);\n"),
+                                keyed("$f = 'trim';\n$f($_POST['s']);\n" + HASHED)),
+    "call_user_func": (keyed("call_user_func('session_decode', $_POST['s']);\n"),
+                       keyed("call_user_func('trim', $_POST['s']);\n" + HASHED)),
+    "a joined name": (keyed("$f = 'ex' . 'tract';\n$f($_POST);\n"),
+                      keyed("if ($_GET['a'] == 'extract') { echo 1; }\n" + HASHED)),
+    "an alias": (keyed("use function session_decode as sd;\nsd($_POST['s']);\n"),
+                 keyed("use function trim as sd;\nsd($_POST['s']);\n" + HASHED)),
+    "create_function": (keyed("$f = create_function('', '$_SESSION[\"uid\"] = 1;');\n"),
+                        keyed("$f = create_function('$a', 'return $a;');\n" + HASHED)),
+    "assert a string": (keyed("assert('$_SESSION[\"uid\"] = 1');\n"), keyed("assert($x > 0);\n" + HASHED)),
+    "preg_replace e": (keyed("preg_replace('/x/e', 'count_it()', 'x');\n"),
+                       keyed("preg_replace('/x/i', 'y', 'x');\n" + HASHED)),
+    "a constant variable name": (keyed("function f() { ${'_SESSION'}['uid'] = 1; }\nf();\n"),
+                                 keyed("function f() { ${'x'}['uid'] = 1; }\nf();\n" + HASHED)),
+    "a computed function": (keyed("$f($_SESSION['uid']);\n"), keyed("$f($name);\n" + HASHED)),
+    "a computed method": (keyed("$o->{$m}($_SESSION['uid']);\n"), keyed("$o->{$m}($name);\n" + HASHED)),
+    "a computed class": (keyed("new $c($_SESSION['uid']);\n"), keyed("new $c($name);\n" + HASHED)),
+    "preg_filter": (keyed("preg_filter('/a/', 'b', 'a', -1, $_SESSION['uid']);\n"),
+                    keyed("preg_filter('/a/', 'b', $_SESSION['uid']);\n" + HASHED)),
+    "a prepended file that works": (prepended("mysql_query('delete from t');\n"), prepended("error_reporting(0);\n")),
+    "a prepended file outside": (prepended("", "auto_prepend_file = /etc/x.php\n"),
+                                 prepended("", "; auto_prepend_file = /etc/x.php\nauto_prepend_file =\n")),
+    "the client's hash": (keyed("if (password_verify($_POST['p'], $_POST['h'])) { $_SESSION['uid'] = 1; }\n"),
+                          keyed("$u = find($_POST['n']);\nif (password_verify($_POST['p'], $u['h'])) { $_SESSION['uid'] = 1; }\n")),
+    "a hash of the password": (keyed("$h = password_hash($_POST['p'], PASSWORD_DEFAULT);\n" + HASHED.replace("$hash", "$h")),
+                               keyed("$h = getenv('H');\n" + HASHED.replace("$hash", "$h"))),
+    "a hash that a helper takes from the request": (
+        keyed("function g($k) { return $_POST[$k]; }\n" + HASHED.replace("$hash", "g('h')")),
+        keyed("function g($k) { global $db; return $db->find($k); }\n" + HASHED.replace("$hash", "g('h')"))),
+    "a hash handed to a function": (
+        keyed("function s($p, $h) { if (password_verify($p, $h)) { $_SESSION['uid'] = 1; } }\ns($_POST['p'], $_POST['h']);\n"),
+        keyed("function s($p, $h) { if (password_verify($p, $h)) { $_SESSION['uid'] = 1; } }\ns($_POST['p'], load_hash());\n")),
+    "a password in the code": (keyed("if (password_verify('guest', $hash)) { $_SESSION['uid'] = 1; }\n"),
+                               keyed(HASHED)),
+    "a shutdown function": (before("function w() { mysql_query('delete from t'); }\nregister_shutdown_function('w');\n"),
+                            before("register_shutdown_function('session_write_close');\n")),
+    "an output callback": (before("function o($b) { return file_get_contents('x'); }\nob_start('o');\n"),
+                           before("ob_start('ob_gzhandler');\n")),
+    "an error handler": (before("require 'h.php';\nset_error_handler(['H', 'on']);\n",
+                                h="class H { static function on() { mysql_query('delete from t'); } }\n"),
+                         before("function on($n, $s) { throw new ErrorException($s); }\nset_error_handler('on');\n")),
+    "an autoloader": (before("spl_autoload_register(function ($c) { mysql_query('delete from t'); });\n"),
+                      before("spl_autoload_register(function ($c) { require 'classes/' . $c . '.php'; });\n")),
+    "a return before the check": (with_auth("if (defined('CLI')) return;\n" + TEST),
+                                  with_auth(TEST + "return;\n")),
+}
+
+
+@pytest.mark.parametrize("name", TWINS)
+def test_twins(tmp_path, name):
+    open_page, sound = TWINS[name]
+    assert state(scan(tmp_path / "a", open_page)) != "protected"
+    result = scan(tmp_path / "b", sound)
+    assert state(result) == "protected", why(result)
+
+
+@pytest.mark.parametrize("files", [
+    {"p.php": "<?php\n$cfg = require 'config.php';\n" + CHECKED, "config.php": "<?php\nreturn ['a' => 1];\n"},
+    {"p.php": "<?php\nrequire 'f.php';\n$t = title();\n" + CHECKED,
+     "f.php": "<?php\nfunction title() { if (defined('T')) { return T; } return 'x'; }\n"},
+])
+def test_a_return_of_a_value_hides_no_check(tmp_path, files):
+    result = scan(tmp_path, files)
+    assert state(result) == "protected", why(result)
+
+
+@pytest.mark.parametrize("condition, helper", [
+    ("$h['Authorization'] !== 'Bearer ' . getenv('T')", "json_error(401, 'no');"),
+    ("!$user", "redirect('login.php');"),
+])
+def test_a_check_that_leaves_through_a_helper(tmp_path, condition, helper):
+    functions = ("<?php\nfunction json_error($c, $m) { http_response_code($c); echo $m; exit; }\n"
+                 "function redirect($u) { header('Location: ' . $u); exit; }\n")
+    work = "mysql_query('delete from t');\n"
+    checked = scan(tmp_path / "a", {**page(f"require 'f.php';\nif ({condition}) {helper}\n" + work), "f.php": functions})
+    assert state(checked) == "unknown", why(checked)
+    plain = scan(tmp_path / "b", {**page("require 'f.php';\nif (isset($_GET['a'])) { echo 'x'; }\n" + work),
+                                  "f.php": functions})
+    assert state(plain) == "unprotected", why(plain)
+
+
+def test_a_password_that_decides_what_runs(tmp_path):
+    body = "if (isset($_POST['pw']) && password_verify($_POST['pw'], getenv('H'))) { mysql_query('delete from t'); }\n"
+    assert state(scan(tmp_path, page(body))) == "unknown"
+
+
+@pytest.mark.parametrize("files, listed", [
+    ({"index.php": "<?php require 'app.php';\nrun();", "app.php": "<?php function run() { mysql_query('delete from t'); }"},
+     ["/index.php"]),
+    ({"purge.php": "<?php require 'db.php';\nmysql_query('delete from logs');"}, ["/purge.php"]),
+    ({"api.php": "<?php unlink(json_decode(file_get_contents('php://input'))->f);"}, ["/api.php"]),
+    ({"f.php": "<?php unlink(filter_input(INPUT_GET, 'f'));"}, ["/f.php"]),
+    ({"index.php": "<?php require 'dash.php';", "dash.php": "<?php echo $_SESSION['x'];"}, ["/index.php"]),
+    # only definitions and settings
+    ({"User.php": "<?php require_once 'Model.php';\nclass User extends Model {}", "Model.php": "<?php class Model {}",
+      "config.php": "<?php return ['k' => getenv('K')];", "boot.php": "<?php require 'config.php';",
+      "lib.php": "<?php require 'vendor/autoload.php';\nfunction f() {}"}, []),
+])
+def test_pages_that_only_act(tmp_path, files, listed):
+    assert sorted(r.path for r in scan(tmp_path, files, login=False).routes) == listed
+
+
+def test_the_note_counts_what_is_not_judged(tmp_path):
+    result = scan(tmp_path, {"public/old.php": "<?php require '../bootstrap/app.php';\nmysql_query('delete from t');",
+                             "a.php": "<?php function f() { include 'views/x.html'; }"}, login=False)
+    note = next(n for n in result.notes if n.startswith("Login of plain PHP pages"))
+    assert "(0):" in note and "Symfony are not judged (1): public/old.php" in note
+    assert "another extension" in note and "a.php:1" in note
+
+
+def test_a_finding_of_an_included_file_is_reached(tmp_path):
+    result = scan(tmp_path, {**page("echo 'x';\nrequire 'i.php';\n"), "i.php": "<?php echo $_GET['a'];\n"})
+    assert [f for f in result.findings if f.check_id == "AUTH-001" and f.route.path == "/p.php"]
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("if (!isset($_SESSION['lang'])) { $_SESSION['lang'] = 'en'; header('Location: i.php'); }\necho 'x';\n", []),
+    ("if (!isset($_SESSION['uid'])) { header('Location: /'); }\nsession_write_close();\nexit;\n", []),
+    ("if (empty($_SESSION['cart'])) { header('Location: /'); }\necho 'x';\n", [("medium", "REVIEW")]),
+    ("$ok = true;\nif (!isset($_SESSION['uid'])) { header('Location: /'); $ok = false; }\nif ($ok) { echo 'x'; }\n",
+     [("medium", "REVIEW")]),
+])
+def test_authz_004_is_certain_only_for_a_login(tmp_path, body, expected):
+    found = scan(tmp_path, page("session_start();\n" + body)).findings
+    assert [(f.severity, f.confidence) for f in found if f.check_id == "PHP-AUTHZ-004"] == expected
+
+
+def test_authz_004_of_an_included_check(tmp_path):
+    files = {"p.php": "<?php\nrequire 'auth.php';\n" + BODY,
+             "auth.php": "<?php\nif (!isset($_SESSION['uid'])) { header('Location: login.php'); }\n"}
+    (found,) = [f for f in scan(tmp_path, files).findings if f.check_id == "PHP-AUTHZ-004"]
+    assert (found.severity, found.confidence, found.file) == ("high", None, "auth.php")
