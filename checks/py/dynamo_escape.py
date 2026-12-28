@@ -48,6 +48,7 @@ class Write(NamedTuple):
     client: bool         # the client chooses the name or the value
     hidden: bool         # not a plain `d[k] = v` on the dict's own name in this function
     unread: bool         # code that is not read was given the dict
+    but: frozenset = frozenset()  # where the name is not read: the names it is not
 
 
 UNREAD = Write(None, True, True, True)
@@ -65,6 +66,7 @@ class Writes:
         self._listed = None  # the request names already read, while what replaces an entry counts
         self._packaged = None
         self._upward = False  # walking a value the dict holds: only what is done to it counts
+        self._row = None  # reading a loaded row that is sent back: (settled(names), kept(frame, value))
         self._back: dict = {}  # id(helper's frame) -> (caller, call, until, made) it hands back to
 
     def _index(self, frame) -> tuple:
@@ -74,34 +76,45 @@ class Writes:
     def _kids(self, frame, call) -> list:
         return [k for k in self.run.children.get((id(frame), id(call)), ()) if isinstance(k.fn.node, _FUNC)]
 
+    def _ask(self, walk, row=None, listed=None) -> list:
+        """One question, with nothing of a question it is asked inside."""
+        kept = self._row, self._listed, self._upward, self._trail, self._back
+        self._row, self._listed, self._upward, self._trail, self._back = row, listed, False, [], {}
+        try:
+            return walk()
+        finally:
+            self._row, self._listed, self._upward, self._trail, self._back = kept
+
     def of_use(self, frame, use, until) -> list:
         """The writes that handing the dict over at `use` can lead to."""
-        return self._use(frame, use, until, set(), False)
+        return self._ask(lambda: self._use(frame, use, until, set(), False))
 
     def of(self, frame, node, until) -> list:
         """Every write into the dict `node` is, up to the call `until`."""
-        return self._expr(frame, node, until, set(), True)
+        return self._ask(lambda: self._expr(frame, node, until, set(), True))
+
+    def row(self, frame, node, until, settled, kept) -> list:
+        """Every write into the loaded row `node` sends back, what it is built of included.
+        `settled(names)`: the owner columns are among them; `kept(frame, value, name)`: the value is
+        the user's or the row's own."""
+        return self._ask(lambda: self._expr(frame, node, until, set(), True), row=(settled, kept))
 
     def entries(self, frame, node, until, depth: int, listed: set) -> list:
         """Every write into the dicts `depth` containers inside `node`, a request, and into what
         holds them: an entry put in place of another, except under the names `listed`, whose
         entries were read."""
-        kept, self._listed = self._listed, listed
-        try:
-            return self._expr(frame, node, until, set(), False, depth)
-        finally:
-            self._listed = kept
+        return self._ask(lambda: self._expr(frame, node, until, set(), False, depth), listed=listed)
 
     def nested(self, frame, node, until) -> list:
         """What code may write into the dicts that `node` holds (`**params`)."""
-        return self._expr(frame, node, until, set(), False, 1)
+        return self._ask(lambda: self._expr(frame, node, until, set(), False, 1))
 
     def own(self, frame, name: str, until) -> list:
         """The writes into the dict `name` that this function and what it calls make."""
-        return self._name(frame, name, until, set(), False, callers=False)
+        return self._ask(lambda: self._name(frame, name, until, set(), False, callers=False))
 
     def through(self, frame, name: str) -> list:
-        return self._name(frame, name, None, set(), False)
+        return self._ask(lambda: self._name(frame, name, None, set(), False))
 
     # -- the dict's names --------------------------------------------------------------
     # `depth` says how many containers are around the dict: 0, the value is the dict itself.
@@ -112,15 +125,26 @@ class Writes:
             return self._name(frame, node.id, until, seen, root, depth=depth)
         out: list = []
         parts: list = []  # (node, depth)
-        if isinstance(node, ast.Constant) or self._field(frame, node):
+        row = self._row is not None and not depth
+        if isinstance(node, ast.Constant):
             return []
+        if self._field(frame, node) and self._taken_from(frame, node) is None:
+            return [UNREAD] if row and self._brings(frame, node) else []
+        if row:
+            got = self._built_of(frame, node, until, seen)
+            if got is not None:
+                return got
         if isinstance(node, ast.Attribute):
             return self._attribute(frame, node.attr, until, seen, depth, stored=True)
         if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):  # holds what the list does
             return [w._replace(hidden=True) for w in self._expr(frame, node.value, until, seen, False, depth)]
         taken = self._taken_from(frame, node)
         if taken is not None and depth < _DEEP:  # `rows[0]`: what `rows` holds, one container in
-            return [w._replace(hidden=True) for w in self._expr(frame, taken, until, seen, False, depth + 1)]
+            out = self._expr(frame, taken, until, seen, False, depth + 1)
+            if row and isinstance(node, ast.Call):  # `.get("Item", default)`
+                for a in node.args[1:]:
+                    out += self._expr(frame, a, until, seen, False)
+            return [w._replace(hidden=True) for w in out]
         if isinstance(node, ast.Dict):
             parts = [(v, depth if k is None else depth - 1) for k, v in zip(node.keys, node.values)
                      if k is None or depth]
@@ -158,10 +182,108 @@ class Writes:
                                               and not node.args else node.args)]
             elif not kids:
                 out += self._within(frame, node, until, seen, depth)
+                if row and self._mixes(frame, node):
+                    out.append(UNREAD)
         else:
             out += self._within(frame, node, until, seen, depth)
+            if row and self._brings(frame, node):
+                out.append(UNREAD)
         for p, d in parts:
             out += self._expr(frame, p, until, seen, False, d)
+        return [w._replace(hidden=True) for w in out]
+
+    # -- a loaded row that is sent back --------------------------------------------------
+
+    def _brings(self, frame, node) -> bool:
+        """`node` holds client data that is not the loaded row's."""
+        return not self.run._loaded(frame, node) and self.client(frame, node)
+
+    def _mixes(self, frame, call: ast.Call) -> bool:
+        """Code that is not read is given the client's data beside the row, or code of the project."""
+        given = [*call.args, *(k.value for k in call.keywords)]
+        if isinstance(call.func, ast.Attribute):
+            given.append(call.func.value)
+        return any(self._brings(frame, a) for a in given) or any(self._callable(frame, a) for a in given[:len(
+            call.args) + len(call.keywords)])
+
+    def _built_of(self, frame, node, until, seen: set):
+        """What a display, a union, a comprehension or a copy puts into the row; None when `node` is
+        none of them."""
+        if isinstance(node, ast.Dict):
+            return self._display(frame, list(zip(node.keys, node.values)), until, seen)
+        if isinstance(node, ast.BinOp):
+            return self._display(frame, [(None, node.left), (None, node.right)], until, seen)
+        if isinstance(node, ast.DictComp):
+            return self._rebuilt(frame, node, until, seen)
+        if isinstance(node, ast.Call) and not self._kids(frame, node) and self._copies(frame, node):
+            func = node.func
+            given = [func.value] if isinstance(func, ast.Attribute) and func.attr == "copy" and not node.args \
+                else node.args
+            entries = [(None, a) for a in given]
+            entries += [(None if k.arg is None else ast.Constant(value=k.arg), k.value) for k in node.keywords]
+            return self._display(frame, entries, until, seen)
+        return None
+
+    def _display(self, frame, entries: list, until, seen: set) -> list:
+        settled, kept = self._row
+        out: list = []
+        fixed: set = set()  # written since the last spread with the user or the row's own value
+        for k, v in entries:
+            if k is None:
+                got = self._source(frame, v, until, seen)
+                if self.run._loaded(frame, v) and not isinstance(v, ast.DictComp):
+                    out = got  # the row's own names are written over what came before
+                else:
+                    out += got
+                fixed = set()
+                continue
+            names, never = dynamo_keys.key_names(self.project, frame.fn, self.shape_of(frame.fn.node), k)
+            client = self.client(frame, v) or names is None and self.client(frame, k)
+            out += [Write(name, bool(client), True, False, never) for name in ([None] if names is None else names)]
+            if names and len(names) == 1 and kept(frame, v, names[0]):
+                fixed.add(names[0])
+                out[-1] = out[-1]._replace(client=False)
+        if fixed:
+            every = settled(fixed)
+            out = [w for w in out if not (w.name in fixed or w.name is None and every)]
+        return [w._replace(hidden=True) for w in out]
+
+    def _source(self, frame, x, until, seen: set) -> list:
+        """What taking the entries of `x` into a dict writes."""
+        shape = self.shape_of(frame.fn.node)
+        names, never = dynamo_keys.taken(self.project, frame.fn, shape, x)
+        if names is not None or never:
+            client = bool(self.client(frame, x))
+            if names is None:
+                return [Write(None, client, True, False, never)]
+            return [Write(n, client, True, False) for n in names]
+        if self._row is not None:
+            values = [v for _s, v in shape.bindings.get(x.id, ())] if isinstance(x, ast.Name) else [x]
+            if values and all(isinstance(v, (ast.Dict, ast.DictComp)) for v in values):
+                return self._expr(frame, x, until, seen, False)  # its entries are read one by one
+            given = self._brings(frame, x)
+        else:
+            given = self.client(frame, x)
+        return [Write(None, bool(given), True, False), *self._expr(frame, x, until, seen, False)]
+
+    def _rebuilt(self, frame, node: ast.DictComp, until, seen: set) -> list:
+        """`{k: f(v) for k, v in row.items()}` keeps the row's names; its values may bring others."""
+        over = node.generators[0]
+        shape = self.shape_of(frame.fn.node)
+        target, iterated = over.target, over.iter
+        if len(node.generators) == 1 and isinstance(node.key, ast.Name) and isinstance(target, ast.Tuple) \
+                and len(target.elts) == 2 and getattr(target.elts[0], "id", None) == node.key.id \
+                and isinstance(iterated, ast.Call) and isinstance(iterated.func, ast.Attribute) \
+                and iterated.func.attr == "items" and self.run._loaded(frame, iterated.func.value):
+            own = {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
+            out = self._expr(frame, iterated.func.value, until, seen, False)
+            if self._carries(frame, node.value, own):
+                out.append(Write(None, True, True, False))
+            return [w._replace(hidden=True) for w in out]
+        names, never = dynamo_keys.key_names(self.project, frame.fn, shape, node.key)
+        out = self._expr(frame, node.value, until, seen, False)
+        client = bool(self.client(frame, node.value) or names is None and self.client(frame, node))
+        out += [Write(n, client, True, False, never) for n in ([None] if names is None else names)]
         return [w._replace(hidden=True) for w in out]
 
     def _taken_from(self, frame, node):
@@ -180,6 +302,8 @@ class Writes:
             return None
         binds = self.shape_of(frame.fn.node).bindings.get(root.id, ())
         built = (ast.List, ast.Dict, ast.ListComp, ast.DictComp)
+        if self._row is not None and self.run._loaded(frame, root):
+            return base  # `resp["Item"]`, `items[0]`: the row that is changed through `resp`
         return base if any(isinstance(v, built) for _s, v in binds) else None
 
     def _added(self, frame, n, until, seen: set, depth: int) -> list:
@@ -197,7 +321,14 @@ class Writes:
         elif isinstance(up, ast.Subscript) and up.value is n and isinstance(up.ctx, ast.Store):
             statement = shape.statement(up)
             if isinstance(statement, ast.Assign) and up in statement.targets:
-                out += self._expr(frame, statement.value, until, seen, False, depth - 1)
+                value = statement.value
+                was = self._row
+                if not isinstance(value, (ast.Dict, ast.BinOp, ast.DictComp)):
+                    self._row = None  # a value put into the row is not the row
+                try:
+                    out += self._expr(frame, value, until, seen, False, depth - 1)
+                finally:
+                    self._row = was
         return [w._replace(hidden=True) for w in out]
 
     def _field(self, frame, node) -> bool:
@@ -670,9 +801,14 @@ class Writes:
         plain = isinstance(statement, ast.Assign) and up in statement.targets
         write = self._item(frame, up.slice, value, not (root and plain))
         keys: list = []
-        if write.name is None and isinstance(up.slice, ast.Name):  # a key copied from another dict
-            for iterable in self._iterated(shape, up.slice.id):
-                keys += self._expr(frame, iterable, until, seen, False)
+        if write.name is None:
+            names, never = dynamo_keys.key_names(self.project, frame.fn, shape, up.slice)
+            if names is not None:
+                return [write._replace(name=n, hidden=True) for n in names]
+            write = write._replace(but=never)
+            if isinstance(up.slice, ast.Name) and self._row is None:  # a key copied from another dict
+                for iterable in self._iterated(shape, up.slice.id):
+                    keys += self._expr(frame, iterable, until, seen, False)
         return [write, *keys]
 
     def _method(self, frame, n, up: ast.Attribute, until, seen: set, made, depth: int) -> list:
@@ -819,6 +955,9 @@ class Writes:
     def _item(self, frame, key, value, hidden: bool) -> Write:
         name = dynamo_schema.literal(self.project, frame.fn, key)
         client = value is not None and self.client(frame, value) or name is None and self.client(frame, key)
+        if client and name is not None and value is not None and self._row is not None \
+                and self._row[1](frame, value, name):
+            client = False  # the value the row was loaded by
         return Write(name, bool(client), hidden, False)
 
     def _entries(self, frame, given: list, keywords: list, until, seen: set) -> list:
@@ -830,8 +969,7 @@ class Writes:
                     out += self._entries(frame, [v], [], until, seen) if k is None \
                         else [self._item(frame, k, v, True)]
                 continue
-            out.append(Write(None, bool(self.client(frame, x)), True, False))
-            out += self._expr(frame, x, until, seen, False)
+            out += self._source(frame, x, until, seen)
         for k in keywords:
             if k.arg is None:
                 out += self._entries(frame, [k.value], [], until, seen)

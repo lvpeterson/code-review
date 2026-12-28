@@ -1211,3 +1211,73 @@ def test_a_person_prefix_is_read_however_it_is_put_on(tmp_path, value):
 def test_a_tenant_named_column_is_shared_even_when_it_holds_sub(tmp_path):
     """Was expected clean: any claim held in a tenant-named column is shared by many users."""
     _review(_found(tmp_path, "table.delete_item(Key={'account_id': sub, 'user_id': body['u']})"))
+
+# -- fix round 2: a loaded row written back, however it is spelled ---------------------------
+
+_LOAD = "resp = table.get_item(Key={'user_id': sub, 'order_id': oid})\nitem = resp['Item']\n"
+_PUTS = "\ntable.put_item(Item=item)"
+_ROWFLOW = {
+    "nested": "resp['Item'].update(body)\ntable.put_item(Item=resp['Item'])",
+    "nested_store": "resp['Item']['user_id'] = body['u']\ntable.put_item(Item=resp['Item'])",
+    "other_name": "item.update(body)\ntable.put_item(Item=resp['Item'])",
+    "union": "table.put_item(Item=item | body)",
+    "union_bound": "item = item | body" + _PUTS,
+    "comp_get": "item = {k: body.get(k, v) for k, v in item.items()}" + _PUTS,
+    "element": "items = table.query(KeyConditionExpression=Key('user_id').eq(sub))['Items']\n"
+               "items[0].update(body)\ntable.put_item(Item=items[0])",
+    "strip_none": "item.update(body)\ntable.put_item(Item={k: v for k, v in item.items() if v is not None})",
+    "serialized": "item.update(body)\nclient.put_item(TableName='o', Item={k: ser.serialize(v) for k, v in item.items()})",
+    "serialized_m": "item.update(body)\nclient.put_item(TableName='o', Item=ser.serialize(item)['M'])",
+    "attribute": "s = Store(item)\ns.apply(body)",
+    "spread_then_key": "item = {**item, **body}\ntable.update_item(Key={'user_id': item['user_id'], 'order_id': oid},"
+                       " UpdateExpression='SET a = :a')",
+    "unread": "table.put_item(Item=merge(item, body))",
+    "fallback_body": "item = resp.get('Item') or body" + _PUTS,
+    "allowed_owner": "for k in ('title', 'user_id'):\n    item[k] = body[k]" + _PUTS,
+    "all_but_title": "for k, v in body.items():\n    if k == 'title':\n        continue\n    item[k] = v" + _PUTS,
+    "reset_then_update": "item['user_id'] = sub\nitem.update(body)" + _PUTS,
+    "reset_sometimes": "item.update(body)\nif body.get('x'):\n    item['user_id'] = sub" + _PUTS,
+    "extra_model": "item.update(Open(**body).model_dump())" + _PUTS,
+}
+_ROWPRE = ("from boto3.dynamodb.types import TypeSerializer\nfrom pydantic import BaseModel\nimport tool\n"
+           "ser = TypeSerializer()\nmerge = tool.merge\nALLOWED = {'title', 'note'}\n"
+           "class Upd(BaseModel):\n    title: str = None\n    note: str = None\n"
+           "class Open(BaseModel):\n    model_config = {'extra': 'allow'}\n    title: str = None\n"
+           "def apply(i, b):\n    for k in ALLOWED:\n        if k in b:\n            i[k] = b[k]\n"
+           "class Store:\n    def __init__(self, item):\n        self.item = item\n"
+           "    def apply(self, b):\n        self.item.update(b)\n        table.put_item(Item=self.item)\n")
+
+
+@pytest.mark.parametrize("extra", [{}, _SCHEMA], ids=["no_schema", "schema"])
+@pytest.mark.parametrize("step", _ROWFLOW.values(), ids=_ROWFLOW)
+def test_a_loaded_row_the_client_can_re_own_is_reported(tmp_path, step, extra):
+    assert _found(tmp_path, _LOAD + step, _ROWPRE, extra)
+
+
+_OWNROW = {
+    "loop_literal": "for k in ('title', 'note'):\n    if k in body:\n        item[k] = body[k]" + _PUTS,
+    "loop_constant": "for k in ALLOWED:\n    if k in body:\n        item[k] = body[k]" + _PUTS,
+    "comp_update": "item.update({k: v for k, v in body.items() if k in ALLOWED})" + _PUTS,
+    "items_if": "for k, v in body.items():\n    if k in ALLOWED:\n        item[k] = v" + _PUTS,
+    "items_continue": "for k, v in body.items():\n    if k not in ALLOWED:\n        continue\n    item[k] = v" + _PUTS,
+    "keys_excluded": "for k, v in body.items():\n    if k in ('user_id', 'order_id'):\n        continue\n"
+                     "    item[k] = v" + _PUTS,
+    "comp_excluded": "item.update({k: v for k, v in body.items() if k not in ('user_id', 'order_id')})" + _PUTS,
+    "helper": "apply(item, body)" + _PUTS,
+    "model": "item.update(Upd(**body).model_dump())" + _PUTS,
+    "update_then_reset": "item.update(body)\nitem['user_id'] = sub\nitem['order_id'] = oid" + _PUTS,
+    "spread_then_reset": "table.put_item(Item={**item, **body, 'user_id': sub, 'order_id': oid})",
+    "sort_key_rewritten": "item['order_id'] = oid\nitem['title'] = body['title']" + _PUTS,
+    "fallback_or": "item = resp.get('Item') or {'user_id': sub, 'order_id': oid}\nitem['title'] = body['title']" + _PUTS,
+    "fallback_get": "item = resp.get('Item', {'user_id': sub, 'order_id': oid})\nitem['title'] = body['title']" + _PUTS,
+    "fallback_if": "if not item:\n    item = {'user_id': sub, 'order_id': oid, 'n': 0}\n"
+                   "item['n'] = item['n'] + 1" + _PUTS,
+    "serialized": "item['title'] = body['title']\n"
+                  "client.put_item(TableName='o', Item={k: ser.serialize(v) for k, v in item.items()})",
+}
+
+
+@pytest.mark.parametrize("extra", [{}, _SCHEMA], ids=["no_schema", "schema"])
+@pytest.mark.parametrize("step", _OWNROW.values(), ids=_OWNROW)
+def test_the_callers_own_row_updated_in_named_fields_stays_clean(tmp_path, step, extra):
+    assert _found(tmp_path, _LOAD + step, _ROWPRE, extra) == []

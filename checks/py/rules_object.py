@@ -2976,77 +2976,123 @@ class _Run:
         return any(m.startswith("load:") for m in vf.expr_marks(self.project, self.flow, frame, node))
 
     def _key_replaced(self, frame, call: ast.Call, args: list) -> bool:
-        """What the client chose was written over a key attribute of the loaded row the call sends."""
+        """What the client chose was written over a key attribute of the loaded row the call sends.
+        Where the row was loaded by the user's own id, that column is the one that matters."""
         if self.writes is None:
             return False
-        if _leaf(call) != "put_item":  # a key read from the row: only what was written over it
-            return any(self._overwritten(frame, n) for a in args for n in ast.walk(a))
-        keys: set = set(self._schema(frame, call) or ())
+        put = _leaf(call) == "put_item"
+        schema = (self._schema(frame, call) or ()) if put else ()
+        keys, owners, loaded_by = set(), set(), set()
         for site in self.flow.loads:
             sent = next((k.value for k in getattr(site.node, "keywords", ()) if k.arg == "Key"), None)
-            if sent is not None and any(f"load:{site.id}" in self.marks(frame, a) for a in args):
-                doc = self._reader(site.frame, site.node).doc(sent)
-                keys |= set(doc.values) if doc is not None else set()
-        keys.discard(None)
+            if sent is None or not any(f"load:{site.id}" in self.marks(frame, a) for a in args):
+                continue
+            doc = self._reader(site.frame, site.node).doc(sent)
+            for name, nodes in (doc.values.items() if doc is not None else ()):
+                keys.add(name)
+                loaded_by |= {(name, ast.dump(v)) for v in nodes.values()}
+                if name not in doc.unsure and (dynamo_user.person(name) or name.lower() == "pk"
+                                               or name in schema[:1]) \
+                        and self._is_the_user(site.frame, nodes.values()):
+                    owners.add(name)
+        matter = owners | set(schema[:1]) if owners else keys | set(schema)
 
-        def key(name: str) -> bool:
-            return name in keys if keys else _key_like(name)
+        def matters(name: str) -> bool:
+            """A column written by its name."""
+            if name in keys | set(schema) | matter:
+                return True
+            if owners:
+                return False
+            return dynamo_user.person(name) if keys else _key_like(name)
 
-        return any(self._replaced(frame, a, call, key, set()) for a in args)
+        def kept(frame, node, name: str) -> bool:
+            return (name, ast.dump(node)) in loaded_by or self._kept(frame, node)
 
-    def _replaced(self, frame, node, call: ast.Call, key, seen: set) -> bool:
-        """The dict `node`, made from a loaded row, can have a key attribute the client chose."""
-        node = _strip_await(node)
-        if (id(frame), id(node)) in seen:
+        def settled(names) -> bool:
+            """Where which names were written is not known: the owner's columns are written after."""
+            if owners or keys:
+                return matter <= set(names)
+            return matter <= set(names) and any(
+                n.replace("_", "").lower() in _OWNER_KEY_COLUMNS or dynamo_user.person(n) for n in names)
+
+        def replaced(writes: list, name: Optional[str] = None) -> bool:
+            for w in writes:
+                if not w.client:
+                    continue
+                if w.name is None:
+                    if not (w.but and (settled(w.but) if name is None else name in w.but)):
+                        return True
+                elif w.name == name if name is not None else matters(w.name):
+                    return True
             return False
-        seen.add((id(frame), id(node)))
-        if isinstance(node, ast.Dict):
-            got = False
-            for k, v in zip(node.keys, node.values):
-                if k is None:
-                    inner = self._replaced(frame, v, call, key, seen)
-                    if self._loaded(frame, v):
-                        got = inner  # the row's own keys are written over what came before
-                    else:
-                        got = got or inner or self._client_chosen(frame, v)
-                else:
-                    name = self._reader(frame, call).name(k)
-                    if name is None or key(name):
-                        got = self._client_chosen(frame, v)
-            return got
-        if isinstance(node, ast.Name):
-            if any(w.client and (w.name is None or key(w.name)) for w in self.writes.of(frame, node, call)):
+
+        if not put:  # a key read from the row: only what was written over that name
+            if any(self._overwritten(frame, n) for a in args for n in ast.walk(a)):
                 return True
-            values = [v for _s, v in _bindings_of(_shape(self.project, frame.fn.node), node.id) if v is not None]
-            if any(self._replaced(frame, v, call, key, seen) for v in values):
-                return True
-            args = getattr(frame.fn.node, "args", None)
-            if args is not None and frame.call is not None and frame.caller is not None \
-                    and node.id in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}:
-                return any(self._replaced(frame.caller, v, frame.call, key, seen) for v in _passed(frame, node.id))
+            for a in args:
+                for n in ast.walk(self._bound(frame, a)):
+                    if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and _key_name(n.slice) \
+                            and self._loaded(frame, n.value) and replaced(
+                                self.writes.row(frame, n.value, call, settled, kept), _key_name(n.slice)):
+                        return True
             return False
-        if isinstance(node, (ast.IfExp, ast.BoolOp)):
-            parts = [node.body, node.orelse] if isinstance(node, ast.IfExp) else node.values
-            return any(self._replaced(frame, v, call, key, seen) for v in parts)
-        if not isinstance(node, ast.Call) or isinstance(node.func, ast.Attribute) \
-                and node.func.attr in dynamo_keys.BOTO_CALLS:
-            return False
-        kids = [k for k in self.children.get((id(frame), id(node)), ()) if isinstance(k.fn.node, _FUNC)]
-        for child in kids:
-            shape = _shape(self.project, child.fn.node)
-            if any(isinstance(r, ast.Return) and r.value is not None and shape.own(r)
-                   and self._replaced(child, r.value, call, key, seen) for r in ast.walk(child.fn.node)):
+        for a in args:
+            if replaced(self.writes.row(frame, a, call, settled, kept)) \
+                    and not (isinstance(a, ast.Name) and settled(self._reset(frame, call, a.id, matters, kept))):
                 return True
-        if kids:
-            return False
-        for k in node.keywords:  # `dict(row, user_id=x)`
-            if k.arg is not None and key(k.arg) and self._client_chosen(frame, k.value):
-                return True
-        parts = [*node.args, *(k.value for k in node.keywords if k.arg is None)]
-        if isinstance(node.func, ast.Attribute) and node.func.attr == "copy":
-            parts.append(node.func.value)
-        return any(self._replaced(frame, a, call, key, seen)
-                   or not self._loaded(frame, a) and self._client_chosen(frame, a) for a in parts)
+        return False
+
+    def _kept(self, frame, node) -> bool:
+        """The user's value, or the loaded row's own that nothing has written over."""
+        if self._user(frame, node) == YES:
+            return True
+        return self._loaded(frame, node) and not self._overwritten(frame, node) \
+            and not self._client_chosen(frame, node)
+
+    def _reset(self, frame, call: ast.Call, name: str, matters, kept) -> set:
+        """The columns written with the user's value after everything else that changes the dict
+        `name`, on every way to `call`."""
+        shape = _shape(self.project, frame.fn.node)
+        uses = dynamo_keys.index(shape)[0].get(name, ())
+        done: dict = {}
+        for n in uses:
+            up = shape.parent.get(id(n))
+            if isinstance(up, ast.Subscript) and up.value is n and isinstance(up.ctx, ast.Store) \
+                    and _key_name(up.slice):
+                st = shape.statement(up)
+                if isinstance(st, ast.Assign) and up in st.targets and id(call) in _walk_all(shape.following(st)) \
+                        and kept(frame, st.value, _key_name(up.slice)):
+                    done[_key_name(up.slice)] = st
+        if not done:
+            return set()
+        first = min(st.lineno for st in done.values())
+        if any(st.lineno > first for st, _v in _bindings_of(shape, name)) \
+                or any(isinstance(v, ast.Name) for _s, v in _bindings_of(shape, name)):
+            return set()
+        for n in uses:
+            if n.lineno <= first:
+                continue
+            up = shape.parent.get(id(n))
+            if isinstance(up, ast.Subscript) and up.value is n:
+                above = shape.parent.get(id(up))
+                if isinstance(up.ctx, ast.Load):
+                    if not isinstance(above, (ast.Attribute, ast.Subscript)):
+                        continue
+                    return set()
+                key = _key_name(up.slice)
+                if key and (key in done or not matters(key)):
+                    continue
+                return set()
+            if isinstance(up, ast.keyword):
+                above = shape.parent.get(id(up))
+                if up.arg is not None and isinstance(getattr(above, "func", None), ast.Attribute) \
+                        and above.func.attr in dynamo_keys.BOTO_CALLS:
+                    continue
+                return set()
+            if isinstance(up, ast.Call) and dynamo_keys.pure(up.func) or isinstance(up, (ast.Return, ast.Compare)):
+                continue
+            return set()
+        return set(done)
 
     def unrecorded_access(self, verdicts: dict) -> list:
         """(frame, call, severity) for each keyed call by a client id that no load site answers for."""
