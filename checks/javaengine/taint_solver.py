@@ -125,7 +125,7 @@ def _shape(value: Taint | None) -> tuple | None:
     if value is None:
         return None
     return (value.origins, value.cleansed, value.via_unknown, value.truncated, value.rewritten,
-            value.fixed_host, value.reshaped)
+            value.fixed_host, value.reshaped, value.configured, value.bare_base)
 
 
 def _signature(s: Summary) -> tuple:
@@ -204,7 +204,8 @@ def _compose(actual: Taint, path: Taint, between: tuple[Hop, ...]) -> Taint:
     fixed = path.fixed_host or (actual.fixed_host and not path.reshaped)
     out = Taint(actual.origins, before | path.cleansed, actual.via_unknown or path.via_unknown,
                 actual.truncated or path.truncated, actual.hops, rewritten=actual.rewritten or path.rewritten,
-                fixed_host=fixed, reshaped=actual.reshaped or path.reshaped)
+                fixed_host=fixed, reshaped=actual.reshaped or path.reshaped,
+                configured=actual.configured or path.configured, bare_base=actual.bare_base or path.bare_base)
     for h in (*between, *path.hops):
         out = out.hop(h.file, h.line, h.text)
     return out
@@ -706,7 +707,9 @@ class _Solver:
                     out = Taint.merge(out, _compose(actual, value, between))
             elif o.kind == "field":
                 if recv is not None and _owner(o.label) in own:
-                    out = Taint.merge(out, _compose(recv, value, between))
+                    # An object that is request data filled its own base: that is not configuration.
+                    path = replace(value, fixed_host=False) if value.configured else value
+                    out = Taint.merge(out, _compose(recv, path, between))
                 if o.label in self.live or _owner(o.label) in caller_own:
                     kept.append(o)
             else:

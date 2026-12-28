@@ -81,9 +81,16 @@ _NORMALIZERS = {"normalize": "java.nio.file.Path", "toRealPath": "java.nio.file.
 
 # -- URLs ------------------------------------------------------------------
 
+# In the text a URL starts with: a base that comes from configuration, and "what follows is unknown".
+_CONFIG = "\x00"
+_MORE = "\x01"
 # A leading text that already names the whole host: what follows is only path or query.
-_FIXED_HOST = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}%\\\s]+[/?]")
-_HOST_ONLY = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}%\\\s]+")
+_FIXED_HOST = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}%\\\s\x01]+|\x00+)[/?]")
+_HOST_ONLY = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}%\\\s\x01]+")
+# A relative `uri(...)` of a client is resolved against the client's configured base.
+_RELATIVE = re.compile(r"\x00*/[^/\\\x00\x01]")
+_ENVIRONMENT = frozenset({"org.springframework.core.env.Environment",
+                          "org.springframework.core.env.ConfigurableEnvironment"})
 # A URI template with a variable where the scheme or the host goes.
 _HOST_VARIABLE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.\-]*://)?[^/?#]*\{")
 _PREFIX_MAX = 2000
@@ -92,6 +99,10 @@ _PREFIX_MAX = 2000
 _SAME_URL = frozenset({"toString", "trim", "strip", "intern", "toURL", "toURI", "toUri", "toUriString",
                        "toASCIIString", "normalize", "build", "encode", "openConnection", "openStream"})
 _URI_TYPES = frozenset({"java.net.URI", "java.net.URL"})
+_HTTP_URL = "okhttp3.HttpUrl"
+_HTTP_URL_ADDS = frozenset({"addQueryParameter", "addEncodedQueryParameter", "addPathSegment", "addPathSegments",
+                            "addEncodedPathSegment", "addEncodedPathSegments"})
+_HTTP_URL_KEEPS = _HTTP_URL_ADDS | {"newBuilder", "build"}
 _BUILDER = "UriComponentsBuilder"
 _BUILDER_KEEPS = frozenset({"path", "pathSegment", "queryParam", "queryParams", "queryParamIfPresent", "query",
                             "replaceQuery", "replaceQueryParam", "fragment", "uriVariables", "build", "encode",
@@ -103,6 +114,29 @@ _CONSTANT_SETS = {"of": ("java.util.Set", "java.util.List", "java.util.Map"), "a
 
 def _fixed(prefix: str | None) -> bool:
     return prefix is not None and _FIXED_HOST.match(prefix) is not None
+
+
+def _whole_base(head: str | None) -> bool:
+    """A head that is read to its end and names a base: more can be appended to it."""
+    return bool(head) and _MORE not in head and (head.endswith(_CONFIG) or _HOST_ONLY.fullmatch(head) is not None)
+
+
+def _either(a: str | None, b: str | None) -> str | None:
+    """The head of a value that may start as `a` or as `b`."""
+    if a == b:
+        return a
+    if _fixed(a) and _fixed(b):
+        return a if _CONFIG in a else b
+    if (_fixed(a) or _whole_base(a)) and (_fixed(b) or _whole_base(b)):
+        return _CONFIG        # a base either way: only a `/` or `?` after it fixes the host
+    return None
+
+
+def _with_head(value: Taint, head: str | None, fixed: bool) -> Taint:
+    """`value` with what the start of its text says about the host."""
+    return replace(value, fixed_host=fixed,
+                   configured=value.configured or (fixed and head is not None and _CONFIG in head),
+                   bare_base=value.bare_base or (head is not None and head.endswith(_CONFIG + _MORE)))
 
 
 def _sink_rows(rows, key) -> dict[str, list[Sink]]:
@@ -153,6 +187,8 @@ class Taint:
     rewritten: bool = False  # went through a call that can put separators back into a name
     fixed_host: bool = False  # a URL whose scheme and host are constant
     reshaped: bool = False    # something was done to it that may have changed the host it names
+    configured: bool = False  # the fixed host comes from configuration
+    bare_base: bool = False   # input follows a configured base with no `/` or `?` between
 
     @staticmethod
     def merge(a: "Taint | None", b: "Taint | None") -> "Taint | None":
@@ -167,7 +203,8 @@ class Taint:
             truncated = True
         return Taint(origins, a.cleansed & b.cleansed, a.via_unknown or b.via_unknown, truncated,
                      min(a.hops, b.hops, key=_hops_key), a.normal and b.normal, a.rewritten or b.rewritten,
-                     a.fixed_host and b.fixed_host, a.reshaped or b.reshaped)
+                     a.fixed_host and b.fixed_host, a.reshaped or b.reshaped, a.configured or b.configured,
+                     a.bare_base or b.bare_base)
 
     def clean_for(self, cls: str) -> bool:
         return cls in self.cleansed or (cls == "ssrf" and _HOST in self.cleansed)
@@ -247,7 +284,7 @@ def _merge_state(*states: dict) -> dict:
 def _shape(state: dict) -> dict:
     """What a loop must stop changing (hop trails do not count)."""
     return {k: (v.origins, v.cleansed, v.via_unknown, v.truncated, v.normal, v.rewritten, v.fixed_host,
-                v.reshaped)
+                v.reshaped, v.configured, v.bare_base)
             for k, v in state.items()}
 
 
@@ -260,11 +297,12 @@ def _archive_file(f: FileIR) -> bool:
     return any(i.startswith(_ARCHIVE_PACKAGES) for i in (*f.imports, *f.static_imports))
 
 
-def _reshaped(value: Taint | None, fixed: bool = False) -> Taint | None:
+def _reshaped(value: Taint | None, head: str | None = None, fixed: bool | None = None) -> Taint | None:
     """`value` after something that may have changed its host: no allowlist check covers it now."""
     if value is None:
         return None
-    return replace(value, cleansed=value.cleansed - {_HOST}, fixed_host=fixed, reshaped=True)
+    value = replace(value, cleansed=value.cleansed - {_HOST}, reshaped=True)
+    return _with_head(value, head, _fixed(head) if fixed is None else fixed)
 
 
 def _marked(value: Taint | None, normal: bool) -> Taint | None:
@@ -353,7 +391,10 @@ class _Walk:
         self.program_params: set[str] = set()    # filled by `shell_severity`
         self.cleaned = False
         self.collections: dict[str, dict | None] = {}   # local -> its definition
-        self.heads: dict[str, str | None] = {}   # local -> the text its URL starts with (None: unsure)
+        # local or parameter -> the text its URL starts with (None: unsure)
+        self.heads: dict[str, str | None] = {
+            p.name: _CONFIG if any(a.name.rsplit(".", 1)[-1] == "Value" for a in p.annotations) else None
+            for p in m.params}
         self.env, self.f, self.t, self.m = env, f, t, m
         self.index = env.index
         self.fields, self.on_call = fields, on_call
@@ -406,7 +447,7 @@ class _Walk:
         self.env.declare(name, type_text or "", init=init)
         self.heads.pop(name, None)
         head = self.head(init)
-        if head is not None:
+        if head is not None or value is not None or init is not None:
             self.heads[name] = head
         scope = self.scopes[-1]
         if name not in scope:
@@ -699,8 +740,13 @@ class _Walk:
     # -- the text a URL starts with ------------------------------------
 
     def head(self, e: dict | None) -> str | None:
-        """The constant text the value of `e` starts with, as far as it can be read."""
+        """The constant or configured text the value of `e` starts with, as far as it can be read;
+        it ends with `_MORE` when something unknown follows."""
         adds = False      # a builder step that puts a `/` or `?` of its own after a bare host
+
+        def slashed(head: str | None) -> str | None:
+            # the builder puts the `/` between a bare base and a path
+            return head + "/" if adds and _whole_base(head) else head
         while True:
             e = _uncast(e)
             if not isinstance(e, dict):
@@ -715,9 +761,12 @@ class _Walk:
                     return None
                 return self.joined([e, *reversed(parts)])
             if k == "name" and e.get("id") in self.heads:
-                return self.heads[e["id"]]
-            if k in ("lit", "name"):
-                return self.constant(e)
+                return slashed(self.heads[e["id"]])
+            if k == "cond":
+                return _either(self.head(e.get("a")), self.head(e.get("b")))
+            if k in ("lit", "name", "field"):
+                text = self.constant(e) if k != "field" else None
+                return slashed(text if text is not None else self.config_head(e))
             args, obj = e.get("args") or [], e.get("obj")
             if k == "new":
                 if len(args) == 1 and self.env.type_of(e) in _URI_TYPES:
@@ -728,36 +777,142 @@ class _Walk:
                 return None
             name = e.get("name") or ""
             owner = self.env.type_of(obj) or ""
+            if self.configured_call(e, owner):
+                return slashed(_CONFIG)
             builder = _BUILDER in owner or _dotted(obj).endswith(_BUILDER)
             if builder and name in ("fromHttpUrl", "fromUriString", "fromUri") and len(args) == 1:
-                head = self.head(args[0])
-                # the builder puts the `/` between a bare host and a path
-                if adds and head is not None and self.constant(args[0]) is not None and _HOST_ONLY.fullmatch(head):
-                    head += "/"
-                return head
+                return slashed(self.head(args[0]))
+            okhttp = owner.startswith(_HTTP_URL) or _dotted(obj).endswith("HttpUrl")
+            if okhttp and name in ("parse", "get") and len(args) == 1:
+                return slashed(self.head(args[0]))
             if (name == "create" and owner == "java.net.URI" or name == "valueOf" and owner == "java.lang.String") \
                     and len(args) == 1:
                 e = args[0]
                 continue
-            if name in ("format", "formatted"):
-                text = self.constant(args[0] if name == "format" and args else obj)
-                return None if text is None else re.split(r"[%{]", text)[0]
+            if name == "format" and args:
+                return self.formatted(args[0], args[1:])
+            if name == "formatted":
+                return self.formatted(obj, args)
             if name == "concat" and len(args) == 1:
                 return self.joined([obj, args[0]])
-            if name in (_BUILDER_KEEPS if builder else _SAME_URL):
-                adds = adds or builder and name in ("path", "pathSegment", "queryParam")
+            if name in (_BUILDER_KEEPS if builder else _SAME_URL) or okhttp and name in _HTTP_URL_KEEPS:
+                adds = adds or (builder and name in ("path", "pathSegment", "queryParam")
+                                or okhttp and name in _HTTP_URL_ADDS)
                 e = obj
                 continue
             return None
 
+    def extend(self, text: str, part: dict | None) -> str:
+        """`text` with `part` appended."""
+        if _MORE in text:
+            return text
+        part = _uncast(part)
+        word = None
+        if isinstance(part, dict):
+            if part.get("k") == "lit" and part.get("t") == "char":
+                word = part.get("v")
+            else:
+                word = self.constant(part)
+        if word is None:
+            word = self.head(part) or _MORE
+        return (text + word)[:_PREFIX_MAX]
+
     def joined(self, parts: list) -> str | None:
         text = ""
         for part in parts:
-            word = self.constant(part)
-            if word is None:
-                return (text + (self.head(part) or ""))[:_PREFIX_MAX] or None
-            text = (text + word)[:_PREFIX_MAX]
+            text = self.extend(text, part)
         return text or None
+
+    def formatted(self, template: dict, args: list) -> str | None:
+        """The head of `String.format(template, args)`: constant text and leading `%s` values."""
+        text = self.constant(template)
+        constant = text is not None
+        if not constant:
+            text = self.head(template)
+            if text is None:
+                return None
+        out, values = "", iter(args)
+        while True:
+            found = re.search(r"[%{]", text)
+            if found is None:
+                out += text
+                return out if constant or _MORE in out else out + _MORE
+            out += text[:found.start()]
+            rest = text[found.start():]
+            value = next(values, None) if rest.startswith("%s") else None
+            if value is None:
+                return out + _MORE
+            out = self.extend(out, value)
+            if _MORE in out:
+                return out
+            text = rest[2:]
+
+    # -- bases from configuration ---------------------------------------
+
+    def config_head(self, e: dict) -> str | None:
+        """For a field no request value writes, or a `static final` constant of another class:
+        its text if it is a literal, else the configured mark."""
+        k, own, found = e.get("k"), True, None
+        if k == "name":
+            name = e.get("id") or ""
+            if self.declared(name):
+                return None
+            for i, scope in enumerate(self.index._enclosing(self.t)):
+                found, own = self.index._find_field(scope, name), i == 0
+                if found is not None:
+                    break
+            if found is None:
+                for imp in self.f.static_imports:
+                    owner, _, member = imp.rpartition(".")
+                    decl = self.index._qualified.get(owner) if member in (name, "*") else None
+                    if decl is not None:
+                        found, own = self.index._find_field(decl, name), False
+                    if found is not None:
+                        break
+        elif k == "field":
+            obj, name = e.get("obj"), e.get("name") or ""
+            if not isinstance(obj, dict):
+                return None
+            if obj.get("k") == "this":
+                found = self.index._find_field(self.t, name)
+            else:
+                written = _dotted(obj)
+                if obj.get("k") == "name" and (self.declared(written) or self.field_key(written)):
+                    return None
+                decl = self.index.resolve_type(written, self.f)
+                found, own = None if decl is None else self.index._find_field(decl, name), False
+        if found is None:
+            return None
+        fld, holder = found
+        key = f"{holder.qualified}#{fld.name}"
+        if self.tainted_field(key) or "#" + key in self.state:
+            return None
+        if not own and not {"static", "final"} <= fld.modifiers:
+            return None
+        init = fld.init
+        if "final" in fld.modifiers and isinstance(init, dict) and init.get("k") == "lit":
+            return init.get("v") if init.get("t") == "str" else None
+        return _CONFIG
+
+    def configured_call(self, e: dict, owner: str) -> bool:
+        """`env.getProperty("x")`, or a getter of a `@ConfigurationProperties` class."""
+        name, args = e.get("name") or "", e.get("args") or []
+        if owner in _ENVIRONMENT:       # a default that is not constant may be anything
+            return name in ("getProperty", "getRequiredProperty") and bool(args) and all(
+                self.constant(x) is not None or x.get("k") == "field" and x.get("name") == "class" for x in args)
+        decl = self.repo_type(owner)
+        if decl is None or args or not any(
+                a.name.rsplit(".", 1)[-1] == "ConfigurationProperties"
+                for scope in self.index._enclosing(decl) for a in scope.annotations):
+            return False
+        fields = [name]
+        if name.startswith("get") and len(name) > 3:
+            fields = [name[3].lower() + name[4:], name[3:]]
+        for field_name in fields:
+            found = self.index._find_field(decl, field_name)
+            if found is not None:
+                return not self.tainted_field(f"{found[1].qualified}#{field_name}")
+        return False
 
     def same_url(self, e: dict, type_q: str | None, name: str) -> bool:
         args = e.get("args") or []
@@ -770,16 +925,18 @@ class _Walk:
         if name == "resolve" and type_q == "java.net.URI" and len(args) == 1:
             word = self.constant(args[0])      # a constant relative path stays on the host
             return word is not None and re.match(r"/(?![/\\])|[\w.-]+(?:/|$)", word) is not None
+        if (type_q or "").startswith(_HTTP_URL) and (name in _HTTP_URL_KEEPS or name in ("parse", "get")):
+            return True
         return name in _SAME_URL or (_BUILDER in (type_q or "") and name in _BUILDER_KEEPS)
 
     def shaped(self, e: dict, type_q: str | None, name: str, value: Taint | None) -> Taint | None:
         """What a library or unresolved call does to what is known about a URL."""
         if value is None:
             return None
-        fixed = _fixed(self.head(e))
+        head = self.head(e)
         if not self.same_url(e, type_q, name):
-            return _reshaped(value, fixed)
-        return replace(value, fixed_host=True) if fixed else value
+            return _reshaped(value, head)
+        return _with_head(value, head, True) if _fixed(head) else value
 
     def path_text(self, e: dict | None) -> str | None:
         """The path an expression spells with constants only."""
@@ -1264,7 +1421,7 @@ class _Walk:
             spine.append(e)
             e = e.get("l")
         value = self.eval(e)
-        first, prefix, constant = e, None, True      # the constant text the concatenation starts with
+        first, prefix = e, ""                        # the text the concatenation starts with
         for node in reversed(spine):
             self.step()
             op = node.get("op")
@@ -1277,22 +1434,16 @@ class _Walk:
             right = self.eval(node.get("r"))
             if op != "+":
                 value = None if op in _NO_TAINT_OPS else Taint.merge(value, right)
-                constant, prefix = False, None
+                prefix = _MORE
                 continue
-            if constant:
-                for part in (first, node.get("r")) if first is not None else (node.get("r"),):
-                    word = self.constant(part)
-                    if word is None:
-                        word, constant = self.head(part) or "", False
-                    prefix = ((prefix or "") + word)[:_PREFIX_MAX]
-                    if not constant:
-                        break
-                first = None
+            if first is not None:
+                prefix, first = self.extend(prefix, first), None
+            prefix = self.extend(prefix, node.get("r"))
             merged = Taint.merge(value, right)
             if merged is not None:
                 # what starts the value decides its host: the constant text, else the leftmost operand
                 fixed = _fixed(prefix) or (value is not None and value.fixed_host)
-                merged = replace(_reshaped(merged, fixed),
+                merged = replace(_reshaped(merged, prefix, fixed),
                                  reshaped=fixed or value is None or value.reshaped)
             value = merged
         return value
@@ -1326,19 +1477,19 @@ class _Walk:
             head = None
             if compound:
                 old = self.read_name(name)
-                head = self.head(target)
+                head = self.joined([target, e.get("value")]) if e.get("op") == "+=" else None
                 fixed = old.fixed_host if old is not None else _fixed(head)
-                value = _reshaped(Taint.merge(old, value), fixed)
+                value = _reshaped(Taint.merge(old, value), head, fixed)
             value = _marked(value, not compound and self.normalizes(e.get("value")))
             if not compound:
                 head = self.head(e.get("value"))
             self.keep(name, None if compound else e.get("value"))
             self.constants.pop(name, None)     # a reassigned local is no longer a constant
-            # A local given two different starts has none that can be relied on.
+            # A local given two different starts keeps only what both promise.
             if name not in self.heads:
                 self.heads[name] = head
-            elif self.heads[name] != head and not (compound and _fixed(self.heads[name])):
-                self.heads[name] = None
+            elif not (compound and _fixed(self.heads[name])):
+                self.heads[name] = _either(self.heads[name], head)
             if key:
                 self.write_field(key, value)
             else:
@@ -1624,6 +1775,10 @@ class _Walk:
         for hit in outcome.sink_hits:
             self.add_hit(hit.sink, hit.taint, hit.file, hit.line, hit.method_key, hit.program)
         targets = [] if ctor else self.index.resolve_call(self.f, self.t, self.m, e)
+        if targets:        # a method of the project may move the host of a builder it is handed
+            for x in e.get("args") or []:
+                if x.get("k") == "name" and x.get("id") in self.heads and _BUILDER in (self.env.type_of(x) or ""):
+                    self.heads[x["id"]] = None
         if not (outcome.resolved and targets and all(x.body is not None for _, x in targets)):
             self.check_sinks(e, type_q, name, supers, ctor, recv, args)
         if outcome.resolved:
@@ -1635,9 +1790,12 @@ class _Walk:
         self.args_after(e, outcome.args_after)
         everything = _join(recv, *args)
         through = f"passes through {label}"
-        if (not ctor and obj is not None and obj.get("k") == "name" and name in _BUILDER_MOVES_HOST
-                and obj.get("id") in self.heads):
-            self.heads[obj["id"]] = None
+        if not ctor and name in _BUILDER_MOVES_HOST:
+            root = obj
+            while isinstance(root, dict) and root.get("k") == "call":
+                root = root.get("obj")
+            if isinstance(root, dict) and root.get("k") == "name" and root.get("id") in self.heads:
+                self.heads[root["id"]] = None
 
         if not ctor and targets and all(x.synthetic == "accessor" for _, x in targets):
             keys = [f"{owner.qualified}#{meth.name}" for owner, meth in targets]
@@ -1714,7 +1872,7 @@ class _Walk:
         if everything is None:
             return None
         if unresolved:
-            value = _reshaped(_unknown_taint(everything), _fixed(self.head(e)))
+            value = _reshaped(_unknown_taint(everything), self.head(e))
             value = value.hop(self.f.path, line, through + _UNRESOLVED)
             # The callee may fill any argument it can write into.
             self.args_after(e, tuple(value if self.is_mutable(x) else None for x in e.get("args") or []))
@@ -1814,6 +1972,10 @@ class _Walk:
                 else:
                     continue
                 if value is not None and not value.clean_for(sink.cls):
+                    if sink.cls == "ssrf" and sink.method == "uri" and sink.type.endswith("UriSpec"):
+                        head = self.head(exprs[i])
+                        if head is not None and _RELATIVE.match(head):
+                            value = replace(value, fixed_host=True, configured=True)
                     found = Taint.merge(found, value)
             if sink.cls == "ssrf" and sink.args == (0,) and len(args) > 1:
                 template = self.constant(exprs[0])

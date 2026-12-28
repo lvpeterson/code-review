@@ -231,6 +231,13 @@ _returns(_UC, _UC, "expand encode normalize")
 _returns(_UC, _URI, "toUri")
 _returns(_UC, _STR, "toUriString toString")
 
+_returns("okhttp3.HttpUrl", "okhttp3.HttpUrl", "parse get")
+_returns("okhttp3.HttpUrl", "okhttp3.HttpUrl.Builder", "newBuilder")
+_returns("okhttp3.HttpUrl.Builder", "okhttp3.HttpUrl.Builder",
+         "addQueryParameter addEncodedQueryParameter addPathSegment addPathSegments addEncodedPathSegment"
+         " addEncodedPathSegments scheme host port")
+_returns("okhttp3.HttpUrl.Builder", "okhttp3.HttpUrl", "build")
+
 _returns(_WS + "client.ClientBuilder", _WS + "client.Client", "newClient build")
 _returns(_WS + "client.ClientBuilder", _WS + "client.ClientBuilder", "newBuilder register property")
 _returns(_WS + "client.Client", _WS + "client.WebTarget", "target")

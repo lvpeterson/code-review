@@ -40,7 +40,8 @@ def _cause(hit, cut: dict) -> str:
     if value.truncated:
         return "too many inputs reach this point to track them all"
     if hit.sink.cls == "ssrf" and value.fixed_host and not value.via_unknown:
-        return "the host is fixed; the request controls the path or query"
+        where = "comes from configuration" if value.configured else "is fixed"
+        return f"the host {where}; the request controls the path or query"
     return ("part of the flow could not be followed (an unresolved call, unreadable code or an unknown "
             "receiver type)")
 
@@ -69,6 +70,8 @@ def _description(hit, cut: dict, certain: bool) -> str:
         text += f" {sink.where}."
     if not certain:
         text += f" Review: {_cause(hit, cut)}."
+    elif sink.cls == "ssrf" and value.bare_base:
+        text += " Note: if the configured base has no trailing slash, the input can change the host."
     return text
 
 

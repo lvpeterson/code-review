@@ -289,6 +289,11 @@ SINKS: tuple[Sink, ...] = tuple(
     + _ssrf(_APACHE_ASYNC + "SimpleHttpRequest", "create <init>", (1, 2))
     + _ssrf("org.apache.hc.core5.http.message.BasicClassicHttpRequest", "<init>", (1, 2))
     + _ssrf("okhttp3.Request.Builder", "url")
+    + [row for name in ("HttpRequestBase", "HttpUriRequestBase", "HttpGet", "HttpPost", "HttpPut", "HttpDelete",
+                        "HttpPatch", "HttpHead", "HttpOptions") for row in _ssrf(_APACHE + name, "setURI setUri")]
+    # (host), (URI) or (scheme or host, host or port, ...)
+    + [row for type_q in ("org.apache.http.HttpHost", "org.apache.hc.core5.http.HttpHost")
+       for row in _ssrf(type_q, "<init>", (0, 1)) + _ssrf(type_q, "create")]
     + _ssrf("jakarta.ws.rs.client.Client", "target")
 )
 
@@ -333,6 +338,7 @@ PROPAGATORS: tuple[Propagator, ...] = tuple(
             _ARGS_RECV, _ARGS_RET, _RECV_RET)
     + _flow("java.net.URI", "<init> create", _ARGS_RET)
     + _flow("java.net.URL", "<init>", _ARGS_RET)
+    + _flow("okhttp3.HttpUrl", "parse get", _ARGS_RET)
 )
 
 # -- JDK container reads: what the container holds comes out ---------------

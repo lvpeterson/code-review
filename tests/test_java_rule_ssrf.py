@@ -150,7 +150,8 @@ def test_host_allowlist_in_map_field(tmp_path):
 def test_scheme_check_does_not_clean(tmp_path, body):
     found = check(tmp_path, body, members="  void log() {}\n"
                   "  static String rewrite(URI x) { return x.getPath(); }\n")
-    assert found and all(f.severity == "high" for f in found), [f.description for f in found]
+    assert found and [(f.severity, f.confidence) for f in found] == [("high", None)] * len(found), \
+        [f.description for f in found]
 
 
 @pytest.mark.parametrize("field", [
@@ -226,3 +227,62 @@ def test_prefix_inside_the_authority_is_certain(tmp_path, body):
 ])
 def test_uri_template_variable_is_silent(tmp_path, body):
     silent(tmp_path, body)
+
+
+# -- a default base on one branch only ----------------------------------------
+
+
+@pytest.mark.parametrize("body", [
+    'String url = q; if (url.isEmpty()) url = BASE; rest.getForObject(url + "status", String.class);',
+    'String url = q; if (other.isEmpty()) url = BASE; rest.getForObject(url.concat("/x"), String.class);',
+    'String url = q; if (other.isEmpty()) { url = BASE; } rest.getForObject(String.format("%s/x", url), String.class);',
+    'String url = q; if (other.isEmpty()) url = BASE; url += "/x"; rest.getForObject(url, String.class);',
+    'String url; if (other.isEmpty()) url = q; else url = BASE; rest.getForObject(url + "x", String.class);',
+    'String url = other.isEmpty() ? q : BASE; rest.getForObject(url + "x", String.class);',
+    "get(q);",
+])
+def test_default_base_on_one_branch_is_certain(tmp_path, body):
+    members = ('  void get(String base) { if (base == null) base = BASE; '
+               'rest.getForObject(base + "/x", String.class); }\n')
+    reported(tmp_path, body, members=members)
+
+
+# -- a builder whose host changes ---------------------------------------------
+
+B = "UriComponentsBuilder b = UriComponentsBuilder.fromHttpUrl(BASE); "
+S = "rest.getForObject(b.toUriString(), String.class);"
+
+
+@pytest.mark.parametrize("body", [
+    B + 'b.path("x").host(q); ' + S,
+    B + 'b.scheme("https").host(q); ' + S,
+    B + 'b.queryParam("a", 1).host(q); ' + S,
+    B + 'b.path("x").uri(URI.create(q)); ' + S,
+    B + "setHost(b, q); " + S,
+    B + 'b.path("x").host("{h}"); rest.getForObject(b.buildAndExpand(q).toUri(), String.class);',
+    B + 'setTemplate(b); rest.getForObject(b.buildAndExpand(q).toUri(), String.class);',
+])
+def test_builder_host_change_is_certain(tmp_path, body):
+    members = ("  void setHost(UriComponentsBuilder b, String h) { b.host(h); }\n"
+               '  void setTemplate(UriComponentsBuilder b) { b.host("{h}"); }\n')
+    reported(tmp_path, body, members=members)
+
+
+# -- more clients -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("body", [
+    "HttpGet g = new HttpGet(); g.setURI(URI.create(q));",
+    "HttpPost g = new HttpPost(); g.setUri(URI.create(q));",
+    "org.apache.http.client.methods.HttpGet g = new org.apache.http.client.methods.HttpGet(); "
+    "g.setURI(URI.create(q));",
+    "new org.apache.hc.core5.http.HttpHost(q);",
+    "new org.apache.http.HttpHost(q);",
+    'new org.apache.hc.core5.http.HttpHost("https", q, 443);',
+    "new org.apache.hc.core5.http.HttpHost(URI.create(q).getHost());",
+    "org.apache.hc.core5.http.HttpHost.create(q);",
+    "new Request.Builder().url(okhttp3.HttpUrl.parse(q)).build();",
+    "new Request.Builder().url(okhttp3.HttpUrl.get(q)).build();",
+])
+def test_setter_host_and_httpurl_sinks(tmp_path, body):
+    reported(tmp_path, body)
