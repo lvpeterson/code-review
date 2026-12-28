@@ -254,3 +254,24 @@ def test_p34_metadata_complete_fragment_in_the_module(tmp_path):
     rs = routes(tmp_path, {J + "S.java": ann('@WebServlet("/s")'),
                            "src/main/resources/META-INF/web-fragment.xml": '<web-fragment metadata-complete="true"/>'})
     assert marks(rs) == {"/s": (True, False)}
+
+
+def test_p21_web_app_directory_moved_by_a_parent(tmp_path):
+    war = "<plugin><artifactId>maven-war-plugin</artifactId><configuration>{}</configuration></plugin>"
+    parent = ("<project><groupId>g</groupId><artifactId>p</artifactId><version>1</version><packaging>pom</packaging>"
+              "<modules><module>w</module></modules><build><pluginManagement><plugins>"
+              + war.format("<warSourceDirectory>src/web</warSourceDirectory>")
+              + "</plugins></pluginManagement></build></project>")
+    child = ("<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version></parent>"
+             "<artifactId>w</artifactId><packaging>war</packaging></project>")
+    files = {"w/" + J + "S.java": S, "w/" + WEB: xml("/stale")}
+    rs = routes(tmp_path / "a", {**files, "pom.xml": parent, "w/pom.xml": child})
+    assert marks(rs) == {"/stale": (True, False)}
+    outside = child.replace("<artifactId>p</artifactId>", "<artifactId>company-parent</artifactId>")
+    rs = routes(tmp_path / "b", {**SF, WEB: xml("/a"), "pom.xml": outside.replace("<artifactId>w</artifactId>", "<artifactId>app</artifactId>")})
+    assert marks(rs) == {"/a": (True, False)}
+    gradle = {**SF, WEB: xml("/a"), "pom.xml": "<project/>"}
+    for name, build in {"g": "plugins { id 'war' }\nwebAppDirName = 'src/web'\n",
+                        "h": "plugins { id 'war' }\nwar { webAppDirectory = file('src/web') }\n"}.items():
+        write_tree(tmp_path / name, {k: v for k, v in gradle.items() if k != "pom.xml"} | {"build.gradle": build})
+        assert marks(routes_servlet.discover(fresh_model(tmp_path / name))) == {"/a": (True, False)}

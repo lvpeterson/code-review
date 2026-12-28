@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from core.fsutil import read_text_safe
 from core.models import Route
 
-from checks.javaengine import routes_spring, units, webxml
+from checks.javaengine import project, routes_spring, units, webxml
 from checks.javaengine.ir import TypeDecl, iter_types, overlaps
 
 UNRESOLVED = "<unresolved>"
@@ -37,7 +37,8 @@ _CLASS_NAME = re.compile(r"[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+")
 _CONTAINER_NAMES = ("default", "jsp")   # servlets the container itself declares
 _BAD = re.compile(r"[\s*$\{\}#?;%\\@]|[^\x20-\x7e\u00a0-\uffff]")
 _WEB_ROOTS = ("WebContent", "web", "webapp", "war")   # web roots of builds we have no file for
-_MOVED_WEBAPP = re.compile(r"webXml|warSourceDirectory|webAppDir|webAppDirectory")
+_MOVED_WEBAPP = re.compile(r"webXml|maven\.war\.webxml|warSourceDirectory|webAppDir")
+_GRADLE = (".gradle", ".gradle.kts")
 # calls on a registration bean that do not change where the servlet is served
 _SAFE_SETTERS = ("setName", "setLoadOnStartup", "addInitParameter", "setInitParameters",
                  "setAsyncSupported", "setMultipartConfig", "setOrder")
@@ -83,6 +84,35 @@ def _boot(model, unit: str) -> bool:
 
 def _web_xmls(model, unit: str) -> list:
     return [w for w in webxml.load(model) if w.module == unit and not w.fragment]
+
+
+def _build_scripts(model, mod) -> list[str]:
+    """The build files that can configure where a module's web application is read from."""
+    if not mod.build_file.endswith("pom.xml"):
+        # the module's own script, those of the directories above it, and any applied script
+        return [r for r in model.all_files if r.endswith(_GRADLE) and (
+            r.rsplit("/", 1)[-1] not in ("build.gradle", "build.gradle.kts")
+            or "/" not in r or f"{mod.dir}/".startswith(r.rsplit("/", 1)[0] + "/"))]
+    builds = {m.dir: m.build_file for m in model.modules if (m.build_file or "").endswith("pom.xml")}
+    poms = {d: pom for d, rel in builds.items() if (pom := project._parse_pom(model.root / rel)) is not None}
+    chain = [mod.dir]
+    while chain[-1] in poms:
+        up = project._pom_parent_dir(chain[-1], poms[chain[-1]], poms)
+        if up is None or up in chain:
+            break
+        chain.append(up)
+    return [builds[d] for d in chain]
+
+
+def _moved_webapp(model, mod) -> str:
+    """Why the web application directory or web.xml may not be the default one, or ""."""
+    if mod.external_parent:
+        return (f"parent {mod.external_parent} is not in the scan: "
+                "the web application directory may be moved")
+    for rel in _build_scripts(model, mod):
+        if _MOVED_WEBAPP.search(read_text_safe(model.root / rel)):
+            return f"{rel} configures web.xml or the web application directory: it may be moved"
+    return ""
 
 
 def servlet_stack(model, unit_dir: str) -> str:
@@ -231,8 +261,9 @@ class _Discovery:
             and inside in [f"{r}/WEB-INF/web.xml" for r in _WEB_ROOTS])
         if not standard:
             return f"{w.path} is outside the module's web root: it may not be deployed"
-        if mod and mod.build_file and _MOVED_WEBAPP.search(read_text_safe(self.model.root / mod.build_file)):
-            return f"{mod.build_file} configures the web application directory or web.xml"
+        moved = _moved_webapp(self.model, mod) if mod and mod.build_file else ""
+        if moved:
+            return moved
         if boot:
             return ("Spring Boot war: web.xml is ignored when it is run with java -jar" if stack == "unclear"
                     else "Spring Boot with jar packaging: an executable jar ignores web.xml")
