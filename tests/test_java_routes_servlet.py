@@ -690,3 +690,38 @@ def test_r5_colliding_registrations_are_unknown(tmp_path):
         "same pattern": bean(reg() + '@Bean ServletRegistrationBean q() { return new ServletRegistrationBean(new T(), "/a"); }'),
         "same servlet and pattern": bean(reg() + reg("/a", "q")),
     })
+
+
+def test_r5_registration_handling_elsewhere_leaves_plain_ones_unknown(tmp_path):
+    plain = bean(reg())
+    all_unknown(tmp_path, {
+        "kotlin": {**plain, "src/main/kotlin/x/K.kt": "package x\nclass K(regs: List<RegistrationBean>) "
+                                                      "{ init { regs.forEach { it.isEnabled = false } } }"},
+        "list": {**plain, **z("@Autowired List<RegistrationBean> l;")},
+        "cast": {**plain, **z("void f(Object o) { Lib.tune((ServletRegistrationBean<?>) o); }")},
+        "static": {**plain, **z("static ServletRegistrationBean B;")},
+        "object": {**plain, **z("@Autowired ServletRegistrationBean m; Object o; void f() { o = m; Lib.tune(o); }")},
+        "stored call": bean(reg() + "Object o; @PostConstruct void f() { o = r(); }"),
+        "method ref": bean(reg() + "@PostConstruct void f() { Lib.tune(this::r); }"),
+        "collection": bean(reg() + "@Bean java.util.List<?> l() { return java.util.List.of(r()); }"),
+        "initializer field": {**plain, **z("@Autowired ServletContextInitializer i; void f() { Lib.tune(i); }")},
+        "declared as initializer": bean('@Bean ServletContextInitializer r() { return new ServletRegistrationBean(new S(), "/a"); }'),
+        "adapter": {**plain, J + "Z.java": "package x; @Component class Z extends InstantiationAwareBeanPostProcessorAdapter {}"},
+        "get bean": {**plain, **z('@Autowired Ctx c; void f() { Lib.tune(c.getBean("r")); }')},
+        "reflection": {**plain, **z('void f(Object o) throws Exception { o.getClass().getDeclaredMethod("x", int.class); }')},
+        "registered by name": {**plain, **z("void f(Ctx c) { c.registerBeanDefinition(\"r\", d); }")},
+    })
+
+
+def test_r5_initializers_and_customizers_that_are_not_followed_are_noted(tmp_path):
+    cases = {
+        "mref": "@Bean ServletContextInitializer q() { return Regs::register; }",
+        "lambda": "@Bean WebServerFactoryCustomizer q() { return f -> f.addInitializers(Regs::register); }",
+        "registry": "@Bean BeanDefinitionRegistryPostProcessor q() { return Regs.processor(); }",
+    }
+    for name, body in cases.items():
+        root = tmp_path / name
+        write_tree(root, {"pom.xml": "<project>" + BOOT, J + "App.java": APP, **bean(reg() + body)})
+        model = fresh_model(root)
+        assert not certain(routes_servlet.discover(model)), name
+        assert [n for n in model.notes if "@Bean q" in n], name

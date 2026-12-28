@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from core.fsutil import read_text_safe
 from core.models import Route
 
-from checks.javaengine import project, routes_spring, security_spring, units, webxml
+from checks.javaengine import project, routes_spring, security_spring, ts, units, webxml
 from checks.javaengine.ir import TypeDecl, iter_types, overlaps
 from checks.javaengine.project import _is_test_path
 
@@ -55,6 +55,15 @@ _OTHER_BEANS = ("FilterRegistrationBean", "DelegatingFilterProxyRegistrationBean
 # servlet names a registration cannot take: the container's own, and Boot's dispatcher
 _TAKEN_NAMES = ("dispatcherServlet", *_CONTAINER_NAMES)
 _XML_BEAN = re.compile(r"<(?:\w+:)?bean\b[^>]*?\s(?:id|name)\s*=\s*[\"']([^\"']+)[\"']")
+# code that handles registration beans, or can reach any bean without naming its type
+_HANDLES = re.compile(
+    r"(?<!Filter)(?<!FilterProxy)(?<!ServletListener)RegistrationBean|ServletContextInitializer"
+    r"|BeanPostProcessor|PostProcessorAdapter|BeanDefinitionRegistryPostProcessor|addInitializers"
+    r"|register(?:Bean|BeanDefinition|Singleton)\b|\bgetBean(?:sOfType|sWithAnnotation|Provider)?\s*\("
+    r"|\bget(?:Declared)?Method\s*\((?!\s*\))|\bget(?:Declared)?Methods\s*\(")
+# beans that can register servlets in code of their own
+_REGISTRARS = ("ServletContextInitializer", "WebServerFactoryCustomizer",
+               "BeanDefinitionRegistryPostProcessor")
 # types outside the repository that are known not to register a servlet; any other may
 _UNRELATED = frozenset(_OTHER_BEANS + (
     "String", "Boolean", "Integer", "Long", "Double", "Runnable", "List", "Set", "Map",
@@ -1253,6 +1262,104 @@ class _Discovery:
             if id(r) in hit:
                 r.reason = r.reason or "registrations collide: a bean name, servlet name or url-pattern is shared"
 
+    def own_text(self, rel: str, text: str, own: set) -> str:
+        """A Java file without its comments, its imports and the registration type names with which
+        the plain `@Bean` methods `own` (name line, name) declare and build their registration."""
+        src = text.encode("utf-8")
+        out = bytearray(src)
+
+        def builds(n) -> bool:
+            return (n is not None and n.type == "object_creation_expression"
+                    and _simple(ts.text(n.child_by_field_name("type"), src)) == "ServletRegistrationBean")
+
+        def blank(n) -> None:
+            for i in range(n.start_byte, n.end_byte):
+                if out[i] not in b"\r\n":
+                    out[i] = 32
+
+        todo = [(ts.parse(src).root_node, False)]
+        while todo:
+            n, inside = todo.pop()
+            if n.type in ("line_comment", "block_comment", "import_declaration", "package_declaration"):
+                blank(n)
+                continue
+            if n.type == "method_declaration":
+                name = n.child_by_field_name("name")
+                inside = (ts.line(name), ts.text(name, src)) in own
+                kind = n.child_by_field_name("type")
+                if inside and _simple(ts.text(kind, src)) == "ServletRegistrationBean":
+                    blank(kind)
+            elif inside and builds(n):
+                blank(n.child_by_field_name("type"))
+            elif inside and n.type == "local_variable_declaration":
+                kind = n.child_by_field_name("type")
+                if (_simple(ts.text(kind, src)) == "ServletRegistrationBean"
+                        and all(builds(d.child_by_field_name("value"))
+                                for d in n.children_by_field_name("declarator"))):
+                    blank(kind)
+            todo += [(c, inside) for c in n.children]
+        return out.decode("utf-8", errors="ignore")
+
+    def registrars(self) -> list[tuple[str, str]]:
+        """(file, where) of the beans whose code may register servlets and is not followed; noted."""
+        found: list[tuple] = []
+        for t in self.types:
+            module = self.model.module_of(t.file).dir
+            if _is_test_path(t.file[len(module) + 1:] if module else t.file):
+                continue
+            if any(_simple(n) == "BeanDefinitionRegistryPostProcessor" for n in t.implements):
+                found.append((t.file, t.line, f"class {t.name} (BeanDefinitionRegistryPostProcessor)"))
+            for m in t.methods:
+                kind = _simple(m.return_type)
+                if (kind not in _REGISTRARS or m.body is None
+                        or not any(_simple(a.name) == "Bean" for a in m.annotations)):
+                    continue
+                nodes = list(_walk(m.body))
+                returned = [v for x in nodes if x.get("k") == "return"
+                            for v in self.values(x.get("e"), nodes)]
+                if kind == "BeanDefinitionRegistryPostProcessor" or any(
+                        v.get("k") in ("lambda", "mref") for v in returned):
+                    found.append((t.file, m.line, f"@Bean {m.name} ({kind})"))
+        for rel, line, what in found:
+            text = f"{rel}:{line}: {what} may register servlets in code that is not followed"
+            if text not in self.model.notes:
+                self.model.notes.append(text)
+        return [(rel, f"{rel}:{line}") for rel, line, _what in found]
+
+    def handled_elsewhere(self) -> None:
+        """A registration bean is certain only when nothing else in its unit handles one."""
+        own: dict[str, set] = {}
+        methods: dict[int, str] = {}   # `@Bean` methods that build a registration -> name
+        for t, m, _names in self.built.values():
+            if m is not None:
+                own.setdefault(t.file, set()).add((m.line, m.name))
+                methods[id(m)] = m.name
+        found = self.registrars()
+        for rel, text in self.production(*_JVM_SOURCES, ".xml"):
+            if not _HANDLES.search(text):
+                continue
+            if rel.endswith(".java"):
+                text = self.own_text(rel, text, own.get(rel, set()))
+            hit = _HANDLES.search(text)
+            if hit:
+                found.append((rel, f"{rel}:{text.count(chr(10), 0, hit.start()) + 1}"))
+        for t, m, body in self.bodies():   # the value one of those methods returns, used elsewhere
+            module = self.model.module_of(t.file).dir
+            if _is_test_path(t.file[len(module) + 1:] if module else t.file):
+                continue
+            f = self.index.file_of(t)
+            for x in _walk(body):
+                if x.get("k") not in ("call", "mref") or x.get("name") not in methods.values():
+                    continue
+                hits = self.index.resolve_call(f, t, m, x) if m is not None and x["k"] == "call" else []
+                if not hits or any(id(h) in methods for _o, h in hits):
+                    found.append((t.file, f"{t.file}:{x.get('line', 0)}"))
+        for rel, where in found:
+            units_ = set(self.units_of(rel))
+            for reg in self.regs:
+                if reg.origin and reg.unit in units_:
+                    reg.reason = reg.reason or f"registration beans may be handled elsewhere ({where})"
+
     # -- servlet classes ---------------------------------------------------
 
     def chain(self, t: TypeDecl) -> tuple[list[TypeDecl], str | None]:
@@ -1399,6 +1506,7 @@ class _Discovery:
         self.unlisted_changes()
         self.no_web_server()
         self.collisions()
+        self.handled_elsewhere()
         self.unmapped()
         return self.routes()
 
