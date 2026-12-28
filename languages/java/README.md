@@ -288,12 +288,21 @@ than assuming silence means "clean":
   never make a route protected either: where Spring Security decides nothing,
   or a URL rule or annotation reads public, a filter or interceptor on the
   path that may deny or cannot be judged makes the route unknown.
-- **Method security (the tree-sitter engine)** -- under
+- **Method security (the tree-sitter engine)** -- annotations read as
+  enforced only in a proven form: a Spring Boot app (`@SpringBootApplication`,
+  or `@SpringBootConfiguration` with `@EnableAutoConfiguration`, on a main class
+  in the repository) with `@EnableMethodSecurity` or
+  `@EnableGlobalMethodSecurity` on that class, on a `@Configuration` class in
+  its package or below, or on a class it names in a literal `@Import`; with no
+  `@Profile`, `@Conditional*` or unknown annotation on either, no exclude or
+  narrowed scan that could drop the class, and no `@ComponentScan` filters.
+  Known gap: classic non-Boot Spring apps and XML method security (also
+  web.xml, `@ImportResource`, reactive method security, composed enabler
+  annotations) read unknown for method annotations. Under
   `@EnableMethodSecurity` every enabled annotation kind applies; under legacy
-  `@EnableGlobalMethodSecurity` or XML `<global-method-security>` only the
-  first kind present does (pre/post, then `@Secured`, then JSR-250). Where it
-  cannot be told which applies (both, a conditional enabler, unread
-  configuration) and the two would differ, the route is unknown. So is a
+  `@EnableGlobalMethodSecurity` only the first kind present does (pre/post, then `@Secured`, then JSR-250). Where it
+  cannot be told which applies (both, or another enabler that may apply,
+  unread configuration) and the two would differ, the route is unknown. So is a
   custom `MethodSecurityExpressionHandler` (subclass or implementation that
   changes evaluation), for `@PreAuthorize`/`@PostAuthorize`, and a custom
   metadata source, access decision manager or `protect-pointcut`.

@@ -14,7 +14,7 @@ def _routes(tmp_path, src, chain=None):
                             "<artifactId>spring-boot-starter-security</artifactId></dependency>"
                             "</dependencies></project>")
         files["src/main/java/x/S.java"] = (
-            "package x; @Configuration @EnableWebSecurity @EnableMethodSecurity class S {\n"
+            "package x; @Configuration @EnableWebSecurity @SpringBootApplication @EnableMethodSecurity class S {\n"
             " @Bean SecurityFilterChain c(HttpSecurity http) throws Exception {\n"
             f"  http.authorizeHttpRequests(a -> a.{chain}); return http.build(); }} }}")
     write_tree(tmp_path, files)
@@ -435,7 +435,7 @@ def _project(tmp_path, files, chain=_SECURED, pom=""):
                    "<artifactId>spring-boot-starter-security</artifactId></dependency>"
                    "</dependencies></project>" % pom,
         "src/main/java/x/S.java":
-            "package x; @Configuration @EnableWebSecurity @EnableMethodSecurity class S {\n"
+            "package x; @Configuration @EnableWebSecurity @SpringBootApplication @EnableMethodSecurity class S {\n"
             " @Bean SecurityFilterChain c(HttpSecurity http) throws Exception {\n"
             f"  http.authorizeHttpRequests(a -> a.{chain}); return http.build(); }} }}", **files})
     model = fresh_model(tmp_path)

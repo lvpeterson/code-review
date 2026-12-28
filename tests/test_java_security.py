@@ -3,7 +3,7 @@ from checks.javaengine import security_spring as S
 
 CFG = '''package com.x;
 import com.x.SecurityPaths;
-@Configuration @EnableMethodSecurity(securedEnabled = true)
+@Configuration @SpringBootApplication @EnableMethodSecurity(securedEnabled = true)
 class SecurityConfig {
   @Bean @Order(2) SecurityFilterChain web(HttpSecurity http) throws Exception {
     http.authorizeHttpRequests(a -> a
@@ -73,7 +73,9 @@ def test_legacy_adapter_chained_dsl_and_reactive(tmp_path):
     legacy = next(c for c in sec.chains if not c.reactive)
     assert [r.verdict for r in legacy.rules] == ["permitAll", "authenticated"]
     reactive = next(c for c in sec.chains if c.reactive)
-    assert reactive.rules[0].patterns == ["/actuator/**"] and sec.method_security.pre_post
+    assert reactive.rules[0].patterns == ["/actuator/**"]
+    # reactive method security is not a proven form
+    assert "pre_post" in sec.method_security.unresolved_flags
 
 
 def test_starter_and_external_config_signals(tmp_path):
@@ -168,8 +170,8 @@ def test_ignoring_forms_and_unresolved(tmp_path):
 def test_method_security_variants_and_external_import(tmp_path):
     sec = _sec(tmp_path, {
         "src/main/java/com/x/A.java": ('package com.x; import org.acme.AcmeSecurityConfig; '
-                                       '@EnableGlobalMethodSecurity(jsr250Enabled = true) @Import(AcmeSecurityConfig.class) class A {}'),
-        "src/main/java/com/x/Unused.java": "package com.x; @EnableMethodSecurity @interface Unused {}",
+                                       '@SpringBootApplication @EnableGlobalMethodSecurity(jsr250Enabled = true) @Import(AcmeSecurityConfig.class) class A {}'),
+        "src/main/java/com/x/Unused.java": "package com.x; @SpringBootApplication @EnableMethodSecurity @interface Unused {}",
     })
     ms = sec.method_security
     assert (ms.pre_post, ms.secured, ms.jsr250) == (False, False, True) and ms.source[0].endswith("A.java")
@@ -232,22 +234,22 @@ def test_ip_allow_list_and_access_expressions_are_unknown(tmp_path):
 
 
 def test_qualified_annotations_and_unreadable_method_security_flag(tmp_path):
-    src = ('package com.x; @org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity(securedEnabled = Flags.on()) '
+    src = ('package com.x; @SpringBootApplication @org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity(securedEnabled = Flags.on()) '
            'class C { @org.springframework.context.annotation.Bean @org.springframework.core.annotation.Order(3) '
            'SecurityFilterChain c(HttpSecurity http) { return http.build(); } }')
     sec = _sec(tmp_path, {"src/main/java/com/x/C.java": src})
     assert sec.chains[0].order == 3
     ms = sec.method_security
     assert ms.pre_post and not ms.secured and ms.resolved is False
-    sec2 = _sec(tmp_path / "b", {"src/main/java/com/x/C.java": "package com.x; @EnableMethodSecurity class C {}"})
+    sec2 = _sec(tmp_path / "b", {"src/main/java/com/x/C.java": "package com.x; @SpringBootApplication @EnableMethodSecurity class C {}"})
     assert sec2.method_security.resolved is True
 
 
 def test_unresolved_flags_name_only_the_unreadable_flag(tmp_path):
-    src = "package com.x; @EnableMethodSecurity(securedEnabled = Flags.on()) class C {}"
+    src = "package com.x; @SpringBootApplication @EnableMethodSecurity(securedEnabled = Flags.on()) class C {}"
     ms = _sec(tmp_path, {"src/main/java/com/x/C.java": src}).method_security
     assert ms.unresolved_flags == {"secured"} and ms.resolved is False
-    both = {"src/main/java/com/x/C.java": src, "src/main/java/com/x/D.java": "package com.x; @EnableMethodSecurity(securedEnabled = true) class D {}"}
+    both = {"src/main/java/com/x/C.java": src, "src/main/java/com/x/D.java": "package com.x; @Configuration @EnableMethodSecurity(securedEnabled = true) class D {}"}
     ms = _sec(tmp_path / "b", both).method_security
     assert ms.unresolved_flags == set() and ms.secured and ms.resolved is True
 

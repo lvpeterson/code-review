@@ -6,7 +6,7 @@ Changed expectations (old test -> new behaviour, and why):
 - Array mapping (`test_spring_analyzer.py:89`): every path is a route (`/a` and `/b`), not only
   the first -- dropping the alternative paths hid reachable endpoints.
 - Class-level @PreAuthorize (`:483`): ids are JAVA-AUTHZ-*; no JAVA-AUTHZ-001 only when
-  @EnableMethodSecurity is present (an unenforced annotation must not read as protected).
+  @SpringBootApplication @EnableMethodSecurity is present (an unenforced annotation must not read as protected).
 - Method security (`:508`, `:527`): AUTH-002 is JAVA-AUTHZ-003.
 - Matcher permitAll (`:635`): `auth_matcher_verdict` names the chain and permitAll; the fixture
   method is now a `@Bean` returning SecurityFilterChain in a `@Configuration` class (the model only
@@ -15,7 +15,7 @@ Changed expectations (old test -> new behaviour, and why):
   analyzer emitted a `low` finding for a route that is in fact protected); the port also checks
   ordering (broad permitAll before narrow hasRole -> public; narrow first -> protected).
 - @DenyAll (`:982`): counts as protection only when JSR-250 method security is enabled
-  (`@EnableMethodSecurity(jsr250Enabled = true)`); without it JAVA-AUTHZ-001 is present, because an
+  (`@SpringBootApplication @EnableMethodSecurity(jsr250Enabled = true)`); without it JAVA-AUTHZ-001 is present, because an
   unenforced annotation must not read as protected.
 - @PermitAll (`:960`, `:1004`): an explicit public declaration, no JAVA-AUTHZ-001 (unchanged).
 - Entry point position (`test_entry_points.py:33`): `line` is the method-name line and
@@ -58,7 +58,7 @@ def _ids(result) -> list[str]:
 def _enable(flags: str = "") -> str:
     return ("package com.example;\n"
             "import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;\n\n"
-            f"@EnableMethodSecurity{flags}\npublic class MethodSec {{}}\n")
+            f"@SpringBootApplication @EnableMethodSecurity{flags}\npublic class MethodSec {{}}\n")
 
 
 # -- routes ------------------------------------------------------------------
@@ -181,7 +181,7 @@ def test_method_security_enabled_suppresses_the_finding(tmp_path):
            "package com.example;\n"
            "import org.springframework.context.annotation.Configuration;\n"
            "import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;\n\n"
-           "@Configuration\n@EnableMethodSecurity\npublic class SecurityConfig {}\n")
+           "@Configuration\n@SpringBootApplication @EnableMethodSecurity\npublic class SecurityConfig {}\n")
     assert "JAVA-AUTHZ-003" not in _ids(_analyzer(tmp_path).analyze())
 
 

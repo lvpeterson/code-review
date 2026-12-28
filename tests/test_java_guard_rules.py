@@ -73,9 +73,14 @@ def test_context_populating_filter_is_not_a_finding(tmp_path):
     assert f2 == []
 
 
+# a Spring Boot main class that imports the controller: an enabler on it is in a proven form
+BOOT = {"src/main/java/x/App.java": "package x; @SpringBootApplication @Import(C.class) class App {}"}
+
+
+
 def secured(root, expr, bean):
     write_tree(root, {
-        "src/main/java/x/C.java": f'package x; @EnableMethodSecurity @RestController class C {{ @PreAuthorize("{expr}") @PostMapping("/p") public void a() {{}} }}',
+        **BOOT, "src/main/java/x/C.java": f'package x; @EnableMethodSecurity @RestController class C {{ @PreAuthorize("{expr}") @PostMapping("/p") public void a() {{}} }}',
         "src/main/java/x/B.java": "package x; " + bean})
     m = fresh_model(root)
     rs = routes_spring.discover(m)
@@ -172,8 +177,8 @@ def test_guard_failure_makes_routes_unknown(tmp_path, monkeypatch):
     assert any("guard analysis failed (ValueError" in n for n in m.notes)
 
 
-def one(root, files, ctl):
-    write_tree(root, {"src/main/java/x/C.java": ctl, **{f"src/main/java/x/{k}.java": "package x; " + v for k, v in files.items()}})
+def one(root, files, ctl, app=BOOT):
+    write_tree(root, {**app, "src/main/java/x/C.java": ctl, **{f"src/main/java/x/{k}.java": "package x; " + v for k, v in files.items()}})
     m = fresh_model(root)
     rs = routes_spring.discover(m)
     fs = rules_auth.check(m, rs)
@@ -415,8 +420,8 @@ GMS = '<s:global-method-security pre-post-annotations="enabled" secured-annotati
 
 
 def test_xml_global_method_security_is_the_legacy_enabler(tmp_path):
-    cases = {"secured": (GMS % ("", ""), ROLE, "", "protected"),
-             "kind-first": (GMS % ("", ""), ROLE, PERMIT, "public"),
+    cases = {"secured": (GMS % ("", ""), ROLE, "", "unknown"),
+             "kind-first": (GMS % ("", ""), ROLE, PERMIT, "unknown"),
              "source": (GMS % ('metadata-source-ref="m"', ""), ROLE, "", "unknown"),
              "pointcut": (GMS % ("", '<s:protect-pointcut expression="e" access="ROLE_A"/>'), "", "", "unknown"),
              "voters": (GMS % ('access-decision-manager-ref="m"', ""), ROLE, "", "unknown"),
@@ -426,7 +431,7 @@ def test_xml_global_method_security_is_the_legacy_enabler(tmp_path):
         write_tree(root, {"src/main/resources/security.xml": XML % body})
         got, ids = one(root, {"X": IMPORTS}, meth(ann, cls, extra=""))
         assert got["state"] == want, (name, got)
-        assert "JAVA-AUTHZ-003" not in ids, (name, ids)
+        assert not ann or "JAVA-AUTHZ-003" in ids, (name, ids)
 
 
 def test_a_registration_changed_inside_a_lambda_is_unknown(tmp_path):
@@ -494,10 +499,10 @@ def test_xml_that_is_not_shown_to_be_loaded_is_unknown(tmp_path):
         java = importer('"classpath:sec.xml"') if name == "profile" else None
         got, _ = enabled_by(tmp_path / name, files, java)
         assert got["state"] == "unknown", (name, got)
-        assert ("profile" if name == "profile" else "not shown to be loaded") in got["reason"], (name, got)
+        assert "method security not shown to be enabled" in got["reason"], (name, got)
 
 
-def test_loaded_xml_is_the_enabler(tmp_path):
+def test_loaded_xml_is_not_a_proven_form(tmp_path):
     xml = {RES + "sec.xml": XML % ON}
     main = {RES + "main.xml": XML % '<import resource="sec.xml"/>'}
     cases = {"classpath": (xml, importer('"classpath:sec.xml"')),
@@ -508,8 +513,8 @@ def test_loaded_xml_is_the_enabler(tmp_path):
              "servlet": ({WEB + "s.xml": XML % ON, WEB + "web.xml": web(SERVLET % "/WEB-INF/s.xml", False)}, {})}
     for name, (files, java) in cases.items():
         got, ids = enabled_by(tmp_path / name, files, java)
-        assert got["state"] == "protected", (name, got)
-        assert "JAVA-AUTHZ-003" not in ids, (name, ids)
+        assert got["state"] == "unknown", (name, got)
+        assert "JAVA-AUTHZ-003" in ids, (name, ids)
 
 
 def test_a_reference_that_only_might_load_the_xml_is_unknown(tmp_path):
@@ -532,13 +537,16 @@ def test_a_conditional_java_enabler_is_unknown(tmp_path):
              "property": {"G": '@ConditionalOnProperty("x.sec") ' + g},
              "nested": {"O": '@Profile("sec") class O { static ' + g + " }"},
              "meta": {"M": '@Profile("sec") @interface M {}', "G": "@M " + g},
-             "import": {"G": g, "I": '@Profile("p") @Configuration @Import(G.class) class I {}'},
-             "import-chain": {"G": g, "H": "@Import(G.class) class H {}",
+             "import": {"G": LEGACY_SECURED + " class G {}",
+                        "I": '@Profile("p") @Configuration @Import(G.class) class I {}'},
+             "import-chain": {"G": LEGACY_SECURED + " class G {}", "H": "@Import(G.class) class H {}",
                               "I": '@ConditionalOnProperty("x") @Import(H.class) class I {}'},
              "new": {"G": '@Profile("sec") @Configuration @EnableMethodSecurity(securedEnabled = true) class G {}'}}
     for name, java in cases.items():
         got, ids = enabled_by(tmp_path / name, java=java)
-        assert got["state"] == "unknown" and ("@Profile" in got["reason"] or "@Conditional" in got["reason"]), (name, got)
+        why = "it is not on the main class" if name.startswith("import") else ("@Profile", "@Conditional")
+        assert got["state"] == "unknown", (name, got)
+        assert any(w in got["reason"] for w in ([why] if isinstance(why, str) else why)), (name, got)
         assert "JAVA-AUTHZ-003" in ids, (name, ids)
 
 
@@ -546,17 +554,17 @@ def test_an_unconditional_enabler_beside_a_conditional_one(tmp_path):
     cond = {"H": '@Profile("p") @Configuration ' + LEGACY_SECURED + " class H {}"}
     got, _ = enabled_by(tmp_path / "same", java={"G": "@Configuration " + LEGACY_SECURED + " class G {}", **cond})
     assert got["state"] == "protected", got
-    got, _ = enabled_by(tmp_path / "import", java={"G": LEGACY_SECURED + " class G {}",
+    got, _ = enabled_by(tmp_path / "import", java={"G": "@Configuration " + LEGACY_SECURED + " class G {}",
                                                    "I": '@Profile("p") @Import(G.class) class I {}',
                                                    "J": "@Configuration @Import(G.class) class J {}"})
     assert got["state"] == "protected", got
 
 
-def test_unimported_xml_does_not_change_an_enabled_application(tmp_path):
-    for name, files in (("control", {}), ("xml", {RES + "s.xml": XML % ON})):
+def test_xml_beside_a_proven_enabler_leaves_its_own_flags_unknown(tmp_path):
+    for name, files, want in (("control", {}, "unprotected"), ("xml", {RES + "s.xml": XML % ON}, "unknown")):
         got, ids = enabled_by(tmp_path / name, files, extra="@EnableMethodSecurity")
-        assert got["state"] == "unprotected", (name, got)
-        assert {"JAVA-AUTHZ-001", "JAVA-AUTHZ-003"} <= set(ids), (name, ids)
+        assert got["state"] == want, (name, got)
+        assert "JAVA-AUTHZ-003" in ids, (name, ids)
 
 
 def test_a_reference_in_a_module_that_is_not_deployed_loads_nothing(tmp_path):
@@ -574,3 +582,75 @@ def test_a_reference_in_a_module_that_is_not_deployed_loads_nothing(tmp_path):
         rs = routes_spring.discover(m)
         rules_auth.check(m, rs)
         assert rs[0].meta["auth"]["state"] == want, rs[0].meta["auth"]
+
+
+# -- the proven forms (round 4) ------------------------------------------------
+
+APP = "@SpringBootApplication class App {}"
+ENABLE = "@EnableMethodSecurity(securedEnabled = true)"
+CFG = "@Configuration " + ENABLE + " class Cfg {}"
+
+
+def proven(root, files, app=APP, extra=""):
+    main = {"src/main/java/x/App.java": "package x; " + app} if app else {}
+    write_tree(root, {**main, **files})
+    return one(root, {}, meth(ROLE, extra=extra), app={})
+
+
+def test_each_proven_form_enables_method_security(tmp_path):
+    cases = {"main": ({}, "@SpringBootApplication " + ENABLE + " class App {}"),
+             "pair": ({}, "@SpringBootConfiguration @EnableAutoConfiguration " + ENABLE + " class App {}"),
+             "same-package": ({"src/main/java/x/Cfg.java": "package x; " + CFG}, APP),
+             "subpackage": ({"src/main/java/x/sec/Cfg.java": "package x.sec; " + CFG}, APP),
+             "legacy": ({"src/main/java/x/Cfg.java": "package x; @Configuration " + LEGACY_SECURED + " class Cfg {}"}, APP),
+             "import": ({"src/main/java/y/Cfg.java": "package y; public " + ENABLE + " class Cfg {}"},
+                        "@SpringBootApplication @Import(y.Cfg.class) class App {}"),
+             "unrelated-exclude": ({"src/main/java/x/Cfg.java": "package x; " + CFG},
+                                   "@SpringBootApplication(exclude = DataSourceAutoConfiguration.class) class App {}"),
+             "imported-annotations": ({"src/main/java/x/Cfg.java":
+                 "package x; import org.springframework.context.annotation.Configuration; "
+                 "import org.springframework.core.annotation.Order; @Order(1) " + CFG}, APP)}
+    for name, (files, app) in cases.items():
+        got, ids = proven(tmp_path / name, files, app)
+        assert got["state"] == "protected", (name, got)
+        assert "JAVA-AUTHZ-003" not in ids, (name, ids)
+
+
+def test_anything_else_is_not_shown_to_be_enabled(tmp_path):
+    cfg = {"src/main/java/x/Cfg.java": "package x; " + CFG}
+    def on_cfg(ann, head=""):
+        return {"src/main/java/x/Cfg.java": f"package x; {head} {ann} {CFG}"}
+    cases = {"profile": (on_cfg('@Profile("p")'), APP),
+             "conditional": (on_cfg('@ConditionalOnProperty("p")'), APP),
+             "unknown-annotation": (on_cfg("@OnlyInProd", "import com.lib.OnlyInProd;"), APP),
+             "same-package-unknown": (on_cfg("@OnlyInProd"), APP),
+             "shadowed-name": (on_cfg("", "import com.lib.Configuration;"), APP),
+             "main-profile": (cfg, '@Profile("p") ' + APP),
+             "main-unknown": (cfg, "@OnlyInProd " + APP),
+             "scan-base": (cfg, '@SpringBootApplication(scanBasePackages = "x.web") class App {}'),
+             "scan-classes": (cfg, "@SpringBootApplication(scanBasePackageClasses = App.class) class App {}"),
+             "component-scan": (cfg, '@SpringBootApplication @ComponentScan("x.web") class App {}'),
+             "composed-scan": ({**cfg, "src/main/java/x/N.java": 'package x; @ComponentScan("z") @interface Narrow {}'},
+                               "@Narrow " + APP),
+             "inherited-scan": ({**cfg, "src/main/java/x/Base.java": 'package x; @ComponentScan("z") class Base {}'},
+                                APP.replace("{}", "extends Base {}")),
+             "composed-exclude": ({**cfg, "src/main/java/x/N.java": "package x; @EnableAutoConfiguration(exclude = Cfg.class) @interface Drop {}"},
+                                  "@Drop " + APP),
+             "exclude-it": (cfg, "@SpringBootApplication(exclude = Cfg.class) class App {}"),
+             "exclude-unread": (cfg, "@SpringBootApplication(excludeName = Other.NAME) class App {}"),
+             "filter": ({**cfg, "src/main/java/x/S.java": "package x; @Configuration @ComponentScan(excludeFilters = "
+                         "@ComponentScan.Filter(classes = Cfg.class)) class S {}"}, APP),
+             "other-package": ({"src/main/java/y/Cfg.java": "package y; " + CFG}, APP),
+             "not-configuration": ({"src/main/java/x/Cfg.java": "package x; " + ENABLE + " class Cfg {}"}, APP),
+             "import-elsewhere": ({"src/main/java/y/Cfg.java": "package y; " + CFG,
+                                   "src/main/java/x/I.java": "package x; @Configuration @Import(y.Cfg.class) class I {}"}, APP),
+             "composed": ({**{"src/main/java/x/On.java": "package x; " + ENABLE + " @interface On {}"},
+                           "src/main/java/x/Cfg.java": "package x; @Configuration @On class Cfg {}"}, APP),
+             "test-main": ({**cfg, "src/test/java/x/T.java": "package x; " + APP.replace("App", "T")}, None),
+             "one-of-two-mains": (cfg, APP + " @SpringBootApplication(scanBasePackages = \"z\") class Other {}"),
+             "non-boot": (cfg, None),
+             "xml-only": ({RES + "sec.xml": XML % ON}, "@SpringBootApplication @ImportResource(\"classpath:sec.xml\") class App {}")}
+    for name, (files, app) in cases.items():
+        got, ids = proven(tmp_path / name, files, app)
+        assert got["state"] == "unknown" and "method security not shown to be enabled" in got["reason"], (name, got)
+        assert "JAVA-AUTHZ-003" in ids, (name, ids)

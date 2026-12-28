@@ -190,8 +190,10 @@ def _flag_state(ms, flag: str) -> str:
 
 def _unread_why(model, ms, flag: str) -> str:
     why = ms.why.get(flag, "")
-    if why.startswith(security_spring.NOT_LOADED) and why not in model.notes:
-        model.notes.append(why)
+    if why.startswith(security_spring.NOT_SHOWN):
+        note = f"{why}; classic non-Boot Spring apps and XML method security read unknown for method annotations"
+        if note not in model.notes:
+            model.notes.append(note)
     return why or "the method-security enabling flag could not be read"
 
 
@@ -432,7 +434,7 @@ def _method_verdict(model, sec, route) -> tuple[str, str, str]:
         return _combined(model, sec, route, got, [s for k in _KINDS for s in k])
 
     ms = sec.method_security
-    # modes include those of enablers that only may be active
+    # with a proven enabler, modes include those of others that may be active
     if len(ms.modes) == 1 and not (sec.hidden_config or sec.external_config):
         return under(next(iter(ms.modes)))
     new, legacy = under("new"), under("legacy")

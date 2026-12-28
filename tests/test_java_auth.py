@@ -11,7 +11,7 @@ CTL = '''package com.x;
 }
 '''
 CFG = '''package com.x;
-@EnableMethodSecurity class Sec {
+@SpringBootApplication @EnableMethodSecurity class Sec {
   @Bean SecurityFilterChain c(HttpSecurity http) throws Exception {
     http.authorizeHttpRequests(a -> a.requestMatchers("/api/public/**").permitAll().requestMatchers("/api/**").authenticated());
     return http.build();
@@ -19,7 +19,7 @@ CFG = '''package com.x;
   @Bean WebSecurityCustomizer w() { return web -> web.ignoring().requestMatchers("/static/**"); }
 }
 '''
-ENABLE = "package com.x; @EnableMethodSecurity class S {}"
+ENABLE = "package com.x; @SpringBootApplication @EnableMethodSecurity class S {}"
 
 
 def _run(tmp_path, files):
@@ -74,7 +74,7 @@ def test_boot_default_external_config_and_no_security(tmp_path):
 def test_method_security_not_enabled(tmp_path):
     ctl = 'package com.x; @RestController class C { @Secured("ROLE_A") @GetMapping("/x") public String x() { return ""; } }'
     rs, fs = _run(tmp_path, {"src/main/java/com/x/C.java": ctl,
-                             "src/main/java/com/x/S.java": "package com.x; @EnableMethodSecurity class S {}"})
+                             "src/main/java/com/x/S.java": "package com.x; @SpringBootApplication @EnableMethodSecurity class S {}"})
     f = next(f for f in fs if f.check_id == "JAVA-AUTHZ-003")
     assert f.severity == "high" and "@Secured" in f.description and "securedEnabled" in f.description
     assert rs["x"].meta["auth"]["state"] == "unprotected"
@@ -91,7 +91,7 @@ def test_route_in_error_region_is_unknown(tmp_path):
 
 def test_unreadable_method_security_flag_is_unknown_not_unprotected(tmp_path):
     ctl = 'package com.x; @RestController class C { @Secured("ROLE_A") @GetMapping("/x") public String x() { return ""; } }'
-    cfg = "package com.x; @EnableMethodSecurity(securedEnabled = flag()) class S {}"
+    cfg = "package com.x; @SpringBootApplication @EnableMethodSecurity(securedEnabled = flag()) class S {}"
     rs, fs = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": cfg})
     assert rs["x"].meta["auth"]["state"] == "unknown"
     f3 = next(f for f in fs if f.check_id == "JAVA-AUTHZ-003")
@@ -151,7 +151,7 @@ def test_unreadable_flag_does_not_hide_definitely_disabled_flag(tmp_path):
     ctl = ('package com.x; @RestController class C {\n'
            '  @Secured("ROLE_A") @GetMapping("/x") public String x() { return ""; }\n'
            '  @RolesAllowed("A") @GetMapping("/y") public String y() { return ""; } }')
-    cfg = "package com.x; @EnableMethodSecurity(securedEnabled = flag()) class S {}"
+    cfg = "package com.x; @SpringBootApplication @EnableMethodSecurity(securedEnabled = flag()) class S {}"
     rs, fs = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": cfg})
     f3 = [f for f in fs if f.check_id == "JAVA-AUTHZ-003"]
     by = {("RolesAllowed" in f.description): f for f in f3}
@@ -201,7 +201,7 @@ def test_anonymous_roles_are_public(tmp_path):
            '  @Secured("ROLE_ANONYMOUS") @GetMapping("/a") public String a() { return ""; }\n'
            '  @Secured("IS_AUTHENTICATED_ANONYMOUSLY") @GetMapping("/b") public String b() { return ""; }\n'
            '  @Secured("ROLE_USER") @GetMapping("/c") public String c() { return ""; } }')
-    cfg = "package com.x; @EnableMethodSecurity(securedEnabled = true) class S {}"
+    cfg = "package com.x; @SpringBootApplication @EnableMethodSecurity(securedEnabled = true) class S {}"
     rs, _ = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": cfg})
     assert [rs[n].meta["auth"]["state"] for n in "abc"] == ["public", "public", "protected"]
 
@@ -271,7 +271,7 @@ def test_meta_annotation_carries_pre_authorize(tmp_path):
 
 def test_denyall_with_jsr250_protected_without_not(tmp_path):
     ctl = 'package com.x; @RestController class C { @DenyAll @GetMapping("/x") public String x() { return ""; } }'
-    on = "package com.x; @EnableMethodSecurity(jsr250Enabled = true) class S {}"
+    on = "package com.x; @SpringBootApplication @EnableMethodSecurity(jsr250Enabled = true) class S {}"
     rs, _ = _run(tmp_path / "on", {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": on})
     assert rs["x"].meta["auth"]["state"] == "protected"
     rs, _ = _run(tmp_path / "off", {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": ENABLE})
@@ -451,7 +451,7 @@ def test_syntax_error_in_unrelated_file_does_not_hide_anything(tmp_path):
 
 _APP_POM = ("<project><artifactId>{name}</artifactId><dependencies>{deps}</dependencies></project>")
 _DEP = "<dependency><groupId>org.springframework.boot</groupId><artifactId>{}</artifactId></dependency>"
-_CHAIN = ('package com.x; @Configuration @EnableMethodSecurity class Sec {\n'
+_CHAIN = ('package com.x; @Configuration @SpringBootApplication @EnableMethodSecurity class Sec {\n'
           '  @Bean SecurityFilterChain c(HttpSecurity http) throws Exception {\n'
           '    http.authorizeHttpRequests(a -> a.requestMatchers("/admin").authenticated()'
           '.anyRequest().permitAll());\n    return http.build();\n  }\n}\n')

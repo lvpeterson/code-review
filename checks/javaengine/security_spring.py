@@ -7,7 +7,6 @@ unknown is never presented as protected.
 """
 from __future__ import annotations
 
-import posixpath
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -18,6 +17,7 @@ from core.fsutil import read_text_safe
 from checks.javaengine import boot_default, guards, units
 from checks.javaengine import config as appconfig
 from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types
+from checks.javaengine.project import _is_test_path
 
 UNRESOLVED_PATH = "<unresolved>"
 
@@ -53,6 +53,19 @@ _SECURITY_TOKENS = re.compile(
 STACKS = ("servlet", "reactive")
 _BOOT_APPS = ("SpringBootApplication", "EnableAutoConfiguration")
 _EXCLUDE_ARGS = ("exclude", "excludeName")
+# annotations taken to be what their name says when no import says otherwise
+_KNOWN_PACKAGES = ("java.", "javax.", "jakarta.", "org.springframework.")
+_KNOWN_ANNOTATIONS = frozenset((
+    "Deprecated", "SuppressWarnings", "FunctionalInterface", "SafeVarargs", "Target", "Retention",
+    "Documented", "Inherited", "Repeatable", "SpringBootApplication", "SpringBootConfiguration",
+    "EnableAutoConfiguration", "Configuration", "Component", "Service", "Repository", "Controller",
+    "RestController", "ControllerAdvice", "RestControllerAdvice", "RequestMapping", "Import",
+    "ImportResource", "ComponentScan", "PropertySource", "Order", "Primary", "DependsOn", "Secured",
+    "PreAuthorize", "PostAuthorize", "PreFilter", "PostFilter", "RolesAllowed", "PermitAll", "DenyAll",
+    "EnableMethodSecurity",
+    "EnableGlobalMethodSecurity", "EnableWebSecurity", "EnableWebFluxSecurity", "EnableWebMvc",
+    "EnableCaching", "EnableScheduling", "EnableAsync", "EnableTransactionManagement",
+    "EnableJpaRepositories", "EnableConfigurationProperties"))
 _ENABLERS = {"EnableWebSecurity": "servlet", "EnableWebFluxSecurity": "reactive"}
 _SECURITY_NS = "http://www.springframework.org/schema/security"
 # a class of Spring Security (a package name, as loggers use, has no capitalized segment)
@@ -123,16 +136,23 @@ class _Enabler:
     """One `@Enable*MethodSecurity` or `<global-method-security>`."""
     ms: MethodSecurity
     what: str
-    condition: str = ""  # why it may be inactive; "" when unconditional
-    xml: str = ""        # the XML file that declares it, which something has to load
+    cls: int = 0             # id of the class that carries it; 0: XML, or not the annotation itself
+    package: str = ""
+    scanned: bool = False    # a concrete `@Configuration` class a default scan would pick up
+    name: str = ""
+    blocked: str = ""        # why the class may not be registered
 
 
 @dataclass
-class _Ref:
-    """A place that loads an XML file."""
-    value: str | None  # the resource location as written; None: it cannot be read
-    kind: str          # "java", "web" (web.xml) or "xml" (<import>)
-    condition: str = ""
+class _Main:
+    """A Spring Boot main class."""
+    cls: int
+    package: str
+    blocked: str             # why it may not apply
+    narrowed: str            # why its scan may not be the default one
+    imports: frozenset       # ids of the classes it names in a literal `@Import`
+    excluded: frozenset      # simple names in `exclude` / `excludeName`
+    exclude_unread: bool
 
 
 @dataclass
@@ -147,10 +167,8 @@ class ModuleSignals:
     enabled: frozenset = frozenset()  # stacks with an unconditional @Enable(WebFlux)Security
     # what method security rests on; whether it is active depends on what the unit loads
     enablers: list[_Enabler] = field(default_factory=list)
-    refs: list[_Ref] = field(default_factory=list)  # from @ImportResource and web.xml
-    xmls: list[str] = field(default_factory=list)   # XML files outside test directories
-    imports: dict[str, list[_Ref]] = field(default_factory=dict)  # XML file -> its <import>s
-
+    mains: list[_Main] = field(default_factory=list)
+    scan_filtered: str = ""  # a `@ComponentScan` with filters
 
 @dataclass
 class SecurityModel:
@@ -252,7 +270,7 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
     reached = units.reach(model, unit)
     visible = list(reached.paths)
     sigs = [sec.modules[d] for d in visible if d in sec.modules]
-    ms = _decide_method_security(sigs)
+    ms = _decide_method_security(sigs, sec.modules[unit].mains if unit in sec.modules else [])
     externals = [p for s in sigs if s.external_config for p in s.external_config.split("; ")]
     hidden = [s.hidden_config for s in sigs if s.hidden_config]
     hidden += [_unread_build(by_dir[d]) for d in visible if by_dir[d].build_unreadable]
@@ -1099,7 +1117,7 @@ class _Builder:
                 default_off.setdefault(stack, why)
         return SecurityModel(chains, ignoring, any(s.starter for s in everything),
                              external or None,
-                             _decide_method_security(everything),
+                             _decide_method_security(everything, [m for s in everything for m in s.mains]),
                              signals, hidden or None, default_off=default_off,
                              enabled=frozenset().union(*(s.enabled for s in everything)))
 
@@ -1116,9 +1134,9 @@ class _Builder:
             external = "; ".join(x for x in (external, hidden) if x)
         enabled = self._enabled(files)
         sig = ModuleSignals(self._starter(mod, enabled), external, None, hidden, default_off, enabled,
-                            [*self._method_security(files), *xml_ms], self._import_resources(files))
-        self._xml_references(others, sig)
-        sig.method_security = _decide_method_security([sig])
+                            [*self._method_security(files), *xml_ms], self._boot_mains(mod, files),
+                            self._scan_filtered(files))
+        sig.method_security = _decide_method_security([sig], sig.mains)
         return sig
 
     def _hidden_config(self, files: list[FileIR]) -> str | None:
@@ -1506,6 +1524,7 @@ class _Builder:
         out: list[_Enabler] = []
         wanted = ("EnableMethodSecurity", "EnableGlobalMethodSecurity", "EnableReactiveMethodSecurity")
         for f in files:
+            test = _is_test_path(self._in_module(f))
             for t in iter_types(f):
                 if t.kind == "annotation":
                     continue  # a declared meta-annotation counts only where it is used
@@ -1519,99 +1538,110 @@ class _Builder:
                     mode = "legacy" if _an(ann) == "EnableGlobalMethodSecurity" else "new"
                     ms = MethodSecurity(p, s, j, (f.path, a.line), not self._ms_unres, self._ms_unres,
                                         frozenset({mode}))
-                    out.append(_Enabler(ms, f"@{_an(ann)} on {t.name} ({f.path}:{a.line})",
-                                        self._registration_condition(t)))
+                    e = _Enabler(ms, f"@{_an(ann)} on {t.name} ({f.path}:{a.line})")
+                    # proven forms only: the Spring annotation itself, on a concrete production class
+                    if (ann is a and not test and t.kind == "class" and "abstract" not in t.modifiers
+                            and _an(a) != "EnableReactiveMethodSecurity" and self._spring(a, f)):
+                        e.cls, e.package, e.name = id(t), t.package, t.name
+                        e.blocked = self._blocked(t)
+                        e.scanned = (t.outer is None or "static" in t.modifiers) and any(
+                            _an(x) == "Configuration" and self._spring(x, f) for x in t.annotations)
+                    out.append(e)
         return out
 
-    # -- whether a configuration class or XML file is loaded
+    # -- whether an enabler is one of the proven forms
 
-    def _all_types(self):
-        for f in self.model.files:
-            for t in iter_types(f):
-                yield f, t
+    def _in_module(self, f: FileIR) -> str:
+        d = self.model.module_of(f.path).dir
+        return f.path[len(d) + 1:] if d else f.path
 
-    def _importers(self) -> dict[int, list[TypeDecl]]:
-        """id of a type -> the types (annotation types too) that `@Import` it."""
-        cached = self.model.cache.get("importers")
-        if cached is None:
-            cached = self.model.cache["importers"] = {}
-            for f, t in self._all_types():
-                for a in t.annotations:
-                    if _an(a) != "Import":
-                        continue
-                    for it in _items(a.args.get("value")):
-                        if isinstance(it, dict) and it.get("k") == "class_lit":
-                            target = self.index.resolve_type(it["type"], f)
-                            if target is not None:
-                                cached.setdefault(id(target), []).append(t)
-        return cached
+    def _spring(self, a, f) -> bool:
+        """`a` is the JDK or Spring annotation its name says, not one of the repository or a library."""
+        if self.index.resolve_type(a.name, f) is not None:
+            return False
+        name = _an(a)
+        if "." in a.name:
+            return a.name.startswith(_KNOWN_PACKAGES)
+        for imp in f.imports:
+            if not imp.endswith(".*") and imp.rsplit(".", 1)[-1] == name:
+                return imp.startswith(_KNOWN_PACKAGES)
+        return name in _KNOWN_ANNOTATIONS
 
-    def _registration_condition(self, t: TypeDecl, path: frozenset = frozenset()) -> str:
-        """Why the class may not be registered ('' when nothing says so): a condition on it or
-        on an enclosing type, or only conditional ways to import it."""
-        if id(t) in path:
-            return f"{t.name} is imported in a cycle"
-        path |= {id(t)}
+    def _blocked(self, t: TypeDecl) -> str:
+        """Why an annotation on `t` or an enclosing type may keep it from being registered."""
         cur, seen = t, set()
         while cur is not None and id(cur) not in seen:
             seen.add(id(cur))
             cf = self.index.file_of(cur)
-            for a in cur.annotations:
-                for x, _f, _t, _d in self._expand(a, cf, cur):
-                    n = _an(x)
-                    if n == "Profile" or n.startswith("Conditional"):
-                        return f"@{n} on {cur.name}"
-            conds = [self._import_condition(i, path) for i in self._importers().get(id(cur), [])]
-            if conds and all(conds):
-                return f"{cur.name} is imported only conditionally: {conds[0]}"
+            todo = [(a, cf) for a in cur.annotations]
+            while todo:
+                a, af = todo.pop(0)
+                name = _an(a)
+                if name == "Profile" or name.startswith("Conditional"):
+                    return f"@{name} on {cur.name}"
+                decl = self.index.resolve_type(a.name, af)
+                if decl is not None and decl.kind == "annotation":
+                    if id(decl) not in seen:
+                        seen.add(id(decl))
+                        todo += [(x, self.index.file_of(decl)) for x in decl.annotations]
+                elif not self._spring(a, af):
+                    return f"@{name} on {cur.name} is not a known annotation"
             cur = self.index.resolve_type(cur.outer, cf) if cur.outer else None
-        if "abstract" in t.modifiers:  # registered only as one of its subclasses
-            conds = [self._registration_condition(s, path) for _, s in self._all_types()
-                     if "abstract" not in s.modifiers and any(x is t for x in self.index.supertypes(s))]
-            if not conds:
-                return f"{t.name} is abstract and has no subclass"
-            if all(conds):
-                return conds[0]
         return ""
 
-    def _import_condition(self, importer: TypeDecl, path: frozenset) -> str:
-        own = self._registration_condition(importer, path)
-        if own or importer.kind != "annotation":
-            return own
-        conds = [self._registration_condition(t, path) for f, t in self._all_types()
-                 if any(self.index.resolve_type(a.name, f) is importer for a in t.annotations)]
-        if not conds:
-            return f"@{importer.name} is not used"
-        return conds[0] if all(conds) else ""
-
-    def _import_resources(self, files: list[FileIR]) -> list[_Ref]:
-        out: list[_Ref] = []
-        for f, t, a in self._annotated(files):
-            for ann, af, at, _depth in self._expand(a, f, t):
-                if _an(ann) != "ImportResource":
+    def _boot_mains(self, mod, files: list[FileIR]) -> list[_Main]:
+        out: list[_Main] = []
+        for f in files:
+            if not f.parsed or f.error_regions or _is_test_path(self._in_module(f)):
+                continue
+            for t in iter_types(f):
+                if t.kind != "class":
                     continue
-                cond = self._registration_condition(t)
-                for key in ("value", "locations"):
-                    for item in _items(ann.args.get(key)):
-                        if item is None:
-                            continue
-                        values = self.index.string_values(item, af, at)
-                        out += [_Ref(v, "java", cond) for v in ([None] if values is None else values)]
+                anns = {_an(a): a for a in t.annotations if self._spring(a, f)}
+                if not ("SpringBootApplication" in anns
+                        or {"SpringBootConfiguration", "EnableAutoConfiguration"} <= set(anns)):
+                    continue
+                # Spring reads composed annotations and those of superclasses too
+                scans = [x for c in (t, *self.index.supertypes(t)) for a in c.annotations
+                         for x, _f, _t, _d in self._expand(a, self.index.file_of(c), c)]
+                narrowed = next((f"{t.name} narrows its component scan" for a in scans
+                                 if _an(a).startswith("ComponentScan")
+                                 or {"scanBasePackages", "scanBasePackageClasses"} & set(a.args)), "")
+                imports: set[int] = set()
+                excluded: set[str] = set()
+                unread = False
+                for name, a in [*anns.items(), *((_an(x), x) for x in scans if x not in t.annotations)]:
+                    if name == "Import" and a in t.annotations:
+                        for it in _items(a.args.get("value")):
+                            if isinstance(it, dict) and it.get("k") == "class_lit":
+                                target = self.index.resolve_type(it["type"], f)
+                                if target is not None:
+                                    imports.add(id(target))
+                    for key in _EXCLUDE_ARGS:
+                        for it in _items(a.args[key]) if key in a.args else []:
+                            if isinstance(it, dict) and it.get("k") == "class_lit":
+                                excluded.add(_simple(it["type"]))
+                                continue
+                            values = self.index.string_values(it, f, t)
+                            if values is None:
+                                unread = True
+                            else:
+                                excluded |= {v.rsplit(".", 1)[-1] for v in values}
+                out.append(_Main(id(t), t.package, self._blocked(t), narrowed, frozenset(imports),
+                                 frozenset(excluded), unread))
         return out
 
-    def _xml_references(self, files: list[str], sig: ModuleSignals) -> None:
-        for rel in files:
-            if not rel.lower().endswith(".xml") or "test" in rel.split("/")[:-1]:
+    def _scan_filtered(self, files: list[FileIR]) -> str:
+        for f in files:
+            if _is_test_path(self._in_module(f)):
                 continue
-            sig.xmls.append(rel)
-            try:
-                data = (self.model.root / rel).read_bytes()
-            except OSError:
-                continue
-            if rel == "WEB-INF/web.xml" or rel.endswith("/WEB-INF/web.xml"):
-                sig.refs += _web_refs(data, rel)
-            elif b"import" in data.replace(b"\0", b""):
-                sig.imports[rel] = _xml_imports(data)
+            for t in iter_types(f):
+                for a in t.annotations:
+                    if _an(a) == "ComponentScans" or (_an(a) == "ComponentScan" and
+                                                      {"excludeFilters", "includeFilters", "useDefaultFilters"}
+                                                      & set(a.args)):
+                        return f"a @ComponentScan with filters ({f.path}:{a.line})"
+        return ""
 
     def _enable_ann(self, a, f, wanted, seen: set | None = None):
         seen = set() if seen is None else seen
@@ -1680,16 +1710,15 @@ def _items(expr) -> list:
 
 
 def _walk_xml(data: bytes, element) -> None:
-    """Call `element(local name, namespace, attrs, ancestors, line, profiled)` for each element;
-    `profiled`: it is in a `profile` of its own or of an ancestor. Raises on malformed XML."""
+    """Call `element(local name, namespace, attrs, ancestors, line)` for each element.
+    Raises on malformed XML."""
     parser = expat.ParserCreate(namespace_separator="}")
-    stack: list[tuple[str, str, bool]] = []  # (local name, namespace, profiled)
+    stack: list[tuple[str, str]] = []  # (local name, namespace)
 
     def start(name, attrs) -> None:
         ns, _, local = name.rpartition("}")
-        profiled = "profile" in attrs or bool(stack and stack[-1][2])
-        element(local, ns, attrs, stack, parser.CurrentLineNumber, profiled)
-        stack.append((local, ns, profiled))
+        element(local, ns, attrs, stack, parser.CurrentLineNumber)
+        stack.append((local, ns))
 
     parser.StartElementHandler = start
     parser.EndElementHandler = lambda _: stack.pop()
@@ -1700,16 +1729,16 @@ def _xml_method_security(data: bytes, rel: str) -> tuple[list[_Enabler], bool]:
     """(what each `<global-method-security>` in this document enables; whether the document
     uses nothing else of the Spring Security namespace)."""
     prefix = _SECURITY_NS + "}"
-    found: list[tuple[dict, int, bool]] = []
+    found: list[tuple[dict, int]] = []
     other, opaque = [], []
 
-    def element(local, ns, attrs, stack, line, profiled) -> None:
+    def element(local, ns, attrs, stack, line) -> None:
         mine = local if ns == _SECURITY_NS else ""
         parent = stack[-1][0] if stack and stack[-1][1] == _SECURITY_NS else ""
         if parent == "global-method-security" and mine != "expression-handler":
             opaque.append(local)
         if mine == "global-method-security":
-            found.append((attrs, line, profiled))
+            found.append((attrs, line))
             opaque.extend(k for k in _XML_OPAQUE if k in attrs)
         elif mine and not (mine == "expression-handler" and parent == "global-method-security"):
             other.append(mine)
@@ -1721,189 +1750,71 @@ def _xml_method_security(data: bytes, rel: str) -> tuple[list[_Enabler], bool]:
     except Exception:  # noqa: BLE001 -- malformed or in an unknown encoding
         return [], False
     out = []
-    for attrs, line, profiled in found:
+    for attrs, line in found:
         flags = {k: attrs.get(x) == "enabled" for k, x in _XML_FLAGS}
         unread = {k for k, x in _XML_FLAGS if attrs.get(x) not in (None, "enabled", "disabled")}
         why = (f"<global-method-security> in {rel}:{line} uses {opaque[0]}, "
                "which can replace what the annotations say") if opaque else ""
         ms = MethodSecurity(flags["pre_post"], flags["secured"], flags["jsr250"], (rel, line),
                             not unread, unread, frozenset({"legacy"}), why)
-        out.append(_Enabler(ms, f"<global-method-security> in {rel}:{line}",
-                            "it is under <beans profile>" if profiled else "", rel))
+        out.append(_Enabler(ms, f"<global-method-security> in {rel}:{line}"))
     return out, bool(found) and not other
 
 
-_BEANS_NS = "http://www.springframework.org/schema/beans"
+NOT_SHOWN = "method security not shown to be enabled"
 
 
-def _xml_imports(data: bytes) -> list[_Ref]:
-    out: list[_Ref] = []
-
-    def element(local, ns, attrs, stack, line, profiled) -> None:
-        if local == "import" and ns in ("", _BEANS_NS) and "resource" in attrs:
-            out.append(_Ref(attrs["resource"], "xml",
-                            "it is imported under <beans profile>" if profiled else ""))
-
-    try:
-        _walk_xml(data, element)
-    except Exception:  # noqa: BLE001
-        return [_Ref(None, "xml")]
-    return out
-
-
-_WEB_ROOTS = ("src/main/webapp", "WebContent", "WebRoot")
+def _unproven(e: _Enabler, main: _Main, filtered: str) -> str:
+    """Why `e` is not shown to be active in the application `main` starts; '' when it is."""
+    if main.blocked or e.blocked:
+        return main.blocked or e.blocked
+    if filtered:
+        return filtered
+    if main.exclude_unread or e.name in main.excluded:
+        return "the application's exclude list may drop it"
+    if e.cls == main.cls or e.cls in main.imports:
+        return ""
+    if e.scanned and main.package and (e.package == main.package or e.package.startswith(main.package + ".")):
+        return main.narrowed
+    return "it is not on the main class, a @Configuration class in its package, or a class it imports"
 
 
-def _web_refs(data: bytes, rel: str) -> list[_Ref]:
-    """The XML files web.xml loads: `contextConfigLocation` as a context parameter or of a
-    DispatcherServlet, and (conditionally) the default locations."""
-    text: list[str] = []
-    params: list[tuple[str, str, int]] = []  # (name, value, servlet index or -1)
-    servlets: list[dict] = []
-    open_: list[str] = []
-    cur: dict = {}
-    parser = expat.ParserCreate(namespace_separator="}")
-
-    def start(name, attrs) -> None:
-        local = name.rpartition("}")[2]
-        open_.append(local)
-        text.clear()
-        if local == "servlet":
-            servlets.append({})
-        if local in ("context-param", "init-param"):
-            cur.clear()
-
-    def end(name) -> None:
-        local = open_.pop()
-        value = "".join(text).strip()
-        text.clear()
-        in_servlet = "servlet" in open_
-        if local in ("param-name", "param-value"):
-            cur[local] = value
-        elif local in ("servlet-name", "servlet-class") and open_[-1:] == ["servlet"]:
-            servlets[-1][local] = value
-        elif local == "context-param" or (local == "init-param" and in_servlet):
-            if cur.get("param-name") == "contextConfigLocation":
-                params.append((cur.get("param-value", ""), local, len(servlets) - 1 if in_servlet else -1))
-
-    parser.StartElementHandler = start
-    parser.EndElementHandler = end
-    parser.CharacterDataHandler = text.append
-    try:
-        parser.Parse(data, True)
-    except Exception:  # noqa: BLE001
-        return [_Ref(None, "web")] if b"contextConfigLocation" in data.replace(b"\0", b"") else []
-    standard = any(rel == f"{w}/WEB-INF/web.xml" or rel.endswith(f"/{w}/WEB-INF/web.xml") for w in _WEB_ROOTS)
-    outside = "" if standard else f"{rel} is outside a web application root"
-    out: list[_Ref] = []
-    for value, _kind, i in params:
-        cond = outside
-        if i >= 0 and not servlets[i].get("servlet-class", "").endswith(".DispatcherServlet"):
-            cond = cond or "it is the parameter of another servlet"
-        out += [_Ref(v, "web", cond) for v in re.split(r"[,;\s]+", value) if v]
-    default = "web.xml may load it by default"
-    out.append(_Ref("/WEB-INF/applicationContext.xml", "web", default))
-    out += [_Ref(f"/WEB-INF/{s['servlet-name']}-servlet.xml", "web", default)
-            for s in servlets if s.get("servlet-name")]
-    return out
-
-
-def _resolve_xml(ref: _Ref, base: str, xmls: list[str]) -> list[tuple[str, str]]:
-    """(file, why it is only a possible target; '' when certain) for a resource location."""
-    value = ref.value
-    if value is None or "${" in value or "#{" in value:
-        return [(r, "a resource location that cannot be read may name it") for r in xmls]
-    value = value.strip()
-    scheme = re.match(r"(classpath\*?|file|https?|jar):", value)
-    scheme = scheme.group(1) if scheme else ""
-    raw = value[len(scheme) + 1:] if scheme else value
-    path = posixpath.normpath(raw.lstrip("/"))
-    might = f"the resource location {value} may name it"
-    if "*" in path or "?" in path:
-        rx = "".join(".*" if c == "**" else "[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c)
-                     for c in re.split(r"(\*\*|\*|\?)", path))
-        rx = re.compile(f"(?:^|/){rx.replace('.*/', '(?:.*/)?')}$")
-        return [(r, might) for r in xmls if rx.search(r)]
-    exact: list[str] = []
-    if ref.kind == "xml" and not scheme and not raw.startswith("/"):
-        want = posixpath.normpath(posixpath.join(posixpath.dirname(base), raw))
-        exact = [r for r in xmls if r == want]
-        path = posixpath.normpath(raw)
-    elif scheme in ("", "classpath", "classpath*"):
-        roots = [] if ref.kind == "web" and not scheme else ["src/main/resources"]
-        roots += [] if scheme else list(_WEB_ROOTS)
-        exact = [r for r in xmls
-                 if any(r == f"{w}/{path}" or r.endswith(f"/{w}/{path}") for w in roots)]
-    if exact:
-        why = "" if len(exact) == 1 or scheme == "classpath*" else f"more than one file is {value}"
-        return [(r, why) for r in exact]
-    return [(r, might) for r in xmls if r == path or r.endswith("/" + path)]
-
-
-def _loaded_xml(sigs: list[ModuleSignals]) -> dict[str, str]:
-    """XML file -> '' when certainly loaded, else why it only may be. Unnamed files are absent."""
-    xmls = list(dict.fromkeys(r for s in sigs for r in s.xmls))
-    imports = {k: v for s in sigs for k, v in s.imports.items()}
-    state: dict[str, str] = {}
-    todo: list[str] = []
-
-    def follow(ref: _Ref, base: str, inherited: str) -> None:
-        for rel, why in _resolve_xml(ref, base, xmls):
-            why = inherited or ref.condition or why
-            if rel not in state or (state[rel] and not why):
-                state[rel] = why
-                todo.append(rel)
-
-    for s in sigs:
-        for ref in s.refs:
-            follow(ref, "", "")
-    while todo:
-        rel = todo.pop(0)
-        for ref in imports.get(rel, []):
-            follow(ref, rel, state[rel])
-    return state
-
-
-NOT_LOADED = "method security XML not shown to be loaded"
-
-
-def _decide_method_security(sigs: list[ModuleSignals]) -> MethodSecurity:
-    """What the modules that are deployed together enable. A flag is on only through an enabler
-    that is certainly active; through one that only may be, it is unreadable."""
-    enablers = [e for s in sigs for e in s.enablers]
-    loaded = _loaded_xml(sigs) if any(e.xml for e in enablers) else {}
+def _decide_method_security(sigs: list[ModuleSignals], mains: list[_Main]) -> MethodSecurity:
+    """What the modules that are deployed together enable. A flag is on only through an enabler in
+    a proven form, under every Spring Boot main class of `mains`; through any other it is unreadable."""
+    filtered = next((s.scan_filtered for s in sigs if s.scan_filtered), "")
     certain: list[_Enabler] = []
     maybe: list[tuple[_Enabler, str]] = []
-    unshown: list[_Enabler] = []
-    for e in enablers:
-        if e.xml and e.xml not in loaded:
-            unshown.append(e)
-            continue
-        cond = e.condition or (loaded[e.xml] if e.xml else "")
-        if cond:
-            maybe.append((e, f"{e.what} is conditional ({cond})"))
+    for e in (e for s in sigs for e in s.enablers):
+        if not e.cls:
+            why = "not an @Enable*MethodSecurity annotation on a class of the Spring Boot application"
+        elif not mains:
+            why = "no Spring Boot main class"
+        else:
+            why = next((w for w in (_unproven(e, m, filtered) for m in mains) if w), "")
+        if why:
+            maybe.append((e, f"{NOT_SHOWN} ({e.what}: {why})"))
         else:
             certain.append(e)
-    if not certain:  # otherwise a file nothing names changes nothing
-        maybe += [(e, f"{NOT_LOADED}: {e.what}") for e in unshown]
     flags = ("pre_post", "secured", "jsr250")
     on = {k: any(getattr(e.ms, k) for e in certain) for k in flags}
     unread = {k for e in certain for k in e.ms.unresolved_flags}
-    why: dict[str, str] = {}
+    reasons: dict[str, str] = {}
     for e, reason in maybe:
         for k in flags:
             if not on[k] and (getattr(e.ms, k) or k in e.ms.unresolved_flags):
                 unread.add(k)
-                why.setdefault(k, reason)
+                reasons.setdefault(k, reason)
     if any(s.hidden_config for s in sigs):  # a swallowed @Enable*MethodSecurity may turn a flag on
         unread |= set(flags)
     unread = {k for k in unread if not on[k]}
     active = [*certain, *(e for e, _ in maybe)]
+    # how it is enabled matters only once one is proven; then another that may apply counts too
     return MethodSecurity(
         on["pre_post"], on["secured"], on["jsr250"],
-        next((e.ms.source for e in [*active, *unshown]), None), not unread, unread,
-        frozenset().union(*(e.ms.modes for e in active)),
-        next((e.ms.opaque for e in active if e.ms.opaque), ""), why)
+        next((e.ms.source for e in active), None), not unread, unread,
+        frozenset().union(*(e.ms.modes for e in active)) if certain else frozenset(),
+        next((e.ms.opaque for e in active if e.ms.opaque), ""), reasons)
 
 
 def _order_ann(m: Method, t: TypeDecl, adapter_fallback: bool = False):
