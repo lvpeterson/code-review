@@ -277,6 +277,8 @@ def test_a_located_subclass_that_differs_either_way_is_unknown(tmp_path):
     rs = java(tmp_path / "b", src + 'class Base { @GET @RolesAllowed("a") public void g() {} }\n'
                                     'class Sub extends Base { @Override public void g() {} }')
     assert rs and all(a == ([], None, DIFF) for a in auth(rs))
+    rs = java(tmp_path / "c", src + 'class Base { @GET public void g() {} }\n@RolesAllowed("a") class Sub extends Base {}')
+    assert rs and all(a == ([], None, CLASS_DIFF) for a in auth(rs))
 
 
 def test_a_locator_with_siblings_of_other_security_is_unknown(tmp_path):
@@ -316,3 +318,19 @@ def test_n2b_an_implementation_without_a_jaxrs_import_in_a_jaxrs_module_is_liste
 def test_n2b_without_any_jaxrs_in_the_module_is_only_noted(tmp_path):
     rs, notes = pets(tmp_path)
     assert rs == [] and len(notes) == 1
+
+
+@pytest.mark.parametrize("base,sub", [("", '@RolesAllowed("a") '), ('@PermitAll ', '@RolesAllowed("a") '),
+                                      ('@RolesAllowed("a") ', "@PermitAll ")], ids=["n3b", "n3c", "n3d"])
+def test_n3_class_security_of_the_resource_class_differs_from_the_declaring_class(tmp_path, base, sub):
+    rs = java(tmp_path, base + 'abstract class Base { @GET public void g() {} }\n' + sub + '@Path("/s") class R extends Base {}')
+    assert auth(rs) == [([], None, CLASS_DIFF)]
+
+
+def test_n3_equal_class_security_or_the_methods_own_is_kept(tmp_path):
+    rs = java(tmp_path / "a", '@RolesAllowed("a") abstract class Base { @GET public void g() {} }\n'
+                              '@RolesAllowed("a") @Path("/s") class R extends Base {}')
+    assert auth(rs) == [(["RolesAllowed"], None, None)]
+    rs = java(tmp_path / "b", 'abstract class Base { @GET @DenyAll public void g() {} }\n'
+                              '@RolesAllowed("a") @Path("/s") class R extends Base {}')
+    assert auth(rs) == [(["DenyAll"], "DenyAll", None)]

@@ -36,6 +36,7 @@ _SECURITY = {"RolesAllowed", "PermitAll", "DenyAll", "Authenticated", "Permissio
 _CLIENTS = {"RegisterRestClient", "FeignClient"}
 _OUTSIDE = "endpoint declared in a type outside the scan"
 _DIFFERS = "security annotations differ across an override"
+_CLASS_DIFFERS = "class-level security differs between the resource class and the declaring class"
 _JAXRS_IMPORTS = (*_PREFIXES, "org.jboss.resteasy.reactive.")
 _SPEC = ("java.", "javax.", "jakarta.")   # the JDK and the specification APIs declare no endpoint
 _FRAMEWORK = ("jakarta.", "javax.", "java.security.", "io.vertx.", "io.quarkus.", "org.jboss.",
@@ -949,15 +950,24 @@ class _Discovery:
         access = next((a for a in ("DenyAll", "PermitAll") if a in found), None)
         return sorted(found), access
 
+    def said(self, annotations, owner: TypeDecl) -> frozenset:
+        """The security annotations among `annotations`, with their values."""
+        f = self.index.file_of(owner)
+        return frozenset((_short(a.name), repr(_bare(a.args))) for a in annotations
+                         if {_short(n) for n in self.index.annotation_names(a, f)} & _SECURITY)
+
     def secured(self, d: _Decl) -> frozenset:
-        """The security annotations, with their values, of a method, else of its class."""
-        f = self.index.file_of(d.owner)
+        """What a method says, else its class."""
+        return self.said(d.method.annotations, d.owner) or self.said(d.owner.annotations, d.owner)
 
-        def said(annotations):
-            return frozenset((_short(a.name), repr(_bare(a.args))) for a in annotations
-                             if {_short(n) for n in self.index.annotation_names(a, f)} & _SECURITY)
-
-        return said(d.method.annotations) or said(d.owner.annotations)
+    def class_differs(self, t: TypeDecl, res: _Res, located: bool) -> bool:
+        """A method with no security of its own, and a resource class that says other than the class
+        declaring it: runtimes disagree on which one applies."""
+        if self.said(res.impl.method.annotations, res.impl.owner):
+            return False
+        declaring = self.said(res.impl.owner.annotations, res.impl.owner)
+        types = [t, *(self.index.implementations(t) if located else [])]
+        return any(said and said != declaring for x in types for said in [self.said(x.annotations, x)])
 
     def differs(self, t: TypeDecl, res: _Res, located: bool) -> bool:
         """Another declaration of the handler may mean other security than the running method's.
@@ -1138,5 +1148,7 @@ class _Discovery:
                     route.meta["methods_unresolved"] = True
                 if self.differs(t, res, bool(sub.locators)):
                     self.unknown(route, _DIFFERS)
+                elif self.class_differs(t, res, bool(sub.locators)):
+                    self.unknown(route, _CLASS_DIFFERS)
                 out.append(route)
         return out
