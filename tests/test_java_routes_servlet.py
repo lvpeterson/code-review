@@ -317,3 +317,11 @@ def test_p29_bean_servlet_also_mapped_by_web_xml(tmp_path):
     assert marks(rs) == {"/myBean/": (True, True), "/w": (True, False)}
     comp = {J + "S.java": "package x; @Component " + S.split(";", 1)[1], WEB: xml("/w")}
     assert set(marks(boot(tmp_path / "c", comp))) == {"/s/", "/w"}
+
+
+def test_p3_web_xml_may_override_an_annotation_pattern(tmp_path):
+    web = xml("/x").replace("x.S", "x.T")
+    rs = routes(tmp_path, {J + "S.java": ann('@WebServlet({"/x", "/y"})'), J + "T.java": TS, WEB: web})
+    got = sorted((r.path, r.handler_name, "auth_unresolved" in r.meta) for r in rs)
+    assert got == [("/x", "doGet", True), ("/x", "doPost", False), ("/y", "doGet", False)]
+    assert any("web.xml may override" in r.meta.get("auth_unresolved", "") for r in rs)

@@ -292,6 +292,16 @@ class _Discovery:
                 return f"{w.path} maps this servlet name, which replaces the annotation's url-patterns"
         return ""
 
+    def overridden(self, pattern: str | None, t: TypeDecl, unit: str) -> str:
+        """A descriptor that maps the same pattern to another servlet takes it from the annotation."""
+        dirs = {m.dir for m in _closure(self.model, unit)}
+        for w in webxml.load(self.model):
+            if (w.module in dirs if w.fragment else w.module == unit):
+                if any(pattern in s.patterns and (s.cls or "").replace("$", ".") != t.qualified
+                       for s in w.servlets):
+                    return f"web.xml may override: {w.path} also maps {pattern}"
+        return ""
+
     def find_class(self, cls: str, unit: str) -> list[_Target]:
         hits = self.by_name.get(cls.replace("$", "."), [])
         near = {m.dir for m in _closure(self.model, unit)}
@@ -381,7 +391,8 @@ class _Discovery:
                 reason = self.annotation_reason(t, name, unit)
                 for p in patterns:
                     self.regs.append(_Reg(_Target("type", t.qualified, t), p,
-                                          f"@WebServlet ({t.file}:{a.line})", t.file, a.line, unit, reason))
+                                          f"@WebServlet ({t.file}:{a.line})", t.file, a.line, unit,
+                                          reason or self.overridden(p, t, unit)))
 
     # -- registrations in code ---------------------------------------------
 
