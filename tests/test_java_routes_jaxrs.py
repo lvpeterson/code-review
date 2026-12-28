@@ -407,3 +407,56 @@ def test_a_locator_of_a_type_with_no_concrete_class_is_unknown(tmp_path, base):
     rs = java(tmp_path, '@Path("/r") class R { @RolesAllowed("a") @Path("s") Base s() { return pick(); } }\n' + base)
     lost = [r for r in rs if r.path == "<unresolved>"]
     assert auth(lost) == [([], None, "no concrete implementation in the scan")]
+
+
+UNREAD = "sub-resource type the scan cannot read"
+NO_CONCRETE = "no concrete implementation in the scan"
+BARE = "class Sub { @GET public void g() {} }"
+
+
+def located(ret, body="return pick();", ann='@RolesAllowed("a") ', cls="", generics=""):
+    return '%s@Path("/r") class L%s { %s@Path("s") %s s() { %s } }\n' % (cls, generics, ann, ret, body)
+
+
+@pytest.mark.parametrize("src", [
+    "import com.lib.Ext;\n" + located("Ext"),
+    located("Object"),
+    located("Object", "return rc.getResource(type());"),
+    located("Class<?>", "return type();"),
+    located("T", generics="<T>"),
+    located("<T> T"),
+    "import com.lib.Ext;\n" + located("Ext", ann="", cls='@RolesAllowed("a") '),
+    located("Sub") + "class Sub {}",
+    "import com.lib.Ext;\n" + located("Ext", ann="@PermitAll "),
+    "import com.lib.Ext;\n" + located("Ext", ann="@DenyAll "),
+    'import com.lib.Ext;\n@Path("/r") class L { @Path("m") Mid m() { return new Mid(); } }\n'
+    '@RolesAllowed("a") class Mid { @Path("s") Ext s() { return pick(); } }',
+], ids=["outside", "object", "get-resource", "class-wildcard", "class-generic", "method-generic",
+        "class-secured", "no-methods", "permit-all", "deny-all", "two-levels"])
+def test_a_locator_the_scan_cannot_follow_is_unknown(tmp_path, src):
+    rs = java(tmp_path, src)
+    assert [r.path for r in rs] == ["<unresolved>"]
+    assert auth(rs) == [([], None, UNREAD)]
+
+
+def test_the_opaque_half_of_a_partly_known_locator_is_unknown(tmp_path):
+    rs = java(tmp_path, located("Object", "return f ? new Sub() : pick();") + BARE)
+    by = {r.path: r for r in rs}
+    assert auth([by["<unresolved>"]]) == [([], None, UNREAD)]
+    assert auth([by["/r/s"]]) == [([], None, None)]
+
+
+@pytest.mark.parametrize("src", [
+    located("Base", ann="") + '@RolesAllowed("a") abstract class Base { @GET public void g() {} }',
+    located("Base", ann="") + 'abstract class Base { @GET @RolesAllowed("a") public void g() {} }',
+    located("Base", ann="") + '@RolesAllowed("a") interface Base { @GET void g(); }',
+    located("Base", "return new Base() { public void g() {} };", ann="")
+    + '@RolesAllowed("a") abstract class Base { @GET public void g() {} }',
+    located("Base", "return () -> {};", ann="") + '@RolesAllowed("a") interface Base { @GET void g(); }',
+    located("Object", "return f ? new Sub() : rc.getResource(Base.class);", ann="") + BARE.replace("g()", "h()")
+    + '\n@RolesAllowed("a") abstract class Base { @GET @Path("x") public void g() {} }',
+], ids=["w1", "w2", "w3", "w4", "w5", "beside-a-concrete"])
+def test_routes_of_a_located_type_with_no_concrete_class_are_not_certain(tmp_path, src):
+    rs = java(tmp_path, src)
+    mine = [r for r in rs if r.handler_name == "g"]
+    assert mine and all(a[:2] == ([], None) and a[2] for a in auth(mine))

@@ -332,6 +332,13 @@ than assuming silence means "clean":
   resource class applies, so the scan does not call such a route protected.
   A class-level `@DenyAll` reads unknown too: Jersey's role filter applies
   `@DenyAll` only on methods.
+- **JAX-RS sub-resource locators (the tree-sitter engine)** -- where the scan
+  cannot follow a locator (a type outside the repository, `Object`, a `Class`
+  or a type variable, or a class with no resource methods), and where the
+  located type is an interface or abstract class with no concrete class in the
+  repository, the route reads unknown. A role annotation on the locator or its
+  class never makes a sub-resource route certain, because runtimes differ on
+  whether it is applied.
 - **Gradle packaging (the tree-sitter engine, `checks/javaengine/`)** --
   these can still read as protected when they drop Spring Security from the
   artifact: a helper method of a custom task class (declared in `buildSrc` or

@@ -39,6 +39,7 @@ _DIFFERS = "security annotations differ across an override"
 _CLASS_DIFFERS = "class-level security differs between the resource class and the declaring class"
 _CLASS_DENY = "class-level @DenyAll is not applied by every runtime"
 _NO_CONCRETE = "no concrete implementation in the scan"
+_UNREAD_SUB = "sub-resource type the scan cannot read"
 _JAXRS_IMPORTS = (*_PREFIXES, "org.jboss.resteasy.reactive.")
 _SPEC = ("java.", "javax.", "jakarta.")   # the JDK and the specification APIs declare no endpoint
 _FRAMEWORK = ("jakarta.", "javax.", "java.security.", "io.vertx.", "io.quarkus.", "org.jboss.",
@@ -782,18 +783,27 @@ class _Discovery:
                 elif len(stack) >= _MAX_DEPTH or count[0] >= _MAX_PER_RESOURCE:
                     unknown = True
                 else:
-                    found.extend(self.resource(root, x, inner, stack + [x], reached, count))
+                    listed = self.resource(root, x, inner, stack + [x], reached, count)
+                    if self.abstract_only(x):  # what runs is not in the scan
+                        for r in listed:
+                            self.unknown(r, _NO_CONCRETE)
+                    found.extend(listed)
             if len(types) > 1:
                 self.one_answer(found)
             out.extend(found)
             if unknown or (not found and not cycle):
                 lost = _Sub([None], locators, True, partial, chain)
                 routes = self.routes_for(root, t, res, lost, list(_FALLBACK), True)
-                if types and all(x.kind == "interface" or "abstract" in x.modifiers for x in types):
-                    for r in routes:  # the locator's own annotations say nothing about the object
-                        self.unknown(r, _NO_CONCRETE)
+                reason = _NO_CONCRETE if types and all(map(self.abstract_only, types)) else _UNREAD_SUB
+                for r in routes:  # the locator's own annotations say nothing about the object
+                    self.unknown(r, reason)
                 out.extend(routes)
         return out
+
+    def abstract_only(self, t: TypeDecl) -> bool:
+        """An interface or abstract class with no concrete class in the scan."""
+        return not any(x.kind != "interface" and "abstract" not in x.modifiers
+                       for x in [t, *self.index.implementations(t)])
 
     def one_answer(self, found: list[Route]) -> None:
         """Any of several classes may serve a locator: where their handlers disagree, none is certain."""
