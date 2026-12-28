@@ -35,6 +35,7 @@ class Requests:
         self.built: list = []  # unread parts that are filled in place, under a name or an attribute
         self.listed: set = set()  # (id(frame), name) of the request's names whose stores were read
         self.given, self.depth = None, 4 if call.func.attr == "batch_write_item" else 3
+        self.appends: list = []  # (path of names into the request, entry appended there)
         self.home: dict = {}  # id(node) -> (its frame, the call there that leads to this one)
         sym, project = self.sym, self.project
         leaf = call.func.attr
@@ -64,6 +65,14 @@ class Requests:
             for entry in self._list(given):
                 for name, body in self._named_pairs(entry):
                     self._wrapped(_TRANSACT, name, body, None)
+        for path, entry in self.appends:  # `request["orders"]["Keys"].append(key)`
+            if leaf == "batch_get_item" and len(path) == 2 and path[1] == "Keys":
+                self._add("get_item", ast.Constant(value=path[0]), {"Key": entry})
+            elif leaf == "batch_write_item" and len(path) == 1:
+                for name, body in self._named_pairs(entry):
+                    self._wrapped(_WRITE_REQUESTS, name, body, ast.Constant(value=path[0]))
+            else:
+                self.unread.append(entry)
 
     def _wrapped(self, ops: dict, name: str, body, table) -> None:
         op = ops.get(name)
@@ -78,6 +87,12 @@ class Requests:
                 self.unread.append(body)
 
     def _add(self, op: str, table, given: dict) -> None:
+        kept = "Item" if op == "put_item" else "Key"
+        elements = self._elements(given[kept])
+        if elements is not None:
+            for element in elements:
+                self._add(op, table, {**given, kept: element})
+            return
         receiver = self.call.func.value
         keywords = [ast.keyword(arg=k, value=v) for k, v in given.items()]
         if table is not None and self.resource:
@@ -93,6 +108,32 @@ class Requests:
         self.entries.append((single, node, *self.home.get(id(node), (self.frame, self.call))))
 
     # -- reading the request -----------------------------------------------------------
+
+    def _elements(self, node):
+        """What the comprehension variable `node` stands for: the elements of its list; None when
+        it is not one."""
+        if not isinstance(node, ast.Name):
+            return None
+        frame, call = self.home.get(id(node), (self.frame, self.call))
+        args = getattr(frame.fn.node, "args", None)
+        if args is not None and frame.caller is not None and frame is not self.frame \
+                and node.id not in self.shape_of(frame.fn.node).bindings \
+                and node.id in {x.arg for x in args.posonlyargs + args.args + args.kwonlyargs}:
+            passed = dynamo_escape._passed(frame, node.id)  # a helper's parameter: what it was given
+            if len(passed) != 1 or not isinstance(passed[0], ast.Name):
+                return None
+            self.home.setdefault(id(passed[0]), (frame.caller, frame.call))
+            return self._elements(passed[0])
+        parent = self.shape_of(frame.fn.node).parent
+        up = parent.get(id(node))
+        while up is not None:
+            for over in getattr(up, "generators", ()):
+                if isinstance(over.target, ast.Name) and over.target.id == node.id:
+                    if frame is self.frame:
+                        return self._list(over.iter)
+                    return self._there(frame, call, over.iter, self._list, 0)
+            up = parent.get(id(up))
+        return None
 
     def _retried(self, node) -> bool:
         """What the service says it has not done yet of a batch: a part of a request already judged."""
@@ -175,6 +216,10 @@ class Requests:
             for k, v in zip(node.keys, node.values):
                 out += [(k, v)] if k is not None else self._dict(v, depth + 1)
             return out
+        if isinstance(node, ast.Call) and depth < _MAX:
+            got = self._returned(node, depth)
+            if got is not None:
+                return got
         if not isinstance(node, ast.Name) or depth >= _MAX:
             self._unreadable(node)
             return []
@@ -193,6 +238,8 @@ class Requests:
         for n in self._uses(node.id):
             up = self.shape.parent.get(id(n))
             if isinstance(up, ast.Subscript) and up.value is n:
+                if node is self.given and self._appended(up):
+                    continue
                 statement = self.shape.statement(up)
                 if isinstance(up.ctx, ast.Store) and isinstance(statement, ast.Assign):
                     out.append((up.slice, statement.value))
@@ -203,6 +250,39 @@ class Requests:
                 self.unread.append(node)
         self._named_part(node, before)
         return out
+
+    def _returned(self, call: ast.Call, depth: int):
+        """The pairs of the dict a helper with one `return` hands back."""
+        returns = []
+        for child in self.writes._kids(self.frame, call):
+            shape = self.shape_of(child.fn.node)
+            values = [n.value for n in ast.walk(child.fn.node)
+                      if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom)) and shape.own(n)]
+            if len(values) != 1 or values[0] is None:
+                return None
+            returns.append((child, values[0]))
+        if not returns:
+            return None
+        out: list = []
+        for child, value in returns:
+            out += self._there(child, value, value, self._dict, depth)
+        return out
+
+    def _appended(self, up: ast.Subscript) -> bool:
+        """`request[a][b].append(x)`: note the entry and where it goes."""
+        path: list = []
+        while isinstance(up, ast.Subscript) and isinstance(up.ctx, ast.Load):
+            name = dynamo_schema.literal(self.project, self.sym, up.slice)
+            if name is None:
+                return False
+            path.append(name)
+            node, up = up, self.shape.parent.get(id(up))
+        call = self.shape.parent.get(id(up))
+        if not (path and isinstance(up, ast.Attribute) and up.value is node and up.attr == "append"
+                and isinstance(call, ast.Call) and call.func is up and len(call.args) == 1):
+            return False
+        self.appends.append((tuple(path), call.args[0]))
+        return True
 
     def _unreadable(self, node) -> None:
         self.unread.append(node)
