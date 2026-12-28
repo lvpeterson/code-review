@@ -284,6 +284,16 @@ def test_leaving_a_branch_out_does_not_make_the_rest_sound(tmp_path):
     assert _scan(tmp_path, case)[0].meta["auth_state"] == "unknown"
 
 
+@pytest.mark.parametrize("body", [
+    "    if s and not current_user.is_authenticated: abort(401)\n    b(n, not s)\n    b(1, True)\n"
+    "def b(n, s=False):\n    a(s=s, n=2)\n    a(3)\n",
+    "    if s and not current_user.is_authenticated: abort(401)\n    x = " + "+".join(["n"] * 900) + "\n",
+], ids=["mutual_recursion", "deep_expression"])
+def test_a_callee_that_is_hard_to_judge_does_not_crash(tmp_path, body):
+    case = _hook("def a(n=0, s=True):\n" + body, "a()")
+    assert _scan(tmp_path, case)[0].meta["auth_state"] in ("protected", "unknown")
+
+
 GROUPS = {"N1": N1, "N2": N2, "N3": N3, "N4": N4, "N5": N5, "N6": N6, "N7": N7, "N8": N8, "N9": N9}
 CASES = {f"{group}-{name}": case for group, cases in GROUPS.items() for name, case in cases.items()}
 

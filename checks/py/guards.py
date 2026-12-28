@@ -1242,6 +1242,21 @@ def _guard_gates(project, sym: Symbol, prof: Profile, core: ast.AST) -> bool:
 
 
 def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Optional[set] = None) -> bool:
+    """`_judged`, once for each symbol in a chain of calls: helpers may call each other. Too deep to judge is
+    not sound."""
+    judging = project.__dict__.setdefault("_judging", set())
+    if sym in judging:
+        return True
+    judging.add(sym)
+    try:
+        return _judged(project, sym, prof, depth, _seen)
+    except RecursionError:
+        return False
+    finally:
+        judging.discard(sym)
+
+
+def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set]) -> bool:
     """A resolved guard that visibly denies is only trusted when no deny can be swallowed
     (broad except that neither re-raises nor denies, `contextlib.suppress`) and no deny sits
     under a condition on non-auth state (env, config, request method/path). Conditions on the
@@ -1256,9 +1271,13 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
                    for m in (find_method(project, sym, n) for n in sorted(_ENTRY)) if m is not None)
     fn = sym.node
     written = getattr(fn, "_written", None)
-    if written is not None and not guard_sound(project, Symbol(sym.module, sym.qualname, sym.kind, written),
-                                               prof, depth, seen):
-        return False
+    if written is not None:  # the same for every call, so judged once
+        cache = project.__dict__.setdefault("_written_sound", {})
+        key = (id(written), id(prof), depth)
+        if key not in cache:
+            cache[key] = guard_sound(project, Symbol(sym.module, sym.qualname, sym.kind, written), prof, depth)
+        if not cache[key]:
+            return False
     denyish, swallows = _tools(project, sym, prof)
     module = sym.module
     bound = _bound_params(project, module, fn, prof.plain_params)

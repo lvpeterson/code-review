@@ -592,8 +592,10 @@ def _settle(fn: ast.AST, env: dict) -> set:
             data.add(name)
         else:
             env[name] = UNREAD
+    reads = {n: set().union(*map(_names, values)) for n, values in bound.items()}
+    reader = _Reader(env, data, False)
     for _ in range(len(bound)):
-        new = [n for n, values in bound.items() if n not in env and any(_names(v) & env.keys() for v in values)
+        new = [n for n, values in bound.items() if n not in env and reads[n] & env.keys()
                and not all(isinstance(v, ast.Name) and _filled(env.get(v.id)) for v in values)]  # not an item
         if not new:
             break
@@ -601,20 +603,21 @@ def _settle(fn: ast.AST, env: dict) -> set:
             got = ("run", None)
             if len(bound[name]) == 1:
                 try:
-                    got = _Reader(env, data, False).test(bound[name][0])
+                    got = reader.test(bound[name][0])
                 except _Unread:
                     pass
             env[name] = got[1] if got[0] == "const" else UNREAD
             data.discard(name)
+            reader.data.discard(name)
     return data
 
 
 def _read(fn: ast.AST, env: dict) -> ast.AST:
     """A copy of `fn` as it runs with `env`."""
     node = copy.copy(fn)
+    held = dict(env)
+    data = _settle(fn, held)
     for maybe in (False, True):
-        held = dict(env)
-        data = _settle(fn, held)
         try:
             body = _Reader(held, data, maybe).block(fn.body)[0]
         except _Unread:
