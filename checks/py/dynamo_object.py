@@ -230,6 +230,9 @@ class Objects:
         names = {attr}
         for method in self._methods(cls):
             for n in ast.walk(method):
+                if isinstance(n, ast.Assign) and isinstance(n.value, (ast.Dict, ast.DictComp)) \
+                        and any(_is_attribute(t, attr) for t in n.targets):
+                    return [UNREAD]  # the attribute holds a dict: putting another in its place
                 if isinstance(n, ast.Dict):
                     for k, v in zip(n.keys, n.values):
                         if k is None and _mentions(v, attr):

@@ -1380,6 +1380,8 @@ _FED = {
     "setitem": "r = Rec(sub)\nr.__setitem__(body['f'], body['v'])\ntable.put_item(Item=r.item)",
     "getattr": "r = Rec(sub)\ngetattr(r, 'item').update(body)\nr.save()",
     "lost_base": "r = Lost(sub)\nr.apply(body)\ntable.put_item(Item=r.item)",
+    "dict_replaced": "r = Rec(sub)\nr.item = body\ntable.put_item(Item=r.item)",
+    "dict_replaced_then_save": "r = Rec(sub)\nr.item = body\nr.save()",
 }
 
 
