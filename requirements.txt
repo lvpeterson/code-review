@@ -8,4 +8,5 @@ tree-sitter-typescript==0.23.2            # TS grammar (Express, Next.js .ts fil
 tree-sitter-go==0.25.0                    # Go grammar (gin, net/http)
 tree-sitter-c-sharp==0.23.5               # C# grammar (ASP.NET Core)
 tree-sitter-ruby==0.23.1                  # Ruby grammar (Rails, Sinatra)
+tree-sitter-php==0.25.2                   # PHP grammar, PHP mixed with HTML
 pygments==2.21.0                  # syntax highlighting for the HTML report's code view
