@@ -337,11 +337,11 @@
   },
   "path/jaxrs_delete": {
     "file": "src/main/java/com/example/CacheResource.java",
-    "line": 14,
+    "line": 15,
     "rule": "JAVA-PATH-001",
     "severity": "high",
     "verdict": "certain",
-    "why": "A JAX-RS query parameter names the file that is opened and deleted."
+    "why": "A JAX-RS query parameter names the file that is deleted; the access call (delete) is the sink."
   },
   "path/normalize_guard_positive": {
     "file": null,
