@@ -60,13 +60,20 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
 
 - **Certain or REVIEW.** A request value that reaches the call is certain. It
   is REVIEW after a check or change that is not on the design's list: a
-  `realpath` or `strpos` test, a list of hosts, `parse_url`, `preg_replace` or
-  `str_replace` filtering, `basename` without a constant extension, a constant
-  relative address (`'view.php?id=' . $x`), a signature check before
-  `unserialize`. A value that could not be followed is REVIEW where it is part
-  of a built text, and as a whole for `unserialize`, templates and XML with
-  dangerous flags; otherwise a scan note counts it. Log messages report only
-  request values.
+  `realpath` test, a list of hosts, `parse_url`, `pathinfo`, `preg_replace` or
+  `str_replace` filtering, `basename` without a constant extension, a signature
+  check before `unserialize`, `tryFrom` of an enum, a `find()` on something that
+  is only named like a MongoDB collection, an address after a base that could
+  not be followed or that may not end in `/`. A string check (`strpos`,
+  `str_starts_with`, `basename($x) != $x`) counts only for paths, addresses and
+  uploads, and only when its failing way leaves. A value that could not be
+  followed is REVIEW where it is part of a built text, and as a whole for
+  `unserialize`, templates and XML with dangerous flags; otherwise a scan note
+  counts it, as it does for log messages and `phar://` paths.
+- **Quiet:** a redirect whose constant start keeps the site (`'/users/' . $id`,
+  `'view.php?id=' . $id`, `route('name', $id)`); an uploaded file itself and its
+  `tmp_name` used as a path; a whole request array given to a logger. A path
+  from a database record or `date()` is counted in a scan note.
 - **Names the program makes up** (`uniqid`, `random_bytes`, `md5`, `time`,
   `Str::uuid`, `hashName`) do not make a path or an upload name a finding.
 - **Replies of outbound calls** (cURL, `file_get_contents` of a constant URL,
@@ -79,8 +86,13 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
 - **Code that was not read** gets line patterns for the main dangerous calls, at
   REVIEW.
 - **Missed:** clients and builders that are not recognised (an HTTP client kept
-  in an untyped property of another class, other HTTP, LDAP, MongoDB or XML
-  libraries) and `where()` with a column that could not be followed.
+  in an untyped property of another class, a `Client` class that is not
+  imported, other HTTP, LDAP, MongoDB or XML libraries) and `where()` with a
+  column that could not be followed. Also: `DOMDocument::load()` of an address;
+  `getimagesize()` of one; dangerous XML flags kept in a class constant or a
+  parameter default; `mb_ereg()` patterns; `import_request_variables()`; Smarty
+  templates; `wp_redirect()`; request data written to a log file with
+  `file_put_contents()`.
 - A strict allow list that sets a fallback instead of leaving is REVIEW, not
   quiet, as for the other rules.
 

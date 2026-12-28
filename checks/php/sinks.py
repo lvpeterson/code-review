@@ -9,7 +9,7 @@ from dataclasses import replace
 
 from checks.php import tables
 from checks.php.tables import Use
-from checks.php.values import TAINTED, UNKNOWN_STATE, Value, concat, is_number, join, judge, lit
+from checks.php.values import PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN_STATE, Value, concat, is_number, join, judge, lit
 
 GENERATED = Value(marks=frozenset({"generated"}))       # a name that the program made up
 _SHORT = 300            # bytes of an argument whose text is looked at
@@ -22,6 +22,15 @@ def lead(value: Value) -> str | None:
     if value.parts and not value.either:
         return value.parts[0].const
     return None
+
+
+def whole_array(value: Value) -> bool:
+    """An array that is logged as it is: its elements are context, not the message."""
+    return not value.parts and bool(value.marks & {"array", "bag"})
+
+
+# a path below a configured base_uri: it names no scheme and no host
+_BELOW_BASE = re.compile(r"/?[\w~-][\w.~%-]*[/?#]")
 
 
 def starts_with_input(value: Value) -> bool:
@@ -127,7 +136,9 @@ class Sinks:
             give(Use.VARS, 0)
         elif name in tables.PATTERN_FUNCTIONS:
             give(Use.REGEX, 0)
-        elif name in ("error_log", "logger"):
+        elif name == "error_log":
+            give(Use.LOG, 0)
+        elif name in ("logger", "info") and values and not whole_array(values[0]):
             give(Use.LOG, 0)
         elif name == "syslog":
             give(Use.LOG, 1)
@@ -136,12 +147,13 @@ class Sinks:
 
     def _classes(self, options) -> str | None:
         """Of the options of unserialize: None when no class may be made, "classes" when only listed ones."""
-        for entry in options.named_children:
+        found = ""
+        for entry in options.named_children:     # of two entries with this key, the last counts
             parts = [c for c in entry.named_children if c.type != "comment"]
             if len(parts) == 2 and self._key(parts[0]) == "allowed_classes":
                 written = "".join(self.text(parts[1]).split()).lower()
-                return None if written in ("false", "[]", "array()") else "" if written == "true" else "classes"
-        return ""
+                found = None if written in ("false", "[]", "array()") else "" if written == "true" else "classes"
+        return found
 
     def other_method(self, node, method: str, cls: str, receiver: str, holder: Value, values: list, nodes: list,
                      static: bool) -> Value | None:
@@ -151,6 +163,11 @@ class Sinks:
         first = values[0] if values else None
         if first is not None:
             self._xml(node, label, values, nodes)
+        if static and cls in tables.FILE_FACADE and method in tables.FILE_FACADE_METHODS \
+                and self.project.cls(cls) is None:
+            for value, mode in zip(values, tables.FILE_FACADE_METHODS[method]):
+                self._path(node, label, value, mode)
+            return None
         if cls in tables.STORAGE_CLASSES or "storage" in holder.marks:
             if method in ("disk", "drive", "cloud", "build"):
                 return Value(marks=frozenset({"storage"}))
@@ -161,22 +178,31 @@ class Sinks:
                     self._path(node, label, value, tables.STORAGE_METHODS[method])
             return None
         if "upload" in holder.marks and method in tables.UPLOAD_NOT_NAMES:
-            return GENERATED if method == "hashname" else Value()
+            # the extension is guessed from the content: as good as made up (the design, after the Task 5 review)
+            return GENERATED if method in ("hashname", "extension", "guessextension") else Value()
         http = "http" in holder.marks or cls in tables.HTTP_CLASSES
         if http:
             url = 0 if method in tables.HTTP_VERBS else 1 if method in tables.HTTP_REQUESTS else None
+            based = holder.marks & {"based"}
             if url is None:
-                return Value(marks=frozenset({"http"}))
+                return Value(marks=frozenset({"http"}) | based)
             if len(values) > url:
-                self.hit(Use.URL, node, label, values[url])
-            return Value(marks=frozenset({"http"})) if method == "baseurl" else self.reply(node, label)
+                address = values[url]
+                if based and _BELOW_BASE.match(lead(address) or ""):
+                    address = concat([PLAIN_VALUE, lit("/"), address])
+                self.hit(Use.URL, node, label, address)
+            if method != "baseurl":
+                return self.reply(node, label)
+            if first is not None and first.state == PLAIN:
+                based = frozenset({"based"})
+            return Value(marks=frozenset({"http"}) | based)
         if "process" not in holder.marks and method in tables.REPLY_NUMBERS and holder.state == TAINTED \
                 and (holder.source or "").startswith(tables.REPLY):
             return Value(TAINTED, holder.source, safe=tables.NUMBER_SAFE, marks=frozenset({"num"}))
         mongo = "mongo" in holder.marks or cls.startswith("mongodb\\")
         if method in tables.MONGO_METHODS and (mongo or receiver.lower().endswith("collection")):
-            if first is not None:
-                self.hit(Use.MONGO, node, label, first)
+            if first is not None:       # by the name alone it may be any collection
+                self.hit(Use.MONGO, node, label, first, "" if mongo else "guess")
             return None
         if mongo:
             return Value(marks=frozenset({"mongo"}))
@@ -206,6 +232,9 @@ class Sinks:
         elif method == "move" and ("upload" in holder.marks or holder.state == TAINTED and len(values) > 1
                                    and values[1].state == TAINTED):
             self._upload(node, label, first, values[1] if len(values) > 1 else holder)
+        elif method in tables.COLUMN_METHODS:
+            sure = tables.BUILDER.search(receiver) and not tables.NOT_BUILDER.search(receiver)
+            self.hit(Use.SORT, node, label, first, "" if sure else "guess")
         elif method == "xpath" or short == "domxpath" and method in ("query", "evaluate"):
             self.hit(Use.XPATH, node, label, first)
         elif method == "createtemplate" or short == "blade" and method in ("render", "compilestring"):
@@ -214,8 +243,11 @@ class Sinks:
                                                or tables.LOG_RECEIVERS.search(receiver)
                                                or receiver.lower().startswith("log::")):
             if method != "log" or len(values) > 1:
-                self.hit(Use.LOG, node, label, values[1] if method == "log" else first)
-        elif (method in ("to", "away") and (receiver == "redirect()" or short == "redirect")
+                message = values[1] if method == "log" else first
+                if not whole_array(message):
+                    self.hit(Use.LOG, node, label, message)
+        elif (method in ("to", "away", "intended", "guest") and (receiver == "redirect()" or short == "redirect")
+              or method == "redirectto" and (receiver == "response()" or short in ("response", "redirect"))
               or method == "redirect" and receiver == "$this"):
             self.hit(Use.HEADER, node, label, first)
         return None
@@ -225,7 +257,9 @@ class Sinks:
         short = cls.rpartition("\\")[2]
         label = f"new {short}()"
         if cls in tables.HTTP_CLASSES or cls.startswith("guzzlehttp\\"):
-            return replace(result, marks=result.marks | {"http"})
+            base = dict(values[0].fields or ()).get("base_uri") if values else None
+            based = {"based"} if base is not None and base.state == PLAIN else set()
+            return replace(result, marks=result.marks | {"http"} | based)
         if cls == "mongodb\\client" or cls == "mongodb\\driver\\manager":
             return Value(marks=frozenset({"mongo"}))
         if not values:

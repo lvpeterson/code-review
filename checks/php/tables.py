@@ -141,7 +141,8 @@ PURE = frozenset({
     "rawurldecode", "stripslashes", "html_entity_decode", "htmlspecialchars", "htmlentities", "str_split", "strrev",
     "substr_replace", "preg_replace", "array_keys", "array_values", "array_merge", "range", "array_fill",
     "array_combine", "array_flip", "strval", "array_slice", "array_unique", "array_reverse", "array_filter",
-    "array_column", "preg_quote", "escapeshellarg", "escapeshellcmd", "json_encode", "nl_langinfo"})
+    "array_column", "preg_quote", "escapeshellarg", "escapeshellcmd", "json_encode", "nl_langinfo", "pathinfo",
+    "parse_url"})
 # these pick or move whole values and change none of them
 SELECTORS = frozenset({"array_values", "array_slice", "array_unique", "array_reverse", "array_filter", "array_pop",
                        "array_shift", "current", "reset", "end", "next", "prev", "array_merge", "array_column",
@@ -215,6 +216,8 @@ SQL_FACADE = frozenset({"raw", "select", "selectone", "statement", "unprepared",
 SQL_FACADE_CLASSES = frozenset({"db", "illuminate\\support\\facades\\db"})
 SQL_TEXT = re.compile(r"\b(select|insert\s+into|update|delete\s+from|replace\s+into|from|where|order\s+by|group\s+by"
                       r"|drop|alter|create\s+table|union|values|limit|having)\b|[=<>]", re.I)
+SQL_WORDS = re.compile(r"\b(?:select|insert|update|delete)\b", re.I)
+XPATH_NAMES = re.compile(r"(?:\$|->)(?:xp|xpath)$", re.I)     # an object that is named after XPath
 SQL_NAMES = re.compile(r"(db|dbh|pdo|conn|con|connection|mysqli|sql|link|database|wpdb)$", re.I)
 
 COMMAND_FUNCTIONS = {"exec": (0,), "system": (0,), "passthru": (0,), "shell_exec": (0,), "popen": (0,),
@@ -263,6 +266,10 @@ DERIVERS = frozenset({"parse_url", "pathinfo", "explode", "end", "strtolower", "
 TEXT_CHECKS = frozenset({"strpos", "stripos", "str_starts_with", "str_ends_with", "str_contains", "strncmp", "substr",
                          "mb_substr", "dirname", "basename"})
 SIGNATURE_CHECKS = frozenset({"hash_equals", "openssl_verify", "sodium_crypto_sign_verify_detached"})
+PART_FUNCTIONS = frozenset({"parse_url", "pathinfo", "explode", "end", "substr", "mb_substr", "strrchr", "basename",
+                            "dirname"})
+# what a check of a part of a value (`TEXT_CHECKS`, or of a value taken from it) has to do with: paths and addresses
+PART_USES = frozenset({Use.PATH_READ, Use.PATH_WRITE, Use.UPLOAD, Use.PHAR, Use.URL, Use.HEADER})
 
 # ---------------------------------------------------------------- the other dangerous calls
 
@@ -289,6 +296,25 @@ STORAGE_CLASSES = frozenset({"storage", "illuminate\\support\\facades\\storage"}
 STORAGE_METHODS = {"get": "r", "readstream": "r", "download": "r", "response": "r", "put": "w", "append": "w",
                    "prepend": "w", "delete": "w", "writestream": "w", "deletedirectory": "w", "makedirectory": "w",
                    "copy": "w", "move": "w"}
+# methods of the `File` facade: "r" or "w" for the first argument, two letters for the first two
+FILE_FACADE = frozenset({"file", "illuminate\\support\\facades\\file"})
+FILE_FACADE_METHODS = {"get": "r", "sharedget": "r", "lines": "r", "json": "r", "put": "w", "replace": "w",
+                       "append": "w", "prepend": "w", "delete": "w", "deletedirectory": "w", "cleandirectory": "w",
+                       "makedirectory": "w", "ensuredirectoryexists": "w", "copy": "rw", "move": "ww"}
+# uses of the path that an upload object stands for: where the server keeps it, not what the client calls it
+UPLOAD_PATH_USES = frozenset({Use.PATH_READ, Use.PATH_WRITE, Use.PHAR, Use.URL})
+# results of these, on something that does not hold client data, are records of a database
+RECORD_METHODS = frozenset({"find", "findorfail", "first", "firstorfail", "findoneby", "findby", "sole", "fetch",
+                            "fetchall", "fetchrow", "fetchone", "fetchassoc", "fetchobject", "fetchassociative",
+                            "fetch_assoc", "fetch_array", "fetch_object", "fetch_row", "fetch_all"})
+RECORD_FUNCTIONS = re.compile(r"(?:mysql|mysqli|pg|sqlite|oci)_fetch_\w+")
+MODEL_BASE = "illuminate\\database\\eloquent\\model"
+# methods of a request that give a whole array of it; logged, that is context and no message
+WHOLE_READERS = frozenset({"all", "only", "except", "validated", "toarray"})
+# methods that name a column: certain on what is visibly a query builder, otherwise to be checked
+COLUMN_METHODS = frozenset({"latest", "oldest", "groupby"})
+BUILDER = re.compile(r"::|\bDB\b|->(?:where\w*|query|table|select\w*|with|join\w*|from)\(|\$(?:query|builder)\b")
+NOT_BUILDER = re.compile(r"->get\(|::all\(|\bcollect\(")
 # methods of an uploaded file that do not give what the client calls it
 UPLOAD_NOT_NAMES = frozenset({"hashname", "extension", "guessextension", "getmimetype", "getsize", "getrealpath",
                               "getpathname", "path", "getclientsize", "isvalid", "geterror"})
@@ -316,4 +342,4 @@ MONGO_METHODS = frozenset({"find", "findone", "updateone", "updatemany", "delete
 ORDER_METHODS = frozenset({"orderby", "orderbydesc", "addorderby", "reorder"})
 XML_FLAGS = re.compile(r"\bLIBXML_(?:NOENT|DTDLOAD|DTDATTR|DTDVALID)\b")
 # marks that say what an object is, kept when values are put together
-OBJECT_MARKS = frozenset({"http", "phar", "storage", "doctrine", "mongo", "upload"})
+OBJECT_MARKS = frozenset({"http", "phar", "storage", "doctrine", "mongo", "upload", "based"})

@@ -207,6 +207,9 @@ a value is harmless for one kind of use. No rule decides this on its own.
   limit or at an unresolved call that could have read the request.
 - unknown whole values in the remaining uses (for example a query text built
   elsewhere) are counted in the note.
+- added after the Task 5 review: a path from a database record or from
+  `date()` is counted in the note, not listed; so are log messages and `phar://`
+  paths that could not be followed.
 - plain: nothing.
 
 **Sources.** Superglobals `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`,
@@ -243,6 +246,10 @@ call: a tainted argument stays tainted in the result, anything else is unknown.
 | path | reading only: constant folder, then `basename()`, then a constant extension. Writing under a client-chosen name is never safe |
 | URL, redirect | constant scheme and host, then a constant `/`, `?` or `#`, before the value (without it, `.evil.com` or `@evil.com` changes the host); `route()` or `url()` with constant arguments as the whole value; as a prefix they need the same `/`, `?` or `#` after them |
 | regex | `preg_quote` with the delimiter |
+| redirect | added after the Task 5 review: a constant start of one `/` followed by a character that is not `/`, `\`, a space or a control character; or a constant relative file name with an extension, then `?` |
+| redirect | added after the Task 5 review: Laravel `route()` with a constant name and at most one more argument; `url()` of a path that starts as in the row above with `/` |
+| URL | added after the Task 5 review: a relative path that begins with a constant segment followed by `/`, `?` or `#`, given to a Guzzle client with a constant or configured `base_uri`, or after `Http::baseUrl()` of one |
+| path, upload name | added after the Task 5 review: `extension()`, `guessExtension()` and `hashName()` of an uploaded file count as names that the program made up |
 
 `addslashes`, `strip_tags`, `filter_var(FILTER_VALIDATE_URL)`, `trim`,
 `escapeshellcmd`, `realpath` alone, custom `clean()` helpers and `preg_replace`

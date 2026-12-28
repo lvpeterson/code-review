@@ -24,6 +24,9 @@ _SQL = frozenset({Use.SQL, Use.SQL_QUOTED})
 _URLS = frozenset({Use.URL, Use.HEADER})     # an outbound request and a redirect
 _PLACED = _CONTEXT_USES | _URLS | {Use.PATH_READ, Use.INCLUDE, Use.REGEX, Use.PHAR}     # where the leaf stands counts
 _KEPT_MARKS = frozenset({"lost", "quotes", "dbconn", "process"}) | OBJECT_MARKS     # the last: what it can be asked
+# A redirect whose constant start cannot lead to another host, whatever follows (the design, added after the Task 5
+# review): one "/" and the start of a path, or a relative file name and "?".
+_SAME_SITE = re.compile(r"/[^/\\\s\x00-\x1f]|(?:[\w~-]+/)*[\w~-][\w.~-]*\.[A-Za-z0-9]+\?")
 
 
 @dataclass(frozen=True)
@@ -380,7 +383,8 @@ def _lex(use: Use, context: tuple, text: str) -> tuple:
                 tail = "\0fixed" if text[:1] in ("/", "?", "#") else "\0no"
             else:
                 tail += text[:500]
-                if re.match(r"(?:[a-z][a-z0-9+.-]*:)?//[^/?#\\\s]+[/?#]", tail, re.I):
+                if (re.match(r"(?:[a-z][a-z0-9+.-]*:)?//[^/?#\\\s]+[/?#]", tail, re.I)
+                        or use is Use.HEADER and _SAME_SITE.match(tail)):
                     tail = "\0fixed"
     elif use in (Use.PATH_READ, Use.INCLUDE):
         tail = text[-200:]

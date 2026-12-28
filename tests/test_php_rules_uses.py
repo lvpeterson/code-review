@@ -20,7 +20,7 @@ def scan(tmp_path, code, composer=None, raw=False):
         (tmp_path / "composer.json").write_text(json.dumps({"require": {"php": composer}}), encoding="utf-8")
     project = php.build(Path(tmp_path))
     followed, notes = rules_taint.scan(project)
-    return followed + rules_uses.scan(project), notes
+    return rules_uses.merged(followed, rules_uses.scan(project)), notes
 
 
 def found(tmp_path, code, rule, composer="^8.2"):
@@ -318,12 +318,9 @@ NEAR = {
     "REDIRECT-001": {
         "host list": f"$u = {GET}['u']; if (!in_array(parse_url($u, PHP_URL_HOST), ['a.example.com'], true)) exit; "
                      "header('Location: ' . $u);",
-        "relative": f"header('Location: view.php?id=' . {GET}['id']);",
-        "relative folder": f"header('Location: /users/' . {GET}['id']);",
         "setting, no slash": f"header('Location: ' . config('app.url') . {GET}['p']);",
         "own host": "header('Location: https://' . $_SERVER['HTTP_HOST'] . '/login');",
         "self": "header('Location: ' . $_SERVER['PHP_SELF']);",
-        "route with input": "return redirect(route('p', $request->input('id')));",
     },
     "PHP-INJ-003": {
         "ldap_escape": f"ldap_search($l, 'dc=x', '(uid=' . ldap_escape({GET}['u']) . ')');",
@@ -491,3 +488,215 @@ def test_owasp_rows(rule):
     web25, web21, api = ROWS[rule]
     for key, code in (("2025", web25), ("2021", web21), ("api2023", api)):
         assert code is None or tags[key].startswith(code), (key, tags)
+
+
+# ---------------------------------------------------------------- after the Task 5 review
+# (rule, code, "certain" | "review" | "quiet"). Each correct form stands beside an unsafe twin that stays certain.
+
+BAG = "$request->all()"
+MONGO = "$m = new MongoDB\\Client; $users = $m->db->users; "
+ENUM = "enum S: string { case A = 'a'; }\n"
+
+FIXES = {
+    # 1. options of cURL that name other options as well
+    "curl options, others after": ("SSRF-001", f"curl_setopt_array($c, [CURLOPT_URL => {GET}['u'], "
+                                   "CURLOPT_RETURNTRANSFER => true]);", "certain"),
+    "curl options, others before": ("SSRF-001", f"$o = [CURLOPT_HEADER => 0, CURLOPT_URL => {GET}['u']]; "
+                                    "curl_setopt_array($c, $o);", "certain"),
+    "curl options, built up": ("SSRF-001", f"$o = [CURLOPT_HEADER => 0]; $o[CURLOPT_URL] = {GET}['u']; "
+                               "curl_setopt_array($c, $o);", "certain"),
+    "curl options, constant address": ("SSRF-001", "curl_setopt_array($c, [CURLOPT_URL => 'https://a.example/', "
+                                       f"CURLOPT_POSTFIELDS => {POST}['b']]);", "quiet"),
+    "curl options over defaults": ("SSRF-001", f"curl_setopt_array($c, $base + [CURLOPT_URL => {GET}['u']]);",
+                                   "review"),
+    "the last class list wins": ("DESER-001", f"unserialize({GET}['a'], ['allowed_classes' => false, "
+                                 "'allowed_classes' => true]);", "certain"),
+    "the last class list is none": ("DESER-001", f"unserialize({GET}['a'], ['allowed_classes' => true, "
+                                    "'allowed_classes' => false]);", "quiet"),
+    # 2. an uploaded file, and its tmp_name, is a path that the server made
+    "upload object": ("PATH-001", "$h = fopen($request->file('csv'), 'r');", "quiet"),
+    "upload object, facade": ("PATH-001", "$rows = file(Request::file('csv'));", "quiet"),
+    "upload object, no SSRF": ("SSRF-001", "file_get_contents($request->file('csv'));", "quiet"),
+    "upload objects in a loop": ("PATH-001", "foreach ($request->file('p') as $f) { readfile($f); }", "quiet"),
+    "tmp_name in a loop": ("PATH-001", f"foreach ({FILES} as $f) {{ readfile($f['tmp_name']); }}", "quiet"),
+    "tmp_name of one": ("PATH-001", f"$f = {FILES}['a']; unlink($f['tmp_name']);", "quiet"),
+    "client name of one": ("PATH-001", f"$f = {FILES}['a']; unlink('t/' . $f['name']);", "certain"),
+    "client name in a loop": ("PATH-001", f"foreach ({FILES} as $f) {{ unlink('t/' . $f['name']); }}", "certain"),
+    "name beside tmp_name": ("PATH-001", f"readfile({NAME});", "certain"),
+    "client name of an object": ("PATH-001", "readfile('u/' . $request->file('a')->getClientOriginalName());",
+                                 "certain"),
+    "client path, not an upload": ("PATH-001", "fopen($request->input('csv'), 'r');", "certain"),
+    "upload or a client path": ("PATH-001", "$f = $x ? $request->file('a') : $request->input('p'); readfile($f);",
+                                "certain"),
+    # 3. an address after a base that the program set
+    "unknown base": ("REDIRECT-001", f"header('Location: ' . BASE_URL . '/item.php?id=' . {GET}['id']);", "review"),
+    "unknown base, request": ("SSRF-001", f"curl_init($config['api'] . \"/u?id={{{GET}['id']}}\");", "review"),
+    "base in a property": ("SSRF-001", "class A { private $url; function __construct() { $this->url = config('a'); }\n"
+                           " function f($request) { Http::get($this->url . '/x/' . $request->id); } }", "review"),
+    "unknown base, no separator": ("SSRF-001", f"curl_init($base . {GET}['p']);", "review"),
+    "two written bases, one without a slash": ("SSRF-001", "$b = $x ? 'https://a.example/' : 'https://b.example'; "
+                                               f"curl_init($b . {GET}['p']);", "certain"),
+    "base from the client": ("SSRF-001", f"curl_init({GET}['base'] . '/x?id=1');", "certain"),
+    "base from the client or set": ("SSRF-001", f"$b = {GET}['b'] ?: config('a'); curl_init($b . '/x');", "certain"),
+    "constant base, no separator": ("SSRF-001", f"const BASE = 'https://a.example'; curl_init(BASE . {GET}['p']);",
+                                    "certain"),
+    # 4. comparisons
+    "cmp md5": ("PHP-CMP-001", f"if ($_{'COOKIE'}['auth'] == md5($user . $salt)) {{}}", "certain"),
+    "cmp sha1": ("PHP-CMP-001", f"if (sha1({GET}['k']) == $stored) {{}}", "certain"),
+    "cmp bearer": ("PHP-CMP-001", "if ($request->bearerToken() != env('API_TOKEN')) {}", "certain"),
+    "cmp header": ("PHP-CMP-001", "if ($request->header('X-Api-Key') == config('services.api_key')) {}", "certain"),
+    "cmp setting": ("PHP-CMP-001", "if ($given == config('app.token')) {}", "review"),
+    "cmp other setting": ("PHP-CMP-001", "if ($request->header('X-Mode') == config('app.mode')) {}", "quiet"),
+    "cmp other digest": ("PHP-CMP-001", "if (md5_file($a) == md5_file($b)) {}", "quiet"),
+    # 5. certain on correct code
+    "pathinfo filename": ("PATH-001", f"$n = pathinfo({GET}['f'], PATHINFO_FILENAME); readfile(\"d/$n.txt\");",
+                          "review"),
+    "pathinfo basename": ("PATH-001", f"$n = pathinfo({GET}['f'])['basename']; readfile('d/' . $n);", "review"),
+    "pathinfo dirname": ("PATH-001", f"$n = pathinfo({GET}['f'])['dirname']; readfile($n . '/a.txt');", "certain"),
+    "pathinfo dirname flag": ("PATH-001", f"readfile(pathinfo({GET}['f'], PATHINFO_DIRNAME) . '/a.txt');",
+                              "certain"),
+    "parse_url": ("REDIRECT-001", f"header('Location: ' . parse_url({GET}['u'], PHP_URL_PATH));", "review"),
+    "parse_url into a path": ("PATH-001", f"readfile('d' . parse_url({GET}['u'], PHP_URL_PATH));", "certain"),
+    "collection find": ("PHP-INJ-003", "$u = $userCollection->find($request->input('id'));", "review"),
+    "mongo find": ("PHP-INJ-003", MONGO + "$users->find($request->input('id'));", "certain"),
+    "enum tryFrom": ("SORT-001", ENUM + f"$s = S::tryFrom({GET}['s']); $q->orderBy($s?->value ?? 'a');", "review"),
+    "value beside tryFrom": ("SORT-001", ENUM + f"$s = S::tryFrom({GET}['s']); $q->orderBy({GET}['s']);",
+                             "certain"),
+    "log the request": ("PHP-LOG-001", f"Log::debug({BAG});", "quiet"),
+    "log a part of the request": ("PHP-LOG-001", "Log::info($request->only('a'));", "quiet"),
+    "log a superglobal": ("PHP-LOG-001", f"Log::debug({POST});", "quiet"),
+    "log one value": ("PHP-LOG-001", "Log::debug($request->input('q'));", "certain"),
+    "log one of all": ("PHP-LOG-001", f"Log::info('x ' . {BAG}['q']);", "certain"),
+    # 6. uses that were silent
+    "File delete": ("PATH-001", f"File::delete('u/' . {GET}['n']);", "certain"),
+    "File put": ("PATH-001", "File::put('u/' . $request->n, 'x');", "certain"),
+    "File get": ("PATH-001", "use Illuminate\\Support\\Facades\\File; echo File::get('u/' . $request->n);",
+                 "certain"),
+    "File of the project": ("PATH-001", "class File { static function get($n) { return 1; } }\n"
+                            f"File::get({GET}['n']);", "quiet"),
+    "info()": ("PHP-LOG-001", "info('q ' . $request->q);", "certain"),
+    "info() with context": ("PHP-LOG-001", "info('q', ['q' => $request->q]);", "quiet"),
+    "LIBXML added": ("XML-001", f"$o = 0; $o |= LIBXML_NOENT; $d->loadXML({POST}['x'], $o);", "certain"),
+    "LIBXML not added": ("XML-001", f"$o = 0; $o |= LIBXML_NONET; $d->loadXML({POST}['x'], $o);", "quiet"),
+    "intended": ("REDIRECT-001", "return redirect()->intended($request->input('n'));", "certain"),
+    "intended constant": ("REDIRECT-001", "return redirect()->intended('/home');", "quiet"),
+    "redirectTo": ("REDIRECT-001", "return Response::redirectTo($request->input('n'));", "certain"),
+    "latest of a builder": ("SORT-001", "User::query()->latest($request->input('by'))->get();", "certain"),
+    "latest of something": ("SORT-001", "$q->latest($request->input('by'));", "review"),
+    "groupBy of a builder": ("SORT-001", "DB::table('t')->groupBy($request->input('g'))->get();", "certain"),
+    "groupBy of a collection": ("SORT-001", "collect($rows)->groupBy($request->input('g'));", "review"),
+    "latest constant": ("SORT-001", "User::query()->latest('created_at');", "quiet"),
+    # 7. checks only for what they have to do with, and only when they leave
+    "strpos then SQL": ("SQLI-001", f"$id = {GET}['a']; if (strpos($id, 'x') !== false) die(); "
+                        "mysql_query('select ' . $id);", "certain"),
+    "contains then eval": ("PHP-INJ-001", f"$c = {GET}['a']; if (str_contains($c, ';')) die(); eval($c);",
+                           "certain"),
+    "basename compared then include": ("PHP-INJ-002", f"$b = basename({GET}['a']); if ($b != 'x.php') die(); "
+                                       f"include {GET}['a'];", "certain"),
+    "trim compared then SQL": ("SQLI-001", f"$n = trim({GET}['a']); if ($n === '') die(); "
+                               f"mysql_query('select ' . {GET}['a']);", "certain"),
+    "url() in a command": ("CMD-001", f"shell_exec('curl ' . url('/a/' . {GET}['a']));", "certain"),
+    "starts with, leaving": ("SSRF-001", f"$u = {GET}['u']; if (!str_starts_with($u, 'https://a.example/')) die(); "
+                             "curl_init($u);", "review"),
+    "starts with, inside": ("SSRF-001", f"$u = {GET}['u']; if (str_starts_with($u, 'https://a.example/')) "
+                            "{ curl_init($u); }", "review"),
+    "starts with, not leaving": ("SSRF-001", f"$u = {GET}['u']; if (!str_starts_with($u, 'https://a.example/')) "
+                                 "{ $log = 1; } curl_init($u);", "certain"),
+    "dots, leaving": ("PATH-001", f"$f = {GET}['f']; if (strpos($f, '..') !== false) die(); readfile('d/' . $f);",
+                      "review"),
+    "dots, not leaving": ("PATH-001", f"$f = {GET}['f']; if (strpos($f, '..') !== false) {{ $log = 1; }} "
+                          "readfile('d/' . $f);", "certain"),
+    "basename, leaving": ("PATH-001", f"$f = {GET}['f']; if (basename($f) != $f) die(); readfile('d/' . $f);",
+                          "review"),
+    "basename, not leaving": ("PATH-001", f"$f = {GET}['f']; if (basename($f) != $f) {{ $log = 1; }} "
+                              "readfile('d/' . $f);", "certain"),
+    "starts with in a ternary": ("PATH-001", f"$f = {GET}['f']; $x = str_starts_with($f, 'a') ? 1 : 2; "
+                                 "readfile($f);", "certain"),
+    "picked from a list, with a default": ("PHP-INJ-002", f"$l = in_array({GET}['l'] ?? '', ['en'], true) "
+                                           f"? {GET}['l'] : 'en'; require \"lang/$l.php\";", "review"),
+    # 10. forms added after the review
+    "redirect path": ("REDIRECT-001", "return redirect('/users/' . $request->id);", "quiet"),
+    "redirect interpolated": ("REDIRECT-001", "return redirect(\"/posts/{$request->id}\");", "quiet"),
+    "redirect file and query": ("REDIRECT-001", f"header('Location: index.php?page=' . urlencode({GET}['p']));",
+                                "quiet"),
+    "redirect one slash only": ("REDIRECT-001", f"return redirect('/' . {GET}['x']);", "certain"),
+    "redirect two slashes": ("REDIRECT-001", f"header('Location: //' . {GET}['x']);", "certain"),
+    "redirect slash backslash": ("REDIRECT-001", f"header('Location: /\\\\' . {GET}['x']);", "certain"),
+    "redirect slash tab": ("REDIRECT-001", f"header(\"Location: /\\t\" . {GET}['x']);", "certain"),
+    "redirect slash, part, slash": ("REDIRECT-001", f"header('Location: /' . {GET}['x'] . '/home');", "certain"),
+    "redirect file without query": ("REDIRECT-001", f"header('Location: view.php' . {GET}['x']);", "review"),
+    "redirect name and query": ("REDIRECT-001", f"header('Location: javascript:a.b?' . {GET}['x']);", "certain"),
+    "route with an id": ("REDIRECT-001", "return redirect(route('p', $request->input('id')));", "quiet"),
+    "route not absolute": ("REDIRECT-001", "return redirect(route('p', $request->input('id'), false));", "review"),
+    "route named by the client": ("REDIRECT-001", "return redirect(route($request->input('r')));", "certain"),
+    "url() of a path": ("REDIRECT-001", "return redirect(url('/users/' . $request->id));", "quiet"),
+    "url() of one slash": ("REDIRECT-001", "return redirect(url('/' . $request->id));", "certain"),
+    "base_uri, relative": ("SSRF-001", "$c = new \\GuzzleHttp\\Client(['base_uri' => config('a')]); "
+                           "$c->get('users/' . $request->id);", "quiet"),
+    "base_uri, given whole": ("SSRF-001", "$c = new \\GuzzleHttp\\Client(['base_uri' => config('a')]); "
+                              "$c->get($request->input('u'));", "certain"),
+    "baseUrl, relative": ("SSRF-001", "Http::baseUrl(config('a'))->withToken('t')->get('u/' . $request->id);",
+                          "quiet"),
+    "uuid and extension": ("PHP-UPL-001", "$f = $request->file('a'); "
+                           "$f->storeAs('p', Str::uuid() . '.' . $f->extension());", "quiet"),
+    "uuid and client extension": ("PHP-UPL-001", "$f = $request->file('a'); "
+                                  "$f->storeAs('p', Str::uuid() . '.' . $f->getClientOriginalExtension());",
+                                  "certain"),
+    "record field": ("PATH-001", "$row = $db->find($request->id); readfile('f/' . $row['path']);", "quiet"),
+    "record property": ("PATH-001", "$d = Document::findOrFail($request->id); Storage::download($d->path);",
+                        "quiet"),
+    "model parameter": ("PATH-001", "use App\\Models\\Doc; function f(Doc $d) { readfile('f/' . $d->path); }",
+                        "quiet"),
+    "fetched row": ("PATH-001", "$row = mysqli_fetch_assoc($r); readfile('f/' . $row['path']);", "quiet"),
+    "dated name": ("PATH-001", "fopen('e/report_' . date('Ymd') . '.csv', 'w');", "quiet"),
+    "date of a client format": ("PATH-001", f"fopen('e/' . date({GET}['f']), 'w');", "certain"),
+    "record and client": ("PATH-001", f"$row = $db->find(1); readfile($row['dir'] . {GET}['f']);", "certain"),
+    "what a find gives, whole": ("PATH-001", f"readfile('d/' . $finder->find({GET}['f']));", "certain"),
+    "first of client data": ("PATH-001", f"$x = collect({GET})->first(); readfile('d/' . $x);", "certain"),
+}
+
+
+@pytest.mark.parametrize("rule, code, want", FIXES.values(), ids=FIXES)
+def test_after_review(tmp_path, rule, code, want):
+    got = {confidence for _, confidence, _ in found(tmp_path, code + "\n", rule)}
+    assert got == {"certain": {None}, "review": {"REVIEW"}, "quiet": set()}[want]
+
+
+def test_record_paths_are_counted(tmp_path):
+    findings, notes = scan(tmp_path, "$row = $db->find(1);\nreadfile('f/' . $row['path']);\n", "^8.2")
+    assert findings == [] and any("a.php:3 (PATH-001)" in n for n in notes)
+
+
+def test_unknown_log_messages_and_phar_paths_are_counted(tmp_path):
+    findings, notes = scan(tmp_path, "function f($m, $p) {\n error_log('m ' . $m);\n file_exists($p);\n}\n", "^7.4")
+    assert findings == []
+    (note,) = [n for n in notes if "got no finding" in n]
+    assert "a.php:3 (PHP-LOG-001)" in note and "a.php:4 (DESER-001)" in note and note.startswith("2 ")
+
+
+def test_one_call_is_counted_once(tmp_path):
+    notes = scan(tmp_path, "function f($p) {\n readfile($p);\n}\n", "^7.4")[1]
+    (note,) = [n for n in notes if "got no finding" in n]
+    assert note.startswith("1 ") and note.count("a.php:3") == 1
+
+
+def test_one_finding_for_a_line_from_both_readings(tmp_path):
+    code = f"$z = new ZipArchive; $z->open({TMP}); $z->extractTo({POST}['d']);"
+    assert len([f for f in scan(tmp_path, code)[0] if f.check_id == "PATH-001"]) == 1
+
+
+def test_review_texts(tmp_path):
+    (f,) = scan(tmp_path, f"if (strcmp({POST}['password'], $password) == 0) {{}}\n")[0]
+    assert "0e1" not in f.description and "NULL" in f.description
+    (f,) = scan(tmp_path, f"file_exists({GET}['f']);\n", "^7.4")[0]
+    assert "after a check" not in f.description
+    (f,) = scan(tmp_path, f"readfile('p/' . preg_replace('/x/', '', {GET}['f']));\n")[0]
+    assert "after a check, change or call" in f.description
+
+
+def test_xpath_on_an_object_of_unknown_class(tmp_path):
+    for code in (f"$this->xpath->query(\"//u[@n='\" . {GET}['n'] . \"']\");",
+                 f"function f($x) {{ $x->query(\"//u[@n='\" . {GET}['n'] . \"']\"); }}"):
+        ids = [f.check_id for f in scan(tmp_path, code + "\n")[0]]
+        assert ids == ["PHP-INJ-003"], code
+    assert [f.check_id for f in scan(tmp_path, f"$x->query('select ' . {GET}['n']);\n")[0]] == ["SQLI-001"]

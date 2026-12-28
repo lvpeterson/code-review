@@ -112,11 +112,13 @@ def _text(hit: Hit, found: str, rel: str, sources: list) -> str:
         more = f" (and {others} other source{'' if others == 1 else 's'})" if others else ""
         source = _near(sources[0], hit)
         return f"{origin_of} {source}{more}{way or _comma(source)} reaches {where} as {phrase}."
-    tainted = next((leaf for leaf, _ in bad if leaf.state == TAINTED), None)
+    tainted, soft = next(((leaf, soft) for leaf, soft in bad if leaf.state == TAINTED), (None, False))
     if tainted is not None:
         source = _near(at(tainted.source or "the request", rel), hit)
-        return (f"{origin_of} {source}{way or _comma(source)} reaches {where} as {phrase} after a check, change "
-                "or call that may not be enough. Check it by hand.")
+        reaches = f"{origin_of} {source}{way or _comma(source)} reaches {where} as {phrase}"
+        if soft or tainted.marks & {"base", "num"}:
+            return f"{reaches} after a check, change or call that may not be enough. Check it by hand."
+        return f"{reaches}. Whether that can be abused here is not certain. Check it by hand."
     params = sorted({p for leaf, _ in bad for p in leaf.params})
     origin = f" (parameter ${params[0]})" if params else ""
     return f"A value that could not be followed{origin}{way} reaches {where} as {phrase}. Check where it comes from."
@@ -168,7 +170,7 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
             findings.append(_finding(ways[how], how))
         elif sink[3] is Use.SQL:
             counted.append(f"{sink[0]}:{hit.node.start_point[0] + 1}")
-        else:
+        elif sink[3] is not Use.PHAR or not any(s[:3] == sink[:3] and s[3] is not Use.PHAR for s in sinks):
             others.append(f"{sink[0]}:{hit.node.start_point[0] + 1} ({rules_uses.RULES[sink[3]].check_id})")
     findings = _once(findings) + rules_xss.grouped(unfollowed)
     notes = []
@@ -192,9 +194,11 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
         word = "SQL query gets its whole text" if len(counted) == 1 else "SQL queries get their whole text"
         notes.append(f"{len(counted)} {word} from somewhere that was not followed, and got no finding: "
                      f"{_listed(counted)}.")
+    others = list(dict.fromkeys(others))
     if others:
         word = "other dangerous call gets" if len(others) == 1 else "other dangerous calls get"
-        notes.append(f"{len(others)} {word} a whole value from somewhere that was not followed, and got no finding: "
+        notes.append(f"{len(others)} {word} a value from somewhere that was not followed, or from a database record or "
+                     "date(), and got no finding: "
                      f"{_listed(others)}.")
     return findings, notes
 

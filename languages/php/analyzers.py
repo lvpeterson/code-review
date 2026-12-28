@@ -20,7 +20,7 @@ class PhpCodeAnalyzer(BaseFrameworkAnalyzer):
         self._found = project.found
         findings, self._cut = credentials.scan(self.target_path, self._found)
         followed, self._notes = rules_taint.scan(project)
-        followed += rules_uses.scan(project)
+        followed = rules_uses.merged(followed, rules_uses.scan(project))
         return [coverage.finding(self.target_path, self._found)] + dedupe(findings) + followed
 
     def analyze(self) -> ScanResult:

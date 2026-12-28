@@ -217,10 +217,11 @@ def made(values: list, lost: bool = False) -> Value:
 
 
 def changed(value: Value) -> Value:
-    """A value after something joined, cut or rewrote it: no longer safe for anything."""
+    """A value after something joined, cut or rewrote it: no longer safe for anything. A part of a database record
+    stays one."""
     if value.state == PLAIN:
         return replace(PLAIN_VALUE, marks=value.marks & {"quotes"}) if value.const != "" else value
-    return Value(value.state, value.source, params=value.params, marks=value.marks & {"lost", "quotes"},
+    return Value(value.state, value.source, params=value.params, marks=value.marks & {"lost", "quotes", "record"},
                  maybe=soft_uses(value) if value.maybe or value.parts else frozenset())
 
 
@@ -305,13 +306,15 @@ def forget(value: Value) -> Value:
 
 
 def field_of(value: Value, key: str | None) -> Value:
-    """The element with this key."""
+    """The element with this key. Of `$_FILES`, what the server makes up is not the client's."""
     if key is not None and value.fields is not None:
         for name, found in value.fields:
             if name == key:
                 return found
     if key is not None and value.items is not None and key.isdigit() and int(key) < len(value.items):
         return value.items[int(key)]
+    if "files" in value.marks and key in tables.UPLOAD_SERVER_KEYS:
+        return UNKNOWN
     return element(value)
 
 
@@ -344,6 +347,8 @@ def merged_fields(arrays: list, renumbered: bool) -> tuple[tuple | None, bool]:
 
 def element(value: Value) -> Value:
     """One element of an array, or one character of a text, which ends its safety."""
+    if "upload" in value.marks and not value.parts and "array" not in value.marks:
+        return value        # one of the files of `$request->file('p')`
     if "array" in value.marks:
         return replace(value, marks=value.marks - {"array"}, keys=None, items=None, fields=value.each, each=None,
                        closed=False)
@@ -354,6 +359,8 @@ def element(value: Value) -> Value:
             out = part if out is None else join(out, part)
         return replace(out, maybe=out.maybe | value.maybe) if value.maybe else out
     out = changed(value)
+    if "fetched" in value.marks:
+        out = replace(out, marks=out.marks | {"record"})
     return replace(out, maybe=value.maybe) if value.maybe else out
 
 
@@ -364,7 +371,8 @@ def keys_of(value: Value) -> Value:
 def _both(a: list, b: list) -> list:
     """The variables that two lists of facts both speak of."""
     strengths = {key: strength for key, _, strength in b}
-    return [(key, node, "plain" if strength == strengths[key] == "plain" else "maybe")
+    return [(key, node, "plain" if strength == strengths[key] == "plain"
+             else "part" if "part" in (strength, strengths[key]) else "maybe")
             for key, node, strength in a if key in strengths]
 
 
@@ -410,6 +418,25 @@ def _counted(value: Value) -> bool:
 def _soft(value: Value) -> Value:
     """After a check that may or may not be enough: never certain, and no safer."""
     return value if value.state == PLAIN else replace(value, maybe=ALL_USES, fields=None, each=None, closed=False)
+
+
+def _part(value: Value) -> Value:
+    """After a check of a part of the value: nothing is certain for paths and addresses, and nothing else changes."""
+    if value.state == PLAIN:
+        return value
+    return replace(value, maybe=value.maybe | tables.PART_USES, fields=None, each=None, closed=False)
+
+
+def _temp_path(value: Value) -> bool:
+    """An uploaded file itself, which as a path is the temporary file that the server made."""
+    if value.either:
+        return "upload" in value.marks and all(c.state == PLAIN or _temp_path(c) for c in value.parts)
+    return "upload" in value.marks and not value.parts
+
+
+def _fetched(value: Value) -> Value:
+    """What may be a record of a database: its fields (`element`, `->name`) are marked "record"."""
+    return replace(value, marks=value.marks | {"fetched"})
 
 
 class _Walker(Sinks):
@@ -600,6 +627,8 @@ class _Walker(Sinks):
                 value = array_of(value)
             if (param.type or "").lower() == "string":
                 value = self.texted(value)
+            if param.type and param.type not in tables.NUMBER_TYPES and self._model(param.type):
+                value = _fetched(value)
             seed = self.seeded.get(param.name) if self.main else None
             if seed is not None:
                 value = replace(seed, params=params)
@@ -616,6 +645,19 @@ class _Walker(Sinks):
                     self.returned(found)
                 elif self.top or self.leaves(body) != 2:
                     self.returned(lit(""))
+
+    def _model(self, written: str) -> bool:
+        """Whether a declared type is a model of the database."""
+        name = self.project.resolve_name(written.lstrip("?"), self.func, "class").lower()
+        if name.lstrip("\\").startswith("app\\models\\"):
+            return True
+        cls, seen = self.project.cls(name), set()
+        while cls is not None and cls not in seen and cls.parent:
+            if cls.parent.lstrip("\\").lower() == tables.MODEL_BASE:
+                return True
+            seen.add(cls)
+            cls = self.project.cls(cls.parent)
+        return False
 
     def returned(self, value: Value) -> None:
         """Where the function ends: what it gives, and what the variables the caller sees hold."""
@@ -814,7 +856,7 @@ class _Walker(Sinks):
             return lit("/")
         if written == "PHP_EOL":
             return lit("\n")
-        if written == "CURLOPT_URL":
+        if written.startswith("CURLOPT_"):
             return lit(written)     # so that an array of options keeps the address apart
         if written in tables.SETTING_CONSTANTS:
             return PLAIN_VALUE
@@ -926,6 +968,8 @@ class _Walker(Sinks):
         name = self.text(node)[1:]
         if name in tables.SUPERGLOBALS or name in tables.SERVER_ARRAYS:
             value = array_of(self.source(node))
+            if name in ("_FILES", "HTTP_POST_FILES"):
+                value = replace(value, marks=value.marks | {"files"})
             value = _soft(value) if f"\0{name}" in self.env.data or self.replaced_elsewhere(name, None) else value
             prefix = f"\0{name}\0"
             for key in sorted(k for k in self.elements if k.startswith(prefix) and k in self.env.data):
@@ -1040,7 +1084,11 @@ class _Walker(Sinks):
             value = _soft(value)
         elif self.replaced_elsewhere(name, first):
             value = _soft(value)
-        return value if len(keys) > 1 or keys and name != "_FILES" else array_of(value)
+        if len(keys) > 1 or keys and name != "_FILES":
+            return value
+        if name in ("_FILES", "HTTP_POST_FILES"):
+            value = replace(value, marks=value.marks | {"files"})
+        return array_of(value)
 
     def replaced_elsewhere(self, name: str, key: str | None) -> bool:
         """Whether code other than this function gives this key of a superglobal a value of its own."""
@@ -1084,7 +1132,10 @@ class _Walker(Sinks):
             return PLAIN_VALUE
         if "num" in value.marks:        # an enum made of a request value
             return value
-        return element(value) if value.state == TAINTED else made([value], "lost" in value.marks)
+        if value.state == TAINTED:
+            return element(value)
+        out = made([value], "lost" in value.marks)
+        return replace(out, marks=out.marks | {"record"}) if value.marks & {"record", "fetched"} else out
 
     on_nullsafe_member_access_expression = on_member_access_expression
 
@@ -1160,7 +1211,9 @@ class _Walker(Sinks):
                 in tables.DERIVERS:
             found = self.origin(right)
             if found is not None and found[0] != name:
-                self.derived[name] = found
+                # a signature speaks of the whole value; a check of a part only of paths and addresses
+                signed = _short(self.text(right.child_by_field_name("function"))) == "hash_hmac"
+                self.derived[name] = (*found, "maybe" if signed else "part")
 
     def origin(self, node: Node) -> tuple | None:
         """(the key, the node) of the first value inside an expression that a check can speak of."""
@@ -1310,6 +1363,8 @@ class _Walker(Sinks):
         else:
             out = self.arithmetic(old, value)
         yield self.assign(left, out, added)
+        if left.type == "variable_name" and tables.XML_FLAGS.search(self.text(right)):
+            self.xml_flags.add(self.text(left)[1:])
         return out
 
     def own_property(self, target: Node | None) -> str | None:
@@ -1416,6 +1471,9 @@ class _Walker(Sinks):
             return self.piped(node, left, right_node, right)
         if operator == "+" and ("array" in left.marks or "array" in right.marks):
             fields, closed = merged_fields([left, right], False)
+            address = dict(right.fields or ()).get("CURLOPT_URL")
+            if address is not None and "CURLOPT_URL" not in dict(fields or ()):     # the left may name another
+                fields = (*(fields or ()), ("CURLOPT_URL", _soft(address)))
             return replace(array_of(join(left, right)), fields=fields, closed=closed)
         return self.arithmetic(left, right)
 
@@ -1465,6 +1523,7 @@ class _Walker(Sinks):
         mark = self.env.mark()
         self.apply(yes, False)
         first = yield self.visit(body)
+        no = [f for f in no if f[2] != "part"]      # applied outside the mark: it would stay after the expression
         if self.picked(condition, body):
             first = PLAIN_VALUE
         changes = self.env.changes(mark)
@@ -1791,6 +1850,7 @@ class _Walker(Sinks):
             leaves = self.leaves(body)
             mark = self.env.mark()
             self.apply(yes, len(clauses) == 1 and else_leaves == 2)
+            body_mark = self.env.mark()
             if cli:
                 self.env.set(_TYPE, True)
             yield self.visit(body)
@@ -1798,13 +1858,14 @@ class _Walker(Sinks):
                 yield self.visit(extra)
             if leaves != 2:
                 branches.append(self.env.changes(mark))
+                body_wrote = self.env.changes(body_mark)     # not what the check itself said
             self.env.revert(mark)
             if leaves:
                 self.apply(no, leaves == 2)     # what holds on every path that goes on
         if other is None and len(clauses) == 1 and leaves != 2 and branches:
             # `if (!check($x)) { $x = 'a'; }`: where it did not run, the check had passed
             self.apply([f for f in no if (f[0].split("\0")[2] if f[0].startswith(_ELEMENT) else f[0])
-                        in branches[0]], False)
+                        in (body_wrote if f[2] == "part" else branches[0])], False)
         if other is not None:
             mark = self.env.mark()
             if cli is False:
@@ -2221,7 +2282,8 @@ class _Walker(Sinks):
             # whichever way it goes: nothing is certain about what was looked at
             looked = args[:1] if name in tables.TEXT_CHECKS else args
             found = [self.origin(a) for a in looked]
-            known = [(key, part, "maybe") for key, part in filter(None, found)]
+            strength = "part" if name in tables.TEXT_CHECKS else "maybe"
+            known = [(key, part, strength) for key, part in filter(None, found)]
             return known, known
         if name == "in_array" and len(args) > 1:
             allowed = yield self.visit(args[1])
@@ -2246,14 +2308,19 @@ class _Walker(Sinks):
         if key:
             return [(key, checked, strength)], []
         found = None if checked is None else self.origin(checked)        # `in_array(parse_url($u, ...), ...)`
-        return ([(*found, "maybe")] if found else []), []
+        if not found:
+            return [], []
+        of_part = any(n.type == "function_call_expression" and n.child_by_field_name("function") is not None
+                      and _short(self.text(n.child_by_field_name("function"))) in tables.PART_FUNCTIONS
+                      for n, _ in _preorder(checked))
+        return [(*found, "part" if of_part else "maybe")], []
 
     def apply(self, facts: list, counts: bool) -> None:
         """What a check says about a variable. It makes it harmless only when `counts`: the other way leaves."""
         for key, _, _ in list(facts):       # a check of a part of a value casts doubt on the value
             name = key[len(_ELEMENT):].split("\0")[0] if key.startswith(_ELEMENT) else key
             if name in self.derived:
-                facts = [*facts, (*self.derived[name], "maybe")]
+                facts = [*facts, self.derived[name]]
         for key, node, strength in facts:
             if strength == "text":
                 if key in self.env.data:
@@ -2261,12 +2328,13 @@ class _Walker(Sinks):
                 elif key.startswith("\0"):
                     self.write(key, self.texted(self.source(node)))
                 continue
-            if self.engine and key.startswith("->$this->"):
+            doubted = _part if strength == "part" else _soft
+            if self.engine and key.startswith("->$this->") and strength != "part":
                 self.engine.check(self, key[len("->$this->"):])
             if key.startswith(_ELEMENT):
                 name, element_ = key[len(_ELEMENT):].split("\0", 1)
                 old = self.read(name)
-                new = PLAIN_VALUE if counts and strength == "plain" else _soft(field_of(old, element_))
+                new = PLAIN_VALUE if counts and strength == "plain" else doubted(field_of(old, element_))
                 self.write(name, replace(old, fields=with_field(old, element_, new), closed=False))
                 continue
             if counts and strength == "plain":
@@ -2284,7 +2352,7 @@ class _Walker(Sinks):
                 if self.engine and key.startswith("->$this->"):
                     known = self.engine.prop(self, key[len("->$this->"):])
                 value = self.read(key) if known is None else known
-            self.write(key, _soft(value))
+            self.write(key, doubted(value))
 
     # ------------------------------------------------------------ the project's own checks
 
@@ -2833,6 +2901,8 @@ class _Walker(Sinks):
             return self.source(node, "request()")
         if name in tables.SQL_FUNCTIONS or name in tables.SQL_LAST or name in tables.COMMAND_FUNCTIONS:
             return LOST
+        if tables.RECORD_FUNCTIONS.fullmatch(name):
+            return _fetched(made(values, True))
         if not trusted:
             return made(values, True)
         if name in tables.NUMBER_FUNCTIONS:
@@ -2892,9 +2962,15 @@ class _Walker(Sinks):
         if name in tables.URL_HELPERS:
             if all(v.state == PLAIN for v in values):
                 return Value(PLAIN, safe=frozenset({Use.URL, Use.HEADER}))
-            start = lead(first) or ""
-            if name == "route" and first.state == PLAIN or start[:1] == "/" and start[1:2] != "/":
-                return _soft(made(values))      # an address of the application, but not with constants only
+            # An address of the application, but not with constants only. As a redirect, `route()` of a constant name,
+            # absolute, and `url()` of a path keep the host (the design, added after the Task 5 review).
+            start, out = lead(first) or "", made(values)
+            named = name == "route" and first.state == PLAIN
+            path = name == "url" and re.match(r"/[^/\\\s\x00-\x1f]", start)
+            if named and len(values) <= 2 or path:
+                return replace(out, safe=frozenset({Use.HEADER}), maybe=out.maybe | {Use.URL})
+            if named:
+                return replace(out, maybe=out.maybe | {Use.URL, Use.HEADER})
         if name in ("env", "getenv"):
             return self.environment(node, name, values)
         if name == "config":
@@ -2943,7 +3019,7 @@ class _Walker(Sinks):
         if name in ("max", "min", "intdiv") and values and all(_counted(v) for v in values):
             return Value(marks=frozenset({"measure"}))
         if name in ("date", "gmdate") and all(v.state != TAINTED for v in values[:1]):
-            return Value(marks=frozenset({"measure"}))
+            return Value(marks=frozenset({"measure", "dated"}))
         if name in tables.PURE:
             if values and all(v.state == PLAIN for v in values):
                 marks = frozenset().union(*(v.marks & {"quotes"} for v in values))
@@ -2953,8 +3029,12 @@ class _Walker(Sinks):
             if all(v.state == PLAIN or "generated" in v.marks for v in values):
                 return GENERATED
             out = changed(made(values))
-            if name in tables.FILTERS or name == "parse_url" or name == "pathinfo":
+            if name in tables.FILTERS:
                 out = replace(out, maybe=out.maybe | tables.FILTER_DOUBT)
+            if name == "parse_url":
+                out = replace(out, maybe=out.maybe | {Use.URL, Use.HEADER})
+            if name == "pathinfo":
+                out = self._path_parts(out, self.text(nodes[1]) if len(nodes) > 1 else "")
             if name == "json_encode":
                 out = json_encoded(out, self.text(nodes[1]) if len(nodes) > 1 else "")
             if name == "strip_tags" and len(values) == 1:
@@ -2963,6 +3043,13 @@ class _Walker(Sinks):
                 out = replace(out, safe=out.safe | {Use.MONGO})
             return array_of(out) if name in ("explode", "str_split") else out
         return made(values)
+
+    def _path_parts(self, out: Value, flag: str) -> Value:
+        """What `pathinfo` gives: the folder keeps every "..", a name or an extension holds no "/"."""
+        if flag.lstrip("\\") == "PATHINFO_DIRNAME":
+            return out
+        named = replace(out, maybe=out.maybe | {Use.PATH_READ, Use.PATH_WRITE, Use.PHAR})
+        return named if flag else replace(named, fields=(("dirname", out),))
 
     def environment(self, node: Node, name: str, values: list) -> Value:
         key = values[0].const if values else None
@@ -3138,11 +3225,16 @@ class _Walker(Sinks):
         if target.kind != "project":
             facade = cls in tables.REQUEST_FACADES and self.project.cls(text.lstrip("\\")) is None
             if facade and method in tables.REQUEST_READERS:
-                return self.source(node, f"{text}::{method}()")
+                out = self.source(node, f"{text}::{method}()")
+                if method == "file":
+                    return replace(out, marks=frozenset({"upload"}))
+                return replace(out, marks=frozenset({"bag"})) if method in tables.WHOLE_READERS else out
             if method == "id" and cls == "auth" and target.kind == "builtin":
                 return PLAIN_VALUE
             if method == "from" and len(values) == 1 and self._backed_enum(text):
                 return number(values[0])
+            if method == "tryfrom" and len(values) == 1 and self._backed_enum(text):
+                return _soft(made(values))      # not on the list of safe forms
         result = self.method(node, method, target, text, receiver, values, nodes, static=True)
         self.changes_arguments(node, method, target, values, nodes)
         if target.kind != "builtin" or self.touched(nodes):
@@ -3184,7 +3276,11 @@ class _Walker(Sinks):
                     return LOST
             if method in tables.SQL_METHODS:
                 known = short in tables.SQL_CLASSES or cls.startswith(("doctrine\\", "illuminate\\"))
-                if short != "domxpath":
+                if not known and method == "query" and (tables.XPATH_NAMES.search(receiver)
+                                                        or (lead(first) or "").startswith("//")) \
+                        and not tables.SQL_WORDS.search(const_text(first)):
+                    self.hit(Use.XPATH, node, label, first)
+                elif short != "domxpath":
                     self.hit(Use.SQL, node, label, first, "" if known else "unknown-class", receiver)
                     if known:
                         return LOST
@@ -3211,6 +3307,8 @@ class _Walker(Sinks):
             out = self.source(node, f"{receiver}->{method}()")
             if method == "file" or method == "get" and receiver.endswith("->files"):
                 return replace(out, marks=frozenset({"upload"}))
+            if method in tables.WHOLE_READERS:
+                return replace(out, marks=frozenset({"bag"}))
             return replace(out, safe=frozenset({Use.MONGO})) if method in ("string", "str") else out
         if (method in tables.TYPED_READERS and tables.REQUEST_RECEIVERS.fullmatch(receiver)
                 and not target.candidates):
@@ -3223,6 +3321,8 @@ class _Walker(Sinks):
             if method == "getparameter" and receiver == "$this" and first is not None and first.state == PLAIN:
                 return PLAIN_VALUE
         out = made(everything, target.kind != "builtin" or not cls)
+        if method in tables.RECORD_METHODS and holder.state != TAINTED:
+            out = _fetched(out)     # its state stays: only paths ask about its fields
         return replace(out, marks=out.marks | {"doctrine"}) if "doctrine" in holder.marks else out
 
     def on_object_creation_expression(self, node):
@@ -3256,6 +3356,8 @@ class _Walker(Sinks):
             tag: tuple = ()) -> None:
         """`tag` keeps apart the values of one call that are judged each on its own."""
         if use in tables.XSS_USES and self.script:
+            return
+        if use in tables.UPLOAD_PATH_USES and _temp_path(value):
             return
         key = (node.start_byte, node.end_byte, use, tag)
         old = self.hits.get(key)

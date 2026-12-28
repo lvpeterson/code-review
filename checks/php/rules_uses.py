@@ -56,10 +56,16 @@ def reply_only(hit: Hit) -> bool:
     return bool(certain) and all((leaf.source or "").startswith(REPLY) for leaf in certain)
 
 
-def _first_leaf(value):
-    while value.parts:
-        value = value.parts[0]
-    return value
+def _based(value) -> bool:
+    """Whether every way to the address begins with something that is neither written here nor the client's."""
+    if value.either:
+        return all(_based(choice) for choice in value.parts if choice.state == TAINTED)
+    if not value.parts:
+        return False
+    first = value.parts[0]
+    if first.either and all(choice.const is not None for choice in first.parts):
+        return False        # every base is written here, and the walk has judged each
+    return first.state != TAINTED and first.const is None
 
 
 def _doubtful(hit: Hit, bad: list) -> bool:
@@ -72,6 +78,8 @@ def _doubtful(hit: Hit, bad: list) -> bool:
         # `basename` keeps the path inside the folder
         return all("base" in leaf.marks for leaf in leaves) and (use is Use.PATH_READ
                                                                  or safe_for(value, Use.PATH_READ))
+    if use is Use.MONGO:
+        return hit.kind == "guess"
     if use is Use.VARS:
         return hit.kind == "flags" or is_built(value)
     if use is Use.SORT:
@@ -80,11 +88,19 @@ def _doubtful(hit: Hit, bad: list) -> bool:
         start = lead(value)
         if start and _RELATIVE.match(start):
             return True
-        first = _first_leaf(value)
-        if value.parts and first.state == PLAIN and first.const is None:
+        if _based(value):
             return True         # an address the program set, which may or may not end in "/"
         return use is Use.HEADER and all(_OWN_ADDRESS.search(leaf.source or "") for leaf in leaves)
     return use is Use.LOG and reply_only(hit)
+
+
+def _stored(bad: list) -> bool:
+    """A path from a database record or from date(): counted, not listed."""
+    return all(leaf.marks & {"record", "dated"} for leaf, _ in bad)
+
+
+def _made_up(leaf) -> bool:
+    return bool(leaf.marks & {"generated", "measure"})
 
 
 def level(hit: Hit) -> str | None:
@@ -94,16 +110,18 @@ def level(hit: Hit) -> str | None:
         bad = [(leaf, soft) for leaf, soft in bad if leaf.state == TAINTED or "generated" not in leaf.marks]
     if not bad:
         return None
+    if hit.use in (Use.PATH_READ, Use.PATH_WRITE) and _stored(bad):
+        return "counted"
     certain = any(leaf.state == TAINTED and not soft for leaf, soft in bad)
     soft = any(leaf.state == TAINTED and soft for leaf, soft in bad)
     if hit.use is Use.PHAR:     # it needs an archive on the server and a class to abuse: always to be checked
-        return "review" if certain or soft else None
+        return "review" if certain or soft else "counted"
     if certain:
         return "review" if _doubtful(hit, bad) else "certain"
     if soft:
         return "review"
     if hit.use is Use.LOG:
-        return None
+        return None if all(_made_up(leaf) for leaf, _ in bad) else "counted"
     if hit.use in (Use.SERIAL, Use.TEMPLATE, Use.XML):
         return "review"
     if hit.use is Use.MONGO:
@@ -133,7 +151,7 @@ _REQUEST_READ = re.compile(r"(?:\$request\b|request\(\)|\$this->request\b|Reques
 _SHORT = 400            # bytes of a node whose text is looked at
 _SCOPES = frozenset({"function_definition", "method_declaration", "anonymous_function", "arrow_function",
                      "anonymous_class", *_CLASSES})
-_TOPICS = re.compile(rb"(?i)pass|pwd|token|hash|secret|key|signature|hmac|digest|otp|extractTo|substituteEntities|"
+_TOPICS = re.compile(rb"(?i)md5|sha1|crypt|pass|pwd|token|hash|secret|key|signature|hmac|digest|otp|extractTo|substituteEntities|"
                      rb"resolveExternals|libxml_disable|setParserProperty|\[.type.\]|getClientMimeType")
 
 
@@ -222,9 +240,14 @@ class _Scope:
         elif node.type == "function_call_expression" and self.called(node) in _HASHES:
             return "hash"
         elif node.type in ("function_call_expression", "member_call_expression", "scoped_call_expression"):
-            args = self.arguments(node)
+            args, called = self.arguments(node), self.called(node)
             if args and args[0].type == "string" and _REQUEST_READ.match(self.text(node)):
-                name = self.text(args[0])[1:-1]
+                name = self.text(args[0])[1:-1].replace("-", "_")       # a header: X-Api-Key
+            elif args and args[0].type == "string" and node.type == "function_call_expression" \
+                    and called in ("env", "getenv", "config"):
+                name = self.text(args[0])[1:-1].rpartition(".")[2]
+            elif called == "bearertoken":
+                name = called
         if name == "pw":
             name = "password"
         return name if _SECRET.search(name) and not _NOT_SECRET.search(name) else None
@@ -249,8 +272,9 @@ class _Scope:
         name = next(n for n in names if n)
         certain = sides[0] != sides[1]
         tail = "request data is compared with it" if certain else "check where the two sides come from"
-        self.found(CMP, node, certain, f"'{name[:40]}' is compared {how}, which treats different texts such as "
-                   f"'0e1' and '0e2' as equal (and before PHP 8 text and the number 0); {tail}. Use hash_equals() or "
+        risk = ("before PHP 8 gives NULL for an array, and NULL == 0 is true" if "strcmp" in how else
+                "treats different texts such as '0e1' and '0e2' as equal (and before PHP 8 text and the number 0)")
+        self.found(CMP, node, certain, f"'{name[:40]}' is compared {how}, which {risk}; {tail}. Use hash_equals() or "
                    "password_verify().")
 
     def comparisons(self) -> None:
@@ -449,6 +473,22 @@ def _unread(project: Project, out: list) -> None:
                                    description="A dangerous call in code that could not be read, so that nothing "
                                                "about its values is known. Check it by hand.",
                                    file=rel, line=number, confidence="REVIEW"))
+
+
+def merged(followed: list, read: list) -> list:
+    """Both kinds of findings, one for a rule and a line where the two readings meet: the certain one, else the one
+    read from the code."""
+    by_line: dict = {(f.check_id, f.file, f.line): f for f in read}
+    kept, replaced = [], set()
+    for f in followed:
+        key = (f.check_id, f.file, f.line)
+        other = by_line.get(key)
+        if other is None:
+            kept.append(f)
+        elif f.confidence is None and other.confidence is not None:
+            kept.append(f)
+            replaced.add(key)
+    return kept + [f for key, f in by_line.items() if key not in replaced]
 
 
 def scan(project: Project) -> list[Finding]:
