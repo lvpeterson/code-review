@@ -223,3 +223,50 @@ def test_more_unmodelled_frameworks(tmp_path, name, files):
 def test_http4k_client_is_not_a_server(tmp_path):
     src = "import org.http4k.client.OkHttp; class A {}"
     assert run(tmp_path, {"src/main/java/A.java": src})[1] == []
+
+
+_MAIN = "package x;\npublic class App {\n public static void main(String[] a) {}\n}"
+_PLAIN = "package x; class Plain {}"
+_WAR = "<project><packaging>war</packaging></project>"
+_BOOT = pom("org.springframework.boot", "spring-boot-starter-web")
+
+
+@pytest.mark.parametrize("files,at,says", [
+    # a modelled framework, but no route: with a main, without one, and Kotlin `fun main`
+    ({"pom.xml": _BOOT, "src/main/java/x/App.java": _MAIN}, ("src/main/java/x/App.java", 3), "spring"),
+    ({"pom.xml": _BOOT, "src/main/java/x/Plain.java": _PLAIN}, ("pom.xml", 3), "spring"),
+    ({"pom.xml": _BOOT, "src/main/kotlin/x/App.kt": "fun main() {}"}, ("pom.xml", 3), "spring"),
+    ({"pom.xml": pom("io.quarkus", "quarkus-rest"), "src/main/java/x/Plain.java": _PLAIN}, ("pom.xml", 3), "jaxrs"),
+    ({"src/main/java/x/A.java": "package x;\nimport org.springframework.web.servlet.mvc.Controller;\nclass A {}"},
+     ("src/main/java/x/A.java", 2), "spring"),
+    # web-app shape without a recognised framework
+    ({"pom.xml": _WAR, "src/main/java/x/Plain.java": _PLAIN}, ("pom.xml", 1), "war packaging"),
+    ({"build.gradle": "plugins { id 'war' }", "src/main/java/x/Plain.java": _PLAIN}, ("build.gradle", 1), "war packaging"),
+    ({"src/main/webapp/index.jsp": "<html/>"}, ("src/main/webapp/index.jsp", 1), "src/main/webapp"),
+    ({"WebContent/WEB-INF/web.xml": "<web-app/>", "src/x/Plain.java": _PLAIN},
+     ("WebContent/WEB-INF/web.xml", 1), "web.xml"),
+])
+def test_web_module_without_routes(tmp_path, files, at, says):
+    _, fs = run(tmp_path, files)
+    assert ids(fs) == [("JAVA-FW-001", "low", "REVIEW")]
+    assert (fs[0].file, fs[0].line) == at and says in fs[0].description
+
+
+@pytest.mark.parametrize("files", [
+    {"pom.xml": _BOOT},                                             # aggregator or parent: no sources
+    {"pom.xml": _WAR},
+    {"pom.xml": "<project/>", "src/main/java/x/Plain.java": _PLAIN},
+    {"src/test/webapp/index.jsp": "x", "src/main/java/x/Plain.java": _PLAIN},
+    {"pom.xml": _BOOT, "src/main/java/x/C.java": _VENDOR},          # routes were extracted
+])
+def test_no_coverage_finding(tmp_path, files):
+    assert run(tmp_path, files)[1] == []
+
+
+def test_main_only_module_says_other_modules_have_routes(tmp_path):
+    _, fs = run(tmp_path / "a", {"api/pom.xml": "<project/>", "api/src/main/java/x/C.java": _VENDOR,
+                                 "app/pom.xml": "<project/>", "app/src/main/java/x/App.java": _MAIN})
+    assert [f.file for f in fs] == ["app/src/main/java/x/App.java"]
+    assert "Other modules of this scan have routes" in fs[0].description
+    _, fs = run(tmp_path / "b", {"src/main/java/x/App.java": _MAIN})
+    assert "Other modules" not in fs[0].description

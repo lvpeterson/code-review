@@ -18,6 +18,8 @@ from checks.javaengine.project import _BUILD_OUT, _is_test_path
 
 _ORDER = ("spring", "webflux", "jaxrs", "servlet")
 _NOT_SERVER = {"client", "test", "tests", "testing", "testtools", "tck"}
+_SOURCES = (".java", ".kt", ".scala", ".groovy", ".jsp", ".jspx")
+_SHAPE_DIRS = ("src/main/webapp/", "grails-app/")
 _SCALA = re.compile(r"_\d+(?:\.\d+)*$")
 
 
@@ -328,6 +330,42 @@ def detect(model) -> list[str]:
     if build or any(rel.endswith(".jar") for rel in model.all_files):
         out.append("deps")
     return out
+
+
+def _files_of(model, module_dir: str) -> list[str]:
+    """The module's production files, sorted."""
+    cached = model.cache.get("framework_files")
+    if cached is None:
+        cached = model.cache["framework_files"] = {}
+        for rel in sorted(model.all_files):
+            if _production(model, rel):
+                cached.setdefault(model.module_of(rel).dir, []).append(rel)
+    return cached.get(module_dir, [])
+
+
+def web_signs(model, mod) -> tuple[list[str], tuple[str, int] | None]:
+    """(what marks `mod` as a web module, where to anchor that): detected frameworks, then web-app
+    shape. ([], None) for a module without sources or webapp files, such as an aggregator."""
+    mine = _files_of(model, mod.dir)
+    webxmls = [r for r in mine if posixpath.basename(r) == "web.xml"]
+    shaped = [r for r in mine if _inside(model, r).startswith(_SHAPE_DIRS)]
+    sources = [r for r in mine if r.endswith(_SOURCES)]
+    if not (sources or webxmls or shaped):
+        return [], None
+    declared = _declared(mod, uncertain=True)
+    matched = {row.name: a for row in _MODELLED for g, a in declared if _dep_matches(row, g, a)}
+    found = set(detect_module(model, mod.dir)) | set(matched)
+    what = [name for name in _ORDER if name in found]
+    if mod.packaging == "war" or mod.packaging_uncertain:
+        what.append("war packaging")
+    what += [d.rstrip("/") for d in _SHAPE_DIRS if any(_inside(model, r).startswith(d) for r in shaped)]
+    if webxmls:
+        what.append("web.xml")
+    anchors = [_dep_line(model, mod, a) for a in matched.values()]
+    anchors += _scan(model).get(mod.dir, ({}, {}))[0].values()
+    anchors += [(r, 1) for r in webxmls + shaped]
+    anchors += [(r, 1) for r in [mod.build_file] + sources if r]
+    return what, next((a for a in anchors if a), None)
 
 
 def unmodelled(model, module_dir: str) -> list[tuple[str, str, int]]:

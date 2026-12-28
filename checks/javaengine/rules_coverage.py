@@ -107,12 +107,21 @@ def _framework_findings(model, routes: list[Route]) -> list[Finding]:
         for name, file, line in others:
             out.append(_framework(f"{name} is used in {where}. The scanner does not model it, so its routes "
                                   f"and their protections are not listed. {ran}", file, line))
-        if others or mod.dir not in mains or mod.dir in routed or frameworks.detect_module(model, mod.dir):
+        if others or mod.dir in routed:
             continue
-        file, line = mains[mod.dir]
-        out.append(_framework(f"{where[0].upper()}{where[1:]} has a `main` method but no recognised web "
-                              "framework, so no routes were extracted from it. If it serves requests, review "
-                              f"its endpoints by hand. {ran}", file, line))
+        signs, anchor = frameworks.web_signs(model, mod)
+        anchor = mains.get(mod.dir) or anchor
+        where = where[0].upper() + where[1:]
+        if signs:
+            text = (f"{where} looks like a web application ({', '.join(signs)}), but no routes were "
+                    "extracted from it.")
+        elif mod.dir in mains:
+            text = f"{where} has a `main` method but no recognised web framework, so no routes were extracted from it."
+            if routed:
+                text += " Other modules of this scan have routes; if this one only starts them, nothing is missing."
+        else:
+            continue
+        out.append(_framework(f"{text} If it serves requests, review its endpoints by hand. {ran}", *anchor))
     return out
 
 
