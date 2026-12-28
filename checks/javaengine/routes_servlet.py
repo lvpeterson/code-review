@@ -261,6 +261,7 @@ class _Discovery:
         self._scans: dict[str, list[tuple]] = {}
         self._mains: dict[str, list] = {}
         self._assigned: set[str] | None = None
+        self._writes: dict[str, list] | None = None
         self.remapped = False   # url mappings are changed somewhere that is not followed
         # (file, where, the servlet may be replaced) for changes outside a bean's own method
         self.changes: list[tuple[str, str, bool]] = []
@@ -534,6 +535,8 @@ class _Discovery:
             return self.find_class(e["v"], self.units_of(t.file)[0])[0]
         name = _var(e)
         if name is not None:
+            if self.reassigned(e, name, t, env):
+                return unknown
             type_name, init = env.get(name, (None, None))
             if type_name is None:
                 fld = next((x for x in t.fields if x.name == name), None)
@@ -546,6 +549,27 @@ class _Discovery:
             if m is not None and m.return_type:
                 return self.declared(m.return_type, f)
         return unknown
+
+    def reassigned(self, e: dict, name: str, t: TypeDecl, env: dict) -> bool:
+        """Whether the local, parameter or field `e` names is given a value more than once."""
+        local = e["k"] == "name" and name in env
+        fld = None if local else next((x for x in t.fields if x.name == name), None)
+        if not local and fld is None:
+            return False
+        if self._writes is None:
+            self._writes = {}   # variable name -> [(class, written through a field access, node)]
+            for owner, _m, body in self.bodies():
+                for x in _walk(body):
+                    if x.get("k") == "assign" and (v := _var(x.get("target"))):
+                        entry = (owner, x["target"]["k"] == "field", x)
+                        if all(y[2] is not x for y in self._writes.setdefault(v, [])):
+                            self._writes[v].append(entry)
+        family = t.file
+        writes = [x for owner, qualified, x in self._writes.get(name, [])
+                  if owner.file == family or (not local and qualified and "private" not in fld.modifiers)]
+        if local:   # a parameter or an initialised local already has a value
+            return bool(writes)
+        return len(writes) + (fld.init is not None) > 1
 
     def items(self, e, f, t, m) -> list[str | None]:
         """The url-patterns an argument stands for; None for one that cannot be read."""

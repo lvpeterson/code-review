@@ -638,3 +638,21 @@ def test_r5_plain_registrations_stay_certain(tmp_path):
     }
     for name, files in cases.items():
         assert certain(boot(tmp_path / name, {**SF, **files})), name
+
+
+def test_r5_reassigned_servlet_is_an_unknown_handler(tmp_path):
+    u = "package x; class U extends HttpServlet {}"
+    cases = {
+        "local": '@Bean ServletRegistrationBean r() { HttpServlet s = new S(); if (f()) s = new T(); '
+                 'return new ServletRegistrationBean(s, "/a"); }',
+        "local typed": '@Bean ServletRegistrationBean r() { S s = new S(); s = other(); '
+                       'return new ServletRegistrationBean(s, "/a"); }',
+        "parameter": '@Bean ServletRegistrationBean r(S s) { s = other(); return new ServletRegistrationBean(s, "/a"); }',
+        "constructor": 'HttpServlet s = new S(); R() { s = new T(); } @Bean ServletRegistrationBean r() '
+                       '{ return new ServletRegistrationBean(s, "/a"); }',
+        "method": 'S s = new S(); void set() { this.s = other(); } @Bean ServletRegistrationBean r() '
+                  '{ return new ServletRegistrationBean(s, "/a"); }',
+    }
+    for name, body in cases.items():
+        rs = boot(tmp_path / name, {**bean(body), J + "T.java": TS, J + "U.java": u})
+        assert next(r for r in rs if r.path == "/a").handler_name == "servlet", name
