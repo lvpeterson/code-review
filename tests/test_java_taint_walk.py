@@ -1,6 +1,8 @@
 """Per-method taint walk (intra-procedural)."""
 from __future__ import annotations
 
+import pytest
+
 from checks.javaengine import taint
 from checks.javaengine.ir import iter_types
 from checks.javaengine.jtypes import TypeEnv
@@ -130,6 +132,10 @@ def test_anonymous_class_body_sink(tmp_path):
 def test_steps_cut_reports_reason(tmp_path, monkeypatch):
     monkeypatch.setattr(taint, "METHOD_STEPS", 5)
     assert run(tmp_path, 'String a = q; String b = a; st.execute(b + "x" + a);').cut == "steps"
+    monkeypatch.setattr(taint, "METHOD_STEPS", 12)
+    facts = run(tmp_path, 'st.execute(q);\nString a = q; String b = a; String c = b; String d = c;\n'
+                          'st.executeQuery(d + d + d + d + d + d);')
+    assert facts.cut == "steps" and [h.sink.rule for h in facts.sink_hits] == ["JAVA-INJ-001"]
 
 
 def test_opaque_expression_keeps_taint(tmp_path):
@@ -157,8 +163,9 @@ def test_batch_update_marker_checks_strings_only(tmp_path):
 
 def test_files_copy_marker_skips_stream(tmp_path):
     params = "String q, InputStream in, Path dest"
-    facts = run(tmp_path, 'InputStream s = Files.newInputStream(dest);\nFiles.copy(in, dest);', params=params)
-    assert rules(facts) == []
+    facts = run(tmp_path, 'InputStream s = Files.newInputStream(Paths.get(q));\nFiles.copy(s, dest);',
+                params=params)
+    assert [h.line for h in facts.sink_hits] == [12]      # the open, not the copy of the tainted stream
     built = build(tmp_path, app("Files.copy(in, dest);", params))
     model, f, t, m = built
     facts = analyze_method(TypeEnv(model.index, f, t, m), f, t, m, {"in": seeds()["q"]},
@@ -233,3 +240,160 @@ def test_origin_cap_sets_truncated():
     for part in parts:
         out = Taint.merge(out, part)
     assert len(out.origins) == taint.MAX_ORIGINS and out.truncated
+
+
+# -- review fixes ------------------------------------------------------
+
+HELPER = ("package com.example;\nimport java.util.*;\npublic class Helper {\n"
+          "  static void appendWhere(StringBuilder b, String s) { b.append(s); }\n"
+          "  static void fill(List<String> c, String s) { c.add(s); }\n}\n")
+BUILDER = "package com.example;\npublic interface Builder { void where(StringBuilder b, String s); }\n"
+
+
+@pytest.mark.parametrize("body", [
+    "App.buf.append(q); st.execute(App.buf.toString());",
+    "App.cache.add(q); for (String s : App.cache) st.execute(s);",
+    "App.ARR[0] = q; st.execute(App.ARR[0]);",
+    "Constants.LIST.add(q); st.execute(Constants.LIST.get(0));",
+])
+def test_class_qualified_field_keeps_taint(tmp_path, body):
+    facts = run(tmp_path, body,
+                members="static StringBuilder buf; static List<String> cache; static String[] ARR;",
+                files={"Constants.java": "package com.example;\nimport java.util.*;\n"
+                                         "public class Constants { static List<String> LIST; }\n"})
+    assert rules(facts) == ["JAVA-INJ-001"]
+
+
+@pytest.mark.parametrize("body, rule", [
+    ("Optional.of(q).map(ProcessBuilder::new);", "JAVA-INJ-003"),
+    ("list.add(q); list.stream().map(java.io.FileInputStream::new).count();", "JAVA-PATH-001"),
+    ("java.io.File f = new java.io.File(q); new Thread(f::delete).start();", "JAVA-PATH-001"),
+    ("java.io.File f = new java.io.File(q); Runnable r = f::delete; r.run();", "JAVA-PATH-001"),
+    ("java.net.URL u = new java.net.URL(q); pool.submit(u::openStream);", "JAVA-SSRF-001"),
+])
+def test_method_reference_shapes_reach_sinks(tmp_path, body, rule):
+    params = PARAMS + ", java.util.concurrent.ExecutorService pool"
+    assert rules(run(tmp_path, body, params=params)) == [rule]
+
+
+@pytest.mark.parametrize("body", [
+    'StringBuilder sb = new StringBuilder("s"); Helper.appendWhere(sb, q); st.execute(sb.toString());',
+    'List<String> cmd = new ArrayList<>(); Helper.fill(cmd, q); new ProcessBuilder(cmd).start();',
+    'StringBuilder sb = new StringBuilder("s"); builder.where(sb, q); st.execute(sb.toString());',
+    'String[] out = new String[1]; builder.copyInto(out, q); st.execute(out[0]);',
+    'var out = make(); builder.copyInto(out, q); st.execute("" + out);',
+])
+def test_unresolved_call_taints_mutable_arguments(tmp_path, body):
+    facts = run(tmp_path, body, params=PARAMS + ", Builder builder",
+                files={"Helper.java": HELPER, "Builder.java": BUILDER})
+    assert len(facts.sink_hits) == 1
+    assert facts.sink_hits[0].taint.via_unknown
+
+
+def test_unresolved_call_leaves_immutable_arguments(tmp_path):
+    facts = run(tmp_path, 'String s = "a"; builder.where(s, q); st.execute(s);', params=PARAMS + ", Builder builder",
+                files={"Builder.java": BUILDER})
+    assert rules(facts) == []
+
+
+def test_args_after_is_merged_into_the_argument(tmp_path):
+    def resolver(call, recv, args):
+        if call.get("name") == "fill":
+            return CallOutcome(None, None, [], True, args_after=(args[1], None))
+        return CallOutcome(None, None, [], False)
+
+    built = build(tmp_path, app('StringBuilder sb = new StringBuilder(q); fill(sb, "x"); st.execute(sb.toString());\n'
+                                'StringBuilder other = new StringBuilder(); fill(other, q);\n'
+                                'st.executeQuery(other.toString());',
+                                members="void fill(StringBuilder b, String s) { }"))
+    facts = analyze(built, on_call=resolver)
+    assert [h.line for h in facts.sink_hits] == [12, 14]
+
+
+def test_loop_runs_until_the_state_is_stable(tmp_path):
+    facts = run(tmp_path, 'String a="",b="",c="",d="";\n'
+                          'for (int i=0;i<9;i++) { st.execute(d); d=c; c=b; b=a; a=q; }')
+    assert rules(facts) == ["JAVA-INJ-001"] and facts.cut == ""
+
+
+def test_loop_pass_cap_is_reported(tmp_path):
+    n = taint.LOOP_PASSES_MAX + 6
+    decl = "".join(f'String v{i} = "";' for i in range(n))
+    shift = "".join(f"v{i} = v{i - 1};" for i in range(n - 1, 0, -1))
+    facts = run(tmp_path, f"st.execute(q);\n{decl}\nwhile (list.isEmpty()) {{ {shift} v0 = q; }}")
+    assert facts.cut == "loop" and rules(facts) == ["JAVA-INJ-001"]
+
+
+@pytest.mark.parametrize("body, want", [
+    ("jdbc.update(c -> c.createStatement().execute(q));", ["JAVA-INJ-001", "JAVA-SSRF-001"]),
+    ("var db = make(); db.executeQuery(q);", ["JAVA-INJ-001"]),
+    ("var db = make(); Optional.of(q).ifPresent(db::executeQuery);", ["JAVA-INJ-001"]),
+    ("var db = make(q); db.openStream();", ["JAVA-SSRF-001"]),
+    ('var db = make(); db.executeQuery("x"); db.openStream();', []),
+])
+def test_sink_on_unknown_receiver_is_review(tmp_path, body, want):
+    facts = run(tmp_path, body, members="private JdbcTemplate jdbc;")
+    assert rules(facts) == want
+    assert all(h.taint.via_unknown for h in facts.sink_hits)
+
+
+@pytest.mark.parametrize("text, rule", [
+    ("conn.createStatement().executeQuery(q) ??", "JAVA-INJ-001"),
+    ("new java.io.FileInputStream(q) ??", "JAVA-PATH-001"),
+    ("new ProcessBuilder(q).start() ??", "JAVA-INJ-003"),
+])
+def test_sink_inside_opaque_text_is_review(tmp_path, text, rule):
+    built = build(tmp_path, app("int x = 0;"))
+    built[3].body[0] = {"k": "unknown", "text": text, "line": 11}
+    facts = analyze(built)
+    assert [(h.sink.rule, h.line, h.taint.via_unknown) for h in facts.sink_hits] == [(rule, 11, True)]
+
+
+def test_one_hit_per_line_and_rule_keeps_highest_severity(tmp_path):
+    for body in ("Runtime.getRuntime().exec(q); new ProcessBuilder(q).start();",
+                 "new ProcessBuilder(q).start(); Runtime.getRuntime().exec(q);"):
+        facts = run(tmp_path, body)
+        assert [(h.sink.rule, h.sink.severity) for h in facts.sink_hits] == [("JAVA-INJ-003", "high")]
+
+
+@pytest.mark.parametrize("body", [
+    "try { throw new Exception(q); } catch (Exception e) { st.execute(e.getMessage()); }",
+    "try { if (q.isEmpty()) throw new IllegalStateException(\"a\" + q); } "
+    "catch (RuntimeException e) { st.execute(e.getMessage()); }",
+    "items().add(q); st.execute(items().get(0));",
+    "java.io.StringWriter sw = new java.io.StringWriter(); java.io.PrintWriter pw = new java.io.PrintWriter(sw);"
+    " pw.print(q); st.execute(sw.toString());",
+    "java.io.StringWriter sw = new java.io.StringWriter(); java.io.PrintWriter pw; "
+    "pw = new java.io.PrintWriter(new java.io.BufferedWriter(sw)); pw.println(q); st.execute(sw.toString());",
+    "Object o = new Object() { String s = q; void f() throws Exception { st.execute(s); } };",
+])
+def test_minor_flows(tmp_path, body):
+    facts = run(tmp_path, body, members="List<String> items() { return null; }")
+    assert rules(facts) == ["JAVA-INJ-001"]
+
+
+def test_catch_parameter_without_tainted_throw_is_clean(tmp_path):
+    facts = run(tmp_path, 'try { st.execute("a"); throw new Exception("x"); } '
+                          "catch (Exception e) { st.execute(e.getMessage()); }")
+    assert rules(facts) == []
+
+
+def test_recursion_cut_keeps_hits(tmp_path, monkeypatch):
+    real = taint._Walk.stmt
+
+    def stmt(self, s):
+        if s.get("line", 0) >= 13:
+            raise RecursionError
+        real(self, s)
+
+    monkeypatch.setattr(taint._Walk, "stmt", stmt)
+    facts = run(tmp_path, "st.execute(q);\nst.executeQuery(q);")
+    assert facts.cut == "recursion" and [h.line for h in facts.sink_hits] == [12]
+
+
+def test_walk_is_deterministic(tmp_path):
+    built = build(tmp_path, app("var db = make(); db.execute(q); st.execute(q);\nRuntime.getRuntime().exec(q);\n"
+                                "this.a = q; this.b = q;", members="String a; String b;"))
+    first, second = analyze(built), analyze(built)
+    assert first.sink_hits == second.sink_hits and len(first.sink_hits) == 3
+    assert list(first.field_writes) == list(second.field_writes) == ["com.example.App#a", "com.example.App#b"]

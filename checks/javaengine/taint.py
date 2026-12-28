@@ -17,7 +17,7 @@ from checks.javaengine.jtypes import TypeEnv
 from checks.javaengine.taint_tables import ALL, RECV, Sink
 
 METHOD_STEPS = 200_000     # IR nodes per method walk
-LOOP_PASSES = 4
+LOOP_PASSES_MAX = 64       # a loop still changing after this many passes cuts the method
 SCC_ROUNDS = 24            # used by the solver
 SOLVE_SECONDS = 120.0      # used by the solver
 MAX_HOPS = 20
@@ -40,6 +40,37 @@ _NUMBERS = frozenset({"boolean", "byte", "short", "int", "long", "float", "doubl
     "java.lang." + n for n in ("Boolean", "Byte", "Short", "Integer", "Long", "Float", "Double")})
 _LIBRARY_ENUMS = frozenset({"java.util.concurrent.TimeUnit", "java.math.RoundingMode",
                             "java.nio.file.StandardOpenOption", "java.time.DayOfWeek", "java.time.Month"})
+# Types a callee can fill: an unresolved call may write into an argument of one of these.
+_COLLECTIONS = frozenset(
+    "Collection List Set Map Queue Deque SortedSet SortedMap NavigableSet NavigableMap ArrayList LinkedList"
+    " HashSet LinkedHashSet TreeSet HashMap LinkedHashMap TreeMap Hashtable Properties Vector Stack ArrayDeque"
+    " PriorityQueue EnumSet EnumMap IdentityHashMap WeakHashMap".split())
+_CONCURRENT = frozenset(
+    "ConcurrentMap ConcurrentHashMap ConcurrentSkipListMap ConcurrentSkipListSet CopyOnWriteArrayList"
+    " CopyOnWriteArraySet ConcurrentLinkedQueue ConcurrentLinkedDeque BlockingQueue BlockingDeque"
+    " LinkedBlockingQueue LinkedBlockingDeque ArrayBlockingQueue".split())
+_MUTABLE = frozenset({"java.lang.StringBuilder", "java.lang.StringBuffer"}
+                     | {"java.util." + n for n in _COLLECTIONS}
+                     | {"java.util.concurrent." + n for n in _CONCURRENT})
+# `new PrintWriter(sw)`: what is printed to the writer ends up in `sw`.
+_WRAPPERS = frozenset({"PrintWriter", "PrintStream", "BufferedWriter", "OutputStreamWriter", "BufferedOutputStream",
+                       "DataOutputStream", "ObjectOutputStream"})
+_WRITES = re.compile(r"(?:print|printf|println|format|write|append)(?:[A-Z]\w*)?\Z")
+_SEVERITY = {"low": 0, "medium": 1, "high": 2}
+
+
+def _sink_rows(rows, key) -> dict[str, list[Sink]]:
+    out: dict[str, list[Sink]] = {}
+    for row in rows:
+        out.setdefault(key(row), []).append(row)
+    return out
+
+
+# Sinks by name alone, for calls whose receiver type cannot be told.
+_SINKS_BY_NAME = _sink_rows((r for r in taint_tables.SINKS if not r.ctor), lambda r: r.method)
+_CTOR_SINKS = _sink_rows((r for r in taint_tables.SINKS if r.ctor), lambda r: r.type.rsplit(".", 1)[-1])
+_SINK_CALL = re.compile(r"\.\s*(" + "|".join(sorted(_SINKS_BY_NAME)) + r")\s*\(")
+_SINK_NEW = re.compile(r"\bnew\s+(?:[\w$]+\s*\.\s*)*(" + "|".join(sorted(_CTOR_SINKS)) + r")\s*(?:<[^()]*>\s*)?\(")
 
 
 @dataclass(frozen=True)
@@ -116,6 +147,8 @@ class CallOutcome:
     recv: Taint | None
     sink_hits: list[SinkHit]
     resolved: bool
+    # The taint each argument object carries after the call; a None entry means unchanged.
+    args_after: tuple[Taint | None, ...] | None = None
 
 
 @dataclass
@@ -149,6 +182,30 @@ def _merge_state(*states: dict) -> dict:
     return out
 
 
+def _shape(state: dict) -> dict:
+    """What a loop must stop changing (hop trails do not count)."""
+    return {k: (v.origins, v.cleansed, v.via_unknown, v.truncated) for k, v in state.items()}
+
+
+def _dotted(e: dict | None) -> str:
+    """The type written as a name or field chain (`java.io.File::new`)."""
+    parts = []
+    while isinstance(e, dict):
+        parts.append(e.get("name") or e.get("id") or "")
+        e = e.get("obj")
+    return ".".join(reversed(parts))
+
+
+def _wrapped(e: dict | None) -> dict | None:
+    """What `new PrintWriter(new BufferedWriter(x))` writes into (`x`), else None."""
+    inner = None
+    while isinstance(e, dict) and e.get("k") == "new" and e.get("args"):
+        if (e.get("type") or "").partition("<")[0].rsplit(".", 1)[-1] not in _WRAPPERS:
+            break
+        e = inner = e["args"][0]
+    return inner
+
+
 def _method_names(index) -> frozenset:
     """(name, arity) of every in-repo method, cached on the index."""
     found = getattr(index, "_taint_method_names", None)
@@ -179,6 +236,10 @@ class _Walk:
         self.walking: set[int] = set()
         self.lib_calls: set[int] = set()
         self.lib_vars: set[str] = set()
+        self.throws: list[list] = []               # thrown values, one list per enclosing `try` body
+        self.new_args: list | None = None          # arguments of every `new` inside a `throw`
+        self.wraps: dict[str, str] = {}            # writer variable -> the variable it writes into
+        self.cut = ""
 
     # -- basics --------------------------------------------------------
 
@@ -263,6 +324,20 @@ class _Walk:
             e = e.get("obj") or e.get("e")
         return False
 
+    def hold(self, name: str, value: dict | None) -> None:
+        """Remember what a variable holds: a lambda or method reference, or a wrapping writer."""
+        if not isinstance(value, dict):
+            return
+        k = value.get("k")
+        if k in ("lambda", "mref"):
+            held = self.lambdas.setdefault(name, [])
+            if all(x is not value for x in held):
+                held.append(value)
+        else:
+            inner = _wrapped(value)
+            if inner is not None and inner.get("k") == "name":
+                self.wraps[name] = inner.get("id") or ""
+
     def note_lib(self, name: str, source: dict | None) -> None:
         if self.libish(source):
             self.lib_vars.add(name)
@@ -295,8 +370,7 @@ class _Walk:
                 value = value.hop(self.f.path, line, f"assigned to {name}")
             self.note_lib(name, init)
             self.declare(name, s.get("type"), value, init)
-            if isinstance(init, dict) and init.get("k") in ("lambda", "mref"):
-                self.lambdas.setdefault(name, []).append(init)
+            self.hold(name, init)
         elif k == "expr":
             e = s.get("e")
             if isinstance(e, dict) and e.get("k") == "unknown":
@@ -310,7 +384,11 @@ class _Walk:
             if self.yields:
                 self.yields[-1] = Taint.merge(self.yields[-1], value)
         elif k == "throw":
-            self.eval(s.get("e"))
+            outer, self.new_args = self.new_args, []
+            value = _join(self.eval(s.get("e")), *self.new_args)
+            self.new_args = outer
+            for frame in self.throws:
+                frame.append(value)
         elif k == "assert":
             self.eval(s.get("c"))
             self.eval(s.get("msg"))
@@ -359,7 +437,7 @@ class _Walk:
                     element = element.hop(self.f.path, s.get("line", 0), f"assigned to {s['name']}")
             if k == "do":
                 self.block(s.get("body"))
-            for _ in range(LOOP_PASSES):
+            for _ in range(LOOP_PASSES_MAX):
                 before = dict(self.state)
                 self.eval(s.get("c"))
                 if k == "foreach":
@@ -374,8 +452,10 @@ class _Walk:
                 for update in s.get("update") or []:
                     self.eval(update)
                 self.state = _merge_state(before, self.state, *self.exits[-1])
-                if self.state == before:
+                if _shape(self.state) == _shape(before):
                     break
+            else:
+                self.cut = "loop"      # still changing: the last state is kept
         finally:
             self.exits.pop()
             self.pop()
@@ -418,10 +498,12 @@ class _Walk:
         self.tries.append(frame)
         try:
             entry = dict(self.state)
+            self.throws.append([])
             for res in s.get("resources") or []:
                 self.stmt(res)
             self.block(s.get("body"))
             after = dict(self.state)
+            caught = _join(*self.throws.pop())
             # An exception may leave the body at any point: merge every value assigned in it.
             thrown = _merge_state(entry, after, frame)
             ends = [after]
@@ -430,7 +512,10 @@ class _Walk:
                 self.push()
                 try:
                     if catch.get("name"):
-                        self.declare(catch["name"], (catch.get("types") or [""])[0], None)
+                        name = catch["name"]
+                        value = None if caught is None else caught.hop(self.f.path, s.get("line", 0),
+                                                                        f"assigned to {name}")
+                        self.declare(name, (catch.get("types") or [""])[0], value)
                     self.block(catch.get("body"))
                 finally:
                     self.pop()
@@ -444,17 +529,29 @@ class _Walk:
             self.tries.pop()
             self.pop()
 
-    def opaque_taint(self, text: str) -> Taint | None:
+    def opaque_taint(self, text: str, line: int) -> Taint | None:
         """Every variable, parameter and field named in `text` flows into the result."""
         out = None
         for name in dict.fromkeys(_IDENT.findall(text or "")):
             key = self.field_key(name)
             out = _join(out, self.state.get(name), self.read_field(key) if key else None)
-        return _unknown_taint(out)
+        out = _unknown_taint(out)
+        if out is not None:
+            self.opaque_sinks(text, out, line)
+        return out
+
+    def opaque_sinks(self, text: str, value: Taint, line: int) -> None:
+        """A sink call spelled inside opaque text, next to a tainted name, is a review hit."""
+        found = [(_SINKS_BY_NAME, n) for n in _SINK_CALL.findall(text)]
+        found += [(_CTOR_SINKS, n) for n in _SINK_NEW.findall(text)]
+        for table, name in found:
+            for sink in table[name]:
+                if not value.clean_for(sink.cls):
+                    self.add_hit(sink, value, self.f.path, line, self.method_key())
 
     def opaque_stmt(self, s: dict, line: int) -> None:
         text = s.get("text") or ""
-        value = self.opaque_taint(text)
+        value = self.opaque_taint(text, line)
         if value is None:
             return
         for name in dict.fromkeys(_ASSIGNED.findall(text)):
@@ -517,7 +614,7 @@ class _Walk:
         if k == "mref":
             return self.run_mref(e, None)
         if k == "unknown":
-            return self.opaque_taint(e.get("text") or "")
+            return self.opaque_taint(e.get("text") or "", e.get("line", 0))
         return None
 
     def binary(self, e: dict) -> Taint | None:
@@ -573,9 +670,7 @@ class _Walk:
             else:
                 self.note_lib(name, e.get("value"))
                 self.set(name, value)
-                source = e.get("value")
-                if isinstance(source, dict) and source.get("k") in ("lambda", "mref"):
-                    self.lambdas.setdefault(name, []).append(source)
+                self.hold(name, e.get("value"))
             return value
         if k == "field":
             obj, name = target.get("obj"), target.get("name") or ""
@@ -612,10 +707,20 @@ class _Walk:
                     if key:
                         self.write_field(key, value)
                 return
-            if k == "field" and isinstance(e.get("obj"), dict) and e["obj"].get("k") == "this":
-                key = self.field_key(e.get("name") or "")
+            if k == "field":
+                obj, name = e.get("obj"), e.get("name") or ""
+                if isinstance(obj, dict) and obj.get("k") == "this":
+                    key = self.field_key(name)
+                    if key:
+                        self.write_field(key, value)
+                    return
+                decl = self.repo_type(self.env.type_of(obj))
+                key = self.field_key(name, decl) if decl is not None else None
                 if key:
-                    self.write_field(key, value)
+                    self.write_field(key, value)    # and on to the root: the holder is tainted too
+            if k == "call" and (e.get("obj") is None or e["obj"].get("k") == "this"):
+                key = "()" + (e.get("name") or "")   # what an own method hands out
+                self.set(key, Taint.merge(self.state.get(key), _unknown_taint(value)))
                 return
             if k in ("call", "field", "index"):
                 e = e.get("obj")
@@ -671,16 +776,22 @@ class _Walk:
     def run_mref(self, e: dict, incoming: Taint | None) -> Taint | None:
         """`obj::name` applied to a tainted value is the call `obj.name(value)`."""
         obj, name, line = e.get("obj"), e.get("name") or "", e.get("line", 0)
+        passed = {"k": "name", "id": "<mref>", "line": line}
+        if name == "new":
+            if incoming is None:
+                return None
+            node = {"k": "new", "type": e.get("type") or _dotted(obj), "args": [passed], "anon": None,
+                    "outer": None, "line": line}
+            return self.apply(node, None, [incoming])
         if incoming is None:
-            if obj is not None:
-                self.eval(obj)
-            return None
+            # A bound reference runs on its receiver later (`new Thread(file::delete)`).
+            receiver = self.eval(obj) if obj is not None else None
+            if receiver is None:
+                return None
+            return self.apply({"k": "call", "obj": obj, "name": name, "line": line, "args": []}, receiver, [])
         if obj is None:
             obj = {"k": "name", "id": re.split(r"[<\[]", e.get("type") or "")[0], "line": line}
-        if name == "new":
-            return incoming
-        call = {"k": "call", "obj": obj, "name": name, "line": line,
-                "args": [{"k": "name", "id": "<mref>", "line": line}]}
+        call = {"k": "call", "obj": obj, "name": name, "line": line, "args": [passed]}
         receiver = self.eval(obj)
         if isinstance(obj, dict) and obj.get("k") == "name" and obj.get("id", "")[:1].isupper():
             receiver = incoming   # `String::trim`: the value is the receiver
@@ -697,6 +808,9 @@ class _Walk:
         if decl is None or id(decl) in self.walking:
             return
         self.walking.add(id(decl))
+        self.push()
+        for field in decl.fields:
+            self.declare(field.name, field.type, self.eval(field.init), field.init)
         for method in decl.methods:
             if method.synthetic == "lambda" or method.body is None:
                 continue
@@ -713,6 +827,7 @@ class _Walk:
                 self.ret.pop()
                 self.exits = exits
             self.state = _merge_state(start, self.state)
+        self.pop()
         self.walking.discard(id(decl))
 
     # -- calls ---------------------------------------------------------
@@ -748,6 +863,8 @@ class _Walk:
                 run = self.run_mref if a["k"] == "mref" else None
                 args[i] = run(a, incoming) if run else self.run_lambda(a, incoming, lib)
         result = self.apply(e, recv, args)
+        if obj is None or obj.get("k") == "this":
+            result = Taint.merge(result, self.state.get("()" + name))
         # A lambda held in a variable runs when that variable is invoked.
         if isinstance(obj, dict) and obj.get("k") == "name" and obj.get("id") in self.lambdas:
             incoming = _join(*args)
@@ -801,9 +918,11 @@ class _Walk:
             self.check_sinks(e, type_q, name, supers, ctor, recv, args)
         if outcome.resolved:
             self.taint_root(obj, outcome.recv)
+            self.args_after(e, outcome.args_after)
             ret = outcome.ret
             return ret.hop(self.f.path, line, f"passes through {label}") if ret is not None else None
 
+        self.args_after(e, outcome.args_after)
         everything = _join(recv, *args)
         through = f"passes through {label}"
 
@@ -862,8 +981,24 @@ class _Walk:
         if everything is None:
             return None
         if unresolved:
-            return _unknown_taint(everything).hop(self.f.path, line, through + _UNRESOLVED)
+            value = _unknown_taint(everything).hop(self.f.path, line, through + _UNRESOLVED)
+            # The callee may fill any argument it can write into.
+            self.args_after(e, tuple(value if self.is_mutable(x) else None for x in e.get("args") or []))
+            return value
         return everything.hop(self.f.path, line, through)
+
+    def args_after(self, e: dict, after: tuple[Taint | None, ...] | None) -> None:
+        for expr, value in zip(e.get("args") or [], after or ()):
+            self.taint_root(expr, value)
+
+    def is_mutable(self, expr: dict) -> bool:
+        type_q = self.env.type_of(expr)
+        if type_q is None or ("." not in type_q and not type_q.endswith("]") and type_q not in _PRIMITIVES):
+            # A plain name of unknown type, or a collection named without proof of its package.
+            return expr.get("k") == "name" or type_q in _COLLECTIONS
+        if type_q.endswith("]"):
+            return True
+        return any(t in _MUTABLE for t in (type_q, *self.env.supers(type_q)))
 
     def unresolved(self, e: dict, type_q: str | None, ctor: bool, targets: list) -> bool:
         """An in-repo-looking call: its receiver is an in-repo type or unknown."""
@@ -893,12 +1028,25 @@ class _Walk:
         if name in _READS and recv is not None:
             for x in exprs:
                 self.taint_root(x, recv)
+        if obj is not None and _WRITES.match(name):
+            self.write_through(obj, _join(*args))
         if obj is None or not _MUTATOR.match(name) or type_q in _NOT_MUTATED:
             return
         # `ps.setString(1, q)` binds a parameter; it does not make the statement a tainted string.
         if re.match(r"set[A-Z]", name) and exprs and exprs[0].get("k") == "lit" and exprs[0].get("t") == "int":
             return
         self.taint_root(obj, _join(*args))
+
+    def write_through(self, writer: dict, value: Taint | None) -> None:
+        """What a wrapping writer is given reaches the buffer behind it."""
+        if writer.get("k") == "new":
+            self.taint_root(_wrapped(writer), value)
+            return
+        name, seen = writer.get("id") if writer.get("k") == "name" else None, set()
+        while name in self.wraps and name not in seen:
+            seen.add(name)
+            name = self.wraps[name]
+            self.taint_root({"k": "name", "id": name}, value)
 
     def is_enum_value_of(self, e: dict, type_q: str | None) -> bool:
         if e.get("name") != "valueOf" or e.get("obj") is None:
@@ -913,7 +1061,11 @@ class _Walk:
     def check_sinks(self, e: dict, type_q: str | None, name: str, supers: list[str], ctor: bool,
                     recv: Taint | None, args: list[Taint | None]) -> None:
         exprs = e.get("args") or []
-        for sink in taint_tables.lookup_sinks(type_q, name, supers, ctor=ctor):
+        rows = taint_tables.lookup_sinks(type_q, name, supers, ctor=ctor)
+        unknown_receiver = type_q is None and not ctor
+        if unknown_receiver:   # by name, when the call has every argument the row checks
+            rows = [r for r in _SINKS_BY_NAME.get(name, ()) if r.args is None or all(i < len(args) for i in r.args)]
+        for sink in rows:
             positions = range(len(args)) if sink.args is None else sink.args
             found = None
             for i in positions:
@@ -926,8 +1078,12 @@ class _Walk:
                 if value is not None and not value.clean_for(sink.cls):
                     found = Taint.merge(found, value)
             if found is not None:
-                line = e.get("line", 0)
-                self.add_hit(sink, found, self.f.path, line, f"{self.t.qualified}#{self.m.name}:{self.m.line}")
+                if unknown_receiver:
+                    found = _unknown_taint(found)
+                self.add_hit(sink, found, self.f.path, e.get("line", 0), self.method_key())
+
+    def method_key(self) -> str:
+        return f"{self.t.qualified}#{self.m.name}:{self.m.line}"
 
     def marker_allows(self, sink: Sink, expr: dict) -> bool:
         if sink.detail not in ("strings", "paths"):
@@ -943,10 +1099,12 @@ class _Walk:
         return base in ("java.lang.String", "java.lang.CharSequence")
 
     def add_hit(self, sink: Sink, value: Taint, file: str, line: int, method_key: str) -> None:
-        key = (file, line, sink.rule, sink.cls, method_key)    # one hit per sink line
+        key = (file, line, sink.rule, method_key)    # one hit per line and rule
         old = self.hits.get(key)
         if old is not None:
             value = Taint.merge(old.taint, value)
+            if _SEVERITY.get(old.sink.severity, 0) >= _SEVERITY.get(sink.severity, 0):
+                sink = old.sink
         self.hits[key] = SinkHit(sink, value, file, line, method_key)
 
     # -- new -----------------------------------------------------------
@@ -954,6 +1112,8 @@ class _Walk:
     def new(self, e: dict) -> Taint | None:
         outer = self.eval(e.get("outer"))
         args = [self.eval(a) for a in e.get("args") or []]
+        if self.new_args is not None:
+            self.new_args.append(_join(*args))
         value = self.apply(e, None, args)
         if e.get("anon"):
             self.inner_class(e["anon"])
@@ -977,6 +1137,7 @@ def analyze_method(env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds: dict[
         cut = "recursion"
     finally:
         env.pop()
+    cut = cut or walk.cut
     if not cut and m.partial:
         cut = "parse error"
     hits = [walk.hits[k] for k in sorted(walk.hits)]
