@@ -80,7 +80,8 @@ def states(rs):
 
 def test_only_spec_url_pattern_forms_are_certain(tmp_path):
     rs = routes(tmp_path / "a", {WEB: xml("/a", "/p/*", "*.do", "/", ""), "src/main/java/x/S.java": S})
-    assert states(rs) == [("*.do", False, False), ("/", False, False), ("/a", False, False), ("/p/*", False, False)]
+    assert states(rs) == [("*.do", False, False), ("/", False, False), ("/", False, False),
+                          ("/a", False, False), ("/p/*", False, False)]
     for i, bad in enumerate(("/a*", "/*.do", "${x}", "a/b", "*.", "/x%20y", "@p@")):
         rs = routes(tmp_path / str(i), {WEB: xml(bad), "src/main/java/x/S.java": S})
         assert states(rs) == [("<unresolved>", False, True)], bad
@@ -325,3 +326,19 @@ def test_p3_web_xml_may_override_an_annotation_pattern(tmp_path):
     got = sorted((r.path, r.handler_name, "auth_unresolved" in r.meta) for r in rs)
     assert got == [("/x", "doGet", True), ("/x", "doPost", False), ("/y", "doGet", False)]
     assert any("web.xml may override" in r.meta.get("auth_unresolved", "") for r in rs)
+
+
+def test_p4_pattern_kind(tmp_path):
+    rs = routes(tmp_path, {**SF, WEB: xml("/a", "/p/*", "/*", "*.do", "/", "", "/a*")})
+    assert sorted((r.path, str(r.meta["pattern_kind"])) for r in rs) == [
+        ("*.do", "extension"), ("/", "context_root"), ("/", "default"), ("/*", "prefix"), ("/a", "exact"),
+        ("/p/*", "prefix"), ("<unresolved>", "None")]
+
+
+def test_build_unreadable_keeps_every_source(tmp_path):
+    write_tree(tmp_path, {"pom.xml": WAR, WEB: xml("/w"), J + "S.java": ann('@WebServlet("/s")')})
+    model = fresh_model(tmp_path)
+    model.modules[0].build_unreadable = "x"
+    rs = routes_servlet.discover(model)
+    assert marks(rs) == {"/s": (True, False), "/w": (True, False)}
+    assert all("could not be fully read" in r.meta["auth_unresolved"] for r in rs)

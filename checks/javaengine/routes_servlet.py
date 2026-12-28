@@ -69,6 +69,17 @@ def servlet_path_of(pattern: str) -> str | None:
     return None
 
 
+def pattern_kind(pattern: str) -> str:
+    """How a literal url-pattern of a spec form matches."""
+    if pattern == "":
+        return "context_root"
+    if pattern == "/":
+        return "default"
+    if pattern.startswith("*."):
+        return "extension"
+    return "prefix" if pattern.endswith("/*") else "exact"
+
+
 # -- unit facts ----------------------------------------------------------------
 
 def _closure(model, unit: str) -> list:
@@ -768,19 +779,20 @@ class _Discovery:
             if reg.target.kind == "ext" and reg.target.name in _DISPATCHERS:
                 continue   # a framework's own dispatcher: its routes come from that framework
             path, bare, doubtful = self.paths(reg)
-            key = (reg.target.key(), path, bare)
+            kind = None if bare == UNRESOLVED else pattern_kind(reg.pattern)   # "" and "/" share a path
+            key = (reg.target.key(), path, bare, kind)
             if reg.target.kind == "unknown":
                 key += (reg.file, reg.line)
             grouped.setdefault(key, []).append((reg, doubtful))
         out: list[Route] = []
         for key, entries in grouped.items():
-            path, bare = key[1], key[2]
+            path, bare, kind = key[1], key[2], key[3]
             regs = [r for r, _ in entries]
             sure = [r for r, d in entries if not r.reason and not d]
             first = sure[0] if sure else regs[0]
             reason = "" if sure or any(not r.reason for r in regs) else \
                 "; ".join(dict.fromkeys(r.reason for r in regs))
-            meta = {"kind": "servlet", "api_surface": False, "security_path": bare,
+            meta = {"kind": "servlet", "api_surface": False, "security_path": bare, "pattern_kind": kind,
                     "controller_file": first.file,
                     "registration": list(dict.fromkeys(r.source for r in regs))}
             if reason:
