@@ -240,3 +240,17 @@ def test_public_annotation_with_no_matching_chain_behind_a_denying_filter(tmp_pa
     got, _ = one(tmp_path, {"S": chain, "F": "@Component " + AUTHF % DENY},
                  meth('@PermitAll'))
     assert got["state"] == "unknown" and "AuthFilter" in got["reason"], got
+
+
+def test_never_deny_finding_resolves_the_bean_in_its_own_units(tmp_path):
+    pom = "<project><groupId>com.example</groupId><artifactId>%s</artifactId>%s</project>"
+    bean = 'package %s; @Component("authz") class %s { boolean ok() { return %s; } }'
+    write_tree(tmp_path, {
+        "pom.xml": pom % ("top", "<modules><module>a</module><module>b</module></modules>"),
+        "a/pom.xml": pom % ("a", ""), "b/pom.xml": pom % ("b", ""),
+        "a/src/main/java/x/C.java": meth('@PreAuthorize("@authz.ok()")'),
+        "a/src/main/java/a/A.java": bean % ("a", "A", "true"),
+        "b/src/main/java/b/B.java": bean % ("b", "B", 'SecurityContextHolder.getContext().getAuthentication().getName().equals("q")')})
+    m = fresh_model(tmp_path)
+    fs = rules_auth.check(m, routes_spring.discover(m))
+    assert [f.file for f in fs if f.check_id == "JAVA-AUTHZ-002"] == ["a/src/main/java/a/A.java"]

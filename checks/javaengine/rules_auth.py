@@ -67,7 +67,7 @@ def check(model, routes) -> list:
     except Exception as exc:  # noqa: BLE001
         _failed(model, "JAVA-AUTHZ-005 self-invocation check", exc)
     try:
-        out.extend(_never_deny_findings(model))
+        out.extend(_never_deny_findings(model, sec))
     except Exception as exc:  # noqa: BLE001
         _failed(model, "JAVA-AUTHZ-002 guard check", exc)
     for exc in model.cache.get("guard_errors", [])[:1]:
@@ -109,7 +109,7 @@ def _bean_check_uses(model):
             yield call, path, line
 
 
-def _never_deny_findings(model) -> list:
+def _never_deny_findings(model, sec) -> list:
     """JAVA-AUTHZ-002, once per check that is in use and can never deny."""
     found: dict[tuple[str, int], tuple[str, str]] = {}
 
@@ -131,10 +131,12 @@ def _never_deny_findings(model) -> list:
         add(file, line, f"authorization manager {label}", how)
     for call, path, line in _bean_check_uses(model):
         bean, method = call[1:call.index("(")].split(".")
-        got = guards.bean_check(model, bean, method, auth._arguments(call))
-        if not isinstance(got, str) and all(c.verdict == guards.NEVER and not c.populates for c in got):
-            for c in got:
-                add(c.file, c.line, f"bean check {c.label}", f"referenced as {call} ({path}:{line})")
+        # a bean name means what it means to each unit that deploys the file using it
+        for dirs in [view.dirs for _, view in security_spring.views(model, sec, path)] if sec else [None]:
+            got = guards.bean_check(model, bean, method, auth._arguments(call), dirs)
+            if not isinstance(got, str) and all(c.verdict == guards.NEVER and not c.populates for c in got):
+                for c in got:
+                    add(c.file, c.line, f"bean check {c.label}", f"referenced as {call} ({path}:{line})")
     return [java_finding(
         "JAVA-AUTHZ-002", "high", "Authorization check never denies",
         f"The {label} can never deny a request; it is {how}. What relies on it is not protected.",
