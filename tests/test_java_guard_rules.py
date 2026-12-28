@@ -424,3 +424,17 @@ def test_xml_global_method_security_is_the_legacy_enabler(tmp_path):
         got, ids = one(root, {}, meth(ann, cls, extra=""))
         assert got["state"] == want, (name, got)
         assert "JAVA-AUTHZ-003" not in ids, (name, ids)
+
+
+def test_a_registration_changed_inside_a_lambda_is_unknown(tmp_path):
+    reg = ("class S { @Bean FilterRegistrationBean<AuthFilter> r(AuthFilter f, Optional<Boolean> o) "
+           "{ var b = new FilterRegistrationBean<>(f); o.ifPresent(v -> %s); return b; } }")
+    bodies = ("b.setEnabled(false)", "{ if (!v) b.setEnabled(false); }", 'b.addUrlPatterns("/zzz/*")',
+              '{ if (!v) b.addUrlPatterns("/zzz/*"); }',
+              "o.ifPresent(new Consumer<Boolean>() { public void accept(Boolean w) { b.setEnabled(false); } })",
+              # a path added in a callback widens what the method itself names
+              '{ b.addUrlPatterns("/zzz/*"); o.ifPresent(new Consumer<Boolean>() '
+              '{ public void accept(Boolean w) { b.addUrlPatterns("/open"); } }); }')
+    for i, body in enumerate(bodies):
+        got, _ = run(tmp_path / str(i), {"F": "@Component " + AUTHF % DENY, "S": reg % body})
+        assert got["/open"]["state"] == "unknown", (body, got)

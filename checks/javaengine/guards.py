@@ -2564,6 +2564,30 @@ def _interceptor_registrations(model) -> list[Registration]:
 
 # -- filters
 
+_REGISTERING = ("setEnabled", "addUrlPatterns", "setUrlPatterns", "setFilter", "addServletNames",
+                "setServletNames", "addServletRegistrationBeans", "setServletRegistrationBeans")
+
+
+def _changes_in_closures(model, m: Method, targets: list) -> bool:
+    """Whether a lambda or anonymous class, other than a filter value, changes a registration:
+    the change is then conditional."""
+    values = {id(v) for v in (_closure_value(model, e, m) or e for e in targets)}
+    stack, closures = [m.body], []
+    while stack:
+        n = stack.pop()
+        if isinstance(n, list):
+            stack.extend(n)
+        elif isinstance(n, dict) and id(n) not in values:
+            if n.get("k") == "lambda":
+                closures.append(n)
+            elif n.get("anon"):   # its methods are lowered into a type of their own
+                anon = _by_qualified(model).get(n["anon"])
+                closures += [x.body for x in anon.methods] if anon else []
+            stack.extend(v for v in n.values() if isinstance(v, (dict, list)))
+    return any(d.get("k") == "call" and d.get("name") in _REGISTERING
+               for x in closures for d in _walk(x))
+
+
 def _registration_beans(model) -> list[dict]:
     """What each method that builds a `FilterRegistrationBean` does with it."""
     out = []
@@ -2587,7 +2611,8 @@ def _registration_beans(model) -> list[dict]:
         # several beans in one method, or a condition around a call, cannot be told apart
         branches = any(d.get("k") in ("if", "for", "foreach", "while", "do", "switch", "try", "cond")
                        for d in _own(m.body))   # a filter lambda may branch
-        sure = len(news) <= 1 and not branches and not _conditional(model, t, m)
+        sure = len(news) <= 1 and not branches and not _conditional(model, t, m) \
+            and not _changes_in_closures(model, m, targets)
         by_name = any(n in calls for n in ("addServletNames", "setServletNames",
                                            "addServletRegistrationBeans",
                                            "setServletRegistrationBeans"))
