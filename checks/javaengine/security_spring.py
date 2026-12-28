@@ -182,6 +182,7 @@ class ModuleSignals:
     anon_unread: str = ""  # why some could not be read
     anon_widened: bool = False  # a role hierarchy, prefix or mapper is in the module
     customizer: str = ""  # where a bean that may change the chains through `Customizer` is
+    path_matching: frozenset = frozenset()  # of "slash_on", "suffix_on", "own_mvc"
 
 @dataclass
 class SecurityModel:
@@ -210,6 +211,7 @@ class SecurityModel:
     anon_widened: bool = False
     customized: str = ""  # why a customizer bean may change what the chains allow
     slash_strict: bool = False  # the build proves Spring 6: no trailing-slash matching
+    suffix_possible: bool = True  # Spring MVC may serve `{path}.*` for a mapping of `{path}`
 
 
 def build(model) -> SecurityModel:
@@ -340,6 +342,8 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
         ms.unresolved_flags |= {k for k in ("pre_post", "secured", "jsr250") if not getattr(ms, k)}
         ms.resolved = not ms.unresolved_flags
         hidden += maybe
+    matching = frozenset().union(*(s.path_matching for s in sigs),
+                                 *(sec.modules[d].path_matching for d in reached.uncertain if d in sec.modules))
     view = sec._views[unit] = SecurityModel(
         chains, ignoring, starter, "; ".join(dict.fromkeys(externals)) or None,
         ms, {}, "; ".join(dict.fromkeys(hidden)) or None, True, default_off=default_off, enabled=enabled,
@@ -347,7 +351,8 @@ def _view(model, sec: SecurityModel, unit: str) -> SecurityModel:
         stack=stack, no_web=no_web, dirs=visible,
         customized=_customized(model, sigs + [sec.modules[d] for d in reached.uncertain if d in sec.modules],
                                unit, visible),
-        slash_strict=_proven_spring6(model, unit, visible),
+        slash_strict="slash_on" not in matching and _proven_spring6(model, unit, visible),
+        suffix_possible=_suffix_possible(model, unit, visible, matching),
         **_merge_anonymous(sigs + [sec.modules[d] for d in reached.uncertain if d in sec.modules]))
     return view
 
@@ -490,12 +495,16 @@ def _regex(rx: str, path: str) -> int:
 
 
 def _patterns_match(patterns: list[str], regex: bool, path: str, exact: bool = False,
-                    slash: bool = False) -> int:
+                    slash: bool = False, suffix: str = "") -> int:
     """With `slash`, `path` is the trailing-slash form of a mapping: ant/regex matchers take it
-    as written, the MVC ones as the mapping itself."""
+    as written, the MVC ones as the mapping itself. `suffix` (`.json`) does the same for the
+    suffixed form of `path`, which an MVC pattern with a dot of its own matches as written."""
     best = _NO
     for p in patterns:
-        if slash and exact:
+        if suffix:
+            seen = path + suffix if exact or "." in p else path
+            got = (_regex_exact if exact else _regex)(p, seen) if regex else _ant(p, seen)
+        elif slash and exact:
             got = _regex_exact(p, path) if regex else _ant_exact(p, path)
         else:
             seen = path.rstrip("/") or "/" if slash and not p.endswith("/") else path
@@ -518,7 +527,7 @@ def _method_match(methods: list[str] | None, method: str) -> int:
     return _NO if m in _VERBS else _MAYBE
 
 
-def _rule_match(r: MatchRule, path: str, method: str, slash: bool = False) -> int:
+def _rule_match(r: MatchRule, path: str, method: str, slash: bool = False, suffix: str = "") -> int:
     pm = _method_match(r.methods, method)
     if pm == _NO:
         return _NO
@@ -526,13 +535,13 @@ def _rule_match(r: MatchRule, path: str, method: str, slash: bool = False) -> in
         return pm
     if not r.resolved:
         return min(_MAYBE, pm)
-    return min(_patterns_match(r.patterns, r.regex, path, r.exact, slash), pm)
+    return min(_patterns_match(r.patterns, r.regex, path, r.exact, slash, suffix), pm)
 
 
-def _chain_match(c: Chain, path: str, slash: bool = False) -> int:
+def _chain_match(c: Chain, path: str, slash: bool = False, suffix: str = "") -> int:
     if c.matchers is None:
         return _YES
-    m = _patterns_match(c.matchers, c.matchers_regex, path, c.matchers_exact, slash)
+    m = _patterns_match(c.matchers, c.matchers_regex, path, c.matchers_exact, slash, suffix)
     if not c.matchers_resolved:
         return max(m, _MAYBE)
     return m
@@ -548,7 +557,24 @@ def slash_variant(sec: SecurityModel, path: str) -> bool:
             or any(r.exact for c in chains for r in c.rules))
 
 
-def select(sec: SecurityModel, path: str, method: str, *, slash: bool = False,
+def suffix_variants(sec: SecurityModel, path: str) -> list[str]:
+    """The suffixes of `path` to judge too: any one (`.json`, one nothing names), and each the
+    servlet URL rules name, such as the `.css` of a static-resource opening."""
+    if path == UNRESOLVED_PATH or path.endswith("/") or "." in path.rpartition("/")[2] \
+            or not sec.suffix_possible:
+        return []
+    chains = [c for c in sec.chains if not c.reactive]
+    groups = [(r.patterns, r.regex) for r in [*sec.ignoring, *(r for c in chains for r in c.rules)]]
+    groups += [(c.matchers, c.matchers_regex) for c in chains]
+    named: list[str] = []
+    for patterns, regex in groups:
+        for p in patterns or []:
+            if regex or "." in p:
+                named += re.findall(r"[A-Za-z0-9_]+", p)
+    return ["." + s for s in dict.fromkeys(["json", "anyother", *named])]
+
+
+def select(sec: SecurityModel, path: str, method: str, *, slash: bool = False, suffix: str = "",
            reactive: bool | None = None) -> tuple[Chain | None, MatchRule | None, bool]:
     """(owning chain, first matching rule, ambiguous) for a request.
 
@@ -565,7 +591,7 @@ def select(sec: SecurityModel, path: str, method: str, *, slash: bool = False,
     ordered = [c for _, c in keyed]
     owner: Chain | None = None
     for pos, ch in enumerate(ordered):
-        m = _chain_match(ch, path, slash)
+        m = _chain_match(ch, path, slash, suffix)
         if m == _NO:
             continue
         if m == _MAYBE or ch.order_unknown or not ch.resolvable:
@@ -574,13 +600,13 @@ def select(sec: SecurityModel, path: str, method: str, *, slash: bool = False,
             owner = ch
             for other in ordered[pos + 1:]:
                 if (not other.order_unknown and other.order == ch.order
-                        and _chain_match(other, path, slash) != _NO):
+                        and _chain_match(other, path, slash, suffix) != _NO):
                     amb = True  # equal order: Spring's pick between them is not defined
             break
     if owner is None:
         return None, None, amb
     for r in owner.rules:
-        m = _rule_match(r, path, method, slash)
+        m = _rule_match(r, path, method, slash, suffix)
         if m == _NO:
             continue
         if m == _MAYBE or not r.resolved:
@@ -590,7 +616,7 @@ def select(sec: SecurityModel, path: str, method: str, *, slash: bool = False,
     return owner, None, amb
 
 
-def ignored(sec: SecurityModel, path: str, method: str, *, slash: bool = False,
+def ignored(sec: SecurityModel, path: str, method: str, *, slash: bool = False, suffix: str = "",
             reactive: bool | None = None) -> tuple[MatchRule | None, bool]:
     """(first `ignoring` rule that definitely matches, an unresolved one might).
 
@@ -603,7 +629,7 @@ def ignored(sec: SecurityModel, path: str, method: str, *, slash: bool = False,
     path = _norm_path(path)
     amb = False
     for r in sec.ignoring:
-        m = _rule_match(r, path, method, slash)
+        m = _rule_match(r, path, method, slash, suffix)
         if m == _NO:
             continue
         if m == _MAYBE or not r.resolved:
@@ -1233,6 +1259,7 @@ class _Builder:
                             self._scan_filtered(files))
         sig.anon, sig.anon_unread, sig.anon_widened = _Anonymous(self).read(files, others)
         sig.customizer = _Customizers(self).read(files, others)
+        sig.path_matching = _path_matching(self.model, mod, files, others)
         sig.method_security = _decide_method_security([sig], sig.mains)
         return sig
 
@@ -2599,6 +2626,84 @@ def _proven_spring6(model, unit: str, dirs: list[str]) -> bool:
                 return False
             proven = proven or d in own
     return proven
+
+
+# -- path matching settings ----------------------------------------------------
+
+_JAVA_COMMENT = re.compile(r"""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/""", re.S)
+_TURNED_ON = {
+    "slash_on": re.compile(r"\bsetUseTrailingSlashMatch\s*\((?!\s*false\s*\))|::\s*setUseTrailingSlashMatch\b"),
+    "suffix_on": re.compile(r"\bsetUse(?:Registered)?SuffixPatternMatch\s*\((?!\s*false\s*\))|"
+                            r"::\s*setUse(?:Registered)?SuffixPatternMatch\b"),
+    # MVC set up by hand: Boot's `use-suffix-pattern=false` is not applied to it
+    "own_mvc": re.compile(r"@(?:[\w.]+\.)?EnableWebMvc\b|\bWebMvcAutoConfiguration\b|"
+                          r"\bextends\s+(?:[\w.]+\.)?(?:WebMvcConfigurationSupport|DelegatingWebMvcConfiguration)\b|"
+                          r"\bnew\s+(?:[\w.]+\.)?RequestMappingHandlerMapping\b"),
+}
+_TURNED_ON_XML = {
+    "slash_on": re.compile(r"\btrailing-slash\s*=\s*[\"'](?!false[\"'])|"
+                           r"useTrailingSlashMatch(?![^<>]*[\"']false[\"'])"),
+    "suffix_on": re.compile(r"\b(?:suffix-pattern|registered-suffixes-only)\s*=\s*[\"'](?!false[\"'])|"
+                            r"use(?:Registered)?SuffixPatternMatch(?![^<>]*[\"']false[\"'])"),
+    "own_mvc": re.compile(r"<(?:[\w-]+:)?annotation-driven\b|\bRequestMappingHandlerMapping\b"),
+}
+_SUFFIX_KEYS = ("spring.mvc.pathmatch.use-suffix-pattern", "spring.mvc.pathmatch.use-registered-suffix-pattern")
+
+
+def _path_matching(model, mod, files: list[FileIR], others: list[str]) -> frozenset:
+    """What the module's sources and configuration say about Spring MVC path matching."""
+    found: set[str] = set()
+    for f in files:
+        text = _JAVA_COMMENT.sub(lambda m: m.group(1) or " ", read_text_safe(model.root / f.path))
+        found.update(k for k, rx in _TURNED_ON.items() if rx.search(text))
+    for rel in others:
+        if rel.endswith(".xml") and rel.rpartition("/")[2] != "pom.xml":
+            text = _BUILD_COMMENTS.sub(" ", read_text_safe(model.root / rel))
+            if "springframework" in text:
+                found.update(k for k, rx in _TURNED_ON_XML.items() if rx.search(text))
+    config = model.config_for(f"{mod.dir}/pom.xml" if mod.dir else "pom.xml")
+    if any(v.value.strip().lower() != "false" for key in _SUFFIX_KEYS for v in config.all_values(key)):
+        found.add("suffix_on")
+    return frozenset(found)
+
+
+def _suffix_possible(model, unit: str, dirs: list[str], matching: frozenset) -> bool:
+    """Spring MVC may have suffix pattern matching on: before Framework 5.3 it is the default,
+    which Boot 2 turns off for the MVC it configures itself."""
+    if "suffix_on" in matching:
+        return True
+    by_dir = units.modules_by_dir(model)
+    own = _with_parent_poms(model, [unit])
+    every = _with_parent_poms(model, [unit, *dirs])
+    if own is None or every is None:
+        return True
+    boot = any(group == _BOOT for d in every for group, _, _ in by_dir[d].effective_dependencies)
+    found: list[tuple[bool, str, str]] = []  # (in the unit or a parent, kind, version)
+    properties: set[str] = set()
+    for d in every:
+        if by_dir[d].build_unreadable:
+            return True
+        text = _chain_text(model, d, by_dir[d].build_file)
+        if _VERSION_ELSEWHERE.search(text):
+            return True
+        properties.update(re.findall(r"<(spring(?:-boot|-framework)?\.version)>\s*\d", text))
+        found += [(d in own, "boot", v) for kind, v in _named_versions(text) if kind == "boot"]
+        found += [(d in own, "framework", v) for v in _framework_versions(text)]
+    # a reference to a property whose literal value is among the versions adds nothing
+    found = [x for x in found if not (x[2].startswith("${") and x[2][2:-1] in properties)]
+
+    def proven(kind: str, least: tuple[int, int]) -> bool:
+        versions = [(mine, re.match(r"(\d+)\.(\d+)", v)) for mine, k, v in found if k == kind]
+        return any(mine for mine, _ in versions) and all(
+            m is not None and (int(m.group(1)), int(m.group(2))) >= least for _, m in versions)
+
+    framework = proven("framework", (5, 3))
+    if not boot and not any(k == "boot" for _, k, _ in found):
+        return not framework
+    if not proven("boot", (2, 0)):
+        return True
+    older = not framework and any(k == "framework" for _, k, _ in found)
+    return "own_mvc" in matching and not framework and (older or not proven("boot", (2, 4)))
 
 
 def _customized(model, sigs: list[ModuleSignals], unit: str, dirs: list[str]) -> str:

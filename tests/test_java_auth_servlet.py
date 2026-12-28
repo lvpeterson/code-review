@@ -245,10 +245,13 @@ def test_get_only_url_rule_does_not_protect_a_get_handler(tmp_path):
 ])
 def test_a_get_matcher_of_a_boot_app_does_not_protect_head(tmp_path, sec):
     ctl = '@RestController class C { @GetMapping("/x") void g() {} } '
-    got = verdicts(tmp_path / "a", ctl + sec, None, BOOT)["GET"]
+    # a version is named: with none, suffix pattern matching may serve /x.json past the rule
+    boot2 = BOOT.replace("<project>", "<project><parent><groupId>org.springframework.boot</groupId>"
+                         "<artifactId>spring-boot-starter-parent</artifactId><version>2.7.18</version></parent>")
+    got = verdicts(tmp_path / "a", ctl + sec, None, boot2)["GET"]
     assert got["state"] in ("unknown", "unprotected") and "HEAD" in got["reason"]
     either = sec.replace("HttpMethod.GET, ", "")
-    assert verdicts(tmp_path / "b", ctl + either, None, BOOT)["GET"]["state"] == "protected"
+    assert verdicts(tmp_path / "b", ctl + either, None, boot2)["GET"]["state"] == "protected"
 
 
 # -- WebFlux answers HEAD with the GET handler too --------------------------------

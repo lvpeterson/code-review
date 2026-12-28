@@ -610,7 +610,28 @@ def _guarded(model, sec, route, reactive: bool, public: bool = False) -> AuthVer
 
 
 def _url_path(model, sec, route, path: str, method: str, reactive: bool) -> AuthVerdict:
-    """The verdict for a mapping: for an MVC one, the less protected of `path` and `path/`."""
+    """The verdict for a mapping: for an MVC one, the least protected of the paths that serve it."""
+    got = _slash_path(model, sec, route, path, method, reactive)
+    if reactive or route.meta.get("kind") not in (None, "spring", "springdata"):
+        return got
+    suffixes = security_spring.suffix_variants(sec, path)
+    if not suffixes:
+        return got
+    others = [_url_one(model, sec, route, path, method, reactive, suffix=s) for s in suffixes]
+    ignored = got.ignored or any(o.ignored for o in others)
+    other = min(others, key=lambda v: _RANK[v.state])
+    if _RANK[other.state] >= _RANK[got.state]:
+        return replace(got, ignored=ignored)
+    why = (f"Spring MVC suffix pattern matching also serves {path}.* for this mapping, which an ant or "
+           "regex matcher does not treat like the bare path")
+    detail = other.reason or other.source
+    why = f"{why}: {detail}" if detail else why
+    state = "unprotected" if other.state == "public" and got.state == "protected" else other.state
+    return replace(other, state=state, reason=why, ignored=ignored)
+
+
+def _slash_path(model, sec, route, path: str, method: str, reactive: bool) -> AuthVerdict:
+    """The verdict for `path`, and for an MVC or JAX-RS mapping for `path/` if that is less protected."""
     got = _url_one(model, sec, route, path, method, reactive)
     if not reactive and route.meta.get("kind") == "jaxrs" and got.state == "protected" \
             and path != security_spring.UNRESOLVED_PATH and not path.endswith("/"):
@@ -641,8 +662,8 @@ def _url_path(model, sec, route, path: str, method: str, reactive: bool) -> Auth
 
 
 def _url_one(model, sec, route, path: str, method: str, reactive: bool,
-             slash: bool = False) -> AuthVerdict:
-    rule, amb = security_spring.ignored(sec, path, method, reactive=reactive, slash=slash)
+             slash: bool = False, suffix: str = "") -> AuthVerdict:
+    rule, amb = security_spring.ignored(sec, path, method, reactive=reactive, slash=slash, suffix=suffix)
     if rule is not None:
         where = "anyRequest" if rule.patterns is None else ", ".join(rule.patterns)
         return AuthVerdict("unprotected", f"WebSecurity ignoring ({rule.file}:{rule.line}): {where}",
@@ -660,7 +681,8 @@ def _url_one(model, sec, route, path: str, method: str, reactive: bool,
     if sec.customized and (chained or sec.starter):
         return AuthVerdict("unknown", "", sec.customized)
     if chained:
-        owner, mrule, amb = security_spring.select(sec, path, method, reactive=reactive, slash=slash)
+        owner, mrule, amb = security_spring.select(sec, path, method, reactive=reactive, slash=slash,
+                                                   suffix=suffix)
         if amb:
             return AuthVerdict("unknown", "", _ambiguity_reason(sec, owner, reactive))
         if owner is None:

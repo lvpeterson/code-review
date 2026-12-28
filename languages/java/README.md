@@ -315,9 +315,16 @@ than assuming silence means "clean":
   register or change read unknown, and ones it adds are not listed.
 - **Trailing slash (the tree-sitter engine)** -- unless the build shows Spring
   Boot 3 or Framework 6, an exact ant or regex matcher is also judged against
-  the path with a trailing slash, which Spring MVC 5 serves. This assumes the
-  default path matching; a project that turns trailing-slash or suffix matching
-  on or off itself is not read.
+  the path with a trailing slash, which Spring MVC 5 serves. It is judged on
+  Spring 6 too where a source or XML file turns trailing-slash matching back on.
+- **Suffix patterns (the tree-sitter engine)** -- a Spring MVC mapping is also
+  judged as `{path}.*` where suffix pattern matching may be on: without Boot
+  unless the build shows Framework 5.3 or later, with Boot unless it shows Boot
+  2.0 or later (before 2.4, also where MVC is set up by hand, as with
+  `@EnableWebMvc`), and wherever a source, XML or application setting turns it
+  on. The suffixes tried are `.json`, one nothing names and those the URL rules
+  name; content-negotiation file extensions configured elsewhere are not read,
+  nor are settings made outside the repository or in Kotlin or Groovy.
 - **`@PostAuthorize` (the tree-sitter engine)** -- it runs after the action,
   so on a route that is not only GET, HEAD or OPTIONS (or whose method cannot
   be told), with nothing that is checked first (`@PreAuthorize`, `@Secured`,
