@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-from checks.jsengine import guards, routes_nextjs as nx, session_tables as tables
+from checks.jsengine import guards, next_version, routes_nextjs as nx, session_tables as tables
 from checks.jsengine.auth import AuthState, record, too_deep
 from checks.jsengine.auth_tables import _variants
 from checks.jsengine.bindings import export_origins, origins, resolve_function, resolve_value
@@ -44,10 +44,8 @@ _NEXT_AUTH_SKIPS = ("/api/auth", "/_next", "/favicon.ico")  # compared as text p
 _CONTEXT_PARTS = {"req", "res", "cookies", "params", "query", "resolvedUrl", "locale", "locales", "defaultLocale"}
 _GETTER_HELPERS = 2
 
-_NOTE_TAIL = (" protected only because of Next.js middleware. On some Next.js versions a visitor can skip "
-              "middleware (CVE-2025-29927): 12.0.0 up to 12.3.5, 13.0.0 up to 13.5.9, 14.0.0 up to 14.2.25 "
-              "and 15.0.0 up to 15.2.3, fixed in those last versions; 11.x has no fix listed. Check your "
-              "Next.js version.")
+_NOTE_TAIL = (" REVIEW (the installed version is affected or could not be read). Some Next.js versions let a visitor "
+              f"skip middleware (CVE-2025-29927); fixed in {next_version.FIXED}.")
 
 
 @dataclass
@@ -800,26 +798,35 @@ def _layouts(model, rel: str) -> list[str]:
 
 # -- resolution -------------------------------------------------------------------
 
-def _count(model, route: Route, only: bool) -> None:
-    """Keep the one note about routes that only middleware protects."""
-    seen = model.cache.setdefault("jsnext_middleware_only", set())
+def _count(model, route: Route, fixed: bool | None) -> None:
+    """Keep the one note about routes that only middleware covers. `fixed` is None for every other route."""
+    seen = model.cache.setdefault("jsnext_middleware_only", {})
     key = (route.file, route.line, route.path, tuple(route.methods))
-    if only:
-        route.meta["middleware_only"] = True
-        seen.add(key)
-    else:
+    if fixed is None:
         route.meta.pop("middleware_only", None)
-        seen.discard(key)
+        seen.pop(key, None)
+    else:
+        route.meta["middleware_only"] = True
+        seen[key] = fixed
     model.notes[:] = [n for n in model.notes if not n.endswith(_NOTE_TAIL)]
     if seen:
-        model.notes.append(f"{len(seen)} {'route counts as' if len(seen) == 1 else 'routes count as'}{_NOTE_TAIL}")
+        model.notes.append(f"{len(seen)} {'route is' if len(seen) == 1 else 'routes are'} covered only by Next.js "
+                           f"middleware: {sum(seen.values())} on a fixed Next.js version, "
+                           f"{len(seen) - sum(seen.values())}{_NOTE_TAIL}")
 
 
-def _resolve(model, route: Route, ctx) -> tuple[AuthState, bool]:
+def _installed_next(model, app_root: str) -> tuple[str | None, str]:
+    cache = model.cache.setdefault("jsnext_versions", {})
+    if app_root not in cache:
+        cache[app_root] = next_version.installed(model.root, app_root)
+    return cache[app_root]
+
+
+def _resolve(model, route: Route, ctx) -> tuple[AuthState, bool | None]:
     info = ctx.routes.get(id(route))
     if info is None:
         why = "route registration not found"
-        return AuthState("unknown", why, [why], [route.file]), False
+        return AuthState("unknown", why, [why], [route.file]), None
     flags = []
     if route.meta.get("app_root_unverified"):
         flags.append("whether Next.js serves the file at this path could not be verified")
@@ -853,11 +860,21 @@ def _resolve(model, route: Route, ctx) -> tuple[AuthState, bool]:
     files = list(dict.fromkeys(files))
     if handler.protected or covering:
         source = handler.protected or covering
-        return AuthState("protected", source, list(dict.fromkeys([source] + reasons)), files), not handler.protected
+        fixed = None
+        if not handler.protected:  # only middleware: a visitor can skip it on an affected version
+            version, where = _installed_next(model, info.app_root)
+            fixed = version is not None and next_version.fixed(version)
+            if not fixed:
+                found = f"next {version} ({where}) is not a fixed version" if version \
+                    else f"no installed next version could be read ({where})"
+                why = (f"only Next.js middleware protects this route and CVE-2025-29927 can skip it: {found}; "
+                       f"fixed in {next_version.FIXED}")
+                return AuthState("unknown", why, list(dict.fromkeys([why] + reasons)), files), False
+        return AuthState("protected", source, list(dict.fromkeys([source] + reasons)), files), fixed
     if unknown or flags or route.meta.get("handler_unresolved"):
         why = (unknown + flags + ["the handler could not be read"])[0]
-        return AuthState("unknown", why, reasons or [why], files), False
-    return AuthState("unprotected", "no authentication was found", reasons, files), False
+        return AuthState("unknown", why, reasons or [why], files), None
+    return AuthState("unprotected", "no authentication was found", reasons, files), None
 
 
 def resolve(model, route: Route, ctx) -> AuthState:
@@ -866,11 +883,11 @@ def resolve(model, route: Route, ctx) -> AuthState:
         route.meta["auth_severity"] = "low"
     try:
         with proving(model):
-            state, only = _resolve(model, route, ctx)
+            state, fixed = _resolve(model, route, ctx)
     except RecursionError:  # evaluating deeply nested code: no verdict, and the other routes go on
         why = too_deep(model, route.file, route.line)
-        state, only = AuthState("unknown", why, [why], [route.file]), False
+        state, fixed = AuthState("unknown", why, [why], [route.file]), None
     if state.state == "unprotected" and route.meta.get("static_page"):
         route.explicit_access = "PermitAll"  # the page shows the same to everybody: nothing to protect
-    _count(model, route, only)
+    _count(model, route, fixed)
     return record(route, state, [state.source] if state.state == "protected" else [])

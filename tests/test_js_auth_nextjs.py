@@ -2,6 +2,7 @@
 
 Every test runs on both frontends (js_mode).
 """
+import json
 from pathlib import Path
 
 import pytest
@@ -263,7 +264,11 @@ def test_where_next_runs_middleware(tmp_path, js_mode, files, expected):
     ("catalog:", "unknown"), ("*", "unknown")])
 def test_proxy_runs_from_next_16(tmp_path, js_mode, version, expected):
     base = {"package.json": '{"name": "web", "dependencies": {"next": "%s"}}' % version}
-    assert _state(tmp_path, {ROUTE: OPEN, "proxy.ts": NEXTAUTH}, base=base) == expected
+    files = {ROUTE: OPEN, "proxy.ts": NEXTAUTH}
+    if expected == "protected" and version != "16.0.0":  # a range names no installed version: the lock file does
+        files["package-lock.json"] = json.dumps({"lockfileVersion": 3, "packages": {
+            "": {"dependencies": {"next": version}}, "node_modules/next": {"version": "16.1.0"}}})
+    assert _state(tmp_path, files, base=base) == expected
 
 
 def test_proxy_and_middleware_together_are_unknown(tmp_path, js_mode):
@@ -488,9 +493,14 @@ def test_finding_is_review_when_the_guard_file_is_approximate(tmp_path, js_mode)
 
 # -- the note about middleware-only routes ----------------------------------------
 
-NOTE = ("protected only because of Next.js middleware. On some Next.js versions a visitor can skip middleware "
-        "(CVE-2025-29927): 12.0.0 up to 12.3.5, 13.0.0 up to 13.5.9, 14.0.0 up to 14.2.25 and 15.0.0 up to 15.2.3, "
-        "fixed in those last versions; 11.x has no fix listed. Check your Next.js version.")
+NOTE = ("REVIEW (the installed version is affected or could not be read). Some Next.js versions let a visitor skip "
+        "middleware (CVE-2025-29927); fixed in 12.3.5, 13.5.9, 14.2.25, 15.2.3 and later of those majors, and every "
+        "version from 16.0.0.")
+
+
+def note(count: int) -> str:
+    routes = "route is" if count == 1 else "routes are"
+    return f"{count} {routes} covered only by Next.js middleware: {count} on a fixed Next.js version, 0 {NOTE}"
 
 
 def test_one_note_counts_the_middleware_only_routes_of_all_apps(tmp_path, js_mode):
@@ -502,11 +512,11 @@ def test_one_note_counts_the_middleware_only_routes_of_all_apps(tmp_path, js_mod
         "apps/a/app/api/one/route.ts": one, "apps/a/app/api/own/route.ts": GUARDED,
         "apps/b/app/api/two/route.ts": one, "apps/b/app/api/three/route.ts": one,
     }, base={"package.json": '{"name": "root", "workspaces": ["apps/*"]}'})
-    assert [n for n in model.notes if "CVE-2025-29927" in n] == ["3 routes count as " + NOTE]
+    assert [n for n in model.notes if "CVE-2025-29927" in n] == [note(3)]
     for r, _ in states.values():
         assert r.meta.get("middleware_only", False) is (r.path != "/api/own")
         auth_nextjs.resolve(model, r, context)  # resolving again counts nothing twice
-    assert [n for n in model.notes if "CVE-2025-29927" in n] == ["3 routes count as " + NOTE]
+    assert [n for n in model.notes if "CVE-2025-29927" in n] == [note(3)]
 
 
 def test_no_note_without_middleware_only_routes(tmp_path, js_mode):
@@ -516,7 +526,7 @@ def test_no_note_without_middleware_only_routes(tmp_path, js_mode):
 
 def test_one_route_in_the_note(tmp_path, js_mode):
     _, model, _ = _run(tmp_path, {ROUTE: OPEN, "middleware.ts": NEXTAUTH})
-    assert [n for n in model.notes if "CVE-2025-29927" in n] == ["1 route counts as " + NOTE]
+    assert [n for n in model.notes if "CVE-2025-29927" in n] == [note(1)]
 
 
 def test_a_reassigned_export_of_a_protective_wrapper_does_not_count(tmp_path, js_mode):
