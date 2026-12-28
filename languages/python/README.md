@@ -682,6 +682,7 @@ Correct code that is shown for review:
 - a top-level package beside a module of the same name (`auth/` and `app/auth.py`), or `app/g.py` beside `app/app/g.py`;
 - root `app/` and a marked `services/x/app/` with an absolute import in the service;
 - a project function named like a library's and matched by the ending of its path alone, such as `app/ext/flask_login.py` with its own `login_required`;
+- a login decorator that can leave the function without a check on some path: it returns the function it was given (by any name, `functools.wraps(f)(f)`, `a if x else f`, a helper that returns its argument, a class's `__new__`) or nothing, also where that is meant, such as a function marked as already checked or a class passed through after its `dispatch` is wrapped;
 - a guard that calls, after `import x`, a name that one project file `x.py` elsewhere in the repository also defines can be read from that file.
 
 On a route that is for review, PY-AUTHZ-004 (a guard that never denies) is not reported when the guard has two candidate files or the route has the name of its dependency; the route itself is still reported as AUTH-001.
@@ -692,7 +693,7 @@ flask-restful one and the GraphQL one, which has its own note.
 - Flask, FastAPI and Django: where a folder above the importing file holds a module, a second file of that name in another folder of the run-time import path (`PYTHONPATH`, `sys.path`, the folder the app is started from) is not looked for, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a check replaced by `setattr` or `__dict__`, or by assigning to a library's attribute (`flask_login.login_required = ...`), is read as written, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a name bound in a class body and used as a decorator in that class is read as the module's, so a route may be shown as protected when it is not.
-- Flask, FastAPI and Django: a decorator that hands back the bare function on a setting (`if settings.DEBUG: return f`) is read as always wrapping it, unless it also takes a switch, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: in a login decorator, a library call that is given the checked wrapper first (`return some_library(wrapper)`) is taken to hand that wrapper on, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: in a `before_request` hook or middleware, options changed in place before the test, a user replaced by a constant (`if user is None: user = "anon"`), a check skipped for a request header, and a check defined inside a helper and never called are not all seen, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: an app object bound twice in the same words (`app = Flask(__name__)`, a hook, then `app = Flask(__name__)` again) is read as one app, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: an ownership helper that matches two files only by the ending of its path gives no finding at all, not even a review.

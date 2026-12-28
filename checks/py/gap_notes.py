@@ -153,8 +153,7 @@ def _login_note(project: PyProject, running) -> list:
              "a check replaced by setattr or __dict__, or by assigning to a library's attribute "
              "(`flask_login.login_required = ...`), is read as written",
              "a name bound in a class body and used as a decorator in that class is read as the module's",
-             "a decorator that hands back the bare function on a setting (`if settings.DEBUG: return f`) is read as always "
-             "wrapping it",
+             "a login decorator that passes its checked wrapper to a library call is taken to get that wrapper back",
              "in a hook or middleware, options changed in place, a missing user replaced by a constant, a skip for a request "
              "header and a check that is defined but never called are not all seen",
              "an app object bound twice in the same words is read as one"]

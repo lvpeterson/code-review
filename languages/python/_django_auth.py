@@ -750,7 +750,7 @@ class Resolver:
         if leaf == "user_passes_test" and self.project.resolve(module, dotted, True) is None:
             return self._upt(module, call), False, False
         g = guards.gate(self.project, pyauth.classify_guard(self.project, module, dotted, _DECORATOR_KNOWN, call),
-                        PROFILE)
+                        PROFILE, _DECORATOR_KNOWN)
         return g, False, False
 
     def _upt(self, module: str, call: Optional[ast.Call]) -> pyauth.Guard:

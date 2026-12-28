@@ -274,14 +274,14 @@ def _gates_caller(project, module: str, call: ast.Call, prof: Profile) -> bool:
     return not q.startswith("flask_jwt_extended.") or bool(pyauth._VERIFY_LEAF.match(q.rpartition(".")[2]))
 
 
-def _bindings(fn: ast.AST):
-    """(name, value or None) for every binding of a local name in `fn`: assignments (value given only
+def _bindings(fn: ast.AST, nodes: Optional[list] = None):
+    """(name, value or None) for every binding of a local name in `fn` (or in `nodes`): assignments (value given only
     for a plain `name = value`), augmented/walrus/annotated assignments, tuple unpacking, for/with/
     except targets and comprehension targets (no value: never evidence)."""
     def names(t):
         return [x.id for x in ast.walk(t) if isinstance(x, ast.Name)]
 
-    for n in ast.walk(fn):
+    for n in ast.walk(fn) if nodes is None else nodes:
         if isinstance(n, ast.Assign):
             for t in n.targets:
                 if isinstance(t, ast.Name):
@@ -1394,14 +1394,240 @@ def reading(project, sym: Symbol, prof: Profile) -> tuple:
     return sure, loose, lowered, not sure and pyauth.switched(project, sym)
 
 
-def gate(project, guard, prof: Profile):
-    """Downgrade a resolved "protects" guard to "unknown" unless its body is sound."""
+# -- what a login decorator hands back ------------------------------------------
+
+_FN = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _own_nodes(fn: ast.AST):
+    """The nodes of `fn` itself: a def, lambda or class inside it is given, what is in it is not."""
+    todo = list(fn.body) if isinstance(fn.body, list) else [fn.body]
+    while todo:
+        n = todo.pop()
+        yield n
+        if not isinstance(n, (*_FN, ast.Lambda, ast.ClassDef)):
+            todo.extend(ast.iter_child_nodes(n))
+
+
+def _exits(stmts: list) -> tuple:
+    """(the `return` statements that can be reached, whether the end of `stmts` can be)."""
+    out: list = []
+    for st in stmts:
+        if isinstance(st, ast.Return):
+            return out + [st], False
+        if isinstance(st, ast.Raise):
+            return out, False
+        if isinstance(st, ast.If):
+            arms = [st.body, st.orelse]
+            if isinstance(st.test, ast.Constant):
+                arms = [arms[0] if st.test.value else arms[1]]
+        elif isinstance(st, ast.Try):
+            arms = [st.body + st.orelse, *(h.body for h in st.handlers)]
+        elif isinstance(st, (ast.With, ast.AsyncWith)):
+            arms = [st.body]
+        elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+            arms = [st.body, st.orelse, []]
+        elif isinstance(st, ast.Match):
+            last = st.cases[-1]
+            total = isinstance(last.pattern, ast.MatchAs) and last.pattern.pattern is None and last.guard is None
+            arms = [c.body for c in st.cases] + ([] if total else [[]])
+        else:
+            continue
+        got = [_exits(a) for a in arms]
+        out += [r for returns, _ in got for r in returns]
+        falls = any(f for _, f in got)
+        if isinstance(st, ast.Try) and st.finalbody:
+            returns, through = _exits(st.finalbody)
+            out, falls = out + returns, falls and through
+        if not falls:
+            return out, False
+    return out, True
+
+
+class _HandsBack:
+    """Whether a decorator hands back, on every path that returns, something proven to run a check. A value is
+    proven when it is a function that runs the check, what a proven decorator level returns, or a call whose
+    result rests on such a value or on a library guard in `known`. Anything else -- the function that was given,
+    under any name -- is not."""
+
+    def __init__(self, project, prof: Profile, known: set):
+        self.project, self.prof, self.known = project, prof, known
+        self.busy: set = set()  # functions being judged: one that leads back to itself rests on its other paths
+        self.left = _MAX_JUDGED  # helpers may call each other in too many ways to follow: then not proven
+
+    def runs(self, node: ast.AST, sym: Symbol) -> bool:
+        """`node`, a function or lambda written in `sym`, denies before what it protects runs."""
+        project, prof = self.project, self.prof
+        denyish, swallows = _tools(project, sym, prof)
+        if not any(denyish(n, False) or isinstance(n, ast.Call) and _gates_caller(project, sym.module, n, prof)
+                   for n in ast.walk(node)):
+            return False
+        if isinstance(node, ast.Lambda):
+            return True
+        bound = _bound_params(project, sym.module, sym.node, prof.plain_params) | _request_params(sym.node)
+        ev = _Ev(project, sym, prof, _req_vars(sym.node, bound))
+        _evidence_vars(ev)
+        return _guard_flow_ok(project, sym, prof, ev, denyish, swallows, node)
+
+    def function(self, node: ast.AST, sym: Symbol, outer: list) -> bool:
+        """`node` as a value: the check itself, or a level that hands back a proven one."""
+        return self.level(node, sym, outer, {}) or self.runs(node, sym)
+
+    def level(self, node: ast.AST, sym: Symbol, outer: list, given: dict) -> bool:
+        """Every way out of `node` hands back something proven. `given`: the parameters that are."""
+        if id(node) in self.busy:
+            return True
+        self.left -= 1
+        if len(self.busy) > 12 or self.left < 0:
+            return False
+        a = node.args
+        params = [x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg) if x is not None]
+        # name -> (is it proven as a parameter (None: not one), the defs of that name, the values bound to it)
+        names: dict = {p: (given.get(p, False), [], []) for p in params}
+        if isinstance(node, ast.Lambda):
+            values, falls = [node.body], False
+        else:
+            own = list(_own_nodes(node))
+            for n in own:
+                if isinstance(n, _FN):
+                    names.setdefault(n.name, (None, [], []))[1].append(n)
+            stored = {n.id for n in own if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+            for name, bound_to in _bindings(node, own):
+                if name in stored:  # `wrapper.__name__ = ...` changes the object, not what the name holds
+                    names.setdefault(name, (None, [], []))[2].append(bound_to)
+            returns, falls = _exits(node.body)
+            values = [r.value for r in returns]
+        if falls:
+            return False
+        self.busy.add(id(node))
+        try:
+            return all(self.value(v, sym, [names, *outer], set()) for v in values)
+        finally:
+            self.busy.discard(id(node))
+
+    def value(self, v: Optional[ast.AST], sym: Symbol, scopes: list, seen: set) -> bool:
+        if isinstance(v, (ast.Await, ast.NamedExpr)):
+            return self.value(v.value, sym, scopes, seen)
+        if isinstance(v, ast.IfExp):
+            arms = [v.body, v.orelse]
+            if isinstance(v.test, ast.Constant):
+                arms = [arms[0] if v.test.value else arms[1]]
+            return all(self.value(x, sym, scopes, seen) for x in arms)
+        if isinstance(v, ast.BoolOp):
+            return all(self.value(x, sym, scopes, seen) for x in v.values)
+        if isinstance(v, ast.Lambda):
+            return self.function(v, sym, scopes)
+        if isinstance(v, ast.Name):
+            for i, names in enumerate(scopes):
+                if v.id in names:
+                    param, defs, held = names[v.id]
+                    if v.id in seen:
+                        return True  # `w = csrf_exempt(w)`: the other bindings decide
+                    return (param is None or param) and all(self.function(d, sym, scopes[i:]) for d in defs) \
+                        and all(self.value(x, sym, scopes[i:], seen | {v.id}) for x in held)
+        if isinstance(v, (ast.Name, ast.Attribute)):
+            d = dotted_name(v)
+            got = self.project.resolve(sym.module, d) if d else None
+            if got is not None and got.kind in ("function", "method"):
+                return self.function(got.node, got, [])
+            return got is None and bool(d) and d.rpartition(".")[2] in self.known
+        if isinstance(v, ast.Call):
+            return self.call(v, sym, scopes, seen)
+        return False
+
+    def call(self, v: ast.Call, sym: Symbol, scopes: list, seen: set) -> bool:
+        def ok(x: ast.AST) -> bool:
+            return self.value(x, sym, scopes, seen)
+
+        def params(fn: ast.AST, bound: bool) -> dict:
+            names = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args)][1 if bound else 0:]
+            out = {n: ok(a) for n, a in zip(names, v.args)}
+            out.update({k.arg: ok(k.value) for k in v.keywords if k.arg is not None})
+            return out
+
+        d = dotted_name(v.func)
+        leaf = (d or "").rpartition(".")[2]
+        local = False
+        if isinstance(v.func, ast.Name):
+            for i, names in enumerate(scopes):
+                if v.func.id in names:
+                    param, defs, held = names[v.func.id]
+                    if defs and param is None and not held:
+                        return all(self.level(f, sym, scopes[i:], params(f, False)) for f in defs)
+                    local = True
+                    break
+        if leaf == "__new__":
+            return True  # an instance, not what was given
+        if isinstance(v.func, ast.Call) and (dotted_name(v.func.func) or "").rpartition(".")[2] == "wraps":
+            return bool(v.args) and ok(v.args[0])
+        got = None if local else resolve_call(self.project, sym, v)
+        if got is not None and got.kind in ("function", "method"):
+            return self.level(got.node, got, [], params(got.node, got.kind == "method"
+                                                        and isinstance(v.func, ast.Attribute)))
+        if got is not None and got.kind == "class":
+            return bool(v.args) and ok(v.args[0]) or self.instance(got)
+        if pyauth.optional_login(self.project, sym.module, v) != "no":
+            return False
+        if got is None and not local and d and self.project.qualify(sym.module, d).rpartition(".")[2] in self.known:
+            return True
+        # A library call hands on what it is given first: `csrf_exempt(wrapper)`, `partial(wrapper, f)`.
+        first = next((k.value for k in v.keywords if k.arg == "wrapper"), v.args[0] if v.args else None)
+        return first is not None and ok(first) or (local or isinstance(v.func, ast.Call)) and ok(v.func)
+
+    def instance(self, cls: Symbol) -> bool:
+        """What making or calling an object of `cls` gives is the check, or hands back a proven one."""
+        from checks.py.callgraph import find_method
+        made = find_method(self.project, cls, "__new__")
+        if made is not None and not self.level(made.node, made, [], {}):
+            return False
+        run = find_method(self.project, cls, "__call__")
+        return run is not None and self.function(run.node, run, [])
+
+
+def always_wraps(project, sym: Symbol, prof: Profile, known: set) -> bool:
+    """A login decorator, or a class used as one, never hands back a function that runs no check."""
+    done = project.__dict__.setdefault("_hands_back", {})
+    key = (sym.module, id(sym.node), id(prof), frozenset(known))
+    if key not in done:
+        done[key] = _always_wraps(project, sym, prof, known)
+    return done[key]
+
+
+def _always_wraps(project, sym: Symbol, prof: Profile, known: set) -> bool:
+    judge = _HandsBack(project, prof, known)
+    try:
+        if sym.kind in ("function", "method"):
+            # `@wrapt.decorator`, `@decorator.decorator`: the guard is itself the wrapper.
+            if any((dotted_name(d) or "").rpartition(".")[2] == "decorator" for d in sym.node.decorator_list):
+                return True
+            return judge.level(sym.node, sym, [], {})
+        if sym.kind != "class":
+            return True
+        from checks.py.callgraph import find_method
+        made, run = (find_method(project, sym, n) for n in ("__new__", "__call__"))
+        return (made is None or judge.level(made.node, made, [], {})) \
+            and (run is None or judge.function(run.node, run, []))
+    except RecursionError:
+        return False
+
+
+def gate(project, guard, prof: Profile, known: Optional[set] = None):
+    """Downgrade a resolved "protects" guard to "unknown" unless its body is sound. `known`: the guard is
+    used as a decorator, which also has to hand back the check on every path (see `_HandsBack`)."""
     sym = guard.symbol
-    if guard.verdict == "protects" and sym is not None and not guard_sound(project, sym, prof):
-        return pyauth.Guard(guard.name, "unknown", sym, twice=pyauth.shaky(project, sym),
-                            lowered=guard.lowered or pyauth.gapped(project, sym),
-                            switched=pyauth.switched(project, sym))
-    return guard
+    if guard.verdict != "protects" or sym is None:
+        return guard
+    sound = guard_sound(project, sym, prof)
+    wraps = known is None or always_wraps(project, sym, prof, known)
+    if sound and wraps:
+        return guard
+    # Lowered: it holds a check that would protect, but a path can leave without it, so the rules on protected
+    # routes go on.
+    lowered = sound or not wraps and any(_HandsBack(project, prof, known).runs(n, sym) for n in ast.walk(sym.node)
+                                         if isinstance(n, _FN) and n is not sym.node)
+    return pyauth.Guard(guard.name, "unknown", sym, twice=pyauth.shaky(project, sym),
+                        lowered=lowered or guard.lowered or pyauth.gapped(project, sym),
+                        switched=pyauth.switched(project, sym))
 
 
 def real_auth(project, module: str, sym: Symbol, prof: Profile, depth: int = 2, _seen: Optional[set] = None) -> bool:

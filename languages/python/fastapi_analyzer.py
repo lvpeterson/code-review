@@ -870,7 +870,8 @@ def _stacked_guards(project, module: str, decorators: list, skip_ids: set) -> tu
         here = project.at(module, d.node, d.dotted)
         call = d.node if isinstance(d.node, ast.Call) else None
         guards.append(pyguards.gate(
-            project, pyauth.classify_guard(project, here, d.dotted, KNOWN_AUTH_INDICATORS, call), _PROFILE))
+            project, pyauth.classify_guard(project, here, d.dotted, KNOWN_AUTH_INDICATORS, call), _PROFILE,
+            KNOWN_AUTH_INDICATORS))
     return guards, public
 
 
