@@ -4158,7 +4158,7 @@ def _named_settings(project: PyProject) -> list:
                     and probe.is_environ(n.targets[0].value) \
                     and _str_const(n.targets[0].slice) == "DJANGO_SETTINGS_MODULE":
                 val = _str_const(n.value)
-            target = project.module(val) if val else None
+            target = project.module_for_import(m.name, val) if val else None
             if target is not None and not pyenv.is_dev_settings(target.pf.rel) and target not in out:
                 out.append(target)
     return out

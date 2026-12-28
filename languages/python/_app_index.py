@@ -72,6 +72,43 @@ def _registers_on(func, name: str) -> bool:
     return False
 
 
+def _wraps_itself(node: ast.AST, name: str) -> bool:
+    """`app = Wrapper(app)`: the object the routes and hooks were registered on is the one inside."""
+    value = getattr(node, "value", None)
+    return isinstance(value, ast.Call) and any(
+        isinstance(a, ast.Name) and a.id == name for a in [*value.args, *(k.value for k in value.keywords)])
+
+
+def _may_add(symbol, name: str) -> bool:
+    """This meaning of an object's name may bring a check of its own (`dependencies=`, `middleware=`, an Api's
+    `decorators=`), or cannot be read."""
+    value = getattr(getattr(symbol, "node", None), "value", None)
+    if not isinstance(value, ast.Call):
+        return True
+    leaf = (dotted_name(value.func) or "").rsplit(".", 1)[-1]
+    if leaf not in _CONSTRUCTORS and leaf not in ("Api", "Namespace"):
+        return True
+    return any(k.arg in (None, "dependencies", "middleware", "decorators") for k in value.keywords)
+
+
+def object_doubt(project, module: str, node: ast.AST, dotted: str) -> Optional[tuple]:
+    """For an app, router, blueprint or Api name as written at `node`: None when it stands for one object, else
+    (the keys of the objects it may stand for, whether one of them may bring a check by its constructor)."""
+    here = project.at(module, node, dotted)
+    if not project.ambiguous(here, dotted):
+        return None
+    found = project.lookup(here, dotted)[2]
+    name = dotted.rsplit(".", 1)[-1]
+    real = [o for o in found if isinstance(o, str) or not _wraps_itself(o.node, name)
+            and not (isinstance(getattr(o.node, "value", None), ast.Constant) and o.node.value.value is None)]
+    if len(real) == 1 and len(found) > 1:
+        return None
+    keys = {(o.module.partition("#")[0], o.qualname) for o in real if not isinstance(o, str)}
+    sym = project.resolve(module, dotted)
+    keys.add((sym.module, sym.qualname) if sym is not None and sym.kind == "assign" else (module, dotted))
+    return frozenset(keys), not real or any(isinstance(o, str) or _may_add(o, name) for o in real)
+
+
 class AppIndex:
     def __init__(self, project):
         self.project = project

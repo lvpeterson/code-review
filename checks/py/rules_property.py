@@ -2770,7 +2770,8 @@ def function_level(project: PyProject, routes: list, framework: str) -> list[Fin
     found = _Found(project, "PY-AUTHZ-003")
 
     def one(route) -> None:
-        if route.meta.get("auth_normal", route.meta.get("auth_state")) != pyauth.PROTECTED:
+        if route.meta.get("auth_normal", route.meta.get("auth_state")) != pyauth.PROTECTED \
+                and not route.meta.get("auth_lowered"):  # it was read as protected, and is still asked about
             return
         parts = [p for p in str(route.path).split("/") if p and p[0] not in "<{("]
         segments = {s for p in parts for s in _segments(p)}
