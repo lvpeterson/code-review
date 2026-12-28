@@ -92,6 +92,9 @@ class Writes:
             return []
         if isinstance(node, ast.Attribute):
             return self._attribute(frame, node.attr, until, seen, depth, stored=True)
+        taken = self._taken_from(frame, node)
+        if taken is not None and depth < _DEEP:  # `rows[0]`: what `rows` holds, one container in
+            return [w._replace(hidden=True) for w in self._expr(frame, taken, until, seen, False, depth + 1)]
         if isinstance(node, ast.Dict):
             parts = [(v, depth if k is None else depth - 1) for k, v in zip(node.keys, node.values)
                      if k is None or depth]
@@ -133,6 +136,39 @@ class Writes:
             out += self._within(frame, node, until, seen, depth)
         for p, d in parts:
             out += self._expr(frame, p, until, seen, False, d)
+        return [w._replace(hidden=True) for w in out]
+
+    def _taken_from(self, frame, node):
+        """The list or dict built here that `node` is an element of: `rows[0]`, `rows.get(k)`."""
+        if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice):
+            base = node.value
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr in ("get", "pop", "setdefault"):
+            base = node.func.value
+        else:
+            return None
+        root = base
+        while isinstance(root, ast.Subscript):
+            root = root.value
+        if not isinstance(root, ast.Name):
+            return None
+        binds = self.shape_of(frame.fn.node).bindings.get(root.id, ())
+        built = (ast.List, ast.Dict, ast.ListComp, ast.DictComp)
+        return base if any(isinstance(v, built) for _s, v in binds) else None
+
+    def _added(self, frame, n, until, seen: set, depth: int) -> list:
+        """`n.append(x)`, `n[k] = x`: the writes into what is added."""
+        shape = self.shape_of(frame.fn.node)
+        up = shape.parent.get(id(n))
+        out: list = []
+        if isinstance(up, ast.Attribute) and up.attr in _ADDS:
+            call = shape.parent.get(id(up))
+            for a in getattr(call, "args", ()):
+                out += self._expr(frame, a, until, seen, False, depth if up.attr == "extend" else depth - 1)
+        elif isinstance(up, ast.Subscript) and up.value is n and isinstance(up.ctx, ast.Store):
+            statement = shape.statement(up)
+            if isinstance(statement, ast.Assign) and up in statement.targets:
+                out += self._expr(frame, statement.value, until, seen, False, depth - 1)
         return [w._replace(hidden=True) for w in out]
 
     def _within(self, frame, node, until, seen: set, depth: int) -> list:
@@ -213,6 +249,8 @@ class Writes:
             if not inner and until is not None and not dynamo_keys.runs_before(shape, until, n, made):
                 continue
             got = self._at(frame, n, until, seen, root and not inner, depth, made)
+            if depth:  # what is put into it is in it
+                got = got + self._added(frame, n, until, seen, depth)
             out += [UNREAD] * bool(got) if inner else got  # a nested function's values are not followed
         for statement, value in binds:
             if until is not None and statement.lineno > until.end_lineno \

@@ -920,3 +920,31 @@ def test_a_parameter_key_that_cannot_be_read_is_review(tmp_path):
     _review(_found(tmp_path, "return changed({'user_id': sub}, body)", _REPO, _SCHEMA))
     # One function called with the user's key and with the client's: the client's call is reported.
     assert _found(tmp_path / "two", "twice({'user_id': sub})\nreturn twice({'user_id': body['u']})", _REPO, _SCHEMA)
+
+
+# -- fix round: what a list holds when an element of it is sent ------------------------------------
+
+_ONE = "items = [{'user_id': sub, 'order_id': '1'}]\n"
+_WRITER = ("def fill(d, b):\n    d.update(b)\n"
+           "def write(rows):\n    dynamodb.batch_write_item(RequestItems={'orders': "
+           "[{'PutRequest': {'Item': i}} for i in rows]})\n")
+_ELEMENTS = {
+    "indexed": _ONE + "items[0].update(body)\ntable.put_item(Item=items[0])",
+    "gotten": "rows = {'a': {'user_id': sub}}\nrows['a'].update(body)\ntable.put_item(Item=rows.get('a'))",
+    "appended_then_sent": "rows = []\nfor x in body['items']:\n    it = {'user_id': sub, 'order_id': str(uuid.uuid4())}\n"
+                          "    fill(it, x)\n    rows.append(it)\nwrite(rows)",
+    "stored_then_sent": "rows = {}\nit = {'user_id': sub}\nfill(it, body)\nrows['a'] = it\n"
+                        "table.put_item(Item=rows['a'])",
+}
+
+
+@pytest.mark.parametrize("call", _ELEMENTS.values(), ids=_ELEMENTS)
+def test_an_element_that_was_written_is_reported(tmp_path, call):
+    _review(_found(tmp_path, call, _WRITER))
+
+
+@pytest.mark.parametrize("call", [_ONE + "table.put_item(Item=items[0])",
+                                  "rows = []\nit = {'user_id': sub, 'order_id': str(uuid.uuid4())}\nrows.append(it)\n"
+                                  "write(rows)"], ids=["indexed", "appended"])
+def test_an_element_nobody_wrote_stays_clean(tmp_path, call):
+    assert _found(tmp_path, call, _WRITER, _SCHEMA) == []
