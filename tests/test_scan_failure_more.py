@@ -1,4 +1,5 @@
 """Follow-ups to the safety net: the failures that could still look clean."""
+import io
 import json
 import sys
 
@@ -66,6 +67,23 @@ def test_sca_without_json_output_stays_a_note(project, tmp_path, monkeypatch, ca
     assert code == 0 and not failed_of(text)
 
 
+def test_a_project_path_cannot_pose_as_a_missing_osv_scanner(project, tmp_path, monkeypatch, capsys):
+    # The note that lists the project's osv-scanner.toml files quotes folder names.
+    folder = project / "x isn't on PATH"
+    folder.mkdir()
+    (folder / "osv-scanner.toml").write_text("", encoding="utf-8")
+    data = {"results": [{"source": {"path": str(project / "requirements.txt")}, "packages": [
+        {"package": {"name": "flask", "version": "0.1", "ecosystem": "PyPI"},
+         "vulnerabilities": [{"id": "GHSA-test"}]}]}]}
+    monkeypatch.setattr(sca, "_find", lambda root: "osv-scanner")
+    monkeypatch.setattr(sca, "_run", lambda *a: data)
+    code, _std, text = scan(project, tmp_path, monkeypatch, capsys, "--sca")
+    assert code == 0 and not failed_of(text)
+    dependencies, = [r for r in json.loads(text["json"]) if r["framework"] == "dependencies"]
+    assert [f["check_id"] for f in dependencies["findings"]] == ["SCA-001"]
+    assert any("x isn't on PATH" in n for n in dependencies["notes"])
+
+
 # -- 3: a report that cannot be written ---------------------------------------------------------
 
 
@@ -83,7 +101,7 @@ def test_one_report_that_fails_keeps_the_others(project, tmp_path, monkeypatch, 
     for kind, path in out.items():
         assert path.exists() == (kind != name.lower())
         if kind == name.lower():
-            assert str(path) in line and "missing or incomplete" in line
+            assert str(path) in line and "missing or incomplete" in line and "earlier run" in line
 
 
 @pytest.mark.parametrize("error", [MemoryError, KeyboardInterrupt])
@@ -92,6 +110,19 @@ def test_report_errors_that_pass_through(project, tmp_path, monkeypatch, error):
     monkeypatch.setattr(sys, "argv", ["main.py", str(project), "--json", str(tmp_path / "o.json")])
     with pytest.raises(error):
         main.main()
+
+
+def test_a_path_the_console_cannot_show_is_not_a_failed_report(project, tmp_path, monkeypatch):
+    out = tmp_path / "\u4e2d.json"
+    console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    errors = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", console)
+    monkeypatch.setattr(sys, "stderr", errors)
+    monkeypatch.setattr(sys, "argv", ["main.py", str(project), "--json", str(out)])
+    assert main.main() == 0
+    assert out.exists() and "REPORT FAILED" not in errors.getvalue()
+    console.flush()
+    assert b"wrote JSON report to" in console.buffer.getvalue()
 
 
 # -- 4: a mistyped --framework ------------------------------------------------------------------

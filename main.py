@@ -111,7 +111,9 @@ def main() -> int:
             from checks import sca
             found = expect(sca.run(target_path, offline=args.sca_offline), ScanResult)
             # checks/sca.py answers a missing program with a note only (tests/test_scan_failure_more.py pins it).
-            if any("isn't on PATH" in note for note in found.notes):
+            # Only the start of the note and no findings: other notes quote folder names of the scanned project.
+            if not found.findings and any(note.startswith("--sca requested but osv-scanner isn't on PATH")
+                                          for note in found.notes):
                 missing = noted_failure("infra", "dependencies", "the --sca dependency check",
                                         "dependencies for known vulnerabilities (osv-scanner was not found)")
                 missing.notes = found.notes + missing.notes
@@ -134,14 +136,18 @@ def main() -> int:
             continue
         try:   # each on its own: one that fails must not keep the next from being written
             write()
-            if path:
-                print(f"\nwrote {name} report to {path}")
         except MemoryError:
             raise
         except Exception:
             traceback.print_exc(file=sys.stderr)
             unwritten.append("the console report is incomplete" if path is None else
-                             f"the {name} report was not written; the file at {path} is missing or incomplete")
+                             f"the {name} report was not written; the file at {path} is missing or incomplete "
+                             "(a file already there can be from an earlier run)")
+        else:
+            if path:   # the report is written: a path the console cannot show is not a failed report
+                encoding = sys.stdout.encoding or "utf-8"
+                line = f"\nwrote {name} report to {path}"
+                print(line.encode(encoding, "backslashreplace").decode(encoding))
 
     # A degraded run can look clean on the console; repeat the reason last so it is not missed.
     degraded = list(dict.fromkeys(r.degraded for r in results if r.degraded))

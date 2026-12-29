@@ -100,6 +100,9 @@ Runs that get a different exit code now:
 - A Python rule or a Python merge step that fails: `0` to `3`.
 - A report that cannot be written: `1` to `3`.
 
+Where `--fail-on` was met, a run listed above with `0` before was `1`:
+it is now `2` for an unknown `--framework` and `3` for the others.
+
 In an incomplete scan the reports are still written and keep what the other parts found. Each failed part has its
 own result with a high `SCAN-FAIL-001` finding that names the step, the kind of error and what was not checked;
 other results of the same language can be missing findings too. SARIF says `executionSuccessful: false`, the last
