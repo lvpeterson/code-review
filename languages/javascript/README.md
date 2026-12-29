@@ -60,7 +60,8 @@ no framework is detected at all.
 - **Test files:** route registrations in test files that the app does not load are not listed; a
   scan note counts them.
 - **A crash never looks safe:** a discovery that crashes leaves a note that the framework's routes
-  were not checked; a route whose authentication check crashes is REVIEW.
+  were not checked; a route whose authentication check crashes is REVIEW. Either one also gives
+  a `SCAN-FAIL-001` finding and exit code 3; the rest of the scan is kept.
 
 ## Express and Hono: routes and auth model
 
