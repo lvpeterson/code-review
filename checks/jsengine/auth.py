@@ -1218,10 +1218,11 @@ def _reached(stmts, err: str | None, out: list) -> bool:
 
 def _app_handlers(model, events) -> set:
     """{(file, function id)} that the app registers for a path, as they are, wrapped in a call, or as
-    all that a handler calls."""
+    all that a handler calls, and what a route's handler gives the response to outside a `catch`."""
     memo = _memo(model, "jsauth_handlers")
     if memo.get("events") is not events:
         out: set = set()
+        routes: list = []
 
         def add(file, e, fn):
             for o in origins(model, file, e, fn):
@@ -1240,42 +1241,343 @@ def _app_handlers(model, events) -> set:
                 for n in (n for a in ev.args for n in _nodes(a)):
                     if n.get("k") in ("name", "member", "func"):
                         add(ev.file, n, ev.fn)
+                        if ev.kind == "route":
+                            routes.append((ev.file, n, ev.fn))
+        out |= _senders(model, routes)
         memo["events"], memo["found"] = events, out
     return memo["found"]
 
 
-def _hands_over(args: list, req: str | None, res: str | None) -> bool:
-    """Is a function called with `args` given the request and the response, or the response where a
-    handler takes it?"""
-    names = [a.get("id") if a.get("k") == "name" else None for a in args]
-    if not res or res not in names:
-        return False
-    return bool(req and req in names) or len(args) > 1 and names[1] == res \
-        and (args[0].get("k") in ("null", "obj") or names[0] == "undefined")
-
-
-def _runs_handler(model, events, rel: str, f: FunctionIR, call: dict, req, res, depth: int = 0) -> bool:
-    """May `call` in `f`, which hands over the request and the response, run a handler of the app? Not
-    when it calls functions of the project that can be read, are no handlers and call none."""
-    args = call.get("args") or []
-    found = origins(model, rel, call.get("callee") or {}, f)
-    if depth > 3 or not found or any(a.get("k") == "spread" for a in args):
-        return True
-    for o in found:
-        g = model.ir[o.file].function(o.key) if o.kind == "func" and o.file in model.ir else None
-        if g is None or (o.file, g.id) in _app_handlers(model, events) or hidden_writes(model, o.file) \
-                or any(p.name is None for p in g.params) or len(g.params) < len(args):
+def _gives(e, names: set) -> bool:
+    """Is the response, held by one of `names`, in the argument `e`: itself, in an object or a list,
+    or as what one of its own methods returns?"""
+    todo = [e]
+    while todo:
+        x = todo.pop()
+        k = x.get("k")
+        if k == "name" and x.get("id") in names:
             return True
-        given = {a.get("id"): g.params[i].name for i, a in enumerate(args) if a.get("k") == "name"}
-        ireq, ires = given.get(req), given.get(res)
-        for n in flow.tree(model.ir[o.file], g):
-            k = n.get("k")
-            if k == "name" and n.get("id") == "arguments" or k == "unknown":
-                return True
-            if k == "call" and _hands_over(n.get("args") or [], ireq, ires) \
-                    and _runs_handler(model, events, o.file, g, n, ireq, ires, depth + 1):
-                return True
+        if k == "call" and (x.get("callee") or {}).get("k") == "member" and _root(x) in names:
+            return True
+        if k == "obj":
+            todo += [p.get("value") or {} for p in x.get("props") or []]
+        elif k in ("arr", "seq"):
+            todo += x.get("items") or []
+        elif k in ("spread", "await"):
+            todo.append(x.get("e") or {})
+        elif k in ("cond", "bin", "assignx"):
+            todo += [x.get(key) or {} for key in ("then", "else", "l", "r", "value")]
     return False
+
+
+def _senders(model, routes: list) -> set:
+    """{(file, function id)} of the project functions that the route handlers `routes` give the
+    response to. One that is called only in a `catch` or `.catch(..)` is an error responder."""
+    todo: list = []
+    for file, e, fn in routes:
+        for o in origins(model, file, e, fn):
+            g = model.ir[o.file].function(o.key) if o.kind == "func" and o.file in model.ir else None
+            if g is not None:
+                # the response is the second parameter of a handler
+                todo.append((o.file, g, frozenset(p.name for p in (g.params[1:2] or g.params) if p.name)))
+    out: set = set()
+    seen: set = set()
+    while todo:
+        rel, g, given = todo.pop()
+        if (rel, g.id, given) in seen:
+            continue
+        seen.add((rel, g.id, given))
+        t = model.ir[rel]
+        found = list(flow.tree(t, g))
+        names = set(given)
+        caught: set = set()
+        for n in found:
+            k = n.get("k")
+            if k == "func":
+                x = t.function(n.get("ref"))
+                if x is not None and len(x.params) > 1 and x.params[1].name:
+                    names.add(x.params[1].name)
+            elif k == "try":
+                caught.update(id(x) for x in flow.tree_body(t, n.get("catch") or []))
+            elif k == "call" and (n.get("callee") or {}).get("prop") == "catch":
+                caught.update(id(x) for x in flow.tree_body(t, n.get("args") or []))
+        names |= {n.get("name") for n in found if n.get("k") == "var" and n.get("name")
+                  and _gives(n.get("init") or {}, names)}
+        for n in found:
+            if n.get("k") != "call" or id(n) in caught:
+                continue
+            callee, args = n.get("callee") or {}, n.get("args") or []
+            if callee.get("k") == "member" and callee.get("prop") in ("call", "apply", "bind"):
+                callee = callee.get("obj") or {}
+            hit = [i for i, a in enumerate(args) if _gives(a, names)]
+            if not hit:
+                continue
+            # ... and a function given along with the response may be called with it
+            passed = [x for a in args for x in _nodes(a) if x.get("k") in ("name", "member")]
+            # a callee that is only held under a name may be any function the handler names
+            if callee.get("k") == "name" and not any(o.kind in ("func", "npm") for o in origins(model, rel, callee, g)):
+                passed += [x for x in found if x.get("k") in ("name", "member") and id(x) not in caught]
+            targets = [(o.file, model.ir[o.file].function(o.key)) for e in [callee, *passed]
+                       for o in origins(model, rel, e, g) if o.kind == "func" and o.file in model.ir]
+            if (callee.get("obj") or {}).get("id") == "this":  # a method of the same class
+                targets += [(rel, m) for m in t.functions if m.class_ == g.class_ and m.name == callee.get("prop")]
+            for file, h in targets:
+                if h is None:
+                    continue
+                out.add((file, h.id))
+                mapped = [h.params[i].name for i in hit if i < len(h.params)]
+                if len(mapped) != len(hit) or not all(mapped):
+                    mapped = [p.name for p in h.params if p.name]
+                todo.append((file, h, frozenset(mapped)))
+    return out
+
+
+# What Express and Node define on the response and the request, by which a function that is given
+# them only reads the request or answers by itself.
+_RES_ENDS = frozenset(("download", "end", "format", "json", "jsonp", "redirect", "render", "send", "sendFile",
+                       "sendStatus"))
+_RES_CALLS = _RES_ENDS | {
+    "append", "attachment", "clearCookie", "contentType", "cookie", "flushHeaders", "get", "getHeader",
+    "getHeaders", "hasHeader", "header", "links", "location", "on", "once", "removeHeader", "set", "setHeader",
+    "setTimeout", "status", "type", "vary", "write", "writeContinue", "writeHead"}
+_RES_VALUES = frozenset(("get", "getHeader", "getHeaders", "hasHeader", "write"))  # they return no response
+_REQ_CALLS = frozenset(("accepts", "acceptsCharsets", "acceptsEncodings", "acceptsLanguages", "get", "header", "is",
+                        "param", "range"))
+_REQ_DATA = frozenset((
+    "baseUrl", "body", "cookies", "headers", "hostname", "httpVersion", "ip", "ips", "method", "originalUrl",
+    "params", "path", "protocol", "query", "secure", "signedCookies", "subdomains", "url", "xhr"))
+_TEXT_CALLS = frozenset(("endsWith", "includes", "indexOf", "join", "match", "replace", "slice", "split",
+                         "startsWith", "substring", "toLowerCase", "toString", "toUpperCase", "trim"))
+_LEVELS = frozenset(("debug", "error", "fatal", "info", "log", "trace", "warn"))
+_REPORTS = _LEVELS | {"captureException", "captureMessage"}
+_LATER = frozenset(("catch", "finally", "nextTick", "queueMicrotask", "setImmediate", "setInterval", "setTimeout",
+                    "then"))
+_CALLBACKS = frozenset(("download", "end", "on", "once", "render", "sendFile", "write"))  # may call back
+
+
+def _children(n: dict):
+    """The expressions and statements right under `n`."""
+    todo = list(n.values())
+    while todo:
+        v = todo.pop()
+        if isinstance(v, list):
+            todo += v
+        elif isinstance(v, dict):
+            if "k" in v:
+                yield v
+            else:
+                todo += v.values()
+
+
+def _may_run(model, events, rel: str, f: FunctionIR, found: list, taint: dict, depth: int) -> bool:
+    """May the nodes `found` of `f`, in which the names of `taint` hold the request ("req") or the
+    response ("res"), run a handler of the app? False only when they show that they do not: they name
+    none, the request and the response are only read, asked by their own methods, given to `console`,
+    or given to functions of the project of which the same holds, and such a function that is given
+    the response (`depth` over 0) ends it."""
+    handlers = _app_handlers(model, events)
+    parent = {id(c): n for n in found if "k" in n for c in _children(n)}
+
+    def funcs(e) -> list | None:
+        """The project functions `e` is, or None when it may be something else."""
+        out = []
+        for o in origins(model, rel, e, f):
+            g = model.ir[o.file].function(o.key) if o.kind == "func" and o.file in model.ir else None
+            if g is None:
+                return None
+            out.append((o.file, g))
+        return out or None
+
+    def kind(e) -> str | None:
+        """"req" or "res" when `e` is the request or the response, or may give it back."""
+        while e.get("k") == "await":
+            e = e.get("e") or {}
+        if e.get("k") == "name":
+            what = taint.get(e.get("id"))
+            return None if what == "loose" else what
+        if e.get("k") != "call":
+            return None
+        callee = e.get("callee") or {}
+        if callee.get("k") == "member" and kind(callee.get("obj") or {}) == "res":
+            return None if callee.get("prop") in _RES_VALUES else "res"
+        if _root(callee) != "console" and any(kind(a) for a in e.get("args") or []) and funcs(callee):
+            return "res"
+        return None
+
+    def held_by(e) -> bool:
+        """Is `e` a member of the request or the response which Express does not define, or a name
+        that holds one?"""
+        if e.get("k") == "name":
+            return e.get("id") in loose
+        first = None
+        while e.get("k") == "member":
+            first, e = e.get("prop"), e.get("obj") or {}
+        return first is not None and kind(e) is not None and first not in _REQ_DATA
+
+    def reports(call) -> bool:
+        """A logger or error reporter of a package."""
+        callee = call.get("callee") or {}
+        return callee.get("k") == "member" and callee.get("prop") in _REPORTS and all(
+            o.kind in ("npm", "method", "prop") for o in origins(model, rel, callee, f))
+
+    def logged(e, what: str) -> bool:
+        """Does `e` end up as an argument of `console`, or, for the request, of a logger?"""
+        while True:
+            p = parent.get(id(e))
+            if p is None:
+                return False
+            if p.get("k") == "call" and e is not p.get("callee"):
+                return _root(p.get("callee")) == "console" or what == "req" and reports(p)
+            if p.get("k") not in ("obj", "arr", "tpl", "bin", "cond", "spread"):
+                return False
+            e = p
+
+    # names that hold a member which Express does not define
+    loose: set = {name for name, what in taint.items() if what == "loose"}
+
+    def takes(target, what: str) -> bool:
+        """`const {..} = req`: may the pattern only take data?"""
+        if target.get("k") != "obj":
+            return False
+        for p in target.get("props") or []:
+            value = p.get("value") or {}
+            value = value.get("target") or {} if value.get("k") == "assignx" else value
+            key = p.get("key")
+            if p.get("spread") or p.get("computed") or value.get("k") != "name" \
+                    or key in ("next", "req", "res", "app"):
+                return False
+            if what == "res" or key not in _REQ_DATA:
+                loose.add(value.get("id"))
+        return True
+
+    def member(e, what: str) -> bool:
+        """May `e`, the request or the response, be used through the member taken from it?"""
+        props: list = []
+        p = parent.get(id(e))
+        while p is not None and p.get("k") == "member" and p.get("obj") is e:
+            computed = p.get("computed") or {}
+            props.append(computed.get("v") if computed.get("k") == "str" else p.get("prop"))
+            e, p = p, parent.get(id(p))
+        if props[0] in ("next", "req", "res"):
+            return False
+        if p is not None and p.get("k") in ("call", "new") and p.get("callee") is e:
+            if p.get("k") == "new":
+                return False
+            if what == "res":
+                return len(props) == 1 and props[0] in _RES_CALLS
+            if len(props) == 1:
+                return props[0] in _REQ_CALLS
+            return props == ["app", "get"] and len(p.get("args") or []) == 1 \
+                or len(props) == 2 and props[0] == "log" and props[1] in _LEVELS \
+                or props[0] in _REQ_DATA and props[-1] in _TEXT_CALLS
+        if props[0] == "app":
+            return len(props) > 1 and props[1] in ("locals", "settings", "mountpath")
+        if what == "req" and props[0] in _REQ_DATA or p is None:
+            return True
+        if p.get("k") == "var" and p.get("init") is e:
+            if not p.get("name"):
+                return False
+            loose.add(p.get("name"))
+            return True
+        held = p.get("k") in ("obj", "arr")
+        while p is not None and p.get("k") in ("obj", "arr"):
+            e, p = p, parent.get(id(p))
+        if p is not None and p.get("k") == "call":
+            callee = p.get("callee") or {}
+            name = callee.get("prop") or callee.get("id")
+            if name == "format" or not held and (name in _LATER or name in _CALLBACKS and p.get("args")[:1] != [e]):
+                return False
+        return True
+
+    def used_well(e, what: str) -> bool:
+        result = e.get("k") != "name"
+        p = parent.get(id(e))
+        while p is not None and p.get("k") == "await":
+            e, p = p, parent.get(id(p))
+        if p is None:  # a condition
+            return True
+        k = p.get("k")
+        if k == "member" and p.get("obj") is e:
+            return member(e, what)
+        if k == "call" and e is not p.get("callee"):
+            return True  # the calls below judge who is given it
+        if result and k in ("expr", "return"):
+            return True
+        if k == "if" and p.get("cond") is e or k == "cond" and p.get("test") is e \
+                or k == "unary" and p.get("op") in ("!", "typeof") \
+                or k == "bin" and (p.get("op") in ("==", "===", "!=", "!==", "instanceof")
+                                   or p.get("op") == "&&" and p.get("l") is e):
+            return True
+        if k == "var" and p.get("init") is e and p.get("pattern"):
+            return takes(p["pattern"], what)
+        return logged(e, what)
+
+    ended = False
+    called = {id(n.get("callee")) for n in found if n.get("k") in ("call", "new")}
+    for n in found:
+        k = n.get("k")
+        if k == "name" and n.get("id") == "arguments":
+            return True
+        if k == "unknown" and any(x in (n.get("text") or "") for x in taint):
+            return True
+        for o in origins(model, rel, n, f) if k in ("name", "member", "func") else []:
+            if o.kind != "func" or o.file not in model.ir:
+                continue
+            if (o.file, o.key) in handlers:
+                return True
+            g = model.ir[o.file].function(o.key)
+            # a function that is passed on, not called here, may be called by whoever gets it
+            if k != "func" and id(n) not in called and g is not None \
+                    and (depth >= 3 or _helper_runs(model, events, o.file, g, {}, depth + 1)):
+                return True
+        what = kind(n) if k in ("name", "call") else None
+        if what and not used_well(n, what):
+            return True
+
+    for n in found:
+        if n.get("k") != "call":
+            continue
+        callee = n.get("callee") or {}
+        if _root(callee) in loose and not (callee.get("k") == "member" and callee.get("prop") in _TEXT_CALLS):
+            return True
+        if (callee.get("prop") or callee.get("id")) in _LATER \
+                and any(a.get("k") == "name" and a.get("id") in loose for a in n.get("args") or []):
+            return True
+        if _root(callee) == "console" and _root(callee) not in taint:
+            continue
+        if callee.get("k") == "member" and kind(callee.get("obj") or {}):
+            ended = ended or callee.get("prop") in _RES_ENDS and kind(callee["obj"]) == "res"
+            continue  # a method of the request or the response is judged with its object
+        given = [(i, w) for i, a in enumerate(n.get("args") or []) for w in [kind(a)] if w]
+        kept = [i for i, a in enumerate(n.get("args") or []) if held_by(a)]
+        targets = funcs(callee)
+        if targets is None:
+            if given and not (all(w == "req" for _, w in given) and reports(n)):
+                return True
+            continue
+        ended = ended or any(w == "res" for _, w in given)  # the function that takes it has to end it
+        for file, g in targets:
+            if (file, g.id) in handlers or depth >= 3 or hidden_writes(model, file) \
+                    or given and (any(p.name is None for p in g.params) or given[-1][0] >= len(g.params)):
+                return True
+            names = {g.params[i].name: "loose" for i in kept if i < len(g.params) and g.params[i].name}
+            names.update((g.params[i].name, w) for i, w in given)
+            if _helper_runs(model, events, file, g, names, depth + 1):
+                return True
+    return depth > 0 and not ended and "res" in taint.values()
+
+
+def _helper_runs(model, events, rel: str, g: FunctionIR, taint: dict, depth: int) -> bool:
+    """`_may_run` for the whole of the project function `g`."""
+    memo = _memo(model, "jsauth_errhelper")
+    if memo.get("events") is not events:
+        memo.clear()
+        memo["events"] = events
+    key = (rel, g.id, frozenset(taint.items()), depth)
+    if key not in memo:
+        memo[key] = False  # a function that calls itself adds nothing
+        memo[key] = _may_run(model, events, rel, g, list(flow.tree(model.ir[rel], g)), taint, depth)
+    return memo[key]
 
 
 def _may_go_on(model, events, rel: str, f: FunctionIR) -> tuple[bool, bool]:
@@ -1317,10 +1619,12 @@ def _may_go_on(model, events, rel: str, f: FunctionIR) -> tuple[bool, bool]:
     nodes: list = []
     _reached(f.body, known, nodes)
     todo, seen = list(nodes), {f.id}
+    found: list = []
     passes = runs = False
     accepted: set = set()
     while todo:
         for n in _nodes(todo.pop()):
+            found.append(n)
             k = n.get("k")
             if k == "func" and n.get("ref") not in seen:
                 seen.add(n.get("ref"))
@@ -1336,14 +1640,14 @@ def _may_go_on(model, events, rel: str, f: FunctionIR) -> tuple[bool, bool]:
                 if callee.get("k") == "name" and callee.get("id") == nxt:
                     if len(args) == 1 and is_error(args[0]):
                         accepted.add(id(callee))
-                elif _root(callee) != "console" and _hands_over(args, req, res):
-                    runs = runs or _runs_handler(model, events, rel, f, n, req, res)
             elif k == "name" and n.get("id") == nxt and id(n) not in accepted:
                 passes = True
             elif k == "name" and n.get("id") == "arguments":
                 passes = runs = True
             elif k == "unknown" and any(x and x in (n.get("text") or "") for x in (nxt, res)):
                 passes = runs = True
+    taint = {name: what for name, what in ((req, "req"), (res, "res")) if name}
+    runs = runs or _may_run(model, events, rel, f, found, taint, 0)
     memo[rel, f.id] = (passes or runs, runs)
     return memo[rel, f.id]
 
