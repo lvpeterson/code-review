@@ -647,17 +647,8 @@ class ClientValues:
                 if len(parts) > 2:
                     value, targets = parts[0], parts[1:-1]
             elif kind == "by_ref" and node.parent.type == "anonymous_function_use_clause":
-                if self.project.scope_at(file, node.parent.parent.parent) is not scope:
-                    continue        # it shares the variable of the function around it, which is asked itself
-                name = node_text(tree, node).lstrip("& $")
-                body = node.parent.parent.child_by_field_name("body")
-                inner = self.project.scope_at(file, body) if body is not None else scope
-                if inner is scope or not inner.closure:
-                    assigned.setdefault(name, []).append((file, scope, None))
-                else:       # what the closure puts in it, seen from inside
-                    within, sent = self._assigned(file, inner)
-                    assigned.setdefault(name, []).extend(within.get(name, ()))
-                    anything = anything or sent
+                # what the closure puts in it is not followed: it may be anything
+                assigned.setdefault(node_text(tree, node).lstrip("& $"), []).append((file, scope, None))
             elif kind in ("member_call_expression", "scoped_call_expression"):
                 self._by_reference(file, scope, node, assigned)
             elif kind == "function_call_expression":

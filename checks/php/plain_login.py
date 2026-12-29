@@ -1562,7 +1562,9 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
             notes[-1] += (" Not seen: a session key written by vendor or outside code. A session key written by an "
                           "unknown method that takes one element of the session by reference. A session key written "
                           "by PHP in an included file with another extension. What __toString, __get, __set, __isset, "
-                          "__unset, property hooks, ArrayAccess and iterators run.")
+                          "__unset, property hooks, ArrayAccess and iterators run. A password hash from the "
+                          "client that a function puts in a global variable. A correct page can be unknown when a "
+                          "closure takes the hash by reference.")
         if skipped:
             notes[-1] += (f" Files that boot Laravel or Symfony are not judged ({len(skipped)}): "
                           f"{', '.join(skipped[:5])}.")

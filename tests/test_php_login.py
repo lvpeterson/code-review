@@ -1098,7 +1098,7 @@ def test_a_file_with_only_a_promoted_constructor(tmp_path):
 
 
 @pytest.mark.parametrize("body, expected", [
-    ("$s = $pdo->prepare('select 1'); $s->execute([$n]); $h = $s->fetchColumn();", "protected"),
+    ("$s = $pdo->prepare('select 1'); $s->execute([$n]); $h = $s->fetchColumn();", "unknown"),
     ("$h = $n;", "unknown"),
     ("$h = $_POST['h'];", "unknown"),
     ("$g = function () use (&$h) { $h = $_POST['h']; }; $g();", "unknown"),
@@ -1108,6 +1108,29 @@ def test_a_file_with_only_a_promoted_constructor(tmp_path):
 def test_a_closure_that_sets_the_hash(tmp_path, body, expected):
     result = scan(tmp_path, verified(BY_REF % body))
     assert state(result) == expected, why(result)
+
+
+def test_the_note_names_the_open_gap_of_the_hash(tmp_path):
+    notes = " ".join(scan(tmp_path, verified("")).notes)
+    assert "function puts in a global variable" in notes
+    assert "unknown when a closure takes the hash by reference" in notes
+
+
+SET = "function ($v) use (&$h) { $h = $v; }"
+
+
+@pytest.mark.parametrize("code", [
+    "$a = $_POST;\narray_walk($a, " + SET + ");",
+    "$a = $_POST;\narray_map(static " + SET + ", $a);",
+    "$a = $_POST;\n$t = [" + SET + "];\n$t[0]($a['h']);",
+    "function f() { global $h; $a = $_POST; array_walk($a, " + SET + "); }\nf();",
+    "class K { static function f($a) { global $h; array_walk($a, " + SET + "); } }\nK::f($_POST);",
+    "$f = function ($a) { global $h; array_walk($a, " + SET + "); };\n$f($_POST);",
+])
+def test_a_callback_that_sets_the_hash(tmp_path, code):
+    code = ROW + "$h = $u['hash'];\n" + code + "\nif (password_verify($_POST['p'], $h)) $_SESSION['uid'] = 1;\n"
+    result = scan(tmp_path, verified(code))
+    assert state(result) == "unknown", why(result)
 
 
 @pytest.mark.parametrize("value, expected", [("$_POST['h']", "unknown"), ("$u['hash']", "protected")])
