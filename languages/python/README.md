@@ -50,7 +50,10 @@ project-level findings when nothing else does.
   followed, so read as a check that runs: one in a `match` case, a comprehension
   or generator, a call of an `async def` without `await`, under a decorator that
   swallows, or in an `except*` block. Also read as a check that runs: an error
-  answer that a hook or a helper only passes into another call it returns;
+  answer that a hook or a helper only passes into another call it returns, or
+  that is replaced before it is returned; in a hook or middleware, a check in a
+  helper's loop over something empty (the request's cookies); a helper that
+  decodes a token without checking its signature and then denies on its claims;
   `partial(suppress, ...)` around a check in a helper, hook or middleware; a
   helper that calls an object whose `__call__` swallows; a handler that calls a
   function which denies only under a setting; a check in the `else` of a `try`

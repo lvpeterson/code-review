@@ -190,11 +190,14 @@ def _login_note(project: PyProject, running) -> list:
              "a denial in a match case, a comprehension or generator, an async def called without await, a function "
              "under a decorator that swallows, or an except* block is read as one that runs",
              "max or min of a list option and a default is taken for a read, so a change made through it is not seen",
-             "in a hook or middleware, a check in a helper that loops over an empty list counts as a check",
+             "in a hook or middleware, a check in a helper that loops over something empty (a list, the request's cookies) counts as a check",
              "helpers that call each other can be read as denying when one of them does not",
              "an error answer that a hook or a helper only passes into another call it returns counts as sent",
              "a permission or account test that only returns its answer in a FastAPI dependency, after the login, is not "
              "reported",
+             "an error answer that is replaced before it is returned counts as sent",
+             "a helper that decodes a token without checking its signature and then denies on what the token says counts as "
+             "checking",
              "a helper that skips its check under a test of one of its own arguments can count as checking",
              "`partial(suppress, ...)`, a helper that calls an object whose `__call__` swallows, a handler that calls a "
              "function which denies only under a setting, and in a hook an optional login inside a `try` whose outer "
