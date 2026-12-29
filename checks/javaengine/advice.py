@@ -11,7 +11,7 @@ from checks.javaengine.ir import Method, TypeDecl
 
 _ANNOTATION = re.compile(r"(?<!!)@annotation\(\s*([\w.$]+)\s*\)")
 _NAMED = re.compile(r"\b(\w+)\s*\(\s*\)")
-_WRITES = re.compile(r"(?:set|put|add|remove|replace|clear)(?:[A-Z]\w*)?$")
+_WRITES = re.compile(r"(?:set|put|add|remove|clear)(?:[A-Z]\w*)?$")
 _BEFORE_THE_CALL = frozenset({"Before", "Around"})
 
 
@@ -62,7 +62,8 @@ def _rewrites(m: Method) -> bool:
             break
     for n in nodes:
         if n["k"] == "call":
-            if n.get("name") == "proceed" and n.get("args"):
+            # `proceed(jp.getArgs())` hands the same values on; writes into them are seen below.
+            if n.get("name") == "proceed" and any(not _from_arguments(a, names) for a in n.get("args") or []):
                 return True
             if _WRITES.match(n.get("name") or "") and _from_arguments(n.get("obj"), names):
                 return True
@@ -103,10 +104,15 @@ def rewriting_annotations(index) -> frozenset[str]:
     return found
 
 
+def advised(index, m: Method) -> bool:
+    """Whether an aspect may change the arguments of `m` before it runs."""
+    names = rewriting_annotations(index)
+    return bool(names) and any(_short(a.name) in names for a in m.annotations)
+
+
 def rewritten(index, call: dict, m: Method) -> bool:
     """Whether an aspect may change what `call` hands to `m`. A call on `this` skips the proxy."""
     obj = call.get("obj")
     if call.get("k") == "new" or obj is None or obj.get("k") in ("this", "super"):
         return False
-    names = rewriting_annotations(index)
-    return bool(names) and any(_short(a.name) in names for a in m.annotations)
+    return advised(index, m)

@@ -23,7 +23,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 
 from checks.javaengine import mybatis, taint
-from checks.javaengine.advice import rewritten
+from checks.javaengine.advice import advised, rewritten
 from checks.javaengine.ir import Method, TypeDecl
 from checks.javaengine.jtypes import TypeEnv
 from checks.javaengine.taint_tables import Sink
@@ -238,6 +238,15 @@ def _compose(actual: Taint, path: Taint, between: tuple[Hop, ...]) -> Taint:
 
 
 _LATER = object()
+
+
+# A constant that holds no host: what follows it still decides where the request goes.
+_NO_HOST = re.compile(r"(?:[A-Za-z][\w+.-]*:)?[/\\\s]*$")
+
+
+def _hostless(e) -> bool:
+    return isinstance(e, dict) and e.get("k") == "lit" and e.get("t") == "str" and bool(
+        _NO_HOST.match(str(e.get("v") or "")))
 
 
 def _settle_host(value: Taint, passed) -> Taint:
@@ -621,7 +630,7 @@ class _Solver:
 
             def sub(value: Taint | None, between: tuple = (), *, meth=meth, own=own,
                     cut=summary.cut or rewritten(self.index, call, meth)):
-                out = self.substitute(value, meth, own, caller_own, recv, args, between)
+                out = self.substitute(value, meth, own, caller_own, recv, args, between, call.get("args") or [])
                 return _review(out) if cut else out
 
             value = sub(summary.ret)
@@ -752,7 +761,7 @@ class _Solver:
                      value.hop(f.path, call.get("line", 0), f"stored in {decl.name}.{p.name}"))
 
     def substitute(self, value: Taint | None, meth: Method, own: frozenset, caller_own: frozenset,
-                   recv: Taint | None, args: list, between: tuple) -> Taint | None:
+                   recv: Taint | None, args: list, between: tuple, exprs: list) -> Taint | None:
         """A callee value in the caller's terms. A parameter origin becomes that argument's taint
         (a clean argument drops it); a field of the callee's class also takes a tainted receiver."""
         if value is None:
@@ -768,6 +777,8 @@ class _Solver:
                 return [passed(int(label))]
             return [_LATER, recv] if recv is not None and _owner(label) in own else [_LATER]
 
+        if any(x.isdigit() and int(x) < len(exprs) and _hostless(exprs[int(x)]) for x in value.host_from or ()):
+            value = replace(value, host_from=None)
         value = _settle_host(value, host)
         out = None
         kept = []
@@ -863,6 +874,8 @@ class _Solver:
         if not late:
             self.solve_from(self.node(t, m))
         seeds = {p.name: seed.params[i] for i, p in enumerate(m.params) if i in seed.params}
+        if advised(self.index, m):
+            seeds = {name: _review(value) for name, value in seeds.items()}
         facts, writes = (self.walk_now if late else self.walk)(t, m, seeds)
         found, cut = facts.sink_hits, _OUT_OF_TIME if late else facts.cut
         if cut:

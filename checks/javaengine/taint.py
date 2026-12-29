@@ -37,6 +37,10 @@ _MUTATOR = re.compile(r"(?:add|put|push|offer|append|insert|merge|replace|comput
                       r"(?:[A-Z]\w*)?\Z")
 _READS = frozenset({"read", "readFully", "readNBytes", "transferTo", "getChars"})
 _NOT_MUTATED = frozenset({"java.lang.String", "java.sql.PreparedStatement", "java.sql.CallableStatement"})
+# Whose `getResource` gives a URL to something the application ships: the name in it cannot choose a
+# host. Spring's loaders, which also read remote URLs, are typed or give no URL.
+_SHIPPED = frozenset({None, "java.lang.Class", "java.lang.ClassLoader", "jakarta.servlet.ServletContext",
+                      "javax.servlet.ServletContext"})
 _CONTAINER_TYPES = frozenset({"java.io.InputStream", "java.io.OutputStream"})
 _NO_TAINT_OPS = frozenset({"==", "!=", "<", ">", "<=", ">=", "&&", "||"})
 _PRIMITIVES = frozenset({"boolean", "byte", "char", "short", "int", "long", "float", "double", "void"})
@@ -453,6 +457,7 @@ class _Walk:
     def __init__(self, env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds, fields, on_call,
                  tainted_field=None) -> None:
         self.tainted_field = tainted_field or (lambda key: True)
+        self.skippable = 0         # inside the right side of `&&` or `||`, or an arm of a ternary
         self.elements: dict[str, list] = {}      # variable -> the elements of its array or list
         self.constants: dict[str, str] = {}      # local -> the string literal it holds
         self.roots: set[str] = set()             # locals holding only a filesystem root
@@ -1535,6 +1540,7 @@ class _Walk:
         """Append the value of a ternary to `into`; arms that are ternaries are yielded."""
         self.eval(e.get("c"))
         start, states, values = dict(self.state), [], []
+        self.skippable += 1
         for x in ("a", "b"):
             arm = e.get(x)
             self.state = dict(start)
@@ -1544,6 +1550,7 @@ class _Walk:
             else:
                 values.append(self.eval(arm))
             states.append(self.state)
+        self.skippable -= 1
         self.state = _merge_state(*states)
         into.append(_join(*values))
 
@@ -1567,7 +1574,9 @@ class _Walk:
             op = node.get("op")
             if op in ("&&", "||"):
                 start = dict(self.state)
+                self.skippable += 1
                 self.eval(node.get("r"))
+                self.skippable -= 1
                 self.state = _merge_state(start, self.state)
                 value = None
                 continue
@@ -1636,7 +1645,7 @@ class _Walk:
             # A local given two different starts keeps only what both promise.
             if name not in self.heads:
                 self.heads[name] = head
-            elif compound and head is not None and name in self.scopes[-1]:
+            elif compound and head is not None and self.always_runs(name):
                 self.heads[name] = head      # in the block that declares it, so nothing skipped this
             elif not (compound and _fixed(self.heads[name])):
                 self.heads[name] = _either(self.heads[name], head)
@@ -1841,6 +1850,10 @@ class _Walk:
         self.appended(e, chain)
         return value
 
+    def always_runs(self, name: str) -> bool:
+        """Whether nothing can skip this point once `name` is declared: same block, no `&&` or ternary."""
+        return name in self.scopes[-1] and not self.skippable
+
     def appended(self, e: dict, chain: list[dict]) -> None:
         """The text a string buffer starts with, after a chain of calls on it."""
         root = chain[-1].get("obj")
@@ -1855,7 +1868,7 @@ class _Walk:
             head = self.head(next(c for c in chain if c.get("name") == "append"))
             self.buffer_heads[id(e)] = self.head(e)
             old = self.heads[name]
-            self.heads[name] = head if name in self.scopes[-1] else _either(old, head)
+            self.heads[name] = head if self.always_runs(name) else _either(old, head)
 
     def call(self, e: dict, recv: Taint | None) -> Taint | None:
         obj, name, exprs = e.get("obj"), e.get("name") or "", e.get("args") or []
@@ -1919,6 +1932,9 @@ class _Walk:
         value = self.invoke(e, recv, args)
         if value is not None and e.get("k") != "new" and not value.cleansed >= ALL and self.rewrites(e):
             value = _rewritten(value)
+        if (value is not None and e.get("k") == "call" and e.get("name") == "getResource"
+                and self.receiver_type(e) in _SHIPPED):
+            value = replace(value, cleansed=value.cleansed | {"ssrf"})
         return value
 
     def invoke(self, e: dict, recv: Taint | None, args: list[Taint | None]) -> Taint | None:

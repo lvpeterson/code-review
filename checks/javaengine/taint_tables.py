@@ -153,7 +153,11 @@ SOURCES: tuple[Source, ...] = tuple(
     _sources("jakarta.servlet.ServletRequest", _SERVLET_REQ)
     + _sources("jakarta.servlet.http.HttpServletRequest", _SERVLET_REQ
                + " getHeader getHeaders getHeaderNames getCookies getQueryString getRequestURI getRequestURL"
-                 " getServletPath getPathInfo getPathTranslated getPart getParts")
+                 " getServletPath getPathInfo getPathTranslated getPart getParts getServerName")
+    # The address of the current request, its Host header included.
+    + _sources("org.springframework.web.servlet.support.ServletUriComponentsBuilder",
+               "fromCurrentContextPath fromCurrentServletMapping fromCurrentRequest fromCurrentRequestUri"
+               " fromContextPath fromServletMapping fromRequest fromRequestUri")
     + _sources("jakarta.servlet.http.Cookie", "getValue")
     + _sources("jakarta.servlet.http.Part", "getSubmittedFileName getInputStream getHeader")
     + _sources("org.springframework.web.multipart.MultipartFile", "getOriginalFilename getInputStream getBytes")

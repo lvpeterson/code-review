@@ -241,6 +241,65 @@ def test_other_aspects_change_nothing(tmp_path, call, advice, body):
     assert scoped(tmp_path, call, advice, "", body) == [("JAVA-INJ-001", None)]
 
 
+HOSTED = "\n".join([
+    "private void two(String a, String b) { rest.getForObject(a + \"/\" + b, String.class); }",
+    "private void three(String a, String b) { rest.getForObject(a + \"/x/\" + b, String.class); }"])
+
+
+@pytest.mark.parametrize("body", [
+    'three(request.getServerName(), id);',
+    'String h = request.getServerName(); rest.getForObject("http://" + h + "/x/" + id, String.class);',
+    'rest.getForObject(org.springframework.web.servlet.support.ServletUriComponentsBuilder.fromCurrentContextPath()'
+    '.toUriString() + "/x/" + id, String.class);',
+    'String u = "https://a.example.com"; boolean z = id.isEmpty() && (u += "/") != null; u += q; '
+    "rest.getForObject(u, String.class);",
+    'String u = "https://a.example.com"; String z = id.isEmpty() ? (u += "/") : null; u += q; '
+    "rest.getForObject(u, String.class);",
+    'StringBuilder b = new StringBuilder(); boolean z = id.isEmpty() && b.append("https://a.example.com/") != null; '
+    "b.append(q); rest.getForObject(b.toString(), String.class);",
+    'two("https:", q);', 'two("", q);', 'two("https:/", q);', 'two("https://", q);',
+])
+def test_a_host_from_the_host_header_or_a_skipped_step_stays_certain(tmp_path, body):
+    body = body.replace("request.", "((jakarta.servlet.http.HttpServletRequest) request).")
+    found = check(tmp_path, "Object request = null; " + body if "request)" in body else body, members=HOSTED)
+    assert ("high", None) in [(f.severity, f.confidence) for f in found], [f.description for f in found]
+
+
+def test_a_constant_host_argument_is_still_review(tmp_path):
+    found = check(tmp_path, 'three("https://a.example.com", q);', members=HOSTED)
+    assert [f.confidence for f in found] == ["REVIEW"]
+
+
+@pytest.mark.parametrize("call", [
+    'java.net.URL u = C.class.getClassLoader().getResource("img/" + q); ImageIO.read(u);',
+    'java.net.URL u = C.class.getResource("/img/" + q); u.openStream();',
+])
+def test_a_classpath_url_is_not_a_request(tmp_path, call):
+    found = injected(tmp_path, controller("import javax.imageio.ImageIO;\n", "", call + " return null;"))
+    assert "JAVA-SSRF-001" not in [f.check_id for f in found], [f.description for f in found]
+
+
+def test_a_servlet_context_resource_is_still_a_path(tmp_path):
+    found = injected(tmp_path, controller(
+        "import javax.imageio.ImageIO;\n", "  @Autowired private jakarta.servlet.ServletContext context;\n",
+        'ImageIO.read(context.getResource("/img/" + q)); return null;'))
+    assert [(f.check_id, f.confidence) for f in found] == [("JAVA-PATH-001", None)]
+
+
+HANDLER = "  @Scoped @GetMapping(\"/h\") void h(@RequestParam String c) { Runtime.getRuntime().exec(c); }\n"
+
+
+@pytest.mark.parametrize("body, confidence", [
+    ("Object[] a = jp.getArgs(); a[0] = clean(a[0]); return jp.proceed(a);", "REVIEW"),
+    ("return jp.proceed(new Object[] {clean(jp.getArgs()[0])});", "REVIEW"),
+    ("Object[] a = jp.getArgs(); log(a); return jp.proceed(a);", None),
+    ('log(jp.getArgs()[0].toString().replaceAll("x", "y")); return jp.proceed();', None),
+])
+def test_an_aspect_around_the_handler_itself(tmp_path, body, confidence):
+    files = controller("", HANDLER, "return null;") | {SRC + "Scope.java": ASPECT % ('Around("scoped()")', "", body)}
+    assert [(f.check_id, f.confidence) for f in injected(tmp_path, files)] == [("JAVA-INJ-003", confidence)]
+
+
 LIVE = ("package com.example;\nimport java.io.*;\nimport org.springframework.web.bind.annotation.*;\n"
         "@RestController\npublic class C {\n"
         '  @GetMapping("/ping") void ping(@RequestParam String host) throws Exception {\n'

@@ -256,7 +256,10 @@ Building a path or a URL is not a sink; using it is.
   another value the scan does not see the request reach. A helper that puts the
   URL together is judged by what each caller passes for the host. A relative URL
   given to a `RestTemplate` or a client goes to the host the client was built
-  with.
+  with, unless the request value follows its first `/` directly.
+- A request value reached the host in a way the scan does not follow: through an
+  anonymous class, a `Formatter`, a Spring `DataBinder`, or a second name for a
+  `StringBuilder` that starts with a fixed host.
 - SQL that could not be read in full: a `SqlSession` statement named by a bare
   or unknown id, or a static OGNL call in a mapper.
 - The analysis was cut short (a budget below, recursion, a parse error). Sinks
