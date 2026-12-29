@@ -84,6 +84,12 @@ def test_limits_note_is_present_and_stable():
         assert name in rules_taint.LIMITS_NOTE, name
 
 
+def test_every_scan_says_a_certain_finding_may_be_blocked_by_the_apps_own_filter():
+    note, = {n for r in scan("taint_app") for n in r.notes if n == rules_taint.LIMITS_NOTE}
+    assert note.startswith("A certain injection finding may still be blocked by the app's own filter or check: "
+                           "the scanner does not recognise those")
+
+
 def test_readme_counts_the_injection_rules():
     java_row = next(row for row in inv.coverage_rows(RULES) if row.startswith("| java |"))
     assert java_row in README.read_text(encoding="utf-8")

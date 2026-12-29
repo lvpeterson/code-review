@@ -13,8 +13,10 @@ _TITLES = {
 }
 _UNRESOLVED = (" (unresolved)", " (reflection)")
 
-# Added to every scan the taint rules run on: what they can miss. The README says the same at length.
+# Added to every scan the taint rules run on: what they can get wrong or miss. The README says the same at length.
 LIMITS_NOTE = (
+    "A certain injection finding may still be blocked by the app's own filter or check: the scanner does "
+    "not recognise those, so look for one on the path. "
     "Injection rules (SQL, command, path, SSRF) can miss a flow through: second-order (stored) data; "
     "a Feign client with a URI parameter; sort input in a Sort or Pageable object (ORDER BY, "
     "JAVA-INJ-002, not built); a Lombok @Builder object handed to a thread; exception messages (from "
