@@ -438,8 +438,9 @@ relative to the route decorator.
 
 - **python**: stdlib `ast` module, no dependency. Shared decorator/call-parsing
   helpers live in `languages/python/_ast_utils.py`.
-- **java**: the `javalang` package -- a pure-Python Java parser, so no
-  JDK/Node is required to run this.
+- **java**: `tree-sitter-java` for routes and login checks
+  (`checks/javaengine/`); the `javalang` package, a pure-Python Java parser,
+  for the older Spring checks and the crypto rules. No JDK is required.
 - **javascript**: `tree-sitter` with the `tree-sitter-javascript`/
   `tree-sitter-typescript` grammars -- prebuilt wheels, no Node.js or
   compiler required either.
