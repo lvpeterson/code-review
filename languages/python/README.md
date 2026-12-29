@@ -50,22 +50,26 @@ project-level findings when nothing else does.
   followed, so read as a check that runs: one in a `match` case, a comprehension
   or generator, a call of an `async def` without `await`, under a decorator that
   swallows, or in an `except*` block. Also read as a check that runs: an error
-  answer (`return JSONResponse(..., status_code=401)`) that a FastAPI dependency
-  returns or a helper's caller drops; `partial(suppress, ...)` around a check in
-  a helper, hook or middleware; a helper that calls an object whose `__call__`
-  swallows; a handler that calls a function which denies only under a setting;
-  a check in the `else` of a `try` whose handler lets the request through;
-  in a hook, an optional login inside a `try` whose outer handler denies; and in
-  a hook or middleware, a helper that reaches a swallowing check only under a
-  setting, a helper that returns before its check when the request lacks
-  something (`if not request.headers.get("X"): return`), or a method that swallows
-  its check in a subclass of the middleware class whose `dispatch` calls it.
+  answer that a hook or a helper only passes into another call it returns;
+  `partial(suppress, ...)` around a check in a helper, hook or middleware; a
+  helper that calls an object whose `__call__` swallows; a handler that calls a
+  function which denies only under a setting; a check in the `else` of a `try`
+  whose handler lets the request through; in a hook, an optional login inside a
+  `try` whose outer handler denies; and in a hook or middleware, a helper that
+  reaches a swallowing check only under a setting, or a method that swallows its
+  check in a subclass of the middleware class whose `dispatch` calls it.
   The other way round, a token loader hook followed by a second hook that tests
   `getattr(g, "user", None)` or `g.get("user")`, or by a check inside the view,
   is listed for review. So is a route behind a hook or middleware that calls a
   helper which looks the user up inside a `try`, or a `with` the scan cannot read
   through, and then denies. So is a login that tries a token first and checks the
   session in the handler when that fails.
+- **A way out before the check** is not proof. A hook or middleware gets nothing
+  from a helper that can finish without denying and without having run its
+  check, unless that way is a literal exemption or a server-side login test.
+- **An answer is a denial only where it is sent.** An error response, login
+  redirect or status tuple that a helper returns counts where the hook or
+  middleware returns it; in a FastAPI dependency only a raise denies.
 - **PY-AUTHZ-004** flags a guard that is auth-named but never denies.
 - **Unparsed files** (Python 2, syntax newer than the running interpreter) get
   `REVIEW` pattern checks and one note listing them; they are never analyzed

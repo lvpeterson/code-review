@@ -190,13 +190,11 @@ def _login_note(project: PyProject, running) -> list:
              "max or min of a list option and a default is taken for a read, so a change made through it is not seen",
              "in a hook or middleware, a check in a helper that loops over an empty list counts as a check",
              "helpers that call each other can be read as denying when one of them does not",
-             "an error answer (`return JSONResponse(..., status_code=401)`) that a FastAPI dependency returns, or that "
-             "a helper's caller drops, counts as a check",
+             "an error answer that a hook or a helper only passes into another call it returns counts as sent",
              "`partial(suppress, ...)`, a helper that calls an object whose `__call__` swallows, a handler that calls a "
              "function which denies only under a setting, and in a hook an optional login inside a `try` whose outer "
              "handler denies can each leave a check counted that does not run",
-             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting, a "
-             "helper that returns before its check when the request lacks something, or a "
+             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting, or a "
              "method that swallows its check in a subclass of the middleware class whose `dispatch` calls it",
              "a check in the else of a try whose handler lets the request through still counts as a check"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
