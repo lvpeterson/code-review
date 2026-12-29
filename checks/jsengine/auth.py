@@ -1159,7 +1159,7 @@ def _error_handlers(model, file: str, expr: dict, fn: FunctionIR) -> list:
         if k == "arr":
             memo[key] = [h for i in expr.get("items") or [] for h in _error_handlers(model, file, i, fn)]
         elif k == "spread":
-            items = _literal_items(model, file, expr.get("e") or {}, fn) or []
+            items = _literal_items(model, file, expr.get("e") or {}) or []
             memo[key] = [h for i in items for h in _error_handlers(model, file, i, fn)]
         else:
             found = [(o.file, model.ir[o.file].function(o.key)) for o in origins(model, file, expr, fn)

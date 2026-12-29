@@ -279,6 +279,14 @@ Read the first list before trusting a `protected` result. It holds with both swi
 - an error handler that goes on is not traced to its function (made by a package, or read from an
   object the engine cannot follow), or it answers with a route's handler by passing it something
   other than the request and response;
+- an Express error handler answers with the data of a route through a function of the project, and the
+  scanner does not see that this function serves a route: the route's handler calls it beside other
+  statements (`try { await list(req, res) } catch (e) { next(e) }`, a page renderer that a route and
+  the error handler share), or the function calls the handler by `h.apply(..)`, `h(...args)`,
+  `Reflect.apply`, a renamed or wrapped request, `new R(req, res)`, or a `next` kept on the request;
+- an error handler that goes on is in a list held in a variable (`const errs = [log, last]; app.use(errs)`),
+  in an object built with `...require('./err')` or `Object.assign(exports, ..)`, is picked by a run-time
+  key or added in a `forEach`, or goes on through `req.next()`;
 - an error handler that goes on is registered inside an inline call, `require('./errors')(app)`, which
   is not followed (with `const errors = require('./errors'); errors(app)` it is read);
 - a Koa middleware around the guard catches its 401 and calls the handler itself, or a Fastify
@@ -319,8 +327,12 @@ Fallback tokens (a request with no token is given one):
   (`this.deps.tokens.read(req)`), an object kept in a field, a `prototype` member, a type of a namespace,
   or a base class that cannot be followed (`extends mixin(Base)`);
 - the fallback is the application's own value read through `app.context`, `ctx.state.env`,
-  `getDecorator(..)` or Hono `c.var`, or is joined on inside the verify call itself
-  (`jwt.verify(h.concat(DEV), ..)`).
+  `getDecorator(..)`, Fastify `request.context.config` or Hono `c.var`, or is joined on inside the
+  verify call itself (`jwt.verify(h.concat(DEV), ..)`);
+- the check collects its tokens in a rest parameter that is typed with brackets
+  (`(...v: (string | undefined)[]) => jwt.verify(v.find(Boolean))`), has a comment beside it or a name
+  that ends in `$`;
+- the token's own property is given the fallback by destructuring (`[o.token] = [o.token || o.dev]`).
 
 Work before the check, and schemas:
 

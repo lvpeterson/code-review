@@ -4173,6 +4173,17 @@ def test_a_correct_error_handler_leaves_the_check(tmp_path, js_mode, name):
     assert auths[path]["state"] == "protected", auths[path]
 
 
+@pytest.mark.parametrize("rest, state", [
+    ("const all = [(err, req, res, next) => next()];\napp.use(auth);\napp.use(...all);\n", "unknown"),
+    ("const all = [(req, res, next) => next()];\napp.use(auth);\napp.use(...all);\n", "protected"),
+    ("app.use(auth);\napp.use('/docs', ...require('swagger-ui-express').serve);\n", "protected"),
+])
+def test_a_spread_after_the_check_is_read_for_every_route(tmp_path, js_mode, rest, state):
+    routes = "".join(f"app.get('/{p}', h);\n" for p in "abc")
+    auths = _run(tmp_path, {"package.json": _EH_PKG, "app.js": _EH + _EH_NEXT + rest + routes})[0]
+    assert [auths[f"/{p}"]["state"] for p in "abc"] == [state] * 3, auths
+
+
 @pytest.mark.parametrize("code, state", [
     ("app.use('/v/:id', guard)\napp.get('/v/:id?', h)\n", "unknown"),
     ("const s = new Hono()\ns.use('/v/:id', guard)\ns.get('/v/:id?', h)\napp.route('/s', s)\n", "unknown"),
