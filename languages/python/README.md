@@ -50,22 +50,32 @@ project-level findings when nothing else does.
   followed, so read as a check that runs: one in a `match` case, a comprehension
   or generator, a call of an `async def` without `await`, under a decorator that
   swallows, or in an `except*` block. Also read as a check that runs: an error
-  answer (`return JSONResponse(..., status_code=401)`) that a FastAPI dependency
-  returns or a helper's caller drops; `partial(suppress, ...)` around a check in
-  a helper, hook or middleware; a helper that calls an object whose `__call__`
-  swallows; a handler that calls a function which denies only under a setting;
-  a check in the `else` of a `try` whose handler lets the request through;
-  in a hook, an optional login inside a `try` whose outer handler denies; and in
-  a hook or middleware, a helper that reaches a swallowing check only under a
-  setting, a helper that returns before its check when the request lacks
-  something (`if not request.headers.get("X"): return`), or a method that swallows
-  its check in a subclass of the middleware class whose `dispatch` calls it.
+  answer that a hook or a helper only passes into another call it returns;
+  `partial(suppress, ...)` around a check in a helper, hook or middleware; a
+  helper that calls an object whose `__call__` swallows; a handler that calls a
+  function which denies only under a setting; a check in the `else` of a `try`
+  whose handler lets the request through; in a hook, an optional login inside a
+  `try` whose outer handler denies; and in a hook or middleware, a helper that
+  reaches a swallowing check only under a setting, or a method that swallows its
+  check in a subclass of the middleware class whose `dispatch` calls it.
   The other way round, a token loader hook followed by a second hook that tests
   `getattr(g, "user", None)` or `g.get("user")`, or by a check inside the view,
   is listed for review. So is a route behind a hook or middleware that calls a
   helper which looks the user up inside a `try`, or a `with` the scan cannot read
   through, and then denies. So is a login that tries a token first and checks the
   session in the handler when that fails.
+- **A way out before the check** is not proof. A hook or middleware gets nothing
+  from a helper that can finish without denying and without having run its
+  check, unless that way is a literal exemption or a server-side login test.
+  A check that only a test of the request or a setting leads to does not count
+  as run for the other arm. A test of an argument the helper was given is taken
+  to be about the caller, which is not always so.
+- **An answer is a denial only where it is sent.** An error response, login
+  redirect or status tuple that a helper returns counts where the hook or
+  middleware returns it; in a FastAPI dependency only a raise denies, and a
+  returned one is a way past the check like any other. Where the login has
+  already run by then, the route stays protected: a permission or account test that
+  only returns its answer there is not reported.
 - **PY-AUTHZ-004** flags a guard that is auth-named but never denies.
 - **Unparsed files** (Python 2, syntax newer than the running interpreter) get
   `REVIEW` pattern checks and one note listing them; they are never analyzed
@@ -930,7 +940,10 @@ Correct code that is shown for review:
 - a top-level package beside a module of the same name (`auth/` and `app/auth.py`), or `app/g.py` beside `app/app/g.py`;
 - root `app/` and a marked `services/x/app/` with an absolute import in the service;
 - a project function named like a library's and matched by the ending of its path alone, such as `app/ext/flask_login.py` with its own `login_required`;
-- a guard that calls, after `import x`, a name that one project file `x.py` elsewhere in the repository also defines can be read from that file.
+- a login decorator that can leave the function without a check on some path: it returns the function it was given (by any name, `functools.wraps(f)(f)`, `a if x else f`, a helper that returns its argument, a class's `__new__`) or nothing, also where that is meant, such as a function marked as already checked, a class passed through after its `dispatch` is wrapped, a cache of wrapped functions, `if TYPE_CHECKING: return f`, or a switch that is a module constant (a literal default of the decorator itself is read);
+- a login decorator whose checked wrapper goes through project code that the scan cannot read as handing it back, such as a class that stores it and calls it from `__call__`, a method kept on `self`, or an inner level that is returned (not called) and has a default switch of its own;
+- a guard that calls, after `import x`, a name that one project file `x.py` elsewhere in the repository also defines can be read from that file;
+- a FastAPI dependency factory that is correct can be shown for review, as for login decorators: one with a project's own `@wraps` pass-through decorator on it or on its inner function; one that returns an object whose `__call__` verifies through a helper that returns True or False (the usual `JWTBearer(HTTPBearer)`); a cache of made functions, a module constant as a switch, or a singleton `__new__`.
 
 On a route that is for review, PY-AUTHZ-004 (a guard that never denies) is not reported when the guard has two candidate files or the route has the name of its dependency; the route itself is still reported as AUTH-001.
 
@@ -940,7 +953,11 @@ flask-restful one and the GraphQL one, which has its own note.
 - Flask, FastAPI and Django: where a folder above the importing file holds a module, a second file of that name in another folder of the run-time import path (`PYTHONPATH`, `sys.path`, the folder the app is started from) is not looked for, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a check replaced by `setattr` or `__dict__`, or by assigning to a library's attribute (`flask_login.login_required = ...`), is read as written, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a name bound in a class body and used as a decorator in that class is read as the module's, so a route may be shown as protected when it is not.
-- Flask, FastAPI and Django: a decorator that hands back the bare function on a setting (`if settings.DEBUG: return f`) is read as always wrapping it, unless it also takes a switch, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: in a login decorator, a library call that is given the checked wrapper first (`return some_library(wrapper)`), or a library decorator on the wrapper, is taken to hand that wrapper on, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: a login decorator whose wrapper is swapped later (`nonlocal wrapper` in an inner function, `wrapper.__code__ = ...`, a metaclass `__call__`), or whose wrapper runs the view before it checks, is read as written, so a route may be shown as protected when it is not.
+- FastAPI: a dependency factory passed without being called (`Depends(require)`), or called inside a dependency's own body or a middleware (`require('x')(user)`), is read by the function in it that checks, also when it can hand back a do-nothing function, so a route may be shown as protected when it is not.
+- FastAPI: a dependency factory that can hand back what a library call makes of its checked function (`return toolkit.off(dep)`), and a dependency that yields before it checks, are read as checking, so a route may be shown as protected when it is not.
+- FastAPI: a class with a `__call__` that checks, passed without being called (`Depends(Checker)`), is read by that `__call__`, which does not run, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: in a decorator, dependency or helper, a check that is defined but never called, or that compares with the wrong value (`== 0` for a missing user), counts as a check.
 - Flask, FastAPI and Django: a denial in a `match` case, a comprehension or generator, an `async def` called without `await`, a function under a decorator that swallows, or an `except*` block is read as one that runs, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: `max` or `min` of a list option and a default is taken for a read, though it can hand back the list itself, so a change made through it is not seen.

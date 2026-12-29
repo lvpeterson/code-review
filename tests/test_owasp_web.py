@@ -46,3 +46,27 @@ def test_taint_rule_ids_tagged():
     assert owasp_for("DNL-AUTHZ-005", api_surface=True)["api2023"].startswith("API1:2023")
     assert "api2023" not in owasp_for("DNL-INJ-001")
     assert "api2023" not in owasp_for("DNL-PATH-001", api_surface=True)
+
+
+from core.models import Finding, Route, ScanResult
+from core.owasp_web import api_surface_for
+
+
+def _f(route=None):
+    return Finding("X", "low", "t", "d", "a.java", 1, route=route)
+
+
+def test_result_level_api_surface_applies_to_routeless_findings():
+    r = ScanResult(language="java", framework="spring", api_surface=True)
+    assert api_surface_for(r, _f()) is True
+
+
+def test_route_meta_still_wins_over_result_flag():
+    route = Route("/x", ["GET"], "h", "a.java", 1, meta={"api_surface": False})
+    r = ScanResult(language="java", framework="spring", api_surface=True)
+    assert api_surface_for(r, _f(route)) is False
+
+
+def test_default_none_keeps_old_behaviour():
+    assert api_surface_for(ScanResult(language="python", framework="fastapi"), _f()) is True
+    assert api_surface_for(ScanResult(language="python", framework="flask"), _f()) is False

@@ -162,7 +162,7 @@ _APPS = {
 }
 _ANY_WEB = ("shown as protected when it is not", "import path", "started from", "setattr", "library's attribute",
             "class body", "organization, team or tenant counts as ownership", "colleague's private record",
-            "hands back the bare function", "replaced by a constant", "never called", "bound twice in the same words",
+            "passes its checked wrapper to a library call", "do-nothing function", "without being called", "runs the view before it checks", "yields before it checks", "(`Depends(Checker)`)", "replaced by a constant", "never called", "bound twice in the same words",
             "ownership helper matches two files")
 _CLOSED = ("optional=True", "method_decorators", "MethodView", "dispatch_request", "main folder", "defined twice",
            "from another module", "inside a function", "role", "is_active")

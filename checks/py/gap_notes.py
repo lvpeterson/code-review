@@ -170,8 +170,16 @@ def _login_note(project: PyProject, running) -> list:
              "a check replaced by setattr or __dict__, or by assigning to a library's attribute "
              "(`flask_login.login_required = ...`), is read as written",
              "a name bound in a class body and used as a decorator in that class is read as the module's",
-             "a decorator that hands back the bare function on a setting (`if settings.DEBUG: return f`) is read as always "
-             "wrapping it",
+             "a login decorator that passes its checked wrapper to a library call, or puts a library decorator on it, is "
+             "taken to get that wrapper back",
+             "a login decorator whose wrapper is swapped later (nonlocal, `__code__`, a metaclass) or that runs the view "
+             "before it checks is read as written",
+             "a FastAPI dependency factory passed without being called (`Depends(require)`), or called inside a "
+             "dependency (`require('x')(user)`), is read by the function in it that checks, also when it can hand "
+             "back a do-nothing function",
+             "a FastAPI dependency factory that hands its checked function to a library call, a dependency that yields before "
+             "it checks, and a class with a checking `__call__` passed without being called (`Depends(Checker)`) are read as "
+             "checking",
              "in a hook or middleware, options changed in place, a missing user replaced by a constant, a skip for a request "
              "header and a check that is defined but never called are not all seen",
              "an app object bound twice in the same words is read as one",
@@ -182,13 +190,14 @@ def _login_note(project: PyProject, running) -> list:
              "max or min of a list option and a default is taken for a read, so a change made through it is not seen",
              "in a hook or middleware, a check in a helper that loops over an empty list counts as a check",
              "helpers that call each other can be read as denying when one of them does not",
-             "an error answer (`return JSONResponse(..., status_code=401)`) that a FastAPI dependency returns, or that "
-             "a helper's caller drops, counts as a check",
+             "an error answer that a hook or a helper only passes into another call it returns counts as sent",
+             "a permission or account test that only returns its answer in a FastAPI dependency, after the login, is not "
+             "reported",
+             "a helper that skips its check under a test of one of its own arguments can count as checking",
              "`partial(suppress, ...)`, a helper that calls an object whose `__call__` swallows, a handler that calls a "
              "function which denies only under a setting, and in a hook an optional login inside a `try` whose outer "
              "handler denies can each leave a check counted that does not run",
-             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting, a "
-             "helper that returns before its check when the request lacks something, or a "
+             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting, or a "
              "method that swallows its check in a subclass of the middleware class whose `dispatch` calls it",
              "a check in the else of a try whose handler lets the request through still counts as a check"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
