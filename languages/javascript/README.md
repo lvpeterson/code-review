@@ -118,8 +118,15 @@ no framework is detected at all.
   `cond && (mw = y)`, destructuring assignment) is `unknown` as well.
 - **Express error handlers**: a check is `unknown` when a 4-parameter function stands between it and
   the route and may let a refused request go on: it calls `next` with anything but its own error or a
-  `new` error (`next()`, `next('route')`), hands `next` on, or calls a function with the request and
-  the response that is a handler of the app, leads to one, or cannot be read. This also holds when the check in fact answers by itself and raises no error.
+  `new` error (`next()`, `next('route')`), hands `next` on, names a handler of the app, or uses the
+  request or the response in a way the scanner cannot prove harmless. Reading them, calling what
+  Express defines on them, giving them to `console` (the request also to a logger of a package) and
+  giving them to functions of the project that pass the same test is harmless; an alias, an object or
+  a list, `new`, `apply`, `req.next`, a package or a call that cannot be read is not. A function that
+  is given the response must also end it (`res.json(..)`, `res.render(..)`, `res.end()`). A handler of
+  the app is what is registered for a path and what a route's handler gives the response to, unless it
+  does that only in a `catch`. This also holds when the check in fact answers by itself and raises no
+  error.
 - **Caveat: `passport.authenticate`** -- routes behind `passport.authenticate(...)`,
   including OAuth callback routes, count as protected only for a registered strategy whose
   library checks the credential before the handler runs; others are `unknown`. A registration
@@ -278,13 +285,12 @@ Read the first list before trusting a `protected` result. It holds with both swi
 - a member is changed through an `export import` alias;
 - code run from a string (`eval`, `new Function`) changes something a proof rests on;
 - an error handler that goes on is not traced to its function (made by a package, or read from an
-  object the engine cannot follow), or it answers with a route's handler by passing it something
-  other than the request and response;
-- an Express error handler answers with the data of a route through a function of the project, and the
-  scanner does not see that this function serves a route: the route's handler calls it beside other
-  statements (`try { await list(req, res) } catch (e) { next(e) }`, a page renderer that a route and
-  the error handler share), or the function calls the handler by `h.apply(..)`, `h(...args)`,
-  `Reflect.apply`, a renamed or wrapped request, `new R(req, res)`, or a `next` kept on the request;
+  object the engine cannot follow);
+- an Express error handler sends the data of a route through a function that routes call only in a
+  `catch`, or sends it itself without naming a handler (`res.json(await Secret.find())`);
+- an Express error handler is left `unknown` although it is harmless: a function it gives the response
+  to only sets headers or logs, or is also what routes send their answers with (`send(res, 200, data)`),
+  or it calls a member of the request that Express does not define (`req.flash(..)`, `req.t(..)`);
 - an error handler that goes on is in a list held in a variable (`const errs = [log, last]; app.use(errs)`),
   in an object built with `...require('./err')` or `Object.assign(exports, ..)`, is picked by a run-time
   key or added in a `forEach`, or goes on through `req.next()`;

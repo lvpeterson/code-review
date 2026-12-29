@@ -4115,6 +4115,65 @@ _GOES_ON = {
 }
 
 
+# the route's handler calls `list` beside other statements, so only the helper's tree can show it
+_LIST = "const list = (req, res) => res.json([1]);\n"
+
+
+def _sends(route="async (req, res, next) => { try { await list(req, res); } catch (e) { next(e); } }",
+           handler="list(req, res);", pre=""):
+    return _LIST + pre + ("app.use(auth);\napp.get('/a', " + route + ");\n"
+                          "app.use((err, req, res, next) => { " + handler + " });\n")
+
+
+def _reaches(helper, call="again(req, res)"):
+    """The error handler gives the request and response to `helper`, which reaches the handler `h`."""
+    return helper + "\n" + _ON.format(f"app.use((err, req, res, next) => {{ {call}; }});\n")
+
+
+_GOES_ON.update({name: (_EH_NEXT, rest, "/a", {}) for name, rest in {
+    "sends_from_try": _sends(),
+    "sends_after_a_log": _sends("(req, res) => { console.log('x'); list(req, res); }"),
+    "sends_with_the_response_alone": _sends("(req, res) => { res.set('x', 'y'); list(res); }"),
+    "sends_through_a_shared_renderer": _sends(
+        "(req, res) => { res.set('x', 'y'); render(req, res); }", "render(req, res);",
+        "const render = (req, res) => res.send(JSON.stringify(req.app.locals.data));\n"),
+    "sends_and_responds": _sends(
+        "async (req, res) => { try { list(req, res); } catch (e) { list(req, res); } }"),
+    "responder_reaches_a_sender": _sends(
+        "(req, res) => { try { list(req, res); } catch (e) { fail(req, res); } }", "fail(req, res);",
+        "const fail = (req, res) => list(req, res);\n"),
+    "sends_through_each": _sends("(req, res) => { [list].forEach((f) => f(req, res)); }"),
+    "sends_through_this": _sends("(req, res) => c.list(req, res)", "c.out(res);",
+                                 "class C { list(req, res) { this.out(res); } out(res) { res.json([1]); } }\n"
+                                 "const c = new C();\n"),
+    "helper_passes_a_function_on": _reaches("const s = {};\nconst run = () => h(s.q, s.r);\n"
+                                            "const again = (req, res) => { setImmediate(run); res.end(); };"),
+    "helper_kept_next_called_back": _reaches("const again = (req, res) => { res.render('e', {}, req.goOn); };"),
+    "helper_apply": _reaches("const again = (req, res) => h.apply(null, [req, res]);"),
+    "helper_spread": _reaches("const again = (req, res) => h(...[req, res]);"),
+    "helper_spread_held": _reaches("const again = (req, res) => { const a = [req, res]; h(...a); };"),
+    "helper_reflect": _reaches("const again = (req, res) => Reflect.apply(h, null, [req, res]);"),
+    "helper_renames": _reaches("const again = (req, res) => { const q = req; h(q, res); };"),
+    "helper_wraps": _reaches("const again = (req, res) => h(Object.assign(req, {}), res);"),
+    "helper_object": _reaches("const go = ({ req, res }) => h(req, res);\n"
+                              "const again = (req, res) => go({ req, res });"),
+    "helper_closure": _reaches("const again = (req, res) => { const go = (r) => h(req, r); go(res); };"),
+    "helper_new": _reaches("class R { constructor(req, res) { h(req, res); } }\n"
+                           "const again = (req, res) => { new R(req, res); };"),
+    "helper_method": _reaches("class R { constructor(q, r) { this.q = q; this.r = r; } go() { h(this.q, this.r); } }\n"
+                              "const again = (req, res) => { new R(req, res).go(); };"),
+    "helper_req_next": _reaches("const again = (req, res) => req.next();"),
+    "helper_kept_next": _reaches("const again = (req, res) => { req.goOn(); };"),
+    "helper_kept_next_held": _reaches("const again = (req, res) => { const go = req.goOn; go(); res.end(); };"),
+    "helper_kept_next_later": _reaches("const again = (req, res) => { setImmediate(req.goOn); res.end(); };"),
+    "helper_package": _reaches("const lib = require('some-lib');\nconst again = (req, res) => lib.reply(req, res);"),
+    "helper_never_ends": _reaches("const again = (req, res) => { res.status(500); };"),
+    "handler_renames": _reaches("", "const q = req; h(q, res)"),
+    "handler_object": _reaches("const go = (c) => h(c.req, c.res);", "go({ req, res })"),
+    "handler_new": _reaches("class R { constructor(q, r) { h(q, r); } }", "new R(req, res)"),
+}.items()})
+
+
 @pytest.mark.parametrize("name", list(_GOES_ON))
 def test_an_error_handler_that_goes_on_undoes_the_check(tmp_path, js_mode, name):
     check, rest, path, more = _GOES_ON[name]
@@ -4164,6 +4223,35 @@ _STAYS = {
     "child_router": (_EH_NEXT, "const r = express.Router();\nr.use((err, req, res, next) => next());\n"
                      "r.get('/a', h);\napp.use(auth);\napp.use('/api', r);\n", "/api/a"),
 }
+
+
+_STAYS.update({name: (_EH_NEXT, rest + "app.use(auth);\napp.get('/a', h);\n"
+                      "app.use((err, req, res, next) => { " + call + "; });\n", "/a")
+               for name, rest, call in (
+    ("helper_logs_and_answers",
+     "const send = (err, req, res) => { console.error(req.method, req.originalUrl); res.set('x', 'y');\n"
+     "  if (req.originalUrl.startsWith('/api')) return res.status(500).json({ url: req.url });\n"
+     "  return res.status(500).render('error', { m: err.message }); };\n", "send(err, req, res)"),
+    ("helper_picks_by_accepts",
+     "const send = (req, res) => { if (req.accepts('html')) return res.render('error');\n"
+     "  res.format({ json: () => res.json({ e: 1 }), default: () => res.end() }); };\n", "send(req, res)"),
+    ("helper_reads_the_app",
+     "const send = (req, res) => { const { method } = req; const dev = req.app.get('env');\n"
+     "  req.log.error(method); res.status(500).json({ dev }); };\n", "send(req, res)"),
+    ("helper_gives_a_logger_the_request",
+     "const logger = require('some-logger');\n"
+     "const send = (err, req, res) => { logger.error({ err, req }); res.status(500).end(); };\n",
+     "send(err, req, res)"),
+)})
+
+
+def test_an_error_responder_that_routes_call_in_catch_leaves_the_check(tmp_path, js_mode):
+    app = ("const sendError = (err, req, res) => res.status(500).json({ m: err.message });\napp.use(auth);\n"
+           "app.get('/a', async (req, res) => { try { res.json({}); } catch (e) { sendError(e, req, res); } });\n"
+           "app.get('/b', (req, res) => load().then((d) => res.json(d)).catch((e) => sendError(e, req, res)));\n"
+           "app.use((err, req, res, next) => { sendError(err, req, res); });\n")
+    auths = _run(tmp_path, {"package.json": _EH_PKG, "app.js": _EH + _EH_NEXT + app})[0]
+    assert [auths[p]["state"] for p in ("/a", "/b")] == ["protected"] * 2, auths
 
 
 @pytest.mark.parametrize("name", list(_STAYS))
