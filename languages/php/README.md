@@ -301,6 +301,11 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
 - PHP in a file with any other extension (for example `.html`) is not noticed.
 - PHP and `.env` below a folder named `bin`, `build`, `dist` or `target` is not checked;
   a scan note lists it.
+- Each file is first parsed in a process of its own, for at most 5 seconds of
+  processor time (8 for a file over 32 KB) and 1 GB of memory. A file that needs
+  more is not read. Where that process cannot start, no PHP file is read and no
+  page is listed. The scan note gives the reason, the number of files and the
+  first 20 names.
 - A file over 2 MB (read up to there) and a file that cannot be opened are
   named in a scan note. Lines over 2,000 characters are matched in overlapping
   pieces, so a single match longer than 300 characters can be missed there.

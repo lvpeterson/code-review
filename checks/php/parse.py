@@ -25,8 +25,8 @@ from tree_sitter import Language, Node, Parser
 from checks.php.rewrite import prepare as _rewrite
 
 _LANGUAGE = Language(tree_sitter_php.language_php())    # the grammar for PHP mixed with HTML
-# Some broken input takes the parser quadratic time. A small file is stopped from inside the parser. In a larger one
-# the parser can run for minutes between the moments when it can be stopped, so a process that can be killed tries first.
+# Some broken input takes the parser quadratic time, partly in stretches where it cannot be stopped from inside; and
+# tree-sitter 0.26.0 crashes Python before 3.14 when it is asked to stop. So a process that can be killed tries first.
 # The limits are processor time, so that a busy machine does not cut off a sound file.
 PARSE_SECONDS = 5.0             # for a small file
 LARGE_SECONDS = 8.0             # for a larger one, which is then parsed again here; 2 MB of sound PHP takes about 1
@@ -34,9 +34,11 @@ HARD_SECONDS = 45.0             # on the clock: the larger one, when the machine
 _SMALL = 32 * 1024              # deeply nested broken strings overflow a normal stack in a larger file
 _STACK = 64 * 1024 * 1024
 _START_SECONDS = 15.0
+_MEMORY = 1024 * 1024 * 1024    # of the process; 2 MB of sound PHP takes about a third of it
 _STACK_LOCK = threading.Lock()  # the stack size for new threads is one setting for the whole process
 _WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "parse_worker.py")
 _TOO_LONG = "parsing took too long"
+_NO_PROCESS = "the parser process did not start"
 _FUNCTIONS = frozenset({"function_definition", "method_declaration", "anonymous_function", "property_hook"})
 _CLASSES = frozenset({"class_declaration", "trait_declaration", "enum_declaration", "interface_declaration"})
 _SPACE = b" \t\r\n"
@@ -130,18 +132,43 @@ def _cpu_seconds(pid: int) -> float | None:
         return None
 
 
+def _memory(pid: int) -> int:
+    """The memory a process holds, or 0 where that cannot be asked."""
+    try:
+        if os.name == "nt":
+            kernel = ctypes.WinDLL("kernel32")
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return 0
+            sizes = (ctypes.c_size_t * 9)()     # two DWORDs, then the peak, then what it holds now
+            size = ctypes.sizeof(ctypes.c_size_t) * 8 + 8
+            asked = kernel.K32GetProcessMemoryInfo(handle, sizes, size)
+            kernel.CloseHandle(handle)
+            return ctypes.c_size_t.from_buffer(sizes, 8 + ctypes.sizeof(ctypes.c_size_t)).value if asked else 0
+        with open(f"/proc/{pid}/statm", "rb") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
 class _Trial:
-    """The process of parse_worker.py, started for the first large file and kept until it has to be killed."""
+    """The process of parse_worker.py, started for the first file and kept until it has to be killed."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.process = self.answers = self.owner = None
         self.pid = 0            # of the interpreter, which a launcher may have started
+        self.refused = False    # it did not start: not tried again, or each file would wait for it
 
     def why_not(self, source: bytes, seconds: float) -> tuple[str | None, float]:
         """(None when the source parses within `seconds`, else why it is not to be parsed here; the time used)."""
         with self.lock:
             used = 0.0
+            if self.refused:
+                return _NO_PROCESS, used
             try:
                 if self.process is None or self.owner != os.getpid() or self.process.poll() is not None:
                     self._start()
@@ -162,6 +189,9 @@ class _Trial:
                     if used >= seconds or clock >= HARD_SECONDS:
                         self.stop()
                         return _TOO_LONG, used
+                    if _memory(self.pid) > _MEMORY:
+                        self.stop()
+                        return "parsing took too much memory", used
             except OSError:
                 answer = b""
             except BaseException:       # an interrupted scan leaves no process behind
@@ -169,11 +199,12 @@ class _Trial:
                 raise
             if answer != b".":
                 self.stop()
-                return "the parser process failed", used
+                return _NO_PROCESS if self.refused else "the parser process failed", used
             return None, used
 
     def _start(self) -> None:
         self.stop()
+        self.refused = True
         paths = [p for p in sys.path if os.path.isabs(p)]     # never the current folder, which may be the scanned one
         self.process = subprocess.Popen([sys.executable or "", "-I", _WORKER, str(HARD_SECONDS), *paths],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -187,12 +218,18 @@ class _Trial:
 
         threading.Thread(target=listen, args=(self.process.stdout, self.answers), daemon=True).start()
         try:        # its start is not counted against the file
-            ready = b"".join(self.answers.get(timeout=_START_SECONDS) for _ in range(5))
+            ready = self.answers.get(timeout=_START_SECONDS)
+            while ready and len(ready) < 5:
+                byte = self.answers.get(timeout=_START_SECONDS)
+                if not byte:            # it has ended
+                    break
+                ready += byte
         except queue.Empty:
             ready = b""
         if len(ready) != 5 or ready[:1] != b"r":
             raise OSError("the parser process did not start")
         self.pid = int.from_bytes(ready[1:], "little")
+        self.refused = False
 
     def stop(self) -> None:
         process, self.process = self.process, None
@@ -209,16 +246,13 @@ _TRIAL = _Trial()
 atexit.register(_TRIAL.stop)
 
 
-def _run(source: bytes, stop: float | None):
-    """The grammar's tree, or None when `stop` (a time.thread_time) passed first."""
+def _run(source: bytes):
+    """The grammar's tree."""
     done: list = []
 
     def work():
         try:
-            until = {} if stop is None else {"progress_callback": lambda *a: time.thread_time() > stop}
-            done.append(Parser(_LANGUAGE).parse(lambda at, point: source[at:at + 4096], **until))
-        except ValueError:          # how a stopped parse ends
-            done.append(None)
+            done.append(Parser(_LANGUAGE).parse(lambda at, point: source[at:at + 4096]))
         except BaseException as ex:     # handed to the caller's thread
             done.append(ex)
 
@@ -420,15 +454,12 @@ def parse(text: str) -> Tree:
     original = text.removeprefix("\ufeff").encode("utf-8", errors="replace")
     whole, halt = _rewrite(original)     # what the grammar gets; never longer, and no line moves
     # One allowance for the file, also when it has to be parsed twice.
-    left, stop = LARGE_SECONDS, time.thread_time() + PARSE_SECONDS
+    left = LARGE_SECONDS if len(whole) > _SMALL else PARSE_SECONDS
     for end in (halt, None) if halt else (None,):
         source = whole[:end]
-        if len(source) > _SMALL:
-            why, used = _TRIAL.why_not(source, left)
-            left -= used
-            tree = None if why else _run(source, None)
-        else:
-            why, tree = _TOO_LONG, _run(source, stop)
+        why, used = _TRIAL.why_not(source, left)
+        left -= used
+        tree = None if why else _run(source)
         if tree is None:
             return _not_parsed(original, why)
         if end is None or _is_halt_call(tree.root_node, source, end):

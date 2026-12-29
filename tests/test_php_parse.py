@@ -399,7 +399,7 @@ def test_broken_input_ends_in_time(size, seconds):
     tree = parse(code)
     assert time.monotonic() - started < seconds
     (span,) = tree.unread
-    assert "too long" in span.why and tree.is_unread(tree.root) and tree.text == code.encode()
+    assert "parsing took too " in span.why and tree.is_unread(tree.root) and tree.text == code.encode()
     again = parse("<?php " + "f();" * 10_000)    # the next file is read as usual
     assert again.unread == []
 
@@ -508,10 +508,30 @@ def test_the_parser_process_ends_by_itself_when_its_parent_is_gone():
 def test_a_parser_process_that_cannot_start(monkeypatch, name, value):
     php._TRIAL.stop()
     monkeypatch.setattr(sys if name == "executable" else php, name, value)
-    tree = parse("<?php " + "f();" * 10_000)
-    (span,) = tree.unread
-    assert "parser process" in span.why and tree.is_unread(tree.root)
+    monkeypatch.setattr(php._TRIAL, "refused", False)
+    started = time.monotonic()
+    for count in (10_000, 1, 1, 1):         # a large file, then small ones
+        tree = parse("<?php " + "f();" * count)
+        (span,) = tree.unread
+        assert "parser process did not start" in span.why and tree.is_unread(tree.root)
     assert php._TRIAL.process is None
+    assert time.monotonic() - started < 8
+
+
+def test_a_parser_process_that_takes_too_much_memory(monkeypatch):
+    monkeypatch.setattr(php, "_MEMORY", 1)
+    (span,) = parse(_SLOW).unread
+    assert "too much memory" in span.why and php._TRIAL.process is None
+    monkeypatch.undo()
+    assert parse("<?php f();").unread == []        # the next file is read
+
+
+def test_a_small_file_that_takes_too_long_costs_no_other_file(monkeypatch):
+    monkeypatch.setattr(php, "PARSE_SECONDS", 0.0)
+    monkeypatch.setattr(php, "_MEMORY", 1 << 40)
+    assert "too long" in parse("<?php\n" + "$ ; " * 8_000).unread[0].why
+    monkeypatch.undo()
+    assert parse("<?php f();").unread == []
 
 
 @pytest.mark.parametrize("source", [
