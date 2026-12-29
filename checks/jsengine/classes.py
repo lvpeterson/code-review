@@ -90,7 +90,7 @@ def _direct_base(model, rel: str, cls: ClassIR) -> tuple | None:
     return cache[key]
 
 
-def _lineage(model, rel: str, cls: ClassIR) -> list | None:
+def class_lineage(model, rel: str, cls: ClassIR) -> list | None:
     """[(file, class)] from `cls` up to its last base; None when a base is not a first-party class,
     there are too many, or they form a cycle."""
     out, seen = [(rel, cls)], {id(cls)}
@@ -115,7 +115,7 @@ def member(model, rel: str, cls: ClassIR, name: str, static: bool | None = None,
     only static members (True: read from the class) or instance members (False) are found.
     `made(file, constructor, value)` says which values a constructor may give a name (`_built`); such a
     value is returned as ("made", file, value)."""
-    lineage = _lineage(model, rel, cls)
+    lineage = class_lineage(model, rel, cls)
     if lineage is None:
         return "unknown", f"a base class of {cls.name or 'the class'} cannot be followed"
     proof = model.cache.get("js_proving")
@@ -508,7 +508,7 @@ def _intact(model, rel: str, c: ClassIR, *, strict: bool) -> bool:
         cache[key] = False  # a cycle proves nothing
         family = [(rel, c), *_subclasses(model, rel, c)]
         cache[key] = (all(_class_kept(model, r, x, strict=strict) for r, x in family)
-                      and (not strict or all(_lineage(model, r, x) is not None for r, x in family))
+                      and (not strict or all(class_lineage(model, r, x) is not None for r, x in family))
                       and _instances_kept(model, family, strict))
     return cache[key]
 
@@ -685,7 +685,7 @@ def _on_family(model, refs: list, family: list) -> list:
 
 
 def _family(model, rel: str, cls: ClassIR) -> list:
-    return [*(_lineage(model, rel, cls) or [(rel, cls)]), *_subclasses(model, rel, cls)]
+    return [*(class_lineage(model, rel, cls) or [(rel, cls)]), *_subclasses(model, rel, cls)]
 
 
 def method_calls(model, rel: str, cls: ClassIR, name: str) -> list:
@@ -759,7 +759,7 @@ def calls_complete(model, rel: str, fn: FunctionIR) -> bool:
     cls = next((c for c in model.ir[rel].classes if fn.id in c.methods), None)
     if cls is None or fn.name is None:
         return True
-    lineage = _lineage(model, rel, cls)
+    lineage = class_lineage(model, rel, cls)
     if lineage is None or is_generator(fn) or any(_proof_refusal(model, r, c) for r, c in lineage):
         return False
     family = _family(model, rel, cls)

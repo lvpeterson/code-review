@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 
-from checks.jsengine import assumptions, verifiers
+from checks.jsengine import assumptions, keys, verifiers
 from checks.jsengine.bindings import _stmts, origins
 from checks.jsengine.exprs import (chain, is_name, is_null, is_undefined, literal_bool, nodes, pattern_names,
                                    prop_of, text)
@@ -551,6 +551,9 @@ class Prover:
         None when it contains anything else."""
         if not isinstance(e, dict):
             return None
+        read = keys.config_read(self.f.model, self.f.rel, self.scope.fn, e)
+        if read is not None:
+            return self.secret_env(read, seen)
         k = e.get("k")
         if k == "str":
             return []

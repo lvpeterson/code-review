@@ -2,7 +2,8 @@
 engine can accept?
 
 * "ok"   a non-empty literal in the code,
-* "env"  anything else that is not a function: accepted only with the env switch on (assumptions.py),
+* "env"  anything else that is not a function: accepted only with the env switch on (assumptions.py).
+         A read of the ConfigService of @nestjs/config is the environment variable of that name,
 * "bad"  empty, a function (a key resolver chooses the key itself, so it is never accepted), or
          read from an object that is changed after it is created.
 """
@@ -62,6 +63,14 @@ def _from_changed_object(model, rel, fn, a) -> bool:
                                  for o, _ in resolve_objects(model, rel, base, fn))
 
 
+def config_read(model, rel, fn, e) -> dict | None:
+    """`process.env.X` (or `process.env.X || <default>`) when `e` reads `X` from the ConfigService of
+    @nestjs/config."""
+    from checks.jsengine import auth_nestjs  # it imports this module
+
+    return auth_nestjs.config_read(model, rel, fn, e)
+
+
 def classify(model, rel, fn, a) -> str:
     if not isinstance(a, dict) or is_null(a) or is_undefined(a) or literal_bool(a) is False:
         return "bad"
@@ -69,6 +78,11 @@ def classify(model, rel, fn, a) -> str:
         return "bad"
     if literal_key(model, rel, fn, a):
         return "ok"
+    r = resolve_value(model, rel, a, fn)
+    if r is not None:
+        read = config_read(model, r[1], r[2], r[0])
+        if read is not None:
+            return classify(model, r[1], r[2], read)
     if _function_valued(model, rel, fn, a) or _from_changed_object(model, rel, fn, a):
         return "bad"
     return "env"

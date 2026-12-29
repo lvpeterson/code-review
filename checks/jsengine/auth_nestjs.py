@@ -40,6 +40,7 @@ _APP_GUARD = _CORE + "APP_GUARD"
 _AUTH_GUARD = "npm:@nestjs/passport#AuthGuard"
 _STRATEGY = "npm:@nestjs/passport#PassportStrategy"
 _JWT_SERVICE = "npm:@nestjs/jwt#JwtService"
+_CONFIG_SERVICE = "npm:@nestjs/config#ConfigService"
 _JWT_MODULE = "npm:@nestjs/jwt#JwtModule."
 _PASSPORT_MODULE = "npm:@nestjs/passport#PassportModule.register"
 _SET_METADATA = _COMMON + "SetMetadata"
@@ -322,6 +323,64 @@ def _injected(model, chain_: list, prop: str) -> str | None:
                         and not (is_name(n.get("value"), prop) and g is ctor):
                     return None
     return symbols.pop() if len(symbols) == 1 else None
+
+
+# -- ConfigService -----------------------------------------------------------------
+
+_ENV_NAME = re.compile(r"[A-Za-z_]\w*\Z")
+
+
+def config_read(model, rel, fn: FunctionIR, e) -> dict | None:
+    """What `<ConfigService>.get('X'[, default])` or `.getOrThrow('X'[, default])` reads, written as
+    the environment: `process.env.X`, `process.env.X || default`. None for anything else, such as a
+    nested name, and unless the receiver is shown to be the service of the package."""
+    if e.get("k") != "call":
+        return None
+    callee, args = e.get("callee") or {}, e.get("args") or []
+    if callee.get("k") != "member" or callee.get("prop") not in ("get", "getOrThrow") or not args \
+            or args[0].get("k") != "str" or not _ENV_NAME.match(args[0].get("v") or "") \
+            or any(a.get("k") == "spread" for a in args) \
+            or not _is_config_service(model, rel, fn, callee.get("obj") or {}):
+        return None
+    facts = _facts(model)
+    if "ConfigService" in facts.patched or facts.jwt_fields & {"get", "getOrThrow"} \
+            or _CONFIG_SERVICE in facts.provided:
+        return None
+    line = e.get("line", 0)
+    env = {"k": "member", "line": line, "prop": "env", "obj": {"k": "name", "line": line, "id": "process", "sym": None}}
+    read = {"k": "member", "line": line, "prop": args[0]["v"], "obj": env}
+    return {"k": "bin", "line": line, "op": "||", "l": read, "r": args[1]} if len(args) > 1 else read
+
+
+def _is_config_service(model, rel, fn: FunctionIR, obj: dict) -> bool:
+    """Is `obj` the ConfigService that the container gives: `this.<name>` of a class, a parameter of
+    its constructor, or the parameter of a factory that `inject` gives it?"""
+    f = model.ir[rel]
+    if obj.get("k") == "member" and is_name(obj.get("obj"), "this"):
+        held = [c for c in f.classes if c.line <= obj.get("line", 0) <= c.end_line]
+        chain_ = classes.class_lineage(model, rel, max(held, key=lambda c: c.line)) if held else None
+        return chain_ is not None and _injected(model, chain_, obj.get("prop")) == _CONFIG_SERVICE
+    if obj.get("k") != "name":
+        return False
+    at = next((i for i, p in enumerate(fn.params) if p.name == obj.get("id")), None)
+    if at is None or obj["id"] in assigned_names(fn.body) | declared_names(fn.body):
+        return False
+    if any(_constructor(model, rel, c) is fn for c in f.classes):
+        return _param_token(model, rel, fn, fn.params[at]) == _CONFIG_SERVICE
+    places = [(g.body, g) for g in f.functions]
+    places += [([d.get("args") or []], _scope(model, rel, c.line))  # `@Module({ imports: [..] })`
+               for c in f.classes for d in c.decorators]
+    given = []
+    for body, where in places:
+        for n in nodes(body):
+            props = {p.get("key"): p.get("value") for p in n.get("props") or []} if n.get("k") == "obj" else {}
+            factory = props.get("useFactory") or {}
+            if factory.get("k") != "func" or factory.get("ref") != fn.id:
+                continue
+            items = (props.get("inject") or {}).get("items") or []
+            found = _origins(model, rel, items[at], where) if at < len(items) else []
+            given.append(len(found) == 1 and found[0].kind == "npm" and _symbol(found[0].key) == _CONFIG_SERVICE)
+    return bool(given) and all(given)
 
 
 # -- JwtService --------------------------------------------------------------------
