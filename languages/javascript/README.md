@@ -311,16 +311,16 @@ Fallback tokens (a request with no token is given one):
   made by a factory or given as a parameter, `'a.b.c' + (req.query.x || '')`, a literal in `replace`,
   `reduce`, a callback or a table read by a computed key, a generator, or `req.param('t', DEV)`;
 - the token is kept with its fallback on `req`, `ctx.state` or `c.set` by an earlier middleware;
-- another class stands where the declared one is read (`useClass`, a subclass that overrides the
-  method, an object handed to a constructor, an interface token), a getter or field of `new R(req)`,
+- another class stands where the declared one is read (`useClass`, an object handed to a constructor, an interface token), a getter or field of `new R(req)`,
   or a Fastify `decorate`;
 - `{ ...require('./t') }`, a TypeScript namespace, workspace packages, and without Node only a helper
   behind a path alias;
-- a Nest guard whose subclass overrides the token method (`extract() { return h || DEV }`), or an
-  options object that is filled after it is made (`fill(o); return o.token`);
-- the fallback comes from the app itself (`({ headers, app }) => headers.x || app.dev`, Hono
-  `env(c).DEV_TOKEN`), is wrapped in the check's argument (`String(h || DEV)`, `[h, DEV].find(Boolean)`)
-  or is picked inside the check (`check({ token: h, dev: DEV })`).
+- the helper is reached through `bind`, `getInstance()` or a static instance, a deeper field
+  (`this.deps.tokens.read(req)`), an object kept in a field, a `prototype` member, a type of a namespace,
+  or a base class that cannot be followed (`extends mixin(Base)`);
+- the fallback is the application's own value read through `app.context`, `ctx.state.env`,
+  `getDecorator(..)` or Hono `c.var`, or is joined on inside the verify call itself
+  (`jwt.verify(h.concat(DEV), ..)`).
 
 Work before the check, and schemas:
 
@@ -361,6 +361,9 @@ Documentation pages:
   deeper than three, recursive helpers; one that also answers the request (`return res.status(401)...`),
   fills a cookie table in `forEach` or maps a list of header names; a check of your own that gets
   `{ token, lang: req.query.l || 'en' }` or `token || fail()`;
+- a token helper or check given an object that is also used as a whole elsewhere (`read(req, OPTIONS)`),
+  a fallback read from `app` or `env` even when it is empty, a field that a subclass gives another class,
+  or a type parameter that names the token service;
 - custom token extractors (`getToken`, `jwtFromRequest`);
 - `roles.map(..)` or `flat()` in a Nest decorator factory;
 - `await (request as any).jwtVerify()` without Node;
