@@ -1724,9 +1724,263 @@ def _may_swallow(project, sym: Symbol, prof: Profile) -> bool:
     return any(may_end(n) and any(may_deny(x) for st in n.body for x in ast.walk(st)) for n in ast.walk(sym.node))
 
 
+_SURE, _EXEMPT = "sure", "exempt"  # a way through a helper: the caller is proven, or the request needs no login
+_MAX_WAYS = 64
+_REQUEST_DATA = frozenset({"headers", "args", "cookies", "form", "values", "query_params", "GET", "POST", "META"})
+
+
+def _options_test(test: ast.AST, op: type) -> bool:
+    """`request.method == "OPTIONS"` (`op` Eq) or `!=` (`op` NotEq)."""
+    return (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], op)
+            and isinstance(test.left, ast.Attribute) and test.left.attr == "method"
+            and (dotted_name(test.left.value) or "").endswith(("request", "req"))
+            and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value == "OPTIONS")
+
+
+def _checked_exits(project, sym: Symbol, prof: Profile) -> tuple:
+    """(every way `sym` can finish without denying has run its check, every such way proves the caller).
+
+    Only the exits are judged: a denial too many never lets anyone in. A way out is good when it is under a
+    literal exemption or a positive server-side login test, has passed a check that stops an anonymous caller,
+    or has come to every place where `sym` decides to deny."""
+    if sym.kind not in ("function", "method") or not isinstance(sym.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return True, False
+    cache = project.__dict__.setdefault("_checked_exits", {})
+    key = (sym, id(sym.node), id(prof))
+    if key not in cache:
+        cache[key] = (True, False)  # helpers may call each other
+        core = _core_fn(sym.node)  # a factory: what it hands back is what a call of its answer runs
+        run = sym if core is sym.node else Symbol(sym.module, f"{sym.qualname}.{core.name}", "function", core)
+        cache[key] = _walk_exits(project, run, prof)
+    return cache[key]
+
+
+def _walk_exits(project, sym: Symbol, prof: Profile) -> tuple:
+    fn, module = sym.node, sym.module
+    denyish = _tools(project, sym, prof)[0]
+    args = fn.args
+    params = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs] if a.arg not in ("self", "cls")}
+    ev = _Ev(project, sym, prof, _req_vars(fn, params | _request_params(fn)))
+    _evidence_vars(ev)
+    svars = _server_vars(project, module, fn, prof)
+    bound: dict = {}
+    for name, value in _bindings(fn):
+        bound.setdefault(name, []).append(value)
+
+    def callee_of(call: ast.Call) -> Optional[Symbol]:
+        got = pyauth.at_call(project, sym, call)
+        return got if got is not None and got.kind in ("function", "method") else None
+
+    def proves(call: ast.Call) -> bool:
+        """The call returns only for a caller who is proven."""
+        if pyauth.optional_login(project, module, call) != "no":
+            return False
+        if _gates_caller(project, module, call, prof):
+            return True
+        got = callee_of(call)
+        return got is not None and denyish(call, False) and _checked_exits(project, got, prof) == (True, True)
+
+    def refusal(call: ast.Call) -> bool:
+        """The call is a denial and nothing else (`abort(401)`), not a check that may pass."""
+        if verifier_call(project, module, call, prof):
+            return False
+        got = callee_of(call)
+        if got is None:
+            return denyish(call, False)
+        returns, falls = _exits(got.node.body, lambda _test: None)
+        return not falls and not returns and denyish(call, False)
+
+    def unwrapped(e: Optional[ast.AST]) -> Optional[ast.AST]:
+        return e.value if isinstance(e, ast.Await) else e
+
+    def refuses(st: ast.AST) -> bool:
+        if isinstance(st, (ast.Raise, ast.Return)):
+            if pyauth._node_strength(project, sym, st) == "strong":
+                return True
+            return any(isinstance(x, ast.Call) and refusal(x) for x in ast.walk(st))
+        if isinstance(st, ast.Expr):
+            v = unwrapped(st.value)
+            return isinstance(v, ast.Call) and refusal(v)
+        if isinstance(st, (ast.With, ast.AsyncWith, ast.Try)):
+            return any(map(refuses, st.body))
+        return False
+
+    def checks(e: ast.AST) -> list:
+        return [x for x in ast.walk(e) if isinstance(x, ast.Call) and denyish(x, False) and not refusal(x)]
+
+    def always(e: ast.AST):
+        """The calls of `e` that run whenever it does; what may be skipped counts only when it is a denial."""
+        if isinstance(e, ast.Lambda):
+            return
+        if isinstance(e, ast.Call):
+            yield e
+        if isinstance(e, ast.BoolOp):
+            kids = [e.values[0]] + [v for v in e.values[1:] if isinstance(v, ast.Call) and refusal(v)]
+        elif isinstance(e, ast.IfExp):
+            kids = [e.test] + [v for v in (e.body, e.orelse) if isinstance(v, ast.Call) and refusal(v)]
+        else:
+            kids = ast.iter_child_nodes(e)
+        for child in kids:
+            yield from always(child)
+
+    def atom(t: ast.AST) -> bool:
+        """`t` being true proves the caller."""
+        if prof.server_leaf(project, module, t, svars):
+            return True
+        if isinstance(t, ast.Name):
+            values = bound.get(t.id, [])
+            return bool(values) and all(isinstance(unwrapped(v), ast.Call) and atom(unwrapped(v)) for v in values)
+        if isinstance(t, ast.Call):
+            if any(isinstance(x, ast.Attribute) and x.attr in _REQUEST_DATA for x in ast.walk(t.func)):
+                return False
+            return ev.atom(t) == _POS
+        return False
+
+    def authed(t: ast.AST, neg: bool) -> bool:
+        """This arm of `t` is reached only by a proven caller."""
+        if isinstance(t, (ast.Await, ast.NamedExpr)):
+            return authed(t.value, neg)
+        if isinstance(t, ast.BoolOp):
+            pick = all if isinstance(t.op, ast.Or) != neg else any
+            return pick(authed(v, neg) for v in t.values)
+        if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not):
+            return authed(t.operand, not neg)
+        if isinstance(t, ast.Compare) and len(t.ops) == 1:
+            op, right = t.ops[0], t.comparators[0]
+            if _presence_const(right):
+                return isinstance(op, (ast.Is, ast.Eq, ast.IsNot, ast.NotEq)) \
+                    and authed(t.left, neg != isinstance(op, (ast.Is, ast.Eq)))
+            if prof.server_leaf(project, module, t, svars):
+                return not neg and isinstance(op, ast.In) or neg and isinstance(op, ast.NotIn)
+            return isinstance(op, ast.NotEq if neg else ast.Eq) and _secret_compare(project, module, t, set())
+        if neg:
+            return isinstance(t, ast.Attribute) and t.attr in _NEG_ATTRS and prof.auth_leaf(project, module, t.value)
+        return atom(t)
+
+    def exempt(t: ast.AST, neg: bool) -> bool:
+        """This arm of `t` is reached only by a request that needs no login."""
+        if neg:
+            return _options_test(t, ast.NotEq)
+        if isinstance(t, ast.BoolOp):
+            if isinstance(t.op, ast.Or):
+                return all(exempt(v, False) or authed(v, False) for v in t.values)
+            return any(exempt(v, False) for v in t.values)
+        term = _term(project, module, t, prof)
+        return term is not None and not term[1] or _options_test(t, ast.Eq)
+
+    def stops(t: ast.AST) -> bool:
+        """A conjunct of a denial's test that does not let an anonymous caller round it."""
+        term = _term(project, module, t, prof)
+        return ev.fires(t) or bool(checks(t)) or term is not None and term[1] or _options_test(t, ast.NotEq)
+
+    def site_of(st: ast.AST) -> bool:
+        if isinstance(st, ast.If):
+            return any(map(refuses, st.body)) or any(map(refuses, st.orelse)) or bool(checks(st.test))
+        if isinstance(st, ast.Try):
+            return any(refuses(s) for h in st.handlers for s in h.body)
+        if isinstance(st, (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return)):
+            return bool(checks(st))
+        return False
+
+    sites = {id(n) for n in _own_nodes(fn) if site_of(n)}
+    bad, unsure = [False], [False]
+
+    def out(ways: set) -> None:
+        for w in ways:
+            if w != _SURE:
+                unsure[0] = True
+                if w != _EXEMPT and not sites <= w:
+                    bad[0] = True
+
+    def reach(ways: set, ids) -> set:
+        return {w if w in (_SURE, _EXEMPT) else w | frozenset(ids) for w in ways}
+
+    def run(e: Optional[ast.AST], ways: set, st: ast.AST) -> set:
+        if e is None:
+            return ways
+        calls = list(always(e))
+        if any(map(proves, calls)):
+            return {_SURE} if ways else ways
+        if any(denyish(c, False) for c in calls):
+            return reach(ways, [id(st)])
+        return ways
+
+    def walk(stmts: list, ways: set) -> set:
+        for st in stmts:
+            if not ways:
+                break
+            if len(ways) > _MAX_WAYS:
+                bad[0] = True
+                return set()
+            if isinstance(st, ast.Return):
+                ways = run(st.value, ways, st)
+                if not refuses(st):
+                    out(ways)
+                return set()
+            if isinstance(st, ast.Raise):
+                return set()
+            if isinstance(st, ast.If):
+                ways = run(st.test, ways, st)
+                arms = []
+                for body, neg in ((st.body, False), (st.orelse, True)):
+                    other = st.orelse if not neg else st.body
+                    got = ways
+                    if any(map(refuses, other)):
+                        conj = st.test.values if isinstance(st.test, ast.BoolOp) and isinstance(st.test.op, ast.And) \
+                            else [st.test]
+                        if not neg or len(conj) == 1 or all(map(stops, conj)):
+                            got = reach(got, [id(st)])
+                        if ev.cond_fires(st.test, not neg):
+                            got = {_SURE} if got else got
+                    if got - {_SURE}:
+                        if authed(st.test, neg):
+                            got = {_SURE}
+                        elif exempt(st.test, neg):
+                            got = {w if w == _SURE else _EXEMPT for w in got}
+                    arms.append(walk(body, got))
+                ways = arms[0] | arms[1]
+            elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                head = st.test if isinstance(st, ast.While) else st.iter
+                ways = run(head, ways, st)
+                inside = reach(ways, [id(n) for n in ast.walk(st) if id(n) in sites])
+                ways = walk(st.orelse, inside | walk(st.body, inside))
+            elif isinstance(st, ast.Try):
+                if id(st) in sites:
+                    ways = reach(ways, [id(st)])
+                got = walk(st.orelse, walk(st.body, ways))
+                for h in st.handlers:
+                    got |= walk(h.body, ways)
+                ways = walk(st.finalbody, got) if st.finalbody else got
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    ways = run(item.context_expr, ways, st)
+                ways = walk(st.body, ways)
+            elif isinstance(st, ast.Match):
+                ways = run(st.subject, ways, st)
+                got = set(ways)
+                for c in st.cases:
+                    got |= walk(c.body, ways)
+                ways = got
+            elif not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if refuses(st):
+                    return set()
+                ways = run(st, ways, st)
+        return ways
+
+    out(walk(fn.body, {frozenset()}))
+    return not bad[0], not bad[0] and not unsure[0]
+
+
+def _leaves_unchecked(project, sym: Symbol, prof: Profile) -> bool:
+    """A callee that denies, and can also finish without having run its check."""
+    return (sym.kind in ("function", "method") and pyauth.deny_strength(project, sym) == "strong"
+            and not _checked_exits(project, sym, prof)[0])
+
+
 def enforced(project, sym: Symbol, prof: Profile) -> bool:
     """A hook or middleware denies. A callee the arguments change, or one with a verifier, counts only when
-    what it denies cannot be passed."""
+    what it denies cannot be passed; no callee counts that can leave before its check; and an answer counts
+    only where it reaches the client."""
     roots = [sym]
     if sym.kind == "class":  # a class does not follow `self.x(...)`: its request methods do
         roots += filter(None, (find_method(project, sym, n) for n in ("dispatch", "__call__")))
@@ -1734,8 +1988,8 @@ def enforced(project, sym: Symbol, prof: Profile) -> bool:
         c for c in dict.fromkeys(c for r in roots for c in pyauth.reached(project, r)[1:])
         if (getattr(c.node, "_changed", False) or _may_swallow(project, c, prof)
             or any(isinstance(n, ast.Call) and verifier_call(project, c.module, n, prof) for n in ast.walk(c.node)))
-        and not guard_sound(project, c, prof) or _softly(project, c, prof))
-    return pyauth.body_denies(project, sym, skip=skip)
+        and not guard_sound(project, c, prof) or _softly(project, c, prof) or _leaves_unchecked(project, c, prof))
+    return pyauth.body_denies(project, sym, skip=skip, sent=True)
 
 
 def reading(project, sym: Symbol, prof: Profile) -> tuple:
