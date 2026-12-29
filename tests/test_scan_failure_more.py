@@ -64,3 +64,31 @@ def test_sca_without_json_output_stays_a_note(project, tmp_path, monkeypatch, ca
     monkeypatch.setattr(sca, "_run", lambda *a: None)
     code, _std, text = scan(project, tmp_path, monkeypatch, capsys, "--sca")
     assert code == 0 and not failed_of(text)
+
+
+# -- 3: a report that cannot be written ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("writer, name", [("print_console", "console"), ("write_json", "JSON"),
+                                          ("write_html", "HTML"), ("write_sarif", "SARIF")])
+def test_one_report_that_fails_keeps_the_others(project, tmp_path, monkeypatch, capsys, writer, name):
+    out = {k: tmp_path / f"out.{k}" for k in ("json", "html", "sarif")}
+    monkeypatch.setattr(main, writer, boom(OSError))
+    monkeypatch.setattr(sys, "argv", ["main.py", str(project), "--fail-on", "low"]
+                        + [x for k, p in out.items() for x in (f"--{k}", str(p))])
+    assert main.main() == 3
+    std = capsys.readouterr()
+    line, = [x for x in std.err.splitlines() if x.startswith("REPORT FAILED: ")]
+    assert name in line and "Traceback" in std.err
+    for kind, path in out.items():
+        assert path.exists() == (kind != name.lower())
+        if kind == name.lower():
+            assert str(path) in line and "missing or incomplete" in line
+
+
+@pytest.mark.parametrize("error", [MemoryError, KeyboardInterrupt])
+def test_report_errors_that_pass_through(project, tmp_path, monkeypatch, error):
+    monkeypatch.setattr(main, "write_json", boom(error))
+    monkeypatch.setattr(sys, "argv", ["main.py", str(project), "--json", str(tmp_path / "o.json")])
+    with pytest.raises(error):
+        main.main()

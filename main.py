@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import traceback
 from pathlib import Path
 
 from checks.dnl.helper import PreflightError
@@ -117,38 +118,46 @@ def main() -> int:
     if args.allow_path:
         apply_allowlist(results, args.allow_path)
 
-    print_console(results)
-
-    if args.json:
-        write_json(results, args.json)
-        print(f"\nwrote JSON report to {args.json}")
-
-    if args.html:
-        write_html(results, target_path, args.html)
-        print(f"\nwrote HTML report to {args.html}")
-
-    if args.sarif:
-        write_sarif(results, args.sarif)
-        print(f"\nwrote SARIF report to {args.sarif}")
+    unwritten = []
+    for name, path, write in (
+            ("console", None, lambda: print_console(results)),
+            ("JSON", args.json, lambda: write_json(results, args.json)),
+            ("HTML", args.html, lambda: write_html(results, target_path, args.html)),
+            ("SARIF", args.sarif, lambda: write_sarif(results, args.sarif))):
+        if name != "console" and not path:
+            continue
+        try:   # each on its own: one that fails must not keep the next from being written
+            write()
+            if path:
+                print(f"\nwrote {name} report to {path}")
+        except MemoryError:
+            raise
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            unwritten.append("the console report is incomplete" if path is None else
+                             f"the {name} report was not written; the file at {path} is missing or incomplete")
 
     # A degraded run can look clean on the console; repeat the reason last so it is not missed.
     degraded = list(dict.fromkeys(r.degraded for r in results if r.degraded))
     for reason in degraded:
         print(f"DEGRADED: {reason}", file=sys.stderr)
 
+    for line in unwritten:
+        print(f"REPORT FAILED: {line}", file=sys.stderr)
+
     failed = sum(1 for r in results if r.failed)
     if args.fail_on:
         worst = worst_severity(results)
         if worst and meets_or_exceeds(worst, args.fail_on):
             print(f"\nfail-on threshold '{args.fail_on}' met (worst finding: {worst})", file=sys.stderr)
-            if not failed:
+            if not failed and not unwritten:
                 return 1
 
     if failed:
         print(f"SCAN INCOMPLETE: {failed} part(s) of the scan failed; see SCAN-FAIL-001 in the report",
               file=sys.stderr)
         return 3
-    return 0
+    return 3 if unwritten else 0
 
 
 if __name__ == "__main__":
