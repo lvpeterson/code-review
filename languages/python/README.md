@@ -31,6 +31,41 @@ project-level findings when nothing else does.
   of a setting is computed from the literals at the call and what is left denies,
   or the callee denies on its whole body with every branch on a setting taken or
   not. Anything else that could deny is `unknown` (AUTH-001 at REVIEW).
+  A list, set or `**` option keeps its written value only while every use of it
+  is a known read; a second name, a hand-over, or a change in place (also of a
+  value inside it) makes it unknown. A decorator with a setting that can hand
+  back more than one function protects only if each of them runs the check.
+- **A denial that may be ended** is not proof. A handler ends what is denied
+  inside its `try`, at any depth, whatever it catches, unless every path through
+  it raises or answers with an error, and a denial in another handler of that
+  `try` is then no proof either. Where such a handler is narrow, has no `raise`
+  and guards no `raise`, `assert` or project call, a real check that follows the
+  `try` still counts (an optional login, then a check). A hook or middleware gets
+  nothing from a helper that swallows its own check. A context manager hands
+  the exception on only when it is a library's and not `suppress`, or a project's
+  own that is read and proven to. One that cannot be traced to either (a
+  parameter, a loop or `with` target, something on `self`, a method of a project
+  object, a conditional expression) is not proof. A check inside a loop that may
+  not run does not count, nor does one too many calls deep to judge. Not
+  followed, so read as a check that runs: one in a `match` case, a comprehension
+  or generator, a call of an `async def` without `await`, under a decorator that
+  swallows, or in an `except*` block. Also read as a check that runs: an error
+  answer (`return JSONResponse(..., status_code=401)`) that a FastAPI dependency
+  returns or a helper's caller drops; `partial(suppress, ...)` around a check in
+  a helper, hook or middleware; a helper that calls an object whose `__call__`
+  swallows; a handler that calls a function which denies only under a setting;
+  a check in the `else` of a `try` whose handler lets the request through;
+  in a hook, an optional login inside a `try` whose outer handler denies; and in
+  a hook or middleware, a helper that reaches a swallowing check only under a
+  setting, a helper that returns before its check when the request lacks
+  something (`if not request.headers.get("X"): return`), or a method that swallows
+  its check in a subclass of the middleware class whose `dispatch` calls it.
+  The other way round, a token loader hook followed by a second hook that tests
+  `getattr(g, "user", None)` or `g.get("user")`, or by a check inside the view,
+  is listed for review. So is a route behind a hook or middleware that calls a
+  helper which looks the user up inside a `try`, or a `with` the scan cannot read
+  through, and then denies. So is a login that tries a token first and checks the
+  session in the handler when that fails.
 - **PY-AUTHZ-004** flags a guard that is auth-named but never denies.
 - **Unparsed files** (Python 2, syntax newer than the running interpreter) get
   `REVIEW` pattern checks and one note listing them; they are never analyzed
@@ -580,19 +615,132 @@ parent already shown to be owned, or a project helper doing one of these.
 Evidence that cannot be read gives REVIEW. A role or scope requirement, or a
 route with no authentication, lowers the finding one step; it does not clear it.
 
-A DynamoDB key or item clears a call only on a full proof. The user must be the
+A DynamoDB key or item clears a call only on a proof, which has the gaps named
+below. When the check
+cannot finish a handler, the DynamoDB calls that can be found from it are listed as
+REVIEW, and a scan note names the rule that failed; a call behind an object made at
+module level (`repo = Repo(table)`) may be missing from that list. The user must be the
 verified identity (authorizer claims, the session, the logged-in user, a FastAPI
 auth dependency), compared for equality, and the dict's final content for that
-name must be readable in the function: a later `**x`, `update`, computed key,
-tuple, annotated, augmented or loop-target write, a second name for the dict, or
-a call that is given it, is not proven. The call is REVIEW when some part of the
-key or item still shows the client's data; when the client's data goes in only
-by that unread step (`item = {'user_id': sub}; fill(item, body)`, where `fill`
-is a project function), the call is clean. Key names held in constants are read
-like literal ones. A tenant or account claim counts as the user, although many
-users share it: a tenant claim beside a client-chosen `user_id` is clean. A
-token the code verifies itself with `jwt.decode`, on Lambda or inline in a Flask
-view, does not count as the user, so a correct handler still gets a finding.
+name must be readable: a later `**x`, `update`, computed key, tuple, annotated,
+augmented or loop-target write is not proven. Key names held in constants are
+read like literal ones.
+
+In Lambda handlers a key, item or values dict that leaves the function's sight
+is judged by what can be written into it: under a second name; through an
+expression (a comprehension, a serializer, a JSON round trip); taken out of a
+list or dict that holds it (a loop, a subscript, `get`, `values`, `items`); kept
+on an object, where the attribute is followed by its name through every method
+of the handler; in the caller that passed it in; and in the project functions it
+is handed to, which are read. This covers the keys and items of a batch or
+transaction however they are put into the request. A write of client data found there is judged as if
+the handler made it, and a use that is not known to be a pure read is REVIEW.
+Code that is not followed adds nothing only when the check can prove all of
+these: nothing else in the whole call is client data; every argument, and the
+object or module the method is called on, is plain data; and that receiver was
+never given client data. One proof serves names, parameters, attributes,
+module-level values and call results. It follows the usual ways of filling a
+value, not every way, so it can take a value for plain data when it is not.
+Plain data is a constant; the request, the event and the context the handler is
+given; a list or dict of plain data; what a library computes from plain data; an
+instance of a project class that defines no method (`__init__` aside) and is
+given and keeps only plain data; and a module-level value made of these, unless
+the proof sees the project fill or rebind it by name (`STEPS.append(f)` or
+`H[k] = v`, in this file or another, or `global HOOK`). Not proven, so REVIEW: a
+function, lambda, method or `partial` that is handed over, a helper under a
+project decorator included; a class that defines code, or an instance of one; a
+module-level list or dict that is appended to by name; a name or object given
+such a thing in one of the usual ways in the same function, or by a helper it is
+passed to (`p.add(step)` then `p.run(item)`, `tool.register(step)` then
+`tool.apply(item)`).
+
+**Silence is not proof of an ownership check.** Code that the scanner does not
+follow may change the record, and some such handlers get no finding at all. Not
+followed, where that code changes the item in place:
+
+- a module-level value filled some other way: passed to a function that appends
+  to it (`reg(STEPS, f)`), appended to under a second name or through what a
+  function returns (`got().append(f)`), set as an attribute (`settings.HOOK = f`,
+  `Conf.hook = f`, `setattr`), or set under a condition (`HOOK = None`, then
+  `if FLAG: HOOK = f`, or a `try` import);
+- an object given code by a decorator (`@p.step`), a chained call
+  (`p.stage('fix').add(f)`), a library function (`tool.attach(p, f)`), a second
+  name (`steps = self.steps; steps.append(f)`), a loop or `with` name, or
+  `p >> f`; also `tool.on(item).apply(f)`, a method named like a logging or table
+  call (`p.log(f)`, `p.query(f)`), `list.append(fs, f)` or `heapq.heappush`;
+- code inside square brackets, such as a validator in `Annotated[...]`
+  (`TypeAdapter(Annotated[dict, BeforeValidator(fill)])`, or the same type on a
+  model field);
+- an object that holds the item and is then filled under a second name
+  (`ctx = self.ctx; ctx.body = body`, `rows = ctx.rows; rows.append(item)`), by
+  a method that returns `self` (`OrderContext(item).set(body)`), or two
+  attributes down (`self.a.b.item = item`);
+- what a project decorator on a helper does when the helper is called with the
+  item.
+
+A list, dict or object that holds the
+item beside client data counts as client data, and an object of a project class
+holds what its constructor was given. So library code that keeps the request
+somewhere itself and is then given only the item is not seen, nor is a function
+that a module or a module-level object was given at import or in a function that
+does not use it beside the item. Also not seen: what a method or property of an
+object that holds the item returns under another name (`ctx.first().update(body)`);
+and these rarer ways of handing on an object that holds it: `me = self`,
+`[self]` or `self.method`, `self` handed on by a class that inherits the
+constructor, calling or entering the object (`ctx()`, `with ctx:`), a class or a
+library module used as the holder, a module-level object filled in another
+function, `(ctx := Ctx()).item = item`, and `partial(f, item)(body)`; nor a
+module-level list that is filled under a second name outside the function. An import is a library's only when its first package name is not one
+the project has. Project code that is missing is REVIEW: a relative import, a
+name the module found does not define (a missing re-export or base class), a
+method of a project object that is not followed (unless the class has a library's
+base, which may be where the method is), a file that did not parse, and
+code past the value flow's depth and frame limits. So are a callable with no
+name (`handlers[0](row)`) and a chain of more than 80 names.
+
+An item that comes from an object (a method's result, an attribute,
+`model_dump()`, `asdict()`, a builder chain) is REVIEW once the object, its
+constructor included, is given client data that can reach a key name or a name
+that is not read; client data stored under another readable name (`o.title`) does
+not count. A model made from a loaded row (`o = Order(**row)`) is the exception: what
+changes it before `o.model_dump()` is written back is not seen. A comprehension's variable stands for the elements of its list, and a
+helper with one `return` is read for a batch or transaction entry.
+
+Claims that the
+client can write over (`c = claims; c.update(body)`) are not the user. In web
+routes a dict that is given away is still not proven, but it is not followed.
+
+A row the handler loaded and writes back (`put_item(Item=row)`, or a copy,
+spread, union or comprehension of it, however the row was reached) is its own
+only while the client cannot replace the column that names the owner:
+`row.update(body)`, `{**row, **body}`, `row[k] = body[k]` and
+`row['user_id'] = body['user_id']` are reported; `row['title'] = body['title']`,
+a key from a literal or constant list of other names, and `row.update(body)`
+followed by an unconditional `row['user_id'] = sub` are not. A key attribute
+given a client value by name, other than the one that loaded the row, is still
+reported. The owner and key names come from the table definition and the `Key`
+that loaded the row; with neither, names that look like a key or an owner column
+count.
+
+Only the claims that name one user (`sub`, `username`, `cognito:username`,
+`email`, `uid`, `user_id`, `oid`, `principalId` and the like) are the user's own
+id. Any other claim (`custom:tenant_id`, `custom:tid`, `custom:role`,
+`account_id`), any claim held in a tenant-named column, and a claim whose name
+is not read are shared by many users. A column names a person when it has a
+person word (`user`, `owner`, `employee`, `patient`, `staff`, `teacher`,
+`doctor`, `worker` and the like, as in `user_id` or `userEmail`), unless the name
+without `id` ends in a tenant word; `agent` and `contact` are not person words.
+Beside such a column, or a value that starts `USER#`, `OWNER#` or `MEMBER#`
+(built with an f-string, `+`, `%` or `format`), whose value the client chooses,
+it clears nothing, with or without a table definition, in a key, an item or a
+query filter (string or `Attr`), and neither does a condition on it. Beside an
+ordinary id (`order_id`) it clears as the user does (tenant isolation). On
+Lambda, a token the handler verifies itself with `jwt.decode`, `algorithms` the
+client does not choose and a key of the server's counts as the user; the client
+may choose which key (`JWKS[kid]`), not supply it. In a Flask view a token
+verified this way still does not count. A key dict passed to a function as a
+parameter is read from the caller's argument, and is REVIEW when that cannot be
+done.
 
 Key names come from Terraform `aws_dynamodb_table`, SAM, CloudFormation and
 serverless tables, and boto3 `create_table`, indexes included. A declaration is
@@ -613,8 +761,9 @@ partition key the client has no say in. Without one:
   value; also when the user is the whole key, is in `pk` (or in `id` beside
   `sk`), or stands opposite a range-only query condition. A scan note counts the
   calls that only the column name cleared. A user in any other column (`sk`,
-  `range`) is REVIEW; `username`, `email`, `uid`, `userSub` and `cognito_sub`
-  are not recognised as owner names, so they are REVIEW too. A query
+  `range`) is REVIEW. In a Lambda handler `username`, `email`, `uid`, `userSub`
+  and `cognito_sub` name the owner only when the value is the matching claim
+  (`cognito:username`, `email`, `sub`); with another claim they are REVIEW. A query
   `FilterExpression` string `owner = :u`, AND-ed comparisons only, also clears.
 - `update_item` and `put_item` can create an item under a partition the client
   chose: with an owner-named column they are REVIEW low. A `put_item` with a
@@ -625,13 +774,19 @@ A `ConditionExpression` or a comparison of the loaded object that only repeats a
 value the key already gave the user clears nothing. A condition string with an
 unresolved placeholder, `or`, `not` or `<>` clears nothing.
 
-`batch_get_item`, `batch_write_item`, `transact_get_items`,
-`transact_write_items`, PartiQL statements, `scan` and paginators are not
-analysed. `put_item` and `delete_item` on a `batch_writer` in a Lambda handler
-are judged like the table's, but without its table definition. In web routes
-only `get_item` is checked for ownership: `query`, `put_item`, `update_item` and
-`delete_item` there are not. A scan note says what of this applies, with the
-count and first places of the unanalysed calls.
+In Lambda handlers each Key, Item and ConditionExpression of `batch_get_item`,
+`batch_write_item`, `transact_get_items` and `transact_write_items` is judged
+like the single call. A slice, a sorted copy, a loop over chunks or a list
+received as a parameter has the entries of its list. A request that cannot be
+read is REVIEW when client data reaches it, and a request list filled in place
+that cannot be read is REVIEW when the handler has client data at all. A check of
+the returned items against the user is not credited for a batch or transaction
+read. `put_item` and `delete_item` on a
+`batch_writer` are judged like the table's, but without its table definition.
+PartiQL statements, `scan` and paginators are not analysed. In web routes only
+`get_item` is checked for ownership: `query`, `put_item`, `update_item`,
+`delete_item`, batches and transactions there are not. A scan note says what of
+this applies, with the count and first places of the unanalysed calls.
 
 ### What clears PY-DES-001
 
@@ -669,7 +824,7 @@ The same holds where its denial rests on such a function, class or dependency, a
 Which file an import loads:
 
 - Every folder above the importing file may be on the run-time path. The nearest folder with a `pyproject.toml`, `setup.py`, `setup.cfg` or `manage.py` hides the folders above it. A folder named like a standard-library module is searched like any other.
-- With no file there, a project file (tests left out) whose path ends in the dotted name is read. A check found only that way is for review: an installed package may have the same name. A bare name is read that way only for a check.
+- With no file there, a project file (tests left out) whose path ends in the dotted name is read. Whatever is read that way counts as a second meaning of the name, wherever it is used (a check, helper, hook, middleware, base class, router, alias, settings string, setting taken by name or star import), so it is for review: an installed package may have the same name. A bare name is read that way only for a check.
 - Of several files that match, one counts only if it may have the imported name. With none, the import is the library's.
 - `from package.module import name` loads the module; only `name` is looked up in what `package/module` binds, and a package's own binding comes before its submodule of that name.
 - A relative import counts folders. One that climbs out of the scan, or past the marked folder to a file that is not there, is read as unknown.
@@ -693,6 +848,11 @@ flask-restful one and the GraphQL one, which has its own note.
 - Flask, FastAPI and Django: a check replaced by `setattr` or `__dict__`, or by assigning to a library's attribute (`flask_login.login_required = ...`), is read as written, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a name bound in a class body and used as a decorator in that class is read as the module's, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a decorator that hands back the bare function on a setting (`if settings.DEBUG: return f`) is read as always wrapping it, unless it also takes a switch, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: in a decorator, dependency or helper, a check that is defined but never called, or that compares with the wrong value (`== 0` for a missing user), counts as a check.
+- Flask, FastAPI and Django: a denial in a `match` case, a comprehension or generator, an `async def` called without `await`, a function under a decorator that swallows, or an `except*` block is read as one that runs, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: `max` or `min` of a list option and a default is taken for a read, though it can hand back the list itself, so a change made through it is not seen.
+- Flask, FastAPI and Django: in a hook or middleware, a check in a helper that loops over an empty list counts as a check.
+- Flask, FastAPI and Django: helpers that call each other can be read as denying when one of them returns without a check.
 - Flask, FastAPI and Django: in a `before_request` hook or middleware, options changed in place before the test, a user replaced by a constant (`if user is None: user = "anon"`), a check skipped for a request header, and a check defined inside a helper and never called are not all seen, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: an app object bound twice in the same words (`app = Flask(__name__)`, a hook, then `app = Flask(__name__)` again) is read as one app, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: an ownership helper that matches two files only by the ending of its path gives no finding at all, not even a review.
@@ -728,10 +888,16 @@ Object, property and function level authorization
 - `request.auth`, `jwt` current user helpers, `Security`, `get_list_or_404` and `find_by_id` style loads are not all sources.
 - `or_(owner == user, public == True)` and `filter(region=user.region)` count as limited to the user; `owner__in=[request.user, None]` counts as owned.
 - A plain `begins_with(sub)` condition counts as limited; `sub` in a non-key `Key` attribute or in an SQL comment reads as scoping.
-- DynamoDB `batch_get_item`, `batch_write_item`, `transact_get_items`, `transact_write_items`, PartiQL statements, `scan` and paginators are not read as keyed access; in web routes neither are `query`, `put_item`, `update_item` and `delete_item`.
+- Functions under the route decorators of Powertools' event handler (`@app.get(...)` of an `APIGatewayRestResolver`) are not read as handlers for whose data they reach, so a key the client chooses there gives no finding. A scan note says so.
+- DynamoDB PartiQL statements, `scan` and paginators are not read as keyed access; in web routes neither are `query`, `put_item`, `update_item`, `delete_item`, batches and transactions.
+- A DynamoDB key or item that a function changes without being given it (a module-level dict, a nested dict reached through a second name such as `c = event['requestContext']; c['authorizer'].update(body)`) is not followed. A method called on what another method returns (`Rec(sub).apply(body).save()`) is not followed at all, so a DynamoDB call inside it is not checked. What an object keeps is not always followed when its own method sends it: a field set from the client by the constructor or from outside (`o.owner = body['u']` then `o.save()`), or by a chain (`r = Rec(sub).apply(body)` then `r.save()`). Neither is a model made from a loaded row and changed (`o = Order(**row); o.owner = body['u']`, `o.model_copy(update=body)`, then `put_item(Item=o.model_dump())`). Library code that kept the request and is given only the item (`app.apply(item)`) is not seen.
+- A tenant or account claim beside a client value in a column that does not name a person (`sk`, `member`, `participant_id`, a composite such as `f'ITEM#{id}'`) is clean, as is a check of the loaded object's tenant on a client-chosen user's key.
+- Library code given only a key or item is trusted not to write client data into it; an absolute import the project does not have is taken for a library.
+- A loaded row written back with a key attribute of an ordinary name (`name`, `slug`) replaced is clean when neither a table definition nor the loading `Key` shows the key names.
+- A batch or transaction call that no handler reaches is neither checked nor listed.
 - Without readable key names, a `pk` holding the user is trusted to be the partition key, an owner-named column is trusted to hold the owner, and a `put_item` with no client-chosen attribute that looks like a key (`{'tenant': ..., 'user_id': sub}`) is clean.
 - A DynamoDB table declared by CDK, in a console or by a module without `hash_key` is not seen, so a declaration read elsewhere speaks for it; a template under `examples/` counts as one. An environment variable changed through an alias of `os.environ`, by `load_dotenv(override=True)`, in CDK `environment=` or in a template without `AWS::` text is not seen.
-- A key passed to a function as a parameter is not laid out: a `ConditionExpression` beside it is read as a real check.
+- Beside a key passed to a function as a parameter, a `ConditionExpression` is read as a real check.
 - An environment variable is resolved from Lambda definitions in Terraform and templates: a service that gets the same name from somewhere else (a container definition, a shell) is assumed to get the same table.
 - A self-referencing foreign key (`Order.objects.get(pk=item_id, order=order_id)`) is credited; a key overwritten through an alias after `pk=sub` is not seen.
 - An intermediate name (`shop = order.shop`) is still treated as owned; `.get()` and `.filter_by()` on a relation of a loaded object are not load sites.
@@ -795,6 +961,7 @@ Routes and frameworks
 
 ### Known limits: what may be reported more than needed
 
+- A login check inside a `try` whose handler may swallow it (see above), inside a project context manager the scan cannot read through, or inside a loop that may not run, is REVIEW; so is a list option handed to a helper.
 - A check called with arguments is REVIEW when its login test rests on a setting: a helper or lookup that reads one, a comparison with a setting beside another test (`role and ...` is fine, `request.path == only and ...` is not), a role test beside a switch whose value is not a literal, both branches of a setting denying with nothing after them, and a hook or middleware whose helper a setting changes and whose soundness cannot be shown.
 - A branch on `DEBUG` or a list edit that cannot be read makes the value unknown (REVIEW), including `if "test" in sys.argv` edits; nested `DEBUG=True` fallbacks are REVIEW low.
 - One write that cannot be linked to an app can mark views or apps incomplete (REVIEW on missing settings).
@@ -809,7 +976,7 @@ Routes and frameworks
 - `and_()`, a variable-separator `join`, attribute calls inside filter arguments, external scoping managers and `request.user.visible(qs)` give REVIEW.
 - A route on an app object whose constructor is out of sight is listed by both Flask and FastAPI; duplicate findings are merged, but a Flask-only rule can still fire on a FastAPI route.
 - After one permission class that allows every read, later loads in the same route can be rated REVIEW.
-- A DynamoDB key built by a helper, a spread that is not a readable dict after the user's column, or a second name for the dict is REVIEW even when the server built it, if another part of the key is the client's.
+- A DynamoDB key built by a helper, or a spread that is not a readable dict after the user's column (in web routes also a second name for the dict), is REVIEW even when the server built it, if another part of the key is the client's.
 - `repo.query(**body)` and tuple-unpacked keys give REVIEW; a `put_item` with no key entry, or with the user outside the key, is REVIEW.
 - DRF `get_queryset` filtered by a request value gives two findings; `IsOwner | AllowAny` is REVIEW low; nested routes may report twice; routes past the analysis cap lose the user marks.
 - Parameterised raw `SELECT` and attribute stores on non-model locals count as writes on function views under `users/` (REVIEW low).

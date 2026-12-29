@@ -63,6 +63,10 @@ EXCLUDED_EDGES = {("aws_lambda", "tf_graph"), ("py.rules_flows", "tf_graph"), ("
 # directory, or a user type named like OWIN's AuthenticationManager): they do not count towards the dotnet row.
 CORE_NEVER_EMITTED = {"DNL-INT-004", "DNL-XXE-002", "DNL-SESS-006", "DNL-SESS-007", "DNL-LOG-002"}
 
+# Java's older analyzer still builds these, and its caller drops them: they do not count for java
+# (languages/java/spring_combined.py).
+from languages.java.spring_combined import REPLACED  # noqa: E402
+
 # Families whose analyzers can mark a finding as sitting on an API surface
 # (see core.owasp_web.api_surface_for); the rest only get API tags from
 # "always" rules.
@@ -288,7 +292,7 @@ def _family_map() -> dict[str, frozenset[str]]:
     """Families of every id the coverage table counts (the scanned ids plus the DNL- ids
     dotnet runs), worked out once: the table asks for each family in turn."""
     dnl = dnl_ids_for_dotnet()
-    out = {rid: frozenset(families_of(rid)) for rid in rule_ids()}
+    out = {rid: frozenset(families_of(rid) - ({"java"} if rid in REPLACED else set())) for rid in rule_ids()}
     out.update({rid: frozenset({"dotnet"}) for rid in dnl})
     return out
 

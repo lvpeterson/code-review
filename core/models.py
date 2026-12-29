@@ -142,7 +142,9 @@ class EntryPoint:
 
     kind: str  # "Scheduled" | "KafkaListener" | "RabbitListener" | "JmsListener" | "EventListener" |
     # "MessageMapping" | "QueryMapping" | "MutationMapping" | "SubscriptionMapping" | "SchemaMapping" |
-    # "ServiceActivator" | "InboundChannelAdapter" | "ReadOperation" | "WriteOperation" | "DeleteOperation"
+    # "ServiceActivator" | "InboundChannelAdapter" | "ReadOperation" | "WriteOperation" | "DeleteOperation" |
+    # "ManagedOperation" | "Filter" | "HandlerInterceptor" | "CloudStreamFunction" | "QuartzJob" |
+    # "WebSocketHandler" | "CommandLineRunner" | "ApplicationRunner" | "ContainerRequestFilter"
     detail: str  # e.g. a cron expression, a topic/queue/destination name, an event type -- "" if not resolvable
     handler_name: str
     file: str
@@ -227,3 +229,9 @@ class ScanResult:
     # Places the analyzer could not evaluate (file, line, reason); a verdict
     # that depends on one is reported as unknown, never as safe.
     analysis_gaps: list[tuple[str, int, str]] = field(default_factory=list)
+    # Result-level API surface for findings that carry no route (e.g. config
+    # findings). None means "decide from the framework", as before.
+    api_surface: Optional[bool] = None
+    # Set when this result stands for a part of the scan that failed (core/failures.py): what failed, where and
+    # what was not checked. None otherwise.
+    failed: Optional[str] = None

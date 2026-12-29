@@ -10,10 +10,12 @@ from checks.dnl.helper import PreflightError
 import languages  # noqa: F401  (import triggers analyzer registration)
 from languages.go import model as go_model
 from core.coverage import linked_folders, not_analysed
+from core.failures import copies, expect, part
 from core.links import network_links, refusal
 from core.models import ScanResult
 from core.owasp_web import tag_results
 from core.registry import get_analyzer
+from core.unread import terraform_unread, unread_files
 from languages.sql.adapter import scan_run, set_reporting
 from languages import crypto, dotnet, dotnet_legacy, go, infra, java, javascript, php, python, ruby, sql
 
@@ -57,9 +59,19 @@ def enumerate_target(
         raise PreflightError(refusal(links))
     with scan_run():
         results = _enumerate(target_path, force_language, force_framework, allow_degraded)
-    note = linked_folders(target_path)
-    if note and results:
-        results[0].notes.append(note)
+    with part(results, "scanner", "Terraform", "checking that Terraform was read",
+              "whether Terraform context is missing from the other results"):
+        terraform_unread(target_path, results)
+    with part(results, "scanner", "linked folders", "listing linked folders that were not read a second time",
+              "whether any linked folder was left unread"):
+        note = linked_folders(target_path)
+        if note and results:
+            results[0].notes.append(note)
+    with part(results, "scanner", "unread files", "looking for files that could not be read",
+              "whether every file could be read"):
+        unread = unread_files(target_path, results, force_language)
+        if unread is not None:
+            results.append(unread)
     return results
 
 
@@ -71,21 +83,43 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
         module = LANGUAGE_MODULES.get(force_language)
         if module is None:
             raise ValueError(f"Unknown --language '{force_language}'. Known: {', '.join(LANGUAGE_MODULES)}")
-        frameworks = [force_framework] if force_framework else module.detector.detect_frameworks(target_path)
-        _run_frameworks(target_path, force_language, frameworks, results, allow_degraded)
-        tag_results(results)
+        if force_framework and hasattr(module.detector, "reset_cache"):
+            module.detector.reset_cache()    # detection, which would do it, is skipped
+        frameworks = [force_framework] if force_framework else None
+        if frameworks is None:
+            with part(results, force_language, "all frameworks", "framework detection",
+                      f"any of the {force_language} code"):
+                frameworks = expect(module.detector.detect_frameworks(target_path), (list, tuple))
+        if frameworks is not None:
+            _run_frameworks(target_path, force_language, frameworks, results, allow_degraded)
+        _tag(results)
         return results
 
     for language_name, module in LANGUAGE_MODULES.items():
-        if not module.detector.detect_language(target_path):
+        frameworks = None
+        # A detection that fails is a failed language, never "not present".
+        with part(results, language_name, "all frameworks", "language and framework detection",
+                  f"any of the {language_name} code, if the project has some"):
+            if module.detector.detect_language(target_path):
+                frameworks = expect(module.detector.detect_frameworks(target_path), (list, tuple))
+        if frameworks is None:
             continue
-        frameworks = module.detector.detect_frameworks(target_path)
         # One preparation (one helper run) serves every .NET package in this scan.
         prepared = _run_frameworks(target_path, language_name, frameworks, results, allow_degraded, prepared) or prepared
 
-    _drop_repeated_php(results)
-    tag_results(results)
+    with part(results, "scanner", "duplicate removal", "removing repeated PHP findings",
+              "nothing is left out, but some PHP findings can be listed twice"):
+        kept = copies(results)
+        _drop_repeated_php(kept)
+        results[:] = kept
+    _tag(results)
     return results
+
+
+def _tag(results: list[ScanResult]) -> None:
+    with part(results, "scanner", "OWASP tagging", "adding OWASP categories to findings",
+              "the OWASP categories of the findings"):
+        tag_results(results)
 
 
 def _drop_repeated_php(results: list[ScanResult]) -> None:
@@ -109,32 +143,72 @@ def _report_not_analysed(results: list[ScanResult], target_path: Path, language_
         results.append(result)
 
 
+def _report_without_failed(results: list[ScanResult], start: int, frameworks: list[str], run) -> None:
+    """A SQL dialect leaves out a hit that another dialect reports. When that other one failed, the hit would be
+    in no report: the rest report again without it as a partner."""
+    reporting = list(frameworks)
+    while True:
+        failed = {r.framework for r in results[start:] if r.failed}
+        if not failed.intersection(reporting):
+            return
+        reporting = [fw for fw in reporting if fw not in failed]
+        set_reporting(reporting)
+        for i in range(start, len(results)):
+            if results[i].framework in reporting and not results[i].failed and get_analyzer("sql", results[i].framework):
+                again: list[ScanResult] = []
+                run(results[i].framework, again)
+                if again[0].failed:
+                    results.append(again[0])   # the first answer stays
+                else:
+                    results[i] = again[0]
+
+
 def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str], results: list[ScanResult],
                     allow_degraded: bool = False, prepared: bool = False) -> bool:
     """Run the analyzers of one language. Returns True when the shared .NET model is
     prepared (here or by an earlier call), so the caller does not prepare it again."""
     if not frameworks:
         print(f"[{language_name}] language detected but no known framework matched -- skipping deep-dive")
-        _report_not_analysed(results, target_path, language_name)
+        with part(results, language_name, "unsupported", "reporting code that was not analysed",
+                  f"any of the {language_name} code"):
+            _report_not_analysed(results, target_path, language_name)
         return False
 
     start = len(results)
+    ready = False
 
-    if language_name in _DOTNET_PACKAGES and not prepared:
-        # Fail fast (PreflightError -> CLI exit 2) before any analyzer runs.
-        project.prepare(target_path, allow_degraded)
-        prepared = True
-    if language_name in _DOTNET_PACKAGES:
-        # The analyzers route work to a framework that actually runs (see languages/dotnet/analyzers).
-        project.get_model(target_path).cache.setdefault("running", {})[language_name] = list(frameworks)
+    with part(results, language_name, "all frameworks", "preparing the model", f"any of the {language_name} code"):
+        if language_name in _DOTNET_PACKAGES and not prepared:
+            # Fail fast (PreflightError -> CLI exit 2) before any analyzer runs.
+            project.prepare(target_path, allow_degraded)
+            prepared = True
+        if language_name in _DOTNET_PACKAGES:
+            # The analyzers route work to a framework that actually runs (see languages/dotnet/analyzers).
+            project.get_model(target_path).cache.setdefault("running", {})[language_name] = list(frameworks)
 
-    if language_name == "go":
-        # Same fail-fast contract: PreflightError -> CLI exit 2.
-        go_model.prepare(target_path, allow_degraded).cache["enumerated"] = [
-            fw for fw in frameworks if fw != "config" and get_analyzer(language_name, fw) is not None]
+        if language_name == "go":
+            # Same fail-fast contract: PreflightError -> CLI exit 2.
+            go_model.prepare(target_path, allow_degraded).cache["enumerated"] = [
+                fw for fw in frameworks if fw != "config" and get_analyzer(language_name, fw) is not None]
 
-    if language_name == "sql":
-        set_reporting(frameworks)   # the dialects that report: a hit is merged only with these
+        if language_name == "sql":
+            set_reporting(frameworks)   # the dialects that report: a hit is merged only with these
+        ready = True
+    if not ready:
+        return prepared and language_name in _DOTNET_PACKAGES
+
+    def run(framework: str, out: list[ScanResult]) -> None:
+        with part(out, language_name, framework, "running the analyzer",
+                  f"the {language_name} code with the {framework} rules"):
+            analyzer_cls = get_analyzer(language_name, framework)
+            if analyzer_cls is None:
+                print(f"[{language_name}/{framework}] detected but no analyzer registered yet")
+                _report_not_analysed(out, target_path, language_name, framework)
+                return
+
+            analyzer = analyzer_cls(target_path)
+            analyzer.peer_frameworks = list(frameworks)
+            out.append(expect(analyzer.analyze(), ScanResult))
 
     # Analyzers that share one engine per scan (Ruby) learn here which of them
     # run, so project-level gaps and findings are reported exactly once.
@@ -145,17 +219,14 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
             break
 
     for framework in frameworks:
-        analyzer_cls = get_analyzer(language_name, framework)
-        if analyzer_cls is None:
-            print(f"[{language_name}/{framework}] detected but no analyzer registered yet")
-            _report_not_analysed(results, target_path, language_name, framework)
-            continue
-
-        analyzer = analyzer_cls(target_path)
-        analyzer.peer_frameworks = list(frameworks)
-        results.append(analyzer.analyze())
+        run(framework, results)
+    if language_name == "sql":
+        _report_without_failed(results, start, frameworks, run)
 
     module = LANGUAGE_MODULES.get(language_name)
     if module is not None and hasattr(module, "postprocess"):
-        results[start:] = module.postprocess(results[start:])
+        with part(results, language_name, "all frameworks", "postprocess",
+                  "the pass across the analyzers' results (merging, adding routes and notes)"):
+            done = copies([r for r in results[start:] if not r.failed])
+            results[start:] = expect(module.postprocess(done), list, ScanResult) + [r for r in results[start:] if r.failed]
     return prepared and language_name in _DOTNET_PACKAGES

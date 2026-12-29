@@ -539,7 +539,8 @@ def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_pa
         methods_badges += '<span class="badge" title="No include() chain from the root URLconf reaches this route">not reached from ROOT_URLCONF</span>'
     auth_state = meta.get("auth_state")
     auth_meta = route.meta.get("auth") if isinstance(route.meta, dict) else None
-    state = auth_meta.get("state") if isinstance(auth_meta, dict) else None
+    # A language that also fills `auth_state` (Java) keeps the row below, which shows its reason.
+    state = auth_meta.get("state") if isinstance(auth_meta, dict) and not auth_state else None
     if state == "unknown":
         # Never render an unresolved verdict as covered.
         status_sev = auth_finding.severity if auth_finding is not None else "medium"

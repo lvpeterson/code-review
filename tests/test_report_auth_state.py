@@ -4,6 +4,7 @@ import re
 from core.allowlist import MISSING_AUTH_IDS, apply_allowlist
 from core.html_report import render_html
 from core.models import Finding, Route, ScanResult
+from core.report import print_console
 
 
 def _route(state, path="/x", **kw):
@@ -58,3 +59,13 @@ def test_allowlist_covers_ruby_missing_auth():
     r = ScanResult(language="ruby", framework="rails", routes=[route], findings=[f])
     apply_allowlist([r], ["/health"])
     assert r.findings == []
+
+
+def test_a_language_with_its_own_auth_state_keeps_its_row_and_console(capsys):
+    """Java fills meta["auth"] too, and the older keys that carry its reason."""
+    route = Route(path="/x", methods=["GET"], handler_name="x", file="A.java", line=2,
+                  meta={"auth": {"state": "unknown", "source": "", "reason": "why it is not known", "ignored": False},
+                        "auth_state": "unknown", "auth_unresolved": "why it is not known"})
+    assert "unresolved: why it is not known (REVIEW)" in _rows(_render(route))[0]
+    print_console([ScanResult(language="java", framework="spring", routes=[route])])
+    assert "auth states" not in capsys.readouterr().out

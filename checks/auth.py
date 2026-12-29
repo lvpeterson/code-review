@@ -25,12 +25,14 @@ def check_missing_auth_indicator(routes: list[Route], known_auth_indicators: set
     """
     findings: list[Finding] = []
     for route in routes:
-        if route.explicit_access:
+        # a route whose auth could not be told keeps no claim from its annotations
+        unresolved = route.meta.get("auth_unresolved")
+        if route.explicit_access and not unresolved:
             # @PermitAll/@DenyAll is a developer's own explicit statement
             # about this route's access -- exactly the confirmation this
             # check exists to ask for, not a gap to flag.
             continue
-        if any(indicator in known_auth_indicators for indicator in route.auth_decorators):
+        if not unresolved and any(indicator in known_auth_indicators for indicator in route.auth_decorators):
             continue
 
         severity = "medium" if _SENSITIVE_METHODS & set(route.methods) else "low"

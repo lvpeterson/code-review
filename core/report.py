@@ -39,7 +39,8 @@ def print_console(results: list[ScanResult]) -> None:
                 print(f"  gap: {gfile}:{gline} -- {greason}")
             if len(result.analysis_gaps) > 10:
                 print(f"  ... {len(result.analysis_gaps) - 10} more (all gaps are in the JSON and HTML reports)")
-        auth_states = [(r.meta.get("auth") or {}).get("state") for r in result.routes if isinstance(r.meta, dict)]
+        auth_states = [(r.meta.get("auth") or {}).get("state") for r in result.routes
+                       if isinstance(r.meta, dict) and not r.meta.get("auth_state")]
         if any(auth_states):
             counts = {s: auth_states.count(s) for s in ("protected", "anonymous", "unprotected", "unknown")}
             print("auth states: " + ", ".join(f"{s} {n}" for s, n in counts.items() if n))
@@ -52,6 +53,9 @@ def print_console(results: list[ScanResult]) -> None:
             # An analyzer that could not resolve auth (ASP.NET Core) says so: "?" is not "unprotected".
             if not route.auth_decorators and (route.meta.get("auth") or {}).get("state") == "unknown":
                 auth = "?"
+            state = (route.meta.get("auth") or {}).get("state")
+            if result.language == "java" and route.auth_decorators and state not in (None, "protected"):
+                auth += f" [{state}]"    # the annotation alone does not say it protects
             marks = [text for key, text in _ROUTE_MARKS if route.meta.get(key)]
             tail = f"  ({'; '.join(marks)})" if marks else ""
             print(f"  [{methods}] {route.path} -> {route.handler_name}  ({route.file}:{route.line})  auth={auth}{tail}")
@@ -107,7 +111,7 @@ def _finding_to_dict(finding: Finding) -> dict:
 
 
 def _scan_result_to_dict(result: ScanResult) -> dict:
-    return {
+    data = {
         "language": result.language,
         "framework": result.framework,
         "routes": [asdict(route) for route in result.routes],
@@ -118,6 +122,9 @@ def _scan_result_to_dict(result: ScanResult) -> dict:
         "analysis_gaps": [list(g) for g in result.analysis_gaps],
         "global_auth_source": list(result.global_auth_source) if result.global_auth_source else None,
     }
+    if result.failed:
+        data["failed"] = result.failed
+    return data
 
 
 def write_json(results: list[ScanResult], out_path: Path) -> None:
