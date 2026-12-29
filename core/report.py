@@ -94,7 +94,7 @@ def _finding_to_dict(finding: Finding) -> dict:
 
 
 def _scan_result_to_dict(result: ScanResult) -> dict:
-    return {
+    data = {
         "language": result.language,
         "framework": result.framework,
         "routes": [asdict(route) for route in result.routes],
@@ -104,6 +104,9 @@ def _scan_result_to_dict(result: ScanResult) -> dict:
         "degraded": result.degraded,
         "global_auth_source": list(result.global_auth_source) if result.global_auth_source else None,
     }
+    if result.failed:
+        data["failed"] = result.failed
+    return data
 
 
 def write_json(results: list[ScanResult], out_path: Path) -> None:
