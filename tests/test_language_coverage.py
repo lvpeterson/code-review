@@ -43,14 +43,12 @@ def test_language_without_a_known_framework_is_reported(tmp_path, language, file
     assert finding.owasp
 
 
-def test_detected_framework_without_an_analyzer_is_reported(tmp_path):
-    # Koa is detected but has no analyzer yet: the language is still reported, naming the framework.
+def test_a_koa_project_is_analysed(tmp_path):
     _write(tmp_path, "package.json", '{"dependencies": {"koa": "2"}}')
     _write(tmp_path, "a.js", "let a = 1\n")
-    ((result, finding),) = _cov(enumerate_target(tmp_path))
-    assert (result.language, result.framework) == ("javascript", "koa")
-    assert (finding.severity, finding.confidence) == ("medium", "REVIEW")
-    assert "koa" in finding.description
+    results = enumerate_target(tmp_path, allow_degraded=True)
+    assert _cov(results) == []
+    assert ("javascript", "koa") in {(r.language, r.framework) for r in results}
 
 
 def test_plain_python_runs_the_generic_analyzer_and_is_not_reported(tmp_path):

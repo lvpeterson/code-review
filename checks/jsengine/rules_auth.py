@@ -15,7 +15,9 @@ _GAPS_NOTE = (
     "package under a name the scanner does not know (`app.use(require('my-settings').prefix, auth)`), so "
     "it covers only that path; (2) a function assigns another router to its own parameter before it adds "
     "the login check, so the router it was called with has none; (3) a test file replaces the login check "
-    "and is loaded through a renamed `module.require` or `import.meta`. "
+    "and is loaded through a renamed `module.require` or `import.meta`; (4) the client address is "
+    "written indirectly, or a validation schema is changed by a hidden getter or `eval`; (5) a Next.js "
+    "handler gives better-auth `getSession` headers that the code built itself. "
     "Other cases: languages/javascript/README.md, "
     "\"Known gaps with both switches off\".")
 

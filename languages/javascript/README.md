@@ -1,19 +1,19 @@
-# JavaScript/TypeScript: express, hono (engine), nextjs (tree-sitter)
+# JavaScript/TypeScript: express, hono, nextjs, fastify, koa, nestjs, node
 
 ## Engine
 
-Express and Hono run on a TypeScript-compiler engine. A Node helper
+Every framework runs on one TypeScript-compiler engine. A Node helper
 (`tools/ts-ir`, `typescript` pinned to 5.6.3) lowers every JS/TS file into an
 intermediate representation (IR v1, schema in `tools/ts-ir/SCHEMA.md`); the Python
 engine in `checks/jsengine/` resolves imports and bindings, router mounts, middleware
 order and authentication on that IR. The project model (`checks/jsengine/project.py`)
 reads the root and workspace `package.json` files and `tsconfig*.json`, skips
 generated/minified/oversized files (each skip is counted in a scan note) and is built
-once per scan; both analyzers share it.
+once per scan; all analyzers share it.
 
 ### Helper setup
 
-Node 18+ must be on PATH. The helper dependencies are installed on first use
+Node 18+ must be on PATH, for Next.js as for every other framework. The helper dependencies are installed on first use
 (`npm ci --omit=dev` in `tools/ts-ir`; needs npm). If Node or the install is missing the
 scan exits with code 2 and prints the steps.
 
@@ -31,8 +31,26 @@ keep their full IR.
 `detector.detect_frameworks` reads the root and every workspace `package.json`:
 `express`; `hono` or any `@hono/*`; `next` or a `next.config.*`; `fastify`;
 `koa`/`@koa/router`/`koa-router`; `@nestjs/core`. Without any manifest signal it falls
-back to scanning sources for `express`/`hono` imports. Fastify, Koa and NestJS are
-detected but have no analyzer yet.
+back to scanning sources for imports of these packages. `node` is a server the engine does not
+model: a dependency on such a package (`@hapi/hapi`, `restify`, `polka`, ...), or a
+`createServer(..)` in a source file that is not given a framework app made in the same file. The
+text search can find a server that the engine then does not confirm; that gives a result with no
+routes and no JS-NODE-001.
+
+## What every framework shares
+
+- **Three states per route:** `protected`, `unprotected` or `unknown`. `protected` needs proof that
+  a denying check runs before the handler on every way of reaching it. `unknown` is a REVIEW
+  finding with the reasons. A route is never dropped because something did not resolve.
+- **One route, one analyzer:** NestJS on Express or Fastify, a custom Next.js server,
+  `createServer(app)`, `OpenAPIHono` and documentation pages are each listed once.
+- **Documentation and GraphQL endpoints** (`swagger-ui-express`, `@hono/swagger-ui`,
+  `koa2-swagger-ui`, the Nest and Fastify Swagger setups, Apollo and other GraphQL servers) are
+  listed as routes of their own and judged like any route.
+- **Test files:** route registrations in test files that the app does not load are not listed; a
+  scan note counts them.
+- **A crash never looks safe:** a discovery that crashes leaves a note that the framework's routes
+  were not checked; a route whose authentication check crashes is REVIEW.
 
 ## Express and Hono: routes and auth model
 
@@ -71,8 +89,9 @@ detected but have no analyzer yet.
   `import()` or `.require(...)`, a `._load(...)` call, `import.meta.glob`, `require-dir`,
   `require-all`, `require-directory` or `require-glob`, or `require` used as anything but a direct
   call (comparing `require.main` or reading its `filename` is fine).
-- **Routers that are not followed:** routes are not listed on a router
-  kept by a class constructor (`this.router = express.Router()`), taken from an array
+- **Routers in classes:** `this.router = express.Router()` in a constructor, and the routes, mounts
+  and guards added through it, are read.
+- **Routers that are not followed:** routes are not listed on a router taken from an array
   (`const [a, b] = [express.Router(), express.Router()]`), stored under a computed name
   (`routers[name] = express.Router()`) or used in the same chain that creates it
   (`express.Router().use(mw).get(...)`). A scan note counts the routers on which no route and no
@@ -101,24 +120,104 @@ detected but have no analyzer yet.
   on the `expressjwt(...)` call itself or on a const used only for `.unless` and as route
   middleware. A route with a parameter or wildcard is `unknown` when a listed string starts with the
   literal text before it, because express-unless reads a backslash as a slash and Express does not.
-- **Caveat: conditional denies** -- a deny inside an auth-named middleware counts as
-  protective even when it sits in a conditional branch (a heuristic). Verify middleware
-  that denies only for some methods or paths.
-- **Project-wide findings** (JS-AUTHZ-002, JS-CFG-001, dangerous sinks) are reported
-  once, by the first of express/hono that runs in the scan (also under a forced
+- **Conditional denies:** a deny proves authentication only when it is unconditional on its path,
+  or its condition is a negative login test. A request may be passed on before it only under a
+  positive login test. Middleware that denies only for some requests (some methods or paths, an
+  optional token, an environment switch) is `unknown`.
+- **Project-wide findings** (JS-AUTHZ-002, JS-CFG-001, JS-NODE-001, dangerous sinks) are reported
+  once, by the first JavaScript analyzer that runs in the scan (also under a forced
   `--framework`). Route findings
   (JS-AUTHZ-001, IDOR-001) go to the analyzer owning the route.
+
+## Next.js: routes and auth model
+
+- **Read:** App Router `route.*` files, `pages/api`, pages of both routers, server actions
+  (`'use server'`), `middleware.*` / `proxy.ts` with its `matcher`, and what `next.config.*` says
+  about `basePath`, `pageExtensions`, i18n and rewrites. A route's URL comes from the file path;
+  `(group)` folders are left out and `[id]` is `:id`.
+- **Protected when:** the handler itself, or a wrapper that is read (Auth0, the Sentry and
+  next-axiom wrappers around a guarded handler), denies before any work; or the middleware that
+  Next.js really runs for every URL of the route is known to deny. Session getters count only in
+  the call forms the engine knows. A static page that shows everybody the same is declared public.
+- **Always REVIEW:** a `matcher` that cannot be read or does not surely cover the route (a matcher
+  that skips paths with a dot does not cover `/api/users/:id`), a wrapper from an unread library,
+  and server actions that are not guarded in their own body (middleware never covers them). Layouts,
+  client components and the check of the page around an action never count.
+- **Middleware bypasses:** a route that only middleware covers is `protected` only on a fixed
+  version, read from the lock file: 14.2.25, 15.5.18 or 16.2.11 and later in their majors. Releases
+  from 17.0.0 have no known bypass as of 2026-12-28. 12.x and 13.x never count as fixed, and a version
+  that cannot be read, or a config plugin that may turn on i18n on 14.x, is REVIEW. A scan note
+  counts these routes. Newer advisories may exist.
+- **Not listed** (with a scan note): files that were not read, `metadata` files (sitemap, robots,
+  icons), slot defaults, what `pageExtensions` names that is not source, and rewrites. A handler that
+  passes `res.end` a named function, or redeclares `res`, may get a shorter list of methods.
+
+## Fastify: routes and auth model
+
+- **Read:** `fastify`, `fastify-plugin` and `@fastify/autoload`, plugin contexts as Fastify
+  encapsulates them, hooks and decorators, `fastify start` scripts.
+- **Protected when:** every way through an `onRequest`, `preParsing`, `preValidation` or
+  `preHandler` hook of the route, of its context, or of an outer context (added before the inner
+  one was registered) either refuses or is proven. A hook refuses by throwing, `done(err)`, or a
+  reply that is returned or awaited. `request.jwtVerify()` proves when `@fastify/jwt` is registered
+  around the route with an accepted secret. `@fastify/auth`, `@fastify/bearer-auth` and
+  `@fastify/basic-auth` are read from their registrations.
+- **Always REVIEW:** `reply.code(401)` alone, a hook added inside a condition, and routes in a
+  context that got an unknown plugin or handed the instance to code that cannot be read.
+- **Scan note:** an exported plugin that nothing registers is read as the start of the app, which is
+  not proven; the note counts its routes with one place to look.
+- **Not listed** (with a note): routes of plugins that cannot be read, methods picked by a computed
+  key, static files of `@fastify/static`. Lists of route objects and `{ plugin, prefix }` lists are
+  only noted.
+
+## Koa: routes and auth model
+
+- **Read:** `koa`, `@koa/router`, `koa-router`, `koa-mount`, `koa-compose`, router options
+  (`sensitive`, `exclusive`, `host`) and the copy of a router's layers that `parent.use(child.routes())`
+  makes.
+- **Protected when:** middleware that runs before the route on every mount denies (`koa-jwt`,
+  `koa-basic-auth`, passport, or a function whose body is proven). `allowedMethods()` is not
+  authentication.
+- **Always REVIEW:** a route added to a router after it was copied into its parent, a prefix set
+  after that copy, more than one `prefix()`, and custom token extractors.
+- **Not listed** (with a note): routes of `koa-route` and `router.redirect()`.
+
+## NestJS: routes and auth model
+
+- **Read:** controllers, resolvers and gateways reached through modules from `NestFactory.create`,
+  global prefix and versioning, `@UseGuards`, `APP_GUARD`, `useGlobalGuards`, `app.use` and
+  `consumer.apply` middleware, passport strategies and `@nestjs/jwt`.
+- **Protected when:** a guard of the method, its class, `APP_GUARD` or `useGlobalGuards` (before
+  `listen`) is proven to refuse: an `AuthGuard(..)` with a trusted strategy, or a first-party
+  `canActivate` that is read. `app.use` middleware counts like Express middleware, for HTTP only.
+  A route that a guard skips because of its metadata (`@Public()`) is judged without that guard and
+  counts as declared public when nothing else covers it. A name alone proves nothing.
+- **Always REVIEW:** guards from other packages, `consumer.apply` middleware that may
+  authenticate, a global guard that may not run before the app listens or may not cover resolvers
+  or gateways, and a decorator above `@UseGuards` that may replace the method.
+- **Not listed** (with a note): routes from `@Crud`, lazy modules, controllers assigned after the
+  object literal, message and event pattern handlers, classes with route decorators that no module
+  uses.
+
+## Plain Node servers
+
+- **Read:** `createServer(handler)` of `http`, `https` and `http2`, listed as `*` plus each path the
+  handler compares the URL with. Always `unknown`: what such a handler checks is not read.
+- **JS-NODE-001** (info, REVIEW): a package that is of no framework the scanner reads and makes a
+  server, or depends on an unmodelled server framework. Its routes were not fully extracted.
+- **Not listed:** `new http.Server(handler)` and `Bun.serve`, with no note.
 
 ## What a route's proof may rest on
 
 Two assumptions are off by default, in `checks/jsengine/assumptions.py`. A result that depends on
 one is `unknown` and says why. There is no command-line option for them yet.
 
-- **`TRUST_SERVER_STATE`**: trust login state the server is expected to set (`req.user`,
+- **`TRUST_SERVER_STATE`** (off): trust login state the server is expected to set (`req.user`,
   `req.session.userId`, `c.get('user')`, `ensureLoggedIn()` and the like).
-- **`ASSUME_ENV_SECRETS`**: assume a verifier key read from `process.env.X` is set. This includes
-  express-jwt's `secret`: it throws at startup when unset, but an app can swallow that error or
-  write the variable itself.
+- **`ASSUME_ENV_SECRETS`** (off): assume a verifier key read from `process.env.X` is set. This
+  includes express-jwt's `secret`: it throws at startup when unset, but an app can swallow that error
+  or write the variable itself. A secret read from `ConfigService` of `@nestjs/config` is the
+  environment variable of that name and follows this switch.
 
 With `TRUST_SERVER_STATE` on, the engine checks the writes to that state that it can read. It does
 not see every one, so a route may be reported `protected` when:
@@ -134,9 +233,13 @@ test-named files that write such a name make every state check `unknown`.
 A password comparison is never proof, and `passport.authenticate` is proof only for strategies
 whose library checks the credential itself (not `local`, `basic` or `bearer`).
 
+## Known gaps
+
+Read the first list before trusting a `protected` result. It holds with both switches off.
+
 ### Known gaps with both switches off
 
-A route may still be reported `protected` when it is not in these cases:
+(a) A route may wrongly be reported `protected` when:
 
 - the first of several `use` arguments is a path that a package builds or keeps, by a name not
   listed under "Middleware or path" (`app.use(require('my-settings').prefix, auth)`,
@@ -156,7 +259,91 @@ A route may still be reported `protected` when it is not in these cases:
 - a getter of an object literal looks like a login check;
 - a file re-exports a check and also writes `exports.<name>`;
 - a member is changed through an `export import` alias;
-- code run from a string (`eval`, `new Function`) changes something a proof rests on.
+- code run from a string (`eval`, `new Function`) changes something a proof rests on;
+
+Routers and objects:
+
+- a member is changed with `const s = this.c.state; Object.assign(s, o)`, `const { context: proto } = app`,
+  `Object.defineProperty(ctx, 'state', ..)`, or `app.response.status` is replaced;
+- an Express path such as `/a/:b(|x)`;
+- a guard list is changed through a function parameter or by `ds.length = 0`;
+- an enum spread over two script files, without Node.
+
+Filled-in credentials (code puts a fixed or server-side token into the request before the check):
+
+- the request is kept in a class field and written later, or is passed on by a handler of your own
+  (`(q, r) => app(q, r)`), or by `const f = dev ? fill : noop; f(req)`;
+- headers go through `Promise.resolve` or `Object.values(..).forEach` and are then written, are kept
+  on an object from a call, in a `Map` or a list and written later, or are changed by a merge helper
+  whose source cannot be read or by a lodash path in brackets;
+- a helper writes through `cookies()`, a Fastify cookie is filled by a hook, `rewriteUrl`, or
+  `Object.assign(request, mocks)` with a variable;
+- a fill in an imported module reached by a path alias;
+- `req.headers = {..}` before a session getter, or better-auth `getSession` gets headers the code built;
+- a client address (`req.ip`) is written under another name (a class member, a computed key, a merge).
+
+Fallback tokens (a request with no token is given one):
+
+- `check(req.headers.x || DEV)` written in the call that hands the token on, for a check of your own;
+- `_.get(req, 'x', DEV)`, `Object.assign({ t: DEV }, req.query).t`, `helper.call(null, req)`, a helper
+  made by a factory, or `'a.b.c' + (req.query.x || '')`.
+
+Work before the check, and schemas:
+
+- a database client taken as a parameter default (`(c = req.db) => c.find()`), or passed on through
+  a schema, `throw`/`catch`, a comma or `[o.c] = [req.db]`;
+- `[req].forEach(plant)`, or a callback that writes the headers in a helper that copies nothing;
+- a validation schema, a constant array or a prototype is changed through a container, a return
+  value, `require`, a hidden getter or `eval`.
+
+NestJS and Fastify:
+
+- a provider `useClass` puts a subclass in place of the declared class, or a package object keeps the
+  headers;
+- a guard reads a query, body, params or custom name that the code writes;
+- without Node only: imports through `@/..` or `src/..` path aliases are not followed;
+- `Symbol.for('skip-override') = false`;
+- a bearer key from a settings object that may be empty (only with `ASSUME_ENV_SECRETS` on).
+
+Documentation pages:
+
+- `app.get('/docs', guard, (q, r) => r.send(generateHTML(doc)))` beside openly served files of the same
+  document.
+
+(b) A route is REVIEW, or only noted, though it is fine:
+
+- a handler reads headers kept on `res.locals` or `req.context`, or headers given to a Sentry scope or
+  to an injected service;
+- a gateway sets an upstream token after the check; a test file replaces `console.log` and logged
+  `ctx.state`; an `(err, cb) => cb()` callback or a `(doc, next)` hook is taken for middleware;
+- a helper with a default of `''`, a fallback not given the request, helper chains deeper than three,
+  and recursive helpers;
+- custom token extractors (`getToken`, `jwtFromRequest`);
+- `roles.map(..)` or `flat()` in a Nest decorator factory;
+- `await (request as any).jwtVerify()` without Node;
+- Next.js: `export default withSentryConfig(module.exports, ..)`, and Serwist, Nextra or
+  Contentlayer in the config on 14.x;
+- `lock(); routes();` on one line, or `lock().routes()` chains;
+- an autoloaded helper file can turn an unprotected route into REVIEW;
+- `const files = [guard, ...serve]` in a variable, and a `serve` on an unmounted or unread router,
+  make guarded documentation pages REVIEW.
+
+Not listed at all (mostly with a note):
+
+- Hono `this.api = this.app.basePath('/v1')` in a constructor, `new App([new UsersRoute()])`,
+  dependency-injection containers, arrays of instances, an arrow function held by a class field,
+  routes in static blocks, and Koa or Hono class fields other than the constructor form;
+- a class field `listen = () => { this.app.listen() }` loses the routes of an app made in the
+  constructor;
+- two classes in one file that both keep `this.server` share their listeners, so a server without a
+  handler can go unlisted without a note;
+- `.openapi(..)` routes of `@hono/zod-openapi`; `const files = [serve, setup(doc)]`; `serve` under an
+  unrelated path; a documentation path under an export option (`/docs/spec`);
+- a `koa2-swagger-ui` page on a prefixed router is listed with the prefix twice; a root script
+  `cd x && fastify start` is not read; `server.js` plus `fastify start app.js` lists routes twice.
+
+Also: `nyc --reporter text mocha` in a script can load a test file needlessly. Very large inputs are
+slow (3,000 methods in one class, or 1,500 documentation mounts, take 10 to 15 seconds).
 
 ## Rules emitted
 
@@ -165,6 +352,7 @@ A route may still be reported `protected` when it is not in these cases:
   reasons listed).
 - **JS-AUTHZ-002** (A01): auth-looking middleware on which no path denies a request
   (no 401/403, no thrown auth error, no redirect to login, no `next(error)`).
+- **JS-NODE-001**: see "Plain Node servers".
 - **JS-CFG-001** (Web 2025 A02): CORS configured for any origin (`cors()` with no options,
   `origin: true`, `'*'`, a match-all regex, an origin callback that reflects the request),
   `high` when credentials are enabled; options that cannot be resolved are `REVIEW`.
@@ -177,7 +365,7 @@ A crash in one rule module does not stop the scan: it becomes a scan note
 ## Dangerous sinks (CMD-001/PATH-001/SSRF-001/REDIRECT-001)
 
 One shared module, `languages/javascript/dangerous_sinks.py`, called once per scan
-by the project-wide owner analyzer (Express/Hono) and by the Next.js analyzer -- these scans look at raw
+by the project-wide owner analyzer -- these scans look at raw
 Node/browser-fetch APIs that show up identically no matter which framework
 registered the route that (maybe) calls them, so duplicating the scan
 per-analyzer (like the small CORS check does) wasn't worth it here; this is
@@ -209,38 +397,6 @@ with a non-literal argument, never a real taint trace.
   is checked), WebSocket-based outbound connections, and (as always) SQL
   injection -- no template-literal-built-query check exists for JS at all.
 
-## Next.js
-
-File-based routing -- a route's URL comes from the file's own path in the
-tree, not anything textually inside it. Two conventions supported
-independently:
-
-- **App Router** (`app/**/route.{js,ts}`): named exports `GET`/`POST`/
-  `PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`, each becomes its own separate
-  `Route` (two exports in one file → two routes). Dynamic segments: `[id]`
-  → `:id`, `[...slug]`/`[[...slug]]` (catch-all/optional catch-all) →
-  `:slug`, `(group)` route groups are stripped entirely (they don't appear
-  in the URL).
-- **Pages Router** (`pages/api/**/*.{js,ts}`, `.jsx`/`.tsx` not matched):
-  one default-export handler; methods are sniffed from `req.method ===
-  'GET'`-style comparisons in the body, same technique as Go's net/http
-  analyzer. If no explicit branching is found, defaults to all five common
-  methods (`GET/POST/PUT/PATCH/DELETE`) rather than under-reporting. An
-  `index.js`/`.ts` file's `"index"` stem is dropped from the path.
-- **Auth**: no decorators exist in JS, so `auth_decorators` comes from a
-  plain substring check (`"name("` in the handler body) against
-  `KNOWN_AUTH_INDICATORS = {getServerSession, getToken, auth, currentUser,
-  requireAuth, verifySession}`.
-- **Global auth**: an exported `middleware` function in
-  `middleware.ts`/`.js` (or under `src/`), body-text-checked against
-  `redirect`/`Unauthorized`/`401`/known indicators -- Next.js's equivalent
-  of Flask's `before_request`/Express's `app.use()`.
-- **extra_param_names**: `core/bodyscan.py`, including App Router's
-  `searchParams.get(...)`.
-- **No CONFIG checks implemented at all** for Next.js (despite the
-  in-source TODO naming a CORS-via-`next.config.js`-`headers()` check as a
-  candidate -- not built yet).
-
 ## What still needs a human
 
 - **Ownership checks** -- IDOR-001 flags that an id-like parameter exists, never whether
@@ -250,6 +406,6 @@ independently:
 - **Unknown routes** -- every REVIEW finding is a pointer, not a verdict.
 - **No SQL injection check** for JS -- raw SQL built by template-literal interpolation is
   not detected; trace it by hand.
-- **Fastify, Koa, NestJS** are detected but not analyzed. **Next.js** has no CORS check
-  and no engine-grade auth resolution (substring-based, see above).
-- **No framework-version detection** -- an outdated `express`/`next`/`hono` is not flagged.
+- **CORS** is checked for the `cors` package only; `next.config.*` `headers()` is not.
+- **No framework-version findings** -- an outdated `express`/`next`/`hono` is not flagged; the installed
+  `next` version is read only to decide whether middleware can be relied on.

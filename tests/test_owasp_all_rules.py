@@ -195,6 +195,21 @@ CASES = [
     ("python", "fastapi", {"main.py": FASTAPI}, True, "IDOR-001", False),
     ("java", "spring", {"src/main/java/demo/OrderController.java": SPRING}, True, "IDOR-001", False),
     ("javascript", "express", {"app.js": EXPRESS}, True, "IDOR-001", False),
+    ("javascript", "nextjs", {"package.json": '{"dependencies": {"next": "15.5.18"}}',
+                              "pages/api/orders/[id].js":
+                              "export default function handler(req, res) { res.json({}); }\n"}, True, "IDOR-001", False),
+    ("javascript", "fastify", {"app.js": "const app = require('fastify')();\n"
+                               "app.get('/orders/:id', async () => ({}));\n"}, True, "IDOR-001", False),
+    ("javascript", "koa", {"app.js": "const Koa = require('koa');\nconst Router = require('@koa/router');\n"
+                           "const app = new Koa();\nconst router = new Router();\n"
+                           "router.get('/orders/:id', (ctx) => { ctx.body = {}; });\napp.use(router.routes());\n"},
+     True, "IDOR-001", False),
+    ("javascript", "nestjs", {"main.ts": "import { NestFactory } from '@nestjs/core';\n"
+                              "import { Controller, Get, Module } from '@nestjs/common';\n"
+                              "@Controller('orders')\nclass Orders {\n  @Get(':id')\n  one() { return {}; }\n}\n"
+                              "@Module({ controllers: [Orders] })\nclass AppModule {}\n"
+                              "NestFactory.create(AppModule).then((app) => app.listen(1));\n"},
+     True, "IDOR-001", False),
     ("go", "gin", {"main.go": GIN}, True, "GO-AUTHZ-003", False),
     ("ruby", "sinatra", {"app.rb": SINATRA}, False, "IDOR-001", False),
     ("dotnet", "controllers", {"Controllers/OrdersController.cs": ASPNET}, True, "DNL-AUTHZ-001", True),

@@ -137,8 +137,8 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
     if language_name == "sql":
         set_reporting(frameworks)   # the dialects that report: a hit is merged only with these
 
-    if language_name == "javascript" and {"express", "hono"} & set(frameworks):
-        # Fail fast (JsPreflightError -> CLI exit 2); Next.js-only targets need no Node yet.
+    if language_name == "javascript" and any(get_analyzer(language_name, fw) for fw in frameworks):
+        # Fail fast (JsPreflightError -> CLI exit 2).
         jsproject.prepare(target_path, allow_degraded)
 
     for framework in frameworks:

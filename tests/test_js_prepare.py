@@ -103,3 +103,28 @@ def test_malformed_helper_response_degrades_when_allowed(monkeypatch, express_ap
     monkeypatch.setattr(helper, "run_ir", lambda _node, request: "garbage")
     model = project.prepare(express_app, True)
     assert model.degraded
+
+
+@pytest.fixture
+def next_app(tmp_path):
+    (tmp_path / "package.json").write_text('{"name": "web", "dependencies": {"next": "15.5.18"}}')
+    (tmp_path / "app/api/a").mkdir(parents=True)
+    (tmp_path / "app/api/a/route.ts").write_text("export async function GET() { return Response.json({}); }\n")
+    return tmp_path
+
+
+def test_nextjs_only_target_exits_2_without_node(monkeypatch, next_app, capsys):
+    monkeypatch.setattr(helper, "find_node", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["main.py", str(next_app)])
+    assert main.main() == 2
+    assert capsys.readouterr().err.startswith(
+        "error: JavaScript/TypeScript code detected but the TypeScript helper is not available.")
+
+
+def test_nextjs_only_target_allow_degraded_is_all_review(monkeypatch, next_app, capsys):
+    from enumerator import enumerate_target
+    monkeypatch.setattr(helper, "find_node", lambda: None)
+    (result,) = enumerate_target(next_app, allow_degraded=True)
+    assert (result.framework, result.degraded) == ("nextjs", helper.DEGRADED_REASON)
+    assert [r.path for r in result.routes] == ["/api/a"]
+    assert result.findings and all(f.confidence == "REVIEW" for f in result.findings)

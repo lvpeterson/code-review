@@ -54,7 +54,7 @@ the SDK, copy a prebuilt binary to `tools/roslyn-ir/bin/` or set
 install steps; `--allow-degraded` parses C# with tree-sitter (no semantic symbols) and scans VB with
 patterns (REVIEW only) instead.
 
-Express and Hono targets need Node 18+ on PATH and the helper in `tools/ts-ir`
+JavaScript and TypeScript targets (Next.js included) need Node 18+ on PATH and the helper in `tools/ts-ir`
 (`npm ci` in that directory; it is installed automatically on first use when
 `npm` is available). Without Node or the install the scan exits 2 with steps;
 `--allow-degraded` analyses with tree-sitter instead and marks every JS finding
@@ -234,7 +234,7 @@ Currently implemented (route extraction + baseline checks):
   end-of-life Python, Django, Flask and Werkzeug lines from a dated bundled table (FastAPI and Starlette have
   no rows: neither project states which lines are unsupported)
 - **java**: spring
-- **javascript**: express, nextjs, hono
+- **javascript**: express, hono, nextjs, fastify, koa, nestjs, node (plain and unmodelled servers); see `languages/javascript/README.md`
 - **go**: gin, echo, fiber, chi, gorilla_mux, net_http, grpc (facts from the `go-ir` helper when Go is installed, a degraded tree-sitter front end with `--allow-degraded`; see `languages/go/README.md`). Five supply chain rules (GO-SCA-001..005) read `go.mod`, `go.sum`, `go.work`, `vendor/modules.txt` and the build files against a dated, partial bundled table, with no Go toolchain, so no finding there is not proof of safety (run `--sca` or `govulncheck`)
 - **dotnet**: controllers, razorpages, minimalapi, config, deps (ASP.NET Core on modern .NET, on the
   shared C# engine; SDK projects, loose Core files and the modern build of multi-targeted projects;
@@ -348,7 +348,7 @@ javascript/express (per handler), javascript/hono, go (gin, echo, fiber, grpc), 
 |---|---|---|---|---|---|
 | python | 97 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | java | 21 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
-| javascript | 9 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
+| javascript | 9 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 API9 | API2 API3 API4 API6 API10 |
 | go | 62 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | ruby | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 | php | 7 | A04 A07 | A01 A02 A03 A05 A06 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
@@ -404,9 +404,9 @@ relative to the route decorator.
   helpers live in `languages/python/_ast_utils.py`.
 - **java**: the `javalang` package -- a pure-Python Java parser, so no
   JDK/Node is required to run this.
-- **javascript**: Express and Hono run on the TypeScript compiler via the Node
-  helper in `tools/ts-ir` (Node 18+, see below); Next.js and the tree-sitter
-  fallback use the `tree-sitter-javascript`/`tree-sitter-typescript` grammars.
+- **javascript**: every framework runs on the TypeScript compiler via the Node
+  helper in `tools/ts-ir` (Node 18+, see below); the tree-sitter
+  fallback uses the `tree-sitter-javascript`/`tree-sitter-typescript` grammars.
 - **go**: the `go-ir` helper (`tools/go-ir`, built on `go/packages`) produces the fact model
   and needs Go 1.26+ on PATH. `tree-sitter-go` only drives the degraded front end,
   used when Go is missing or too old and the scan was started with `--allow-degraded`
@@ -449,7 +449,7 @@ registration-order semantics -- Spring's Ant-style matcher chain is the one
 framework here that goes further and actually resolves this per-route (see
 `languages/java/README.md`); every other framework just attaches a caveat
 to each AUTH-001 finding pointing at where the global mechanism lives, for
-you to verify by hand. Express and Hono on the JS engine also resolve it per
+you to verify by hand. The JavaScript frameworks also resolve it per
 route, in three states (protected, unprotected, unknown): `app.use` order
 and mount prefixes are followed, and a route whose coverage cannot be proven
 is unknown (REVIEW), never protected.
