@@ -21,6 +21,7 @@ cycle is solved as a fixed point.
 from __future__ import annotations
 
 import re
+import time
 from collections import deque
 
 from languages.ruby.engine.deny import (_assignments, _index, _LOOKUP_METHODS, _Run, expr_tree, stmt_exprs,
@@ -49,7 +50,12 @@ SESSION_LIKE = frozenset("SC")
 # Hard limit on solver analyses in one project (each unit needs at least one). A safety net against a solver that does
 # not converge or a project far beyond the measured ones; at the limit, routes are UNKNOWN, never safe.
 MAX_ANALYSES = 200_000
+# The same net for analyses that are each slow or large: seconds spent in the solver, over the whole project.
+MAX_SOLVER_SECONDS = 300.0
 LIMIT_REASON = "identity analysis stopped at the solver limit"
+# A reason this long gets no more caller prefixes: callers then share the callee's string. Without this the texts grow
+# with the call depth, for every slot of every unit, and are almost all of the solver's memory.
+REASON_CHARS = 200
 
 
 def _lit(e: Expr | None) -> str | None:
@@ -77,7 +83,10 @@ def _handle_const(project: RubyProject, name: str) -> str | None:
 class Summary:
     """What running a unit of code may do to the identity. `univ`: the first unsafe use of a handle (taints every
     check). `writes`: identity-slot candidates written (slot name -> why); only a check that reads that slot is
-    tainted. `reads`: slot names it reads. `ret`: handles it may return. `yld`: handles it may yield."""
+    tainted. `reads`: slot names it reads. `ret`: handles it may return. `yld`: handles it may yield.
+
+    Every field says what the code MAY do and only ever adds taint; none supports a "protected" verdict. So a stored
+    summary is joined with each new pass, never replaced."""
     __slots__ = ("univ", "writes", "reads", "ret", "yld")
 
     def __init__(self) -> None:
@@ -87,10 +96,23 @@ class Summary:
         self.ret: frozenset = EMPTY
         self.yld: frozenset = EMPTY
 
-    def same(self, o: "Summary") -> bool:
-        # reason TEXTS are not compared: around a call cycle they grow on every pass
-        return ((self.univ is None) == (o.univ is None) and self.writes.keys() == o.writes.keys() and self.reads == o.reads
-                and self.ret == o.ret and self.yld == o.yld)
+    def join(self, new: "Summary") -> bool:
+        """Add what a later pass saw; True when that is news. The first reason text stays: around a call cycle the
+        texts grow on every pass."""
+        grew = False
+        if self.univ is None and new.univ is not None:
+            self.univ, grew = new.univ, True
+        for name, why in new.writes.items():
+            if name not in self.writes:
+                self.writes[name], grew = why, True
+        if not new.reads <= self.reads:
+            self.reads |= new.reads
+            grew = True
+        if not new.ret <= self.ret:
+            self.ret, grew = self.ret | new.ret, True
+        if not new.yld <= self.yld:
+            self.yld, grew = self.yld | new.yld, True
+        return grew
 
 
 class _Unit:
@@ -107,9 +129,11 @@ class _Engine:
         self.units: dict[object, _Unit] = {}
         self.deps: dict[object, set] = {}
         self.work: deque = deque()
+        self.queued: set = set()        # the keys in `work`
+        self.seconds = 0.0              # spent in `solve`
         self.keep: list = []            # objects whose id() is part of a key stay alive
         self.analyses = 0
-        self.limited = False            # the solver hit MAX_ANALYSES: no later verdict may rely on it
+        self.limited = False            # the solver hit a limit: no later verdict may rely on it
         self.ivars = frozenset(IDENTITY_IVARS) | frozenset(self.idx.identity_ivars)
         self.aliases: dict[str, set[str]] = {}
         self.dyn: dict[str, list[MethodIR]] = {}
@@ -185,7 +209,7 @@ class _Engine:
             return have
         self.units[u.key] = u
         self.sums[u.key] = Summary()
-        self.work.append(u.key)
+        self._queue(u.key)
         return u
 
     def method_unit(self, m: MethodIR, cls, helpers, pk, self_h, label="", mw=False) -> _Unit:
@@ -214,24 +238,26 @@ class _Engine:
         self.deps.setdefault(u.key, set()).add(caller_key)
         return self.sums[u.key]
 
+    def _queue(self, key) -> None:
+        if key not in self.queued:
+            self.queued.add(key)
+            self.work.append(key)
+
     def solve(self) -> None:
+        """Run the queue until no summary grows. A summary only grows, over finitely many names and handle kinds, so
+        this ends; the two limits are a safety net."""
+        start = time.monotonic()
         while self.work:
-            if self.analyses >= MAX_ANALYSES:
+            if self.analyses >= MAX_ANALYSES or self.seconds + (time.monotonic() - start) >= MAX_SOLVER_SECONDS:
                 self._stop()
-                return
+                break
             k = self.work.popleft()
-            u = self.units[k]
+            self.queued.discard(k)
             self.analyses += 1
-            new = _Walker(self, u).run()
-            old = self.sums[k]
-            if old.univ is not None:         # the first reason text stays
-                new.univ = old.univ
-            new.writes.update(old.writes)
-            if not new.same(old):
-                self.sums[k] = new
+            if self.sums[k].join(_Walker(self, self.units[k]).run()):
                 for d in self.deps.get(k, ()):
-                    if d not in self.work:
-                        self.work.append(d)
+                    self._queue(d)
+        self.seconds += time.monotonic() - start
 
     def _stop(self) -> None:
         """Every unit still queued, and every unit that depends on one, is unfinished: mark it unsafe."""
@@ -246,6 +272,7 @@ class _Engine:
             if k in self.sums:
                 self.sums[k].univ = LIMIT_REASON
         self.work.clear()
+        self.queued.clear()
 
     def summary(self, u: _Unit) -> Summary:
         u = self._register(u)
@@ -270,6 +297,10 @@ def _skey(s: Stmt) -> tuple:
     tv = getattr(s.target, "value", None) if s.kind in ("assign", "opassign") else id(s.target)
     own = () if s.kind in ("assign", "opassign", "expr") else (id(s.then), id(s.orelse))
     return (s.kind, s.line, id(s.expr), id(s.cond), tv) + own
+
+
+def _via(path: str, why: str) -> str:
+    return why if len(why) >= REASON_CHARS else f"{path}: {why}"
 
 
 def _name(e: Expr | None) -> str | None:
@@ -361,9 +392,10 @@ class _Walker:
 
     def merge(self, s: Summary, label: str, line: int) -> None:
         if s.univ and self.s.univ is None:
-            self.s.univ = f"{self.u.label} line {line} -> {label}: {s.univ}"
+            self.s.univ = _via(f"{self.u.label} line {line} -> {label}", s.univ)
         for n, r in s.writes.items():
-            self.s.writes.setdefault(n, f"{self.u.label} -> {label}: {r}")
+            if n not in self.s.writes:
+                self.s.writes[n] = _via(f"{self.u.label} -> {label}", r)
         self.s.reads |= s.reads
 
     # -- statements --------------------------------------------------------------------------------------------------
