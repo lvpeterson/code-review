@@ -288,6 +288,8 @@ Read the first list before trusting a `protected` result. It holds with both swi
   object the engine cannot follow);
 - an Express error handler sends the data of a route through a function that routes call only in a
   `catch`, or sends it itself without naming a handler (`res.json(await Secret.find())`);
+- a handler is run from the default value of a parameter (`(err, req, res, next, x = list(req, res)) => ..`):
+  default values are not read;
 - an Express error handler is left `unknown` although it is harmless: a function it gives the response
   to only sets headers or logs, or is also what routes send their answers with (`send(res, 200, data)`),
   or it calls a member of the request that Express does not define (`req.flash(..)`, `req.t(..)`);
@@ -429,7 +431,7 @@ slow (3,000 methods in one class, or 1,500 documentation mounts, take 10 to 15 s
 - **CMD-001/PATH-001/SSRF-001/REDIRECT-001**: see "Dangerous sinks".
 
 A crash in one rule module does not stop the scan: it becomes a scan note
-(`<module> failed (<Type>: <msg>); its findings are missing`).
+(`<module> failed (<Type>); its findings are missing`).
 
 ## Dangerous sinks (CMD-001/PATH-001/SSRF-001/REDIRECT-001)
 
