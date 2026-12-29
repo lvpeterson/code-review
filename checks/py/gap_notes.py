@@ -174,6 +174,8 @@ def _login_note(project: PyProject, running) -> list:
              "taken to get that wrapper back",
              "a login decorator whose wrapper is swapped later (nonlocal, `__code__`, a metaclass) or that runs the view "
              "before it checks is read as written",
+             "in a login decorator or dependency factory, an object made with `object.__new__` of another class, a project "
+             "object named like a known library, and a name bound by a match pattern are read as written",
              "a FastAPI dependency factory passed without being called (`Depends(require)`), or called inside a "
              "dependency (`require('x')(user)`), is read by the function in it that checks, also when it can hand "
              "back a do-nothing function",
