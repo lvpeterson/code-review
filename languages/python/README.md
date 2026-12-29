@@ -57,13 +57,15 @@ project-level findings when nothing else does.
   a check in the `else` of a `try` whose handler lets the request through;
   in a hook, an optional login inside a `try` whose outer handler denies; and in
   a hook or middleware, a helper that reaches a swallowing check only under a
-  setting, or a method that swallows its check in a subclass of the middleware
-  class whose `dispatch` calls it.
+  setting, a helper that returns before its check when the request lacks
+  something (`if not request.headers.get("X"): return`), or a method that swallows
+  its check in a subclass of the middleware class whose `dispatch` calls it.
   The other way round, a token loader hook followed by a second hook that tests
   `getattr(g, "user", None)` or `g.get("user")`, or by a check inside the view,
   is listed for review. So is a route behind a hook or middleware that calls a
   helper which looks the user up inside a `try`, or a `with` the scan cannot read
-  through, and then denies.
+  through, and then denies. So is a login that tries a token first and checks the
+  session in the handler when that fails.
 - **PY-AUTHZ-004** flags a guard that is auth-named but never denies.
 - **Unparsed files** (Python 2, syntax newer than the running interpreter) get
   `REVIEW` pattern checks and one note listing them; they are never analyzed
