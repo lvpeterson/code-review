@@ -436,19 +436,21 @@ class Project:
         return bool(lost)
 
     def _scan(self, path: Path, rel: str, text: str) -> None:
-        step, failed, known = "reading a PHP file", len(self.failed.steps), len(self.funcs)
-        why = "the scanner failed on it"
-        tree = _not_parsed(text.encode("utf-8", errors="replace"), why)
-        with self.failed.only(step, rel):
+        step, known = "reading a PHP file", len(self.funcs)
+        nothing = _not_parsed(text.encode("utf-8", errors="replace"), "the scanner failed on it")
+        try:
             tree = parse(text)
+        except Exception as ex:
+            self.failed.add(step, rel, ex, deep=True)
+            tree = nothing
         try:
             self._name_file(path, rel, text, tree)
         except Exception as ex:
-            self.failed.add(step, rel, ex)
+            self.failed.add(step, rel, ex, deep=True)
             for func in self.funcs[known:]:     # their places mean nothing in the empty tree
                 func.unread = True
             self.unread = [u for u in self.unread if u[0] != rel]
-            self._name_file(path, rel, text, _not_parsed(text.encode("utf-8", errors="replace"), why))
+            self._name_file(path, rel, text, nothing)
 
     def _name_file(self, path: Path, rel: str, text: str, tree: Tree) -> None:
         """Takes in what a file defines."""

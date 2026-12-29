@@ -182,3 +182,34 @@ def test_running_out_of_memory_is_not_swallowed(site, monkeypatch):
     fails_when(monkeypatch, flow._Walker, "write", lambda self, key, value: key == "BOOM", MemoryError)
     with pytest.raises(MemoryError):
         enumerate_target(site)
+
+
+BEFORE = {"included": {"p.php": "<?php\nrequire __DIR__ . '/setup.php';\n" + CHECK.removeprefix("<?php\n") + "echo 'a';\n"},
+          "runs before each page": {".user.ini": "auto_prepend_file=setup.php\n", "p.php": CHECK + "echo 'a';\n"}}
+
+
+@pytest.mark.parametrize("name", BEFORE)
+@pytest.mark.parametrize("lost", ["error", "name error", "too deep", "time"])
+def test_a_lost_file_that_runs_before_the_check(site, monkeypatch, name, lost):
+    for rel, text in {**BEFORE[name], "setup.php": "<?php\necho 'secret list';\n"}.items():
+        (site / rel).write_text(text, encoding="utf-8")
+    here = lambda text: "secret list" in text
+    if lost == "time":
+        real = php_project.parse
+        monkeypatch.setattr(php_project, "parse", lambda text: parse._not_parsed(text.encode(), "too long")
+                            if here(text) else real(text))
+    elif lost == "name error":
+        fails_when(monkeypatch, php_project.Project, "_name_file",
+                   lambda self, path, rel, text, tree: here(text) and tree._from != -1)
+    else:
+        fails_when(monkeypatch, php_project, "parse", here, RecursionError if lost == "too deep" else RuntimeError)
+    code, failed = parts(site)
+    assert states(code)["/p.php"] == "unknown"
+    assert len(failed) == (lost != "time") and all("setup.php" in f for f in failed)
+    assert "SQLI-001" in ids(code, "good.php")
+
+
+def test_reading_that_ends_for_code_too_deep_is_a_failed_part(site, monkeypatch):
+    monkeypatch.setattr(php_project.Project, "_globals_written", boom(RecursionError))
+    code, failed = parts(site)
+    assert len(failed) == 1 and "RecursionError" in failed[0]

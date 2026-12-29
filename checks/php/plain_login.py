@@ -366,6 +366,11 @@ class _Walk:
         return what == "project" and self.always_exits(value, throws, (*seen, func))
 
 
+def _part_unread(file: PhpFile) -> bool:
+    """Whether some of what a file does outside its functions was not read."""
+    return any(span.owner is None for span in file.tree.unread)
+
+
 class _At:
     """Where the proof walk is."""
 
@@ -408,6 +413,8 @@ class _Proof(_Walk):
             return why
         self.steps = 0
         file = self.project.files[found[0]]
+        if _part_unread(file):
+            return why
         at = _At(file, file.top, "include", (file.rel,), 0)
         result = self.statements(_children(file.tree.root), at)
         return None if result is None or result[0] == "return" else why
@@ -679,6 +686,8 @@ class _Proof(_Walk):
             if "loader" in at.mode and not at.file.tree.is_unread(node) and self.loads_a_class(at):
                 return None     # a class loader reads the file of the class
             return "unknown", f"an include that is not one file of the project ({at.file.rel}:{line})"
+        if _part_unread(file):      # what is missing from the tree may print or do anything
+            return "unknown", f"a file that was not all read runs before the login check ({at.file.rel}:{line})"
         if target in at.stack or len(at.stack) >= _DEPTH:
             self.cut += 1
             if target in at.stack and "_once" in node.type:

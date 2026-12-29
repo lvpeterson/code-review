@@ -30,8 +30,11 @@ class PhpCodeAnalyzer(BaseFrameworkAnalyzer):
         self._too_deep: list[str] = []
         self._failed = Failed()
         self._pages: list = []
-        self._project = self._made("reading the PHP files", lambda: build(self.target_path), None)
-        if self._project is None:
+        self._project = None
+        try:
+            self._project = build(self.target_path)
+        except Exception as ex:     # nested too deeply, too: without the files there is next to nothing
+            self._failed.add("reading the PHP files", "all of it but the stored credentials", ex, deep=True)
             return []
         self._failed = self._project.failed
         self._pages = self._made("the pages and their login", lambda: plain_login.judged(self._project), [])

@@ -15,10 +15,12 @@ class Failed:
     def __init__(self):
         self.steps: dict = {}       # step -> (what was lost, the first error)
 
-    def add(self, step: str, lost: str, ex: Exception) -> None:
+    def add(self, step: str, lost: str, ex: Exception, deep: bool = False) -> None:
         """To be called while the error is handled: goes on raising it when it is not one to carry on after."""
-        # code that is nested too deeply ends the whole step; the analyzer says so in a note
-        if isinstance(ex, (PreflightError, MemoryError, RecursionError)) or failures.RERAISE:
+        # Code that is nested too deeply ends the whole step, and the analyzer says so in a note; with `deep` it is an
+        # error like any other.
+        if isinstance(ex, (PreflightError, MemoryError)) or failures.RERAISE \
+                or isinstance(ex, RecursionError) and not deep:
             raise ex
         what, _ = self.steps.setdefault(step, ([], ex))
         if lost not in what:

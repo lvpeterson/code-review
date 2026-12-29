@@ -52,6 +52,10 @@ SEEN = {
     "a function that is called": (page(IN_FUNCTION + "need();\n"), "session check of 'uid' in need()", "p.php", 5),
     "a function of another file": (page("require 'f.php';\nneed();\n", f=IN_FUNCTION),
                                    "session check of 'uid' in need()", "f.php", 3),
+    "after an exit on a condition": (page("if ($x) exit;\nif ($y) { exit; }\nif ($z): exit; endif;\n"
+                                          "if (!isset($_SESSION['uid'])) { " + DENY + " }\n"),
+                                     "session check of 'uid'", "p.php", 7),
+    "a key that has a word in it": (check("!isset($_SESSION['estate_user'])"), "session check of 'estate_user'", "p.php", 4),
     "a stop in a function": (page("function no() { " + DENY + " }\nif (!isset($_SESSION['uid'])) { no(); }\n"),
                              "session check of 'uid'", "p.php", 5),
     "a function by its name": (page("function checkAuthorised() {\n    if (!who()->ok()) { " + DENY + " }\n}\n"
@@ -95,6 +99,17 @@ UNSEEN = {
     "a second step": check("!isset($_SESSION['totp_user_id'])"),
     "an expiry": check("!isset($_SESSION['_expiry'])"),
     "a cart": check("empty($_SESSION['cart'])"),
+    "after an exit": page("exit;\nif (!isset($_SESSION['uid'])) { " + DENY + " }\n"),
+    "after a return": page("return;\nif (!isset($_SESSION['uid'])) { " + DENY + " }\n"),
+    "after a throw": page("throw new Exception('a');\nif (!isset($_SESSION['uid'])) { " + DENY + " }\n"),
+    "included after an exit": page("die();\nrequire 'auth.php';\n",
+                                   auth="if (!isset($_SESSION['uid'])) { " + DENY + " }\n"),
+    "if false": page("if (false) { if (!isset($_SESSION['uid'])) { " + DENY + " } }\n"),
+    "if zero": page(IN_FUNCTION + "if (0) { need(); }\n"),
+    "else of true": page(IN_FUNCTION + "if (true) { $a = 1; } else { need(); }\n"),
+    "after a return in a function": page("function need() { return; if (!isset($_SESSION['uid'])) { " + DENY
+                                         + " } }\nneed();\n"),
+    "a method that is called exit": check("!isset($_SESSION['uid'])", "$log->exit('a');"),
     "a comment": page("// if (!isset($_SESSION['uid'])) { exit; }\n"),
     "a name that stops no one": page("function check_login() { return isset($_SESSION['uid']); }\ncheck_login();\n"),
     "a name about something else": page("function check_input() { if (!$x) { exit; } }\ncheck_input();\n"),

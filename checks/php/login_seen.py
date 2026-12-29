@@ -10,15 +10,15 @@ import re
 
 from tree_sitter import Node
 
-from checks.php.nodes import _EXITS, _children, _named_call, _operator
+from checks.php.nodes import _EXITS, _children, _exits, _named_call, _operator
 from checks.php.parse import _preorder, node_text
 from checks.php.project import _CALLS, _CLASSES, _INCLUDES, Func, PhpFile, _arguments, _bare, _literal, _value
 
 _FUNCTIONS = frozenset({"function_definition", "anonymous_function", "arrow_function", *_CLASSES})
 # keys of the session that say something other than who is logged in
-_OTHER_KEY = re.compile(r"csrf|xsrf|captcha|nonce|otp|2fa|mfa|two_?factor|pending|state|cart|basket|lang|locale|theme"
+_OTHER_KEY = re.compile(r"csrf|xsrf|captcha|nonce|otp|2fa|mfa|two_?factor|pending|(?:^|_)state(?:$|_)|cart|basket|lang|locale|theme"
                         r"|flash|error|message|msg|success|step|attempt|install|expir|activity|last_", re.I)
-_WHO = r"(?:log(?:ged)?_?in|sign(?:ed)?_?in|auth(?!or(?!i))|session|access|admin|permission)"
+_WHO = r"(?:log(?:ged)?_?in|sign(?:ed)?_?in|auth(?!or(?!i))|session|access(?!ib)|admin|permission)"
 # a function that is called a login check: `checkAuthorised`, `require_login`, `auth_check`, `Auth::check`
 _CALLED_A_CHECK = re.compile(rf"(?:^|::)_*(?:check|require|verify|ensure|assert|must|need|enforce|force|restrict|deny"
                              rf"|guard|validate)\w*{_WHO}|(?:^|::)is_?{_WHO}|{_WHO}(?:_|::)?(?:check|required|guard)$"
@@ -26,6 +26,8 @@ _CALLED_A_CHECK = re.compile(rf"(?:^|::)_*(?:check|require|verify|ensure|assert|
 _NOTHING = frozenset({"null", "false", "0", "''", '""'})
 _LITERALS = frozenset({"null", "boolean", "integer", "string", "encapsed_string"})
 _MEASURES = frozenset({"strlen", "count", "trim", "intval", "sizeof"})
+# what holds statements that run one after the other
+_LISTS = frozenset({"program", "compound_statement", "colon_block", "case_statement", "default_statement"})
 _KEYS = 3000            # files and functions looked at for one page
 _DEPTH = 4              # how many calls a function may be away from the one that stops
 
@@ -80,6 +82,11 @@ def _asks(tree, node: Node | None, absent: bool) -> str | None:
             if (operator in ("==", "===")) == (nothing == absent):
                 return _session_key(tree, side)
     return None
+
+
+def _throws(node: Node) -> bool:
+    return node.type == "expression_statement" and bool(_children(node)) \
+        and _children(node)[0].type == "throw_expression"
 
 
 class _Part:
@@ -146,7 +153,7 @@ class LoginSeen:
             root = key.node.child_by_field_name("body")
         if root is None:
             return out
-        for node in self.nodes(root):
+        for node in self.nodes(file.tree, root):
             if node.type in _INCLUDES:
                 target = self.project.include_target(node, file)
                 if target in self.project.files:
@@ -163,19 +170,35 @@ class LoginSeen:
             out.stops |= self.ends(node, file)
         return out
 
-    def nodes(self, root: Node):
-        skip = 0
+    def nodes(self, tree, root: Node):
+        """What runs of a piece of code: not its functions, not what follows an exit, not a branch that is never
+        taken."""
+        skip, dead = 0, (0, 0)
         for node, _ in _preorder(root):
-            if node.start_byte < skip or not node.is_named:
+            start = node.start_byte
+            if start < skip or dead[0] <= start < dead[1] or not node.is_named:
                 continue
             if node.type in _FUNCTIONS and node != root:
                 skip = node.end_byte
                 continue
+            if (node.type == "return_statement" or _exits(tree, node) or _throws(node)) \
+                    and node.parent is not None and node.parent.type in _LISTS:
+                dead = node.end_byte, node.parent.end_byte
+            elif node.type == "if_statement":
+                condition = _bare(node.child_by_field_name("condition"))
+                if condition is not None and condition.type in ("boolean", "integer", "null"):
+                    if node_text(tree, condition).lower() in _NOTHING:
+                        never = [node.child_by_field_name("body")]
+                    else:
+                        never = node.children_by_field_name("alternative")
+                    if never and never[0] is not None:
+                        dead = never[0].start_byte, never[-1].end_byte
             yield node
 
     def ends(self, node: Node, file: PhpFile) -> bool:
         return node.type in ("exit_statement", "throw_expression") \
-            or node.type == "name" and node_text(file.tree, node).lower() in _EXITS
+            or node.type == "name" and node_text(file.tree, node).lower() in _EXITS \
+            and node.parent is not None and node.parent.type in ("expression_statement", "binary_expression")
 
     def check(self, node: Node, file: PhpFile, scope: Func) -> tuple | None:
         condition = node.child_by_field_name("condition")
@@ -189,7 +212,7 @@ class LoginSeen:
             return None
         line = node.start_point[0] + 1
         returns = False
-        for part in self.nodes(branch):
+        for part in self.nodes(file.tree, branch):
             if self.ends(part, file):
                 return key, line, False
             if part.type in _CALLS:
