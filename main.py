@@ -21,7 +21,7 @@ from pathlib import Path
 
 from checks.dnl.helper import PreflightError
 from core.allowlist import apply_allowlist
-from core.failures import expect, part
+from core.failures import expect, noted_failure, part
 from core.html_report import write_html
 from core.links import refusal, target_links
 from core.models import ScanResult
@@ -102,7 +102,14 @@ def main() -> int:
         with part(results, "infra", "dependencies", "the --sca dependency check",
                   "dependencies for known vulnerabilities"):
             from checks import sca
-            results.append(expect(sca.run(target_path, offline=args.sca_offline), ScanResult))
+            found = expect(sca.run(target_path, offline=args.sca_offline), ScanResult)
+            # checks/sca.py answers a missing program with a note only (tests/test_scan_failure_more.py pins it).
+            if any("isn't on PATH" in note for note in found.notes):
+                missing = noted_failure("infra", "dependencies", "the --sca dependency check",
+                                        "dependencies for known vulnerabilities (osv-scanner was not found)")
+                missing.notes = found.notes + missing.notes
+                found = missing
+            results.append(found)
         with part(results, "scanner", "OWASP tagging", "adding OWASP categories to findings",
                   "the OWASP categories of the findings"):
             tag_results(results)  # the SCA findings arrive after enumerate_target tagged the rest

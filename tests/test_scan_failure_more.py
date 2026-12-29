@@ -43,3 +43,24 @@ def test_failed_merge_step_is_a_failed_part(project, tmp_path, monkeypatch, caps
     results = check_failed(code, std, text, named)
     assert "Traceback" in std.err
     assert any("failed; " in n for x in results if not x.get("failed") for n in x["notes"])
+
+
+# -- 2: --sca without osv-scanner ---------------------------------------------------------------
+
+
+def test_sca_without_osv_scanner_is_a_failed_part(project, tmp_path, monkeypatch, capsys):
+    # Through the real sca.run: main.py reads its answer, so a change there must break this test.
+    monkeypatch.setattr(sca, "_find", lambda root: None)
+    code, std, text = scan(project, tmp_path, monkeypatch, capsys, "--sca")
+    assert code == 3 and std.err.strip().splitlines()[-1].startswith("SCAN INCOMPLETE: ")
+    r, = failed_of(text)
+    assert (r["language"], r["framework"]) == ("infra", "dependencies")
+    assert any("isn't on PATH" in n for n in r["notes"])
+    assert [f["check_id"] for f in r["findings"]] == ["SCAN-FAIL-001"]
+
+
+def test_sca_without_json_output_stays_a_note(project, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sca, "_find", lambda root: "osv-scanner")
+    monkeypatch.setattr(sca, "_run", lambda *a: None)
+    code, _std, text = scan(project, tmp_path, monkeypatch, capsys, "--sca")
+    assert code == 0 and not failed_of(text)
