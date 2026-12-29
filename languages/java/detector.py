@@ -15,21 +15,33 @@ def detect_language(target_path: Path) -> bool:
 
 
 def detect_frameworks(target_path: Path) -> list[str]:
-    """Return every framework detected -- currently just ["spring"] or [].
+    """The Java analyzers to run, in the order spring, webflux, jaxrs, servlet, java. They are the
+    ones the engine has something for (see `engine_analyzers.kinds`), plus `spring` for any project
+    that names Spring, so its older checks run also without a web layer. `java` is the fallback."""
+    from checks.javaengine import project
 
-    TODO: add detect for other Java frameworks as needed (Struts, JAX-RS/
-    Jersey, Micronaut, Quarkus) -- follow the same pattern as spring below.
-    """
+    from . import engine_analyzers
+
+    if not detect_language(target_path):
+        return []
+    project.clear_cache()   # one model per scan, shared by the analyzers
+    found = engine_analyzers.kinds(project.get_model(target_path))
+    if "spring" not in found and _names_spring(target_path):
+        found.insert(0, "spring")
+    return found
+
+
+def _names_spring(target_path: Path) -> bool:
     manifest_text = ""
     for name in _LANGUAGE_SIGNAL_FILES:
         manifest_text += read_text_safe(target_path / name).lower()
 
     if "spring-boot" in manifest_text or "springframework" in manifest_text:
-        return ["spring"]
+        return True
 
     for java_file in iter_files(target_path, (".java",)):
         text = read_text_safe(java_file)
         if "org.springframework" in text or "@SpringBootApplication" in text:
-            return ["spring"]
+            return True
 
-    return []
+    return False

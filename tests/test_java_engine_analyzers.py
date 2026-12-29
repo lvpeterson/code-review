@@ -6,10 +6,9 @@ from checks.javaengine import project
 FIXTURE = Path(__file__).parent / "fixtures" / "java" / "boot3_app"
 
 
-def test_not_registered_yet():
-    assert ("java", "spring") in all_registered()          # the old analyzer
-    from core.registry import get_analyzer
-    assert get_analyzer("java", "spring").__name__ == "SpringAnalyzer"
+def test_the_engine_analyzers_are_registered():
+    import languages  # noqa: F401
+    assert {("java", f) for f in ("spring", "webflux", "jaxrs", "servlet", "java")} <= set(all_registered())
 
 
 def test_fixture_app_end_to_end():

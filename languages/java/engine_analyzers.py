@@ -1,8 +1,8 @@
 """Tree-sitter Java engine analyzers: Spring MVC / Spring Data REST (`spring`), WebFlux
 (`webflux`), JAX-RS (`jaxrs`), servlets (`servlet`) and the fallback (`java`).
 
-Not registered yet: the legacy `spring_analyzer.py` stays the live analyzer until the plan 4
-switch-over, where `@register` decorators are added here and the old module is retired.
+`webflux`, `jaxrs`, `servlet` and `java` are registered here; `spring` is registered by
+`spring_combined`, which adds the older `spring_analyzer.py` checks to `SpringEngineAnalyzer`.
 
 All analyzers share one ProjectModel; route discovery and the rule modules run once per
 model and the results are cached on `model.cache["engine_results"]`. Each route is in exactly one
@@ -17,10 +17,15 @@ from pathlib import Path
 
 from checks.javaengine import (entry_points, frameworks, project, routes_jaxrs, routes_servlet,
                                routes_spring, rules_auth, rules_coverage)
+from checks.javaengine.findings import java_finding
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
+from core.registry import register
 
 _KINDS = ("spring", "webflux", "jaxrs", "servlet", "java")
+_NOT_SPRING = ("Only routes and authentication were checked in this Java code: the injection, IDOR, "
+               "validation and configuration checks run for Spring projects only, so no finding there "
+               "is not proof of safety.")
 
 
 def _guarded(model, name: str, fn, lost: str = ""):
@@ -64,8 +69,29 @@ def _discover(model) -> list[Route]:
     return out
 
 
+def _report_verdict(route: Route) -> None:
+    """The HTML report reads `auth_state`; without it an annotation that protects nothing shows as
+    protection."""
+    verdict = route.meta.get("auth")
+    if not verdict:
+        return
+    route.meta["auth_state"] = verdict["state"]
+    route.meta["auth_source"] = verdict["source"]
+    if verdict["state"] == "unknown":
+        route.meta.setdefault("auth_unresolved", verdict["reason"])
+
+
+def kinds(model) -> list[str]:
+    """The analyzers that have something to say about `model`, in `_KINDS` order: each framework
+    detected, each kind with routes or findings, and the owner."""
+    got = _results(model)
+    return [k for k in _KINDS
+            if k == got["owner"] or k in got["detected"] or any(got["by_kind"][k])]
+
+
 def _results(model) -> dict:
-    """{"owner": kind, "by_kind": {kind: (routes, findings)}}, computed once per model."""
+    """{"owner": kind, "by_kind": {kind: (routes, findings)}, "detected": [kind]}, computed once
+    per model."""
     cached = model.cache.get("engine_results")
     if cached is not None:
         return cached
@@ -82,10 +108,13 @@ def _results(model) -> dict:
         for r in routes:    # the auth rules crashed: a route without a verdict is not a clean one
             r.meta.setdefault("auth", {"state": "unknown", "source": "",
                                        "reason": "authentication was not resolved", "ignored": False})
+    for r in routes:
+        _report_verdict(r)
     findings += _guarded(model, "rules_coverage", lambda: rules_coverage.check(model, routes))
     for f in findings:
         by_kind[_kind_of(f.route) if f.route is not None else owner][1].append(f)
-    cached = model.cache["engine_results"] = {"owner": owner, "by_kind": by_kind}
+    cached = model.cache["engine_results"] = {"owner": owner, "by_kind": by_kind,
+                                             "detected": [k for k in detected if k in _KINDS]}
     return cached
 
 
@@ -109,9 +138,12 @@ class _EngineAnalyzer(BaseFrameworkAnalyzer):
         return list(_results(self.model)["by_kind"][self.framework][1])
 
     def _entry_points(self) -> list[EntryPoint]:
-        model = self.model
-        if _results(model)["owner"] != self.framework:
+        if _results(self.model)["owner"] != self.framework:
             return []
+        return self._all_entry_points()
+
+    def _all_entry_points(self) -> list[EntryPoint]:
+        model = self.model
         return list(_guarded(model, "entry_points", lambda: entry_points.find(model)))
 
     def analyze(self) -> ScanResult:
@@ -135,6 +167,10 @@ class _EngineAnalyzer(BaseFrameworkAnalyzer):
         taken = model.cache.get("notes_taken", 0)
         result.notes = list(model.notes[taken:])
         model.cache["notes_taken"] = len(model.notes)
+        peers = self.peer_frameworks
+        if peers is not None and "spring" not in peers and not model.unavailable \
+                and _results(model)["owner"] == self.framework:
+            result.notes.append(_NOT_SPRING)
         return result
 
 
@@ -142,17 +178,34 @@ class SpringEngineAnalyzer(_EngineAnalyzer):
     framework = "spring"
 
 
+@register("java", "webflux")
 class WebFluxEngineAnalyzer(_EngineAnalyzer):
     framework = "webflux"
 
 
+@register("java", "jaxrs")
 class JaxRsEngineAnalyzer(_EngineAnalyzer):
     framework = "jaxrs"
 
 
+@register("java", "servlet")
 class ServletEngineAnalyzer(_EngineAnalyzer):
     framework = "servlet"
 
 
+@register("java", "java")
 class JavaEngineAnalyzer(_EngineAnalyzer):
     framework = "java"
+
+    def analyze(self) -> ScanResult:
+        result = super().analyze()
+        if self.peer_frameworks == [self.framework] and not result.routes and not result.findings:
+            # nothing to show is not the same as nothing wrong
+            files = frameworks.java_sources(self.model) or [
+                m.build_file for m in self.model.modules if m.build_file]
+            result.findings.append(java_finding(
+                "JAVA-FW-001", "low", "Routes not extracted: framework not recognised",
+                "No web framework this scanner knows was found in this Java code, so no routes were "
+                "listed, and the injection and other code checks run for Spring projects only. Review "
+                "this code by hand.", files[0] if files else ".", 1, confidence="REVIEW"))
+        return result
