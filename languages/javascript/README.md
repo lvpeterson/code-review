@@ -41,6 +41,12 @@ A framework whose routes the engine finds runs too, also when no manifest names 
 its own `express()`). With a forced `--framework` only that one reports; a scan note counts the routes
 of the others.
 
+A registration on an object that was not traced to an app (a registrar `module.exports = (app) => ...`,
+or any `client.get('/users', callback)`) does not run a framework that no manifest or import names.
+It is listed once, or else a scan note gives its file and line. When nothing names a framework and
+nothing is traced, each such line is listed once. This does not start a scan of a project in which
+no framework is detected at all.
+
 ## What every framework shares
 
 - **Three states per route:** `protected`, `unprotected` or `unknown`. `protected` needs proof that
@@ -109,6 +115,10 @@ of the others.
   Unknown is never reported as protected and never as a confident finding. A middleware
   variable that is reassigned by an expression the engine cannot follow (`mw ||= x`,
   `cond && (mw = y)`, destructuring assignment) is `unknown` as well.
+- **Express error handlers**: a check is `unknown` when a 4-parameter function stands between it and
+  the route and may let a refused request go on: it calls `next` with anything but its own error or a
+  `new` error (`next()`, `next('route')`), hands `next` on, or calls a function with the request and
+  the response. This also holds when the check in fact answers by itself and raises no error.
 - **Caveat: `passport.authenticate`** -- routes behind `passport.authenticate(...)`,
   including OAuth callback routes, count as protected only for a registered strategy whose
   library checks the credential before the handler runs; others are `unknown`. A registration
@@ -266,6 +276,13 @@ Read the first list before trusting a `protected` result. It holds with both swi
   a labelled block, so that it may not be added at all;
 - a member is changed through an `export import` alias;
 - code run from a string (`eval`, `new Function`) changes something a proof rests on;
+- an error handler that goes on is not traced to its function (made by a package, or read from an
+  object the engine cannot follow), or it answers with a route's handler by passing it something
+  other than the request and response;
+- an error handler that goes on is registered inside an inline call, `require('./errors')(app)`, which
+  is not followed (with `const errors = require('./errors'); errors(app)` it is read);
+- a Koa middleware around the guard catches its 401 and calls the handler itself, or a Fastify
+  `setErrorHandler` returns `h(request, reply)`;
 
 Routers and objects:
 
@@ -298,7 +315,12 @@ Fallback tokens (a request with no token is given one):
   method, an object handed to a constructor, an interface token), a getter or field of `new R(req)`,
   or a Fastify `decorate`;
 - `{ ...require('./t') }`, a TypeScript namespace, workspace packages, and without Node only a helper
-  behind a path alias.
+  behind a path alias;
+- a Nest guard whose subclass overrides the token method (`extract() { return h || DEV }`), or an
+  options object that is filled after it is made (`fill(o); return o.token`);
+- the fallback comes from the app itself (`({ headers, app }) => headers.x || app.dev`, Hono
+  `env(c).DEV_TOKEN`), is wrapped in the check's argument (`String(h || DEV)`, `[h, DEV].find(Boolean)`)
+  or is picked inside the check (`check({ token: h, dev: DEV })`).
 
 Work before the check, and schemas:
 
@@ -324,6 +346,13 @@ Documentation pages:
 
 (b) A route is REVIEW, or only noted, though it is fine:
 
+- the secret is destructured from a config file (`const { jwtSecret } = require('./config')`);
+- a Hono guard of your own that keeps what `await verify(..)` returns, or wraps
+  `jwt({ secret: c.env.X })`;
+- a Nest guard with `if (this.reflector.getAllAndOverride(..)) return true` written inline (with a
+  `const` first it is read);
+- an Express `catch (e) { next(e) }` around the check, and an error handler that calls a helper with
+  the request and response, although the helper only answers with an error;
 - a handler reads headers kept on `res.locals` or `req.context`, or headers given to a Sentry scope or
   to an injected service;
 - a gateway sets an upstream token after the check; a test file replaces `console.log` and logged
@@ -342,6 +371,9 @@ Documentation pages:
 - `const files = [guard, ...serve]` in a variable, and a `serve` on an unmounted or unread router,
   make guarded documentation pages REVIEW.
 
+A route is `unprotected` though it is guarded when the guard is registered as a route:
+`app.all('/api/*', auth)`, `app.get('/api/*', auth)`, Hono `app.on('POST', path, guard)`.
+
 Not listed at all (mostly with a note):
 
 - Hono `this.api = this.app.basePath('/v1')` in a constructor, `new App([new UsersRoute()])`,
@@ -351,6 +383,7 @@ Not listed at all (mostly with a note):
   constructor;
 - two classes in one file that both keep `this.server` share their listeners, so a server without a
   handler can go unlisted without a note;
+- Hono `app.mount`, and Nest `getHttpAdapter().get(..)`;
 - `.openapi(..)` routes of `@hono/zod-openapi`; `const files = [serve, setup(doc)]`; `serve` under an
   unrelated path; a documentation path under an export option (`/docs/spec`);
 - a `koa2-swagger-ui` page on a prefixed router is listed with the prefix twice; a root script

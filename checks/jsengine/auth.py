@@ -1121,10 +1121,9 @@ def _match_hono(P: list[str], S: list[str]) -> str:
             return "maybe" if len(S) == i else "no"  # `/a/*` may also match `/a`
         if i >= len(S):
             return "no"
-        if p == "*":
-            continue
-        if p.startswith(":"):
-            if "{" in p:
+        if p == "*" or p.startswith(":"):
+            # an optional or wildcard route segment may be absent: the pattern asks for one
+            if "{" in p or _loose_segment(S[i]):
                 out = "maybe"
             continue
         if p != S[i]:
@@ -1146,6 +1145,199 @@ def _match(framework: str, ev: RouterEvent, path: str, dynamic: bool, cased: boo
         return _match_hono(P, S)
     found = _match_express(P, S, cased)
     return "maybe" if found == "yes" and not ev.path.startswith("/") else found
+
+
+# -- error handlers that let a refused request go on ------------------------------
+
+def _error_handlers(model, file: str, expr: dict, fn: FunctionIR) -> list:
+    """[(file, function)] of the error handlers (4 parameters) that middleware `expr` may be."""
+    memo = _memo(model, "jsauth_errexpr")
+    key = (file, id(expr))
+    if key not in memo:
+        memo[key] = []  # cycle guard
+        k = expr.get("k")
+        if k == "arr":
+            memo[key] = [h for i in expr.get("items") or [] for h in _error_handlers(model, file, i, fn)]
+        elif k == "spread":
+            items = _literal_items(model, file, expr.get("e") or {}, fn) or []
+            memo[key] = [h for i in items for h in _error_handlers(model, file, i, fn)]
+        else:
+            found = [(o.file, model.ir[o.file].function(o.key)) for o in origins(model, file, expr, fn)
+                     if o.kind == "func" and o.file in model.ir]
+            memo[key] = [(rel, f) for rel, f in found if f is not None and len(f.params) == 4]
+    return memo[key]
+
+
+def _holds_error(cond: dict, err: str | None) -> bool | None:
+    """What `cond` says while `err` holds the error: True, False, or None when that does not say."""
+    k = cond.get("k")
+    if k == "name":
+        return True if err and cond.get("id") == err else None
+    if k == "unary" and cond.get("op") == "!":
+        inner = _holds_error(cond.get("e") or {}, err)
+        return None if inner is None else not inner
+    if k != "bin":
+        return None
+    op, left, right = cond.get("op"), cond.get("l") or {}, cond.get("r") or {}
+    if op in ("==", "===", "!=", "!=="):
+        for a, b in ((left, right), (right, left)):
+            empty = b.get("k") == "null" or (b.get("k") == "name" and b.get("id") == "undefined")
+            if empty and err and a.get("k") == "name" and a.get("id") == err:
+                return op.startswith("!")
+        return None
+    sides = (_holds_error(left, err), _holds_error(right, err))
+    if op == "&&":
+        return False if False in sides else True if sides == (True, True) else None
+    if op == "||":
+        return True if True in sides else False if sides == (False, False) else None
+    return None
+
+
+def _reached(stmts, err: str | None, out: list) -> bool:
+    """Collect in `out` what of `stmts` may run while `err` holds the error; True when none of it goes
+    past `stmts`."""
+    for st in stmts:
+        k = st.get("k")
+        if k == "if":
+            cond = st.get("cond") or {}
+            out.append(cond)
+            holds = _holds_error(cond, err)
+            branches = [st.get("then")] if holds else [st.get("else")] if holds is False \
+                else [st.get("then"), st.get("else")]
+            if all([_reached(b or [], err, out) for b in branches]):
+                return True
+        elif k == "block":
+            if _reached(st.get("body") or [], err, out):
+                return True
+        else:
+            out.append(st)
+            if k in ("return", "throw"):
+                return True
+    return False
+
+
+def _may_go_on(model, rel: str, f: FunctionIR) -> tuple[bool, bool]:
+    """(may pass the request on, may run another handler) for error handler `f`."""
+    memo = _memo(model, "jsauth_errfn")
+    if (rel, f.id) in memo:
+        return memo[rel, f.id]
+    err, req, res, nxt = (p.name for p in f.params)
+    if nxt is None or hidden_writes(model, rel) or is_generator(f):
+        memo[rel, f.id] = (True, True)  # it cannot be read
+        return memo[rel, f.id]
+    # the parameter proves an error only while nothing else is given its name
+    nested = [x for x in (model.ir[rel].function(n.get("ref")) for n in flow.tree(model.ir[rel], f)
+                          if n.get("k") == "func") if x is not None]
+    renamed = any(p.name == err or p.pattern is not None and any(
+        n.get("k") == "name" and n.get("id") == err for n in _nodes(p.pattern))
+        for g in nested for p in g.params)
+    for n in flow.tree(model.ir[rel], f):
+        if n.get("k") == "var" and n.get("name") == err:
+            renamed = True
+        elif n.get("k") in ("assign", "assignx"):
+            t = n.get("target") or {}
+            renamed = renamed or t.get("k") != "member" and any(
+                x.get("k") == "name" and x.get("id") == err for x in _nodes(t))
+    known = None if renamed else err
+
+    def is_error(a) -> bool:
+        if a.get("k") == "new":
+            return True
+        if a.get("k") == "name":
+            return bool(known) and a.get("id") == known
+        if a.get("k") == "bin" and a.get("op") == "??":
+            return is_error(a.get("l") or {})
+        if a.get("k") == "bin" and a.get("op") == "||":
+            return is_error(a.get("l") or {}) or is_error(a.get("r") or {})
+        return a.get("k") == "call" and any(o.key.startswith("npm:http-errors#")
+                                             for o in origins(model, rel, a.get("callee") or {}, f))
+
+    nodes: list = []
+    _reached(f.body, known, nodes)
+    todo, seen = list(nodes), {f.id}
+    passes = runs = False
+    accepted: set = set()
+    while todo:
+        for n in _nodes(todo.pop()):
+            k = n.get("k")
+            if k == "func" and n.get("ref") not in seen:
+                seen.add(n.get("ref"))
+                g = model.ir[rel].function(n.get("ref"))
+                if g is not None:
+                    _reached(g.body, known, todo)
+            elif k == "call":
+                callee = n.get("callee") or {}
+                args = []
+                for a in n.get("args") or []:
+                    a = a.get("e") or {} if a.get("k") == "spread" else a
+                    args += a.get("items") or [] if a.get("k") == "arr" else [a]
+                names = [a.get("id") if a.get("k") == "name" else None for a in args]
+                if callee.get("k") == "name" and callee.get("id") == nxt:
+                    if len(args) == 1 and is_error(args[0]):
+                        accepted.add(id(callee))
+                elif _root(callee) != "console" and res and res in names:
+                    # given the request and the response, or the response where a handler takes it
+                    runs = runs or bool(req and req in names) or len(args) > 1 and names[1] == res \
+                        and (args[0].get("k") in ("null", "obj") or names[0] == "undefined")
+            elif k == "name" and n.get("id") == nxt and id(n) not in accepted:
+                passes = True
+            elif k == "name" and n.get("id") == "arguments":
+                passes = runs = True
+            elif k == "unknown" and any(x and x in (n.get("text") or "") for x in (nxt, res)):
+                passes = runs = True
+    memo[rel, f.id] = (passes or runs, runs)
+    return memo[rel, f.id]
+
+
+def _before(model, u: RouterEvent, anchor: RouterEvent) -> bool:
+    """Is `use` event `u` registered before `anchor` for certain (whether or not it runs)?"""
+    if u.fn_file == anchor.fn_file and u.fn.id == anchor.fn.id:
+        return u.order < anchor.order
+    pu, pa = _abs_pos(model, u), _abs_pos(model, anchor)
+    return pu is not None and pa is not None and pu[0] == pa[0] and pu[1] < pa[1]
+
+
+def _handler_events(model, events, router: str) -> list:
+    """[(event, handlers)] of the `use` and mount calls of `router` that register an error handler."""
+    memo = _memo(model, "jsauth_errrouter")
+    if router not in memo or memo[router][0] is not events:
+        found = [(u, [h for e in _mw_exprs(u.args) for h in _error_handlers(model, u.file, e, u.fn)])
+                 for u in events.get(router, []) if u.kind in ("use", "mount")]
+        memo[router] = (events, [(u, hs) for u, hs in found if hs])
+    return memo[router][1]
+
+
+def _let_through(model, events, levels: list, level: int, check: RouterEvent, index: int,
+                 dynamic: bool) -> str | None:
+    """Where an error handler stands that may let a request on to the route after middleware `index`
+    of `check`, registered at `levels[level]`, refused it by an error; None when there is none."""
+    def found(handlers, want: int) -> str | None:
+        return next((f"{rel}:{f.line}" for rel, f in handlers if _may_go_on(model, rel, f)[want]), None)
+
+    # the rest of the check's own list, the route's handler included
+    for e in _mw_exprs(check.args)[index + 1:]:
+        where = found(_error_handlers(model, check.file, e, check.fn), 0)
+        if where:
+            return where
+    for m, (router, anchor, remaining) in enumerate(levels[:level + 1]):
+        for u, handlers in _handler_events(model, events, router):
+            if u is check or (u is anchor and (m < level or anchor.kind != "mount")):
+                continue
+            if u is not anchor and _before(model, u, check if m == level else anchor):
+                continue
+            if _match("express", u, remaining, dynamic, casing.case_sensitive(model)) == "no":
+                continue
+            # outside the check's router, or behind the route, only a handler that answers with
+            # another handler reaches anything
+            passes_on = m == level and (u is anchor or _order(model, u, anchor) != "after")
+            where = found(handlers, 0 if passes_on else 1)
+            if where:
+                return where
+    return None
+
+
+def _refused_goes_on(text: str, where: str) -> str:
+    return f"auth {text}: the error handler at {where} may let a refused request go on"
 
 
 # -- resolution -----------------------------------------------------------------
@@ -1218,8 +1410,10 @@ def _doubtful(model, file: str, route: Route) -> str | None:
     return None
 
 
-def _consider(model, w: _Walk, ev: RouterEvent, exprs_, label: str, path, route: Route, *, route_level=False):
-    for e in exprs_:
+def _consider(model, w: _Walk, ev: RouterEvent, exprs_, label: str, path, route: Route, *, route_level=False,
+              gap=None):
+    """`gap(i)`: where an error handler undoes what middleware `i` refuses, or None."""
+    for i, e in enumerate(exprs_):
         c = _classify(model, ev.file, e, ev.fn, path)
         text = _text(e)
         w.files += [ev.file, *c.files]
@@ -1227,6 +1421,8 @@ def _consider(model, w: _Walk, ev: RouterEvent, exprs_, label: str, path, route:
         doubt = _doubtful(model, ev.file, route)
         if c.cls == "protective" and doubt:
             w.unknown.append(f"{label}: {text}: {doubt}")
+        elif c.cls == "protective" and gap and gap(i):
+            w.unknown.append(_refused_goes_on(text, gap(i)))
         elif c.cls == "protective":
             w.protective.append((text, f"{text} ({label})"))
             if route_level:
@@ -1408,6 +1604,12 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
     levels = [(m.router, m, _joined(chain, ev, i)) for i, m in enumerate(chain)]
     levels.append((ev.router, ev, ev.path or "/"))
     exclusive = any(x.meta.get("exclusive") for x in chain + [ev])
+
+    def gap(level: int, check: RouterEvent, index: int) -> str | None:
+        if framework != "express":
+            return None
+        return _let_through(model, events, levels, level, check, index, dynamic)
+
     for level, (router, anchor, remaining) in enumerate(levels):
         copies = [m for m in chain[:level] if m.meta.get("copies")]
         for u in events.get(router, []):
@@ -1436,7 +1638,7 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
             for copy in copies:
                 order = _copy_order(model, u, copy, order)
             w.files.append(u.file)
-            for e in covering:
+            for i, e in enumerate(covering):
                 c = _classify(model, u.file, e, u.fn, full)
                 text = _text(e)
                 w.files += c.files
@@ -1463,16 +1665,20 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
                     elif m == "maybe":
                         w.unknown.append(f"{text} at {u.file}:{u.line}: the engine cannot tell whether "
                                          f"{u.path!r} covers {remaining}")
+                    elif gap(level, u, i):
+                        w.unknown.append(_refused_goes_on(text, gap(level, u, i)))
                     else:
                         w.protective.append((text, f"{text} via {where}"))
                 elif c.cls == "unknown":
                     w.unknown.append(f"{where}: {text}: {c.reason}")
         if anchor.kind == "mount":
             _consider(model, w, anchor, _mw_exprs(anchor.args[:-1]),
-                      f"mount middleware at {anchor.file}:{anchor.line}", full, route)
+                      f"mount middleware at {anchor.file}:{anchor.line}", full, route,
+                      gap=lambda i: gap(level, anchor, i))
         else:
             _consider(model, w, anchor, _mw_exprs(anchor.args[:-1]),
-                      f"route middleware at {anchor.file}:{anchor.line}", full, route, route_level=True)
+                      f"route middleware at {anchor.file}:{anchor.line}", full, route, route_level=True,
+                      gap=lambda i: gap(level, anchor, i))
     return w
 
 

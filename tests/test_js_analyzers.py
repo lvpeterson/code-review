@@ -478,3 +478,79 @@ def test_a_forced_framework_notes_the_routes_it_leaves_out(tmp_path, js_mode):
     assert [r.framework for r in found] == ["nestjs"]
     assert [n for r in found for n in r.notes if "not reported" in n] == [
         "1 express route found, but not reported: only nestjs was asked for"]
+
+
+_FASTIFY_PLUGIN = {
+    "package.json": _pkg(fastify="^4"),
+    "app.js": "const app = require('fastify')();\napp.register(require('./users'), { prefix: '/api' });\n"
+              "app.listen({ port: 3000 });\n",
+    "users.js": "module.exports = async function (fastify) {\n  fastify.get('/users', async () => []);\n};\n"}
+_REGISTRAR = {"routes/users.js": "module.exports = (app) => {\n  app.get('/users', (req, res) => res.json([]));\n};\n"}
+_EXPRESS_REGISTRAR = {"app.js": "const express = require('express');\nconst app = express();\n"
+                                "require('./routes/users')(app);\napp.listen(3000);\n", **_REGISTRAR}
+_NEXT_CLIENT = {
+    "package.json": _pkg(next="16.3.0"),
+    "app/api/a/route.ts": "export async function GET() { return Response.json({}); }\n",
+    "lib/client.ts": "export function load(client: any, cb: any) {\n  return client.get('/users', cb);\n}\n"}
+_NEST_CACHE = {
+    **{k: v for k, v in _NEST_ON_EXPRESS.items() if k != "src/main.ts"},
+    "src/main.ts": ("import { NestFactory } from '@nestjs/core';\nimport { AppModule } from './app.module';\n"
+                    "async function main() {\n  const app = await NestFactory.create(AppModule);\n"
+                    "  await app.listen(3000);\n}\nmain();\n"),
+    "src/util.ts": "export const warm = (cache: any, fn: any) => cache.get('/warm', fn);\n"}
+_KOA_REGISTRAR = {
+    "package.json": _pkg(koa="^2", **{"@koa/router": "^12"}),
+    "app.js": "const Koa = require('koa');\nconst Router = require('@koa/router');\nconst app = new Koa();\n"
+              "const router = new Router();\nrequire('fs').readdirSync('./routes')"
+              ".forEach((f) => require('./routes/' + f)(router));\napp.use(router.routes());\napp.listen(3000);\n",
+    "routes/u.js": "module.exports = (router) => { router.get('/users', async (ctx) => { ctx.body = []; }); };\n"}
+_HONO_REGISTRAR = {
+    "package.json": _pkg(hono="^4"),
+    "index.ts": "import { Hono } from 'hono';\nconst app = new Hono();\n"
+                "for (const f of ['u']) { const m = await import('./routes/' + f); m.default(app); }\n"
+                "export default app;\n",
+    "routes/u.ts": "export default (app) => { app.get('/users', (c) => c.json([])); };\n"}
+
+
+def _scan(root, js_mode, *force):
+    found = [r for r in enumerate_target(root, *force, allow_degraded=js_mode == "degraded")
+             if r.language == "javascript"]
+    routes = [(r.framework, x.file, x.line) for r in found for x in r.routes]
+    notes = [n for r in found for n in r.notes if "not listed" in n or "not reported" in n]
+    return found, routes, notes
+
+
+@pytest.mark.parametrize("files, listed, dropped", [
+    (_FASTIFY_PLUGIN, [("fastify", "users.js", 2)], None),
+    ({"package.json": _pkg(express="^4"), **_EXPRESS_REGISTRAR}, [("express", "routes/users.js", 2)], None),
+    (_EXPRESS_REGISTRAR, [("express", "routes/users.js", 2)], None),
+    (_NEXT_CLIENT, [("nextjs", "app/api/a/route.ts", 1)], "lib/client.ts:2"),
+    (_NEST_CACHE, [("nestjs", "src/app.module.ts", 4)], "src/util.ts:1"),
+    (_KOA_REGISTRAR, [("koa", "routes/u.js", 1)], None),
+    (_HONO_REGISTRAR, [("hono", "routes/u.ts", 1)], None),
+    ({**_EXPRESS_REGISTRAR, "package.json": _pkg(express="^4", koa="^2")},
+     [("express", "routes/users.js", 2)], None),
+], ids=["fastify_plugin", "express_registrar", "no_manifest", "next_client", "nest_cache", "koa", "hono", "two_named"])
+def test_an_unresolved_route_is_listed_once_or_noted(tmp_path, js_mode, files, listed, dropped):
+    _w(tmp_path, files)
+    found, routes, notes = _scan(tmp_path, js_mode)
+    assert routes == listed
+    assert len(notes) == (1 if dropped else 0), notes
+    if dropped:
+        assert dropped in notes[0] and notes[0].startswith("1 ")
+    kept = {(f, line) for _, f, line in listed}
+    assert not [f for r in found for f in r.findings
+                if f.check_id in ("JS-AUTHZ-001", "IDOR-001") and (f.file, f.line) not in kept]
+
+
+def test_unresolved_routes_that_no_named_framework_claims_are_listed_once(tmp_path, js_mode):
+    _w(tmp_path, {**_REGISTRAR, "server.js": "const http = require('http');\n"
+                  "http.createServer((req, res) => res.end('x')).listen(1);\n"})
+    routes = _scan(tmp_path, js_mode)[1]
+    assert [x for x in routes if x[1] == "routes/users.js"] == [("express", "routes/users.js", 2)]
+
+
+def test_a_forced_fastify_has_no_untrue_note(tmp_path, js_mode):
+    _w(tmp_path, _FASTIFY_PLUGIN)
+    _, routes, notes = _scan(tmp_path, js_mode, "javascript", "fastify")
+    assert routes == [("fastify", "users.js", 2)] and notes == []

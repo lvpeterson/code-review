@@ -144,7 +144,7 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
         jsproject.prepare(target_path, allow_degraded)
         if not forced:
             # No manifest has to name a framework: a NestJS app may bring its own express().
-            frameworks = sorted(set(frameworks) | js_analyzers.frameworks_with_routes(target_path))
+            frameworks = sorted(set(frameworks) | js_analyzers.frameworks_with_routes(target_path, frameworks))
 
     for framework in frameworks:
         analyzer_cls = get_analyzer(language_name, framework)

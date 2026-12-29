@@ -4032,3 +4032,133 @@ def test_koa_secret_written_where_the_code_cannot_be_read(tmp_path, js_mode):
     deep = "const x = " + "[" * 3000 + "1" + "]" * 3000 + ";\n"
     src = _KOA + _PRE + "require('./deep');\napp.use(auth);\nrouter.get('/x', h);\n" + _MOUNT
     assert _koa(tmp_path, src, {"deep.js": deep})[0] == {"/x": "unknown"}
+
+
+# -- an error handler that lets a refused request go on ---------------------------
+
+_EH = ("const express = require('express');\nconst jwt = require('jsonwebtoken');\nconst app = express();\n"
+       "const SECRET = 'k3y-for-tests';\nconst h = (req, res) => res.json({});\n")
+_EH_PKG = '{"dependencies":{"express":"^4","jsonwebtoken":"^9","express-jwt":"^8","passport":"^0.7","passport-jwt":"^4"}}'
+_EH_THROWS = ("function auth(req, res, next) {\n  req.user = jwt.verify(req.headers.authorization, SECRET);\n"
+              "  next();\n}\n")
+_EH_NEXT = ("function auth(req, res, next) {\n"
+            "  try { req.user = jwt.verify(req.headers.authorization, SECRET); } "
+            "catch (e) { return next(new Error('unauthorized')); }\n  next();\n}\n")
+_EH_CALLBACK = ("function auth(req, res, next) {\n  jwt.verify(req.headers.authorization, SECRET, (err, user) => "
+                "{ if (err) return next(err); req.user = user; next(); });\n}\n")
+_EJWT = ("const { expressjwt } = require('express-jwt');\n"
+         "const auth = expressjwt({ secret: 'k', algorithms: ['HS256'] });\n")
+_PASSPORT = (_JWT_STRATEGY + "const passport = require('passport');\n"
+             "const auth = passport.authenticate('jwt', { session: false, failWithError: true });\n")
+_ON = "app.use(auth);\n{}app.get('/a', h);\n"
+
+
+def _eh(handler):
+    return _ON.format(f"app.use({handler});\n")
+
+
+# name: (the check, the rest of app.js, the route that anybody reaches, more files)
+_GOES_ON = {
+    "goes_on": (_EH_THROWS, _eh("(err, req, res, next) => { console.error(err); next(); }"), "/a", {}),
+    "callback_error": (_EH_CALLBACK, _eh("(err, req, res, next) => { console.error(err.message); next(); }"), "/a", {}),
+    "other_file": (_EH_THROWS, "const { onError } = require('./errors');\n" + _eh("onError"), "/a",
+                   {"errors.js": "exports.onError = (err, req, res, next) => { console.error(err); next(); };\n"}),
+    "express_jwt_warns": (_EJWT, _eh("(err, req, res, next) => { if (err.name === 'UnauthorizedError') "
+                                     "console.warn(err.message); next(); }"), "/a", {}),
+    "express_jwt_answers_one_kind": (_EJWT, _eh("(err, req, res, next) => { if (err.name === 'UnauthorizedError') "
+                                                "return res.status(401).end(); next(); }"), "/a", {}),
+    "passport": (_PASSPORT, _eh("(err, req, res, next) => { next(); }"), "/a", {}),
+    "inside_router": (_EH_NEXT, "const r = express.Router();\nr.use(auth);\n"
+                      "r.use((err, req, res, next) => { req.log = err; return next(); });\nr.get('/a', h);\n"
+                      "app.use('/api', r);\n", "/api/a", {}),
+    "on_the_route": (_EH_CALLBACK, "app.get('/a', auth, (err, req, res, next) => next(), h);\n", "/a", {}),
+    "ends_the_route": (_EH_NEXT, "app.get('/a', auth, h, (err, req, res, next) => h(req, res));\n", "/a", {}),
+    "catch_all_runs_handler": (_EH_CALLBACK, "app.get('/a', auth, h);\n"
+                               "app.use((err, req, res, next) => h(req, res));\n", "/a", {}),
+    "between_routers": (_EH_CALLBACK, "const a = express.Router(), b = express.Router();\na.get('/x', h);\n"
+                        "b.get('/y', h);\napp.use(auth);\napp.use('/a', a);\n"
+                        "app.use((err, req, res, next) => { req.failed = true; next(); });\napp.use('/b', b);\n",
+                        "/b/y", {}),
+    "same_use": (_EH_NEXT, "app.use('/api', auth, (err, req, res, next) => next());\napp.get('/api/a', h);\n",
+                 "/api/a", {}),
+    "one_kind": (_EH_NEXT, _eh("(err, req, res, next) => { if (err.name === 'TokenExpiredError') return next(); "
+                               "res.status(500).end(); }"), "/a", {}),
+    "next_route": (_EH_NEXT, _eh("(err, req, res, next) => next('route')"), "/a", {}),
+    "next_router": (_EH_NEXT, _eh("(err, req, res, next) => next('router')"), "/a", {}),
+    "next_other_name": (_EH_NEXT, _eh("(err, req, res, next) => { const e = res.headersSent ? err : null; "
+                                      "next(e); }"), "/a", {}),
+    "error_cleared": (_EH_NEXT, _eh("(err, req, res, next) => { err = null; next(err); }"), "/a", {}),
+    "error_shadowed": (_EH_NEXT, _eh("(err, req, res, next) => { Promise.resolve().then((err) => next(err)); }"),
+                       "/a", {}),
+    "next_as_value": (_EH_NEXT, _eh("(err, req, res, next) => { setImmediate(next); }"), "/a", {}),
+    "next_passed_on": (_EH_NEXT, "const lib = require('some-lib');\n" +
+                       _eh("(err, req, res, next) => lib.recover(err, next)"), "/a", {}),
+    "parent_before_mount": (_EH_NEXT, "const r = express.Router();\nr.get('/a', h);\napp.use(auth);\n"
+                            "app.use((err, req, res, next) => next());\napp.use('/api', r);\n", "/api/a", {}),
+    "handler_in_mount": (_EH_NEXT, "const r = express.Router();\nr.get('/a', h);\n"
+                         "app.use('/api', auth, (err, req, res, next) => next(), r);\n", "/api/a", {}),
+    "in_a_list": (_EH_NEXT, "app.use(auth);\napp.use([(err, req, res, next) => next()]);\napp.get('/a', h);\n",
+                  "/a", {}),
+    "from_a_factory": (_EH_NEXT, "const make = (log) => (err, req, res, next) => { log(err); next(); };\n" +
+                       _eh("make(console.log)"), "/a", {}),
+}
+
+
+@pytest.mark.parametrize("name", list(_GOES_ON))
+def test_an_error_handler_that_goes_on_undoes_the_check(tmp_path, js_mode, name):
+    check, rest, path, more = _GOES_ON[name]
+    auths = _run(tmp_path, {"package.json": _EH_PKG, "app.js": _EH + check + rest, **more})[0]
+    assert auths[path]["state"] == "unknown", auths[path]
+    assert "may let a refused request go on" in auths[path]["source"]
+
+
+_ANSWERS = "(err, req, res, next) => { res.status(500).json({ error: err.message }); }"
+_STAYS = {
+    "answers": (_EH_NEXT, _eh(_ANSWERS), "/a"),
+    "next_err": (_EH_NEXT, _eh("(err, req, res, next) => { console.error(err); next(err); }"), "/a"),
+    "headers_sent": (_EH_NEXT, _eh("(err, req, res, next) => { if (res.headersSent) return next(err); "
+                                   "res.status(500).end(); }"), "/a"),
+    "one_kind_answered": (_EJWT, _eh("(err, req, res, next) => { if (err.name === 'UnauthorizedError') "
+                                     "return res.status(401).end(); next(err); }"), "/a"),
+    "no_error_branch": (_EH_NEXT, _eh("(err, req, res, next) => { if (!err) return next(); "
+                                      "res.status(500).end(); }"), "/a"),
+    "error_branch_returns": (_EH_NEXT, _eh("(err, req, res, next) => { if (err) { return res.status(500).end(); } "
+                                           "next(); }"), "/a"),
+    "new_error": (_EH_NEXT, _eh("(err, req, res, next) => next(new Error(err.message))"), "/a"),
+    "helper_answers": (_EH_NEXT, "const send = (res, e) => res.status(500).json({ e: e.message });\n" +
+                       _eh("(err, req, res, next) => send(res, err)"), "/a"),
+    "after_the_route": (_EH_NEXT, "app.use(auth);\napp.get('/a', h);\napp.use((err, req, res, next) => next());\n",
+                        "/a"),
+    "another_path": (_EH_NEXT, "app.use(auth);\napp.use('/b', (err, req, res, next) => next());\n"
+                     "app.get('/a', h);\n", "/a"),
+    "another_router": (_EH_NEXT, "const r = express.Router();\nr.use((err, req, res, next) => next());\n"
+                       "app.use('/b', r);\napp.use(auth);\napp.get('/a', h);\n", "/a"),
+    "check_after_handler": (_EH_NEXT, "app.use((err, req, res, next) => next());\napp.use(auth);\n"
+                            "app.get('/a', h);\n", "/a"),
+    "route_check_after_handler": (_EH_NEXT, "app.use((err, req, res, next) => next());\napp.get('/a', auth, h);\n",
+                                  "/a"),
+    "second_check": (_EH_NEXT, "app.use(auth);\napp.use((err, req, res, next) => next());\n"
+                     "app.get('/a', auth, h);\n", "/a"),
+    "parent_after_mount": (_EH_NEXT, "const r = express.Router();\nr.use(auth);\nr.get('/a', h);\n"
+                           "app.use('/api', r);\napp.use((err, req, res, next) => next());\n", "/api/a"),
+    "child_router": (_EH_NEXT, "const r = express.Router();\nr.use((err, req, res, next) => next());\n"
+                     "r.get('/a', h);\napp.use(auth);\napp.use('/api', r);\n", "/api/a"),
+}
+
+
+@pytest.mark.parametrize("name", list(_STAYS))
+def test_a_correct_error_handler_leaves_the_check(tmp_path, js_mode, name):
+    check, rest, path = _STAYS[name]
+    auths = _run(tmp_path, {"package.json": _EH_PKG, "app.js": _EH + check + rest})[0]
+    assert auths[path]["state"] == "protected", auths[path]
+
+
+@pytest.mark.parametrize("code, state", [
+    ("app.use('/v/:id', guard)\napp.get('/v/:id?', h)\n", "unknown"),
+    ("const s = new Hono()\ns.use('/v/:id', guard)\ns.get('/v/:id?', h)\napp.route('/s', s)\n", "unknown"),
+    ("app.use('/v/*', guard)\napp.get('/v/:id?', h)\n", "protected"),
+    ("app.use('/v/:id', guard)\napp.get('/v/:id', h)\n", "protected"),
+])
+def test_hono_optional_parameter_may_skip_the_check(tmp_path, js_mode, code, state):
+    src = _HONO + "const guard = jwt({ secret: 'k', alg: 'HS256' })\nconst h = (c) => c.json({})\n" + code
+    assert list(_states(tmp_path, {"index.ts": src}, hono=True).values()) == [state]

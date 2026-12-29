@@ -126,17 +126,69 @@ def _results(model: ProjectModel, target: Path) -> dict:
     return out
 
 
-def frameworks_with_routes(target: Path) -> set[str]:
-    """The frameworks the engine found routes of, whatever the detector saw."""
+def _untraced(route: Route) -> bool:
+    """Is the route on an object that was not traced to an app? Several frameworks may then list it,
+    or it may be no route at all (`cache.get(key, load)`). Plain Node servers have only this kind,
+    and no other framework claims them."""
+    return bool(route.meta.get("router_unresolved")) and route.meta.get("framework") != "node"
+
+
+def _spot(route: Route) -> tuple[str, int]:
+    return route.file, route.line
+
+
+def frameworks_with_routes(target: Path, named=()) -> set[str]:
+    """The frameworks to run besides the `named` ones: those the engine traced a route of. Untraced
+    routes alone run a framework only when no manifest or import names one and nothing was traced,
+    and then only as far as it takes to list each place once."""
     results = _results(project.get_model(target), target)
-    return {fw for fw in _FRAMEWORKS if results[fw][0]}
+    found = {fw for fw in _FRAMEWORKS if any(not _untraced(r) for r in results[fw][0])}
+    if not (set(named) | found) - {"node"}:
+        covered = {_spot(r) for fw in found | (set(named) & set(_FRAMEWORKS)) for r in results[fw][0]}
+        for fw in _FRAMEWORKS:
+            spots = {_spot(r) for r in results[fw][0]}
+            if spots - covered:
+                found.add(fw)
+                covered |= spots
+    return found
+
+
+def _listed(model: ProjectModel, target: Path, running: list[str]) -> dict:
+    """{framework: (routes, findings)} of the frameworks that run, with each untraced route listed by
+    one of them: none where another traced a route on the same line, else one that does not call it
+    protected, the first of the table."""
+    results = _results(model, target)
+    order = [fw for fw in _FRAMEWORKS if fw in running]
+    owner: dict = {}
+    for i, fw in enumerate(order):
+        for r in results[fw][0]:
+            protected = (r.meta.get("auth") or {}).get("state") == "protected"
+            rank = (_untraced(r), protected, i)
+            if _spot(r) not in owner or rank < owner[_spot(r)][0]:
+                owner[_spot(r)] = (rank, fw)
+    out = {}
+    for fw in order:
+        routes, findings = results[fw]
+        kept = [r for r in routes if not _untraced(r) or owner[_spot(r)][1] == fw]
+        gone = {_spot(r) for r in routes} - {_spot(r) for r in kept}
+        out[fw] = (kept, [f for f in findings if (f.file, f.line) not in gone])
+    return out
 
 
 def _left_out(model: ProjectModel, target: Path, running: list[str]) -> list[str]:
-    """One note for each framework that has routes but does not run in this scan."""
-    counts = {fw: len(_results(model, target)[fw][0]) for fw in _FRAMEWORKS if fw not in running}
-    return [f"{n} {fw} route{'s' if n > 1 else ''} found, but not reported: only {', '.join(running)} was asked for"
-            for fw, n in counts.items() if n]
+    """One note for each framework that has routes but does not run in this scan, and one for the
+    untraced routes that no framework of the scan lists."""
+    results = _results(model, target)
+    counts = {fw: sum(not _untraced(r) for r in results[fw][0]) for fw in _FRAMEWORKS if fw not in running}
+    notes = [f"{n} {fw} route{'s' if n > 1 else ''} found, but not reported: only {', '.join(running)} was asked for"
+             for fw, n in counts.items() if n]
+    covered = {_spot(r) for fw in _FRAMEWORKS for r in results[fw][0] if fw in running or not _untraced(r)}
+    lost = sorted({_spot(r) for fw in _FRAMEWORKS if fw not in running for r in results[fw][0]} - covered)
+    if lost:
+        where = ", ".join(f"{file}:{line}" for file, line in lost[:5]) + (", ..." if len(lost) > 5 else "")
+        notes.append(f"{len(lost)} place{'s' if len(lost) > 1 else ''} that may register a route, not listed: "
+                     f"the object was not traced to an app of a framework this scan runs ({where})")
+    return notes
 
 
 class _JsAnalyzer(BaseFrameworkAnalyzer):
@@ -157,14 +209,19 @@ class _JsAnalyzer(BaseFrameworkAnalyzer):
         taken = self.model.cache.setdefault("owner_taken", self.framework)
         return taken == self.framework
 
+    def _own(self) -> tuple[list[Route], list[Finding]]:
+        """This framework's routes and findings; in a scan of several, without what another one lists."""
+        if self.peer_frameworks is None:
+            return _results(self.model, self.target_path)[self.framework]
+        return _listed(self.model, self.target_path, [*self.peer_frameworks, self.framework])[self.framework]
+
     def find_routes(self) -> list[Route]:
-        return list(_results(self.model, self.target_path)[self.framework][0])
+        return list(self._own()[0])
 
     def run_baseline_checks(self, routes_: list[Route]) -> list[Finding]:
-        res = _results(self.model, self.target_path)
-        findings = list(res[self.framework][1])
+        findings = list(self._own()[1])
         if self._owns_project_findings():
-            findings += res["project"]
+            findings += _results(self.model, self.target_path)["project"]
         return findings
 
     def analyze(self) -> ScanResult:
