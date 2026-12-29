@@ -4097,6 +4097,17 @@ _GOES_ON = {
                             "app.use((err, req, res, next) => next());\napp.use('/api', r);\n", "/api/a", {}),
     "handler_in_mount": (_EH_NEXT, "const r = express.Router();\nr.get('/a', h);\n"
                          "app.use('/api', auth, (err, req, res, next) => next(), r);\n", "/api/a", {}),
+    "helper_runs_handler": (_EH_NEXT, "const again = (q, r) => h(q, r);\n" +
+                            _eh("(err, req, res, next) => { again(req, res); }"), "/a", {}),
+    "last_runs_wrapped_handler": (_EH_NEXT, "const list = async (req, res) => res.json([1]);\n"
+                                  "const wrap = (f) => (req, res, next) => f(req, res).catch(next);\n"
+                                  "app.use(auth);\napp.get('/a', wrap(list));\n"
+                                  "app.use((err, req, res, next) => { list(req, res); });\n", "/a", {}),
+    "last_runs_called_handler": (_EH_NEXT, "const list = (req, res) => res.json([1]);\n"
+                                 "app.use(auth);\napp.get('/a', (req, res) => list(req, res));\n"
+                                 "app.use((err, req, res, next) => { list(req, res); });\n", "/a", {}),
+    "last_runs_app": (_EH_NEXT, "app.use(auth);\napp.get('/a', h);\n"
+                      "app.use((err, req, res, next) => { app.handle(req, res); });\n", "/a", {}),
     "in_a_list": (_EH_NEXT, "app.use(auth);\napp.use([(err, req, res, next) => next()]);\napp.get('/a', h);\n",
                   "/a", {}),
     "from_a_factory": (_EH_NEXT, "const make = (log) => (err, req, res, next) => { log(err); next(); };\n" +
@@ -4127,6 +4138,15 @@ _STAYS = {
     "new_error": (_EH_NEXT, _eh("(err, req, res, next) => next(new Error(err.message))"), "/a"),
     "helper_answers": (_EH_NEXT, "const send = (res, e) => res.status(500).json({ e: e.message });\n" +
                        _eh("(err, req, res, next) => send(res, err)"), "/a"),
+    "last_picks_a_helper": (_EH_NEXT, "function sendDev(err, req, res) { return reply(req, res, err.stack); }\n"
+                            "function sendProd(err, req, res) { return reply(req, res, 'failed'); }\n"
+                            "const reply = (req, res, m) => res.status(500).json({ url: req.url, m });\n"
+                            "app.use(auth);\napp.get('/a', h);\napp.use((err, req, res, next) => {\n"
+                            "  if (process.env.NODE_ENV === 'development') { sendDev(err, req, res); }\n"
+                            "  else { sendProd({ ...err }, req, res); }\n});\n", "/a"),
+    "last_calls_one_helper": (_EH_NEXT, "const send = (req, res, e) => res.status(500).json({ e: e.message });\n"
+                              "app.use(auth);\napp.get('/a', h);\n"
+                              "app.use((err, req, res, next) => { send(req, res, err); });\n", "/a"),
     "after_the_route": (_EH_NEXT, "app.use(auth);\napp.get('/a', h);\napp.use((err, req, res, next) => next());\n",
                         "/a"),
     "another_path": (_EH_NEXT, "app.use(auth);\napp.use('/b', (err, req, res, next) => next());\n"

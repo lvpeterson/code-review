@@ -1216,7 +1216,69 @@ def _reached(stmts, err: str | None, out: list) -> bool:
     return False
 
 
-def _may_go_on(model, rel: str, f: FunctionIR) -> tuple[bool, bool]:
+def _app_handlers(model, events) -> set:
+    """{(file, function id)} that the app registers for a path, as they are, wrapped in a call, or as
+    all that a handler calls."""
+    memo = _memo(model, "jsauth_handlers")
+    if memo.get("events") is not events:
+        out: set = set()
+
+        def add(file, e, fn):
+            for o in origins(model, file, e, fn):
+                g = model.ir[o.file].function(o.key) if o.kind == "func" and o.file in model.ir else None
+                if g is None or (o.file, g.id) in out:
+                    continue
+                out.add((o.file, g.id))
+                if len(g.body) == 1 and len(g.params) < 4:  # what an error handler calls is judged there
+                    only = g.body[0].get("e") or {}
+                    only = only.get("e") or {} if only.get("k") == "await" else only
+                    if only.get("k") == "call":
+                        add(o.file, only.get("callee") or {}, g)
+
+        for evs in events.values():
+            for ev in evs:
+                for n in (n for a in ev.args for n in _nodes(a)):
+                    if n.get("k") in ("name", "member", "func"):
+                        add(ev.file, n, ev.fn)
+        memo["events"], memo["found"] = events, out
+    return memo["found"]
+
+
+def _hands_over(args: list, req: str | None, res: str | None) -> bool:
+    """Is a function called with `args` given the request and the response, or the response where a
+    handler takes it?"""
+    names = [a.get("id") if a.get("k") == "name" else None for a in args]
+    if not res or res not in names:
+        return False
+    return bool(req and req in names) or len(args) > 1 and names[1] == res \
+        and (args[0].get("k") in ("null", "obj") or names[0] == "undefined")
+
+
+def _runs_handler(model, events, rel: str, f: FunctionIR, call: dict, req, res, depth: int = 0) -> bool:
+    """May `call` in `f`, which hands over the request and the response, run a handler of the app? Not
+    when it calls functions of the project that can be read, are no handlers and call none."""
+    args = call.get("args") or []
+    found = origins(model, rel, call.get("callee") or {}, f)
+    if depth > 3 or not found or any(a.get("k") == "spread" for a in args):
+        return True
+    for o in found:
+        g = model.ir[o.file].function(o.key) if o.kind == "func" and o.file in model.ir else None
+        if g is None or (o.file, g.id) in _app_handlers(model, events) or hidden_writes(model, o.file) \
+                or any(p.name is None for p in g.params) or len(g.params) < len(args):
+            return True
+        given = {a.get("id"): g.params[i].name for i, a in enumerate(args) if a.get("k") == "name"}
+        ireq, ires = given.get(req), given.get(res)
+        for n in flow.tree(model.ir[o.file], g):
+            k = n.get("k")
+            if k == "name" and n.get("id") == "arguments" or k == "unknown":
+                return True
+            if k == "call" and _hands_over(n.get("args") or [], ireq, ires) \
+                    and _runs_handler(model, events, o.file, g, n, ireq, ires, depth + 1):
+                return True
+    return False
+
+
+def _may_go_on(model, events, rel: str, f: FunctionIR) -> tuple[bool, bool]:
     """(may pass the request on, may run another handler) for error handler `f`."""
     memo = _memo(model, "jsauth_errfn")
     if (rel, f.id) in memo:
@@ -1271,14 +1333,11 @@ def _may_go_on(model, rel: str, f: FunctionIR) -> tuple[bool, bool]:
                 for a in n.get("args") or []:
                     a = a.get("e") or {} if a.get("k") == "spread" else a
                     args += a.get("items") or [] if a.get("k") == "arr" else [a]
-                names = [a.get("id") if a.get("k") == "name" else None for a in args]
                 if callee.get("k") == "name" and callee.get("id") == nxt:
                     if len(args) == 1 and is_error(args[0]):
                         accepted.add(id(callee))
-                elif _root(callee) != "console" and res and res in names:
-                    # given the request and the response, or the response where a handler takes it
-                    runs = runs or bool(req and req in names) or len(args) > 1 and names[1] == res \
-                        and (args[0].get("k") in ("null", "obj") or names[0] == "undefined")
+                elif _root(callee) != "console" and _hands_over(args, req, res):
+                    runs = runs or _runs_handler(model, events, rel, f, n, req, res)
             elif k == "name" and n.get("id") == nxt and id(n) not in accepted:
                 passes = True
             elif k == "name" and n.get("id") == "arguments":
@@ -1312,7 +1371,7 @@ def _let_through(model, events, levels: list, level: int, check: RouterEvent, in
     """Where an error handler stands that may let a request on to the route after middleware `index`
     of `check`, registered at `levels[level]`, refused it by an error; None when there is none."""
     def found(handlers, want: int) -> str | None:
-        return next((f"{rel}:{f.line}" for rel, f in handlers if _may_go_on(model, rel, f)[want]), None)
+        return next((f"{rel}:{f.line}" for rel, f in handlers if _may_go_on(model, events, rel, f)[want]), None)
 
     # the rest of the check's own list, the route's handler included
     for e in _mw_exprs(check.args)[index + 1:]:

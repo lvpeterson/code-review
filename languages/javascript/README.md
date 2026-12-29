@@ -118,7 +118,7 @@ no framework is detected at all.
 - **Express error handlers**: a check is `unknown` when a 4-parameter function stands between it and
   the route and may let a refused request go on: it calls `next` with anything but its own error or a
   `new` error (`next()`, `next('route')`), hands `next` on, or calls a function with the request and
-  the response. This also holds when the check in fact answers by itself and raises no error.
+  the response that is a handler of the app, leads to one, or cannot be read. This also holds when the check in fact answers by itself and raises no error.
 - **Caveat: `passport.authenticate`** -- routes behind `passport.authenticate(...)`,
   including OAuth callback routes, count as protected only for a registered strategy whose
   library checks the credential before the handler runs; others are `unknown`. A registration
@@ -351,8 +351,8 @@ Documentation pages:
   `jwt({ secret: c.env.X })`;
 - a Nest guard with `if (this.reflector.getAllAndOverride(..)) return true` written inline (with a
   `const` first it is read);
-- an Express `catch (e) { next(e) }` around the check, and an error handler that calls a helper with
-  the request and response, although the helper only answers with an error;
+- an Express `catch (e) { next(e) }` around the check, and an error handler that gives the
+  request and response to a package (`finalhandler(req, res)(err)`);
 - a handler reads headers kept on `res.locals` or `req.context`, or headers given to a Sentry scope or
   to an injected service;
 - a gateway sets an upstream token after the check; a test file replaces `console.log` and logged
