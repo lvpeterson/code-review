@@ -86,6 +86,20 @@ Exit codes:
   command line).
 - `3` -- the scan is incomplete: part of it failed. This wins over `1`, with or without `--fail-on`.
 
+Exit `3` also covers a report that could not be written: the other reports are still written, and stderr has a
+`REPORT FAILED:` line that names the one that is missing or incomplete.
+
+Runs that get a different exit code now:
+
+- A part of the scan that crashes: `1` to `3`.
+- An unknown `--language`: `1` to `2`.
+- An unknown `--framework` (with `--language`, one that language does not have; without it, one that no
+  language has): `0` to `2` (`1` to `2` where
+  `--fail-on` was met).
+- `--sca` without osv-scanner installed: `0` to `3`.
+- A Python rule or a Python merge step that fails: `0` to `3`.
+- A report that cannot be written: `1` to `3`.
+
 In an incomplete scan the reports are still written and keep what the other parts found. Each failed part has its
 own result with a high `SCAN-FAIL-001` finding that names the step, the kind of error and what was not checked;
 other results of the same language can be missing findings too. SARIF says `executionSuccessful: false`, the last
