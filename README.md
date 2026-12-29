@@ -110,9 +110,12 @@ line on stderr starts with `SCAN INCOMPLETE:`, and the traceback is on stderr. R
 still ends a scan with no report.
 
 A source file that cannot be opened, or that is UTF-16 or UTF-32 text where the reader of its language does not
-decode that, gets one `SCAN-READ-001` finding (medium, `REVIEW`): it was not checked by that language's rules.
-So does a folder that cannot be listed, unless every reader skips it. The exit code is as for any finding. Terraform that cannot be loaded for another language's rules (Lambda triggers and
-roles, route paths, GitLab role trust) is a `SCAN-FAIL-001` failed part, or a line in the failed Terraform step.
+decode that, gets one `SCAN-READ-001` finding (medium, `REVIEW`): it was not checked by that language's rules. A
+folder that cannot be listed gets one too, unless every reader skips it. The exit code is as for any finding. Not
+reported: configuration files read only for context (such as `.toml`, `.cfg` or a DynamoDB table in `.yml`), and PHP
+files under `bin`, `build`, `dist` or `target`. Terraform that cannot be loaded for another language's rules (Lambda
+triggers and roles, route paths, GitLab role trust) is a `SCAN-FAIL-001` failed part, or a line in the failed
+Terraform step.
 
 A language that is present but uses no framework this scanner knows gets no
 framework rules. Every report then carries one `LANG-COV-001` finding for that
