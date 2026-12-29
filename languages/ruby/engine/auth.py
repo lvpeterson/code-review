@@ -36,6 +36,7 @@ from types import SimpleNamespace
 from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, Reasons, SoftReason, classify_block,
                                         default_problem,
                                         classify_method, expr_tree, exprs_hard, is_weak, stmt_exprs, tri, walk_stmts)
+from languages.ruby.engine.explain import why_unknown
 from languages.ruby.engine.identity import (Running, check_taint, block_summary, exprs_summary, guard_defaults_summary,
                                             method_summary, slots_of, stmts_summary)
 from languages.ruby.engine.identity_sources import hook_taint, middleware_running, rails_middleware_names
@@ -89,11 +90,15 @@ class AuthInfo:
     authorization: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     assumed: list[str] = field(default_factory=list)    # callback rule: the callbacks assumed not to authenticate
+    set_aside: str = ""     # the authenticator that `entry_gate` set aside (only used to explain an `unknown`)
 
     def as_meta(self) -> dict:
-        return {"state": self.state, "source": self.source, "reasons": list(self.reasons),
+        out = {"state": self.state, "source": self.source, "reasons": list(self.reasons),
                 "notes": list(self.notes) + [f"skipped: {s}" for s in self.skipped],
                 "authorization": list(self.authorization), "assumed": list(self.assumed)}
+        if self.state == UNKNOWN:
+            out["why_unknown"] = why_unknown(self.reasons, self.set_aside)      # text only: the verdict is already final
+        return out
 
 
 @dataclass

@@ -95,6 +95,19 @@ Every route has `Route.meta["auth"] = {"state", "source", "reasons", "notes",
 | `unprotected` | nothing auth-like applies and nothing unknown applies | every callback, filter, constraint and middleware in scope was evaluated and none authenticates, or the only unknowns are unresolved callbacks with nothing auth-like about them (callback rule below). |
 | `unknown` | cannot be decided | an authenticator that is not on the proven list (`authenticator form not on the proven list: <source>`), a lambda / proc / block callback, a conditional callback (`if:` / `unless:`), a callback whose method is not in the repo (gem concern), a project method that only sometimes denies -- each of these only when something about it is auth-like or it could deny (see the callback rule) --, a dynamic class (`method_missing`, `define_method`), a callback declared in a block, a partial (syntax-error) class or file, a missing or unresolvable controller (also under a route `authenticate` block), an overridden framework entry point, a project that redefines the authenticator via a non-literal `alias` / `define_method`, a mounted Rack app with no authenticating route context, an unresolved resolver exception. Always paired with an analysis gap. |
 
+### What an `unknown` route says
+
+An `unknown` route carries a short explanation in `meta["auth"]["why_unknown"]`, shown in RB-AUTHN-002, the console and
+the HTML report. It names the login check that was seen, with the file and line where it is declared (`check_found`), and
+the one or two causes that the scanner puts first (`causes`). It is made from the finished reason list and never changes
+a state; `reasons` keeps the full list, in the JSON. Above the routes, the console and the Authentication tab print one
+line per cause; a route counts once, under its first cause.
+
+It is a hint for the check by hand, never a proof. A check is named when the engine recognised it but did not trust it, or
+when a callback that may deny is named like a login check (`require_logged_in_user`). "No login check found" therefore
+does not mean there is none. Fixing the named causes may bring up others: a later gate is only reached once the earlier
+causes are gone.
+
 ### Proven forms: the only authenticators that count as `protected`
 
 The engine recognises many authenticators (below), but a route is `protected` only when at least one of them is written

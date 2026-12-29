@@ -28,6 +28,7 @@ from core.owasp_web import TITLES as OWASP_TITLES
 from core.paths import extract_path_param_names
 from core.sarif_report import build_sarif
 from core.snippet_secrets import has_credentials, setup_py_hidden
+from core.unknown_auth import route_text, summary_lines
 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
 _SEVERITY_LABEL = {"high": "High", "medium": "Medium", "low": "Low", "info": "Info"}
@@ -543,6 +544,8 @@ def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_pa
         # Never render an unresolved verdict as covered.
         status_sev = auth_finding.severity if auth_finding is not None else "medium"
         status_text = "unknown (REVIEW)"
+        if auth_meta.get("why_unknown"):
+            status_text += " -- " + route_text(auth_meta["why_unknown"])
     elif state == "unprotected":
         status_sev = auth_finding.severity if auth_finding is not None else "medium"
         status_text = "no authentication"
@@ -635,6 +638,13 @@ def _render_auth_tab(results: list[ScanResult], target_path: Path, item_ids: ite
             )
             rows_html += _render_auth_route_row(route, auth_finding, target_path)
 
+    unknown_html = ""
+    for result in results:
+        lines = summary_lines(result.routes)
+        if lines:
+            items = "".join(f"<li>{_esc(line.strip())}</li>" for line in lines[1:])
+            unknown_html += f'<div class="group-note unknown-auth">{_esc(lines[0])}<ul>{items}</ul></div>'
+
     table_html = f"""
     <table class="auth-table">
       <thead>
@@ -653,6 +663,7 @@ def _render_auth_tab(results: list[ScanResult], target_path: Path, item_ids: ite
     </section>
     <section class="auth-section">
       <h2 class="section-title">Per-route coverage<span class="count">{total_routes} route{"s" if total_routes != 1 else ""}</span></h2>
+      {unknown_html}
       {table_html}
     </section>"""
 

@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from core.models import Finding, ScanResult
+from core.unknown_auth import summary_lines
 
 _SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
@@ -42,6 +43,8 @@ def print_console(results: list[ScanResult]) -> None:
         if any(auth_states):
             counts = {s: auth_states.count(s) for s in ("protected", "anonymous", "unprotected", "unknown")}
             print("auth states: " + ", ".join(f"{s} {n}" for s, n in counts.items() if n))
+        for line in summary_lines(result.routes):
+            print(line)
 
         for route in result.routes:
             methods = ",".join(route.methods) or "?"

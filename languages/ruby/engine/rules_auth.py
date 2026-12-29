@@ -8,7 +8,9 @@ import re
 
 from core.fsutil import read_text_safe
 from core.models import Finding, Route
+from core.unknown_auth import route_text
 from languages.ruby.engine.auth import is_skip_callback_after
+from languages.ruby.engine.explain import why_unknown
 from languages.ruby.engine.findings import rb_finding
 from languages.ruby.engine.ir import Expr, Stmt
 from languages.ruby.engine.project import RubyProject
@@ -154,7 +156,7 @@ def auth_findings(project: RubyProject, routes: list[Route]) -> list[Finding]:
                                       desc, r.file, r.line, route=r))
         elif state == "unknown":
             out.append(rb_finding("RB-AUTHN-002", "medium", "Route authentication could not be determined",
-                                  f"{_where(r)}: " + "; ".join(a.get("reasons") or ["unresolved"]),
+                                  f"{_where(r)}: " + route_text(a.get("why_unknown") or why_unknown(a.get("reasons") or [])),
                                   r.file, r.line, route=r, confidence="REVIEW"))
         elif state == "anonymous":
             state_changing = bool(verbs & _WRITE_VERBS) or _action(r) in _STATE_ACTION

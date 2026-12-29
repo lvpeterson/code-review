@@ -298,7 +298,9 @@ def _ancestry_override(project: RubyProject, roots: list[str], framework: str, n
 def entry_gate(project: RubyProject, route, info, roots: list, framework: str, helpers: dict | None = None):
     """Any state other than UNKNOWN becomes UNKNOWN when a framework entry point is overridden. Once the identity
     solver has hit its limit, every route resolved from then on is UNKNOWN for that reason."""
+    set_aside = info.source if info.state == "protected" else ""
     if engine(project).limited:
+        info.set_aside = set_aside
         info.reasons = [LIMIT_REASON] + (info.reasons if info.state == "unknown" else [])
         info.state, info.source = "unknown", "none"
         info.skipped, info.assumed = [], []
@@ -307,6 +309,7 @@ def entry_gate(project: RubyProject, route, info, roots: list, framework: str, h
     why = entry_override(project, [r for r in roots if r], framework, helpers)
     if why is None or info.state == "unknown":
         return info
+    info.set_aside = set_aside
     info.reasons = [f"framework entry point overridden: {why}"]
     info.state, info.source = "unknown", "none"
     info.skipped, info.assumed = [], []
