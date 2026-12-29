@@ -126,6 +126,19 @@ def _results(model: ProjectModel, target: Path) -> dict:
     return out
 
 
+def frameworks_with_routes(target: Path) -> set[str]:
+    """The frameworks the engine found routes of, whatever the detector saw."""
+    results = _results(project.get_model(target), target)
+    return {fw for fw in _FRAMEWORKS if results[fw][0]}
+
+
+def _left_out(model: ProjectModel, target: Path, running: list[str]) -> list[str]:
+    """One note for each framework that has routes but does not run in this scan."""
+    counts = {fw: len(_results(model, target)[fw][0]) for fw in _FRAMEWORKS if fw not in running}
+    return [f"{n} {fw} route{'s' if n > 1 else ''} found, but not reported: only {', '.join(running)} was asked for"
+            for fw, n in counts.items() if n]
+
+
 class _JsAnalyzer(BaseFrameworkAnalyzer):
     language = "javascript"
 
@@ -160,6 +173,8 @@ class _JsAnalyzer(BaseFrameworkAnalyzer):
         # Model notes describe the whole scan: the first analyzer to report takes them.
         # Rule-crash notes are added while results compute, so read them after analyze().
         notes = [] if self.model.cache.get("notes_taken") else list(self.model.notes)
+        if self.peer_frameworks is not None and not self.model.cache.get("notes_taken"):
+            notes += _left_out(self.model, self.target_path, self.peer_frameworks)
         self.model.cache["notes_taken"] = True
         result.notes = notes
         return result

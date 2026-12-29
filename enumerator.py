@@ -10,6 +10,7 @@ from checks.jsengine import project as jsproject
 from checks.dnl.helper import PreflightError
 import languages  # noqa: F401  (import triggers analyzer registration)
 from languages.go import model as go_model
+from languages.javascript import analyzers as js_analyzers
 from core.coverage import linked_folders, not_analysed
 from core.links import network_links, refusal
 from core.models import ScanResult
@@ -73,7 +74,8 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
         if module is None:
             raise ValueError(f"Unknown --language '{force_language}'. Known: {', '.join(LANGUAGE_MODULES)}")
         frameworks = [force_framework] if force_framework else module.detector.detect_frameworks(target_path)
-        _run_frameworks(target_path, force_language, frameworks, results, allow_degraded)
+        _run_frameworks(target_path, force_language, frameworks, results, allow_degraded,
+                        forced=bool(force_framework))
         tag_results(results)
         return results
 
@@ -111,7 +113,7 @@ def _report_not_analysed(results: list[ScanResult], target_path: Path, language_
 
 
 def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str], results: list[ScanResult],
-                    allow_degraded: bool = False, prepared: bool = False) -> bool:
+                    allow_degraded: bool = False, prepared: bool = False, forced: bool = False) -> bool:
     """Run the analyzers of one language. Returns True when the shared .NET model is
     prepared (here or by an earlier call), so the caller does not prepare it again."""
     if not frameworks:
@@ -140,6 +142,9 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
     if language_name == "javascript" and any(get_analyzer(language_name, fw) for fw in frameworks):
         # Fail fast (JsPreflightError -> CLI exit 2).
         jsproject.prepare(target_path, allow_degraded)
+        if not forced:
+            # No manifest has to name a framework: a NestJS app may bring its own express().
+            frameworks = sorted(set(frameworks) | js_analyzers.frameworks_with_routes(target_path))
 
     for framework in frameworks:
         analyzer_cls = get_analyzer(language_name, framework)

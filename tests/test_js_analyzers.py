@@ -444,3 +444,37 @@ def test_three_thousand_routes_of_six_frameworks_scan_fast(tmp_path, ts_helper):
     took = time.perf_counter() - start
     assert sum(len(r.routes) for r in results) == 6 * n
     assert took < 60, took
+
+
+_NEST_ON_EXPRESS = {
+    "package.json": _pkg(**{"@nestjs/core": "^10", "@nestjs/common": "^10", "@nestjs/platform-express": "^10"}),
+    "src/main.ts": (
+        "import { NestFactory } from '@nestjs/core';\nimport { ExpressAdapter } from '@nestjs/platform-express';\n"
+        "import express from 'express';\nimport { AppModule } from './app.module';\n"
+        "const server = express();\nserver.get('/admin/users/:id', (req, res) => res.json({}));\n"
+        "async function main() {\n  const app = await NestFactory.create(AppModule, new ExpressAdapter(server));\n"
+        "  await app.listen(3000);\n}\nmain();\n"),
+    "src/app.module.ts": (
+        "import { Module, Controller, Get } from '@nestjs/common';\n@Controller('cats')\n"
+        "export class Cats {\n  @Get(':id') one() { return 1; }\n}\n"
+        "@Module({ controllers: [Cats] })\nexport class AppModule {}\n"),
+}
+
+
+def test_a_framework_that_no_manifest_names_is_still_reported(tmp_path, js_mode):
+    _w(tmp_path, _NEST_ON_EXPRESS)
+    assert detector.detect_frameworks(tmp_path) == ["nestjs"]
+    found = {r.framework: r for r in enumerate_target(tmp_path, allow_degraded=js_mode == "degraded")
+             if r.language == "javascript"}
+    assert [r.path for r in found["nestjs"].routes] == ["/cats/:id"]
+    assert [r.path for r in found["express"].routes] == ["/admin/users/:id"]
+    assert any(f.check_id == "JS-AUTHZ-001" for f in found["express"].findings)
+
+
+def test_a_forced_framework_notes_the_routes_it_leaves_out(tmp_path, js_mode):
+    _w(tmp_path, _NEST_ON_EXPRESS)
+    found = [r for r in enumerate_target(tmp_path, "javascript", "nestjs", allow_degraded=js_mode == "degraded")
+             if r.language == "javascript"]
+    assert [r.framework for r in found] == ["nestjs"]
+    assert [n for r in found for n in r.notes if "not reported" in n] == [
+        "1 express route found, but not reported: only nestjs was asked for"]

@@ -28,7 +28,7 @@ keep their full IR.
 
 ## Detection
 
-`detector.detect_frameworks` reads the root and every workspace `package.json`:
+`detector.detect_frameworks` reads every `package.json`:
 `express`; `hono` or any `@hono/*`; `next` or a `next.config.*`; `fastify`;
 `koa`/`@koa/router`/`koa-router`; `@nestjs/core`. Without any manifest signal it falls
 back to scanning sources for imports of these packages. `node` is a server the engine does not
@@ -36,6 +36,10 @@ model: a dependency on such a package (`@hapi/hapi`, `restify`, `polka`, ...), o
 `createServer(..)` in a source file that is not given a framework app made in the same file. The
 text search can find a server that the engine then does not confirm; that gives a result with no
 routes and no JS-NODE-001.
+
+A framework whose routes the engine finds runs too, also when no manifest names it (a NestJS app with
+its own `express()`). With a forced `--framework` only that one reports; a scan note counts the routes
+of the others.
 
 ## What every framework shares
 
@@ -165,7 +169,7 @@ routes and no JS-NODE-001.
 - **Always REVIEW:** `reply.code(401)` alone, a hook added inside a condition, and routes in a
   context that got an unknown plugin or handed the instance to code that cannot be read.
 - **Scan note:** an exported plugin that nothing registers is read as the start of the app, which is
-  not proven; the note counts its routes with one place to look.
+  not proven; when it registers another plugin, a note counts its routes with one place to look.
 - **Not listed** (with a note): routes of plugins that cannot be read, methods picked by a computed
   key, static files of `@fastify/static`. Lists of route objects and `{ plugin, prefix }` lists are
   only noted.
@@ -258,6 +262,8 @@ Read the first list before trusting a `protected` result. It holds with both swi
   of an object literal is changed by a library helper such as `_.set`;
 - a getter of an object literal looks like a login check;
 - a file re-exports a check and also writes `exports.<name>`;
+- a Fastify hook is added with `||=` (`done ||= app.addHook('onRequest', check)`) or after a `break` out of
+  a labelled block, so that it may not be added at all;
 - a member is changed through an `export import` alias;
 - code run from a string (`eval`, `new Function`) changes something a proof rests on;
 
