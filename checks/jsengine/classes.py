@@ -776,11 +776,15 @@ def calls_complete(model, rel: str, fn: FunctionIR) -> bool:
 _ABSENT = object()
 
 
-def called_member(model, rel: str, callee: dict) -> list | None:
-    """[(file, function)] that `this.m`, `super.m`, `this.x.m` or `Name.m`, written in the file `rel`,
-    calls, for what the call may give (nothing is proven by it). An empty list when the class is the
-    project's and the method cannot be told. None when the callee has another form or the method
-    belongs to a package: it is read as any other call."""
+def called_member(model, rel: str, callee: dict, this: tuple | None = None) -> list | None:
+    """[(file, function, object)] that `this.m`, `super.m`, `this.x.m` or `Name.m`, written in the file
+    `rel`, calls, for what the call may give (nothing is proven by it). An empty list when the class is
+    the project's and the method cannot be told. None when the callee has another form or the method
+    belongs to a package: it is read as any other call.
+
+    `this` is the object, not the class the text stands in. `this` and the object returned with each
+    function are (file, class, exact): the class of the object where it is known, or (not `exact`) the
+    least it is. None: only the text tells."""
     obj, prop = callee.get("obj") or {}, callee.get("prop")
     if callee.get("k") != "member" or not isinstance(prop, str):
         return None
@@ -796,13 +800,48 @@ def called_member(model, rel: str, callee: dict) -> list | None:
     cls = max(held, key=lambda c: c.line)
     if sum(c.line == cls.line for c in held) > 1:
         return []
+    if this is None or not _is_a(model, this[0], this[1], cls):
+        this = (rel, cls, False)
+    orel, ocls, exact = this
+    if is_name(obj, "super"):  # the base of the class the text stands in
+        return _on(_along(model, rel, cls, prop, own=False), this)
+    if not exact and _redeclared(model, orel, ocls, field if field is not None else prop):
+        return []
     if field is None:
-        return _along(model, rel, cls, prop, own=obj["id"] == "this")
-    kinds = _field_types(model, rel, cls, field)
+        return _on(_along(model, orel, ocls, prop), this)
+    kinds = _field_types(model, orel, ocls, field)
     if len(kinds) != 1:
         return [] if kinds else None
     ((where, kind),) = kinds
     return _of_type(model, where, kind, prop, declared=True)
+
+
+def _on(found: list | None, this: tuple | None) -> list | None:
+    return None if found is None else [(r, g, this) for r, g in found]
+
+
+def _is_a(model, rel: str, cls: ClassIR, base: ClassIR) -> bool:
+    for _ in range(MAX_BASES + 1):
+        if cls is base:
+            return True
+        hit = _direct_base(model, rel, cls) if cls.extends is not None else None
+        if hit is None:
+            return False
+        rel, cls = hit
+    return False
+
+
+def _redeclared(model, rel: str, cls: ClassIR, name: str) -> bool:
+    """Does a class of the project that extends `cls` hold something of its own under `name`?"""
+    from checks.jsengine.auth_nestjs import _constructor  # auth_nestjs imports this module
+
+    for r, c in _subclasses(model, rel, cls):
+        if _declared_here(model, r, c, name) is not _ABSENT:
+            return True
+        ctor = _constructor(model, r, c)
+        if ctor is not None and any(p.name == name for p in ctor.params):
+            return True
+    return False
 
 
 def _along(model, rel: str, cls: ClassIR, prop: str, own: bool = True) -> list | None:
@@ -894,8 +933,8 @@ def _of_type(model, rel: str, name: str, prop: str, declared: bool) -> list | No
     if sum(c.name == name for c in model.ir[rel].classes) > 1:
         return []
     found = find_class_named(model, rel, name)
-    if found is not None:
-        return _along(model, found[0], found[1], prop)
+    if found is not None:  # a declared type is the least the object is; a class named in the call is it
+        return _on(_along(model, found[0], found[1], prop), (found[0], found[1], not declared))
     if not declared:
         return None
     for i in model.ir[rel].imports:
@@ -903,5 +942,7 @@ def _of_type(model, rel: str, name: str, prop: str, declared: bool) -> list | No
             return [] if i.spec.startswith(".") else None
     from checks.jsengine.auth_nestjs import read_lines
 
-    own = re.search(r"\b(?:interface|type|class)\s+%s\b" % re.escape(name), "\n".join(read_lines(model, rel)))
+    # declared in the file, or a type parameter of a class of it
+    own = re.search(r"\b(?:interface|type|class)\s+%s\b|\bclass\s+[\w$]+\s*<[^{]*?\b%s\b"
+                    % (re.escape(name), re.escape(name)), "\n".join(read_lines(model, rel)))
     return [] if own else None
