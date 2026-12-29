@@ -1927,7 +1927,18 @@ def _walk_exits(project, sym: Symbol, prof: Profile, sent: Optional[bool]) -> tu
     given = params - _request_params(fn)
 
     def about_caller(n: ast.AST) -> bool:
-        return isinstance(n, ast.Name) and n.id in given or prof.auth_leaf(project, module, n)
+        """`n` reads the caller: auth state, an argument or local that holds it, or a helper that looks."""
+        if isinstance(n, ast.Name):
+            return n.id in given
+        if isinstance(n, ast.Call):
+            got = callee_of(n)
+            if got is not None and any(prof.auth_leaf(project, got.module, x) for x in ast.walk(got.node)):
+                return True
+        return prof.auth_leaf(project, module, n)
+
+    for _ in range(3):  # `uid = session.get(..)`, then `user = load(uid)`
+        given |= {name for name, values in bound.items()
+                  if any(v is not None and any(map(about_caller, ast.walk(v))) for v in values)}
 
     def proof_of(st: ast.AST) -> bool:
         """A place that decides on something about the caller, not only on what the request or a setting holds."""
