@@ -30,6 +30,8 @@ from checks.py import rulebase
 from checks.py.localpath import REFUSED_NOTE, refused_note
 from checks.py.owner import OWNER_ORDER, owner_framework
 from checks.py.rules_taint import caller_text, dedupe_routes, pick_route, suppress_consume, with_callers
+from core.failures import noted_failure
+from core.models import ScanResult
 
 _TAINT_IDS = frozenset(T.all_rule_ids()) - {T.XSS_ENV_RULE}  # PY-XSS-002 comes from the owner pass only
 
@@ -140,14 +142,19 @@ def postprocess(results: list) -> list:
     if not py:
         return results
     before = [list(r.findings) for r in py]
+    failed: list = []
     try:
         merged = suppress_consume(_merge_lists([r.findings for r in py], [_order(r.framework) for r in py]))
         for r, fs in zip(py, merged):
             r.findings = fs
         _drop_lambda_duplicates(py)
         _owner_notes(py)
-    except Exception:
-        # Never fail the scan over the merge: keep every analyzer's own findings.
+    except MemoryError:
+        raise
+    except Exception as ex:
+        # Never end the scan over the merge: keep every analyzer's own findings.
+        failed.append(noted_failure("python", "all frameworks", "merging the taint findings",
+                                    "findings can be listed once per framework, and notes can be missing", ex))
         for r, fs in zip(py, before):
             r.findings = fs
         owner = owner_framework([r.framework for r in py])
@@ -155,8 +162,8 @@ def postprocess(results: list) -> list:
         note = "Python result merge failed; findings may be duplicated across frameworks"
         if note not in target.notes:
             target.notes.append(note)
-    _rule_steps(py)
-    return results
+    failed += _rule_steps(py)
+    return results + failed if failed else results
 
 
 _NOTE_MARKS = (("Python taint analysis stopped", "Some recursive call cycles"),
@@ -401,10 +408,10 @@ def _one_object_finding(py: list) -> None:
         r.findings = [replace.get(id(f), f) for f in r.findings if id(f) not in gone]
 
 
-def _failure_note(py: list) -> None:
+def _failure_note(py: list) -> ScanResult | None:
     """The failed-rule note, once, on the owner's result. Every analyzer of a scan shares the
     cached project of its root, so the failures of all rule kinds are read from there; any
-    older copy of the note is replaced."""
+    older copy of the note is replaced. Returns the failed part that names those rules."""
     names: set = set()
     for root in {Path(r._taint_root).resolve() for r in py if getattr(r, "_taint_root", None) is not None}:
         proj = _project._CACHE.get(root)
@@ -417,6 +424,8 @@ def _failure_note(py: list) -> None:
     owner = owner_framework([r.framework for r in py])
     target = next((r for r in py if r.framework == owner), py[0])
     target.notes.append(rulebase.failure_note_for(names))
+    return noted_failure("python", "all frameworks", "running the Python rules",
+                         f"what these rules look for: {', '.join(sorted(names))}")
 
 
 def _flow_note(py: list) -> None:
@@ -451,15 +460,22 @@ def _refused_path_note(py: list) -> None:
         next((r for r in py if r.framework == owner), py[0]).notes.extend(sorted(notes))
 
 
-def _rule_steps(py: list) -> None:
+def _rule_steps(py: list) -> list:
     """The rule steps, each guarded on its own: a failing step keeps the findings of the steps
-    before it (and of the taint merge) and adds one note."""
+    before it (and of the taint merge), adds one note and gives a failed part. Returns the failed parts."""
+    failed: list = []
     for step in (_collapse_code_duplicates, _collapse_secret_duplicates, _attribute_code_findings, _apply_lmb_precedence, _one_object_finding, _one_per_place,
                  _flow_note, _refused_path_note, _failure_note):
         snapshot = [list(r.findings) for r in py]
         try:
-            step(py)
-        except Exception:
+            got = step(py)
+            if isinstance(got, ScanResult):
+                failed.append(got)
+        except MemoryError:
+            raise
+        except Exception as ex:
+            failed.append(noted_failure("python", "all frameworks", getattr(step, "__name__", "a rule step"),
+                                        "code findings may be duplicated or lack their route and API surface", ex))
             for r, fs in zip(py, snapshot):
                 r.findings = fs
             owner = owner_framework([r.framework for r in py])
@@ -468,3 +484,4 @@ def _rule_steps(py: list) -> None:
                     "route and API surface")
             if note not in target.notes:
                 target.notes.append(note)
+    return failed

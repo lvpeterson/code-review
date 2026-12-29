@@ -363,7 +363,6 @@ class PyProject:
         self._rebound: dict[str, dict] = {}
         self._cand_cache: dict[tuple, tuple] = {}
         self._relmap: dict[str, dict] = {}  # module -> {target of a relative import: the file, by folder}
-        self._tails: set = set()  # (module, name) found only by the ending of a dotted path
         self._suffix: Optional[dict] = None  # dotted path ending -> non-test files
         self._top: dict[str, set] = {}  # names a module binds by an import outside any function
         self._scopes: dict[str, Module] = {}  # a module as a function body sees it (`at`)
@@ -1169,9 +1168,6 @@ class PyProject:
             m = self.module(module)
             if m is not None:
                 self._walk_name(m, tuple(dotted.split(".")), out, files, set(), 0)
-            if _BY_TAIL in files:
-                self._tails.add(key)
-                files = [f for f in files if f != _BY_TAIL]
             many = bool(files) or len(out) > 1
             defined = [k for k in out if k[0] != "b"]
             hit = self._lookups[key] = (
@@ -1190,10 +1186,11 @@ class PyProject:
         """What `dotted` stands for is a file matched to a bare module name by the ending of its path alone."""
         return self.lookup(module, dotted)[3]
 
-    def by_tail(self, module: str, dotted: str) -> bool:
-        """What `dotted` stands for was found only by the ending of a dotted path: an installed package may have it."""
-        self.lookup(module, dotted)
-        return (module, dotted) in self._tails
+    def only_by_ending(self, importer: Module, name: str) -> bool:
+        """The file an import of `name` in `importer` is read from was found only by the ending of its path: an
+        installed package may have the same name. `lookup` counts that as one more meaning, so everything that
+        asks whether it is proven which code a name is gets the answer there."""
+        return self._files_for(importer, name, True)[2]
 
     def _walk_name(self, m: Module, parts: tuple, out: dict, files: list, seen: set, hops: int) -> None:
         if hops > _MAX_HOPS or not parts or not all(parts) or (m.name, parts) in seen:
@@ -1245,8 +1242,11 @@ class PyProject:
             had = len(out)
             for c in near[:_MAX_TWINS] if len(near) > 1 else [sm]:
                 self._walk_name(c, parts, out, files, seen, hops + 1)
-            if len(near) > 1 and len(out) > had:
-                files.append(src)
+            if len(out) > had:
+                if len(near) > 1:
+                    files.append(src)
+                if self.only_by_ending(m, src):
+                    files.append(_BY_TAIL)
 
     def _binds(self, pk: Module, name: str) -> bool:
         """The package binds `name` itself, so `from package import name` gives that before any submodule."""
@@ -1331,6 +1331,8 @@ class PyProject:
             self._walk_name(pk, full[j:], out, files, seen, hops + 1)
             if (len(out), len(files)) == had:
                 files.append(_dotted(full[:j + 1]))  # what the package binds cannot be read
+            if self.only_by_ending(m, _dotted(full[:j])):
+                files.append(_BY_TAIL)
             return
         for i in range(len(full), 0, -1):
             found = self._find(m, _dotted(full[:i]), True)
@@ -1353,7 +1355,7 @@ class PyProject:
                 self._walk_name(c, full[i:], out, files, seen, hops + 1)
                 if len(near) > 1 and len(out) == had:
                     out[("m", c.name)] = None
-            if i > 1 and self._files_for(m, _dotted(full[:i]), True)[2]:
+            if i > 1 and self.only_by_ending(m, _dotted(full[:i])):
                 files.append(_BY_TAIL)
             # A bare name matched by the ending of a path alone is as likely the library of that name.
             if i == 1 and self._files_for(m, full[0], True)[2] and any(k[0] != "e" for k in set(out) - before):
@@ -1383,7 +1385,9 @@ class PyProject:
                 found = near[0]
         mods = near[:_MAX_TWINS] if len(near) > 1 else [found]
         every = [o for c in mods for o in self.lookup(c.name, name)[2] if isinstance(o, Symbol)]
-        return self.resolve(found.name, name, True), len(mods) > 1 or self.ambiguous(found.name, name), every
+        twice = len(mods) > 1 or self.ambiguous(found.name, name) \
+            or m is not None and self.only_by_ending(m, mod_name)
+        return self.resolve(found.name, name, True), twice, every
 
     def resolve(self, module: str, dotted: str, guard: bool = False) -> Optional[Symbol]:
         """`guard`: `dotted` names a check, which is never trusted by name while a project file matches its

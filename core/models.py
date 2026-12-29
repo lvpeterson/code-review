@@ -229,3 +229,6 @@ class ScanResult:
     # Result-level API surface for findings that carry no route (e.g. config
     # findings). None means "decide from the framework", as before.
     api_surface: Optional[bool] = None
+    # Set when this result stands for a part of the scan that failed (core/failures.py): what failed, where and
+    # what was not checked. None otherwise.
+    failed: Optional[str] = None
