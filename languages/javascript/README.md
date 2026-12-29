@@ -311,8 +311,8 @@ Fallback tokens (a request with no token is given one):
   made by a factory or given as a parameter, `'a.b.c' + (req.query.x || '')`, a literal in `replace`,
   `reduce`, a callback or a table read by a computed key, a generator, or `req.param('t', DEV)`;
 - the token is kept with its fallback on `req`, `ctx.state` or `c.set` by an earlier middleware;
-- another class stands where the declared one is read (`useClass`, an object handed to a constructor, an interface token), a getter or field of `new R(req)`,
-  or a Fastify `decorate`;
+- another class stands where the declared one is read (`useClass`, an object handed to a constructor,
+  an interface token), a getter or field of `new R(req)`, or a Fastify `decorate`;
 - `{ ...require('./t') }`, a TypeScript namespace, workspace packages, and without Node only a helper
   behind a path alias;
 - the helper is reached through `bind`, `getInstance()` or a static instance, a deeper field
