@@ -718,7 +718,9 @@ def _local_env(m: Method) -> dict[str, dict]:
     decls: dict[str, list] = {}
     blocked: set[str] = set()
 
-    def walk(n) -> None:
+    stack: list = [m.body or []]     # a stack, not recursion: expressions can be thousands deep
+    while stack:
+        n = stack.pop()
         if isinstance(n, dict):
             k = n.get("k")
             if k == "local" and "name" in n:
@@ -733,14 +735,10 @@ def _local_env(m: Method) -> dict[str, dict]:
                 blocked.add(_dotted(n.get("e")) or "")
             elif k is None and "types" in n and "name" in n:
                 blocked.add(n["name"])
-            for key, v in n.items():
-                if key != "anon" and isinstance(v, (dict, list)):
-                    walk(v)
+            stack.extend(reversed([v for key, v in n.items() if key != "anon" and isinstance(v, (dict, list))]))
         elif isinstance(n, list):
-            for v in n:
-                walk(v)
+            stack.extend(reversed(n))
 
-    walk(m.body or [])
     blocked.update(p.name for p in m.params)
     return {n: i[0] for n, i in decls.items()
             if len(i) == 1 and i[0] is not None and n not in blocked}
