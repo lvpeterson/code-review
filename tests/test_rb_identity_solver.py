@@ -147,14 +147,21 @@ def _solve(tmp_path, app, name):
 FLIP = "  def marker\n    marker.to_s\n  end\n  def to_s\n    {step}\n    session\n  end"
 
 
-@pytest.mark.parametrize("step, field, seen", [
-    ("Audit.track(session)", "univ", lambda s: s.univ is not None),
-    ("@current_user = User.find_by(id: params[:id])", "writes", lambda s: "@current_user" in s.writes),
-    ("@z", "reads", lambda s: "@z" in s.reads),
-    ("@y = 1", "ret", lambda s: s.ret == frozenset("S")),
+# FLIP calls itself, so the walker copies `marker`'s stored univ, writes and reads into every pass whatever the join
+# does. Here the return that grows comes from other units: `marker` is analysed before `helper` is known to return the
+# session, so only its first pass runs the project's `to_s`. Only the join keeps what that pass saw.
+CHAIN = ("  def marker\n    helper.to_s\n  end\n  def helper\n    h2\n  end\n  def h2\n    session\n  end\n"
+         "  def to_s\n    {step}\n    session\n  end")
+
+
+@pytest.mark.parametrize("shape, step, field, seen", [
+    (CHAIN, "Audit.track(session)", "univ", lambda s: s.univ is not None),
+    (CHAIN, "@current_user = User.find_by(id: params[:id])", "writes", lambda s: "@current_user" in s.writes),
+    (CHAIN, "@z", "reads", lambda s: "@z" in s.reads),
+    (FLIP, "@y = 1", "ret", lambda s: s.ret == frozenset("S")),
 ])
-def test_what_one_pass_of_a_cycle_saw_is_kept(tmp_path, step, field, seen):
-    s = _solve(tmp_path, FLIP.format(step=step), "marker")
+def test_what_one_pass_of_a_cycle_saw_is_kept(tmp_path, shape, step, field, seen):
+    s = _solve(tmp_path, shape.format(step=step), "marker")
     assert seen(s), (field, getattr(s, field))
 
 
@@ -171,15 +178,17 @@ CHECK = "  def require_login\n    redirect_to root_path unless session[:user_id]
 
 
 @pytest.mark.parametrize("app", [
-    "  before_action :marker\n  before_action :require_login\n" + CHECK + FLIP.format(step=step)
+    "  before_action :marker\n  before_action :require_login\n" + CHECK + CHAIN.format(step=step)
     for step in ("Audit.track(session)", "session[:user_id] = params[:id]", "@current_user = params[:id]",
                  "session.clear", "cookies[:user_id] = params[:id]")
 ] + [
     "  before_action :setz\n  before_action :require_login\n  def setz\n    @z = params[:z]\n  end\n"
-    "  def require_login\n    marker.to_s\n    redirect_to root_path unless session[:user_id]\n  end\n"
-    + FLIP.format(step="@z"),
+    "  def require_login\n    marker\n    redirect_to root_path unless session[:user_id]\n  end\n"
+    + CHAIN.format(step="@z"),
     "  before_action :taker\n  before_action :require_login\n" + CHECK + GIVER,
 ], ids=["univ", "session-key", "writes", "univ-clear", "cookie-key", "reads", "yld"])
+# The "reads" route stays UNKNOWN even with a join that drops reads: calling `marker` in the check is itself not
+# inert. test_what_one_pass_of_a_cycle_saw_is_kept is what pins the reads join.
 def test_route_behind_an_oscillating_cycle_is_never_protected(tmp_path, app):
     out: dict = {}
     t = threading.Thread(target=lambda: out.setdefault("a", resolve(tmp_path, app=app, ctrl=IDX)), daemon=True)
