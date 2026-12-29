@@ -39,6 +39,9 @@ def print_console(results: list[ScanResult]) -> None:
             # An analyzer that could not resolve auth (ASP.NET Core) says so: "?" is not "unprotected".
             if not route.auth_decorators and (route.meta.get("auth") or {}).get("state") == "unknown":
                 auth = "?"
+            state = (route.meta.get("auth") or {}).get("state")
+            if result.language == "java" and route.auth_decorators and state not in (None, "protected"):
+                auth += f" [{state}]"    # the annotation alone does not say it protects
             marks = [text for key, text in _ROUTE_MARKS if route.meta.get(key)]
             tail = f"  ({'; '.join(marks)})" if marks else ""
             print(f"  [{methods}] {route.path} -> {route.handler_name}  ({route.file}:{route.line})  auth={auth}{tail}")
