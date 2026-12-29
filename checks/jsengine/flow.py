@@ -704,9 +704,12 @@ class Flow:
         return runs
 
     def _rest(self, rel, h, name: str) -> bool:
-        """Is the last parameter `...name`? The IR does not say."""
+        """Is the last parameter `...name`? The IR does not say. A `...name` elsewhere in the function
+        also counts: that only takes more of the arguments for the value, which proves less."""
         source = "\n".join(read_lines(self.model, rel)[h.line - 1:h.end_line or h.line])
-        return re.search(r"\.\.\.\s*%s\b\s*[?]?(?::[^()=]*)?\)" % re.escape(name), source) is not None
+        # only comments and space may stand between: what follows the name can be any type
+        return re.search(r"\.\.\.(?:\s|/\*(?:(?!\*/).)*\*/|//[^\n]*\n)*%s(?![\w$])" % re.escape(name),
+                         source, re.DOTALL) is not None
 
     def _run_helper(self, rel, h, call):
         req, res, derived = set(), set(), set()

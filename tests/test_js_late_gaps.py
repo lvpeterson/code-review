@@ -126,3 +126,55 @@ def test_plain_node_server_given_to_an_inline_registrar(tmp_path, js_mode):
         "routes.js": "module.exports = (server) => { server.on('request', (req, res) => "
                      "{ if (req.url === '/a') res.end('1'); }); };\n"})
     assert states["/a"] == "unknown"
+
+
+# -- a typed rest parameter -------------------------------------------------------
+
+_BOTH = "check(req.headers.authorization, process.env.DEV_TOKEN)"
+
+
+def _rest_app(framework: str, signature: str, name: str, call: str) -> dict:
+    head = ("import jwt from 'jsonwebtoken';\n"
+            "const check = %s => jwt.verify(%s.find(Boolean) as string, 'k3y');\n" % (signature, name))
+    if framework == "express":
+        return {"app.ts": "import express from 'express';\n" + head + "const app = express();\n"
+                "app.use((req, res, next) => { try { %s; } catch (e) { return res.status(401).end(); } next(); });\n"
+                "app.get('/a', (q, r) => r.json({}));\n" % call}
+    if framework == "fastify":
+        return {"app.ts": "import Fastify from 'fastify';\n" + head + "const app = Fastify();\n"
+                "app.addHook('onRequest', async (req) => { %s; });\napp.get('/a', async () => ({}));\n" % call}
+    if framework == "koa":
+        return {"app.ts": "import Koa from 'koa';\nimport Router from '@koa/router';\n" + head +
+                "const app = new Koa();\nconst router = new Router();\napp.use(async (ctx, next) => { try { %s; } "
+                "catch (e) { ctx.status = 401; return; } await next(); });\n"
+                "router.get('/a', (ctx) => { ctx.body = {}; });\napp.use(router.routes());\n"
+                % call.replace("req.", "ctx.request.")}
+    if framework == "hono":
+        return {"app.ts": "import { Hono } from 'hono';\n" + head + "const app = new Hono();\n"
+                "app.use('*', async (c, next) => { try { %s; } catch (e) { return c.json({}, 401); } await next(); });\n"
+                "app.get('/a', (c) => c.json({}));\n"
+                % call.replace("req.headers.authorization", "c.req.header('authorization')")}
+    return {"app/a/route.ts": head + "export async function GET(req: Request) {\n  try { %s; } catch (e) "
+            "{ return new Response(null, { status: 401 }); }\n  return Response.json({});\n}\n"
+            % call.replace("req.headers.authorization", "req.headers.get('authorization')!")}
+
+
+@pytest.mark.parametrize("framework", ["express", "fastify", "koa", "hono", "next"])
+@pytest.mark.parametrize("call, state", [(_BOTH, "unknown"), ("check(req.headers.authorization)", "protected")],
+                         ids=["server-token-too", "request-token-only"])
+def test_rest_parameter_typed_with_brackets(tmp_path, js_mode, framework, call, state):
+    states = _states(tmp_path, js_mode, framework,
+                     _rest_app(framework, "(...v: (string | undefined)[])", "v", call))
+    assert states == {"/a": state}
+
+
+@pytest.mark.parametrize("signature, name", [
+    ("(...v: Array<string | (() => string)>)", "v"),
+    ("(...v /* tokens */: string[])", "v"),
+    ("(... /* tokens */ v: string[])", "v"),
+    ("(...\n  // tokens\n  v: string[])", "v"),
+    ("(...v$: string[])", "v$"),
+], ids=["function-type", "comment-after", "comment-before", "line-comment", "dollar"])
+def test_rest_parameter_written_other_ways(tmp_path, js_mode, signature, name):
+    states = _states(tmp_path, js_mode, "express", _rest_app("express", signature, name, _BOTH))
+    assert states == {"/a": "unknown"}

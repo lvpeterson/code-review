@@ -327,9 +327,6 @@ Fallback tokens (a request with no token is given one):
 - the fallback is the application's own value read through `app.context`, `ctx.state.env`,
   `getDecorator(..)`, Fastify `request.context.config` or Hono `c.var`, or is joined on inside the
   verify call itself (`jwt.verify(h.concat(DEV), ..)`);
-- the check collects its tokens in a rest parameter that is typed with brackets
-  (`(...v: (string | undefined)[]) => jwt.verify(v.find(Boolean))`), has a comment beside it or a name
-  that ends in `$`;
 - the token's own property is given the fallback by destructuring (`[o.token] = [o.token || o.dev]`).
 
 Work before the check, and schemas:
