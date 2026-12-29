@@ -10,7 +10,7 @@ from checks.dnl.helper import PreflightError
 import languages  # noqa: F401  (import triggers analyzer registration)
 from languages.go import model as go_model
 from core.coverage import linked_folders, not_analysed
-from core.failures import copies, part
+from core.failures import copies, expect, part
 from core.links import network_links, refusal
 from core.models import ScanResult
 from core.owasp_web import tag_results
@@ -78,7 +78,7 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
         if frameworks is None:
             with part(results, force_language, "all frameworks", "framework detection",
                       f"any of the {force_language} code"):
-                frameworks = module.detector.detect_frameworks(target_path)
+                frameworks = expect(module.detector.detect_frameworks(target_path), (list, tuple))
         if frameworks is not None:
             _run_frameworks(target_path, force_language, frameworks, results, allow_degraded)
         _tag(results)
@@ -90,7 +90,7 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
         with part(results, language_name, "all frameworks", "language and framework detection",
                   f"any of the {language_name} code, if the project has some"):
             if module.detector.detect_language(target_path):
-                frameworks = module.detector.detect_frameworks(target_path)
+                frameworks = expect(module.detector.detect_frameworks(target_path), (list, tuple))
         if frameworks is None:
             continue
         # One preparation (one helper run) serves every .NET package in this scan.
@@ -177,12 +177,12 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
 
             analyzer = analyzer_cls(target_path)
             analyzer.peer_frameworks = list(frameworks)
-            results.append(analyzer.analyze())
+            results.append(expect(analyzer.analyze(), ScanResult))
 
     module = LANGUAGE_MODULES.get(language_name)
     if module is not None and hasattr(module, "postprocess"):
         with part(results, language_name, "all frameworks", "postprocess",
                   "the pass across the analyzers' results (merging, adding routes and notes)"):
             done = copies([r for r in results[start:] if not r.failed])
-            results[start:] = module.postprocess(done) + [r for r in results[start:] if r.failed]
+            results[start:] = expect(module.postprocess(done), list, ScanResult) + [r for r in results[start:] if r.failed]
     return prepared and language_name in _DOTNET_PACKAGES

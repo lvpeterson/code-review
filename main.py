@@ -21,13 +21,14 @@ from pathlib import Path
 
 from checks.dnl.helper import PreflightError
 from core.allowlist import apply_allowlist
-from core.failures import part
+from core.failures import expect, part
 from core.html_report import write_html
 from core.links import refusal, target_links
+from core.models import ScanResult
 from core.owasp_web import tag_results
 from core.report import meets_or_exceeds, print_console, worst_severity, write_json
 from core.sarif_report import write_sarif
-from enumerator import enumerate_target
+from enumerator import LANGUAGE_MODULES, enumerate_target
 
 
 def main() -> int:
@@ -71,6 +72,10 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if args.language and args.language not in LANGUAGE_MODULES:
+        print(f"error: unknown --language '{args.language}'. Known: {', '.join(LANGUAGE_MODULES)}", file=sys.stderr)
+        return 2
+
     # Before exists(): that alone would open what a link points at.
     links = target_links(args.target)
     if links:
@@ -97,7 +102,7 @@ def main() -> int:
         with part(results, "infra", "dependencies", "the --sca dependency check",
                   "dependencies for known vulnerabilities"):
             from checks import sca
-            results.append(sca.run(target_path, offline=args.sca_offline))
+            results.append(expect(sca.run(target_path, offline=args.sca_offline), ScanResult))
         with part(results, "scanner", "OWASP tagging", "adding OWASP categories to findings",
                   "the OWASP categories of the findings"):
             tag_results(results)  # the SCA findings arrive after enumerate_target tagged the rest

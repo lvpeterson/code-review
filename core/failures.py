@@ -27,13 +27,15 @@ def _where(ex: BaseException) -> str:
     """The deepest line of the scanner's own code in the traceback, repo-relative."""
     for frame in reversed(traceback.extract_tb(ex.__traceback__)):
         path = Path(frame.filename)
-        if os.path.isabs(frame.filename) and path.is_relative_to(_REPO) and "site-packages" not in path.parts:
+        if frame.filename != __file__ and os.path.isabs(frame.filename) and path.is_relative_to(_REPO) and "site-packages" not in path.parts:
             return f"{path.relative_to(_REPO).as_posix()}:{frame.lineno}"
     return "an unknown place"
 
 
 def _failed_result(language: str, framework: str, step: str, not_checked: str, ex: Exception) -> ScanResult:
     whose = "Other results" if language == "scanner" else f"Other {language} results"
+    if language in ("dotnet", "dotnet_legacy"):
+        whose = "Other dotnet and dotnet_legacy results"   # they share one model
     text = (f"{language}/{framework}: the step '{step}' failed with {type(ex).__name__} at {_where(ex)}. "
             f"Not checked: {not_checked}. {whose} can also be missing findings (analyzers share caches and hand "
             "work to each other).")
@@ -54,6 +56,14 @@ def _failed_result(language: str, framework: str, step: str, not_checked: str, e
             owasp=owasp_for("SCAN-FAIL-001"),
         )],
     )
+
+
+def expect(value, kinds, items=None):
+    """`value`, or TypeError when it is not of `kinds` (nor its members of `items`): inside part(), a wrong answer is
+    a failed part, never an empty one."""
+    if not isinstance(value, kinds) or (items and not all(isinstance(v, items) for v in value)):
+        raise TypeError("wrong return type")
+    return value
 
 
 @contextmanager

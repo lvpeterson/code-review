@@ -220,3 +220,47 @@ def test_copies_keep_what_analyzers_hang_on_a_result():
     assert copy_._taint_root == "root"
     copy_.notes.clear()
     assert result.notes == ["n"]
+
+
+def returns(value):
+    return lambda *args, **kwargs: value
+
+
+@pytest.mark.parametrize("extra", [(), ("--language", "python")], ids=["full", "forced"])
+def test_detector_without_a_list_is_a_failed_language(project, tmp_path, monkeypatch, capsys, extra):
+    monkeypatch.setattr(LANGUAGE_MODULES["python"].detector, "detect_frameworks", returns(None))
+    check_failed(*scan(project, tmp_path, monkeypatch, capsys, *extra), "python/all frameworks", "TypeError")
+
+
+def test_analyzer_without_a_result(project, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(get_analyzer("python", "flask"), "analyze", returns(None))
+    results = scan(project, tmp_path, monkeypatch, capsys)
+    assert ("python", "fastapi") in others(check_failed(*results, "python/flask", "TypeError"))
+
+
+@pytest.mark.parametrize("answer", [None, [None]])
+def test_postprocess_without_results(project, tmp_path, monkeypatch, capsys, answer):
+    monkeypatch.setattr(LANGUAGE_MODULES["python"], "postprocess", returns(answer))
+    results = check_failed(*scan(project, tmp_path, monkeypatch, capsys), "python/all frameworks", "TypeError")
+    assert {("python", "flask"), ("python", "fastapi")} <= others(results)
+
+
+def test_sca_without_a_result(project, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sca, "run", returns(None))
+    check_failed(*scan(project, tmp_path, monkeypatch, capsys, "--sca"), "infra/dependencies", "TypeError")
+
+
+def test_unknown_language_exits_2_with_one_line(project, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["main.py", str(project), "--language", "cobol"])
+    assert main.main() == 2
+    line, = capsys.readouterr().err.strip().splitlines()
+    assert "cobol" in line and all(name in line for name in LANGUAGE_MODULES)
+
+
+@pytest.mark.parametrize("language", ["dotnet", "dotnet_legacy"])
+def test_dotnet_failure_names_both(project, monkeypatch, language):
+    monkeypatch.setattr(enumerator.project, "prepare", boom())
+    monkeypatch.setattr(LANGUAGE_MODULES[language].detector, "detect_language", returns(True))
+    monkeypatch.setattr(LANGUAGE_MODULES[language].detector, "detect_frameworks", returns(["config"]))
+    text = next(r.failed for r in enumerate_target(project) if r.language == language)
+    assert "Other dotnet and dotnet_legacy results can also be missing findings" in text
