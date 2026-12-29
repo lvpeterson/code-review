@@ -386,6 +386,37 @@ def test_a_spent_budget_is_noted(tmp_path, monkeypatch):
     assert any("not followed to the end" in n and "a.php" in n for n in notes)
 
 
+# ------------------------------------------------------------------ a case that falls into the next one
+
+def falling(first, second, third="", subject="$s"):
+    return ("$s = $_GET['s'];\n$y = $_GET['y'];\n" + f"switch ({subject}) {{\ncase 'a': {first}\ncase 'b': {second} break;\n"
+            f"case 'c': {third} break;\n}}\n")
+
+
+@pytest.mark.parametrize("place", ["function f($o) {\n%s}\nf($thing);\n", "%s",
+                                   "class A { function f($o) {\n%s} }\n(new A)->f($thing);\n"], ids=["function", "file", "method"])
+@pytest.mark.parametrize("first", ["include $o;", "extract($_GET);"])
+def test_a_case_that_can_change_every_variable_falls_through(tmp_path, first, place):
+    # what such a case changes includes the engine's own counters, which are no variables
+    assert verdict(tmp_path, place % falling(first, "", q(SEL + '" . $_GET[\'z\']'))) == "C"
+
+
+# name -> (code, what the query in it gives): the labels say something about the switched value and about nothing else
+FALLING = {
+    "another variable": (falling("$y .= 'x';", q(SEL + '$y"')), "C"),
+    "another variable, a case later": (falling("$y .= 'x';", "", q(SEL + '$y"')), "C"),
+    "another variable, nothing named is switched": (falling("$y .= 'x';", q(SEL + '$y"'), subject="f()"), "C"),
+    "the switched value": (falling("$y .= 'x';", q(SEL + '$s"')), "R"),
+    "the switched value, a case later": (falling("$y .= 'x';", "", q(SEL + '$s"')), "R"),
+}
+
+
+@pytest.mark.parametrize("name", FALLING)
+def test_a_label_limits_the_switched_value_only(tmp_path, name):
+    code, expected = FALLING[name]
+    assert verdict(tmp_path, code) == expected
+
+
 # ------------------------------------------------------------------ correct code and its unsafe twin
 
 S = "$s = $_GET['s'];\n"

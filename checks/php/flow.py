@@ -2072,10 +2072,10 @@ class _Walker(Sinks):
         for case, extras in cases:
             mark = self.env.mark()
             if falls:
-                for key, entry in falls.items():
-                    joined = self._join_entries(key, entry, self.env.data.get(key))
+                for name, entry in falls.items():
+                    joined = self._join_entries(name, entry, self.env.data.get(name))
                     if joined is not None:
-                        self.env.set(key, joined)
+                        self.env.set(name, joined)
             default |= case.type == "default_statement"
             from_default = case.type == "default_statement" or bool(falls) and from_default
             label = case.child_by_field_name("value")
