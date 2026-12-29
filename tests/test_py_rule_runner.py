@@ -301,6 +301,7 @@ def test_lmb_config_is_disjoint_from_taint_ids():
 def test_new_step_failure_keeps_earlier_results_and_adds_note(tmp_path, monkeypatch, step):
     def boom(*a, **k):
         raise RuntimeError("boom")
+    boom.__name__ = step
     monkeypatch.setattr(merge, step, boom)
     inject(monkeypatch, code=(finding_rule("PY-T-001", "app.py", 6),))
     clear_project_cache()
@@ -310,7 +311,8 @@ def test_new_step_failure_keeps_earlier_results_and_adds_note(tmp_path, monkeypa
     an.peer_frameworks = ["flask"]
     res = an.analyze()
     n_before = len(res.findings)
-    (out,) = merge.postprocess([res])
+    out, failed = merge.postprocess([res])   # the failed step is also a failed part now
+    assert failed.failed and step in failed.failed
     assert len(out.findings) == n_before
     assert any("post-processing failed" in n for n in out.notes)
 

@@ -78,6 +78,45 @@ to be unauthenticated" doesn't mean "safe to have no ownership check" or
 severity exists anywhere in the scan -- for wiring this into CI so a build
 actually fails on new findings instead of just printing them.
 
+Exit codes:
+
+- `0` -- the scan finished, and `--fail-on` (if given) was not met.
+- `1` -- `--fail-on` was met, or the target path does not exist.
+- `2` -- the scan could not start (a helper is missing, the target holds a link to a network host, or a bad
+  command line).
+- `3` -- the scan is incomplete: part of it failed. This wins over `1`, with or without `--fail-on`.
+
+Exit `3` also covers a report that could not be written: the other reports are still written, and stderr has a
+`REPORT FAILED:` line that names the one that is missing or incomplete.
+
+Runs that get a different exit code now:
+
+- A part of the scan that crashes: `1` to `3`.
+- An unknown `--language`: `1` to `2`.
+- An unknown `--framework` (with `--language`, one that language does not have; without it, one that no
+  language has): `0` to `2` (`1` to `2` where
+  `--fail-on` was met).
+- `--sca` without osv-scanner installed: `0` to `3`.
+- A Python rule or a Python merge step that fails: `0` to `3`.
+- A report that cannot be written: `1` to `3`.
+
+Where `--fail-on` was met, a run listed above with `0` before was `1`:
+it is now `2` for an unknown `--framework` and `3` for the others.
+
+In an incomplete scan the reports are still written and keep what the other parts found. Each failed part has its
+own result with a high `SCAN-FAIL-001` finding that names the step, the kind of error and what was not checked;
+other results of the same language can be missing findings too. SARIF says `executionSuccessful: false`, the last
+line on stderr starts with `SCAN INCOMPLETE:`, and the traceback is on stderr. Running out of memory or time
+still ends a scan with no report.
+
+A source file that cannot be opened, or that is UTF-16 or UTF-32 text where the reader of its language does not
+decode that, gets one `SCAN-READ-001` finding (medium, `REVIEW`): it was not checked by that language's rules. A
+folder that cannot be listed gets one too, unless every reader skips it. The exit code is as for any finding. Not
+reported: configuration files read only for context (such as `.toml`, `.cfg` or a DynamoDB table in `.yml`), and PHP
+files under `bin`, `build`, `dist` or `target`. Terraform that cannot be loaded for another language's rules (Lambda
+triggers and roles, route paths, GitLab role trust) is a `SCAN-FAIL-001` failed part, or a line in the failed
+Terraform step.
+
 A language that is present but uses no framework this scanner knows gets no
 framework rules. Every report then carries one `LANG-COV-001` finding for that
 language (medium, `REVIEW`), so a scan that analysed nothing does not look
@@ -183,6 +222,8 @@ core/
   rulescan.py                  line-regex rule engine + comment masking for the file-oriented (no-route) analyzers
   owasp_isr.py                 check id -> OWASP Top 10 Infrastructure Security Risks (2024) category
   coverage.py                  LANG-COV-001 -- a language that is present but that no analyzer covers
+  failures.py                  SCAN-FAIL-001 -- a part of the scan failed; the rest still runs and is reported
+  unread.py                    SCAN-READ-001 -- a file that could not be read; Terraform that could not be loaded
   owasp_web.py                 check id -> OWASP Web 2025 / Web 2021 / API 2023 categories + the central tag_results() fill
 checks/                    heuristics that build Finding objects from Route data
   idor.py                    IDOR-001 -- id-like path or query/body params (all languages)
