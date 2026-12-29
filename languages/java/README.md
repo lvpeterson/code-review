@@ -1,18 +1,49 @@
-# Java: spring
+# Java
 
-By far the deepest analyzer in this tool -- everything below was built
-specifically for Spring (Boot/MVC), and most of it doesn't exist yet for
-the other five languages (check each one's own README for what they
-actually have). Route extraction uses `javalang`, a pure-Python Java
-parser -- no JDK required to run this.
+Routes and login checks come from the tree-sitter engine (`checks/javaengine/`,
+no JDK needed), for Spring MVC and Spring Data REST, WebFlux, JAX-RS and
+servlets. Spring projects also get the older `javalang` checks
+(`spring_analyzer.py`): IDOR, validation, mass assignment, injection sinks and
+configuration.
 
 ## Detection
 
-`languages/java/detector.py`: any `pom.xml`/`build.gradle`/`build.gradle.kts`
-containing `"spring-boot"`/`"springframework"`, or any `.java` file
-containing `"org.springframework"`/`"@SpringBootApplication"`.
+`languages/java/detector.py` runs one analyzer per kind of route the engine
+finds or framework it detects: `spring`, `webflux`, `jaxrs`, `servlet`. A Java
+project with none of them gets `java`, the fallback. `spring` also runs for any
+project that names Spring (`spring-boot`/`springframework` in the root build
+file, or `org.springframework`/`@SpringBootApplication` in a source), so the
+older checks run without a web layer too. Each route is listed by one analyzer.
 
-## Route extraction
+## What runs
+
+- **Every Java project**: routes, a login state per route
+  (`protected`, `public`, `unprotected` or `unknown`), entry points, and the
+  engine's findings: `JAVA-AUTHZ-001/002/003/005/007/008` (access control),
+  `JAVA-FW-001` (routes not extracted) and `JAVA-PARSE-001` (parse problems).
+- **New with the engine**: JAX-RS and servlet applications, WebFlux, and
+  Quarkus and Camel projects (through JAX-RS or the fallback) get analysis where
+  they got none before. Camel routes themselves are reported, not listed.
+- **Spring only**: IDOR-001, VALID-001/002, MASS-001, SORT-001, XML-001,
+  PROXY-001, DESER-001, CMD-001, PATH-001, SSRF-001, SQLI-001, REDIRECT-001,
+  CONFIG (CORS and framework version) and AUTH-003..006 (CSRF, actuator, cookie
+  flags). Non-Spring code gets none of these; the scan says so in a note, or in
+  a `JAVA-FW-001` finding when there is nothing else to show.
+- **Replaced**: AUTH-001 by `JAVA-AUTHZ-001` and AUTH-002 by `JAVA-AUTHZ-003`.
+- **Unreadable files**: the older parser does not know newer syntax (`switch`
+  expressions, text blocks, records and so on). Each such file gets one
+  `JAVA-PARSE-002` REVIEW finding naming the checks that did not run on it. If
+  the older analyzer fails as a whole (a very deeply nested expression does
+  this), one `JAVA-PARSE-002` finding names every check that did not run, the
+  result is marked degraded, and the engine's routes and findings stay.
+- A finding of the older checks on a route is shown on the engine route with the
+  same method and path. With no such route (a context path is one reason), it
+  has no route and says so.
+
+## Route extraction of the older checks
+
+The routes listed in the report are the engine's. The older analyzer still reads
+its own, only to run its route checks:
 
 - **Mapping annotations**: `@GetMapping`/`@PostMapping`/`@PutMapping`/
   `@PatchMapping`/`@DeleteMapping`, and `@RequestMapping` (which needs its
@@ -33,9 +64,7 @@ containing `"org.springframework"`/`"@SpringBootApplication"`.
   HTTP verb in real Spring (GET/POST/PUT/DELETE/PATCH -- not just GET,
   which this tool used to silently assume). `method = {RequestMethod.GET,
   RequestMethod.POST}` (an array) keeps every listed entry, not just the
-  first. This matters beyond labeling: AUTH-001's severity is scored off
-  which methods a route accepts, so under-reporting methods under-scored
-  routes that are actually reachable via a sensitive verb.
+  first.
 - **`Route.path_variable_binding_names`**: the actual Java identifier for
   every `@PathVariable`, tracked separately from the URL-side placeholder
   name specifically so the HTML report's code-view highlighting can find
@@ -45,24 +74,10 @@ containing `"org.springframework"`/`"@SpringBootApplication"`.
 
 ## Auth
 
-`KNOWN_AUTH_INDICATORS = {PreAuthorize, Secured, RolesAllowed,
-PostAuthorize}`. A class-level annotation applies to every method in the
-controller (merged into each route's `auth_decorators`, same mechanism as
-class-level `@Validated` below). `KNOWN_EXPLICIT_ACCESS_INDICATORS =
-{PermitAll, DenyAll}` -- an explicit, deliberate access declaration is
-tracked *separately* from `auth_decorators` and suppresses AUTH-001
-entirely (a developer documenting "yes, intentionally public" shouldn't get
-flagged for exactly that documentation).
+The engine resolves each route's login state from method annotations and the
+security configuration; "What's not covered at all" below lists where it
+answers `unknown`. The older rules that remain:
 
-- **AUTH-001** -- no recognized auth control on a route. Severity `medium`
-  for POST/PUT/PATCH/DELETE, `low` for GET-only. Gets rewritten by the
-  matcher-chain resolution below when a `SecurityFilterChain` verdict is
-  available.
-- **AUTH-002** -- `@PreAuthorize`/etc. is used somewhere in the codebase,
-  but `@EnableMethodSecurity` (or the legacy `@EnableGlobalMethodSecurity`)
-  was found nowhere. Without one of these, every method-security annotation
-  in the app is pure decoration -- Spring never evaluates it. Project-wide,
-  severity `high`.
 - **AUTH-003** -- `.csrf(...).disable()`/`.csrf().disable()` found.
   Downgraded from `medium` to `info` when the *same enclosing method* also
   configures `.oauth2ResourceServer(...)` + `SessionCreationPolicy.STATELESS`
@@ -75,42 +90,14 @@ flagged for exactly that documentation).
 - **AUTH-004/005** -- Actuator hygiene. AUTH-004 fires when
   `management.endpoints.web.exposure.include` names a sensitive endpoint
   (`env`, `heapdump`, `beans`, `configprops`, `shutdown`, `mappings`,
-  `threaddump`, `httptrace`, `loggers`, or `*`). AUTH-005 fires when the
-  parsed `SecurityFilterChain` matcher rules resolve the Actuator's *actual*
-  base path (read from `management.endpoints.web.base-path`, defaulting to
-  `/actuator` -- a relocated base path is a real, common hardening move, and
-  the check uses the real one, not always the default) to `permitAll()`.
+  `threaddump`, `httptrace`, `loggers`, or `*`). AUTH-005 fires when a
+  regex reading of the `SecurityFilterChain` matcher rules resolves the
+  Actuator's *actual* base path (`management.endpoints.web.base-path`,
+  defaulting to `/actuator`) to `permitAll()`.
 - **AUTH-006** -- `Cookie`/`ResponseCookie` creation whose enclosing method
   body doesn't also set `Secure`/`HttpOnly`. Method-body-scoped text check,
   not real per-variable data-flow tracing -- a flag set via a shared helper
   method elsewhere would be missed.
-
-### The matcher-chain engine
-
-The single most load-bearing (and most heavily hedged) piece of Spring
-support here: a regex-based, best-effort parse of a `SecurityFilterChain`
-bean's `.requestMatchers(...)`/`.antMatchers(...)`/`.anyRequest()` chain
-into an ordered list of `(pattern, rule)` pairs, walked the same way Spring
-itself does (first matching pattern wins), using a hand-rolled Ant-style
-path matcher (`**`, `*`, `{name}` all supported). This is what lets
-AUTH-001 go from "no annotation found, go check the config yourself" to an
-actual resolved verdict per route:
-
-- Resolves to `permitAll()` → downgraded to `info`, worded as "explicitly
-  public per SecurityFilterChain."
-- Resolves to `hasRole(...)`/`authenticated()`/etc. → downgraded to `low`,
-  worded as "covered by SecurityFilterChain."
-- No rule matches → stays as the original, unresolved AUTH-001.
-
-**Known limitation, stated plainly**: this is regex over raw source text,
-not a real parse of the fluent builder chain -- it works for the common,
-readable formatting real Spring Security config is almost always written
-in, but won't resolve a matcher pattern built from a variable or a loop
-rather than a literal string, and doesn't distinguish two independent
-`authorizeHttpRequests` blocks in the same file. Verify a resolved verdict
-against the actual chain before fully trusting it, same as every other
-heuristic in this tool -- this one just gets you much closer than "go read
-the file yourself."
 
 ## Validation -- two genuinely separate mechanisms
 
@@ -182,7 +169,7 @@ side for exactly this reason.
   `this.method()`) to a `@PreAuthorize`/`@Secured`/`@Transactional`-etc.
   method, which bypasses Spring's AOP proxy entirely and silently never
   evaluates the annotation. The same "annotation present, enforcement
-  mechanism never triggered" shape as AUTH-002, just at the call-site level.
+  mechanism never triggered" shape as `JAVA-AUTHZ-003`, just at the call-site level.
   Severity `high` if an auth annotation is involved, `medium` for
   `@Transactional`-only.
 - **CONFIG-002 (CORS)** -- a bare `@CrossOrigin` or explicit `origins="*"`.
@@ -198,81 +185,21 @@ side for exactly this reason.
 
 ## Entry points (non-route)
 
-Every check above assumes the way to reach a piece of code is through a
-route -- but Spring apps have several other ways external or untrusted
-data gets in that never appear in any route, so a route-by-route trace
-structurally can't reach them: "I walked every route and none of them call
-this" says nothing about whether one of these does. `_find_entry_points()`
-in `spring_analyzer.py` scans every method carrying one of:
+Code can also be reached without a route, so a route-by-route trace does not see
+it. The engine (`checks/javaengine/entry_points.py`) lists:
 
-- `@Scheduled` -- a cron/fixed-rate/fixed-delay job. The trigger isn't
-  request input at all, but the job often reads from a DB/queue/file that
-  *was* written by request input earlier, with no direct call chain a
-  route-only trace would ever find.
-- `@KafkaListener` / `@RabbitListener` / `@JmsListener` -- a message off a
-  topic/queue, whose payload is exactly as untrusted as an HTTP request
-  body.
-- `@EventListener` -- an in-process application event, which can itself
-  ultimately be triggered by request input published earlier in the same
-  request.
-- `@MessageMapping` -- a WebSocket/STOMP destination, the WebSocket
-  equivalent of a route.
-- `@QueryMapping` / `@MutationMapping` / `@SubscriptionMapping` /
-  `@SchemaMapping` (Spring for GraphQL) -- a resolver method is exactly as
-  much an entry point as a controller method, just addressed by a GraphQL
-  field name instead of an HTTP path.
-- `@ServiceActivator` / `@InboundChannelAdapter` (Spring Integration) -- a
-  message-driven entry point off an integration channel, same shape as
-  `@KafkaListener`/`@RabbitListener` but for Spring Integration pipelines.
-- `@ReadOperation` / `@WriteOperation` / `@DeleteOperation` on a custom
-  `@Endpoint` -- a hand-written Actuator operation, distinct from
-  `AUTH-004`/`AUTH-005` below (those only check whether *built-in*
-  actuator endpoints are exposed; this is real code that runs on a
-  request).
+- `@Scheduled`, `@KafkaListener`, `@RabbitListener`, `@JmsListener`,
+  `@EventListener`, `@MessageMapping`, the Spring for GraphQL mappings,
+  `@ServiceActivator`, `@InboundChannelAdapter`, Actuator
+  `@Read/Write/DeleteOperation` and JMX `@ManagedOperation`;
+- filters, `ContainerRequestFilter`s, `HandlerInterceptor`s, Quartz jobs, raw
+  `WebSocketHandler`s, `CommandLineRunner`/`ApplicationRunner`s and Spring Cloud
+  Stream functional bindings.
 
-Each detected entry point is resolved to its detail (the cron expression,
-topic/queue/destination/GraphQL-field/channel name, best-effort from the
-annotation's own attributes -- empty for the bare `@Read/Write/
-DeleteOperation` annotations, which carry no attributes of their own) and
-its full method source range (via the same brace-counting
-`_method_end_line()` used for route handlers). The HTML report's **Entry
-Points** tab renders one card per entry point, correlated with any
-dangerous-sink finding (`CMD-001`/`PATH-001`/`SSRF-001`/etc) whose line
-falls inside that entry point's own method body
-(`_findings_within_entry_point()` in `core/html_report.py`) -- a same-file,
-line-range check, not a call-graph trace, so a sink reached only via a
-helper method defined elsewhere won't be correlated even though it's still
-genuinely inside that entry point's reach.
-
-This is presence-only, same as everything else here: it finds the
-annotation, not whether the handler is reachable with attacker-controlled
-data, or whether a sink inside it is actually fed by that data. It's also
-not exhaustive of every non-route entry mechanism Spring supports --
-everything above is annotation-based (a method-level `@grep`, essentially),
-which is cheap to detect and covers the large majority of real codebases,
-but deliberately excludes mechanisms that would need a different kind of
-detection (class-level `implements`/`extends` scanning, or correlating
-against a `application.yml`/`.properties` config file this tool doesn't
-read anywhere). Worth checking by hand:
-
-- **Servlet `Filter`s / `HandlerInterceptor`s** -- run on *every* request
-  before any controller, and often read headers/params directly (custom
-  auth filters, logging filters). Worth a pass regardless of a route's own
-  auth annotations, since a filter runs even for routes with airtight
-  `@PreAuthorize` coverage.
-- **Spring Cloud Stream functional bindings** -- a `Function<Message<T>,
-  ...>`/`Consumer<...>` `@Bean` bound to a broker via config rather than an
-  annotation on the method; the modern alternative to `@KafkaListener` in a
-  lot of shops, and structurally invisible to an annotation-based scan
-  since there's no annotation on the method at all.
-- **Quartz jobs** (`implements org.quartz.Job`) -- the non-`@Scheduled` way
-  to run cron-like jobs.
-- **Raw `WebSocketHandler`** implementations registered via
-  `WebSocketConfigurer` -- the STOMP/`@MessageMapping` path above is
-  covered, a raw handler isn't.
-- Lower-frequency but worth a `grep`: JMX (`@ManagedOperation`), Redis
-  pub/sub (`RedisMessageListenerContainer`), `CommandLineRunner`/
-  `ApplicationRunner` beans, a custom `TaskExecutor`-submitted `Runnable`.
+The HTML report's **Entry Points** tab shows one card per entry point with any
+finding whose line falls inside its method body. That is a line range, not a
+call graph. Not listed: Redis pub/sub listeners and tasks submitted to an
+executor.
 
 ## What's not covered at all
 
@@ -396,25 +323,6 @@ than assuming silence means "clean":
   with arguments inside a packaging block (also when the helper is declared
   in another module's build file), and any mention of a packaging task in a
   form the scanner does not read (the scan note gives the file and line).
-- **Interface-based controllers** -- `@GetMapping` declared on an interface
-  (common with OpenAPI-generated contracts), implemented by a class that
-  just carries `@RestController` with no repeated mapping annotations on
-  its own methods. This tool finds **zero routes** for a controller built
-  this way.
-- **WebFlux functional routing** (`RouterFunctions.route(GET("/x"),
-  handler)`) -- a completely different, code-based routing paradigm with no
-  annotations at all. Untouched entirely.
-- **Custom composed/meta-annotations** -- a codebase's own
-  `@MyRestController` that itself carries `@RestController` (a real Spring
-  feature) isn't recognized; javalang doesn't resolve annotation
-  composition.
-- **Twin routes on the same path differentiated by `produces`/`consumes`**
-  -- e.g. one method serving JSON with `@PreAuthorize`, another serving XML
-  on the identical path with a different (or missing) auth annotation.
-  Each route is evaluated independently with no cross-referencing, so a
-  weaker twin with *zero* annotations is still caught by AUTH-001 on its
-  own merits, but two twins that both have *some* annotation with different
-  actual role requirements won't be flagged as inconsistent.
 - **SpEL/LDAP/XPath injection** -- same shape of problem as SQL injection
   (structure vs. data) but none of these have a dedicated check.
 - **Custom/hand-rolled JWT validation** (`Jwts.parser()`, a bespoke
@@ -435,8 +343,7 @@ than assuming silence means "clean":
 
 | Check(s) | Automated | Still manual |
 |---|---|---|
-| `AUTH-001` | Annotation presence + matcher-chain resolution | Whether a resolved matcher verdict *really* covers the exact path (best-effort regex, not a real parse); anything enforced outside this repo (gateway, BFF) |
-| `AUTH-002` | `@EnableMethodSecurity` presence, codebase-wide | Confirm it's a true negative, not a scan-scope gap (wrong module scanned, an unusual location) |
+| `JAVA-AUTHZ-*` | Login state per route from annotations and security configuration | Every `unknown` route; anything enforced outside this repo (gateway, BFF) |
 | `AUTH-003` | Same-method CSRF+resource-server signal correlation | Whether a session exists via a *different* config bean, or the token rides in on a cookie instead of a header |
 | `AUTH-004/005` | Exposure config + matcher-chain resolution | Whether the exposed endpoints are actually needed by monitoring |
 | `AUTH-006` | Method-body-scoped Secure/HttpOnly text check | A flag set via a shared cookie-builder helper elsewhere in the codebase |
@@ -449,4 +356,4 @@ than assuming silence means "clean":
 | `PROXY-001` | Same-class call-site detection | None really -- this one's close to a hard fact once found, just confirm the call site |
 | `CONFIG-002` (CORS) | Wildcard presence | Whether it's actually intended |
 | `CONFIG-003` (version) | Version detection + coarse EOL bucketing | Cross-checking against real CVE databases -- explicitly not what this does |
-| Entry points | Annotation detection (Scheduled/Kafka/Rabbit/Jms/Event/MessageMapping/GraphQL/Integration/Actuator) + same-file/line-range correlation with sink findings | Reachability with real attacker-controlled data; sinks reached only via a helper method elsewhere (correlation is line-range, not call-graph); non-annotation mechanisms not covered (Filters/Interceptors, Cloud Stream functional bindings, Quartz `Job`, raw `WebSocketHandler`) |
+| Entry points | Annotation and class-based detection + same-file/line-range correlation with sink findings | Reachability with real attacker-controlled data; sinks reached only via a helper method elsewhere (correlation is line-range, not call-graph); Redis pub/sub and executor tasks are not listed |
