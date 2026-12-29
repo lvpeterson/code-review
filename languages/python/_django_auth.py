@@ -345,9 +345,12 @@ class _Settings:
                 st[k] = _Opt("unknown", None, node.lineno, file)
             return
         sub = self._state(target.name, stack)
+        # found only by the ending of its path: an installed package may set other values
+        unproven = self.project.only_by_ending(mod, _abs_import(mod, node))
         for k, v in sub.items():
             if v.status != "absent":
                 st[k] = v
+                st[k].shaky = st[k].shaky or unproven
 
     def _assign(self, mod, target: ast.AST, value: Optional[ast.AST], st: dict, top: bool, line: int) -> None:
         file = mod.pf.rel.replace("\\", "/")
@@ -426,7 +429,7 @@ def _copy(o: _Opt) -> _Opt:
 def _resolve_assign(project: PyProject, module: str, node: ast.AST):
     d = dotted_name(node)
     sym = project.resolve(module, d, True) if d else None
-    if sym is None or sym.kind != "assign":
+    if sym is None or sym.kind != "assign" or project.redefined(module, d) or project.by_ending(module, d):
         return None
     v = getattr(sym.node, "value", None)
     return (v, sym.module) if v is not None else None

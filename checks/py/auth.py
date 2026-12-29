@@ -440,7 +440,13 @@ def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
     "blind" also reads an optional login as a login."""
     if depth <= 0:
         return None
-    seen = _seen if _seen is not None else set()
+    if _seen is None:  # asked again and again about the same helpers, so found once
+        done = project.__dict__.setdefault("_deny_strength", {})
+        key = (sym, id(sym.node), depth, sure, mode)  # `sym` kept in the key, so its node's id stays its own
+        if key not in done:
+            done[key] = deny_strength(project, sym, depth, set(), sure, mode)
+        return done[key]
+    seen = _seen
     if sym in seen:
         return None
     seen.add(sym)
@@ -594,8 +600,7 @@ def settle(project: PyProject, module: str, dotted: str, g: "Guard",
         # a bare module name matched by the ending of a path alone: never a certain result
         return Guard(g.name, "unknown", sym, twice=True, was_never=True, lowered=g.lowered)
     if g.verdict == "protects":
-        if project.ambiguous(module, dotted) or project.by_tail(module, dotted) \
-                or sym is not None and leans(project, sym):
+        if project.ambiguous(module, dotted) or sym is not None and leans(project, sym):
             return Guard(g.name, "unknown", sym, twice=True, lowered=True)
         if sym is not None and unproven_order(project, sym):
             return Guard(g.name, "unknown", sym, lowered=True)
