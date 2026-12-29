@@ -6,7 +6,8 @@
 
 All analyzers share one ProjectModel; route discovery and the rule modules run once per
 model and the results are cached on `model.cache["engine_results"]`. Each route is in exactly one
-result, by its kind. Findings without a route, entry points and project-wide parse problems go to
+result, by its kind. When the framework is forced, the first analyzer running also reports the kinds
+whose own analyzer is not running, so nothing is lost. Findings without a route, entry points and project-wide parse problems go to
 one owner: the first framework `frameworks.detect` finds (spring, webflux, jaxrs, servlet), else
 `java`. So a scan with no build file in which nothing Spring is detected reports them under `java`,
 not `spring`; an app is identified as Spring by a Spring web dependency, import or route.
@@ -131,18 +132,25 @@ class _EngineAnalyzer(BaseFrameworkAnalyzer):
             self._model = project.get_model(self.target_path)
         return self._model
 
+    def _reported(self) -> list[str]:
+        """The kinds this analyzer reports. Detection runs every kind that has something; a forced
+        framework does not, so the first analyzer running takes the rest."""
+        peers = self.peer_frameworks
+        if not peers or peers[0] != self.framework:
+            return [self.framework]
+        return [k for k in _KINDS if k == self.framework or k not in peers]
+
     def find_routes(self) -> list[Route]:
-        return list(_results(self.model)["by_kind"][self.framework][0])
+        by_kind = _results(self.model)["by_kind"]
+        return [r for k in self._reported() for r in by_kind[k][0]]
 
     def run_baseline_checks(self, routes_: list[Route]) -> list[Finding]:
-        return list(_results(self.model)["by_kind"][self.framework][1])
+        by_kind = _results(self.model)["by_kind"]
+        return [f for k in self._reported() for f in by_kind[k][1]]
 
     def _entry_points(self) -> list[EntryPoint]:
-        if _results(self.model)["owner"] != self.framework:
+        if _results(self.model)["owner"] not in self._reported():
             return []
-        return self._all_entry_points()
-
-    def _all_entry_points(self) -> list[EntryPoint]:
         model = self.model
         return list(_guarded(model, "entry_points", lambda: entry_points.find(model)))
 
@@ -169,7 +177,7 @@ class _EngineAnalyzer(BaseFrameworkAnalyzer):
         model.cache["notes_taken"] = len(model.notes)
         peers = self.peer_frameworks
         if peers is not None and "spring" not in peers and not model.unavailable \
-                and _results(model)["owner"] == self.framework:
+                and _results(model)["owner"] in self._reported():
             result.notes.append(_NOT_SPRING)
         return result
 

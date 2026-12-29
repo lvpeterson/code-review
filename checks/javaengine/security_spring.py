@@ -2787,19 +2787,18 @@ def _walk_stmts(body):
     """Every statement (dict with a 'k') in a body, excluding lambda and anonymous bodies."""
     out: list[dict] = []
 
-    def go(n) -> None:
+    stack = [body or []]    # no recursion: a long expression nests thousands of nodes deep
+    while stack:
+        n = stack.pop()
         if isinstance(n, list):
-            for v in n:
-                go(v)
+            stack.extend(reversed(n))
         elif isinstance(n, dict):
             if n.get("k") in ("return", "expr", "local"):
                 out.append(n)
             if n.get("k") == "lambda":
-                return
-            for key, v in n.items():
-                if key != "anon" and isinstance(v, (dict, list)):
-                    go(v)
-    go(body or [])
+                continue
+            stack.extend(reversed([v for key, v in n.items()
+                                   if key != "anon" and isinstance(v, (dict, list))]))
     return out
 
 

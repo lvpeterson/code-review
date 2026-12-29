@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 import main
-from checks.javaengine import project
+from checks.javaengine import project, routes_servlet
 from core.html_report import render_html
 from core.registry import get_analyzer
 from enumerator import enumerate_target
@@ -127,10 +127,19 @@ def test_route_findings_move_to_the_engine_route(tmp_path):
 
 def test_route_is_cleared_when_no_engine_route_matches(tmp_path):
     write_tree(tmp_path, {"pom.xml": _pom(_WEB), "src/main/java/C.java": _APP,
-                          "src/main/resources/application.properties": "server.servlet.context-path=/shop\n"})
+                          "src/main/resources/application.properties": "spring.mvc.servlet.path=/shop\n"})
     result = SpringCombinedAnalyzer(tmp_path).analyze()
     idor = next(f for f in result.findings if f.check_id == "IDOR-001")
     assert idor.route is None and "Not linked to a route" in idor.description
+
+
+def test_context_path_keeps_the_route_link(tmp_path):
+    write_tree(tmp_path, {"pom.xml": _pom(_WEB), "src/main/java/C.java": _APP,
+                          "src/main/resources/application.properties": "server.servlet.context-path=/shop\n"})
+    result = SpringCombinedAnalyzer(tmp_path).analyze()
+    idor = next(f for f in result.findings if f.check_id == "IDOR-001")
+    assert idor.route in result.routes and idor.route.path == "/shop/items/{id}"
+    assert "Not linked" not in idor.description
 
 
 def test_route_findings_of_a_webflux_app_stay_visible(tmp_path):
@@ -143,13 +152,65 @@ def test_route_findings_of_a_webflux_app_stay_visible(tmp_path):
     assert name == "webflux" and idor.route in results["webflux"].routes
 
 
-def test_forced_spring_on_webflux_clears_the_route(tmp_path):
+_FLUX = """package com.example;
+import org.springframework.web.bind.annotation.*;
+import reactor.core.publisher.Mono;
+@RestController
+class F {
+    @GetMapping("/flux/{id}")
+    Mono<String> get(@PathVariable long id) { return null; }
+}
+"""
+
+
+def _forced(root, framework):
+    project.clear_cache()
+    (result,) = enumerate_target(root, force_language="java", force_framework=framework)
+    return result
+
+
+def test_forced_spring_on_webflux_keeps_the_route_and_its_findings(tmp_path):
+    write_tree(tmp_path, {"pom.xml": _pom(_dep("org.springframework.boot", "spring-boot-starter-webflux")),
+                          "src/main/java/F.java": _FLUX})
+    result = _forced(tmp_path, "spring")
+    (route,) = result.routes
+    assert route.path == "/flux/{id}"
+    assert [f.route for f in result.findings if f.check_id == "JAVA-AUTHZ-001"] == [route]
+    idor = next(f for f in result.findings if f.check_id == "IDOR-001")
+    assert idor.route is route
+
+
+@pytest.mark.parametrize("framework", ["spring", "webflux", "java"])
+def test_forced_framework_keeps_the_jaxrs_routes(tmp_path, framework):
+    write_tree(tmp_path, {
+        "pom.xml": _pom(_dep("jakarta.ws.rs", "jakarta.ws.rs-api")),
+        "src/main/java/R.java": 'import jakarta.ws.rs.*;\n@Path("/r") public class R '
+                                '{ @GET public String g() { return ""; } }'})
+    result = _forced(tmp_path, framework)
+    (route,) = result.routes
+    assert route.path == "/r"
+    assert [f.route for f in result.findings if f.check_id == "JAVA-AUTHZ-001"] == [route]
+    if framework != "spring":
+        assert any("Spring projects only" in n for n in result.notes)
+
+
+def test_a_forced_framework_reads_the_tree_again(tmp_path):
+    write_tree(tmp_path, {"pom.xml": _pom(_WEB), "src/main/java/C.java": _APP})
+    project.clear_cache()
+    enumerate_target(tmp_path, force_language="java", force_framework="spring")
+    write_tree(tmp_path, {"src/main/java/C.java": _APP.replace('"/run"', '"/run2"')})
+    (result,) = enumerate_target(tmp_path, force_language="java", force_framework="spring")
+    assert {r.path for r in result.routes} == {"/items/{id}", "/run2"}
+
+
+def test_a_degraded_reason_is_not_repeated(tmp_path, monkeypatch):
     write_tree(tmp_path, {"pom.xml": _pom(_dep("org.springframework.boot", "spring-boot-starter-webflux")),
                           "src/main/java/C.java": _APP})
-    project.clear_cache()
-    ((result),) = enumerate_target(tmp_path, force_language="java", force_framework="spring")
-    idor = next(f for f in result.findings if f.check_id == "IDOR-001")
-    assert idor.route is None
+    monkeypatch.setattr(routes_servlet, "discover", lambda model: 1 / 0)
+    monkeypatch.setattr(spring_analyzer.SpringAnalyzer, "analyze", lambda self: {}["x"])
+    results = _java(enumerate_target(tmp_path))
+    assert "routes_servlet failed" in results["webflux"].degraded
+    assert results["spring"].degraded == "the older Spring checks failed (KeyError)"
 
 
 def test_engine_verdicts_reach_the_html_report(tmp_path):
@@ -211,13 +272,22 @@ _CONCAT = {
                       '  protected void doGet(HttpServletRequest q, HttpServletResponse r) { } }'),
     "jaxrs": f'import jakarta.ws.rs.*;\n@Path("/s") public class S {{ @GET public String g() {{ return {_LONG}; }} }}',
     "spring": ('import org.springframework.web.bind.annotation.*;\n'
-               f'@RestController public class S {{ @GetMapping("/s") String g() {{ return {_LONG}; }} }}'),
+               f'@RestController public class S {{ @GetMapping("/s") String g(StringBuilder b) '
+               f'{{ b.append("x").append("y"); return {_LONG}; }} }}'),
 }
+
+
+_BOOT_POM = ("<project><parent><groupId>org.springframework.boot</groupId>"
+             "<artifactId>spring-boot-starter-parent</artifactId><version>3.2.0</version></parent>"
+             f"<dependencies>{_WEB}</dependencies></project>")
 
 
 @pytest.mark.parametrize("shape", list(_CONCAT))
 def test_long_concatenation_keeps_the_routes(tmp_path, shape):
-    write_tree(tmp_path, {"src/main/java/S.java": _CONCAT[shape]})
+    files = {"src/main/java/S.java": _CONCAT[shape]}
+    if shape == "spring":   # Spring projects also search for servlet registrations
+        files["pom.xml"] = _BOOT_POM
+    write_tree(tmp_path, files)
     results = _java(enumerate_target(tmp_path))
     assert any(r.path == "/s" for res in results.values() for r in res.routes)
     for res in results.values():
@@ -225,6 +295,18 @@ def test_long_concatenation_keeps_the_routes(tmp_path, shape):
     if shape == "spring":
         # the older parser's own walk is recursive: it says which checks did not run
         assert any(f.check_id == "JAVA-PARSE-002" for f in results["spring"].findings)
+
+
+_REGISTRATION = ("import org.springframework.boot.web.servlet.ServletRegistrationBean;\n"
+                 "import org.springframework.context.annotation.*;\n"
+                 "@Configuration class H { @Bean ServletRegistrationBean r() "
+                 f"{{ return new ServletRegistrationBean(new X(), {_LONG}); }} }}")
+
+
+def test_long_concatenation_in_a_servlet_registration(tmp_path):
+    write_tree(tmp_path, {"pom.xml": _BOOT_POM, "src/main/java/H.java": _REGISTRATION})
+    for res in _java(enumerate_target(tmp_path)).values():
+        assert not any("failed" in n for n in res.notes), res.notes
 
 
 # -- newer syntax ------------------------------------------------------------------

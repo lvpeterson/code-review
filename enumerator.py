@@ -71,6 +71,8 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
         module = LANGUAGE_MODULES.get(force_language)
         if module is None:
             raise ValueError(f"Unknown --language '{force_language}'. Known: {', '.join(LANGUAGE_MODULES)}")
+        if force_framework and hasattr(module.detector, "reset_cache"):
+            module.detector.reset_cache()    # detection, which would do it, is skipped
         frameworks = [force_framework] if force_framework else module.detector.detect_frameworks(target_path)
         _run_frameworks(target_path, force_language, frameworks, results, allow_degraded)
         tag_results(results)

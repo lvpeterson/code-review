@@ -14,6 +14,13 @@ def detect_language(target_path: Path) -> bool:
     return any(True for _ in iter_files(target_path, (".java",)))
 
 
+def reset_cache() -> None:
+    """Drop the model of an earlier scan: detection does it, and so must a forced framework."""
+    from checks.javaengine import project
+
+    project.clear_cache()
+
+
 def detect_frameworks(target_path: Path) -> list[str]:
     """The Java analyzers to run, in the order spring, webflux, jaxrs, servlet, java. They are the
     ones the engine has something for (see `engine_analyzers.kinds`), plus `spring` for any project
@@ -24,7 +31,7 @@ def detect_frameworks(target_path: Path) -> list[str]:
 
     if not detect_language(target_path):
         return []
-    project.clear_cache()   # one model per scan, shared by the analyzers
+    reset_cache()   # one model per scan, shared by the analyzers
     found = engine_analyzers.kinds(project.get_model(target_path))
     if "spring" not in found and _names_spring(target_path):
         found.insert(0, "spring")

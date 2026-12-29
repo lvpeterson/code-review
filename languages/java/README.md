@@ -31,14 +31,15 @@ older checks run without a web layer too. Each route is listed by one analyzer.
   a `JAVA-FW-001` finding when there is nothing else to show.
 - **Replaced**: AUTH-001 by `JAVA-AUTHZ-001` and AUTH-002 by `JAVA-AUTHZ-003`.
 - **Unreadable files**: the older parser does not know newer syntax (`switch`
-  expressions, text blocks, records and so on). Each such file gets one
+  expressions, text blocks and so on). Each such file gets one
   `JAVA-PARSE-002` REVIEW finding naming the checks that did not run on it. If
   the older analyzer fails as a whole (a very deeply nested expression does
   this), one `JAVA-PARSE-002` finding names every check that did not run, the
   result is marked degraded, and the engine's routes and findings stay.
 - A finding of the older checks on a route is shown on the engine route with the
-  same method and path. With no such route (a context path is one reason), it
-  has no route and says so.
+  same method and path. With no such route (a servlet path is one reason), it
+  has no route and says so. A context path alone does not break the link.
+- `--allow-path` patterns match the full path, the context path included.
 
 ## Route extraction of the older checks
 

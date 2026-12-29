@@ -56,11 +56,19 @@ def _local_type(node: dict) -> str | None:
 
 def _collect_block(node, out: dict[str, str | None]) -> None:
     """Variables declared below the top level of a body (nested blocks, loops, catch
-    params, foreach vars, instanceof binds). Lambdas and local classes have own scopes."""
-    if isinstance(node, dict):
+    params, foreach vars, instanceof binds). Lambdas and local classes have own scopes.
+    No recursion: a long expression nests thousands of nodes deep."""
+    stack = [node]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(reversed(node))
+            continue
+        if not isinstance(node, dict):
+            continue
         k = node.get("k")
         if k in ("lambda", "local_class"):
-            return
+            continue
         if k == "local" and "name" in node:
             _declare(out, node["name"], _local_type(node))
         elif k == "foreach" and "name" in node:
@@ -73,12 +81,8 @@ def _collect_block(node, out: dict[str, str | None]) -> None:
         elif k is None and "types" in node and "name" in node:
             types = node["types"]
             _declare(out, node["name"], types[0] if len(types) == 1 else None)
-        for key, v in node.items():
-            if key != "anon" and isinstance(v, (dict, list)):
-                _collect_block(v, out)
-    elif isinstance(node, list):
-        for v in node:
-            _collect_block(v, out)
+        stack.extend(reversed([v for key, v in node.items()
+                               if key != "anon" and isinstance(v, (dict, list))]))
 
 
 def _own_vars(m: Method) -> dict[str, str | None]:
@@ -103,27 +107,29 @@ def _own_vars(m: Method) -> dict[str, str | None]:
 
 def _find_anon_and_lambdas(body, t: TypeDecl, cur: Method, by_name: dict,
                            lam_parent: dict, class_encl: dict) -> None:
-    """Map each lambda, anonymous class and local class to the method whose body holds it."""
-    if isinstance(body, list):
-        for v in body:
-            _find_anon_and_lambdas(v, t, cur, by_name, lam_parent, class_encl)
-        return
-    if not isinstance(body, dict):
-        return
-    k = body.get("k")
-    if k == "lambda":
-        lam = by_name.get(body.get("method"))
-        if lam is not None:
-            lam_parent[(id(t), lam.name)] = cur
-            _find_anon_and_lambdas(body.get("body"), t, lam, by_name, lam_parent, class_encl)
-        return
-    if k == "local_class":
-        _note_class(class_encl, f"{t.qualified}.{body.get('type')}", (t, cur))
-    if k == "new" and body.get("anon"):
-        _note_class(class_encl, body["anon"], (t, cur))
-    for key, v in body.items():
-        if key != "anon" and isinstance(v, (dict, list)):
-            _find_anon_and_lambdas(v, t, cur, by_name, lam_parent, class_encl)
+    """Map each lambda, anonymous class and local class to the method whose body holds it.
+    No recursion: a long expression nests thousands of nodes deep."""
+    stack = [(body, cur)]
+    while stack:
+        node, cur = stack.pop()
+        if isinstance(node, list):
+            stack.extend((v, cur) for v in reversed(node))
+            continue
+        if not isinstance(node, dict):
+            continue
+        k = node.get("k")
+        if k == "lambda":
+            lam = by_name.get(node.get("method"))
+            if lam is not None:
+                lam_parent[(id(t), lam.name)] = cur
+                stack.append((node.get("body"), lam))
+            continue
+        if k == "local_class":
+            _note_class(class_encl, f"{t.qualified}.{node.get('type')}", (t, cur))
+        if k == "new" and node.get("anon"):
+            _note_class(class_encl, node["anon"], (t, cur))
+        stack.extend((v, cur) for key, v in reversed(node.items())
+                     if key != "anon" and isinstance(v, (dict, list)))
 
 
 def _note_class(class_encl: dict, qualified: str, owner) -> None:
@@ -231,14 +237,21 @@ class Index:
         k = e.get("k")
         if k == "lit":
             return [e["v"]] if e.get("t") == "str" else None
-        if k == "bin":
-            if e.get("op") != "+":
-                return None
-            left = self._sv(e["l"], f, t, depth, m, False)
-            right = self._sv(e["r"], f, t, depth, m, False)
-            if left is None or right is None or len(left) * len(right) > _MAX_RESULTS:
-                return None
-            return [a + b for a in left for b in right]
+        if k == "bin":      # operands left to right, without recursion over a long chain
+            out = [""]
+            stack = [e]
+            while stack:
+                n = stack.pop()
+                if isinstance(n, dict) and n.get("k") == "bin":
+                    if n.get("op") != "+":
+                        return None
+                    stack += [n["r"], n["l"]]
+                    continue
+                vals = self._sv(n, f, t, depth, m, False)
+                if vals is None or len(out) * len(vals) > _MAX_RESULTS:
+                    return None
+                out = [a + b for a in out for b in vals]
+            return out
         if k == "array":
             if not top:
                 return None  # an array is a value, not an alternative inside `+`

@@ -58,6 +58,14 @@ class _Matcher:
         else:   # never across modules: the same path there is another application
             module = self.model.module_of(file).dir
             found = [r for r in found if self.model.module_of(r.file).dir == module]
+        if not any(r.handler_name == old.handler_name for r in same):
+            # the engine's path carries the context path, the older one does not
+            prefixed = [r for r in self.routes
+                        if r.meta.get("security_path", r.path).rstrip("/") == path
+                        and methods & set(r.methods) and r.handler_name == old.handler_name
+                        and file in (r.file, r.meta.get("controller_file"))]
+            if prefixed:
+                return max(prefixed, key=lambda r: len(methods & set(r.methods)))
         named = [r for r in found if r.handler_name == old.handler_name]
         found = named or found
         if not found or (len(found) > 1 and not same):
@@ -85,16 +93,10 @@ class SpringCombinedAnalyzer(engine_analyzers.SpringEngineAnalyzer):
     def analyze(self) -> ScanResult:
         result = super().analyze()
         got = engine_analyzers._results(self.model)
-        # only routes of an analyzer that runs are in the report
-        running = self.peer_frameworks or [self.framework]
-        routes = [r for kind in engine_analyzers._KINDS if kind in running
+        # only routes that are in the report: those of an analyzer that runs, or taken over here
+        shown = {*(self.peer_frameworks or ()), *self._reported()}
+        routes = [r for kind in engine_analyzers._KINDS if kind in shown
                   for r in got["by_kind"][kind][0]]
-        owner = got["owner"]
-        if owner not in running and owner != self.framework:
-            # forced to spring alone: what the owner would have reported must not be lost
-            result.findings += [f for f in got["by_kind"][owner][1] if f.route is None]
-            if not self.model.unavailable:
-                result.entry_points = self._all_entry_points()
         unread: set[str] = set()
         token = spring_analyzer.unread_files.set(unread)
         try:
@@ -121,9 +123,28 @@ class SpringCombinedAnalyzer(engine_analyzers.SpringEngineAnalyzer):
         return files[0] if files else "."
 
 
+_ENGINE_FAILED = "Java engine step failed: "
+
+
+def _drop_repeated_reasons(results: list[ScanResult]) -> None:
+    """The combined result does not repeat a degraded reason that another result carries. With
+    nothing else to say it keeps its own, so it still reads degraded."""
+    def reasons(result: ScanResult) -> list[str]:
+        return (result.degraded or "").removeprefix(_ENGINE_FAILED).split("; ")
+
+    for result in results:
+        if result.framework != "spring" or not result.degraded:
+            continue
+        carried = {reason for other in results if other is not result for reason in reasons(other)}
+        own = [reason for reason in reasons(result) if reason not in carried]
+        if own:
+            result.degraded = "; ".join(own)
+
+
 def postprocess(results: list[ScanResult]) -> list[ScanResult]:
     """Put each finding in the result that lists its route (an older finding can sit on a WebFlux
     route): the report shows a route's findings only beside the route."""
+    _drop_repeated_reasons(results)
     listed = {id(route): result for result in results for route in result.routes}
     for result in results:
         keep = []
