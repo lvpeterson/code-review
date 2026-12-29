@@ -27,7 +27,7 @@ from checks.jsengine.exprs import callee_name as _callee_name
 from checks.jsengine.exprs import hidden_writes, is_test_file as _is_test_file, proving
 from checks.jsengine.exprs import nodes as _nodes
 from checks.jsengine.exprs import prop_of as _prop_of
-from checks.jsengine.ir import FunctionIR, iter_calls
+from checks.jsengine.ir import FunctionIR, ParamIR, iter_calls
 from checks.jsengine.common import call_sites, is_generator, load_kind, text_of as _text, unrun
 from checks.jsengine.passport_reg import registrations
 from checks.jsengine.options import MAX_DEPTH as _MAX_DEPTH
@@ -1150,7 +1150,8 @@ def _match(framework: str, ev: RouterEvent, path: str, dynamic: bool, cased: boo
 # -- error handlers that let a refused request go on ------------------------------
 
 def _error_handlers(model, file: str, expr: dict, fn: FunctionIR) -> list:
-    """[(file, function)] of the error handlers (4 parameters) that middleware `expr` may be."""
+    """[(file, function)] of the error handlers (4 parameters) that middleware `expr` may be, or may
+    hold when it is a list."""
     memo = _memo(model, "jsauth_errexpr")
     key = (file, id(expr))
     if key not in memo:
@@ -1159,13 +1160,144 @@ def _error_handlers(model, file: str, expr: dict, fn: FunctionIR) -> list:
         if k == "arr":
             memo[key] = [h for i in expr.get("items") or [] for h in _error_handlers(model, file, i, fn)]
         elif k == "spread":
-            items = _literal_items(model, file, expr.get("e") or {}) or []
-            memo[key] = [h for i in items for h in _error_handlers(model, file, i, fn)]
+            memo[key] = _error_handlers(model, file, expr.get("e") or {}, fn)
         else:
-            found = [(o.file, model.ir[o.file].function(o.key)) for o in origins(model, file, expr, fn)
+            found = origins(model, file, expr, fn)
+            funcs = [(o.file, model.ir[o.file].function(o.key)) for o in found
                      if o.kind == "func" and o.file in model.ir]
-            memo[key] = [(rel, f) for rel, f in found if f is not None and len(f.params) == 4]
+            memo[key] = [(rel, f) for rel, f in funcs if f is not None and len(f.params) == 4]
+            if any(o.kind == "unknown" for o in found):  # a list in a variable has no origin
+                memo[key] += _listed_handlers(model, file, expr, fn)
     return memo[key]
+
+
+def _listed_handlers(model, file: str, expr: dict, fn: FunctionIR) -> list:
+    """The error handlers of the list that `expr` stands for. An item of it that cannot be read
+    counts as one that goes on."""
+    out: list = []
+    todo = list(_list_items(model, file, expr, fn, set()) or [])
+    while todo:
+        item, rel, g = todo.pop(0)
+        k = item.get("k")
+        if k == "cond":
+            todo += [(item.get(x) or {}, rel, g) for x in ("then", "else")]
+            continue
+        if k == "bin" and item.get("op") in ("&&", "||", "??"):
+            todo += [(item.get(x) or {}, rel, g) for x in (("r",) if item["op"] == "&&" else ("l", "r"))]
+            continue
+        got = _error_handlers(model, rel, item, g)
+        out += got
+        if not got and k in ("name", "member", "call") and not (k == "name" and item.get("id") == "undefined") \
+                and _list_items(model, rel, item, g, set()) is None \
+                and any(o.kind in ("unknown", "param") for o in origins(model, rel, item, g)):
+            line = item.get("line", 0)
+            out.append((rel, FunctionIR(id=f"<unread>@{line}:{id(item)}", line=line,
+                                        params=[ParamIR() for _ in range(4)])))
+    return out
+
+
+def _list_items(model, file: str, expr: dict, fn: FunctionIR, seen: set) -> list | None:
+    """[(expr, file, function)] of what the list that `expr` stands for may hold, what is added to it
+    later included; None when no list of the project is found behind `expr`."""
+    if not isinstance(expr, dict) or (file, id(expr)) in seen:
+        return None
+    seen.add((file, id(expr)))
+
+    def each(values, rel, g):
+        """The items of `values`: of those that are lists, what they hold."""
+        out = []
+        for v in values:
+            sub = _list_items(model, rel, v, g, seen)
+            out += [(v, rel, g)] if sub is None else sub
+        return out
+
+    def one_of(values, rel, g):
+        found = [x for x in (_list_items(model, rel, v, g, seen) for v in values) if x is not None]
+        return [i for x in found for i in x] if found else None
+
+    k = expr.get("k")
+    if k == "arr":
+        out = [i for v in expr.get("items") or []
+               for i in (each([v.get("e") or {}], file, fn) if v.get("k") == "spread" else [(v, file, fn)])]
+        return out + [i for values, rel, g in _list_writes(model)[0].get(id(expr), []) for i in each(values, rel, g)]
+    if k == "member" and expr.get("prop") is None:  # any entry of the list
+        return _list_items(model, file, expr.get("obj") or {}, fn, seen)
+    if k in ("name", "member"):
+        value = resolve_value(model, file, expr, fn, deep=True)
+        if value and value[0] is not expr and value[0].get("k") != "name":
+            return _list_items(model, value[1], value[0], value[2], seen)
+        given = _list_writes(model)[1].get(expr.get("sym"), []) if k == "name" else []
+        return one_of([v for v, _, _ in given], file, fn) if given else None  # it is reassigned
+    if k in ("cond", "bin"):
+        return one_of([expr[x] for x in ("then", "else", "l", "r") if isinstance(expr.get(x), dict)], file, fn)
+    if k in ("await", "assignx"):
+        return _list_items(model, file, expr.get("e") or expr.get("value") or {}, fn, seen)
+    if k == "new" and _root(expr.get("callee") or {}) == "Set":
+        return one_of(expr.get("args") or [], file, fn)
+    if k != "call":
+        return None
+    callee = expr.get("callee") or {}
+    args = expr.get("args") or []
+    if _root(callee) == "Array" and _prop_of(callee) == "from":
+        return one_of(args[:1], file, fn)
+    if _root(callee) == "Object" and _prop_of(callee) == "values" and args:
+        value = resolve_value(model, file, args[0], fn, deep=True)
+        if not value or value[0].get("k") != "obj":
+            return None
+        return each([p.get("value") or {} for p in value[0].get("props") or []], value[1], value[2])
+    # what `map` makes of an item is not read: the item itself stands for it
+    if _prop_of(callee) in ("concat", "filter", "slice", "reverse", "sort", "flat", "map"):
+        base = _list_items(model, file, callee.get("obj") or {}, fn, seen)
+        if base is None:
+            return None
+        return base + (each(args, file, fn) if _prop_of(callee) == "concat" else [])
+    hit = resolve_function(model, file, callee, fn)
+    if not hit:
+        return None
+    rel, g = hit
+    return one_of([n["e"] for n in flow.tree(model.ir[rel], g) if n.get("k") == "return" and n.get("e")], rel, g)
+
+
+def _list_writes(model) -> tuple[dict, dict]:
+    """({id of an array literal: [(values, file, function)] added to the list it makes},
+    {symbol of a variable: [(value, file, function)] it is given})."""
+    found = model.cache.get("jsauth_listwrites")
+    if found is not None:
+        return found
+    added, given, writes_, assigned = {}, {}, [], set()
+    found = model.cache["jsauth_listwrites"] = (added, given)
+    for rel in sorted(model.ir):
+        if unrun(model, rel):
+            continue
+        for g in model.ir[rel].functions:
+            for n in _nodes(g.body):
+                k = n.get("k")
+                if k == "var" and n.get("sym") and n.get("init"):
+                    given.setdefault(n["sym"], []).append((n["init"], rel, g))
+                elif k in ("assign", "assignx"):
+                    t = n.get("target") or {}
+                    if t.get("k") == "name" and t.get("sym"):
+                        assigned.add(t["sym"])
+                        given.setdefault(t["sym"], []).append((n.get("value") or {}, rel, g))
+                    elif t.get("k") == "member" and t.get("prop") is None:
+                        writes_.append((t.get("obj") or {}, [n.get("value") or {}], rel, g))
+                elif k == "call" and _prop_of(n.get("callee") or {}) in ("push", "unshift", "splice"):
+                    args = n.get("args") or []
+                    values = args[2:] if _prop_of(n["callee"]) == "splice" else args
+                    writes_.append((n["callee"].get("obj") or {}, values, rel, g))
+    for sym in [s for s in given if s not in assigned]:  # only declared: `resolve_value` reads it
+        del given[sym]
+    for target, values, rel, g in writes_:
+        targets = [(target, rel, g)]
+        at = next((i for i, p in enumerate(g.params) if p.name and p.name == target.get("id")), None)
+        if at is not None:  # the list is the caller's
+            targets += [((c.get("args") or [])[at], r, f) for r, f, c in call_sites(model, rel, g.id)
+                        if at < len(c.get("args") or [])]
+        for t, r, f in targets:
+            value = resolve_value(model, r, t, f, deep=True)
+            if value and value[0].get("k") == "arr":
+                added.setdefault(id(value[0]), []).append((values, rel, g))
+    return found
 
 
 def _holds_error(cond: dict, err: str | None) -> bool | None:
