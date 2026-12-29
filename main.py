@@ -27,6 +27,7 @@ from core.html_report import write_html
 from core.links import refusal, target_links
 from core.models import ScanResult
 from core.owasp_web import tag_results
+from core.registry import all_registered
 from core.report import meets_or_exceeds, print_console, worst_severity, write_json
 from core.sarif_report import write_sarif
 from enumerator import LANGUAGE_MODULES, enumerate_target
@@ -75,6 +76,11 @@ def main() -> int:
 
     if args.language and args.language not in LANGUAGE_MODULES:
         print(f"error: unknown --language '{args.language}'. Known: {', '.join(LANGUAGE_MODULES)}", file=sys.stderr)
+        return 2
+    # Without --language the option is not used, but a name that no language knows is still a typo.
+    known = sorted({name for language, name in all_registered() if args.language in (None, "", language)})
+    if args.framework and args.framework not in known:
+        print(f"error: unknown --framework '{args.framework}'. Known: {', '.join(known)}", file=sys.stderr)
         return 2
 
     # Before exists(): that alone would open what a link points at.

@@ -92,3 +92,23 @@ def test_report_errors_that_pass_through(project, tmp_path, monkeypatch, error):
     monkeypatch.setattr(sys, "argv", ["main.py", str(project), "--json", str(tmp_path / "o.json")])
     with pytest.raises(error):
         main.main()
+
+
+# -- 4: a mistyped --framework ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("extra", [["--language", "python", "--framework", "flsk"],
+                                   ["--language", "python", "--framework", "express"],
+                                   ["--framework", "flsk"]])
+def test_unknown_framework_exits_2_before_the_scan(project, monkeypatch, capsys, extra):
+    monkeypatch.setattr(main, "enumerate_target", boom())
+    monkeypatch.setattr(sys, "argv", ["main.py", str(project)] + extra)
+    assert main.main() == 2
+    line, = capsys.readouterr().err.strip().splitlines()
+    assert "unknown --framework" in line and "flask" in line
+
+
+@pytest.mark.parametrize("extra", [["--language", "python", "--framework", "flask"], ["--framework", "express"]])
+def test_known_framework_is_accepted(project, monkeypatch, extra):
+    monkeypatch.setattr(sys, "argv", ["main.py", str(project)] + extra)
+    assert main.main() == 0
