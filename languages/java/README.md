@@ -338,6 +338,9 @@ Building a path or a URL is not a sink; using it is.
 - A bound request getter used as a `Supplier` (`request::getQueryString`).
 - A builder alias: `c = b; c.host(q)`, then `b` is used.
 - `list.toArray(arr)` does not taint `arr`.
+- Code nested more than 100 levels deep is read as opaque text: a sink or
+  request read written there gives REVIEW at the line where the reading
+  stopped, but a sink reached only through a helper called there is missed.
 - `Files` existence and metadata reads (`exists`, `size`, `isDirectory`,
   `readAttributes`, `probeContentType` and the like) are not sinks.
 - Reflection gives REVIEW only when its result is used.

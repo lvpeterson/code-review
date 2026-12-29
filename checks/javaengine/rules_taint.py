@@ -20,7 +20,7 @@ LIMITS_NOTE = (
     "JAVA-INJ-002, not built); a Lombok @Builder object handed to a thread; exception messages (from "
     "library calls or helpers) are not followed into sinks; a statically imported container "
     "(LIST.add(q)); a bound request getter used as a Supplier (request::getQueryString); a builder alias (c = b; c.host(q)); "
-    "list.toArray(arr); Files existence and metadata reads (not sinks); and reflection, which gives "
+    "list.toArray(arr); a helper called inside code nested over 100 levels deep; Files existence and metadata reads (not sinks); and reflection, which gives "
     "REVIEW only when its result is used.")
 
 
