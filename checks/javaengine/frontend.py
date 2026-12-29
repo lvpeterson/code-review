@@ -18,6 +18,11 @@ _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "\n": "",
 
 # ---------------------------------------------------------------- expressions
 
+# Statements nested deeper than this are kept as opaque text (REVIEW). The taint walk recurses once or
+# more per level and overflows from about 190 levels; hand-written code stays far below.
+MAX_NESTING = 100
+
+
 class _Ctx:
     """Per-type lowering state: the enclosing type (receives synthetic lambdas and anonymous
     classes) and the counters that name them. `owner=None` means a detached context, where nothing
@@ -29,6 +34,7 @@ class _Ctx:
         self.package = package
         self.lambdas = 0
         self.anons = 0
+        self.depth = 0          # statements being lowered inside one another
         self.type_vars: tuple[str, ...] = owner.type_vars if owner is not None else ()
 
 
@@ -433,10 +439,15 @@ def _first_expr(node, src: bytes, ctx) -> dict | None:
 
 
 def _lower_stmt(node, src: bytes, ctx) -> list[dict]:
+    if ctx.depth >= MAX_NESTING:
+        return [_unknown(node, src)]
+    ctx.depth += 1
     try:
         return _stmt(node, src, ctx)
     except Exception:  # noqa: BLE001 -- lowering must never fail a scan
         return [_unknown(node, src)]
+    finally:
+        ctx.depth -= 1
 
 
 def _stmt(node, src: bytes, ctx) -> list[dict]:

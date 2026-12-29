@@ -167,6 +167,10 @@ def _sink_rows(rows, key) -> dict[str, list[Sink]]:
 _SINKS_BY_NAME = _sink_rows((r for r in taint_tables.SINKS if not r.ctor), lambda r: r.method)
 _CTOR_SINKS = _sink_rows((r for r in taint_tables.SINKS if r.ctor), lambda r: r.type.rsplit(".", 1)[-1])
 _SINK_CALL = re.compile(r"\.\s*(" + "|".join(sorted(_SINKS_BY_NAME)) + r")\s*\(")
+# A request getter spelled inside opaque text: the value read there is not followed, so it counts.
+_REQUEST_CALL = re.compile(r"\b(" + "|".join(sorted(
+    s.method for s in taint_tables.SOURCES if s.type == "jakarta.servlet.http.HttpServletRequest"))
+    + r")\s*\(")
 _SINK_NEW = re.compile(r"\bnew\s+(?:[\w$]+\s*\.\s*)*(" + "|".join(sorted(_CTOR_SINKS)) + r")\s*(?:<[^()]*>\s*)?\(")
 
 
@@ -1372,11 +1376,15 @@ class _Walk:
             self.pop()
 
     def opaque_taint(self, text: str, line: int) -> Taint | None:
-        """Every variable, parameter and field named in `text` flows into the result."""
+        """Every variable, parameter and field named in `text` flows into the result, and so does
+        every request getter called in it."""
         out = None
         for name in dict.fromkeys(_IDENT.findall(text or "")):
             key = self.field_key(name)
             out = _join(out, self.state.get(name), self.read_field(key) if key else None)
+        for name in dict.fromkeys(_REQUEST_CALL.findall(text or "")):
+            origin = Origin("request", f"request.{name}", self.f.path, line)
+            out = _join(out, Taint(frozenset({origin}), hops=(Hop(self.f.path, line, f"source: {name}(...)"),)))
         out = _marked(_unknown_taint(out), False)
         if out is not None:
             self.opaque_sinks(text, out, line)

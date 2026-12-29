@@ -373,6 +373,28 @@ def test_sink_after_very_deep_try_nesting(tmp_path, n):
     assert reported(found) == [("C.java", line_of(text, "st.execute"), "JAVA-INJ-001")]
 
 
+def test_request_getter_past_the_depth_cap_is_review(tmp_path):
+    text = controller('  @GetMapping("/a") void a(jakarta.servlet.http.HttpServletRequest request) throws Exception {\n'
+                      + "if (st != null) {\n" * 400 + 'st.execute(request.getParameter("z"));\n' + "}\n" * 400
+                      + "  }")
+    found, _ = check(tmp_path, {"C.java": text})
+    assert [x[3] for x in brief(found) if x[2] == "JAVA-INJ-001"] == ["REVIEW"]
+
+
+@pytest.mark.parametrize("opening,closing", [
+    ("try {\nif (q == null) {}\n", "} catch (RuntimeException e) {} finally {}\n"),
+    ("try {\nif (q != null) {\n", "}\n} catch (RuntimeException e) {}\n"),
+    ("while (q.length() > 9) {\ntry {\nif (q == null) {}\n", "} finally {}\n}\n"),
+    ("switch (q) { case \"a\":\nif (q == null) {}\nfor (;;) {\n", "}\n}\n"),
+], ids=["try-if-sibling", "try-if-nest", "loop-try", "switch-for"])
+def test_sink_after_a_very_deep_mix(tmp_path, opening, closing):
+    text = controller('  @GetMapping("/a") void a(@RequestParam String q) throws Exception {\n'
+                      + 'String x = "a";\n' + opening * 2000 + "x = q;\n" + closing * 2000 + "st.execute(x);\n  }")
+    found, model = check(tmp_path, {"C.java": text})
+    assert reported(found) == [("C.java", line_of(text, "st.execute(x)"), "JAVA-INJ-001")]
+    assert not any("(recursion)" in n for n in model.notes)
+
+
 SECURE_POM = ("<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>"
               "<artifactId>deep</artifactId><version>1</version><dependencies><dependency>"
               "<groupId>org.springframework.boot</groupId>"
