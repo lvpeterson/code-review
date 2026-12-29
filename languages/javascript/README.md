@@ -287,8 +287,6 @@ Read the first list before trusting a `protected` result. It holds with both swi
 - an error handler that goes on is in a list held in a variable (`const errs = [log, last]; app.use(errs)`),
   in an object built with `...require('./err')` or `Object.assign(exports, ..)`, is picked by a run-time
   key or added in a `forEach`, or goes on through `req.next()`;
-- an error handler that goes on is registered inside an inline call, `require('./errors')(app)`, which
-  is not followed (with `const errors = require('./errors'); errors(app)` it is read);
 - a Koa middleware around the guard catches its 401 and calls the handler itself, or a Fastify
   `setErrorHandler` returns `h(request, reply)`;
 

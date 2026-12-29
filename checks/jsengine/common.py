@@ -74,13 +74,33 @@ def call_sites(model, rel: str, fid: str) -> list:
             for fn in model.ir[r].functions:
                 for c in iter_calls(fn):
                     callee = c.get("callee") or {}
-                    if c["k"] != "call" or callee.get("k") not in ("name", "member"):
+                    if c["k"] != "call" or callee.get("k") not in ("name", "member", "call"):
                         continue
-                    hit = resolve_function(model, r, callee, fn)
+                    hit = resolve_function(model, r, callee, fn) or _loaded_default(model, r, callee)
                     if hit:
                         idx.setdefault((hit[0], hit[1].id), []).append((r, fn, c))
         model.cache[key] = idx
     return idx.get((rel, fid), [])
+
+
+def _loaded_default(model, rel: str, callee: dict):
+    """(rel, function) for `require('./x').default` and `(await import('./x')).default`: the default
+    export of a file that is loaded where it is called."""
+    from checks.jsengine.bindings import export_origins
+
+    obj = callee.get("obj") or {}
+    while obj.get("k") == "await":
+        obj = obj.get("e") or {}
+    load, args = obj.get("callee") or {}, obj.get("args") or []
+    if callee.get("k") != "member" or prop_of(callee) != "default" or obj.get("k") != "call" \
+            or not (is_name(load, "require") or is_name(load, "import")) or not args or args[0].get("k") != "str":
+        return None
+    imp = next((i for i in model.ir[rel].imports if i.spec == args[0]["v"] and i.resolved), None)
+    found = export_origins(model, imp.resolved, "default") if imp else None
+    if not found or len(found) != 1 or found[0].kind != "func" or found[0].file not in model.ir:
+        return None
+    f = model.ir[found[0].file].function(found[0].key)
+    return (found[0].file, f) if f else None
 
 
 def is_test_file(rel: str) -> bool:
