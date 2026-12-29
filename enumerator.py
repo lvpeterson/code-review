@@ -132,6 +132,26 @@ def _report_not_analysed(results: list[ScanResult], target_path: Path, language_
         results.append(result)
 
 
+def _report_without_failed(results: list[ScanResult], start: int, frameworks: list[str], run) -> None:
+    """A SQL dialect leaves out a hit that another dialect reports. When that other one failed, the hit would be
+    in no report: the rest report again without it as a partner."""
+    reporting = list(frameworks)
+    while True:
+        failed = {r.framework for r in results[start:] if r.failed}
+        if not failed.intersection(reporting):
+            return
+        reporting = [fw for fw in reporting if fw not in failed]
+        set_reporting(reporting)
+        for i in range(start, len(results)):
+            if results[i].framework in reporting and not results[i].failed and get_analyzer("sql", results[i].framework):
+                again: list[ScanResult] = []
+                run(results[i].framework, again)
+                if again[0].failed:
+                    results.append(again[0])   # the first answer stays
+                else:
+                    results[i] = again[0]
+
+
 def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str], results: list[ScanResult],
                     allow_degraded: bool = False, prepared: bool = False) -> bool:
     """Run the analyzers of one language. Returns True when the shared .NET model is
@@ -166,18 +186,23 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
     if not ready:
         return prepared and language_name in _DOTNET_PACKAGES
 
-    for framework in frameworks:
-        with part(results, language_name, framework, "running the analyzer",
+    def run(framework: str, out: list[ScanResult]) -> None:
+        with part(out, language_name, framework, "running the analyzer",
                   f"the {language_name} code with the {framework} rules"):
             analyzer_cls = get_analyzer(language_name, framework)
             if analyzer_cls is None:
                 print(f"[{language_name}/{framework}] detected but no analyzer registered yet")
-                _report_not_analysed(results, target_path, language_name, framework)
-                continue
+                _report_not_analysed(out, target_path, language_name, framework)
+                return
 
             analyzer = analyzer_cls(target_path)
             analyzer.peer_frameworks = list(frameworks)
-            results.append(expect(analyzer.analyze(), ScanResult))
+            out.append(expect(analyzer.analyze(), ScanResult))
+
+    for framework in frameworks:
+        run(framework, results)
+    if language_name == "sql":
+        _report_without_failed(results, start, frameworks, run)
 
     module = LANGUAGE_MODULES.get(language_name)
     if module is not None and hasattr(module, "postprocess"):

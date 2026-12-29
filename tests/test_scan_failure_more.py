@@ -112,3 +112,46 @@ def test_unknown_framework_exits_2_before_the_scan(project, monkeypatch, capsys,
 def test_known_framework_is_accepted(project, monkeypatch, extra):
     monkeypatch.setattr(sys, "argv", ["main.py", str(project)] + extra)
     assert main.main() == 0
+
+
+# -- 5: a failed SQL dialect --------------------------------------------------------------------
+
+
+def grant_hits(results):
+    return [(r.framework, f.check_id, f.line) for r in results for f in r.findings
+            if f.check_id.startswith(("PLSQL-", "TSQL-")) and f.line == 1]
+
+
+@pytest.fixture
+def both_dialects(tmp_path):
+    (tmp_path / "shared.sql").write_text("GRANT ALL ON t TO PUBLIC;\n", encoding="utf-8")
+    (tmp_path / "a.pks").write_text("CREATE OR REPLACE PACKAGE p AS END;\n/\n", encoding="utf-8")
+    (tmp_path / "b.sql").write_text("SET NOCOUNT ON\nGO\n", encoding="utf-8")
+    return tmp_path
+
+
+GRANT_HITS = ["AUTHZ-002", "AUTHZ-003"]   # the two rules that fire on the line, in each dialect
+
+
+def without_dialect(hits):
+    return sorted(check_id.split("-", 1)[1] for _, check_id, _ in hits)
+
+
+def test_the_shared_grant_is_reported_once_when_nothing_fails(both_dialects):
+    assert without_dialect(grant_hits(enumerate_target(both_dialects))) == GRANT_HITS
+
+
+@pytest.mark.parametrize("broken, survivor", [("plsql", "tsql"), ("tsql", "plsql")])
+@pytest.mark.parametrize("where", ["analyzer", "scan"])
+def test_a_failed_dialect_keeps_the_hit_folded_into_it(both_dialects, monkeypatch, broken, survivor, where):
+    alone = grant_hits(enumerate_target(both_dialects, force_language="sql", force_framework=survivor))
+    assert alone and all(check_id.startswith(survivor.upper()) for _, check_id, _ in alone)
+    if where == "analyzer":
+        from core.registry import get_analyzer
+        monkeypatch.setattr(get_analyzer("sql", broken), "analyze", boom())
+    else:
+        module, name = (adapter.engine, "scan_files") if broken == "plsql" else (adapter.tsql_rules, "scan_paths")
+        monkeypatch.setattr(module, name, boom())
+    results = enumerate_target(both_dialects)
+    assert [r.framework for r in results if r.failed] == [broken]
+    assert grant_hits(results) == alone   # nothing folded away, nothing listed twice
