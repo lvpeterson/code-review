@@ -174,7 +174,8 @@ def _sink_rows(rows, key) -> dict[str, list[Sink]]:
 
 
 # Sinks by name alone, for calls whose receiver type cannot be told.
-_SINKS_BY_NAME = _sink_rows((r for r in taint_tables.SINKS if not r.ctor), lambda r: r.method)
+_SINKS_BY_NAME = _sink_rows((r for r in taint_tables.SINKS if not r.ctor and r.type not in taint_tables.STATIC_ONLY),
+                            lambda r: r.method)
 _CTOR_SINKS = _sink_rows((r for r in taint_tables.SINKS if r.ctor), lambda r: r.type.rsplit(".", 1)[-1])
 _SINK_CALL = re.compile(r"\.\s*(" + "|".join(sorted(_SINKS_BY_NAME)) + r")\s*\(")
 # A request getter spelled inside opaque text: the value read there is not followed, so it counts.
@@ -316,7 +317,7 @@ def _join(*values: Taint | None) -> Taint | None:
 # Sink method names too common on ordinary objects (maps, lists, HTTP verbs, factories) to match by
 # name alone when the receiver type is unknown: `params.get(q)` is not an HTTP request.
 _NAME_MATCH_SKIP = frozenset({"get", "put", "post", "delete", "patch", "head", "options", "of", "create",
-                              "uri", "url", "target", "copy", "move", "list", "lines", "walk", "write"})
+                              "uri", "url", "target", "copy", "move", "list", "lines", "walk", "write", "getContent"})
 
 
 def _unknown_taint(t: Taint | None) -> Taint | None:
@@ -2126,10 +2127,9 @@ class _Walk:
         if unknown_receiver and name not in _NAME_MATCH_SKIP:   # by name, when the call has every argument the row checks
             rows = [r for r in _SINKS_BY_NAME.get(name, ()) if r.type != _FILE_UTILS    # static helpers only
                     and (r.args is None or all(i < len(args) for i in r.args))]
-            # `page.map(f).getContent()`, `template.execute(sql)`: a URL or an HTTP client only where the file
-            # uses one, unless nothing else would report the call.
-            likely = [r for r in rows if r.cls != "ssrf" or _imports(self.f, r.type)]
-            rows = likely if likely or name == "getContent" else rows
+            # `template.execute(sql)`: an HTTP client only where the file uses one, unless nothing else
+            # would report the call.
+            rows = [r for r in rows if r.cls != "ssrf" or _imports(self.f, r.type)] or rows
         for sink in rows:
             positions = range(len(args)) if sink.args is None else sink.args
             found = None
@@ -2169,9 +2169,11 @@ class _Walk:
         return f"{self.t.qualified}#{self.m.name}:{self.m.line}"
 
     def marker_allows(self, sink: Sink, expr: dict) -> bool:
-        if sink.detail not in ("strings", "paths", "names", "files"):
+        if sink.detail not in ("strings", "paths", "names", "files", "urls"):
             return True
         type_q = self.env.type_of(expr)
+        if sink.detail == "urls":
+            return type_q in _URI_TYPES
         if type_q is None:
             return True
         if sink.detail in ("names", "files"):     # `new PrintWriter(String|File)`, `new Scanner(File|Path)`

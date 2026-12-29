@@ -241,7 +241,7 @@ Every run adds a scan note naming what can be missed.
 | SQL | JDBC, `JdbcTemplate` and its named forms, `JdbcClient`, JPA, Hibernate, jOOQ string forms, MyBatis `${...}` (annotations and mapper XML, also through `SqlSession` ids) | the value is bound (`?`, `:name`, `#{}`). Spring Data `@Query` is treated as bound, including `?#{...}` and `:#{...}` |
 | Command | `Runtime.exec`, `ProcessBuilder`, commons-exec | only constants are chosen. A tainted element of an argument array without a shell is still reported, at medium; a command string, a shell script or a tainted program name is high |
 | Path | `java.io` and `Files` access, commons-io `FileUtils`, Spring resources, servlet context resources, upload `transferTo` and `write` | the name is reduced by `getFileName()`, `File.getName()` or `FilenameUtils.getName`, or a normalized path is checked with `startsWith(base)` (or `getCanonicalPath().startsWith`) on a base that is neither request input nor a root. A later decode or `replace` that can bring back `/` or `..` removes this |
-| SSRF | `RestTemplate`, `WebClient`, `RestClient`, `java.net.URL`, `java.net.http`, Apache HttpClient, OkHttp, JAX-RS client | no request value reaches the URL, or a local `URI`/`URL` passes `ALLOWED.contains(u.getHost())` on a constant collection, or `u.getHost().equals("literal")` |
+| SSRF | `RestTemplate`, `WebClient`, `RestClient`, `java.net.URL`, `java.net.http`, Apache HttpClient (fluent and commons-httpclient 3 included), OkHttp, JAX-RS client, jsoup, hutool, and `ImageIO.read` or commons-io `IOUtils` on a `URL` or `URI` | no request value reaches the URL, or a local `URI`/`URL` passes `ALLOWED.contains(u.getHost())` on a constant collection, or `u.getHost().equals("literal")` |
 
 Building a path or a URL is not a sink; using it is.
 
@@ -282,6 +282,8 @@ Building a path or a URL is not a sink; using it is.
   stopped, but a sink reached only through a helper called there is missed.
 - `Files` existence and metadata reads (`exists`, `size`, `isDirectory`,
   `readAttributes`, `probeContentType` and the like) are not sinks.
+- `getContent()` on a value of unknown type (it is mostly a page or a response,
+  not a `URL`).
 - Reflection gives REVIEW only when its result is used.
 - A MyBatis `${@Type@CONSTANT}` is taken as a constant.
 - Frameworks, libraries and sink APIs not listed above, Kotlin, and the other

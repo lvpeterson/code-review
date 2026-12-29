@@ -36,6 +36,8 @@ PACKAGE_ALIASES: tuple[tuple[str, str], ...] = (
     ("javax.servlet.", "jakarta.servlet."),
     ("javax.ws.rs.", "jakarta.ws.rs."),
     ("javax.persistence.", "jakarta.persistence."),
+    ("org.apache.http.client.fluent.", "org.apache.hc.client5.http.fluent."),
+    ("com.squareup.okhttp.", "okhttp3."),
     ("org.apache.http.client.methods.", "org.apache.hc.client5.http.classic.methods."),
     ("org.springframework.web.servlet.function.", "org.springframework.web.reactive.function.server."),
 )
@@ -57,7 +59,8 @@ class Sink:
     "paths": arguments typed InputStream or OutputStream (or a subtype the
     tables know) are skipped, unknown-typed arguments are still checked;
     "names" / "files": only arguments typed String or File / File or Path, or of
-    unknown type, are checked.
+    unknown type, are checked;
+    "urls": only arguments typed URL or URI are checked.
     """
 
     cls: str
@@ -123,6 +126,11 @@ def _batch(type_q: str) -> list[Sink]:
 
 def _ssrf(type_q: str, methods: str, args: tuple[int, ...] = (0,)) -> list[Sink]:
     return [Sink("ssrf", type_q, m, args, "JAVA-SSRF-001", "high", m == "<init>") for m in methods.split()]
+
+
+def _url_reads(type_q: str, methods: str) -> list[Sink]:
+    # Overloaded with streams, files and bytes: only the URL and URI forms open a connection.
+    return [Sink("ssrf", type_q, m, (0,), "JAVA-SSRF-001", "high", detail="urls") for m in methods.split()]
 
 
 def _clean(type_q: str, methods: str, cleans: frozenset[str] = ALL) -> list[Sanitizer]:
@@ -295,7 +303,20 @@ SINKS: tuple[Sink, ...] = tuple(
     + [row for type_q in ("org.apache.http.HttpHost", "org.apache.hc.core5.http.HttpHost")
        for row in _ssrf(type_q, "<init>", (0, 1)) + _ssrf(type_q, "create")]
     + _ssrf("jakarta.ws.rs.client.Client", "target")
+    + _ssrf("org.jsoup.Jsoup", "connect")
+    + _ssrf("org.apache.hc.client5.http.fluent.Request",
+            "Get Post Put Delete Patch Head Options get post put delete patch head options")
+    + [row for name in ("GetMethod", "PostMethod", "PutMethod", "DeleteMethod", "HeadMethod")
+       for row in _ssrf("org.apache.commons.httpclient.methods." + name, "<init>")]
+    + _ssrf("cn.hutool.http.HttpUtil", "get post createGet createPost downloadString downloadFile downloadBytes")
+    + _ssrf("cn.hutool.http.HttpRequest", "get post put delete patch head options")
+    + _url_reads("javax.imageio.ImageIO", "read")
+    + _url_reads("org.apache.commons.io.IOUtils", "toByteArray toString")
 )
+
+# Types with static calls only: a call on a value of unknown type is never one of these.
+STATIC_ONLY = frozenset({"org.jsoup.Jsoup", "org.apache.hc.client5.http.fluent.Request", "cn.hutool.http.HttpUtil",
+                         "cn.hutool.http.HttpRequest", "javax.imageio.ImageIO", "org.apache.commons.io.IOUtils"})
 
 # -- sanitizers ----------------------------------------------------------
 

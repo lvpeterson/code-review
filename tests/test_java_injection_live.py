@@ -124,9 +124,11 @@ def test_a_spring_data_page_is_not_an_opened_url(tmp_path):
     assert found == [], [f.description for f in found]
 
 
-def test_get_content_in_a_file_that_uses_urls_is_still_checked(tmp_path):
-    found = injected(tmp_path, controller("import java.net.URL;\n", "", "return urls().open(q).getContent();"))
-    assert [(f.check_id, f.confidence) for f in found] == [("JAVA-SSRF-001", "REVIEW")]
+def test_get_content_counts_only_on_a_url(tmp_path):
+    found = injected(tmp_path, controller("import java.net.URL;\n", "", "return client().send(q).getContent();"))
+    assert found == [], [f.description for f in found]
+    found = injected(tmp_path, controller("import java.net.URL;\n", "", "return new URL(q).getContent();"))
+    assert [(f.check_id, f.confidence) for f in found] == [("JAVA-SSRF-001", None)]
 
 
 @pytest.mark.parametrize("imports, rules", [
@@ -140,6 +142,35 @@ def test_execute_on_an_unknown_receiver(tmp_path, imports, rules):
                                                        " return null;"))
     assert sorted(f.check_id for f in found) == rules
     assert {f.confidence for f in found} == {"REVIEW"}
+
+
+@pytest.mark.parametrize("imports, call", [
+    ("import org.jsoup.Jsoup;\n", "Jsoup.connect(q).get();"),
+    ("import org.apache.http.client.fluent.Request;\n", "Request.Get(q).execute();"),
+    ("import org.apache.hc.client5.http.fluent.Request;\n", "Request.post(q).execute();"),
+    ("import com.squareup.okhttp.*;\n", "new Request.Builder().url(q).build();"),
+    ("import java.net.URL;\nimport javax.imageio.ImageIO;\n", "ImageIO.read(new URL(q));"),
+    ("import java.net.*;\nimport org.apache.commons.io.IOUtils;\n", "IOUtils.toByteArray(URI.create(q));"),
+    ("import java.net.*;\nimport org.apache.commons.io.IOUtils;\n", 'IOUtils.toString(new URL(q), "UTF-8");'),
+    ("import org.apache.commons.httpclient.methods.GetMethod;\n", "new GetMethod(q);"),
+    ("import cn.hutool.http.HttpUtil;\n", "HttpUtil.get(q);"),
+    ("import cn.hutool.http.HttpRequest;\n", "HttpRequest.post(q).execute();"),
+])
+def test_more_http_clients(tmp_path, imports, call):
+    found = injected(tmp_path, controller(imports, "", call + " return null;"))
+    assert [(f.check_id, f.confidence) for f in found] == [("JAVA-SSRF-001", None)]
+
+
+@pytest.mark.parametrize("imports, call", [
+    ("import java.io.File;\nimport javax.imageio.ImageIO;\n", 'ImageIO.read(new File("/srv/a.png"));'),
+    ("import java.io.*;\nimport org.apache.commons.io.IOUtils;\n",
+     "IOUtils.toByteArray(new ByteArrayInputStream(q.getBytes()));"),
+    ("import java.io.*;\nimport javax.imageio.ImageIO;\n", "ImageIO.read(new ByteArrayInputStream(q.getBytes()));"),
+    ("import org.apache.commons.io.IOUtils;\n", 'IOUtils.toString(q.getBytes(), "UTF-8");'),
+])
+def test_reading_a_stream_is_not_a_request(tmp_path, imports, call):
+    found = injected(tmp_path, controller(imports, "", call + " return null;"))
+    assert found == [], [f.description for f in found]
 
 
 LIVE = ("package com.example;\nimport java.io.*;\nimport org.springframework.web.bind.annotation.*;\n"
