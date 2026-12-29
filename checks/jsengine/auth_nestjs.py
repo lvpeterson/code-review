@@ -543,27 +543,6 @@ class _NestGuard:
     def derives(self, f, a) -> bool:
         return f.pr.derived(a, "token")
 
-    def own_functions(self, rel, fn, callee) -> list:
-        """[(file, method)] of `this.<method>` of the guard or its base, and of
-        `this.<injected>.<method>` when the injected class is the project's."""
-        obj = callee.get("obj") or {}
-        if is_name(obj, "this"):
-            hit = next(((r, m) for r, c in self.chain if (m := _method(self.model, r, c, callee.get("prop")))), None)
-            return [hit] if hit else []
-        if obj.get("k") != "member" or not is_name(obj.get("obj"), "this"):
-            return []
-        for crel, cls in self.chain:
-            ctor = _constructor(self.model, crel, cls)
-            if ctor is None or not any(p.name == obj.get("prop") for p in ctor.params):
-                continue
-            kind = _declared_type(self.model, crel, ctor, obj["prop"])
-            if kind is None:
-                break
-            found = classes.find_class_named(self.model, crel, kind)
-            hit = found and _method(self.model, found[0], found[1], callee.get("prop"))
-            return [(found[0], hit)] if hit else []
-        return []
-
     def write(self, *_):
         return None
 

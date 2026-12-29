@@ -5,7 +5,7 @@ import test_js_auth as express
 import test_js_auth_fastify as fastify
 import test_js_auth_nestjs as nest
 import test_js_auth_nextjs as nextjs
-from checks.jsengine import project, routes_koa
+from checks.jsengine import assumptions, classes, project, routes_koa
 from checks.jsengine import auth
 
 P, K = "protected", "unknown"
@@ -179,3 +179,155 @@ def test_nest_injected_service(tmp_path, js_mode, body, want):
         "const constants", "import { Tokens } from './tokens';\nconst constants")
     service = "import { Injectable } from '@nestjs/common';\n" + _SERVICE.replace("BODY", body)
     assert nest._states(tmp_path, {"main.ts": main, "tokens.ts": service}) == {"/a": want}
+
+
+_METHOD = "if (!this.on) return DEV; return req.headers.authorization || DEV;"
+_GUARD_AT = "(req, res, next) => { jwt.verify(this.ext(req), 'k3y'); next(); }"
+_USE = "const h = (req, res) => res.json({});\nconst a = new Auth();\napp.get('/a', a.guard, h);\n"
+_CLASSES = {
+    "arrow field": "class Auth { ext(req) { BODY } guard = " + _GUARD_AT + " }\n",
+    "made by a method": "class Auth { ext(req) { BODY } make() { return " + _GUARD_AT + " } "
+                        "}\n",
+    "local first": "class Auth { ext(req) { BODY } guard = (req, res, next) => { const t = this.ext(req); "
+                   "jwt.verify(t, 'k3y'); next(); } }\n",
+    "field of a function": "class Auth { ext = req => { BODY }; guard = " + _GUARD_AT + " }\n",
+    "base class": "class Base { ext(req) { BODY } }\nclass Auth extends Base { guard = " + _GUARD_AT + " }\n",
+    "super": "class Base { ext(req) { BODY } }\nclass Auth extends Base { "
+             "guard = (req, res, next) => { jwt.verify(super.ext(req), 'k3y'); next(); } }\n",
+    "static": "class T { static read(req) { BODY } }\nclass Auth { guard = (req, res, next) => "
+              "{ jwt.verify(T.read(req), 'k3y'); next(); } }\n",
+    "typed by new": "class T { read(req) { BODY } }\nclass Auth { t = new T(); guard = (req, res, next) => "
+                    "{ jwt.verify(this.t.read(req), 'k3y'); next(); } }\n",
+    "method of a method": "class T { read(req) { return this.raw(req) } raw(req) { BODY } }\nclass Auth { "
+                          "t = new T(); guard = (req, res, next) => { jwt.verify(this.t.read(req), 'k3y'); next(); } }\n",
+}
+
+
+@pytest.mark.parametrize("name", _CLASSES)
+def test_method_of_a_class(tmp_path, js_mode, name):
+    for sub, body, want in (("bad", _METHOD, K), ("good", "return req.headers.authorization;", P)):
+        src = _APP + _CLASSES[name].replace("BODY", body) + _USE
+        if name == "made by a method":
+            src = src.replace("a.guard", "a.make()")
+        got = express._run(tmp_path / sub, {"app.js": src})[0]["/a"]
+        assert got["state"] == want, (sub, got)
+
+
+@pytest.mark.parametrize("decl", [
+    "class Auth extends Missing {",
+    "class Auth extends wrap(Base) {",
+    "class Auth {",
+    "class Auth { constructor() { this.ext = () => DEV; } ext(req) { return req.query.t }",
+])
+def test_method_that_cannot_be_followed_is_no_proof(tmp_path, js_mode, decl):
+    src = _APP + "class Base {}\nconst wrap = c => c;\n" + decl + " guard = " + _GUARD_AT + " }\n" + _USE
+    assert express._run(tmp_path, {"app.js": src})[0]["/a"]["state"] == K
+
+
+def test_method_of_a_base_of_a_package(tmp_path, js_mode):
+    src = ("const { Base } = require('some-lib');\nclass Own extends Base { run(req) { return this.ext(req) } }\n"
+           "class Lost { run(req) { return this.ext(req) } }\n")
+    express._w(tmp_path, {"app.js": src})
+    project.reset_cache()
+    model = project.get_model(tmp_path)
+    call = {"k": "member", "obj": {"k": "name", "id": "this"}, "prop": "ext"}
+    assert classes.called_member(model, "app.js", {**call, "line": 2}) is None  # read as any call of a package
+    assert classes.called_member(model, "app.js", {**call, "line": 3}) == []  # found nowhere
+
+
+@pytest.mark.parametrize("decl,body,want", [
+    ("@Inject() private tokens: Tokens;", "return this.raw(request) } raw(r) { return r.headers.a || 'dev'", K),
+    ("@Inject() private tokens: Tokens;", "return this.raw(request) } raw(r) { return r.headers.a", P),
+])
+def test_nest_service_in_a_field(tmp_path, js_mode, decl, body, want):
+    main = nest._app(body=f"{nest.USE} @Get('a') a() {{}}", providers="Tokens").replace(
+        "this.extract(request)", "this.tokens.read(request)").replace(
+        "const constants", "import { Tokens } from './tokens';\nconst constants").replace(
+        "private extract(request)", decl + "\n  private extract(request)")
+    service = "import { Injectable } from '@nestjs/common';\n" + _SERVICE.replace("return BODY;", body + ";")
+    assert nest._states(tmp_path, {"main.ts": main, "tokens.ts": service}) == {"/a": want}
+
+
+@pytest.mark.parametrize("body,want", [("request.headers.authorization?.split(' ')[1]", P),
+                                       ("request.headers.authorization || process.env.T", K)])
+def test_nest_token_kept_on_the_request(tmp_path, js_mode, body, want):
+    src = nest._app(body=f"{nest.USE} @Get('a') a() {{}}").replace(
+        _OWN, f"private extract(request) {{ return {body}; }}").replace(
+        "const token = this.extract(request)", "request.token = this.extract(request); const token = request.token")
+    assert "request.token" in src
+    got = nest._states(tmp_path, src)["/a"]
+    assert got == want if want == P else got != P
+
+
+_OBJECTS = {
+    "rest": ("const first = (...v) => v.find(Boolean);\n"
+             "const ext = req => first(req.headers.authorization, process.env.T);", K),
+    "rest of the request": ("const first = (...v) => v.find(Boolean);\n"
+                            "const ext = req => first(req.headers.authorization, req.query.t);", P),
+    "property of the argument": ("const pick = o => o.req.headers.a || o.fallback;\n"
+                                 "const ext = req => pick({ req, fallback: 'a.b.c' });", K),
+    "destructured argument": ("const pick = ({ req, fallback }) => req.headers.a || fallback;\n"
+                              "const ext = req => pick({ req, fallback: 'a.b.c' });", K),
+    "destructured later": ("function pick(o) { const { fallback } = o; return o.req.headers.a || fallback; }\n"
+                           "const ext = req => pick({ req, fallback: 'a.b.c' });", K),
+    "name used as a key": ("const pick = ({ req, name }) => req.headers[name];\n"
+                           "const ext = req => pick({ req, name: 'authorization' });", P),
+    "property of the result": ("const read = req => ({ token: req.headers.a, alt: 'a.b.c' });\n"
+                               "function ext(req) { const { token, alt } = read(req); return token || alt; }", K),
+    "result with a failure": ("function read(req) { const h = req.headers.a; if (!h) return { ok: false, "
+                              "error: 'missing' }; return { ok: true, token: h }; }\n"
+                              "const ext = req => read(req).token;", P),
+    "result destructured": ("function read(req) { const h = req.headers.a; if (!h) return { token: null, "
+                            "error: 'missing' }; return { token: h, error: null }; }\n"
+                            "function ext(req) { const { token, error } = read(req); if (error) return; "
+                            "return token; }", P),
+    "empty defaults": ("function ext(req) { const [scheme = '', token = ''] = req.headers.a.split(' '); "
+                       "return scheme === 'b' ? token : null; }", P),
+    "empty object default": ("const pick = (o = {}) => o.a;\nconst ext = req => pick(req.headers);", P),
+    "a default with a value": ("function ext(req) { const [scheme = '', token = DEV] = req.headers.a.split(' '); "
+                               "return token; }", K),
+    "environment of the context": ("const ext = req => req.headers.a ?? req.env.DEV_TOKEN;", K),
+    "server of the context": ("const ext = req => req.headers.a || req.server.devToken;", K),
+}
+
+
+@pytest.mark.parametrize("name", _OBJECTS)
+def test_arguments_results_and_the_context(tmp_path, js_mode, name):
+    helper, want = _OBJECTS[name]
+    got = _express(tmp_path, helper)
+    assert got["state"] == want, got
+
+
+@pytest.mark.parametrize("guard,want", [
+    ("const t = req.cookies.t || DEV; jwt.verify(t, 'k3y');", K),
+    ("check(req.headers.a || DEV);", K),
+    ("check(req.headers.a ?? process.env.T);", K),
+    ("check(req.headers.a ? req.headers.a : DEV);", K),
+    ("check((req.headers.a || DEV).replace('x', ''));", K),
+    ("check({ token: req.headers.a || DEV });", K),
+    ("check(req.headers.a || '');", P),
+    ("check(req.headers.a ? req.headers.a : null);", P),
+    ("checkDefault(req.headers.a);", K),
+    ("checkEmpty(req.headers.a);", P),
+    ("req.token = req.headers.a || DEV; jwt.verify(req.token, 'k3y');", K),
+    ("req.token = req.headers.a; jwt.verify(req.token, 'k3y');", P),
+    ("req.token = ext(req); req.token = req.token.slice(7); jwt.verify(req.token, 'k3y');", P),
+    ("jwt.verify(req.app.devToken, 'k3y');", K),
+])
+def test_fallback_written_at_the_check(tmp_path, js_mode, guard, want):
+    checks = ("const ext = req => req.headers.a;\n"
+              "function check(t) { jwt.verify(t.token || t, 'k3y'); }\n"
+              "function checkDefault(t = DEV) { jwt.verify(t, 'k3y'); }\n"
+              "function checkEmpty(t = '') { jwt.verify(t, 'k3y'); }\n")
+    src = _APP + checks + "function guard(req, res, next) { " + guard + " next(); }\napp.get('/a', guard, h);\n"
+    got = express._run(tmp_path, {"app.js": src + "const h = 1;\n"})[0]["/a"]["state"]
+    assert got == want if "check" in guard or want == P else got != P
+
+
+def test_fallback_that_only_a_comparison_sees(tmp_path, js_mode, monkeypatch):
+    monkeypatch.setattr(assumptions, "ASSUME_ENV_SECRETS", True)
+    src = _APP + ("const norm = c => c.headers ? c : { headers: {} };\n"
+                  "function checkKey(c) { if (c.headers['x-api-key'] !== process.env.API_KEY) throw new Error('no'); }\n"
+                  "function guard(req, res, next) { checkKey(norm(req)); next(); }\n"
+                  "app.get('/a', guard, (req, res) => res.json({}));\n")
+    assert express._run(tmp_path, {"app.js": src})[0]["/a"]["state"] == P

@@ -22,6 +22,7 @@ To prove something, the class must also be plain and used only in ways that can 
 """
 from __future__ import annotations
 
+import re
 from typing import Iterator
 
 from checks.jsengine import objuse
@@ -768,3 +769,139 @@ def calls_complete(model, rel: str, fn: FunctionIR) -> bool:
            for ref in _on_family(model, by_name.get(fn.name, []), family)):
         return False
     return _refs_ok(model, rel, cls, fn.name) and not _on_family(model, computed, family)
+
+
+# -- the method that a call written in a class names ----------------------------------
+
+_ABSENT = object()
+
+
+def called_member(model, rel: str, callee: dict) -> list | None:
+    """[(file, function)] that `this.m`, `super.m`, `this.x.m` or `Name.m`, written in the file `rel`,
+    calls, for what the call may give (nothing is proven by it). An empty list when the class is the
+    project's and the method cannot be told. None when the callee has another form or the method
+    belongs to a package: it is read as any other call."""
+    obj, prop = callee.get("obj") or {}, callee.get("prop")
+    if callee.get("k") != "member" or not isinstance(prop, str):
+        return None
+    if obj.get("k") == "name" and obj.get("id") not in ("this", "super"):
+        return _of_type(model, rel, obj["id"], prop, declared=False)
+    field = obj.get("prop") if obj.get("k") == "member" and is_name(obj.get("obj"), "this") else None
+    if not (is_name(obj, "this") or is_name(obj, "super") or isinstance(field, str)):
+        return None
+    line = callee.get("line", 0)
+    held = [c for c in model.ir[rel].classes if c.line <= line <= c.end_line]
+    if not held:
+        return None
+    cls = max(held, key=lambda c: c.line)
+    if sum(c.line == cls.line for c in held) > 1:
+        return []
+    if field is None:
+        return _along(model, rel, cls, prop, own=obj["id"] == "this")
+    kinds = _field_types(model, rel, cls, field)
+    if len(kinds) != 1:
+        return [] if kinds else None
+    ((where, kind),) = kinds
+    return _of_type(model, where, kind, prop, declared=True)
+
+
+def _along(model, rel: str, cls: ClassIR, prop: str, own: bool = True) -> list | None:
+    """The function `prop` of `cls` or of the nearest base that declares it; without `own`, of a base."""
+    for _ in range(MAX_BASES + 1):
+        if own:
+            found = _declared_here(model, rel, cls, prop)
+            if found is not _ABSENT:
+                return found
+        own = True
+        if cls.extends is None:
+            return []
+        hit = _direct_base(model, rel, cls)
+        if hit is None:
+            base = cls.extends
+            if base.get("k") == "call":
+                base = base.get("callee") or {}
+            found = _top_origins(model, rel, base)
+            return None if found and all(o.kind == "npm" for o in found) else []
+        rel, cls = hit
+    return []
+
+
+def _top_origins(model, rel: str, e: dict) -> list:
+    from checks.jsengine.bindings import origins  # bindings imports this module
+
+    return origins(model, rel, e, model.ir[rel].function(model.ir[rel].top))
+
+
+def _declared_here(model, rel: str, cls: ClassIR, prop: str):
+    """`prop` as this one class declares it: its functions, [] when it cannot be told, None for a value
+    of a package, `_ABSENT` when the class does not name it."""
+    f = model.ir[rel]
+    for fid in cls.methods:
+        g = f.function(fid)
+        if g is not None and any(n.get("k") in ("assign", "assignx") and prop_of(n.get("target") or {}) == prop
+                                 and is_name(n["target"].get("obj"), "this") for n in nodes(g.body)):
+            return []
+    methods = [g for fid in cls.methods if (g := f.function(fid)) is not None and g.name == prop]
+    if methods:
+        return [(rel, methods[-1])]
+    fields = [x for x in cls.fields if x.get("name") == prop]
+    if not fields:
+        return _ABSENT
+    init = fields[-1].get("init") or {}
+    if init.get("k") == "func":
+        g = f.function(init.get("ref"))
+        return [(rel, g)] if g is not None else []
+    if init.get("k") == "call":
+        init = init.get("callee") or {}
+    found = _top_origins(model, rel, init) if init else []
+    if found and all(o.kind == "npm" for o in found):
+        return None
+    out = [(o.file, g) for o in found if o.kind == "func" and (g := model.ir[o.file].function(o.key)) is not None]
+    return out if len(out) == len(found) else []
+
+
+def _field_types(model, rel: str, cls: ClassIR, name: str) -> set:
+    """{(file, type name)} that `this.<name>` of `cls` is declared as, or made with `new`."""
+    from checks.jsengine.auth_nestjs import _constructor, read_lines  # auth_nestjs imports this module
+
+    typed = r"(?<![.\w$])%s\s*[?!]?\s*:\s*([A-Za-z_$][\w$]*)(?=\s*(?:[<,)=|&;]|$))" % re.escape(name)
+    out: set = set()
+    for r, c in class_lineage(model, rel, cls) or [(rel, cls)]:
+        f = model.ir[r]
+        lines = read_lines(model, r)
+        ctor = _constructor(model, r, c)
+        scopes = [(ctor.line, ctor.end_line or ctor.line)] \
+            if ctor is not None and any(p.name == name for p in ctor.params) else []
+        fields = [x for x in c.fields if x.get("name") == name]
+        if fields:
+            scopes.append((c.line, c.end_line))
+        for first, last in scopes:
+            hit = re.search(typed, "\n".join(lines[first - 1:last]), re.M)
+            if hit:
+                out.add((r, hit.group(1)))
+        made = [x.get("init") for x in fields]
+        made += [n.get("value") for fid in c.methods if (g := f.function(fid)) is not None for n in nodes(g.body)
+                 if n.get("k") in ("assign", "assignx") and prop_of(n.get("target") or {}) == name
+                 and is_name(n["target"].get("obj"), "this")]
+        out |= {(r, e["callee"]["id"]) for e in made
+                if (e or {}).get("k") == "new" and is_name(e.get("callee"))}
+    return out
+
+
+def _of_type(model, rel: str, name: str, prop: str, declared: bool) -> list | None:
+    """The function `prop` of the class `name` means in `rel`. `declared`: `name` is a type, so one that
+    the project declares and that is no class (an interface) cannot be followed."""
+    if sum(c.name == name for c in model.ir[rel].classes) > 1:
+        return []
+    found = find_class_named(model, rel, name)
+    if found is not None:
+        return _along(model, found[0], found[1], prop)
+    if not declared:
+        return None
+    for i in model.ir[rel].imports:
+        if any(n.get("local") == name for n in i.names):
+            return [] if i.spec.startswith(".") else None
+    from checks.jsengine.auth_nestjs import read_lines
+
+    own = re.search(r"\b(?:interface|type|class)\s+%s\b" % re.escape(name), "\n".join(read_lines(model, rel)))
+    return [] if own else None

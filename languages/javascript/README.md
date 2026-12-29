@@ -290,9 +290,15 @@ Filled-in credentials (code puts a fixed or server-side token into the request b
 
 Fallback tokens (a request with no token is given one):
 
-- `check(req.headers.x || DEV)` written in the call that hands the token on, for a check of your own;
 - `_.get(req, 'x', DEV)`, `Object.assign({ t: DEV }, req.query).t`, `helper.call(null, req)`, a helper
-  made by a factory, or `'a.b.c' + (req.query.x || '')`.
+  made by a factory or given as a parameter, `'a.b.c' + (req.query.x || '')`, a literal in `replace`,
+  `reduce`, a callback or a table read by a computed key, a generator, or `req.param('t', DEV)`;
+- the token is kept with its fallback on `req`, `ctx.state` or `c.set` by an earlier middleware;
+- another class stands where the declared one is read (`useClass`, a subclass that overrides the
+  method, an object handed to a constructor, an interface token), a getter or field of `new R(req)`,
+  or a Fastify `decorate`;
+- `{ ...require('./t') }`, a TypeScript namespace, workspace packages, and without Node only a helper
+  behind a path alias.
 
 Work before the check, and schemas:
 
@@ -322,8 +328,10 @@ Documentation pages:
   to an injected service;
 - a gateway sets an upstream token after the check; a test file replaces `console.log` and logged
   `ctx.state`; an `(err, cb) => cb()` callback or a `(doc, next)` hook is taken for middleware;
-- a helper with a default of `''`, a fallback not given the request, helper chains deeper than three,
-  and recursive helpers;
+- a token helper with a default that holds a value, a fallback not given the request, helper chains
+  deeper than three, recursive helpers; one that also answers the request (`return res.status(401)...`),
+  fills a cookie table in `forEach` or maps a list of header names; a check of your own that gets
+  `{ token, lang: req.query.l || 'en' }` or `token || fail()`;
 - custom token extractors (`getToken`, `jwtFromRequest`);
 - `roles.map(..)` or `flat()` in a Nest decorator factory;
 - `await (request as any).jwtVerify()` without Node;

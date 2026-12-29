@@ -38,7 +38,7 @@ from checks.jsengine.exprs import (assigned_names, chain, declared_names, defaul
                                    is_undefined, literal_bool, nodes, pattern_names, prop_of, unwrap_await)
 from checks.jsengine.ir import FunctionIR
 from checks.jsengine.localdefs import find_class, index_for
-from checks.jsengine.proof import Prover
+from checks.jsengine.proof import NO_TOKEN, Prover
 
 MAX_HELPER_DEPTH = 3
 MAX_NESTED = 40
@@ -714,8 +714,10 @@ class Flow:
                 res.add(q.name)
             # a guard may also tell that a local value comes from the request
             derives = getattr(self.env.guard, "derives", None)
-            if self.pr.contains_request(a) and not self.pr.supplies(a) or derives and derives(self, a):
+            if self.pr.contains_request(a) or derives and derives(self, a):
                 derived.add(q.name)
+                if self.pr.supplies(a) or self.pr.supplies_default(q.pattern):
+                    derived.add(NO_TOKEN + q.name)
         client = self.env.guard.client_params(self, h, call) if self.env.guard is not None else frozenset()
         key = (rel, h.id, tuple(sorted(req)), tuple(sorted(res)), tuple(sorted(derived)), client, self.env.style,
                self.env.poison, self.env.bad, self.env.bad_all, self.depth,
