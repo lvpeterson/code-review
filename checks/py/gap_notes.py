@@ -93,7 +93,7 @@ def _dynamo_calls(project: PyProject) -> tuple:
             if leaf == "scan" and service is None and not words & _SCAN_KEYWORDS \
                     and not _a_table(project, sym, func.value):
                 continue
-            unread.add((mod.pf.rel.replace("\\", "/"), call.lineno, call.col_offset))
+            unread.add((mod.pf.rel.replace("\\", "/"), call.lineno, call.col_offset, leaf))
     return uses, sorted(unread), keyed
 
 
@@ -102,17 +102,34 @@ def _dynamo_note(project: PyProject, running) -> list:
     if not uses:
         return []
     parts: list = []
+    bulk = False
+    if "aws_lambda" in running:  # a Lambda handler's batches and transactions are checked
+        bulk = any(leaf in _BULK for _file, _line, _col, leaf in unread)
+        unread = [row for row in unread if row[3] not in _BULK]
     if unread:
-        shown = ", ".join(f"{file}:{line}" for file, line, _col in unread[:5])
-        parts.append(f"{len(unread)} DynamoDB {'call' if len(unread) == 1 else 'calls'} (batch, transact, PartiQL, "
-                     f"scan or paginator) {'was' if len(unread) == 1 else 'were'} not checked for whose data "
-                     f"{'it reaches' if len(unread) == 1 else 'they reach'}: {shown}{', ...' if len(unread) > 5 else ''}.")
-    if _WEB & set(running) and keyed - {"get_item"}:
+        shown = ", ".join(f"{file}:{line}" for file, line, _col, _leaf in unread[:5])
+        kinds = "PartiQL, scan or paginator" if "aws_lambda" in running \
+            else "batch, transact, PartiQL, scan or paginator"
+        one = len(unread) == 1
+        parts.append(f"{len(unread)} DynamoDB {'call' if one else 'calls'} ({kinds}) "
+                     f"{'was' if one else 'were'} not checked for whose data "
+                     f"{'it reaches' if one else 'they reach'}: {shown}{', ...' if len(unread) > 5 else ''}.")
+    if _WEB & set(running) and (keyed - {"get_item"} or bulk):
         parts.append("In web routes only get_item is checked for whose data it reaches, not query, put_item, "
-                     "update_item or delete_item.")
+                     "update_item, delete_item, batch or transact calls.")
     if keyed:
-        parts.append("A key or item passed to a project function before the call, or a tenant or account claim "
-                     "beside a client-chosen user column, can go unreported.")
+        parts.append("A key or item that a function changes without being given it (a module-level dict), a call "
+                     "inside a method called on what another method returns, a client value an object keeps and its "
+                     "own method sends (`Order(body['id']).save()`), a model made from a loaded row and changed "
+                     "before it is written back (`Order(**row)`), library code that kept the request and is given "
+                     "only the item, a function such code was given at import, a change through what a method of an "
+                     "object that holds the item returns, an object that holds it handed on in a rarer way (`[self]`, "
+                     "`with ctx:`, `partial`), or a tenant or account claim beside a client value in a column that does not "
+                     "name a person (such as `sk`), can go unreported. So can a change by code that is not followed: a module-level "
+                     "value filled indirectly or under a condition, code given to an object by a decorator, a chain, a library "
+                     "function or a second name, code inside `Annotated[...]`, an object that holds the item filled under a "
+                     "second name or two attributes down, or a project decorator on a helper. Silence there is not proof of an "
+                     "ownership check.")
     return [f"DynamoDB limits: {' '.join(parts)}"] if parts else []
 
 
@@ -157,32 +174,60 @@ def _login_note(project: PyProject, running) -> list:
              "wrapping it",
              "in a hook or middleware, options changed in place, a missing user replaced by a constant, a skip for a request "
              "header and a check that is defined but never called are not all seen",
-             "an app object bound twice in the same words is read as one"]
+             "an app object bound twice in the same words is read as one",
+             "in a decorator, dependency or helper, a check that is defined but never called, or that compares with the "
+             "wrong value, counts as a check",
+             "a denial in a match case, a comprehension or generator, an async def called without await, a function "
+             "under a decorator that swallows, or an except* block is read as one that runs",
+             "max or min of a list option and a default is taken for a read, so a change made through it is not seen",
+             "in a hook or middleware, a check in a helper that loops over an empty list counts as a check",
+             "helpers that call each other can be read as denying when one of them does not",
+             "an error answer (`return JSONResponse(..., status_code=401)`) that a FastAPI dependency returns, or that "
+             "a helper's caller drops, counts as a check",
+             "`partial(suppress, ...)`, a helper that calls an object whose `__call__` swallows, a handler that calls a "
+             "function which denies only under a setting, and in a hook an optional login inside a `try` whose outer "
+             "handler denies can each leave a check counted that does not run",
+             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting, a "
+             "helper that returns before its check when the request lacks something, or a "
+             "method that swallows its check in a subclass of the middleware class whose `dispatch` calls it",
+             "a check in the else of a try whose handler lets the request through still counts as a check"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
             "A match on the user's organization, team or tenant counts as ownership, so a colleague's private record in the "
             "same organization can be open without a finding. So can a route whose ownership helper matches two files by the "
-            "ending of their path alone. Check these by hand."]
+            "ending of their path alone. Check these by hand. The other way round, a token loader hook followed by a "
+            "second hook that tests `getattr(g, \"user\", None)` or `g.get(\"user\")`, or by a check inside the view, is "
+            "listed for review. So is a route behind a hook or middleware that calls a helper which looks the user up "
+            "inside a `try`, or a `with` the scan cannot read through, and then denies, and a login that "
+            "tries a token first and checks the session in the handler when that fails."]
 
 
-def _imports_graphql(project: PyProject) -> bool:
+def _imports(project: PyProject, wanted) -> bool:
+    """The project imports one of the packages or modules `wanted`, or something inside one."""
     for mod in project.iter_modules():
-        if not any(name in mod.pf.text for name in _GRAPHQL):  # most files need no walk
+        if not any(name in mod.pf.text for name in wanted):  # most files need no walk
             continue
         for node in ast.walk(mod.pf.tree):
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
                 [node.module or ""] if isinstance(node, ast.ImportFrom) and not node.level else []
-            if any(name.partition(".")[0] in _GRAPHQL for name in names):
+            if any(name == w or name.startswith(w + ".") for name in names for w in wanted):
                 return True
     return False
 
 
 def _graphql_note(project: PyProject, running) -> list:
-    if not _imports_graphql(project):
+    if not _imports(project, _GRAPHQL):
         return []
     return ["GraphQL limits: this project imports a GraphQL library. Its resolvers and mutations are not listed as routes, "
             "and whether they check login and ownership was not checked. Review them by hand."]
 
 
+def _powertools_note(project: PyProject, running) -> list:
+    if "aws_lambda" not in running or not _imports(project, ("aws_lambda_powertools.event_handler",)):
+        return []
+    return ["Powertools limits: this project imports the Powertools event handler. Whose data the functions under its "
+            "route decorators (`@app.get(...)`) reach was not checked. Review them by hand."]
+
+
 def gap_notes(project: PyProject, running) -> list:
     return (_dynamo_note(project, running) + _lambda_note(project, running) + _route_note(project, running)
-            + _login_note(project, running) + _graphql_note(project, running))
+            + _login_note(project, running) + _graphql_note(project, running) + _powertools_note(project, running))

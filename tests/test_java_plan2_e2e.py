@@ -30,9 +30,9 @@ def states(result):
     return {(r.methods[0], r.path): r.meta["auth"]["state"] for r in result.routes}
 
 
-def test_still_unregistered():
-    assert get_analyzer("java", "spring").__name__ == "SpringAnalyzer"
-    assert [f for lang, f in all_registered() if lang == "java"] == ["spring"]
+def test_registered_for_every_framework():
+    assert get_analyzer("java", "spring").__name__ == "SpringCombinedAnalyzer"
+    assert [f for lang, f in all_registered() if lang == "java"] == ["java", "jaxrs", "servlet", "spring", "webflux"]
 
 
 @pytest.mark.parametrize("app,framework,want", [

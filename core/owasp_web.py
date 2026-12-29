@@ -326,6 +326,8 @@ _add(["ORDS-EXPOSE-001"], "A01", "A01", "API3")
 _add(["ORDS-RES-001"], "A06", "A04", "API4")
 _add(["SQL-COV-001"], "A06", "A04", None)  # coverage gap, not a risk category; excluded from family coverage
 _add(["LANG-COV-001"], "A06", "A04", None)  # the same, for a language no analyzer covers (core/coverage.py)
+_add(["SCAN-FAIL-001"], "A06", "A04", None)  # the same, for a part of the scan that failed (core/failures.py)
+_add(["SCAN-READ-001"], "A06", "A04", None)  # a file that could not be read (core/unread.py)
 
 # ---------------------------------------------------------------------------
 # Infrastructure rules (Terraform, IAM policy JSON, GitLab CI, shell, repo
@@ -425,18 +427,10 @@ _add(["JAVA-AUTHZ-007"], "A01", "A01", "API5", "api_surface")
 _add(["JAVA-AUTHZ-008"], "A01", "A01", "API5")
 _add(["JAVA-FW-001"], "A01", "A01", "API9", "always")
 _add(["JAVA-PARSE-001"], "A02", "A05", None, "api_surface")
+_add(["JAVA-PARSE-002"], "A02", "A05", None, "api_surface")   # older Spring checks did not run
 _add(["JAVA-INJ-001", "JAVA-INJ-003"], "A05", "A03", "API8")
 _add(["JAVA-PATH-001"], "A01", "A01", None)
 _add(["JAVA-SSRF-001"], "A01", "A10", "API7", "always")
-
-# Rules that are built but run in no scan yet (the Java engine analyzers are not registered), so the
-# README coverage table does not count them. Empty this at the switch-over.
-# Named one by one, so that a live rule with the same prefix is still counted.
-PENDING: frozenset[str] = frozenset({
-    "JAVA-AUTHZ-001", "JAVA-AUTHZ-002", "JAVA-AUTHZ-003", "JAVA-AUTHZ-005", "JAVA-AUTHZ-007",
-    "JAVA-AUTHZ-008", "JAVA-FW-001", "JAVA-PARSE-001",
-    "JAVA-INJ-001", "JAVA-INJ-003", "JAVA-PATH-001", "JAVA-SSRF-001",
-})
 
 _PREFIX: list[tuple[str, tuple[str, str, Optional[str], str]]] = []
 

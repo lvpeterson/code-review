@@ -129,6 +129,7 @@ def _bare(e):
 
 
 def _walk(n, skip=()):
+    """Every lowered node under `n`, in source order, without recursion."""
     stack = [n]
     while stack:
         n = stack.pop()
