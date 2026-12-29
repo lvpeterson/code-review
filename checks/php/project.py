@@ -25,7 +25,8 @@ from pygments.lexers._php_builtins import MODULES
 from tree_sitter import Node
 
 from checks.php import files
-from checks.php.parse import Span, Tree, _preorder, node_text, parse
+from checks.php.failed import Failed
+from checks.php.parse import Span, Tree, _not_parsed, _preorder, node_text, parse
 from core.fsutil import _SKIP_DIRS, is_link, walk
 
 SCAN_SECONDS = 240.0    # for reading a whole project; what is not reached is unread
@@ -315,6 +316,7 @@ class Project:
         self._constants: dict[str, list] = {}           # name -> [(node or None, file)]
         self._dynamic_define = False
         self._bound: dict[str, set] = {}                # lower case class -> what it is bound to (None: unknown)
+        self.failed = Failed()      # what an error of the scanner cost
         self._bound_all = False
         self._mentioned: set[str] = set()               # in the services files
         self._rebinds = False
@@ -434,7 +436,22 @@ class Project:
         return bool(lost)
 
     def _scan(self, path: Path, rel: str, text: str) -> None:
-        tree = parse(text)
+        step, failed, known = "reading a PHP file", len(self.failed.steps), len(self.funcs)
+        why = "the scanner failed on it"
+        tree = _not_parsed(text.encode("utf-8", errors="replace"), why)
+        with self.failed.only(step, rel):
+            tree = parse(text)
+        try:
+            self._name_file(path, rel, text, tree)
+        except Exception as ex:
+            self.failed.add(step, rel, ex)
+            for func in self.funcs[known:]:     # their places mean nothing in the empty tree
+                func.unread = True
+            self.unread = [u for u in self.unread if u[0] != rel]
+            self._name_file(path, rel, text, _not_parsed(text.encode("utf-8", errors="replace"), why))
+
+    def _name_file(self, path: Path, rel: str, text: str, tree: Tree) -> None:
+        """Takes in what a file defines."""
         if tree._from == -1:        # not parsed at all
             self._partial = True
         self.unread += [(rel, span) for span in tree.unread]

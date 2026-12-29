@@ -237,9 +237,14 @@ class Engine:
                 closures.add(closure.node.start_byte)
                 if not closure.unread:
                     yield walker.function(closure, walker.captured[closure.node.start_byte])
-        except _Spent:
+        except Exception as ex:
             unfinished = True
-            self.unfinished.add(f"{func.file}:{func.node.start_point[0] + 1}")
+            line = func.node.start_point[0] + 1
+            if isinstance(ex, _Spent):
+                self.unfinished.add(f"{func.file}:{line}")
+            else:
+                self.project.failed.add("following the values of a function", f"the rest of {func.qualname}"
+                                        f"{'' if func.name.startswith('{') else '()'} ({func.file}:{line})", ex)
             if func.cls is not None:
                 self.unsure_classes.add(self._family(func.cls))
                 self._values = {}

@@ -101,7 +101,7 @@ def _run(generator):
         except StopIteration as done:
             stack.pop()
             value = done.value
-        except _Spent as error:
+        except Exception as error:      # also one of the scanner's own: `Engine.compute` keeps it to one function
             stack.pop()
             if not stack:
                 raise

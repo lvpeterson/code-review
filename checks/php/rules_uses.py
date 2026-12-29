@@ -513,11 +513,13 @@ def scan(project: Project) -> list[Finding]:
         for func in file.funcs:
             if func.unread and func.node.type != "program":
                 continue
-            scope = _Scope(project, file, func, out)
-            scope.comparisons()
-            scope.switches()
-            scope.archives()
-            scope.upload_types()
+            with project.failed.only("looking for uses that need no following of values",
+                                     f"{func.file}:{func.node.start_point[0] + 1}"):
+                scope = _Scope(project, file, func, out)
+                scope.comparisons()
+                scope.switches()
+                scope.archives()
+                scope.upload_types()
     _unread(project, out)
     seen: dict = {}
     for f in out:

@@ -172,6 +172,15 @@ templates, CSRF protection, sessions and error handling, configuration,
 mail headers, links built from the `Host` header, Composer dependencies.
 Run `--sca` for known-vulnerable packages in `composer.lock`.
 
+## When a part fails
+
+An error in the scanner's own code costs only the file, function or page where
+it happened. A `SCAN-FAIL-001` result names the step and what was lost, and the
+scan ends with exit code 3. A file that could not be taken in counts as unread,
+what a function was not followed through counts as unknown, and a page that
+could not be judged is unknown. After more than three pages that fail, the rest
+is not judged.
+
 ## Plain pages and their login
 
 - **Pages.** Under a web root (`public`, `web`, `htdocs`, `public_html`, `www`)

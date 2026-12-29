@@ -32,6 +32,7 @@ _STEPS = 20_000         # statements and calls of one page
 _NODES = 400_000        # of all that one page can run
 _DEPTH = 12             # includes and calls inside each other
 _PLACES = 20
+_FAILURES = 3           # after more pages that end in an error, the rest are not judged
 _AROUND = 60            # how far out from a node is looked; further is taken to be a check
 _CHECKS = 50            # PHP-AUTHZ-004 of one file
 _EXTENSION = re.compile(r"\.([A-Za-z0-9_]{1,12})$")
@@ -1415,31 +1416,46 @@ def judged(project: Project) -> list[_Judged]:
     if not found:
         return []
     budget = Budget(SCAN_SECONDS)
-    try:
+    guards: dict = {}
+
+    def judges() -> tuple[_Proof, _Reach]:
         proof = _Proof(project, SessionWrites(project, budget))
-        reach = _Reach(project, proof.says)
+        for rel in project.files:
+            for _, value in _server_files(project, rel, guards)[1]:
+                tail = value.replace("\\", "/").removeprefix("./")
+                proof.writes.sent.before |= {r for r in project.files if r == tail or r.endswith("/" + tail)}
+        return proof, _Reach(project, proof.says)
+
+    try:
+        proof, reach = judges()
     except RecursionError:
         return [_Judged(p, Login("unknown", _TOO_DEEP), [], []) for p in found]
-    guards, out = {}, []
-    for rel in project.files:
-        for _, value in _server_files(project, rel, guards)[1]:
-            tail = value.replace("\\", "/").removeprefix("./")
-            proof.writes.sent.before |= {r for r in project.files if r == tail or r.endswith("/" + tail)}
+    out: list[_Judged] = []
+    failures = 0
     for at, page in enumerate(found):
         if budget.spent():
             out.append(_Judged(page, Login("unknown", "the time for the scan was spent"), [], []))
             continue
+        # after an error, what the judges have kept so far may be half done, so no later page is judged with it
         try:
             out.append(_judge_page(project, page, proof, reach, guards))
         except RecursionError:
-            # what the judges have kept so far may be half done, so no later page is judged with it
             out += [_Judged(p, Login("unknown", _TOO_DEEP), [], []) for p in found[at:]]
             break
-    _name_checks(out, reach, budget)
+        except Exception as ex:
+            failures += 1
+            lost = found[at:] if failures > _FAILURES else [page]
+            for one in lost:
+                project.failed.add("judging the login of a page", one.file, ex)
+                out.append(_Judged(one, Login("unknown", "the scanner failed on this page"), [], []))
+            if len(lost) > 1:
+                break
+            proof, reach = judges()
+    _name_checks(project, out, reach, budget)
     return out
 
 
-def _name_checks(found: list[_Judged], reach: _Reach, budget: Budget) -> None:
+def _name_checks(project: Project, found: list[_Judged], reach: _Reach, budget: Budget) -> None:
     """Puts the login check that was seen on each unknown page. After all pages are judged, so that it cannot change
     what the judges found."""
     looking = LoginSeen(reach)
@@ -1452,6 +1468,9 @@ def _name_checks(found: list[_Judged], reach: _Reach, budget: Budget) -> None:
         try:
             item.seen = looking.find(item.page.file)
         except RecursionError:
+            continue
+        except Exception as ex:
+            project.failed.add("naming the login check of an unknown page", item.page.file, ex)
             continue
         item.looked = True
 
@@ -1588,7 +1607,8 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
             notes[-1] += (f" Includes of files with another extension, whose PHP is not read, writes of the session "
                           f"included ({len(other)}): {', '.join(other[:5])}.")
     try:
-        out += _ignored_checks(project)
+        with project.failed.only("looking for a login check that redirects and goes on", "PHP-AUTHZ-004"):
+            out += _ignored_checks(project)
     except RecursionError:
         notes.append("Some PHP code is nested too deeply to follow, so checks for a login that redirects and goes on "
                      "(PHP-AUTHZ-004) were not made.")
