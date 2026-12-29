@@ -191,6 +191,9 @@ def _login_note(project: PyProject, running) -> list:
              "in a hook or middleware, a check in a helper that loops over an empty list counts as a check",
              "helpers that call each other can be read as denying when one of them does not",
              "an error answer that a hook or a helper only passes into another call it returns counts as sent",
+             "a permission or account test that only returns its answer in a FastAPI dependency, after the login, is not "
+             "reported",
+             "a helper that skips its check under a test of one of its own arguments can count as checking",
              "`partial(suppress, ...)`, a helper that calls an object whose `__call__` swallows, a handler that calls a "
              "function which denies only under a setting, and in a hook an optional login inside a `try` whose outer "
              "handler denies can each leave a check counted that does not run",

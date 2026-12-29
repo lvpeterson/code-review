@@ -67,9 +67,15 @@ project-level findings when nothing else does.
 - **A way out before the check** is not proof. A hook or middleware gets nothing
   from a helper that can finish without denying and without having run its
   check, unless that way is a literal exemption or a server-side login test.
+  A check that only a test of the request or a setting leads to does not count
+  as run for the other arm. A test of an argument the helper was given is taken
+  to be about the caller, which is not always so.
 - **An answer is a denial only where it is sent.** An error response, login
   redirect or status tuple that a helper returns counts where the hook or
-  middleware returns it; in a FastAPI dependency only a raise denies.
+  middleware returns it; in a FastAPI dependency only a raise denies, and a
+  returned one is a way past the check like any other. Where the login has
+  already run by then, the route stays protected: a permission or account test that
+  only returns its answer there is not reported.
 - **PY-AUTHZ-004** flags a guard that is auth-named but never denies.
 - **Unparsed files** (Python 2, syntax newer than the running interpreter) get
   `REVIEW` pattern checks and one note listing them; they are never analyzed

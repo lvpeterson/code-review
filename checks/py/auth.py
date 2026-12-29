@@ -311,7 +311,7 @@ def _delivered(node: ast.AST, returns: bool) -> set:
         if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and n.value is not None:
             for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
                 for x in ast.walk(t):
-                    if isinstance(x, ast.Name):
+                    if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store):
                         values.setdefault(x.id, []).append(n.value)
         elif isinstance(n, ast.Raise) and n.exc is not None:
             todo.append(n.exc)
@@ -319,6 +319,8 @@ def _delivered(node: ast.AST, returns: bool) -> set:
             todo.append(n)
         elif isinstance(n, ast.Call) and len(n.args) == 3 and isinstance(n.func, (ast.Name, ast.Call)):
             todo.append(n.func)
+        elif isinstance(n, ast.Call) and _leaf(_exc_name(n)) == "abort":
+            todo += n.args
     out: set = set()
     read: set = set()
     while todo:
@@ -362,7 +364,7 @@ def _deciders(node: ast.AST) -> list:
         if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and n.value is not None:
             for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
                 for x in ast.walk(t):
-                    if isinstance(x, ast.Name):
+                    if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store):
                         values.setdefault(x.id, []).append(n.value)
     read: set = set()
     todo = list(out)

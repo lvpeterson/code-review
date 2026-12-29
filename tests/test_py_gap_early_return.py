@@ -229,3 +229,115 @@ def test_class_dependency(tmp_path):
                                          ("raise HTTPException(status_code=401)", "protected"))):
         got = _states(tmp_path / str(n), "fastapi", _dep(source.replace("ANSWER", answer), "Depends(check)"))
         assert got == {state}
+
+
+# -- a returned denial beside one that is raised --------------------------------
+
+_DEC = "jwt.decode(token, KEY, algorithms=['HS256'])"
+_NO = "return JSONResponse({}, status_code=401)"
+_TAKE = "token = request.headers.get('X')\n"
+_NOT_IN = "if not request.session.get('user_id'):\n    "
+_MIXED = {
+    "handler": f"{_TAKE}try:\n    return {_DEC}\nexcept jwt.InvalidTokenError:\n    {_NO}",
+    "handler_exception": f"{_TAKE}try:\n    return {_DEC}\nexcept jwt.InvalidTokenError:\n    return HTTPException(401)",
+    "handler_tuple": f"{_TAKE}try:\n    return {_DEC}\nexcept jwt.InvalidTokenError:\n    return {{}}, 401",
+    "missing_then_decode": f"{_TAKE}if not token:\n    {_NO}\ntry:\n    return {_DEC}\n"
+                           "except jwt.InvalidTokenError:\n    raise HTTPException(status_code=401)",
+    "missing_raises_handler_returns": f"{_TAKE}if not token:\n    raise HTTPException(status_code=401)\n"
+                                      f"try:\n    return {_DEC}\nexcept jwt.InvalidTokenError:\n    {_NO}",
+    "one_handler_returns": f"{_TAKE}try:\n    return {_DEC}\nexcept jwt.ExpiredSignatureError:\n    {_NO}\n"
+                           "except jwt.InvalidTokenError:\n    raise HTTPException(status_code=401)",
+    "returned_then_role": f"{_NOT_IN}{_NO}\nif request.session.get('banned'):\n    raise HTTPException(status_code=403)",
+}
+_AFTER_LOGIN = {
+    "raise_plus_return": f"{_NOT_IN}raise HTTPException(status_code=401)\nif request.session.get('locked'):\n"
+                         "    return JSONResponse({}, status_code=403)\nreturn 1",
+    "after_decode": f"{_TAKE}data = {_DEC}\nif request.session.get('locked'):\n    {_NO}\nreturn data",
+}
+
+
+def _cur(body):
+    return "def auth(request: Request):\n" + _in(body)
+
+
+@pytest.mark.parametrize("name", sorted(_MIXED))
+def test_dependency_with_an_unchecked_returned_denial(tmp_path, name):
+    assert _states(tmp_path, "fastapi", _dep(_cur(_MIXED[name]))) == {"unknown"}
+
+
+@pytest.mark.parametrize("name", sorted(_MIXED))
+def test_dependency_helper_with_an_unchecked_returned_denial(tmp_path, name):
+    source = _cur(_MIXED[name]).replace("def auth", "def verify") + "def auth(request: Request):\n    return verify(request)\n"
+    assert _states(tmp_path, "fastapi", _dep(source)) == {"unknown"}
+
+
+@pytest.mark.parametrize("name", sorted(_AFTER_LOGIN))
+def test_dependency_that_returns_a_denial_after_its_login(tmp_path, name):
+    assert _states(tmp_path, "fastapi", _dep(_cur(_AFTER_LOGIN[name]))) == {"protected"}
+
+
+@pytest.mark.parametrize("fw,answer", _CASES)
+def test_dropped_answer_beside_a_role_check(tmp_path, fw, answer):
+    helper = _check(f"if not {{U}}:\n    {answer}\nif not request.headers.get('Admin'):\n    {{D}}")
+    assert _states(tmp_path / "a", fw, _files(fw, helper, "check(request)")) == {"unknown"}
+    assert _states(tmp_path / "b", fw, _files(fw, helper, "return check(request)")) == {"protected"}
+
+
+@pytest.mark.parametrize("fw,answer", _CASES)
+def test_hook_that_drops_an_answer_beside_a_role_check(tmp_path, fw, answer):
+    admin = "current_user.is_admin" if fw == "flask" else "request.user.is_staff"
+    hook = f"if not {{U}}:\n    {answer.replace('return ', '')}\nelif not {admin}:\n    {{D}}"
+    assert _states(tmp_path, fw, _files(fw, "", hook)) == {"unknown"}
+
+
+# -- a second way out beside a login test ---------------------------------------
+
+_X = "request.headers.get('X-Internal')"
+_SECOND = {
+    "after_login_test": _check(f"if {{U}}:\n    return\nif {_X}:\n    return\n{{D}}"),
+    "token_present": _check(f"if {{U}}:\n    return\nif {_TOK}:\n    return\n{{D}}"),
+    "method": _check("if {U}:\n    return\nif request.method == 'GET':\n    return\n{D}"),
+    "in_or": _check(f"if {{U}} or {_X}:\n    return\n{{D}}"),
+    "elif_else": _check(f"if {{U}}:\n    return\nelif {_X}:\n    return\nelse:\n    {{D}}"),
+    "nested": _check(f"if not {{U}}:\n    if not {_X}:\n        {{D}}"),
+}
+
+
+@pytest.mark.parametrize("fw", _WEB)
+@pytest.mark.parametrize("name", sorted(_SECOND))
+def test_helper_with_a_second_way_out(tmp_path, fw, name):
+    assert _states(tmp_path, fw, _files(fw, _SECOND[name], "check(request)")) == {"unknown"}
+
+
+@pytest.mark.parametrize("fw", _WEB)
+def test_user_looked_up_in_a_conditional_expression(tmp_path, fw):
+    helper = ("from models import User\n" + _check(
+        "uid = request.session.get('uid')\nuser = User.query.get(uid) if uid else None\n"
+        "if user is None:\n    request.session.clear()\n    {D}"))
+    files = _files(fw, helper.replace("request.session", "session") if fw == "flask" else helper, "check(request)")
+    files["models.py"] = "class User:\n    pass\n"
+    assert _states(tmp_path, fw, files) == {"protected"}
+
+
+# -- an answer kept on an object is not sent ------------------------------------
+
+def test_answer_stored_on_the_request(tmp_path):
+    helper = ("def account(request):\n    if not request.user.is_authenticated:\n"
+              "        return JsonResponse({}, status=401)\n    return request.user.pk\n")
+    files = _files("django", helper, "request.account = account(request)")
+    assert _states(tmp_path, "django", files) == {"unknown"}
+
+
+@pytest.mark.parametrize("target", ["request.state.err", "request.state.seen['err']"])
+def test_answer_stored_on_request_state(tmp_path, target):
+    helper = ("async def account(request):\n    if not request.user.is_authenticated:\n"
+              "        return JSONResponse({}, status_code=401)\n")
+    files = _files("fastapi", helper, f"{target} = await account(request)")
+    assert _states(tmp_path, "fastapi", files) == {"unknown"}
+
+
+@pytest.mark.parametrize("fw", _WEB)
+def test_very_long_expression_in_a_helper(tmp_path, fw):
+    helper = _check("x = " + " + ".join(["'a'"] * 1000) + "\n" + _REAL)
+    states = _states(tmp_path, fw, _files(fw, helper, "check(request)"))
+    assert states <= {"protected", "unknown"}
