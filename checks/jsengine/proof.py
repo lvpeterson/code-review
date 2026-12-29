@@ -10,14 +10,20 @@ where the value comes from, never by its name alone:
 
 Everything else (raw request data, imported values, config, environment variables, lookups) is
 not a term. A condition IMPLIES a state when that state of the condition proves authentication.
+
+A token is request data. What a first-party function gives for a token is request data only when
+everything it may return comes from the request or is a value no verifier accepts (`_Returns`):
+a helper that falls back to a value of the project supplies the token itself.
 """
 from __future__ import annotations
 
 import re
 
 from checks.jsengine import assumptions, verifiers
-from checks.jsengine.bindings import origins
-from checks.jsengine.exprs import chain, is_name, is_null, is_undefined, literal_bool, nodes, prop_of, text
+from checks.jsengine.bindings import _stmts, origins
+from checks.jsengine.exprs import (chain, is_name, is_null, is_undefined, literal_bool, nodes, pattern_names,
+                                   prop_of, text)
+from checks.jsengine.localdefs import index_for
 
 SESSION_KEYS = {"user", "userId", "user_id", "uid", "accountId", "authenticated", "isAuthenticated",
                 "loggedIn", "isLoggedIn"}
@@ -74,6 +80,216 @@ def _empty_string(e) -> bool:
     return isinstance(e, dict) and e.get("k") == "str" and e.get("v") == ""
 
 
+# What a value may be: nothing a verifier accepts, data of the request (or nothing), or anything else.
+# Of several outcomes the highest counts.
+_NONE, _REQ, _OTHER = 0, 1, 2
+# string methods whose other arguments end up in the result, and the index of the first such argument
+_MIXING = {"concat": 0, "replace": 1, "replaceAll": 1, "reduce": 1, "padStart": 1, "padEnd": 1}
+_FILLING = {"push", "unshift", "splice", "set", "append"}
+
+
+class _Returns:
+    """What the values of one function may be, given what its parameters stand for."""
+
+    def __init__(self, prover, rel, fn, names: dict, depth: int, stack: tuple):
+        self.pr, self.model, self.rel, self.fn = prover, prover.f.model, rel, fn
+        self.names, self.depth, self.stack = names, depth, stack  # names: parameter or request name -> status
+        self.locals = index_for(self.model, rel)
+        self.memo: dict = {}  # sym -> what the local may be
+        self.cuts = 0  # cycles met: a value found through one is not kept
+        self._nodes: list | None = None
+
+    def body(self) -> list:
+        if self._nodes is None:
+            self._nodes = [n for n in nodes(self.fn.body) if n.get("k") in ("assign", "assignx", "call")]
+        return self._nodes
+
+    def own(self, callee) -> list:
+        """[(file, function)] of the first-party functions a callee may be."""
+        guard = self.pr.f.env.guard
+        found = origins(self.model, self.rel, callee, self.fn)
+        if guard is not None:
+            found = guard.unwrap(found)
+        out = []
+        for o in found:
+            target = self.model.ir.get(o.file) if o.kind == "func" else None
+            h = target.function(o.key) if target else None
+            if h is not None:
+                out.append((o.file, h))
+        more = getattr(guard, "own_functions", None)
+        return out or (more(self.rel, self.fn, callee) if more else [])
+
+    def called(self, functions: list, args: list) -> int:
+        """What a call of one of `functions` with `args` may give."""
+        from checks.jsengine.flow import MAX_HELPER_DEPTH  # flow imports this module
+
+        if self.depth >= MAX_HELPER_DEPTH:
+            return _OTHER
+        spread = any(a.get("k") == "spread" for a in args)
+        given = [self.value(a) for a in args]
+        return max(self._function(rel, h, given, spread) for rel, h in functions)
+
+    def _function(self, rel, h, given: list, spread: bool) -> int:
+        if (rel, h.id) in self.stack or self.model.ir[rel].too_deep:
+            return _OTHER
+        names: dict = {}
+        for at, q in enumerate(h.params):
+            got = _OTHER if spread else given[at] if at < len(given) else _NONE
+            pattern = q.pattern or {}
+            if pattern.get("k") == "assignx":  # a default stands in when nothing is sent
+                default, pattern = pattern.get("value") or {}, pattern.get("target") or {}
+                if not (default.get("k") == "null" or is_undefined(default) or literal_bool(default) is False
+                        or _empty_string(default)):
+                    got = _OTHER
+            if q.name:
+                names[q.name] = got
+            for nm, _, dflt in pattern_names(pattern):
+                names[nm.get("id")] = _OTHER if dflt else got
+        memo = self.model.cache.setdefault("jsflow_returns", {})
+        guard = self.pr.f.env.guard
+        key = (rel, h.id, tuple(sorted(names.items())), self.depth, guard.key if guard is not None else None)
+        if key not in memo:
+            memo[key] = _OTHER  # while it is being read
+            inner = _Returns(self.pr, rel, h, names, self.depth + 1, self.stack + ((rel, h.id),))
+            memo[key] = max((inner.value(s["e"]) for s in _stmts(h.body) if s.get("k") == "return" and s.get("e")),
+                            default=_NONE)
+        return memo[key]
+
+    def value(self, e, seen=frozenset()) -> int:
+        if not isinstance(e, dict):
+            return _OTHER
+        k = e.get("k")
+        if k == "null" or literal_bool(e) is False or is_undefined(e) or _empty_string(e):
+            return _NONE
+        if k == "num":
+            return _OTHER if e.get("v") else _NONE
+        if k == "name":
+            return self._name(e, seen)
+        if k == "member":
+            return max([self.value(e.get("obj"), seen), *(self.value(v, seen | {path}) for path, v in
+                                                          self._written(e) if path not in seen)])
+        if k in ("await", "spread"):
+            return self.value(e.get("e"), seen)
+        if k == "assignx":
+            return self.value(e.get("value"), seen)
+        if k == "seq" and e.get("items"):
+            return self.value(e["items"][-1], seen)
+        if k == "cond":
+            return max(self.value(e.get("then"), seen), self.value(e.get("else"), seen))
+        if k == "unary":
+            if e.get("op") == "void":
+                return _NONE
+            return self.value(e.get("e"), seen) if e.get("op") in ("+", "-") else _OTHER
+        if k == "bin":
+            op = e.get("op")
+            if op == "&&":  # a falsy left side is no token
+                return self.value(e.get("r"), seen)
+            if op in ("||", "??"):
+                return max(self.value(e.get("l"), seen), self.value(e.get("r"), seen))
+            return self._joined([e.get("l"), e.get("r")], seen) if op == "+" else _OTHER
+        if k == "tpl" and not e.get("tag"):
+            return self._joined([{"k": "str", "v": p} if isinstance(p, str) else p for p in e.get("parts") or []], seen)
+        if k == "arr":
+            return max((self.value(x, seen) for x in e.get("items") or []), default=_NONE)
+        if k == "obj":
+            values = [p.get("value") for p in e.get("props") or []]
+            got = self._joined(values, seen) if values else _OTHER
+            return got
+        if k == "new":
+            return _REQ if any(self.value(a, seen) == _REQ for a in e.get("args") or []) else _OTHER
+        if k == "call":
+            return self._call(e, seen)
+        return _OTHER
+
+    def _joined(self, parts: list, seen) -> int:
+        """Texts put together: a literal beside request data is allowed, on its own it is a value."""
+        rest = [p for p in parts if not (isinstance(p, dict) and p.get("k") == "str")]
+        got = max((self.value(p, seen) for p in rest), default=_NONE)
+        literal = any(isinstance(p, dict) and p.get("k") == "str" and p.get("v") for p in parts)
+        return _OTHER if literal and got == _NONE else got
+
+    def _call(self, e, seen) -> int:
+        callee, args = e.get("callee") or {}, e.get("args") or []
+        receiver = self.value(callee.get("obj"), seen) if callee.get("k") == "member" else None
+        functions = self.own(callee)
+        if functions:
+            if receiver != _REQ and not any(self.value(a, seen) == _REQ for a in args):
+                return _OTHER  # not given the request
+            return self.called(functions, args)
+        if receiver in (_NONE, _REQ):
+            prop = prop_of(callee)
+            if prop in ("then", "catch", "finally"):
+                return _OTHER
+            if prop in _MIXING:
+                mixed = [a for a in args[_MIXING[prop]:] if a.get("k") not in ("str", "func")]
+                return max([receiver, *(self.value(a, seen) for a in mixed)])
+            return receiver
+        # a package or something unresolved: as for the verifier's own argument
+        given = [self.value(a, seen) for a in args]
+        return _REQ if _REQ in given else _OTHER
+
+    def _name(self, e, seen) -> int:
+        ident, sym = e.get("id"), e.get("sym")
+        if sym in seen:
+            self.cuts += 1
+            return _NONE  # counted where it was first met
+        if sym in self.memo:
+            return self.memo[sym]
+        before = self.cuts
+        got = self._bound(e, seen | {sym} if sym else seen)
+        if sym and self.cuts == before:
+            self.memo[sym] = got
+        return got
+
+    def _bound(self, e, seen) -> int:
+        ident, sym = e.get("id"), e.get("sym")
+        rec = self.locals.by_sym.get(sym or "")
+        if rec is None:
+            if ident not in self.names:
+                return _OTHER
+            # a parameter: what it is given, and whatever is assigned to it
+            assigned = self.locals.assigns.get(sym or "", [])
+            bound = sum(1 for q in self.fn.params if q.name == ident) \
+                + sum(1 for q in self.fn.params for nm, _, _ in pattern_names(q.pattern) if nm.get("id") == ident)
+            if bound and self.locals.total(self.fn.id, ident) - bound != len(assigned):
+                return _OTHER
+            return max([self.names[ident], *(self.value(v, seen) for v in assigned)])
+        values, _ = self.locals.values(e)
+        fid, name, _, _, default = rec
+        # `values` is all of them when every write is counted: an array item has no key to read
+        if default or len(values) != self.locals.total(fid, name) or self._filled(ident):
+            return _OTHER
+        return max((self.value(v, seen) for v in values), default=_NONE)
+
+    def _written(self, e):
+        """(path, value) of the assignments to the property `e` reads, or to one above it."""
+        base, props = chain(e)
+        if not is_name(base):
+            return
+        for n in self.body():
+            if n.get("k") in ("assign", "assignx") and (n.get("target") or {}).get("k") == "member":
+                top, path = chain(n["target"])
+                if is_name(top, base.get("id")) and props[:len(path)] == path:
+                    yield f"{id(n)}", n.get("value")
+
+    def _filled(self, ident) -> bool:
+        """Is a property of the local `ident` assigned, or something added to it?"""
+        for n in self.body():
+            k = n.get("k")
+            if k in ("assign", "assignx"):
+                base = n.get("target")
+                if (base or {}).get("k") == "member" and is_name(chain(base)[0], ident):
+                    return True
+            elif k == "call":
+                callee, args = n.get("callee") or {}, n.get("args") or []
+                if callee.get("prop") in _FILLING and is_name(callee.get("obj"), ident):
+                    return True
+                if callee.get("prop") == "assign" and is_name(callee.get("obj"), "Object") \
+                        and args and is_name(args[0], ident):
+                    return True
+        return False
+
+
 def _both(a, b):
     return f"{a} and {b}" if a and b else None
 
@@ -84,6 +300,7 @@ class Prover:
 
     def __init__(self, f):
         self.f = f
+        self.supplied: list = []  # the helpers met that may give a token of their own
 
     @property
     def scope(self):
@@ -216,6 +433,38 @@ class Prover:
         names = self.scope.req | self.scope.derived
         return any(n.get("k") == "name" and n.get("id") in names for n in nodes(e))
 
+    def token(self, e) -> bool:
+        """`derived(e, "token")` for what a verifier is given; a helper that stops it is named."""
+        before = len(self.supplied)
+        if self.derived(e, "token"):
+            return True
+        self._name_helpers(before)
+        return False
+
+    def supplies(self, e) -> bool:
+        """Is `e` what a helper gives that may supply the token itself?"""
+        before = len(self.supplied)
+        if self.derived(e, "token") or len(self.supplied) == before:
+            return False
+        self._name_helpers(before)
+        return True
+
+    def _name_helpers(self, since: int) -> None:
+        for name in self.supplied[since:]:
+            self.f.res.refused.add(f"{name}(...) may give a token that does not come from the request")
+
+    def _own_token(self, e) -> bool:
+        """False when the call `e` is of a first-party function that may return something else than
+        request data or nothing."""
+        names = dict.fromkeys(self.scope.req | self.scope.derived, _REQ)
+        here = _Returns(self, self.f.rel, self.scope.fn, names, self.f.depth, ())
+        callee = e.get("callee") or {}
+        functions = here.own(callee)
+        if not functions or here.called(functions, e.get("args") or []) != _OTHER:
+            return True
+        self.supplied.append(text(callee))
+        return False
+
     def derived(self, e, mode, seen=()) -> bool:
         """Does the value of `e` come from the request? `mode` "token" lets any call of the
         request data count; "cmp" (secret comparison) allows only plain wrappers and literal
@@ -248,10 +497,11 @@ class Prover:
         if k == "call":
             callee = e.get("callee") or {}
             args = e.get("args") or []
-            if callee.get("k") == "member" and self.derived(callee.get("obj"), mode, seen):
-                return True
+            through = callee.get("k") == "member" and self.derived(callee.get("obj"), mode, seen)
             if mode == "token":
-                return any(self.derived(a, mode, seen) for a in args)
+                return (through or any(self.derived(a, mode, seen) for a in args)) and self._own_token(e)
+            if through:
+                return True
             wrapper = (callee.get("k") == "name" and callee.get("id") in _CMP_WRAPPERS) or self._buffer_from(e)
             return bool(wrapper and args and self.derived(args[0], mode, seen))
         return False

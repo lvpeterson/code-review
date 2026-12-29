@@ -20,7 +20,7 @@ from __future__ import annotations
 import dataclasses
 import re
 
-from checks.jsengine import auth, flow, inventory, keys, objuse, passport_reg, verifiers
+from checks.jsengine import auth, classes, flow, inventory, keys, objuse, passport_reg, verifiers
 from checks.jsengine.auth import AuthState, _Cls
 from checks.jsengine.bindings import origins, resolve_objects, resolve_value
 from checks.jsengine.classes import classes_of, find_class
@@ -484,6 +484,27 @@ class _NestGuard:
     def derives(self, f, a) -> bool:
         return f.pr.derived(a, "token")
 
+    def own_functions(self, rel, fn, callee) -> list:
+        """[(file, method)] of `this.<method>` of the guard or its base, and of
+        `this.<injected>.<method>` when the injected class is the project's."""
+        obj = callee.get("obj") or {}
+        if is_name(obj, "this"):
+            hit = next(((r, m) for r, c in self.chain if (m := _method(self.model, r, c, callee.get("prop")))), None)
+            return [hit] if hit else []
+        if obj.get("k") != "member" or not is_name(obj.get("obj"), "this"):
+            return []
+        for crel, cls in self.chain:
+            ctor = _constructor(self.model, crel, cls)
+            if ctor is None or not any(p.name == obj.get("prop") for p in ctor.params):
+                continue
+            kind = _declared_type(self.model, crel, ctor, obj["prop"])
+            if kind is None:
+                break
+            found = classes.find_class_named(self.model, crel, kind)
+            hit = found and _method(self.model, found[0], found[1], callee.get("prop"))
+            return [(found[0], hit)] if hit else []
+        return []
+
     def write(self, *_):
         return None
 
@@ -513,7 +534,7 @@ class _NestGuard:
         if not any(f.scope.fn.id in c.methods or f.top_fn.id in c.methods for _, c in self.chain):
             return None
         args = call.get("args") or []
-        if not args or any(a.get("k") == "spread" for a in args) or not f.pr.derived(args[0], "token"):
+        if not args or any(a.get("k") == "spread" for a in args) or not f.pr.token(args[0]):
             return None
         prop = obj.get("prop")
         if _injected(self.model, self.chain, prop) != _JWT_SERVICE or prop in _facts(self.model).jwt_fields \

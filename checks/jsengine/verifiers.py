@@ -163,7 +163,7 @@ def _conditions(f, spec: Spec, args: list) -> bool:
     if len(args) <= spec.token or any(a.get("k") == "spread" for a in args):
         return False
     tok = _token_expr(f, spec, args[spec.token])
-    if tok is None or not f.pr.derived(tok, "token"):
+    if tok is None or not f.pr.token(tok):
         return False
     if spec.key is not None and (len(args) <= spec.key or _bad_key(f, args[spec.key])):
         return False

@@ -56,6 +56,21 @@ def find_class(model, origin) -> tuple[str, ClassIR] | None:
     return (rel, hits[0]) if len(hits) == 1 else None
 
 
+def find_class_named(model, rel: str, name: str) -> tuple[str, ClassIR] | None:
+    """The first-party class that the type `name` means in the file `rel`."""
+    from checks.jsengine.bindings import origins  # bindings imports this module
+
+    local = next((c for c in model.ir[rel].classes if c.name == name), None)
+    if local is not None:
+        return rel, local
+    top = model.ir[rel].function(model.ir[rel].top)
+    for o in origins(model, rel, {"k": "name", "id": name, "sym": None, "line": 0}, top):
+        found = find_class(model, o) if o.kind == "class" else None
+        if found:
+            return found
+    return None
+
+
 def base_origins(model, rel: str, cls: ClassIR) -> list:
     from checks.jsengine.bindings import origins  # bindings imports this module
 

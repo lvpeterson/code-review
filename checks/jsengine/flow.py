@@ -714,7 +714,7 @@ class Flow:
                 res.add(q.name)
             # a guard may also tell that a local value comes from the request
             derives = getattr(self.env.guard, "derives", None)
-            if self.pr.contains_request(a) or derives and derives(self, a):
+            if self.pr.contains_request(a) and not self.pr.supplies(a) or derives and derives(self, a):
                 derived.add(q.name)
         client = self.env.guard.client_params(self, h, call) if self.env.guard is not None else frozenset()
         key = (rel, h.id, tuple(sorted(req)), tuple(sorted(res)), tuple(sorted(derived)), client, self.env.style,
