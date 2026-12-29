@@ -17,6 +17,8 @@ from checks.php.files import read
 from checks.php.harmless import (CLIENT, HARMLESS_CALLS, HARMLESS_CLASSES, HARMLESS_METHODS, INERT, LOOKED_AT,
                                  PURE_CALLS, PURE_METHODS, VALUE_CLASSES)
 from checks.php.login import EFFECT, PROOF, UNKNOWN, Login, Step, judge
+from checks.php.login_seen import LoginSeen
+from checks.php.nodes import _EXITS, _children, _exits, _named_call, _operator
 from checks.php.pages import Page, framework_files, pages
 from checks.php.parse import _preorder, node_text
 from checks.php.project import (_CALLS, _CLASSES, _INCLUDES, Budget, Func, PhpFile, Project, _arguments, _bare,
@@ -35,11 +37,10 @@ _CHECKS = 50            # PHP-AUTHZ-004 of one file
 _EXTENSION = re.compile(r"\.([A-Za-z0-9_]{1,12})$")
 _PHP_EXTENSIONS = frozenset({"php", "php3", "php4", "php5", "php6", "php7", "php8", "phtml", "inc", "module",
                              "install", "theme", "profile", "engine"})
-_NAMES = frozenset({"name", "qualified_name", "relative_name"})
 _SKIPPED = frozenset({"function_definition", "namespace_use_declaration", "const_declaration", "comment", "php_tag",
                       "empty_statement", "anonymous_function", "arrow_function", *_CLASSES} - {"anonymous_class"})
 _BLOCKS = frozenset({"compound_statement", "colon_block"})
-_EXITS = frozenset({"exit", "die"})
+_PLACE = re.compile(r" ?\(([^()]*):(\d+)\)| at (\S+):(\d+)")     # the file and line in a reason
 _BLANK = "﻿ \t\r\n"
 
 # methods that read or change data: on an object that is not known they are taken to be a database's, when the
@@ -185,37 +186,6 @@ def _chosen(tree, node: Node | None, tainted) -> bool:
     if root.type != "variable_name" or node_text(tree, root)[1:] in CLIENT | {"_SESSION", "_SERVER"}:
         return False
     return not _SELECTOR.search(node_text(tree, index)) and tainted(index)
-
-
-def _operator(tree, node: Node) -> str:
-    found = node.child_by_field_name("operator")
-    return node_text(tree, found).lower() if found is not None else ""
-
-
-def _children(node: Node) -> list:
-    return [c for c in node.named_children if c.type != "comment"]
-
-
-def _named_call(tree, node: Node | None) -> str:
-    """The lower case name of a call of a function by its name, else ""."""
-    if node is None or node.type != "function_call_expression":
-        return ""
-    function = node.child_by_field_name("function")
-    if function is None or function.type not in _NAMES:
-        return ""
-    return node_text(tree, function).rpartition("\\")[2].lower()
-
-
-def _exits(tree, node: Node) -> bool:
-    """A statement that ends the request."""
-    if node.type == "exit_statement":
-        return True
-    if node.type != "expression_statement" or not _children(node):
-        return False
-    inner = _bare(_children(node)[0])
-    if inner is None:
-        return False
-    return inner.type == "name" and node_text(tree, inner).lower() in _EXITS or _named_call(tree, inner) in _EXITS
 
 
 def _last(node: Node | None) -> Node | None:
@@ -1433,6 +1403,8 @@ class _Judged:
         self.json = any(u.json for u in units)
         self.html = any(u.html for u in units)
         self.functions = [k for k in keys if not isinstance(k, str)]
+        self.looked = bool(units)           # whether it was looked through for a login check
+        self.seen: dict | None = None       # the one that was found on the way to an unknown page
 
 
 _TOO_DEEP = "some code is nested too deeply to follow"
@@ -1463,7 +1435,45 @@ def judged(project: Project) -> list[_Judged]:
             # what the judges have kept so far may be half done, so no later page is judged with it
             out += [_Judged(p, Login("unknown", _TOO_DEEP), [], []) for p in found[at:]]
             break
+    _name_checks(out, reach, budget)
     return out
+
+
+def _name_checks(found: list[_Judged], reach: _Reach, budget: Budget) -> None:
+    """Puts the login check that was seen on each unknown page. After all pages are judged, so that it cannot change
+    what the judges found."""
+    looking = LoginSeen(reach)
+    for item in found:
+        if item.login.state != "unknown" or not item.looked:
+            continue
+        item.looked = False
+        if budget.spent():
+            continue
+        try:
+            item.seen = looking.find(item.page.file)
+        except RecursionError:
+            continue
+        item.looked = True
+
+
+def _why_unknown(item: _Judged) -> dict:
+    """Why a page is unknown, for the reports: the check that was found, and one or two causes with their place."""
+    causes = []
+    for reason in item.login.why.split("; ")[:2]:
+        place = _PLACE.search(reason)
+        file, line = (place[1] or place[3], int(place[2] or place[4])) if place else (None, None)
+        text = _PLACE.sub("", reason)
+        causes.append({"key": text, "text": text, "file": file, "line": line})
+    return {"check_found": item.seen, "causes": causes}
+
+
+def _said(item: _Judged) -> str:
+    if not item.looked:
+        return ""
+    if item.seen is None:
+        return " No login check found."
+    return (f" Login check seen: {item.seen['name']} ({item.seen['file']}:{item.seen['line']}), but the scanner could "
+            "not confirm that it stops visitors who are not logged in.")
 
 
 def _judge_page(project: Project, page: Page, proof: _Proof, reach: _Reach, guards: dict) -> _Judged:
@@ -1500,6 +1510,8 @@ def routes(found: list[_Judged]) -> list[Route]:
         meta = {"auth": {"state": login.state, "source": login.why if login.state == "protected" else "none",
                          "reasons": [login.why], "notes": []},
                 "auth_state": login.state}
+        if login.state == "unknown" and item.looked:
+            meta["auth"]["why_unknown"] = _why_unknown(item)
         if login.state == "protected":
             meta["auth_source"] = login.why
         elif login.state == "unknown":
@@ -1534,9 +1546,10 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
             func.node.start_point[0] < line <= func.node.end_point[0] + 1
             for func in item.functions for line in lines.get(func.file, ()))
         if state == "unknown":
-            why[re.sub(r" ?\([^()]*:\d+\)| at \S+:\d+", "", item.login.why.split("; ")[0])] += 1
+            why[_PLACE.sub("", item.login.why.split("; ")[0])] += 1
             title = "Whether this page needs a login could not be determined"
-            text = f"{route.path}: whether a login is required is not known: {item.login.why}. Check it by hand."
+            text = (f"{route.path}: whether a login is required is not known: {item.login.why}.{_said(item)} "
+                    "Check it by hand.")
         elif state == "unprotected" and (item.changes or item.by_id or reached):
             does = "changes data or touches files" if item.changes else \
                 "loads a record that the client chooses" if item.by_id else "has another finding"
@@ -1552,10 +1565,12 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
     skipped = framework_files(project)
     # also with no page at all, so that none is missing without a word; a file of an open tag says nothing
     if any(c.type != "php_tag" for f in project.files.values() for c in _children(f.tree.root)):
+        seen = sum(item.seen is not None for item in found)
+        named = f" ({seen} of them with a login check that was seen but not confirmed)" if seen else ""
         reasons = "; ".join(f"{text} ({n})" for text, n in why.most_common(_PLACES))
         notes.append(f"Login of plain PHP pages ({len(found)}): {states['protected']} protected, "
                      f"{states['unprotected']} unprotected ({quiet} of them open with no finding), "
-                     f"{states['unknown']} unknown{' -- ' + reasons if reasons else ''}. Protected means a login is "
+                     f"{states['unknown']} unknown{named}{' -- ' + reasons if reasons else ''}. Protected means a login is "
                      "required, not that it is the right one. Files that only define things or are only included "
                      "are not counted as pages.")
         if found:

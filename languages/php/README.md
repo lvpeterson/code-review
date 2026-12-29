@@ -247,6 +247,16 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
   `auto_prepend_file` in `.htaccess`, `.user.ini` or `php.ini`. A password that
   is a plain word compared with `$_GET['action']` and the like, or a secret
   looked up in a column and request key that do not name it, is missed.
+- **What was seen on an unknown page.** AUTH-001 and
+  `meta["auth"]["why_unknown"]` name the login check the page runs into, with
+  its file and line, or say that none was found. It is a hint for the check by
+  hand, never a proof, and the page stays unknown. A check counts when the page
+  reaches it through includes and calls that are one file or function of the
+  project, and when it can end the request: a test of a `$_SESSION` key, or
+  else a function that is named like a login check (`require_login`). A check
+  that is never called or that goes on is not named. Not seen: a page that only
+  wraps its content in `if (isset($_SESSION['uid'])) { ... }`, an API key, and
+  a check in a method of an object whose class is not known.
 - **Findings.** AUTH-001 (always REVIEW) for a page that is unknown, or
   unprotected and changes data, touches files, loads a record the client names
   or has another finding, in the page or in what it runs. Other open pages are

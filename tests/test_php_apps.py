@@ -123,7 +123,7 @@ EXPECTED = {
         ("PHP-XSS-002", "short.php", 5, "medium"),
     ],
     # not found, and only named by the note on unread code: the UPDATE of half_file.php (the line patterns do not see a
-    # variable inside a string) and the echo of utf16.php
+    # variable inside a string); utf16.php has a finding of its own
     "broken": [
         ("LANG-COV-001", "bom_crlf.php", 1, "medium REVIEW"),
         ("AUTH-001", "bom_crlf.php", 1, "low REVIEW"),
@@ -140,6 +140,7 @@ EXPECTED = {
         ("SQLI-001", "syntax_error.php", 5, "high"),
         ("SQLI-001", "syntax_error.php", 11, "medium REVIEW"),            # in the unread function, by its line
         ("PHP-XSS-001", "syntax_error.php", 14, "high"),
+        ("SCAN-READ-001", "utf16.php", 1, "medium REVIEW"),
     ],
 }
 
