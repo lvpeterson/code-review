@@ -541,15 +541,17 @@ def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_pa
     auth_meta = route.meta.get("auth") if isinstance(route.meta, dict) else None
     # A language that also fills `auth_state` (Java) keeps the row below, which shows its reason.
     state = auth_meta.get("state") if isinstance(auth_meta, dict) and not auth_state else None
+    # A finding of another language (.NET) names the action: its title says more than the general text.
+    own_title = auth_finding.title if auth_finding is not None and not auth_finding.check_id.startswith("RB-") else ""
     if state == "unknown":
         # Never render an unresolved verdict as covered.
         status_sev = auth_finding.severity if auth_finding is not None else "medium"
-        status_text = "unknown (REVIEW)"
+        status_text = own_title or "unknown (REVIEW)"
         if auth_meta.get("why_unknown"):
             status_text += " -- " + route_text(auth_meta["why_unknown"])
     elif state == "unprotected":
         status_sev = auth_finding.severity if auth_finding is not None else "medium"
-        status_text = "no authentication"
+        status_text = own_title or "no authentication"
     elif state == "anonymous":
         status_sev = "info"
         status_text = "explicitly public"

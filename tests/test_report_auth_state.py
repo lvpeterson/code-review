@@ -69,3 +69,14 @@ def test_a_language_with_its_own_auth_state_keeps_its_row_and_console(capsys):
     assert "unresolved: why it is not known (REVIEW)" in _rows(_render(route))[0]
     print_console([ScanResult(language="java", framework="spring", routes=[route])])
     assert "auth states" not in capsys.readouterr().out
+
+
+def test_another_language_keeps_the_title_of_its_own_finding():
+    """.NET fills meta["auth"]: its findings say more than the general text, and a route without one is not covered."""
+    for state, title in (("unprotected", "Unauthenticated action C.A"),
+                         ("unknown", "Authentication of C.A could not be determined")):
+        route = _route(state)
+        f = Finding("DNL-AUTHZ-001", "high", title, "d", "config/routes.rb", 2, route=route)
+        row = _rows(_render(route, [f]))[0]
+        assert title in row and 'data-severity="high"' in row
+        assert "covered" not in _rows(_render(_route(state)))[0]
