@@ -17,9 +17,9 @@ _UNRESOLVED = (" (unresolved)", " (reflection)")
 LIMITS_NOTE = (
     "Injection rules (SQL, command, path, SSRF) can miss a flow through: second-order (stored) data; "
     "a Feign client with a URI parameter; sort input in a Sort or Pageable object (ORDER BY, "
-    "JAVA-INJ-002, not built); a Lombok @Builder object handed to a thread; an exception thrown in a "
-    "helper (the caller's catch is clean); a statically imported container (LIST.add(q)); a bound "
-    "request getter used as a Supplier (request::getQueryString); a builder alias (c = b; c.host(q)); "
+    "JAVA-INJ-002, not built); a Lombok @Builder object handed to a thread; exception messages (from "
+    "library calls or helpers) are not followed into sinks; a statically imported container "
+    "(LIST.add(q)); a bound request getter used as a Supplier (request::getQueryString); a builder alias (c = b; c.host(q)); "
     "list.toArray(arr); Files existence and metadata reads (not sinks); and reflection, which gives "
     "REVIEW only when its result is used.")
 
@@ -32,6 +32,8 @@ def _method(key: str) -> str:
 
 def _cause(hit, cut: dict) -> str:
     value = hit.taint
+    if cut.get(hit.method_key) == "time budget":
+        return "analysis stopped at the time budget"
     if hit.sink.review:
         return hit.sink.review
     for h in value.hops:

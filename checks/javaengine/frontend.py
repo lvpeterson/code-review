@@ -267,6 +267,33 @@ def _switch(node, src: bytes, ctx, ln: int) -> dict:
             "cases": cases, "line": ln}
 
 
+def _drive(steps) -> None:
+    """Run a lowering that yields the nested lowering it needs next, so that long `else if` and
+    ternary chains and deeply nested `if`s do not use one stack frame per level."""
+    stack = [steps]
+    while stack:
+        nested = next(stack[-1], None)
+        if nested is None:
+            stack.pop()
+        else:
+            stack.append(nested)
+
+
+def _ternary_steps(node, src: bytes, ctx, into: list):
+    """Append the lowered ternary to `into`; arms that are ternaries are yielded, not recursed into."""
+    try:
+        parts = [lower_expr(node.child_by_field_name("condition"), src, ctx)]
+        for name in ("consequence", "alternative"):
+            arm = node.child_by_field_name(name)
+            if arm is not None and arm.type == "ternary_expression":
+                yield _ternary_steps(arm, src, ctx, parts)
+            else:
+                parts.append(lower_expr(arm, src, ctx))
+        into.append({"k": "cond", "c": parts[0], "a": parts[1], "b": parts[2], "line": ts.line(node)})
+    except Exception:  # noqa: BLE001 -- lowering must never fail a scan
+        into.append(_unknown(node, src))
+
+
 def lower_expr(node, src: bytes, ctx) -> dict:
     """Lower an expression node. Never raises: anything unmapped (or any failure) is `unknown`."""
     if node is None:
@@ -337,9 +364,9 @@ def _lower_expr(node, src: bytes, ctx) -> dict:
         return {"k": "unary", "op": "post" + op if post else op,
                 "e": lower_expr(_kids(node)[0], src, ctx), "line": ln}
     if t == "ternary_expression":
-        return {"k": "cond", "c": lower_expr(node.child_by_field_name("condition"), src, ctx),
-                "a": lower_expr(node.child_by_field_name("consequence"), src, ctx),
-                "b": lower_expr(node.child_by_field_name("alternative"), src, ctx), "line": ln}
+        out: list = []
+        _drive(_ternary_steps(node, src, ctx, out))
+        return out[0]
     if t == "cast_expression":
         types = " & ".join(ts.text(x, src) for x in node.children_by_field_name("type"))
         return {"k": "cast", "type": types,
@@ -465,10 +492,9 @@ def _stmt(node, src: bytes, ctx) -> list[dict]:
     if t == "yield_statement":
         return [{"k": "yield", "e": _first_expr(node, src, ctx) or _unknown(node, src), "line": ln}]
     if t == "if_statement":
-        alt = node.child_by_field_name("alternative")
-        return [{"k": "if", "c": lower_expr(node.child_by_field_name("condition"), src, ctx),
-                 "then": lower_block(node.child_by_field_name("consequence"), src, ctx),
-                 "else": lower_block(alt, src, ctx) if alt is not None else None, "line": ln}]
+        out: list[dict] = []
+        _drive(_if_steps(node, src, ctx, out))
+        return out
     if t in ("while_statement", "do_statement"):
         return [{"k": "while" if t == "while_statement" else "do",
                  "c": lower_expr(node.child_by_field_name("condition"), src, ctx),
@@ -503,6 +529,26 @@ def _stmt(node, src: bytes, ctx) -> list[dict]:
         ctx.owner.inner.append(sub)
         return [{"k": "local_class", "type": sub.name, "line": ln}]
     return [_unknown(node, src)]
+
+
+def _if_steps(node, src: bytes, ctx, into: list):
+    """Append the lowered `if` to `into`; an `if` directly in one of its arms is yielded."""
+    try:
+        out = {"k": "if", "c": lower_expr(node.child_by_field_name("condition"), src, ctx),
+               "then": [], "else": None, "line": ts.line(node)}
+        for key, name in (("then", "consequence"), ("else", "alternative")):
+            arm = node.child_by_field_name(name)
+            if arm is None:
+                continue
+            out[key] = body = []
+            for child in arm.named_children if arm.type == "block" else [arm]:
+                if child.type == "if_statement":
+                    yield _if_steps(child, src, ctx, body)
+                else:
+                    body.extend(_lower_stmt(child, src, ctx))
+        into.append(out)
+    except Exception:  # noqa: BLE001 -- lowering must never fail a scan
+        into.append(_unknown(node, src))
 
 
 def lower_block(node, src: bytes, ctx=None) -> list[dict]:

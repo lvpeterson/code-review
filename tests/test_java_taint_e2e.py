@@ -84,7 +84,8 @@ def test_limits_note_is_present_and_stable():
         first, second = ([n for r in scan(app) for n in r.notes if n == rules_taint.LIMITS_NOTE]
                          for _ in range(2))
         assert first == second == [rules_taint.LIMITS_NOTE], app
-    for name in ("second-order", "URI", "ORDER BY", "@Builder", "caller's catch", "statically imported",
+    for name in ("second-order", "URI", "ORDER BY", "@Builder",
+                 "exception messages (from library calls or helpers) are not followed into sinks", "statically imported",
                  "Supplier", "c = b; c.host(q)", "Files existence", "reflection"):
         assert name in rules_taint.LIMITS_NOTE, name
 
@@ -98,3 +99,23 @@ def test_readme_counts_only_running_rules():
     assert java_row in text
     after = text[text.index("<!-- owasp-coverage:end -->"):]
     assert "`JAVA-*`" in after[:600] and "not yet switched on" in after[:600]
+
+
+def test_a_live_java_rule_would_be_counted(monkeypatch):
+    """The pending ids are named one by one: a new live `JAVA-` rule is not dropped from the count."""
+    import core.owasp_web as web
+
+    marker = "\n# Rules that are built but run in no scan yet"
+    source = Path(web.__file__).read_text(encoding="utf-8")
+    assert source.count(marker) == 1
+    probe = {"__name__": "owasp_web_probe", "__file__": web.__file__}
+    added = '\n_add(["JAVA-XYZ-999"], "A01", "A01", None)\n'
+    exec(compile(source.replace(marker, added + marker), web.__file__, "exec"), probe)
+    assert "JAVA-XYZ-999" not in probe["PENDING"]
+
+    def count(rules):
+        row = next(r for r in inv.coverage_rows(rules) if r.startswith("| java |"))
+        return int(row.split("|")[2])
+
+    monkeypatch.setattr(inv, "_family_map", lambda real=inv._family_map(): {**real, "JAVA-XYZ-999": {"java"}})
+    assert count(probe["RULES"]) == count(RULES) + 1

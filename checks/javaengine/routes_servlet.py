@@ -250,14 +250,15 @@ def _simple(name: str | None) -> str:
 
 
 def _walk(n):
-    """Every lowered node under `n`, in source order."""
-    if isinstance(n, dict):
-        yield n
-        for v in n.values():
-            yield from _walk(v)
-    elif isinstance(n, list):
-        for v in n:
-            yield from _walk(v)
+    """Every lowered node under `n`, in source order, without recursion."""
+    stack = [n]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, dict):
+            yield n
+            stack.extend(reversed([v for v in n.values() if isinstance(v, (dict, list))]))
+        elif isinstance(n, list):
+            stack.extend(reversed(n))
 
 
 def _is_call(e, name: str | None = None) -> bool:

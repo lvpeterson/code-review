@@ -129,15 +129,16 @@ def _bare(e):
 
 
 def _walk(n, skip=()):
-    if isinstance(n, dict):
-        if n.get("k") in skip:
-            return
-        yield n
-        for v in n.values():
-            yield from _walk(v, skip)
-    elif isinstance(n, list):
-        for v in n:
-            yield from _walk(v, skip)
+    stack = [n]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, dict):
+            if n.get("k") in skip:
+                continue
+            yield n
+            stack.extend(reversed([v for v in n.values() if isinstance(v, (dict, list))]))
+        elif isinstance(n, list):
+            stack.extend(reversed(n))
 
 
 def _template(value: str) -> tuple[str, bool]:

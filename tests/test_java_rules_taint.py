@@ -324,3 +324,43 @@ def test_boot3_app_parse_error_note():
     notes = [n for r in scan("boot3_app").values() for n in r.notes]
     assert ("taint analysis could not finish BrokenController.broken (parse error): findings through it are "
             "REVIEW; sinks in the part that was not read are not reported") in notes
+
+
+def _elseif(n):
+    return ('    String s = q;\n    if (q.length() == -1) { s = "a"; }\n'
+            + "".join(f'    else if (q.length() == {i}) {{ s = s + "i"; }}\n' for i in range(n)))
+
+
+def _ternary(n):
+    return "    String s = " + "".join(f'q.length() == {i} ? "x" : ' for i in range(n)) + "q;\n"
+
+
+def _nested(n):
+    return "    String s = q;\n" + "if (q.length() > 0) {\n" * n + 's = s + "i";\n' + "}\n" * n
+
+
+@pytest.mark.parametrize("body", [_elseif(2000), _ternary(2000), _nested(1000)],
+                         ids=["else-if", "ternary", "nested-if"])
+def test_very_deep_branches_are_followed(tmp_path, body):
+    text = controller('  @GetMapping("/a") void a(@RequestParam String q) throws Exception {\n'
+                      + body + "    st.execute(s);\n  }")
+    found, model = check(tmp_path, {"C.java": text})
+    assert brief(found) == [("C.java", line_of(text, "st.execute"), "JAVA-INJ-001", None)]
+    assert not any("could not finish" in n for n in model.notes)
+
+
+def test_sink_inside_very_deep_ifs(tmp_path):
+    text = controller('  @GetMapping("/a") void a(@RequestParam String q) throws Exception {\n'
+                      + "if (q.length() > 0) {\n" * 1000 + "st.execute(q);\n" + "}\n" * 1000 + "  }")
+    found, _ = check(tmp_path, {"C.java": text})
+    assert brief(found) == [("C.java", line_of(text, "st.execute"), "JAVA-INJ-001", None)]
+
+
+def test_time_budget_keeps_the_hits_of_an_unfinished_method(tmp_path, monkeypatch):
+    monkeypatch.setattr(taint_solver, "SOLVE_SECONDS", 0)
+    text = controller('  @GetMapping("/a") void a(@RequestParam String q) throws Exception {\n'
+                      "    st.execute(q);\n  }")
+    found, model = check(tmp_path, {"C.java": text})
+    assert brief(found) == [("C.java", line_of(text, "st.execute"), "JAVA-INJ-001", "REVIEW")]
+    assert "Review: analysis stopped at the time budget." in found[0].description
+    assert "taint analysis stopped at the time budget: 1 entry methods not finished" in model.notes

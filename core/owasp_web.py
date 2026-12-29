@@ -431,7 +431,12 @@ _add(["JAVA-SSRF-001"], "A01", "A10", "API7", "always")
 
 # Rules that are built but run in no scan yet (the Java engine analyzers are not registered), so the
 # README coverage table does not count them. Empty this at the switch-over.
-PENDING: frozenset[str] = frozenset(i for i in RULES if i.startswith("JAVA-"))
+# Named one by one, so that a live rule with the same prefix is still counted.
+PENDING: frozenset[str] = frozenset({
+    "JAVA-AUTHZ-001", "JAVA-AUTHZ-002", "JAVA-AUTHZ-003", "JAVA-AUTHZ-005", "JAVA-AUTHZ-007",
+    "JAVA-AUTHZ-008", "JAVA-FW-001", "JAVA-PARSE-001",
+    "JAVA-INJ-001", "JAVA-INJ-003", "JAVA-PATH-001", "JAVA-SSRF-001",
+})
 
 _PREFIX: list[tuple[str, tuple[str, str, Optional[str], str]]] = []
 

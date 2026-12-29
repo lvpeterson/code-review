@@ -32,6 +32,7 @@ from checks.javaengine.taint import (ALL, CallOutcome, Hop, MethodFacts, Origin,
 SCC_ROUNDS = taint.SCC_ROUNDS
 SOLVE_SECONDS = taint.SOLVE_SECONDS
 _FIELD_PASSES = 8          # reruns while new fields keep turning out tainted
+_OUT_OF_TIME = "time budget"
 _SYMBOLIC = ("param", "field")
 _IMMUTABLE_HOLDERS = frozenset({"String", "Path", "File", "URI"})
 _ACCESSOR = re.compile(r"(set|get|is)([A-Z_$][\w$]*)\Z")
@@ -319,6 +320,10 @@ class _Solver:
     def walk(self, t: TypeDecl, m: Method, seeds: dict[str, Taint], on_call=None):
         """One walk of `m`: its facts and every field write, callee writes included."""
         self.check_time()
+        return self.walk_now(t, m, seeds, on_call)
+
+    def walk_now(self, t: TypeDecl, m: Method, seeds: dict[str, Taint], on_call=None):
+        """`walk` whatever the time."""
         f = self.index.file_of(t)
         env = TypeEnv(self.index, f, t, m)
         writes: dict[str, Taint] = {}
@@ -779,19 +784,24 @@ class _Solver:
                     origins.add(o)
         return replace(chosen, sink=sink, taint=replace(chosen.taint, origins=frozenset(origins)))
 
-    def run_seed(self, seed: Seed) -> None:
+    def run_seed(self, seed: Seed, late: bool = False) -> None:
+        """Walk an entry method with its real taint. `late` is for one the time budget left
+        unfinished: its own body is still walked, with the callee summaries already solved, and
+        everything from it needs review."""
         t = self.types.get((seed.file, seed.type_q))
         if t is None:
             return
         m = seed.method
         if m.body is None:
             return
-        self.solve_from(self.node(t, m))
+        if not late:
+            self.solve_from(self.node(t, m))
         seeds = {p.name: seed.params[i] for i, p in enumerate(m.params) if i in seed.params}
-        facts, writes = self.walk(t, m, seeds)
-        found, cut = facts.sink_hits, facts.cut
+        facts, writes = (self.walk_now if late else self.walk)(t, m, seeds)
+        found, cut = facts.sink_hits, _OUT_OF_TIME if late else facts.cut
         if cut:
-            self.mark_cut(_Node(t, m), cut)
+            if not late:          # the note on the time budget counts these instead
+                self.mark_cut(_Node(t, m), cut)
             found = [replace(h, taint=_review(h.taint)) for h in found]
             writes = {k: _review(v) for k, v in writes.items()}
         self.record_writes(writes)
@@ -903,7 +913,13 @@ def solve(model, seeds: list[Seed], fields: dict[str, Taint] | None = None) -> S
     except _Expired:
         unfinished = ordered[done:]
         for seed in unfinished:
-            solver.cut_methods.setdefault(f"{seed.type_q}#{seed.method.name}:{seed.method.line}", "time budget")
+            solver.cut_methods.setdefault(f"{seed.type_q}#{seed.method.name}:{seed.method.line}", _OUT_OF_TIME)
+        # What such a method reaches in its own body is still reported, within a tenth more time.
+        grace = time.monotonic() + max(5.0, SOLVE_SECONDS / 10)
+        for seed in unfinished:
+            if time.monotonic() >= grace:
+                break
+            solver.run_seed(seed, late=True)
         if unfinished:
             notes.append(f"taint analysis stopped at the time budget: {len(unfinished)} entry methods not finished")
         else:

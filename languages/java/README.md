@@ -332,7 +332,8 @@ Building a path or a URL is not a sink; using it is.
   (`JAVA-INJ-002` is not built); a request string concatenated into one is
   reported as SQL injection.
 - A Lombok `@Builder` object handed to a thread.
-- An exception thrown in a helper does not carry taint to the caller's `catch`.
+- Exception messages (from library calls or helpers) are not followed into
+  sinks: `Integer.parseInt(q)` then `e.getMessage()` in SQL is missed.
 - A statically imported container (`LIST.add(q)`).
 - A bound request getter used as a `Supplier` (`request::getQueryString`).
 - A builder alias: `c = b; c.host(q)`, then `b` is used.
@@ -368,8 +369,11 @@ high may be right.
 200,000 syntax nodes per method, 64 passes over a loop, 24 rounds for a
 recursive group, 120 seconds for the project, 20 steps kept per trace and 32
 inputs tracked per value. Mapper XML is read up to 5 MB, 64 levels and 20,000
-elements per statement. Running out gives REVIEW or a scan note, never a clean
-result for the part that was read.
+elements per statement. Running out gives REVIEW or a scan note. An entry method
+not finished at the time budget still has its own body walked (for up to a tenth
+more time, at least 5 seconds, over all such methods): sinks that walk reaches
+are REVIEW, sinks behind calls not yet analysed are not reported, and the note
+counts the unfinished methods.
 
 ## What's not covered at all
 

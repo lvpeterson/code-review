@@ -139,6 +139,23 @@ def _with_head(value: Taint, head: str | None, fixed: bool) -> Taint:
                    bare_base=value.bare_base or (head is not None and head.endswith(_CONFIG + _MORE)))
 
 
+def _over_arms(e: dict | None, leaf: Callable, join: Callable):
+    """`leaf` of every arm of a ternary chain, joined pairwise with `join`, without recursion."""
+    done: list = []
+    stack: list = [(e, False)]
+    while stack:
+        node, ready = stack.pop()
+        inner = _uncast(node)
+        if ready:
+            b, a = done.pop(), done.pop()
+            done.append(join(a, b))
+        elif isinstance(inner, dict) and inner.get("k") == "cond":
+            stack += [(inner, True), (inner.get("b"), False), (inner.get("a"), False)]
+        else:
+            done.append(leaf(node))
+    return done[0]
+
+
 def _sink_rows(rows, key) -> dict[str, list[Sink]]:
     out: dict[str, list[Sink]] = {}
     for row in rows:
@@ -530,11 +547,33 @@ class _Walk:
 
     # -- statements ----------------------------------------------------
 
+    def drive(self, steps) -> None:
+        """Run a walk that yields the nested walk it needs next, so that long `else if` and ternary
+        chains and deeply nested `if`s do not use one stack frame per level."""
+        stack = [steps]
+        try:
+            while stack:
+                nested = next(stack[-1], None)
+                if nested is None:
+                    stack.pop()
+                else:
+                    stack.append(nested)
+        finally:
+            while stack:          # cut short: close the open scopes, innermost first
+                stack.pop().close()
+
     def block(self, stmts: list | None) -> None:
+        self.drive(self.block_steps(stmts))
+
+    def block_steps(self, stmts: list | None):
         self.push()
         try:
             for s in stmts or []:
-                self.stmt(s)
+                if s.get("k") == "if":
+                    self.step()
+                    yield self.if_steps(s)
+                else:
+                    self.stmt(s)
         finally:
             self.pop()
 
@@ -577,7 +616,7 @@ class _Walk:
             self.eval(s.get("c"))
             self.eval(s.get("msg"))
         elif k == "if":
-            self.if_(s)
+            self.drive(self.if_steps(s))
         elif k in ("while", "do", "for", "foreach"):
             self.loop(s)
         elif k == "switch":
@@ -598,7 +637,7 @@ class _Walk:
         elif k == "unknown":
             self.opaque_stmt(s, line)
 
-    def if_(self, s: dict) -> None:
+    def if_steps(self, s: dict):
         cond = s.get("c")
         self.eval(cond)
         negated = isinstance(cond, dict) and cond.get("k") == "unary" and cond.get("op") == "!"
@@ -607,9 +646,13 @@ class _Walk:
         start = dict(self.state)
         passed = start if guard is None else {**start, guard[0]: guard[1]}    # where `startsWith` held
         before = dict(self.elements)
-        then = self.branch(start if negated else passed, lambda: self.block(s.get("then")))
+        self.state = dict(start if negated else passed)
+        yield self.block_steps(s.get("then"))
+        then = self.state
         of_then, self.elements = self.elements, dict(before)
-        other = self.branch(passed if negated else start, lambda: self.block(s.get("else")))
+        self.state = dict(passed if negated else start)
+        yield self.block_steps(s.get("else"))
+        other = self.state
         if _leaves(s.get("else")):
             self.elements = of_then
         elif not _leaves(s.get("then")):
@@ -763,7 +806,7 @@ class _Walk:
             if k == "name" and e.get("id") in self.heads:
                 return slashed(self.heads[e["id"]])
             if k == "cond":
-                return _either(self.head(e.get("a")), self.head(e.get("b")))
+                return _over_arms(e, self.head, _either)
             if k in ("lit", "name", "field"):
                 text = self.constant(e) if k != "field" else None
                 return slashed(text if text is not None else self.config_head(e))
@@ -1068,8 +1111,10 @@ class _Walk:
             builder = self.command_lists.get(e.get("id") or "")
             return self.items_of(builder) if builder is not None else self.elements.get(e.get("id") or "")
         if k == "cond":
-            found = [x for x in (self.items_of(e.get("a")), self.items_of(e.get("b"))) if x is not None]
-            return max(found, key=self.rank) if found else None
+            def riskier(a: list | None, b: list | None) -> list | None:
+                found = [x for x in (a, b) if x is not None]
+                return max(found, key=self.rank) if found else None
+            return _over_arms(e, self.items_of, riskier)
         if k == "new":
             kind = (self.env.type_of(e) or "").rsplit(".", 1)[-1]
             args = e.get("args") or []
@@ -1374,11 +1419,9 @@ class _Walk:
         if k == "assign":
             return self.assign(e)
         if k == "cond":
-            self.eval(e.get("c"))
-            start, values = dict(self.state), []
-            states = [self.branch(start, lambda x=x: values.append(self.eval(e.get(x)))) for x in ("a", "b")]
-            self.state = _merge_state(*states)
-            return _join(*values)
+            found: list = []
+            self.drive(self.cond_steps(e, found))
+            return found[0]
         if k == "unary":
             value = self.eval(e.get("e"))
             return None if e.get("op") == "!" else value
@@ -1407,6 +1450,22 @@ class _Walk:
         if k == "unknown":
             return self.opaque_taint(e.get("text") or "", e.get("line", 0))
         return None
+
+    def cond_steps(self, e: dict, into: list):
+        """Append the value of a ternary to `into`; arms that are ternaries are yielded."""
+        self.eval(e.get("c"))
+        start, states, values = dict(self.state), [], []
+        for x in ("a", "b"):
+            arm = e.get(x)
+            self.state = dict(start)
+            if isinstance(arm, dict) and arm.get("k") == "cond":
+                self.step()
+                yield self.cond_steps(arm, values)
+            else:
+                values.append(self.eval(arm))
+            states.append(self.state)
+        self.state = _merge_state(*states)
+        into.append(_join(*values))
 
     def element(self, e: dict) -> Taint | None:
         """Evaluate, and remember the value in case the expression is read as a list element."""
