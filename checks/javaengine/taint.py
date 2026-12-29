@@ -85,10 +85,18 @@ _NORMALIZERS = {"normalize": "java.nio.file.Path", "toRealPath": "java.nio.file.
 _CONFIG = "\x00"
 _MORE = "\x01"
 # A leading text that already names the whole host: what follows is only path or query.
-_FIXED_HOST = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}%\\\s\x01]+|\x00+)[/?]")
+# After a base of unknown text `//` proves nothing: the base may be only `https:`.
+_FIXED_HOST = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}%\\\s\x01]+[/?]|\x00+(?:\?|/(?!/))")
+_PATH_START = re.compile(r"\?|/(?!/)")
 _HOST_ONLY = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}%\\\s\x01]+")
 # A relative `uri(...)` of a client is resolved against the client's configured base.
 _RELATIVE = re.compile(r"\x00*/[^/\\\x00\x01]")
+_BUFFERS = frozenset({"java.lang.StringBuilder", "java.lang.StringBuffer"})
+_BUFFER_EDITS = frozenset({"insert", "replace", "delete", "deleteCharAt", "reverse", "setLength", "setCharAt",
+                           "appendCodePoint"})
+# Sink types that take a relative URL: the host is the one the client was built with.
+_ROOTED_CLIENTS = frozenset({"org.springframework.web.client.RestTemplate",
+                             "org.springframework.web.client.RestOperations"})
 _ENVIRONMENT = frozenset({"org.springframework.core.env.Environment",
                           "org.springframework.core.env.ConfigurableEnvironment"})
 # A URI template with a variable where the scheme or the host goes.
@@ -135,6 +143,8 @@ def _either(a: str | None, b: str | None) -> str | None:
 def _with_head(value: Taint, head: str | None, fixed: bool) -> Taint:
     """`value` with what the start of its text says about the host."""
     return replace(value, fixed_host=fixed,
+                   host_from=value.host_from if fixed and not value.host_from else None,
+                   host_ends=value.host_ends and fixed and not value.host_from,
                    configured=value.configured or (fixed and head is not None and _CONFIG in head),
                    bare_base=value.bare_base or (head is not None and head.endswith(_CONFIG + _MORE)))
 
@@ -189,6 +199,15 @@ class Hop:
     text: str
 
 
+def _either_host(a: "Taint", b: "Taint") -> frozenset[str] | None:
+    """`host_from` of a value that may be `a` or `b`: both promises must hold."""
+    if a.fixed_host and b.fixed_host:
+        return b.host_from if a.host_from is None else a.host_from
+    if (a.host_from is None and not a.fixed_host) or (b.host_from is None and not b.fixed_host):
+        return None
+    return (a.host_from or frozenset()) | (b.host_from or frozenset())
+
+
 def _origin_key(o: Origin) -> tuple:
     return (o.file, o.line, o.kind, o.label)
 
@@ -210,6 +229,15 @@ class Taint:
     reshaped: bool = False    # something was done to it that may have changed the host it names
     configured: bool = False  # the fixed host comes from configuration
     bare_base: bool = False   # input follows a configured base with no `/` or `?` between
+    # The parameters (by position) and fields ("Type#name") the host depends on: where none of them
+    # holds request input, the request does not choose the host. Empty: nothing left to ask.
+    host_from: frozenset[str] | None = None
+    host_ends: bool = False   # with `host_from`: a `/` or `?` already ended the host, text added later cannot move it
+
+    @property
+    def host_done(self) -> bool:
+        """The host is not the request's, whatever is added behind this value."""
+        return self.fixed_host and (self.host_from is None or self.host_ends)
 
     @staticmethod
     def merge(a: "Taint | None", b: "Taint | None") -> "Taint | None":
@@ -225,7 +253,8 @@ class Taint:
         return Taint(origins, a.cleansed & b.cleansed, a.via_unknown or b.via_unknown, truncated,
                      min(a.hops, b.hops, key=_hops_key), a.normal and b.normal, a.rewritten or b.rewritten,
                      a.fixed_host and b.fixed_host, a.reshaped or b.reshaped, a.configured or b.configured,
-                     a.bare_base or b.bare_base)
+                     a.bare_base or b.bare_base, _either_host(a, b),
+                     (a.host_ends or a.host_done) and (b.host_ends or b.host_done))
 
     def clean_for(self, cls: str) -> bool:
         return cls in self.cleansed or (cls == "ssrf" and _HOST in self.cleansed)
@@ -305,13 +334,32 @@ def _merge_state(*states: dict) -> dict:
 def _shape(state: dict) -> dict:
     """What a loop must stop changing (hop trails do not count)."""
     return {k: (v.origins, v.cleansed, v.via_unknown, v.truncated, v.normal, v.rewritten, v.fixed_host,
-                v.reshaped, v.configured, v.bare_base)
+                v.reshaped, v.configured, v.bare_base, v.host_from, v.host_ends)
             for k, v in state.items()}
 
 
 def _rewritten(value: Taint | None) -> Taint | None:
     """`value` after something that can bring `/` or `..` back: no longer clean for a path."""
     return None if value is None else replace(value, cleansed=value.cleansed - {"path"}, rewritten=True)
+
+
+def _imports(f: FileIR, type_q: str) -> bool:
+    """The file imports the (outer) type, by name or with its package."""
+    found = getattr(f, "_canonical_imports", None)
+    if found is None:
+        found = set()
+        for i in f.imports:
+            for old, new in taint_tables.PACKAGE_ALIASES:
+                i = new + i[len(old):] if i.startswith(old) else i
+            found.add(i)
+        f._canonical_imports = found
+    package = []
+    for part in type_q.split("."):
+        if part[:1].isupper():
+            outer = ".".join((*package, part))
+            return outer in found or ".".join((*package, "*")) in found or type_q in found
+        package.append(part)
+    return False
 
 
 def _archive_file(f: FileIR) -> bool:
@@ -436,6 +484,7 @@ class _Walk:
         self.lib_vars: set[str] = set()
         self.throws: list[list] = []               # thrown values, one list per enclosing `try` body
         self.new_args: list | None = None          # arguments of every `new` inside a `throw`
+        self.buffer_heads: dict[int, str | None] = {}   # a chain that appends -> the text it left behind
         self.wraps: dict[str, str] = {}            # writer variable -> the variable it writes into
         self.cut = ""
 
@@ -823,6 +872,9 @@ class _Walk:
                 text = self.constant(e) if k != "field" else None
                 return slashed(text if text is not None else self.config_head(e))
             args, obj = e.get("args") or [], e.get("obj")
+            if k == "new" and self.env.type_of(e) in _BUFFERS:
+                size = not args or self.env.type_of(args[0]) in _PRIMITIVES
+                return "" if size else self.joined([args[0]])
             if k == "new":
                 if len(args) == 1 and self.env.type_of(e) in _URI_TYPES:
                     e = args[0]
@@ -830,8 +882,17 @@ class _Walk:
                 return None
             if k != "call" or obj is None:
                 return None
+            if id(e) in self.buffer_heads:
+                return slashed(self.buffer_heads[id(e)])
             name = e.get("name") or ""
             owner = self.env.type_of(obj) or ""
+            if owner in _BUFFERS and name == "append":
+                parts = []
+                while (isinstance(e, dict) and e.get("k") == "call" and e.get("name") == "append"
+                       and len(e.get("args") or []) == 1 and id(e) not in self.buffer_heads):
+                    parts.append(e["args"][0])
+                    e = e.get("obj")
+                return self.joined([e, *reversed(parts)]) if parts else None
             if self.configured_call(e, owner):
                 return slashed(_CONFIG)
             builder = _BUILDER in owner or _dotted(obj).endswith(_BUILDER)
@@ -869,7 +930,9 @@ class _Walk:
             else:
                 word = self.constant(part)
         if word is None:
-            word = self.head(part) or _MORE
+            word = self.head(part)
+            if word is None or not (word or text == ""):
+                word = _MORE
         return (text + word)[:_PREFIX_MAX]
 
     def joined(self, parts: list) -> str | None:
@@ -952,8 +1015,8 @@ class _Walk:
     def configured_call(self, e: dict, owner: str) -> bool:
         """`env.getProperty("x")`, or a getter of a `@ConfigurationProperties` class."""
         name, args = e.get("name") or "", e.get("args") or []
-        if owner in _ENVIRONMENT:       # a default that is not constant may be anything
-            return name in ("getProperty", "getRequiredProperty") and bool(args) and all(
+        if owner in _ENVIRONMENT or owner == "java.lang.System":   # a default that is not constant may be anything
+            return name in ("getProperty", "getRequiredProperty", "getenv") and bool(args) and all(
                 self.constant(x) is not None or x.get("k") == "field" and x.get("name") == "class" for x in args)
         decl = self.repo_type(owner)
         if decl is None or args or not any(
@@ -1497,6 +1560,7 @@ class _Walk:
             e = e.get("l")
         value = self.eval(e)
         first, prefix = e, ""                        # the text the concatenation starts with
+        lead, after = value, None                    # the first operand; the text after it, if it is unread
         for node in reversed(spine):
             self.step()
             op = node.get("op")
@@ -1509,17 +1573,25 @@ class _Walk:
             right = self.eval(node.get("r"))
             if op != "+":
                 value = None if op in _NO_TAINT_OPS else Taint.merge(value, right)
-                prefix = _MORE
+                prefix, first, after = _MORE, None, None
                 continue
             if first is not None:
                 prefix, first = self.extend(prefix, first), None
+                after = "" if prefix == _MORE else None
             prefix = self.extend(prefix, node.get("r"))
+            if after is not None:
+                after = self.extend(after, node.get("r"))
             merged = Taint.merge(value, right)
             if merged is not None:
                 # what starts the value decides its host: the constant text, else the leftmost operand
-                fixed = _fixed(prefix) or (value is not None and value.fixed_host)
+                fixed = _fixed(prefix) or (value is not None and value.host_done)
+                source = value.host_from if value is not None and value.host_ends else None
+                if after is not None and _PATH_START.match(after):
+                    # `x + "/..."`: the host is all in `x`, whatever that is
+                    source = frozenset() if lead is None else lead.host_from
+                    fixed = fixed or lead is None
                 merged = replace(_reshaped(merged, prefix, fixed),
-                                 reshaped=fixed or value is None or value.reshaped)
+                                 reshaped=fixed or value is None or value.reshaped, host_from=source, host_ends=source is not None)
             value = merged
         return value
 
@@ -1553,7 +1625,7 @@ class _Walk:
             if compound:
                 old = self.read_name(name)
                 head = self.joined([target, e.get("value")]) if e.get("op") == "+=" else None
-                fixed = old.fixed_host if old is not None else _fixed(head)
+                fixed = old.host_done if old is not None else _fixed(head)
                 value = _reshaped(Taint.merge(old, value), head, fixed)
             value = _marked(value, not compound and self.normalizes(e.get("value")))
             if not compound:
@@ -1563,6 +1635,8 @@ class _Walk:
             # A local given two different starts keeps only what both promise.
             if name not in self.heads:
                 self.heads[name] = head
+            elif compound and head is not None and name in self.scopes[-1]:
+                self.heads[name] = head      # in the block that declares it, so nothing skipped this
             elif not (compound and _fixed(self.heads[name])):
                 self.heads[name] = _either(self.heads[name], head)
             if key:
@@ -1763,7 +1837,24 @@ class _Walk:
         for call in reversed(chain):
             self.step()
             value = self.call(call, value)
+        self.appended(e, chain)
         return value
+
+    def appended(self, e: dict, chain: list[dict]) -> None:
+        """The text a string buffer starts with, after a chain of calls on it."""
+        root = chain[-1].get("obj")
+        name = root.get("id") if isinstance(root, dict) and root.get("k") == "name" else None
+        if name not in self.heads or self.env.type_of(root) not in _BUFFERS:
+            return
+        names = {c.get("name") for c in chain}
+        if names & _BUFFER_EDITS or any(c.get("name") == "append" and len(c.get("args") or []) != 1 for c in chain):
+            self.heads[name] = None
+        elif "append" in names:
+            self.buffer_heads.pop(id(e), None)
+            head = self.head(next(c for c in chain if c.get("name") == "append"))
+            self.buffer_heads[id(e)] = self.head(e)
+            old = self.heads[name]
+            self.heads[name] = head if name in self.scopes[-1] else _either(old, head)
 
     def call(self, e: dict, recv: Taint | None) -> Taint | None:
         obj, name, exprs = e.get("obj"), e.get("name") or "", e.get("args") or []
@@ -1852,7 +1943,8 @@ class _Walk:
         targets = [] if ctor else self.index.resolve_call(self.f, self.t, self.m, e)
         if targets:        # a method of the project may move the host of a builder it is handed
             for x in e.get("args") or []:
-                if x.get("k") == "name" and x.get("id") in self.heads and _BUILDER in (self.env.type_of(x) or ""):
+                held = self.env.type_of(x) or "" if x.get("k") == "name" and x.get("id") in self.heads else ""
+                if _BUILDER in held or held in _BUFFERS:
                     self.heads[x["id"]] = None
         if not (outcome.resolved and targets and all(x.body is not None for _, x in targets)):
             self.check_sinks(e, type_q, name, supers, ctor, recv, args)
@@ -2034,6 +2126,10 @@ class _Walk:
         if unknown_receiver and name not in _NAME_MATCH_SKIP:   # by name, when the call has every argument the row checks
             rows = [r for r in _SINKS_BY_NAME.get(name, ()) if r.type != _FILE_UTILS    # static helpers only
                     and (r.args is None or all(i < len(args) for i in r.args))]
+            # `page.map(f).getContent()`, `template.execute(sql)`: a URL or an HTTP client only where the file
+            # uses one, unless nothing else would report the call.
+            likely = [r for r in rows if r.cls != "ssrf" or _imports(self.f, r.type)]
+            rows = likely if likely or name == "getContent" else rows
         for sink in rows:
             positions = range(len(args)) if sink.args is None else sink.args
             found = None
@@ -2047,7 +2143,8 @@ class _Walk:
                 else:
                     continue
                 if value is not None and not value.clean_for(sink.cls):
-                    if sink.cls == "ssrf" and sink.method == "uri" and sink.type.endswith("UriSpec"):
+                    if sink.cls == "ssrf" and (sink.type in _ROOTED_CLIENTS and i == 0
+                                               or sink.method == "uri" and sink.type.endswith("UriSpec")):
                         head = self.head(exprs[i])
                         if head is not None and _RELATIVE.match(head):
                             value = replace(value, fixed_host=True, configured=True)

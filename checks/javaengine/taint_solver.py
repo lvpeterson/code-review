@@ -126,7 +126,8 @@ def _shape(value: Taint | None) -> tuple | None:
     if value is None:
         return None
     return (value.origins, value.cleansed, value.via_unknown, value.truncated, value.rewritten,
-            value.fixed_host, value.reshaped, value.configured, value.bare_base)
+            value.fixed_host, value.reshaped, value.configured, value.bare_base, value.host_from,
+            value.host_ends)
 
 
 def _signature(s: Summary) -> tuple:
@@ -206,10 +207,35 @@ def _compose(actual: Taint, path: Taint, between: tuple[Hop, ...]) -> Taint:
     out = Taint(actual.origins, before | path.cleansed, actual.via_unknown or path.via_unknown,
                 actual.truncated or path.truncated, actual.hops, rewritten=actual.rewritten or path.rewritten,
                 fixed_host=fixed, reshaped=actual.reshaped or path.reshaped,
-                configured=actual.configured or path.configured, bare_base=actual.bare_base or path.bare_base)
+                configured=actual.configured or path.configured, bare_base=actual.bare_base or path.bare_base,
+                host_from=path.host_from if path.fixed_host or not fixed else actual.host_from,
+                host_ends=path.host_ends or actual.host_ends or actual.host_done)
     for h in (*between, *path.hops):
         out = out.hop(h.file, h.line, h.text)
     return out
+
+
+_LATER = object()
+
+
+def _settle_host(value: Taint, passed) -> Taint:
+    """The promise `host_from` makes, in the caller's terms. `passed(label)` lists the taints that
+    parameter or field may hold, with `_LATER` when only the end of the run can tell."""
+    if not value.host_from or value.fixed_host:
+        return value
+    left: frozenset[str] = frozenset()
+    clean = False
+    for i, actual in [(i, x) for i in value.host_from for x in passed(i)]:
+        if actual is _LATER:
+            left |= {i}
+            continue
+        if actual is None or actual.fixed_host or actual.clean_for("ssrf"):
+            clean = clean or actual is None
+            continue
+        if actual.host_from is None:
+            return replace(value, host_from=None)
+        left |= actual.host_from
+    return replace(value, host_from=left if left or clean else None, fixed_host=not left)
 
 
 class _Solver:
@@ -267,7 +293,7 @@ class _Solver:
         def read(key: str) -> Taint | None:
             if key in self.live or (not self.strict and _owner(key) in own and self.data_field(key)):
                 self.quiet_read = self.quiet_read or key not in self.live
-                return Taint(frozenset({Origin("field", key, "", 0)}))
+                return Taint(frozenset({Origin("field", key, "", 0)}), host_from=frozenset({key}))
             return None
         return read
 
@@ -337,7 +363,7 @@ class _Solver:
         return facts, writes
 
     def symbolic_seeds(self, t: TypeDecl, m: Method) -> dict[str, Taint]:
-        return {p.name: Taint(frozenset({Origin("param", str(i), t.file, m.line)}))
+        return {p.name: Taint(frozenset({Origin("param", str(i), t.file, m.line)}), host_from=frozenset({str(i)}))
                 for i, p in enumerate(m.params) if p.type not in _PRIMITIVE_PARAMS}
 
     def edges(self, key: tuple) -> list[tuple]:
@@ -346,7 +372,7 @@ class _Solver:
         node = self.nodes[key]
         f = self.index.file_of(node.t)
         env = TypeEnv(self.index, f, node.t, node.m)
-        stand_in = Taint(frozenset({Origin("param", "0", node.t.file, node.m.line)}))
+        stand_in = Taint(frozenset({Origin("param", "0", node.t.file, node.m.line)}), host_from=frozenset({"0"}))
         found: dict[tuple, None] = {}
 
         def record(call, recv, args):
@@ -699,21 +725,29 @@ class _Solver:
         (a clean argument drops it); a field of the callee's class also takes a tainted receiver."""
         if value is None:
             return None
+
+        def passed(i: int) -> Taint | None:
+            if i == len(meth.params) - 1 and meth.params[i].varargs:
+                return _join(*args[i:])
+            return args[i] if i < len(args) else None
+
+        def host(label: str) -> list:
+            if label.isdigit():
+                return [passed(int(label))]
+            return [_LATER, recv] if recv is not None and _owner(label) in own else [_LATER]
+
+        value = _settle_host(value, host)
         out = None
         kept = []
         for o in sorted(value.origins, key=taint._origin_key):
             if o.kind == "param":
-                i = int(o.label)
-                if i == len(meth.params) - 1 and meth.params[i].varargs:
-                    actual = _join(*args[i:])
-                else:
-                    actual = args[i] if i < len(args) else None
+                actual = passed(int(o.label))
                 if actual is not None:
                     out = Taint.merge(out, _compose(actual, value, between))
             elif o.kind == "field":
                 if recv is not None and _owner(o.label) in own:
                     # An object that is request data filled its own base: that is not configuration.
-                    path = replace(value, fixed_host=False) if value.configured else value
+                    path = replace(value, fixed_host=False, host_from=None) if value.configured else value
                     out = Taint.merge(out, _compose(recv, path, between))
                 if o.label in self.live or _owner(o.label) in caller_own:
                     kept.append(o)
@@ -867,6 +901,8 @@ class _Solver:
 
     def resolve(self, value: Taint, fields: dict[str, Taint]) -> Taint | None:
         """`value` with every field origin replaced by what the field holds."""
+        # a parameter still open here belongs to a caller nobody knows
+        value = _settle_host(value, lambda label: [value if label.isdigit() else fields.get(label)])
         concrete = frozenset(o for o in value.origins if o.kind not in _SYMBOLIC)
         out = replace(value, origins=concrete) if concrete else None
         for o in sorted(value.origins, key=taint._origin_key):

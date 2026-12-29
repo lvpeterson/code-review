@@ -24,9 +24,9 @@ from core.models import EntryPoint, Finding, Route, ScanResult
 from core.registry import register
 
 _KINDS = ("spring", "webflux", "jaxrs", "servlet", "java")
-_NOT_SPRING = ("Only routes and authentication were checked in this Java code: the injection, IDOR, "
-               "validation and configuration checks run for Spring projects only, so no finding there "
-               "is not proof of safety.")
+_NOT_SPRING = ("Only routes, authentication and injection (SQL, command, path, SSRF) were checked in this Java "
+               "code: the IDOR, validation, redirect, deserialization and configuration checks run for Spring "
+               "projects only, so no finding there is not proof of safety.")
 
 
 def _guarded(model, name: str, fn, lost: str = "", missing: str = "its findings are missing"):

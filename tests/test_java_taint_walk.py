@@ -325,7 +325,7 @@ def test_loop_pass_cap_is_reported(tmp_path):
 
 
 @pytest.mark.parametrize("body, want", [
-    ("jdbc.update(c -> c.createStatement().execute(q));", ["JAVA-INJ-001", "JAVA-SSRF-001"]),
+    ("jdbc.update(c -> c.createStatement().execute(q));", ["JAVA-INJ-001"]),
     ("var db = make(); db.executeQuery(q);", ["JAVA-INJ-001"]),
     ("var db = make(); Optional.of(q).ifPresent(db::executeQuery);", ["JAVA-INJ-001"]),
     ("var db = make(q); db.openStream();", ["JAVA-SSRF-001"]),
@@ -395,7 +395,7 @@ def test_walk_is_deterministic(tmp_path):
     built = build(tmp_path, app("var db = make(); db.execute(q); st.execute(q);\nRuntime.getRuntime().exec(q);\n"
                                 "this.a = q; this.b = q;", members="String a; String b;"))
     first, second = analyze(built), analyze(built)
-    assert first.sink_hits == second.sink_hits and len(first.sink_hits) == 3
+    assert first.sink_hits == second.sink_hits and len(first.sink_hits) == 2
     assert list(first.field_writes) == list(second.field_writes) == ["com.example.App#a", "com.example.App#b"]
 
 

@@ -52,7 +52,8 @@ def _cause(hit, cut: dict) -> str:
     if value.truncated:
         return "too many inputs reach this point to track them all"
     if hit.sink.cls == "ssrf" and value.fixed_host and not value.via_unknown:
-        where = "comes from configuration" if value.configured else "is fixed"
+        where = ("comes from configuration" if value.configured else "is fixed" if value.host_from is None
+                 else "is not taken from the request, as far as the scan can tell")
         return f"the host {where}; the request controls the path or query"
     return ("part of the flow could not be followed (an unresolved call, unreadable code or an unknown "
             "receiver type)")

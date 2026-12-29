@@ -1,5 +1,5 @@
 """The live `("java", "spring")` analyzer: the engine's Spring routes, entry points and findings,
-plus every finding of the older `SpringAnalyzer` that the engine does not replace."""
+plus every finding of the older `SpringAnalyzer` that the engine does not replace or repeat."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -14,6 +14,11 @@ from . import engine_analyzers, spring_analyzer
 # The older rules the engine does itself: AUTH-001 (JAVA-AUTHZ-001) and AUTH-002 (JAVA-AUTHZ-003).
 # CSRF, actuator and cookie flags (AUTH-003..006) have no engine rule, so they stay.
 REPLACED = {"AUTH-001", "AUTH-002"}
+
+# The older presence checks and the engine rule that follows the flow. An older finding is dropped only
+# where the engine reports the same kind of flaw on the same line; every other one stays.
+SAME_FLAW = {"CMD-001": "JAVA-INJ-003", "PATH-001": "JAVA-PATH-001", "SSRF-001": "JAVA-SSRF-001",
+             "SQLI-001": "JAVA-INJ-001"}
 
 _PARSER_CHECKS = (
     "IDOR (IDOR-001), request validation (VALID-001/002), mass assignment (MASS-001), sort field "
@@ -36,8 +41,8 @@ def _unread(file: str) -> Finding:
         f"{_PARSER_CHECKS}. What other files' checks learn from it (entity classes for mass assignment) "
         "is missing too. Text searches (command execution, CSRF, cookie flags, Jackson default typing) "
         "still ran, but judged CSRF and cookie flags on the whole file, so a flag set elsewhere in it "
-        "may hide one. The engine's routes and authentication results are not affected. Review this "
-        "file by hand.", file)
+        "may hide one. The engine's routes, authentication and injection (JAVA-*) results are not affected. "
+        "Review this file by hand.", file)
 
 
 class _Matcher:
@@ -73,10 +78,15 @@ class _Matcher:
         return max(found, key=lambda r: len(methods & set(r.methods)))     # the first of equals
 
 
-def _carry(findings: list[Finding], matcher: _Matcher) -> list[Finding]:
+def _place(check_id: str, f: Finding) -> tuple[str, str, int]:
+    return check_id, f.file.replace("\\", "/"), f.line
+
+
+def _carry(findings: list[Finding], matcher: _Matcher, engine: list[Finding]) -> list[Finding]:
+    reported = {_place(f.check_id, f) for f in engine}
     out = []
     for f in findings:
-        if f.check_id in REPLACED:
+        if f.check_id in REPLACED or _place(SAME_FLAW.get(f.check_id, ""), f) in reported:
             continue
         if f.route is not None:
             old = f.route
@@ -97,11 +107,12 @@ class SpringCombinedAnalyzer(engine_analyzers.SpringEngineAnalyzer):
         shown = {*(self.peer_frameworks or ()), *self._reported()}
         routes = [r for kind in engine_analyzers._KINDS if kind in shown
                   for r in got["by_kind"][kind][0]]
+        reported = [f for kind in engine_analyzers._KINDS if kind in shown for f in got["by_kind"][kind][1]]
         unread: set[str] = set()
         token = spring_analyzer.unread_files.set(unread)
         try:
             old = spring_analyzer.SpringAnalyzer(self.target_path).analyze()
-            result.findings += _carry(old.findings, _Matcher(self.model, routes))
+            result.findings += _carry(old.findings, _Matcher(self.model, routes), reported)
             result.framework_version = old.framework_version
             result.framework_version_label = old.framework_version_label
             result.framework_version_source = old.framework_version_source
@@ -109,8 +120,8 @@ class SpringCombinedAnalyzer(engine_analyzers.SpringEngineAnalyzer):
             reason = f"the older Spring checks failed ({type(exc).__name__})"
             result.findings.append(_not_run(
                 f"The older Spring analyzer failed ({type(exc).__name__}: {exc}), so none of these checks "
-                f"ran on any file: {_ALL_CHECKS}. The engine's routes and authentication results are not "
-                "affected. Review the code for these by hand.", self._anchor()))
+                f"ran on any file: {_ALL_CHECKS}. The engine's routes, authentication and injection (JAVA-*) "
+                "results are not affected. Review the code for these by hand.", self._anchor()))
             result.degraded = "; ".join(filter(None, (result.degraded, reason)))
         finally:
             spring_analyzer.unread_files.reset(token)

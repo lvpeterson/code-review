@@ -7,8 +7,7 @@ import pytest
 
 import owasp_inventory as inv
 from checks.javaengine import project, rules_taint
-from core.owasp_web import PENDING, RULES
-from core.registry import all_registered, get_analyzer
+from core.owasp_web import RULES
 from tests import test_java_taint_corpus as corpus
 from tests.test_java_plan2_e2e import ALL, FIX
 
@@ -67,11 +66,6 @@ def test_all_corpus_families_strict():
     assert corpus.STRICT and all(corpus.STRICT.values())
 
 
-def test_still_unregistered():
-    assert get_analyzer("java", "spring").__name__ == "SpringAnalyzer"
-    assert [f for lang, f in all_registered() if lang == "java"] == ["spring"]
-
-
 @pytest.mark.parametrize("app", ["taint_app", "taint_app_fixed"])
 def test_scan_time_under_budget(app):
     start = time.monotonic()
@@ -90,32 +84,8 @@ def test_limits_note_is_present_and_stable():
         assert name in rules_taint.LIMITS_NOTE, name
 
 
-def test_readme_counts_only_running_rules():
-    engine = sorted(r for r in RULES if r.startswith("JAVA-"))
-    assert engine and sorted(PENDING) == engine      # none of them runs until the switch-over
-    assert inv.coverage_rows(RULES) == inv.coverage_rows({k: v for k, v in RULES.items() if k not in PENDING})
-    text = README.read_text(encoding="utf-8")
+def test_readme_counts_the_injection_rules():
     java_row = next(row for row in inv.coverage_rows(RULES) if row.startswith("| java |"))
-    assert java_row in text
-    after = text[text.index("<!-- owasp-coverage:end -->"):]
-    assert "`JAVA-*`" in after[:600] and "not yet switched on" in after[:600]
-
-
-def test_a_live_java_rule_would_be_counted(monkeypatch):
-    """The pending ids are named one by one: a new live `JAVA-` rule is not dropped from the count."""
-    import core.owasp_web as web
-
-    marker = "\n# Rules that are built but run in no scan yet"
-    source = Path(web.__file__).read_text(encoding="utf-8")
-    assert source.count(marker) == 1
-    probe = {"__name__": "owasp_web_probe", "__file__": web.__file__}
-    added = '\n_add(["JAVA-XYZ-999"], "A01", "A01", None)\n'
-    exec(compile(source.replace(marker, added + marker), web.__file__, "exec"), probe)
-    assert "JAVA-XYZ-999" not in probe["PENDING"]
-
-    def count(rules):
-        row = next(r for r in inv.coverage_rows(rules) if r.startswith("| java |"))
-        return int(row.split("|")[2])
-
-    monkeypatch.setattr(inv, "_family_map", lambda real=inv._family_map(): {**real, "JAVA-XYZ-999": {"java"}})
-    assert count(probe["RULES"]) == count(RULES) + 1
+    assert java_row in README.read_text(encoding="utf-8")
+    for rule in TAINT_RULES:
+        assert "java" in inv._family_map()[rule], rule

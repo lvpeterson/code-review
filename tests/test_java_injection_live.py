@@ -1,0 +1,177 @@
+"""The injection rules on real-code shapes: a host that is not request input is never certain, a
+sink name on a value of unknown type does not bring in another family, and the rules run in live
+scans beside the older Spring checks without reporting one line twice."""
+from __future__ import annotations
+
+import pytest
+
+from checks.javaengine import project, rules_taint
+from core.registry import get_analyzer
+from languages.java import engine_analyzers as E
+from tests.javaengine_util import fresh_model, write_tree
+from tests.test_java_ssrf_configured_base import FIELDS, IMPORTS, OTHER, PROPS, SRC, check
+
+HELPERS = """
+  static class Lookup { String base() { return null; }
+    private String kept; String kept() { return kept; } void keep(String s) { kept = s; } }
+  private String mine;
+  void viaField(String i) { rest.getForObject(mine + "/x/" + i, String.class); }
+  private Lookup lookup;
+  String join(String b, String i) { return b + "/x/" + i; }
+  void call(String b, String i) { rest.getForObject(b + "/x/" + i, String.class); }
+  void outer(String b, String i) { call(b, i); }
+  void trimmed(String b, String i) { rest.getForObject(b.trim() + "/x/" + i, String.class); }
+  void glued(String b, String i) { rest.getForObject(b + i, String.class); }
+  void open(String u) { rest.getForObject(u, String.class); }
+  String pick(String a, String b) { if (a.isEmpty()) return b; return "https://api.example.com/" + a; }
+"""
+
+
+@pytest.mark.parametrize("body", [
+    "call(base, id);",
+    "outer(base, id);",
+    "trimmed(base, id);",
+    'call("https://api.example.com", id);',
+    'call(System.getenv("API"), id);',
+    "call(lookup.base(), id);",
+    "rest.getForObject(join(base, id), String.class);",
+    "open(join(base, id));",
+    'open("https://api.example.com/" + id);',
+    "rest.getForObject(pick(id, base), String.class);",
+    'rest.getForObject(pick(id, "https://b.example.com/"), String.class);',
+    'rest.getForObject(System.getenv("API") + "/x/" + id, String.class);',
+    'rest.getForObject(System.getProperty("api", "https://b.example.com") + "/x/" + id, String.class);',
+    'rest.getForObject(lookup.base() + "/x/" + id, String.class);',
+    'rest.getForObject(lookup.kept() + "/x/" + id, String.class);',
+    "viaField(id);",
+    'rest.getForObject(join(base, id) + "&q=" + q, String.class);',
+    'String b = lookup.base(); rest.getForObject(b + "/x/" + id, String.class);',
+    'rest.getForObject("/x/" + id, String.class);',
+    'String u = base; u += "/x/"; u += id; rest.getForObject(u, String.class);',
+    'String u = "https://api.example.com"; u += "/x/"; u += id; rest.getForObject(u, String.class);',
+    'rest.getForObject(new StringBuilder(base).append("/x/").append(id).toString(), String.class);',
+    'StringBuilder b = new StringBuilder(base); b.append("/x/"); b.append(id); '
+    "rest.getForObject(b.toString(), String.class);",
+    'StringBuilder b = new StringBuilder(); b.append("https://api.example.com").append("/x/").append(id); '
+    "String u = b.toString(); rest.getForObject(u, String.class);",
+    'StringBuilder b = new StringBuilder(64); b.append("https://api.example.com/"); '
+    'for (String s : id.split(",")) { b.append(s); } rest.getForObject(b.toString(), String.class);',
+])
+def test_a_host_that_is_not_request_input_is_review(tmp_path, body):
+    found = check(tmp_path, body, members=HELPERS)
+    assert found, "the flow must still be reported"
+    assert [f.confidence for f in found if f.confidence != "REVIEW"] == [], [f.description for f in found]
+    assert "the request controls the path or query" in found[0].description
+
+
+@pytest.mark.parametrize("body", [
+    "call(q, id);",
+    "outer(q, id);",
+    "trimmed(q, id);",
+    'call("https://" + q, id);',
+    "glued(lookup.base(), id);",
+    "open(join(q, id));",
+    "open(q);",
+    "lookup.keep(q); rest.getForObject(lookup.kept() + \"/x/\" + id, String.class);",
+    "mine = q; viaField(id);",
+    "rest.getForObject(pick(id, q), String.class);",
+    "rest.getForObject(pick(id, base) + q, String.class);",
+    "String u = pick(id, base); u += q; rest.getForObject(u, String.class);",
+    'call(base, id); call(q, id);',
+    'rest.getForObject(lookup.base() + id, String.class);',
+    'rest.getForObject(lookup.base() + ":" + id + "/x", String.class);',
+    'rest.getForObject(lookup.base() + "//" + id, String.class);',
+    'rest.getForObject(base + "//" + id, String.class);',
+    'rest.getForObject(System.getProperty("api", q) + "/x", String.class);',
+    'rest.getForObject("/" + q, String.class);',
+    'String u = "https://a.example.com"; u += q; rest.getForObject(u, String.class);',
+    'String u = "https://"; if (id.isEmpty()) { u += "a.example.com/"; } u += q; rest.getForObject(u, String.class);',
+    'String u = base; if (id.isEmpty()) { u = q; } u += "/x/"; rest.getForObject(u, String.class);',
+    'rest.getForObject(new StringBuilder(base).append(q).toString(), String.class);',
+    'StringBuilder b = new StringBuilder("https://"); b.append(q).append("/x/"); '
+    "rest.getForObject(b.toString(), String.class);",
+    'StringBuilder b = new StringBuilder("https://api.example.com"); String s = b.append(q).toString(); '
+    "rest.getForObject(s, String.class);",
+    'StringBuilder b = new StringBuilder("https://a.example.com/"); b.setLength(0); b.append(q); '
+    "rest.getForObject(b.toString(), String.class);",
+    'StringBuilder b = new StringBuilder("/x/" + id); b.insert(0, q); rest.getForObject(b.toString(), String.class);',
+    'StringBuilder b = new StringBuilder("https://"); if (id.isEmpty()) { b.append("a.example.com/"); } b.append(q); '
+    "rest.getForObject(b.toString(), String.class);",
+])
+def test_a_host_the_request_can_move_stays_certain(tmp_path, body):
+    found = check(tmp_path, body, members=HELPERS)
+    assert ("high", None) in [(f.severity, f.confidence) for f in found], [f.description for f in found]
+
+
+def injected(tmp_path, files):
+    write_tree(tmp_path, files)
+    model = fresh_model(tmp_path)
+    return [f for f in rules_taint.check(model, E._discover(model)) if f.check_id in rules_taint._TITLES]
+
+
+def controller(imports, fields, body):
+    return {SRC + "C.java": "package com.example;\nimport org.springframework.web.bind.annotation.*;\n" + imports
+            + "@RestController\npublic class C extends Base {\n" + fields
+            + '  @GetMapping("/a") Object a(@RequestParam int page, @RequestParam String q) throws Exception {\n    '
+            + body + "\n  }\n}\n"}
+
+
+def test_a_spring_data_page_is_not_an_opened_url(tmp_path):
+    found = injected(tmp_path, controller(
+        "import org.springframework.data.domain.*;\n", "  private ItemRepository items;\n",
+        "Page<Item> found = items.findByName(q, PageRequest.of(page, 10));\n"
+        "    return found.map(Item::getId).getContent();"))
+    assert found == [], [f.description for f in found]
+
+
+def test_get_content_in_a_file_that_uses_urls_is_still_checked(tmp_path):
+    found = injected(tmp_path, controller("import java.net.URL;\n", "", "return urls().open(q).getContent();"))
+    assert [(f.check_id, f.confidence) for f in found] == [("JAVA-SSRF-001", "REVIEW")]
+
+
+@pytest.mark.parametrize("imports, rules", [
+    ("", ["JAVA-INJ-001"]),
+    ("import org.springframework.jdbc.core.JdbcTemplate;\n", ["JAVA-INJ-001"]),
+    ("import org.springframework.web.client.RestTemplate;\n", ["JAVA-INJ-001", "JAVA-SSRF-001"]),
+    ("import org.springframework.web.client.*;\n", ["JAVA-INJ-001", "JAVA-SSRF-001"]),
+])
+def test_execute_on_an_unknown_receiver(tmp_path, imports, rules):
+    found = injected(tmp_path, controller(imports, "", 'getTemplate().execute("delete from t where a = " + q);'
+                                                       " return null;"))
+    assert sorted(f.check_id for f in found) == rules
+    assert {f.confidence for f in found} == {"REVIEW"}
+
+
+LIVE = ("package com.example;\nimport java.io.*;\nimport org.springframework.web.bind.annotation.*;\n"
+        "@RestController\npublic class C {\n"
+        '  @GetMapping("/ping") void ping(@RequestParam String host) throws Exception {\n'
+        '    Runtime.getRuntime().exec("ping " + host);\n  }\n'
+        "  void nightly(String name) throws Exception {\n    new ProcessBuilder(name).start();\n  }\n}\n")
+POM = ("<project><groupId>a</groupId><artifactId>b</artifactId><dependencies><dependency>"
+       "<groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId>"
+       "</dependency></dependencies></project>")
+
+
+def live(tmp_path):
+    write_tree(tmp_path, {"pom.xml": POM, SRC + "C.java": LIVE})
+    project.clear_cache()
+    return get_analyzer("java", "spring")(tmp_path).analyze()
+
+
+def line_of(text):
+    return next(i for i, line in enumerate(LIVE.splitlines(), 1) if text in line)
+
+
+def test_live_scan_reports_a_line_once_and_keeps_the_rest_of_the_old_findings(tmp_path):
+    found = [(f.check_id, f.line) for f in live(tmp_path).findings if f.check_id in ("CMD-001", "JAVA-INJ-003")]
+    assert sorted(found) == [("CMD-001", line_of("ProcessBuilder")), ("JAVA-INJ-003", line_of("getRuntime"))]
+
+
+def test_old_findings_stay_when_the_injection_step_fails(tmp_path, monkeypatch):
+    def crash(*_):
+        raise ValueError("boom")
+    monkeypatch.setattr(rules_taint, "check", crash)
+    result = live(tmp_path)
+    assert sorted(f.line for f in result.findings if f.check_id == "CMD-001") == [
+        line_of("getRuntime"), line_of("ProcessBuilder")]
+    assert "rules_taint" in result.degraded
