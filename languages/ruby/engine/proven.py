@@ -8,7 +8,7 @@ import re
 
 from languages.ruby.engine.deny import (_index, _is_deny_status, _is_store_read, _Run, _status,
                                         _trusted_store_read, expr_tree, stmt_exprs, walk_stmts)
-from languages.ruby.engine.identity import engine
+from languages.ruby.engine.identity import LIMIT_REASON, engine
 from languages.ruby.engine.identity_sources import _irs
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
@@ -296,7 +296,14 @@ def _ancestry_override(project: RubyProject, roots: list[str], framework: str, n
 
 
 def entry_gate(project: RubyProject, route, info, roots: list, framework: str, helpers: dict | None = None):
-    """Any state other than UNKNOWN becomes UNKNOWN when a framework entry point is overridden."""
+    """Any state other than UNKNOWN becomes UNKNOWN when a framework entry point is overridden. Once the identity
+    solver has hit its limit, every route resolved from then on is UNKNOWN for that reason."""
+    if engine(project).limited:
+        info.reasons = [LIMIT_REASON] + (info.reasons if info.state == "unknown" else [])
+        info.state, info.source = "unknown", "none"
+        info.skipped, info.assumed = [], []
+        project.gap(getattr(route, "file", ""), getattr(route, "line", 0), f"auth state unknown: {LIMIT_REASON}")
+        return info
     why = entry_override(project, [r for r in roots if r], framework, helpers)
     if why is None or info.state == "unknown":
         return info

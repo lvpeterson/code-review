@@ -46,6 +46,10 @@ _STRING_EVALS = {"eval", "instance_eval", "class_eval", "module_eval", "instance
 _TRANSPARENT = {"conditional", "splat", "hash_splat"}
 _ROOT_MARKS = ("*", "&")
 SESSION_LIKE = frozenset("SC")
+# Hard limit on solver analyses in one project (each unit needs at least one). A safety net against a solver that does
+# not converge or a project far beyond the measured ones; at the limit, routes are UNKNOWN, never safe.
+MAX_ANALYSES = 200_000
+LIMIT_REASON = "identity analysis stopped at the solver limit"
 
 
 def _lit(e: Expr | None) -> str | None:
@@ -84,7 +88,8 @@ class Summary:
         self.yld: frozenset = EMPTY
 
     def same(self, o: "Summary") -> bool:
-        return (self.univ == o.univ and self.writes.keys() == o.writes.keys() and self.reads == o.reads
+        # reason TEXTS are not compared: around a call cycle they grow on every pass
+        return ((self.univ is None) == (o.univ is None) and self.writes.keys() == o.writes.keys() and self.reads == o.reads
                 and self.ret == o.ret and self.yld == o.yld)
 
 
@@ -104,6 +109,7 @@ class _Engine:
         self.work: deque = deque()
         self.keep: list = []            # objects whose id() is part of a key stay alive
         self.analyses = 0
+        self.limited = False            # the solver hit MAX_ANALYSES: no later verdict may rely on it
         self.ivars = frozenset(IDENTITY_IVARS) | frozenset(self.idx.identity_ivars)
         self.aliases: dict[str, set[str]] = {}
         self.dyn: dict[str, list[MethodIR]] = {}
@@ -210,15 +216,36 @@ class _Engine:
 
     def solve(self) -> None:
         while self.work:
+            if self.analyses >= MAX_ANALYSES:
+                self._stop()
+                return
             k = self.work.popleft()
             u = self.units[k]
             self.analyses += 1
             new = _Walker(self, u).run()
-            if not new.same(self.sums[k]):
+            old = self.sums[k]
+            if old.univ is not None:         # the first reason text stays
+                new.univ = old.univ
+            new.writes.update(old.writes)
+            if not new.same(old):
                 self.sums[k] = new
                 for d in self.deps.get(k, ()):
                     if d not in self.work:
                         self.work.append(d)
+
+    def _stop(self) -> None:
+        """Every unit still queued, and every unit that depends on one, is unfinished: mark it unsafe."""
+        self.limited = True
+        cut, todo = set(self.work), list(self.work)
+        while todo:
+            for d in self.deps.get(todo.pop(), ()):
+                if d not in cut:
+                    cut.add(d)
+                    todo.append(d)
+        for k in cut:
+            if k in self.sums:
+                self.sums[k].univ = LIMIT_REASON
+        self.work.clear()
 
     def summary(self, u: _Unit) -> Summary:
         u = self._register(u)

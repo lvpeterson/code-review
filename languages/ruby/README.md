@@ -454,6 +454,8 @@ the first Ruby result. The engine records gaps for, among others:
   `error!(..., 401)` does count as a deny.
 - `warden.authenticate!` counts as a deny only when the project is a Devise project that defines no custom Warden strategy
   (no `Strategies.add`, no `default_strategies`, no `Warden::Strategies::*` subclass); otherwise the route is `unknown`.
+- The identity analysis stops after `MAX_ANALYSES` method analyses (engine/identity.py). Every route resolved from
+  then on is `unknown` with the reason "identity analysis stopped at the solver limit" and an analysis gap.
 - The detector reads every `.rb` file in full, and some project lookups scan
   the whole tree: large monorepos cost time.
 
