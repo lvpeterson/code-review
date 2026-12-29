@@ -17,7 +17,9 @@ _GAPS_NOTE = (
     "the login check, so the router it was called with has none; (3) a test file replaces the login check "
     "and is loaded through a renamed `module.require` or `import.meta`; (4) the client address is "
     "written indirectly, or a validation schema is changed by a hidden getter or `eval`; (5) a Next.js "
-    "handler gives better-auth `getSession` headers that the code built itself. "
+    "handler gives better-auth `getSession` headers that the code built itself; (6) an Express error "
+    "handler that calls `next()` after a refused login is added inside `require('./errors')(app)` or by a "
+    "package that is given the app. "
     "Other cases: languages/javascript/README.md, "
     "\"Known gaps with both switches off\".")
 

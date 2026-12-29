@@ -412,7 +412,8 @@ def test_fastify_unverified_start_is_noted(tmp_path, js_mode):
 def test_scan_note_stays_short_and_names_the_newer_gaps():
     from checks.jsengine import rules_auth
     note = rules_auth._GAPS_NOTE
-    assert "(5)" in note and "(6)" not in note
+    assert "(6)" in note and "(7)" not in note
+    assert "Express error handler" in note
     assert "written indirectly" in note and "hidden getter or `eval`" in note
     assert "`getSession`" in note
 
