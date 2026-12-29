@@ -302,10 +302,12 @@ Run `--sca` for known-vulnerable packages in `composer.lock`.
 - PHP and `.env` below a folder named `bin`, `build`, `dist` or `target` is not checked;
   a scan note lists it.
 - Each file is first parsed in a process of its own, for at most 5 seconds of
-  processor time (8 for a file over 32 KB) and 1 GB of memory. A file that needs
-  more is not read. Where that process cannot start, no PHP file is read and no
-  page is listed. The scan note gives the reason, the number of files and the
-  first 20 names.
+  processor time (8 for a file over 32 KB). The process is also stopped when it
+  is seen to hold more than 1 GB of memory. On macOS neither can be read: the
+  limit is twice that time on the clock, and there is none for memory. A file
+  that needs more is not read. When that process cannot be started, or not
+  again after it was stopped, no PHP file from there on is parsed. The scan note
+  gives the reasons, how many places were not read and the first 20 of them.
 - A file over 2 MB (read up to there) and a file that cannot be opened are
   named in a scan note. Lines over 2,000 characters are matched in overlapping
   pieces, so a single match longer than 300 characters can be missed there.
