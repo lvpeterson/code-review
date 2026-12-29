@@ -50,7 +50,10 @@ project-level findings when nothing else does.
   followed, so read as a check that runs: one in a `match` case, a comprehension
   or generator, a call of an `async def` without `await`, under a decorator that
   swallows, or in an `except*` block. Also read as a check that runs: an error
-  answer that a hook or a helper only passes into another call it returns;
+  answer that a hook or a helper only passes into another call it returns, or
+  that is replaced before it is returned; in a hook or middleware, a check in a
+  helper's loop over something empty (the request's cookies); a helper that
+  decodes a token without checking its signature and then denies on its claims;
   `partial(suppress, ...)` around a check in a helper, hook or middleware; a
   helper that calls an object whose `__call__` swallows; a handler that calls a
   function which denies only under a setting; a check in the `else` of a `try`
@@ -955,6 +958,7 @@ flask-restful one and the GraphQL one, which has its own note.
 - Flask, FastAPI and Django: a name bound in a class body and used as a decorator in that class is read as the module's, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: in a login decorator, a library call that is given the checked wrapper first (`return some_library(wrapper)`), or a library decorator on the wrapper, is taken to hand that wrapper on, so a route may be shown as protected when it is not.
 - Flask, FastAPI and Django: a login decorator whose wrapper is swapped later (`nonlocal wrapper` in an inner function, `wrapper.__code__ = ...`, a metaclass `__call__`), or whose wrapper runs the view before it checks, is read as written, so a route may be shown as protected when it is not.
+- Flask, FastAPI and Django: in a login decorator or a dependency factory, an object made with `object.__new__` of another class, a project object named like a known library (`wrapt`), and a name bound by a `match` pattern are read as written, so a route may be shown as protected when it is not.
 - FastAPI: a dependency factory passed without being called (`Depends(require)`), or called inside a dependency's own body or a middleware (`require('x')(user)`), is read by the function in it that checks, also when it can hand back a do-nothing function, so a route may be shown as protected when it is not.
 - FastAPI: a dependency factory that can hand back what a library call makes of its checked function (`return toolkit.off(dep)`), and a dependency that yields before it checks, are read as checking, so a route may be shown as protected when it is not.
 - FastAPI: a class with a `__call__` that checks, passed without being called (`Depends(Checker)`), is read by that `__call__`, which does not run, so a route may be shown as protected when it is not.
