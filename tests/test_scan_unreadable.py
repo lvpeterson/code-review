@@ -129,3 +129,110 @@ def test_unread_terraform_is_one_failed_part(tmp_path, monkeypatch, language):
         assert "Lambda triggers and execution roles" in text and "route paths taken from Terraform" in text
         assert "secret text" not in text
     assert any(f.check_id.startswith("LMB-") for r in results for f in r.findings)
+
+
+GO = "package main\nfunc main() {}\n"
+WIDE = "x = 1\ny = 2\n".encode("utf-16")
+APP = {"app.py": FLASK}
+
+
+@pytest.mark.parametrize("files, name", [
+    ({"main.go": GO, "go.mod": "module m\n"}, "internal/build/h.go"),
+    ({"main.go": GO}, "target/h.go"),
+    ({"A.cs": "class A {}\n"}, "dist/B.cs"),
+    ({"q.sql": "SELECT 1;\n"}, "vendor/a.pks"),
+    ({"C.java": "class C {}\n"}, "src/main/resources/application.properties"),
+    ({"C.java": "class C {}\n"}, "application-prod.yml"),
+    ({"C.java": "class C {}\n"}, "application.yaml"),
+    ({"A.csproj": "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>\n", "A.cs": "class A {}\n"}, "appsettings.Production.json"),
+    ({"index.php": "<?php\n"}, ".env.production"),
+    ({"main.go": GO, "go.mod": "module m\n"}, "go.sum"),
+])
+def test_what_a_reader_reads_is_swept(tmp_path, files, name):
+    make(tmp_path, {**files, name: WIDE if name.split(".")[-1] not in ("pks",) else b"\xff\xfe\x00\x00" + WIDE})
+    assert unread(enumerate_target(tmp_path, allow_degraded=True)) == [name]
+
+
+@pytest.mark.parametrize("suffix", [".inc", ".module", ".install", ".theme", ".profile", ".engine"])
+def test_php_by_tag(tmp_path, suffix):
+    make(tmp_path, {"index.php": "<?php echo 1;\n", "db" + suffix: "<?php\n$a = 1;\n".encode("utf-16"),
+                    "asm" + suffix: "mov ax, 1\n".encode("utf-16")})
+    assert unread(enumerate_target(tmp_path)) == ["db" + suffix]
+
+
+@pytest.mark.parametrize("name, text", [
+    ("deploy", "#!/bin/sh\necho 1\n"), ("run", "#!/usr/bin/env bash\necho 1\n"),
+    ("console", "#!/usr/bin/env php\n<?php\n"),
+    ("policy.json", '{"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}'),
+])
+def test_told_by_content(tmp_path, name, text):
+    make(tmp_path, {**APP, name: text.encode("utf-16"), "LICENSE": WIDE, "data.json": WIDE})
+    assert unread(enumerate_target(tmp_path)) == [name]
+
+
+def cannot_list(monkeypatch, name, error=PermissionError(13, "denied")):
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.path.basename(os.fspath(path)) == name:
+            raise type(error)(error.errno, error.strerror, os.fspath(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+@pytest.mark.parametrize("name", ["more", "sub/more"])
+def test_a_folder_that_cannot_be_listed(tmp_path, monkeypatch, name):
+    make(tmp_path, {**APP, name + "/a.py": "x = 1\n"})
+    cannot_list(monkeypatch, "more")
+    results = enumerate_target(tmp_path)
+    assert unread(results) == [name]
+    finding = next(f for r in results for f in r.findings if f.check_id == "SCAN-READ-001")
+    assert "could not be opened; nothing in it was checked" in finding.description
+    assert not any(r.failed for r in results)
+
+
+@pytest.mark.parametrize("name, error", [
+    ("node_modules", PermissionError(13, "denied")), (".venv", PermissionError(13, "denied")),
+    ("more", FileNotFoundError(2, "gone")),
+])
+def test_folders_that_are_not_reported(tmp_path, monkeypatch, name, error):
+    make(tmp_path, {**APP, name + "/a.py": "x = 1\n"})
+    cannot_list(monkeypatch, name, error)
+    assert unread(enumerate_target(tmp_path)) == []
+
+
+def test_healthy_readers_folders_and_names(tmp_path):
+    make(tmp_path, {
+        **APP, "main.go": GO, "go.mod": "module m\n", "A.cs": "class A {}\n", "C.java": "class C {}\n",
+        "index.php": "<?php\n", "application.properties": "a=b\n", "a.inc": "mov ax, 1\n", "bin/tool": "#!/bin/sh\n",
+        "LICENSE": "text\n", "blob": bytes(range(256)) * 8, "build/a.py": WIDE, "build/a.js": WIDE,
+        "vendor/a.go": WIDE, "node_modules/a.cs": WIDE, "obj/a.cs": WIDE,
+    })
+    assert unread(enumerate_target(tmp_path, allow_degraded=True)) == []
+
+
+def test_every_reader_list_is_in_the_sweep():
+    """A name added to a reader's list must be swept too."""
+    from checks.dnl import project, rules_integrity, templates as dnl_templates
+    from checks.iam_policy import POLICY_FILE_SUFFIXES
+    from checks.php import files as php
+    from checks.py.templates import TEMPLATE_EXTS
+    from checks.shell import SHELL_EXTENSIONS
+    from checks.sqlcode.files import SQL_EXTENSIONS
+    from core import unread as sweep
+
+    def lacking(names, *languages):
+        have = set(sweep._SOURCE)
+        for language in languages:
+            have |= set(sweep._EXTRA[language])
+        return sorted(n for n in names if n not in have and os.path.splitext(n)[1] not in have)
+
+    assert lacking(php.EXTENSIONS | php._WITH_TAG, "php") == []
+    assert lacking(SQL_EXTENSIONS, "sql") == []
+    assert lacking(SHELL_EXTENSIONS) == []
+    assert lacking(tf_graph.TF_EXTENSIONS) == []
+    assert lacking(TEMPLATE_EXTS, "python") == []
+    assert lacking(POLICY_FILE_SUFFIXES, "iam_policy") == []
+    assert lacking([*rules_integrity.EXTS, *dnl_templates.TEMPLATE_EXT, *project._PROJ_LANG,
+                    *project._LANG_EXT.values()], "dotnet") == []
