@@ -68,7 +68,7 @@ def test_call_cycle_with_unsafe_use_after_the_recursive_call_finishes(tmp_path):
     assert LIMIT not in " ".join(out["info"].reasons)
 
 
-@pytest.mark.parametrize("limit", ["MAX_ANALYSES", "MAX_SOLVER_SECONDS"])
+@pytest.mark.parametrize("limit", ["MAX_ANALYSES", "MAX_SOLVER_SECONDS", "MAX_SOLVER_MB"])
 @pytest.mark.parametrize("app, normal", [
     ("  before_action :authenticate_user!", PROTECTED),
     ("  before_action :cb\n  def cb\n    h\n  end\n  def h\n    @z = 1\n  end", UNPROTECTED),
@@ -122,6 +122,95 @@ def test_reason_texts_do_not_grow_with_the_call_depth(tmp_path):
     s = identity.method_summary(p, "ApplicationController", "m0")
     assert len(s.writes) == 300 and max(map(len, s.writes.values())) < 2 * identity.REASON_CHARS
     assert "@w299" in s.writes["@w299"]          # the write itself stays in the text
+
+
+def test_memory_reader_on_this_machine():
+    mb = identity.process_memory_mb()
+    assert isinstance(mb, int) and mb > 0
+
+
+def test_memory_reader_linux_reads_statm(tmp_path, monkeypatch):
+    w(tmp_path, "statm", "9999 25600 300 1 0 500 0\n")
+    monkeypatch.setattr(identity, "STATM", str(tmp_path / "statm"))
+    monkeypatch.setattr(identity, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(identity, "os", SimpleNamespace(sysconf=lambda name: {"SC_PAGE_SIZE": 4096}[name]))
+    assert identity.process_memory_mb() == 100
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_memory_reader_returns_none_when_it_cannot_read(tmp_path, monkeypatch, platform):
+    monkeypatch.setattr(identity, "STATM", str(tmp_path / "missing"))
+    monkeypatch.setattr(identity, "sys", SimpleNamespace(platform=platform))
+    assert identity.process_memory_mb() is None
+
+
+@pytest.mark.parametrize("text, limit", [
+    (f"{4 * 1024 ** 3}\n", 2457.6), (f"{64 * 1024 ** 3}\n", 2500), ("max\n", 2500), (None, 2500)])
+def test_memory_limit_leaves_room_under_a_cgroup_limit(tmp_path, monkeypatch, text, limit):
+    if text is not None:
+        w(tmp_path, "memory.max", text)
+    monkeypatch.setattr(identity, "CGROUP_MEMORY_MAX", str(tmp_path / "memory.max"))
+    assert identity.engine(get_project(tmp_path)).memory_limit_mb == pytest.approx(limit)
+
+
+THREE = ("class ApplicationController < ActionController::Base\n  def a\n    b\n  end\n  def b\n    c\n  end\n"
+         "  def c\n    1\n  end\nend\n")
+
+
+def test_memory_limit_reached_in_the_middle_ends_the_solve(tmp_path, monkeypatch):
+    w(tmp_path, "app/controllers/application_controller.rb", THREE)
+    readings = iter([1, 1, 10 ** 6])        # one check before each analysis
+    monkeypatch.setattr(identity, "process_memory_mb", lambda: next(readings, 1))
+    monkeypatch.setattr(identity, "MEM_CHECK_EVERY", 1)
+    p = get_project(tmp_path)
+    s = identity.method_summary(p, "ApplicationController", "a")
+    eng = identity.engine(p)
+    assert eng.analyses == 2 and eng.limited and eng.limit_kind == "memory" and not eng.work and not eng.queued
+    assert s.univ == identity.LIMIT_REASON and all(x.univ == identity.LIMIT_REASON for x in eng.sums.values())
+    # The limit stays fired when a later reading is lower again.
+    assert identity.method_summary(p, "ApplicationController", "c").univ == identity.LIMIT_REASON
+    eng.work.clear()
+
+
+def test_memory_is_read_at_the_start_of_a_solve_and_then_every_so_many_analyses(tmp_path, monkeypatch):
+    w(tmp_path, "app/controllers/application_controller.rb", THREE)
+    seen: list = []
+    p = get_project(tmp_path)
+    eng = identity.engine(p)
+    monkeypatch.setattr(identity, "process_memory_mb", lambda: seen.append(eng.analyses) or 1)
+    monkeypatch.setattr(identity, "MEM_CHECK_EVERY", 2)
+    identity.method_summary(p, "ApplicationController", "a")
+    assert eng.analyses >= 3 and not eng.limited and seen == list(range(0, eng.analyses, 2))
+
+
+def test_routes_after_the_memory_limit_are_unknown(tmp_path, monkeypatch):
+    readings = iter([10 ** 6])
+    monkeypatch.setattr(identity, "process_memory_mb", lambda: next(readings, 1))
+    p = setup(tmp_path, app="  before_action :authenticate_user!", ctrl=IDX)
+    route = [r for r in rails_routes(p) if r.action == "index"][0]
+    for _ in range(2):
+        info = resolve_rails(p, route, resolve_action(p, route))
+        assert info.state == UNKNOWN and LIMIT in " ".join(info.reasons)
+    assert identity.engine(p).limit_kind == "memory"
+
+
+def test_no_memory_limit_when_memory_cannot_be_read(tmp_path, monkeypatch):
+    w(tmp_path, "app/controllers/application_controller.rb", THREE)
+    monkeypatch.setattr(identity, "process_memory_mb", lambda: None)
+    monkeypatch.setattr(identity, "MAX_SOLVER_MB", 0)
+    p = get_project(tmp_path)
+    identity.method_summary(p, "ApplicationController", "a")
+    eng = identity.engine(p)
+    assert eng.analyses >= 3 and not eng.limited and eng.limit_kind is None
+
+
+@pytest.mark.parametrize("limit, kind", [("MAX_ANALYSES", "analyses"), ("MAX_SOLVER_SECONDS", "seconds")])
+def test_the_limit_that_fired_is_recorded(tmp_path, monkeypatch, limit, kind):
+    w(tmp_path, "app/controllers/application_controller.rb", THREE)
+    monkeypatch.setattr(identity, limit, 0)
+    p = get_project(tmp_path)
+    identity.method_summary(p, "ApplicationController", "a")
+    assert identity.engine(p).limit_kind == kind
 
 
 def _solve(tmp_path, app, name):

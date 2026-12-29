@@ -20,7 +20,9 @@ cycle is solved as a fixed point.
 """
 from __future__ import annotations
 
+import os
 import re
+import sys
 import time
 from collections import deque
 
@@ -52,10 +54,58 @@ SESSION_LIKE = frozenset("SC")
 MAX_ANALYSES = 200_000
 # The same net for analyses that are each slow or large: seconds spent in the solver, over the whole project.
 MAX_SOLVER_SECONDS = 300.0
+# The same net for memory: the process's current resident memory, in MB. Under a cgroup v2 memory limit the solver
+# stops at CGROUP_SHARE of it if that is lower, so the later steps and the report keep room.
+MAX_SOLVER_MB = 2500
+CGROUP_SHARE = 0.6
+CGROUP_MEMORY_MAX = "/sys/fs/cgroup/memory.max"
+STATM = "/proc/self/statm"
+MEM_CHECK_EVERY = 256       # analyses between two reads of the memory: reading it is not free
 LIMIT_REASON = "identity analysis stopped at the solver limit"
 # A reason this long gets no more caller prefixes: callers then share the callee's string. Without this the texts grow
 # with the call depth, for every slot of every unit, and are almost all of the solver's memory.
 REASON_CHARS = 200
+
+
+def process_memory_mb() -> int | None:
+    """The process's current (not peak) resident memory in MB, or None where it cannot be read."""
+    try:
+        if sys.platform.startswith("linux"):
+            with open(STATM, encoding="ascii") as f:
+                return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
+        if sys.platform == "win32":
+            return _windows_memory_mb()
+    except Exception:       # any failure means no memory limit, never a failed scan
+        pass
+    return None
+
+
+def _windows_memory_mb() -> int | None:
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):       # PROCESS_MEMORY_COUNTERS
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+            (n, ctypes.c_size_t) for n in (
+                "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+
+    kernel32 = ctypes.WinDLL("kernel32")        # our own instance: the argtypes below stay local to it
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    c = Counters(cb=ctypes.sizeof(Counters))
+    if not kernel32.K32GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(c), c.cb):
+        return None
+    return c.WorkingSetSize // (1024 * 1024)
+
+
+def _memory_limit_mb() -> float:
+    try:
+        with open(CGROUP_MEMORY_MAX, encoding="ascii") as f:
+            cgroup = int(f.read()) / (1024 * 1024)
+    except (OSError, ValueError):       # no cgroup v2, or "max"
+        return MAX_SOLVER_MB
+    return min(MAX_SOLVER_MB, CGROUP_SHARE * cgroup)
 
 
 def _lit(e: Expr | None) -> str | None:
@@ -134,6 +184,8 @@ class _Engine:
         self.keep: list = []            # objects whose id() is part of a key stay alive
         self.analyses = 0
         self.limited = False            # the solver hit a limit: no later verdict may rely on it
+        self.limit_kind: str | None = None      # the first limit hit: "analyses", "seconds" or "memory"
+        self.memory_limit_mb = _memory_limit_mb()
         self.ivars = frozenset(IDENTITY_IVARS) | frozenset(self.idx.identity_ivars)
         self.aliases: dict[str, set[str]] = {}
         self.dyn: dict[str, list[MethodIR]] = {}
@@ -245,12 +297,20 @@ class _Engine:
 
     def solve(self) -> None:
         """Run the queue until no summary grows. A summary only grows, over finitely many names and handle kinds, so
-        this ends; the two limits are a safety net."""
+        this ends; the three limits are a safety net."""
         start = time.monotonic()
+        done = 0
         while self.work:
-            if self.analyses >= MAX_ANALYSES or self.seconds + (time.monotonic() - start) >= MAX_SOLVER_SECONDS:
-                self._stop()
+            if self.analyses >= MAX_ANALYSES:
+                self._stop("analyses")
                 break
+            if self.seconds + (time.monotonic() - start) >= MAX_SOLVER_SECONDS:
+                self._stop("seconds")
+                break
+            if self.limit_kind == "memory" or (done % MEM_CHECK_EVERY == 0 and self._out_of_memory()):
+                self._stop("memory")
+                break
+            done += 1
             k = self.work.popleft()
             self.queued.discard(k)
             self.analyses += 1
@@ -259,9 +319,14 @@ class _Engine:
                     self._queue(d)
         self.seconds += time.monotonic() - start
 
-    def _stop(self) -> None:
+    def _out_of_memory(self) -> bool:
+        mb = process_memory_mb()
+        return mb is not None and mb >= self.memory_limit_mb
+
+    def _stop(self, kind: str) -> None:
         """Every unit still queued, and every unit that depends on one, is unfinished: mark it unsafe."""
         self.limited = True
+        self.limit_kind = self.limit_kind or kind
         cut, todo = set(self.work), list(self.work)
         while todo:
             for d in self.deps.get(todo.pop(), ()):
