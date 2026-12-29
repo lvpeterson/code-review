@@ -174,11 +174,31 @@ def _login_note(project: PyProject, running) -> list:
              "wrapping it",
              "in a hook or middleware, options changed in place, a missing user replaced by a constant, a skip for a request "
              "header and a check that is defined but never called are not all seen",
-             "an app object bound twice in the same words is read as one"]
+             "an app object bound twice in the same words is read as one",
+             "in a decorator, dependency or helper, a check that is defined but never called, or that compares with the "
+             "wrong value, counts as a check",
+             "a denial in a match case, a comprehension or generator, an async def called without await, a function "
+             "under a decorator that swallows, or an except* block is read as one that runs",
+             "max or min of a list option and a default is taken for a read, so a change made through it is not seen",
+             "in a hook or middleware, a check in a helper that loops over an empty list counts as a check",
+             "helpers that call each other can be read as denying when one of them does not",
+             "an error answer (`return JSONResponse(..., status_code=401)`) that a FastAPI dependency returns, or that "
+             "a helper's caller drops, counts as a check",
+             "`partial(suppress, ...)`, a helper that calls an object whose `__call__` swallows, a handler that calls a "
+             "function which denies only under a setting, and in a hook an optional login inside a `try` whose outer "
+             "handler denies can each leave a check counted that does not run",
+             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting, a "
+             "helper that returns before its check when the request lacks something, or a "
+             "method that swallows its check in a subclass of the middleware class whose `dispatch` calls it",
+             "a check in the else of a try whose handler lets the request through still counts as a check"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "
             "A match on the user's organization, team or tenant counts as ownership, so a colleague's private record in the "
             "same organization can be open without a finding. So can a route whose ownership helper matches two files by the "
-            "ending of their path alone. Check these by hand."]
+            "ending of their path alone. Check these by hand. The other way round, a token loader hook followed by a "
+            "second hook that tests `getattr(g, \"user\", None)` or `g.get(\"user\")`, or by a check inside the view, is "
+            "listed for review. So is a route behind a hook or middleware that calls a helper which looks the user up "
+            "inside a `try`, or a `with` the scan cannot read through, and then denies, and a login that "
+            "tries a token first and checks the session in the handler when that fails."]
 
 
 def _imports(project: PyProject, wanted) -> bool:
