@@ -223,3 +223,7 @@ class ScanResult:
     # Reason text when this run was degraded (e.g. a parser or input was
     # unavailable and results are partial). None for a normal, complete run.
     degraded: Optional[str] = None
+
+    # Set when this result stands for a part of the scan that failed (core/failures.py): what failed, where and
+    # what was not checked. None otherwise.
+    failed: Optional[str] = None

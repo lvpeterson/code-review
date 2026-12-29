@@ -173,6 +173,14 @@ def findings_for(root: Path, classification: Classification, dialect: str,
     if dialect == "plsql" and (reporting is None or "ords" in reporting):
         hits = _without_embedded(hits, classification)
     if shared and (reporting is None or other in reporting):
-        other_hits = [h for h in scan_dialect(classification, other, root).hits if Path(h.file) in shared]
-        hits = engine.merge_by_family(hits, other_hits)
+        try:
+            partner = scan_dialect(classification, other, root)
+        except MemoryError:
+            raise
+        except Exception:
+            # Nothing is folded away. The other dialect's analyzer runs the same scan and is the one that fails.
+            if reporting is None:
+                raise
+        else:
+            hits = engine.merge_by_family(hits, [h for h in partner.hits if Path(h.file) in shared])
     return [hit_to_finding(h, str(Path(h.file).relative_to(root))) for h in hits]

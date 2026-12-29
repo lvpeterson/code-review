@@ -23,7 +23,8 @@ from types import SimpleNamespace
 from typing import Callable, Iterable, Optional
 
 from checks.py import auth as pyauth
-from checks.py.callgraph import callees, resolve_call
+from checks.py import callargs
+from checks.py.callgraph import call_name, callees, find_method, resolve_call
 from checks.py.project import Symbol
 
 
@@ -375,15 +376,142 @@ def _suppresses(project, module: str, w: ast.AST) -> bool:
     return False
 
 
+def _library(project, module: str, e: ast.expr, depth: int = 5) -> bool:
+    """`e` is read from an installed library, and is not `suppress`: a name imported from one, or what such a
+    name makes."""
+    while isinstance(e, ast.Call) or isinstance(e, ast.Attribute) and not dotted_name(e):
+        e = e.func if isinstance(e, ast.Call) else e.value
+    written = dotted_name(e)
+    if not written or depth <= 0:
+        return False
+    here = project.at(module, e, written)
+    full = project.qualify(here, written).split(".")
+    if full[-1] == "suppress":
+        return False
+    parts = written.split(".")
+    for i in range(len(parts), 0, -1):
+        sym = project.resolve(here, ".".join(parts[:i]))
+        if sym is not None:
+            value = getattr(sym.node, "value", None) if sym.kind == "assign" else None
+            return value is not None and _library(project, sym.module, value, depth - 1)
+    if written == "open":
+        return True
+    return project.binding(here, parts[0]) is not None and not project.local_unresolved(here, written) \
+        and not any(project.module(".".join(full[:i])) for i in range(1, len(full)))
+
+
+def _lets_through(project, module: str, e: ast.expr, depth: int = 3) -> bool:
+    """The context manager `e` cannot end what is raised inside it: a library's, or a project one that is
+    proven to hand the exception on."""
+    written = dotted_name(e.func if isinstance(e, ast.Call) else e)
+    if not written:
+        return _library(project, module, e)
+    here = project.at(module, e, written)
+    if project.ambiguous(here, written):
+        return False
+    sym = project.resolve(here, written)
+    if sym is None:
+        return _library(project, module, e)
+    if depth <= 0:
+        return False
+    if sym.kind == "assign":
+        value = getattr(sym.node, "value", None)
+        return isinstance(value, (ast.Call, ast.Name, ast.Attribute)) \
+            and _lets_through(project, sym.module, value, depth - 1)
+
+    def returned(fn: ast.AST) -> list:
+        return [n.value for n in ast.walk(fn) if isinstance(n, ast.Return)]
+
+    if sym.kind == "class":
+        exits = [m for m in (find_method(project, sym, n) for n in ("__exit__", "__aexit__")) if m is not None]
+        return bool(exits) and all(v is None or isinstance(v, ast.Constant) and not v.value
+                                   for m in exits for v in returned(m.node))
+    fn = sym.node
+    if not any((dotted_name(d) or "").rpartition(".")[2] in ("contextmanager", "asynccontextmanager")
+               for d in fn.decorator_list):
+        made = returned(fn)
+        return bool(made) and all(isinstance(v, ast.Call) and _lets_through(project, sym.module, v, depth - 1)
+                                  for v in made)
+
+    def yields(n: ast.AST) -> bool:
+        return any(isinstance(x, (ast.Yield, ast.YieldFrom)) for x in ast.walk(n))
+
+    def handed_on(n: ast.AST) -> bool:
+        if not yields(n):
+            return True
+        if isinstance(n, ast.Try):
+            if any(yields_in(n.body) and not (isinstance(h.body[-1], ast.Raise)
+                                              and not any(isinstance(x, ast.Return) for x in ast.walk(h)))
+                   for h in n.handlers):
+                return False
+            if any(isinstance(x, (ast.Return, ast.Break, ast.Continue)) for st in n.finalbody for x in ast.walk(st)):
+                return False
+        if isinstance(n, (ast.With, ast.AsyncWith)) and _may_end(project, sym.module, n, depth - 1):
+            return False
+        return all(map(handed_on, ast.iter_child_nodes(n)))
+
+    def yields_in(stmts: list) -> bool:
+        return any(map(yields, stmts))
+
+    return yields(fn) and all(map(handed_on, fn.body))
+
+
+def _may_end(project, module: str, w: ast.AST, depth: int = 3, sym: Optional[Symbol] = None) -> bool:
+    """What is raised inside the `with` statement `w` may end there."""
+    if _suppresses(project, module, w):
+        return True
+    if all(_lets_through(project, module, i.context_expr, depth) for i in w.items):
+        return False
+    if sym is not None:
+        _ended(project).add(sym)
+    return True
+
+
+def _ends(body: list, refuses) -> Optional[bool]:
+    """True: every path through `body` raises or denies. False: a path leaves it without. None: it runs on."""
+    for st in body:
+        if isinstance(st, ast.Raise):
+            return True
+        if isinstance(st, ast.Return):
+            return refuses(st.value)
+        if isinstance(st, (ast.Continue, ast.Break)):
+            return False
+        if isinstance(st, ast.Expr):
+            v = st.value.value if isinstance(st.value, ast.Await) else st.value
+            if isinstance(v, ast.Call) and refuses(v, True):
+                return True
+        elif isinstance(st, ast.If):
+            arms = _ends(st.body, refuses), _ends(st.orelse, refuses)
+            if False in arms:
+                return False
+            if arms == (True, True):
+                return True
+        elif any(isinstance(n, (ast.Continue, ast.Break)) or isinstance(n, ast.Return) and not refuses(n.value)
+                 for n in ast.walk(st)):
+            return False
+    return None
+
+
+_ERROR_NAME = re.compile(r"^HTTP_[45]\d\d(_\w+)?$")
+
+
+def _error_code(v: ast.AST) -> bool:
+    if isinstance(v, ast.Constant):
+        return type(v.value) is int and 400 <= v.value < 600
+    return isinstance(v, ast.Attribute) and bool(_ERROR_NAME.match(v.attr))
+
+
 def _tools(project, sym: Symbol, prof: Profile):
-    """(denyish(node, in_handler), swallows(handler)) closures for the body of `sym`."""
+    """(denyish(node, in_handler), swallows(handler, the body it guards), leaves(finally body)) closures for the
+    body of `sym`."""
     def call_denies(call: ast.Call) -> bool:
         if pyauth._call_strength(project, sym, call) is not None:
             return True
         callee = pyauth.at_call(project, sym, call)
         if pyauth.optional_login(project, sym.module, call) != "no":
             return False
-        return callee is not None and callee.kind != "assign" and pyauth.deny_strength(project, callee, 2) == "strong"
+        return callee is not None and callee.kind != "assign" and pyauth.deny_strength(project, callee, 2) == "strong" \
+            and not _softly(project, callee, prof)
 
     def denyish(n: ast.AST, in_handler: bool) -> bool:
         if isinstance(n, ast.Call):
@@ -392,12 +520,51 @@ def _tools(project, sym: Symbol, prof: Profile):
             return pyauth._node_strength(project, sym, n, in_handler) is not None
         return False
 
-    def swallows(h: ast.ExceptHandler) -> bool:
+    def refuses(v: Optional[ast.AST], statement: bool = False) -> bool:
+        """`v`, called on its own (`statement`) or returned, denies or answers with an error."""
+        if isinstance(v, ast.Await):
+            v = v.value
+        if v is None:
+            return False
+        if isinstance(v, ast.Call):
+            if denyish(v, True):
+                return True
+            if statement:
+                return False
+            if pyauth._leaf(dotted_name(v.func) or "") in pyauth._REDIRECTS:
+                return True
+            return any(map(_error_code, [*v.args, *(k.value for k in v.keywords
+                                                    if k.arg in ("status", "status_code", "code"))]))
+        return isinstance(v, ast.Tuple) and any(map(_error_code, v.elts))
+
+    def may_skip(n: ast.AST) -> bool:
+        """`n` may leave the body by an exception of the project's own, past a check that follows."""
+        return isinstance(n, (ast.Raise, ast.Assert)) \
+            or isinstance(n, ast.Call) and resolve_call(project, sym, n) is not None
+
+    def swallows(h: ast.ExceptHandler, guarded: list) -> int:
+        """A handler ends a denial unless it is proven to raise or deny on every path, whatever it catches. 0: it
+        is proven. 2: what is denied in the body goes unheard. 1: a narrow handler that neither raises nor
+        denies, around a body with no raise and no project call: a denial in the body is no evidence, and one that
+        follows the `try` still counts (an optional login, then a real check)."""
+        if _ends(h.body, refuses) is True:
+            return 0
         types = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
         broad = any(t is None or (dotted_name(t) or "").rpartition(".")[2] in prof.broad_exc for t in types)
-        return broad and not any(isinstance(x, ast.Raise) or denyish(x, True) for st in h.body for x in ast.walk(st))
+        raises = any(isinstance(x, ast.Raise) or denyish(x, True) for st in h.body for x in ast.walk(st))
+        if not (raises or broad or any(may_skip(x) for st in guarded for x in ast.walk(st))):
+            return 1
+        if raises or not broad:
+            _ended(project).add(sym)
+        return 2
 
-    return denyish, swallows
+    def leaves(final: list) -> bool:
+        if _ends(final, refuses) is not False:
+            return False
+        _ended(project).add(sym)
+        return True
+
+    return denyish, swallows, leaves
 
 
 def hook_sound(project, module: str, sym: Symbol, positive_exits: set, prof: Profile) -> bool:
@@ -410,14 +577,17 @@ def hook_sound(project, module: str, sym: Symbol, positive_exits: set, prof: Pro
     svars = _server_vars(project, module, fn, prof)
     tail = fn.body[-1] if getattr(fn, "body", None) else None
 
-    denyish, swallows = _tools(project, sym, prof)
+    denyish, swallows, leaves = _tools(project, sym, prof)
     groups: list = []
+    soft = 0  # inside a `try` of which a narrow handler ends a denial
 
     def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool, exit_ok: bool = False) -> bool:
+        nonlocal soft
         if denyish(n, in_handler):
             if bad or not all(_test_ok(project, module, c.test, auth_vars, prof) for c in conds):
                 return False
-            groups.append(list(conds))
+            if not soft:
+                groups.append(list(conds))
         elif (isinstance(n, ast.Return) and n is not tail and id(n) not in positive_exits and not exit_ok
               and not any(denyish(c, in_handler) for c in ast.walk(n))):
             return False
@@ -429,11 +599,17 @@ def hook_sound(project, module: str, sym: Symbol, positive_exits: set, prof: Pro
                     and all(visit(c, conds + [SimpleNamespace(test=n.test, neg=True)], bad, in_handler, exit_ok)
                             for c in n.orelse))
         if isinstance(n, ast.Try):
-            swallow = any(swallows(h) for h in n.handlers)
-            return (all(visit(c, conds, bad or swallow, in_handler, exit_ok) for c in n.body)
-                    and all(visit(c, conds, bad, in_handler, exit_ok)
-                            for c in [*n.handlers, *n.orelse, *n.finalbody]))
-        if isinstance(n, (ast.With, ast.AsyncWith)) and _suppresses(project, module, n):
+            level = max([swallows(h, n.body) for h in n.handlers] + [2 * leaves(n.finalbody)])
+            soft += level == 1
+            ok = all(visit(c, conds, bad or level == 2, in_handler, exit_ok) for c in n.body)
+            soft -= level == 1
+            for h in n.handlers:  # a denial in one is no evidence where another lets the request through
+                other = leaves(n.finalbody) or any(swallows(o, n.body) for o in n.handlers if o is not h)
+                soft += other
+                ok = ok and visit(h, conds, bad, in_handler, exit_ok)
+                soft -= other
+            return ok and all(visit(c, conds, bad, in_handler, exit_ok) for c in [*n.orelse, *n.finalbody])
+        if isinstance(n, (ast.With, ast.AsyncWith)) and _may_end(project, module, n, sym=sym):
             return (all(visit(i, conds, bad, in_handler, exit_ok) for i in n.items)
                     and all(visit(c, conds, True, in_handler, exit_ok) for c in n.body))
         if isinstance(n, ast.BoolOp):
@@ -1208,7 +1384,7 @@ def _guard_flow_ok(project, sym: Symbol, prof: Profile, ev: "_Ev", denyish, swal
                 parts = [st.body, st.orelse, st.finalbody, *[h.body for h in st.handlers]]
                 if not all(walk(b, gated) for b in parts):
                     return False
-                if gates(st.body) and not any(swallows(h) for h in st.handlers) \
+                if gates(st.body) and not any(swallows(h, st.body) for h in st.handlers) \
                         and all(ends_in_deny(h.body) or any(isinstance(x, ast.Raise) for x in h.body)
                                 for h in st.handlers):
                     gated = True
@@ -1227,10 +1403,24 @@ def _guard_gates(project, sym: Symbol, prof: Profile, core: ast.AST) -> bool:
     """A top-level statement of the guard's core body verifies the caller (a verifier call, or a
     callee with its own sound deny): it raises on failure, so presence checks around it are fine."""
     module = sym.module
+    swallows = _tools(project, sym, prof)[1]
+
+    def heard(n: ast.AST):
+        """`n` and what it holds, less the denials that a `try`, at any depth, may end."""
+        yield n
+        lost: list = []
+        if isinstance(n, ast.Try):
+            ends = [h for h in n.handlers if swallows(h, n.body)]
+            if ends:
+                lost = [*n.body, *(h for h in n.handlers if ends != [h])]  # another handler lets through
+        for child in ast.iter_child_nodes(n):
+            if child not in lost:
+                yield from heard(child)
+
     for st in getattr(core, "body", []):
         if not isinstance(st, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Return, ast.Try)):
             continue
-        for n in ast.walk(st):
+        for n in heard(st):
             if isinstance(n, ast.Call) and pyauth.optional_login(project, module, n) == "no":
                 if _gates_caller(project, module, n, prof):
                     return True
@@ -1239,6 +1429,83 @@ def _guard_gates(project, sym: Symbol, prof: Profile, core: ast.AST) -> bool:
                         and pyauth.deny_strength(project, callee, 2) == "strong" and guard_sound(project, callee, prof, 1)):
                     return True
     return False
+
+
+def _handed(fn: ast.AST) -> tuple:
+    """(the functions `fn` defines, every expression it may return), its own statements only."""
+    defs: dict = {}
+    out: list = []
+    todo = list(getattr(fn, "body", []))
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs[n.name] = n
+            continue
+        if isinstance(n, (ast.Lambda, ast.ClassDef)):
+            continue
+        if isinstance(n, ast.Return) and n.value is not None:
+            values = [n.value]
+            while values:
+                v = values.pop()
+                if isinstance(v, ast.IfExp):
+                    values += [v.body, v.orelse]
+                elif isinstance(v, ast.BoolOp):
+                    values += v.values
+                else:
+                    out.append(v)
+        todo.extend(ast.iter_child_nodes(n))
+    return defs, out
+
+
+def _hands_back_checks(project, sym: Symbol, prof: Profile, depth: int) -> bool:
+    """A decorator read with a switch: where it can hand back more than one thing, every one of them is a
+    function of its own that runs the check."""
+    own = sym.qualname.rpartition(".")[2]
+    strict = pyauth._is_strict_auth_name(own)
+
+    def made_from(v: ast.expr, seen: dict) -> list:
+        """The local functions the value `v` is made from."""
+        parts = [v] if isinstance(v, ast.Name) else [v.func, *v.args] if isinstance(v, ast.Call) else []
+        return [seen[p.id] for p in parts if isinstance(p, ast.Name) and p.id in seen]
+
+    def again(v: ast.expr) -> bool:  # `partial(need, ...)`: the same decorator once more
+        return isinstance(v, ast.Call) and any(isinstance(a, ast.Name) and a.id == own for a in v.args)
+
+    def decorates(defs: dict, seen: dict, values: list) -> bool:
+        return any(isinstance(v, ast.Name) and v.id in seen or made_from(v, defs) for v in values)
+
+    def every(fn: ast.AST, seen: dict, trail: tuple) -> bool:
+        defs, values = _handed(fn)
+        seen = {**seen, **defs}
+        if not decorates(defs, seen, values):
+            return True  # it hands back no function of its own: not a decorator
+        if len({ast.dump(v) for v in values}) == 1 and made_from(values[0], seen):
+            return all(every(d, seen, trail + (d,)) for d in made_from(values[0], seen) if d not in trail)
+        return all(again(v) or bool(made_from(v, seen)) and all(
+            runs(d, seen, trail + (d,)) for d in made_from(v, seen)) for v in values)
+
+    known: dict = {}  # id of a function -> `runs`, False while it is being judged (functions may call each other)
+
+    def runs(fn: ast.AST, seen: dict, trail: tuple) -> bool:
+        if id(fn) not in known:
+            known[id(fn)] = False
+            known[id(fn)] = judge(fn, seen, trail)
+        return known[id(fn)]
+
+    def judge(fn: ast.AST, seen: dict, trail: tuple) -> bool:
+        defs, values = _handed(fn)
+        if decorates(defs, {**seen, **defs}, values):
+            return every(fn, seen, trail)
+        inner = Symbol(sym.module, f"{sym.qualname}.{fn.name}@{fn.lineno}", "function", fn, sym.spec)
+        if not guard_sound(project, inner, prof, depth):
+            return False
+        strength = pyauth.deny_strength(project, inner)
+        if strength == "strong" or strength == "weak" and strict:
+            return True
+        return any(runs(seen[n.func.id], seen, trail + (seen[n.func.id],)) for n in ast.walk(fn)
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in seen)
+
+    return every(sym.node, {}, (sym.node,))
 
 
 _MAX_JUDGED = 400  # helpers judged for one guard
@@ -1284,7 +1551,6 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
         return True
     seen.add(sym)
     if sym.kind == "class":
-        from checks.py.callgraph import find_method
         return all(guard_sound(project, m, prof, depth, seen)
                    for m in (find_method(project, sym, n) for n in sorted(_ENTRY)) if m is not None)
     fn = sym.node
@@ -1296,7 +1562,9 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
             cache[key] = guard_sound(project, Symbol(sym.module, sym.qualname, sym.kind, written), prof, depth)
         if not cache[key]:
             return False
-    denyish, swallows = _tools(project, sym, prof)
+    if sym.spec and not _hands_back_checks(project, sym, prof, depth):
+        return False
+    denyish, swallows, leaves = _tools(project, sym, prof)
     module = sym.module
     bound = _bound_params(project, module, fn, prof.plain_params)
     fargs = getattr(fn, "args", None)
@@ -1306,18 +1574,60 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
     safe = frozenset(params | reqv)
     deny_nodes: list = []
     groups: list = []  # the condition tests guarding each deny
+    envs = [getattr(fn, "_env", {})]  # the switches, as the function being visited sees them
+    unrun = 0  # inside a loop that is not proven to run
+    looped = False  # a deny stands there
+    soft = 0  # inside a `try` of which a narrow handler ends a denial
+    softened = False  # a deny stands there
+
+    def runs(loop: ast.AST) -> bool:
+        """The body of `loop` is reached and none of it is skipped."""
+        if any(isinstance(x, (ast.Break, ast.Continue)) for st in loop.body for x in ast.walk(st)):
+            return False
+        if isinstance(loop, ast.While):
+            return isinstance(loop.test, ast.Constant) and bool(loop.test.value)
+        if isinstance(loop, ast.AsyncFor):
+            return False
+        held = envs[-1].get(loop.iter.id) if isinstance(loop.iter, ast.Name) else callargs._literal(loop.iter)
+        if isinstance(held, tuple):
+            return bool(held)
+        return bool(_str_set(project, module, loop.iter))
 
     def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool) -> bool:
+        nonlocal unrun, looped, soft, softened
         if denyish(n, in_handler):
             if bad or any(_nonauth_test(project, module, c.test, prof, safe) for c in conds):
                 return False
-            deny_nodes.extend(c.test for c in conds)
-            if in_handler and not conds:
-                groups.append([SimpleNamespace(test=None, neg=False)])  # runs only when something raised
+            if unrun:
+                looped = True  # it is no evidence
+            elif soft:
+                softened = True  # nor is this
             else:
-                groups.append(list(conds))
-            if isinstance(n, ast.Call):
-                deny_nodes.extend([*n.args, *(k.value for k in n.keywords)])
+                deny_nodes.extend(c.test for c in conds)
+                if in_handler and not conds:
+                    groups.append([SimpleNamespace(test=None, neg=False)])  # runs only when something raised
+                else:
+                    groups.append(list(conds))
+                if isinstance(n, ast.Call):
+                    deny_nodes.extend([*n.args, *(k.value for k in n.keywords)])
+        if isinstance(n, (ast.For, ast.AsyncFor, ast.While)):
+            once = runs(n)
+            head = [n.test] if isinstance(n, ast.While) else [n.target, n.iter]
+            if not all(visit(c, conds, bad, in_handler) for c in head):
+                return False
+            for body, sure in ((n.body, once), (n.orelse, not any(
+                    isinstance(x, ast.Break) for st in n.body for x in ast.walk(st)))):
+                unrun += not sure
+                ok = all(visit(c, conds, bad, in_handler) for c in body)
+                unrun -= not sure
+                if not ok:
+                    return False
+            return True
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            envs.append(getattr(n, "_env", envs[-1]))
+            ok = all(visit(c, conds, bad, in_handler) for c in ast.iter_child_nodes(n))
+            envs.pop()
+            return ok
         if isinstance(n, ast.If):
             body_c = conds + [SimpleNamespace(test=n.test, neg=False)]
             else_c = conds + [SimpleNamespace(test=n.test, neg=True)]
@@ -1325,10 +1635,12 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
                     and all(visit(c, body_c, bad, in_handler) for c in n.body)
                     and all(visit(c, else_c, bad, in_handler) for c in n.orelse))
         if isinstance(n, ast.Try):
-            swallow = any(swallows(h) for h in n.handlers)
-            return (all(visit(c, conds, bad or swallow, in_handler) for c in n.body)
-                    and all(visit(c, conds, bad, in_handler) for c in [*n.handlers, *n.orelse, *n.finalbody]))
-        if isinstance(n, (ast.With, ast.AsyncWith)) and _suppresses(project, module, n):
+            level = max([swallows(h, n.body) for h in n.handlers] + [2 * leaves(n.finalbody)])
+            soft += level == 1
+            ok = all(visit(c, conds, bad or level == 2, in_handler) for c in n.body)
+            soft -= level == 1
+            return ok and all(visit(c, conds, bad, in_handler) for c in [*n.handlers, *n.orelse, *n.finalbody])
+        if isinstance(n, (ast.With, ast.AsyncWith)) and _may_end(project, module, n, sym=sym):
             return (all(visit(i, conds, bad, in_handler) for i in n.items)
                     and all(visit(c, conds, True, in_handler) for c in n.body))
         if isinstance(n, ast.BoolOp):
@@ -1366,22 +1678,61 @@ def _judged(project, sym: Symbol, prof: Profile, depth: int, _seen: Optional[set
         sound_group = any(all(ev.cond_fires(c.test, c.neg) for c in g) for g in groups)
         if not sound_group and not _guard_gates(project, sym, prof, core):
             return False
-    if depth > 0:
-        for callee in pyauth.called(project, sym):
-            if (callee.kind in ("function", "method") and pyauth.deny_strength(project, callee, 2) == "strong"
-                    and not guard_sound(project, callee, prof, depth - 1, seen)):
-                return False
+    elif (looped or softened) and not _guard_gates(project, sym, prof, _core_fn(fn)):
+        _ended(project).add(sym)
+        if not looped:
+            _soft(project).add(sym)
+        return False  # the only deny may never run, or may go unheard
+    for callee in pyauth.called(project, sym):
+        if callee.kind in ("function", "method") and pyauth.deny_strength(project, callee, 2) == "strong":
+            if depth < 0 and callee not in seen:
+                return False  # too deep to judge is not proven
+            if depth >= 0 and not guard_sound(project, callee, prof, depth - 1, seen):
+                if callee not in _soft(project):
+                    return False
+                if not groups:  # no check of its own stands beside the one that goes unheard
+                    _soft(project).add(sym)
+                    return False
     return True
+
+
+def _soft(project) -> set:
+    """The functions that deny only where a narrow handler ends it: no proof on their own, and nothing against a
+    real check beside a call of them."""
+    return project.__dict__.setdefault("_soft_denials", set())
+
+
+def _softly(project, sym: Symbol, prof: Profile) -> bool:
+    return not guard_sound(project, sym, prof) and sym in _soft(project)
+
+
+def _may_swallow(project, sym: Symbol, prof: Profile) -> bool:
+    """A `try` or `with` of `sym` may end a denial: one raised or called in its body."""
+    denyish, swallows, leaves = _tools(project, sym, prof)
+
+    def may_deny(x: ast.AST) -> bool:
+        return isinstance(x, (ast.Raise, ast.Assert)) or denyish(x, True) \
+            or isinstance(x, ast.Call) and resolve_call(project, sym, x) is not None
+
+    def may_end(n: ast.AST) -> bool:
+        if isinstance(n, ast.Try):
+            return any(swallows(h, n.body) for h in n.handlers) or leaves(n.finalbody)
+        return isinstance(n, (ast.With, ast.AsyncWith)) and _may_end(project, sym.module, n, sym=sym)
+
+    return any(may_end(n) and any(may_deny(x) for st in n.body for x in ast.walk(st)) for n in ast.walk(sym.node))
 
 
 def enforced(project, sym: Symbol, prof: Profile) -> bool:
     """A hook or middleware denies. A callee the arguments change, or one with a verifier, counts only when
     what it denies cannot be passed."""
+    roots = [sym]
+    if sym.kind == "class":  # a class does not follow `self.x(...)`: its request methods do
+        roots += filter(None, (find_method(project, sym, n) for n in ("dispatch", "__call__")))
     skip = frozenset(
-        c for c in pyauth.reached(project, sym)[1:]
-        if (getattr(c.node, "_changed", False) or any(isinstance(n, ast.Call) and verifier_call(project, c.module, n, prof)
-                          for n in ast.walk(c.node)))
-        and not guard_sound(project, c, prof))
+        c for c in dict.fromkeys(c for r in roots for c in pyauth.reached(project, r)[1:])
+        if (getattr(c.node, "_changed", False) or _may_swallow(project, c, prof)
+            or any(isinstance(n, ast.Call) and verifier_call(project, c.module, n, prof) for n in ast.walk(c.node)))
+        and not guard_sound(project, c, prof) or _softly(project, c, prof))
     return pyauth.body_denies(project, sym, skip=skip)
 
 
@@ -1394,12 +1745,18 @@ def reading(project, sym: Symbol, prof: Profile) -> tuple:
     return sure, loose, lowered, not sure and pyauth.switched(project, sym)
 
 
+def _ended(project) -> set:
+    """The functions of which a denial may be ended or skipped, as found while judging them."""
+    return project.__dict__.setdefault("_ended_denials", set())
+
+
 def gate(project, guard, prof: Profile):
     """Downgrade a resolved "protects" guard to "unknown" unless its body is sound."""
     sym = guard.symbol
     if guard.verdict == "protects" and sym is not None and not guard_sound(project, sym, prof):
         return pyauth.Guard(guard.name, "unknown", sym, twice=pyauth.shaky(project, sym),
-                            lowered=guard.lowered or pyauth.gapped(project, sym),
+                            lowered=guard.lowered or pyauth.gapped(project, sym) 
+                            or any(s in _ended(project) for s in [sym, *pyauth.reached(project, sym)]),
                             switched=pyauth.switched(project, sym))
     return guard
 
@@ -1552,7 +1909,7 @@ def predicate_sound(project, module: str, node: ast.AST, prof: Profile, owner: O
 
     def walk(stmts: list, gated: bool) -> bool:
         for st in stmts:
-            if isinstance(st, (ast.Raise, ast.Expr)) and deny_stmt(st):
+            if isinstance(st, ast.Raise):
                 gated = True  # an unconditional deny: whatever follows is unreachable
             if isinstance(st, ast.Return):
                 if not ret_ok(st.value, gated):
