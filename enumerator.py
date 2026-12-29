@@ -15,6 +15,7 @@ from core.links import network_links, refusal
 from core.models import ScanResult
 from core.owasp_web import tag_results
 from core.registry import get_analyzer
+from core.unread import terraform_unread, unread_files
 from languages.sql.adapter import scan_run, set_reporting
 from languages import crypto, dotnet, dotnet_legacy, go, infra, java, javascript, php, python, ruby, sql
 
@@ -58,11 +59,19 @@ def enumerate_target(
         raise PreflightError(refusal(links))
     with scan_run():
         results = _enumerate(target_path, force_language, force_framework, allow_degraded)
+    with part(results, "scanner", "Terraform", "checking that Terraform was read",
+              "whether Terraform context is missing from the other results"):
+        terraform_unread(target_path, results)
     with part(results, "scanner", "linked folders", "listing linked folders that were not read a second time",
               "whether any linked folder was left unread"):
         note = linked_folders(target_path)
         if note and results:
             results[0].notes.append(note)
+    with part(results, "scanner", "unread files", "looking for files that could not be read",
+              "whether every file could be read"):
+        unread = unread_files(target_path, results, force_language)
+        if unread is not None:
+            results.append(unread)
     return results
 
 

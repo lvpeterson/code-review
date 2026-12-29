@@ -109,6 +109,11 @@ other results of the same language can be missing findings too. SARIF says `exec
 line on stderr starts with `SCAN INCOMPLETE:`, and the traceback is on stderr. Running out of memory or time
 still ends a scan with no report.
 
+A source file that cannot be opened, or that is UTF-16 or UTF-32 text where the reader of its language does not
+decode that, gets one `SCAN-READ-001` finding (medium, `REVIEW`): it was not checked by that language's rules. The
+exit code is as for any finding. Terraform that cannot be loaded for another language's rules (Lambda triggers and
+roles, route paths, GitLab role trust) is a `SCAN-FAIL-001` failed part, or a line in the failed Terraform step.
+
 A language that is present but uses no framework this scanner knows gets no
 framework rules. Every report then carries one `LANG-COV-001` finding for that
 language (medium, `REVIEW`), so a scan that analysed nothing does not look
@@ -214,6 +219,7 @@ core/
   owasp_isr.py                 check id -> OWASP Top 10 Infrastructure Security Risks (2024) category
   coverage.py                  LANG-COV-001 -- a language that is present but that no analyzer covers
   failures.py                  SCAN-FAIL-001 -- a part of the scan failed; the rest still runs and is reported
+  unread.py                    SCAN-READ-001 -- a file that could not be read; Terraform that could not be loaded
   owasp_web.py                 check id -> OWASP Web 2025 / Web 2021 / API 2023 categories + the central tag_results() fill
 checks/                    heuristics that build Finding objects from Route data
   idor.py                    IDOR-001 -- id-like path or query/body params (all languages)
