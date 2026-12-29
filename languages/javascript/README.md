@@ -284,7 +284,9 @@ Read the first list before trusting a `protected` result. It holds with both swi
   statements (`try { await list(req, res) } catch (e) { next(e) }`, a page renderer that a route and
   the error handler share), or the function calls the handler by `h.apply(..)`, `h(...args)`,
   `Reflect.apply`, a renamed or wrapped request, `new R(req, res)`, or a `next` kept on the request;
-- an error handler that goes on is in a list held in a variable (`const errs = [log, last]; app.use(errs)`),
+- an error handler that goes on is in a list the scanner does not find behind its name
+  (an entry taken by destructuring or kept in a variable of its own, a list filled by a method of an object or by
+  `push.apply`, `Object.values` of an object that is not written out),
   in an object built with `...require('./err')` or `Object.assign(exports, ..)`, is picked by a run-time
   key or added in a `forEach`, or goes on through `req.next()`;
 - a Koa middleware around the guard catches its 401 and calls the handler itself, or a Fastify

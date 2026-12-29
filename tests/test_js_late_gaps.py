@@ -178,3 +178,70 @@ def test_rest_parameter_typed_with_brackets(tmp_path, js_mode, framework, call, 
 def test_rest_parameter_written_other_ways(tmp_path, js_mode, signature, name):
     states = _states(tmp_path, js_mode, "express", _rest_app("express", signature, name, _BOTH))
     assert states == {"/a": "unknown"}
+
+
+# -- error handlers held in a list ------------------------------------------------
+
+_HANDLERS = ("const log = (err, req, res, next) => next(err);\n"
+             "const last = (err, req, res, next) => { next(); };\n"
+             "const end = (err, req, res, next) => { res.status(500).end(); };\n")
+
+
+def _with_list(before: str, files: dict | None = None, use: str = "app.use(errs);\n") -> dict:
+    return {"app.js": _EXPRESS + _HANDLERS + "app.use(auth);\n" + before + use + "app.get('/a', h);\n",
+            **(files or {})}
+
+
+@pytest.mark.parametrize("before, files", [
+    ("const errs = [log, last];\n", {}),
+    ("const errs = require('./errs');\n", {"errs.js": _HANDLERS + "module.exports = [log, last];\n"}),
+    ("const errs = require('./errs');\n", {"errs.ts": _HANDLERS + "export default [log, last];\n"}),
+    ("const { errs } = require('./errs');\n", {"errs.js": _HANDLERS + "exports.errs = [log, last];\n"}),
+    ("const errs = [];\nerrs.push(log);\nerrs.push(last);\n", {}),
+    ("const errs = [end];\nerrs.unshift(last);\n", {}),
+    ("const errs = [end];\nerrs[0] = last;\n", {}),
+    ("const errs = require('./errs');\nrequire('./more');\n",
+     {"errs.js": "module.exports = [];\n",
+      "more.js": _HANDLERS + "const errs = require('./errs');\nerrs.push(last);\n"}),
+    ("const errs = [end];\nfunction add(list) { list.unshift(last); }\nadd(errs);\n", {}),
+    ("let errs = [log];\nerrs = errs.concat([last]);\n", {}),
+    ("let errs;\nerrs = [last];\n", {}),
+    ("const base = [last];\nconst errs = [log, ...base];\n", {}),
+    ("const make = () => [log, last];\nconst errs = make();\n", {}),
+    ("const table = { a: last };\nconst errs = [];\n"
+     "for (const k of Object.keys(table)) errs.push(table[k]);\n", {}),
+    ("const errs = Object.values(require('./errs'));\n",
+     {"errs.js": _HANDLERS + "module.exports = { a: log, b: last };\n"}),
+    ("const errs = Array.from([log, last]);\n", {}),
+    ("const errs = [...new Set([log, last])];\n", {}),
+    ("const errs = [last].map((f) => f);\n", {}),
+], ids=["variable", "file", "export-default", "named", "pushed", "unshifted", "index", "pushed-elsewhere",
+        "pushed-by-function", "concat", "assigned-later", "spread-item", "returned", "unread-item",
+        "object-values", "array-from", "set", "map"])
+def test_error_handler_in_a_list_that_goes_on(tmp_path, js_mode, before, files):
+    states = _states(tmp_path, js_mode, "express", _with_list(before, files))
+    assert states == {"/a": "unknown"}
+
+
+@pytest.mark.parametrize("before, use", [
+    ("const errs = [log, end];\n", "app.use(errs);\n"),
+    ("const mws = [express.json(), require('helmet')()];\n", "app.use(mws);\n"),
+    ("const mws = [express.json()];\nif (process.env.X) mws.push(require('morgan')('dev'));\n", "app.use(...mws);\n"),
+    ("const make = () => (req, res, next) => next();\nconst mws = [make(), process.env.D && make(), null];\n",
+     "app.use(mws);\n"),
+    ("const docs = require('swagger-ui-express');\n", "app.use('/docs', ...docs.serve, docs.setup({}));\n"),
+], ids=["ends", "packages", "packages-pushed", "factories", "package-list"])
+def test_list_that_holds_no_error_handler_that_goes_on(tmp_path, js_mode, before, use):
+    states = _states(tmp_path, js_mode, "express", _with_list(before, use=use))
+    assert states["/a"] == "protected"
+
+
+def test_entry_of_a_list(tmp_path, js_mode):
+    states = _states(tmp_path, js_mode, "express", _with_list("const errs = [last];\n", use="app.use(errs[0]);\n"))
+    assert states == {"/a": "unknown"}
+
+
+def test_spread_list_behind_the_check_of_a_route(tmp_path, js_mode):
+    states = _states(tmp_path, js_mode, "express", {
+        "app.js": _EXPRESS + _HANDLERS + "const errs = [log, last];\napp.get('/a', auth, ...errs, h);\n"})
+    assert states == {"/a": "unknown"}
