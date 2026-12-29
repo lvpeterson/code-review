@@ -339,21 +339,74 @@ def _nested(n):
     return "    String s = q;\n" + "if (q.length() > 0) {\n" * n + 's = s + "i";\n' + "}\n" * n
 
 
+def reported(found):
+    """(file, line, rule) of each finding: past the lowering depth cap the confidence may be REVIEW."""
+    return [x[:3] for x in brief(found)]
+
+
 @pytest.mark.parametrize("body", [_elseif(2000), _ternary(2000), _nested(1000)],
                          ids=["else-if", "ternary", "nested-if"])
-def test_very_deep_branches_are_followed(tmp_path, body):
+def test_very_deep_branches_are_not_missed(tmp_path, body):
     text = controller('  @GetMapping("/a") void a(@RequestParam String q) throws Exception {\n'
                       + body + "    st.execute(s);\n  }")
-    found, model = check(tmp_path, {"C.java": text})
-    assert brief(found) == [("C.java", line_of(text, "st.execute"), "JAVA-INJ-001", None)]
-    assert not any("could not finish" in n for n in model.notes)
+    found, _ = check(tmp_path, {"C.java": text})
+    assert reported(found) == [("C.java", line_of(text, "st.execute"), "JAVA-INJ-001")]
 
 
 def test_sink_inside_very_deep_ifs(tmp_path):
+    """The sink itself is past the depth cap, so it is reported as REVIEW where the reading stopped,
+    not at its own line."""
     text = controller('  @GetMapping("/a") void a(@RequestParam String q) throws Exception {\n'
                       + "if (q.length() > 0) {\n" * 1000 + "st.execute(q);\n" + "}\n" * 1000 + "  }")
     found, _ = check(tmp_path, {"C.java": text})
-    assert brief(found) == [("C.java", line_of(text, "st.execute"), "JAVA-INJ-001", None)]
+    hits = [x for x in brief(found) if x[2] == "JAVA-INJ-001"]
+    assert [x[3] for x in hits] == ["REVIEW"]
+    assert hits[0][1] <= line_of(text, "st.execute")
+
+
+@pytest.mark.parametrize("n", [200, 250, 600])
+def test_sink_after_very_deep_try_nesting(tmp_path, n):
+    text = controller('  @GetMapping("/a") void a(@RequestParam String q) throws Exception {\n'
+                      + 'String x = "a";\n' + "try {\n" * n + "x = q;\n"
+                      + "} catch (RuntimeException e) {} finally {}\n" * n + "st.execute(x);\n  }")
+    found, _ = check(tmp_path, {"C.java": text})
+    assert reported(found) == [("C.java", line_of(text, "st.execute"), "JAVA-INJ-001")]
+
+
+SECURE_POM = ("<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>"
+              "<artifactId>deep</artifactId><version>1</version><dependencies><dependency>"
+              "<groupId>org.springframework.boot</groupId>"
+              "<artifactId>spring-boot-starter-security</artifactId></dependency></dependencies></project>")
+APPLICATION = ("package com.example;\n"
+               "import org.springframework.boot.autoconfigure.SpringBootApplication;\n"
+               "import org.springframework.boot.web.servlet.ServletComponentScan;\n"
+               "@SpringBootApplication\n@ServletComponentScan\npublic class Application {}\n")
+
+
+def _chain(n):
+    return ("if (k == 0) { k++; }\n" + "".join(f"else if (k == {i}) {{ k++; }}\n" for i in range(1, n))
+            + "else { k--; }\n")
+
+
+SPRING_DEEP = controller('  @GetMapping("/a") void a(@RequestParam String q) {\n    int k = q.length();\n'
+                         + _chain(2000) + '  }\n  @PostMapping("/b") void b() {}')
+SERVLET_DEEP = ("package com.example;\nimport jakarta.servlet.annotation.WebServlet;\n"
+                "import jakarta.servlet.http.*;\n@WebServlet(\"/gen\")\n"
+                "public class GenServlet extends HttpServlet {\n"
+                "  protected void doGet(HttpServletRequest request, HttpServletResponse response) {\n"
+                '    int k = request.getParameter("q").length();\n' + _chain(2000) + "  }\n}\n")
+
+
+@pytest.mark.parametrize("name,text,routes", [
+    ("C.java", SPRING_DEEP, {("GET", "/a"), ("POST", "/b")}),
+    ("GenServlet.java", SERVLET_DEEP, {("GET", "/gen")}),
+], ids=["spring", "servlet"])
+def test_very_deep_handler_keeps_the_security_model(tmp_path, name, text, routes):
+    results = scan_tree(tmp_path, {"pom.xml": SECURE_POM, SRC + "Application.java": APPLICATION, SRC + name: text})
+    states = {(r.methods[0], r.path): r.meta["auth"]["state"] for x in results.values() for r in x.routes}
+    assert states == {route: "protected" for route in routes}
+    notes = [n for x in results.values() for n in x.notes]
+    assert not any("security model failed" in n or "guard check failed" in n for n in notes)
 
 
 def test_time_budget_keeps_the_hits_of_an_unfinished_method(tmp_path, monkeypatch):

@@ -563,7 +563,15 @@ class _Walk:
                 stack.pop().close()
 
     def block(self, stmts: list | None) -> None:
-        self.drive(self.block_steps(stmts))
+        if any(s.get("k") == "if" for s in stmts or []):
+            self.drive(self.block_steps(stmts))
+            return
+        self.push()      # no `if` here: a direct loop costs one frame less per level of `try`, loop or block
+        try:
+            for s in stmts or []:
+                self.stmt(s)
+        finally:
+            self.pop()
 
     def block_steps(self, stmts: list | None):
         self.push()

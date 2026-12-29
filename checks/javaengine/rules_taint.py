@@ -32,8 +32,6 @@ def _method(key: str) -> str:
 
 def _cause(hit, cut: dict) -> str:
     value = hit.taint
-    if cut.get(hit.method_key) == "time budget":
-        return "analysis stopped at the time budget"
     if hit.sink.review:
         return hit.sink.review
     for h in value.hops:
@@ -45,6 +43,8 @@ def _cause(hit, cut: dict) -> str:
             if h.text.endswith(mark):
                 call = h.text[:-len(mark)].removeprefix("passes through ")
                 return f"the flow passes through {call}, which the scan could not resolve"
+    if cut.get(hit.method_key) == "time budget":
+        return "analysis stopped at the time budget"
     for key, reason in cut.items():
         name = _method(key)
         if key == hit.method_key or any(f"passes through {name}(" in h.text for h in value.hops):
