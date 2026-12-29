@@ -326,6 +326,8 @@ _add(["ORDS-EXPOSE-001"], "A01", "A01", "API3")
 _add(["ORDS-RES-001"], "A06", "A04", "API4")
 _add(["SQL-COV-001"], "A06", "A04", None)  # coverage gap, not a risk category; excluded from family coverage
 _add(["LANG-COV-001"], "A06", "A04", None)  # the same, for a language no analyzer covers (core/coverage.py)
+_add(["SCAN-FAIL-001"], "A06", "A04", None)  # the same, for a part of the scan that failed (core/failures.py)
+_add(["SCAN-READ-001"], "A06", "A04", None)  # a file that could not be read (core/unread.py)
 
 # ---------------------------------------------------------------------------
 # Infrastructure rules (Terraform, IAM policy JSON, GitLab CI, shell, repo
@@ -418,6 +420,20 @@ _add(["JS-AUTHZ-001", "JS-AUTHZ-002"], "A01", "A01", "API5")
 _add(["JS-CFG-001"], "A02", "A05", "API8")
 _add(["JS-NODE-001"], "A01", "A01", "API9", "always")
 
+# ---------------------------------------------------------------------------
+# Java engine (checks/javaengine). Each row is added by the task that first
+# emits the id.
+# ---------------------------------------------------------------------------
+_add(["JAVA-AUTHZ-001"], "A01", "A01", "API5")
+_add(["JAVA-AUTHZ-002"], "A01", "A01", "API5", "api_surface")
+_add(["JAVA-AUTHZ-003"], "A01", "A01", "API5")
+_add(["JAVA-AUTHZ-005"], "A01", "A01", "API5", "api_surface")
+_add(["JAVA-AUTHZ-007"], "A01", "A01", "API5", "api_surface")
+_add(["JAVA-AUTHZ-008"], "A01", "A01", "API5")
+_add(["JAVA-FW-001"], "A01", "A01", "API9", "always")
+_add(["JAVA-PARSE-001"], "A02", "A05", None, "api_surface")
+_add(["JAVA-PARSE-002"], "A02", "A05", None, "api_surface")   # older Spring checks did not run
+
 _PREFIX: list[tuple[str, tuple[str, str, Optional[str], str]]] = []
 
 
@@ -456,14 +472,17 @@ def api_surface_for(result, finding) -> bool:
 
     0. The finding itself says so: Finding.api_surface (not None).
     1. Otherwise the finding's route says so explicitly: Route.meta["api_surface"].
-    2. Otherwise the scan's framework is API-only (API_FRAMEWORKS).
-    3. Otherwise False -- infra, crypto and PL/SQL findings never count.
+    2. A route-less finding follows ScanResult.api_surface when it is set.
+    3. Otherwise the scan's framework is API-only (API_FRAMEWORKS).
+    4. Otherwise False -- infra, crypto and PL/SQL findings never count.
     """
     if finding.api_surface is not None:
         return finding.api_surface
     route = finding.route
     if route is not None and "api_surface" in route.meta:
         return bool(route.meta["api_surface"])
+    if route is None and result.api_surface is not None:
+        return result.api_surface
     return result.framework in API_FRAMEWORKS
 
 

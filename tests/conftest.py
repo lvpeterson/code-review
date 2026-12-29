@@ -11,6 +11,11 @@ from pathlib import Path
 
 import pytest
 
+from core import failures
+
+# A crash in a part of the scan fails the test instead of becoming a SCAN-FAIL-001 result.
+failures.RERAISE = True
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ROSLYN_PROJECT = REPO_ROOT / "tools" / "roslyn-ir" / "src" / "RoslynIr.csproj"
 ROSLYN_BIN_DIR = REPO_ROOT / "tools" / "roslyn-ir" / "bin"

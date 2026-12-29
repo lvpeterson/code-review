@@ -8,6 +8,7 @@ import pytest
 
 import languages  # noqa: F401  (registers analyzers)
 from checks.jsengine import project, rules_cors
+from core import failures
 from core.registry import get_analyzer
 from enumerator import enumerate_target
 from languages.javascript import detector
@@ -100,12 +101,13 @@ def test_rule_module_crash_becomes_note(tmp_path, ts_helper, monkeypatch):
 
     def boom(model):
         raise RuntimeError("kaboom")
+    monkeypatch.setattr(failures, "RERAISE", False)
     monkeypatch.setattr(rules_cors, "check", boom)
     project.prepare(tmp_path, False)
     res = _run(tmp_path, "express")
     assert len(res.routes) == 1
     assert any(f.check_id == "JS-AUTHZ-001" for f in res.findings)
-    assert any(n.startswith("rules_cors failed (RuntimeError: kaboom)") for n in res.notes)
+    assert any(n.startswith("rules_cors failed (RuntimeError)") for n in res.notes)
 
 
 def test_detects_frameworks_in_workspaces(tmp_path):
@@ -282,36 +284,40 @@ def test_resolver_crash_keeps_routes_and_is_review(tmp_path, js_mode, monkeypatc
         if route.path == "/bad":
             raise error("kaboom")
         return auth.resolve(model, route, events)
+    monkeypatch.setattr(failures, "RERAISE", False)
     _patch(monkeypatch, "express", 1, resolve)
     _w(tmp_path, {"package.json": _pkg(express="^4"), "server.js": _TWO})
     res = _run(tmp_path, "express")
     assert sorted(r.path for r in res.routes) == ["/bad", "/good"]
     by_path = {f.route.path: f for f in res.findings if f.check_id == "JS-AUTHZ-001"}
-    assert by_path["/bad"].confidence == "REVIEW" and "kaboom" in by_path["/bad"].description
+    assert by_path["/bad"].confidence == "REVIEW" and f"crashed ({error.__name__})" in by_path["/bad"].description
+    assert "kaboom" not in str(res)
     assert by_path["/good"].title == "Route has no authentication"
-    assert len([n for n in res.notes if f"({error.__name__}: kaboom)" in n]) == 1
+    assert len([n for n in res.notes if f"({error.__name__})" in n]) == 1
 
 
 def test_never_crash_keeps_findings(tmp_path, js_mode, monkeypatch):
     def never(model, context):
         raise RecursionError("deep")
+    monkeypatch.setattr(failures, "RERAISE", False)
     _patch(monkeypatch, "express", 2, never)
     _w(tmp_path, {"package.json": _pkg(express="^4"), "server.js": _TWO})
     res = _run(tmp_path, "express")
     assert len(res.routes) == 2
     assert len([f for f in res.findings if f.check_id == "JS-AUTHZ-001"]) == 2
-    assert any("(RecursionError: deep)" in n for n in res.notes)
+    assert any("(RecursionError)" in n for n in res.notes)
 
 
 @pytest.mark.parametrize("error", [RuntimeError, RecursionError])
 def test_discover_crash_is_a_note_and_the_others_go_on(tmp_path, js_mode, monkeypatch, error):
     def discover(model):
         raise error("kaboom")
+    monkeypatch.setattr(failures, "RERAISE", False)
     _patch(monkeypatch, "express", 0, discover)
     _w(tmp_path, {"package.json": _pkg(express="^4", hono="^4"), "server.js": _EXPRESS_APP, "edge.ts": _HONO_APP})
     express, hono = _run(tmp_path, "express"), _run(tmp_path, "hono")
     assert express.routes == [] and [r.path for r in hono.routes] == ["/edge/:itemId"]
-    assert any(n.startswith(f"routes_express failed ({error.__name__}: kaboom)") and "not checked" in n
+    assert any(n.startswith(f"routes_express failed ({error.__name__})") and "not checked" in n
                for n in express.notes)
 
 

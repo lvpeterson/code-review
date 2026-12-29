@@ -39,12 +39,13 @@ def finding(root: Path, found: PhpFiles) -> Finding:
     n = len(found.sources)
     used = frameworks(found)
     files = f"{n} PHP file{'' if n == 1 else 's'}{' (uses ' + ', '.join(used) + ')' if used else ''}"
-    ran = "only the hardcoded-credential and cryptography rules ran" if n else "no PHP file was checked"
+    ran = ("only the hardcoded-credential rules ran, and in a full scan the cryptography rules (section crypto / php)"
+           if n else "no PHP file was checked")
     where = (found.composer or found.sources or found.skipped or [root])[0]
     return Finding(
         check_id="LANG-COV-001",
         severity="medium",
-        title="Language Coverage: php code was " + ("only checked for credentials and cryptography" if n
+        title="Language Coverage: php code was " + ("only partly checked" if n
                                                     else "not checked"),
         description=f"{files}: {ran}. Not checked: routes, login and permission checks, "
                     "injection (SQL, commands, file includes, unserialize), output escaping and templates, uploads, "

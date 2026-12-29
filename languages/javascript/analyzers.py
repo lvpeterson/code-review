@@ -24,6 +24,7 @@ from checks.jsengine import (auth, auth_fastify, auth_nestjs, auth_nextjs, proje
                              routes_hono, routes_koa, routes_nestjs, routes_nextjs, routes_node, rules_auth,
                              rules_cors, rules_node)
 from checks.jsengine.project import ProjectModel
+from core import failures
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.registry import register
@@ -41,18 +42,33 @@ _FRAMEWORKS = {
 }
 
 
-def _crash_note(model: ProjectModel, name: str, exc: Exception, effect: str) -> None:
-    head = f"{name} failed ({type(exc).__name__}"
-    if not any(n.startswith(head) for n in model.notes):
-        model.notes.append(f"{head}: {exc}); {effect}")
+def _crashed(model: ProjectModel, framework: str, name: str, exc: Exception, effect: str) -> None:
+    """Note a crash and keep it for `postprocess`, once for each step and kind of error. The error's own
+    text stays out: it can hold scanned source."""
+    if failures.RERAISE or isinstance(exc, MemoryError):
+        raise exc
+    note = f"{name} failed ({type(exc).__name__}); {effect}"
+    if note not in model.notes:
+        model.notes.append(note)
+        model.cache.setdefault("js_crashes", []).append((framework, name, effect, exc))
 
 
-def _guarded(model: ProjectModel, name: str, fn, default, effect: str = "its findings are missing"):
+def postprocess(results: list[ScanResult]) -> list[ScanResult]:
+    """Add a failed part for each step that crashed inside an analyzer: what it did not check must not
+    pass for clean."""
+    models = {id(r.js_model): r.js_model for r in results if getattr(r, "js_model", None) is not None}
+    return results + [failures.noted_failure("javascript", framework, name, effect, exc)
+                      for model in models.values()
+                      for framework, name, effect, exc in model.cache.get("js_crashes", [])]
+
+
+def _guarded(model: ProjectModel, name: str, fn, default, effect: str = "its findings are missing",
+             framework: str = "all frameworks"):
     # One crashing rule module must not hide the others; say so in the report.
     try:
         return fn()
     except Exception as exc:  # noqa: BLE001
-        _crash_note(model, name, exc, effect)
+        _crashed(model, framework, name, exc, effect)
         return default
 
 
@@ -61,9 +77,9 @@ def _safe_resolve(framework: str, resolve):
         try:
             return resolve(model, route, context)
         except Exception as exc:  # noqa: BLE001
-            _crash_note(model, f"the authentication check of {framework} routes", exc,
-                        "each route it failed on is REVIEW")
-            why = f"the authentication check crashed ({type(exc).__name__}: {exc})"
+            _crashed(model, framework, f"the authentication check of {framework} routes", exc,
+                     "each route it failed on is REVIEW")
+            why = f"the authentication check crashed ({type(exc).__name__})"
             route.explicit_access = None  # nothing it may have declared public counts
             return auth.record(route, auth.AuthState("unknown", why, [why], [route.file]), [])
     return run
@@ -95,7 +111,7 @@ def _results(model: ProjectModel, target: Path) -> dict:
     if cached is not None:
         return cached
     found = {fw: _guarded(model, f"routes_{fw}", lambda d=discover: d(model), ([], None),
-                          f"{fw} routes are missing from this scan and were not checked")
+                          f"{fw} routes are missing from this scan and were not checked", fw)
              for fw, (discover, _, _) in _FRAMEWORKS.items()}
     out: dict = {}
     authz2: dict[tuple[str, int], Finding] = {}
@@ -104,16 +120,16 @@ def _results(model: ProjectModel, target: Path) -> dict:
         findings: list[Finding] = []
         if context is not None:
             guarded_never = lambda m, c, fw=fw, never=never: _guarded(
-                m, f"the never-denying check of {fw}", lambda: never(m, c), [])
+                m, f"the never-denying check of {fw}", lambda: never(m, c), [], framework=fw)
             for f in _guarded(model, f"rules_auth ({fw})", lambda: rules_auth.check(
-                    model, routes, context, resolve=_safe_resolve(fw, resolve), never=guarded_never), []):
+                    model, routes, context, resolve=_safe_resolve(fw, resolve), never=guarded_never), [], framework=fw):
                 if f.check_id == "JS-AUTHZ-002":
                     # Never-denying middleware is project-wide: one report per file+line.
                     authz2.setdefault((f.file, f.line), f)
                 else:
                     findings.append(f)
         findings += _review(model, _guarded(
-            model, "idor", lambda: idor_checks.check_id_param_routes(routes), []))
+            model, "idor", lambda: idor_checks.check_id_param_routes(routes), [], framework=fw))
         out[fw] = (routes, findings)
     _fastify_starts(model, out["fastify"][0] if "fastify" in out else [])
     shared = list(authz2.values())
@@ -234,6 +250,7 @@ class _JsAnalyzer(BaseFrameworkAnalyzer):
             notes += _left_out(self.model, self.target_path, self.peer_frameworks)
         self.model.cache["notes_taken"] = True
         result.notes = notes
+        result.js_model = self.model  # for `postprocess`
         return result
 
 

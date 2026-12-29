@@ -84,6 +84,45 @@ to be unauthenticated" doesn't mean "safe to have no ownership check" or
 severity exists anywhere in the scan -- for wiring this into CI so a build
 actually fails on new findings instead of just printing them.
 
+Exit codes:
+
+- `0` -- the scan finished, and `--fail-on` (if given) was not met.
+- `1` -- `--fail-on` was met, or the target path does not exist.
+- `2` -- the scan could not start (a helper is missing, the target holds a link to a network host, or a bad
+  command line).
+- `3` -- the scan is incomplete: part of it failed. This wins over `1`, with or without `--fail-on`.
+
+Exit `3` also covers a report that could not be written: the other reports are still written, and stderr has a
+`REPORT FAILED:` line that names the one that is missing or incomplete.
+
+Runs that get a different exit code now:
+
+- A part of the scan that crashes: `1` to `3`.
+- An unknown `--language`: `1` to `2`.
+- An unknown `--framework` (with `--language`, one that language does not have; without it, one that no
+  language has): `0` to `2` (`1` to `2` where
+  `--fail-on` was met).
+- `--sca` without osv-scanner installed: `0` to `3`.
+- A Python rule or a Python merge step that fails: `0` to `3`.
+- A report that cannot be written: `1` to `3`.
+
+Where `--fail-on` was met, a run listed above with `0` before was `1`:
+it is now `2` for an unknown `--framework` and `3` for the others.
+
+In an incomplete scan the reports are still written and keep what the other parts found. Each failed part has its
+own result with a high `SCAN-FAIL-001` finding that names the step, the kind of error and what was not checked;
+other results of the same language can be missing findings too. SARIF says `executionSuccessful: false`, the last
+line on stderr starts with `SCAN INCOMPLETE:`, and the traceback is on stderr. Running out of memory or time
+still ends a scan with no report.
+
+A source file that cannot be opened, or that is UTF-16 or UTF-32 text where the reader of its language does not
+decode that, gets one `SCAN-READ-001` finding (medium, `REVIEW`): it was not checked by that language's rules. A
+folder that cannot be listed gets one too, unless every reader skips it. The exit code is as for any finding. Not
+reported: configuration files read only for context (such as `.toml`, `.cfg` or a DynamoDB table in `.yml`), and PHP
+files under `bin`, `build`, `dist` or `target`. Terraform that cannot be loaded for another language's rules (Lambda
+triggers and roles, route paths, GitLab role trust) is a `SCAN-FAIL-001` failed part, or a line in the failed
+Terraform step.
+
 A language that is present but uses no framework this scanner knows gets no
 framework rules. Every report then carries one `LANG-COV-001` finding for that
 language (medium, `REVIEW`), so a scan that analysed nothing does not look
@@ -188,6 +227,8 @@ core/
   rulescan.py                  line-regex rule engine + comment masking for the file-oriented (no-route) analyzers
   owasp_isr.py                 check id -> OWASP Top 10 Infrastructure Security Risks (2024) category
   coverage.py                  LANG-COV-001 -- a language that is present but that no analyzer covers
+  failures.py                  SCAN-FAIL-001 -- a part of the scan failed; the rest still runs and is reported
+  unread.py                    SCAN-READ-001 -- a file that could not be read; Terraform that could not be loaded
   owasp_web.py                 check id -> OWASP Web 2025 / Web 2021 / API 2023 categories + the central tag_results() fill
 checks/                    heuristics that build Finding objects from Route data
   idor.py                    IDOR-001 -- id-like path or query/body params (all languages)
@@ -233,7 +274,9 @@ Currently implemented (route extraction + baseline checks):
   indexes, dependency references, lockfiles and hashes, and install-time code in `setup.py`; CONFIG-003 flags
   end-of-life Python, Django, Flask and Werkzeug lines from a dated bundled table (FastAPI and Starlette have
   no rows: neither project states which lines are unsupported)
-- **java**: spring
+- **java**: spring, webflux, jaxrs, servlet and java (the fallback for every other Java project, Quarkus and
+  Camel included); the injection, IDOR, validation and configuration checks run for Spring projects only (see
+  `languages/java/README.md`)
 - **javascript**: express, hono, nextjs, fastify, koa, nestjs, node (plain and unmodelled servers); see `languages/javascript/README.md`
 - **go**: gin, echo, fiber, chi, gorilla_mux, net_http, grpc (facts from the `go-ir` helper when Go is installed, a degraded tree-sitter front end with `--allow-degraded`; see `languages/go/README.md`). Five supply chain rules (GO-SCA-001..005) read `go.mod`, `go.sum`, `go.work`, `vendor/modules.txt` and the build files against a dated, partial bundled table, with no Go toolchain, so no finding there is not proof of safety (run `--sca` or `govulncheck`)
 - **dotnet**: controllers, razorpages, minimalapi, config, deps (ASP.NET Core on modern .NET, on the
@@ -347,7 +390,7 @@ javascript/express (per handler), javascript/hono, go (gin, echo, fiber, grpc), 
 | Family | Rules | Web 2025 covered | Web 2025 gaps | API 2023 covered | API 2023 gaps |
 |---|---|---|---|---|---|
 | python | 97 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
-| java | 21 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
+| java | 28 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
 | javascript | 9 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 API9 | API2 API3 API4 API6 API10 |
 | go | 62 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | ruby | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
@@ -402,8 +445,9 @@ relative to the route decorator.
 
 - **python**: stdlib `ast` module, no dependency. Shared decorator/call-parsing
   helpers live in `languages/python/_ast_utils.py`.
-- **java**: the `javalang` package -- a pure-Python Java parser, so no
-  JDK/Node is required to run this.
+- **java**: `tree-sitter-java` for routes and login checks
+  (`checks/javaengine/`); the `javalang` package, a pure-Python Java parser,
+  for the older Spring checks and the crypto rules. No JDK is required.
 - **javascript**: every framework runs on the TypeScript compiler via the Node
   helper in `tools/ts-ir` (Node 18+, see below); the tree-sitter
   fallback uses the `tree-sitter-javascript`/`tree-sitter-typescript` grammars.

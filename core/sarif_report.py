@@ -135,10 +135,11 @@ def build_sarif(results: list[ScanResult], route_none_only: bool = False, exclud
     }
     if degraded:
         sarif["runs"][0]["properties"] = {"degraded": degraded}
-    if notes:
+    failed = any(r.failed for r in results)
+    if notes or failed:
         # What the scan could not analyse: without this a SARIF-only reader would take silence for clean.
         sarif["runs"][0]["invocations"] = [{
-            "executionSuccessful": True,
+            "executionSuccessful": not failed,
             "toolExecutionNotifications": [{"level": "warning", "message": {"text": n}} for n in notes],
         }]
     return sarif

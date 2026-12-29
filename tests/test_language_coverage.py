@@ -28,7 +28,6 @@ def _cov(results):
 @pytest.mark.parametrize("language, files, location", [
     ("ruby", {"Gemfile": "source 'https://rubygems.org'\n", "lib/a.rb": "puts 1\n"}, "Gemfile"),
     ("ruby", {"cmd/b.rb": "puts 2\n", "cmd/a.rb": "puts 1\n"}, "cmd/a.rb"),
-    ("java", {"pom.xml": "<project/>", "src/App.java": "class App {}\n"}, "pom.xml"),
     ("javascript", {"package.json": '{"dependencies": {"left-pad": "1"}}', "a.js": "let a = 1\n"}, "package.json"),
     ("ruby", {"lib/a.rb": "puts 1\n"}, "lib/a.rb"),
 ])
@@ -51,6 +50,17 @@ def test_a_koa_project_is_analysed(tmp_path):
     assert ("javascript", "koa") in {(r.language, r.framework) for r in results}
 
 
+def test_java_without_a_known_framework_runs_the_fallback_analyzer(tmp_path):
+    _write(tmp_path, "pom.xml", "<project/>")
+    _write(tmp_path, "src/App.java", "class App {}\n")
+    results = enumerate_target(tmp_path)
+    assert _cov(results) == []
+    (result,) = [r for r in results if r.language == "java"]
+    assert result.framework == "java"
+    assert [(f.check_id, f.confidence) for f in result.findings] == [("JAVA-FW-001", "REVIEW")]
+    assert any("Spring projects only" in n for n in result.notes)
+
+
 def test_plain_python_runs_the_generic_analyzer_and_is_not_reported(tmp_path):
     # A lone script has no web framework, but the generic Python analyzer covers it
     # (code rules, taint, project findings), so there is no coverage gap to report.
@@ -64,8 +74,8 @@ def test_covered_language_is_not_reported_but_an_uncovered_one_beside_it_is(tmp_
     _write(tmp_path, "requirements.txt", "flask\n")
     _write(tmp_path, "app.py", "from flask import Flask\napp = Flask(__name__)\n")
     assert _cov(enumerate_target(tmp_path)) == []
-    _write(tmp_path, "worker/Job.java", "class Job {}\n")
-    assert [r.language for r, _ in _cov(enumerate_target(tmp_path))] == ["java"]
+    _write(tmp_path, "worker/job.rb", "puts 1\n")
+    assert [r.language for r, _ in _cov(enumerate_target(tmp_path))] == ["ruby"]
 
 
 def test_number_of_source_files_is_stated(tmp_path):

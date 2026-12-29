@@ -296,10 +296,10 @@ def test_deny_swallowed_by_try_is_unknown(tmp_path):
         "@app.before_request\ndef gate():\n    try:\n        if not g.user:\n            abort(401)\n    except HTTPException:\n        pass\n"
         "@app.route('/e')\ndef e(): pass\n")
     _unknown_review(rs, fs, "/e")
-    rs, _ = _scan(tmp_path,
+    rs, fs = _scan(tmp_path,
         "@app.before_request\ndef gate():\n    try:\n        if not g.user:\n            abort(401)\n    except ValueError:\n        pass\n"
         "@app.route('/f')\ndef f(): pass\n")
-    assert rs["/f"].meta["auth_state"] == "protected"
+    _unknown_review(rs, fs, "/f")  # which errors reach a handler is not known, so a narrow one ends the check too
 
 
 def test_deny_inside_contextlib_suppress_is_unknown(tmp_path):
