@@ -173,6 +173,74 @@ def test_reading_a_stream_is_not_a_request(tmp_path, imports, call):
     assert found == [], [f.description for f in found]
 
 
+FILES = """package com.example;
+import java.io.*;
+class Files2 {
+  static void write(String path, OutputStream out) throws IOException { new FileInputStream(path).transferTo(out); }
+  static void write(byte[] data, String dir) throws IOException { new FileOutputStream(dir).write(data); }
+  static void any(Object data, String dir) throws IOException { new FileOutputStream(dir).write(1); }
+  static void any(byte[] data, String dir) throws IOException { new FileInputStream(dir); }
+}
+"""
+
+
+def test_an_overload_the_arguments_cannot_reach_is_not_followed(tmp_path):
+    files = controller("", "", "Files2.write(q, out(q)); return null;") | {SRC + "Files2.java": FILES}
+    assert [f.line for f in injected(tmp_path, files)] == [4]
+
+
+def test_overloads_that_may_be_meant_are_all_followed(tmp_path):
+    files = controller("", "", "Files2.any(load(), q); return null;") | {SRC + "Files2.java": FILES}
+    assert [f.line for f in injected(tmp_path, files)] == [6, 7]
+
+
+SCOPED = """package com.example;
+import org.springframework.jdbc.core.JdbcTemplate;
+@Service class Items {
+  private JdbcTemplate jdbc;
+  @Scoped public void find(Query q) { jdbc.execute("select a from t where " + q.where); }
+  public void inner(Query q) { this.find(q); }
+}
+class Query { public String where; public String getWhere() { return where; } }
+"""
+ASPECT = """package com.example;
+@Aspect @Component class Scope {
+  @Pointcut("@annotation(com.example.Scoped)") public void scoped() {}
+  @%s public void before(JoinPoint jp%s) { apply(jp); }
+  private void apply(JoinPoint jp) { %s }
+}
+"""
+
+
+def scoped(tmp_path, call, advice, extra, body):
+    files = controller("", f"  private Items items;\n  @GetMapping(\"/b\") void b(Query x) {{ {call}; }}\n", "return null;")
+    files |= {SRC + "Items.java": SCOPED, SRC + "Scope.java": ASPECT % (advice, extra, body)}
+    return [(f.check_id, f.confidence) for f in injected(tmp_path, files)]
+
+
+WRITES = 'Object a = jp.getArgs()[0]; if (a instanceof Query) { Query x = (Query) a; x.setWhere(""); }'
+
+
+@pytest.mark.parametrize("advice, extra", [
+    ('Before("@annotation(s)")', ", Scoped s"), ('Before("scoped()")', ""),
+    ('Around(value = "@annotation(Scoped)")', ""),
+])
+@pytest.mark.parametrize("body", [WRITES, "Object[] a = jp.getArgs(); a[0] = null; jp.proceed(a);",
+                                  "for (Object a : jp.getArgs()) { ((Query) a).where = null; }"])
+def test_an_aspect_that_rewrites_the_arguments_makes_it_review(tmp_path, advice, extra, body):
+    assert scoped(tmp_path, "items.find(x)", advice, extra, body) == [("JAVA-INJ-001", "REVIEW")]
+
+
+@pytest.mark.parametrize("call, advice, body", [
+    ("items.find(x)", 'Before("scoped()")', "Object a = jp.getArgs()[0]; log.setText(a.toString()); jp.proceed();"),
+    ("items.find(x)", 'After("scoped()")', WRITES),
+    ("items.find(x)", 'Before("!@annotation(Scoped)")', WRITES),
+    ("items.inner(x)", 'Before("scoped()")', WRITES),      # `this.find` skips the proxy
+])
+def test_other_aspects_change_nothing(tmp_path, call, advice, body):
+    assert scoped(tmp_path, call, advice, "", body) == [("JAVA-INJ-001", None)]
+
+
 LIVE = ("package com.example;\nimport java.io.*;\nimport org.springframework.web.bind.annotation.*;\n"
         "@RestController\npublic class C {\n"
         '  @GetMapping("/ping") void ping(@RequestParam String host) throws Exception {\n'

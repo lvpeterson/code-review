@@ -55,8 +55,8 @@ def _cause(hit, cut: dict) -> str:
         where = ("comes from configuration" if value.configured else "is fixed" if value.host_from is None
                  else "is not taken from the request, as far as the scan can tell")
         return f"the host {where}; the request controls the path or query"
-    return ("part of the flow could not be followed (an unresolved call, unreadable code or an unknown "
-            "receiver type)")
+    return ("part of the flow could not be followed (an unresolved call, unreadable code, an aspect that "
+            "rewrites the arguments, or an unknown receiver type)")
 
 
 def _what(origin) -> str:

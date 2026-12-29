@@ -282,6 +282,7 @@ Building a path or a URL is not a sink; using it is.
   stopped, but a sink reached only through a helper called there is missed.
 - `Files` existence and metadata reads (`exists`, `size`, `isDirectory`,
   `readAttributes`, `probeContentType` and the like) are not sinks.
+- Messages received by a WebSocket endpoint are not read as request input.
 - `getContent()` on a value of unknown type (it is mostly a page or a response,
   not a `URL`).
 - Reflection gives REVIEW only when its result is used.
@@ -295,6 +296,13 @@ Building a path or a URL is not a sink; using it is.
 - SSRF stays certain when a helper puts its host argument into the URL with
   `String.format`, `concat` or a `StringBuilder`, or when a fixed host is
   extended with `+=` or `append` inside a branch or loop.
+- The project's own checks are not recognised: a value passed through, or
+  tested by, a home-made filter stays certain, and so does a request sent under
+  a runtime hook that blocks internal addresses.
+- An aspect that rewrites the arguments of the methods it wraps gives REVIEW
+  when it is bound with `@annotation(...)` and changes the argument in the
+  aspect class itself. With any other pointcut, or a value stored in a field
+  first, the finding stays certain.
 - A guard inside a `void` helper does not clean the caller's value, a guarded
   `URI` loses the guard after `+` or an unlisted call, and a path guard whose
   base is a helper's parameter does not clean.

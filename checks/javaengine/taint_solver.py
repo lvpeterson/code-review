@@ -23,6 +23,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 
 from checks.javaengine import mybatis, taint
+from checks.javaengine.advice import rewritten
 from checks.javaengine.ir import Method, TypeDecl
 from checks.javaengine.jtypes import TypeEnv
 from checks.javaengine.taint_tables import Sink
@@ -108,6 +109,27 @@ def _solvable(m: Method) -> bool:
 
 def _review(value: Taint | None) -> Taint | None:
     return None if value is None else replace(value, via_unknown=True)
+
+
+def _kind(type_: str | None) -> str | None:
+    """"array", "number" or "string" for a type nothing else converts to or from; None for any other."""
+    base = (type_ or "").partition("<")[0].strip()
+    if base.endswith("]"):
+        return "array"
+    if base in _PRIMITIVE_PARAMS or base in ("char", "java.lang.Character", "Character"):
+        return "number"
+    return "string" if base in ("String", "java.lang.String") else None
+
+
+def _accepts(m: Method, types: list) -> bool:
+    """False when an argument can never be passed to this overload: a String is not a `byte[]`."""
+    for p, given in zip(m.params, types):
+        if p.varargs:
+            break
+        have, want = _kind(given), _kind(p.type)
+        if have and want and have != want:
+            return False
+    return True
 
 
 def _join(*values: Taint | None) -> Taint | None:
@@ -306,6 +328,13 @@ class _Solver:
 
     def targets(self, f, t: TypeDecl, m: Method, env: TypeEnv, call: dict) -> tuple[list, bool]:
         """The in-repo methods a call or `new` may run, and whether it is a constructor."""
+        found, ctor = self.named_targets(f, t, m, env, call)
+        if len(found) > 1:
+            types = [env.type_of(a) for a in call.get("args") or []]
+            found = [hit for hit in found if _accepts(hit[1], types)] or found
+        return found, ctor
+
+    def named_targets(self, f, t: TypeDecl, m: Method, env: TypeEnv, call: dict) -> tuple[list, bool]:
         n = len(call.get("args") or [])
         if call.get("k") == "new":
             decl = self.index.resolve_type(call.get("type") or "", f)
@@ -552,6 +581,8 @@ class _Solver:
             out = CallOutcome(None, None, [], True)
         else:
             out = self.apply_methods(f, t, m, env, writes, call, recv, args, hits, ctor)
+        if any(rewritten(self.index, call, meth) for _, meth in hits):
+            args = [_review(a) for a in args]
         for statements in (found, named):
             if statements is not None:
                 out.sink_hits = [*out.sink_hits, *self.statement_hits(statements, f, t, m, call, args)]
@@ -588,7 +619,8 @@ class _Solver:
             label = f"passes through {owner.name}.{meth.name}(...)"
             between = (Hop(f.path, line, label),)
 
-            def sub(value: Taint | None, between: tuple = (), *, meth=meth, own=own, cut=summary.cut):
+            def sub(value: Taint | None, between: tuple = (), *, meth=meth, own=own,
+                    cut=summary.cut or rewritten(self.index, call, meth)):
                 out = self.substitute(value, meth, own, caller_own, recv, args, between)
                 return _review(out) if cut else out
 
