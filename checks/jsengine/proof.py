@@ -27,7 +27,8 @@ from checks.jsengine.localdefs import index_for
 
 # `!name` beside `name` in a scope's derived names: request data that may hold a value of the
 # project's own, so it is no proof as a token. A comparison of a secret still reads it.
-NO_TOKEN = "!"
+# `!name.prop` says so of one property of an object, beside `=name.prop` for the others.
+NO_TOKEN, HOLDS = "!", "="
 SESSION_KEYS = {"user", "userId", "user_id", "uid", "accountId", "authenticated", "isAuthenticated",
                 "loggedIn", "isLoggedIn"}
 AUTH_KEYS = {"userId", "sub", "id", "user"}
@@ -76,11 +77,60 @@ def _good_literal(e) -> bool:
 
 
 # members of a context or request that hold the application's own side, not what was sent
-_APP_SIDE = {"env", "server", "app"}
+_APP_SIDE = {"env", "server", "app", "routeOptions"}
+_WRAPS = {"request", "req", "raw"}
 
 
 def _app_side(e) -> bool:
-    return e.get("prop") in _APP_SIDE and is_name(e.get("obj"))
+    """`c.env`, `ctx.app`, and the same behind `ctx.request` or `c.req.raw`."""
+    base, path = chain(e)
+    if not is_name(base) or not path or any(p not in _WRAPS for p in path[:-1]):
+        return False
+    return path[-1] in _APP_SIDE or len(path) > 1 and path[-2] == "raw" and path[-1] == "cf"
+
+
+# `env(c)` of hono/adapter is the application's settings, though it is given the context
+_ENV_OF = "npm:hono/adapter#env"
+
+
+def _env_call(model, rel: str, callee: dict, fn) -> bool:
+    return any(o.key == _ENV_OF for o in origins(model, rel, callee, fn))
+
+
+def _flat(shape: tuple) -> tuple:
+    """A shape read through a name: what lies deeper may be changed by whoever is given it."""
+    return tuple((k, _whole(s)) for k, s in shape)
+
+
+def _whole_uses(f) -> set:
+    """The syms of `f` used other than by a plain read of a named property."""
+    out: set = set()
+    for fn in f.functions:
+        todo = [(x, None, None) for x in [fn.body, *(p.pattern for p in fn.params)]]
+        todo += [(x.get("init"), None, None) for c in f.classes for x in c.fields] if fn.id == f.top else []
+        while todo:
+            n, up, above = todo.pop()
+            if isinstance(n, list):
+                todo += [(x, up, above) for x in n]
+            elif isinstance(n, dict):
+                if n.get("k") == "name" and n.get("sym") and not _plain_read(n, up or {}, above or {}):
+                    out.add(n["sym"])
+                inner = (n, up) if "k" in n else (up, above)  # a property or a case is no node
+                todo += [(v, *inner) for v in n.values() if isinstance(v, (dict, list))]
+    return out
+
+
+def _plain_read(n: dict, up: dict, above: dict) -> bool:
+    k = up.get("k")
+    if k == "unary":
+        return up.get("op") == "!"
+    if k == "var":  # `const { a } = name`
+        return up.get("init") is n and (up.get("pattern") or {}).get("k") == "obj"
+    if k != "member" or up.get("obj") is not n or not isinstance(up.get("prop"), str):
+        return False
+    w = above.get("k")
+    return not (w == "call" and above.get("callee") is up or w in ("assign", "assignx") and above.get("target") is up
+                or w == "unary" and above.get("op") in ("delete", "++", "--"))
 
 
 def _empty_value(e) -> bool:
@@ -129,9 +179,10 @@ def _whole(status) -> int:
 class _Returns:
     """What the values of one function may be, given what its parameters stand for."""
 
-    def __init__(self, prover, rel, fn, names: dict, depth: int, stack: tuple):
+    def __init__(self, prover, rel, fn, names: dict, depth: int, stack: tuple, this: tuple | None = None):
         self.pr, self.model, self.rel, self.fn = prover, prover.f.model, rel, fn
         self.names, self.depth, self.stack = names, depth, stack  # names: parameter or request name -> status
+        self.this = this  # the object `fn` runs on, as `classes.called_member` has it
         self.locals = index_for(self.model, rel)
         self.memo: dict = {}  # sym -> what the local may be
         self.cuts = 0  # cycles met: a value found through one is not kept
@@ -143,12 +194,15 @@ class _Returns:
         return self._nodes
 
     def own(self, callee) -> list | None:
-        """[(file, function)] of the first-party functions a callee may be; None when it is a method of a
-        class of the project that cannot be told."""
-        member_of = classes.called_member(self.model, self.rel, callee)
+        """[(file, function, object)] of the first-party functions a callee may be; None when it is a method
+        of a class of the project that cannot be told."""
+        guard = self.pr.f.env.guard
+        this, held = self.this, getattr(guard, "chain", None)
+        if this is None and held:  # a Nest guard is analysed on behalf of its class
+            this = (*held[0], True)
+        member_of = classes.called_member(self.model, self.rel, callee, this)
         if member_of is not None:
             return member_of or None
-        guard = self.pr.f.env.guard
         found = origins(self.model, self.rel, callee, self.fn)
         if guard is not None:
             found = guard.unwrap(found)
@@ -157,8 +211,16 @@ class _Returns:
             target = self.model.ir.get(o.file) if o.kind == "func" else None
             h = target.function(o.key) if target else None
             if h is not None:
-                out.append((o.file, h))
+                out.append((o.file, h, None))
         return out
+
+    def read_only(self, e) -> bool:
+        """Is every use of the parameter or local `e` a plain read of a named property? Only then is one
+        property judged without the others: a callee, another name or a closure may change them."""
+        cache = self.model.cache.setdefault("jsflow_whole_uses", {})
+        if self.rel not in cache:
+            cache[self.rel] = _whole_uses(self.model.ir[self.rel])
+        return bool(e.get("sym")) and e["sym"] not in cache[self.rel]
 
     def status(self, e, seen=frozenset()):
         """`value(e)`, but an object that is written out keeps one status for each property."""
@@ -168,11 +230,14 @@ class _Returns:
             ident, sym = e.get("id"), e.get("sym")
             if self.locals.by_sym.get(sym or "") is None:
                 if ident in self.names and not self.locals.assigns.get(sym or ""):
-                    return self.names[ident]
-            elif sym not in seen and not self._filled(ident):
+                    got = self.names[ident]
+                    if isinstance(got, int):
+                        return got
+                    return _flat(got) if self.read_only(e) else _whole(got)
+            elif sym not in seen and not self._filled(ident) and self.read_only(e):
                 got = self.status(self.locals.definition(e), seen | {sym})
                 if not isinstance(got, int):
-                    return got
+                    return _flat(got)
         if isinstance(e, dict) and e.get("k") == "member" and isinstance(e.get("prop"), str):
             got = self.picked(e.get("obj"), e["prop"], seen)
             if got is not None:
@@ -199,7 +264,7 @@ class _Returns:
                 return None
             return self.called(functions, args, prop)
         if k == "name" and self.locals.by_sym.get(o.get("sym") or "") is not None:
-            if o["sym"] in seen or self._filled(o.get("id")):
+            if o["sym"] in seen or self._filled(o.get("id")) or not self.read_only(o):
                 return None
             d = self.locals.definition(o)
             if d is None:
@@ -207,7 +272,8 @@ class _Returns:
             if d.get("k") == "obj" and not any(p.get("spread") or p.get("key") in (None, prop)
                                                 for p in d.get("props") or []):
                 return None
-            return self.picked(d, prop, seen | {o["sym"]})
+            got = self.picked(d, prop, seen | {o["sym"]})
+            return None if got is None else _whole(got)  # nested in a local: judged as one
         shape = self.status(o, seen) if k in ("name", "member") else None
         return dict(shape).get(prop, _NONE) if isinstance(shape, tuple) else None
 
@@ -219,9 +285,9 @@ class _Returns:
             return _OTHER
         spread = any(a.get("k") == "spread" for a in args)
         given = [self.status(a) for a in args]
-        return max(self._function(rel, h, given, spread, prop) for rel, h in functions)
+        return max(self._function(rel, h, this, given, spread, prop) for rel, h, this in functions)
 
-    def _function(self, rel, h, given: list, spread: bool, prop: str | None) -> int:
+    def _function(self, rel, h, this, given: list, spread: bool, prop: str | None) -> int:
         if (rel, h.id) in self.stack or self.model.ir[rel].too_deep:
             return _OTHER
         names: dict = {}
@@ -240,15 +306,18 @@ class _Returns:
             for nm, path, dflt in pattern_names(pattern):
                 part = got
                 for key in path:
-                    part = dict(part).get(key, _NONE) if isinstance(part, tuple) and key is not None \
-                        else _whole(part)
+                    if isinstance(part, tuple) and key is not None:
+                        part = dict(part).get(key, _NONE)
+                    else:  # `({ headers, app })` of a context that was handed on whole
+                        part = _OTHER if key in _APP_SIDE and _whole(part) == _REQ else _whole(part)
                 names[nm.get("id")] = _OTHER if dflt and not clean else part
         memo = self.model.cache.setdefault("jsflow_returns", {})
         guard = self.pr.f.env.guard
-        key = (rel, h.id, tuple(sorted(names.items())), self.depth, guard.key if guard is not None else None, prop)
+        key = (rel, h.id, tuple(sorted(names.items())), self.depth, guard.key if guard is not None else None, prop,
+               this and (id(this[1]), this[2]))
         if key not in memo:
             memo[key] = _OTHER  # while it is being read
-            inner = _Returns(self.pr, rel, h, names, self.depth + 1, self.stack + ((rel, h.id),))
+            inner = _Returns(self.pr, rel, h, names, self.depth + 1, self.stack + ((rel, h.id),), this)
             returns = [s["e"] for s in _stmts(h.body) if s.get("k") == "return" and s.get("e")]
             if prop is not None:
                 returns = [member(r, prop) for r in returns if not (is_null(r) or is_undefined(r))]
@@ -313,6 +382,8 @@ class _Returns:
 
     def _call(self, e, seen) -> int:
         callee, args = e.get("callee") or {}, e.get("args") or []
+        if _env_call(self.model, self.rel, callee, self.fn):
+            return _OTHER
         receiver = self.value(callee.get("obj"), seen) if callee.get("k") == "member" else None
         functions = self.own(callee)
         if functions is None:
@@ -553,24 +624,25 @@ class Prover:
         self._name_helpers(before)
         return False
 
-    def supplies(self, e) -> bool:
-        """May `e`, handed on with the request in it, give a token that was not sent: what a helper
-        supplies, or a fallback written here?"""
+    def handed(self, e, here: _Returns):
+        """What `e`, handed on with the request in it, may be (`_Returns.status`). A token is proven
+        only when this says it was sent or is nothing: a form that cannot be read is not."""
         before = len(self.supplied)
-        if self.derived(e, "token"):
-            return False
-        if len(self.supplied) > before:
+        if not self.derived(e, "token") and len(self.supplied) > before:
             self._name_helpers(before)
-            return True
-        if e.get("k") == "obj":
-            return any(self.supplies(p["value"]) for p in e.get("props") or []
-                       if isinstance(p.get("value"), dict))
-        while e.get("k") in ("member", "call", "await"):  # `(x || DEV).replace(..)`
-            e = e.get("e") if e["k"] == "await" else e.get("obj") if e["k"] == "member" else e.get("callee")
-            e = e or {}
-        if e.get("k") != "cond" and not (e.get("k") == "bin" and e.get("op") in ("||", "??")):
-            return False
-        return self.returns().value(e) == _OTHER
+            return _OTHER
+        return here.status(e)
+
+    def passed_on(self, name: str, args: list, pattern, here: _Returns) -> list:
+        """The marks of the parameter `name` that is given `args` (more than one: it may be `...rest`)."""
+        got = self.handed(args[0], here)
+        if len(args) > 1:
+            got = max(_whole(got), *(_whole(self.handed(a, here)) for a in args[1:]))
+        if self.supplies_default(pattern):
+            return [NO_TOKEN + name]
+        if isinstance(got, tuple) and any(_whole(s) == _OTHER for _, s in got):
+            return [f"{NO_TOKEN if _whole(s) == _OTHER else HOLDS}{name}.{k}" for k, s in got]
+        return [NO_TOKEN + name] if _whole(got) == _OTHER else []
 
     def supplies_default(self, pattern) -> bool:
         """Is `pattern` a parameter's default that may give a token of its own, `check(t = DEV)`?"""
@@ -580,9 +652,18 @@ class Prover:
     def returns(self) -> _Returns:
         """The values of the function of the current scope."""
         derived = self.scope.derived
-        names = {n: _OTHER if NO_TOKEN + n in derived else _REQ
-                 for n in self.scope.req | derived if not n.startswith(NO_TOKEN)}
+        parts: dict = {}
+        for mark in derived:
+            if mark[:1] in (NO_TOKEN, HOLDS) and "." in mark:
+                name, _, prop = mark[1:].partition(".")
+                parts.setdefault(name, {})[prop] = _OTHER if mark[0] == NO_TOKEN else _REQ
+        names = {n: _OTHER if NO_TOKEN + n in derived else tuple(sorted(parts[n].items())) if n in parts else _REQ
+                 for n in self.scope.req | derived if not n.startswith((NO_TOKEN, HOLDS))}
         return _Returns(self, self.f.rel, self.scope.fn, names, self.f.depth, ())
+
+    def _marked(self, name) -> bool:
+        """Is some property of `name` no proof as a token?"""
+        return any(n.startswith(f"{NO_TOKEN}{name}.") for n in self.scope.derived)
 
     def _name_helpers(self, since: int) -> None:
         for name in self.supplied[since:]:
@@ -594,7 +675,8 @@ class Prover:
         here = self.returns()
         callee = e.get("callee") or {}
         functions = here.own(callee)
-        if functions is not None and (not functions or here.called(functions, e.get("args") or []) != _OTHER):
+        if not _env_call(self.f.model, self.f.rel, callee, self.scope.fn) and functions is not None \
+                and (not functions or here.called(functions, e.get("args") or []) != _OTHER):
             return True
         self.supplied.append(f"{text(callee)}(...)")
         return False
@@ -607,7 +689,8 @@ class Prover:
             return False
         k = e.get("k")
         if k == "name":
-            if mode == "token" and NO_TOKEN + str(e.get("id")) in self.scope.derived:
+            if mode == "token" and (NO_TOKEN + str(e.get("id")) in self.scope.derived
+                                    or self._marked(e.get("id"))):
                 self.supplied.append(e["id"])
                 return False
             if e.get("id") in self.scope.req or e.get("id") in self.scope.derived:
@@ -647,10 +730,16 @@ class Prover:
 
     def _derived_member(self, e, seen) -> bool:
         """`derived(e, "token")` of a property."""
-        if _app_side(e) or not self._result_property(e, seen):
+        base, path = chain(e)
+        if _app_side(e):
+            return False
+        if is_name(base) and self._marked(base.get("id")):  # one property of an object handed on
+            if NO_TOKEN + f"{base['id']}.{path[0]}" in self.scope.derived or not self.returns().read_only(base):
+                self.supplied.append(base["id"])
+                return False
+        elif not self._result_property(e, seen):
             return False
         # `req.token = h || DEV` in this function supplies what `req.token` reads
-        base, path = chain(e)
         if not is_name(base):
             return True
         mark = ("written", base.get("id"), path)
@@ -678,6 +767,8 @@ class Prover:
             d = None if sym in followed else self.f.locals.definition(obj)
             if d is None:
                 break
+            if not self.returns().read_only(obj):  # the whole result counts
+                return self.derived(e.get("obj"), "token", seen)
             obj, followed = d, followed + (sym,)
         if obj.get("k") == "call" and isinstance(e.get("prop"), str):
             here, args = self.returns(), obj.get("args") or []

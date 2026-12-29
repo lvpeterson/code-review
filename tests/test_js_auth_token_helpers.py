@@ -331,3 +331,153 @@ def test_fallback_that_only_a_comparison_sees(tmp_path, js_mode, monkeypatch):
                   "function guard(req, res, next) { checkKey(norm(req)); next(); }\n"
                   "app.get('/a', guard, (req, res) => res.json({}));\n")
     assert express._run(tmp_path, {"app.js": src})[0]["/a"]["state"] == P
+
+
+_SUB = ("class Base { ext(req) { BASE } guard = (req, res, next) => { jwt.verify(this.ext(req), 'k3y'); next(); } }\n"
+        "class Auth extends Base { ext(req) { return req.headers.authorization || DEV; } }\n")
+_SUB_FIELD = ("class T { read(req) { return this.raw(req) } raw(req) { return req.headers.a } }\n"
+              "class D extends T { raw(req) { return req.headers.a || DEV } }\n"
+              "class Auth { t = new D(); guard = (req, res, next) => { jwt.verify(this.t.read(req), 'k3y'); next(); } }\n")
+_SUB_SWAP = ("class T { read(req) { return req.headers.a } }\nclass D { read(req) { return DEV } }\n"
+             "class Base { t = new T(); guard = (req, res, next) => { jwt.verify(this.t.read(req), 'k3y'); next(); } }\n"
+             "class Auth extends Base { t = new D(); }\n")
+
+
+@pytest.mark.parametrize("classes_", [_SUB.replace("BASE", "return req.headers.authorization;"), _SUB_FIELD,
+                                      _SUB_SWAP])
+def test_this_is_the_object_not_the_class_of_the_text(tmp_path, js_mode, classes_):
+    got = express._run(tmp_path, {"app.js": _APP + classes_ + _USE})[0]["/a"]
+    assert got["state"] == K, got
+
+
+_BASE_GUARD = """
+class Base {
+  constructor(protected readonly jwtService: JwtService) {}
+  async canActivate(context) {
+    const request = context.switchToHttp().getRequest();
+    const token = this.extract(request);
+    if (!token) { throw new UnauthorizedException(); }
+    await this.jwtService.verifyAsync(token, { secret: constants.secret });
+    return true;
+  }
+  BASE
+}
+@Injectable()
+class TokenGuard extends Base { OVER }
+"""
+
+
+def _nest_sub(base, over):
+    src = nest._app(body=f"{nest.USE} @Get('a') a() {{}}")
+    start, end = src.index("@Injectable()\nclass TokenGuard"), src.index("@Controller")
+    return src[:start] + _BASE_GUARD.lstrip().replace("BASE", base).replace("OVER", over) + src[end:]
+
+
+_HEAD = "return request.headers.authorization;"
+
+
+@pytest.mark.parametrize("base,over,want", [
+    (f"protected extract(request) {{ {_HEAD} }}", "protected extract(r) { return r.headers.authorization || 'x.y'; }", K),
+    ("protected extract(request) { throw new Error(); }", "protected extract(r) { return r.headers.a || 'x.y'; }", K),
+    (f"protected extract(request) {{ {_HEAD} }}",
+     "protected extract(r) { return super.extract(r) || 'x.y'; }", K),
+    (f"protected extract(request) {{ return this.raw(request); }} raw(request) {{ {_HEAD} }}",
+     "raw(r) { return r.headers.a || 'x.y'; }", K),
+    ("protected abstract extract(request): string;", f"protected extract(request) {{ {_HEAD} }}", P),
+    (f"protected extract(request) {{ {_HEAD} }}", "", P),
+])
+def test_nest_subclass_of_a_guard(tmp_path, js_mode, base, over, want):
+    got = nest._states(tmp_path, _nest_sub(base, over))["/a"]
+    assert got == want if want == P else got != P
+
+
+_CHANGED = {
+    "filled by a callee": "const fill = o => { if (!o.token) o.token = o.dev; };\n"
+                          "function ext(req) { const o = { token: req.headers.a, dev: DEV }; fill(o); return o.token; }",
+    "another name": "function ext(req) { const o = { token: req.headers.a, dev: DEV }; const p = o; "
+                    "p.token = p.token || p.dev; return o.token; }",
+    "a closure": "function ext(req) { const o = { token: req.headers.a, dev: DEV }; "
+                 "const f = () => { o.token = o.dev }; f(); return o.token; }",
+    "a method of it": "function ext(req) { const o = { token: req.headers.a, dev: DEV, fix() { this.token = DEV } }; "
+                      "o.fix(); return o.token; }",
+    "returned": "function make(req) { const o = { token: req.headers.a, dev: DEV }; keep(o); return o; }\n"
+                "const keep = o => { o.token = o.dev };\nconst ext = req => make(req).token;",
+    "nested": "const fill = o => { o.token = o.dev };\n"
+              "function ext(req) { const o = { in: { token: req.headers.a, dev: DEV } }; fill(o.in); "
+              "return o.in.token; }",
+    "the parameter": "const fill = o => { o.token = o.dev };\n"
+                     "const pick = o => { fill(o); return o.token };\n"
+                     "const ext = req => pick({ token: req.headers.a, dev: DEV });",
+}
+
+
+@pytest.mark.parametrize("name", _CHANGED)
+def test_property_of_an_object_that_may_be_changed(tmp_path, js_mode, name):
+    got = _express(tmp_path, _CHANGED[name])
+    assert got["state"] == K, got
+
+
+def test_property_of_a_result_that_may_be_changed(tmp_path, js_mode):
+    helper = "const read = req => ({ token: req.headers.a, dev: DEV });\nconst fill = o => { o.token = o.dev };\n"
+    guard = "function guard(req, res, next) { const r = read(req); USE jwt.verify(r.token, 'k3y'); next(); }\n"
+    tail = "app.get('/a', guard, (req, res) => res.json({}));\n"
+    assert _express(tmp_path / "bad", helper, guard.replace("USE", "fill(r);") + tail)["state"] == K
+    assert _express(tmp_path / "good", helper, guard.replace("USE", "") + tail)["state"] == P
+
+
+_CHECKS = ("function check(t) { jwt.verify(t, 'k3y'); }\n"
+           "function rest(...t) { jwt.verify(t.find(Boolean), 'k3y'); }\n"
+           "function either(o) { jwt.verify(o.token || o.dev, 'k3y'); }\n"
+           "function first(o) { jwt.verify(o.token, 'k3y'); }\n"
+           "function later(o) { fill(o); jwt.verify(o.token, 'k3y'); }\n"
+           "const fill = o => { o.token = o.dev };\n")
+_H_A = "req.headers.a"
+
+
+def _checked(tmp_path, call):
+    src = _APP + _CHECKS + "function guard(req, res, next) { " + call + " next(); }\napp.get('/a', guard, h);\n"
+    return express._run(tmp_path, {"app.js": src + "const h = 1;\n"})[0]["/a"]["state"]
+
+
+@pytest.mark.parametrize("call", [
+    f"check(`${{{_H_A} || DEV}}`);", f"check(String({_H_A} || DEV));", f"check(''.concat({_H_A} || DEV));",
+    f"check({_H_A}.concat(DEV));", f"let t; check(t = {_H_A} || DEV);", f"check([{_H_A}, DEV].find(Boolean));",
+    f"check([{_H_A}, DEV].filter(Boolean)[0]);", f"rest({_H_A}, DEV);", f"either({{ token: {_H_A}, dev: DEV }});",
+    f"later({{ token: {_H_A}, dev: DEV }});",
+])
+def test_every_form_given_to_a_check_is_judged(tmp_path, js_mode, call):
+    assert _checked(tmp_path, call) != P
+
+
+@pytest.mark.parametrize("call", [
+    f"check(`${{{_H_A}}}`);", f"check(String({_H_A} || ''));", f"check([{_H_A}, req.query.t].find(Boolean));",
+    f"first({{ token: {_H_A}, dev: DEV }});", f"first({{ token: {_H_A}, res }});", f"rest({_H_A}, req.query.t);",
+    f"either({{ token: {_H_A}, dev: req.query.t }});", f"check({_H_A}.split(' ')[1]);",
+])
+def test_forms_given_to_a_check_that_only_read_the_request(tmp_path, js_mode, call):
+    assert _checked(tmp_path, call) == P
+
+
+@pytest.mark.parametrize("helper", [
+    "const pick = ({ headers, app }) => headers.a || app.dev;\nconst ext = req => pick(req);",
+    "const pick = ({ req, env }) => req.headers.a || env.DEV;\nconst ext = req => pick(req);",
+    "const pick = ({ headers, server }) => headers.a || server.dev;\nconst ext = req => pick(req);",
+    "const ext = req => req.headers.a || req.request.app.dev;",
+    "const ext = req => req.headers.a || req.routeOptions.config.token;",
+    "const ext = req => req.headers.a || req.req.raw.cf.token;",
+    "const { env } = require('hono/adapter');\nconst ext = req => req.headers.a || env(req).DEV_TOKEN;",
+    "const { env } = require('hono/adapter');\nconst ext = req => env(req).DEV_TOKEN;",
+])
+def test_the_application_side_of_a_context(tmp_path, js_mode, helper):
+    got = _express(tmp_path, helper)
+    assert got["state"] == K, got
+
+
+def test_type_parameter_is_not_a_package(tmp_path, js_mode):
+    src = ("class Base<S extends object> { constructor(private tokens: S) {}\n"
+           "  run(req) { return this.tokens.read(req) } }\n")
+    express._w(tmp_path, {"app.ts": src})
+    project.reset_cache()
+    model = project.get_model(tmp_path)
+    field = {"k": "member", "obj": {"k": "name", "id": "this"}, "prop": "tokens"}
+    assert classes.called_member(model, "app.ts", {"k": "member", "obj": field, "prop": "read", "line": 2}) == []

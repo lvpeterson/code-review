@@ -29,16 +29,18 @@ verifier calls. See proof.py and verifiers.py for what counts as proof.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Callable
 
 from checks.jsengine import verifiers, writes
 from checks.jsengine.bindings import origins
+from checks.jsengine.common import read_lines
 from checks.jsengine.exprs import (assigned_names, chain, declared_names, default_values, falsy_literal, is_name,
                                    is_undefined, literal_bool, nodes, pattern_names, prop_of, unwrap_await)
 from checks.jsengine.ir import FunctionIR
 from checks.jsengine.localdefs import find_class, index_for
-from checks.jsengine.proof import NO_TOKEN, Prover
+from checks.jsengine.proof import Prover
 
 MAX_HELPER_DEPTH = 3
 MAX_NESTED = 40
@@ -701,9 +703,15 @@ class Flow:
             runs.append((h, res))
         return runs
 
+    def _rest(self, rel, h, name: str) -> bool:
+        """Is the last parameter `...name`? The IR does not say."""
+        source = "\n".join(read_lines(self.model, rel)[h.line - 1:h.end_line or h.line])
+        return re.search(r"\.\.\.\s*%s\b\s*[?]?(?::[^()=]*)?\)" % re.escape(name), source) is not None
+
     def _run_helper(self, rel, h, call):
         req, res, derived = set(), set(), set()
-        for q, a in zip(h.params, call.get("args") or []):
+        args, here = call.get("args") or [], None
+        for at, (q, a) in enumerate(zip(h.params, args)):
             if a.get("k") == "spread":
                 break
             if not q.name:
@@ -716,8 +724,9 @@ class Flow:
             derives = getattr(self.env.guard, "derives", None)
             if self.pr.contains_request(a) or derives and derives(self, a):
                 derived.add(q.name)
-                if self.pr.supplies(a) or self.pr.supplies_default(q.pattern):
-                    derived.add(NO_TOKEN + q.name)
+                here = here or self.pr.returns()
+                given = args[at:] if at == len(h.params) - 1 and self._rest(rel, h, q.name) else [a]
+                derived.update(self.pr.passed_on(q.name, given, q.pattern, here))
         client = self.env.guard.client_params(self, h, call) if self.env.guard is not None else frozenset()
         key = (rel, h.id, tuple(sorted(req)), tuple(sorted(res)), tuple(sorted(derived)), client, self.env.style,
                self.env.poison, self.env.bad, self.env.bad_all, self.depth,
