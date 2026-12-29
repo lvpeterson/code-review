@@ -306,3 +306,37 @@ def test_devise_controllers_option_project_controller_with_skip_is_reported(tmp_
     post = [r for r in res.routes if r.methods == ["POST"] and r.path == "/users"]
     assert post and post[0].meta["auth"]["state"] == "anonymous" and not post[0].meta.get("devise_stock")
     assert any(f.check_id == "RB-AUTHZ-001" for f in res.findings)
+
+
+@pytest.mark.parametrize("name,text,line", [
+    ("Gemfile.lock", "GEM\n  specs:\n    actionpack (7.1.3)\n    rails (7.1.3)\n", 4),
+    ("Gemfile", "source 'https://rubygems.org'\ngem 'rails', '~> 7.1.3'\n", 2),
+])
+def test_the_html_report_shows_the_rails_version_and_where_it_was_read(tmp_path, name, text, line):
+    """A project that states its version once broke the HTML report."""
+    from core.html_report import render_html
+    from enumerator import enumerate_target
+    (tmp_path / "config").mkdir()
+    (tmp_path / "Gemfile").write_text("gem 'rails'\n", encoding="utf-8")
+    (tmp_path / name).write_text(text, encoding="utf-8")
+    (tmp_path / "config" / "routes.rb").write_text(
+        "Rails.application.routes.draw do\n  get '/x', to: 'x#y'\nend\n", encoding="utf-8")
+    (result,) = [r for r in enumerate_target(tmp_path, force_language="ruby") if r.framework == "rails"]
+    assert result.framework_version == "7.1.3" and result.framework_version_source[:2] == (name, line)
+    page = render_html([result], tmp_path)
+    assert "Rails 7.1.3" in page and f"({name}:{line})" in page
+
+
+@pytest.mark.parametrize("framework,gem,app", [
+    ("sinatra", "sinatra", "require 'sinatra'\nget '/x' do\n  'x'\nend\n"),
+    ("grape", "grape", "class A < Grape::API\n  get(:x) { 'x' }\nend\n"),
+])
+def test_the_html_report_shows_the_sinatra_and_grape_version(tmp_path, framework, gem, app):
+    from core.html_report import render_html
+    from enumerator import enumerate_target
+    (tmp_path / "Gemfile").write_text(f"gem '{gem}'\n", encoding="utf-8")
+    (tmp_path / "Gemfile.lock").write_text(f"GEM\n  specs:\n    {gem} (2.1.0)\n", encoding="utf-8")
+    (tmp_path / "app.rb").write_text(app, encoding="utf-8")
+    (result,) = [r for r in enumerate_target(tmp_path, force_language="ruby") if r.framework == framework]
+    assert result.framework_version_source[:2] == ("Gemfile.lock", 3)
+    assert "2.1.0" in render_html([result], tmp_path)

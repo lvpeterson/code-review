@@ -168,5 +168,6 @@ class RubyAnalyzerBase(BaseFrameworkAnalyzer):
             global_auth_source=self.global_auth_source(project),
             framework_version=version,
             framework_version_label=self.version_label if version else None,
+            framework_version_source=project.versions.sources.get(self.version_attr) if version else None,
             analysis_gaps=list(eng.gaps) if first else [],
         )

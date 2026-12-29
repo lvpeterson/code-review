@@ -4,7 +4,7 @@ project does not say; callers must treat None as unknown, never as old/new."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.fsutil import read_text_safe
@@ -17,14 +17,26 @@ class Versions:
     ruby: str | None = None
     sinatra: str | None = None
     grape: str | None = None
+    sources: dict = field(default_factory=dict)     # framework -> (file, line, description), for the reports
 
 
 _NUM = r"\d+(?:\.\d+)*"
 
 
-def _spec(lock: str, gem: str) -> str | None:
-    m = re.search(rf"^    {re.escape(gem)} \(({_NUM})[^)]*\)", lock, re.M)
-    return m.group(1) if m else None
+def _line(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _locked(v: Versions, lock: str, name: str, gem: str) -> str | None:
+    m = _spec_match(lock, gem)
+    if m is None:
+        return None
+    v.sources[name] = ("Gemfile.lock", _line(lock, m.start()), f"{gem} version from Gemfile.lock")
+    return m.group(1)
+
+
+def _spec_match(lock: str, gem: str):
+    return re.search(rf"^    {re.escape(gem)} \(({_NUM})[^)]*\)", lock, re.M)
 
 
 def _first_num(s: str) -> str | None:
@@ -44,13 +56,15 @@ def read_versions(root: Path) -> Versions:
     lock = read_text_safe(root / "Gemfile.lock")
     gemfile = read_text_safe(root / "Gemfile")
     v = Versions()
-    v.rails = _spec(lock, "rails") or _spec(lock, "railties")
+    v.rails = _locked(v, lock, "rails", "rails") or _locked(v, lock, "rails", "railties")
     if v.rails is None:
         m = re.search(r"""^\s*gem\s+["']rails["']\s*(?:,\s*([^\n]*))?""", gemfile, re.M)
         if m and m.group(1):
             v.rails = _pinned(m.group(1))
-    v.sinatra = _spec(lock, "sinatra")
-    v.grape = _spec(lock, "grape")
+            if v.rails:
+                v.sources["rails"] = ("Gemfile", _line(gemfile, m.start(1)), "rails version from the Gemfile")
+    v.sinatra = _locked(v, lock, "sinatra", "sinatra")
+    v.grape = _locked(v, lock, "grape", "grape")
     m = re.search(rf"""config\.load_defaults\s+["']?({_NUM})""", read_text_safe(root / "config" / "application.rb"))
     v.load_defaults = m.group(1) if m else None
 
