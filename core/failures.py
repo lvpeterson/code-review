@@ -32,11 +32,12 @@ def _where(ex: BaseException) -> str:
     return "an unknown place"
 
 
-def _failed_result(language: str, framework: str, step: str, not_checked: str, ex: Exception) -> ScanResult:
+def _failed_result(language: str, framework: str, step: str, not_checked: str, ex: Exception | None) -> ScanResult:
     whose = "Other results" if language == "scanner" else f"Other {language} results"
     if language in ("dotnet", "dotnet_legacy"):
         whose = "Other dotnet and dotnet_legacy results"   # they share one model
-    text = (f"{language}/{framework}: the step '{step}' failed with {type(ex).__name__} at {_where(ex)}. "
+    kind = "" if ex is None else f" with {type(ex).__name__} at {_where(ex)}"
+    text = (f"{language}/{framework}: the step '{step}' failed{kind}. "
             f"Not checked: {not_checked}. {whose} can also be missing findings (analyzers share caches and hand "
             "work to each other).")
     note = f"Scan incomplete. {text}"
@@ -56,6 +57,14 @@ def _failed_result(language: str, framework: str, step: str, not_checked: str, e
             owasp=owasp_for("SCAN-FAIL-001"),
         )],
     )
+
+
+def noted_failure(language: str, framework: str, step: str, not_checked: str,
+                  ex: Exception | None = None) -> ScanResult:
+    """The failed result for a step that caught its own error and carried on. RERAISE does not apply here."""
+    if ex is not None:
+        traceback.print_exception(ex, file=sys.stderr)
+    return _failed_result(language, framework, step, not_checked, ex)
 
 
 def expect(value, kinds, items=None):
