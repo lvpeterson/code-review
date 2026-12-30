@@ -24,7 +24,7 @@ care. The findings are those of the version before the fixes that came out of it
   turns from the three projects, at random within each. Rare rules are therefore
   over-represented, so the totals are no share of a whole report, and three
   projects do not stand for all PHP. Nothing was run.
-- The fixes that followed took PLACEHOLDER of the 106 wrong ones away from "certain", most to
+- The fixes that followed took 80 of the 106 wrong ones away from "certain", 61 of them to
   REVIEW, and none of the 32 flaws. They were written on these same projects, so
   on others expect less.
 
