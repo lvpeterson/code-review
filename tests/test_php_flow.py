@@ -640,5 +640,5 @@ def test_the_note_for_a_spent_scan_counts_the_files(tmp_path, monkeypatch):
 
     monkeypatch.setattr(rules_taint, "SCAN_SECONDS", -1.0)
     notes = scan(make(tmp_path, "$a = 1;\n", b="$b = 1;\n"))[1]
-    (note,) = [n for n in notes if "time for the scan" in n]
+    (note,) = [n for n in notes if "limit for the scan" in n]
     assert "(2)" in note and "follows" not in note

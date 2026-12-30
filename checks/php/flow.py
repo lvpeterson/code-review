@@ -31,7 +31,7 @@ __all__ = ["Hit", "Use", "Value", "analyse", "follow", "judge", "safe_for", "val
 
 CANDIDATES = 3          # of a call that may run one of these: more are not followed from it
 FUNCTION_STEPS = 200_000        # nodes, counted again for every pass of a loop
-FUNCTION_SECONDS = 4.0
+FUNCTION_SECONDS = 60.0         # only a safety stop: what the clock ends differs between runs
 LOOP_PASSES = 6
 LOOP_DEPTH = 2                  # deeper loops are walked once, with what they assign unknown
 MAX_BUFFERS = 16                # output buffers inside each other
@@ -882,7 +882,10 @@ class _Walker(Sinks):
         if node is None:
             return UNKNOWN
         self.steps += 1
-        if self.steps > FUNCTION_STEPS or not self.steps % 256 and time.monotonic() > self.end:
+        if self.steps > FUNCTION_STEPS:
+            raise _Spent
+        if not self.steps % 256 and time.monotonic() > self.end:
+            self.project.function_clock = True
             raise _Spent
         if self.tree.unread and self.tree.is_unread(node):
             if node.type == "program" or node.type == "compound_statement":

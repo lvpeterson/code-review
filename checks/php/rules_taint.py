@@ -6,12 +6,15 @@ import re
 
 from checks.php import files, rules_uses, rules_xss, tables
 from checks.php.flow import CANDIDATES, Hit, Use
-from checks.php.project import Budget, Project
+from checks.php.order import bundled, ordered
+from checks.php.project import Project
 from checks.php.summaries import Engine, at, depth_limit
 from checks.php.values import TAINTED, const_text, is_built, judge
 from core.models import Finding
 
-SCAN_SECONDS = 240.0    # for following values in a whole project
+SCAN_STEPS = 9_000_000      # nodes walked in a whole project, four to five minutes: the same on every computer
+LIBRARY_STEPS = 3_500_000   # nodes walked in all when no more functions of a bundled library are begun
+SCAN_SECONDS = 1_200.0      # only a safety stop: what the clock ends differs between runs
 _PLACES = 20
 _PLACE = re.compile(r"\(([^()]*) line (\d+)\)")
 
@@ -165,8 +168,11 @@ def _place(text: str) -> tuple:
 
 def scan(project: Project) -> tuple[list[Finding], list[str]]:
     """(findings, notes)."""
-    engine = Engine(project, depth_limit(), Budget(SCAN_SECONDS))
+    project.bundled = bundled(project)
+    engine = Engine(project, depth_limit(), project.clock(SCAN_SECONDS), SCAN_STEPS, LIBRARY_STEPS)
     results, left = engine.run()
+    short = {*left, *(_place(place)[0] for place in engine.unfinished)}
+    project.short = [rel for rel in ordered(project, project.bundled) if rel in short - project.bundled]
     sinks: dict = {}            # one dangerous call -> {level: [(hit, file of the function that was walked)]}
     phar = files.php_below_8(project.found)     # PHP 8 unpacks no archive for a phar:// path
     for func, found in results.items():
@@ -199,7 +205,10 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
         notes.append(f"Functions that were not followed to the end, their budget was spent ({len(cut)}): "
                      f"{_listed(cut)}.")
     if left:
-        notes.append(f"Files whose values were not all followed, the time for the scan was spent ({len(left)}): "
+        libraries = len(project.bundled.intersection(left))
+        where = (f", of which {libraries} in folders that look like bundled libraries, tests or examples; what the app's "
+                 "own pages call there was followed first") if libraries else ""
+        notes.append(f"Files whose values were not all followed, the limit for the scan was reached ({len(left)}{where}): "
                      f"{_listed(left)}.")
     if engine.places:
         places = sorted(engine.places, key=_place)

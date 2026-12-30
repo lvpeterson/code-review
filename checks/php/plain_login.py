@@ -1424,7 +1424,7 @@ def judged(project: Project) -> list[_Judged]:
     found = pages(project)
     if not found:
         return []
-    budget = Budget(SCAN_SECONDS)
+    budget = project.clock(SCAN_SECONDS)
     guards: dict = {}
 
     def judges() -> tuple[_Proof, _Reach]:

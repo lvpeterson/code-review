@@ -267,21 +267,10 @@ def test_the_summary_of_one_function(tmp_path):
 def test_a_spent_scan_keeps_what_was_found(tmp_path, monkeypatch):
     from checks.php import rules_taint
 
-    class Short:
-        def __init__(self, seconds):
-            self.asked = 0
-
-        def spent(self):
-            self.asked += 1
-            return self.asked > 1
-
-        def left(self):
-            return 0.0
-
-    monkeypatch.setattr(rules_taint, "Budget", Short)
+    monkeypatch.setattr(rules_taint, "SCAN_STEPS", 0)       # so the first file is begun, the second is not
     findings, notes = run(tmp_path, {"a": f"{SYSTEM}({GET}['a']);\n", "b": "$x = 1;\n"})
     assert [f.file for f in findings] == ["a.php"]
-    assert any("time for the scan was spent" in n and "b.php" in n for n in notes)
+    assert any("limit for the scan was reached" in n and "b.php" in n for n in notes)
 
 
 # a private property that PHP's own functions or a check may change is not taken for what was assigned to it

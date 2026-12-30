@@ -192,12 +192,14 @@ class Target:
 class Budget:
     def __init__(self, seconds: float):
         self.end = time.monotonic() + seconds
+        self.ended = False      # it was asked for more, and had none left
 
     def left(self) -> float:
         return max(0.0, self.end - time.monotonic())
 
     def spent(self) -> bool:
-        return time.monotonic() >= self.end
+        self.ended = self.ended or time.monotonic() >= self.end
+        return self.ended
 
 
 @dataclass(frozen=True)
@@ -298,7 +300,11 @@ def _value(argument: Node) -> Node | None:
 class Project:
     def __init__(self, root: Path):
         self.root = root
-        self.budget = Budget(SCAN_SECONDS)
+        self.clocks: list[Budget] = []
+        self.budget = self.clock(SCAN_SECONDS)
+        self.function_clock = False     # the clock ended the walk of a function
+        self.bundled: set[str] = set()  # files that are most likely a library's, see checks.php.order
+        self.short: list[str] = []      # the app's own files whose values were not all followed
         self.found = files.collect(root)
         self.files: dict[str, PhpFile] = {}
         self.functions: dict[str, list[Func]] = {}      # by lower case name with its namespace
@@ -341,6 +347,16 @@ class Project:
         self._methods: dict[str, tuple] | None = None   # by lower case name, of every class and trait
         self._constant_values: dict[str, str | None] = {}
         self._folders: set[str] = {""}
+
+    def clock(self, seconds: float) -> Budget:
+        """A time limit for a part of the scan."""
+        self.clocks.append(Budget(seconds))
+        return self.clocks[-1]
+
+    @property
+    def clocked(self) -> bool:
+        """Whether a time limit ended some part, so that another run may find more or less."""
+        return self.function_clock or any(c.ended for c in self.clocks)
 
     # ---------------------------------------------------------------- reading
 

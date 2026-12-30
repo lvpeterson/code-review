@@ -63,6 +63,7 @@ class PhpCodeAnalyzer(BaseFrameworkAnalyzer):
         result = super().analyze()
         result.notes += self._made("the notes on files that were not read", lambda: coverage.notes(
             self.target_path, self._found, self._cut), []) + self._notes
+        result.degraded = coverage.degraded(self._project) if self._project is not None else None
         result.failed_parts = self._failed      # `postprocess` makes results of them
         if self._too_deep:
             result.notes.append("Some PHP code is nested too deeply to follow, so this was not checked: "

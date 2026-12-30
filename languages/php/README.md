@@ -327,6 +327,22 @@ is not judged.
   that needs more is not read. When that process cannot be started, or not
   again after it was stopped, no PHP file from there on is parsed. The scan note
   gives the reasons, how many places were not read and the first 20 of them.
+- Values are followed through the app's own files first and through bundled
+  libraries, tests and examples last. Such a file is known by its folder: one
+  named `lib`, `libs`, `library`, `vendor`, `third_party`, `test`, `example` and the
+  like, or one below the root with a licence file or the `composer.json` of a
+  package. This is a guess. Library code that an own page calls is followed with
+  that page.
+- Following stops after a fixed amount of work (9 million steps, about four to
+  five minutes), so two scans of the same code give the same findings on a fast
+  and on a slow computer. After 3.5 million steps no more library functions are
+  begun, so a large library is followed only in part. A scan note names the
+  files. When some of the app's own files were not all followed, the report says
+  "Degraded scan" at the top, with how many and which.
+- There are time limits too, only as a safety stop: 4 minutes for reading the
+  files, 2 for the login of the pages, 20 for following values and one for a
+  single function. When one of them ends a part, the report says "Degraded
+  scan" and that results may differ between runs.
 - A file over 2 MB (read up to there) and a file that cannot be opened are
   named in a scan note. Lines over 2,000 characters are matched in overlapping
   pieces, so a single match longer than 300 characters can be missed there.

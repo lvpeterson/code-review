@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass, field, replace
 
 from checks.php.flow import _TYPE, CANDIDATES, Hit, _named, _run, _soft, _Spent, _Walker, array_of, made, number
+from checks.php.order import ordered
 from checks.php.parse import _preorder, node_text
 from checks.php.project import _BUILTIN_PREFIXES, _BUILTINS, _CALLS, _CLASSES, _INCLUDES, Budget, Func, Project
 from checks.php.tables import (BY_REF, BY_REF_REST, ENV_ARRAYS, NUMBER_TYPES, OBJECT_MARKS, SERVER_ARRAYS, SQL_FACADE,
@@ -142,8 +143,12 @@ def _outermost(func: Func) -> Func:
 
 
 class Engine:
-    def __init__(self, project: Project, depth: int, budget: Budget | None = None):
+    def __init__(self, project: Project, depth: int, budget: Budget | None = None, steps: int | None = None,
+                 library_steps: int | None = None):
         self.project, self.depth, self.budget = project, depth, budget
+        self.steps = steps                  # nodes that may be walked in all, or None
+        self.library_steps = library_steps  # after which no function of a library is begun: the rest is for the app
+        self.walked = 0
         self.table: dict | None = None      # (class, property) -> everything written to it
         self.assigned: dict = {}            # the same without what was added to what it held
         self.memo: dict = {}                # function -> {inputs: [(depth left, Summary)]}
@@ -168,12 +173,12 @@ class Engine:
         """({function: its Summary walked on its own}, files that were not reached)."""
         results: dict = {}
         left: list = []
-        for rel in sorted(self.project.files):
+        for rel in ordered(self.project, self.project.bundled):
             walked: set = set()
             for func in self.project.files[rel].funcs:
                 if func.unread or func.abstract or func.closure and func.node.start_byte in walked:
                     continue
-                if self._spent():
+                if self._spent(rel):
                     left.append(rel)
                     break
                 results[func] = found = _run(self.compute(func, {}, {}, None, self.depth, True))
@@ -198,13 +203,17 @@ class Engine:
                 for key, entries in list(groups.items()):
                     groups[key] = [e for e in entries if all(self._property(*read) is None for read in e[1].reads)]
             for func in again:
-                if self._spent():
+                if self._spent(func.file):
                     left.append(func.file)
-                    break
+                    continue
                 results[func] = _run(self.compute(func, {}, {}, None, self.depth, True))
         return results, sorted(set(left) | self.late)
 
-    def _spent(self) -> bool:
+    def _spent(self, begun: str | None = None) -> bool:
+        """Whether nothing more is walked; with a file, whether no function of it is begun."""
+        limit = self.library_steps if begun in self.project.bundled else self.steps
+        if limit is not None and self.walked > limit:
+            return True
         return self.budget is not None and self.budget.spent()
 
     def _collect(self, results: dict, kinds: tuple) -> dict:
@@ -248,6 +257,7 @@ class Engine:
             if func.cls is not None:
                 self.unsure_classes.add(self._family(func.cls))
                 self._values = {}
+        self.walked += walker.steps
         hits = [h for h in walker.hits.values() if not safe_for(h.value, h.use)] + list(walker.deep.values())
         returns = walker.returns if walker.returns is not None else lit("")
         if unfinished:      # what was not reached may give anything
@@ -571,11 +581,11 @@ class Engine:
             if todo:
                 low[todo[-1][0]] = min(low[todo[-1][0]], low[func])
             if low[func] == index[func]:
-                number_ = len(self._components)
+                nth = len(self._components)
                 while True:
                     member = stack.pop()
                     on_stack.discard(member)
-                    self._components[member] = number_
+                    self._components[member] = nth
                     if member is func:
                         break
         return self._components[start]

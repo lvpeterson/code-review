@@ -69,6 +69,19 @@ def finding(root: Path, found: PhpFiles) -> Finding:
     )
 
 
+def degraded(project) -> str | None:
+    """What the report says above everything else when the app's own files were not all followed."""
+    out = []
+    if project.short:
+        own = len(project.files.keys() - project.bundled)
+        more = f", and {len(project.short) - 20} more" if len(project.short) > 20 else ""
+        out.append(f"values were not all followed in {len(project.short)} of the app's own {own} PHP files, so what is "
+                   f"missing there says nothing: {', '.join(project.short[:20])}{more}")
+    if project.clocked:
+        out.append("a time limit ended part of the PHP scan, so results may differ between runs")
+    return "PHP: " + "; ".join(out) if out else None
+
+
 def _listed(root: Path, paths: list, total: int = 20) -> str:
     more = f", and {len(paths) - total} more" if len(paths) > total else ""
     return ", ".join(rel(Path(p), root) for p in paths[:total]) + more
