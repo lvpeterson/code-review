@@ -1,3 +1,4 @@
+import dataclasses
 import pytest
 from checks.sqlcode import plsql_rules
 from checks.sqlcode.dialect import classify_project
@@ -172,6 +173,30 @@ def test_consume_001_many_hits_and_sinks_grow_no_faster_than_the_bound(tmp_path,
         d.mkdir()
         return ids(d, text)
     assert_growth(shape, scan)
+
+
+def test_consume_001_reads_the_names_once_per_file(tmp_path, monkeypatch):
+    # In a unit too long to be matched, every hit gets a window of its own. Reading all the names
+    # again for each window made this scan twice as slow.
+    reads = []
+
+    class Counting:
+        def finditer(self, *args):
+            reads.append(len(args))
+            return plsql_rules._IDENT_RE.finditer(*args)
+
+    monkeypatch.setattr(plsql_rules, "_CONSUME_SPEC",
+                        dataclasses.replace(plsql_rules._CONSUME_SPEC, ident_re=Counting()))
+    assert "PLSQL-CONSUME-001" not in ids(tmp_path, _consume_001_text(4000))
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("gap,found", [(58, True), (59, True), (60, False)])
+def test_consume_001_window_ends_59_lines_after_the_read(tmp_path, gap, found):
+    # No enclosing unit: only the 60 lines before the read and the 59 after it count, whatever else the file holds.
+    text = ("  INSERT INTO t VALUES (v_resp);\n" + "  NULL;\n" * 200 + "  UTL_HTTP.READ_TEXT(r, v_resp);\n"
+            + "  NULL;\n" * (gap - 1) + "  INSERT INTO t VALUES (v_resp);\n" + "  NULL;\n" * 200)
+    assert ("PLSQL-CONSUME-001" in ids(tmp_path, text)) is found
 
 
 @pytest.mark.parametrize("rep", [
