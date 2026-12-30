@@ -298,7 +298,9 @@ Read the first list before trusting a `protected` result. It holds with both swi
   `Object.values` of an object that is not written out), in an object built with
   `...require('./err')` or `Object.assign(exports, ..)`, or is picked by a run-time key or added in a
   `forEach`;
-- an error handler that goes on is added by a function of the project whose call is not followed:
+- an error handler that goes on is added by a function of the project that is given the app by another
+  one (`setup(app)` calls `errors(app)`; routes added that way are listed as `unknown`), or whose call
+  is not followed: `module.exports = f; module.exports.errors = (app) => ..`,
   `register.call(null, app)`, `(0, require('./errors'))(app)`, `(a || b)(app)`,
   `for (const f of [..]) f(app)`, `m.default(app)` through a variable, or the app is passed inside a
   list or an object (`register({app})`);
