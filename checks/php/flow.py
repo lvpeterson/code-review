@@ -400,6 +400,13 @@ def keys_of(value: Value) -> Value:
     return value.keys if value.keys is not None else element(value)
 
 
+def _in_property(value: Value) -> Value:
+    """What a property keeps. A key that is added to it later is not seen, so its keys are not surely numbers."""
+    if value.keys is not None and "num" in value.keys.marks:
+        return replace(value, keys=changed(value.keys))
+    return value
+
+
 def _both(a: list, b: list) -> list:
     """The variables that two lists of facts both speak of."""
     strengths = {key: strength for key, _, strength in b}
@@ -1367,6 +1374,7 @@ class _Walker(Sinks):
             if name is None or name.type != "name":
                 self.bump(_PROPS)
                 return
+            value = _in_property(value)
             if holder.type == "variable_name":
                 self.objects.add(self.text(holder)[1:])
             self.write(f"->{''.join(self.text(holder).split())[:80]}->{self.text(name)}", value)
@@ -1382,7 +1390,7 @@ class _Walker(Sinks):
                 if var != "this":
                     self.write(var, join(self.read(var), value))
         elif kind == "scoped_property_access_expression":
-            self.write("->::" + "".join(self.text(left).split()), value)
+            self.write("->::" + "".join(self.text(left).split()), _in_property(value))
         elif kind in ("list_literal", "array_creation_expression"):
             for child, key in self._targets(left):
                 yield self.assign(child, field_of(value, key))
@@ -3096,7 +3104,7 @@ class _Walker(Sinks):
             out = changed(made(values))
             return replace(out, safe=frozenset({Use.URL_AFTER, Use.URL_AFTER_SINGLE}),
                            maybe=out.maybe | tables.FILTER_DOUBT)
-        if name in tables.KEEP_ESCAPED and values and not (name in tables.SELECTORS and "num" in first.marks) and all(v.state == PLAIN for v in values[1:]):
+        if name in tables.KEEP_ESCAPED and values and "num" not in first.marks and all(v.state == PLAIN for v in values[1:]):
             kept = safe_uses(first) & _HTML_FAMILY if first.state != PLAIN else frozenset()
             if Use.HTML in kept:
                 return Value(first.state, first.source, safe=kept, maybe=first.maybe, params=first.params,
@@ -3143,7 +3151,9 @@ class _Walker(Sinks):
         if name in ("implode", "join"):
             return self.imploded(values)
         if name == "array_map" and len(values) > 1:
-            return (yield self.mapped(values, nodes))
+            out = yield self.mapped(values, nodes)
+            # with one array the result has its keys, which no callback cleans
+            return replace(out, keys=keys_of(values[1])) if len(values) == 2 and values[1].state != PLAIN else out
         if name == "array_keys":
             return array_of(keys_of(first))
         if name == "compact":
@@ -3164,6 +3174,8 @@ class _Walker(Sinks):
             fields, closed = None, False
             if name in ("array_merge", "array_replace") and not any(n.type == "variadic_unpacking" for n in nodes):
                 fields, closed = merged_fields(values[::-1], name == "array_merge")
+            if name == "array_values" and merged.state != PLAIN:
+                merged = replace(merged, keys=number(element(merged)))
             return replace(merged, items=None, fields=fields, closed=closed,
                            each=None if name == "array_column" else merged.each)
         if name == "str_repeat" and first.state == PLAIN:     # however often, it is the same text
@@ -3492,7 +3504,7 @@ class _Walker(Sinks):
             if method == "getparameter" and receiver == "$this" and first is not None and first.state == PLAIN:
                 return PLAIN_VALUE
         out = made(everything, target.kind != "builtin" or not cls)
-        if "foreign" in holder.marks:       # a date or a number format made from request data gives back no such text
+        if "foreign" in holder.marks and not any(v.state == TAINTED for v in values):       # a date or a number format made from request data gives back no such text
             out = _soft(out)
         if method in tables.RECORD_METHODS and holder.state != TAINTED:
             out = _fetched(out)     # its state stays: only paths ask about its fields
@@ -3520,7 +3532,7 @@ class _Walker(Sinks):
         result = made(values, target.kind != "builtin")
         if target.kind != "project" and computed is None:
             result = self.other_object(node, (target.cls or "").lstrip("\\").lower(), values, nodes, result)
-            if result.state == TAINTED:
+            if result.state == TAINTED and _short(target.cls or "") not in tables.HOLDERS:
                 result = replace(result, marks=result.marks | {"foreign"})
         yield self.into(node, target, values, nodes, result)
         return result

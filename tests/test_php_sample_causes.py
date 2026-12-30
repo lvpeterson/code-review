@@ -1,7 +1,9 @@
 """Causes of wrong "certain" findings that a hand check of a sample found, each with a twin that has to stay certain."""
+import time
+
 import pytest
 
-from checks.crypto import scan_php
+from checks.crypto import PHP_RULES, scan_php
 from checks.php.rules_taint import scan
 from tests.test_php_limits import php
 
@@ -47,6 +49,18 @@ NUMBERS = {
     "a key added": (f"$i = explode(',', {GET}['a']);\n$i[{GET}['k']] = 1;\n$i = array_keys($i);\n" + SQL, "C"),
     "merged with the request": (f"$i = array_keys(array_merge(explode(',', {GET}['a']), {GET}['b']));\n" + SQL, "C"),
     "replaced by the request": (f"$i = array_keys(array_replace(explode(',', {GET}['a']), {GET}['b']));\n" + SQL, "C"),
+    "a key added in a static property": (f"class A {{ static $s;\nfunction f($c) {{ self::$s = explode(',', {GET}['a']);\n"
+                                        f"self::$s[{GET}['k']] = 1;\n$i = array_keys(self::$s);\n" + SQL + "} }\n", "C"),
+    "a key added in a property": (f"class A {{ private $s;\nfunction f($c) {{ $this->s = explode(',', {GET}['a']);\n"
+                                  f"$this->s[{GET}['k']] = 1;\n$i = array_keys($this->s);\n" + SQL + "} }\n", "C"),
+    "a key added in another object": (f"$o = new stdClass;\n$o->s = explode(',', {GET}['a']);\n$o->s[{GET}['k']] = 1;\n"
+                                      "$i = array_keys($o->s);\n" + SQL, "C"),
+    "keys beside numbers": (f"$i = array_keys(array_map('intval', {GET}['a']));\n" + SQL, "C"),
+    "keys beside numbers, own function": (f"$i = array_keys(array_map(fn($x) => intval($x), {GET}['a']));\n" + SQL, "C"),
+    "keys beside numbers, a part": (f"$i = array_keys(array_slice(array_map('intval', {GET}['a']), 0));\n" + SQL, "C"),
+    "keys beside numbers, in a loop": (f"$i = [];\nforeach (array_slice(array_map('intval', {GET}['a']), 0, 5, true) as $k => $v) "
+                                       "{ $i[] = $k; }\n" + SQL, "C"),
+    "keys beside numbers, renumbered": (f"$i = array_keys(array_values(array_map('intval', {GET}['a'])));\n" + SQL, ""),
     "added to the request": (f"$i = array_keys(explode(',', {GET}['a']) + {GET}['b']);\n" + SQL, "C"),
 }
 
@@ -81,6 +95,8 @@ OBJECTS = {
                                   "static function f($a) { return self::get()->formatCurrency($a, 'EUR'); } }\necho F::f(1.5);\n", "R"),
     "a class of the project": (f"class A {{ private $v; function __construct($v) {{ $this->v = $v; }}\n"
                                f"function get() {{ return $this->v; }} }}\n$n = new A({GET}['l']);\necho $n->get();\n", "RC"),
+    "another argument": (f"$n = new Foo({GET}['l']);\necho $n->wrap({GET}['n']);\n", "C"),
+    "an array in an object": (f"$n = new ArrayObject({GET});\necho $n->offsetGet('x');\n", "C"),
     "the request itself": (f"echo {GET}['l'];\n", "C"),
 }
 
@@ -101,6 +117,13 @@ LINES = {
     'capitals': ('$cipherIV = str_repeat("0", 16);', "PHP-005"),
     'numbered': ('$iv2 = "00112233";', "PHP-005"),
     'invalid': ('$slot_invalid_color = "#d1d9de";', None),
+    'one word': ('$aesiv = "1234567890123456";', "PHP-005"),
+    'one word, hex': ('$ivhex = "00112233";', "PHP-005"),
+    'after a d': ('$fixediv = "1234567890123456";', "PHP-005"),
+    'a vector': ('$ivector = "1234567890123456";', "PHP-005"),
+    'a div': ('$div = "<div>";', None),
+    'a div, two words': ('$top_div = "<div>";', None),
+    'a short key name': ('$privPem = "x";', None),
     'private': ('$private_override = "none";', None),
     'relative': ('$relativePath = "images/" . $file;', None),
     'expensive': ('$mostExpensiveLogo = "images/x.png";', None),
@@ -110,6 +133,11 @@ LINES = {
     'private in PEM': ('echo "x" . $privPem;', "PHP-009"),
     'the whole word': ('var_dump($private);', "PHP-009"),
     'a key pair': ('echo $rsa_private;', "PHP-009"),
+    'a printed RSA key': ('echo $private_rsa_key;', "PHP-009"),
+    'a printed SSH key': ('error_log($privateSshKey);', "PHP-009"),
+    'printed bytes': ('echo $privBytes;', "PHP-009"),
+    'a printed string': ('echo $private_string;', "PHP-009"),
+    'privileges': ('print_r($privileges);', None),
     'a secret': ('echo $client_secret;', "PHP-009"),
     'a passphrase': ('echo $passphrase;', "PHP-009"),
     'a private event': ('echo $is_private_field["x"] ? "a" : "b";', None),
@@ -129,6 +157,7 @@ RANDOM = {
     "a token": ("$token = md5(uniqid(rand(), true));", "C"),
     "a password": ("$new_password = substr(str_shuffle($all), 0, 8);", "C"),
     "a reset key": ("return ['reset_key' => mt_rand()];", "C"),
+    "one word": ("$apikey = md5(uniqid(rand()));", "C"),
     "a mail boundary": ("$boundary = '=_' . md5(rand() . microtime());", "R"),
     "a clock": ("list($a, $b) = explode(' ', microtime());", "R"),
     "a word around it": ("$monkey = rand(0, 3);", "R"),
@@ -140,3 +169,13 @@ def test_weak_random_numbers_are_certain_only_where_the_line_names_a_secret(tmp_
     (tmp_path / "a.php").write_text(f"<?php\n$secret = 1;\n{line}\n", encoding="utf-8")
     found = ["C" if f.confidence is None else "R" for f in scan_php(tmp_path) if f.check_id == "PHP-001"]
     assert found == [level]
+
+
+@pytest.mark.parametrize("line", ["$" + "div" * 30_000, "echo $" + "priva" * 20_000, "$" + "iv" * 50_000, "echo $" + "a" * 100_000,
+                                  "$iv" + " " * 100_000, "key" * 30_000], ids=str.__len__)
+def test_no_line_holds_up_these_rules(line):
+    begun = time.monotonic()
+    for rule in PHP_RULES:
+        if rule.id in ("PHP-001", "PHP-005", "PHP-009"):
+            rule.rx().search(line)
+    assert time.monotonic() - begun < 3

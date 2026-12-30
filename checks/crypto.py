@@ -131,7 +131,8 @@ _PHP_RANDOM = r"\b(?:rand|mt_rand|uniqid|lcg_value|str_shuffle|array_rand|shuffl
 _PHP_RANDOM_NOTE = ("rand()/mt_rand()/uniqid()/str_shuffle() are predictable (mt_rand's state can be "
                     "recovered from a few outputs). Use random_bytes() / random_int().")
 # a word of the line itself, so not the "key" in "monkey"
-_PHP_SECRET_NAME = (r"(?i:token|secret|salt|nonce|passw|passwd|pwd|otp|csrf|session)|(?<![A-Za-z])(?i:key|iv|pass)(?![a-z])|"
+_PHP_SECRET_NAME = (r"(?i:token|secret|salt|nonce|(?:api|auth|access|crypt|enc|hmac|hash|sign|master)key|passw|pwd|otp|"
+                    r"csrf|session)|(?<![A-Za-z])(?i:key|iv|pass)(?![a-z])|"
                     r"(?<=[a-z])(?:Key|Iv|IV|Pass)(?![a-z])")
 
 PHP_RULES: list[LineRule] = [
@@ -154,8 +155,10 @@ PHP_RULES: list[LineRule] = [
              "ECB leaks plaintext patterns; DES/3DES/RC4/Blowfish/RC2 are broken or deprecated. Use "
              "aes-256-gcm with a random 12-byte IV and verify the tag on decrypt."),
     LineRule("PHP-005", "high", "Static / predictable IV",
-             # `iv` as a word of the name: not the one in "private" or "relative"
-             r"\$(?:(?:\w*_)?iv|\w*[a-z0-9](?:Iv|IV))(?:[A-Z0-9_]\w*)?\s*=\s*(?:[\"'][^\"']+[\"']|str_repeat\s*\(|substr\s*\(\s*(?:md5|sha1|hash)\s*\()|"
+             # (names are read up to a fixed length, so that no line takes long)
+             # `iv` in the name, but not the one in "private", "relative", "div" or "equiv"
+             r"\$\w{0,60}?(?<![Pp]r)(?<!PR)(?<![$_]d)(?<!D)(?<!equ)(?i:iv)(?:(?![aeiou])|ector)\w{0,60}"
+             r"\s*=\s*(?:[\"'][^\"']+[\"']|str_repeat\s*\(|substr\s*\(\s*(?:md5|sha1|hash)\s*\()|"
              # 5th argument (the IV) of openssl_encrypt/decrypt given as a literal
              r"openssl_(?:en|de)crypt\s*\((?:[^,;()]+|\([^()]*\)),(?:[^,;()]+|\([^()]*\)),(?:[^,;()]+|\([^()]*\)),"
              r"(?:[^,;()]+|\([^()]*\)),\s*[\"'][^\"']+[\"']",
@@ -172,10 +175,10 @@ PHP_RULES: list[LineRule] = [
              "The PEM is written unencrypted. Pass a passphrase (from a secret store) or keep the "
              "key in a KMS/HSM; at minimum write it with 0600 permissions.", confidence="REVIEW"),
     LineRule("PHP-009", "high", "Private key / secret printed or logged",
-             r"\b(?:echo|print|printf|print_r|var_dump|var_export|error_log|syslog)\b[^;]*\$(?:"
-             r"\w*(?:secret|pkey|passphrase|priv(?:ate)?_?(?:[Kk]ey|KEY|[Pp]em|PEM))|"
-             # `$private`, `$rsa_private`; `$keep_private` is a flag
-             r"(?!(?:\w*_)?(?:is|keep|not|show|hide|has|allow|make|set|only)_priv)(?:\w*_)?priv(?:ate)?\b(?!\s*\?))",
+             r"\b(?:echo|print|printf|print_r|var_dump|var_export|error_log|syslog)\b[^;]*\$"
+             # a flag, a colour or a field that has "private" in its name is no key: `$keep_private`, `$is_private_field`
+             r"(?!(?:\w{0,60}_)?(?:is|keep|not|show|hide|has|allow|make|set|only)_priv)(?!\w{0,60}priv\w{0,60}(?:colou?r|field|override)s?\b)"
+             r"\w{0,60}(?:priv(?!ile|ac)|secret|pkey|passphrase)",
              "Key material written to stdout/logs ends up in terminal scrollback, CI logs or log "
              "aggregation, outside the key's own protection."),
     LineRule("PHP-010", "medium", "mcrypt (removed in PHP 7.2)",
