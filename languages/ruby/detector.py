@@ -1,6 +1,7 @@
 """Language + framework detection for Ruby targets."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from core.fsutil import any_file_exists, iter_files, read_text_safe
@@ -12,12 +13,35 @@ def detect_language(target_path: Path) -> bool:
     return any(True for _ in iter_files(target_path, (".rb",)))
 
 
+def _gem(names: str) -> tuple[re.Pattern, re.Pattern]:
+    return (re.compile(rf"""^\s*gem\s*\(?\s*["'](?:{names})["']""", re.M),
+            re.compile(rf"^ {{4}}(?:{names}) \(", re.M))
+
+
+_RAILS = _gem("rails|railties")
+_SINATRA = _gem("sinatra")
+_GRAPE = _gem("grape")
+_SINATRA_SRC = re.compile(r"""Sinatra::Base|require\s*\(?\s*["']sinatra["']""")
+_GRAPE_SRC = re.compile(r"<\s*(?:::)?Grape::API")
+
+
+def _names(pats: tuple[re.Pattern, re.Pattern], gemfile: str, lock: str) -> bool:
+    return bool(pats[0].search(gemfile) or pats[1].search(lock))
+
+
 def detect_frameworks(target_path: Path) -> list[str]:
-    """Return every framework detected: "rails" and/or "sinatra"."""
-    gemfile_text = read_text_safe(target_path / "Gemfile").lower()
-    found: list[str] = []
-    if "rails" in gemfile_text or any_file_exists(target_path, "config/routes.rb"):
-        found.append("rails")
-    if "sinatra" in gemfile_text:
-        found.append("sinatra")
-    return found
+    """Frameworks present, in the order rails, sinatra, grape. `config` and
+    `deps` are added by the plans that introduce those analyzers."""
+    gemfile = read_text_safe(target_path / "Gemfile")
+    lock = read_text_safe(target_path / "Gemfile.lock")
+    rails = _names(_RAILS, gemfile, lock) or any_file_exists(target_path, "config/routes.rb", "config/application.rb")
+    sinatra = _names(_SINATRA, gemfile, lock)
+    grape = _names(_GRAPE, gemfile, lock)
+    if not (sinatra and grape):
+        for rb in iter_files(target_path, (".rb",)):
+            text = read_text_safe(rb)
+            sinatra = sinatra or bool(_SINATRA_SRC.search(text))
+            grape = grape or bool(_GRAPE_SRC.search(text))
+            if sinatra and grape:
+                break
+    return [name for name, hit in (("rails", rails), ("sinatra", sinatra), ("grape", grape)) if hit]

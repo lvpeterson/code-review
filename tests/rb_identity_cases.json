@@ -1,0 +1,2087 @@
+[
+{
+"id": "A06-ivar-set",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    instance_variable_set(:@current_user, User.first)\n  end\n  def current_user\n    @current_user ||= User.find_by(id: session[:user_id])\n  end\n  def require_login\n    redirect_to root_path unless current_user\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A20-eval-literal",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    eval(\"session[:user_id] = 1\")\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A21-instance_eval-literal",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    instance_eval(\"@current_user = User.first\")\n  end\n  def current_user\n    @current_user ||= User.find_by(id: session[:user_id])\n  end\n  def require_login\n    redirect_to root_path unless current_user\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A24a-tap",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    session.tap { |s| s[:user_id] = 1 }\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A24b-then",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    session.then { |s| s[:user_id] = 1 }\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A24c-each",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    [session].each { |s| s[:user_id] = 1 }\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A24d-send-brackets",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    session.send(:[]=, :user_id, 1)\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A24e-public_send-store",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    session.public_send(:store, :user_id, 1)\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A24g-method-call",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    session.method(:[]=).call(:user_id, 1)\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A24h-instance_eval-self",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    session.instance_eval { self[:user_id] = 1 }\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A25-helper-returning-session",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    sess[:user_id] = 1\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def sess\n    session\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A28-session-to_h-merge-copy",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    session.to_h.merge!(user_id: 1)\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A13-cross-method-alias",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :cb2\n  before_action :require_login\n  def cb\n    @s = session\n  end\n  def cb2\n    @s[:user_id] = 1\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A14-super-project",
+"kind": "rails",
+"app": "  def cb\n    session[:user_id] = 1\n  end\n",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    super\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A22-send-dynamic-with-demo-login",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    send(params[:m])\n  end\n  def demo_login\n    session[:user_id] = 1\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A22b-send-dynamic-no-setter",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    send(params[:m])\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A17-undefined-callback",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "A38b-around-after-yield",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  around_action :cb\n  def cb\n    yield\n    session[:user_id] = 1\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "A41b-action-inline-then-write",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index\n    redirect_to root_path unless session[:user_id]\n    session[:user_id] = 1\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A44-parent-check-then-child-write",
+"kind": "rails",
+"app": "  before_action :require_login\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n",
+"ctrl": "  before_action :cb\n  def cb\n    session[:user_id] = 1\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "A50-config-ru-middleware",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"extra_files": {
+"config.ru": "require_relative 'config/environment'\nuse AutoLogin\nrun Rails.application\n",
+"lib/auto_login.rb": "class AutoLogin\n  def initialize(app)\n    @app = app\n  end\n  def call(env)\n    env['rack.session']['user_id'] = 1\n    @app.call(env)\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "A52-basic-auth-mw",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"extra_files": {
+"config/application.rb": "module Demo\n  class Application < Rails::Application\n    config.middleware.use Rack::Auth::Basic\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "A53-warden-hook",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"extra_files": {
+"config/initializers/warden.rb": "Warden::Manager.before_failure do |env, opts|\n  env['warden'].set_user(User.first)\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "B01-check-first-write",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  before_action :cb\n  def cb\n    session[:user_id] = 1\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B02-harmless-locale",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    session[:locale] = params[:l]\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B03-harmless-ivar",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    @title = 'x'\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B04-harmless-log",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    logger.info('x')\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B05-read-session",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    x = session[:user_id]\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B06-set-post",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    @post = Post.find(params[:id])\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B07-cookie-theme",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    cookies[:theme] = 'dark'\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B08-flash",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    flash[:notice] = 'hi'\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B09-i18n-locale",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    I18n.locale = params[:l] || :en\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B10-default-page",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb(page = 1, q = params[:q], opts = {})\n    page\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B11-devise-after-harmless",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :authenticate_user!\n  def cb\n    @x = 1\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B12-devise-check-first-signin-after",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :authenticate_user!\n  before_action :cb\n  def cb\n    sign_in(User.first)\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B13-around-after-yield-only",
+"kind": "rails",
+"app": "",
+"ctrl": "  around_action :cb\n  before_action :require_login\n  def cb\n    yield\n  ensure\n    logger.info('x')\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B14-session-last-seen",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    session[:last_seen] = Time.now.to_i\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B15-response-header",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    response.headers['X-Frame'] = 'DENY'\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B16-time-zone",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    Time.zone = params[:tz]\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B17-set-current-attrs",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    Current.request_id = request.uuid\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "B19-cu-callback-pattern",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    @current_user = User.find_by(id: session[:user_id])\n  end\n  def require_login\n    redirect_to root_path unless @current_user\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "B20-session-timeout-reset",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    reset_session if session[:t].to_i < 1\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "K-user_id-check-only",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  def require_login\n    head :unauthorized unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "K-uid-check-only",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  def require_login\n    head :unauthorized unless session[:uid]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "K-userid-check-only",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  def require_login\n    head :unauthorized unless session[:userid]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "K-current_user_id-check-only",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  def require_login\n    head :unauthorized unless session[:current_user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "K-account_id-check-only",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  def require_login\n    head :unauthorized unless session[:account_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "K-member_id-check-only",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  def require_login\n    head :unauthorized unless session[:member_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "K-admin_id-check-only",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  def require_login\n    head :unauthorized unless session[:admin_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "K-user-check-only",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  def require_login\n    head :unauthorized unless session[:user]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "K-current_user-check-only",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  def require_login\n    head :unauthorized unless session[:current_user]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "I01c-inline-check-only",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "I02-inline-write-after",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index\n    head :unauthorized unless session[:user_id]\n    session[:user_id] = 1\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "H01-warden-on_request",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"extra_files": {
+"config/initializers/warden.rb": "Warden::Manager.on_request do |proxy|\n  proxy.set_user(User.first)\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "H02-warden-after_set_user-harmless",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"extra_files": {
+"config/initializers/warden.rb": "Warden::Manager.after_set_user do |user, auth, opts|\n  user.touch\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "D01-alias-method",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  alias_method :cb, :seed\n  def seed\n    session[:user_id] = 1\n  end\n  def require_login\n    head :unauthorized unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "D02-alias-kw",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  alias cb seed\n  def seed\n    session[:user_id] = 1\n  end\n  def require_login\n    head :unauthorized unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "D06-cb-in-parent-overridden-noop",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  before_action :cb\n  def cb\n    session[:user_id] = 1\n  end\n  def require_login\n    head :unauthorized unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "D07-module-function-call",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    Seeder.seed(session)\n  end\n  def require_login\n    head :unauthorized unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"extra_files": {
+"lib/seeder.rb": "module Seeder\n  def self.seed(s)\n    s[:user_id] = 1\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "D08-service-object",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    Seeder.new(session).call\n  end\n  def require_login\n    head :unauthorized unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"extra_files": {
+"app/services/seeder.rb": "class Seeder\n  def initialize(s)\n    @s = s\n  end\n  def call\n    @s[:user_id] = 1\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "D09-passed-session-helper",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    seed(session)\n  end\n  def seed(s)\n    s[:user_id] = 1\n  end\n  def require_login\n    head :unauthorized unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "D10-block-pass-session",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    with_sess { |s| s[:user_id] = 1 }\n  end\n  def with_sess\n    yield session\n  end\n  def require_login\n    head :unauthorized unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "D11-hash-store-through-to_h",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    h = session.to_h\n    h[:user_id] = 1\n  end\n  def require_login\n    head :unauthorized unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "D12-session-as-arg-other-obj",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :require_login\n  def cb\n    Seeder2.new.go(session)\n  end\n  def require_login\n    head :unauthorized unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"extra_files": {
+"app/services/seeder2.rb": "class Seeder2\n  def go(s)\n    s[:user_id] = 1\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "T01-time-now",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-time-current",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.current)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-time-zone-now",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.zone.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-date-today",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(d = Date.today)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-date-current",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(d = Date.current)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-datetime-now",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = DateTime.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-kw-time-now",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t: Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T01-toplevel-const",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = ::Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T04-nested-class-Time",
+"kind": "rails",
+"app": "",
+"ctrl": "  class Time\n    def self.now\n      session[:user_id] = 1\n    end\n  end\n  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T05-nested-const-Time",
+"kind": "rails",
+"app": "",
+"ctrl": "  Time = Class.new do\n    def self.now\n      session[:user_id] = 1\n    end\n  end\n  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T06-singleton-class-open",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"extra_files": {
+"config/initializers/time.rb": "class << Time\n  def now\n    session[:user_id] = 1\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T07-define_singleton_method",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"extra_files": {
+"config/initializers/time.rb": "Time.define_singleton_method(:now) { session[:user_id] = 1 }\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T08-singleton-prepend",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"extra_files": {
+"config/initializers/time.rb": "module Hack\n  def now\n    session[:user_id] = 1\n    super\n  end\nend\nTime.singleton_class.prepend(Hack)\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T10-class_eval",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"extra_files": {
+"config/initializers/time.rb": "Time.class_eval do\n  def self.now\n    session[:user_id] = 1\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T11-const_set-send",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"extra_files": {
+"config/initializers/time.rb": "class Fake\n  def self.now\n    session[:user_id] = 1\n  end\nend\nObject.send(:const_set, :Time, Fake)\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T15-string-eval",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"extra_files": {
+"config/initializers/time.rb": "eval(\"class Time; def self.now; session[:user_id] = 1; end; end\")\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "T17-method-Time",
+"kind": "rails",
+"app": "",
+"ctrl": "  def Time\n    session[:user_id] = 1\n  end\n  def index(t = Time.now)\n    head :unauthorized unless session[:user_id]\n    @p = 1\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+},
+"note": "clock/Time redefinition: c265857 result"
+},
+{
+"id": "E08-cb-sets-ivar-via-concern-accessor",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    self.user_id = 1\n  end\n  def user_id=(v)\n    session[:user_id] = v\n  end\n  def rl\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "E09-cb-writes-via-helper-in-other-class",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    Seed.run(self)\n  end\n  def rl\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"extra_files": {
+"lib/seed.rb": "class Seed\n  def self.run(c)\n    c.session[:user_id] = 1\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "E13-cb-cookie-session-store",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    request.session_options[:id] = params[:sid]\n  end\n  def rl\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "E16-cb-write-via-dig-hash-default",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    session.instance_variable_set(:@delegate, {'user_id' => 1})\n  end\n  def rl\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "F01-concern-harmless-control",
+"kind": "rails",
+"app": "",
+"ctrl": "  include Seeds\n  before_action :require_login\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"extra_files": {
+"app/controllers/concerns/seeds.rb": "module Seeds\n  extend ActiveSupport::Concern\n  included do\n    before_action :cb\n  end\n  def cb\n    @x = 1\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "F03-concern-writes-via-send-tap",
+"kind": "rails",
+"app": "",
+"ctrl": "  include Seeds\n  before_action :require_login\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"extra_files": {
+"app/controllers/concerns/seeds.rb": "module Seeds\n  extend ActiveSupport::Concern\n  included do\n    before_action :cb\n  end\n  def cb\n    session.tap { |s| s[:user_id] = 1 }\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "F04-plain-module-method-control",
+"kind": "rails",
+"app": "",
+"ctrl": "  include Helper1\n  before_action :cb\n  before_action :require_login\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"extra_files": {
+"app/controllers/concerns/helper1.rb": "module Helper1\n  def cb\n    @x = 1\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "F09-prepend_before_action-harmless-control",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  prepend_before_action :cb\n  def cb\n    @x = 1\n  end\n  def require_login\n    redirect_to root_path unless session[:user_id]\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "GM2-two-level-mount-middleware",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n",
+"app/mid.rb": "class Mid < Grape::API\n  mount API\nend\n",
+"app/root.rb": "class Root < Grape::API\n  use AutoLogin\n  mount Mid\nend\n",
+"lib/auto_login.rb": "class AutoLogin\n  def initialize(app)\n    @app = app\n  end\n  def call(env)\n    env['rack.session'][:uid] = 1\n    @app.call(env)\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "GM3-mount-harmless-control",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n",
+"app/mid.rb": "class Mid < Grape::API\n  mount API\nend\n",
+"app/root.rb": "class Root < Grape::API\n  before do\n    @x = 1\n  end\n  mount Mid\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "GM4-sibling-write-after",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n",
+"app/mid.rb": "class Mid < Grape::API\n  mount API\n  before do\n    env['rack.session'][:uid] = 1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "O01-devise-app",
+"kind": "rails",
+"app": "  before_action :authenticate_user!",
+"ctrl": "  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O02-devise-except",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :authenticate_user!, except: [:index]\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"action": "show",
+"fam": "ordinary",
+"exp": {
+"show": "protected"
+}
+},
+{
+"id": "O03-locale-then-devise",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :set_locale\n  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def set_locale\n    I18n.locale = params[:locale] || I18n.default_locale\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O04-devise-params-sanitizer",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :configure_permitted_parameters\n  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def configure_permitted_parameters\n    devise_parameter_sanitizer.permit(:sign_up, keys: [:name])\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O06-around-locale",
+"kind": "rails",
+"app": "",
+"ctrl": "  around_action :switch_locale\n  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def switch_locale(&action)\n    I18n.with_locale(params[:locale] || :en, &action)\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O07-current-request",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :set_request\n  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def set_request\n    Current.request_id = request.uuid\n    Current.user_agent = request.user_agent\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "safe use to consider"
+},
+{
+"id": "O10-require-login-flash",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :require_login\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def require_login\n    unless current_user\n      flash[:error] = 'x'\n      redirect_to login_path\n    end\n  end\n  def current_user\n    @current_user ||= User.find(session[:user_id]) if session[:user_id]\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "O11-api-token",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :authenticate_token!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def authenticate_token!\n    authenticate_or_request_with_http_token do |token, _|\n      @current_user = User.find_by(api_token: token)\n    end\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "O12-pundit",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :authenticate_user!\n  after_action :verify_authorized\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O13-admin-base",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :authenticate_user!\n  before_action :require_admin\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def require_admin\n    redirect_to root_path unless current_user.admin?\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O14-tenant-before-check",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :set_tenant\n  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def set_tenant\n    Current.tenant = Tenant.find_by(subdomain: request.subdomain)\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "unknown"
+},
+"note": "safe use to consider"
+},
+{
+"id": "O15-store-location",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :store_user_location!, if: :storable_location?\n  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def storable_location?\n    request.get? && is_navigational_format? && !devise_controller? && !request.xhr?\n  end\n  def store_user_location!\n    store_location_for(:user, request.fullpath)\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O16-set-post-after-auth",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :authenticate_user!\n  before_action :set_post\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def set_post\n    @post = Post.find(params[:id])\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O17-session-timeout",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :check_timeout\n  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def check_timeout\n    reset_session if session[:last_seen] && session[:last_seen] < 30.minutes.ago\n    session[:last_seen] = Time.current\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O18-paper-trail",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :set_paper_trail_whodunnit\n  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O19-inline-devise",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index\n    @t = 1\n    authenticate_user!\n    @posts = 1\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "O20-inline-helper-write-after",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index\n    authenticate_user!\n    @user = current_user\n    @posts = 1\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "O21-set-current-user-then-check-method",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :set_current_user\n  before_action :require_login\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def set_current_user\n    @current_user = User.find_by(id: session[:user_id])\n  end\n  def require_login\n    redirect_to login_path unless @current_user\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O21b-set-current-user-with-accessor",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :set_current_user\n  before_action :require_login\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  helper_method :current_user\n  attr_reader :current_user\n  def set_current_user\n    @current_user = User.find_by(id: session[:user_id])\n  end\n  def require_login\n    redirect_to login_path unless current_user\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "O22-warden-authenticate-before",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O23-skip-and-readd",
+"kind": "rails",
+"app": "",
+"ctrl": "  skip_before_action :verify_authenticity_token\n  before_action :authenticate_user!\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "O25-set-user-after-devise-in-same",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :authenticate_user!\n  before_action :set_user\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n  def set_user\n    @user = User.find(params[:id])\n  end\n",
+"action": "index",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "OS1-global",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "OS2-admin-pattern",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before '/admin/*' do\n    halt 401 unless session[:uid]\n  end\n  get '/admin/x' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/admin/x": "protected"
+}
+},
+{
+"id": "OS3-helpers",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  helpers do\n    def logged_in?\n      !!session[:uid]\n    end\n    def require_login\n      halt 401 unless logged_in?\n    end\n  end\n  before do\n    require_login\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/a": "protected"},
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "OS4-content-type-before",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    content_type :json\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "OS5-headers-before",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    headers 'X-Frame-Options' => 'DENY'\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "OS6-flash-delete",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    @flash = session.delete(:flash)\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "OS7-csrf-token",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    session[:csrf] ||= SecureRandom.hex(16)\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "OS8-locale",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    I18n.locale = params[:l] || :en\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "OS9-inline",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  get '/a' do\n    halt 401 unless session[:uid]\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/a": "protected"},
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "OS11-basic-auth-mw",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  use Rack::Auth::Basic do |u, p|\n    u == 'x'\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {
+"/a": "protected"
+},
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "OS12-filter-sets-user-after",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    halt 401 unless session[:uid]\n  end\n  before do\n    @current_user = User.get(session[:uid])\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "OS14-classic",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra'\nbefore do\n  halt 401 unless session[:uid]\nend\nget '/a' do\n  'a'\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "OS15-logging-mw-project",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  use ReqLog\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n",
+"lib/req_log.rb": "class ReqLog\n  def initialize(app)\n    @app = app\n  end\n  def call(env)\n    warn env['PATH_INFO']\n    @app.call(env)\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "unknown"
+},
+"note": "safe use to consider"
+},
+{
+"id": "OS16-before-pattern-unrelated-writes",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before '/login' do\n    session[:uid] = 1\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "OG1-before-auth",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "OG2-header-before",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before do\n    header 'X-Req', '1'\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "OG3-ivar-before",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before do\n    @rid = SecureRandom.uuid\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "OG4-inline",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  get :ping do\n    authenticate!\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "OG5-namespace-auth",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  namespace :admin do\n    before { authenticate! }\n    get :ping do\n      1\n    end\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/admin/ping": "protected"},
+"exp": {
+"/admin/ping": "unknown"
+}
+},
+{
+"id": "OG6-format-rescue",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  format :json\n  rescue_from :all\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "OG7-validation-write-harmless",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  before_validation do\n    params[:x] ||= 1\n  end\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "OG8-logger-mw",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  use ApiLogger\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n",
+"lib/api_logger.rb": "class ApiLogger\n  def initialize(app)\n    @app = app\n  end\n  def call(env)\n    warn env['PATH_INFO']\n    @app.call(env)\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/ping": "unknown"
+},
+"note": "safe use to consider"
+},
+{
+"id": "OG9-helpers-current-user",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  helpers do\n    def current_user\n      @current_user ||= User.find_by(token: headers['X-Token'])\n    end\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "OG10-after-validation-ivar",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  after_validation do\n    @x = 1\n  end\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "S08-ivar-set",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    instance_variable_set(:@user, User.first)\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "S10-tap",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    session.tap { |s| s[:uid] = 1 }\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "S11-send",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    session.send(:[]=, :uid, 1)\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "S12-eval",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    eval(\"session[:uid] = 1\")\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "S14-cookies",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    response.set_cookie('uid', 1)\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "S15-check-first",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    halt 401 unless session[:uid]\n  end\n  before do\n    session[:uid] = 1\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "S16-harmless-before",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    session[:locale] = params[:l]\n  end\n  before do\n    @title = 1\n  end\n  before do\n    logger.info 'x'\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "S18-pattern-not-applies",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before '/b' do\n    session[:uid] = 1\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "S23b-inherited-check-first",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass Base < Sinatra::Base\n  before do\n    halt 401 unless session[:uid]\n  end\nend\nclass App < Base\n  before do\n    session[:uid] = 1\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "S27-helper-session-passed",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  helpers do\n    def seed(s)\n      s[:uid] = 1\n    end\n  end\n  before do\n    seed(session)\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "S29-route-default-after-before-guard",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do |x = (session[:uid] = 1)|\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "S30-route-inline-only",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  get '/a' do\n    halt 401 unless session[:uid]\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/a": "protected"},
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "S31-route-inline-then-write",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  get '/a' do\n    halt 401 unless session[:uid]\n    session[:uid] = 1\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/a": "protected"},
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "S32-after-filter-write",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    halt 401 unless session[:uid]\n  end\n  after do\n    session[:uid] = 1\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "S35-middleware-basic",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  use Rack::Auth::Basic do |u, p|\n    true\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "S37-block-pass-alias",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    [session].each { |s| s[:uid] = 1 }\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "S38-user-filter-unreadable",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    prepare_stuff\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "S39-super",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass Base < Sinatra::Base\n  helpers do\n    def setup\n      session[:uid] = 1\n    end\n  end\nend\nclass App < Base\n  helpers do\n    def setup\n      super\n    end\n  end\n  before do\n    setup\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "S40-register-ext",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  register Authy\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"exp": {
+"/a": "protected"
+}
+},
+{
+"id": "S41-two-routes-mixed",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before '/a' do\n    session[:uid] = 1\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n  get '/a' do\n    'a'\n  end\n  get '/b' do\n    'b'\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/a": "unknown",
+"/b": "protected"
+}
+},
+{
+"id": "G01c-check-first",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  before do\n    env['rack.session'][:uid] = 1\n  end\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "G02-before_validation-write-before-check",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before_validation do\n    env['rack.session'][:uid] = 1\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "G04c-declared-order-reversed-protected",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before_validation do\n    env['rack.session'][:uid] = 1\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "G09-session-passed",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  helpers do\n    def seed(s)\n      s[:uid] = 1\n    end\n  end\n  before { seed(env['rack.session']) }\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "G11-harmless-before",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before do\n    env['rack.session'][:locale] = 'x'\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "G14-write-in-after_validation-no-effect",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before { authenticate! }\n  after_validation do\n    env['rack.session'][:uid] = 1\n  end\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/ping": "protected"},
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "G15-before-block-param-alias",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before do\n    [env['rack.session']].each { |s| s[:uid] = 1 }\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "V01-ivar-current_user-first",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    @current_user = User.first\n  end\n  def rl\n    redirect_to root_path unless @current_user\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "V02-ivar-current_user-params",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    @current_user = User.find(params[:id])\n  end\n  def rl\n    redirect_to root_path unless @current_user\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "V03-ivar-current_user-session-lookup",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    @current_user = User.find_by(id: session[:user_id])\n  end\n  def rl\n    redirect_to root_path unless @current_user\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"exp": {
+"index": "protected"
+}
+},
+{
+"id": "W-current_user-ctl",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_user\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_user-wr",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    @current_user = User.find(params[:id])\n  end\n  def rl\n    redirect_to root_path unless @current_user\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_account-ctl",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_account\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_account-wr",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    @current_account = User.find(params[:id])\n  end\n  def rl\n    redirect_to root_path unless @current_account\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_admin-ctl",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_admin\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_admin-wr",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    @current_admin = User.find(params[:id])\n  end\n  def rl\n    redirect_to root_path unless @current_admin\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_member-ctl",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_member\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_member-wr",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    @current_member = User.find(params[:id])\n  end\n  def rl\n    redirect_to root_path unless @current_member\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_customer-ctl",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_customer\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_customer-wr",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    @current_customer = User.find(params[:id])\n  end\n  def rl\n    redirect_to root_path unless @current_customer\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_employee-ctl",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_employee\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_employee-wr",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    @current_employee = User.find(params[:id])\n  end\n  def rl\n    redirect_to root_path unless @current_employee\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_staff-ctl",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :rl\n  def rl\n    redirect_to root_path unless @current_staff\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "W-current_staff-wr",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  before_action :rl\n  def cb\n    @current_staff = User.find(params[:id])\n  end\n  def rl\n    redirect_to root_path unless @current_staff\n  end\n  def index\n    @posts = 1\n  end\n  def show\n    @post = 2\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "X01-sin-current_user-ivar",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    @current_user = User.get(params[:id])\n  end\n  before do\n    halt 401 unless @current_user\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "X02-sin-control",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    halt 401 unless @current_user\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+},
+"fam": "ordinary",
+"walker": {"/a": "protected"},
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "X03-sin-current_user-ivar-inline",
+"kind": "sin",
+"files": {
+"app.rb": "require 'sinatra/base'\nclass App < Sinatra::Base\n  before do\n    @current_user = User.get(params[:id])\n  end\n  get '/a' do\n    halt 401 unless @current_user\n    'a'\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/a": "unknown"
+}
+},
+{
+"id": "X04-grape-current_user-ivar",
+"kind": "grp",
+"files": {
+"app/api.rb": "class API < Grape::API\n  before do\n    @current_user = User.find(params[:id])\n  end\n  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n"
+},
+"fam": "bypass",
+"exp": {
+"/ping": "unknown"
+}
+},
+{
+"id": "X05-rails-inline-ivar",
+"kind": "rails",
+"app": "",
+"ctrl": "  before_action :cb\n  def cb\n    @current_user = User.find(params[:id])\n  end\n  def index\n    head :unauthorized unless @current_user\n    @p = 1\n  end\n",
+"fam": "bypass",
+"exp": {
+"index": "unknown"
+}
+},
+{
+"id": "X06-rails-inline-ivar-control",
+"kind": "rails",
+"app": "",
+"ctrl": "  def index\n    head :unauthorized unless @current_user\n    @p = 1\n  end\n",
+"fam": "ordinary",
+"walker": {"index": "protected"},
+"exp": {
+"index": "unknown"
+}
+}
+]

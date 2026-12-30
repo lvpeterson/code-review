@@ -70,7 +70,7 @@ from languages.java.spring_combined import REPLACED  # noqa: E402
 # Families whose analyzers can mark a finding as sitting on an API surface
 # (see core.owasp_web.api_surface_for); the rest only get API tags from
 # "always" rules.
-API_CAPABLE = {"python", "java", "javascript", "go", "dotnet", "sql"}
+API_CAPABLE = {"python", "java", "javascript", "go", "ruby", "dotnet", "sql"}
 
 FAMILIES = ["python", "java", "javascript", "go", "ruby", "php", "dotnet", "sql", "infra", "crypto", "sca"]
 
