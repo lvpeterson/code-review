@@ -19,7 +19,10 @@ _LOOKS = re.compile(r"(?:contains\w*|indexOf\w*|lastIndexOf\w*|match(?:es|er)?|l
 _HAS = re.compile(r"contains\w*$")
 _SCHEME = re.compile(r"(?i)https?(?::/{0,2})?$")
 # What a stripping helper takes out: everything but a list of characters, `..`, or a character attacks need.
-_ATTACK_TEXT = re.compile(r"\[\^[^\]]+\][+*]?$|.*(?:\.\.|\\\.\\\.|['`;&<])")
+_ALL_BUT = re.compile(r"\[\^[^\]]+\][+*]?$")
+_ATTACK_TEXT = re.compile(r".*(?:\.\.|\\\.\\\.|['`;&<])")
+_PART = re.compile(r"(?:substring\w*|subSequence|split\w*|charAt|toCharArray|chars|codePointAt)$")
+DECODES = re.compile(r"(?i).*(?:decode|unescape|unquote)")
 _NOTHING = re.compile(r"(?i)(?:is|has)?(?:not|non|no)?(?:null|empty|blank|length|text)(?:or(?:null|empty|blank))?$")
 _LOG_CALL = re.compile(r"(?:log|debug|info|warn|warning|error|trace|severe|print|println|printf|sendError)$")
 _LOOPS = ("for", "foreach", "while", "do")
@@ -44,6 +47,40 @@ def _mentions(e, names) -> bool:
     return any(n["k"] == "name" and n.get("id") in names for n in _nodes(e))
 
 
+def _sure(e):
+    """The nodes evaluated whenever `e` is: no arm of a ternary, right side of `&&` or `||`, or lambda."""
+    stack = [e]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            k = node.get("k")
+            if k:
+                yield node
+            if k == "cond":
+                stack.append(node.get("c"))
+            elif k == "bin" and node.get("op") in ("&&", "||"):
+                stack.append(node.get("l"))
+            elif k not in ("lambda", "switch"):
+                stack.extend(node.values())
+
+
+def _whole(e, names) -> bool:
+    """Whether `e` holds one of `names` other than through a part of it (`v.substring(1)`)."""
+    stack = [e]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            if node.get("k") == "name" and node.get("id") in names:
+                return True
+            if not (node.get("k") == "call" and _PART.match(node.get("name") or "")):
+                stack.extend(node.values())
+    return False
+
+
 def _uncast(e):
     while isinstance(e, dict) and e.get("k") == "cast":
         e = e.get("e")
@@ -63,7 +100,7 @@ def _lit(e) -> str | None:
     return e.get("v") if _is(e, "str") or _is(e, "char") else None
 
 
-def _derived(nodes: list, param: str) -> set[str]:
+def _derived(nodes: list, param: str, _mentions=_mentions) -> set[str]:
     """The parameter and every local built from it."""
     names = {param}
     while True:
@@ -83,15 +120,26 @@ def _derived(nodes: list, param: str) -> set[str]:
             return names
 
 
+def _odd(body) -> bool:
+    """Code whose order this module does not follow: a label, a switch, unread code, an assignment inside
+    an expression, a `finally` that ends the method."""
+    plain = {id(n["e"]) for n in _nodes(body) if n["k"] == "expr" and isinstance(n.get("e"), dict)}
+    return any(n["k"] in ("labeled", "switch", "unknown", "local_class") or (n["k"] == "assign" and id(n) not in plain)
+               or (n["k"] == "try" and any(x["k"] in ("return", "throw") for x in _nodes(n.get("fin"))))
+               for n in _nodes(body))
+
+
 def _strips(call: dict, names) -> bool:
     """`p.replaceAll("[^a-z]", "")`, `p.replace("../", "")`, or a quote replaced by an escaped one."""
     args = call.get("args") or []
-    if call.get("name") not in ("replace", "replaceAll", "replaceFirst") or len(args) != 2:
+    if call.get("name") not in ("replace", "replaceAll") or len(args) != 2:
         return False
     old, new = _lit(args[0]), _lit(args[1])
     if old is None or new is None or not _mentions(call.get("obj"), names):
         return False
-    return "'" in old if new else bool(_ATTACK_TEXT.match(old))
+    if new:
+        return "'" in old
+    return bool(_ATTACK_TEXT.match(old) or (call["name"] == "replaceAll" and _ALL_BUT.match(old)))
 
 
 def _null_test(c: dict) -> tuple[str, bool] | None:
@@ -147,8 +195,7 @@ class _After(NamedTuple):
     i: int
     then: "_After | None"
     jump: "_After | None" = None      # where `break` and `continue` go
-    caught: tuple = ()                # the bodies of the catches around, or () outside a `try`
-    over: "_After | None" = None      # what runs after that `try`
+    caught: tuple = ()                # (body, what runs after its `try`) of every catch around
 
 
 class _State(NamedTuple):
@@ -171,10 +218,10 @@ class _Reading:
         self.file = own.index.file_of(owner)
         nodes = list(_nodes(m.body))
         self.names = _derived(nodes, m.params[i].name)
-        self.any = self.names | {p.name for p in m.params}
+        self.whole = _derived(nodes, m.params[i].name, _whole)
         assigned = {_bare(n.get("target")) for n in nodes if n["k"] == "assign"}
-        self.flags = {n.get("name"): n.get("init") for n in nodes
-                      if n["k"] == "local" and n.get("type") in ("boolean", "Boolean") and n.get("name") not in assigned}
+        self.flags = {n.get("name"): n.get("init") for n in nodes if n["k"] == "local"
+                      and n.get("type") in ("boolean", "Boolean") and n.get("name") not in assigned}
         self.returns: list[tuple[dict, _State]] = []
         self.known: dict = {}
 
@@ -183,25 +230,25 @@ class _Reading:
     def leaf(self, c: dict, value: bool) -> bool:
         found = _null_test(c)
         if found is not None:
-            return found[0] in self.names and value == found[1]
+            return found[0] in self.whole and value == found[1]
         if _bare(c) in self.flags:
             return self.tested(self.flags[_bare(c)], value)
-        for n in _nodes(c):
+        for n in _sure(c):
             if n["k"] != "call":
                 continue
             args = n.get("args") or []
-            if _LOOKS.match(n.get("name") or "") and _mentions([n.get("obj"), args], self.names):
+            if _LOOKS.match(n.get("name") or "") and _whole([n.get("obj"), args], self.whole):
                 word = _lit(args[-1]) if args else None
                 if n["name"].startswith("startsWith") and _SCHEME.match(word or "-"):
                     continue
                 if n is c and value and word is not None and _HAS.match(n["name"]):
                     continue               # holding a certain text proves nothing about the rest
                 return True
-            if self.depth < _MAX_DEPTH and any(_mentions(a, self.names) for a in args):
+            if self.depth < _MAX_DEPTH and any(_whole(a, self.whole) for a in args):
                 wanted = {value} if n is c else {True, False}
                 targets = [x for x in self.own.index.resolve_call(self.file, self.owner, self.m, n)
                            if x[1].body is not None]
-                if targets and all(any(_mentions(a, self.names) and wanted <= self.own.checks(o, x, i, self.depth + 1)
+                if targets and all(any(_whole(a, self.whole) and wanted <= self.own.checks(o, x, i, self.depth + 1)
                                        for i, a in enumerate(args)) for o, x in targets):
                     return True
         return False
@@ -245,7 +292,7 @@ class _Reading:
             at = at.then
         if at is None:
             return True
-        key = (id(at.stmts), at.i, tuple(id(body) for body in at.caught))
+        key = (id(at.stmts), at.i, tuple(id(body) for body, _ in at.caught))
         if key not in self.known:
             self.known[key] = True         # met again while being worked out: say it goes on
             self.known[key] = self.follow(at)
@@ -258,29 +305,25 @@ class _Reading:
             if k == "return":
                 return not self.refusal(s.get("e"))
             if k == "throw":
-                return any(self.goes_on(_After(body, 0, at.over)) for body in at.caught)
-            if k in ("break", "continue", "yield"):
+                return any(self.goes_on(after._replace(stmts=body, i=0, then=after)) for body, after in at.caught)
+            if k in ("break", "continue"):
                 return self.goes_on(at.jump)
             if k == "if":
                 return any(self.goes_on(at._replace(stmts=s.get(x) or [], i=0, then=rest)) for x in ("then", "else"))
             if k in _LOOPS:
                 if self.goes_on(at._replace(stmts=s.get("body") or [], i=0, then=rest, jump=rest)):
                     return True
-            elif k in ("block", "labeled", "sync"):
+            elif k in ("block", "sync"):
                 return self.goes_on(at._replace(stmts=s.get("body") or [], i=0, then=rest))
             elif k == "try":
                 return self.goes_on(self.trying(s, at, rest))
-            elif k in ("switch", "unknown"):
-                return True
         return self.goes_on(at.then)
 
     @staticmethod
     def trying(s: dict, at: _After, rest: _After) -> _After:
         after = at._replace(stmts=s.get("fin") or [], i=0, then=rest)
-        catches = tuple(c.get("body") or [] for c in s.get("catches") or [])
-        if not catches:
-            return at._replace(stmts=s.get("body") or [], i=0, then=after)
-        return at._replace(stmts=s.get("body") or [], i=0, then=after, caught=catches, over=after)
+        catches = tuple((c.get("body") or [], after) for c in s.get("catches") or [])
+        return at._replace(stmts=s.get("body") or [], i=0, then=after, caught=catches + at.caught)
 
     # -- the walk --------------------------------------------------------
 
@@ -294,7 +337,7 @@ class _Reading:
                 return None
             if k == "throw":
                 return None
-            if k in ("break", "continue", "yield"):
+            if k in ("break", "continue"):
                 jumps.append(state)
                 return None
             if k == "if":
@@ -306,45 +349,55 @@ class _Reading:
             elif k in _LOOPS:
                 inner: list = []
                 out = self.walk(at._replace(stmts=s.get("body") or [], i=0, then=rest, jump=rest), state, inner)
-                # The list a loop goes through is taken to hold something.
-                state = _join(out, *inner) or state
-            elif k in ("block", "labeled", "sync"):
+                # Only the list a `for (x : list)` goes through is taken to hold something.
+                ran = _join(out, *inner)
+                state = ran or state if k == "foreach" else ran if k == "do" else _join(state, ran)
+            elif k in ("block", "sync"):
                 state = self.walk(at._replace(stmts=s.get("body") or [], i=0, then=rest), state, jumps)
             elif k == "try":
                 inside = self.trying(s, at, rest)
                 ways = [self.walk(inside, state, jumps)]
-                ways += [self.walk(inside.then._replace(stmts=c.get("body") or [], i=0, then=inside.then), state, jumps)
-                         for c in s.get("catches") or []]
+                stopped = self.stopped(s.get("body"), state)       # anywhere in the body
+                for c in s.get("catches") or []:
+                    caught = inside.then._replace(stmts=c.get("body") or [], i=0, then=inside.then)
+                    ways.append(self.walk(caught, stopped, jumps))
                 state = _join(*ways)
                 if state is not None and s.get("fin"):
                     state = self.walk(inside.then, state, jumps)
-            elif k == "switch":
-                inner = []
-                for case in s.get("cases") or []:
-                    if isinstance(case.get("body"), list):
-                        self.walk(at._replace(stmts=case["body"], i=0, then=rest, jump=rest), state, inner)
-            elif k == "unknown":
-                state = _State()
             else:
                 state = self.simple(s, state)
             if state is None:
                 return None
         return state
 
+    def stopped(self, body, state: _State) -> _State:
+        """`state` after any part of `body` ran."""
+        changed = {_bare(n.get("target") if n["k"] == "assign" else n.get("obj")) for n in _nodes(body)
+                   if n["k"] in ("assign", "call")} & self.names
+        return _State(False, state.clean - changed) if changed else state
+
     def simple(self, s: dict, state: _State) -> _State:
-        e = s.get("e") if s.get("k") == "expr" else None
-        if s.get("k") == "local":
+        k, e = s.get("k"), s.get("e")
+        kind = e.get("k") if k == "expr" and isinstance(e, dict) else None
+        if k == "local":
             name, value = s.get("name"), s.get("init")
-        elif isinstance(e, dict) and e.get("k") == "assign":
+        elif kind == "assign":
             name, value = _bare(e.get("target")), e.get("value")
-            if e.get("op") not in (None, "="):
-                return state._replace(clean=state.clean - {name})
+        elif kind == "call":               # `b.append(v)`
+            name, value = _bare(e.get("obj")), e.get("args")
         else:
             return state
-        if name in self.names and value is not None:
-            keep = state.clean | {name} if self.is_clean(value, state) else state.clean - {name}
-            return state._replace(clean=keep)
-        return state
+        if name not in self.names or value is None:
+            return state
+        clean = self.is_clean(value, state) and (k == "local" or name in state.clean or (
+            kind == "assign" and e.get("op") in (None, "=")))
+        # Another value in a variable that was checked, or a decoded one, was not checked itself.
+        passed = state.passed and kind != "assign" and not self.decodes(value)
+        return _State(passed, state.clean | {name} if clean else state.clean - {name})
+
+    def decodes(self, e) -> bool:
+        return any(n["k"] == "call" and DECODES.match(n.get("name") or "") and _mentions(n, self.names)
+                   for n in _nodes(e))
 
     def read(self) -> None:
         self.walk(_After(self.m.body, 0, None), _State(), [])
@@ -354,6 +407,7 @@ class OwnFilters:
     def __init__(self, index) -> None:
         self.index = index
         self.known: dict[tuple, object] = {}
+        self.odd: dict[int, bool] = {}
 
     @classmethod
     def of(cls, index) -> "OwnFilters":
@@ -364,7 +418,11 @@ class OwnFilters:
 
     def reads(self, m: Method, i: int) -> bool:
         """A text parameter only: a check of one part of an object says nothing about the others."""
-        return m.body is not None and i < len(m.params) and not m.params[i].varargs and m.params[i].type in _TEXT
+        if m.body is None or i >= len(m.params) or m.params[i].varargs or m.params[i].type not in _TEXT:
+            return False
+        if id(m) not in self.odd:
+            self.odd[id(m)] = m.partial or _odd(m.body)
+        return not self.odd[id(m)]
 
     def checks(self, owner, m: Method, i: int, depth: int = 0) -> frozenset:
         """The answers of a yes-or-no helper that it gives only after looking at its parameter `i`."""
@@ -406,7 +464,8 @@ class OwnFilters:
                 r = _Reading(self, owner, m, i, 0, True)
                 r.read()
                 given = [(e, state) for e, state in r.returns if _mentions(e, r.names)]
-                self.known[key] = bool(given) and all(s.passed or r.is_clean(e, s) for e, s in given)
+                self.known[key] = bool(given) and all(
+                    (s.passed and not r.decodes(e)) or r.is_clean(e, s) for e, s in given)
             except RecursionError:
                 pass
         return self.known[key]

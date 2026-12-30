@@ -312,7 +312,8 @@ Building a path or a URL is not a sink; using it is.
   check written out in the method itself, one that compares with `equals` or
   character by character, one stored in a `boolean` first or used in a ternary,
   one on an expression (`ok(dto.getName())`) or on another variable than the one
-  used, and a runtime hook that blocks internal addresses.
+  used, a text decoded after the check, a helper with a `switch` or a label in
+  it, and a runtime hook that blocks internal addresses.
 - An aspect that rewrites the arguments of the methods it wraps gives REVIEW
   when it is bound with `@annotation(...)` and changes the argument in the
   aspect class itself. With any other pointcut, or a value stored in a field

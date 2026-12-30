@@ -61,8 +61,12 @@ HELPERS = cls("Safe", """
 """)
 
 
+HELPERS = HELPERS.replace("import java.util.*;", "import java.util.*;\nimport java.net.URLDecoder;")
+
+
 def flows(tmp_path, body, members="", params="String q, Statement st", names=("q",), helpers=HELPERS):
-    result = run(tmp_path, {"App.java": app(body, members, params), "Safe.java": helpers}, params=names)
+    result = run(tmp_path, {"App.java": app(body, members, params).replace("import java.io.File;", "import java.net.URLDecoder;\nimport java.io.File;"),
+                            "Safe.java": helpers}, params=names)
     return [(certain(h, result.cut_methods), rules_taint._description(h, result.cut_methods, False))
             for h in result.hits]
 
@@ -137,6 +141,8 @@ CERTAIN = {
     "text after a colon": "st.execute(Safe.afterColon(q));",
     "both ways, through a local": "if (Safe.hasQuery(q)) { st.execute(q + \"&a\"); return; }\nString s = q + \"?a\";\nst.execute(s);",
     "both ways, outer block": "if (st != null) { if (Safe.hasQuery(q)) { st.execute(q); return; } }\nst.executeQuery(q);",
+    "decoded after the check": "if (!Safe.isName(q)) { return; }\nst.execute(URLDecoder.decode(q));",
+    "label skips the check": "l: { if (st == null) { break l; } if (!Safe.isName(q)) { return; } }\nst.execute(q);",
     "one way filtered": "String s = st == null ? q : Safe.strip(q);\nst.execute(s);",
 }
 
@@ -211,3 +217,49 @@ def test_helpers_that_call_each_other_and_long_conditions_stay_fast(tmp_path):
     long = " || ".join(["!Safe.isName(q)"] * 300)
     assert flows(tmp_path / "b", f"if ({long}) {{ return; }}\nst.execute(q);")
     assert time.perf_counter() - start < 20
+
+
+N, C = "if (!isName(v)) { return null; }", 'String c = v.replaceAll("[^a-z]", "");'
+
+
+@pytest.mark.parametrize("body", [
+    f"while (s) {{ {N} break; }} return v;",
+    f"for (int i = 0; s; i++) {{ {N} break; }} return v;",
+    f"l: {{ if (s) break l; {N} }} return v;",
+    f"out: for (String a : ALLOWED) {{ for (String b : ALLOWED) {{ if (s) break out; }} {N} }} return v;",
+    f'for (String a : ALLOWED) {{ switch (a) {{ case "a": continue; }} {N} }} return v;',
+    f'{C} switch (c) {{ case "a": c = v; break; }} return c;',
+    'StringBuilder b = new StringBuilder(v.replaceAll("[^a-z]", "")); b.append(v); return b.toString();',
+    f"{C} try {{ c = v; throw new Exception(); }} catch (Exception e) {{ }} return c;",
+    f"{C} if ((c = v) != null) {{ }} return c;",
+    f"{C} c += v; return c;",
+    'return v.replaceFirst("[^a-z]", "");',
+    'return v.replace("[^a-z]", "");',
+    f"{N} v = URLDecoder.decode(v); return v;",
+    f"{N} return URLDecoder.decode(v);",
+    f"{N} String t = URLDecoder.decode(v); return t;",
+    "String t = v.substring(0, 1); if (!OK.matcher(t).matches()) { return null; } return v;",
+    "if (!(s ? isName(v) : true)) { return null; } return v;",
+    f"try {{ if (s) {{ throw new Exception(); }} {N} }} finally {{ return v; }}",
+    "try { try { if (!isName(v)) { throw new Exception(); } } catch (java.io.IOException e) { return null; } } "
+    "catch (Exception e) { } return v;",
+    "try { if (!isName(v)) { throw new Exception(); } } catch (Exception e) { if (s) { return null; } } return v;",
+])
+def test_a_helper_with_an_unchecked_way_through_is_no_filter(tmp_path, body):
+    head, tail = HELPERS.rstrip().rsplit("}", 1)
+    helper = f"{head}  static String f(String v, boolean s) throws Exception {{ {body} }}\n}}{tail}\n"
+    found = flows(tmp_path, "st.execute(Safe.f(q, false));", helpers=helper)
+    assert [c for c, _ in found] == [True], found
+
+
+@pytest.mark.parametrize("body", [
+    f"{N} return v;", f"{N} String t = v.trim(); return t;", f"{C} return c;",
+    f"{C} StringBuilder b = new StringBuilder(); b.append(c); return b.toString();",
+    f"for (String a : ALLOWED) {{ {N} }} return v;", f"do {{ {N} }} while (s); return v;",
+    f"try {{ {N} }} catch (Exception e) {{ return null; }} finally {{ log(v); }} return v;",
+])
+def test_the_same_helper_without_that_way_is_a_filter(tmp_path, body):
+    head, tail = HELPERS.rstrip().rsplit("}", 1)
+    helper = f"{head}  static String f(String v, boolean s) throws Exception {{ {body} }}\n}}{tail}\n"
+    found = flows(tmp_path, "st.execute(Safe.f(q, false));", helpers=helper)
+    assert [c for c, _ in found] == [False], found

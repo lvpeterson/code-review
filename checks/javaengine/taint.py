@@ -14,7 +14,7 @@ from typing import Callable
 from checks.javaengine import taint_tables
 from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types
 from checks.javaengine.jtypes import TypeEnv
-from checks.javaengine.own_filter import OwnFilters, hands_on
+from checks.javaengine.own_filter import DECODES, OwnFilters, hands_on
 from checks.javaengine.taint_tables import ALL, RECV, Sink
 
 METHOD_STEPS = 200_000     # IR nodes per method walk
@@ -727,8 +727,15 @@ class _Walk:
             self.switch(s)
         elif k == "try":
             self.try_(s)
-        elif k in ("block", "labeled"):
+        elif k == "block":
             self.block(s.get("body"))
+        elif k == "labeled":
+            self.exits.append([])          # `break label` ends up behind it too
+            try:
+                self.block(s.get("body"))
+            finally:
+                left = self.exits.pop()
+            self.state = _merge_state(self.state, *left)
         elif k == "sync":
             self.eval(s.get("lock"))
             self.block(s.get("body"))
@@ -2006,6 +2013,8 @@ class _Walk:
         if (value is not None and e.get("k") == "call" and e.get("name") == "getResource"
                 and self.receiver_type(e) in _SHIPPED):
             value = replace(value, cleansed=value.cleansed | {"ssrf"})
+        if value is not None and value.filtered and e.get("k") == "call" and DECODES.match(e.get("name") or ""):
+            value = replace(value, filtered=frozenset())       # what was checked is not what comes out
         return value
 
     def invoke(self, e: dict, recv: Taint | None, args: list[Taint | None]) -> Taint | None:
