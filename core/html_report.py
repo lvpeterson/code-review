@@ -525,7 +525,8 @@ def _render_standalone_finding(finding: Finding, target_path: Path, item_id: str
 _AUTH_ROW_IDS = MISSING_AUTH_IDS | {"RB-AUTHN-001", "RB-AUTHN-002"}
 
 
-def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_path: Path) -> str:
+def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_path: Path,
+                           language: str = "") -> str:
     ide_link = _vscode_uri(target_path, route.file, route.line)
     methods_badges = "".join(f'<span class="method m-{_esc(m.lower())}">{_esc(m)}</span>' for m in route.methods)
 
@@ -574,7 +575,10 @@ def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_pa
             status_text = auth_finding.title
         else:
             status_sev = "low"
-            status_text = "unprotected (no finding linked -- allowlisted?)"
+            # a public page of plain PHP is normal: it is listed, and gets a finding only when it changes data,
+            # loads a record the client names or has another finding
+            status_text = ("unprotected (public page, listed without a login finding)" if language == "php"
+                           else "unprotected (no finding linked -- allowlisted?)")
     elif route.auth_decorators:
         status_sev = "clean"
         status_text = ", ".join(f"@{d}" for d in route.auth_decorators)
@@ -639,7 +643,7 @@ def _render_auth_tab(results: list[ScanResult], target_path: Path, item_ids: ite
             auth_finding = next(
                 (f for f in result.findings if f.check_id in _AUTH_ROW_IDS and f.route is route), None
             )
-            rows_html += _render_auth_route_row(route, auth_finding, target_path)
+            rows_html += _render_auth_route_row(route, auth_finding, target_path, result.language)
 
     unknown_html = ""
     for result in results:

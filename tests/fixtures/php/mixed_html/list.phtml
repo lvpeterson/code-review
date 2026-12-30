@@ -1,0 +1,22 @@
+<?php $items = $_GET['items'] ?? []; $heading = $_GET['heading'] ?? 'Items'; ?>
+<!doctype html>
+<html>
+<body>
+<h1><?= $heading ?></h1>
+<?php if (empty($items)): ?>
+    <p>Nothing here.</p>
+<?php else: ?>
+    <ul>
+    <?php foreach ($items as $item): ?>
+        <li title="<?= htmlspecialchars($item) ?>"><?= htmlspecialchars($item) ?></li>
+    <?php endforeach; ?>
+    </ul>
+<?php endif; ?>
+<?php for ($i = 0; $i < 3; $i++): ?><br><?php endfor; ?>
+<?php switch ($heading): case 'Items': ?>
+    <p>All items.</p>
+<?php break; default: ?>
+    <p class=<?= htmlspecialchars($heading) ?>>Filtered.</p>
+<?php endswitch; ?>
+</body>
+</html>

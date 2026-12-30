@@ -8,9 +8,11 @@ long words, a rule looks at the first match of a line only, and PHP has forms th
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from pathlib import Path
 
 from checks import secrets
+from checks.php.failed import Failed
 from checks.php.files import PhpFiles, collect, read, scan_masked
 from core.models import Finding
 from core.rulescan import dedupe, mask_comments, rel, scan_text
@@ -96,8 +98,8 @@ def scan_php_text(text: str, file: str) -> list[Finding]:
     return sorted(scan_masked(masked, _token_rules(), file) + _named(masked, file), key=lambda f: f.line)
 
 
-def scan(root: Path, found: PhpFiles | None = None) -> tuple[list[Finding], list]:
-    """(findings, [(path, why)] for the files that were not read in full)."""
+def scan(root: Path, found: PhpFiles | None = None, failed: Failed | None = None) -> tuple[list[Finding], list]:
+    """(findings, [(path, why)] for the files that were not read in full). With `failed`, an error costs one file."""
     found = found or collect(root)
     findings, cut = [], []
     for i, path in enumerate(found.sources + found.env):
@@ -105,5 +107,6 @@ def scan(root: Path, found: PhpFiles | None = None) -> tuple[list[Finding], list
         if why:
             cut.append((path, why))
         judge = scan_php_text if i < len(found.sources) else scan_env_text
-        findings += judge(text, rel(path, root))
+        with failed.only("looking for stored credentials", rel(path, root)) if failed else nullcontext():
+            findings += judge(text, rel(path, root))
     return findings, cut
