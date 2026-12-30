@@ -5,6 +5,7 @@ come back to the caller for the scan note.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,13 +14,15 @@ from core.fsutil import _SKIP_DIRS, walk
 from core.models import Finding
 from core.rulescan import dedupe, scan_text
 
+from checks.php.rewrite import XML_DECLARATION
+
 EXTENSIONS = frozenset({".php", ".phtml", ".php3", ".php4", ".php5", ".php7", ".php8"})
 # Names that a PHP project may well use for its own code. The rest of _SKIP_DIRS is other people's code or tool data.
 _MAYBE_OWN = frozenset({"bin", "build", "dist", "target"})
 # PHP only when there is an open tag: .inc is also assembler, C or Pascal; the others are Drupal's names.
 _WITH_TAG = frozenset({".inc", ".module", ".install", ".theme", ".profile", ".engine"})
 _ENV_EXAMPLES = (".example", ".sample", ".template", ".dist")
-_OPEN_TAG = re.compile(rb"<\?(?!xml)", re.I)
+_OPEN_TAG = re.compile(rb"<\?(?!" + XML_DECLARATION + rb")", re.I)
 _SHEBANG = re.compile(rb"#![^\n]*\bphp[\d.]*\b")
 
 MAX_BYTES = 2 * 1024 * 1024
@@ -84,7 +87,70 @@ def read(path: Path) -> tuple[str, str | None]:
     why = None
     if len(raw) > MAX_BYTES:
         raw, why = raw[:MAX_BYTES], "larger than 2 MB, the rest was not read"
-    return raw.decode("utf-8", errors="ignore"), why
+    return raw.decode("utf-8", errors="replace"), why      # dropping bad bytes could join `?` and `>`
+
+
+_ALTERNATIVES = re.compile(r"\s*\|\|?\s*")
+_HYPHEN = re.compile(r"v?(\d[\d.]*)\s+-\s+v?(\d[\d.]*)")
+_PART = re.compile(r"(\^|~|>=|<=|!=|==|>|<|=)?\s*v?(\d+)((?:\.(?:\d+|[*xX]))*)(?:[-@][\w.]+)?")
+
+
+def _version(major: str, rest: str) -> tuple:
+    minor = re.match(r"\.?(\d+)", rest)
+    return int(major), int(minor[1]) if minor else 0
+
+
+def _allows_below(alternative: str, bound: tuple) -> bool:
+    """Whether one alternative of a version constraint, all of whose parts must hold, lets a version below `bound`
+    pass."""
+    span = _HYPHEN.fullmatch(alternative)
+    if span:
+        major, _, rest = span[1].partition(".")
+        return _version(major, rest) < bound
+    parts = list(_PART.finditer(alternative))
+    if not parts or _PART.sub("", alternative).strip(" ,\t"):
+        return True     # not understood
+    for part in parts:
+        operator, major = part[1] or "", int(part[2])
+        if operator in (">=", ">", "^", "~", "", "=", "==") and _version(part[2], part[3]) >= bound:
+            return False
+        if operator == "<" and major < 5:
+            return False
+    return True
+
+
+def allows_php_below_8(constraint: str, bound: tuple = (8, 0)) -> bool:
+    """Whether a composer version constraint lets PHP 5 or 7 (or one below `bound`) run the project. True when it is
+    not understood."""
+    return any(_allows_below(a.strip(), bound) for a in _ALTERNATIVES.split(constraint.strip()))
+
+
+def _php_wanted(found: PhpFiles) -> list:
+    """The PHP constraints of the composer.json files."""
+    wanted = []
+    for path in found.composer:
+        try:
+            data = json.loads(read(path)[0])
+        except (ValueError, RecursionError):
+            continue
+        require = data.get("require") if isinstance(data, dict) else None
+        constraint = require.get("php") if isinstance(require, dict) else None
+        if isinstance(constraint, str):
+            wanted.append(constraint)
+    return wanted
+
+
+def php_below_8(found: PhpFiles) -> bool:
+    """Whether composer.json allows PHP before 8, or does not say."""
+    wanted = _php_wanted(found)
+    return not wanted or any(map(allows_php_below_8, wanted))
+
+
+def php_at_least_81(found: PhpFiles) -> bool | None:
+    """Whether composer.json asks for PHP 8.1 or later, where `htmlspecialchars` encodes both quotes by default. None
+    when it does not say."""
+    wanted = _php_wanted(found)
+    return not any(allows_php_below_8(c, (8, 1)) for c in wanted) if wanted else None
 
 
 def scan_masked(masked: str, rules, file: str) -> list[Finding]:

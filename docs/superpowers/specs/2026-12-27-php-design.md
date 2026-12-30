@@ -207,6 +207,9 @@ a value is harmless for one kind of use. No rule decides this on its own.
   limit or at an unresolved call that could have read the request.
 - unknown whole values in the remaining uses (for example a query text built
   elsewhere) are counted in the note.
+- added after the Task 5 review: a path from a database record or from
+  `date()` is counted in the note, not listed; so are log messages and `phar://`
+  paths that could not be followed.
 - plain: nothing.
 
 **Sources.** Superglobals `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`,
@@ -235,26 +238,42 @@ call: a tainted argument stays tainted in the result, anything else is unknown.
 
 | Use | Safe |
 |---|---|
-| any text use | `(int)`, `(float)`, `(bool)`, `intval`, `floatval`; typed `int`/`float`/`bool` parameters; Symfony `getInt`, `getBoolean`; Laravel `integer`, `float`, `boolean`; `filter_input`/`filter_var` with `FILTER_VALIDATE_INT`; backed enum `from`; a value chosen by a constant array lookup or by `match` with constant results; `in_array($x, [constants], true)` whose false branch leaves |
+| any text use | `(int)`, `(float)`, `(bool)`, `intval`, `floatval`; typed `int`/`float`/`bool` parameters; Symfony `getInt`, `getBoolean`; Laravel `integer`, `float`, `boolean`; `filter_input`/`filter_var` with `FILTER_VALIDATE_INT` and no `default` option other than a constant; backed enum `from`; a value chosen by a constant array lookup or by `match` with constant results; `in_array($x, [constants], true)` whose false branch leaves |
 | SQL | bound parameters; inside quotes only: `mysqli_real_escape_string`, `PDO::quote` (adds its own quotes) |
-| command | `escapeshellarg` on one argument; `proc_open` or Symfony `Process` with an array and a constant program that is not a shell, an interpreter or a program that starts others (`sh`, `bash`, `cmd`, `php`, `python`, `find`, `ssh`, `env`, ...: a list in `tables.py`; REVIEW for these) |
+| command | `escapeshellarg` on one argument; `proc_open` or Symfony `Process` with an array and a constant program from a short list in `tables.py` of programs that cannot start others or write where an argument says (compared by base name, without folder or `.exe`). Any other constant program: REVIEW, and a finding when it is a shell or interpreter with a code option (`-c`, `-r`, `/c`) |
 | HTML text | `htmlspecialchars`, `htmlentities`, `e()`, Twig and Blade escaping |
-| HTML attribute | the same, inside quotes, and only for attributes that hold plain text. Not for URL attributes (`href`, `src`, `action`, `formaction`, `data`, `poster`, `xlink:href`, `srcset`), `srcdoc`, `style` or `on*`. Single-quoted attributes need `ENT_QUOTES`, which is the default only since PHP 8.1 |
+| HTML attribute | the same, inside quotes, and only for `title`, `alt`, `value`, `class`, `id`, `name`, `placeholder`, `content` (except in `<meta http-equiv>`), `label`, `aria-*`. Any other attribute is PHP-XSS-002: not only URL attributes (`href`, `src`, `action`, `formaction`, `data`, `poster`, `xlink:href`, `srcset`), `srcdoc`, `style` and `on*`, but also `data-*`, `x-*`, `v-*`, `:x` and `@x`, which scripts may run (these last ones REVIEW). Single-quoted attributes need `ENT_QUOTES`, which is the default only since PHP 8.1 |
 | path | reading only: constant folder, then `basename()`, then a constant extension. Writing under a client-chosen name is never safe |
-| URL, redirect | constant scheme and host, then a constant `/`, `?` or `#`, before the value (without it, `.evil.com` or `@evil.com` changes the host); `route()`, `url()`-style helpers with a constant name |
+| URL, redirect | constant scheme and host, then a constant `/`, `?` or `#`, before the value (without it, `.evil.com` or `@evil.com` changes the host); `route()` or `url()` with constant arguments as the whole value; as a prefix they need the same `/`, `?` or `#` after them |
 | regex | `preg_quote` with the delimiter |
+| redirect | added after the Task 5 review: a constant start of one `/` followed by a character that is not `/`, `\`, a space or a control character; or a constant relative file name with an extension, then `?` |
+| redirect | added after the Task 5 review: Laravel `route()` with a constant name and at most one more argument; `url()` of a path that starts as in the row above with `/` |
+| URL | added after the Task 5 review: a relative path that begins with a constant segment followed by `/`, `?` or `#`, given to a Guzzle client with a constant or configured `base_uri`, or after `Http::baseUrl()` of one |
+| URL attribute | added after Part 2 was built: `urlencode`, `rawurlencode` or `http_build_query` after a constant scheme and host, or a constant path |
+| script, outside a string | added after Part 2 was built: `json_encode` with `JSON_HEX_TAG`, or without `JSON_UNESCAPED_SLASHES` |
+| log message | added after Part 2 was built: `json_encode` |
+| HTML text, attribute | added after Part 2 was built: `trim`, `nl2br`, the case changes, `substr` and the like leave escaped text escaped |
+| path, upload name | added after Part 2 was built: a name the program makes up (`uniqid`, `random_bytes`, `md5`, `time`, `Str::uuid`) |
 
 `addslashes`, `strip_tags`, `filter_var(FILTER_VALIDATE_URL)`, `trim`,
 `escapeshellcmd`, `realpath` alone, custom `clean()` helpers and `preg_replace`
 filters are not on the list. A project function that only returns a listed form
 is handled by its summary, so it needs no entry of its own.
 
+`extension()`, `guessExtension()` and `hashName()` of an uploaded file are not
+on the list: the extension is guessed from the content and can be `php`. A file
+stored under it is REVIEW until the extension is checked strictly.
+
 **Plain without being a constant** (set by the operator or the database key,
 not by the client): `config()`, `env()`, `$_ENV`, `getenv()`, Symfony
 parameters, `__DIR__`, `auth()->id()`, `$request->user()->id`,
 `Auth::id()`, `$this->getUser()->getId()` and the primary key of a loaded
 record. Other fields of a record are unknown: `{!! $post->body !!}` is a REVIEW
-item. Whether a visitor could have stored the value is not followed, and the
+item. Exceptions: `env()`/`getenv()`/`$_ENV` with a key that is not constant is
+unknown, and with a request key (`HTTP_*`, `REQUEST_URI`, `QUERY_STRING`,
+`PATH_INFO`, ...) it is a source; a default argument (`config('a', $x)`,
+`env('A', $x)`) is joined to the result; a primary key is plain only when it is
+an integer or generated (UUID, ULID), otherwise unknown. Whether a visitor could have stored the value is not followed, and the
 scan note says so.
 
 **Dangerous uses**
@@ -283,12 +302,16 @@ scan note says so.
 
 ### Output and templates
 
-- **Plain PHP and `.phtml`:** `echo`, `print`, `<?=`, `printf`. The HTML text
+- **Plain PHP and `.phtml`:** `echo`, `print`, `<?=`, `printf`, `vprintf`, and
+  `exit`/`die` with a string, `print_r`, `var_dump`, `var_export`, writes to
+  `php://output`, and what an output buffer still holds at the end. The HTML text
   before the value decides the place: text, quoted attribute, unquoted
   attribute, URL attribute, script, style.
 - **Responses:** a string returned by a Laravel route or controller,
-  `response($html)`, `new Response($html)`, `HtmlString`. A response with a
-  constant non-HTML `Content-Type` on every path is not HTML.
+  `response($html)`, `response()->make()`, `Response::make()`,
+  `new Response($html)`, `->setContent()`, `HtmlString`. Not HTML only when
+  every path sets a constant type that browsers never run: JSON, plain text,
+  CSV, `octet-stream`, PDF or a raster image. SVG and XML do run scripts.
 - **Blade:** a small reader finds `{{ }}`, `{!! !!}`, `@php`, `@lang`,
   `@choice`, `@json`, `@js`, `@include`, `@extends`, components, slots,
   `@verbatim`, `@{{`, `{{-- --}}`. The PHP inside is read by the same grammar.
@@ -392,8 +415,17 @@ to leave the function protects nothing.
    project function called at the top. There only `exit`, `die` or `throw`
    count: a `return` goes back to the page, which carries on.
 
+A `throw` counts only when no `try` surrounds the check, the include or the
+call, and the project sets no exception handler that returns to the page.
+
 Every write of that session key in the project must come after a passed
-`password_verify` in the same function or page. If a write
+`password_verify` in the same function or page. The password given to it must
+surely be what the client sent, on every way and at every call, and the hash
+must not be one that may come from the client; when in doubt the state is
+unknown. A write with a key that is not
+constant, of the whole `$_SESSION` array (`array_merge`, assignment), through a
+reference, or by `session_decode` or `extract` counts as a write of this key.
+If a write
 is elsewhere, cannot be read, or none is found, the state is unknown. The name
 of the key proves nothing.
 
@@ -404,8 +436,10 @@ table for all three kinds of route:
 | Route | AUTH-001 |
 |---|---|
 | unknown state | REVIEW |
-| unprotected, Laravel or Symfony, a verb that changes data, and a handler seen to write, delete or send | certain |
-| the same with `guest`, `signed`, or a signature or password check in the handler (login, sign-up, webhooks) | REVIEW |
+| unprotected, Laravel or Symfony, a verb that changes data, and a handler seen to change or delete an existing record | certain |
+| the same with `guest`, `signed`, or a signature, password check or password hashing in the handler (login, sign-up, webhooks) | REVIEW |
+| the same, but the handler only adds a record or sends mail (contact forms, sign-up) | REVIEW |
+| unprotected, any verb, handler seen to write or delete (`GET /admin/purge`) | REVIEW |
 | unprotected, Laravel or Symfony, any other verb that changes data | REVIEW |
 | unprotected, loads a record by a client id, or reaches another finding | REVIEW |
 | unprotected plain page that changes data or touches files | REVIEW |
@@ -430,18 +464,23 @@ returns true.
      user (`$request->user()->posts()->findOrFail($id)`), or has an owner
      column or field equal to that user or their id
      (`findOneBy(['id' => $id, 'owner' => $this->getUser()])`). No `or*`
-     call or `OR` anywhere in the query. `belongsToMany` is not proof.
+     call or `OR` anywhere in the query or in the relation method, and every
+     method in the chain is one the reader knows: a scope, `when`, macro or
+     other project method gives REVIEW. `belongsToMany` is not proof.
   2. An `if` right after the load whose only test compares the record's owner
      with that user (`!==`, `!=`, `is()`, `isNot()`, on the owner id or the
      owner object) and whose mismatch branch leaves.
   3. `$this->authorize`, `Gate::authorize`, `can:ability,param`,
      `#[Authorize]`, `denyAccessUnlessGranted(attr, $record)` or
      `#[IsGranted(attr, subject)]` for that same record, whose policy or
-     voter method was found and grants only through that comparison. A second
-     way to be granted (`|| $post->published`, an admin role) gives REVIEW.
+     voter method was found and grants only when the owner equals the user
+     (`===`, `==`, `is()`; never the reverse). A second way to be granted
+     (`|| $post->published`, an admin role) gives REVIEW. The policy's
+     `before()`, every `Gate::before`/`after`, and every other voter that may
+     support the attribute count as ways to be granted.
 
-  Any other comparison or check that involves both the record and the user
-  gives REVIEW, not a certain finding. Laravel scoped bindings prove parent
+  Any other comparison or check that involves both the record and the user, or
+  the record and any session value, gives REVIEW, not a certain finding. Laravel scoped bindings prove parent
   and child belong together, not who owns the parent, and do not count.
 - Certain only when the table or model has a visible owner column (`user_id`,
   `owner_id`, a `belongsTo(User)` or `ManyToOne` to the user class). Otherwise
@@ -451,7 +490,9 @@ returns true.
   `is_admin` open), `unguard`, `forceFill`, or a sensitive field in
   `$fillable`; 13's `#[Fillable]`, `#[Guarded]`, `#[Unguarded]`; Symfony
   deserializing or mapping a request straight into an entity. `validated()`
-  data is judged by the rule keys when they can be read.
+  data is judged by the rule keys when they can be read. `forceCreate` and
+  `update()`/`insert()` on a query builder ignore `$fillable` and `$guarded`,
+  so there `$request->all()` is a finding for any model.
 - **PHP-AUTHZ-002 (API3):** a model or entity with password, token or secret
   fields returned as JSON with no `$hidden`, resource or serializer group.
 - **PHP-AUTHZ-003 (API5):** admin-looking routes with a login but no role or
@@ -471,8 +512,10 @@ settings. Secret values are masked with the existing snippet helper.
 - AUTH-003 CSRF: `VerifyCsrfToken::$except`, `validateCsrfTokens`,
   `preventRequestForgery` (13) with wide patterns; `csrf_protection: false`;
   plain POST pages, and Symfony controllers that change data outside the form
-  component with no `isCsrfTokenValid` or `#[IsCsrfTokenValid]`, under a
-  session with no token check (REVIEW).
+  component with no token check, under a session (REVIEW). A token check
+  is `isCsrfTokenValid` whose failure leaves before the change,
+  `#[IsCsrfTokenValid]` with no `methods` argument, or a form that has not
+  switched `csrf_protection` off.
 - AUTH-006 cookies: `secure`, `httponly`, `samesite` in session settings and
   `setcookie`. Defaults depend on the version (PHP 8.6 turned `httponly` and
   `samesite=Lax` on; Symfony 7.0 set `auto` and `lax`), so an unknown version
@@ -591,6 +634,20 @@ first places) and in the README:
 - bundled advisories: date, and "not complete, use `--sca`"
 - stored input printed later: raw output is REVIEW, its origin is not followed
 
+**Added after Part 2 was built** (README):
+
+- after an include, the other variables of the including file are no longer
+  taken as known: REVIEW
+- the line patterns for unread code do not look inside strings
+- what `render()` of a Twig environment gives is unknown, until Twig templates
+  are read (Part 4)
+- a session key written by `vendor` or outside code, by an unknown method that
+  takes one element of the session by reference, or by PHP in an included file
+  with another extension; what `__toString`, `__get`, `__set`, `__isset`,
+  `__unset`, property hooks, `ArrayAccess` and iterators run
+- CSRF protection, settings, sessions, error handling and Composer are not
+  checked yet (Parts 5 and 6)
+
 **README only:** the safe-form list and login list in full, project middleware
 always unknown, custom voters, `can:` not counted, version defaults, settings
 outside the repo, no type inference beyond declared types, encoding tricks in
@@ -685,7 +742,9 @@ to the downloads; push, pull request and merge each time.
 My calls, to check while reading:
 1. Grammar version: the newest release that is at least 14 days old when Part 2
    starts. Version 0.26.0 (2026-12-23) fixes how heredoc text ends, which
-   matters here, but was four days old at the time of writing.
+   matters here, but was four days old at the time of writing. On 2026-12-28
+   the rule gives 0.25.2; heredoc endings are tested, and a file whose heredoc
+   may be read wrongly is named in the note.
 2. `can:`, `verified` and project middleware give unknown, not protected.
 3. Open routes become findings only as the AUTH-001 table says; other public
    routes are listed and counted.
@@ -693,6 +752,8 @@ My calls, to check while reading:
    and are not repeated.
 5. Raw output of unknown values is one REVIEW item per template.
 6. Environment is production unless a file says otherwise.
+7. The corrections made after the first review were rechecked on 2026-12-28;
+   nine of the fifteen still left a way to read as safe, and were tightened.
 
 ## Facts checked
 

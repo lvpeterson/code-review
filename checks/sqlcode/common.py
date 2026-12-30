@@ -233,20 +233,32 @@ class FlowSpec:
                                         # when sink_re matches anywhere in such a statement, uses in the CTE included
 
 
+def _occurrences(view: FileView, spec: FlowSpec) -> dict[str, list[int]]:
+    """Whole-word identifier (lower case) -> its sorted offsets in the file, built once per file and spec.
+    A hit outside any found unit gets a window of its own, so reading the names per window would read
+    each line again for every hit near it. Units start and end at line ends, which no identifier crosses,
+    so a slice of these offsets is what reading the unit alone would give."""
+    key = ("flow_occ", spec.key)
+    occ = view.cache.get(key)
+    if occ is None:
+        occ = view.cache[key] = {}
+        for m in spec.ident_re.finditer(view.joined_fm):
+            occ.setdefault(m.group().lower(), []).append(m.start())
+    return occ
+
+
 class _UnitIndex:
     """Per-unit tables for one FlowSpec, built once and shared by every hit in
-    the unit: whole-word identifier -> occurrence offsets, each validator call
-    with the identifiers inside its balanced argument parentheses, and a memo of
-    which positions sit inside a sink statement. The memo itself is per file (and
-    spec), not per unit, so overlapping fallback windows share the answers."""
+    the unit: each validator call with the identifiers inside its balanced
+    argument parentheses, and a memo of which positions sit inside a sink
+    statement. The memo and the identifier offsets are per file (and spec), not
+    per unit, so overlapping fallback windows share them."""
 
     def __init__(self, view: FileView, spec: FlowSpec, unit_start: int, unit_end: int):
         fm = view.joined_fm
         self.view = view
         self.spec = spec
-        self.occ: dict[str, list[int]] = {}
-        for m in spec.ident_re.finditer(fm, unit_start, unit_end):
-            self.occ.setdefault(m.group().lower(), []).append(m.start())
+        self.start, self.end = unit_start, unit_end
         self._sink: dict[int, bool] = view.cache.setdefault(("sink_memo", spec.key), {})
         self.vars: dict[str, _VarIndex] = {}
         # ident -> [(token offset, validator start, args start, args end, is_guard)]
@@ -259,6 +271,11 @@ class _UnitIndex:
                     (t.start(), vm.start(), vm.end(), args_end, guard))
         for lst in self.in_args.values():
             lst.sort()
+
+    def uses(self, key: str) -> list[int]:
+        """Sorted offsets of the identifier `key` (lower case) in the unit."""
+        found = _occurrences(self.view, self.spec).get(key, [])
+        return found[bisect.bisect_left(found, self.start):bisect.bisect_left(found, self.end)]
 
     def in_sink(self, pos: int) -> bool:
         hit = self._sink.get(pos)
@@ -295,7 +312,7 @@ class _VarIndex:
     for range minima, so a hit is a few binary searches."""
 
     def __init__(self, index: _UnitIndex, key: str, var_len: int, fm: str):
-        uses = index.occ.get(key, [])
+        uses = index.uses(key)
         cover: dict[int, int] = {}
         guards: set[int] = set()
         for tok, vstart, _a, _b, guard in index.in_args.get(key, []):

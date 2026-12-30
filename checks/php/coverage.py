@@ -39,7 +39,18 @@ def finding(root: Path, found: PhpFiles) -> Finding:
     n = len(found.sources)
     used = frameworks(found)
     files = f"{n} PHP file{'' if n == 1 else 's'}{' (uses ' + ', '.join(used) + ')' if used else ''}"
-    ran = ("only the hardcoded-credential rules ran, and in a full scan the cryptography rules (section crypto / php)"
+    ran = ("the hardcoded-credential rules ran; values were followed within and across functions and files, as far "
+           "as a call or an include names one piece of the project's code, to a limited depth and not back into "
+           "functions that call each other, to SQL queries, shell commands, code that is run from text, includes, file "
+           "paths, uploads, unserialize, outbound requests, XML parsing, redirects, LDAP, XPath and MongoDB queries, "
+           "variable names, templates made from text, log messages, regular expressions and the sort order of queries; "
+           "loose comparisons of passwords, tokens and hashes were looked for (not every way a value can travel is "
+           "followed: see the scan notes and languages/php/README.md); each of these is looked for in the calls that "
+           "the rules know, so other wrappers, libraries and query-builder methods are missed; what plain PHP and HTML "
+           "print was checked for cross-site scripting; the pages of plain PHP were listed, each with whether it "
+           "needs a login as far as a session test on the short list shows, and checked for redirects that stop no "
+           "one (see the scan notes); and in a full scan the cryptography rules "
+           "(section crypto / php) run"
            if n else "no PHP file was checked")
     where = (found.composer or found.sources or found.skipped or [root])[0]
     return Finding(
@@ -47,14 +58,28 @@ def finding(root: Path, found: PhpFiles) -> Finding:
         severity="medium",
         title="Language Coverage: php code was " + ("only partly checked" if n
                                                     else "not checked"),
-        description=f"{files}: {ran}. Not checked: routes, login and permission checks, "
-                    "injection (SQL, commands, file includes, unserialize), output escaping and templates, uploads, "
-                    "outbound requests, configuration and Composer dependencies. The absence of other php findings "
-                    "says nothing about its security. Review this code by hand.",
+        description=f"{files}: {ran}. Not checked: the routes, login and permission checks of Laravel, Symfony and "
+                    "other frameworks, who may do what after logging in (roles and ownership), mass assignment, Blade "
+                    "and Twig templates, CSRF protection, sessions and error handling, configuration, mail headers, "
+                    "links built from the Host header and Composer dependencies. The "
+                    "absence of other php findings says nothing about its security. Review this code by hand.",
         file=rel(where, root),
         line=1,
         confidence="REVIEW",
     )
+
+
+def degraded(project) -> str | None:
+    """What the report says above everything else when the app's own files were not all followed."""
+    out = []
+    if project.short:
+        own = len(project.files.keys() - project.bundled)
+        more = f", and {len(project.short) - 20} more" if len(project.short) > 20 else ""
+        out.append(f"values were not all followed in {len(project.short)} of the app's own {own} PHP files, so what is "
+                   f"missing there says nothing: {', '.join(project.short[:20])}{more}")
+    if project.clocked:
+        out.append("a time limit ended part of the PHP scan, so results may differ between runs")
+    return "PHP: " + "; ".join(out) if out else None
 
 
 def _listed(root: Path, paths: list, total: int = 20) -> str:
