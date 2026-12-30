@@ -136,10 +136,10 @@ def _dynamo_note(project: PyProject, running) -> list:
 def _lambda_note(project: PyProject, running) -> list:
     if "aws_lambda" not in running:
         return []
-    return ["Lambda logging and error rules do not follow: error text kept in a variable before it is returned; "
-            "the event logged as a copy, inside another structure or under a second name; or headers, single "
-            "records or the parsed body logged in the handler function itself. An HTML body or redirect built from "
-            "event data that a class keeps between its methods can go unreported."]
+    return ["Lambda logging and error rules do not follow: the event or error text kept on an object between "
+            "methods; records logged inside a comprehension; or parts of the event such as the query string. Error text "
+            "collected in a dictionary and passed through `dict()` or `copy.deepcopy` can go unreported. An "
+            "HTML body or redirect built from event data that a class keeps between its methods can go unreported."]
 
 
 def _route_note(project: PyProject, running) -> list:

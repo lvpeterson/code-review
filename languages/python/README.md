@@ -514,22 +514,81 @@ the caller; LMB-013 `ACL="public-read"`; LMB-014 static boto3 keys; LMB-015
 `Access-Control-Allow-Origin: *`; LMB-017 fixed `/tmp` paths; LMB-018
 presigned URLs valid > 24h. Plus SECRET-xxx.
 
-**Helpers.** LMB-007 and LMB-012 also apply in the functions a handler calls,
-on the helper's line and once per line. A call is followed through the project's
-imports, and also through `src/` and a layer's `python/` directory, where
-packaging puts a module at another name.
+**Handlers and helpers.** LMB-007 and LMB-012 are judged by one walk of each
+function in statement order (`checks/py/lambda_flow.py`), in the handler
+function and in the functions it calls, on the line where the thing happens and
+once per line. A call is followed through the project's imports, and also
+through `src/` and a layer's `python/` directory, where packaging puts a module
+at another name.
 
-- LMB-007: a parameter handed the event, or its `headers`,
-  `multiValueHeaders`, `body` or `requestContext`, is logged or printed. A
-  decorator of a handler counts. A name rebound before the line to a picked
-  field, a copy or a masked value (`mask`, `redact`, `sanitize`, ...) is not
-  reported.
-- LMB-012: the helper's result is part of the handler's reply and it returns
-  `str(e)`, `repr(e)`, `f'{e}'` or a traceback, in its own `except` or for an
-  exception it was handed.
+- LMB-007: the event is logged or printed -- the event itself, its `headers`,
+  `multiValueHeaders`, `body` (parsed or not), `requestContext` or `Records`,
+  one record of it, a second name for it, a copy (`dict(event)`, `{**event}`,
+  `event.copy()`, `copy.deepcopy`) or a structure that carries one of these
+  (`{'event': event}`, `'{}'.format(event)`, `json.dumps({..., **fields})`,
+  `logger.info(msg, *args)`). A logger held on an object (`self.logger`) counts,
+  as does a decorator of a handler. A local dict, list or set that the event (or
+  a part of it) is stored in -- `[k] =`, `update`, `append`, `setdefault`, `|=`, `+=`
+  or a tuple assignment -- holds it until the name is bound anew; all of these but
+  `|=` and `+=` count through a second name of it too.
+  Not reported: a picked field (a request id, one header, a record's name), a
+  count, `event.keys()`, a masked value (`mask`, `redact`, `sanitize`, ...), a
+  comprehension that tests the key, a copy whose `headers` were removed or
+  overwritten on every path, and a copy of a part (the parsed body) whose secret
+  field was. An `if` with no `else` that tests for that very thing (`if data:`,
+  `if 'headers' in data:`, `if body.get('password'):`) counts as every path.
+  The finding is certain while at least one path reaches the line with the event
+  untouched and what took that path is not the data: a mask behind a switch, a
+  setting or another variable, a log in the `except` that a failed redaction
+  reaches, a loop that may not run, a `try` around a new binding of the name
+  (`event = mask(event)`). So some careful code is still reported as certain:
+  headers masked in a loop through a second name (`headers =
+  safe.get('headers') or {}`, then `headers[k] = '***'` for `k` in
+  `list(headers)`), or a mask under a test kept in another variable (`has =
+  'password' in event`, then `if has: event = mask(event)`).
+- LMB-012: the reply carries `str(e)`, `repr(e)`, `f'{e}'`, `'%s' % e`,
+  `e.args` or a traceback -- written in the `return`, or kept first in a name,
+  a dictionary key, an attribute or a list, under any number of names (`dict()`
+  of collected text is one exception, under Not followed below). Text that is
+  only logged, is dropped, or is replaced by something else before the `return`
+  is not reported. A client error's `e.response`, its `Error` and that
+  `Message` are error text; its code and status are not, also when `e.response`
+  is kept first in a plain name (`resp = e.response`). Kept another way
+  (`e.response or {}`, a dictionary, an attribute), its code and status are
+  still reported. Text collected beside other fields (`errors.append({'id': i,
+  'error': str(e)})`, `failed[i] = str(e)`) counts when its field, or the whole
+  record, reaches the reply: reading the ids alone, by name (also under a
+  second name of the record) or as a dictionary's keys (`keys()`, `list`,
+  `sorted`, a loop), is not reported, though `', '.join(failed)` still is. A
+  field deleted or popped from one record held in a name (`del info['cause']`,
+  `info.pop('cause')`) is gone. It is still reported when the popped value is
+  used, when the field is removed under a second name of the record, and when
+  it is removed from records in a list (`for r in errors: r.pop('error')`,
+  `errors[0].pop('error')`). A helper counts when its result is part of the
+  handler's reply.
 - REVIEW low, where the code does not prove it:
-  - masked on one path only, rebound by a call that is not understood, or a
-    field removed in place;
+  - on every path something may have taken the event away: rebound by a call
+    that is not understood, masked in place by a call, or a field removed from
+    the event itself -- also `headers`, since the body and `multiValueHeaders`
+    stay;
+  - one secret-named field taken out of a copy of the whole event (the headers
+    stay);
+  - the only paths that still hold the event skipped or broke off the mask,
+    removal or rebinding because of what the data is: a test of the event or a
+    part (`isinstance(event, dict)`, `event is not None`, `if k in body:`, also a
+    request field that the sender chooses), or an exception or `suppress` around
+    the removal or field write itself;
+  - the only key under which a local container held the event was deleted,
+    popped or overwritten (certain when the popped value is used:
+    `x = log.pop('event')`);
+  - a list of records that keep collected error text in a field, handed as it is
+    to a call that is not read (`map`, `jsonify`, a reply helper), or a
+    comprehension that filters a record's keys;
+  - collected error text read back where the field is not known (the record was
+    built by a call that is not read, or the field is named by a variable);
+  - kept exception text handed to a call that is not read, whose result is
+    returned later (`out = build(msg)` ... `return out`);
+  - exception text written under more than 200 keys or attributes of one name;
   - more than one file, or a file matched by name only, may be what an import
     runs;
   - the exception text may not reach the reply (the result is unpacked, or one
@@ -544,18 +603,52 @@ packaging puts a module at another name.
   Modules that import a web framework are left out of the last two unless
   Lambda code passes the function around.
 
-  Not followed, so a helper that logs the event is silent:
-  - a dispatch table or router outside the handler's own folder, `src/` and
-    layers (the root too, when the handler is in a subfolder), even when it is
-    imported plainly;
-  - `for event in event['Records']`, then the record logged in the helper;
-  - `event = dict(event)`, `event = event.copy()`, a call named like a mask
-    (`redact_none(event)`), or the event passed straight through a function that
-    returns it unchanged (`show(same(event))`), then logged in the helper.
+A loop that pops keys from a collection written in the `for` line is read as
+those names. Over any other collection it is not known which fields go: taken
+from the event itself a handler file's finding stays certain and a helper's is
+REVIEW; taken from a copy, the copy is read as stripped.
 
-  A helper that logs the whole parsed body is reported, in the handler file too;
-  the same line in the handler function itself is not. A scan note on every Lambda
-  project names what the logging and error rules do not follow.
+In a handler file a name the handlers give the event is read as the event in
+every function, called or not (REVIEW for a parameter of that name that is not
+shown to be handed it). In a helper file only what a function is handed counts.
+
+The two differ in one more way. A handler file that logs the name its handler
+gives the event, as it stands (`print(event)`, `json.dumps(event)`, in an
+f-string or beside an operator) with `print` or a logger called `logging`,
+`logger`, `log`, `LOGGER`, `LOG` or `_logger`, is never silent there: where the walk reads the
+name as something else (`event = redact(event)`, a comprehension that tests the
+key, `{**event, 'headers': None}` under the event's own name) the line is REVIEW
+low. In a helper file the same line is not reported.
+
+Not followed, so the line is silent:
+- a dispatch table or router outside the handler's own folder, `src/` and
+  layers (the root too, when the handler is in a subfolder), even when it is
+  imported plainly;
+- the event kept on an object (`self.event = event`, then logged), or other
+  parts such as `queryStringParameters`;
+- the event put into a container that a call of your own made
+  (`log = base_log()`, `log['event'] = event`), or logged by reading it back
+  under that key (`logger.info(log['event'])`);
+- a call named like a mask (`redact_none(event)`), or the event passed through a
+  function that returns it unchanged and kept under a new name;
+- exception text kept on `self` by one method and returned by another, or put
+  into the reply by a helper that is handed the reply to fill;
+- collected or grouped error text in a dictionary that goes through `dict()`,
+  `copy.copy` or `copy.deepcopy` before the reply (`errors[key].append(str(e))`,
+  then `return {'errors': dict(errors)}`; or `dict(by)` where `by = {i: str(e)
+  for i in ids}`);
+- `resp.text`, `resp.content` and `resp.headers` after `resp = e.response` on a
+  `requests` error, as `e.response.text` is not reported either (`resp.json()`
+  is);
+- `|=` or `+=` on a second name of a local container (`entry = log`, then
+  `entry |= {'event': event}`);
+- records read in a comprehension (`[print(r) for r in event['Records']]`);
+- printing that is not a logging call (`pprint`, `sys.stdout.write`, Powertools'
+  `log_event=True`), and error text from `sys.exc_info()` or a validator's
+  `e.errors()`.
+
+A scan note on every Lambda project names what the logging and error rules do not
+follow.
 
 **LMB-019** -- when the same repo deploys the function with Terraform, each
 handler file is matched to its `aws_lambda_function` (via `handler` +
@@ -952,9 +1045,8 @@ Errors and logging
 - A `before_request` hook with `except: return None`, a JWT middleware that logs and continues, and `require_token()` falling off the end are not fail-open findings.
 - A deny-named function without an auth word (`is_port_blocked`-like) is at most REVIEW; plain states such as `is_file_locked` are clean; returning `0` or `None` for a deny check is not covered.
 - `raise make_error()` is not counted as a failed login; logger method aliases and `for k, v in request.headers.items()` logging are missed; instance-method calls are not followed for PY-ERR-001.
-- LMB-007 reports the event itself, not a part read at the log call: `print(event['headers'])` is clean, in a handler and in a helper.
-- LMB-007 in a helper does not follow a copy (`f(dict(event))`, `f({**event})`), a local alias made inside the helper, the event kept on `self`, or other parts such as `f(event['queryStringParameters'])`. A logger reached through an attribute (`s.logger.info`) is not seen.
-- LMB-012 does not follow exception text kept in a variable first (`m = str(e)`), `'%s' % e`, or an exception carried on an object. An uncalled function that returns `str(e)` for a parameter (not its own `except`) is clean.
+- LMB-007 does not follow the event kept on an object (`self.event`), parts other than headers, body, requestContext and records (`queryStringParameters`), or records read in a comprehension. `get_logger().info(event)` is seen only where the logger has a name.
+- LMB-012 does not follow exception text kept on `self` by one method and returned by another, or written by a helper into a reply it was handed. An uncalled function that returns `str(e)` for a parameter (not its own `except`) is clean.
 - A function picked at run time (`getattr(mod, name)(event)`) is REVIEW only when it logs a parameter named `event`.
 - LMB-007 absorbing PY-LOG-002 drops the secret's name from the text.
 
