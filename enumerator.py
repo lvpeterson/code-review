@@ -3,6 +3,7 @@ uses, and dispatch to the matching deep-dive analyzer for each.
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 from checks.dnl import project
@@ -95,7 +96,12 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
         _tag(results)
         return results
 
+    # The .NET packages raise the recursion limit and leave it raised. Every other language runs with the
+    # limit it has in a project without .NET: a very long expression takes minutes under a higher one.
+    limit = sys.getrecursionlimit()
     for language_name, module in LANGUAGE_MODULES.items():
+        if language_name not in _DOTNET_PACKAGES:
+            sys.setrecursionlimit(limit)
         frameworks = None
         # A detection that fails is a failed language, never "not present".
         with part(results, language_name, "all frameworks", "language and framework detection",
@@ -107,6 +113,7 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
         # One preparation (one helper run) serves every .NET package in this scan.
         prepared = _run_frameworks(target_path, language_name, frameworks, results, allow_degraded, prepared) or prepared
 
+    sys.setrecursionlimit(limit)
     with part(results, "scanner", "duplicate removal", "removing repeated PHP findings",
               "nothing is left out, but some PHP findings can be listed twice"):
         kept = copies(results)
