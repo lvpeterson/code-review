@@ -24,7 +24,7 @@ _SQL = frozenset({Use.SQL, Use.SQL_QUOTED})
 _URLS = frozenset({Use.URL, Use.HEADER})     # an outbound request and a redirect
 _PLACED = _CONTEXT_USES | _URLS | {Use.PATH_READ, Use.INCLUDE, Use.REGEX, Use.PHAR}     # where the leaf stands counts
 # the last of these says what an object can be asked
-_KEPT_MARKS = frozenset({"lost", "quotes", "dbconn", "process", "guessed"}) | OBJECT_MARKS
+_KEPT_MARKS = frozenset({"mixed", "lost", "quotes", "dbconn", "process", "guessed"}) | OBJECT_MARKS
 # A redirect whose constant start cannot lead to another host, whatever follows (the design, added after the Task 5
 # review): one "/" and the start of a path, or a relative file name and "?".
 _SAME_SITE = re.compile(r"/[^/\\\s\x00-\x1f]|(?:[\w~-]+/)*[\w~-][\w.~-]*\.[A-Za-z0-9]+\?")
@@ -65,15 +65,30 @@ def worst(values) -> str:
     return max((v.state for v in values), key=_RANK.__getitem__, default=PLAIN)
 
 
+# what a link or an ordinary form of another site cannot send
+_NO_LINK = re.compile(r"php://input\b|\$_SERVER\['HTTP_(?!REFERER|HOST|COOKIE)")
+
+
+def reach(source: str | None) -> int:
+    """Who chooses what comes from a source: 0 any site that the user opens, 1 the client itself, 2 another server."""
+    return 2 if (source or "").startswith(REPLY) else 1 if _NO_LINK.match(source or "") else 0
+
+
+def easiest(values) -> tuple[str | None, bool]:
+    """(the source that is the easiest to abuse, whether another one may be easier). In a called function a source is
+    a placeholder, which says nothing about what the caller gives: mixed with another it is not known which counts."""
+    found = [v.source for v in values if v.state == TAINTED and v.source]
+    return min(found, key=reach, default=None), len(set(found)) > 1 and any(s.startswith("\0") for s in found)
+
+
 def _shared(values) -> dict:
     """What a value made of others takes over from them."""
-    params, marks, source = _NONE, _NONE, None
+    params, marks = _NONE, _NONE
+    source, mixed = easiest(values)
     for value in values:
         params |= value.params
         marks |= value.marks & _KEPT_MARKS
-        if value.state == TAINTED and (source is None or source.startswith(REPLY)):
-            source = value.source or source     # what the client sends goes before a reply
-    return {"params": params, "marks": marks, "source": source}
+    return {"params": params, "marks": marks | {"mixed"} if mixed else marks, "source": source}
 
 
 def concat(values) -> Value:
@@ -102,6 +117,8 @@ def _covers(wide: Value, narrow: Value) -> bool:
     return (not wide.parts and "folded" in wide.marks and _RANK[narrow.state] <= _RANK[wide.state]
             and wide.safe <= _kept(narrow) and narrow.params <= wide.params and narrow.maybe <= wide.maybe
             and narrow.marks & {"lost", "array"} <= wide.marks
+            and not (narrow.state == TAINTED and "mixed" not in wide.marks and (
+                "mixed" in narrow.marks or reach(narrow.source) < reach(wide.source) or easiest((wide, narrow))[1]))
             and not _any_certain(narrow, wide.maybe - wide.safe))
 
 
@@ -195,7 +212,7 @@ def collapse(value: Value) -> Value:
         return value
     leaves = list(_leaves(value))
     rest = [x for x in leaves if x.state != PLAIN and "num" not in x.marks] or leaves
-    safe, marks = _kept(value), value.marks & {"array"}
+    safe, marks = _kept(value), value.marks & {"array", "mixed"}
     maybe = value.maybe
     doubts = _doubts(value)
     for use in ALL_USES - safe:
@@ -212,7 +229,7 @@ def collapse(value: Value) -> Value:
     # a quote or comment that the whole leaves open changes what follows it; pairs that close do not
     open_ = any(_walk(value, use, _start(use), None, False)[1][0] for use in (Use.SQL, Use.COMMAND))
     for leaf in leaves:
-        marks |= leaf.marks & ({"lost", "quotes", "guessed"} if open_ else {"lost", "guessed"})
+        marks |= leaf.marks & ({"mixed", "lost", "quotes", "guessed"} if open_ else {"mixed", "lost", "guessed"})
     if SQL_TEXT.search(const_text(value)):
         marks |= {"sql"}
     built = not value.either or "built" in value.marks or any(c.parts and not c.either for c in value.parts)

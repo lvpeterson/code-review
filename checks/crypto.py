@@ -127,12 +127,24 @@ JAVA_RULES: list[LineRule] = [
              confidence="REVIEW"),
 ]
 
+_PHP_RANDOM = r"\b(?:rand|mt_rand|uniqid|lcg_value|str_shuffle|array_rand|shuffle|microtime)\s*\("
+_PHP_RANDOM_NOTE = ("rand()/mt_rand()/uniqid()/str_shuffle() are predictable (mt_rand's state can be "
+                    "recovered from a few outputs). Use random_bytes() / random_int().")
+# a word of the line itself, so not the "key" in "monkey"
+_PHP_SECRET_NAME = (r"(?i:token|secret|salt|nonce|passw|pwd|otp|"
+                    r"csrf|session)|(?<![A-Za-z])(?i:key|iv|pass)(?![a-z])|"
+                    r"(?<=[a-z])(?:Key|Iv|IV|Pass)(?![a-z])|"
+                    # `$newpass`, `$aeskey`
+                    r"(?<=[a-z])(?:(?<!mon)(?<!don)(?<!tur)(?<!hoc)(?<!joc)(?<!whis)key|"
+                    r"(?<!com)(?<!by)(?<!tres)(?<!sur)(?<!over)(?<!under)pass)(?![a-z])")
+
 PHP_RULES: list[LineRule] = [
     LineRule("PHP-001", "high", "Non-cryptographic RNG used for a key/token/secret",
-             r"\b(?:rand|mt_rand|uniqid|lcg_value|str_shuffle|array_rand|shuffle|microtime)\s*\(",
-             "rand()/mt_rand()/uniqid()/str_shuffle() are predictable (mt_rand's state can be "
-             "recovered from a few outputs). Use random_bytes() / random_int().",
-             file_require=_SECURITY_CONTEXT),
+             rf"^(?=.*(?:{_PHP_SECRET_NAME})).*?{_PHP_RANDOM}", _PHP_RANDOM_NOTE),
+    LineRule("PHP-001", "high", "Non-cryptographic RNG used for a key/token/secret",
+             rf"^(?!.*(?:{_PHP_SECRET_NAME})).*?{_PHP_RANDOM}",
+             _PHP_RANDOM_NOTE + " The line does not say what the number is for: check that by hand.",
+             file_require=_SECURITY_CONTEXT, confidence="REVIEW"),
     LineRule("PHP-002", "high", "RNG explicitly seeded",
              r"\b(?:mt_srand|srand)\s*\(",
              "A seeded mt_rand/rand sequence is fully reproducible -- every key generated after it "
@@ -146,7 +158,10 @@ PHP_RULES: list[LineRule] = [
              "ECB leaks plaintext patterns; DES/3DES/RC4/Blowfish/RC2 are broken or deprecated. Use "
              "aes-256-gcm with a random 12-byte IV and verify the tag on decrypt."),
     LineRule("PHP-005", "high", "Static / predictable IV",
-             r"\$\w*iv\w*\s*=\s*(?:[\"'][^\"']+[\"']|str_repeat\s*\(|substr\s*\(\s*(?:md5|sha1|hash)\s*\()|"
+             # (names are read up to a fixed length, so that no line takes long)
+             # `iv` in the name, but not the one in "private", "relative", "div" or "equiv"
+             r"\$(?:(?:\w{0,60}_)?iv(?!or|an|y)|\w{0,60}?(?<![Pp]r)(?<!PR)(?<![$_]d)(?<!D)(?<!equ)(?i:iv)(?:(?![aeiou])|ector))\w{0,60}"
+             r"\s*=\s*(?:[\"'][^\"']+[\"']|str_repeat\s*\(|substr\s*\(\s*(?:md5|sha1|hash)\s*\()|"
              # 5th argument (the IV) of openssl_encrypt/decrypt given as a literal
              r"openssl_(?:en|de)crypt\s*\((?:[^,;()]+|\([^()]*\)),(?:[^,;()]+|\([^()]*\)),(?:[^,;()]+|\([^()]*\)),"
              r"(?:[^,;()]+|\([^()]*\)),\s*[\"'][^\"']+[\"']",
@@ -163,7 +178,10 @@ PHP_RULES: list[LineRule] = [
              "The PEM is written unencrypted. Pass a passphrase (from a secret store) or keep the "
              "key in a KMS/HSM; at minimum write it with 0600 permissions.", confidence="REVIEW"),
     LineRule("PHP-009", "high", "Private key / secret printed or logged",
-             r"\b(?:echo|print|printf|print_r|var_dump|var_export|error_log|syslog)\b[^;]*\$\w*(?:priv|private|secret|pkey|passphrase)",
+             r"\b(?:echo|print|printf|print_r|var_dump|var_export|error_log|syslog)\b[^;]*\$"
+             # a flag, a colour or a field that has "private" in its name is no key: `$keep_private`, `$is_private_field`
+             r"(?!(?:\w{0,60}_)?(?:is|keep|not|show|hide|has|allow|make|set|only)_priv)(?!\w{0,60}priv(?!\w{0,60}(?:[Kk]ey|[Pp]em))\w{0,60}(?:colou?r|field|override)s?\b)"
+             r"\w{0,60}(?:priv(?!ile|ac)|secret|pkey|passphrase)",
              "Key material written to stdout/logs ends up in terminal scrollback, CI logs or log "
              "aggregation, outside the key's own protection."),
     LineRule("PHP-010", "medium", "mcrypt (removed in PHP 7.2)",

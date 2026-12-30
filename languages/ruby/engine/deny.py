@@ -81,6 +81,7 @@ class SoftReason(str):
 class Reasons(list):
     weak: int = 0
     soft: bool = False      # UNKNOWN verdicts only: no deny anywhere and every unknown reason is a SoftReason
+    own: bool = False       # DENIES only as a project's own login check (F7 in proven.py)
 
 
 def is_weak(rs) -> bool:
@@ -415,7 +416,8 @@ def _record_deferred(stmts: list[Stmt], put) -> None:
     deferred: dict[int, Expr] = {}
     stored: dict[int, list[str]] = {}
     calls: list[Expr] = []
-    for s in walk_stmts(stmts):
+    kept = list(walk_stmts(stmts))      # some are made on the way: they must live as long as their ids are used
+    for s in kept:
         var_target = s.target is not None and s.target.kind in _VAR_KINDS and s.kind in ("assign", "opassign")
         for root in (s.target, s.expr, s.cond):
             if root is None:
@@ -502,6 +504,9 @@ def _assignments(stmts: list[Stmt]) -> tuple[dict[str, list[Expr]], bool, dict[s
             for e in _reads(root):
                 if e.kind == "other" and e.value in ("match_pattern", "test_pattern") and len(e.args) >= 2:
                     put(_pattern_binders(e.args[1]), [e.args[0]])      # `value => pattern`, `value in pattern`
+                if e.kind == "other" and e.value in ("assignment", "operator_assignment") and len(e.args) == 2 \
+                        and e.args[0].kind == "lvar":
+                    put([str(e.args[0].value)], [e.args[1]])               # `if (user = find)`
                 if e.kind == "lambda" and e.block is not None and e.value == "def":
                     put(_plain_params(e.block), [])                    # a nested def: its parameters are its own
                 if e.kind != "call":

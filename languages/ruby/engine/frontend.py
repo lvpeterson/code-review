@@ -206,8 +206,9 @@ class _Lowerer:
         if t in ("if", "unless", "elsif"):
             return self.if_stmt(n, t == "unless")
         if t in ("if_modifier", "unless_modifier"):
-            return Stmt("if", ln, cond=self.expr(n.child_by_field_name("condition")),
-                        then=self.stmts(n.child_by_field_name("body")), negated=t == "unless_modifier")
+            body = self.stmts(n.child_by_field_name("body"))       # first: a local assigned in the condition is none here
+            return Stmt("if", ln, cond=self.expr(n.child_by_field_name("condition")), then=body,
+                        negated=t == "unless_modifier")
         if t == "rescue_modifier":
             body = self.stmts(n.child_by_field_name("body"))
             handler = self.stmts(n.child_by_field_name("handler"))
@@ -217,8 +218,9 @@ class _Lowerer:
         if t in ("while", "until", "for"):
             return self.loop_stmt(n)
         if t in ("while_modifier", "until_modifier"):
-            return Stmt("loop", ln, cond=self.expr(n.child_by_field_name("condition")),
-                        then=self.stmts(n.child_by_field_name("body")), negated=t == "until_modifier")
+            body = self.stmts(n.child_by_field_name("body"))       # first, as for `if_modifier`
+            return Stmt("loop", ln, cond=self.expr(n.child_by_field_name("condition")), then=body,
+                        negated=t == "until_modifier")
         if t == "begin":
             main, rescues, orelse, ensure, _ = self.split(n)
             return Stmt("begin", ln, then=main, orelse=orelse, rescues=rescues, ensure=ensure)
@@ -506,6 +508,11 @@ class _Lowerer:
             k = self.kids(n)
             if len(k) == 1:
                 return self.expr(k[0])
+        if t in ("assignment", "operator_assignment"):      # as a value: `if (user = find)`
+            left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+            if left is not None and left.type == "identifier" and right is not None:
+                value = self.rhs(right)
+                return _other(t, ln, [self.target(left), value])
         if t == "splat_argument":
             return _other("splat", ln, [self.expr(c) for c in self.kids(n)])
         if t in ("match_pattern", "test_pattern"):

@@ -78,15 +78,15 @@ PHP files are listed under `php / code`; with `--language crypto` they are liste
 
 | id | what |
 |---|---|
-| PHP-001 | `rand`/`mt_rand`/`uniqid`/`str_shuffle`/`lcg_value`/`microtime` in files that generate keys/tokens/secrets |
+| PHP-001 | `rand`/`mt_rand`/`uniqid`/`str_shuffle`/`lcg_value`/`microtime` ; certain when the line itself names a key, token, password or the like, otherwise for review and only in files that mention one |
 | PHP-002 | `mt_srand`/`srand` (reproducible sequence) |
 | PHP-003 | `private_key_bits` < 2048 |
 | PHP-004 | ECB / DES / 3DES / RC4 / Blowfish / RC2 cipher names |
-| PHP-005 | literal IV variable, or a literal 5th argument to `openssl_encrypt/decrypt` |
+| PHP-005 | a literal in a variable with `iv` as a word of its name, or a literal 5th argument to `openssl_encrypt/decrypt` |
 | PHP-006 | md5/sha1 over passwords/keys |
 | PHP-007 | MD5/SHA1 signature digests |
 | PHP-008 | `openssl_pkey_export` without a passphrase |
-| PHP-009 | private keys / secrets echoed or logged |
+| PHP-009 | private keys / secrets echoed or logged; a flag such as `$keep_private` does not count |
 | PHP-010 | mcrypt |
 | PHP-011 | key files written without `chmod 0600` / `umask(0077)` |
 | PHP-012 | cURL / stream TLS verification disabled |

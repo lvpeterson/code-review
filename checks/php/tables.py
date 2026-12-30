@@ -342,5 +342,8 @@ MONGO_METHODS = frozenset({"find", "findone", "updateone", "updatemany", "delete
                            "aggregate"})
 ORDER_METHODS = frozenset({"orderby", "orderbydesc", "addorderby", "reorder"})
 XML_FLAGS = re.compile(r"\bLIBXML_(?:NOENT|DTDLOAD|DTDATTR|DTDVALID)\b")
+# classes whose first argument is a language or a date, which their objects do not give back as it was typed
+FORMATTERS = frozenset({"numberformatter", "datetime", "datetimeimmutable"})
 # marks that say what an object is, kept when values are put together
-OBJECT_MARKS = frozenset({"http", "phar", "storage", "doctrine", "mongo", "upload", "based", "outstream"})
+OBJECT_MARKS = frozenset({"http", "phar", "storage", "doctrine", "mongo", "upload", "based", "outstream",
+                          "foreign"})     # made from request data, of one of FORMATTERS

@@ -90,7 +90,7 @@ Every route has `Route.meta["auth"] = {"state", "source", "reasons", "notes",
 
 | State | Meaning | How it is decided |
 |---|---|---|
-| `protected` | a plain, proven authenticator applies unconditionally | one of the forms F1-F6 below, and everything that runs before it passes the handle rule below. `Route.auth_decorators` is set to the source. |
+| `protected` | a plain, proven authenticator applies unconditionally | one of the forms F1-F7 below, and everything that runs before it passes the handle rule below. `Route.auth_decorators` is set to the source. |
 | `anonymous` | an explicit opt-out | the only authenticators are skipped for the action, or the route is a stock Devise controller (no project class). `Route.explicit_access = "PermitAll"`. |
 | `unprotected` | nothing auth-like applies and nothing unknown applies | every callback, filter, constraint and middleware in scope was evaluated and none authenticates, or the only unknowns are unresolved callbacks with nothing auth-like about them (callback rule below). |
 | `unknown` | cannot be decided | an authenticator that is not on the proven list (`authenticator form not on the proven list: <source>`), a lambda / proc / block callback, a conditional callback (`if:` / `unless:`), a callback whose method is not in the repo (gem concern), a project method that only sometimes denies -- each of these only when something about it is auth-like or it could deny (see the callback rule) --, a dynamic class (`method_missing`, `define_method`), a callback declared in a block, a partial (syntax-error) class or file, a missing or unresolvable controller (also under a route `authenticate` block), an overridden framework entry point, a project that redefines the authenticator via a non-literal `alias` / `define_method`, a mounted Rack app with no authenticating route context, an unresolved resolver exception. Always paired with an analysis gap. |
@@ -150,6 +150,60 @@ other earlier code, so it can also taint a proven one that runs after it.
   (no digest or BCrypt call, constant, number, symbol, method call, `and` or `&`).
 - **F6. One step of indirection.** A project method (or filter block) whose body is exactly one call to an F1 helper, or
   to a method that is itself an F2, F3 or F5 form. Deeper chains are `unknown`.
+- **F7. The project's own login check (Rails callbacks).** `if @user ... else <turn away> end`, in any spelling of the test
+  (`unless @user`, `!@user`, `@user.nil?`, `@user.present?`), on `@user`, `@admin`, `@account`, `@member`, `@customer`,
+  `@employee`, or `@current_` followed by `user`, `admin`, `account`, `member`, `customer`, `employee`, `staff`,
+  `operator` or `identity`; or a method whose first statement is a call of such a check. After it only
+  `if @user ... end` without an `else` may follow (a role check). *Turn away* is `redirect_to`, `head 401 / 403`, `raise
+  Constant` or `render ... status:` with 400, 401, 403 or 404. Before it the method may only keep the page to return to
+  (`session[:redirect_to] = request.fullpath`; the key must say redirect, return, back, forward, previous, referer or
+  location) or set a `flash` message, under conditions that only read the request.
+  An earlier callback must certainly set the ivar from the session: `M.find(S)`, `M.find_by_id(S)` or `M.find_by(id: S)`
+  with `S` = `session[<literal>]`, `cookies.signed[<literal>]` or `cookies.encrypted[<literal>]` (`.to_s` / `.to_i`
+  allowed), directly or through a local. Another column has to hold a secret made at login (`session_token`,
+  `user_token`, `auth_token`, `remember_token`, `token`, `uuid`, `authentication_token` or `api_token`; a reset or
+  invitation token is none), and only where `S` is known to be there (`if session[:u] && (u = M.find_by(session_token: session[:u]))`): without
+  that, a caller with no session gets a user whose column is empty. `M` is a project class that does not define the
+  finder. No earlier code may write the ivar in any other way (nil is fine), write any session or cookie key, or be a
+  callback whose source is not in the project.
+
+  The model and the key must name a user who has logged in:
+  - The last part of the model's name ends in `User`, `Admin`, `Member`, `Customer`, `Employee`, `Staff`, `Operator`,
+    `Account` or `Person`.
+  - The key (any case) is `u`, `uid`, `user`, `user_id`, `userid`, `current_user`, `current_user_id`,
+    `logged_in_user_id`, `admin`, `admin_id`, `admin_user_id`, `member_id`, `customer_id`, `employee_id` or `staff_id`.
+    A lookup by a secret column may also use `session_token`, `user_token`, `auth_token`, `remember_token` or `token`.
+    Other keys may hold a user who has not logged in (a password reset, a second factor still to come).
+
+  **Between the guard and the lookup** there may only be reads of `session[..]`, `cookies.signed[..]` or
+  `cookies.encrypted[..]` with literal keys, and `present?`, `blank?`, `nil?`, `to_s` or `to_i` on them. Any other call
+  may remove the key, so the guard ends there. So does a write to anything but a variable. Code before the guard does
+  not matter. `x ||= session[..]` proves nothing about the key (`x` may have been set before). A loop that loses the key
+  is read again with nothing proven, and so is every lookup of a method that uses `retry`.
+
+  **Code the engine cannot see** unproves F7:
+  - A class-level line in the controller, its superclasses, modules and concerns (also in `included do`) that calls a
+    macro which is neither Rails' or Ruby's own nor a project class method. A gem's macro such as `load_resource` can
+    set `@user`. A project macro is read the same way, and may not declare callbacks itself. Where the line stands
+    does not matter. A project macro with a bare `super` goes on to code that is not read.
+  - The controller class handed to other code (`SomeGem.install(self)`, `SomeGem.install(ApplicationController)`), or a macro
+    given to it from another file (`ApplicationController.load_resource`, in a `class_eval` or an
+    `on_load(:action_controller)` block). Not followed: such a line inside a method, and a controller that is not named
+    directly there (`[ApplicationController].each { |c| ... }`, `"ApplicationController".constantize`).
+  - A `self.included`, `extended`, `prepended`, `inherited`, `append_features`, `prepend_features` or `extend_object` hook that does more than call `helper_method` / `helper`
+    on its argument, mix modules of the project into it (also under `if base.respond_to?`) or call `super`.
+  - `include`, `extend` or `prepend` of a module that is not in the project, and a superclass that is not. Known
+    exceptions: `Pundit`, `Pundit::Authorization`, `Pagy::Backend`, `Pagy::Method`,
+    `Rails.application.routes.url_helpers`, and anything under `ActionController`, `ActionView`, `ActiveSupport`,
+    `AbstractController` or `Rails`.
+  - A before or around callback passed as `&something`, or as an object or a constant.
+  - A callback before the check whose code (also in a block, a lambda, or a method it calls) makes a call without a
+    receiver that is not in the project and is not a known method of a controller or Kernel. The same goes for `super`
+    with no parent method in the project, and for `send` with a computed name. A method declared by `delegate`,
+    `attr_reader`, `define_method` ... counts as the project's only in the controller itself or what it comes from.
+  - A lambda or block given to a callback or its options that takes an argument (`if: ->(c) { ... }`): calls on the
+    argument are not followed.
+  - A project method called `session` or `cookies`: those are not where Rails keeps the login.
 
 Nothing else is proven. In particular: inline guards in an action or route body, route constraint lambdas, a Grape
 `authenticate!` the project does not define, `require_login` / `doorkeeper_authorize!` from a gem, the Grape
@@ -167,10 +221,35 @@ as `delegate` / `attr_reader`):
   `authenticate!`, `authenticate?`, `authenticated?`, `performed?`, `process_action`, `redirect_to`, `head`, `render`,
   `halt`, `error!`, `throw`, `raise`, `sign_in`, or a `current_user` that is not an F4 reader; or when it reopens,
   evaluates code in, or mixes into anything under `AbstractController`, `ActionController`, `ActionDispatch`, `Devise`,
-  `Warden`, `Rack`, `Sinatra` or `Grape` (`on_load(:action_controller)` with a mixin or a `def` counts). Common
-  helper names such as `authenticate!` or `render` therefore make every route of the project `unknown`.
+  `Warden`, `Rack`, `Sinatra` or `Grape` (`on_load(:action_controller)` with a mixin or a `def` counts). Reading
+  `ActionController::Base.helpers` changes nothing and does not count. Nor does a patch of
+  `ActionController::Caching::Pages::PageCache` inside such a block, when it does not touch the request: that class of
+  the page caching gem only writes finished pages to files.
+  A plain `def` with one of these names does not count when it cannot reach a controller. That holds for the app's own
+  view helper (a module in `app/helpers/`) that no code names except `helper X`, as long as every `include` /
+  `prepend` / `extend` in the project can be read; and for the app's own class elsewhere under `app/` (not
+  `app/controllers/`, not named `...Controller`, no framework ancestor, not inherited). "Own" means that every
+  definition stands in the file Rails loads for that name (`Admin::Box` in `app/<any>/admin/box.rb`); a class reopened
+  anywhere else, or one of Ruby's own, still counts. A check that
+  uses the name itself (`redirect_to` in F3) stays unproven. In `lib/`, `config/` or a controller, a common name such
+  as `authenticate!` or `render` still makes every route of the project `unknown`.
 - F1, F2 and the Devise and Warden predicates of F3 are not proven when the project registers a Warden strategy
-  (`Warden::Strategies.add`, or a class under `Warden::Strategies` / `Devise::Strategies`).
+  (`Warden::Strategies.add`, or a class under `Warden::Strategies` / `Devise::Strategies`), or defines a method called
+  `serialize_from_session` or `serialize_into_session` anywhere: Devise asks the user model whose session it is.
+
+**Calls on a plain value.** A call on a receiver of unknown class counts as a call of every project method of that name.
+When the class is certain -- a literal, Rails' own `params` (the project assigns no `params` or `@_params` in any way, `instance_variable_set` and `send(:params=)` included), or `Rails.application.config.session_options` -- the methods
+that stand directly in one of the app's own classes, and the methods of a module object itself (`def self.x`), are left
+out: such a value cannot have them. Methods of modules, of reopened Ruby or framework classes, and methods given to any
+class from outside still count.
+
+**Methods replaced from outside a class.** `X.prepend M`, `X.include M` and `X.extend M` (also through `send`,
+`singleton_class`, `to_prepare` or a `class_eval` block), a `def` in such a block, and Ruby in a string given to
+`class_eval` / `eval`, and `attr`, `attr_*` or `delegate` given to `X` from outside (also in such a block or string, or
+through `send`), may replace a method of `X` and of everything that inherits from it (`engine/outside.py`). A check
+that may be replaced this way is not proven, and an earlier callback, or a method it calls, is read together with every
+possible replacement. A receiver that cannot be read counts for every class; a string that builds the method's name
+(`"def #{name}"`) counts for every method of the class it is given to, and is not seen when the class cannot be read.
 
 Rails middleware (`config.middleware`, `config.ru`) is read as earlier code for Rails controllers and for Sinatra and
 Grape apps, which may be mounted behind it.
@@ -179,6 +258,43 @@ Grape apps, which may be mounted behind it.
 or API (or a route helper) defines or aliases `initialize`, `process`, `process_action`, `dispatch`, `send_action`,
 `run_callbacks`, `call`, `call!`, `perform_action`, `method_missing` or `respond_to_missing?` (Sinatra also `dispatch!`,
 `route!`, `invoke`, `filter!`, `process_route`), unless that method's body is only `super` or `super(<its parameters>)`.
+
+**Conditions run too** (`engine/conditions.py`). Rails runs the `if:` / `unless:` of a callback before the login check, so a
+condition may log somebody in. It counts as code that may set the user, and no login check after it is trusted (`unknown`),
+unless every part of it is proven harmless:
+
+- literals and comparisons (`!`, `&&`, `||`, `==`, `=~`, a ternary);
+- plain reads of the request (`request.format.json?`, `request.headers[...]`, `request.path`, `params[...]`), `action_name`,
+  `controller_name`, `controller_path`;
+- the environment (`Rails.env.x?`, `ENV[...]`);
+- Devise's `devise_controller?`, `is_navigational_format?`, `user_signed_in?` and `current_user` (also for `admin`, `account`, `member`);
+- a method of the project without parameters whose whole body is read and does nothing else (`return` and `if` allowed).
+
+None of these counts when the project redefines the name, also in a Ruby or Rails class. One harmless name does not excuse the
+rest of the condition. `if: CONST`, `**OPTIONS`, `:x.to_proc`, a string of code, a local variable and a gem's method are not
+proven.
+
+The rule holds for callbacks and for `protect_from_forgery` (a `with:` that is no symbol counts too),
+`skip_forgery_protection`, `skip_before_action`, `rate_limit`, `force_ssl` and `with_options`, wherever the line stands: the
+class body, a hook, a class macro, another file. A line that no class can be told for (`base.before_action ...`, a method of
+a module) counts for every controller; a line in another class does not count. A callback whose `except:` names the action
+still has its `if:` asked, and so has one that is skipped for some actions only. A condition of a callback that comes after
+the check, or whose `only:` leaves the action out, does not count.
+
+**Skips.** `skip_before_action :x` removes `x` only when it stands in the class body, has no condition and certainly covers the
+action. With `if:` / `unless:` (also next to an `only:` for another action: Rails skips when either holds), with
+`only: CONSTANT`, or inside an `if`, a hook or a class macro, `x` may still run. If `x` can set the user, no login check after it
+is trusted; if `x` is the login check, the route is not `protected`. A class macro of the project (`def self.open_up`) that
+skips or declares callbacks makes the controllers that call it `unknown`, except when it only skips Rails' forgery check.
+
+The project's own version of a method of the forgery check (`verified_request?`, `handle_unverified_request` ...) runs before
+the login check as well and is read like an earlier callback.
+
+**A check in the action itself.** An action that turns someone away because of the user (`return head(:not_found) unless
+@post.changeable_by?(@user)`, `raise ... if current_user.nil?`) is `unknown`, not `unprotected` (`engine/refusal.py`). The
+user is `current_user` and the like, or an instance variable that an earlier callback certainly loads from the login
+session and nothing else sets. Turning away is a redirect, a `raise`, or an answer with a 4xx status other than 422. A
+check after the action has already changed data does not count, nor does one in a method that the action calls.
 
 The report's "Global auth mechanism detected" note names an `ApplicationController` authenticator only when it is
 proven; otherwise it says the authenticator is not proven.
@@ -277,7 +393,8 @@ these safe uses:
   `request.host`, `request.headers` ...; not `env`, `session`, `cookies`).
 - b. `session[<literal>] = v`, `cookies[<literal>] = v` and `cookies.signed / encrypted / permanent[<literal>] = v`
   when the key is neither an identity slot nor auth-like (the callback rule's word list) and `v` holds no handle; also
-  `session.delete(<literal>)` and `reset_session`. `response.set_cookie(key, ...)` is judged like
+  `session.delete(<literal>)`, `cookies.delete(<any>)` and `reset_session`; `cookies.each { |name, _value| ... }` when
+  the block leaves the value alone; and `request.env['exception_notifier.exception_data'] = v`. `response.set_cookie(key, ...)` is judged like
   `cookies[key] = v`.
 - c. A handle passed to the handle itself (`session[:a] = session[:b]`), when both keys are safe under b.
 - d. A write to an ivar or local that is not an identity slot, when the value holds no handle.
@@ -286,6 +403,8 @@ these safe uses:
   guard allowed. Any `||`, `or`, ternary, fallback, rescue value, `params`, `headers`, plain cookie, `.first`, `.new`,
   `.create` or literal (other than nil or false) on the right side taints. (`@current_user ||=
   User.find_by(id: session[:user_id])` before a check that reads `@current_user` is the ordinary pattern.)
+  A local counts as a trusted lookup when everything the method ever stores in it is one, also in a condition
+  (`if session[:u] && (user = User.find_by(...))`), and it is no parameter, block parameter or `rescue => e` name.
 - f. A call to a project method whose body, defaults and blocks were all read and are safe. Its parameters take the
   handles passed in and its return value carries any handle it may return. `super` goes to the next project
   definition, `alias` / `alias_method` to their targets, `attr_*` to their ivars, `self.x = v` to the writer or the
@@ -295,6 +414,16 @@ these safe uses:
   (gem code): it cannot reach the request. A receiver-less call to a name with no project definition is code the engine
   cannot read; today's answer stays (see the limits below), unless a handle is passed to it or its name is in the
   identity family.
+
+- h. Rails only: Devise's documented token login as a callback of exactly three statements, `t = params[K].presence`,
+  `u = t && M.find_by(authentication_token: t.to_s)` (or `M.find_by_authentication_token(t.to_s)`) and
+  `sign_in u, store: false if u`. `K` is a literal or a method of a model that returns one; `M` is a project class; the
+  project defines none of the methods used (a `params` method of a class outside the controller's ancestry is fine); and the
+  callback has one definition in the whole project. A bare `t` is accepted only for a Mongoid model with
+  `field :authentication_token, type: String` on Rails 5 or later: with ActiveRecord a list as the parameter can match
+  users whose token is empty, and before Rails 5 a hash is a Mongo operator. The form only signs in the holder of a
+  token, and it protects nothing by itself: the check after it decides.
+  The engine does not look at how the tokens are made.
 
 Everything else taints, including a node kind the engine does not know when a handle or an identity slot appears
 anywhere inside it: string evals, `instance_eval` / `class_eval` blocks that touch a handle, `binding`,
@@ -401,6 +530,12 @@ the first Ruby result. The engine records gaps for, among others:
 
 ## Known limits
 
+- A class macro of the project that skips the login check is not noticed when a module hook calls it
+  (`def self.included(base); base.open_up; end`), nor when it is reached through `inherited` or `super`: a false `protected`.
+  `included do open_up end` is noticed.
+- `allow_browser`, `content_security_policy`, `permissions_policy` and `http_basic_authenticate_with` with an `if:` are read
+  in the class body only, not in a class macro, a hook or another file. The `block:` of `allow_browser` is not read, nor is a
+  controller reached through a second constant (`K = ApplicationController; K.protect_from_forgery ...`).
 - Only `devise_for` keys the engine knows are evaluated; an unknown or non-literal key (for example `path_names:`) becomes an analysis gap and the default paths are assumed.
 - Haml and Slim templates are not modelled (ERB only, later plans).
 - `mount` ignores inline `constraints:` / `defaults:` options; an engine's
