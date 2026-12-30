@@ -13,6 +13,7 @@ mechanism that cannot be read is unknown (REVIEW), never protected.
 from __future__ import annotations
 
 import ast
+import copy
 import re
 from dataclasses import dataclass, field
 from typing import Optional
@@ -298,8 +299,63 @@ def _param_guards(project, module: str, func, depth: int = 3, seen: frozenset = 
     return out
 
 
+def _body(sym: Symbol) -> Symbol:
+    """`sym` without its signature: a factory called in a parameter default does not run what it defines there."""
+    node = copy.copy(sym.node)
+    node.args = ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[])
+    return Symbol(sym.module, sym.qualname, sym.kind, node, "body")
+
+
+def _denies_as_dependency(project, factory: str, depth: int, seen: frozenset):
+    """Whether a function made by `factory` runs a check when it is the dependency: what `Depends(it)` would need."""
+    def denies(node: ast.AST, at: Symbol) -> bool:
+        fn = at if at.node is node else Symbol(at.module, f"{at.qualname}.{getattr(node, 'name', '<lambda>')}",
+                                               "function", node)
+        if depth > 0 and any(s.verdict == "protects"
+                             for s in _param_guards(project, fn.module, node, depth - 1, seen)):
+            return True
+        strength = pyauth.deny_strength(project, fn if isinstance(node, ast.Lambda) else _body(fn), sent=False)
+        named = any(pyauth._is_strict_auth_name(n.rpartition(".")[2]) for n in (fn.qualname, factory))
+        return (strength == "strong" or strength == "weak" and named) and pyguards.guard_sound(project, fn, _PROFILE) \
+            and pyguards.sends_its_denials(project, fn, _PROFILE)
+
+    return denies
+
+
 def _read_named_guard(project, module: str, dotted: str, depth: int, seen: frozenset,
                       call: Optional[ast.Call] = None) -> pyauth.Guard:
+    """The guard `dotted` names; `call`: the dependency is what this call of it hands back."""
+    g = _read_definition(project, module, dotted, depth, seen, call)
+    sym = project.resolve(module, dotted, True)
+    if g.verdict != "protects" or sym is None or sym.kind not in ("function", "method", "class"):
+        return g
+    # What a dependency returns is given to the route: an error answer there stops nothing.
+    if g.symbol is not None and pyauth.deny_strength(project, g.symbol) == "strong" \
+            and (pyauth.deny_strength(project, g.symbol, sent=False) != "strong"
+                 or not pyguards.sends_its_denials(project, g.symbol, _PROFILE)):
+        return pyauth.Guard(dotted, "unknown", g.symbol, twice=g.twice, lowered=True, switched=g.switched)
+    if call is not None:
+        if pyguards.makes_a_check(project, _PROFILE, KNOWN_AUTH_INDICATORS,
+                                  _denies_as_dependency(project, dotted, depth, seen), module, call, sym):
+            return g
+    else:
+        # A class named as the dependency is run by its constructor, judged as a function is.
+        run = find_method(project, sym, "__init__") if sym.kind == "class" else sym
+        if run is None or not any(isinstance(_dep_target(c), ast.Call)
+                                  for _n, _m, c in _param_deps(project, run.module, run.node)):
+            return g
+        strength = pyauth.deny_strength(project, _body(run))
+        strict = pyauth._is_strict_auth_name(sym.qualname.rpartition(".")[2])
+        if (strength == "strong" or strength == "weak" and strict) and pyguards.guard_sound(project, run, _PROFILE):
+            return g
+        if depth > 0 and any(s.verdict == "protects"
+                             for s in _param_guards(project, run.module, run.node, depth - 1, seen | {sym})):
+            return g
+    return pyauth.Guard(dotted, "unknown", g.symbol, twice=g.twice, lowered=True, switched=g.switched)
+
+
+def _read_definition(project, module: str, dotted: str, depth: int, seen: frozenset,
+                     call: Optional[ast.Call]) -> pyauth.Guard:
     sym = project.resolve(module, dotted, True)
     if sym is not None and sym.kind == "assign" and depth > 0:
         value = getattr(sym.node, "value", None)
@@ -350,6 +406,11 @@ def _read_dep_guard(project, module: str, call: ast.Call, depth: int, seen: froz
     target = _dep_target(call)
     if target is None:
         return None
+    if isinstance(target, ast.IfExp):  # which one runs is not read; rules on a protected route still report
+        arms = [_read_dep_guard(project, module, ast.copy_location(ast.Call(call.func, [arm], []), call), depth, seen)
+                for arm in (target.body, target.orelse)]
+        return pyauth.Guard("<expression>", "unknown",
+                            lowered=any(a is not None and (a.verdict == "protects" or a.lowered) for a in arms))
     if isinstance(target, ast.Call):
         verdict = _scheme_verdict(project, module, target)
         d = dotted_name(target.func)
@@ -870,7 +931,8 @@ def _stacked_guards(project, module: str, decorators: list, skip_ids: set) -> tu
         here = project.at(module, d.node, d.dotted)
         call = d.node if isinstance(d.node, ast.Call) else None
         guards.append(pyguards.gate(
-            project, pyauth.classify_guard(project, here, d.dotted, KNOWN_AUTH_INDICATORS, call), _PROFILE))
+            project, pyauth.classify_guard(project, here, d.dotted, KNOWN_AUTH_INDICATORS, call), _PROFILE,
+            KNOWN_AUTH_INDICATORS, call is None))
     return guards, public
 
 

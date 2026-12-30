@@ -25,6 +25,7 @@ from checks import secrets
 from core.fsutil import iter_files, read_text_safe
 from core.models import EntryPoint, Finding
 from core.rulescan import make_finding, rel, scan_text
+from checks.py.lambda_flow import holds
 from checks.py.lambda_util import (HTTP as _HTTP, SUBPROCESS as _SUBPROCESS, built_string as _built_string,  # noqa: F401
                                    dotted, first_arg as _first_arg, is_handler, is_lambda_source,
                                    is_literal as _is_literal, kw as _kw)
@@ -36,11 +37,33 @@ _DESER = {"pickle.loads", "pickle.load", "cPickle.loads", "marshal.loads", "dill
           "shelve.open", "yaml.unsafe_load", "yaml.full_load"}
 _FILE_FUNCS = {"open", "os.remove", "os.unlink", "shutil.rmtree", "shutil.copy", "shutil.move", "os.rename",
                "pathlib.Path", "Path", "io.open", "codecs.open"}
-_LOG_FUNCS = re.compile(r"^(?:print|(?:logging|logger|log|LOGGER|LOG|_logger)\.(?:debug|info|warning|warn|error|exception|critical))$")
+# a logger by its name, also one held on an object (`self.logger`)
+_LOG_FUNCS = re.compile(r"^(?:print|(?:\w+\.)*(?:logging|logger|log|LOGGER|LOG|_logger|_log)\."
+                        r"(?:debug|info|warning|warn|error|exception|critical))$")
+_NAMED_LOG = re.compile(r"^(?:print|(?:logging|logger|log|LOGGER|LOG|_logger)\.(?:debug|info|warning|warn|error|exception|critical))$")
+
+
+def _logs_by_name(node: ast.AST, events: set) -> bool:
+    """`node` writes a name of `events` as it stands: the name, its text (`str`, `repr`, `json.dumps`),
+    in an f-string or beside an operator. The floor of a handler file (`_helper_findings`)."""
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, ast.Name):
+            if n.id in events:
+                return True
+        elif isinstance(n, ast.Call) and dotted(n.func) in ("json.dumps", "str", "repr"):
+            stack += n.args[:1]
+        elif isinstance(n, ast.JoinedStr):
+            stack += [v.value for v in n.values if isinstance(v, ast.FormattedValue)]
+        elif isinstance(n, ast.BinOp):
+            stack += [n.left, n.right]
+    return False
 
 
 class _Checker:
     def __init__(self, relative: str, tree: ast.Module, text: str):
+        self.named: set = set()  # lines of the calls `_logs_by_name` answers for
         self.relative = relative
         self.tree = tree
         self.text = text
@@ -120,33 +143,22 @@ class _Checker:
                 self.add("LMB-018", "low", f"Presigned URL valid for {exp.value // 3600}h",
                          "Long-lived presigned URLs are bearer tokens that can be shared/leaked. Keep them short.", c)
 
-    def logged(self, c: ast.Call, events: set, packed: frozenset = frozenset(), conf: Optional[str] = None) -> None:
-        """LMB-007 when the logging call `c` writes a name of `events` (or `args[0]` of a `*args`
-        name in `packed`). Also applied to helper functions (checks/py/lambda_helpers.py)."""
+    def logged(self, c: ast.Call, events: set, packed: frozenset = frozenset(), conf: Optional[str] = None,
+               lists: frozenset = frozenset()) -> None:
+        """LMB-007 when the logging call `c` writes what a name of `events` holds (or `args[0]` of a
+        `*args` name in `packed`; `lists` are names of the event's records). The flow of
+        checks/py/lambda_helpers.py says what each name holds; here only for code it does not walk."""
         name = dotted(c.func)
         if not (_LOG_FUNCS.match(name) or name == "print"):
             return
         args = list(c.args) + [k.value for k in c.keywords]
-        if any(self._is_raw_event(a, events, packed) for a in args):
+        if conf is None and _NAMED_LOG.match(name) and any(_logs_by_name(a, events) for a in args):
+            self.named.add(c.lineno)
+        if any(holds(a, events, packed, lists) for a in args):
             self.add("LMB-007", "low" if conf else "medium", "Whole Lambda event written to logs",
                      "The raw event includes Authorization headers, cookies, tokens and request "
                      "bodies -- all of it lands in CloudWatch for anyone with logs:GetLogEvents. Log "
                      "selected, non-sensitive fields only.", c, conf)
-
-    def _is_raw_event(self, node: ast.AST, events: set, packed: frozenset) -> bool:
-        if isinstance(node, ast.Name):
-            return node.id in events
-        if isinstance(node, ast.Subscript):
-            return (isinstance(node.value, ast.Name) and node.value.id in packed
-                    and isinstance(node.slice, ast.Constant) and node.slice.value == 0)
-        if isinstance(node, ast.Call) and dotted(node.func) in ("json.dumps", "str", "repr") and node.args:
-            return self._is_raw_event(node.args[0], events, packed)
-        if isinstance(node, ast.JoinedStr):
-            return any(isinstance(v, ast.FormattedValue) and self._is_raw_event(v.value, events, packed)
-                       for v in node.values)
-        if isinstance(node, ast.BinOp):
-            return self._is_raw_event(node.left, events, packed) or self._is_raw_event(node.right, events, packed)
-        return False
 
     @staticmethod
     def _safe_loader(c: ast.Call) -> bool:
@@ -187,7 +199,7 @@ class _Checker:
                 return
 
 
-def scan_file(path: Path, root: Path) -> tuple[list[Finding], list[EntryPoint]]:
+def scan_file(path: Path, root: Path, named: Optional[set] = None) -> tuple[list[Finding], list[EntryPoint]]:
     text = read_text_safe(path)
     relative = rel(path, root)
     findings = scan_text(text, secrets.secret_rules(), relative, "hash")
@@ -197,6 +209,8 @@ def scan_file(path: Path, root: Path) -> tuple[list[Finding], list[EntryPoint]]:
         return findings, []
     checker = _Checker(relative, tree, text)
     findings += checker.run()
+    if named is not None:
+        named.update((str(Path(relative)), line) for line in checker.named)
     entry_points = []
     for fn in ast.walk(tree):
         if is_handler(fn):
@@ -262,14 +276,28 @@ def _taint_findings(root: Path) -> list[Finding]:
     return found
 
 
-def _helper_findings(root: Path, found: list[Finding]) -> list[Finding]:
-    """LMB-007 and LMB-012 in the functions the handlers call, wherever they are: the two rules
-    above read one handler file and know only its event names."""
+def _helper_findings(root: Path, found: list[Finding], named: set) -> list[Finding]:
+    """LMB-007 and LMB-012 by the flow of the handler and of the functions it calls, wherever they
+    are. On a line that flow walked, its LMB-007 verdict replaces the one read from the names of
+    the handler file alone -- except that a line of `named`, which logs the event's own name, is
+    never silent: where the flow reads it as clean it stays, as REVIEW."""
     from checks.py.lambda_helpers import helper_findings
     from checks.py.project import get_project
+    flowed, walked = helper_findings(get_project(root), _Checker)
+    walked = {(str(Path(file)), line) for file, line in walked}
+    judged = {(str(Path(f.file)), f.line) for f in flowed if f.check_id == "LMB-007"}
+    kept = []
+    for f in found:
+        at = (str(Path(f.file)), f.line)
+        if f.check_id == "LMB-007" and at in walked:
+            if at in judged or at not in named:
+                continue
+            f.severity, f.confidence = "low", "REVIEW"
+        kept.append(f)
+    found[:] = kept
     have = {(f.check_id, str(Path(f.file)), f.line) for f in found}
     out = []
-    for f in helper_findings(get_project(root), _Checker):
+    for f in flowed:
         f.file = str(Path(f.file))
         if (f.check_id, f.file, f.line) not in have:
             out.append(f)
@@ -279,15 +307,16 @@ def _helper_findings(root: Path, found: list[Finding]) -> list[Finding]:
 def scan_project(root: Path) -> tuple[list[Finding], list[EntryPoint]]:
     findings: list[Finding] = []
     entry_points: list[EntryPoint] = []
+    named: set = set()  # (file, line) of the calls that log the event's own name
     for path in iter_files(root, (".py",)):
         text = read_text_safe(path)
         if not is_lambda_source(text):
             continue
-        f, e = scan_file(path, root)
+        f, e = scan_file(path, root, named)
         findings += f
         entry_points += e
     findings += _taint_findings(root)
-    findings += _helper_findings(root, findings)
+    findings += _helper_findings(root, findings, named)
     _terraform_context(root, findings, entry_points)
     return findings, entry_points
 
