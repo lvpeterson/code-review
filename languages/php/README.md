@@ -329,11 +329,18 @@ is not judged.
   gives the reasons, how many places were not read and the first 20 of them.
 - Values are followed through the app's own files first and through bundled
   libraries, tests and examples last. Such a file is known by its folder: one
-  named `lib`, `libs`, `library`, `vendor`, `third_party`, `test`, `example`
-  and the like, or one below the root with a licence file (`LICENSE`,
-  `COPYING.txt`) or the `composer.json` of a package. This is a guess. A file
-  in `lib` with the namespace of the app's other files is the app's own. Library
-  code that an own page calls is followed with that page.
+  named `lib`, `libs`, `library`, `third_party`, `test`, `example` and the like,
+  or one below the root with a licence file (`LICENSE`, `COPYING.txt`) or the
+  `composer.json` of a package. Library code that an own page calls is followed
+  with that page.
+- This is a guess, and in doubt a file is the app's own:
+  - A licence or a `composer.json` does not count when the folder has an entry
+    file (`index.php`, `public/index.php`, `artisan`, `bin/console`,
+    `routes/web.php` and the like) or a page that reads the request.
+  - A file in `lib` with the namespace of the app's other files is own.
+  - A file that reads the request (`$_GET`, `$_POST`, `php://input` and the
+    like, not `$_SERVER`) is own in every folder except those named
+    `third_party`, `test`, `example` and the like.
 - Following stops after a fixed amount of work (12 million steps, about six
   minutes), so two scans of the same code give the same findings on a
   fast and on a slow computer. After 3.5 million steps no more library

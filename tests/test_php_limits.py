@@ -230,3 +230,71 @@ def test_a_clock_that_ended_nothing_is_not_mentioned(write, monkeypatch):
     project = php.build(write({"z.php": QUERY}))
     scan(project)
     assert not project.clocked
+
+
+# ------------------------------------------------------------------ an app in a folder of its own
+
+PACKAGE = json.dumps({"name": "acme/backend"})
+READS = f"<?php\n$a = {GET}['a'];\n"
+READS_INSIDE = f"<?php\nclass R {{ function f() {{ return {GET}['a']; }} }}\n"
+APPS = {
+    "a composer.json without a type": {"in/composer.json": PACKAGE, "in/index.php": "<?php", "in/src/Page.php": NAMED % "Acme"},
+    "a licence": {"in/LICENSE": "MIT", "in/index.php": "<?php"},
+    "a public folder": {"in/LICENSE": "MIT", "in/public/index.php": "<?php", "in/src/a.php": "<?php"},
+    "Laravel": {"in/composer.json": PACKAGE, "in/artisan": "<?php", "in/app/a.php": "<?php"},
+    "Symfony": {"in/composer.json": PACKAGE, "in/bin/console": "<?php", "in/src/a.php": "<?php"},
+    "routes": {"in/composer.json": PACKAGE, "in/routes/web.php": "<?php", "in/app/a.php": "<?php"},
+    "a page that reads the request": {"in/LICENSE": "MIT", "in/admin/user.php": READS, "in/src/a.php": "<?php"},
+    "below a folder with a licence": {"all/LICENSE": "MIT", "all/in/index.php": "<?php", "all/in/src/a.php": "<?php"},
+    "a page that reads it in a block": {"in/LICENSE": "MIT", "in/user.php": f"<?php\nif ({GET}) {{ echo 1; }}\n"},
+}
+LIBRARIES = {
+    "it reads the request in a class": ({"in/LICENSE": "MIT", "in/a.php": "<?php", "in/R.php": READS_INSIDE}, {"in/a.php"}),
+    "a comment names it": ({"in/LICENSE": "MIT", "in/a.php": f"<?php\n// {GET}\n/** {GET} */\n# {GET}\n"}, {"in/a.php"}),
+    "only its examples are pages": ({"in/LICENSE": "MIT", "in/a.php": "<?php", "in/examples/index.php": READS,
+                                     "in/third_party/user.php": READS, "in/tests/user.php": READS},
+                                    {"in/a.php", "in/examples/index.php", "in/third_party/user.php", "in/tests/user.php"}),
+    "third_party with an entry file": ({"third_party/x/LICENSE": "MIT", "third_party/x/index.php": READS},
+                                       {"third_party/x/index.php"}),
+    "a lib folder with a page": ({"lib/x/LICENSE": "MIT", "lib/x/token.php": READS, "lib/x/a.php": "<?php"}, {"lib/x/a.php"}),
+}
+
+
+@pytest.mark.parametrize("files", APPS.values(), ids=APPS)
+def test_an_app_in_a_folder_of_its_own_is_no_library(write, files):
+    assert not order.bundled(php.build(write(files | {"tools/deploy.php": "<?php"})))
+
+
+@pytest.mark.parametrize("files, last", LIBRARIES.values(), ids=LIBRARIES)
+def test_what_is_no_sign_of_an_app(write, files, last):
+    assert order.bundled(php.build(write(files | {"z.php": "<?php"}))) == last
+
+
+@pytest.mark.parametrize("read", [f"{GET}['a']", "$_" + "POST", "$_" + "COOKIE['a']", "$_" + "FILES['a']", "$_" + "REQUEST['a']",
+                                  "filter_input(INPUT_GET, 'a')", "file_get_contents('php://input')"])
+def test_a_file_that_reads_the_request_is_the_apps_own(write, read):
+    project = php.build(write({"lib/a.php": f"<?php\nfunction f() {{ return {read}; }}\n", "lib/b.php": "<?php", "z.php": "<?php"}))
+    assert order.bundled(project) == {"lib/b.php"}
+
+
+def test_an_app_in_a_folder_that_was_cut_off_is_in_the_banner(write, monkeypatch):
+    monkeypatch.setattr(rules_taint, "SCAN_STEPS", 1500)
+    monkeypatch.setattr(rules_taint, "LIBRARY_STEPS", 600)
+    pages = {f"in/p{i}.php": BUSY for i in range(8)}
+    result = analysed(write(pages | {"in/composer.json": PACKAGE, "in/index.php": "<?php", "tools/deploy.php": "<?php"}))
+    assert "of the app's own 10 PHP files" in result.degraded and "in/p7.php" in result.degraded
+
+
+def test_a_file_in_a_library_that_reads_the_request_is_in_the_banner(write, monkeypatch):
+    monkeypatch.setattr(rules_taint, "SCAN_STEPS", 700)
+    monkeypatch.setattr(rules_taint, "LIBRARY_STEPS", 600)
+    result = analysed(write(LIBRARY | {"a.php": BUSY, "b.php": BUSY, "AAA/g.php": READS_INSIDE, "tests/g.php": READS_INSIDE}))
+    assert "AAA/g.php" in result.degraded and "tests/" not in result.degraded and "AAA/f1.php" not in result.degraded
+
+
+def test_a_huge_file_does_not_hold_up_the_guess(write):
+    project = php.build(write({"lib/a.php": f"<?php\nfunction f() {{\n{'{' * 400}{f'{GET};' * 60_000}{'}' * 400}\n}}\n",
+                               "z.php": "<?php"}))
+    begun = time.monotonic()
+    assert not order.bundled(project)
+    assert time.monotonic() - begun < 2
