@@ -1,5 +1,4 @@
-"""A line in a helper gets the verdict the same line gets in the handler file, or the difference is
-listed with its reason. Then the layouts and decorators a helper is found through."""
+"""A line in a helper gets the verdict the same line gets in the handler function. Then the layouts and decorators a helper is found through."""
 from __future__ import annotations
 
 import pytest
@@ -33,102 +32,106 @@ def helped(param, lines, arg="event"):
             "u.py": IMPORTS + f"def a({param}):\n" + body(lines)}
 
 
-MASKED_SAME_NAME = "masked: never sure; the handler file does not look at a rebinding of its own event name"
-UNREAD = "rebound to something not understood: REVIEW"
-STRIPPED = "a field was stripped in place: the rest may still be logged, never sure"
-ONE_PATH = "masked on one path only: never sure"
-
-# name, handler lines, helper parameter, helper lines, handler verdict, helper verdict, reason
+# name, handler lines, helper parameter, helper lines, the verdict of both
+# (except FLOOR: the handler file logs its own event name, so it stays REVIEW there)
 TWINS = [
-    ("raw", "print(event)", "event", "print(event)", "sure", "sure", ""),
-    ("json", "logger.info(json.dumps(event))", "event", "logger.info(json.dumps(event))", "sure", "sure", ""),
+    ("raw", "print(event)", "event", "print(event)", "sure"),
+    ("json", "logger.info(json.dumps(event))", "event", "logger.info(json.dumps(event))", "sure"),
     ("concat", "print('e: ' + json.dumps(event, default=str))", "event",
-     "print('e: ' + json.dumps(event, default=str))", "sure", "sure", ""),
-    ("percent", "logger.info('e %s' % event)", "event", "logger.info('e %s' % event)", "sure", "sure", ""),
+     "print('e: ' + json.dumps(event, default=str))", "sure"),
+    ("percent", "logger.info('e %s' % event)", "event", "logger.info('e %s' % event)", "sure"),
     ("field", "print(event['path'], event.get('httpMethod'))", "event",
-     "print(event['path'], event.get('httpMethod'))", "clean", "clean", ""),
-    ("keys", "print(list(event.keys()))", "event", "print(list(event.keys()))", "clean", "clean", ""),
-    ("masked inline", "print(redact(event))", "event", "print(redact(event))", "clean", "clean", ""),
-    ("format", "print('e {}'.format(event))", "event", "print('e {}'.format(event))", "clean", "clean", ""),
-    ("dict copy", "print(dict(event))", "event", "print(dict(event))", "clean", "clean", ""),
-    ("alias", "e = event\nprint(e)", "event", "e = event\nprint(e)", "clean", "clean", ""),
-    ("in a dict", "logger.info({'event': event})", "event", "logger.info({'event': event})", "clean", "clean", ""),
+     "print(event['path'], event.get('httpMethod'))", "clean"),
+    ("keys", "print(list(event.keys()))", "event", "print(list(event.keys()))", "clean"),
+    ("masked inline", "print(redact(event))", "event", "print(redact(event))", "clean"),
+    ("format", "print('e {}'.format(event))", "event", "print('e {}'.format(event))", "sure"),
+    ("dict copy", "print(dict(event))", "event", "print(dict(event))", "sure"),
+    ("alias", "e = event\nprint(e)", "event", "e = event\nprint(e)", "sure"),
+    ("in a dict", "logger.info({'event': event})", "event", "logger.info({'event': event})", "sure"),
     ("mask under a new name", "payload = mask(event)\nlogger.info(payload)",
-     "payload", "payload = mask(payload)\nlogger.info(payload)", "clean", "clean", ""),
+     "payload", "payload = mask(payload)\nlogger.info(payload)", "clean"),
     ("copy and pop", "data = dict(event)\ndata.pop('headers', None)\ndata.pop('body', None)\nprint(json.dumps(data))",
      "data", "data = dict(data)\ndata.pop('headers', None)\ndata.pop('body', None)\nprint(json.dumps(data))",
-     "clean", "clean", ""),
+     "clean"),
     ("deep copy and del", "data = copy.deepcopy(event)\ndel data['headers']\nprint(data)",
-     "data", "data = copy.deepcopy(data)\ndel data['headers']\nprint(data)", "clean", "clean", ""),
+     "data", "data = copy.deepcopy(data)\ndel data['headers']\nprint(data)", "clean"),
     ("one field of the body", "body = json.loads(event['body']).get('id')\nprint(body)",
-     "data", "data = json.loads(data).get('id')\nprint(data)", "clean", "clean", ""),
+     "data", "data = json.loads(data).get('id')\nprint(data)", "clean"),
     ("filtered copy", "safe = {k: v for k, v in event.items() if k != 'headers'}\nprint(safe)",
-     "event", "safe = {k: v for k, v in event.items() if k != 'headers'}\nprint(safe)", "clean", "clean", ""),
+     "event", "safe = {k: v for k, v in event.items() if k != 'headers'}\nprint(safe)", "clean"),
     ("records", "for record in event['Records']:\n    print(record)", "event",
-     "for record in event['Records']:\n    print(record)", "clean", "clean", ""),
+     "for record in event['Records']:\n    print(record)", "sure"),
     ("masked copy, original logged", "safe = mask(event)\nprint(event)", "event",
-     "safe = mask(event)\nprint(event)", "sure", "sure", ""),
+     "safe = mask(event)\nprint(event)", "sure"),
     ("mask after the log", "print(event)\nevent = mask(event)", "event",
-     "print(event)\nevent = mask(event)", "sure", "sure", ""),
+     "print(event)\nevent = mask(event)", "sure"),
     ("parsed, same data", "event = json.loads(json.dumps(event))\nprint(event)", "event",
-     "event = json.loads(json.dumps(event))\nprint(event)", "sure", "sure", ""),
+     "event = json.loads(json.dumps(event))\nprint(event)", "sure"),
     ("default for a missing event", "if not event:\n    event = {}\nprint(event)", "event",
-     "if not event:\n    event = {}\nprint(event)", "sure", "sure", ""),
+     "if not event:\n    event = {}\nprint(event)", "sure"),
     ("body parsed in place", "event['body'] = json.loads(event['body'])\nprint(event)", "event",
-     "event['body'] = json.loads(event['body'])\nprint(event)", "sure", "sure", ""),
+     "event['body'] = json.loads(event['body'])\nprint(event)", "sure"),
     ("unrelated key popped", "event.pop('source', None)\nprint(event)", "event",
-     "event.pop('source', None)\nprint(event)", "sure", "sure", ""),
+     "event.pop('source', None)\nprint(event)", "sure"),
     ("rebound, same name", "event = redact(event)\nprint(event)", "event",
-     "event = redact(event)\nprint(event)", "sure", "clean", MASKED_SAME_NAME),
+     "event = redact(event)\nprint(event)", "clean"),
     ("comprehension, same name", "event = {k: v for k, v in event.items() if k != 'headers'}\nprint(event)",
      "event", "event = {k: v for k, v in event.items() if k != 'headers'}\nprint(event)",
-     "sure", "clean", MASKED_SAME_NAME),
+     "clean"),
     ("headers overwritten", "event = {**event, 'headers': None}\nprint(event)", "event",
-     "event = {**event, 'headers': None}\nprint(event)", "sure", "clean", MASKED_SAME_NAME),
+     "event = {**event, 'headers': None}\nprint(event)", "clean"),
     ("loop variable takes the name", "for event in event['Records']:\n    print(event)", "event",
-     "for event in event['Records']:\n    print(event)", "sure", "clean", "the name is one record there"),
+     "for event in event['Records']:\n    print(event)", "sure"),
     ("unread call", "event = prepare(event)\nprint(event)", "event",
-     "event = prepare(event)\nprint(event)", "sure", "review", UNREAD),
+     "event = prepare(event)\nprint(event)", "review"),
     ("popped in place", "event.pop('headers', None)\nprint(event)", "event",
-     "event.pop('headers', None)\nprint(event)", "sure", "review", STRIPPED),
+     "event.pop('headers', None)\nprint(event)", "review"),
     ("deleted in place", "del event['headers']\nprint(event)", "event",
-     "del event['headers']\nprint(event)", "sure", "review", STRIPPED),
+     "del event['headers']\nprint(event)", "review"),
     ("popped by a loop", "for k in SECRET:\n    event.pop(k, None)\nprint(event)", "event",
-     "for k in SECRET:\n    event.pop(k, None)\nprint(event)", "sure", "review", STRIPPED),
+     "for k in SECRET:\n    event.pop(k, None)\nprint(event)", "review"),
     ("stripped through a part", "h = event.get('headers') or {}\nh.pop('Authorization', None)\nprint(event)",
      "event", "h = event.get('headers') or {}\nh.pop('Authorization', None)\nprint(event)",
-     "sure", "review", STRIPPED),
+     "review"),
     ("masked in place by a call", "redact(event)\nprint(event)", "event", "redact(event)\nprint(event)",
-     "sure", "review", STRIPPED),
+     "review"),
     ("mask in one branch", "if event.get('x'):\n    event = mask(event)\nprint(event)", "event",
-     "if event.get('x'):\n    event = mask(event)\nprint(event)", "sure", "review", ONE_PATH),
+     "if event.get('x'):\n    event = mask(event)\nprint(event)", "review"),
     ("mask in a try", "try:\n    event = mask(event)\nexcept ValueError:\n    pass\nprint(event)", "event",
-     "try:\n    event = mask(event)\nexcept ValueError:\n    pass\nprint(event)", "sure", "review", ONE_PATH),
+     "try:\n    event = mask(event)\nexcept ValueError:\n    pass\nprint(event)", "sure"),
     ("mask or the event", "event = mask(event) if PROD else event\nprint(event)", "event",
-     "event = mask(event) if PROD else event\nprint(event)", "sure", "review", ONE_PATH),
+     "event = mask(event) if PROD else event\nprint(event)", "sure"),
     ("mask under suppress", "with contextlib.suppress(Exception):\n    event = mask(event)\nprint(event)", "event",
-     "with contextlib.suppress(Exception):\n    event = mask(event)\nprint(event)", "sure", "review", ONE_PATH),
+     "with contextlib.suppress(Exception):\n    event = mask(event)\nprint(event)", "sure"),
     ("log in a finally", "try:\n    event = mask(event)\nfinally:\n    print(event)", "event",
-     "try:\n    event = mask(event)\nfinally:\n    print(event)", "sure", "review", ONE_PATH),
+     "try:\n    event = mask(event)\nfinally:\n    print(event)", "sure"),
     ("masked by its own method", "event.redact()\nprint(event)", "event", "event.redact()\nprint(event)",
-     "sure", "review", STRIPPED),
+     "review"),
     ("masked through nonlocal", "def hide():\n    nonlocal event\n    event = mask(event)\nhide()\nprint(event)",
      "event", "def hide():\n    nonlocal event\n    event = mask(event)\nhide()\nprint(event)",
-     "sure", "review", ONE_PATH),
+     "review"),
     ("masked or itself", "event = mask(event) or event\nprint(event)", "event",
-     "event = mask(event) or event\nprint(event)", "sure", "review", ONE_PATH),
+     "event = mask(event) or event\nprint(event)", "review"),
     ("secret set through a part", "h = event['headers']\nh['Authorization'] = '***'\nprint(event)", "event",
-     "h = event['headers']\nh['Authorization'] = '***'\nprint(event)", "sure", "review", STRIPPED),
+     "h = event['headers']\nh['Authorization'] = '***'\nprint(event)", "review"),
     ("copy stripped, original logged", "d = event.copy()\nd.pop('headers')\nprint(event)", "event",
-     "d = event.copy()\nd.pop('headers')\nprint(event)", "sure", "sure", ""),
+     "d = event.copy()\nd.pop('headers')\nprint(event)", "sure"),
 ]
 
 
-@pytest.mark.parametrize("name,hl,param,ul,in_handler,in_helper,reason", TWINS, ids=[t[0] for t in TWINS])
-def test_helper_against_handler_file(tmp_path, name, hl, param, ul, in_handler, in_helper, reason):
-    assert verdict(tmp_path / "h", handled(hl)) == in_handler
-    assert verdict(tmp_path / "u", helped(param, ul)) == in_helper
-    assert in_handler == in_helper or reason
+# the flow reads these as clean; a handler file that logs the name its handler gives the event is never silent
+FLOOR = {"rebound, same name", "comprehension, same name", "headers overwritten"}
+
+
+# which keys a loop takes is not known: a handler file that logs its event stays certain, a helper REVIEW
+OPEN_LOOP = {"popped by a loop"}
+
+
+@pytest.mark.parametrize("name,hl,param,ul,expected", TWINS, ids=[t[0] for t in TWINS])
+def test_helper_against_handler_file(tmp_path, name, hl, param, ul, expected):
+    assert verdict(tmp_path / "h", handled(hl)) == ("review" if name in FLOOR else
+                                                    "sure" if name in OPEN_LOOP else expected)
+    assert verdict(tmp_path / "u", helped(param, ul)) == expected
 
 
 # a part of the event, or a value made from it, handed on

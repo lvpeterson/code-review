@@ -12,6 +12,7 @@ import pytest
 import enumerator
 from checks import crypto, gitlab_ci, iam_policy, repo_files, shell, tf_graph
 from checks.dnl import files as dnl_files
+from checks.javaengine import project as java_project
 from checks.sqlcode import files as sql_files
 from core import fsutil
 from languages.go import buildfiles, files as go_files, helper as go_helper, rules_inventory, rules_sca
@@ -102,6 +103,7 @@ WALKS = {
     "dockerfiles": rules_sca._dockerfiles,
     "newer go": lambda r: (r / d / "go.mod" for d, _v in go_helper.modules_needing_newer_go(r, (1, 26, 0))),
     "repo files": lambda r: (r / f.file for f in repo_files.scan_project(r) if f.check_id == "REPO-002"),
+    "java project": lambda r: (r / f for f in java_project._walk(r) if f.endswith("A.java")),
 }
 
 

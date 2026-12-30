@@ -9,6 +9,7 @@ mapping annotation it's paired with.
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 
 import javalang
 
@@ -25,7 +26,16 @@ from checks import xml as xml_checks
 from core.base import BaseFrameworkAnalyzer
 from core.fsutil import iter_files, iter_named_files, read_text_safe
 from core.models import EntryPoint, Finding, Route, ScanResult
-from core.registry import register
+
+# The files javalang could not read, for a caller that sets this to a set before the analysis.
+unread_files: ContextVar[set[str] | None] = ContextVar("spring_unread_files", default=None)
+
+
+def _record_unread(java_file, target_path) -> None:
+    seen = unread_files.get()
+    if seen is not None:
+        seen.add(java_file.relative_to(target_path).as_posix())
+
 
 _MAPPING_ANNOTATIONS = {
     "GetMapping": "GET",
@@ -267,6 +277,7 @@ def _detect_global_security_filter_chain(target_path) -> tuple[str, int, str] | 
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             continue
 
         for _, member in tree.filter(javalang.tree.MethodDeclaration):
@@ -302,6 +313,7 @@ def _detect_method_security_enabled(target_path) -> bool:
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             continue
         for _, class_node in tree.filter(javalang.tree.ClassDeclaration):
             if {a.name for a in class_node.annotations} & _METHOD_SECURITY_ENABLING_ANNOTATIONS:
@@ -352,6 +364,7 @@ def _detect_csrf_disabled(target_path) -> list[Finding]:
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             tree = None
 
         for match in _CSRF_DISABLED_RE.finditer(text):
@@ -473,6 +486,7 @@ def _detect_unsafe_deserialization(target_path) -> list[Finding]:
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             continue
         for _, node in tree.filter(javalang.tree.Annotation):
             if node.name != "JsonTypeInfo" or not node.position:
@@ -519,6 +533,7 @@ def _detect_path_traversal_sinks(target_path) -> list[Finding]:
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             continue
         relative_file = str(java_file.relative_to(target_path))
 
@@ -555,6 +570,7 @@ def _detect_ssrf_sinks(target_path) -> list[Finding]:
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             continue
         relative_file = str(java_file.relative_to(target_path))
 
@@ -588,6 +604,7 @@ def _entity_class_names(target_path) -> set[str]:
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             continue
         for _, class_node in tree.filter(javalang.tree.ClassDeclaration):
             if "Entity" in {a.name for a in class_node.annotations}:
@@ -658,6 +675,7 @@ def _find_entry_points(target_path) -> list[EntryPoint]:
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             continue
         relative_file = str(java_file.relative_to(target_path))
 
@@ -702,6 +720,7 @@ def _detect_sql_concatenation(target_path) -> list[Finding]:
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             continue
         relative_file = str(java_file.relative_to(target_path))
 
@@ -732,6 +751,7 @@ def _detect_self_invocation_bypass(target_path) -> list[Finding]:
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             continue
         relative_file = str(java_file.relative_to(target_path))
 
@@ -779,6 +799,7 @@ def _detect_insecure_cookies(target_path) -> list[Finding]:
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             tree = None
         relative_file = str(java_file.relative_to(target_path))
 
@@ -803,6 +824,7 @@ def _detect_open_redirect_sinks(target_path) -> list[Finding]:
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             continue
         relative_file = str(java_file.relative_to(target_path))
 
@@ -1108,6 +1130,7 @@ def _detect_cors_wildcards(target_path) -> list[Finding]:
         try:
             tree = javalang.parse.parse(text)
         except Exception:
+            _record_unread(java_file, target_path)
             continue
         relative_file = str(java_file.relative_to(target_path))
 
@@ -1122,8 +1145,11 @@ def _detect_cors_wildcards(target_path) -> list[Finding]:
     return findings
 
 
-@register("java", "spring")
 class SpringAnalyzer(BaseFrameworkAnalyzer):
+    # not registered: `spring_combined.SpringCombinedAnalyzer` runs it
+    language = "java"
+    framework = "spring"
+
     def find_routes(self) -> list[Route]:
         routes: list[Route] = []
 
@@ -1132,6 +1158,7 @@ class SpringAnalyzer(BaseFrameworkAnalyzer):
             try:
                 tree = javalang.parse.parse(text)
             except Exception:
+                _record_unread(java_file, self.target_path)
                 # javalang chokes on some valid-but-uncommon syntax (newer
                 # language features, malformed snippets, etc) -- skip rather
                 # than aborting the whole scan over one file.

@@ -223,6 +223,22 @@ def test_an_option_that_is_only_read_stays_protected(tmp_path, framework, case):
     _protected(tmp_path, framework, _option(framework, _READ[case]))
 
 
+@pytest.mark.parametrize("framework", ["flask", "django"])
+@pytest.mark.parametrize("given,behind,runs", [("['login']", False, True), ("['login']", True, True),
+                                               ("[]", False, True), ("[]", True, False)])
+def test_a_name_the_wrapper_makes_from_a_list_option_does_not_stop_the_scan(tmp_path, framework, given, behind, runs):
+    arg, user, deny = ("", "session.get('user_id')", "abort(401)") if framework == "flask" \
+        else ("request, ", "request.user.is_authenticated", "raise PermissionDenied")
+    guard = "    " if behind else ""
+    checks = ((_F if framework == "flask" else _DJ) +
+              f"def require_login(flags):\n    def d(f):\n        def w({arg}*a, **k):\n            n = len(flags)\n"
+              + ("            if n:\n" if behind else "")
+              + f"            {guard}if not {user}: {deny}\n"
+              f"            return f({arg}*a, **k)\n        return w\n    return d\n")
+    files = _files(framework, checks, f"@require_login({given})\n")
+    (_protected if runs else _not_protected)(tmp_path, framework, files)
+
+
 # -- A-3: every function a decorator can hand back ----------------------------------------------
 
 def _wrappers(framework, inner, tail, head="strict=True", given="strict=True"):
@@ -343,7 +359,10 @@ def test_a_denial_that_may_be_ended_is_not_proof(tmp_path, framework, case):
 @pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
 @pytest.mark.parametrize("case", sorted(_STILL))
 def test_a_denial_that_nothing_ends_stays_protected(tmp_path, framework, case):
-    _protected(tmp_path, framework, _guarded(framework, _FIRST + _STILL[case]))
+    files = _guarded(framework, _FIRST + _STILL[case])
+    if framework == "fastapi" and case == "handler-returns-an-error":  # a dependency's answer goes to the route
+        return _not_protected(tmp_path, framework, files)
+    _protected(tmp_path, framework, files)
 
 
 @pytest.mark.parametrize("handler", ["except ValueError:\n    pass", "finally:\n    return None"])
@@ -423,7 +442,10 @@ def test_a_handler_for_one_kind_of_error_ends_a_denial(tmp_path, framework, case
 @pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
 @pytest.mark.parametrize("case", sorted(_B1_STILL))
 def test_a_handler_that_answers_or_raises_keeps_the_check(tmp_path, framework, case):
-    _protected(tmp_path, framework, _narrow(framework, _B1_STILL[case], "enabled=True"))
+    files = _narrow(framework, _B1_STILL[case], "enabled=True")
+    if framework == "fastapi" and case in ("returns-401", "redirects"):  # a dependency's answer goes to the route
+        return _not_protected(tmp_path, framework, files)
+    _protected(tmp_path, framework, files)
 
 
 _LOADED = ("def load(request):\n    try:\n        request.who = " + _DECODE
@@ -864,3 +886,144 @@ def test_a_middleware_method_that_swallows_its_check_is_not_proof(tmp_path, case
 @pytest.mark.parametrize("case", sorted(_CHECKED_METHOD))
 def test_a_correct_middleware_method_stays_protected(tmp_path, case):
     _protected(tmp_path, "fastapi", _CHECKED_METHOD[case])
+
+
+# -- a check that is made by a call, handed back by a decorator, and may be ended ---------------
+
+_OFF = "import settings\nCFG = settings.CFG\nclass Off(Exception):\n    pass\n"
+_SWALLOWED = {
+    "nested-try": "try:\n    try:\n        if not {U}: {D}\n    finally:\n        pass\nexcept Exception:\n    pass",
+    "mixed-handlers": "try:\n    if not {U}: raise Off()\nexcept KeyError:\n    {D}\nexcept Off:\n    pass",
+    "helper": "helper(request)",
+}
+_CHECKS = {"plain": "if not {U}: {D}", "good-helper": "sound(request)", "handlers-deny":
+           "if not {U}: {D}\ntry:\n    try:\n        if CFG: raise Off()\n    finally:\n        pass\nexcept Off:\n    {D}"}
+
+
+def _fill(framework, text, depth):
+    user, deny = {"flask": ("session.get('user_id')", "abort(401)"),
+                  "fastapi": ("request.session.get('user')", "raise HTTPException(401)"),
+                  "django": ("request.user.is_authenticated", "raise PermissionDenied")}[framework]
+    return "".join("    " * depth + line.replace("{U}", user).replace("{D}", deny) + "\n" for line in text.splitlines())
+
+
+def _helpers(framework):
+    head = {"flask": _F + "from flask import request\n", "fastapi": "", "django": _DJ}[framework]
+    return (head + _OFF
+            + "def helper(request):\n" + _fill(framework, "try:\n    if not {U}: {D}\nexcept Exception:\n    pass", 1)
+            + "def sound(request):\n" + _fill(framework, "if not {U}: {D}", 1))
+
+
+def _made(framework, kind, body):
+    """A login check made by a call of a function or a class, and what uses it on the route."""
+    pre = _helpers(framework)
+    if framework == "fastapi":
+        if kind == "function":
+            made = "def require(role):\n    def dep(request: Request):\n" + _fill(framework, body, 2) + "    return dep\n"
+        else:
+            made = ("class require:\n    def __init__(self, role):\n        self.role = role\n"
+                    "    def __call__(self, request: Request):\n" + _fill(framework, body, 2))
+        return _files(framework, pre + made, "u=Depends(require('x'))")
+    arg = "" if framework == "flask" else "request, "
+    if kind == "function":
+        made = ("def require(role):\n    def d(f):\n" + f"        def w({arg}*a, **k):\n" + _fill(framework, body, 3)
+                + f"            return f({arg}*a, **k)\n        return w\n    return d\n")
+    else:
+        made = ("class require:\n    def __init__(self, role):\n        self.role = role\n    def __call__(self, f):\n"
+                + f"        def w({arg}*a, **k):\n" + _fill(framework, body, 3)
+                + f"            return f({arg}*a, **k)\n        return w\n")
+    return _files(framework, pre + made, "@require('x')\n")
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("kind", ["function", "class"])
+@pytest.mark.parametrize("case", sorted(_SWALLOWED))
+def test_a_made_check_that_may_be_ended_is_not_proof(tmp_path, framework, kind, case):
+    _not_protected(tmp_path, framework, _made(framework, kind, _SWALLOWED[case]))
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("kind", ["function", "class"])
+@pytest.mark.parametrize("case", sorted(_CHECKS))
+def test_a_made_check_that_nothing_ends_stays_protected(tmp_path, framework, kind, case):
+    _protected(tmp_path, framework, _made(framework, kind, _CHECKS[case]))
+
+
+def _switched(framework, body, tail):
+    """A login decorator, or for FastAPI a dependency factory, that hands back something else on a setting."""
+    pre = _helpers(framework)
+    if framework == "fastapi":
+        made = ("def require():\n    def dep(request: Request):\n" + _fill(framework, body, 2)
+                + "    def other(request: Request):\n" + _fill(framework, "if not {U}: {D}", 2) + f"    {tail}\n")
+        return _files(framework, pre + made, "u=Depends(require())")
+    arg = "" if framework == "flask" else "request, "
+    made = ("def need(f):\n" + f"    def dep({arg}*a, **k):\n" + _fill(framework, body, 2)
+            + f"        return f({arg}*a, **k)\n" + f"    def other({arg}*a, **k):\n"
+            + _fill(framework, "if not {U}: {D}", 2) + f"        return f({arg}*a, **k)\n    {tail}\n")
+    return _files(framework, pre + made, "@need\n")
+
+
+_TAILS = {"bare": "if settings.DEBUG:\n        return {BARE}\n    return dep",
+          "either": "return other if settings.DEBUG else dep", "only": "return dep"}
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("tail", sorted(_TAILS))
+@pytest.mark.parametrize("case", sorted(_SWALLOWED))
+def test_a_check_handed_back_on_a_setting_that_may_be_ended(tmp_path, framework, tail, case):
+    text = _TAILS[tail].replace("{BARE}", "lambda: None" if framework == "fastapi" else "f")
+    _not_protected(tmp_path, framework, _switched(framework, _SWALLOWED[case], text))
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+def test_a_check_handed_back_that_nothing_ends_stays_protected(tmp_path, framework):
+    _protected(tmp_path, framework, _switched(framework, "if not {U}: {D}", _TAILS["only"]))
+
+
+def _hooked(framework, kind, body, call):
+    """A hook or a middleware class's own method that runs a check made by a call."""
+    pre = _helpers(framework)
+    if kind == "function":
+        pre += "def require(role):\n    def dep(request):\n" + _fill(framework, body, 2) + "    return dep\n"
+    else:
+        pre += ("class require:\n    def __init__(self, role):\n        self.role = role\n"
+                "    def __call__(self, request):\n" + _fill(framework, body, 2))
+    pre += "check = require('x')\n"
+    if framework == "flask":
+        return {"svc/app.py": "from flask import Flask\n" + pre + _FAPP + "@app.before_request\ndef gate():\n"
+                              f"    {call}\n@app.route('/p')\ndef p():\n    return 'x'\n"}
+    if framework == "fastapi":
+        return _mw(_dispatch("self.load(request)") + _method("load", call), pre)
+    return _files(framework, "", "", {
+        "svc/settings.py": "ROOT_URLCONF = 'urls'\nMIDDLEWARE = ['mw.G']\n",
+        "svc/mw.py": pre + "class G:\n    def __init__(self, g): self.g = g\n    def load(self, request):\n"
+                     f"        {call}\n    def __call__(self, request):\n        self.load(request)\n"
+                     "        return self.g(request)\n"})
+
+
+_CALLS = {"named": "check(request)", "inline": "require('x')(request)"}
+
+
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+@pytest.mark.parametrize("kind", ["function", "class"])
+@pytest.mark.parametrize("call", sorted(_CALLS))
+@pytest.mark.parametrize("case", sorted(_SWALLOWED))
+def test_a_hook_that_runs_a_made_check_that_may_be_ended(tmp_path, framework, kind, call, case):
+    _not_protected(tmp_path, framework, _hooked(framework, kind, _SWALLOWED[case], _CALLS[call]))
+
+
+# A real check made by a class, or held under a name, is for review in a hook on either branch alone.
+@pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
+def test_a_hook_that_runs_a_made_check_that_nothing_ends(tmp_path, framework):
+    _protected(tmp_path, framework, _hooked(framework, "function", "if not {U}: {D}", _CALLS["inline"]))
+
+
+def test_helpers_that_call_each_other_are_judged_in_time(tmp_path):
+    helpers = "".join(f"def h{i}(x):\n" + "".join(f"    h{j}(x)\n" for j in range(40) if j != i)
+                      + "    if not x: abort(401)\n" for i in range(40))
+    inner = "".join(f"    def i{i}(*a):\n" + "".join(f"        i{j}(*a)\n" for j in range(20) if j != i)
+                    + "        h0(session.get('user_id'))\n        return f(*a)\n" for i in range(20))
+    files = _files("flask", _F + helpers + "def need(f):\n" + inner + "    return i0\n", "@need\n")
+    start = time.time()
+    _result(tmp_path, "flask", files)
+    assert time.time() - start < 60

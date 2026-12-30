@@ -722,6 +722,7 @@ class RouteInfo:
     module: str = ""                                  # module of the urls.py entry (resolves `as_view(...)` kwargs)
     unread: str = ""                                  # the view's name, when it comes from an unparsed file
     twice: bool = False                               # the view's name stands for more than one view
+    optioned: set = field(default_factory=set)        # wrappers also given keyword arguments
 
 
 @dataclass
@@ -743,39 +744,20 @@ class Resolver:
 
     # -- generic guard classification --
 
-    def _classify(self, module: str, dotted: str, call: Optional[ast.Call]) -> tuple:
-        """(Guard | None, public, login_not_required) for a decorator / wrapper by dotted name."""
+    def _classify(self, module: str, dotted: str, call: Optional[ast.Call], optioned: bool = False) -> tuple:
+        """(Guard | None, public, login_not_required) for a decorator / wrapper by dotted name. `optioned`: a wrapper
+        given options beside the view, so it does not run with its defaults."""
         leaf = _leaf(dotted)
         if leaf in pyauth.PUBLIC_MARKERS:
             return None, True, leaf == "login_not_required"
         if dotted == "<expression>":
             return pyauth.Guard(dotted, "unknown"), False, False
         if leaf == "user_passes_test" and self.project.resolve(module, dotted, True) is None:
-            return self._upt(module, call), False, False
+            return guards.user_test(self.project, module, call, PROFILE), False, False
         g = guards.gate(self.project, pyauth.classify_guard(self.project, module, dotted, _DECORATOR_KNOWN, call),
-                        PROFILE)
+                        PROFILE, _DECORATOR_KNOWN,
+                        call is None and not optioned)
         return g, False, False
-
-    def _upt(self, module: str, call: Optional[ast.Call]) -> pyauth.Guard:
-        arg = sym = None
-        if call is not None:
-            arg = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "test_func"), None)
-        ok = False
-        if isinstance(arg, ast.Lambda):
-            ps = arg.args.posonlyargs + arg.args.args
-            ok = bool(ps) and guards.predicate_sound(self.project, module, arg, PROFILE, None, {ps[0].arg})
-        elif arg is not None:
-            d = dotted_name(arg)
-            sym = self.project.resolve(module, d) if d else None
-            if sym is not None and sym.kind in ("function", "method"):
-                ps = sym.node.args.posonlyargs + sym.node.args.args
-                ok = bool(ps) and guards.predicate_sound(self.project, sym.module, sym.node, PROFILE, sym, {ps[0].arg})
-        twice = arg is not None and (
-            pyauth.shaky(self.project, Symbol(module, f"<lambda>@{arg.lineno}", "function", arg))
-            if isinstance(arg, ast.Lambda) else
-            bool(dotted_name(arg)) and self.project.ambiguous(module, dotted_name(arg))
-            or sym is not None and sym.kind in ("function", "method") and pyauth.shaky(self.project, sym))
-        return pyauth.Guard("user_passes_test", "protects" if ok and not twice else "unknown", twice=twice)
 
     def _expr_guards(self, module: str, expr: ast.AST) -> tuple:
         """Guards for a decorator expression that may be a list/tuple of decorators."""
@@ -955,7 +937,7 @@ class Resolver:
         if info is None:
             return res
         for dotted, factory, module in info.wrappers:
-            g, p, l = self._classify(module, dotted, factory)
+            g, p, l = self._classify(module, dotted, factory, dotted in info.optioned)
             if g is not None:
                 res.guards.append(g)
             res.public, res.login_not_required = res.public or p, res.login_not_required or l

@@ -1,8 +1,9 @@
-"""Where the Lambda event and the caught exceptions go, so LMB-007 and LMB-012 apply in helpers.
+"""Where the Lambda event and the caught exceptions go, for LMB-007 and LMB-012 in the handler
+function and in what it calls.
 
-The two rules live in checks/aws_lambda.py (`_Checker.logged`, `.returned`, `.except_handler`) and
-read one handler file at a time. This module only says which functions to apply them to, and with
-which names:
+The findings are written by checks/aws_lambda.py (`_Checker.logged`, `.returned`, `.add`), and
+checks/py/lambda_flow.py says what each name holds. This module says which functions to walk, and
+with which names:
 
 - a function a handler reaches through the call graph: the parameters that are handed the event (or
   its headers, body or requestContext) or the caught exception, and whether its result is part of the
@@ -18,7 +19,8 @@ from collections import deque
 from typing import Optional
 
 from checks.py.callgraph import _dotted, find_method
-from checks.py.lambda_flow import MAYBE, SURE, Flow, View, holds, root
+from checks.py.lambda_flow import (MAYBE, SURE, Flow, TextFlow, View, holds, is_copy, is_records, is_whole,
+                                   root)
 from checks.py.lambda_imports import PackagedImports, packaging_root
 from checks.py.lambda_util import is_handler, is_lambda_source
 from checks.py.project import PyProject, Symbol
@@ -48,6 +50,10 @@ class _Fn:
         self.packed: set = set()  # `*args` names whose first item is the event
         self.maybe: set = set()   # parameter names that may still hold it: REVIEW only
         self.bags: set = set()    # a wrapper's `**kwargs`: the handler's arguments by name
+        self.copies: set = set()     # of `events`, the ones handed a copy
+        self.originals: set = set()  # and the ones handed the object itself
+        self.lists: set = set()      # parameter names holding the event's records
+        self.wholes: set = set()     # parameter names holding the whole event, headers and all
         self.errors: set = set()  # parameter names holding a caught exception
         self.in_except = False    # called while an exception is handled
         self.reply = False        # its result is part of a handler's reply
@@ -62,7 +68,8 @@ class _Fn:
 
     def sig(self) -> tuple:
         return len(self.events), len(self.packed), len(self.maybe), len(self.errors), self.in_except, self.reply, self.proven, len(self.told), \
-            self.told_except, self.whole, len(self.slots)
+            self.told_except, self.whole, len(self.slots), len(self.copies), len(self.originals), len(self.lists), \
+            len(self.wholes)
 
 
 def _own_nodes(fn):
@@ -142,20 +149,26 @@ def _excepts(fn) -> dict:
     return out
 
 
-def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, env: dict, errors: set, told: set, unbound: bool,
+def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, flow: Flow, errors: set, told: set, unbound: bool,
                edge: bool) -> None:
     """Bind the arguments of `call` that hold the event or an exception to the callee's parameters."""
     lay = param_layout(callee.sym)
     args = list(call.args)[1 if unbound else 0:]
 
+    env = flow.env
     names, packed = View(env, SURE), View(env, SURE, state.packed)
     may, may_packed = View(env, MAYBE), View(env, MAYBE, state.packed)
 
     def give(param: str, value) -> None:
-        if edge and holds(value, names, packed):
+        if edge and holds(value, names, packed, flow.lists):
             callee.events.add(param)
-        elif holds(value, may, may_packed):
+            (callee.copies if is_copy(value, flow.copies) else callee.originals).add(param)
+        elif holds(value, may, may_packed, flow.lists):
             callee.maybe.add(param)
+        if is_records(value, may, flow.lists):
+            callee.lists.add(param)
+        if is_whole(value, flow.wholes):
+            callee.wholes.add(param)
         if isinstance(value, ast.Name) and value.id in errors:
             callee.errors.add(param)
             if value.id in told:
@@ -174,7 +187,7 @@ def _hand_over(state: _Fn, callee: _Fn, call: ast.Call, env: dict, errors: set, 
             give(lay.pos[i], a)
         elif lay.vararg:
             give(lay.vararg, a)
-            if i == len(lay.pos) and holds(a, may, may_packed):
+            if i == len(lay.pos) and holds(a, may, may_packed, flow.lists):
                 callee.packed.add(lay.vararg)
     for k in call.keywords:
         if k.arg is None:
@@ -221,6 +234,7 @@ def _decorator(d, deco: Symbol, proven: bool) -> list:
         params = [a.arg for a in w.args.posonlyargs + w.args.args if a.arg not in ("self", "cls")]
         if params:
             state.events.add(params[0])
+            state.wholes.add(params[0])
         elif w.args.vararg:
             state.events.add(w.args.vararg.arg)
             state.packed.add(w.args.vararg.arg)
@@ -261,11 +275,16 @@ def _reaching(state: _Fn, ret: ast.Return) -> Optional[ast.Return]:
     return ast.copy_location(ast.Return(value=ast.copy_location(ast.Tuple(elts=kept, ctx=ast.Load()), ret)), ret)
 
 
-def _walk(state: _Fn, visit, event_names: set) -> None:
-    Flow(state.sym.node, state.events, state.maybe, state.packed, visit, state.bags, event_names).run()
+def _walk(state: _Fn, visit, event_names: set, eventish: set, maybe=frozenset()) -> None:
+    """`visit(call, flow)` for every call of the function; `eventish`: in a handler file, the names
+    its handlers give the event."""
+    flow = Flow(state.sym.node, state.events, state.maybe | maybe, state.packed, lambda call, env: visit(call, flow),
+                state.bags, event_names, eventish, state.copies - state.originals, state.lists, state.wholes)
+    flow.run()
 
 
-def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, packaged: PackagedImports) -> dict:
+def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, packaged: PackagedImports,
+           handler_modules: set) -> dict:
     """id(function node) -> _Fn for everything the handlers call (a monotone worklist)."""
     states: dict = {}
     todo: deque = deque()  # first in, first out: callers settle before what they call
@@ -289,6 +308,7 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, pack
         have = state_of(seed.sym)
         before = have.sig()
         have.events |= seed.events
+        have.wholes |= seed.wholes
         have.packed |= seed.packed
         have.bags |= seed.bags
         have.reply |= seed.reply
@@ -317,7 +337,7 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, pack
             if found is None:
                 found = wrapped[key] = {id(c): ts for c, ts in calls_with_targets(project, state.sym)}
 
-            def visit(call, env):
+            def visit(call, flow):
                 targets, edge = found.get(id(call), ()), True
                 if not targets:
                     targets, edge = _packaged_targets(project, packaged, state.sym.module, call)
@@ -338,7 +358,7 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, pack
                         owner = _dotted(call.func.value)
                         ref = project.resolve(state.sym.module, owner) if owner else None
                         unbound = ref is not None and ref.kind == "class"
-                    _hand_over(state, callee, call, env, errors, told, unbound, edge)
+                    _hand_over(state, callee, call, flow, errors, told, unbound, edge)
                     callee.proven |= edge
                     callee.in_except |= state.in_except or handled is not None
                     callee.reply |= state.reply and id(call) in flowing
@@ -348,7 +368,7 @@ def _reach(project: PyProject, seeds: list, skipped: set, event_names: set, pack
                     callee.told_except |= direct and (state.told_except or handled is not None)
                     settle(callee, before)
 
-            _walk(state, visit, event_names)
+            _walk(state, visit, event_names, event_names if state.sym.module in handler_modules else set())
         except Exception:
             get_summaries(project).failed.append(state.sym)
     return states
@@ -472,8 +492,8 @@ def _quick(fn) -> tuple:
     params = {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs} & {"event", *_TABLE_EVENTS}
     if params:
         params &= {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
-    returns = any(isinstance(h, ast.ExceptHandler) and any(isinstance(n, ast.Return) for n in ast.walk(h))
-                  for h in ast.walk(fn))
+    nodes = list(ast.walk(fn))  # the text may be kept and returned after the `except`
+    returns = any(isinstance(h, ast.ExceptHandler) for h in nodes) and any(isinstance(n, ast.Return) for n in nodes)
     return params, returns
 
 
@@ -485,8 +505,9 @@ class _Among:
         return any(name in s for s in self.sets)
 
 
-def helper_findings(project: PyProject, checker_cls) -> list:
-    """LMB-007 and LMB-012 for the functions of a Lambda project, by what they are handed."""
+def helper_findings(project: PyProject, checker_cls) -> tuple:
+    """LMB-007 and LMB-012 for the functions of a Lambda project, by what they are handed, and the
+    (file, line) of every call whose LMB-007 verdict this gives."""
     modules = {m.name: m for m in app_modules(project) if m.pf.tree is not None}
     seeds: list = []
     handler_modules: set = set()
@@ -501,15 +522,17 @@ def helper_findings(project: PyProject, checker_cls) -> list:
                 state = _Fn(sym)
                 params = [a.arg for a in sym.node.args.args if a.arg not in ("self", "cls")]
                 state.events.update(params[:1])
+                state.wholes.update(params[:1])
                 state.reply = state.whole = state.proven = True
                 seeds += [state] + _wrappers(project, sym, packaged, decorators)
     if not seeds:
-        return []
+        return [], set()
     # a local of this name is the event in the handler file, and so here
     names_of_the_event = {n for s in seeds if s.sym.module in handler_modules and is_handler(s.sym.node)
                           for n in s.events}
     skipped = {m.name for m in project.iter_modules(include_tests=True)} - set(modules)
-    states = _reach(project, seeds, skipped, names_of_the_event, packaged)
+    states = _reach(project, seeds, skipped, names_of_the_event, packaged, handler_modules)
+    walked: set = set()
 
     checkers: dict = {}
     probes: dict = {}
@@ -528,33 +551,68 @@ def helper_findings(project: PyProject, checker_cls) -> list:
         if len(c.findings) == before:
             c.returned(node, *may, "REVIEW")
 
-    def apply(c, state: _Fn, conf: Optional[str]) -> None:
+    def apply(c, state: _Fn, conf: Optional[str], judged: Optional[set] = None) -> None:
         conf = conf if state.proven else "REVIEW"
+        fn = state.sym.node
         try:
-            params = state.events | state.maybe
-            among = _Among(params, names_of_the_event)
+            eventish = names_of_the_event if state.sym.module in handler_modules else set()
+            # a parameter named like the event that is not shown to be handed it
+            unshown = {p.arg for p in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs
+                       if p.arg in eventish} - state.events
 
-            def visit(call, env):
-                before = len(c.findings)
-                c.logged(call, View(env, SURE, among), View(env, SURE, state.packed), conf)
+            def visit(call, flow):
+                env, before = flow.env, len(c.findings)
+                if judged is not None:
+                    judged.add((c.relative, call.lineno))
+                c.logged(call, View(env, SURE), View(env, SURE, state.packed), conf, flow.lists)
                 if len(c.findings) == before:
-                    c.logged(call, View(env, MAYBE, among), View(env, MAYBE, state.packed), "REVIEW")
+                    c.logged(call, View(env, MAYBE), View(env, MAYBE, state.packed), "REVIEW", flow.lists)
 
-            _walk(state, visit, names_of_the_event)
-            for n in ast.walk(state.sym.node):
-                if state.reply and isinstance(n, ast.ExceptHandler):
+            _walk(state, visit, names_of_the_event, eventish, unshown)
+            if not state.reply:
+                return
+            handlers = [n for n in ast.walk(fn) if isinstance(n, ast.ExceptHandler)]
+            for n in ast.walk(fn):
+                if isinstance(n, ast.ExceptHandler):
                     for ret in ast.walk(n):
                         if isinstance(ret, ast.Return):
                             returned(c, ret, _reaching(state, ret), ({n.name}, True), ({n.name}, True), conf)
-                elif state.reply and isinstance(n, ast.Return) and (state.errors or state.in_except):
+                elif isinstance(n, ast.Return) and (state.errors or state.in_except):
                     returned(c, n, n if state.whole else None, (state.told, state.told_except),
                              (state.errors, state.in_except), conf)
+            if handlers or state.errors or state.in_except:
+                kept_text(c, state, conf)
         except Exception:  # an expression too deep to read: the other functions are still checked
             get_summaries(project).failed.append(state.sym)
 
+    def kept_text(c, state: _Fn, conf: Optional[str]) -> None:
+        """LMB-012 for text that was kept in a name, a key or an attribute and is then returned."""
+        def found(ret, level) -> None:
+            shown = _reaching(state, ret)
+            sure = level == SURE and shown is not None and flow.level(shown.value, True) == SURE \
+                and state.errors <= state.told
+            c.add("LMB-012", "low", "Exception details returned to the caller",
+                  "Stack traces / exception messages reveal internals (paths, SQL, ARNs, library "
+                  "versions). Log them, return a generic error and a request id.", ret, conf if sure else "REVIEW")
+
+        flow = TextFlow(state.sym.node, state.errors, state.in_except, found)
+        flow.run()
+
     for state in states.values():
         if state.sym.module in modules and isinstance(state.sym.node, _DEFS):
-            apply(checker(state.sym.module, checkers), state, None)
+            apply(checker(state.sym.module, checkers), state, None, walked)
+
+    # the rest of a handler file: there a name the handlers give the event is the event
+    for name in handler_modules:
+        for sym in _project_symbols(name, modules[name].pf.tree):
+            if sym.kind not in ("function", "method") or id(sym.node) in states:
+                continue
+            state = _Fn(sym)
+            state.events = {p.arg for p in sym.node.args.posonlyargs + sym.node.args.args
+                            + sym.node.args.kwonlyargs} & names_of_the_event
+            state.wholes = set(state.events)
+            state.proven = True
+            apply(checker(name, checkers), state, None, walked)
 
     # functions no handler is seen to call
     packages = {modules[m].pf.rel.replace("\\", "/").rpartition("/")[0] for m in handler_modules}
@@ -582,6 +640,7 @@ def helper_findings(project: PyProject, checker_cls) -> list:
                     continue
                 state = _Fn(sym)
                 state.events = names
+                state.wholes = set(names)
                 state.reply = returns and not table_only
                 probe = checker(name, probes)
                 before = len(probe.findings)
@@ -601,4 +660,4 @@ def helper_findings(project: PyProject, checker_cls) -> list:
     for f in sorted(found, key=lambda f: f.confidence is not None):  # a proven one is listed first
         if f.check_id in ("LMB-007", "LMB-012"):
             out.setdefault((f.check_id, str(f.file), f.line), f)
-    return [out[k] for k in sorted(out)]
+    return [out[k] for k in sorted(out)], walked

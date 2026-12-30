@@ -1,0 +1,155 @@
+"""The live `("java", "spring")` analyzer: the engine's Spring routes, entry points and findings,
+plus every finding of the older `SpringAnalyzer` that the engine does not replace."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from checks.javaengine.findings import java_finding
+from core.fsutil import iter_files
+from core.models import Finding, Route, ScanResult
+from core.registry import register
+
+from . import engine_analyzers, spring_analyzer
+
+# The older rules the engine does itself: AUTH-001 (JAVA-AUTHZ-001) and AUTH-002 (JAVA-AUTHZ-003).
+# CSRF, actuator and cookie flags (AUTH-003..006) have no engine rule, so they stay.
+REPLACED = {"AUTH-001", "AUTH-002"}
+
+_PARSER_CHECKS = (
+    "IDOR (IDOR-001), request validation (VALID-001/002), mass assignment (MASS-001), sort field "
+    "allowlisting (SORT-001), XML/XXE media types (XML-001), CORS (CONFIG), @JsonTypeInfo "
+    "deserialization (DESER-001), path traversal (PATH-001), SSRF (SSRF-001), SQL concatenation "
+    "(SQLI-001), open redirect (REDIRECT-001) and proxy self-invocation (PROXY-001)")
+_ALL_CHECKS = (
+    _PARSER_CHECKS + ", command execution (CMD-001), Jackson default typing (DESER-001), CSRF disabled "
+    "(AUTH-003), actuator exposure (AUTH-004/005), cookie flags (AUTH-006) and the framework version")
+
+
+def _not_run(description: str, file: str) -> Finding:
+    return java_finding("JAVA-PARSE-002", "medium", "Older Spring checks did not run",
+                        description, file, 1, confidence="REVIEW")
+
+
+def _unread(file: str) -> Finding:
+    return _not_run(
+        f"{file} could not be read by the older Java parser, so these checks did not run on it: "
+        f"{_PARSER_CHECKS}. What other files' checks learn from it (entity classes for mass assignment) "
+        "is missing too. Text searches (command execution, CSRF, cookie flags, Jackson default typing) "
+        "still ran, but judged CSRF and cookie flags on the whole file, so a flag set elsewhere in it "
+        "may hide one. The engine's routes and authentication results are not affected. Review this "
+        "file by hand.", file)
+
+
+class _Matcher:
+    """The engine route that an older route-tied finding belongs to."""
+
+    def __init__(self, model, routes: list[Route]):
+        self.model = model
+        self.routes = routes
+
+    def find(self, old: Route) -> Route | None:
+        path = old.path.rstrip("/")
+        methods = set(old.methods)
+        found = [r for r in self.routes if r.path.rstrip("/") == path and methods & set(r.methods)]
+        file = old.file.replace("\\", "/")
+        same = [r for r in found if file in (r.file, r.meta.get("controller_file"))]
+        if same:
+            found = same
+        else:   # never across modules: the same path there is another application
+            module = self.model.module_of(file).dir
+            found = [r for r in found if self.model.module_of(r.file).dir == module]
+        if not any(r.handler_name == old.handler_name for r in same):
+            # the engine's path carries the context path, the older one does not
+            prefixed = [r for r in self.routes
+                        if r.meta.get("security_path", r.path).rstrip("/") == path
+                        and methods & set(r.methods) and r.handler_name == old.handler_name
+                        and file in (r.file, r.meta.get("controller_file"))]
+            if prefixed:
+                return max(prefixed, key=lambda r: len(methods & set(r.methods)))
+        named = [r for r in found if r.handler_name == old.handler_name]
+        found = named or found
+        if not found or (len(found) > 1 and not same):
+            return None
+        return max(found, key=lambda r: len(methods & set(r.methods)))     # the first of equals
+
+
+def _carry(findings: list[Finding], matcher: _Matcher) -> list[Finding]:
+    out = []
+    for f in findings:
+        if f.check_id in REPLACED:
+            continue
+        if f.route is not None:
+            old = f.route
+            f.route = matcher.find(old)
+            if f.route is None:
+                f.description += (f" Not linked to a route: no engine route has the same method and path "
+                                  f"({'/'.join(old.methods)} {old.path}, handler {old.handler_name}).")
+        out.append(f)
+    return out
+
+
+@register("java", "spring")
+class SpringCombinedAnalyzer(engine_analyzers.SpringEngineAnalyzer):
+    def analyze(self) -> ScanResult:
+        result = super().analyze()
+        got = engine_analyzers._results(self.model)
+        # only routes that are in the report: those of an analyzer that runs, or taken over here
+        shown = {*(self.peer_frameworks or ()), *self._reported()}
+        routes = [r for kind in engine_analyzers._KINDS if kind in shown
+                  for r in got["by_kind"][kind][0]]
+        unread: set[str] = set()
+        token = spring_analyzer.unread_files.set(unread)
+        try:
+            old = spring_analyzer.SpringAnalyzer(self.target_path).analyze()
+            result.findings += _carry(old.findings, _Matcher(self.model, routes))
+            result.framework_version = old.framework_version
+            result.framework_version_label = old.framework_version_label
+            result.framework_version_source = old.framework_version_source
+        except Exception as exc:  # noqa: BLE001  (the engine's results must still be reported)
+            reason = f"the older Spring checks failed ({type(exc).__name__})"
+            result.findings.append(_not_run(
+                f"The older Spring analyzer failed ({type(exc).__name__}: {exc}), so none of these checks "
+                f"ran on any file: {_ALL_CHECKS}. The engine's routes and authentication results are not "
+                "affected. Review the code for these by hand.", self._anchor()))
+            result.degraded = "; ".join(filter(None, (result.degraded, reason)))
+        finally:
+            spring_analyzer.unread_files.reset(token)
+        result.findings += [_unread(file) for file in sorted(unread)]
+        return result
+
+    def _anchor(self) -> str:
+        files = sorted(p.relative_to(self.target_path).as_posix()
+                       for p in iter_files(Path(self.target_path), (".java",)))
+        return files[0] if files else "."
+
+
+_ENGINE_FAILED = "Java engine step failed: "
+
+
+def _drop_repeated_reasons(results: list[ScanResult]) -> None:
+    """The combined result does not repeat a degraded reason that another result carries. With
+    nothing else to say it keeps its own, so it still reads degraded."""
+    def reasons(result: ScanResult) -> list[str]:
+        return (result.degraded or "").removeprefix(_ENGINE_FAILED).split("; ")
+
+    for result in results:
+        if result.framework != "spring" or not result.degraded:
+            continue
+        carried = {reason for other in results if other is not result for reason in reasons(other)}
+        own = [reason for reason in reasons(result) if reason not in carried]
+        if own:
+            result.degraded = "; ".join(own)
+
+
+def postprocess(results: list[ScanResult]) -> list[ScanResult]:
+    """Put each finding in the result that lists its route (an older finding can sit on a WebFlux
+    route): the report shows a route's findings only beside the route."""
+    _drop_repeated_reasons(results)
+    listed = {id(route): result for result in results for route in result.routes}
+    for result in results:
+        keep = []
+        for f in result.findings:
+            home = listed.get(id(f.route), result) if f.route is not None else result
+            (keep if home is result else home.findings).append(f)
+        result.findings = keep
+    return results
