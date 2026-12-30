@@ -6,7 +6,7 @@ import re
 
 from checks.php import files, rules_uses, rules_xss, tables
 from checks.php.flow import CANDIDATES, Hit, Use
-from checks.php.order import bundled, ordered
+from checks.php.order import bundled, guessed, ordered
 from checks.php.project import Project
 from checks.php.summaries import Engine, at, depth_limit
 from checks.php.values import TAINTED, const_text, is_built, judge
@@ -205,11 +205,15 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
         notes.append(f"Functions that were not followed to the end, their budget was spent ({len(cut)}): "
                      f"{_listed(cut)}.")
     if left:
-        libraries = len(project.bundled.intersection(left))
-        where = (f", of which {libraries} in folders that look like bundled libraries, tests or examples; the "
+        libraries = [rel for rel in left if rel in project.bundled]
+        where = (f", of which {len(libraries)} in folders that look like bundled libraries, tests or examples; the "
                  "app's own pages, with what they call there, came first") if libraries else ""
         notes.append(f"Files whose values were not all followed, the limit for the scan was reached ({len(left)}{where}): "
                      f"{_listed(left)}.")
+        doubt = guessed(libraries)
+        if doubt:
+            notes[-1] += (f" {len(doubt)} of them may be the app's own code, as only a licence, a composer.json or the "
+                          f"name of a folder says otherwise: {_listed(doubt)}.")
     if engine.places:
         places = sorted(engine.places, key=_place)
         notes.append(f"Calls are followed {engine.depth} deep, not back into functions that call each other, and into "

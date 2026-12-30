@@ -205,6 +205,22 @@ def test_a_library_that_was_not_followed_is_only_noted(write, monkeypatch):
     assert "libraries" in next(n for n in result.notes if n.startswith("Files whose values were not all followed"))
 
 
+@pytest.mark.parametrize("folder, guessed", [("AAA", True), ("lib", True), ("tests", False), ("third_party", False)])
+def test_the_note_says_when_a_cut_off_library_is_only_a_guess(write, monkeypatch, folder, guessed):
+    monkeypatch.setattr(rules_taint, "LIBRARY_STEPS", 600)
+    files = {name.replace("AAA", folder): text for name, text in LIBRARY.items()}
+    note = not_followed(analysed(write(files | {"z.php": QUERY})).notes)
+    assert f"{folder}/f9.php" in note
+    assert ("may be the app's own code" in note) is guessed
+
+
+def test_the_note_names_the_files_that_are_only_guessed(write, monkeypatch):
+    monkeypatch.setattr(rules_taint, "LIBRARY_STEPS", 0)
+    note = not_followed(analysed(write({"tests/a.php": BUSY, "in/a.php": BUSY, "in/LICENSE": "MIT", "z.php": QUERY})).notes)
+    assert "1 of them may be the app's own code, as only a licence, a composer.json or the name of a folder " \
+           "says otherwise: in/a.php." in note
+
+
 def test_a_whole_scan_is_not_degraded(write):
     result = analysed(write(LIBRARY | {"z.php": QUERY}))
     assert result.degraded is None and not not_followed(result.notes)

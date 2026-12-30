@@ -347,8 +347,10 @@ is not judged.
   fast and on a slow computer. After 3.5 million steps no more library
   functions are begun, so a large library is followed only in part, and what
   only such a function puts in a property is unknown. A scan note names the
-  files. When some of the app's own files were not all followed, the report
-  says "Degraded scan" at the top, with how many and which.
+  files, and says which of them may be the app's own code because only a
+  licence, a `composer.json` or a folder named `lib` says otherwise. When some
+  of the app's own files were not all followed, the report says "Degraded
+  scan" at the top, with how many and which.
 - There are time limits too, only as a safety stop: 4 minutes for reading the
   files, 2 for the login of the pages, 20 for following values and one for a
   single function. When one of them ends a part, the report says "Degraded

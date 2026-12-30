@@ -109,6 +109,11 @@ def bundled(project: Project) -> set[str]:
     return out if len(out) < len(kinds) else set()
 
 
+def guessed(files) -> list[str]:
+    """Of the files that count as bundled, those in no folder whose name leaves no doubt: they may be the app's own."""
+    return [rel for rel in files if all(_NAMES.get(name.lower()) != _SURE for name in rel.split("/")[:-1])]
+
+
 def ordered(project: Project, last: set[str]) -> list[str]:
     """The app's own files first, and of those the ones nearest to the root."""
     return sorted(project.files, key=lambda rel: (rel in last, rel.count("/"), rel))
