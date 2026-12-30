@@ -29,7 +29,9 @@ Each finding's description ends with the chain it followed, e.g.
 `Value resolved via parameter nonce of encryptGcm(), called from Service.java:8 <- via field Config.FIXED_IV (Config.java:5)`.
 Comments are never matched. Files javalang can't parse (Kotlin, syntax
 errors) fall back to the equivalent line regexes in `checks/crypto.py`.
-If the analyzer itself throws on a file, that file also falls back.
+If the analyzer itself throws on a file, that file also falls back. So does
+a file with one expression of about a thousand parts (`"a" + "b" + ...`),
+which is too deep for javalang. The report does not say which files fell back.
 
 | id | what |
 |---|---|
