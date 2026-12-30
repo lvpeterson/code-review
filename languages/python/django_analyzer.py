@@ -382,6 +382,7 @@ class _Walker:
         target = view
         as_view: Optional[ast.Call] = None
         wrappers: list = list(self._wstack)
+        optioned: set = set()
         for _ in range(4):
             if not isinstance(target, ast.Call):
                 break
@@ -392,6 +393,8 @@ class _Walker:
             if len(target.args) == 1:
                 # login_required(views.f), permission_required("x")(views.f), csrf_exempt(views.f), ...
                 wrappers.append(_wrapper(mod, f))
+                if target.keywords:
+                    optioned.add(wrappers[-1][0])
                 target = target.args[0]
             else:
                 break
@@ -418,7 +421,8 @@ class _Walker:
         info = dj.RouteInfo(sym, sym if sym is not None and sym.kind == "class" else None, wrappers, as_view,
                             module=mod.name,
                             unread=d if sym is None and d and project.unparsed_origin(mod.name, d) else "",
-                            twice=bool(d) and project.ambiguous(mod.name, d))
+                            twice=bool(d) and project.ambiguous(mod.name, d),
+                            optioned=optioned)
         self._add(mod, call.lineno, path, handler, methods, surface, sym, info,
                   f"{func}({path!r}, {handler})", seen)
 

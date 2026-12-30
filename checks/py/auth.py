@@ -440,7 +440,13 @@ def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
     "blind" also reads an optional login as a login."""
     if depth <= 0:
         return None
-    seen = _seen if _seen is not None else set()
+    if _seen is None:  # asked again and again about the same helpers, so found once
+        done = project.__dict__.setdefault("_deny_strength", {})
+        key = (sym, id(sym.node), depth, sure, mode)  # `sym` kept in the key, so its node's id stays its own
+        if key not in done:
+            done[key] = deny_strength(project, sym, depth, set(), sure, mode)
+        return done[key]
+    seen = _seen
     if sym in seen:
         return None
     seen.add(sym)
