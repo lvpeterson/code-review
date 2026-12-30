@@ -342,6 +342,11 @@ def field_of(value: Value, key: str | None) -> Value:
         return value.items[int(key)]
     if "files" in value.marks and key in tables.UPLOAD_SERVER_KEYS:
         return UNKNOWN
+    if value.either and value.parts and key in tables.UPLOAD_SERVER_KEYS:       # `$_FILES['f'] ?? null`
+        out = field_of(value.parts[0], key)
+        for choice in value.parts[1:]:
+            out = join(out, field_of(choice, key))
+        return replace(out, maybe=out.maybe | value.maybe) if value.maybe else out
     return element(value)
 
 
@@ -2427,9 +2432,9 @@ class _Walker(Sinks):
             return known, known
         if name == "in_array" and len(args) > 1:
             allowed = yield self.visit(args[1])
-            if allowed.state == PLAIN:
+            if allowed.state != TAINTED:        # a list that is not known may still be a list of what is allowed
                 checked = args[0]
-                if len(args) > 2 and self.text(args[2]).lower() == "true":
+                if allowed.state == PLAIN and len(args) > 2 and self.text(args[2]).lower() == "true":
                     strength = "plain"
         elif name in ("is_numeric", "is_int", "is_integer", "ctype_digit", "ctype_alnum", "ctype_alpha",
                       "ctype_xdigit", "filter_var"):
@@ -2438,12 +2443,12 @@ class _Walker(Sinks):
             checked = args[1]
         elif name == "array_key_exists" and len(args) > 1:
             allowed = yield self.visit(args[1])
-            checked = args[0] if allowed.state == PLAIN else None
+            checked = args[0] if allowed.state != TAINTED else None
         elif name == "isset" and args[0].type == "subscript_expression":
             parts = _named(args[0])
             if len(parts) == 2 and parts[0].type == "variable_name":
                 allowed = yield self.visit(parts[0])
-                checked = parts[1] if allowed.state == PLAIN else None
+                checked = parts[1] if allowed.state != TAINTED else None
         key = self._guard_key(checked)
         if key:
             return [(key, checked, strength)], []
@@ -3091,7 +3096,7 @@ class _Walker(Sinks):
             out = changed(made(values))
             return replace(out, safe=frozenset({Use.URL_AFTER, Use.URL_AFTER_SINGLE}),
                            maybe=out.maybe | tables.FILTER_DOUBT)
-        if name in tables.KEEP_ESCAPED and values and all(v.state == PLAIN for v in values[1:]):
+        if name in tables.KEEP_ESCAPED and values and not (name in tables.SELECTORS and "num" in first.marks) and all(v.state == PLAIN for v in values[1:]):
             kept = safe_uses(first) & _HTML_FAMILY if first.state != PLAIN else frozenset()
             if Use.HTML in kept:
                 return Value(first.state, first.source, safe=kept, maybe=first.maybe, params=first.params,
@@ -3206,7 +3211,8 @@ class _Walker(Sinks):
                 out = replace(out, maybe=out.maybe | {Use.HTML})
             if name in tables.TEXT_FUNCTIONS:
                 out = replace(out, safe=out.safe | {Use.MONGO})
-            return array_of(out) if name in ("explode", "str_split") else out
+            # the keys of a list are numbers, whatever is in it
+            return replace(array_of(out), keys=number(out)) if name in ("explode", "str_split") else out
         return made(values)
 
     def _path_parts(self, out: Value, flag: str) -> Value:
@@ -3486,6 +3492,8 @@ class _Walker(Sinks):
             if method == "getparameter" and receiver == "$this" and first is not None and first.state == PLAIN:
                 return PLAIN_VALUE
         out = made(everything, target.kind != "builtin" or not cls)
+        if "foreign" in holder.marks:       # a date or a number format made from request data gives back no such text
+            out = _soft(out)
         if method in tables.RECORD_METHODS and holder.state != TAINTED:
             out = _fetched(out)     # its state stays: only paths ask about its fields
         return replace(out, marks=out.marks | {"doctrine"}) if "doctrine" in holder.marks else out
@@ -3512,6 +3520,8 @@ class _Walker(Sinks):
         result = made(values, target.kind != "builtin")
         if target.kind != "project" and computed is None:
             result = self.other_object(node, (target.cls or "").lstrip("\\").lower(), values, nodes, result)
+            if result.state == TAINTED:
+                result = replace(result, marks=result.marks | {"foreign"})
         yield self.into(node, target, values, nodes, result)
         return result
 

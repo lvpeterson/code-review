@@ -343,4 +343,5 @@ MONGO_METHODS = frozenset({"find", "findone", "updateone", "updatemany", "delete
 ORDER_METHODS = frozenset({"orderby", "orderbydesc", "addorderby", "reorder"})
 XML_FLAGS = re.compile(r"\bLIBXML_(?:NOENT|DTDLOAD|DTDATTR|DTDVALID)\b")
 # marks that say what an object is, kept when values are put together
-OBJECT_MARKS = frozenset({"http", "phar", "storage", "doctrine", "mongo", "upload", "based", "outstream"})
+OBJECT_MARKS = frozenset({"http", "phar", "storage", "doctrine", "mongo", "upload", "based", "outstream",
+                          "foreign"})     # made from request data, of a class that is not in the project
