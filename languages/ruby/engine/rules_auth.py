@@ -1,7 +1,9 @@
 """Auth rules: RB-AUTHN-001/002, RB-AUTHZ-001..004 (`auth_findings`) and
 RB-CSRF-001 (`csrf_findings`). They turn the per-route verdict in
 `Route.meta["auth"]` (see auth.py) into findings. A route without a verdict is
-treated as unknown, never skipped."""
+treated as unknown, never skipped. RB-AUTHZ-001, RB-AUTHZ-003 and RB-CSRF-001
+are always REVIEW: on real apps most of them were checks the rules do not follow
+(an API key checked in the action, public pages, webhooks)."""
 from __future__ import annotations
 
 import re
@@ -163,7 +165,9 @@ def auth_findings(project: RubyProject, routes: list[Route]) -> list[Finding]:
             if (state_changing or _sensitive(r)) and not by_design and not _is_devise(r):
                 out.append(rb_finding("RB-AUTHZ-001", "medium", "Anonymous access to a sensitive or state-changing route",
                                       f"{_where(r)} is reachable without authentication "
-                                      "(authenticator skipped or open by design).", r.file, r.line, route=r))
+                                      "(authenticator skipped or open by design). Check by hand whether the action "
+                                      "checks a key, token or signature itself.",
+                                      r.file, r.line, route=r, confidence="REVIEW"))
         elif state == "protected":
             if (_sensitive(r) or admin_mount or _SENSITIVE_ACTION.search(_action(r))) and not a.get("authorization"):
                 out.append(rb_finding("RB-AUTHZ-002", "medium", "Sensitive route authenticated but not authorized",
@@ -216,28 +220,29 @@ def _gem_present(project: RubyProject, gem: str) -> bool:
                 or re.search(rf"^    {re.escape(gem)} \(", lock, re.M))
 
 
-_FRAMEWORK_PREFIXES = ("ActionController::", "Pundit", "CanCan", "Devise::", "ActiveSupport::")
-
-
-def _uncertain_class(project: RubyProject, cls: str) -> bool:
-    """A negative ("X is not declared") is only a review item when a partial
-    class or an opaque non-framework ancestor could hide the declaration."""
-    for a in project.ancestors(cls):
-        info = project.classes.get(a)
-        if info is None:
-            if not a.startswith(_FRAMEWORK_PREFIXES):
-                return True
-        elif info.partial:
-            return True
-    return False
-
-
 def _class_site(project: RubyProject, cls: str) -> tuple[str, int]:
     d = project.classes[cls].defs[0]
     return d.file, d.line
 
 
 _VERIFY = ("verify_authorized", "verify_policy_scoped")
+_PUNDIT = ("Pundit", "Pundit::Authorization")
+
+
+def _pundit_finding(project: RubyProject, by_reason: dict[str, list[str]]) -> Finding:
+    """One finding for the app, naming every controller, at the closest project
+    class that all of them share and that has Pundit; else at the first one."""
+    classes = sorted(c for group in by_reason.values() for c in group)
+    lines = [project.ancestors(c) for c in classes]
+    site = next((a for a in lines[0] if a in project.classes and project.classes[a].kind == "class"
+                 and all(a in other for other in lines) and set(_PUNDIT) & set(project.ancestors(a))), classes[0])
+    file, line = _class_site(project, site)
+    count = "1 controller uses" if len(classes) == 1 else f"{len(classes)} controllers use"
+    return rb_finding("RB-AUTHZ-003", "low", "Pundit authorization not enforced for every action",
+                      f"{count} Pundit without a check that every action authorizes, so an action can forget it. Look "
+                      "first at actions that read or change records; public pages may need no check. "
+                      + "; ".join(f"{why}: {', '.join(group)}" for why, group in by_reason.items()) + ".",
+                      file, line, confidence="REVIEW")
 
 
 def _authz_coverage(project: RubyProject, routes: list[Route]) -> list[Finding]:
@@ -246,12 +251,12 @@ def _authz_coverage(project: RubyProject, routes: list[Route]) -> list[Finding]:
     if not classes:
         return out
     cancan_gem = _gem_present(project, "cancancan")
+    pundit: dict[str, list[str]] = {}
     for cls in sorted(classes):
         anc = project.ancestors(cls)
         calls = _calls(project, cls)
         file, line = _class_site(project, cls)
-        conf = "REVIEW" if _uncertain_class(project, cls) else None
-        if "Pundit" in anc or "Pundit::Authorization" in anc:
+        if set(_PUNDIT) & set(anc):
             verify: set[str] = set()
             cond_verify = False
             odd_skip = False
@@ -270,21 +275,16 @@ def _authz_coverage(project: RubyProject, routes: list[Route]) -> list[Finding]:
                                 and a.value.lstrip(":") in _VERIFY}
                     if any(a.kind not in ("sym", "str", "hash") for a in args):
                         odd_skip = True
-            if odd_skip and not skipped:
-                conf = "REVIEW"
             if not verify or skipped or odd_skip:
                 if skipped:
                     why = "verify_authorized / verify_policy_scoped is skipped"
                 elif cond_verify:
                     why = "verify_authorized / verify_policy_scoped only conditionally or nested"
-                    conf = "REVIEW"
                 elif odd_skip:
                     why = "a skip_after_action with a non-literal callback that may skip verify_authorized"
                 else:
                     why = "no after_action verify_authorized or verify_policy_scoped"
-                out.append(rb_finding("RB-AUTHZ-003", "low", "Pundit authorization not enforced for the controller",
-                                      f"{cls} uses Pundit but has {why}, so an action can forget to authorize.",
-                                      file, line, confidence=conf))
+                pundit.setdefault(why, []).append(cls)
         cancan_user = "CanCan::ControllerAdditions" in anc or any(
             c.name in ("check_authorization", "skip_authorization_check", "load_and_authorize_resource",
                        "authorize_resource") for c, _ in calls)
@@ -295,7 +295,9 @@ def _authz_coverage(project: RubyProject, routes: list[Route]) -> list[Finding]:
                 why = "skip_authorization_check is used" if skip else "check_authorization is not declared"
                 out.append(rb_finding("RB-AUTHZ-003", "low", "CanCanCan authorization not enforced for the controller",
                                       f"{cls} uses CanCanCan but {why}, so an action can forget to authorize.",
-                                      file, line, confidence=conf))
+                                      file, line, confidence="REVIEW"))
+    if pundit:
+        out.append(_pundit_finding(project, pundit))
     return out
 
 
@@ -325,18 +327,17 @@ def _symlist(e: Expr | None):
     return False
 
 
-def _skip_scope(c: Expr, write_actions: set[str]) -> tuple[bool, bool]:
-    """-> (applies to a non-GET action, certain)."""
+def _skip_hits_write(c: Expr, write_actions: set[str]) -> bool:
+    """The skip applies, or may apply, to an action reached by a non-GET route."""
     only, exc = _symlist(_opt(c, "only")), _symlist(_opt(c, "except"))
-    cond = _opt(c, "if") is not None or _opt(c, "unless") is not None
     if only is False or exc is False:
-        return bool(write_actions), False
+        return bool(write_actions)
     hit = set(write_actions)
     if only is not None:
         hit &= only
     if exc is not None:
         hit -= exc
-    return bool(hit), not cond
+    return bool(hit)
 
 
 def _unresolved_controllers(project: RubyProject, routes: list[Route]) -> list[Finding]:
@@ -397,19 +398,17 @@ def _rails_csrf(project: RubyProject, routes: list[Route]) -> list[Finding]:
         file, line = _class_site(project, cls)
         calls = _calls(project, cls)
         write_actions = {_action(r) for r in rs if not _verbs(r) <= {"GET", "HEAD", "OPTIONS"}}
-        uncertain_cls = _uncertain_class(project, cls)
         pfg = [(c, n) for c, n in calls if c.name == "protect_from_forgery"]
-        reasons: list[tuple[str, str, str, str | None]] = []
-        for c, nested in calls:
+        reasons: list[tuple[str, str, str]] = []
+        for c, _ in calls:
             skip = c.name == "skip_forgery_protection" or (
                 re.match(r"^skip_before_(?:action|filter)$", c.name) and "verify_authenticity_token" in _names(c))
             if not skip:
                 continue
-            hit, certain = _skip_scope(c, write_actions)
-            if hit:
+            if _skip_hits_write(c, write_actions):
                 reasons.append(("medium", "CSRF protection disabled for a state-changing action",
                                 f"{cls} disables forgery protection (line {c.line}) for an action reached by a "
-                                "non-GET route.", None if certain and not nested else "REVIEW"))
+                                "non-GET route."))
         if pfg:
             c = pfg[-1][0]   # the effective declaration: last in root-first order
             w = _opt(c, "with")
@@ -419,7 +418,7 @@ def _rails_csrf(project: RubyProject, routes: list[Route]) -> list[Finding]:
                     reasons.append(("medium", "null_session CSRF strategy on a session-authenticated controller",
                                     f"{cls} uses protect_from_forgery with: :null_session (line {c.line}) but its "
                                     "routes are authenticated by a session, so a forged request is processed as an "
-                                    "unauthenticated one instead of being rejected; confirm this is intended.", None))
+                                    "unauthenticated one instead of being rejected; confirm this is intended."))
         confirmed = any(not n and not _scoped(c) for c, n in pfg)
         lv = False if is_api else version_at_least(version, "5.2")   # API default protection does not apply
         # The default only applies with config.load_defaults >= 5.2 (or an explicit
@@ -435,7 +434,7 @@ def _rails_csrf(project: RubyProject, routes: list[Route]) -> list[Finding]:
                 if not base_default:
                     reasons.append(("medium", "protect_from_forgery is conditional or scoped",
                                     f"{cls} declares protect_from_forgery only conditionally, for some actions or "
-                                    "nested in a block, and no default protection is known to apply.", "REVIEW"))
+                                    "nested in a block, and no default protection is known to apply."))
             elif lv is False:
                 if not is_api and dflt is not None:
                     why = (f"default_protect_from_forgery is set to false ({dflt[1]}:{dflt[2]}), which disables "
@@ -445,23 +444,22 @@ def _rails_csrf(project: RubyProject, routes: list[Route]) -> list[Finding]:
                 else:
                     why = f"Rails {version} does not enable it by default."
                 reasons.append(("medium", "No CSRF protection configured",
-                                f"{cls} has no protect_from_forgery in its ancestry and " + why,
-                                "REVIEW" if uncertain_cls else None))
+                                f"{cls} has no protect_from_forgery in its ancestry and " + why))
             elif defaults_unconfirmed:
                 reasons.append(("low", "CSRF default protection not confirmed",
                                 f"{cls} has no protect_from_forgery in its ancestry and config.load_defaults is not "
                                 f"set, so Rails {v.rails}'s default protection (default_protect_from_forgery) is not "
-                                "confirmed.", "REVIEW"))
+                                "confirmed."))
             elif lv is None:
                 reasons.append(("low", "CSRF protection could not be confirmed",
                                 f"{cls} has no protect_from_forgery in its ancestry and the Rails version is "
-                                "unknown.", "REVIEW"))
+                                "unknown."))
         seen: set[str] = set()
-        for sev, title, desc, conf in reasons:
+        for sev, title, desc in reasons:
             if title in seen:
                 continue
             seen.add(title)
-            out.append(rb_finding("RB-CSRF-001", sev, title, desc, file, line, confidence=conf))
+            out.append(rb_finding("RB-CSRF-001", sev, title, desc, file, line, confidence="REVIEW"))
     return out
 
 
@@ -520,5 +518,5 @@ def csrf_findings(project: RubyProject, routes: list[Route]) -> list[Finding]:
         if name and _GET_MUTATING.match(name):
             out.append(rb_finding("RB-CSRF-001", "low", "State-changing action reachable by GET",
                                   f"{_where(r)} ({name}) looks state-changing but is reachable with GET, which "
-                                  "CSRF protection does not cover.", r.file, r.line, route=r))
+                                  "CSRF protection does not cover.", r.file, r.line, route=r, confidence="REVIEW"))
     return out

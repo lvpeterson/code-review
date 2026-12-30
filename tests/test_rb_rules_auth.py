@@ -117,7 +117,7 @@ def test_authz001_anonymous_state_changing_or_sensitive(empty):
           route("/posts", ("GET",), state="anonymous"),
           route("/login", ("POST",), "sessions", "create", state="anonymous")]
     fs = auth_findings(empty, rs)
-    assert ids(fs) == ["RB-AUTHZ-001"] * 3 and {f.severity for f in fs} == {"medium"}
+    assert ids(fs) == ["RB-AUTHZ-001"] * 3 and {(f.severity, f.confidence) for f in fs} == {("medium", "REVIEW")}
     assert [f.route.path for f in fs] == ["/posts", "/posts/1", "/admin/stats"]
 
 
@@ -160,7 +160,7 @@ def authz3(tmp_path, gemfile, body, app=APPC):
 
 def test_authz003_pundit_missing_verify(tmp_path):
     fs = authz3(tmp_path, "gem 'pundit'\n", "  def index\n  end", APPP)
-    assert len(fs) == 1 and fs[0].severity == "low"
+    assert [(f.severity, f.confidence) for f in fs] == [("low", "REVIEW")]
     assert (fs[0].file, fs[0].line) == ("app/controllers/posts_controller.rb", 1)
 
 
@@ -190,8 +190,50 @@ def test_authz003_pundit_by_include_without_gemfile(tmp_path):
     assert len(fs) == 1
 
 
+def pundit_app(tmp_path, app, bodies):
+    files = {"Gemfile": "gem 'pundit'\n", "app/controllers/application_controller.rb": app}
+    files |= {f"app/controllers/{n}_controller.rb": f"class {n.title()}Controller < {sup}\n{body}\nend\n"
+              for n, (sup, body) in bodies.items()}
+    p = project(tmp_path, files)
+    return [f for f in auth_findings(p, [route(f"/{n}", controller=n, state="protected", authz=["x"]) for n in bodies])
+            if f.check_id == "RB-AUTHZ-003"]
+
+
+def test_authz003_one_pundit_finding_per_app_lists_every_controller(tmp_path):
+    app = "\n" + APPP   # the shared class is declared on line 2
+    fs = pundit_app(tmp_path, app, {
+        "posts": ("ApplicationController", ""), "books": ("ApplicationController", ""),
+        "pages": ("ApplicationController", "  after_action :verify_authorized, only: [:index]"),
+        "users": ("ApplicationController", "  after_action :verify_authorized"),
+        "files": ("ApplicationController", "  after_action :verify_authorized\n  skip_after_action :verify_authorized"),
+        "teams": ("ApplicationController", "  after_action :verify_authorized\n  skip_after_action NAMES")})
+    assert [(f.severity, f.confidence, f.file, f.line) for f in fs] == [
+        ("low", "REVIEW", "app/controllers/application_controller.rb", 2)]
+    d = fs[0].description
+    assert "5 controllers" in d and "UsersController" not in d
+    assert "no after_action verify_authorized or verify_policy_scoped: BooksController, PostsController;" in d
+    assert "is skipped: FilesController" in d
+    assert "only conditionally or nested: PagesController" in d
+    assert "non-literal callback that may skip verify_authorized: TeamsController" in d
+
+
+def test_authz003_pundit_controllers_without_a_shared_class(tmp_path):
+    inc = "  include Pundit::Authorization"
+    fs = pundit_app(tmp_path, APPC, {"posts": ("ActionController::Base", inc), "books": ("ActionController::Base", inc)})
+    assert [(f.file, f.line) for f in fs] == [("app/controllers/books_controller.rb", 1)]
+    assert "BooksController, PostsController" in fs[0].description
+
+
+def test_authz003_pundit_points_at_the_shared_class_that_has_pundit(tmp_path):
+    # Both inherit ApplicationController, but Pundit is added below it: that class is not the place to look.
+    inc = "  include Pundit::Authorization"
+    fs = pundit_app(tmp_path, APPC, {"posts": ("ApplicationController", inc), "books": ("ApplicationController", inc)})
+    assert [(f.file, f.line) for f in fs] == [("app/controllers/books_controller.rb", 1)]
+
+
 def test_authz003_cancancan(tmp_path):
-    assert len(authz3(tmp_path, "gem 'cancancan'\n", "  load_and_authorize_resource")) == 1
+    fs = authz3(tmp_path, "gem 'cancancan'\n", "  load_and_authorize_resource")
+    assert [(f.severity, f.confidence) for f in fs] == [("low", "REVIEW")]
     assert authz3(tmp_path, "gem 'cancancan'\n", "  def index\n  end") == []   # not a CanCan user
     assert authz3(tmp_path, "gem 'cancancan'\n", "  check_authorization") == []
     assert len(authz3(tmp_path, "gem 'cancancan'\n", "  check_authorization\n  skip_authorization_check")) == 1
@@ -230,7 +272,7 @@ PFG = "class ApplicationController < ActionController::Base\n  protect_from_forg
 
 def test_csrf_skip_forgery_protection_for_post(tmp_path):
     fs = csrf(tmp_path, "  skip_forgery_protection", PFG)
-    assert [(f.check_id, f.severity, f.line) for f in fs] == [("RB-CSRF-001", "medium", 1)]
+    assert [(f.check_id, f.severity, f.confidence, f.line) for f in fs] == [("RB-CSRF-001", "medium", "REVIEW", 1)]
 
 
 def test_csrf_skip_verify_token_only_get_action_ok(tmp_path):
@@ -252,7 +294,7 @@ def test_csrf_null_session_on_session_auth(tmp_path):
     app = "class ApplicationController < ActionController::Base\n  protect_from_forgery with: :null_session\nend\n"
     rs = [route("/posts", ("POST",), "posts", "create", "protected", source="before_action authenticate_user! (a:1)")]
     fs = csrf(tmp_path, "", app, rs)
-    assert len(fs) == 1 and fs[0].severity == "medium" and "null_session" in fs[0].title
+    assert [(f.severity, f.confidence) for f in fs] == [("medium", "REVIEW")] and "null_session" in fs[0].title
     reset_cache()
     rs = [route("/posts", ("POST",), "posts", "create", "protected", source="before_action authenticate_token (a:1)")]
     assert csrf(tmp_path, "", app, rs) == []
@@ -260,7 +302,7 @@ def test_csrf_null_session_on_session_auth(tmp_path):
 
 def test_csrf_no_pfg_old_rails_medium(tmp_path):
     fs = csrf(tmp_path, "", gemfile="gem 'rails', '5.0.0'\n")
-    assert [(f.severity, f.confidence) for f in fs] == [("medium", None)]
+    assert [(f.severity, f.confidence) for f in fs] == [("medium", "REVIEW")]
 
 
 def test_csrf_no_pfg_new_rails_needs_load_defaults(tmp_path):
@@ -288,7 +330,7 @@ def test_csrf_default_protect_from_forgery_false_is_a_finding(tmp_path):
     w(tmp_path, "config/initializers/forgery.rb",
       "Rails.application.config.action_controller.default_protect_from_forgery = false\n")
     fs = csrf(tmp_path, "", gemfile="gem 'rails', '7.0.0'\n")
-    assert [(f.severity, f.confidence) for f in fs] == [("medium", None)]
+    assert [(f.severity, f.confidence) for f in fs] == [("medium", "REVIEW")]
     assert "default_protect_from_forgery" in fs[0].description
 
 
@@ -311,7 +353,7 @@ def test_csrf_get_state_changing(tmp_path):
           route("/x", ("GET",), "posts", "index", "protected"),
           route("/s", ("POST",), "posts", "destroy", "protected")]
     fs = csrf(tmp_path, "", PFG, rs)
-    assert [(f.title, f.severity) for f in fs] == [("State-changing action reachable by GET", "low")]
+    assert [(f.title, f.severity, f.confidence) for f in fs] == [("State-changing action reachable by GET", "low", "REVIEW")]
 
 
 def test_csrf_sinatra_sessions_without_token(tmp_path):

@@ -22,7 +22,7 @@
       "RB-AUTHZ-003",
       "app/controllers/reports_controller.rb",
       1,
-      null
+      "REVIEW"
     ],
     [
       "IDOR-001",
