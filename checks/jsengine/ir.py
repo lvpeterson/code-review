@@ -22,6 +22,7 @@ class ParamIR:
     pattern: dict | None = None
     type: str | None = None
     decorators: list[dict] = field(default_factory=list)
+    rest: bool = False
 
 
 @dataclass
@@ -95,7 +96,8 @@ class FileIR:
 # -- loading --------------------------------------------------------------
 
 def _param(d: dict) -> ParamIR:
-    return ParamIR(d.get("name"), d.get("pattern"), d.get("type"), d.get("decorators") or [])
+    return ParamIR(d.get("name"), d.get("pattern"), d.get("type"), d.get("decorators") or [],
+                   bool(d.get("rest")))
 
 
 def _function(d: dict) -> FunctionIR:

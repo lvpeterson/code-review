@@ -393,6 +393,7 @@ export function lowerFile(ts, S, entry, rel) {
         name: ts.isIdentifier(p.name) ? p.name.text : null,
         pattern: ts.isIdentifier(p.name) && !p.initializer ? null : withDefault(p, lowerBinding(p.name)),
         type: typeOf(p), decorators: decoratorsOf(p),
+        ...(p.dotDotDotToken ? { rest: true } : {}),
       });
     }
     fn.body = ts.isBlock(n.body) ? stmts(n.body.statements) : [{ k: "return", line: line(n.body), e: ex(n.body) }];

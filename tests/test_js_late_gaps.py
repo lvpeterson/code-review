@@ -232,8 +232,10 @@ def test_error_handler_in_a_list_that_goes_on(tmp_path, js_mode, before, files):
     ("const docs = require('swagger-ui-express');\n", "app.use('/docs', ...docs.serve, docs.setup({}));\n"),
 ], ids=["ends", "packages", "packages-pushed", "factories", "package-list"])
 def test_list_that_holds_no_error_handler_that_goes_on(tmp_path, js_mode, before, use):
-    states = _states(tmp_path, js_mode, "express", _with_list(before, use=use))
-    assert states["/a"] == "protected"
+    files = _with_list(before, use=use)
+    # a handler that goes on and is used nowhere may be added anywhere
+    files["app.js"] = "".join(x for x in files["app.js"].splitlines(True) if not x.startswith("const last"))
+    assert _states(tmp_path, js_mode, "express", files)["/a"] == "protected"
 
 
 def test_entry_of_a_list(tmp_path, js_mode):
