@@ -126,7 +126,17 @@ no framework is detected at all.
   is given the response must also end it (`res.json(..)`, `res.render(..)`, `res.end()`). A handler of
   the app is what is registered for a path and what a route's handler gives the response to, unless it
   does that only in a `catch`. This also holds when the check in fact answers by itself and raises no
-  error.
+  error. While a route's handler comes from a list or a table that cannot be read, every function of
+  the project kept in a list or a table object counts as a handler.
+- **What is added to an app and cannot be read** may hold such an error handler, so the guarded
+  routes it could affect are `unknown`, and the reason names the line. This applies to what `use` is
+  given (`app.use(...load('errors'))`, `app.use(registry[name])`, `app.use(pick())`) unless it is shown
+  to be harmless: a function of the project without 4 parameters (or with 4 that passes the test
+  above), a router, a literal, what a package gives, or a list of those. It also applies when the app
+  or a router is given to a call or `new`: the scanner follows it into a function or class of the
+  project and looks at every use; a call it cannot find, or an app that is kept or returned there, is
+  `unknown`. A package or Node function that is given the app (`http.createServer(app)`, `socket.io`,
+  Sentry, `supertest`) is taken as harmless.
 - **Caveat: `passport.authenticate`** -- routes behind `passport.authenticate(...)`,
   including OAuth callback routes, count as protected only for a registered strategy whose
   library checks the credential before the handler runs; others are `unknown`. A registration
@@ -284,8 +294,7 @@ Read the first list before trusting a `protected` result. It holds with both swi
   a labelled block, so that it may not be added at all;
 - a member is changed through an `export import` alias;
 - code run from a string (`eval`, `new Function`) changes something a proof rests on;
-- an error handler that goes on is not traced to its function (made by a package, or read from an
-  object the engine cannot follow);
+- an error handler that goes on is made by a package, or added by a package that is given the app;
 - an Express error handler sends the data of a route through a function that routes call only in a
   `catch`, or sends it itself without naming a handler (`res.json(await Secret.find())`);
 - a handler is run from the default value of a parameter (`(err, req, res, next, x = list(req, res)) => ..`):
@@ -293,30 +302,12 @@ Read the first list before trusting a `protected` result. It holds with both swi
 - an Express error handler is left `unknown` although it is harmless: a function it gives the response
   to only sets headers or logs, or is also what routes send their answers with (`send(res, 200, data)`),
   or it calls a member of the request that Express does not define (`req.flash(..)`, `req.t(..)`);
-- an error handler that goes on is in a spread list the scanner cannot read, which counts as a list
-  without one: `app.use(...load('errors'))`, `app.use(...names.map((n) => make(n)))`,
-  `(a, ...errs) => a.use(...errs)`, `...require('pkg')`;
-- an error handler answers with a route's handler that is registered only through a list or a table
-  (`const chain = [validate, show]; app.get('/a', chain)`, `table.forEach((r) => app.get(r.path, r.run))`),
-  so that the scanner does not know `show` as a handler;
 - an error handler goes on by a function kept on the request and run indirectly
   (`(req.goOn || noop)()`, `req.hooks.forEach((f) => f())`, `_.defer(req.goOn)`), by a `next` kept outside
   the request (`AsyncLocalStorage`, a `Map`, a variable of the module, an event), or after a labelled
   block that it leaves by `break`;
-- an error handler that goes on is in a list the scanner does not find behind its name (an entry taken
-  by destructuring or kept in a variable of its own, a list filled by `push.apply` or `Object.assign`,
-  `Object.values` of an object that is not written out, `Array.of`, `new Array`, `flatMap`, `reduce`,
-  a list made by a package or kept in a class field), in an object built with
-  `...require('./err')` or `Object.assign(exports, ..)`, or is picked by a run-time key or added in a
-  `forEach`;
-- an error handler that goes on is added by a function of the project that is given the app by another
-  one (`setup(app)` calls `errors(app)`; routes added that way are listed as `unknown`), or whose call
-  is not followed: `module.exports = f; module.exports.errors = (app) => ..`, a method or constructor of
-  a class that another CommonJS file exports (`module.exports = class { static register(app) {..} }`),
-  `const use = (m) => app.use(m)`,
-  `register.call(null, app)`, `(0, require('./errors'))(app)`, `(a || b)(app)`,
-  `for (const f of [..]) f(app)`, `m.default(app)` through a variable, or the app is passed inside a
-  list or an object (`register({app})`);
+- an error handler that goes on is added to an app that reaches a function inside an object or a list
+  held in a variable (`const ctx = { app }; setup(ctx)`);
 - a Koa middleware around the guard catches its 401 and calls the handler itself, or a Fastify
   `setErrorHandler` returns `h(request, reply)`;
 

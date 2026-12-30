@@ -1,0 +1,105 @@
+"""What is added to an app and cannot be read may hold an error handler that goes on: the guarded
+routes it could affect are REVIEW. Every test runs on both frontends (js_mode)."""
+from pathlib import Path
+
+import pytest
+
+import enumerator
+
+_APP = ("const express = require('express');\nconst jwt = require('jsonwebtoken');\nconst app = express();\n"
+        "const h = (req, res) => res.json({});\n"
+        "function auth(req, res, next) { jwt.verify(req.headers.authorization, 'k', (e, u) => "
+        "{ if (e) return next(e); next(); }); }\n"
+        "const on = (err, req, res, next) => next();\n"
+        "app.use(auth);\n")
+
+
+def _auth(root: Path, js_mode: str, use: str, files: dict) -> dict:
+    files = {"package.json": '{"name":"p","dependencies":{"express":"*","jsonwebtoken":"^9"}}',
+             "app.js": _APP + use + "\napp.get('/a', h);\n", **files}
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    found = enumerator.enumerate_target(root, allow_degraded=js_mode == "degraded")
+    return {r.path: r.meta["auth"] for result in found for r in result.routes}["/a"]
+
+
+_ERRS = "module.exports = class { static register(app) { app.use((e, q, r, n) => n()); } };\n"
+
+
+@pytest.mark.parametrize("use, files", [
+    ("app.use(...load('errors'));", {}),
+    ("app.use(...['a', 'b'].map((n) => make(n)));", {}),
+    ("const make = () => on;\napp.use(...['a'].map((n) => make(n)));", {}),
+    ("const setup = (a, ...errs) => { a.use(...errs); };\nsetup(app, on);", {}),
+    ("app.use(...mods.map((m) => m.on));", {}),
+    ("app.use(...mods.flatMap((m) => m.on));", {}),
+    ("class Reg { get errs() { return [on]; } }\napp.use(...new Reg().errs);", {}),
+    ("app.use(registry[process.env.HANDLER]);", {}),
+    ("app.use(pick());", {}),
+    ("const add = (h) => app.use(h);\nadd(on);", {}),
+    ("require('./errs').register(app);", {"errs.js": _ERRS}),
+    ("const E = require('./errs');\nnew E().add(app);",
+     {"errs.js": _ERRS.replace("static register", "add")}),
+    ("const E = require('./errs');\nnew E(app);", {"errs.js": _ERRS.replace("static register", "constructor")}),
+    ("const E = require('./errs');\nnew E(app).go();",
+     {"errs.js": "module.exports = class { constructor(app) { this.app = app; }\n"
+                 "  go() { this.app.use((e, q, r, n) => n()); } };\n"}),
+    ("const errors = (a) => { a.use(on); };\nconst setup = (a) => { errors(a); };\nsetup(app);", {}),
+    ("const setup = ({ app: a }) => { a.use(load()); };\nsetup({ app });", {}),
+    ("for (const f of hooks) f(app);", {}),
+    ("(a || b)(app);", {}),
+    ("require('./reg').default(app);", {}),
+    ("let kept;\nconst keep = (a) => { kept = a; };\nkeep(app);", {}),
+    ("const setup = (a) => { const u = a.use.bind(a); u(on); };\nsetup(app);", {}),
+    ("register.call(null, app);", {}),
+    ("app.use(...require('./local-errors'));", {}),
+    ("app.use(cond ? load() : express.json());", {}),
+    ("const list = [express.json()];\nlist.push(load());\napp.use(list);", {}),
+])
+def test_what_cannot_be_read_is_review(tmp_path, js_mode, use, files):
+    auth = _auth(tmp_path, js_mode, use, files)
+    assert auth["state"] == "unknown"
+    assert any("app.js:" in r and "error handler" in r for r in auth["reasons"])
+
+
+def test_the_reason_names_the_line(tmp_path, js_mode):
+    auth = _auth(tmp_path, js_mode, "app.use(...load('errors'));", {})
+    line = _APP.count("\n") + 1
+    assert (f"auth auth: what is added to the app at app.js:{line} could not be read; it may hold an error "
+            "handler that lets a refused request go on") in auth["reasons"]
+
+
+@pytest.mark.parametrize("handlers", [
+    "const chain = [validate, show];\napp.get('/b', chain);",
+    "const chain = [validate, show];\napp.get('/b', ...chain);",
+    "const table = [{ path: '/b', run: show }];\ntable.forEach((r) => app.get(r.path, r.run));",
+    "const ctl = { chain: [show] };\napp.get('/b', ctl.chain);",
+])
+def test_a_route_handler_held_in_a_list_is_known(tmp_path, js_mode, handlers):
+    use = ("const show = (req, res) => res.json({ secret: 1 });\nconst validate = (req, res, next) => next();\n"
+           "app.use((err, req, res, next) => { show(req, res); });\n" + handlers)
+    assert _auth(tmp_path, js_mode, use, {})["state"] == "unknown"
+
+
+@pytest.mark.parametrize("use, files", [
+    ("app.use(require('helmet')());", {}),
+    ("const sw = require('swagger-ui-express');\napp.use('/docs', sw.serve, sw.setup({}));", {}),
+    ("app.use(...[require('cors')(), express.json()]);", {}),
+    ("app.use(...['a'].map((n) => express.static(n)));", {}),
+    ("const log = () => (req, res, next) => next();\napp.use(log());", {}),
+    ("const add = (mw) => app.use(mw);\nadd(express.json());", {}),
+    ("require('http').createServer(app).listen(1);", {}),
+    ("require('./errs').register(app);",
+     {"errs.js": _ERRS.replace("(e, q, r, n) => n()", "(e, q, r, n) => r.status(500).end()")}),
+    ("const setup = (a) => { a.set('x', 1); a.use(express.json()); console.log(a.locals); };\nsetup(app);", {}),
+    ("app.use(require('./routes'));", {"routes.js": "module.exports = require('express').Router();\n"}),
+    ("const fail = (e, res) => res.status(500).end();\n"
+     "app.use((err, req, res, next) => { fail(err, res); });\nmodule.exports = { fail };", {}),
+    ("const { fail } = require('./e');\nconst t = [{ path: '/x', run: (q, r) => r.end() }];\n"
+     "t.forEach((x) => app.get(x.path, x.run));\napp.use((e, q, r, n) => fail(e, q, r));",
+     {"e.js": "exports.fail = (e, q, r) => { r.status(500).end(); };\n"}),
+])
+def test_what_is_read_stays_protected(tmp_path, js_mode, use, files):
+    assert _auth(tmp_path, js_mode, use, files)["state"] == "protected"
