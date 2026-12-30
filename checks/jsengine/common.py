@@ -327,6 +327,11 @@ def unrun(model, rel: str, named_as_test=None) -> bool:
     return (named_as_test or exprs_is_test_file)(rel) and not is_loaded(model, rel)
 
 
+def route_gap(model, rel: str, line: int, why: str) -> None:
+    """Keep a place where routes may be missing from the list; the report shows it as an analysis gap."""
+    model.cache.setdefault("js_route_gaps", {}).setdefault((rel, line, why))
+
+
 def is_generator(fn) -> bool:
     """A frontend that does not say is read as yes."""
     return fn.generator is not False

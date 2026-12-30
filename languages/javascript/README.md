@@ -29,6 +29,12 @@ file the helper cannot parse or check (syntax error, over budget) is lowered by
 tree-sitter on its own, its findings are REVIEW and a scan note names it; other files
 keep their full IR.
 
+## Routes that may be missing from the list
+
+Where the scan sees that routes may exist but cannot list them, the report has an **analysis gap** with file and
+line, and counts the gaps at the top: a router or Fastify instance on which no route was found, a plugin that cannot
+be read, and a method picked at run time (`app[method](path, handler)`). Places in test files are only in the notes.
+
 ## Detection
 
 `detector.detect_frameworks` reads every `package.json`:

@@ -28,7 +28,7 @@ from checks.jsengine import auth, classes, objuse, once
 from checks.jsengine.auth_tables import (FASTIFY_AUTH_PLUGINS, FASTIFY_PLAIN_PLUGINS, FASTIFY_SEND_CHANGERS)
 from checks.jsengine.bindings import export_names, export_origins, origins, resolve_function, resolve_objects, \
     resolve_value
-from checks.jsengine.common import request_fields, text_of, unrun
+from checks.jsengine.common import request_fields, route_gap, text_of, unrun
 from checks.jsengine.exprs import is_name, literal_bool, nodes, pattern_names, unwrap_await
 from checks.jsengine.flow import tree
 from checks.jsengine.handlers import resolve_handler
@@ -2057,6 +2057,10 @@ class _Walker:
     def _note_unused(self) -> None:
         unused = sorted((rel, o.line) for c, (rel, _, o) in self.creators.items() if c not in self.used)
         if unused:
+            for rel, line in unused:
+                if not unrun(self.model, rel):
+                    route_gap(self.model, rel, line, "no routes were found on the Fastify instance created here; "
+                                                     "any routes registered on it are not listed")
             rel, line = unused[0]
             many = "s" if len(unused) > 1 else ""
             self._note(f"no routes were found on {len(unused)} Fastify instance{many} that the code creates "

@@ -20,7 +20,7 @@ from typing import Callable
 
 from checks.jsengine import inventory, objuse, once
 from checks.jsengine.bindings import CREATIONS, Origin, object_identity, origins
-from checks.jsengine.common import call_sites, is_test_file, request_fields, text_of, unrun
+from checks.jsengine.common import call_sites, is_test_file, request_fields, route_gap, text_of, unrun
 from checks.jsengine.exprs import is_name, literal_bool, nodes
 from checks.jsengine.handlers import resolve_handler
 from checks.jsengine.ir import FunctionIR, iter_calls
@@ -1005,6 +1005,7 @@ def discover_routes(model, spec: FrameworkSpec) -> tuple[list[Route], dict[str, 
         model.notes[:] = [n for n in model.notes if not n.endswith(_PATHLESS_NOTE)]
         model.notes.append(f"{len(pathless)} {_PATHLESS_NOTE}")
     _note_unread_routers(ctx, events)
+    _picked_methods(ctx)
     return routes, events
 
 
@@ -1041,6 +1042,41 @@ def _created(ctx) -> dict[str, tuple[str, int]]:
     return out
 
 
+_ROUTER_NAME = re.compile(r"(app|router|server)$", re.I)
+_METHOD_NAME = re.compile(r"(method|verb)$", re.I)
+
+
+def _method_key(e: dict) -> bool:
+    """Is a computed key named as an HTTP method (`r.method`, `verb.toLowerCase()`)?"""
+    if e.get("k") == "call" and (e.get("callee") or {}).get("k") == "member":
+        return _method_key(e["callee"].get("obj") or {})
+    return bool(_METHOD_NAME.search(e.get("prop") or e.get("id") or ""))
+
+
+def _picked_methods(ctx) -> None:
+    """A gap for each `app[method](path, handler)` whose method is not known: the route is not listed.
+    An object that cannot be traced counts when its name and the key's say what they are."""
+    for rel, f in ctx.model.ir.items():
+        if unrun(ctx.model, rel):
+            continue
+        for fn in f.functions:
+            for c in iter_calls(fn):
+                target = c.get("callee") or {}
+                if target.get("k") == "member" and target.get("prop") in ("call", "apply", "bind"):
+                    first = (c.get("args") or [{}])[0]
+                    target = first if is_name(target.get("obj") or {}, "Reflect") else target.get("obj") or {}
+                key = target.get("computed")
+                if target.get("k") != "member" or target.get("prop") is not None or not key:
+                    continue
+                obj = target.get("obj") or {}
+                found = origins(ctx.model, rel, obj, fn)
+                named = _ROUTER_NAME.search(obj.get("id") or obj.get("prop") or "") and _method_key(key)
+                if any(ctx.spec.is_router(o) for o in found) \
+                        or named and all(o.kind in ("unknown", "param") for o in found):
+                    route_gap(ctx.model, rel, c.get("line", 0),
+                              "a route may be added here with a method that is picked at run time; it is not listed")
+
+
 def _note_unread_routers(ctx, events) -> None:
     """One note for the routers on which no route and no mount was found: kept in a way the engine does
     not follow (an array, a computed name...), handed to a library, or not used."""
@@ -1049,6 +1085,9 @@ def _note_unread_routers(ctx, events) -> None:
     unread = sorted(at for key, at in _created(ctx).items() if key not in read)
     if not unread:
         return
+    for file, line in unread:
+        route_gap(ctx.model, file, line, "no routes were found on the router created here; "
+                                         "any routes registered on it are not listed")
     file, line = unread[0]
     many = "s" if len(unread) > 1 else ""
     note = (f"no routes were found on {len(unread)} router{many} that the code creates (for example {file}:{line}); "

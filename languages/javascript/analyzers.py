@@ -17,12 +17,14 @@ on its own, and a route whose resolution crashed is `unknown`.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from checks import idor as idor_checks
 from checks.jsengine import (auth, auth_fastify, auth_nestjs, auth_nextjs, project, routes_express, routes_fastify,
                              routes_hono, routes_koa, routes_nestjs, routes_nextjs, routes_node, rules_auth,
                              rules_cors, rules_node)
+from checks.jsengine.common import unrun
 from checks.jsengine.project import ProjectModel
 from core import failures
 from core.base import BaseFrameworkAnalyzer
@@ -207,6 +209,17 @@ def _left_out(model: ProjectModel, target: Path, running: list[str]) -> list[str
     return notes
 
 
+def _route_gaps(model: ProjectModel, notes: list[str]) -> list[tuple[str, int, str]]:
+    """The places outside test files where routes may be missing from the list: those the engine kept,
+    and each note that names one."""
+    gaps = dict(model.cache.get("js_route_gaps", {}))
+    for note in notes:
+        m = re.match(r"(.+?):(\d+): (.*not (?:be )?listed.*)", note)
+        if m and not unrun(model, m[1]):
+            gaps.setdefault((m[1], int(m[2]), m[3]))
+    return sorted(gaps)
+
+
 class _JsAnalyzer(BaseFrameworkAnalyzer):
     language = "javascript"
 
@@ -248,6 +261,8 @@ class _JsAnalyzer(BaseFrameworkAnalyzer):
         notes = [] if self.model.cache.get("notes_taken") else list(self.model.notes)
         if self.peer_frameworks is not None and not self.model.cache.get("notes_taken"):
             notes += _left_out(self.model, self.target_path, self.peer_frameworks)
+        if not self.model.cache.get("notes_taken"):
+            result.analysis_gaps = _route_gaps(self.model, notes)
         self.model.cache["notes_taken"] = True
         result.notes = notes
         result.js_model = self.model  # for `postprocess`
