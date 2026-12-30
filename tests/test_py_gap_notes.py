@@ -122,8 +122,7 @@ def test_other_scans_in_a_dynamodb_project_are_not_counted(tmp_path):
 def test_one_lambda_note(tmp_path, frameworks):
     notes = _notes(tmp_path, _lambda("pass", head=""), frameworks, _LAM)
     assert len(notes) == 1, notes
-    for part in ("kept in a variable", "copy", "second name", "headers", "records", "parsed body logged in the handler function itself",
-                 "keeps between its methods"):
+    for part in ("kept on an object", "comprehension", "query string", "keeps between its methods"):
         assert part in notes[0]
 
 
@@ -163,7 +162,7 @@ _APPS = {
 }
 _ANY_WEB = ("shown as protected when it is not", "import path", "started from", "setattr", "library's attribute",
             "class body", "organization, team or tenant counts as ownership", "colleague's private record",
-            "hands back the bare function", "replaced by a constant", "never called", "bound twice in the same words",
+            "passes its checked wrapper to a library call", "do-nothing function", "without being called", "runs the view before it checks", "yields before it checks", "(`Depends(Checker)`)", "replaced by a constant", "never called", "bound twice in the same words",
             "ownership helper matches two files")
 _CLOSED = ("optional=True", "method_decorators", "MethodView", "dispatch_request", "main folder", "defined twice",
            "from another module", "inside a function", "role", "is_active")

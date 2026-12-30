@@ -356,7 +356,8 @@ def _classify(project, module: str, exprs: list) -> tuple:
             continue
         call = e if isinstance(e, ast.Call) else None
         here = project.at(module, e, d)
-        g = guards.gate(project, pyauth.classify_guard(project, here, d, KNOWN_AUTH_INDICATORS, call), _PROFILE)
+        g = guards.gate(project, pyauth.classify_guard(project, here, d, KNOWN_AUTH_INDICATORS, call), _PROFILE,
+                        KNOWN_AUTH_INDICATORS, call is None)
         if g.verdict == "protects" and call is not None \
                 and pyauth.optional_login(project, here, call, guard=True) != "no":
             g = pyauth.Guard(g.name, "unknown", g.symbol, lowered=True)  # an optional login lets everybody in

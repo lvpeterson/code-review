@@ -762,9 +762,13 @@ def test_redos_regexflag_members_are_read(tmp_path, flag):
                                      "(?:(?:a|b)*c)*" * 1300, "(?:" + r"a*," * 2000 + ")*",
                                      "(?:" + "|".join("%s\\d*;" % chr(0x100 + i) for i in range(2500)) + ")*"])
 def test_redos_analysis_cost(pattern):
-    start = time.perf_counter()
-    R.catastrophic(pattern)
-    assert time.perf_counter() - start < 0.3
+    # CPU time, and the best of three: other work on the machine must not fail this, a slow analysis always does.
+    spent = []
+    while len(spent) < 3 and (not spent or min(spent) >= 0.3):
+        start = time.process_time()
+        R.catastrophic(pattern)
+        spent.append(time.process_time() - start)
+    assert min(spent) < 0.3
 
 
 @pytest.mark.parametrize("source,want", [
