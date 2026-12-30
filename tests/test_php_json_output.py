@@ -51,6 +51,24 @@ SOURCES = {
     "the body beside an address, a list": (f"echo json_encode([file_get_contents('php://input'), [{GET}['x']]]);\n", "C"),
     "the body, then an address": (INPUT + f"$r = ['id' => $d['id']];\n$r['x'] = {GET}['x'];\necho json_encode($r);\n", "C"),
     "the body or an address": (INPUT + f"$x = $d['id'] ?? {GET}['id'];\necho json_encode(['id' => trim($x)]);\n", "C"),
+    # the merge is in a function, which does not know what it is given
+    "through a function": (f"function r($i, $m) {{\nreturn ['id' => $i, 'm' => $m];\n}}\n"
+                           f"echo json_encode(r({SERVER}['HTTP_X_ID'], {GET}['m']));\n", "C"),
+    "read in a function": (f"function r($b) {{\nreturn ['e' => $b, 'q' => {GET}['q']];\n}}\n"
+                           "echo json_encode(r(file_get_contents('php://input')));\n", "C"),
+    "joined in a function": (f"function r($a, $b) {{\nreturn $a . $b;\n}}\n"
+                             f"echo json_encode(r({SERVER}['HTTP_X_ID'], {GET}['m']));\n", "C"),
+    "formatted in a function": (f"function r($a, $b) {{\nreturn sprintf('%s %s', $a, $b);\n}}\n"
+                                f"echo json_encode(r({SERVER}['HTTP_X_ID'], {GET}['m']));\n", "C"),
+    "written in a function": (f"function r($d, $v) {{\n$d['q'] = $v;\nreturn $d;\n}}\n"
+                              f"echo json_encode(r({SERVER}['HTTP_X_ID'], {GET}['m']));\n", "C"),
+    "merged in a function": (f"function r($a, $b) {{\nreturn array_merge([$a], [$b]);\n}}\n"
+                             f"echo json_encode(r({SERVER}['HTTP_X_ID'], {GET}['m']));\n", "C"),
+    "in a static method, two deep": (f"class A {{ static function r($a, $b) {{ return trim(self::s($a, $b)); }}\n"
+                                     f"static function s($a, $b) {{ return implode(',', [$a, $b]); }} }}\n"
+                                     f"echo json_encode(A::r({SERVER}['HTTP_X_ID'], {GET}['m']));\n", "C"),
+    "one source through a function": (f"function r($i) {{\nreturn ['id' => trim($i)];\n}}\n"
+                                      f"echo json_encode(r({SERVER}['HTTP_X_ID']));\n", "R"),
     "a referrer": (f"echo json_encode(['id' => {SERVER}['HTTP_REFERER']]);\n", "C"),
     # no JSON, or JSON in a page
     "the body, as it is": (INPUT + "echo $d['id'];\n", "C"),

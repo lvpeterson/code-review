@@ -171,15 +171,15 @@ care. The findings are those of the version before the fixes that came out of it
   is not followed is not seen. After `header($x)` or `header_remove($x)` with a
   name that is not known, the type is no longer sure: REVIEW.
 - **JSON as the whole reply, without such a type,** can be read as HTML, so it
-  is always reported. It is certain when a link or a plain form can send the
-  value (`$_GET`, `$_POST`), and REVIEW for the request body
-  (`php://input`), a request header or the reply of another server.
+  is always reported. It is certain when a link or an ordinary form can send
+  the value (`$_GET`, `$_POST`), and REVIEW for the request body
+  (`php://input`, which needs a form made for it and no check of its origin),
+  a request header or the reply of another server.
 - **Certain on correct code** can happen where a request value goes into a
   method or function that is not the project's (an HTML purifier, a
-  translator): the result is taken to hold the value. What an object of a class
-  outside the project answers is REVIEW when only its constructor was given
-  request values (a number or date format), except for objects that hold an
-  array.
+  translator): the result is taken to hold the value. What a `NumberFormatter`
+  or `DateTime` object answers is REVIEW when a request value only chose its
+  language or date.
 - **Twig** templates are not read, so what `render()` of a `Twig\Environment`
   gives is a value that could not be followed (`REVIEW` where it is printed).
 - **Missed:** `setContent()`, `Response::make()` and `response()->make()`;

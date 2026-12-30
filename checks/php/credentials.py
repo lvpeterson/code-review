@@ -32,7 +32,7 @@ _RULE = re.compile(r"(?:required|nullable|sometimes|filled|present|confirmed|str
 _LANG_FOLDERS = frozenset({"lang", "langs", "language", "languages", "translations", "locale", "locales", "i18n"})
 
 _FOREIGN_WORDS = re.compile(r"[A-Za-z \-':.,()/\u0080-\U0010ffff]+")
-_WORD = re.compile(r"[A-Z][a-z]+(?:-[A-Za-z]?[a-z]+)*:?")
+_WORD = re.compile(r"[A-Z][a-z]+(?:-[a-z]+)*:?")
 _SQL = re.compile(r"(?i)\s*(?:SELECT\s.{1,150}?\sFROM|INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+\S+\s+SET)\s")
 # `'&token=' . $token . '`: what stands between the two texts
 _BETWEEN = re.compile(r"\s*\.\s*(?:\$|\w+\().*[.\[(]\s*")

@@ -24,7 +24,7 @@ from checks.php.project import Target, _Type
 from checks.php.sinks import GENERATED, GUESSED, Sinks, lead
 from checks.php.tables import ALL_USES, NUMBER_SAFE, Use
 from checks.php.values import (LOST, MAX_PARTS, PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse,
-                               concat, const_text, escaped_uses, fold, is_built, is_number, join, judge, lit, reach,
+                               concat, const_text, easiest, escaped_uses, fold, is_built, is_number, join, judge, lit, reach,
                                safe_for, safe_uses, soft_uses, worst)
 
 __all__ = ["Hit", "Use", "Value", "analyse", "follow", "judge", "safe_for", "values_of"]
@@ -216,12 +216,13 @@ def made(values: list, lost: bool = False) -> Value:
     """The result of something that is not understood, made of these values. A request value that was made a number
     is not certain to arrive."""
     state = TAINTED if any(v.state == TAINTED and not is_number(v) for v in values) else UNKNOWN_STATE
-    params, marks, source = frozenset(), {"lost"} if lost else set(), None
+    params, marks = frozenset(), {"lost"} if lost else set()
+    source, mixed = easiest(values)
+    if mixed:
+        marks.add("mixed")
     for value in values:
         params |= value.params
-        marks |= value.marks & {"lost", "guessed"}
-        if value.state == TAINTED and (source is None or reach(value.source) < reach(source)):
-            source = value.source or source
+        marks |= value.marks & {"mixed", "lost", "guessed"}
     soft = frozenset()
     if any(v.maybe or v.parts for v in values):
         tainted = [soft_uses(v) for v in values if v.state == TAINTED and not is_number(v)]
@@ -234,7 +235,7 @@ def changed(value: Value) -> Value:
     stays one."""
     if value.state == PLAIN:
         return replace(PLAIN_VALUE, marks=value.marks & {"quotes"}) if value.const != "" else value
-    kept = value.marks & {"lost", "quotes", "record", "guessed"}
+    kept = value.marks & {"mixed", "lost", "quotes", "record", "guessed"}
     return Value(value.state, value.source, params=value.params, marks=kept,
                  maybe=soft_uses(value) if value.maybe or value.parts else frozenset())
 
@@ -244,7 +245,7 @@ def escaped(value: Value, safe: set, maybe: set = frozenset()) -> Value:
         return value
     soft = soft_uses(value) - frozenset(safe) if value.maybe or value.parts else frozenset()
     return Value(value.state, value.source, safe=frozenset(safe), maybe=frozenset(maybe) | soft, params=value.params,
-                 marks=value.marks & {"lost", "json"})
+                 marks=value.marks & {"mixed", "lost", "json"})
 
 
 _HTML_FAMILY = frozenset({Use.HTML, Use.HTML_ATTR, Use.URL_AFTER, Use.URL_AFTER_SINGLE, Use.URL_START})
@@ -621,9 +622,9 @@ class _Walker(Sinks):
         return html_place.after_value(state)
 
     def _only_json(self, state: html_place.State, value: Value, node: Node) -> bool:
-        """JSON as the whole reply, without a value that a link or a form of another site can send. A browser reads it
-        as HTML when no type is sent, but it is not certain that anyone can make it do that."""
-        if (not self.top or "json" not in value.marks or state != html_place.START
+        """JSON as the whole reply, without a value that a link or an ordinary form of another site can send. A browser
+        reads it as HTML when no type is sent, but it is not certain that anyone can make it do that."""
+        if (not self.top or "json" not in value.marks or "mixed" in value.marks or state != html_place.START
                 or self.markup):
             return False
         return all(soft or leaf.state != TAINTED or reach(leaf.source)
@@ -922,6 +923,8 @@ class _Walker(Sinks):
             self.kept[key] = self.env.data.get(key)
         if key.startswith("\0") and key.count("\0") == 2:
             self.elements.add(key)
+        if key in self.aliased:     # a key that is added under its other name is not seen
+            value = _in_property(value)
         self.env.set(key, (value, self._epoch(key)))
 
     def touched(self, nodes: list) -> bool:
@@ -3555,7 +3558,7 @@ class _Walker(Sinks):
             if method == "getparameter" and receiver == "$this" and first is not None and first.state == PLAIN:
                 return PLAIN_VALUE
         out = made(everything, target.kind != "builtin" or not cls)
-        # a date or a number format made from request data gives back no such text
+        # a date or a number format that is made from request data gives back no such text
         if "foreign" in holder.marks and not any(v.state == TAINTED for v in values):
             out = _soft(out)
         if method in tables.RECORD_METHODS and holder.state != TAINTED:
@@ -3584,7 +3587,8 @@ class _Walker(Sinks):
         result = made(values, target.kind != "builtin")
         if target.kind != "project" and computed is None:
             result = self.other_object(node, (target.cls or "").lstrip("\\").lower(), values, nodes, result)
-            if result.state == TAINTED and _short(target.cls or "") not in tables.HOLDERS:
+            if (result.state == TAINTED and _short(target.cls or "") in tables.FORMATTERS
+                    and not any(v.state == TAINTED for v in values[1:])):
                 result = replace(result, marks=result.marks | {"foreign"})
         yield self.into(node, target, values, nodes, result)
         return result

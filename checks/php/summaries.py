@@ -41,7 +41,7 @@ _LINE = re.compile(r"\(line (\d+)\)")
 _NOT_SHARED = SUPERGLOBALS | SERVER_ARRAYS | ENV_ARRAYS | {"this", "GLOBALS", "_SESSION"}
 _SQL_USES = frozenset({Use.SQL, Use.SQL_QUOTED})
 _SEPARATE = frozenset({"function_definition", "method_declaration", "anonymous_class", *_CLASSES})
-_TOLD = OBJECT_MARKS | {"array", "num", "lost", "quotes", "dbconn", "process", "folded", "built", "generated",
+_TOLD = OBJECT_MARKS | {"mixed", "array", "num", "lost", "quotes", "dbconn", "process", "folded", "built", "generated",
                         "measure", "json", "escaped", "files", "bag", "fetched", "record",
                         "dated"}
 

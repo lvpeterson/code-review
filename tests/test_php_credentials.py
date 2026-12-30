@@ -66,7 +66,8 @@ def test_translations_are_quiet_but_not_blind():
     ('"password" => "Passwort",', False), ('"password" => "Mot-de-passe",', False), ('"token" => "Token:",', False),
     ('"password" => "hunter22",', True), ('"password" => "Hunter22",', True), ('"password" => "correcthorse",', True),
     ('"password" => "Contrase\u00f1a1",', True), ('"password" => "S\u00f1cret!pw",', True), ('"api_key" => "XkQfjQmZpTbVw",', True),
-    ('"api_key" => "XKQFJQMZPTBVW",', True), ('"password" => "Secret",', True), ('$password = "Contrase\u00f1a";', True),
+    ('"api_key" => "XKQFJQMZPTBVW",', True), ('"password" => "Secret",', True),
+    ('"password" => "Correct-Horse-Battery",', True), ('$password = "Contrase\u00f1a";', True),
 ])
 def test_only_a_word_is_a_label_in_a_translation(line, found):
     assert bool(_secrets(line, "includes/i18n/es.php")) == found
