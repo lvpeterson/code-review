@@ -535,6 +535,7 @@ class _Walker(Sinks):
         self.reads: set = set()             # (class, name) of the properties that were asked for
         self.declared_global: set = set()
         self.height, self.cut = 0, False
+        self.short = False                  # a limit ended the walk of something that is called from here
         self.xml_flags: set = set()         # variables that were given a dangerous LIBXML flag
         self.script = self.tree.text.startswith(b"#!")      # run from a shell: what it prints is no page
         self.reads_back = False             # the function reads an output buffer

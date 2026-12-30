@@ -171,7 +171,7 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
     project.bundled = bundled(project)
     engine = Engine(project, depth_limit(), project.clock(SCAN_SECONDS), SCAN_STEPS, LIBRARY_STEPS)
     results, left = engine.run()
-    short = {*left, *(_place(place)[0] for place in engine.unfinished)}
+    short = {*left, *(func.file for func, found in results.items() if found.short)}
     project.short = [rel for rel in ordered(project, project.bundled) if rel in short - project.bundled]
     sinks: dict = {}            # one dangerous call -> {level: [(hit, file of the function that was walked)]}
     phar = files.php_below_8(project.found)     # PHP 8 unpacks no archive for a phar:// path
@@ -206,8 +206,8 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
                      f"{_listed(cut)}.")
     if left:
         libraries = len(project.bundled.intersection(left))
-        where = (f", of which {libraries} in folders that look like bundled libraries, tests or examples; what the app's "
-                 "own pages call there was followed first") if libraries else ""
+        where = (f", of which {libraries} in folders that look like bundled libraries, tests or examples; the "
+                 "app's own pages, with what they call there, came first") if libraries else ""
         notes.append(f"Files whose values were not all followed, the limit for the scan was reached ({len(left)}{where}): "
                      f"{_listed(left)}.")
     if engine.places:

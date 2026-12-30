@@ -44,6 +44,9 @@ BUNDLED = {
     "a licence with a name": {"AAA/LICENSE.TXT": "MIT"},
     "British spelling": {"AAA/licence.md": "MIT"},
     "copying": {"AAA/COPYING": "GPL"},
+    "which licence": {"AAA/LICENSE-MIT": "MIT"},
+    "its version": {"AAA/COPYING.LESSER.v3.txt": "LGPL"},
+    "a package with a byte order mark": {"AAA/composer.json": "\ufeff" + json.dumps({"name": "x/y"})},
     "a package": {"AAA/composer.json": json.dumps({"name": "x/y"})},
 }
 OWN = {
@@ -53,6 +56,11 @@ OWN = {
     "not JSON": {"AAA/composer.json": "{"},
     "a list": {"AAA/composer.json": "[]"},
     "a page named after it": {"AAA/license.php": "<?php"},
+    "a template named after it": {"AAA/license.phtml": "<?php"},
+    "an include named after it": {"AAA/license.inc": "<?php"},
+    "a folder named after it": {"AAA/license-keys/f.txt": "x"},
+    "a folder with just that name": {"AAA/license/f.txt": "x"},
+    "a file about copying": {"AAA/copying_files.txt": "x"},
 }
 
 
@@ -161,6 +169,21 @@ def test_an_own_page_that_was_not_followed_is_shown_above_the_findings(write, mo
 def test_a_function_that_was_not_followed_to_the_end_counts_too(write, monkeypatch):
     monkeypatch.setattr(flow, "FUNCTION_STEPS", 50)
     assert "1 of the app's own 2 PHP files" in analysed(write({"p.php": BUSY, "z.php": "<?php $a = 1;"})).degraded
+
+
+CALLED = {"AAA/a.php": f"<?php\nfunction ask($v) {{ busy(); sink($v); }}\nfunction busy() {{ {'$a = 1; ' * 100} }}\n"
+                       "function sink($v) { global $c; mysqli_query($c, 'SELECT ' . $v); }\n",
+          "z.php": f"<?php\nrequire 'AAA/a.php';\nask({GET}['a']);\n",
+          "zz.php": f"<?php\nrequire 'AAA/a.php';\nask({GET}['a']);\n"} | LICENCE
+
+
+@pytest.mark.parametrize("owner, name", [(rules_taint, "SCAN_STEPS"), (flow, "FUNCTION_STEPS")])
+def test_a_page_that_was_cut_short_inside_a_library_counts(write, monkeypatch, owner, name):
+    root = write(CALLED)
+    assert analysed(root).degraded is None
+    monkeypatch.setattr(owner, name, 100)
+    # with the limit of one function, the second page gets what was kept of the first
+    assert "2 of the app's own 2 PHP files" in analysed(root).degraded
 
 
 def test_a_library_that_was_not_followed_is_only_noted(write, monkeypatch):

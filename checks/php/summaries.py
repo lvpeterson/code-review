@@ -65,6 +65,7 @@ class Summary:
     cut: bool = False               # the depth limit was met somewhere below
     reads: frozenset = frozenset()          # (class, property) read here or below
     unfinished: bool = False        # the budget of the walk ran out
+    short: bool = False             # that, or the limit of the scan was met, here or somewhere below
     closures: frozenset = frozenset()       # start bytes of the closures walked with it
     plain_type: bool | None = None  # what every way out says about the type of the page: no HTML, HTML, nothing
 
@@ -284,7 +285,7 @@ class Engine:
             writes = {key: _map(value, here, lambda p: p) for key, value in writes.items()
                       if key[0] not in ("prop", "add") or _depends(value)}
         return Summary(returns, writes, hits, walker.height, walker.cut, frozenset(walker.reads), unfinished,
-                       frozenset(closures), plain_type)
+                       unfinished or walker.short, frozenset(closures), plain_type)
 
     def _out_names(self, func: Func) -> frozenset:
         """The variables of a function that its caller sees."""
@@ -359,6 +360,7 @@ class Engine:
         remaining = caller.remaining - 1
         if self._spent():
             self.late.add(caller.file.rel)
+            caller.short = True
             return None
         if remaining < 0 or self._recursive(caller.func, func):
             self.places.add(place)
@@ -406,6 +408,7 @@ class Engine:
             caller.height = max(caller.height, entry.height + 1)
             caller.cut |= entry.cut
         caller.reads |= entry.reads
+        caller.short |= entry.short
 
         sources = {name: value.params for name, value in (*seeds.items(), *shared.items())}
         quiet = caller.env.data.get(_TYPE) is True      # what is printed from here on is no page
