@@ -301,16 +301,12 @@ Read the first list before trusting a `protected` result. It holds with both swi
 - an Express error handler is left `unknown` although it is harmless: a function it gives the response
   to only sets headers or logs, or is also what routes send their answers with (`send(res, 200, data)`),
   or it calls a member of the request that Express does not define (`req.flash(..)`, `req.t(..)`);
-- guarded routes are left `unknown` because routers are added from a table of objects
-  (`routes.forEach((r) => app.use(r.path, r.route))`), which is not read; a plain list of routers is;
 - an error handler goes on by a function kept on the request and run indirectly
   (`(req.goOn || noop)()`, `req.hooks.forEach((f) => f())`, `_.defer(req.goOn)`), by a `next` kept outside
   the request (`AsyncLocalStorage`, a `Map`, a variable of the module, an event), or after a labelled
   block that it leaves by `break`;
-- an error handler that goes on is added inside a callback that is handed to a package and placed
-  where the callback is written (`const setup = _.once((a) => a.use(onError))`);
 - an Express error handler is left `unknown` although it is harmless: a function of 4 parameters that
-  nothing is seen to call, or that passes its 4th parameter on;
+  nothing is seen to call, such as an unused helper, or that is passed on where it cannot be followed;
 - a Koa middleware around the guard catches its 401 and calls the handler itself, or a Fastify
   `setErrorHandler` returns `h(request, reply)`;
 

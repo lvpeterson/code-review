@@ -8,7 +8,7 @@ import re
 
 from checks.jsengine import classes
 from checks.jsengine.bindings import origins
-from checks.jsengine.common import load_kind, unrun
+from checks.jsengine.common import unrun
 from checks.jsengine.exprs import hidden_writes, is_test_file
 from checks.jsengine.exprs import nodes as _nodes
 from checks.jsengine.ir import FunctionIR, ParamIR
@@ -68,6 +68,9 @@ class _Project:
         self.rels = [r for r in sorted(model.ir) if not unrun(model, r, is_test_file)]
         self.nodes: list = []  # (rel, function, node, [(parent, key)] from the nearest)
         self.outer: dict = {}  # (rel, function id) -> the function it is written in
+        self.made: dict = {}  # class name -> how often `new` makes one
+        self.loops: set = set()  # (rel, name) of the variables of loops
+        self._mentions: dict | None = None
         for rel in self.rels:
             for g in model.ir[rel].functions:
                 todo = [(n, ()) for n in g.body] + [(p.pattern, ()) for p in g.params if p.pattern]
@@ -76,8 +79,29 @@ class _Project:
                     self.nodes.append((rel, g, n, up))
                     if n.get("k") == "func":
                         self.outer[rel, n.get("ref")] = g
+                    elif n.get("k") == "new":
+                        c = n.get("callee") or {}
+                        cls = c.get("id") or c.get("prop")
+                        self.made[cls] = self.made.get(cls, 0) + 1
+                    elif n.get("k") == "var" and up and up[0][0].get("k") == "loop":
+                        self.loops.update((rel, x) for x in (n.get("name"), *(
+                            y.get("id") for y in _nodes(n.get("pattern") or {}) if y.get("k") == "name")) if x)
                     todo += [(c, ((n, k), *up)) for k, c in _kids(n)]
         self._found: dict = {}
+        self.in_file: dict = {rel: [] for rel in self.rels}
+        for rel, g, n, up in self.nodes:
+            self.in_file[rel].append((g, n, up))
+        self.loads = _computed_loads(self)
+
+    def mentions(self, key) -> list:
+        """[(rel, function, node, parents)] where the function `key` is named or written."""
+        if self._mentions is None:
+            self._mentions = {}
+            for r, g, n, up in self.nodes:
+                if n.get("k") in ("name", "member", "func") or _is_load(n):
+                    for hit in self.funcs(r, g, n):
+                        self._mentions.setdefault(hit, []).append((r, g, n, up))
+        return self._mentions.get(key, [])
 
     def funcs(self, rel, g, n) -> list:
         """[(rel, id)] of the project functions that name, member or function `n` stands for."""
@@ -112,27 +136,25 @@ def _sure_receiver(p: _Project, events, ev) -> bool:
         if c.get("prop") not in ("use", "route", "get", "post", "put", "patch", "delete", "all"):
             return c.get("k") == "name"  # `express().use(..)`
         obj = c.get("obj") or {}
-    if obj.get("k") == "member" and (obj.get("obj") or {}).get("k") == "this":
+    if obj.get("k") == "member" and _is_this(obj.get("obj") or {}):
         cls = ev.fn.class_
-        made = sum(1 for _, _, n, _ in p.nodes if n.get("k") == "new"
-                   and ((n.get("callee") or {}).get("id") == cls or (n.get("callee") or {}).get("prop") == cls))
-        return bool(cls) and made <= 1
-    if obj.get("k") != "name":
-        return obj.get("k") == "member"  # `server.app.use(..)`, a property of a module
-    name = obj.get("id")
+        return bool(cls) and p.made.get(cls, 0) <= 1
+    root = obj
+    while root.get("k") == "member":  # `server.app.use(..)`
+        root = root.get("obj") or {}
+    if root.get("k") != "name":
+        return False
+    name = root.get("id")
     fn = ev.fn
     while fn is not None:
-        if any(x.name == name for x in fn.params):
-            return _each_call_made_its_own(p, events, ev, fn, name)
-        if any(n.get("k") == "var" and n.get("name") == name for n in p.model.ir[ev.fn_file].functions and
-               _own(fn)):
+        if any(x.name == name or any(n.get("k") == "name" and n.get("id") == name for n in _nodes(x.pattern or {}))
+               for x in fn.params):
+            return obj is root and any(x.name == name for x in fn.params) \
+                and _each_call_made_its_own(p, events, ev, fn, name)
+        if any(n.get("k") == "var" and n.get("name") == name for n in _own(fn)):
             break
         fn = p.outer.get((ev.fn_file, fn.id))
-    for rel, _, n, up in p.nodes:  # a loop variable holds one after the other
-        if rel == ev.fn_file and n.get("k") == "var" and n.get("name") == name \
-                and any(a.get("k") == "loop" for a, _ in up[:1]):
-            return False
-    return True
+    return (ev.fn_file, name) not in p.loops  # a loop variable holds one after the other
 
 
 def _own(fn):
@@ -149,9 +171,7 @@ def _each_call_made_its_own(p: _Project, events, ev, fn, name) -> bool:
     routers = {u.router for evs in events.values() for u in evs if u.site is ev.site}
     ctx = _Ctx(model, EXPRESS)
     calls = 0
-    for r, g, n, up in p.nodes:
-        if n.get("k") not in ("name", "member", "func") or (rel, fn.id) not in p.funcs(r, g, n):
-            continue
+    for r, g, n, up in p.mentions((rel, fn.id)):
         if n.get("k") == "func" and up and up[0][0].get("k") == "var" or _binds(up) or _is_export(up):
             continue
         parent, key = up[0] if up else ({}, "")
@@ -186,14 +206,15 @@ def _is_export(up) -> bool:
     return False
 
 
-def _placed(p: _Project, events) -> dict:
-    """{id of the node: event} of what a `use`, mount or route call is given, on a router in sight."""
+def _placed(p: _Project, events, wanted: set) -> dict:
+    """{id of the node: event} of those of the nodes `wanted` that a `use`, mount or route call is given,
+    on a router in sight."""
     out: dict = {}
     for evs in events.values():
         for ev in evs:
-            if ev.site is None or any(id(n) not in out for a in ev.args for n in _given(a)):
-                if _sure_receiver(p, events, ev):
-                    out.update((id(n), ev) for a in ev.args for n in _given(a))
+            here = [id(n) for a in ev.args for n in _given(a) if id(n) in wanted and id(n) not in out]
+            if here and _sure_receiver(p, events, ev):
+                out.update((i, ev) for i in here)
     return out
 
 
@@ -213,7 +234,8 @@ def _body_stops(model, rel: str, f: FunctionIR, put_on_res: set) -> bool:
         elif k == "unknown" or k == "name" and n.get("id") == "arguments":
             return False
         elif k == "name" and n.get("id") == nxt:
-            read = parent.get("k") in ("bin", "unary") or parent.get("k") == "member" and key == "obj" \
+            read = parent.get("k") == "unary" or parent.get("k") == "bin" and parent.get("op") not in (
+                "&&", "||", "??", ",") or parent.get("k") == "member" and key == "obj" \
                 and parent.get("prop") not in (None, "call", "apply", "bind")
             if not read:
                 return False
@@ -245,33 +267,47 @@ def _not_a_handler(p: _Project, rel, g, n, up) -> bool:
         return False
     call = up[i][0]
     callee = call.get("callee") or {}
-    if callee.get("k") == "member" and call.get("k") == "call" and _package_object(p, rel, g, callee.get("obj") or {}):
-        return True
     found = origins(p.model, rel, callee, g)
     if any(_express(o) for o in found):
         return False
     if callee.get("prop") in _ARRAY and not any(_from_package(o) for o in found):
         obj = origins(p.model, rel, callee.get("obj") or {}, g)
         return not any(EXPRESS.is_router(o) for o in obj)
-    if callee.get("prop") == "use" or not found or not all(_from_package(o) for o in found):
+    if call.get("k") == "new":  # an object that a package makes, no function
+        return bool(found) and all(_from_package(o) for o in found)
+    if not _to_package(p, rel, g, call):
         return False
     for parent, key in up[i + 1:]:  # the package's result: dropped, or given to packages only
         k = parent.get("k")
         if k == "expr":
             return True
-        if k in ("call", "new") and key.startswith("args"):
-            c = parent.get("callee") or {}
-            if c.get("k") == "member" and _package_object(p, rel, g, c.get("obj") or {}):
-                return True
-            got = origins(p.model, rel, parent.get("callee") or {}, g)
-            if not got or not all(_from_package(o) for o in got) \
-                    or any(EXPRESS.is_router(o) for o in got) or (parent.get("callee") or {}).get("prop") == "use" \
-                    and any(EXPRESS.is_router(o) for o in
-                            origins(p.model, rel, (parent.get("callee") or {}).get("obj") or {}, g)):
+        if k in ("call", "new"):
+            if key == "callee" or not _to_package(p, rel, g, parent):
                 return False
-        elif k not in ("arr", "obj", "await"):
+        elif k not in ("arr", "obj", "await") and not (k == "member" and key == "obj"):
+            return False
+        if k == "member":  # a chain of the package: `yargs.command(..).option(..)`
+            return _dropped_chain(up[i + 1:])
+    return False
+
+
+def _dropped_chain(up) -> bool:
+    for parent, key in up:
+        if parent.get("k") == "expr":
+            return True
+        if not (parent.get("k") == "member" and key == "obj" or parent.get("k") == "call" and key == "callee"
+                or parent.get("k") == "await"):
             return False
     return False
+
+
+def _to_package(p: _Project, rel, g, call) -> bool:
+    """Is `call` one of a package's function, or of a method of a package object, that is not Express?"""
+    callee = call.get("callee") or {}
+    if callee.get("k") == "member" and _package_object(p, rel, g, callee.get("obj") or {}):
+        return True
+    found = origins(p.model, rel, callee, g)
+    return bool(found) and all(_from_package(o) and not _express(o) for o in found)
 
 
 def _package_object(p: _Project, rel, g, e, seen=frozenset()) -> bool:
@@ -296,7 +332,8 @@ def _packaged(p: _Project, o, seen) -> bool:
     for r, outer, n, up in written:  # a callback of a package object's method, or of a callback of one
         call = up[0][0] if up else {}
         c = call.get("callee") or {}
-        if c.get("k") == "member" and c.get("prop") in ("on", "once") and _package_object(p, r, outer, c.get("obj") or {}, seen):
+        if c.get("k") == "member" and c.get("prop") in ("on", "once") \
+                and up[0][1] == "args" and len(call.get("args") or []) > 1 and _package_object(p, r, outer, c.get("obj") or {}, seen):
             return True
     given = _param_args(_Ctx(p.model, EXPRESS), o)
     return bool(given) and all(_package_object(p, r, fn, a, seen) for r, fn, a in given)
@@ -313,10 +350,14 @@ def _takes_next(f: FunctionIR) -> bool:
 
 
 def _reads_request(f: FunctionIR) -> bool:
+    """Is the first parameter used as a request, or the second as a response?"""
+    second = f.params[1].name if len(f.params) > 1 else None
     first = f.params[0].name if f.params else None
     if f.params and first is None:  # taken apart: `({ headers }, res, next)`
         return any(x.get("key") in _REQUEST for x in (f.params[0].pattern or {}).get("props") or [])
     for n in _own(f):
+        if second and n.get("k") == "member" and (n.get("obj") or {}).get("id") == second and n.get("prop") in _RESPONSE:
+            return True
         t = n.get("target") or {}  # `req.thing = ..`, but not what is written on an error
         if n.get("k") in ("assign", "assignx") and (t.get("obj") or {}).get("id") == first \
                 and t.get("prop") not in ("message", "status", "statusCode", "code", "name", "expose"):
@@ -392,13 +433,69 @@ def _unread_code(p: _Project, events) -> list:
                 touches = bool(set(used) & names) and bool(set(args) & (routers.get(rel) or set()) - {None})
             if touches:
                 out.append((rel, i.line))
-    if any(r.endswith((".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx")) for r in unread):
-        for r, g, n, up in p.nodes:
-            c = n.get("callee") or {}
-            if n.get("k") == "call" and c.get("id") in ("require", "import") \
-                    and (n.get("args") or [{}])[0].get("k") != "str" and load_kind(model, r, n, g) != "str":
-                out.append((r, n.get("line", 0)))
+    code = [r for r in unread if r.endswith((".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx"))]
+    out += [(r, line) for r, line, folder in p.loads if any(x.startswith(folder) for x in code)]
     return out
+
+
+def _is_this(e: dict) -> bool:
+    return e.get("k") == "this" or e.get("k") == "name" and e.get("id") == "this"
+
+
+def _is_load(n: dict) -> bool:
+    return n.get("k") in ("call", "import") and (n.get("callee") or {}).get("id") in ("require", "import")
+
+
+def _computed_loads(p: _Project) -> list:
+    """[(file, line, folder)] of each `require` or `import` of a name that is worked out, and the folder whose
+    files it may load: "" for any."""
+    out = []
+    for r, g, n, up in p.nodes:
+        args = n.get("args") or []
+        if not _is_load(n) or not args or args[0].get("k") == "str":
+            continue
+        used = list(_nodes(args[0]))
+        words = [str(x.get("v")) for x in used if x.get("k") == "str"]
+        words += [str(q) for x in used if x.get("k") == "tpl" for q in x.get("quasis") or x.get("parts") or []
+                  if isinstance(q, str)]
+        here = any(x.get("id") == "__dirname" for x in used) or bool(words) and words[0].startswith("./")
+        folder = r.rpartition("/")[0]
+        out.append((r, n.get("line", 0), f"{folder}/" if folder and here and not any(".." in w for w in words) else ""))
+    return out
+
+
+def _bare_modules(p: _Project) -> tuple[set, set]:
+    """The files whose exports are used other than by their names (`Object.values(require('./x'))`), and those
+    given whole to a package that is not Express (`new ApolloServer({ resolvers })`)."""
+    out: set = set()
+    packages: set = set()
+    for rel in p.rels:
+        ir = p.model.ir[rel]
+        whole = {}  # name -> file
+        loaded = {i.spec: i.resolved for i in ir.imports if i.resolved}
+        for i in ir.imports:
+            for x in i.names:
+                if i.resolved and x.get("local") and x.get("name", x.get("imported")) in ("*", "default"):
+                    whole[x["local"]] = i.resolved
+        here = p.in_file[rel]
+        for g, n, up in here:
+            if _is_load(n) and n.get("args") and n["args"][0].get("k") == "str":
+                to = loaded.get(n["args"][0].get("v"))
+                parent, key = up[0] if up else ({}, "")
+                if to and parent.get("k") == "var" and parent.get("name"):
+                    whole[parent["name"]] = to
+                elif to and not p.funcs(rel, g, n) and not _by_name(up) and parent.get("k") not in ("expr", "var"):
+                    (packages if _not_a_handler(p, rel, g, n, up) else out).add(to)
+        for g, n, up in here:
+            if n.get("k") == "name" and n.get("id") in whole and not p.funcs(rel, g, n) and not _by_name(up) and not _binds(up) \
+                    and not (up and up[0][0].get("k") == "var" and up[0][0].get("pattern") and not any(
+                        x.get("spread") or x.get("computed") for x in up[0][0]["pattern"].get("props") or [])):
+                (packages if _not_a_handler(p, rel, g, n, up) else out).add(whole[n["id"]])
+    return out, packages
+
+
+def _by_name(up) -> bool:
+    return bool(up) and up[0][1] == "obj" and up[0][0].get("prop") is not None
 
 
 def judge(model, events, may_go_on) -> tuple[dict, list]:
@@ -419,7 +516,9 @@ def judge(model, events, may_go_on) -> tuple[dict, list]:
             harmful[rel, f.id] = f
     longer = {(rel, f.id): f for rel, f in functions if arity(f) > 4}
     if harmful or longer:
-        placed = _placed(p, events)
+        bare, to_packages = _bare_modules(p)
+        computed = {g.class_ for _, g, n, _ in p.nodes if n.get("k") == "member" and n.get("prop") is None
+                    and _is_this(n.get("obj") or {}) and g.class_}  # `this[name]`
         put_on_res = {(n.get("target") or {}).get("prop") for _, _, n, _ in p.nodes
                       if n.get("k") in ("assign", "assignx") and ((n.get("target") or {}).get("obj") or {}).get("id")
                       in ("res", "response")} | {
@@ -434,7 +533,7 @@ def judge(model, events, may_go_on) -> tuple[dict, list]:
         mentions: dict = {}
         for r, g, n, up in p.nodes:
             k = n.get("k")
-            if k not in ("name", "member", "func"):
+            if k not in ("name", "member", "func") and not _is_load(n):
                 continue
             got = p.funcs(r, g, n)
             if not got and k == "member" and n.get("prop") in named:
@@ -444,11 +543,20 @@ def judge(model, events, may_go_on) -> tuple[dict, list]:
             for key in got:
                 if key in harmful or key in longer:
                     mentions.setdefault(key, []).append((r, g, n, up))
+        placed = _placed(p, events, {id(x) for hits in mentions.values() for _, _, n, up in hits
+                                     for x in (n, *(a for a, _ in up[:4]))})
         for key, f in {**harmful, **longer}.items():
             rel = key[0]
             seen = mentions.get(key, [])
             found = proven = 0
-            loose = False
+            loose = bool(f.class_ and f.class_ in computed)
+            # what a file hands out may be loaded by a name that is worked out, or taken without its name
+            if any(_is_export(up) for _, _, _, up in seen) or any(
+                    f.name and f.name in (e.name, e.local) or any(
+                        key in p.funcs(rel, model.ir[rel].function(model.ir[rel].top), x) for x in _nodes(e.value or {})
+                        if x.get("k") in ("name", "member", "func")) for e in model.ir[rel].exports):
+                proven += rel in to_packages
+                loose = loose or rel in bare or any(rel.startswith(folder) for _, _, folder in p.loads)
             for r, g, n, up in seen:
                 parent, pkey = up[0] if up else ({}, "")
                 while pkey == "obj" and parent.get("prop") == "bind" and len(up) > 2:
@@ -458,7 +566,7 @@ def judge(model, events, may_go_on) -> tuple[dict, list]:
                 if key in longer and not (bound and len(f.params) and
                                           arity(f) - max(len(n.get("args") or []) - 1, 0) == 4):
                     continue
-                if n.get("k") == "func" and parent.get("k") == "var" or _binds(up) or _is_export(up):
+                if (n.get("k") == "func" or _is_load(n)) and parent.get("k") == "var" or _binds(up) or _is_export(up):
                     continue
                 if id(n) in placed or bound and id(_unbound(n)) in placed:
                     add(id(_unbound(n)), rel, f if key in harmful else _stand_in(f.line, f.id))
