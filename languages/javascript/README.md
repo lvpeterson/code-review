@@ -33,7 +33,8 @@ keep their full IR.
 
 Where the scan sees that routes may exist but cannot list them, the report has an **analysis gap** with file and
 line, and counts the gaps at the top: a router or Fastify instance on which no route was found, a plugin that cannot
-be read, and a method picked at run time (`app[method](path, handler)`). Places in test files are only in the notes.
+be read, and a method picked at run time (`app[method](path, handler)`). Test files come last; one the app
+cannot load is only in the notes.
 
 ## Detection
 

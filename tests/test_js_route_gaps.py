@@ -68,3 +68,9 @@ def test_fastify_places_that_are_not_listed_are_gaps(tmp_path, js_mode):
 
 def test_a_test_file_makes_no_gap(tmp_path, js_mode):
     assert _gaps(_scan(tmp_path, {"app.js": E, "app.test.js": E + "app[pick()]('/x', h);\n"}, js_mode)) == []
+
+
+def test_the_apps_own_places_come_before_test_files(tmp_path, js_mode):
+    files = {"app.js": E + "require(pick());\n", "a.test.js": E + "app[pick()]('/x', h);\n",
+             "z.js": "module.exports = require('express').Router();\n"}
+    assert [g[0] for g in _gaps(_scan(tmp_path, files, js_mode))] == ["z.js", "a.test.js"]

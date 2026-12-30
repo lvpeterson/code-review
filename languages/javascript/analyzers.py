@@ -25,6 +25,7 @@ from checks.jsengine import (auth, auth_fastify, auth_nestjs, auth_nextjs, proje
                              routes_hono, routes_koa, routes_nestjs, routes_nextjs, routes_node, rules_auth,
                              rules_cors, rules_node)
 from checks.jsengine.common import unrun
+from checks.jsengine.exprs import is_test_file
 from checks.jsengine.project import ProjectModel
 from core import failures
 from core.base import BaseFrameworkAnalyzer
@@ -210,14 +211,14 @@ def _left_out(model: ProjectModel, target: Path, running: list[str]) -> list[str
 
 
 def _route_gaps(model: ProjectModel, notes: list[str]) -> list[tuple[str, int, str]]:
-    """The places outside test files where routes may be missing from the list: those the engine kept,
-    and each note that names one."""
+    """The places where routes may be missing from the list: those the engine kept, and each note that
+    names one. Test files the app cannot load are left out, the others come last."""
     gaps = dict(model.cache.get("js_route_gaps", {}))
     for note in notes:
         m = re.match(r"(.+?):(\d+): (.*not (?:be )?listed.*)", note)
         if m and not unrun(model, m[1]):
             gaps.setdefault((m[1], int(m[2]), m[3]))
-    return sorted(gaps)
+    return sorted(gaps, key=lambda g: (is_test_file(g[0]), g))
 
 
 class _JsAnalyzer(BaseFrameworkAnalyzer):
