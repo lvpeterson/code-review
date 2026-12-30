@@ -57,6 +57,21 @@ _ERRS = "module.exports = class { static register(app) { app.use((e, q, r, n) =>
     ("app.use(...require('./local-errors'));", {}),
     ("app.use(cond ? load() : express.json());", {}),
     ("const list = [express.json()];\nlist.push(load());\napp.use(list);", {}),
+    ("const setup = (a) => { a.use(express.json()).use(on); };\nconst all = (a) => { setup(a); };\nall(app);", {}),
+    ("const setup = (a) => { a.all('*', on); };\nconst all = (a) => { setup(a); };\nall(app);", {}),
+    ("const ctx = { app, db: 1 };\nsetup(ctx);\nfunction setup(c) { c.app.use(on); }", {}),
+    ("const setup = (c) => { const { app: a } = c; a.use(on); };\nconst all = (c) => { setup(c); };\nall({ app });", {}),
+    ("const E = require('./errs');\nconst e = new E();\napp.use(e.run);",
+     {"errs.js": "module.exports = class { constructor() { this.run = (e, q, r, n) => n(); } run(q, r, n) { n(); } };\n"}),
+    ("const other = express();\nconst setup = (a) => { a = other; a.use(on); };\nsetup(app);", {}),
+    ("app.locals.app = app;\napp.locals.app.use(on);", {}),
+    ("const use = app.use.bind(app);\nuse(on);", {}),
+    ("Object.values({ app }).forEach((a) => a.use(on));", {}),
+    ("const E = require('./errs');\nconst e = new E();\napp.use(e.run);",
+     {"errs.js": "module.exports = class { run(e, q, r, n) { n(); } };\n"}),
+    ("const E = require('./errs');\nconst e = new E(app);\ne.go();",
+     {"errs.js": "const add = (o) => { o.app.use((e, q, r, n) => n()); };\n"
+                 "module.exports = class { constructor(app) { this.app = app; } go() { add(this); } };\n"}),
 ])
 def test_what_cannot_be_read_is_review(tmp_path, js_mode, use, files):
     auth = _auth(tmp_path, js_mode, use, files)
@@ -100,6 +115,22 @@ def test_a_route_handler_held_in_a_list_is_known(tmp_path, js_mode, handlers):
     ("const { fail } = require('./e');\nconst t = [{ path: '/x', run: (q, r) => r.end() }];\n"
      "t.forEach((x) => app.get(x.path, x.run));\napp.use((e, q, r, n) => fail(e, q, r));",
      {"e.js": "exports.fail = (e, q, r) => { r.status(500).end(); };\n"}),
+    ("const setup = (a) => { a.use(express.json()); return a; };\nsetup(app);", {}),
+    ("const S = require('./srv');\nnew S(app).start();",
+     {"srv.js": "module.exports = class { constructor(app) { this.app = app;\n"
+                "  this.server = require('http').createServer(app); }\n"
+                "  start() { this.server.listen(this.app.get('port')); } };\n"}),
+    ("const M = require('./mw');\nconst m = new M();\napp.use(m.run);",
+     {"mw.js": "module.exports = class { constructor() { this.run = this.run.bind(this); }\n"
+               "  run(q, r, n) { n(); } };\n"}),
+    ("const ctx = { app, db: 1 };\nconst setup = (c) => { const { app: a, db } = c; a.set('db', db); };\nsetup(ctx);", {}),
+    ("module.exports = { app, start() { app.listen(1); } };", {}),
 ])
 def test_what_is_read_stays_protected(tmp_path, js_mode, use, files):
     assert _auth(tmp_path, js_mode, use, files)["state"] == "protected"
+
+
+def test_what_is_kept_before_the_check_may_be_used_after_it(tmp_path, js_mode):
+    app = _APP.replace("const h =", "const ctx = { app };\nconst h =")
+    files = {"app.js": app + "const setup = (c) => { c.app.use(on); };\nsetup(ctx);\napp.get('/a', h);\n"}
+    assert _auth(tmp_path, js_mode, "", files)["state"] == "unknown"

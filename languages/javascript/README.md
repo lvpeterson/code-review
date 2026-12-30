@@ -134,8 +134,9 @@ no framework is detected at all.
   to be harmless: a function of the project without 4 parameters (or with 4 that passes the test
   above), a router, a literal, what a package gives, or a list of those. It also applies when the app
   or a router is given to a call or `new`: the scanner follows it into a function or class of the
-  project and looks at every use; a call it cannot find, or an app that is kept or returned there, is
-  `unknown`. A package or Node function that is given the app (`http.createServer(app)`, `socket.io`,
+  project and looks at every use. A call it cannot find (`require(file)(app)` in a loop over the files
+  of a folder) is `unknown`, and so is an app kept in a list, a property or an object whose uses cannot
+  be read. A package or Node function that is given the app (`http.createServer(app)`, `socket.io`,
   Sentry, `supertest`) is taken as harmless.
 - **Caveat: `passport.authenticate`** -- routes behind `passport.authenticate(...)`,
   including OAuth callback routes, count as protected only for a registered strategy whose
@@ -306,8 +307,8 @@ Read the first list before trusting a `protected` result. It holds with both swi
   (`(req.goOn || noop)()`, `req.hooks.forEach((f) => f())`, `_.defer(req.goOn)`), by a `next` kept outside
   the request (`AsyncLocalStorage`, a `Map`, a variable of the module, an event), or after a labelled
   block that it leaves by `break`;
-- an error handler that goes on is added to an app that reaches a function inside an object or a list
-  held in a variable (`const ctx = { app }; setup(ctx)`);
+- an error handler that goes on is added to an app that is sent through an event (`bus.emit('x', app)`),
+  or by a method that the code adds to Express itself (`express.application.setup = ..`);
 - a Koa middleware around the guard catches its 401 and calls the handler itself, or a Fastify
   `setErrorHandler` returns `h(request, reply)`;
 
