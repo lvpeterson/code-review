@@ -184,11 +184,24 @@ _GONE = "const gone = require('./dist/gone');\n"
     ("app.use(require('./i').e);", {"i.js": "exports.e = require('./dist/gone');\n"}),
     ("app.use(require('./i').e);", {"i.js": "export * from './dist/gone';\n"}),
     ("(async () => { const s = await import('./dist/gone'); s.default(app); })();", {}),
+    ("const m = [require('./dist/gone'), require('./dist/two')];\napp.use(...m);", {}),
+    (_GONE + "const log = (q, s, n) => n();\nconst m = [log, gone];\napp.use(m);", {}),
+    ("app.use(require('./l'));", {"l.js": _GONE + "module.exports = [gone];\n"}),
+    ("const m = { ...require('./dist/gone') };\napp.use(m.on);", {}),
+    ("const m = Object.assign({}, require('./dist/gone'));\napp.use(m.on);", {}),
+    ("const wrap = require('express-async-handler');\nconst w = wrap(require('./dist/gone'));\napp.use(w);", {}),
+    ("const E = require('./dist/gone');\nconst e = new E();\napp.use(e.handle);", {}),
     # an object of functions that is used whole
     ("const m = { on(err, req, res, next) { next(); } };\nm.on(1, 2, 3, () => 1);\n"
      "Object.values(m).forEach((x) => app.use(x));", {}),
     ("Object.values(require('./m').m).forEach((x) => app.use(x));",
      {"m.js": "export const m = { on(err, req, res, next) { next(); } };\nm.on(1, 2, 3, () => 1);\n"}),
+    ("Object.values(require('./m').default).forEach((x) => app.use(x));\nconsole.on(1);",
+     {"m.js": "const m = { on(err, req, res, next) { next(); } };\nexport default m;\n"}),
+    ("const { x } = require('./i');\nObject.values(x).forEach((f) => app.use(f));\nconsole.on(1);",
+     {"m.js": "const m = { on(err, req, res, next) { next(); } };\nexport default m;\n",
+      "i.js": "export { default as x } from './m';\n"}),
+    (_ON + "app.param = function (n, f) { this.use(f); };\napp.param('x', on);", {}),
     # `param` of something that is no router, and a handler that is also added elsewhere
     (_ON + "const box = { param(n, f) { app.use(f); } };\nbox.param('id', on);", {}),
     (_ON + "app.param('id', on);\nregister(app, on);", {}),
@@ -217,6 +230,8 @@ _USERS = "const r = require('express').Router();\nconst c = require('./c');\nr.p
      "passport.use(new S({}, (a, b, c, done) => done(null, c)));\napp.use(config.get('p'), passport.initialize());", {}),
     ("const _ = require('lodash');\n_.forEach([1], (a, b, c, d) => { d(a); });", {}),
     (_GONE + "gone.connect(1).then(() => {});\napp.listen(gone.port);", {}),
+    ("const { Client } = require('./dist/gone');\nconst db = new Client();\napp.use('/u', require('./u')(db));",
+     {"u.js": "module.exports = (db) => { const r = require('express').Router(); return r; };\n"}),
 ], ids=lambda v: v[-50:] if isinstance(v, str) else "")
 def test_common_correct_forms_stay_protected(tmp_path, js_mode, code, files):
     auth = _auth(tmp_path, js_mode, code, files)

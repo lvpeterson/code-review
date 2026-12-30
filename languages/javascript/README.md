@@ -309,6 +309,8 @@ Read the first list before trusting a `protected` result. It holds with both swi
   nothing is seen to call, such as an unused helper, or that is passed on where it cannot be followed;
 - an error handler that goes on is given to a package that keeps it, and comes back from it other than by `get`, `resolve`
   and the like, or by a helper such as lodash (`box.put(onError)`, then `box.items.forEach((m) => app.use(m))`);
+- project code that is not scanned (in `dist/`, `build/` or `vendor/`) adds such a handler and is reached through `push`, a class
+  field, `app.use.apply`, or the project's own function that is given both the app and that code;
 - such a handler is only seen as a default value in a destructuring (`const { on = onError } = opts`), is given to the
   project's own function named like an array method (`Layer.from(onError)`), goes on by `req.next()`, or passes on a
   variable named like its error in an inner block; the first three matter only if it is also added elsewhere in sight;

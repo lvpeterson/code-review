@@ -32,7 +32,8 @@ _HANDS_ON = re.compile(
     r"npm:(node:)?(lodash|lodash-es|underscore|ramda|async|neo-async|extend|extend-shallow|xtend|merge|deepmerge|defu|"
     r"merge-descriptors|utils-merge|object-assign|just-extend|typedi|awilix|inversify|tsyringe|bottlejs|injection-js)"
     r"([./#]|$)")
-_EACH = _ARRAY | {"each", "eachRight", "forEachRight", "forOwn", "forIn", "eachSeries", "eachLimit", "times"}
+_EACH = _ARRAY | {"each", "eachRight", "forEachRight", "forOwn", "forIn", "eachSeries", "eachLimit", "times",
+                  "mergeWith", "assignWith", "extendWith"}
 _FETCH = {"get", "resolve", "take", "make", "lookup", "fetch", "cradle"}
 _NODE_SERVER = re.compile(r"npm:(node:)?(http|https|http2|spdy)#")
 _NO_CODE = re.compile(r"\.(json|css|scss|svg|png|node|graphql|html)$")
@@ -121,6 +122,9 @@ class _Project:
                     self.adders.add((rel, g.id))
                     g = self.outer.get((rel, g.id))
         self.own_param = any(f.name == "param" for rel in self.rels for f in model.ir[rel].functions)
+        self.param_replaced = any(
+            n.get("k") in ("assign", "assignx") and (n.get("target") or {}).get("prop") == "param"
+            for _, _, n, _ in self.nodes)
         self._fetched: set | None = None
 
     def origins(self, n, rel=None, g=None) -> list:
@@ -270,8 +274,9 @@ def _kept_object(p: _Project, rel, up) -> bool:
             return False
         if n.get("k") == "var" and n.get("name") == name and n is not up[1][0]:
             return False
+    whole = any(n.get("k") == "name" and n.get("id") == name and not _by_name(above) for _, n, above in p.in_file[rel])
     names = {e.name for e in p.model.ir[rel].exports if name in (e.name, e.local)}
-    if names - {name, "default"}:
+    if names - {name, "default"} or (whole or "default" in names) and not _imported_by_name(p, rel):
         return False
     # `export const users = {..}`: the files that import it use it the same way
     return name not in names or not any(
@@ -279,6 +284,30 @@ def _kept_object(p: _Project, rel, up) -> bool:
         for x in i.names) and not any(
         n.get("k") == "name" and n.get("id") == name and not _by_name(above) and not _binds(above)
         or n.get("k") == "member" and n.get("prop") == name and not _by_name(above) for _, _, n, above in p.nodes)
+
+
+def _imported_by_name(p: _Project, rel) -> bool:
+    """Is all that the project does with what the file `rel` exports to read named properties of it?"""
+    used = False
+    for r in p.rels:
+        ir = p.model.ir[r]
+        specs = {i.spec for i in ir.imports if i.resolved == rel}
+        if not specs:
+            continue
+        used = True
+        found = [x for i in ir.imports if i.resolved == rel for x in i.names or [{}]]  # {}: used where it is loaded
+        if any(x.get("imported") not in ("default", "*") for x in found):
+            return False
+        local = {x.get("local") for x in found}
+        if any(e.local in local or e.name in local or (e.sym or "").startswith(f"{rel}#") for e in ir.exports):
+            return False
+        for _, n, up in p.in_file[r]:
+            if _is_load(n) and n.get("args") and n["args"][0].get("v") in specs:
+                if not (up and up[0][0].get("k") == "var" and up[0][0].get("name")):
+                    return False
+            elif n.get("k") == "name" and n.get("id") in local and not (_by_name(up) and up[0][0]["prop"] != "default"):
+                return False
+    return used
 
 
 def _whole_export(up) -> bool:
@@ -353,7 +382,8 @@ def _not_a_handler(p: _Project, rel, g, n, up) -> bool:
     args = call.get("args") or []
     if call.get("k") == "call" and callee.get("prop") == "param" and not i and len(args) == 2 and args[1] is n:
         # `router.param('id', (req, res, next, id) => ..)`: called for a request, never for an error
-        return not p.own_param or any(_express(o) for o in origins(p.model, rel, callee.get("obj") or {}, g))
+        on = origins(p.model, rel, callee.get("obj") or {}, g)
+        return not p.param_replaced and (not p.own_param or any(_express(o) for o in on))
     found = origins(p.model, rel, callee, g)
     if any(_express(o) for o in found):
         return False
@@ -388,7 +418,8 @@ def _comes_back(p: _Project, rel, g, n, call, found, inside: bool) -> bool:
         return True
     if any(_HANDS_ON.match(_root(o).key) for o in found):
         # what is called for each item is not handed on itself
-        return inside or callee.get("prop") not in _EACH or not any(a is n for a in args[1:])
+        last = args[1:2] if callee.get("prop") in ("reduce", "reduceRight") else args[1:]
+        return inside or callee.get("prop") not in _EACH or not any(a is n for a in last)
     if any(_spec(o) in p.fetched() for o in found):
         return True
     for a in args:
@@ -575,20 +606,68 @@ def _unread_code(p: _Project, events) -> list:
                     return o.file, i.line
         return None
 
-    def through(args, rel, g, seen=frozenset()):
-        """The unread code among `args`, also where the function around them is given it."""
-        for n in (x for a in args for x in _nodes(a)):
+    kept: dict = {}  # (file, name) -> the values the variable is given
+    written: dict = {}  # (file, line) -> the lists and objects written there
+    for rel, g, n, _ in p.nodes:
+        if n.get("k") == "var" and n.get("init"):
+            for name in {n.get("name"), *(x.get("id") for x in _nodes(n.get("pattern") or {}) if x.get("k") == "name")}:
+                kept.setdefault((rel, name), []).append((n["init"], g))
+        elif n.get("k") in ("arr", "obj"):
+            written.setdefault((rel, n.get("line")), []).append((n, g))
+
+    def made(n, rel):
+        """The `new` that the node is, or that its variable holds."""
+        if n.get("k") == "name":
+            n = next((v for v, _ in kept.get((rel, n.get("id")), ())), {})
+        while n.get("k") == "await":
+            n = n.get("e") or {}
+        return n if n.get("k") == "new" else None
+
+    def through(n, rel, g, seen=frozenset(), given=True):
+        """The unread code that may be, or be in, what the node `n` stands for."""
+        k = n.get("k")
+        new = made(n, rel) if k in ("name", "new") else None
+        if new:  # an object is no handler, but its methods are
+            for a in new.get("args") or []:
+                yield from through(a, rel, g, seen, given) if (rel, id(new)) not in seen else ()
+            return
+        if k in ("name", "member") or _is_load(n):
             hit = source(n, rel, g)
             if hit:
                 yield hit
-            for o in p.origins(n, rel, g) if n.get("k") == "name" else ():
-                if o.kind == "param" and o.key not in seen:
+            for o in p.origins(n, rel, g):
+                if (o.kind, o.key, o.file, o.line) in seen:
+                    continue
+                now = seen | {(o.kind, o.key, o.file, o.line)}
+                if o.kind == "param":
                     for r, fn, a in _param_args(_Ctx(model, EXPRESS), o):
-                        yield from through([a], r, fn, seen | {o.key})
+                        yield from through(a, r, fn, now, given)
+                elif o.kind == "obj" or o.key == "arr expression":
+                    for v, fn in written.get((o.file, o.line), ()):
+                        yield from through(v, o.file, fn, now, False)
+        if k == "name":
+            if (rel, n.get("id")) not in seen:
+                for v, fn in kept.get((rel, n.get("id")), ()):
+                    yield from through(v, rel, fn, seen | {(rel, n.get("id"))}, False)
+        elif k == "member":
+            new = made(n.get("obj") or {}, rel)
+            if new:
+                hit = source(new.get("callee") or {}, rel, g)
+                if hit:
+                    yield hit
+            yield from through(n.get("obj") or {}, rel, g, seen, given)
+        elif k == "call" and not given and p.funcs(rel, g, n.get("callee") or {}):
+            # what the project's own function makes of it is not followed: `__importDefault(require('./x'))` is
+            for a in n.get("args") or []:
+                if _is_load(a):
+                    yield from through(a, rel, g, seen, given)
+        elif k != "func" and not _is_load(n):
+            for _, c in _kids(n):
+                yield from through(c, rel, g, seen, given)
 
     lists = set()  # the files where `use` is given an item of a list
     for ev in p.events:
-        out += through(ev.args, ev.file, ev.fn)
+        out += (hit for a in ev.args for hit in through(a, ev.file, ev.fn))
         if any(o.kind == "param" or o.kind == "unknown" for a in ev.args for x in _given(a) if x.get("k") == "name"
                for o in p.origins(x, ev.file, ev.fn)):
             lists.add(ev.file)
@@ -596,8 +675,10 @@ def _unread_code(p: _Project, events) -> list:
     for rel, g, n, up in p.nodes:
         if n.get("k") in ("call", "new"):
             args = n.get("args") or []
-            hit = next(filter(None, (source(x) for x in _nodes(n.get("callee") or {}))), None)
-            if (n.get("callee") or {}).get("prop") in _EACH or any(source(a) for a in args if a.get("k") != "member"):
+            callee = n.get("callee") or {}
+            hit = next(through(callee, rel, g), None) if callee.get("k") == "name" else \
+                next(filter(None, (source(x) for x in _nodes(callee))), None)
+            if callee.get("prop") in _EACH or any(source(a) for a in args if a.get("k") != "member"):
                 # `all.forEach((m) => app.use(m))`, `each(all, (m) => app.use(m))`
                 if any(f in p.adders for a in args if a.get("k") in ("func", "name", "member") for f in p.funcs(rel, g, a)):
                     out += filter(None, (hit, *(source(a) for a in args)))
@@ -605,7 +686,7 @@ def _unread_code(p: _Project, events) -> list:
                     _app_name(x) or x.get("id") in routers for a in n["args"] for x in _nodes(a)
                     if x.get("k") in ("name", "member"))):
                 out.append(hit)
-        elif rel in lists and up and up[0][0].get("k") == "arr":
+        elif rel in lists and up and up[0][0].get("k") in ("arr", "obj"):
             hit = source(n)
             if hit:
                 out.append(hit)
