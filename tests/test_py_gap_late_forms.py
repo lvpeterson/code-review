@@ -359,7 +359,10 @@ def test_a_denial_that_may_be_ended_is_not_proof(tmp_path, framework, case):
 @pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
 @pytest.mark.parametrize("case", sorted(_STILL))
 def test_a_denial_that_nothing_ends_stays_protected(tmp_path, framework, case):
-    _protected(tmp_path, framework, _guarded(framework, _FIRST + _STILL[case]))
+    files = _guarded(framework, _FIRST + _STILL[case])
+    if framework == "fastapi" and case == "handler-returns-an-error":  # a dependency's answer goes to the route
+        return _not_protected(tmp_path, framework, files)
+    _protected(tmp_path, framework, files)
 
 
 @pytest.mark.parametrize("handler", ["except ValueError:\n    pass", "finally:\n    return None"])
@@ -439,7 +442,10 @@ def test_a_handler_for_one_kind_of_error_ends_a_denial(tmp_path, framework, case
 @pytest.mark.parametrize("framework", ["flask", "fastapi", "django"])
 @pytest.mark.parametrize("case", sorted(_B1_STILL))
 def test_a_handler_that_answers_or_raises_keeps_the_check(tmp_path, framework, case):
-    _protected(tmp_path, framework, _narrow(framework, _B1_STILL[case], "enabled=True"))
+    files = _narrow(framework, _B1_STILL[case], "enabled=True")
+    if framework == "fastapi" and case in ("returns-401", "redirects"):  # a dependency's answer goes to the route
+        return _not_protected(tmp_path, framework, files)
+    _protected(tmp_path, framework, files)
 
 
 _LOADED = ("def load(request):\n    try:\n        request.who = " + _DECODE

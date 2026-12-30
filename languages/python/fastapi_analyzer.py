@@ -314,9 +314,10 @@ def _denies_as_dependency(project, factory: str, depth: int, seen: frozenset):
         if depth > 0 and any(s.verdict == "protects"
                              for s in _param_guards(project, fn.module, node, depth - 1, seen)):
             return True
-        strength = pyauth.deny_strength(project, fn if isinstance(node, ast.Lambda) else _body(fn))
+        strength = pyauth.deny_strength(project, fn if isinstance(node, ast.Lambda) else _body(fn), sent=False)
         named = any(pyauth._is_strict_auth_name(n.rpartition(".")[2]) for n in (fn.qualname, factory))
-        return (strength == "strong" or strength == "weak" and named) and pyguards.guard_sound(project, fn, _PROFILE)
+        return (strength == "strong" or strength == "weak" and named) and pyguards.guard_sound(project, fn, _PROFILE) \
+            and pyguards.sends_its_denials(project, fn, _PROFILE)
 
     return denies
 
@@ -328,6 +329,11 @@ def _read_named_guard(project, module: str, dotted: str, depth: int, seen: froze
     sym = project.resolve(module, dotted, True)
     if g.verdict != "protects" or sym is None or sym.kind not in ("function", "method", "class"):
         return g
+    # What a dependency returns is given to the route: an error answer there stops nothing.
+    if g.symbol is not None and pyauth.deny_strength(project, g.symbol) == "strong" \
+            and (pyauth.deny_strength(project, g.symbol, sent=False) != "strong"
+                 or not pyguards.sends_its_denials(project, g.symbol, _PROFILE)):
+        return pyauth.Guard(dotted, "unknown", g.symbol, twice=g.twice, lowered=True, switched=g.switched)
     if call is not None:
         if pyguards.makes_a_check(project, _PROFILE, KNOWN_AUTH_INDICATORS,
                                   _denies_as_dependency(project, dotted, depth, seen), module, call, sym):

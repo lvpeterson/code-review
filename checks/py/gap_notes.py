@@ -190,15 +190,19 @@ def _login_note(project: PyProject, running) -> list:
              "a denial in a match case, a comprehension or generator, an async def called without await, a function "
              "under a decorator that swallows, or an except* block is read as one that runs",
              "max or min of a list option and a default is taken for a read, so a change made through it is not seen",
-             "in a hook or middleware, a check in a helper that loops over an empty list counts as a check",
+             "in a hook or middleware, a check in a helper that loops over something empty (a list, the request's cookies) counts as a check",
              "helpers that call each other can be read as denying when one of them does not",
-             "an error answer (`return JSONResponse(..., status_code=401)`) that a FastAPI dependency returns, or that "
-             "a helper's caller drops, counts as a check",
+             "an error answer that a hook or a helper only passes into another call it returns counts as sent",
+             "a permission or account test that only returns its answer in a FastAPI dependency, after the login, is not "
+             "reported",
+             "an error answer that is replaced before it is returned counts as sent",
+             "a helper that decodes a token without checking its signature and then denies on what the token says counts as "
+             "checking",
+             "a helper that skips its check under a test of one of its own arguments can count as checking",
              "`partial(suppress, ...)`, a helper that calls an object whose `__call__` swallows, a handler that calls a "
              "function which denies only under a setting, and in a hook an optional login inside a `try` whose outer "
              "handler denies can each leave a check counted that does not run",
-             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting, a "
-             "helper that returns before its check when the request lacks something, or a "
+             "in a hook or middleware, so can a helper that reaches a swallowing check only under a setting, or a "
              "method that swallows its check in a subclass of the middleware class whose `dispatch` calls it",
              "a check in the else of a try whose handler lets the request through still counts as a check"]
     return [f"Python login and ownership limits: a route can be shown as protected when it is not: {'; '.join(parts)}. "

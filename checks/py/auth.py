@@ -287,6 +287,51 @@ def _node_strength(project: PyProject, sym: Symbol, node: ast.AST,
     return None
 
 
+_ANSWER_CALLS = frozenset({"redirect_to_login", "jsonify", "render"}) | _REDIRECTS
+
+
+def _is_answer(node: ast.AST) -> bool:
+    """A denial that is only a value (an error response, a redirect, an exception that is made): it denies
+    nothing until it is returned or raised."""
+    if isinstance(node, ast.Return):
+        return True
+    if not isinstance(node, ast.Call):
+        return False
+    leaf = _leaf(_exc_name(node))
+    return leaf != "abort" and not _VERIFY_LEAF.match(leaf) \
+        and (leaf[:1].isupper() or leaf in _ANSWER_CALLS or leaf.lower().endswith("response"))
+
+
+def _delivered(node: ast.AST, returns: bool) -> set:
+    """The ids of the nodes of a function whose value leaves it for the client: what is raised, what is called
+    as an ASGI response, and, where `returns`, what is returned; with whatever is assigned to a name in those."""
+    values: dict = {}
+    todo: list = []
+    for n in ast.walk(node):
+        if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and n.value is not None:
+            for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                for x in ast.walk(t):
+                    if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store):
+                        values.setdefault(x.id, []).append(n.value)
+        elif isinstance(n, ast.Raise) and n.exc is not None:
+            todo.append(n.exc)
+        elif isinstance(n, ast.Return) and returns:
+            todo.append(n)
+        elif isinstance(n, ast.Call) and len(n.args) == 3 and isinstance(n.func, (ast.Name, ast.Call)):
+            todo.append(n.func)
+        elif isinstance(n, ast.Call) and _leaf(_exc_name(n)) == "abort":
+            todo += n.args
+    out: set = set()
+    read: set = set()
+    while todo:
+        for x in ast.walk(todo.pop()):
+            out.add(id(x))
+            if isinstance(x, ast.Name) and x.id not in read:
+                read.add(x.id)
+                todo += values.get(x.id, [])
+    return out
+
+
 def redefined_call(project: PyProject, sym: Symbol, call: ast.Call) -> bool:
     """The callee of `call`, written in `sym`, may be more than one function."""
     name = _dotted_name(call.func)
@@ -319,7 +364,7 @@ def _deciders(node: ast.AST) -> list:
         if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and n.value is not None:
             for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
                 for x in ast.walk(t):
-                    if isinstance(x, ast.Name):
+                    if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store):
                         values.setdefault(x.id, []).append(n.value)
     read: set = set()
     todo = list(out)
@@ -410,7 +455,9 @@ def doubtful_bases(project: PyProject, cls: Symbol, _seen: Optional[set] = None)
     return False
 
 
-def _own_strength(project: PyProject, sym: Symbol, sure: bool = False, mode: str = "") -> Optional[str]:
+def _own_strength(project: PyProject, sym: Symbol, sure: bool = False, mode: str = "",
+                  sent: Optional[set] = None) -> Optional[str]:
+    """`sent`: the nodes that reach the client (`_delivered`); an answer elsewhere denies nothing."""
     best: Optional[str] = None
     node = sym.node
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _PERMISSION_METHODS:
@@ -422,7 +469,8 @@ def _own_strength(project: PyProject, sym: Symbol, sure: bool = False, mode: str
     stack: list[tuple[ast.AST, bool]] = [(node, False)]
     while stack and best != "strong":
         n, in_handler = stack.pop()
-        if not (sure and isinstance(n, ast.Call) and redefined_call(project, sym, n)):
+        if not (sure and isinstance(n, ast.Call) and redefined_call(project, sym, n)
+                or sent is not None and id(n) not in sent and _is_answer(n)):
             best = _max(best, _node_strength(project, sym, n, in_handler, mode == "blind"))
         child_in = in_handler or isinstance(n, ast.ExceptHandler)
         stack.extend((c, child_in) for c in ast.iter_child_nodes(n))
@@ -430,26 +478,31 @@ def _own_strength(project: PyProject, sym: Symbol, sure: bool = False, mode: str
 
 
 def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
-                  _seen: Optional[set] = None, sure: bool = False, mode: str = "") -> Optional[str]:
+                  _seen: Optional[set] = None, sure: bool = False, mode: str = "",
+                  sent: Optional[bool] = None) -> Optional[str]:
     """Strongest deny evidence in `sym` or its resolved callees: "strong" (401/403,
     auth-shaped exception, login redirect, credential verifier), "weak" (any other
     raise or abort), or None. Cycle-safe and depth-limited. For classes only the
     request-entry methods (has_permission, dispatch, ...) are examined.
     `sure`: only what does not rest on a function or class with more than one definition.
     `mode` says what would be denied without a rule: "loose" reads callees whatever the call gives them,
-    "blind" also reads an optional login as a login."""
+    "blind" also reads an optional login as a login.
+    `sent`: None counts every denial as written. True (a hook or middleware) and False (a FastAPI dependency,
+    whose return value goes to the route) count an answer only where it reaches the client: raised, or, for
+    True, returned by `sym`; a callee's returned answer only where the call of it is."""
     if depth <= 0:
         return None
     if _seen is None:  # asked again and again about the same helpers, so found once
         done = project.__dict__.setdefault("_deny_strength", {})
-        key = (sym, id(sym.node), depth, sure, mode)  # `sym` kept in the key, so its node's id stays its own
+        key = (sym, id(sym.node), depth, sure, mode, sent)  # `sym` kept in the key, so its node's id stays its own
         if key not in done:
-            done[key] = deny_strength(project, sym, depth, set(), sure, mode)
+            done[key] = deny_strength(project, sym, depth, set(), sure, mode, sent)
         return done[key]
     seen = _seen
-    if sym in seen:
+    mark = sym if sent is None else (sym, sent)
+    if sym in seen or mark in seen:
         return None
-    seen.add(sym)
+    seen.add(mark)
     if sym.kind == "class":
         best: Optional[str] = None
         doubtful = sure and doubtful_bases(project, sym)
@@ -460,12 +513,13 @@ def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
                 if doubtful and (m.module, m.qualname) != (sym.module, own) or project.redefined(sym.module, own):
                     continue
             if m is not None:
-                best = _max(best, deny_strength(project, m, depth, seen, sure, mode))
+                best = _max(best, deny_strength(project, m, depth, seen, sure, mode, sent))
                 if best == "strong":
                     break
         return best
     # Where the decision itself rests on a redefined callee, only an unconditional strict callee is sure.
-    best = None if sure and shaky(project, sym) else _own_strength(project, sym, sure, mode)
+    leaving = None if sent is None else _delivered(sym.node, sent)
+    best = None if sure and shaky(project, sym) else _own_strength(project, sym, sure, mode, leaving)
     if best == "strong":
         return best
     if mode:
@@ -476,20 +530,25 @@ def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
         kept = {at_call(project, sym, n) for n in ast.walk(sym.node)
                 if isinstance(n, ast.Call) and not redefined_call(project, sym, n)}
         targets = [c for c in targets if c in kept]
+    handed: set = set()  # the callees whose answer this symbol passes on
+    if sent is not None:
+        handed = {at_call(project, sym, n) for n in ast.walk(sym.node) if isinstance(n, ast.Call) and id(n) in leaving}
     for callee in targets:
         # Only strong evidence propagates up from callees; a callee's bare raise/abort
         # says nothing about this symbol being a guard.
-        if callee.kind != "assign" and deny_strength(project, callee, depth - 1, seen, sure, mode) == "strong":
+        passed = None if sent is None else callee in handed
+        if callee.kind != "assign" \
+                and deny_strength(project, callee, depth - 1, seen, sure, mode, passed) == "strong":
             return "strong"
     return best
 
 
 def body_denies(project: PyProject, sym: Symbol, depth: int = 3, sure: bool = False, mode: str = "",
-                skip: frozenset = frozenset()) -> bool:
+                skip: frozenset = frozenset(), sent: Optional[bool] = None) -> bool:
     """True when `sym` visibly denies requests: strong evidence (here or in a callee),
     or weak evidence (a bare raise/abort) in the symbol's own body when its name is
     strictly auth-shaped. Validators and 404 helpers that only raise are not guards."""
-    s = deny_strength(project, sym, depth, set(skip), sure=sure, mode=mode)
+    s = deny_strength(project, sym, depth, set(skip), sure=sure, mode=mode, sent=sent)
     return s == "strong" or (s == "weak" and bool(_is_strict_auth_name(_leaf(sym.qualname))))
 
 
