@@ -20,7 +20,7 @@ import re
 import time
 from dataclasses import dataclass, field, replace
 
-from checks.php.flow import _TYPE, CANDIDATES, Hit, _named, _run, _soft, _Spent, _Walker, array_of, made, number
+from checks.php.flow import _HEADER, _TYPE, CANDIDATES, Hit, _named, _run, _soft, _Spent, _Walker, array_of, made, number
 from checks.php.order import ordered
 from checks.php.parse import _preorder, node_text
 from checks.php.project import _BUILTIN_PREFIXES, _BUILTINS, _CALLS, _CLASSES, _INCLUDES, Budget, Func, Project
@@ -67,7 +67,8 @@ class Summary:
     unfinished: bool = False        # the budget of the walk ran out
     short: bool = False             # that, or the limit of the scan was met, here or somewhere below
     closures: frozenset = frozenset()       # start bytes of the closures walked with it
-    plain_type: bool | None = None  # what every way out says about the type of the page: no HTML, HTML, nothing
+    # what every way out says about the type of the page: no HTML, HTML, nothing, or `flow._UNSURE`, `flow._HEADER`
+    plain_type: bool | str | None = None
 
 
 def summary(func: Func, project: Project, depth: int | None = None) -> Summary:
@@ -433,7 +434,9 @@ class Engine:
                     self.mixed.add(written[1:])
         if soft:
             return None
-        if entry.plain_type is not None:
+        if entry.plain_type == _HEADER:
+            caller.another_type()
+        elif entry.plain_type is not None:
             caller.env.set(_TYPE, entry.plain_type)
 
         def known(value):

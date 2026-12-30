@@ -24,8 +24,8 @@ from checks.php.project import Target, _Type
 from checks.php.sinks import GENERATED, GUESSED, Sinks, lead
 from checks.php.tables import ALL_USES, NUMBER_SAFE, Use
 from checks.php.values import (LOST, MAX_PARTS, PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse,
-                               concat, const_text, escaped_uses, fold, is_built, is_number, join, judge, lit, safe_for,
-                               safe_uses, soft_uses, worst)
+                               concat, const_text, escaped_uses, fold, is_built, is_number, join, judge, lit, reach,
+                               safe_for, safe_uses, soft_uses, worst)
 
 __all__ = ["Hit", "Use", "Value", "analyse", "follow", "judge", "safe_for", "values_of"]
 
@@ -141,6 +141,16 @@ _VARS, _PROPS = "\0vars", "\0props"     # counters: what was written before the 
 # node of the last value written into it, whether a function of `ob_start` changes what it sends)
 _HTML, _TYPE, _OB = "\0html", "\0type", "\0ob"
 _OUTPUT = frozenset({_HTML, _TYPE, _OB})
+_UNSURE = "unsure"      # the type of the page: no HTML was said, but a header that is not known may have replaced it
+_HEADER = "header"      # in a function: nothing was said, but one that is not known may have been sent
+
+
+def _type_of_both(a, b):
+    """What two ways to one place say about the type of the page."""
+    if a == b:
+        return a
+    said = {a, b}
+    return _UNSURE if said <= {True, _UNSURE, _HEADER} else _HEADER if said == {None, _HEADER} else False
 _STATE = _OUTPUT | {_VARS, _PROPS}      # entries that hold no (value, epoch)
 _READS_BACK = re.compile(rb"\b(?:ob_get_clean|ob_get_contents|ob_get_flush|ob_end_clean|ob_clean)\b", re.I)
 _SAME_TEXT = frozenset({"", "ob_gzhandler", "mb_output_handler"})     # functions of `ob_start` that change no character
@@ -210,7 +220,8 @@ def made(values: list, lost: bool = False) -> Value:
     for value in values:
         params |= value.params
         marks |= value.marks & {"lost", "guessed"}
-        source = source or (value.source if value.state == TAINTED else None)
+        if value.state == TAINTED and (source is None or reach(value.source) < reach(source)):
+            source = value.source or source
     soft = frozenset()
     if any(v.maybe or v.parts for v in values):
         tainted = [soft_uses(v) for v in values if v.state == TAINTED and not is_number(v)]
@@ -553,6 +564,7 @@ class _Walker(Sinks):
         self.reads_back = False             # the function reads an output buffer
         self.out_type = None                # what every way out has said about the type of the page
         self.exits = 0
+        self.markup = False                 # a tag was printed
         self.derived: dict = {}             # variable -> (key, node) of the value it was taken from
 
     def text(self, node: Node) -> str:
@@ -585,6 +597,7 @@ class _Walker(Sinks):
     def _output(self, state: html_place.State, value: Value, node: Node | None, label: str) -> html_place.State:
         """The place after `value`; with a node, each piece of it is judged where it lands."""
         if value.const is not None:
+            self.markup |= "<" in value.const
             return html_place.feed(state, value.const)
         if value.parts:
             if not value.either:
@@ -596,13 +609,25 @@ class _Walker(Sinks):
                 after = self._output(state, self._doubted(choice, value), node, label)
                 out = after if out is None else html_place.merge(out, after)
             return out
-        if node is not None and value.state != PLAIN and self.env.data.get(_TYPE) is not True:
+        kind = self.env.data.get(_TYPE)
+        if node is not None and value.state != PLAIN and kind is not True:
             use = html_place.use_of(state)
             if use is Use.HTML and state.mode == "dq" and "quoted_json" in value.marks:
                 use = Use.DATA_ATTR
+            if kind == _UNSURE or use is Use.HTML and self._only_json(state, value, node):
+                value = _soft(value)
             if not safe_for(value, use):
                 self.hit(use, node, label, value, tag=(value.state, value.source, value.safe, value.maybe))
         return html_place.after_value(state)
+
+    def _only_json(self, state: html_place.State, value: Value, node: Node) -> bool:
+        """JSON as the whole reply, without a value that a link or a form of another site can send. A browser reads it
+        as HTML when no type is sent, but it is not certain that anyone can make it do that."""
+        if (not self.top or "json" not in value.marks or state != html_place.START
+                or self.markup):
+            return False
+        return all(soft or leaf.state != TAINTED or reach(leaf.source)
+                   for leaf, soft in judge(value, Use.HTML))
 
     def _doubted(self, piece: Value, whole: Value) -> Value:
         return replace(piece, maybe=piece.maybe | whole.maybe) if whole.maybe - piece.maybe else piece
@@ -618,6 +643,8 @@ class _Walker(Sinks):
         for choice in value.parts if value.either else (value,):
             start = lead(choice)
             if start is None:
+                if not self._status(choice):
+                    self.another_type()
                 return
             found = re.match(r"\s*content-type\s*:\s*([^;\s]*)\s*(;?)", start, re.I)
             if found is None:
@@ -625,6 +652,26 @@ class _Walker(Sinks):
             kinds.append(found[1].lower() in tables.PLAIN_TYPES and (choice.const is not None or found[2] == ";"))
         if kinds:
             self.env.set(_TYPE, all(kinds))
+
+    def another_type(self) -> None:
+        """A header is sent or taken back, and it is not known which."""
+        kind = self.env.data.get(_TYPE)
+        if kind is True:
+            self.env.set(_TYPE, _UNSURE)
+        elif kind is None and not self.top:
+            self.env.set(_TYPE, _HEADER)
+
+    def _status(self, value: Value) -> bool:
+        """`$_SERVER['SERVER_PROTOCOL'] . ' 404 Not Found'`"""
+        return (len(value.parts) > 1 and not value.either
+                and bool(re.match(r"\s*[1-5]\d\d\b", value.parts[1].const or "")))
+
+    def header_removed(self, values: list) -> None:
+        name = values[0].const if values else "content-type"
+        if name is None:
+            self.another_type()
+        elif name.strip().lower() == "content-type":
+            self.env.set(_TYPE, False)
 
     def buffering(self, node: Node, name: str, values: list) -> Value | None:
         """The functions of the output buffer, when the function reads a buffer back or discards one."""
@@ -703,6 +750,7 @@ class _Walker(Sinks):
 
     def on_text(self, node):
         text = self.text(node)
+        self.markup |= "<" in text
         buffers = self.env.data.get(_OB)
         if buffers and buffers[-1][2] == self.loop_depth:
             self.emit(lit(text), node, "")
@@ -785,7 +833,7 @@ class _Walker(Sinks):
     def returned(self, value: Value) -> None:
         """Where the function ends: what it gives, and what the variables the caller sees hold."""
         kind = self.env.data.get(_TYPE)
-        self.out_type = kind if not self.exits else kind if kind == self.out_type else False
+        self.out_type = kind if not self.exits else _type_of_both(kind, self.out_type)
         self.exits += 1
         self.returns = value if self.returns is None else join(self.returns, value)
         earlier = self.returns is not value      # there was a way out before this one
@@ -1618,7 +1666,7 @@ class _Walker(Sinks):
         out = yield walk
         after = self.env.data.get(_TYPE)
         if after != before:
-            self.env.set(_TYPE, None if after and before is None else False)
+            self.env.set(_TYPE, None if after and before is None else _type_of_both(before, after))
         return out
 
     def piped(self, node: Node, value: Value, callee: Node | None, result: Value) -> Value:
@@ -2055,7 +2103,7 @@ class _Walker(Sinks):
         if key == _HTML:
             return html_place.merge(a or html_place.START, b or html_place.START)
         if key == _TYPE:
-            return a if a == b else False
+            return _type_of_both(a, b)
         if key == _OB:
             return _join_buffers(a or (), b or ())
         if a is None and b is None:
@@ -2705,6 +2753,8 @@ class _Walker(Sinks):
                     self.emit(shown if returns == "false" else _soft(shown), node, f"{name}()")
             elif name == "header" and values:
                 self.header_sent(values[0])
+            elif name == "header_remove":
+                self.header_removed(values)
             elif name == "response" and values:
                 self.response(node, "response()", values)
             self.by_name(name, node, values, "function", nodes)
@@ -3104,7 +3154,8 @@ class _Walker(Sinks):
             out = changed(made(values))
             return replace(out, safe=frozenset({Use.URL_AFTER, Use.URL_AFTER_SINGLE}),
                            maybe=out.maybe | tables.FILTER_DOUBT)
-        if name in tables.KEEP_ESCAPED and values and "num" not in first.marks and all(v.state == PLAIN for v in values[1:]):
+        if name in tables.KEEP_ESCAPED and values and "num" not in first.marks and all(
+                v.state == PLAIN for v in values[1:]):
             kept = safe_uses(first) & _HTML_FAMILY if first.state != PLAIN else frozenset()
             if Use.HTML in kept:
                 return Value(first.state, first.source, safe=kept, maybe=first.maybe, params=first.params,
@@ -3504,7 +3555,8 @@ class _Walker(Sinks):
             if method == "getparameter" and receiver == "$this" and first is not None and first.state == PLAIN:
                 return PLAIN_VALUE
         out = made(everything, target.kind != "builtin" or not cls)
-        if "foreign" in holder.marks and not any(v.state == TAINTED for v in values):       # a date or a number format made from request data gives back no such text
+        # a date or a number format made from request data gives back no such text
+        if "foreign" in holder.marks and not any(v.state == TAINTED for v in values):
             out = _soft(out)
         if method in tables.RECORD_METHODS and holder.state != TAINTED:
             out = _fetched(out)     # its state stays: only paths ask about its fields

@@ -31,11 +31,29 @@ _RULE = re.compile(r"(?:required|nullable|sometimes|filled|present|confirmed|str
                    r"(?:\|[a-z_]+(?::[^|]*)?)*\Z")
 _LANG_FOLDERS = frozenset({"lang", "langs", "language", "languages", "translations", "locale", "locales", "i18n"})
 
+_FOREIGN_WORDS = re.compile(r"[A-Za-z \-':.,()/\u0080-\U0010ffff]+")
+_WORD = re.compile(r"[A-Z][a-z]+(?:-[A-Za-z]?[a-z]+)*:?")
+_SQL = re.compile(r"(?i)\s*(?:SELECT\s.{1,150}?\sFROM|INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+\S+\s+SET)\s")
+# `'&token=' . $token . '`: what stands between the two texts
+_BETWEEN = re.compile(r"\s*\.\s*(?:\$|\w+\().*[.\[(]\s*")
+_COLUMN = re.compile(r"(?:^|_)(?:column|col|field)(?:_name)?_|(?:Column|Field)(?:Name)?$")
+_COLUMN_NAMES = frozenset({"password", "passwd", "pass", "secret"})
+
+
+def _label(value: str) -> bool:
+    """One capitalised word, or words of another script or with accents: nothing with a digit or a sign in it, and
+    no default password. A lower-case word stays, for it may be a password."""
+    value = value.strip()
+    if value.lower() in secrets._DEFAULT_CREDS:
+        return False
+    return len(value) <= 30 and bool(_WORD.fullmatch(value)) or (
+        any(c > "\x7f" and c.isalpha() for c in value) and bool(_FOREIGN_WORDS.fullmatch(value)))
+
 
 def _harmless(name: str, value: str, translated: bool) -> bool:
     """For `name => value`: a cast, a validation rule, or (in a translation file) a sentence or label."""
     return value in _CASTS or bool(_RULE.match(value)) or (
-        translated and (" " in value.strip() or value.lower() == name.lower()))
+        translated and (" " in value.strip() or value.lower() == name.lower() or _label(value)))
 
 
 def _judge(items: list, file: str) -> list[Finding]:
@@ -60,8 +78,11 @@ def _named(masked: str, file: str) -> list[Finding]:
                 continue         # $errors['password'] = 'Please enter a password'
             if sep.endswith("=>") and _harmless(name, value, translated):
                 continue
+            if _SQL.match(value) or line[max(0, m.start() - 1):m.start()] in ("?", "&") and _BETWEEN.fullmatch(value):
+                continue
             # 'password' => 'password' is a field name as often as it is a default password
             same = sep.endswith("=>") and name.lower() == value.lower()
+            same = same or value.lower() in _COLUMN_NAMES and bool(_COLUMN.search(name))
             (review if same else sure).append((number, name, value))
         sure += [(number, m.group("name"), m.group("value")) for m in _DEFINED.finditer(line)]
     out: dict[tuple, Finding] = {}

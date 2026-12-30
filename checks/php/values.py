@@ -65,14 +65,23 @@ def worst(values) -> str:
     return max((v.state for v in values), key=_RANK.__getitem__, default=PLAIN)
 
 
+# what a link or a plain form of another site cannot send
+_NO_LINK = re.compile(r"php://input\b|\$_SERVER\['HTTP_(?!REFERER|HOST|COOKIE)")
+
+
+def reach(source: str | None) -> int:
+    """Who chooses what comes from a source: 0 any site that the user opens, 1 the client itself, 2 another server."""
+    return 2 if (source or "").startswith(REPLY) else 1 if _NO_LINK.match(source or "") else 0
+
+
 def _shared(values) -> dict:
     """What a value made of others takes over from them."""
     params, marks, source = _NONE, _NONE, None
     for value in values:
         params |= value.params
         marks |= value.marks & _KEPT_MARKS
-        if value.state == TAINTED and (source is None or source.startswith(REPLY)):
-            source = value.source or source     # what the client sends goes before a reply
+        if value.state == TAINTED and (source is None or reach(value.source) < reach(source)):
+            source = value.source or source     # the one that is the easiest to abuse
     return {"params": params, "marks": marks, "source": source}
 
 
@@ -102,6 +111,7 @@ def _covers(wide: Value, narrow: Value) -> bool:
     return (not wide.parts and "folded" in wide.marks and _RANK[narrow.state] <= _RANK[wide.state]
             and wide.safe <= _kept(narrow) and narrow.params <= wide.params and narrow.maybe <= wide.maybe
             and narrow.marks & {"lost", "array"} <= wide.marks
+            and not (narrow.state == TAINTED and reach(narrow.source) < reach(wide.source))
             and not _any_certain(narrow, wide.maybe - wide.safe))
 
 
