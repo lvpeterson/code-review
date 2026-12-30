@@ -1,92 +1,495 @@
-# Ruby: rails, sinatra
+# ruby: Rails, Sinatra, Grape
 
-Route extraction uses `tree-sitter-ruby`. `_ts_utils.py` is the same
-node-text/walk-helper pattern duplicated per language (not shared).
+## What it is
+
+An appsec review analyzer for Ruby web apps: Rails (4.x to 8.x), Sinatra
+(classic and modular) and Grape. It runs automatically when `main.py` detects
+such a target, and every finding carries OWASP Web Top 10 2025 and 2021 tags
+plus an API Security Top 10 2023 tag where it applies. This first plan covers
+routes, effective authentication and authorization evidence, and the CSRF
+rules. Taint (injection, SSRF, file paths), configuration and dependency rules
+arrive in later plans.
+
+The overriding rule is **never a false safe**: anything the engine cannot
+evaluate becomes `unknown` / `REVIEW` plus an analysis gap, never `protected`
+or clean, and never silently dropped. A parse error, an unresolvable route
+target, a dynamic class or a callback it cannot classify all end up there (the one narrow exception, for a
+callback with nothing auth-like about it, is the callback rule below, and it can only make a route `unprotected`).
+
+## How it is built
+
+All three analyzers run on one shared engine (`languages/ruby/engine/`) built
+on `tree-sitter-ruby` (imported only in `engine/frontend.py`; prebuilt wheel,
+no Ruby needed). Files are lowered to an IR (`ir.py`), a project model
+(`project.py`) resolves constants, ancestors (including concerns and
+`include`d modules) and methods, and the analyzers (`rails_analyzer.py`,
+`sinatra_analyzer.py`, `grape_analyzer.py`, shared plumbing in `_base.py`) turn
+that into routes, effective auth and findings. The engine is built once per
+scan (`begin_scan`, called by the enumerator), so project-level gaps and
+route-less findings are reported exactly once, in the first Ruby result;
+route-bound findings are reported with the route's framework.
 
 ## Detection
 
-`detector.py`: `Gemfile` text containing `"rails"`, or a `config/routes.rb`
-file's mere existence → rails. `Gemfile` text containing `"sinatra"` →
-sinatra. Both can be detected in the same repo. Unlike Python/JS, there's
-**no per-file source-scan fallback** here -- detection is purely
-Gemfile/routes.rb presence based.
+`detector.py`: `rails` when the Gemfile or Gemfile.lock names the gem `rails`
+or `railties`, or `config/routes.rb` / `config/application.rb` exists;
+`sinatra` when either names `sinatra` or a `.rb` file contains
+`Sinatra::Base` / `require 'sinatra'`; `grape` when either names `grape` or a
+`.rb` file contains `< Grape::API`. More than one can match, and each match is
+its own result. Versions of `rails`, `sinatra` and `grape` come from
+Gemfile.lock (else the Gemfile) and feed `framework_version`; `load_defaults`
+from `config/application.rb` is used for version-dependent defaults such as
+CSRF.
 
-## Rails -- explicitly a "v1" scope, read this carefully
+## Frameworks reported as separate results
 
-The module docstring says it directly: **routes are not resolved to their
-controller#action source.** Every other analyzer in this tool that can
-(Django, Express, gin, net/http) resolves a route registration to the
-actual function/method that handles it, wherever it's defined. Rails
-doesn't yet -- every route reports only its `routes.rb` registration line,
-never `app/controllers/orders_controller.rb`'s `show` method itself. This
-has a real, cascading consequence: **because the controller body is never
-looked at, Rails routes currently get no per-route auth detection and no
-query/body param extraction at all** -- only the global `before_action`
-check (below) and path-param IDOR-001 apply. A route protected by a
-per-action `before_action :require_admin, only: [:destroy]` filter, or one
-with an obvious IDOR via a body/query param, is invisible to this tool
-today.
+- **rails** -- one route per verb and path, resolved to the controller action
+  (or to the implicit-render template). A Grape API mounted in Rails appears
+  only in the grape result, under the mount path.
+- **sinatra** -- classic and modular apps, `config.ru` mounts; the route block
+  is the handler.
+- **grape** -- prefix, version and namespace segments are part of the path.
 
-- **Routing DSL**, walked inside `Rails.application.routes.draw do ... end`:
-  - `get`/`post`/`put`/`patch`/`delete path, to: 'controller#action'` --
-    named routes; falls back to the bare method name as the handler if no
-    `to:` is given.
-  - `resources :name` expands to the 7 canonical RESTful routes
-    (index/new/create/show/edit/update/destroy) with `<resource>#<action>`
-    handler names. Note: only emits `PATCH :id → update`, not the `PUT`
-    alias Rails itself also generates for the same route.
-  - `namespace`/`scope` blocks recurse arbitrarily deep, accumulating a
-    path-prefix stack (`namespace :api do resources :orders end` → `/api/orders`).
-- **Auth**: `KNOWN_AUTH_INDICATORS = {authenticate_user!, authenticate!,
-  require_login, login_required}`.
-- **Global auth**: a `before_action` call in
-  `app/controllers/application_controller.rb` whose argument text contains
-  a known indicator -- models the fact that every controller inherits from
-  `ApplicationController` by default, so a `before_action` there cascades
-  app-wide (a `skip_before_action` override elsewhere is **not** checked
-  for, so this can over-claim coverage on routes that opted out).
-- **No CONFIG checks** -- no debug-mode equivalent (`config.consider_all_requests_local`) implemented.
+`source_file` / `source_start_line` / `source_end_line` point at the resolved
+handler code, `file` / `line` at the route registration, and
+`extra_param_names` at the literal `params[...]` keys the handler reads.
 
-## Sinatra -- the thinnest analyzer in this tool
+## Route DSL coverage
 
-- **Routes**: `get`/`post`/`put`/`patch`/`delete path do ... end` -- the
-  block *is* the handler (no separate function to resolve, so
-  `source_file`/`source_start_line`/`source_end_line` are set directly from
-  the block's own range). `handler_name` is synthesized as `"get
-  '/users/:id'"` since Sinatra routes have no real function name.
-- **Auth**: a plain substring match (not even requiring a trailing `(`) of
-  each `KNOWN_AUTH_INDICATORS = {authenticate!, require_login, authorize!,
-  protected!}` string against the block's text.
-- **No global-auth detection at all** -- Sinatra has no
-  `ApplicationController`-style base-class inheritance model, so there's no
-  equivalent mechanism to check for.
-- **No `extra_param_names`** -- `core/bodyscan.py` isn't used, so only
-  path-param IDOR-001 ever fires, never the query/body variant.
-- **No CONFIG checks.**
-- No TODOs in source -- this is presented as essentially complete for its
-  intentionally minimal scope, not a stub awaiting more work.
+**Rails** (`engine/rails_routes.py`, Devise and mounts in
+`engine/rails_devise_mounts.py`): `get` / `post` / `put` / `patch` / `delete` /
+`match ... via:` / `root`, with `to: 'c#a'`, `'path' => 'c#a'`, `controller:` /
+`action:`, redirects (listed, no handler); `resources` and `resource` with
+`only:`, `except:`, `path:`, `controller:`, `module:`, `param:`, `shallow:`
+(update is both PATCH and PUT); nested resources; `member` / `collection` /
+`on:`; `namespace`, `scope`, `controller` blocks, `defaults`, `constraints`;
+`concern` / `concerns`; `draw(:name)` (files under `config/routes/`);
+`devise_for` expanded per Devise module (with `skip:`, `only:`, `controllers:`,
+`path:`); `devise_scope`; `authenticate :user do`, `authenticated`,
+`unauthenticated` as route auth context; `mount` of an in-repo engine (its own
+`Engine.routes.draw`), of a Grape API, or of any other Rack app (one
+`mounted-app` route; a controller is never looked up for it). Literal
+`each` loops over arrays of symbols are expanded.
+
+**Sinatra** (`engine/sinatra_routes.py`): `Sinatra::Base` and
+`Sinatra::Application` subclasses and top-level classic routes; verbs incl.
+`options` / `link` / `unlink`; string patterns; `namespace` (sinatra-contrib);
+`before` / `after` filters with patterns; `helpers` blocks and modules;
+`register`, `set` / `enable` / `disable`, `use` middleware in the class;
+`config.ru` with `map`, `run`, `use`.
+
+**Grape** (`engine/grape_routes.py`): `Grape::API` classes, `prefix`,
+`version`, `namespace` / `resource` / `resources` / `group` / `segment`,
+`route_param`, verbs and `route`, recursive `mount`, `params do` blocks,
+`before` filters and `helpers`; mounts from Rails routes.
+
+## Auth states and how each is decided
+
+Every route has `Route.meta["auth"] = {"state", "source", "reasons", "notes",
+"authorization"}` with the same names the ASP.NET Core branch uses:
+
+| State | Meaning | How it is decided |
+|---|---|---|
+| `protected` | a plain, proven authenticator applies unconditionally | one of the forms F1-F6 below, and everything that runs before it passes the handle rule below. `Route.auth_decorators` is set to the source. |
+| `anonymous` | an explicit opt-out | the only authenticators are skipped for the action, or the route is a stock Devise controller (no project class). `Route.explicit_access = "PermitAll"`. |
+| `unprotected` | nothing auth-like applies and nothing unknown applies | every callback, filter, constraint and middleware in scope was evaluated and none authenticates, or the only unknowns are unresolved callbacks with nothing auth-like about them (callback rule below). |
+| `unknown` | cannot be decided | an authenticator that is not on the proven list (`authenticator form not on the proven list: <source>`), a lambda / proc / block callback, a conditional callback (`if:` / `unless:`), a callback whose method is not in the repo (gem concern), a project method that only sometimes denies -- each of these only when something about it is auth-like or it could deny (see the callback rule) --, a dynamic class (`method_missing`, `define_method`), a callback declared in a block, a partial (syntax-error) class or file, a missing or unresolvable controller (also under a route `authenticate` block), an overridden framework entry point, a project that redefines the authenticator via a non-literal `alias` / `define_method`, a mounted Rack app with no authenticating route context, an unresolved resolver exception. Always paired with an analysis gap. |
+
+### What an `unknown` route says
+
+An `unknown` route carries a short explanation in `meta["auth"]["why_unknown"]`, shown in RB-AUTHN-002, the console and
+the HTML report. It names the login check that was seen, with the file and line where it is declared (`check_found`), and
+the one or two causes that the scanner puts first (`causes`). It is made from the finished reason list and never changes
+a state; `reasons` keeps the full list, in the JSON. Above the routes, the console and the Authentication tab print one
+line per cause; a route counts once, under its first cause.
+
+It is a hint for the check by hand, never a proof. A check is named when the engine recognised it but did not trust it, or
+when a callback that may deny is named like a login check (`require_logged_in_user`). "No login check found" therefore
+does not mean there is none. Fixing the named causes may bring up others: a later gate is only reached once the earlier
+causes are gone.
+
+### Proven forms: the only authenticators that count as `protected`
+
+The engine recognises many authenticators (below), but a route is `protected` only when at least one of them is written
+in one of these plain forms. Every other one makes the route `unknown` with the reason
+`authenticator form not on the proven list: <source>` and an analysis gap. The gate (`engine/proven.py`) can only turn
+`protected` into `unknown`, and serves Rails, Sinatra and Grape. An authenticator that is not proven is read like any
+other earlier code, so it can also taint a proven one that runs after it.
+
+"Gem name" below means a name the project does not define, alias, delegate or redefine anywhere.
+
+- **F1. Devise helpers.** `authenticate_<scope>!` (a gem name) as a callback, or a Rails route `authenticate :scope do` /
+  `authenticated :scope do` block, when `devise` is in the Gemfile. A scope containing `_from_`, `_with_`, `_by_`,
+  `_if_` or `_unless_` (`authenticate_user_from_token!`) is not a Devise helper. Devise forms (this one and the Devise
+  predicates in F3) count only for Rails routes, and not when the project reopens or changes
+  `Devise::Controllers::Helpers`. A route block counts only in front of a controller action that was found (not a
+  mounted Rack app or Grape API, a missing or gem controller, or an action with no method), and only when the project
+  defines no `authenticate` / `authenticated` method anywhere and never touches `ActionDispatch::Routing`.
+- **F2. Warden.** `warden.authenticate!`, `env['warden'].authenticate!` or `request.env['warden'].authenticate!` with
+  literal or no arguments, as a callback or a Sinatra / Grape `before` filter.
+  Forms in this list that the resolvers do not read as a deny in the first place (the `env['warden']` spellings,
+  `request_http_basic_authentication`, `M&.find_by`) stay `unknown`: the gate never adds protection.
+- **F3. One guard.** A project method or filter block whose body is exactly one statement (a leading `return` is fine):
+  `DENY unless P`, `DENY if !P`, `DENY if P.nil?` / `P.blank?`, or the same as an `if` / `unless` block with nothing
+  else in it and no `else`.
+  - `DENY` is `redirect_to <anything>`; in Rails `head` or `render ... status:` with 401 / 403 / `:unauthorized` /
+    `:forbidden`, or `request_http_basic_authentication`; `raise Constant` or `raise Constant, message`; in Sinatra
+    `halt 401|403 ...`; in Grape `error!(..., 401|403)`; `throw :warden`. The method named must be a gem name.
+  - `P` is Devise's `current_<x>`, `signed_in?` or `<x>_signed_in?` (gem names, with `devise`), or an F4 reader called
+    `current_<x>`; `session[<literal>]`; `warden.user` / `warden.authenticated?(...)`; or `@current_<x>` when an
+    earlier callback in the chain certainly set it (it is an F4 reader, or its body is one F4 assignment or one call to
+    an F4 reader).
+- **F4. Reader.** `def current_<x>` with no parameters whose body is `@current_<x> ||= M.find_by(id: S)`, `M.find(S)` or
+  `M.find_by_id(S)`, optionally under `if S`, where `S` is `session[<literal>]`, `cookies.signed[<literal>]`,
+  `cookies.encrypted[<literal>]` or a warden read, and the model does not override the finder.
+- **F5. HTTP auth.** `http_basic_authenticate_with` with literal or constant `name:` and `password:`;
+  `authenticate_or_request_with_http_basic` / `_token`, or Sinatra `use Rack::Auth::Basic`, with a block that takes two
+  parameters and whose body is exactly `U == A && P == B`: `U` and `P` are those parameters in order, bare; `A` and `B`
+  are string literals, `ENV["LIT"]` or `ENV.fetch("LIT")`. Either side may come first, and either comparison may be
+  `ActiveSupport::SecurityUtils.secure_compare` / `Rack::Utils.secure_compare` of the same two values. Nothing else
+  (no digest or BCrypt call, constant, number, symbol, method call, `and` or `&`).
+- **F6. One step of indirection.** A project method (or filter block) whose body is exactly one call to an F1 helper, or
+  to a method that is itself an F2, F3 or F5 form. Deeper chains are `unknown`.
+
+Nothing else is proven. In particular: inline guards in an action or route body, route constraint lambdas, a Grape
+`authenticate!` the project does not define, `require_login` / `doorkeeper_authorize!` from a gem, the Grape
+`http_basic` / `http_digest` / `auth` / `oauth2` DSL, `Rack::JWT::Auth` and Digest middleware, Sinatra `redirect`,
+policy and role checks, methods with several statements or with parameters, and anything reached through `send`,
+`method_missing`, `define_method`, a constant or a lambda.
+
+**Redefinitions that unprove forms for the whole project** (a method defined anywhere in the project, in any file,
+class or block, by `def`, `alias`, `alias_method`, `define_method`, `define_singleton_method` or a declaring macro such
+as `delegate` / `attr_reader`):
+
+- F3 and F5 are not proven when the project defines `==`, `!=`, `eql?`, `equal?`, `!`, `nil?`, `blank?`, `present?` or
+  `secure_compare`, or defines a method whose name cannot be read (`define_method(name)`).
+- No form is proven when the project defines `constraints`, `constraints_for`, `devise_controller?`, `warden`,
+  `authenticate!`, `authenticate?`, `authenticated?`, `performed?`, `process_action`, `redirect_to`, `head`, `render`,
+  `halt`, `error!`, `throw`, `raise`, `sign_in`, or a `current_user` that is not an F4 reader; or when it reopens,
+  evaluates code in, or mixes into anything under `AbstractController`, `ActionController`, `ActionDispatch`, `Devise`,
+  `Warden`, `Rack`, `Sinatra` or `Grape` (`on_load(:action_controller)` with a mixin or a `def` counts). Common
+  helper names such as `authenticate!` or `render` therefore make every route of the project `unknown`.
+- F1, F2 and the Devise and Warden predicates of F3 are not proven when the project registers a Warden strategy
+  (`Warden::Strategies.add`, or a class under `Warden::Strategies` / `Devise::Strategies`).
+
+Rails middleware (`config.middleware`, `config.ru`) is read as earlier code for Rails controllers and for Sinatra and
+Grape apps, which may be mounted behind it.
+
+**Framework entry points.** A route is `unknown` when a project class or module in the ancestry of its controller, app
+or API (or a route helper) defines or aliases `initialize`, `process`, `process_action`, `dispatch`, `send_action`,
+`run_callbacks`, `call`, `call!`, `perform_action`, `method_missing` or `respond_to_missing?` (Sinatra also `dispatch!`,
+`route!`, `invoke`, `filter!`, `process_route`), unless that method's body is only `super` or `super(<its parameters>)`.
+
+The report's "Global auth mechanism detected" note names an `ApplicationController` authenticator only when it is
+proven; otherwise it says the authenticator is not proven.
+
+### Callback rule: unresolved callbacks with nothing auth-like
+
+When the engine cannot resolve a callback (`before_action` / `around_action`, a concern hook, a Sinatra `before` filter,
+a Grape `before` / `before_validation` / `after_validation` filter), that callback does not turn an otherwise
+`unprotected` route into `unknown` as long as nothing about it is auth-like: its name, the methods it calls, and any
+block or arguments. This covers a named callback with no project definition, a callback whose project method is unknown
+only because of such unresolved calls, a literal block or lambda that never denies, a callback with `if:` / `unless:` /
+a non-literal `only:` / `except:` whose own verdict is "does not authenticate", an included or prepended module that is
+not in the project, and a literal Sinatra / Grape filter block. The text is auth-like when it contains, case-insensitively,
+any of: `auth`, `authorization`, `authentication`, `login`, `logon`, `signin`, `session`, `user`, `current_user`,
+`policy`, `permission`, `role`, `admin`, `staff`, `access`, `acl`, `token`, `jwt`, `oauth`, `oidc`, `identity`,
+`claim`, `security`, `guard`, `require`, `verify`, `check_`. The text is also tested with underscores removed, so
+`sign_in` and `log_in` match, and `signedin` / `loggedin` are matched as well (`signed_in`, `logged_in`,
+`ensure_logged_in`). The same test covers everything that decides whether the unresolved call runs:
+every condition around it (`if`, `unless`, `case`, loops, `rescue` classes, the left side of `&&` / `||`, ternaries,
+the call owning a block and every call around that), the children of any expression node written as a value
+(`x = if ... then ... else bounce end`, `(bounce unless cond)`, `"#{...}"`, a node type the engine does not know: every
+child counts as enclosing its siblings), an early `return` / `next` / `break` under such a condition, the call's own
+receiver, arguments and options, and the values behind a variable used as a condition: whatever is assigned to it,
+stored into it (`h[:a] ||= x`, `self.foo = x`, `a << x` and the other mutating calls, a `for` iterable, block
+parameters taken from the call's receiver and arguments, default values of parameters) or aliased to it (after
+`b = a`, a value stored through either name counts for both). A name counts as a variable only when it is one: an
+assignment target, a parameter, a `for` variable or a block parameter (`self.foo = x` counts as `foo` and `@foo`). A call
+that is not one of those is always followed as a method, also when it is only stored into a variable (`y = other_ok?`
+followed by `bounce unless y` follows `other_ok?`); a name that is both is followed both ways, and the harder answer
+wins. Assignment targets of any shape are handled (nested and splat multiple assignments give every name the whole
+right-hand side); a target the engine does not recognise makes the whole method opaque, and every variable read
+in it is then unknown. Names that Ruby binds without an assignment statement are locals too, and take their value from
+where it comes from: a named capture (`/(?<who>.+)/ =~ text`, from `text`), the names of a pattern (`in {name:}`,
+`in {name: n}`, `in [a, *b]`, `in x`, `in Integer => n`, `=> x`, `value in pattern`, from the matched expression), the
+variable of `rescue => e` / `rescue Cls => e` (from the `begin` body) and the parameters of a lambda or proc literal
+(from the arguments of the `.call` / `.()` / `[]` / `yield` that runs it, direct or through the variable it was stored
+in). A lambda that is used any other way (passed on, returned, never called) has parameters the engine cannot tie to a
+value, and so does a binding form it has no rule for: a local that a condition reads and that was never recorded
+(not assigned, not a parameter, not bound by one of the forms above) is unknown in every mode, so the default is hard. `Regexp.last_match`, `$~`, `$1` and the other match globals follow the same rule: without a
+recorded value they are hard. A constant read but not assigned in the method follows every assignment of that name in
+the project (matched by its last segment, so an ambiguous name follows every candidate, and `const_set` also through
+`send(:const_set, ...)`); a constant the project never assigns is judged by its text only. A write the engine cannot
+read that could assign a constant (a target of an unknown kind, a constant reached through an expression, a string
+passed to `eval` / `instance_eval` / `class_eval` / `module_eval`, a dispatch whose method name is not a literal
+(`m = :const_set; Object.send(m, ...)`), and any `method(:const_set)`) makes every constant unknown; a write that cannot
+assign a constant (`self[:k] = 1`, `h[:a] = 1`, `foo.bar = 1`) does not. Project predicates are followed (plain,
+`self.` / `self.class.` receivers, literal `send` / `public_send` / `try` / `method(:x)`, as an argument or receiver,
+and when named in an `if:` / `unless:` option as a symbol, string, array or lambda body); an option that names a
+method outside the project is judged by its text only. A read of an instance variable (or a method parameter) that
+nothing in the method assigns cannot be followed and keeps the callback unknown. So does any use of
+`instance_variable_get`, `instance_variable_set`, `binding`, `eval`, `instance_eval`, `instance_exec`, `class_eval`,
+`to_proc`, or a non-literal `send` / `public_send` / `__send__` / `method` / `try` in those places.
+
+An unresolved receiver-less call whose name starts with `redirect`, `halt`, `error`, `throw`, `abort`, `deny`, `reject`,
+`forbid`, `fail`, `raise`, `render`, `head`, `respond` or `exit` is never assumed harmless (it may be a deny the engine
+does not model, such as `redirect_back`). A callback whose name matches the identity family (`become_*`, `impersonate*`,
+`switch_user`, `remember_me`, `restore_user`, `from_cookie` ...) may establish an identity from client input and also
+stays `unknown`.
+
+Everything else stays `unknown`: a callback that may deny (any deny statement, `halt`, `error!`, `throw`, in the callback
+or a project method it calls), dynamic dispatch, `super`, partial or dynamic classes, redefined names, an opaque
+superclass, an auth-like callback, known authenticators and authorizers, route constraints that read identity, and every
+case where an authenticator was found but is not trusted. The rule never produces `protected` or `anonymous` and never
+changes which authenticators are trusted. Each assumed callback is listed in the route's notes as
+"assumed not to authenticate (unresolved, nothing auth-like): ...", and RB-AUTHN-001 names up to three of them and says
+the route should be checked by hand if one of them enforces login.
+
+Limit: a callback that does enforce login but has no auth-like text (an unusual name such as `gatekeeper`, defined in a gem
+or in a concern outside the repository) is missed, so its route is reported `unprotected` -- a false alarm,
+never "protected".
+
+### Identity set before a check (all three frameworks)
+
+A check is only trusted when nothing that runs before it on the same request may establish who the caller is. The rule
+is a default of "taint" with a short list of safe uses; it does not list unsafe forms. One rule (`engine/identity.py`)
+serves `resolve_rails`, `resolve_sinatra` and `resolve_grape`, and middleware and Warden hooks
+(`engine/identity_sources.py`).
+
+**Handles.** Earlier code can only change the identity through a handle: `session`, `request`, `env`, `warden`,
+`cookies`, `reset_session`, `binding`; `self` (the controller, app or endpoint) when it is passed on, returned or stored;
+`Current` and any `ActiveSupport::CurrentAttributes` class; `Thread.current` and `Fiber[]`; `Warden` and
+`Warden::Manager`; the known identity setters (`sign_in`, `login`, `set_user`, `current_user=` ...). Anything derived
+from a handle is a handle (a local, a parameter, a return value, an element of `env`, a request built from `env`), and
+so is `x.session`, `x.request`, `x.env`, `x.warden` or `x.cookies` on any receiver. A value read from `session`,
+`cookies`, `params` or `request` is not a handle.
+
+**Identity slots.** Every ivar, cvar, gvar, constant and session, cookie or env key that the check (or an identity method
+such as `current_user`, directly or through a project method) reads, plus `@current_*` and `@user`, `@admin`,
+`@account`, `@member`, `@customer`, `@employee`.
+
+Every use of a handle, and every write to an identity slot, taints every check that runs after it, unless it is one of
+these safe uses:
+
+- a. A read that does not let the handle escape: `[]` / `fetch` (without a block) with a literal key, `key?`,
+  `present?`, `blank?`, `nil?`, `to_s`, comparisons, and the read-only request attributes (`request.path`,
+  `request.host`, `request.headers` ...; not `env`, `session`, `cookies`).
+- b. `session[<literal>] = v`, `cookies[<literal>] = v` and `cookies.signed / encrypted / permanent[<literal>] = v`
+  when the key is neither an identity slot nor auth-like (the callback rule's word list) and `v` holds no handle; also
+  `session.delete(<literal>)` and `reset_session`. `response.set_cookie(key, ...)` is judged like
+  `cookies[key] = v`.
+- c. A handle passed to the handle itself (`session[:a] = session[:b]`), when both keys are safe under b.
+- d. A write to an ivar or local that is not an identity slot, when the value holds no handle.
+- e. A write to an identity slot from a trusted lookup only: a lookup keyed only by session, signed or encrypted
+  cookies or warden reads (the same rule the check itself is judged by), with `||=`, `&.` and an `if session[:k]`
+  guard allowed. Any `||`, `or`, ternary, fallback, rescue value, `params`, `headers`, plain cookie, `.first`, `.new`,
+  `.create` or literal (other than nil or false) on the right side taints. (`@current_user ||=
+  User.find_by(id: session[:user_id])` before a check that reads `@current_user` is the ordinary pattern.)
+- f. A call to a project method whose body, defaults and blocks were all read and are safe. Its parameters take the
+  handles passed in and its return value carries any handle it may return. `super` goes to the next project
+  definition, `alias` / `alias_method` to their targets, `attr_*` to their ivars, `self.x = v` to the writer or the
+  ivar, literal `send` / `public_send` / `method(:x).call` count as direct calls, and `yield` runs the caller's block
+  with the arguments passed.
+- g. A call with no handle as receiver, argument, block value or captured variable, to something outside the project
+  (gem code): it cannot reach the request. A receiver-less call to a name with no project definition is code the engine
+  cannot read; today's answer stays (see the limits below), unless a handle is passed to it or its name is in the
+  identity family.
+
+Everything else taints, including a node kind the engine does not know when a handle or an identity slot appears
+anywhere inside it: string evals, `instance_eval` / `class_eval` blocks that touch a handle, `binding`,
+`instance_variable_set` / `get` with a non-literal name (a literal name counts as that ivar), dispatch on a non-literal
+name with `self` as the receiver, and a handle that escapes into a container, closure, exception, constant or global.
+Every check is also tested with its own parameter defaults (and those of the helpers it calls).
+
+**Where earlier code comes from.** Rails: `prepend_` callbacks first, then the callbacks in declaration order (around
+callbacks are read as a whole; conditional ones and ones whose `only:` / `except:` cannot be decided count; `if:` /
+`unless:` lambdas count), then the action's defaults and statements before an inline guard. Sinatra: project
+middleware, every earlier `before` filter that applies or may apply (an undecidable pattern counts), then the route
+block before an inline guard. Grape: middleware of the API and of every API that mounts it, directly or through other
+mounts, then `before`, `before_validation`, `after_validation`, then the endpoint. Project middleware is read from
+`config.middleware.*` in any file, from `config.ru` (also for a Rails app) and from Sinatra and Grape `use`; it runs
+before routing, so it also taints a route-level `authenticate :user do`. In middleware the handles are the `env`
+argument (whatever its name) and requests built from it; `@app.call(env)` is safe and code after it does not count.
+Project Warden hooks (`on_request`, `after_set_user`, `after_authentication`, `before_failure`, ...) and strategies
+are read with the proxy as a handle and taint every check that relies on warden or Devise. Code that runs after the
+check never makes it untrusted. `Rack::Auth::Basic` does not read the session, so it stays trusted.
+
+**Limits.** (1) Code the engine cannot read: a receiver-less call to a name with no project definition, a
+callback with no project definition, a `super` that goes to a gem, and an undefined callback keep today's answer unless a
+handle is passed to them or their name is in the identity family (`become_*`, `impersonate*`, `switch_user`,
+`remember_me`, `restore_user`, `from_cookie` ...). (2) Gem internals are not read: a gem call that is given no handle is
+assumed not to reach the request. (3) Only the handles listed above are known; code that gets at the session another way
+the engine does not see (for example a Rack middleware added by a gem) is not modelled. Uses of a handle that are
+harmless but not on the list (for example `Current.request_id = ...`, `request.variant = ...`) make the route
+`unknown`: a false "needs review", never a false "protected".
+
+Which callbacks, filters and middleware are read as authenticators at all (before the proven-form gate): known authenticators come from a table (`engine/tables.py`: Devise
+`authenticate_<scope>!`, `http_basic_authenticate_with`, `authenticate_or_request_with_http_*`,
+`doorkeeper_authorize!`, `require_login`, `require_authentication`, and
+similar). A project definition with the same name is classified from its body
+instead, so a no-op override is never trusted. Known auth middleware
+(`Rack::Auth::Basic`, `Rack::Auth::Digest::MD5`, `Rack::JWT::Auth`) counts only
+when it provably checks something: a credential block (Basic, Digest, Grape
+`http_basic`, Rails `authenticate_or_request_with_http_*`) must compare its own
+parameters against something (`==`, `secure_compare`, `authenticate`, a record
+lookup) -- a missing, always-true or presence-only block is `unknown` -- and
+`Rack::JWT::Auth` is `unknown` when it sets `exclude:`, `optional_routes:` or
+`verify:` other than `true`, has a nil / non-literal secret, or any non-literal
+option. `Warden::Manager` is not an authenticator (it only runs strategies and
+never denies by itself). A project-defined middleware does not decide a route
+(it is `unknown`).
+
+A route constraint object (`constraints Foo.new`, `constraints Foo do ... end`) whose `matches?` provably does not
+inspect identity is ignored for authentication, since a constraint only narrows which requests match: the route follows
+its callbacks and the result carries a note. "Inspects identity" means: session, cookies, warden or the Authorization
+header; a `current_*` / user / signed-in test or an authenticator call; dynamic dispatch or an unresolved call with no
+receiver or on `self`; or a header, env or cookie read through any receiver (`[]`, `fetch`, `dig`, `get_header`,
+`fetch_header`, `has_header?`, `key?`, `has_key?`, `values_at`, `fetch_values`) whose key is not a literal, checked two
+calls deep. When `.new` has arguments (positional, keyword or block), a `matches?` that reads an instance, class or
+global variable is not understood either, because the argument may be the check itself. A `matches?` is also not
+understood when it may hand the request to code the scanner does not follow: a call other than a followed method of
+the constraint itself that gets a block, `&x` (other than `&:name`) or an argument that is not a literal or a constant
+(`$check.call(r)`, `CHECK.call(r)`, `@check.call(r)`, `Gate.ok?(r.subdomain)`), a `case` on the request with a constant
+or other non-literal `when` pattern, or storing a non-constant value in a global, a class variable or another object's
+attribute (also as one element of a multiple assignment such as `$r, x = r, 1`). Methods called on the request itself or on a literal (`%w[a b].include?(r.subdomain)`) may take values read
+from the request, though not the request itself. Such a constraint, a class not
+in the project, a partial or dynamic class, or one with no matching `matches?` leaves the route `unknown`.
+
+Authorization evidence is recorded separately in `meta["auth"]["authorization"]`:
+Pundit `authorize` / `policy_scope` / `after_action :verify_authorized`,
+CanCanCan `authorize!` / `load_and_authorize_resource` / `check_authorization`,
+and role checks guarding a deny.
+
+## Rules
+
+| Id | Severity | Trigger |
+|---|---|---|
+| RB-AUTHN-001 | high (non-GET) / medium | route with state `unprotected`, except anonymous-by-design names (login, register, token, callback ...), stock Devise routes, redirects and known admin mounts; project controllers reached through `devise_for controllers:` are checked like any other controller |
+| RB-AUTHN-002 | medium, REVIEW | route with state `unknown`; also `config/routes.rb` that exists but yields no routes |
+| RB-AUTHZ-001 | medium, REVIEW | route with state `anonymous` (an authenticator was skipped) that is state-changing or on a sensitive path; stock Devise flows (no project controller) are not reported, but a project controller reached through `devise_for controllers:` is. The action may still check an API key itself |
+| RB-AUTHZ-002 | medium, REVIEW | `protected` route on a sensitive controller/path or action (admin, delete, approve ...) with no authorization evidence |
+| RB-AUTHZ-003 | low, REVIEW | one finding per scanned project that lists every controller that includes Pundit without `after_action :verify_authorized` (or with it skipped by `skip_after_action` / `skip_after_filter` / `skip_callback :process_action, :after`), with the reason per controller; one finding per controller that uses CanCanCan without `check_authorization` (or with `skip_authorization_check`) |
+| RB-AUTHZ-004 | high / medium REVIEW | a known admin tool (Sidekiq::Web, Resque, RailsAdmin, Flipper, PgHero, Blazer ...) mounted without authentication (`unprotected`), or with authentication that could not be determined (`unknown`) |
+| RB-CSRF-001 | low to medium, REVIEW | no `protect_from_forgery` where the Rails version does not default it on (before 5.2), or `ActionController::API` with the forgery module; `skip_forgery_protection` / `skip_before_action :verify_authenticity_token` on a state-changing action; conditional `protect_from_forgery`; `with: :null_session` on a session-authenticated controller; a routed controller that is not a project class; a state-changing-looking action reachable by GET; a Sinatra app with sessions and no token-based protection |
+| IDOR-001 | info | shared check: a route taking an object identifier in the path or body. Ownership checks are not traced, so a properly scoped lookup is still listed |
+
+The old name-based AUTH-001 check is gone. Severity is `high | medium | low |
+info`; `confidence` is `REVIEW` whenever the verdict depends on something the
+engine could not resolve.
+
+## Analysis gaps
+
+Everything the engine could not evaluate is recorded as an analysis gap
+`(file, line, reason)` and shown in the report. Each gap is reported once, in
+the first Ruby result. The engine records gaps for, among others:
+
+- files that cannot be read or parse with errors (the partial file is still
+  analyzed, nothing it is missing is treated as absent);
+- routes: non-literal paths, options, `only:` / `except:`, loops over runtime
+  data, conditionals and `case` in route files, `draw` / `concerns` targets
+  not found, unevaluable Devise options, engine routes files not found, a
+  route target (controller or action) not found or in a partially analyzed
+  class;
+- Sinatra / Grape: non-literal route paths, versions, namespaces, `set` keys
+  and helpers, middleware or DSL inside a conditional or method, regex
+  filters under a prefix, an app mounted with different middleware stacks;
+- auth: every route whose state is `unknown` (the first reason), and a
+  resolver that raised;
+- a controller that is not a project class (CSRF not verified);
+- a Grape API mounted in Rails when the grape analyzer does not run.
+
+## Known limits
+
+- Only `devise_for` keys the engine knows are evaluated; an unknown or non-literal key (for example `path_names:`) becomes an analysis gap and the default paths are assumed.
+- Haml and Slim templates are not modelled (ERB only, later plans).
+- `mount` ignores inline `constraints:` / `defaults:` options; an engine's
+  routes are looked up from its `lib/` directory only.
+- A Rack middleware is matched by its constant name only, across mounts.
+- A `skip_after_action` nested in a block, conditional or `with_options` still makes the controller's auth `unknown` (conservative); top-level ones do not.
+- Callbacks given as `method(:name)` objects and a `private_constant` /
+  `module_function` / `protected` sym are handled conservatively; a gem
+  concern that is not in the repository makes the route `unknown` when its name is auth-like, and is assumed not to
+  authenticate otherwise (callback rule).
+- Heredocs that are nested or paired out of order are not tracked (matters for later taint rules).
+- Default values of optional and keyword parameters of methods, blocks and lambdas are kept (`MethodIR.defaults` and
+  `Block.defaults`) and the callback rule checks them: a default counts as assigned to its parameter, its text is
+  tested wherever the method body's text is, and a call, skip or authenticator that appears only in a default is seen
+  by the callback walkers, so it can only move a route towards `unknown`, never to `protected` or `anonymous`. The
+  taint rules of a later plan will use the same fields.
+  A default that is neither a literal nor a pure read (anything but `page = 1`, `q = params[:q]`, `opts = {}`; a call
+  such as `Time.now` is not one, because the class may be redefined) runs
+  before the body: an action method or route block with one is `unknown` instead of `unprotected`, a guard behind it
+  is not trusted, an identity method or path helper with one is not trusted, and a `use`, `draw` or
+  `require 'sinatra'` found only in a default is recorded with a gap.
+- A project method chain deeper than four calls (an unresolved call reached through more than four project methods)
+  stays `unknown` under the callback rule.
+- Authorization is recorded as evidence, not proven: `authorize` is trusted
+  only as "an authorization call exists", and `rails_auth_note` reports a
+  controller's presence of an authenticator, not subclass re-declarations.
+- The Rails route DSL is evaluated statically; a route table generated at
+  runtime is a gap, not a route.
+- Admin-tool mounts can be reported by both RB-AUTHZ-004 and RB-AUTHN-002.
+- On large real applications nearly all routes were `unknown` in acceptance testing: custom route constraint objects that inspect identity or cannot be resolved,
+  `define_method` / `alias_method` of common names anywhere in the project, `send` with a computed name in a shared
+  concern, and callbacks that call framework-provided methods the engine does not model all leave routes `unknown`, and one
+  unresolvable global callback with something auth-like about it makes every route that inherits it `unknown`.
+  `protected` is only reported for the proven forms above, so most routes of an application with its own
+  authentication code are `unknown`; that path is backed by synthetic fixtures. This is deliberate: a false
+  "needs review" costs less than a false "protected". The engine reports `unprotected` for an
+  unresolved callback only under the callback rule above. The console prints a per-state route count (`auth states: ...`); the
+  JSON, HTML and SARIF reports carry every analysis gap.
+- A Grape API mounted by a `mount` the scanner does not follow as part of a Grape class (an engine initializer,
+  `to_prepare`, a method or any other code outside a Grape class body; `X.mount` with an explicit receiver; or a `mount`
+  inside a block given to `X.class_eval`, `instance_eval`, `class_exec` or `instance_exec`, also when written inside a
+  Grape class body; the string form of these is the eval rule below)
+  may run behind filters and a mount path the scanner cannot see. A Rails `mount` of the constant in a routes file is
+  followed and is not one. The routes of such an API, and of every API mounted inside it, are never `unprotected`. They
+  stay `protected` only through a trusted authenticator declared in the route's own API class (its superclasses and
+  included modules count); one declared by an API or routes file that mounts it elsewhere does not. Otherwise they are
+  `unknown` with the reason `API <X> is also mounted outside a Grape class (<file>:<line>)` and a gap. Their paths are
+  reported without the hidden mount path.
+- A route, namespace or filter written inside `X.class_eval`, `instance_eval`, `class_exec`, `instance_exec` or
+  `module_eval` / `module_exec` in a Grape class body belongs to `X`, not to that class: such a route is `unknown` with
+  the reason `Grape route defined inside another API's eval block`, with a gap.
+- A `class_eval`, `instance_eval`, `module_eval`, `class_exec` or `instance_exec` that is given an argument (a string,
+  a heredoc or any other expression; also through `send`), on any receiver or none, anywhere in the project, may run
+  code that mounts any API: it is treated like the unnameable `mount` below.
+- A `mount` whose target the scanner cannot name (a variable or loop element, any other expression that is not a
+  constant, such as `ActionCable.server` or `App.new`, a constant alias, or a `send` with a non-literal method or
+  target involving a Grape API) may mount any API: every Grape route in the project is then `unknown` with the reason
+  `Grape API mounted through a target the scanner cannot resolve (<file>:<line>)`, with a gap at the mount. A constant
+  the project never assigns is taken to be an external class.
+- Authentication enforced inside a delegate object (for example a Sinatra route that hands the request to an object taken
+  from the Rack env) is not followed: the route is reported `unprotected` (RB-AUTHN-001) even if the delegate checks credentials.
+- A bare `redirect_to` / `raise` that does not depend on the caller (or a project method that only does that) is not an
+  authentication check; it never makes a route `protected`. An unconditional `head :unauthorized` /
+  `error!(..., 401)` does count as a deny.
+- `warden.authenticate!` counts as a deny only when the project is a Devise project that defines no custom Warden strategy
+  (no `Strategies.add`, no `default_strategies`, no `Warden::Strategies::*` subclass); otherwise the route is `unknown`.
+- The identity analysis stops after `MAX_ANALYSES` method analyses or `MAX_SOLVER_SECONDS` seconds in the solver, or
+  when the process's resident memory reaches `MAX_SOLVER_MB` (engine/identity.py; 60% of a cgroup v2 memory limit if
+  that is lower), so a very large project may give different `unknown` routes on a slower or smaller machine. Every
+  route resolved from then on is `unknown` with the reason "identity analysis stopped at the solver limit" and an
+  analysis gap. The memory limit is applied on Linux and Windows only: where the memory cannot be read (any other
+  system, or an error), there is no memory limit.
+- The detector reads every `.rb` file in full, and some project lookups scan
+  the whole tree: large monorepos cost time.
 
 ## What still needs a human
 
-- **Rails is the biggest gap in this whole tool for any language**: because
-  controller bodies are never resolved, assume **every Rails route needs a
-  full manual check** for per-action auth (`before_action` filters scoped
-  to specific actions, `skip_before_action` overrides) and for IDOR via
-  query/body params (`params[:user_id]` used directly) -- this tool can't
-  see either right now. Path-param IDOR-001 and the global
-  `ApplicationController` auth note are the only signal you get.
-- **Sinatra**: no global-auth check means if auth is enforced via Rack
-  middleware (`use Rack::Auth::Basic` or a custom middleware class) rather
-  than in-block calls, **every route will be flagged** with no caveat
-  attached -- verify the middleware stack (`config.ru`) by hand before
-  trusting AUTH-001 findings at face value.
-- **Ownership-check tracing** -- IDOR-001 (where it fires at all) only
-  flags the id-like param exists, never whether an ownership check happens.
-- **No SQL/command/path/SSRF injection checks** for either -- trace
-  string-interpolated `ActiveRecord::Base.connection.execute("... #{x}")`,
-  `.where("... #{x}")`, `` `...` ``/`system(...)`, `File.open(userPath)`,
-  `Net::HTTP.get(userUrl)` patterns by hand.
-- **No CSRF check** for either, despite Rails having `protect_from_forgery`
-  as a real, checkable mechanism -- not built yet.
-- **No framework-version detection** -- an outdated `rails`/`sinatra` gem
-  pinned in the `Gemfile` isn't flagged.
+- Taint: injection (SQL, command, deserialization, template), SSRF, open
+  redirect and file-path rules are not in this plan; they arrive in a later
+  plan (taint engine and sinks).
+- Configuration: Rails / Devise / session / cookie / CORS / host settings,
+  secrets in `secrets.yml` or `config/`, and production flags are not
+  checked yet (a later plan).
+- Dependencies: no advisory matching of `Gemfile.lock` yet (a later plan).
+- Authorization quality: whether a policy or ability actually restricts the
+  right users, and whether a lookup is scoped to the current user (the
+  IDOR-001 candidate list is a starting point, not a verdict).
+- Every `unknown` route and every REVIEW finding: open the reason, read the
+  handler, decide.
+- Behaviour that depends on runtime state: environment-specific middleware,
+  gem-provided controllers and engines outside the repository, monkey
+  patches.

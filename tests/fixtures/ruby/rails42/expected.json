@@ -1,0 +1,64 @@
+{
+  "findings": [
+    [
+      "RB-CSRF-001",
+      "app/controllers/reports_controller.rb",
+      1,
+      "REVIEW"
+    ],
+    [
+      "IDOR-001",
+      "config/routes.rb",
+      4,
+      null
+    ],
+    [
+      "IDOR-001",
+      "config/routes.rb",
+      6,
+      null
+    ],
+    [
+      "IDOR-001",
+      "config/routes.rb",
+      8,
+      null
+    ],
+    [
+      "RB-AUTHN-001",
+      "config/routes.rb",
+      12,
+      null
+    ],
+    [
+      "RB-AUTHN-001",
+      "config/routes.rb",
+      13,
+      null
+    ]
+  ],
+  "routes": {
+    "GET /": "protected",
+    "POST /articles/:id/publish": "protected",
+    "GET /articles/:article_id/comments": "protected",
+    "POST /articles/:article_id/comments": "protected",
+    "GET /articles/:article_id/comments/new": "protected",
+    "GET /comments/:id/edit": "protected",
+    "GET /comments/:id": "protected",
+    "PATCH /comments/:id": "protected",
+    "PUT /comments/:id": "protected",
+    "DELETE /comments/:id": "protected",
+    "GET /articles": "protected",
+    "POST /articles": "protected",
+    "GET /articles/new": "protected",
+    "GET /articles/:id/edit": "protected",
+    "GET /articles/:id": "protected",
+    "PATCH /articles/:id": "protected",
+    "PUT /articles/:id": "protected",
+    "DELETE /articles/:id": "protected",
+    "GET /search": "protected",
+    "POST /search": "protected",
+    "GET /export": "unprotected",
+    "POST /reports/generate": "unprotected"
+  }
+}

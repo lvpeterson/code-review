@@ -420,6 +420,10 @@ _add(["JS-AUTHZ-001", "JS-AUTHZ-002"], "A01", "A01", "API5")
 _add(["JS-CFG-001"], "A02", "A05", "API8")
 _add(["JS-NODE-001"], "A01", "A01", "API9", "always")
 
+# Ruby (languages/ruby)
+_add(["RB-AUTHN-001", "RB-AUTHN-002", "RB-AUTHZ-001", "RB-AUTHZ-002", "RB-AUTHZ-003", "RB-AUTHZ-004"], "A01", "A01", "API5")
+_add(["RB-CSRF-001"], "A01", "A01", None)
+
 # ---------------------------------------------------------------------------
 # Java engine (checks/javaengine). Each row is added by the task that first
 # emits the id.
@@ -464,7 +468,7 @@ def owasp_for(check_id: str, api_surface: bool = False) -> dict[str, str]:
 # MVC, ASP.NET MVC, net/http) are too vague to guess from the name; those
 # analyzers either stamp Route.meta["api_surface"] (Spring: @RestController,
 # ASP.NET Core: [ApiController] or a minimal-API route) or stay False.
-API_FRAMEWORKS = frozenset({"fastapi", "gin", "hono", "echo", "fiber", "grpc"})
+API_FRAMEWORKS = frozenset({"fastapi", "gin", "grape", "hono", "echo", "fiber", "grpc"})
 
 
 def api_surface_for(result, finding) -> bool:

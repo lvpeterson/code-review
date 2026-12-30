@@ -223,6 +223,14 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
                   "the routes of frameworks other than " + ", ".join(frameworks)):
             frameworks = sorted(set(frameworks) | js_analyzers.frameworks_with_routes(target_path, frameworks))
 
+    # Analyzers that share one engine per scan (Ruby) learn here which of them
+    # run, so project-level gaps and findings are reported exactly once.
+    for framework in frameworks:
+        begin = getattr(get_analyzer(language_name, framework), "begin_scan", None)
+        if begin is not None:
+            begin(target_path, frameworks)
+            break
+
     for framework in frameworks:
         run(framework, results)
     if language_name == "sql":
