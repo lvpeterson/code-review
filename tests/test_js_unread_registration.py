@@ -79,7 +79,8 @@ _ERRS = "module.exports = class { static register(app) { app.use((e, q, r, n) =>
 ])
 def test_what_cannot_be_read_is_review(tmp_path, js_mode, use, files):
     auth = _auth(tmp_path, js_mode, use, files)
-    if not re.search(r"\bon\b|\(\w+, ?\w+, ?\w+, ?\w+\)", use + " ".join(files.values())):
+    missing = "require('./reg')" in use or "require('./local-errors')" in use  # project code that is not there
+    if not missing and not re.search(r"\bon\b|\(\w+, ?\w+, ?\w+, ?\w+\)", use + " ".join(files.values())):
         assert auth["state"] == "protected", auth  # the project has no error handler of its own
         return
     assert auth["state"] == "unknown"

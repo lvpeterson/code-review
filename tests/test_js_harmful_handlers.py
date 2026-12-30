@@ -202,6 +202,10 @@ _GONE = "const gone = require('./dist/gone');\n"
      {"m.js": "const m = { on(err, req, res, next) { next(); } };\nexport default m;\n",
       "i.js": "export { default as x } from './m';\n"}),
     (_ON + "app.param = function (n, f) { this.use(f); };\napp.param('x', on);", {}),
+    ("const { m: { ...x } } = require('./m');\nObject.values(x).forEach((f) => app.use(f));",
+     {"m.js": "export const m = { on(err, req, res, next) { next(); } };\nm.on(1, 2, 3, () => 1);\n"}),
+    ("function go({ m: { ...x } }) { Object.values(x).forEach((f) => app.use(f)); }\ngo(require('./m'));",
+     {"m.js": "export const m = { on(err, req, res, next) { next(); } };\nm.on(1, 2, 3, () => 1);\n"}),
     # `param` of something that is no router, and a handler that is also added elsewhere
     (_ON + "const box = { param(n, f) { app.use(f); } };\nbox.param('id', on);", {}),
     (_ON + "app.param('id', on);\nregister(app, on);", {}),

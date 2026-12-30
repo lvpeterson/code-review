@@ -126,6 +126,11 @@ class _Project:
             n.get("k") in ("assign", "assignx") and (n.get("target") or {}).get("prop") == "param"
             for _, _, n, _ in self.nodes)
         self._fetched: set | None = None
+        # the names of properties that a pattern does not just put in a variable: `const { users: { ...all } } = ..`
+        patterns = [n["pattern"] for _, _, n, _ in self.nodes if n.get("k") == "var" and n.get("pattern")]
+        patterns += [q.pattern for rel in self.rels for f in model.ir[rel].functions for q in f.params if q.pattern]
+        self.taken_apart = {x.get("key") for y in patterns for x in _nodes(y)
+                            if x.get("key") and (x.get("value") or {}).get("k") != "name"}
 
     def origins(self, n, rel=None, g=None) -> list:
         """The origins of the node `n`, looked up where it is written."""
@@ -278,7 +283,9 @@ def _kept_object(p: _Project, rel, up) -> bool:
     names = {e.name for e in p.model.ir[rel].exports if name in (e.name, e.local)}
     if names - {name, "default"} or (whole or "default" in names) and not _imported_by_name(p, rel):
         return False
-    # `export const users = {..}`: the files that import it use it the same way
+    # `export const users = {..}`: the files that import it use it the same way, not `const {users: {...all}} = ..`
+    if name in names and name in p.taken_apart:
+        return False
     return name not in names or not any(
         x.get("imported") == name and x.get("local") != name for r in p.rels for i in p.model.ir[r].imports
         for x in i.names) and not any(
