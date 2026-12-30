@@ -153,6 +153,7 @@ class Index:
         self._supers: dict[int, list[TypeDecl]] = {}
         self._impls: dict[int, list[TypeDecl]] | None = None
         self._encl: tuple[dict, dict] | None = None
+        self._encl_failed = False
         self._vars: dict[tuple[int, int], dict[str, str | None]] = {}
 
     # -- types ---------------------------------------------------------
@@ -360,11 +361,15 @@ class Index:
         if self._encl is None:
             lam_parent: dict = {}
             class_encl: dict = {}
-            for t in self._all:
-                by_name = {x.name: x for x in t.methods if x.name.startswith("lambda$")}
-                for root in t.methods:
-                    if not root.name.startswith("lambda$"):
-                        _find_anon_and_lambdas(root.body, t, root, by_name, lam_parent, class_encl)
+            try:
+                for t in self._all:
+                    by_name = {x.name: x for x in t.methods if x.name.startswith("lambda$")}
+                    for root in t.methods:
+                        if not root.name.startswith("lambda$"):
+                            _find_anon_and_lambdas(root.body, t, root, by_name, lam_parent, class_encl)
+            except Exception:  # noqa: BLE001 -- fail once, not on every lookup
+                lam_parent, class_encl = {}, {}
+                self._encl_failed = True
             self._encl = (lam_parent, class_encl)
         return self._encl
 
@@ -406,6 +411,9 @@ class Index:
                     return "local", None, self.file_of(t)  # ambiguous local class
                 t, m = enc
                 continue
+            if self._encl_failed and t.outer:
+                # Without the maps a nested class may capture a local: unknown, not an outer field.
+                return "local", None, self.file_of(t)
             t = self._qualified.get(t.outer) if t.outer else None
         return None, None, f
 

@@ -2,9 +2,10 @@
 
 Routes and login checks come from the tree-sitter engine (`checks/javaengine/`,
 no JDK needed), for Spring MVC and Spring Data REST, WebFlux, JAX-RS and
-servlets. Spring projects also get the older `javalang` checks
-(`spring_analyzer.py`): IDOR, validation, mass assignment, injection sinks and
-configuration.
+servlets. SQL, command, path and SSRF findings follow request input through the
+project with the same engine. Spring projects also get the older `javalang`
+checks (`spring_analyzer.py`): IDOR, validation, mass assignment, injection
+sinks and configuration.
 
 ## Detection
 
@@ -20,7 +21,9 @@ older checks run without a web layer too. Each route is listed by one analyzer.
 - **Every Java project**: routes, a login state per route
   (`protected`, `public`, `unprotected` or `unknown`), entry points, and the
   engine's findings: `JAVA-AUTHZ-001/002/003/005/007/008` (access control),
-  `JAVA-FW-001` (routes not extracted) and `JAVA-PARSE-001` (parse problems).
+  `JAVA-INJ-001`, `JAVA-INJ-003`, `JAVA-PATH-001`, `JAVA-SSRF-001` (injection,
+  see below), `JAVA-FW-001` (routes not extracted) and `JAVA-PARSE-001` (parse
+  problems).
 - **New with the engine**: JAX-RS and servlet applications, WebFlux, and
   Quarkus and Camel projects (through JAX-RS or the fallback) get analysis where
   they got none before. Camel routes themselves are reported, not listed.
@@ -30,6 +33,8 @@ older checks run without a web layer too. Each route is listed by one analyzer.
   flags). Non-Spring code gets none of these; the scan says so in a note, or in
   a `JAVA-FW-001` finding when there is nothing else to show.
 - **Replaced**: AUTH-001 by `JAVA-AUTHZ-001` and AUTH-002 by `JAVA-AUTHZ-003`.
+  CMD-001, PATH-001, SSRF-001 and SQLI-001 only where the engine reports the
+  same kind of flaw on the same line.
 - **Unreadable files**: the older parser does not know newer syntax (`switch`
   expressions, text blocks and so on). Each such file gets one
   `JAVA-PARSE-002` REVIEW finding naming the checks that did not run on it. If
@@ -202,6 +207,142 @@ finding whose line falls inside its method body. That is a line range, not a
 call graph. Not listed: Redis pub/sub listeners and tasks submitted to an
 executor.
 
+## Injection rules (the tree-sitter engine)
+
+These rules run on every Java project. In Spring projects the older
+`CMD-001`, `PATH-001`, `SSRF-001` and `SQLI-001` run too: they only see that a
+dangerous call exists. An older finding is dropped where an engine finding of
+the same kind is on the same line; every other one stays, so nothing the older
+checks saw disappears.
+
+`checks/javaengine/` follows request input from method to method, across the
+project, to four rules: SQL injection (`JAVA-INJ-001`), command injection
+(`JAVA-INJ-003`), path traversal (`JAVA-PATH-001`, including zip slip) and SSRF
+(`JAVA-SSRF-001`). A finding is certain only when the whole flow was followed.
+Every run adds a scan note naming what can be missed.
+
+### What is followed
+
+- **Sources**: handler parameters the request fills (Spring MVC, WebFlux,
+  JAX-RS, including annotated fields and setters), getters of the servlet,
+  WebFlux and JAX-RS request objects, multipart file names and contents, and
+  archive entry names (`ZipEntry`, `JarEntry`, commons-compress). Numbers,
+  booleans, UUIDs, enums, the principal and values the framework fills itself
+  are not seeded.
+- **Flow**: locals, fields, project methods, constructors, records, Lombok
+  setters and getters, lambdas, and string and URL building. A library call the
+  tables do not list passes taint from its receiver and arguments to its
+  result. A collection, map or array is one value: one tainted element taints
+  the whole of it.
+- **Cleaned by**: parsing to a number, boolean or UUID, and enum `valueOf`.
+
+| Family | Sinks | Silent when |
+|---|---|---|
+| SQL | JDBC, `JdbcTemplate` and its named forms, `JdbcClient`, JPA, Hibernate, jOOQ string forms, MyBatis `${...}` (annotations and mapper XML, also through `SqlSession` ids) | the value is bound (`?`, `:name`, `#{}`). Spring Data `@Query` is treated as bound, including `?#{...}` and `:#{...}` |
+| Command | `Runtime.exec`, `ProcessBuilder`, commons-exec | only constants are chosen. A tainted element of an argument array without a shell is still reported, at medium; a command string, a shell script or a tainted program name is high |
+| Path | `java.io` and `Files` access, commons-io `FileUtils`, Spring resources, servlet context resources, upload `transferTo` and `write` | the name is reduced by `getFileName()`, `File.getName()` or `FilenameUtils.getName`, or a normalized path is checked with `startsWith(base)` (or `getCanonicalPath().startsWith`) on a base that is neither request input nor a root. A later decode or `replace` that can bring back `/` or `..` removes this |
+| SSRF | `RestTemplate`, `WebClient`, `RestClient`, `java.net.URL`, `java.net.http`, Apache HttpClient (fluent and commons-httpclient 3 included), OkHttp, JAX-RS client, jsoup, hutool, and `ImageIO.read` or commons-io `IOUtils` on a `URL` or `URI` | no request value reaches the URL, or a local `URI`/`URL` passes `ALLOWED.contains(u.getHost())` on a constant collection, or `u.getHost().equals("literal")` |
+
+Building a path or a URL is not a sink; using it is.
+
+### What gives REVIEW
+
+- The flow passes through a project call the scan cannot resolve (for example an
+  interface with no implementation in the repository), or through reflection.
+- The type of a source or sink receiver cannot be told.
+- The request fills only the path or query of a URL whose host is fixed, comes
+  from configuration (`@Value`, a field no request value writes,
+  `Environment.getProperty`, `System.getenv`, `@ConfigurationProperties`), or is
+  another value the scan does not see the request reach. A helper that puts the
+  URL together is judged by what each caller passes for the host. A relative URL
+  given to a `RestTemplate` or a client goes to the host the client was built
+  with, unless the request value follows its first `/` directly.
+- A request value reached the host in a way the scan does not follow: through an
+  anonymous class, a `Formatter`, a Spring `DataBinder`, or a second name for a
+  `StringBuilder` that starts with a fixed host.
+- SQL that could not be read in full: a `SqlSession` statement named by a bare
+  or unknown id, or a static OGNL call in a mapper.
+- The analysis was cut short (a budget below, recursion, a parse error). Sinks
+  in the part that was never reached are not found; the scan note says so.
+
+### What can be missed
+
+- Second-order (stored) data: values read back from a database are clean.
+- Message payloads and responses from other services are not sources yet.
+- Feign clients with a `URI` parameter.
+- Sort input in a `Sort` or `Pageable` object. `ORDER BY` has no rule of its own
+  (`JAVA-INJ-002` is not built); a request string concatenated into one is
+  reported as SQL injection.
+- A Lombok `@Builder` object handed to a thread.
+- Exception messages (from library calls or helpers) are not followed into
+  sinks: `Integer.parseInt(q)` then `e.getMessage()` in SQL is missed.
+- A statically imported container (`LIST.add(q)`).
+- A bound request getter used as a `Supplier` (`request::getQueryString`).
+- A builder alias: `c = b; c.host(q)`, then `b` is used.
+- `list.toArray(arr)` does not taint `arr`.
+- Code nested more than 100 levels deep is read as opaque text: a sink or
+  request read written there gives REVIEW at the line where the reading
+  stopped, but a sink reached only through a helper called there is missed.
+- `Files` existence and metadata reads (`exists`, `size`, `isDirectory`,
+  `readAttributes`, `probeContentType` and the like) are not sinks.
+- Messages received by a WebSocket endpoint are not read as request input.
+- `getContent()` on a value of unknown type (it is mostly a page or a response,
+  not a `URL`).
+- Reflection gives REVIEW only when its result is used.
+- A MyBatis `${@Type@CONSTANT}` is taken as a constant.
+- Frameworks, libraries and sink APIs not listed above, Kotlin, and the other
+  injection classes (XSS, redirect, expression languages, deserialization, XXE,
+  templates, logs).
+
+### Where it reports more than it should
+
+- SSRF stays certain when a helper puts its host argument into the URL with
+  `String.format`, `concat` or a `StringBuilder`, or when a fixed host is
+  extended with `+=` or `append` inside a branch or loop.
+- The project's own filters are recognised only in part, and never trusted: the
+  finding stays, as REVIEW, and names the helper. Two shapes count, both for a
+  `String` parameter only. One is a yes-or-no helper that looks at the text
+  (`contains`, `matches`, `startsWith`, an address test) before it gives the
+  answer the caller's `if` goes on with. The other is a helper that hands its
+  argument back only after a check that refuses other texts with a `throw`,
+  `null` or an empty text, or only stripped of attack characters. A helper that
+  picks between two values, falls back to a default, adds a prefix, tests for
+  null, a length or `http://`, or can skip its own check changes nothing.
+- These filters still leave the finding certain: a `void` helper that throws, a
+  check written out in the method itself, one that compares with `equals` or
+  character by character, one stored in a `boolean` first or used in a ternary,
+  one on an expression (`ok(dto.getName())`) or on another variable than the one
+  used, a text decoded after the check, a helper with a `switch` or a label in
+  it, and a runtime hook that blocks internal addresses.
+- An aspect that rewrites the arguments of the methods it wraps gives REVIEW
+  when it is bound with `@annotation(...)` and changes the argument in the
+  aspect class itself. With any other pointcut, or a value stored in a field
+  first, the finding stays certain.
+- A guard inside a `void` helper does not clean the caller's value, a guarded
+  `URI` loses the guard after `+` or an unlisted call, and a path guard whose
+  base is a helper's parameter does not clean.
+- A call such as `execute` or `load` on a receiver of unknown type can give a
+  REVIEW finding of another family. SSRF is only added where the file imports
+  the HTTP client or `java.net.URL`, or when no other family matches.
+- A field or branch with one followed and one unfollowed writer can read as
+  REVIEW.
+- `Optional.map(Integer::parseInt)` keeps the taint.
+
+In the other direction, severity only: a shell name held in a local that is
+reassigned, or an argument array changed through an alias, is rated medium where
+high may be right.
+
+### Budgets
+
+200,000 syntax nodes per method, 64 passes over a loop, 24 rounds for a
+recursive group, 120 seconds for the project, 20 steps kept per trace and 32
+inputs tracked per value. Mapper XML is read up to 5 MB, 64 levels and 20,000
+elements per statement. Running out gives REVIEW or a scan note. An entry method
+not finished at the time budget still has its own body walked (for up to a tenth
+more time, at least 5 seconds, over all such methods): sinks that walk reaches
+are REVIEW, sinks behind calls not yet analysed are not reported, and the note
+counts the unfinished methods.
+
 ## What's not covered at all
 
 Real gaps, not built this session, worth knowing about explicitly rather
@@ -352,7 +493,8 @@ than assuming silence means "clean":
 | `IDOR-001` | Id-like param detection | The actual ownership check -- always in the service layer, which this tool never opens |
 | `XML-001` | XML media-type presence | The actual parser config -- is external entity resolution disabled |
 | `DESER-001` | Dangerous Jackson config presence | Whether a gadget chain actually exists on the classpath |
-| `CMD-001`/`PATH-001`/`SSRF-001`/`REDIRECT-001`/`SQLI-001` | Sink presence + literal-vs-dynamic (or concatenation) argument check | **Full taint trace** from the sink back to request input -- the largest remaining manual burden across this whole tool |
+| `JAVA-INJ-001`/`JAVA-INJ-003`/`JAVA-PATH-001`/`JAVA-SSRF-001` | Request input followed to the sink, with the path | REVIEW findings: the part of the flow the finding names as not followed |
+| `CMD-001`/`PATH-001`/`SSRF-001`/`REDIRECT-001`/`SQLI-001` | Sink presence + literal-vs-dynamic (or concatenation) argument check | **Full taint trace** from the sink back to request input. For the first three and `SQLI-001`, the engine found no request input reaching that line |
 | `MASS-001` | Entity-bound `@RequestBody` detection | Whether the exposed fields are actually sensitive, or already guarded (`@JsonIgnore`, a serializer view) |
 | `PROXY-001` | Same-class call-site detection | None really -- this one's close to a hard fact once found, just confirm the call site |
 | `CONFIG-002` (CORS) | Wildcard presence | Whether it's actually intended |

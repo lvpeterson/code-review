@@ -93,6 +93,8 @@ class C {
 
     @PostMapping("/run")
     void run(@RequestBody Object body, String c) throws Exception { Runtime.getRuntime().exec(c); }
+
+    void nightly(String c) throws Exception { Runtime.getRuntime().exec(c); }
 }
 """
 _CSRF = """package com.example;
@@ -110,9 +112,11 @@ def test_combined_drops_the_replaced_auth_rules_and_keeps_the_others(tmp_path):
     new_ids = {f.check_id for f in new.findings}
     assert not {"AUTH-001", "AUTH-002"} & new_ids
     key = lambda f: (f.check_id, f.file, f.line)  # noqa: E731
-    kept = sorted(key(f) for f in old.findings if f.check_id not in ("AUTH-001", "AUTH-002"))
+    (injected,) = [f for f in new.findings if f.check_id == "JAVA-INJ-003"]     # the engine has this line
+    kept = sorted(key(f) for f in old.findings if f.check_id not in ("AUTH-001", "AUTH-002")
+                  and (f.check_id, f.line) != ("CMD-001", injected.line))
     assert kept == sorted(key(f) for f in new.findings if not f.check_id.startswith("JAVA-"))
-    assert "JAVA-AUTHZ-001" in new_ids
+    assert {"JAVA-AUTHZ-001", "CMD-001"} <= new_ids
 
 
 def test_route_findings_move_to_the_engine_route(tmp_path):

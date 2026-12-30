@@ -51,6 +51,7 @@ class Method:
     synthetic: str | None = None
     partial: bool = False
     default: dict | None = None    # annotation elements: the lowered default value
+    type_vars: tuple[str, ...] = ()    # type variables visible inside, enclosing ones included
 
 
 @dataclass
@@ -71,6 +72,7 @@ class TypeDecl:
     end_line: int
     outer: str | None = None
     record_components: list[Param] = field(default_factory=list)
+    type_vars: tuple[str, ...] = ()    # type variables visible inside, enclosing ones included
 
 
 @dataclass

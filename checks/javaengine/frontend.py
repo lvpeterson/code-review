@@ -18,6 +18,11 @@ _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "\n": "",
 
 # ---------------------------------------------------------------- expressions
 
+# Statements nested deeper than this are kept as opaque text (REVIEW). The taint walk recurses once or
+# more per level and overflows from about 190 levels; hand-written code stays far below.
+MAX_NESTING = 100
+
+
 class _Ctx:
     """Per-type lowering state: the enclosing type (receives synthetic lambdas and anonymous
     classes) and the counters that name them. `owner=None` means a detached context, where nothing
@@ -29,6 +34,8 @@ class _Ctx:
         self.package = package
         self.lambdas = 0
         self.anons = 0
+        self.depth = 0          # statements being lowered inside one another
+        self.type_vars: tuple[str, ...] = owner.type_vars if owner is not None else ()
 
 
 _OCTAL = "01234567"
@@ -162,7 +169,8 @@ def _lambda(node, src: bytes, ctx, ln: int) -> dict:
     if ctx.owner is not None:
         ctx.owner.methods.append(Method(
             name=name, params=params, return_type=None, annotations=[], modifiers=set(),
-            body=stmts, line=ln, start_line=ln, end_line=ts.end_line(node), synthetic="lambda"))
+            body=stmts, line=ln, start_line=ln, end_line=ts.end_line(node), synthetic="lambda",
+            type_vars=ctx.type_vars))
     return {"k": "lambda", "params": [p.name for p in params], "body": body, "method": name,
             "line": ln}
 
@@ -176,7 +184,7 @@ def _anon_class(cb, src: bytes, ctx, tname: str) -> str | None:
     sub = TypeDecl(name=name, kind="class", package=ctx.package, qualified=f"{owner.qualified}.{name}",
                    annotations=[], modifiers=set(), extends=[tname], implements=[], fields=[],
                    methods=[], inner=[], file=ctx.path, line=ts.line(cb), end_line=ts.end_line(cb),
-                   outer=owner.qualified)
+                   outer=owner.qualified, type_vars=ctx.type_vars)
     owner.inner.append(sub)
     _lower_members(sub, _kids(cb), src, ctx.path, ctx.package)
     return sub.qualified
@@ -431,10 +439,15 @@ def _first_expr(node, src: bytes, ctx) -> dict | None:
 
 
 def _lower_stmt(node, src: bytes, ctx) -> list[dict]:
+    if ctx.depth >= MAX_NESTING:
+        return [_unknown(node, src)]
+    ctx.depth += 1
     try:
         return _stmt(node, src, ctx)
     except Exception:  # noqa: BLE001 -- lowering must never fail a scan
         return [_unknown(node, src)]
+    finally:
+        ctx.depth -= 1
 
 
 def _stmt(node, src: bytes, ctx) -> list[dict]:
@@ -497,7 +510,7 @@ def _stmt(node, src: bytes, ctx) -> list[dict]:
     if t in _TYPE_KINDS:
         if ctx.owner is None:
             return [_unknown(node, src)]
-        sub = _lower_type(node, src, ctx.path, ctx.package, ctx.owner)
+        sub = _lower_type(node, src, ctx.path, ctx.package, ctx.owner, ctx.type_vars)
         ctx.owner.inner.append(sub)
         return [{"k": "local_class", "type": sub.name, "line": ln}]
     return [_unknown(node, src)]
@@ -578,20 +591,39 @@ def _params(node, src: bytes, ctx: _Ctx) -> list[Param]:
             if c.type in ("formal_parameter", "spread_parameter")]
 
 
+def _type_vars(node, src: bytes) -> tuple[str, ...]:
+    """The names a declaration's `<...>` introduces."""
+    params = node.child_by_field_name("type_parameters")
+    if params is None:
+        params = next((c for c in node.named_children if c.type == "type_parameters"), None)
+    out = []
+    for p in _kids(params) if params is not None else []:
+        nm = next((c for c in p.named_children if c.type in ("type_identifier", "identifier")), None)
+        if nm is not None:
+            out.append(ts.text(nm, src))
+    return tuple(out)
+
+
 def _method(node, src: bytes, ctx: _Ctx) -> Method:
     mods, anns = _modifiers(node, src, ctx)
     ctor = node.type in ("constructor_declaration", "compact_constructor_declaration")
     rt = node.child_by_field_name("type")
     body = node.child_by_field_name("body")
     nm = node.child_by_field_name("name")
+    outer_vars = ctx.type_vars
+    ctx.type_vars = type_vars = outer_vars + _type_vars(node, src)
+    try:
+        lowered = lower_block(body, src, ctx) if body is not None else None
+    finally:
+        ctx.type_vars = outer_vars
     return Method(
         name=ts.text(nm, src),
         params=_params(node.child_by_field_name("parameters"), src, ctx),
         return_type=None if ctor or rt is None else ts.text(rt, src) + _dims(node, src),
         annotations=anns, modifiers=mods,
-        body=lower_block(body, src, ctx) if body is not None else None,
+        body=lowered,
         line=ts.line(nm), start_line=ts.line(node), end_line=ts.end_line(node),
-        is_constructor=ctor)
+        is_constructor=ctor, type_vars=type_vars)
 
 
 def _element(node, src: bytes, ctx: _Ctx) -> Method:
@@ -681,7 +713,8 @@ def _lower_members(t: TypeDecl, members: list, src: bytes, path: str, package: s
             t.methods.append(_method(c, src, ctx))
 
 
-def _lower_type(node, src: bytes, path: str, package: str, outer: TypeDecl | None) -> TypeDecl:
+def _lower_type(node, src: bytes, path: str, package: str, outer: TypeDecl | None,
+                type_vars: tuple[str, ...] | None = None) -> TypeDecl:
     kind = _TYPE_KINDS[node.type]
     name = ts.text(node.child_by_field_name("name"), src)
     prefix = outer.qualified if outer else package
@@ -697,6 +730,9 @@ def _lower_type(node, src: bytes, path: str, package: str, outer: TypeDecl | Non
                  annotations=[], modifiers=set(), extends=extends, implements=implements,
                  fields=[], methods=[], inner=[], file=path, line=ts.line(node),
                  end_line=ts.end_line(node), outer=outer.qualified if outer else None)
+    if type_vars is None:
+        type_vars = outer.type_vars if outer else ()
+    t.type_vars = type_vars + _type_vars(node, src)
     ctx = _Ctx(t, path, package)     # one per type: anonymous classes and lambdas are numbered once
     t.modifiers, t.annotations = _modifiers(node, src, ctx)
     if kind == "record":
