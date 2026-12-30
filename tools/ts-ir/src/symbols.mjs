@@ -116,10 +116,15 @@ export function createSession(ts, request) {
   }
 
   function build(group, tooDeep) {
-    const host = makeHost(group.options, tooDeep);
-    const program = ts.createProgram({ rootNames: group.files.map(abs), options: group.options, host });
-    const checker = program.getTypeChecker(); // binds every file, recursively
-    Object.assign(group, { host, program, checker });
+    try {
+      const host = makeHost(group.options, tooDeep);
+      const program = ts.createProgram({ rootNames: group.files.map(abs), options: group.options, host });
+      const checker = program.getTypeChecker(); // binds every file, recursively
+      Object.assign(group, { host, program, checker });
+    } catch (err) {
+      parsedFiles.clear(); // the binder may have stopped halfway through one of them, and would not start it again
+      throw err;
+    }
   }
 
   /** Is the syntax tree of `rel` deeper than MAX_AST_DEPTH (or too deep to parse)? */
@@ -146,7 +151,6 @@ export function createSession(ts, request) {
         build(group);
       } catch (err) {
         if (!(err instanceof RangeError)) throw err;
-        parsedFiles.clear(); // the binder may have stopped halfway through one of them
         const tooDeep = new Set(group.files.filter((r) => readable(abs(r)) && isDeep(r)).map((r) => key(abs(r))));
         if (!tooDeep.size) throw err;
         build(group, tooDeep);

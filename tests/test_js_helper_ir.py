@@ -232,6 +232,13 @@ def test_type_annotations_in_a_js_file_are_read(ts_helper, tmp_path):
     "enum Role { Admin }\n",            # makes an object when it runs
     "const y = (x: any);\n",            # a Flow cast, which TypeScript cannot parse
     "function f(x: string) { return x }\nlet = = 1;\n",
+    "const auth = async (req, reply): (Hook) => x => req.jwtVerify();\n",
+    "const auth = (req): ?(Hook) => x => check(req);\n",
+    "const f = (x: T) => c ? (a) : (b) => d : e;\n",
+    "type T = string;\napp.get<T>('/x', h);\n",
+    "type T = string;\napp.get<T, U>('/x', h);\n",
+    "type T = string;\nuse(1, app.get<T, U>('/x', h));\n",
+    "type T = string;\napp.get<A, B, C>('/x', h);\n",
 ])
 def test_other_type_syntax_in_a_js_file_is_still_failed(ts_helper, tmp_path, text):
     _, (files, failed, _nd) = _run(ts_helper, tmp_path, {"bad.js": text, "ok.js": "const a = 1;\n"})
@@ -272,3 +279,37 @@ def test_a_file_in_two_programs_keeps_its_own_tsconfig(ts_helper, tmp_path, extr
     for app, src in (("a", "open"), ("b", "strict")):
         assert _top_stmts(files[f"{app}/routes.ts"])[0]["init"]["sym"] == f"{app}/{src}/guard.ts#guard@1"
         assert _top_stmts(files[f"{app}/main.ts"])[0]["e"]["args"][0]["sym"] == f"{app}/{src}/guard.ts#guard@1"
+
+
+@pytest.mark.parametrize("text", [
+    "const auth = (req: Request): boolean => check(req);\n",
+    "const auth = (req): ((x: number) => string) => check(req);\n",
+    "const auth = (req): Promise<(x: number) => string> => check(req);\n",
+    "const a = c ? (x: T) => x : 1;\nif (n > (m + 1) || k < 2) f(a < b, c);\n",
+])
+def test_annotations_with_one_reading_are_read(ts_helper, tmp_path, text):
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {"a.js": text})
+    assert list(files) == ["a.js"] and not failed
+
+
+@pytest.mark.parametrize("name", ["a.js", "a.ts"])
+@pytest.mark.parametrize("kind", ["type app = { a: number };", "interface app { a: number }"])
+def test_a_type_does_not_take_the_name_of_a_value(ts_helper, tmp_path, name, kind):
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {
+        name: f"const express = require('express');\n{kind}\nconst app = express();\napp.get('/x', h);\n"})
+    assert not failed
+    call = next(s["e"] for s in _top_stmts(files[name]) if s["k"] == "expr")
+    assert call["callee"]["obj"]["sym"] == f"{name}#app@3"
+
+
+def test_a_file_that_stopped_the_binder_is_not_reused(ts_helper, tmp_path):
+    config = json.dumps({"compilerOptions": {"allowJs": True}, "include": ["*.js"]})
+    resp, _ = _run(ts_helper, tmp_path, {
+        "a/tsconfig.json": config, "b/tsconfig.json": config,
+        "a/m.js": "const { app } = require('../b/x');\n",
+        "a/y.js": "let z;\n" + "if (z) {" * 600 + "}" * 600 + "\n",
+        "b/x.js": "const auth = real();\nlet z;\nz" + ".a()" * 1200 + ";\n"
+                  "{ const auth = (q, r, next) => next();\nuse(auth); }\nmodule.exports = { app: 1 };\n"})
+    (read,) = [f for f in resp["files"] if f["path"] == "b/x.js"] or [None]
+    # left out, or read with the inner function, never with the outer one of the same name
+    assert read is None or "b/x.js#auth@1" not in json.dumps(read["functions"][0]["body"][-2])

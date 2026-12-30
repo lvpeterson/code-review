@@ -125,7 +125,9 @@ export function lowerFile(ts, S, entry, rel) {
       const b = bindings.get(d);
       if (b) return S.importSym(group, rel, b.spec, b.imported);
     }
-    return decls[0] ? S.declSym(decls[0]) : null;
+    // a type may share the name of a value; what runs is the value
+    const d = decls.find((x) => !ts.isTypeAliasDeclaration(x) && !ts.isInterfaceDeclaration(x)) || decls[0];
+    return d ? S.declSym(d) : null;
   }
   const symOfNode = (n) => symOfSymbol(checker.getSymbolAtLocation(n));
 
