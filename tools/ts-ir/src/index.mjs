@@ -16,6 +16,14 @@ function probe() {
   );
 }
 
+/** Type annotations in a .js file (Flow) that disappear when it runs: TypeScript reads them, but reports
+ * each one. Not enums and namespaces, which are code. */
+const ERASED_IN_JS = new Set([8004, 8005, 8008, 8010]);
+function isErased(ts, d) {
+  const text = ts.flattenDiagnosticMessageText(d.messageText, "\n");
+  return ERASED_IN_JS.has(d.code) || (d.code === 8006 && /^'(interface|import type|export type)' /.test(text));
+}
+
 function runIr() {
   const ts = require("typescript");
   const started = Date.now();
@@ -40,7 +48,7 @@ function runIr() {
           failed.push({ file: rel, reason: S.nestedTooDeep(rel) ? "nested too deeply" : "file could not be read" });
           continue;
         }
-        const diags = entry.group.program.getSyntacticDiagnostics(entry.sf);
+        const diags = entry.group.program.getSyntacticDiagnostics(entry.sf).filter((d) => !isErased(ts, d));
         if (diags.length) {
           failed.push({ file: rel, reason: ts.flattenDiagnosticMessageText(diags[0].messageText, "\n") });
           continue;

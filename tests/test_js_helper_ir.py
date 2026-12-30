@@ -216,3 +216,41 @@ def test_enum_lowers_alike_on_both_frontends(ts_helper, tmp_path):
     other = frontend_ts.lower_files(project.discover(tmp_path), list(files))
     a, b = _plain(_top_stmts(got["a.ts"])), _plain(_top_stmts(other["a.ts"]))
     assert a == b
+
+
+def test_type_annotations_in_a_js_file_are_read(ts_helper, tmp_path):
+    typed = ("import type { Request } from 'express';\ntype Id = string;\ninterface Named { name: string }\n"
+             "class Cache<T> { size: number; }\n"
+             "export function guard(req: Request, id: ?Id): boolean { return check(req, id); }\n")
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {"typed.js": typed.replace("?Id", "Id")})
+    assert not failed
+    guard = next(f for f in files["typed.js"].functions if f.name == "guard")
+    assert guard.body[0]["k"] == "return" and guard.body[0]["e"]["callee"]["id"] == "check"
+
+
+@pytest.mark.parametrize("text", [
+    "enum Role { Admin }\n",            # makes an object when it runs
+    "const y = (x: any);\n",            # a Flow cast, which TypeScript cannot parse
+    "function f(x: string) { return x }\nlet = = 1;\n",
+])
+def test_other_type_syntax_in_a_js_file_is_still_failed(ts_helper, tmp_path, text):
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {"bad.js": text, "ok.js": "const a = 1;\n"})
+    assert list(files) == ["ok.js"] and "bad.js" in str(failed)
+
+
+def test_angle_brackets_in_a_js_file_compare(ts_helper, tmp_path):
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {"a.js": "const x = a<b>(c);\n"})
+    assert not failed and "call" not in str(_top_stmts(files["a.js"])[0]["init"])
+
+
+def test_many_tsconfigs_do_not_run_out_of_memory(ts_helper, tmp_path, monkeypatch):
+    monkeypatch.setenv("NODE_OPTIONS", "--max-old-space-size=400")
+    tree = {}
+    for i in range(30):
+        tree[f"p{i}/tsconfig.json"] = json.dumps(
+            {"compilerOptions": {"strict": True, "paths": {"@/*": [f"./src{i}/*"]}}, "include": ["."]})
+        tree[f"p{i}/a.ts"] = "import { Router } from 'express';\nexport const r = Router();\n"
+        tree[f"p{i}/b.ts"] = f"import {{ r }} from './a';\nconst p = document.title;\nr.get('/{i}', p);\n"
+    _, (files, failed, not_done) = _run(ts_helper, tmp_path, tree)
+    assert not failed and not not_done and len(files) == 60
+    assert _top_stmts(files["p7/b.ts"])[1]["e"]["callee"]["obj"]["sym"] == "p7/a.ts#r@2"

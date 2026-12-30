@@ -66,13 +66,29 @@ export function createSession(ts, request) {
     },
   };
 
+  // Parsed files are shared between the programs whose options parse and bind them the same way, as
+  // TypeScript's language service does. Without this a repo with many tsconfigs runs out of memory.
+  const parsedFiles = new Map();
+  const optionsKey = (options) => JSON.stringify([...ts.sourceFileAffectingCompilerOptions.map((o) => o.name),
+    "jsxImportSource"].map((name) => options[name] ?? null));
+
   function makeHost(options, tooDeep = new Set()) {
+    const shared = optionsKey(options);
     const host = ts.createCompilerHost(options, true);
     const { fileExists, directoryExists, getDirectories, realpath, getSourceFile } = host;
     // The parser recurses: a file nested too deeply is left out, so it does not fail the whole program.
     host.getSourceFile = (...args) => {
       try {
-        if (!tooDeep.has(key(args[0]))) return getSourceFile.apply(host, args);
+        if (!tooDeep.has(key(args[0]))) {
+          const how = args[1] && typeof args[1] === "object" ? args[1] : { languageVersion: args[1] };
+          const k = JSON.stringify([shared, args[0], how.languageVersion, how.impliedNodeFormat, how.jsDocParsingMode]);
+          if (!parsedFiles.has(k)) {
+            const sf = getSourceFile.apply(host, args);
+            if (!sf) return sf;
+            parsedFiles.set(k, sf);
+          }
+          return parsedFiles.get(k);
+        }
         skipped.add(key(args[0]));
         return undefined;
       } catch (err) {
@@ -129,6 +145,7 @@ export function createSession(ts, request) {
         build(group);
       } catch (err) {
         if (!(err instanceof RangeError)) throw err;
+        parsedFiles.clear(); // the binder may have stopped halfway through one of them
         const tooDeep = new Set(group.files.filter((r) => readable(abs(r)) && isDeep(r)).map((r) => key(abs(r))));
         if (!tooDeep.size) throw err;
         build(group, tooDeep);
