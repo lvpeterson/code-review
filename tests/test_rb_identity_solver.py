@@ -289,3 +289,11 @@ def test_route_behind_an_oscillating_cycle_is_never_protected(tmp_path, app):
         pytest.fail(f"the identity solver did not finish in 20 s ({eng.analyses} analyses)")
     assert out["a"].state != PROTECTED
     assert not eng.limited and eng.analyses < 200, eng.analyses
+
+
+def test_the_memory_of_earlier_tests_does_not_count(tmp_path):
+    """The limit is on the whole process, and a test process keeps what earlier tests left (`conftest.py`)."""
+    eng = identity.engine(setup(tmp_path, app="", ctrl=IDX))
+    assert identity.process_memory_mb() > 20
+    eng.memory_limit_mb = 20
+    assert not eng._out_of_memory()
