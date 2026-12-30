@@ -7,6 +7,7 @@ that need it are skipped -- not failed -- on machines without the .NET SDK.
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -81,3 +82,12 @@ def pinned_python_today(monkeypatch):
     import datetime
     from checks.py import rules_sca
     monkeypatch.setattr(rules_sca, "_today", lambda: datetime.date(2026, 12, 24), raising=False)
+
+
+@pytest.fixture(autouse=True)
+def same_recursion_limit():
+    """The .NET rules raise Python's recursion limit and leave it raised. A long expression in a later test of another
+    language then takes minutes, or passes where a scan on its own would not."""
+    limit = sys.getrecursionlimit()
+    yield
+    sys.setrecursionlimit(limit)
