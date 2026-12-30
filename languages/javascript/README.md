@@ -132,8 +132,9 @@ no framework is detected at all.
   handler and that may go on has to be added in sight: each mention of it is an argument of `use`, a
   mount or a route on a router that is surely that one, a direct call, or an import or export. Otherwise
   every guarded route is `unknown`, and the reason names the handler's line. A function of 4 parameters
-  is not taken as an error handler when it is given to an array method or to a package that is not
-  Express, or when it can never go on. A function of fewer parameters that a package turns into what
+  is not taken as an error handler when it is given to `router.param`, an array method or a package that is not
+  Express, or when it can never go on. A package does count as a way to the app when it is a helper that hands
+  things on (lodash, async, a container such as typedi), was given the app, or is given a function that adds to it. A function of fewer parameters that a package turns into what
   `use` is given counts as a handler unless it reads a request. Code of the project that is not read
   and may reach the app counts in the same way.
 - **Caveat: `passport.authenticate`** -- routes behind `passport.authenticate(...)`,
