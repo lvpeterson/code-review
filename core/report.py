@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from core.models import Finding, ScanResult
+from core.unknown_auth import summary_lines
 
 _SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
@@ -32,6 +33,19 @@ def print_console(results: list[ScanResult]) -> None:
         if result.degraded:
             print(f"DEGRADED: {result.degraded}")
         print(f"routes found: {len(result.routes)}")
+        if result.analysis_gaps:
+            print(f"ANALYSIS GAPS: {len(result.analysis_gaps)}")
+            for gfile, gline, greason in result.analysis_gaps[:10]:
+                print(f"  gap: {gfile}:{gline} -- {greason}")
+            if len(result.analysis_gaps) > 10:
+                print(f"  ... {len(result.analysis_gaps) - 10} more (all gaps are in the JSON and HTML reports)")
+        auth_states = [(r.meta.get("auth") or {}).get("state") for r in result.routes
+                       if isinstance(r.meta, dict) and not r.meta.get("auth_state")]
+        if any(auth_states):
+            counts = {s: auth_states.count(s) for s in ("protected", "anonymous", "unprotected", "unknown")}
+            print("auth states: " + ", ".join(f"{s} {n}" for s, n in counts.items() if n))
+        for line in summary_lines(result.routes):
+            print(line)
 
         for route in result.routes:
             methods = ",".join(route.methods) or "?"
@@ -105,6 +119,7 @@ def _scan_result_to_dict(result: ScanResult) -> dict:
         "findings": [_finding_to_dict(f) for f in result.findings],
         "notes": result.notes,
         "degraded": result.degraded,
+        "analysis_gaps": [list(g) for g in result.analysis_gaps],
         "global_auth_source": list(result.global_auth_source) if result.global_auth_source else None,
     }
     if result.failed:

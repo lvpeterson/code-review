@@ -226,6 +226,9 @@ class ScanResult:
     # unavailable and results are partial). None for a normal, complete run.
     degraded: Optional[str] = None
 
+    # Places the analyzer could not evaluate (file, line, reason); a verdict
+    # that depends on one is reported as unknown, never as safe.
+    analysis_gaps: list[tuple[str, int, str]] = field(default_factory=list)
     # Result-level API surface for findings that carry no route (e.g. config
     # findings). None means "decide from the framework", as before.
     api_surface: Optional[bool] = None

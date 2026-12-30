@@ -42,6 +42,7 @@ packages = [
     "languages.go",
     "languages.php",
     "languages.ruby",
+    "languages.ruby.engine",
     "languages.dotnet",
     "languages.dotnet_legacy",
     "languages.sql",

@@ -1,0 +1,46 @@
+{
+  "findings": [
+    [
+      "RB-AUTHZ-002",
+      "app/admin_app.rb",
+      4,
+      "REVIEW"
+    ],
+    [
+      "IDOR-001",
+      "app/admin_app.rb",
+      8,
+      null
+    ],
+    [
+      "RB-AUTHZ-002",
+      "app/admin_app.rb",
+      8,
+      "REVIEW"
+    ],
+    [
+      "RB-CSRF-001",
+      "app/public_app.rb",
+      3,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHN-001",
+      "app/public_app.rb",
+      6,
+      null
+    ],
+    [
+      "RB-AUTHN-001",
+      "app/public_app.rb",
+      10,
+      null
+    ]
+  ],
+  "routes": {
+    "GET /admin/users": "protected",
+    "POST /admin/users/:id/disable": "protected",
+    "GET /": "unprotected",
+    "POST /feedback": "unprotected"
+  }
+}

@@ -142,6 +142,10 @@ def build_sarif(results: list[ScanResult], route_none_only: bool = False, exclud
             "executionSuccessful": not failed,
             "toolExecutionNotifications": [{"level": "warning", "message": {"text": n}} for n in notes],
         }]
+    gaps = [{"file": gf, "line": gl, "reason": gr} for r in results for gf, gl, gr in r.analysis_gaps]
+    if gaps:
+        # Analysis gaps are what the engine could not evaluate: a clean result is not clean without them.
+        sarif["runs"][0].setdefault("properties", {})["analysis_gaps"] = gaps
     return sarif
 
 

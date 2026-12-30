@@ -1,0 +1,135 @@
+{
+  "findings": [
+    [
+      "RB-AUTHN-001",
+      "app/api/base.rb",
+      12,
+      null
+    ],
+    [
+      "RB-AUTHN-002",
+      "app/api/base.rb",
+      20,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHN-002",
+      "app/api/base.rb",
+      24,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHZ-003",
+      "app/controllers/reports_controller.rb",
+      1,
+      "REVIEW"
+    ],
+    [
+      "IDOR-001",
+      "config/routes.rb",
+      5,
+      null
+    ],
+    [
+      "RB-AUTHN-002",
+      "config/routes.rb",
+      5,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHN-002",
+      "config/routes.rb",
+      6,
+      "REVIEW"
+    ],
+    [
+      "IDOR-001",
+      "config/routes.rb",
+      9,
+      null
+    ],
+    [
+      "RB-AUTHN-002",
+      "config/routes.rb",
+      9,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHN-002",
+      "config/routes.rb",
+      15,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHN-002",
+      "config/routes.rb",
+      18,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHZ-004",
+      "config/routes.rb",
+      18,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHN-002",
+      "config/routes.rb",
+      22,
+      "REVIEW"
+    ],
+    [
+      "IDOR-001",
+      "config/routes/admin.rb",
+      2,
+      null
+    ],
+    [
+      "RB-AUTHN-002",
+      "config/routes/admin.rb",
+      2,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHN-002",
+      "engines/billing/config/routes.rb",
+      2,
+      "REVIEW"
+    ]
+  ],
+  "routes": {
+    "GET /users/sign_in": "anonymous",
+    "POST /users/sign_in": "anonymous",
+    "DELETE /users/sign_out": "anonymous",
+    "GET /users/cancel": "anonymous",
+    "GET /users/sign_up": "anonymous",
+    "GET /users/edit": "anonymous",
+    "PATCH /users": "anonymous",
+    "PUT /users": "anonymous",
+    "DELETE /users": "anonymous",
+    "POST /users": "anonymous",
+    "GET /users/password/new": "anonymous",
+    "GET /users/password/edit": "anonymous",
+    "PATCH /users/password": "anonymous",
+    "PUT /users/password": "anonymous",
+    "POST /users/password": "anonymous",
+    "GET /": "anonymous",
+    "GET /posts": "unknown",
+    "POST /posts": "unknown",
+    "GET /posts/:id": "unknown",
+    "GET /widgets": "unknown",
+    "GET /profiles/:id": "unknown",
+    "PATCH /profiles/:id": "unknown",
+    "PUT /profiles/:id": "unknown",
+    "GET /admin/users": "unknown",
+    "DELETE /admin/users/:id": "unknown",
+    "GET /mobile/items": "unknown",
+    "POST /mobile/items": "unknown",
+    "ANY /sidekiq": "unknown",
+    "GET /billing/invoices": "unknown",
+    "GET /reports": "unknown",
+    "GET /api/status": "unprotected",
+    "GET /api/things": "unknown",
+    "POST /api/things": "unknown"
+  }
+}
