@@ -36,13 +36,17 @@ from types import SimpleNamespace
 from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, Reasons, SoftReason, classify_block,
                                         default_problem,
                                         classify_method, expr_tree, exprs_hard, is_weak, stmt_exprs, tri, walk_stmts)
+from languages.ruby.engine.conditions import FORGERY_MACROS, Harmless, placed_macros
 from languages.ruby.engine.explain import why_unknown
-from languages.ruby.engine.identity import (Running, check_taint, block_summary, exprs_summary, guard_defaults_summary,
+from languages.ruby.engine.identity import (Running, check_taint, block_summary, engine, exprs_summary, guard_defaults_summary,
                                             method_summary, slots_of, stmts_summary)
 from languages.ruby.engine.identity_sources import hook_taint, middleware_running, rails_middleware_names
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
+from languages.ruby.engine.outside import _sent, class_code, in_page_cache, other_hook, with_owner
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.proven import Forms, entry_gate, gate
+from languages.ruby.engine.refusal import refuses_by_user
+from languages.ruby.engine.session_user import certain
 from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, DYNAMIC_DISPATCH, IDENTITY_SETTERS,
                                           KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS, PURE_METHODS, SIGNED_IN_PRED_RE, USER_VALUE_RE,
                                           auth_like)
@@ -136,6 +140,7 @@ class _Cb:
     blocks: list = field(default_factory=list)
     opaque: bool = False
     creds: dict = field(default_factory=dict)
+    conds: list = field(default_factory=list)      # conditions to prove (`_other_conditions`)
 
 
 def _sym(e: Expr) -> str | None:
@@ -202,7 +207,7 @@ def _parse_basic_macro(e: Expr, file: str) -> _Ev:
     odd = bool(pos) or not ("name" in kw and "password" in kw) or any(k.startswith("<") or k.startswith("*") for k in kw)
     cond = any(k in kw for k in ("if", "unless"))
     return _Ev("add", e.name, "before", False, [e.name], odd, False,
-               _name_set(kw.get("only")), _name_set(kw.get("except")), cond or odd, file, e.line, creds=kw)
+               _name_set(kw.get("only")), _name_set(kw.get("except")), cond or odd, file, e.line, creds=kw, optnames=_option_names(kw))
 
 
 def _parse(e: Expr, file: str) -> _Ev | None:
@@ -326,6 +331,40 @@ def _hook_hiding(project: RubyProject, cls: str) -> list[str]:
     return out
 
 
+def _changes_callbacks(e: Expr) -> bool:
+    """The call declares or skips a callback that runs before the action; a skip of Rails' forgery check does not count."""
+    name, args = _sent(e)
+    if not _CALLBACKISH_RE.match(name or "") or _AFTER_RE.match(name) or _SKIP_AFTER_RE.match(name):
+        return False
+    skipped = [_sym(a) for a in args if a.kind != "hash"]
+    return not (_SKIP_RE.match(name) and skipped and all(n == "verify_authenticity_token" for n in skipped))
+
+
+def _macro_hiding(project: RubyProject, cls: str) -> list[str]:
+    """Class macros of the project (`def self.open_up`) that declare or skip callbacks, when class-level code of the
+    ancestry, or code of another file that runs on it, calls them. The replay does not follow such a call."""
+    line = project.ancestors(cls)
+    elsewhere = class_code(project)
+    todo = [s for _, s in project.class_body(cls)]
+    todo += [s for target in line + ["*controller"] for _, code in elsewhere.get(target, ()) for s in code]
+    out, seen = [], set()
+    while todo:
+        for st in walk_stmts([todo.pop()]):
+            for e in stmt_exprs(st):
+                if e.kind != "call" or e.receiver is not None and e.receiver.kind != "self":
+                    continue
+                name = _sent(e)[0]
+                if not name or name in seen:
+                    continue
+                seen.add(name)
+                for m in {id(m): m for n in engine(project).alias_names(name)
+                          if (m := project.find_method(cls, n, singleton=True)) is not None}.values():
+                    if m.partial or any(x.kind == "call" and _changes_callbacks(x) for t in walk_stmts(m.body) for x in stmt_exprs(t)):
+                        out.append(f"{m.file}:{m.line} class macro {m.name} may declare or skip callbacks")
+                    todo += m.body
+    return out
+
+
 # -- callbacks changed from outside the class body ----------------------------
 _ALL = "*"
 _EVAL_NAMES = {"class_eval", "module_eval", "class_exec", "module_exec", "instance_eval", "instance_exec",
@@ -383,6 +422,8 @@ def _include_hiding(project: RubyProject, target: str, rel: str, line: int, name
                     add) -> None:
     """include / prepend / extend of a module that may declare or skip callbacks (or cannot be inspected)."""
     for a in args:
+        if a.kind in ("str", "interp", "sym", "int", "float", "array", "hash", "nil", "true", "false"):
+            continue            # `text.prepend("x")`, `list.prepend(:a)`: a literal is no module
         mod = str(a.value).lstrip(":") if a.kind == "const" else None
         r = project.resolve_const(mod, []) if mod else None
         if mod is None or _module_declares_callbacks(project, r or mod):
@@ -448,10 +489,15 @@ def _external_hiding(project: RubyProject) -> dict[str, list[str]]:
                     # a bare `include Mod` inside the block applies to the block's target class
                     # the objects themselves are kept (ids of temporaries could be reused) and compared with `is`
                     inner = {id(x): x for x in _nested_eval_exprs(e.block.body)}
+                    owners = {id(x): (x, own) for x, own in with_owner(e.block.body)}
                     for s2 in walk_stmts(e.block.body):
                         for x in stmt_exprs(s2):
                             if x.kind != "call" or x.receiver is not None or inner.get(id(x)) is x:
                                 continue
+                            kept, own = owners.get(id(x), (None, "?"))
+                            own = own if kept is x else "?"
+                            if in_page_cache(own) or (not own and other_hook(e)):
+                                continue        # it changes that class, not the block's controller
                             n2, a2 = x.name, list(x.args)
                             if n2 in _SEND_NAMES and a2 and _sym(a2[0]) is not None:
                                 n2, a2 = _sym(a2[0]), a2[1:]
@@ -523,6 +569,7 @@ def _class_events(project: RubyProject, cls: str) -> tuple[list[_Ev], list[str]]
             hiding.append(f"{ev.file}:{ev.line} {ev.macro} callback with non-literal name may replace "
                           f"{ev.kind} callbacks")
     hiding += _hook_hiding(project, cls)
+    hiding += _macro_hiding(project, cls)
     hiding += _multi_include_hiding(project, cls)
     ext = _external_hiding(project)
     for a in project.ancestors(cls):
@@ -565,7 +612,7 @@ def _replay(evs: list[_Ev], action: str | None):
             else:
                 active.extend(cbs)
         elif ev.op == "skip":
-            if ap is False:
+            if ap is False and not ev.cond:
                 continue
             hit = [c for c in active if c.name is not None and c.name in ev.names and _compat(ev.kind, c.kind)]
             if ev.odd and not ev.names:
@@ -574,8 +621,9 @@ def _replay(evs: list[_Ev], action: str | None):
                 if hit:
                     unknowns.append(f"{ev.file}:{ev.line} conditional {ev.macro} of "
                                     f"{', '.join(sorted({c.name for c in hit}))}")
-                for c in hit:
-                    active.remove(c)
+                # it may still run. Rails skips it when `only:` or the `if:` holds, so other actions are not safe either
+                active[:] = [replace(c, uncertain=c.uncertain or f"may be skipped at {ev.file}:{ev.line}")
+                             if any(c is h for h in hit) else c for c in active]
                 continue
             for c in hit:
                 active.remove(c)
@@ -604,6 +652,10 @@ def _cb_verdict(project: RubyProject, cls: str, name: str, file: str, line: int)
         v, rs = "unknown", Reasons([SoftReason(
             f"{file}:{line} callback {name} has no project definition and is not a known authenticator")])
         rs.weak, rs.soft = 1, True
+    own = Forms(project, cls, "rails").own_login(name) if meth is not None and (v != DENIES or is_weak(rs)) else None
+    if own is not None:
+        v, rs = DENIES, Reasons([f"{meth.file}:{meth.line} {name} turns away a caller without {own}"])
+        rs.own = True
     if v == DENIES and is_weak(rs):
         v, rs = "unknown", [f"{file}:{line} callback {name} denies without testing who the caller is"]
     elif v == DENIES and meth is not None:
@@ -640,6 +692,123 @@ def _soft_named(project: RubyProject, cls: str, c: _Cb, v: str, rs, ctaint: str)
     if ctaint or auth_like(c.name or "") or exprs_hard(project, cls, c.argexprs, c.optnames):
         return False
     return v == "none" or (v == "unknown" and bool(getattr(rs, "soft", False)))
+
+
+def _unread_callback(project: RubyProject, cls: str, c: _Cb) -> str:
+    """Why an ivar may hold anything after callback `c`: it is a gem's, other than a known login or Rails' own."""
+    if _is_known_auth_name(c.name) or c.name in ("verify_authenticity_token", "verify_same_origin_request") \
+            or project.find_method(cls, c.name) is not None:
+        return ""
+    return f"{c.macro} {c.name} ({c.file}:{c.line}) is not in the project and may set it"
+
+
+def _takes_argument(b) -> bool:
+    """A lambda or block with a parameter, named or `it` / `_1`."""
+    return bool(b.params) or any(x.kind in ("call", "lvar") and (x.name or x.value) in ("it", "_1")
+                                 and x.receiver is None for s in walk_stmts(b.body) for e in stmt_exprs(s)
+                                 for x in expr_tree(e))
+
+
+def _unread_code(forms: Forms, c: _Cb) -> str:
+    """Why an ivar may hold anything after callback `c`: code of it that cannot be read."""
+    where = f"{c.macro} ({c.file}:{c.line})"
+    if c.name is None and c.opaque:
+        return f"{where} passes a callback that cannot be read and may set it"
+    if any(x.block is not None and _takes_argument(x.block) for e in c.argexprs for x in expr_tree(e)):
+        return f"{where} passes a lambda that takes an argument, and calls on it are not followed"
+    names = ([] if c.name is None else [c.name]) + c.optnames
+    if c.name == "verify_authenticity_token":
+        names.append("handle_unverified_request")
+    methods = [m for n in names if (m := forms.project.find_method(forms.cls, n)) is not None]
+    why = forms.unread_code(methods, [Stmt("expr", c.line, expr=x) for x in c.argexprs],
+                            c.optnames, c.line)
+    return f"{where}: {why}" if why else ""
+
+
+# The methods of Rails' forgery check that a project may write itself; the check is on by default
+_FORGERY_CHECK = ("verify_authenticity_token", "verified_request?", "handle_unverified_request", "protect_against_forgery?",
+                  "any_authenticity_token_valid?", "valid_authenticity_token?", "request_authenticity_tokens",
+                  "valid_request_origin?")
+
+
+def _options(e: Expr) -> dict[str, Expr]:
+    kw = dict(e.kwargs)
+    for a in e.args:
+        if a.kind == "hash":
+            kw.update(a.kwargs)
+    return kw
+
+
+def _has_method(project: RubyProject, cls: str, name: str) -> bool:
+    return any(project.find_method(cls, n) is not None for n in engine(project).alias_names(name))
+
+
+def _conditions(kw: dict[str, Expr], keys: tuple = ("if", "unless")) -> list[Expr | None]:
+    """The conditions among the options of a macro. None stands for one that cannot be read (`**options`)."""
+    return [kw[k] for k in keys if k in kw] + [None for k in kw if k.startswith(("<", "*"))]
+
+
+def _asked(e: Expr, action: str | None, direct: bool) -> list[Expr | None]:
+    """The conditions Rails asks for `action` because of the macro call `e`, before the action's own login check. `direct`:
+    a line of the class body, whose callbacks are replayed; only what the replay leaves out is given here."""
+    kw = _options(e)
+    ev = _parse(e, "")
+    if ev is not None and ev.op in ("after", "skipafter"):
+        return []
+    if ev is not None and ev.op == "add" or e.name == "rate_limit":
+        keys = ("if", "unless") if ev is not None else ("if", "unless", "by", "with")
+        only, exc = _name_set(kw.get("only")), _name_set(kw.get("except"))
+        applies = _applies(replace(ev, only=only, exc=exc) if ev is not None else
+                           _Ev("add", e.name, "before", False, [], False, False, only, exc, False, "", e.line), action)
+        if applies is False:                # every `if:` is asked before the `except:`, but after the `only:`
+            return _conditions(kw, ("if",)) if exc is not None else []
+        if direct and ev is not None:
+            return []
+        extra = [] if direct else [None for a in e.args if a.kind in ("lvar", "ivar", "other")]     # an options hash?
+        return _conditions(kw, keys) + extra
+    out = _conditions(kw)
+    if e.name in FORGERY_MACROS:
+        out += [None for a in e.args if a.kind != "hash"]
+        out += [None for k in ("with",) if k in kw and kw[k].kind != "sym"]        # a strategy of the project's own
+    return out
+
+
+def _other_conditions(project: RubyProject, cls: str, action: str | None) -> list[_Cb]:
+    """The conditions that run before a check although no replayed callback of the action holds them, one nameless callback
+    for each macro call: those of `protect_from_forgery` and `skip_before_action`, and of any macro that stands somewhere
+    else than in the class body, or that belongs to no certain class."""
+    key = ("auth_other_macros", cls)
+    calls = project.cache.get(key)
+    if calls is None:
+        calls = project.cache[key] = []
+        for owner, s in project.class_body(cls):
+            e = s.expr if s.kind == "expr" else None
+            if e is not None and e.kind == "call" and (e.receiver is None or e.receiver.kind == "self"):
+                calls.append((_stmt_file(project, owner, s), e, True))
+        direct = {(f, e.line, e.name) for f, e, _ in calls}
+        line = set(project.ancestors(cls))
+        calls += [(file, e, False) for owner, file, e in placed_macros(project)
+                  if (owner is None or owner in line) and (file, e.line, e.name) not in direct]
+    out = []
+    for file, e, direct in calls:
+        asked = _asked(e, action, direct)
+        if asked:
+            out.append(_Cb(None, e.name, "before", "", file, e.line, conds=asked))
+    return out
+
+
+def _add_conditions(harmless: Harmless, run: Running, c: _Cb, conds: list) -> None:
+    """A condition that is not proven harmless may set the user: no check after it is trusted."""
+    if not all(map(harmless.condition, conds)):
+        run.add_reason(f"{c.macro} ({c.file}:{c.line})", "its condition is not proven harmless and may set the user")
+
+
+def _callback_conditions(c: _Cb) -> list[Expr | None]:
+    out = _conditions(c.creds)
+    for x in c.argexprs:
+        if x.kind == "hash":
+            out += _conditions(x.kwargs)
+    return out
 
 
 def _soft_block(project: RubyProject, cls: str, c: _Cb) -> bool:
@@ -1057,30 +1226,52 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
         active, removed, skip_unk = _replay(evs, name)
         unknowns += skip_unk
         setters: set = set()     # `@current_x` set by earlier callbacks
+        unread = forms.gem_macros()  # or an earlier callback without readable source: either may set any ivar
+        harmless = Harmless(forms)
+        for c in _other_conditions(project, cls, name):
+            _add_conditions(harmless, run, c, c.conds)
+        for c, sk in removed:
+            if sk.only is not None or sk.exc is not None:
+                # skipped for some actions only: Rails keeps the callback and asks its own `if:` first
+                _add_conditions(harmless, run, c, _callback_conditions(c))
+        for n in _FORGERY_CHECK:
+            if _has_method(project, cls, n) and not harmless.method(n, frozenset()):
+                run.add(method_summary(project, cls, n), f"forgery check {n}")
+                unread = unread or _unread_code(forms, _Cb(None, "forgery check", "before", "", n, 0, optnames=[n]))
         for c in active:
+            _add_conditions(harmless, run, c, _callback_conditions(c))
+            run.add(exprs_summary(project, cls, c.argexprs, label=f"{c.macro} ({c.file}:{c.line}) options"), "")
             if c.name is None:
+                unread = unread or _unread_code(forms, c)
                 msg = f"{c.macro} with a lambda / proc / block / non-literal callback"
                 msg = f"{c.file}:{c.line} {msg}"
                 unknowns.append(SoftReason(msg, f"{c.macro} block ({c.file}:{c.line})")
                                 if _soft_block(project, cls, c) else msg)
                 # a literal block / lambda is read like a method (its defaults and body); a non-literal one cannot be
-                run.add(exprs_summary(project, cls, c.argexprs, label=f"{c.macro} options"), "")
                 for b in ([] if c.opaque else c.blocks):
                     run.add(block_summary(project, cls, b, None, True, f"{c.macro} block ({c.file}:{c.line})"), "")
                 continue
             desc = f"{c.macro} {c.name} ({c.file}:{c.line})"
             ctaint = _identity_taint(project, cls, c.name) or ""
             csum = method_summary(project, cls, c.name)
-            run.add(exprs_summary(project, cls, c.argexprs, label=f"{desc} options"), "")
             if c.uncertain:
                 v, rs = _cb_verdict(project, cls, c.name, c.file, c.line)
                 msg = f"{desc}: {c.uncertain}"
                 unknowns.append(SoftReason(msg, desc) if _soft_named(project, cls, c, v, rs, ctaint) else msg)
                 run.add(csum, desc)
+                unread = unread or _unread_callback(project, cls, c) or _unread_code(forms, c)
                 continue
             v, rs = _cb_verdict(project, cls, c.name, c.file, c.line)
             if v == "auth":
                 why = run.why(slots_of(project, csum, names=(c.name,)))
+                ok = c.name != "http_basic_authenticate_with" and forms.callback(c.name, setters)
+                own = None if ok else forms.own_login(c.name)
+                if own is not None and not why:
+                    own_why = run.why(forms.own_login_slots(own)) or unread or (
+                        "" if certain(own) in run.writes else f"no earlier callback certainly sets {own} from the session")
+                    if own_why:
+                        own = None                                    # not proven; `gate` has the last word
+                        why = own_why if getattr(rs, "own", False) else why
                 if why:
                     unknowns.append(f"{desc}: not trusted, an earlier callback may establish identity from client "
                                     f"input ({why})")
@@ -1091,16 +1282,17 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
                     if c.name == "http_basic_authenticate_with":
                         ok = forms.basic_macro(c.creds)
                     else:
-                        ok = forms.callback(c.name, setters)
+                        ok = ok or own is not None
                     proven_cls = proven_cls or ok
                     if not ok:
                         run.add(csum, desc)      # an authenticator that is not proven is ordinary earlier code
             elif v == "unknown":
                 msg = f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown")
                 unknowns.append(SoftReason(msg, desc) if _soft_named(project, cls, c, v, rs, ctaint) else msg)
-            if v != "auth":
+            if v != "auth" and not forms.token_login(c.name):
                 run.add(csum, desc)
             setters |= forms.callback_sets(c.name)
+            unread = unread or _unread_callback(project, cls, c) or _unread_code(forms, c)
         for c, sk in removed:
             if c.uncertain:
                 continue
@@ -1137,6 +1329,12 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
                                 f"identity from client input ({taint})")
             elif hit is not None:
                 auth_src.append(f"inline {hit[0]}:{hit[1]}")
+            if hit is None:
+                users = {n[len(certain("")):] for n in run.writes if n.startswith(certain(""))}
+                line = refuses_by_user(action.method, users - set(run.writes))
+                if line is not None:
+                    unknowns.append(f"{action.method.file}:{line} the action itself checks the user and may turn the "
+                                    "request away")
             authz += _body_authz(project, cls, action.method.body, action.method.file)
         for c in active:
             if c.name is not None and not c.uncertain:

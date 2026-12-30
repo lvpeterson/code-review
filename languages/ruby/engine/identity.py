@@ -29,7 +29,9 @@ from collections import deque
 from languages.ruby.engine.deny import (_assignments, _index, _LOOKUP_METHODS, _Run, expr_tree, stmt_exprs,
                                         walk_stmts)
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
+from languages.ruby.engine.outside import outside_methods, value_methods
 from languages.ruby.engine.project import RubyProject
+from languages.ruby.engine.session_user import certain, guarded_lookups, loose, session_lookup
 from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, IDENTITY_IVARS, IDENTITY_SETTERS, KNOWN_AUTHENTICATORS,
                                           REQUEST_READS, SESSION_USER_KEYS, SIGNED_IN_PRED_RE, USER_VALUE_RE, auth_like)
 
@@ -41,8 +43,11 @@ EMPTY: frozenset = frozenset()
 _ATTR = {"session": "S", "request": "R", "env": "E", "warden": "W", "cookies": "C"}
 _ATTR_DESC = {"S": "session", "R": "request", "E": "env", "W": "warden", "C": "cookies", "F": "self", "K": "Current",
               "T": "Thread.current"}
-_REQUEST_ATTRS = REQUEST_READS - {"env", "session", "cookies"}
+_REQUEST_ATTRS = (REQUEST_READS | {"request_id", "uuid", "original_fullpath"}) - {"env", "session", "cookies"}
 _JARS = {"signed", "encrypted", "permanent", "signed_or_encrypted"}
+# Request env entries that only a gem reads which decides nothing about the caller (exception_notification's report data)
+_INERT_ENV_KEYS = frozenset({"exception_notifier.exception_data"})
+_LITERAL_VALUES = ("str", "sym", "int", "float", "interp", "regex", "range", "array", "hash")
 _READ_ONLY = {"present?", "blank?", "nil?", "to_s", "==", "!=", "===", "<=>", "eql?", "equal?"}
 _DISPATCH = {"send", "public_send", "__send__", "try", "try!"}
 _STRING_EVALS = {"eval", "instance_eval", "class_eval", "module_eval", "instance_exec", "class_exec", "module_exec"}
@@ -387,6 +392,9 @@ class _Walker:
         self.ret: frozenset = EMPTY
         self.cut = False
         self._loc_exprs: dict | None = None
+        self._guards: dict | None = None
+        self._opaque_locals = False
+        self._bound: set[str] = set()
         self._run: _Run | None = None
         self.body: list[Stmt] = []
 
@@ -531,6 +539,11 @@ class _Walker:
                 self.bad(f"a handle is stored in {n} ({_desc(vk)})", line)
             elif not (op in ("=", "||=") and self.trusted_rhs(rhs)):
                 self.write(n, line)
+            elif k == "ivar":
+                if not self.strict(rhs, 0):
+                    self.write(loose(n), line, "not certainly the session's user:")
+                elif rhs.kind not in ("nil", "false"):
+                    self.write(certain(n), line)
         elif k == "array":
             for x in t.args:
                 self.assign(x, vk, None, "=", line)
@@ -555,7 +568,12 @@ class _Walker:
             return False
         if self._run is None:
             self._run = _Run(self.project, self.cls, 0, "", self.helpers or None)
-            self._loc_exprs = _assignments(self.body)[0] if self.body else {}
+            self._loc_exprs, self._opaque_locals, _ = _assignments(self.body)
+            # names bound without a stored value: parameters (of blocks too) and `rescue => e`
+            self._bound = {_pname(p) for p in getattr(self.u.obj, "params", ())}
+            for st in walk_stmts(self.body):
+                self._bound |= {str(r.var) for r in st.rescues if r.var}
+                self._bound |= {_pname(p) for x in stmt_exprs(st) if x.block is not None for p in x.block.params}
         return self._trusted(e, 0)
 
     def _trusted(self, e: Expr, depth: int) -> bool:
@@ -564,6 +582,10 @@ class _Walker:
         r = self._run
         if e.kind in ("nil", "false"):
             return True
+        if e.kind == "lvar":
+            return self._trusted_local(str(e.value), depth)
+        if e.kind == "other" and e.value == "assignment" and len(e.args) == 2:
+            return e.args[0].kind == "lvar" and self._trusted(e.args[1], depth + 1)
         if e.kind != "call" or e.block is not None or e.block_pass is not None:
             return False
         n = e.name
@@ -574,6 +596,29 @@ class _Walker:
             r._client_key = ""
             return r._lookup_arg_pure(e) and r._keys_trusted(e, self._loc_exprs or {})
         return False
+
+    def strict(self, e: Expr | None, depth: int) -> bool:
+        """nil, or the user the session names (see session_user.py); `e` has passed `trusted_rhs`."""
+        if e is None or depth > 6:
+            return False
+        if e.kind in ("nil", "false"):
+            return True
+        if e.kind == "lvar":
+            return all(self.strict(x, depth + 1) for x in (self._loc_exprs or {}).get(str(e.value), [None]))
+        if e.kind == "other" and e.value == "assignment":
+            return self.strict(e.args[1], depth + 1)
+        if e.kind == "call" and e.name in ("&&", "and") and len(e.args) == 1:
+            return self.strict(e.args[0], depth + 1)
+        if self._guards is None:
+            self._guards = guarded_lookups(self.body)
+        return session_lookup(self.project, e, self._guards)
+
+    def _trusted_local(self, name: str, depth: int) -> bool:
+        """Everything the method ever stores in the local is a trusted lookup, and nothing else binds the name."""
+        if self._opaque_locals or name in self._bound:
+            return False
+        stored = (self._loc_exprs or {}).get(name)
+        return bool(stored) and all(not _forbidden_rhs(x) and self._trusted(x, depth + 1) for x in stored)
 
     # -- expressions -------------------------------------------------------------------------------------------------
     def ev(self, e: Expr | None) -> frozenset:
@@ -696,6 +741,9 @@ class _Walker:
             self.s.yld |= argk
             return EMPTY
         # -- handle producers ------------------------------------------------------------------------------------
+        if name == "env" and not bare and recv.kind == "const" and str(recv.value).lstrip(":") == "Rails" and not args_e \
+                and e.block is None and not _defines(self.project, "env"):
+            return EMPTY        # `Rails.env`: the name of the environment, not the request's env
         if name in _ATTR and not args_e and not e.kwargs and e.block is None and (bare or recv is not None):
             if name == "warden":
                 self.s.reads.add("warden")
@@ -762,6 +810,15 @@ class _Walker:
             return EMPTY
         if name == "delete" and rk <= frozenset("S") and key is not None and len(args_e) == 1 and e.block is None:
             return EMPTY
+        if name == "[]=" and rk <= frozenset("E") and key in _INERT_ENV_KEYS and len(pos) == 2 and not any(pos):
+            self.write("env:" + key, line)
+            return EMPTY
+        if rk <= frozenset("C") and name == "delete" and len(args_e) == 1 and not any(pos) and e.block is None \
+                and e.block_pass is None:
+            return EMPTY        # a cookie that is gone signs nobody in
+        if rk <= frozenset("C") and name == "each" and not args_e and e.block is not None and _keys_only(e.block):
+            self.block(e.block, EMPTY)
+            return rk
         self.bad(f"{d}.{name} is not one of the safe uses of a handle", line)
         if e.block is not None:
             self.block(e.block, rk)
@@ -788,6 +845,8 @@ class _Walker:
                 add(self.helpers.get(n), self.cls, self.self_h)
                 if self.cls is not None:
                     add(proj.find_method(self.cls, n), self.cls, self.self_h)
+                    for m in outside_methods(proj, self.cls, n):
+                        add(m, self.cls, self.self_h)
                 else:
                     for m in eng.idx.defs.get(n, []):
                         add(m, m.owner or None, self.self_h)
@@ -798,12 +857,44 @@ class _Walker:
                         add(proj.find_method(full, "initialize"), full, False)
                     add(proj.find_method(full, n, singleton=True), full, False)
                     add(proj.find_method(full, n), full, False)
+                    for m in outside_methods(proj, full, n):
+                        add(m, full, False)
             else:
+                skip = self._not_on(recv)
                 for m in eng.idx.defs.get(n, []):
-                    add(m, m.owner or None, False)
+                    if id(m) not in skip:
+                        add(m, m.owner or None, False)
+                for m in value_methods(proj, n):
+                    add(m, None, False)
             for m in eng.dyn.get(n, []):
                 add(m, m.owner or self.cls, bare and self.self_h)
         return out
+
+    def _not_on(self, recv: Expr | None) -> frozenset:
+        """The methods (ids) that a call on `recv` cannot reach, because its class is certain: a literal, or `params`
+        when it is Rails' own."""
+        from languages.ruby.engine.proven import app_class_methods         # proven.py imports this module
+        if recv is None or self.eng.idx.wild:
+            return EMPTY
+        if recv.kind not in _LITERAL_VALUES and not self._rails_session_options(recv) and not (
+                recv.kind == "call" and recv.name == "params" and recv.receiver is None and not recv.args
+                and not recv.kwargs and recv.block is None and "params" not in self.eng.idx.tricky
+                and not _assigns(self.project, "params")
+                and self.eng.attr(self.cls, "params") is None and not self.resolve(recv, "params", True, None)):
+            return EMPTY
+        return app_class_methods(self.project)
+
+    def _rails_session_options(self, e: Expr) -> bool:
+        """`Rails.application.config.session_options`: a Hash, unless the project assigns or defines one of the names."""
+        for name in ("session_options", "config", "application"):
+            if e.kind != "call" or e.name != name or e.args or e.kwargs or e.block is not None or e.receiver is None:
+                return False
+            e = e.receiver
+        if e.kind != "const" or str(e.value).lstrip(":") != "Rails":
+            return False
+        if any(_defines(self.project, n) for n in ("session_options", "config", "application")):
+            return False
+        return not _assigns(self.project, "session_options")
 
     def bind(self, m: MethodIR, pos: list, kw: dict, bp: frozenset, splat: bool) -> tuple:
         every = EMPTY
@@ -866,7 +957,7 @@ class _Walker:
             if blk_ret:
                 self.bad(f"a block returns a handle ({_desc(blk_ret)})", line)
         if not cands:
-            if argk:
+            if argk and not (bare and name == "valid_authenticity_token?"):      # Rails compares two tokens
                 self.bad(f"a handle is passed to {name}, which is not project code ({_desc(argk)})", line)
             elif (bare and IDENTITY_FAMILY_RE.search(name) and name not in KNOWN_AUTHENTICATORS
                   and not AUTHENTICATE_SCOPE_RE.match(name)):
@@ -903,6 +994,56 @@ class _Walker:
         return EMPTY
 
 
+def _defines(project: RubyProject, name: str) -> bool:
+    """The project defines a method of this name, wherever it stands (`class << Rails` too)."""
+    names = project.cache.get("defined_names")
+    if names is None:
+        from languages.ruby.engine.proven import _defined         # proven.py imports this module
+        names = project.cache["defined_names"] = {n for n, _ in _defined(project)}
+    return name in names or bool(value_methods(project, name))
+
+
+def _assigns(project: RubyProject, name: str) -> bool:
+    """`name` (or `@_name`) may be assigned anywhere in the project: `x.name = v`, `||=`, several targets at once,
+    `for`, `rescue =>`, an assignment inside an expression, `instance_variable_set` or `name=` through `send`."""
+    hit = project.cache.get(("assigns", name))
+    if hit is None:
+        hit = project.cache[("assigns", name)] = any(
+            _assigned_by(st, name)
+            for fir in project.files.values()
+            for body in [fir.top,
+                         *(default_stmts(m) + m.body for m in fir.top_methods),
+                         *(c.body + c.concern_included for c in fir.classes),
+                         *(default_stmts(m) + m.body for c in fir.classes for m in c.methods + c.concern_class_methods)]
+            for st in walk_stmts(body))
+    return hit
+
+
+def _assigned_by(st: Stmt, name: str) -> bool:
+    def writes(t: Expr | None) -> bool:
+        if t is None:
+            return False
+        if t.kind == "array" or t.kind == "other" and t.value in ("rest_assignment", "left_assignment_list",
+                                                                 "destructured_left_assignment"):
+            return any(map(writes, t.args))
+        return t.kind == "call" and t.name in (name, name + "=") or t.kind == "ivar" and t.value == "@_" + name
+
+    if writes(st.target) or any(r.var is not None and (r.var == "@_" + name or r.var.endswith("." + name))
+                                for r in st.rescues):
+        return True
+    for x in stmt_exprs(st):
+        if x.kind == "other" and x.value in ("assignment", "operator_assignment") and x.args and writes(x.args[0]):
+            return True
+        if x.kind == "call":
+            called, args = x.name, x.args
+            if called in ("send", "__send__", "public_send") and args and args[0].kind in ("sym", "str"):
+                called, args = str(args[0].value), args[1:]
+            if called == name + "=" or (called == "instance_variable_set" and args
+                                        and str(args[0].value) == "@_" + name):
+                return True
+    return False
+
+
 _RHS_BAD_CALLS = {"||", "or", "first", "last", "take", "new", "create", "create!", "build", "find_or_create_by",
                   "find_or_initialize_by", "params", "headers", "rescue"}
 
@@ -919,6 +1060,15 @@ def _forbidden_rhs(e: Expr) -> bool:
         elif x.kind == "other" and ("conditional" in str(x.value) or "rescue" in str(x.value)):
             return True
     return False
+
+
+def _keys_only(b: Block) -> bool:
+    """`cookies.each do |key, _value|`: the block takes the names and does not touch the values, which are the cookies
+    themselves (`value.replace(...)` would change one)."""
+    if len(b.params) != 2 or b.defaults or any(not p or p[0] in "*&" or p.endswith(":") for p in b.params):
+        return False
+    return not any(x.kind in ("lvar", "call") and b.params[1] in (x.value, x.name)
+                   for st in walk_stmts(b.body) for x in stmt_exprs(st))
 
 
 def _mentions_slot_or_handle(w: _Walker, t: Expr) -> bool:
@@ -1019,8 +1169,9 @@ def method_summary(project: RubyProject, cls: str | None, name: str, helpers: di
         m = project.find_method(cls, n) if cls else None
         if m is None:
             m = (helpers or {}).get(n)
-        if m is not None and not any(m is x for x in found):
-            found.append(m)
+        for m in [m, *(outside_methods(project, cls, n) if cls else ())]:
+            if m is not None and not any(m is x for x in found):
+                found.append(m)
     for m in eng.dyn.get(name, []):
         found.append(m)
     if not found:

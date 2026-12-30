@@ -11,8 +11,12 @@ from languages.ruby.engine.deny import (_index, _is_deny_status, _is_store_read,
 from languages.ruby.engine.identity import LIMIT_REASON, engine
 from languages.ruby.engine.identity_sources import _irs
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
+from languages.ruby.engine.outside import (ANY_NAME, RUBY_CORE, class_code, eval_methods, in_page_cache, outside_methods,
+                                           reaches_request, with_owner)
 from languages.ruby.engine.project import RubyProject
-from languages.ruby.engine.tables import AUTHENTICATE_SCOPE_RE, USER_VALUE_RE
+from languages.ruby.engine.session_user import loose
+from languages.ruby.engine.tables import AUTHENTICATE_SCOPE_RE, IDENTITY_IVARS, USER_VALUE_RE
+from languages.ruby.engine.versions import version_at_least
 
 NOT_PROVEN = "authenticator form not on the proven list"
 
@@ -21,6 +25,7 @@ _DECLARERS = {"delegate", "attr", "attr_reader", "attr_accessor", "mattr_reader"
               "cattr_accessor", "thread_mattr_reader", "thread_mattr_accessor", "def_delegator", "def_delegators",
               "def_instance_delegator", "def_instance_delegators", "attribute"}
 _LITERALS = {"sym", "str", "true", "false", "nil"}
+_HOOKS = ("included", "extended", "prepended", "inherited", "append_features", "prepend_features", "extend_object")
 # `authenticate_user_from_token!` and friends are not Devise's per-scope helper (many of them never deny)
 _NOT_A_SCOPE = re.compile(r"_(?:from|with|by|if|unless)_")
 
@@ -34,13 +39,18 @@ def _declared_names(project: RubyProject) -> frozenset:
             stmts = list(f.top)
             for c in f.classes:
                 stmts += c.body + c.concern_included
-            for st in walk_stmts(stmts):
-                for e in stmt_exprs(st):
-                    for x in expr_tree(e):
-                        if x.kind == "call" and x.name in _DECLARERS:
-                            out.update(str(a.value).lstrip(":@") for a in x.args if a.kind in ("sym", "str"))
+            out |= _declared_in(stmts)
         hit = project.cache["proven_declared"] = frozenset(out)
     return hit
+
+
+def _declared_in(stmts: list[Stmt]) -> set[str]:
+    return {str(a.value).lstrip(":@") for st in walk_stmts(stmts) for e in stmt_exprs(st) for x in expr_tree(e)
+            if x.kind == "call" and x.name in _DECLARERS for a in x.args if a.kind in ("sym", "str")}
+
+
+def _is_super(e: Expr) -> bool:
+    return e.kind == "other" and e.value == "super" or e.kind == "call" and e.name == "super" and e.receiver is None
 
 
 def _bare(e: Expr | None, name: str | None = None) -> bool:
@@ -271,6 +281,9 @@ def _ancestry_override(project: RubyProject, roots: list[str], framework: str, n
             continue
         seen.add(full)
         todo += project.ancestors(full)
+        for n in names if name in roots else ():
+            if any(m.name == ANY_NAME or not _only_super(m) for m in outside_methods(project, full, n)):
+                return f"{n} changed from outside {full}"
         for target, mods, stmts in _outside(project):
             if target == full or (target == "*controller" and framework == "rails"):
                 todo += mods
@@ -334,6 +347,8 @@ _CHANGERS = frozenset(_MIXINS + _EVALS + _NAMERS + ("module_exec", "remove_metho
                                                      "register"))
 _SENDS = ("send", "__send__", "public_send")
 _STRATEGIES = ("Warden::Strategies", "Devise::Strategies")
+# Devise asks the user model whose session it is: a model's own version of these decides who is signed in.
+_SESSION_LOOKUPS = frozenset({"serialize_from_session", "serialize_into_session"})
 
 
 def _file_defs(fir):
@@ -364,13 +379,92 @@ def _name_of(a: Expr | None) -> str | None:
     return None
 
 
-def _defined(project: RubyProject):
+# A view helper or an ordinary app class that has a method called `head` is not a change to the framework. Its `def`s are
+# left out of the search for redefined names when the class cannot reach a controller; anything unsure still counts.
+_APP_FILE = re.compile(r"(?:^|/)app/([^/]+)/(?:concerns/)?(.+)\.rb$")
+_RUBY_CORE = RUBY_CORE
+
+
+def _exprs(project: RubyProject):
+    for fir in _irs(project):
+        for st in _file_defs(fir)[1]:
+            for e in stmt_exprs(st):
+                yield from expr_tree(e)
+
+
+def _reads_url_helpers(e: Expr) -> bool:
+    """`include Rails.application.routes.url_helpers`: the framework's own path helpers."""
+    return e.kind == "call" and e.name == "url_helpers" and not e.args and e.receiver is not None \
+        and e.receiver.kind == "call" and e.receiver.name == "routes"
+
+
+def _mentions(project: RubyProject) -> tuple[set[str], str, bool]:
+    """(last segments of the constants used in code, every literal text, whether some mixin cannot be read).
+    `helper X` only adds X to the views and is not a use."""
+    hit = project.cache.get("proven_mentions")
+    if hit is None:
+        views = {id(a) for x in _exprs(project) if x.kind == "call" and x.receiver is None and x.name == "helper"
+                 for a in x.args if a.kind == "const"}
+        consts: set[str] = set()
+        texts: list[str] = []
+        unread = False
+        for x in _exprs(project):
+            if x.kind == "const" and id(x) not in views:
+                consts.add(str(x.value).split("::")[-1])
+            elif x.kind != "const" and isinstance(x.value, str):
+                texts.append(x.value)
+            if x.kind == "call":
+                name, args = _sent(x)
+                unread = unread or name in _MIXINS and any(
+                    a.kind not in ("const", "self") and not _reads_url_helpers(a) for a in args)
+        for info in project.classes.values():
+            consts |= {str(m).split("::")[-1] for m in info.includes + info.extends + info.prepends}
+        hit = project.cache["proven_mentions"] = (consts, "\n".join(texts), unread)
+    return hit
+
+
+def _cannot_reach_controllers(project: RubyProject, name: str) -> bool:
+    """`name` is the app's own view helper that nothing mixes in anywhere, or the app's own class that is no
+    controller, has no framework ancestor and is not inherited. "The app's own": every definition is in the file
+    under app/ that Rails loads for that name, so it does not reopen a class of a gem or of Ruby."""
+    info = project.classes[name]
+    if info.partial or name in _RUBY_CORE or _framework_name(name):
+        return False
+    for d in info.defs:
+        m = _APP_FILE.search(d.file)
+        if m is None or m.group(1) == "controllers" or (info.kind == "module") != (m.group(1) == "helpers") \
+                or m.group(2).replace("_", "").lower() != name.replace("::", "/").lower():
+            return False
+    if info.kind == "module":
+        consts, texts, unread = _mentions(project)
+        last = name.split("::")[-1]
+        return not unread and last not in consts and last not in texts
+    return (info.kind == "class" and not name.endswith("Controller")
+            and not any(_framework_name(a.lstrip(":")) for a in project.ancestors(name))
+            and not any(name in project.ancestors(c) for c in project.classes if c != name))
+
+
+def _out_of_reach(project: RubyProject) -> frozenset:
+    """The ids of the framework-named `def`s that stand directly in such a helper or class."""
+    named: dict[str, list[int]] = {}
+    for fir in _irs(project):
+        for c in fir.classes:
+            for m in c.methods:
+                if m.name in _FRAMEWORK_NAMES:
+                    named.setdefault(c.name, []).append(id(m))
+    return frozenset(i for name, ids in named.items()
+                     if name in project.classes and _cannot_reach_controllers(project, name) for i in ids)
+
+
+def _defined(project: RubyProject, leave_out: frozenset = frozenset()):
     """(name, plain) for every method the project defines anywhere, in any way. `plain` is (params, defaults, body,
-    partial) of a `def`, None for an alias, a macro or a `define_method`. A name that cannot be read is None."""
+    partial) of a `def`, None for an alias, a macro or a `define_method`. A name that cannot be read is None.
+    `leave_out` holds the ids of methods that do not count."""
     for fir in _irs(project):
         methods, stmts = _file_defs(fir)
         for m in methods:
-            yield m.name, (m.params, m.defaults, m.body, m.partial)
+            if id(m) not in leave_out:
+                yield m.name, (m.params, m.defaults, m.body, m.partial)
         for st in stmts:
             for x in (x for e in stmt_exprs(st) for x in expr_tree(e)):
                 if x.kind == "lambda" and x.value == "def":
@@ -387,10 +481,27 @@ def _defined(project: RubyProject):
                         for a in args:
                             if a.kind in ("sym", "str"):
                                 yield str(a.value).lstrip(":"), None
+                    for m in eval_methods(x):
+                        if m.name != ANY_NAME:
+                            yield m.name, None
 
 
 def _framework_name(name: str) -> bool:
     return any(_under(name, root) for root in _FRAMEWORKS)
+
+
+def app_class_methods(project: RubyProject) -> frozenset:
+    """The ids of the methods that stand directly in a class of the app's own. A literal or Rails' `params` is no
+    instance of such a class, and a class (unlike a module) cannot be mixed into one that is."""
+    hit = project.cache.get("proven_app_class_methods")
+    if hit is None:
+        hit = project.cache["proven_app_class_methods"] = frozenset(
+            id(m) for fir in _irs(project) for c in fir.classes
+            if c.kind == "class" and c.name in project.classes and project.classes[c.name].kind == "class"
+            and c.name.split("::")[-1] not in _RUBY_CORE and not _framework_name(c.name.lstrip(":"))
+            for m in c.methods if m.owner == c.name) | frozenset(
+            id(m) for fir in _irs(project) for c in fir.classes for m in c.methods if m.singleton)
+    return hit
 
 
 def _root_const(e: Expr | None) -> str | None:
@@ -399,6 +510,11 @@ def _root_const(e: Expr | None) -> str | None:
         e = e.receiver
     text = _const_text(e)
     return None if text is None else text.lstrip(":")
+
+
+def _reads_helpers(x: Expr) -> bool:
+    """`ActionController::Base.helpers`: Rails' view helper object, only read. With anything given it is a DSL call."""
+    return x.name == "helpers" and not x.args and not x.kwargs and x.block is None and x.block_pass is None
 
 
 def _changes_framework(project: RubyProject) -> bool:
@@ -410,14 +526,15 @@ def _changes_framework(project: RubyProject) -> bool:
                 if x.kind != "call":
                     continue
                 target = _root_const(x.receiver)
-                if target is not None and _framework_name(target) and _sent(x)[0] in _CHANGERS:
+                if target is not None and _framework_name(target) and _sent(x)[0] in _CHANGERS \
+                        and not _reads_helpers(x):
                     return True
                 # `on_load(:action_controller)` runs its block inside ActionController::Base
                 if (x.name == "on_load" and x.block is not None and x.args
                         and str(x.args[0].value).startswith(("action_controller", "action_dispatch"))
-                        and any(y.kind == "lambda" and y.value == "def"
+                        and any(reaches_request(y) if in_page_cache(own) else y.kind == "lambda" and y.value == "def"
                                 or y.kind == "call" and _sent(y)[0] in _CHANGERS
-                                for s in walk_stmts(x.block.body) for e in stmt_exprs(s) for y in expr_tree(e))):
+                                for y, own in with_owner(x.block.body))):
                     return True
     return False
 
@@ -431,10 +548,12 @@ def _redefines_comparisons(project: RubyProject) -> bool:
 
 
 def _warden_strategies(project: RubyProject) -> bool:
-    """The project registers a Warden strategy: code of its own decides who Warden / Devise say the caller is."""
+    """The project registers a Warden strategy or defines how a user is read from the session: code of its own decides
+    who Warden / Devise say the caller is."""
     hit = project.cache.get("proven_strategies")
     if hit is None:
-        hit = any(_under(a.lstrip(":"), s) for c in project.classes for a in project.ancestors(c) for s in _STRATEGIES)
+        hit = any(_under(a.lstrip(":"), s) for c in project.classes for a in project.ancestors(c) for s in _STRATEGIES) \
+            or any(name in _SESSION_LOOKUPS for name, _ in _defined(project))
         for fir in () if hit else _irs(project):
             for st in _file_defs(fir)[1]:
                 for x in (x for e in stmt_exprs(st) for x in expr_tree(e)):
@@ -451,9 +570,90 @@ def _framework_redefined(project: RubyProject) -> bool:
         forms = Forms(project, None, "rails")
         hit = _changes_framework(project) or any(
             name in _FRAMEWORK_NAMES and not (name == "current_user" and forms.plain_reader(name, plain))
-            for name, plain in _defined(project))
+            for name, plain in _defined(project, _out_of_reach(project)))
         project.cache["proven_framework"] = hit
     return hit
+
+
+_REQUEST_WORDS = frozenset({"get?", "head?", "post?", "xhr?", "path", "fullpath", "original_fullpath", "url",
+                            "original_url", "format", "referer", "referrer"})
+_TEXT_WORDS = frozenset({"to_s", "to_json", "bytesize", "size", "length", "html?", "json?", "!", "&&", "||", "and", "or",
+                         "not", "==", "!=", "<", "<=", ">", ">="})
+_RETURN_KEY = re.compile(r"(?:^|_)(?:redirect|return|forward|previous|back|referr?er|location)(?:_|$)")
+_ERROR_STATUSES = frozenset({400, 401, 403, 404, "bad_request", "unauthorized", "forbidden", "not_found"})
+
+
+# -- F7: what may set the user without the engine seeing it -----------------------------------------------------------
+# Class-level macros of Rails and Ruby: none of them loads a user.
+_CALLBACK_MACRO = re.compile(r"^(?:skip_|prepend_|append_)?(?:before|after|around)_(?:action|filter)$")
+_CLASS_MACROS = frozenset({
+    "helper", "helper_method", "layout", "protect_from_forgery", "skip_forgery_protection", "rescue_from", "include",
+    "extend", "prepend", "private", "protected", "public", "private_constant", "public_constant", "private_class_method",
+    "public_class_method", "module_function", "attr", "attr_reader", "attr_writer", "attr_accessor", "delegate",
+    "delegate_missing_to", "class_attribute", "cattr_reader", "cattr_writer", "cattr_accessor", "mattr_reader",
+    "mattr_writer", "mattr_accessor", "alias_method", "define_method", "wrap_parameters", "respond_to", "caches_page",
+    "caches_action", "cache_store", "content_security_policy", "content_security_policy_report_only",
+    "permissions_policy", "rate_limit", "allow_browser", "require", "require_relative", "included", "prepended",
+    "class_methods", "with_options", "lambda", "proc", "raise", "puts", "freeze", "add_flash_types", "etag"})
+# their blocks do not run while the class is defined
+_DEFERRED = frozenset({"rescue_from", "define_method", "helper_method", "helper", "lambda", "proc", "class_methods",
+                       "content_security_policy", "content_security_policy_report_only", "permissions_policy", "etag",
+                       "rate_limit"})
+_KNOWN_MODULES = frozenset({"Pundit", "Pundit::Authorization", "Pagy::Backend", "Pagy::Method"})
+_KNOWN_ROOTS = ("ActionController", "ActionView", "ActiveSupport", "AbstractController", "Rails")
+# Methods of a controller and of Kernel that callback code may call without a receiver. None of them sets a user, and
+# none has the name of a method that does or that names one.
+_PLAIN_CALLS = frozenset({
+    "params", "session", "cookies", "request", "response", "flash", "headers", "env", "logger", "helpers",
+    "redirect_to", "redirect_back", "redirect_back_or_to", "render", "render_to_string", "head", "respond_to",
+    "respond_with", "performed?", "url_for", "action_name", "controller_name", "controller_path", "fresh_when", "stale?",
+    "expires_in", "expires_now", "send_data", "send_file", "reset_session", "verify_authenticity_token",
+    "form_authenticity_token", "protect_against_forgery?", "devise_controller?", "t", "l",
+    "raise", "fail", "rand", "sleep", "sprintf", "format", "printf", "puts", "print", "p", "pp", "warn", "lambda",
+    "proc", "loop", "catch", "throw", "yield", "block_given?", "require", "require_relative", "freeze", "is_a?",
+    "kind_of?", "respond_to?", "Array", "Integer", "String", "Float", "Hash", "Rational", "Complex", "it",
+    "defined?", "response_body=", "status=", "content_type=", "formats="})
+_PLAIN_SUFFIXES = ("_path", "_url")
+
+
+def _known_module(name: str) -> bool:
+    return name in _KNOWN_MODULES or any(_under(name, root) for root in _KNOWN_ROOTS)
+
+
+def _url_helpers(e: Expr) -> bool:
+    for name in ("url_helpers", "routes", "application"):
+        if e.kind != "call" or e.name != name or e.args or e.receiver is None:
+            return False
+        e = e.receiver
+    return e.kind == "const" and str(e.value).lstrip(":") == "Rails"
+
+
+def _self_call(e: Expr) -> bool:
+    return e.kind == "call" and bool(e.name) and (e.receiver is None or e.receiver.kind == "self")
+
+
+def _class_run(stmts: list[Stmt], nested: bool = True):
+    """The calls that run while a class body runs; without `nested`, not those of a class or module written inside it."""
+    def ex(e: Expr | None):
+        if e is None or e.kind == "lambda" or not nested and e.kind == "other" and e.value in ("class", "module"):
+            return                          # a `def`, a lambda: runs later
+        if e.kind == "call":
+            yield e
+        for x in (e.receiver, *e.args, *e.parts, *e.kwargs.values(), e.block_pass):
+            yield from ex(x)
+        if e.block is not None and not (_self_call(e) and (e.name in _DEFERRED or _CALLBACK_MACRO.match(e.name))):
+            yield from st(e.block.body)
+
+    def st(lst: list[Stmt]):
+        for s in lst:
+            # `self.x = y` sets a setting; it is no macro
+            roots = (s.expr, s.cond) if s.kind in ("assign", "opassign") else (s.target, s.expr, s.cond)
+            for root in roots:
+                yield from ex(root)
+            for part in (s.then, s.orelse, s.ensure, *(r.body for r in s.rescues)):
+                yield from st(part)
+
+    yield from st(stmts)
 
 
 class Forms:
@@ -467,6 +667,8 @@ class Forms:
         is defined or redefined in a way that cannot be followed."""
         idx = _index(self.project)
         if self.run._tricky(name) or name in _declared_names(self.project) or name in engine(self.project).aliases:
+            return False
+        if outside_methods(self.project, self.cls, name):
             return False
         if self.helpers is not None:
             if name in self.helpers:
@@ -618,6 +820,110 @@ class Forms:
     def _plain(m: MethodIR) -> bool:
         return not m.partial and not m.params and not m.defaults and len(m.body) == 1
 
+    # -- Devise token login (not an authenticator: earlier code that signs in only the holder of a token) ---------------
+    def param_key(self, e: Expr) -> bool:
+        """A literal, or `Model.name` whose body is one literal."""
+        if e.kind in ("sym", "str"):
+            return isinstance(e.value, str)
+        if e.kind != "call" or not _no_args(e) or e.receiver is None or e.receiver.kind != "const":
+            return False
+        model = self.project.resolve_const(str(e.receiver.value).lstrip(":"), [])
+        m = self.project.find_method(model, e.name, True) if model is not None else None
+        v = _value(m.body[0]) if m is not None and self._plain(m) else None
+        return v is not None and v.kind in ("sym", "str") and isinstance(v.value, str) and not self.run._tricky(e.name)
+
+    def rails_params(self) -> bool:
+        return self.rails_own("params")
+
+    def rails_own(self, name: str) -> bool:
+        """`params` (or `session`, `cookies`) is Rails' own here: whatever the project defines under that name stands
+        directly in a class that is not in this controller's ancestry (a model with a `params` method)."""
+        key = ("rails_own", self.cls, name)
+        if key not in self.project.cache:
+            self.project.cache[key] = self._rails_own(name)
+        return self.project.cache[key]
+
+    def _rails_own(self, name: str) -> bool:
+        idx = _index(self.project)
+        if idx.wild or self.run._tricky(name) or name in engine(self.project).aliases or self.cls is None:
+            return False
+        mine = set(self.project.ancestors(self.cls))
+        elsewhere = 0
+        for fir in _irs(self.project):
+            for c in fir.classes:
+                if (c.kind != "class" or c.partial or c.name in mine or c.name in _RUBY_CORE or _framework_name(c.name)):
+                    continue
+                elsewhere += sum(m.name == name for m in c.methods)
+                for x in (st.expr for st in c.body if st.kind == "expr"):
+                    if x is not None and x.kind == "call" and x.receiver is None and x.name in _DECLARERS:
+                        elsewhere += sum(a.kind in ("sym", "str") and str(a.value).lstrip(":") == name for a in x.args)
+        return elsewhere == sum(n == name for n, _ in _defined(self.project))
+
+    def casts_to_text(self, model: str) -> bool:
+        """A request can send a list or a hash as the token. Mongoid compares either as a whole with a String field, as
+        long as `params` is not a Hash (Rails 5 on; before, `token[$ne]=x` is an operator). ActiveRecord reads a list as
+        "any of these", which finds users whose token is empty: there only `token.to_s` will do."""
+        return ("Mongoid::Document" in self.project.ancestors(model)
+                and version_at_least(self.project.versions.rails, "5.0") is True
+                and any(x is not None and x.kind == "call" and x.receiver is None and x.name == "field" and x.args
+                        and x.args[0].kind in ("sym", "str")
+                        and str(x.args[0].value).lstrip(":") == "authentication_token"
+                        and _const_text(_options(x).get("type")) == "String"
+                        for _, st in self.project.class_body(model) for x in (st.expr,)))
+
+    def token_find(self, e: Expr, token: str) -> bool:
+        """`M.find_by(authentication_token: token)` or `M.find_by_authentication_token(token)`, `M` a project class
+        that does not define the finder."""
+        if (e.kind != "call" or e.receiver is None or e.receiver.kind != "const" or e.safe_nav or e.block is not None
+                or e.block_pass is not None or e.name not in ("find_by", "find_by_authentication_token")):
+            return False
+        model = self.project.resolve_const(str(e.receiver.value).lstrip(":"), [])
+        if (model is None or self.project.classes[model].partial or self.project.is_dynamic(model)
+                or not self.gem(e.name)):
+            return False
+        if e.name == "find_by":
+            v = e.kwargs.get("authentication_token") if not e.args and len(e.kwargs) == 1 else None
+        else:
+            v = e.args[0] if len(e.args) == 1 and not e.kwargs else None
+        if v is not None and v.kind == "call" and v.name == "to_s" and _no_args(v) and not v.safe_nav \
+                and v.block is None and v.block_pass is None:
+            v = v.receiver if self.gem("to_s") else None
+        elif not self.casts_to_text(model):
+            return False
+        return v is not None and v.kind == "lvar" and v.value == token
+
+    def token_login(self, name: str) -> bool:
+        """Callback `name` is exactly Devise's documented token login:
+        `t = params[K].presence`, `u = t && M.find_by(authentication_token: t)`, `sign_in u, store: false if u`.
+        Who has no token is not signed in, so a check that runs later still decides."""
+        m = self.lookup(name)
+        if not isinstance(m, MethodIR) or m.partial or m.params or m.defaults or len(m.body) != 3:
+            return False
+        # a second definition may replace this one from outside the class (`ApplicationController.prepend M`)
+        if sum(n == name for n, _ in _defined(self.project)) != 1:
+            return False
+        if _redefines_comparisons(self.project) or not self.devise("sign_in") or not self.rails_params() or not self.gem("presence"):
+            return False
+        t, u, last = m.body
+        if any(s.kind != "assign" or s.target is None or s.target.kind != "lvar" or s.expr is None
+               or s.expr.kind != "call" or s.expr.safe_nav for s in (t, u)):
+            return False
+        token, user = str(t.target.value), str(u.target.value)
+        read, find = t.expr, u.expr
+        key = read.receiver
+        if (token == user or read.name != "presence" or not _no_args(read) or key is None or key.kind != "call"
+                or key.name != "[]" or key.safe_nav or len(key.args) != 1 or key.kwargs or key.block is not None
+                or not _bare(key.receiver, "params") or not _no_args(key.receiver) or not self.param_key(key.args[0])):
+            return False
+        if (find.name != "&&" or find.receiver is None or find.receiver.kind != "lvar" or find.receiver.value != token
+                or len(find.args) != 1 or not self.token_find(find.args[0], token)):
+            return False
+        inner = _single_if(last)
+        e = _value(inner) if inner is not None and not last.negated else None
+        return (e is not None and _bare(e, "sign_in") and last.cond.kind == "lvar" and last.cond.value == user
+                and len(e.args) == 1 and e.args[0].kind == "lvar" and e.args[0].value == user
+                and set(e.kwargs) == {"store"} and e.kwargs["store"].kind == "false")
+
     # -- F3 -----------------------------------------------------------------------------------------------------------
     def deny(self, e: Expr | None) -> bool:
         if not _bare(e) or not self.gem(e.name):
@@ -677,6 +983,284 @@ class Forms:
         if c.kind != "call" or c.name not in ("!", "not", "nil?", "blank?") or c.safe_nav or c.args:
             return False
         return self.present(c.receiver, setters)
+
+    # -- F7: the project's own login check on `@user` (Rails) ------------------------------------------------------------
+    def user_test(self, c: Expr | None) -> tuple[str, bool] | None:
+        """(ivar, what the test says for a signed-in caller) of `@user`, `!@user`, `@user.nil?` ..."""
+        if c is None:
+            return None
+        if c.kind == "ivar":
+            name = str(c.value)
+            return (name, True) if name in IDENTITY_IVARS or USER_VALUE_RE.match(name.lstrip("@")) else None
+        if c.kind != "call" or c.name not in ("!", "not", "nil?", "blank?", "present?") or c.safe_nav or c.args \
+                or c.block is not None or _redefines_comparisons(self.project):
+            return None
+        inner = self.user_test(c.receiver) if c.receiver is not None and c.receiver.kind == "ivar" else None
+        return None if inner is None else (inner[0], c.name == "present?")
+
+    def _plain_read(self, e: Expr | None) -> bool:
+        """Literals and reads of the request: nothing of the project runs, and nothing is changed."""
+        if e is None or e.kind in ("str", "sym", "int", "float", "true", "false", "nil"):
+            return True
+        if e.kind == "interp":
+            return all(self._plain_read(x) for x in e.parts)
+        if e.kind != "call" or e.block is not None or e.block_pass is not None or e.kwargs \
+                or not all(self._plain_read(a) for a in e.args):
+            return False
+        if e.receiver is None:
+            return e.name == "request" and not e.args and self.gem("request")
+        if _bare(e.receiver, "request"):
+            return e.name in _REQUEST_WORDS and not e.args and self._plain_read(e.receiver)
+        return e.name in _TEXT_WORDS and self._plain_read(e.receiver)
+
+    def _keeps_note(self, s: Stmt) -> bool:
+        """What a login check may do before it redirects: remember the page (`session[:return_to] = request.fullpath`)
+        or a message (`flash[:x] = "..."`), under a condition that only reads the request."""
+        if s.kind == "if":
+            return self._plain_read(s.cond) and all(map(self._keeps_note, s.then + s.orelse))
+        t = s.target
+        if s.kind != "assign" or t is None or t.kind != "call" or t.name != "[]" or len(t.args) != 1 \
+                or t.args[0].kind not in ("sym", "str") or not self._plain_read(s.expr):
+            return False
+        r = t.receiver
+        if _bare(r, "session") and self.rails_own("session"):
+            return bool(_RETURN_KEY.search(str(t.args[0].value)))
+        if r is not None and r.kind == "call" and r.name == "now" and _no_args(r):
+            r = r.receiver
+        return _bare(r, "flash") and self.gem("flash")
+
+    def _turns_away(self, stmts: list[Stmt]) -> bool:
+        """Notes, then a redirect or an error answer, which ends the request; at most a literal after it."""
+        if len(stmts) > 1 and stmts[-1].kind in ("expr", "return") and (
+                stmts[-1].expr is None or stmts[-1].expr.kind in _LITERALS):
+            stmts = stmts[:-1]
+        if not stmts or not all(map(self._keeps_note, stmts[:-1])):
+            return False
+        e = _value(stmts[-1])
+        if self.deny(e):
+            return e.name in ("redirect_to", "head", "render", "raise")
+        return (_bare(e, "render") and self.gem("render")
+                and _status(_options(e).get("status")) in _ERROR_STATUSES)
+
+    def user_guard(self, stmts: list[Stmt], depth: int = 0) -> str | None:
+        """The ivar a login check tests: `if @user ... else <turn away> end` (any spelling of the test), or a call of
+        such a check. Whatever follows runs only `if @user`, so for a caller without a user the request stays ended."""
+        if not stmts:
+            return None
+        first, name = stmts[0], None
+        if first.kind == "if" and not first.rescues and not first.ensure:
+            test = self.user_test(first.cond)
+            if test is not None:
+                signed_in = test[1] != first.negated
+                name = test[0] if self._turns_away(first.orelse if signed_in else first.then) else None
+        elif first.kind == "expr" and depth == 0 and _bare(first.expr) and _no_args(first.expr):
+            m = self.lookup(first.expr.name)
+            if isinstance(m, MethodIR) and not m.partial and not m.params and not m.defaults:
+                name = self.user_guard(m.body, 1)
+        if name is None or not all(s.kind == "if" and not s.negated and not s.orelse and s.cond is not None
+                                   and s.cond.kind == "ivar" and s.cond.value == name for s in stmts[1:]):
+            return None
+        return name
+
+    def gem_macros(self) -> str:
+        """Why a class-level line in the ancestry of the controller may set the user before the check ("" when none does):
+        a gem's macro or module (`load_resource`), or a callback passed as `&something`."""
+        project = self.project
+        todo, seen = list(project.ancestors(self.cls)), set()
+        elsewhere = class_code(project)
+        for target in [*todo, *(["*controller"] if any(a.startswith("ActionController::") for a in todo) else [])]:
+            for file, code in elsewhere.get(target, ()):
+                why = self._macros(code, self.cls, [], file, todo, set(), nested=False)
+                if why:
+                    return why
+        while todo:
+            name = todo.pop(0)
+            if name in seen:
+                continue
+            seen.add(name)
+            info = project.classes.get(name)
+            if info is None:
+                if not _known_module(name):
+                    return f"{name} is not in the project and may set the user"
+                continue
+            todo += info.extends
+            for hook in _HOOKS:
+                # as an instance method it is the hook of a class that extends the module
+                for m in (info.singleton_methods.get(hook), info.methods.get(hook)):
+                    if m is not None and not self._harmless_hook(m, info.defs[0].nesting + [name], todo):
+                        return f"{name}.{hook} ({m.file}:{m.line}) may set the user"
+            for d in info.defs:
+                why = self._macros(d.body + d.concern_included, name, d.nesting + [d.name], d.file, todo, set())
+                if why:
+                    return why
+        return ""
+
+    def _harmless_hook(self, m: MethodIR, nesting: list[str], todo: list) -> bool:
+        """`def self.included(base)` that only adds view helpers, or mixes modules of the project into `base` (they are
+        put on `todo` to be read), also under `if base.respond_to?(...)`, and `super`. Any other call may run a gem's
+        macro."""
+        if m.partial or m.defaults or len(m.params) != 1:
+            return False
+
+        def on_base(e: Expr | None) -> bool:
+            return e is not None and e.kind == "lvar" and e.value == m.params[0]
+
+        def harmless(s: Stmt) -> bool:
+            if s.kind == "if":
+                c = s.cond
+                return (c is not None and c.kind == "call" and c.name == "respond_to?" and on_base(c.receiver)
+                        and _literal_args(c) and not s.rescues and not s.ensure
+                        and all(map(harmless, s.then + s.orelse)))
+            e = _value(s)
+            if e is None:
+                return s.kind == "return"
+            if _is_super(e):
+                return e.block is None and all(map(on_base, e.args))
+            if e.kind != "call" or not on_base(e.receiver) or e.block is not None or e.block_pass is not None:
+                return False
+            name, args = _sent(e)
+            if name in ("helper_method", "helper"):
+                return all(a.kind in ("sym", "str", "const") for a in args)
+            if name not in _MIXINS:
+                return False
+            for a in args:
+                mod = self.project.resolve_const(str(a.value), nesting) if a.kind == "const" else None
+                if mod is None:
+                    return False
+                todo.append(mod)
+            return True
+
+        return all(map(harmless, m.body))
+
+    def _macros(self, stmts: list[Stmt], cls: str, nesting: list[str], file: str, todo: list, read: set,
+                nested: bool = True) -> str:
+        for e in _class_run(stmts, nested):
+            name, args = _sent(e)
+            where = f"{name} ({file}:{e.line})"
+            if name not in _MIXINS and not name.endswith("?") and any(
+                    a.kind == "self" for a in [*args, *e.kwargs.values()]):
+                return f"{where} is given the controller class and may set the user"
+            if not _self_call(e):
+                continue
+            if _CALLBACK_MACRO.match(name):
+                if e.block_pass is not None and "after" not in name and not name.startswith("skip_"):
+                    return f"{where} passes a callback that cannot be read"
+            elif name in _MIXINS:
+                for a in args:
+                    text = str(a.value).lstrip(":") if a.kind == "const" else None
+                    mod = self.project.resolve_const(str(a.value), nesting) if text else None
+                    if mod is not None:
+                        todo.append(mod)
+                    elif not (_known_module(text) if text else a.kind == "self" or _url_helpers(a)):
+                        return f"{where} of a module that is not in the project and may set the user"
+            elif name in _SENDS:
+                return f"{where} with a computed name may set the user"
+            elif name not in _CLASS_MACROS:
+                m = self.project.find_method(cls, name, singleton=True)
+                if m is None or m.partial:
+                    return f"{where} is not in the project and may set the user"
+                if id(m) not in read:
+                    read.add(id(m))
+                    if len(read) > 50:
+                        return f"{where} starts too long a chain of macros to read"
+                    if any(x.kind == "call" and _CALLBACK_MACRO.match(x.name) for s in walk_stmts(m.body)
+                           for x in stmt_exprs(s)):
+                        return f"{where} declares callbacks of its own, which are not read"
+                    if any(_is_super(x) for s in walk_stmts(default_stmts(m) + m.body) for y in stmt_exprs(s)
+                           for x in expr_tree(y)):
+                        return f"{where} calls a `super` that is not read and may set the user"
+                    why = self._macros(m.body, cls, nesting, m.file, todo, read)
+                    if why:
+                        return why
+        return ""
+
+    def unread_code(self, methods: list, stmts: list[Stmt], names: list[str] = (), line: int = 0) -> str:
+        """Why callback code may set any ivar: `methods`, the code `stmts`, the methods called `names` and everything
+        they call. It is so when one makes a receiver-less call that is neither the project's (then its code is read
+        too) nor a known method of a controller or Kernel. A work list, so a long chain of helpers is no deep recursion."""
+        todo, read = list(methods), set()
+        why = self._unread_stmts(stmts, todo)
+        for name in names:
+            why = why or self._unread_call(name, line, todo)
+        while todo and not why:
+            m = todo.pop()
+            if id(m) not in read:
+                read.add(id(m))
+                why = self._unread_method(m, todo)
+        return why
+
+    def _unread_stmts(self, stmts: list[Stmt], todo: list) -> str:
+        for st in walk_stmts(stmts):
+            targets = [st.target] if st.kind in ("assign", "opassign") else []
+            for e in stmt_exprs(st):
+                if not _self_call(e) or e.name == "super":
+                    continue                # `_unread_method` follows `super`: it needs the method's name
+                name, _ = _sent(e)
+                why = self._unread_call(name + "=" if any(e is t for t in targets) else name, e.line, todo)
+                if why:
+                    return why
+        return ""
+
+    def _unread_call(self, name: str, line: int, todo: list) -> str:
+        project = self.project
+        if name in _SENDS:
+            return f"a call with a computed name (line {line})"
+        found: list[MethodIR] = []
+        eng = engine(project)
+        line_of, mine = project.ancestors(self.cls), False
+        for n in eng.alias_names(name):
+            m = project.find_method(self.cls, n)
+            found += [m] if m is not None else []
+            found += outside_methods(project, self.cls, n)
+            # a `define_method` anywhere is read, but only one of this controller's own makes the name known here
+            defined = eng.dyn.get(n, [])
+            todo += defined
+            mine = mine or any(d.owner in line_of for d in defined)
+        todo += found
+        if found or mine or name in _PLAIN_CALLS or name.endswith(_PLAIN_SUFFIXES) or name in self._own_declared():
+            return ""
+        return f"{name} (line {line}) is not in the project and may set it"
+
+    def _own_declared(self) -> set:
+        """Names `delegate`, `attr_reader` ... define in the controller itself or a module or class it comes from."""
+        key = ("proven_own_declared", self.cls)
+        hit = self.project.cache.get(key)
+        if hit is None:
+            hit = self.project.cache[key] = set()
+            for a in self.project.ancestors(self.cls):
+                info = self.project.classes.get(a)
+                for d in info.defs if info is not None else ():
+                    hit |= _declared_in(d.body + d.concern_included)
+        return hit
+
+    def _unread_method(self, m: MethodIR, todo: list) -> str:
+        if m.partial:
+            return f"{m.name} ({m.file}:{m.line}) cannot be read"
+        stmts = default_stmts(m) + m.body
+        if any(e.kind == "other" and e.value == "super" or _self_call(e) and e.name == "super"
+               for st in walk_stmts(stmts) for e in stmt_exprs(st)):
+            line = self.project.ancestors(self.cls)
+            above = line[line.index(m.owner) + 1:] if m.owner in line else []
+            parent = next((self.project.classes[a].methods[m.name] for a in above
+                           if a in self.project.classes and m.name in self.project.classes[a].methods), None)
+            if parent is None:
+                return f"super in {m.name} ({m.file}:{m.line}) is not in the project and may set it"
+            todo.append(parent)
+        return self._unread_stmts(stmts, todo)
+
+    def own_login(self, name: str) -> str | None:
+        """The ivar callback `name` checks, when it is a project's own login check."""
+        # `session` / `cookies` of the project's own are not the ones Rails keeps the login in
+        m = self.lookup(name) if self.framework == "rails" and all(map(self.rails_own, ("session", "cookies"))) else None
+        if not isinstance(m, MethodIR) or m.partial or m.params or m.defaults:
+            return None
+        return self.user_guard(m.body)
+
+    @staticmethod
+    def own_login_slots(ivar: str) -> frozenset:
+        """What earlier code may not touch: the ivar, any write to it that is not certainly the session's user, and
+        every session and cookie key (the setter may read any of them)."""
+        return frozenset({ivar, loose(ivar), "session:*", "cookies:*"})
 
     # -- the authenticators ---------------------------------------------------------------------------------------------
     def body(self, stmts: list[Stmt], setters: set, depth: int = 0) -> bool:
