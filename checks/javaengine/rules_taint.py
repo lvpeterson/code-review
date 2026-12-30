@@ -15,8 +15,8 @@ _UNRESOLVED = (" (unresolved)", " (reflection)")
 
 # Added to every scan the taint rules run on: what they can get wrong or miss. The README says the same at length.
 LIMITS_NOTE = (
-    "A certain injection finding may still be blocked by the app's own filter or check: the scanner does "
-    "not recognise those, so look for one on the path. "
+    "A certain injection finding may still be blocked by the app's own filter or check: the scanner "
+    "recognises only some of those (they give REVIEW), so look for one on the path. "
     "Injection rules (SQL, command, path, SSRF) can miss a flow through: second-order (stored) data; "
     "a Feign client with a URI parameter; sort input in a Sort or Pageable object (ORDER BY, "
     "JAVA-INJ-002, not built); a Lombok @Builder object handed to a thread; exception messages (from "
@@ -36,6 +36,11 @@ def _cause(hit, cut: dict) -> str:
     value = hit.taint
     if hit.sink.review:
         return hit.sink.review
+    if value.all_filtered:
+        helpers = sorted({h for _, h in value.filtered})
+        named = ", ".join(f"{h}(...)" for h in helpers[:3]) + (" and others" if len(helpers) > 3 else "")
+        return (f"the app's own {named} {'checks or cleans' if len(helpers) == 1 else 'check or clean'} this value "
+                "first; the scan does not judge whether that stops an attack, so read it")
     for h in value.hops:
         if h.text.endswith(" (unknown receiver)"):
             call = h.text.removeprefix("source: ").removesuffix(" (unknown receiver)")

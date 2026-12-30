@@ -14,6 +14,7 @@ from typing import Callable
 from checks.javaengine import taint_tables
 from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types
 from checks.javaengine.jtypes import TypeEnv
+from checks.javaengine.own_filter import OwnFilters, hands_on
 from checks.javaengine.taint_tables import ALL, RECV, Sink
 
 METHOD_STEPS = 200_000     # IR nodes per method walk
@@ -213,6 +214,15 @@ def _either_host(a: "Taint", b: "Taint") -> frozenset[str] | None:
     return (a.host_from or frozenset()) | (b.host_from or frozenset())
 
 
+def _both_filtered(a: "Taint", b: "Taint", origins: frozenset[Origin]) -> frozenset:
+    """An origin in both values stays filtered only if it is in both; one in a single value keeps its mark."""
+    if not a.filtered and not b.filtered:
+        return frozenset()
+    in_a, in_b = {o for o, _ in a.filtered}, {o for o, _ in b.filtered}
+    return frozenset((o, h) for o, h in a.filtered | b.filtered
+                     if o in origins and (o in in_a or o not in a.origins) and (o in in_b or o not in b.origins))
+
+
 def _origin_key(o: Origin) -> tuple:
     return (o.file, o.line, o.kind, o.label)
 
@@ -238,6 +248,16 @@ class Taint:
     # holds request input, the request does not choose the host. Empty: nothing left to ask.
     host_from: frozenset[str] | None = None
     host_ends: bool = False   # with `host_from`: a `/` or `?` already ended the host, text added later cannot move it
+    # (origin, helper) for each origin one of the app's own filters looked at on every way here
+    filtered: frozenset[tuple[Origin, str]] = frozenset()
+
+    @property
+    def all_filtered(self) -> bool:
+        return bool(self.filtered) and self.origins <= {o for o, _ in self.filtered}
+
+    def through_filter(self, helpers) -> "Taint":
+        """This value after the app's own `helpers` looked at it."""
+        return replace(self, filtered=self.filtered | {(o, h) for o in self.origins for h in helpers})
 
     @property
     def host_done(self) -> bool:
@@ -259,7 +279,7 @@ class Taint:
                      min(a.hops, b.hops, key=_hops_key), a.normal and b.normal, a.rewritten or b.rewritten,
                      a.fixed_host and b.fixed_host, a.reshaped or b.reshaped, a.configured or b.configured,
                      a.bare_base or b.bare_base, _either_host(a, b),
-                     (a.host_ends or a.host_done) and (b.host_ends or b.host_done))
+                     (a.host_ends or a.host_done) and (b.host_ends or b.host_done), _both_filtered(a, b, origins))
 
     def clean_for(self, cls: str) -> bool:
         return cls in self.cleansed or (cls == "ssrf" and _HOST in self.cleansed)
@@ -336,10 +356,20 @@ def _merge_state(*states: dict) -> dict:
     return out
 
 
+def _marked_as(state: dict, going_on: dict) -> dict:
+    """`state` of a way that ended, with the filter marks of the way that goes on."""
+    out = dict(state)
+    for k, v in state.items():
+        marks = {x for x in going_on[k].filtered if x[0] in v.origins} if going_on.get(k) is not None else set()
+        if marks:
+            out[k] = replace(v, filtered=v.filtered | marks)
+    return out
+
+
 def _shape(state: dict) -> dict:
     """What a loop must stop changing (hop trails do not count)."""
     return {k: (v.origins, v.cleansed, v.via_unknown, v.truncated, v.normal, v.rewritten, v.fixed_host,
-                v.reshaped, v.configured, v.bare_base, v.host_from, v.host_ends)
+                v.reshaped, v.configured, v.bare_base, v.host_from, v.host_ends, v.filtered)
             for k, v in state.items()}
 
 
@@ -474,6 +504,7 @@ class _Walk:
         self.index = env.index
         self.fields, self.on_call = fields, on_call
         self.steps = 0
+        self.later: list[tuple[list, int]] = []    # per open block: its statements and the next one
         self.state: dict[str, Taint] = {k: v for k, v in seeds.items() if v is not None}
         self.scopes: list[dict] = [{p.name: None for p in m.params}]
         for name in seeds:
@@ -626,22 +657,28 @@ class _Walk:
             self.drive(self.block_steps(stmts))
             return
         self.push()      # no `if` here: a direct loop costs one frame less per level of `try`, loop or block
+        self.later.append((stmts or [], 0))
         try:
-            for s in stmts or []:
+            for i, s in enumerate(stmts or []):
+                self.later[-1] = (stmts, i + 1)
                 self.stmt(s)
         finally:
+            self.later.pop()
             self.pop()
 
     def block_steps(self, stmts: list | None):
         self.push()
+        self.later.append((stmts or [], 0))
         try:
-            for s in stmts or []:
+            for i, s in enumerate(stmts or []):
+                self.later[-1] = (stmts, i + 1)
                 if s.get("k") == "if":
                     self.step()
                     yield self.if_steps(s)
                 else:
                     self.stmt(s)
         finally:
+            self.later.pop()
             self.pop()
 
     def branch(self, start: dict, run: Callable[[], object]) -> dict:
@@ -713,13 +750,35 @@ class _Walk:
         start = dict(self.state)
         passed = start if guard is None else {**start, guard[0]: guard[1]}    # where `startsWith` held
         before = dict(self.elements)
-        self.state = dict(start if negated else passed)
+        leaves = _leaves(s.get("then"))
+        checked = self.own_filters(cond, True, start, s.get("else"))
+        if leaves and checked and not s.get("else"):       # what follows is the other side
+            after = [x for stmts, i in self.later for x in stmts[i:]]
+            checked = {k: v for k, v in checked.items() if not hands_on(after, k)}
+        unchecked = self.own_filters(cond, False, start, s.get("then"))
+        self.state = self.looked_at(start if negated else passed, checked)
         yield self.block_steps(s.get("then"))
         then = self.state
         of_then, self.elements = self.elements, dict(before)
-        self.state = dict(passed if negated else start)
+        self.state = self.looked_at(passed if negated else start, unchecked)
         yield self.block_steps(s.get("else"))
         other = self.state
+        if leaves and unchecked:           # what left cannot undo the check for what goes on
+            then = _marked_as(then, other)
+        elif not leaves and checked and _leaves(s.get("else")):
+            other = _marked_as(other, then)
+        elif not leaves and (checked or unchecked):
+            # Both ways go on with the value: the check refused nothing.
+            for name in {*checked, *unchecked}:
+                if then.get(name) is not None and other.get(name) is not None:
+                    helpers = checked.get(name, frozenset()) | unchecked.get(name, frozenset())
+                    kept = start[name].filtered
+                    for state in (then, other):
+                        for k, v in state.items():
+                            gone = {(o, h) for o, h in v.filtered if h in helpers and (o, h) not in kept
+                                    and o in start[name].origins}
+                            if gone:
+                                state[k] = replace(v, filtered=v.filtered - gone)
         if _leaves(s.get("else")):
             self.elements = of_then
         elif not _leaves(s.get("then")):
@@ -728,6 +787,18 @@ class _Walk:
             self.state = other
         else:
             self.state = _merge_state(then, other)
+
+    # -- the app's own filters -------------------------------------------
+
+    def own_filters(self, cond: dict | None, value: bool, state: dict, otherwise: list | None) -> dict:
+        """The tainted variables one of the app's own helpers checked where `cond` is `value`, unless
+        the other side (`otherwise`) uses them too."""
+        found = OwnFilters.of(self.index).decided(self.f, self.t, self.m, cond, value)
+        return {k: v for k, v in found.items() if v and state.get(k) is not None and not hands_on(otherwise, k)}
+
+    @staticmethod
+    def looked_at(state: dict, checked: dict) -> dict:
+        return {**state, **{k: state[k].through_filter(v) for k, v in checked.items()}}
 
     # -- the path guard --------------------------------------------------
 
@@ -2254,7 +2325,9 @@ def analyze_method(env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds: dict[
     cut = ""
     env.push()
     try:
-        for s in m.body or []:
+        walk.later.append((m.body or [], 0))
+        for i, s in enumerate(m.body or []):
+            walk.later[-1] = (m.body, i + 1)
             walk.stmt(s)
     except _Cut as stop:
         cut = str(stop)

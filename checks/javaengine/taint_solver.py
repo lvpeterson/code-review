@@ -14,7 +14,8 @@ Review marking: a method whose walk was cut (steps, recursion, loop, parse error
 group did not settle is listed in `SolveResult.cut_methods`, and everything that comes out of it (hits
 found in it, and the values a call to it returns or writes) has `via_unknown` set. A call to it also
 passes its receiver and arguments through, so a part of the method the walk never reached does not
-clean anything. Sinks in such an unreached part are not found, and the note says so."""
+clean anything. Sinks in such an unreached part are not found, and the note says so. A flow whose every input went
+through one of the app's own filters (`own_filter`) needs review too."""
 from __future__ import annotations
 
 import re
@@ -26,6 +27,7 @@ from checks.javaengine import mybatis, taint
 from checks.javaengine.advice import advised, rewritten
 from checks.javaengine.ir import Method, TypeDecl
 from checks.javaengine.jtypes import TypeEnv
+from checks.javaengine.own_filter import OwnFilters
 from checks.javaengine.taint_tables import Sink
 from checks.javaengine.taint import (ALL, CallOutcome, Hop, MethodFacts, Origin, SinkHit, Taint,
                                      analyze_method)
@@ -82,6 +84,7 @@ def certain(hit: SinkHit, cut: dict) -> bool:
     value = hit.taint
     return (bool(value.origins) and all(o.kind in _CERTAIN_KINDS for o in value.origins)
             and not value.via_unknown and not value.truncated and hit.method_key not in cut
+            and not value.all_filtered
             and not (hit.sink.cls == "ssrf" and value.fixed_host))
 
 
@@ -149,7 +152,7 @@ def _shape(value: Taint | None) -> tuple | None:
         return None
     return (value.origins, value.cleansed, value.via_unknown, value.truncated, value.rewritten,
             value.fixed_host, value.reshaped, value.configured, value.bare_base, value.host_from,
-            value.host_ends)
+            value.host_ends, value.filtered)
 
 
 def _signature(s: Summary) -> tuple:
@@ -219,8 +222,8 @@ def _owner(field_key: str) -> str:
     return field_key.rsplit("#", 1)[0]
 
 
-def _compose(actual: Taint, path: Taint, between: tuple[Hop, ...]) -> Taint:
-    """`actual` carried along the path a symbolic value took. A class cleaned before or on the path
+def _compose(actual: Taint, path: Taint, between: tuple[Hop, ...], symbol) -> Taint:
+    """`actual` carried along the path the symbolic value `symbol` took. A class cleaned before or on the path
     stays clean, unless the path rewrote the value after it; the flags add up."""
     before = actual.cleansed - {"path"} if path.rewritten else actual.cleansed
     if path.reshaped:
@@ -231,7 +234,9 @@ def _compose(actual: Taint, path: Taint, between: tuple[Hop, ...]) -> Taint:
                 fixed_host=fixed, reshaped=actual.reshaped or path.reshaped,
                 configured=actual.configured or path.configured, bare_base=actual.bare_base or path.bare_base,
                 host_from=path.host_from if path.fixed_host or not fixed else actual.host_from,
-                host_ends=path.host_ends or actual.host_ends or actual.host_done)
+                host_ends=path.host_ends or actual.host_ends or actual.host_done, filtered=actual.filtered)
+    if path.filtered:
+        out = out.through_filter({h for o, h in path.filtered if o == symbol})
     for h in (*between, *path.hops):
         out = out.hop(h.file, h.line, h.text)
     return out
@@ -539,6 +544,15 @@ class _Solver:
 
     # -- applying a summary at a call site -----------------------------
 
+    def own_filtered(self, owner: TypeDecl, meth: Method, ret: Taint | None) -> Taint | None:
+        """What a helper returns, with each parameter it strips or can refuse marked."""
+        if ret is None:
+            return None
+        filters = OwnFilters.of(self.index)
+        marks = {(o, f"{owner.name}.{meth.name}") for o in ret.origins
+                 if o.kind == "param" and filters.filters(owner, meth, int(o.label))}
+        return replace(ret, filtered=ret.filtered | marks) if marks else ret
+
     def statement(self, f, t: TypeDecl, env: TypeEnv, call: dict, hits: list) -> mybatis.Statement | None:
         """The mapper or repository statement behind a call, if any."""
         obj = call.get("obj")
@@ -633,7 +647,7 @@ class _Solver:
                 out = self.substitute(value, meth, own, caller_own, recv, args, between, call.get("args") or [])
                 return _review(out) if cut else out
 
-            value = sub(summary.ret)
+            value = sub(self.own_filtered(owner, meth, summary.ret))
             written = None
             for k in sorted(summary.fields):
                 v = sub(summary.fields[k], between)
@@ -786,25 +800,26 @@ class _Solver:
             if o.kind == "param":
                 actual = passed(int(o.label))
                 if actual is not None:
-                    out = Taint.merge(out, _compose(actual, value, between))
+                    out = Taint.merge(out, _compose(actual, value, between, o))
             elif o.kind == "field":
                 if recv is not None and _owner(o.label) in own:
                     # An object that is request data filled its own base: that is not configuration.
                     path = replace(value, fixed_host=False, host_from=None) if value.configured else value
-                    out = Taint.merge(out, _compose(recv, path, between))
+                    out = Taint.merge(out, _compose(recv, path, between, o))
                 if o.label in self.live or _owner(o.label) in caller_own:
                     kept.append(o)
             else:
                 kept.append(o)
         if kept:
-            concrete = replace(value, origins=frozenset(kept))
+            concrete = replace(value, origins=frozenset(kept), filtered=frozenset(x for x in value.filtered if x[0] in kept))
             for h in between:
                 concrete = concrete.hop(h.file, h.line, h.text)
             out = Taint.merge(out, concrete)
         if value.truncated:      # origins were dropped: anything passed in may be among them
             out = Taint.merge(out, _join(recv, *args))
             out = replace(value if out is None else out, truncated=True,
-                          origins=frozenset() if out is None else out.origins)
+                          origins=frozenset() if out is None else out.origins,
+                          filtered=frozenset() if out is None else out.filtered)
         return out
 
     def program_of(self, hit: SinkHit, args: list) -> SinkHit:
@@ -853,13 +868,16 @@ class _Solver:
         the inputs of every flow of its kind and takes the highest severity of all."""
         good = [h for h in flows if certain(h, self.cut_methods)]
         chosen = (good or flows)[0]
+        peers = good or [h for h in flows if h.taint.all_filtered == chosen.taint.all_filtered]
         sink = max(flows, key=lambda h: taint._SEVERITY.get(h.sink.severity, 0)).sink
-        origins = set(chosen.taint.origins)
-        for h in good or flows:
+        origins, filtered = set(chosen.taint.origins), set(chosen.taint.filtered)
+        for h in peers:
+            filtered |= h.taint.filtered
             for o in sorted(h.taint.origins, key=taint._origin_key):
                 if len(origins) < taint.MAX_ORIGINS:
                     origins.add(o)
-        return replace(chosen, sink=sink, taint=replace(chosen.taint, origins=frozenset(origins)))
+        return replace(chosen, sink=sink, taint=replace(
+            chosen.taint, origins=frozenset(origins), filtered=frozenset(x for x in filtered if x[0] in origins)))
 
     def run_seed(self, seed: Seed, late: bool = False) -> None:
         """Walk an entry method with its real taint. `late` is for one the time budget left
@@ -949,12 +967,13 @@ class _Solver:
         # a parameter still open here belongs to a caller nobody knows
         value = _settle_host(value, lambda label: [value if label.isdigit() else fields.get(label)])
         concrete = frozenset(o for o in value.origins if o.kind not in _SYMBOLIC)
-        out = replace(value, origins=concrete) if concrete else None
+        out = replace(value, origins=concrete,
+                      filtered=frozenset(x for x in value.filtered if x[0] in concrete)) if concrete else None
         for o in sorted(value.origins, key=taint._origin_key):
             if o.kind == "field" and o.label in fields:
-                out = Taint.merge(out, _compose(fields[o.label], value, ()))
+                out = Taint.merge(out, _compose(fields[o.label], value, (), o))
         if out is None and value.truncated:      # a dropped origin may be the tainted one
-            out = replace(value, origins=frozenset())
+            out = replace(value, origins=frozenset(), filtered=frozenset())
         return out
 
 

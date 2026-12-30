@@ -299,9 +299,20 @@ Building a path or a URL is not a sink; using it is.
 - SSRF stays certain when a helper puts its host argument into the URL with
   `String.format`, `concat` or a `StringBuilder`, or when a fixed host is
   extended with `+=` or `append` inside a branch or loop.
-- The project's own checks are not recognised: a value passed through, or
-  tested by, a home-made filter stays certain, and so does a request sent under
-  a runtime hook that blocks internal addresses.
+- The project's own filters are recognised only in part, and never trusted: the
+  finding stays, as REVIEW, and names the helper. Two shapes count, both for a
+  `String` parameter only. One is a yes-or-no helper that looks at the text
+  (`contains`, `matches`, `startsWith`, an address test) before it gives the
+  answer the caller's `if` goes on with. The other is a helper that hands its
+  argument back only after a check that refuses other texts with a `throw`,
+  `null` or an empty text, or only stripped of attack characters. A helper that
+  picks between two values, falls back to a default, adds a prefix, tests for
+  null, a length or `http://`, or can skip its own check changes nothing.
+- These filters still leave the finding certain: a `void` helper that throws, a
+  check written out in the method itself, one that compares with `equals` or
+  character by character, one stored in a `boolean` first or used in a ternary,
+  one on an expression (`ok(dto.getName())`) or on another variable than the one
+  used, and a runtime hook that blocks internal addresses.
 - An aspect that rewrites the arguments of the methods it wraps gives REVIEW
   when it is bound with `@annotation(...)` and changes the argument in the
   aspect class itself. With any other pointcut, or a value stored in a field
