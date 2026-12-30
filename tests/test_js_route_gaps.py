@@ -74,3 +74,13 @@ def test_the_apps_own_places_come_before_test_files(tmp_path, js_mode):
     files = {"app.js": E + "require(pick());\n", "a.test.js": E + "app[pick()]('/x', h);\n",
              "z.js": "module.exports = require('express').Router();\n"}
     assert [g[0] for g in _gaps(_scan(tmp_path, files, js_mode))] == ["z.js", "a.test.js"]
+
+
+def test_a_nestjs_route_outside_a_controller_is_a_gap(tmp_path, js_mode):
+    files = {
+        "package.json": json.dumps({"dependencies": {"@nestjs/core": "11", "@nestjs/common": "11"}}),
+        "main.ts": "import { NestFactory } from '@nestjs/core';\nimport { AppModule } from './app.module';\n"
+                   "async function start() {\n  const app = await NestFactory.create(AppModule);\n"
+                   "  app.getHttpAdapter().get('/h', (q, s) => s.end());\n  await app.listen(1);\n}\nstart();\n",
+        "app.module.ts": "import { Module } from '@nestjs/common';\n@Module({})\nexport class AppModule {}\n"}
+    assert [(f, n) for f, n, _ in _gaps(_scan(tmp_path, files, js_mode))] == [("main.ts", 5)]

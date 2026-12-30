@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from checks.jsengine import inventory
 from checks.jsengine.bindings import Origin, _Ctx, _parse_sym, origins, resolve_function, resolve_value
 from checks.jsengine.classes import base_origins, classes_of, find_class
-from checks.jsengine.common import call_sites, is_test_file, read_lines, request_fields, unrun
+from checks.jsengine.common import call_sites, is_test_file, read_lines, request_fields, route_gap, unrun
 from checks.jsengine.exprs import chain, nodes, prop_of, text
 from checks.jsengine.ir import ClassIR, FunctionIR, iter_calls
 from checks.jsengine.project import read_jsonc
@@ -2014,6 +2014,8 @@ def _note_registrations(model) -> None:
         rel, line = min(places)
         count = f"1 {one} is" if len(places) == 1 else f"{len(places)} {several} are"
         verb = "apply" if one == "path prefix" else "list"
+        for file, at in places if verb == "list" else ():
+            route_gap(model, file, at, f"a {one} is {how}; what is added that way is not listed")
         note = f"NestJS: {count} {how}, which this scan does not {verb} (first: {rel}:{line})."
         if note not in model.notes:
             model.notes.append(note)
