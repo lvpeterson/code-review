@@ -12,7 +12,7 @@ from checks.php.summaries import Engine, at, depth_limit
 from checks.php.values import TAINTED, const_text, is_built, judge
 from core.models import Finding
 
-SCAN_STEPS = 9_000_000      # nodes walked in a whole project, four to five minutes: the same on every computer
+SCAN_STEPS = 12_000_000     # nodes walked in a whole project, about six minutes: the same on every computer
 LIBRARY_STEPS = 3_500_000   # nodes walked in all when no more functions of a bundled library are begun
 SCAN_SECONDS = 1_200.0      # only a safety stop: what the clock ends differs between runs
 _PLACES = 20

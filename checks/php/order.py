@@ -9,8 +9,11 @@ import re
 from checks.php.files import read
 from checks.php.project import Project
 
-_NAMES = frozenset({"vendor", "lib", "libs", "library", "libraries", "third_party", "third-party", "thirdparty",
-                    "test", "tests", "example", "examples"})
+_LIB, _SURE = 1, 2       # a folder by its name, where an app may keep its own classes too; and one that says more
+_NAMES = {**dict.fromkeys(("lib", "libs", "library", "libraries"), _LIB),
+          **dict.fromkeys(("vendor", "third_party", "third-party", "thirdparty", "test", "tests", "example",
+                           "examples"), _SURE)}
+_NAMESPACE = re.compile(rb"^[ \t]*(?:<\?php\s+)?namespace\s+(\w+)", re.I | re.M)
 _LICENCE = re.compile(r"(?:licen[sc]e|copying)(?:[-_.](?:mit|bsd|apache|[al]?gpl|mpl|isc|lesser|v?\d[\d.]*))*"
                       r"(?:\.(?:txt|md|rst))?", re.I)
 
@@ -33,18 +36,26 @@ def _is_library(folder) -> bool:
 
 
 def bundled(project: Project) -> set[str]:
-    """The files below such a folder. The root of the project says nothing, and when nothing would be left, none are."""
-    known: dict = {"": False}
+    """The files below such a folder. The root of the project says nothing, and when nothing would be left, none are.
+    A file in `lib` with the namespace of the app's other files is the app's own."""
+    known: dict = {"": 0}
 
-    def inside(folder: str) -> bool:
+    def kind(folder: str) -> int:
         if folder not in known:
             above, _, name = folder.rpartition("/")
-            known[folder] = inside(above) or name.lower() in _NAMES or _is_library(project.root / folder)
+            known[folder] = max(kind(above), _NAMES.get(name.lower(), 0))
+            if known[folder] != _SURE and _is_library(project.root / folder):
+                known[folder] = _SURE
         return known[folder]
 
-    rels = {*project.files, *(rel for rel, _ in project.unread)}
-    out = {rel for rel in rels if inside(rel.rpartition("/")[0])}
-    return out if len(out) < len(rels) else set()
+    def spaces(rel: str) -> set:
+        file = project.files.get(rel)
+        return {n.lower() for n in _NAMESPACE.findall(file.tree.text)} if file is not None else set()
+
+    kinds = {rel: kind(rel.rpartition("/")[0]) for rel in {*project.files, *(rel for rel, _ in project.unread)}}
+    own = {name for rel, found in kinds.items() if not found for name in spaces(rel)}
+    out = {rel for rel, found in kinds.items() if found == _SURE or found and not spaces(rel) & own}
+    return out if len(out) < len(kinds) else set()
 
 
 def ordered(project: Project, last: set[str]) -> list[str]:

@@ -80,6 +80,18 @@ def test_a_folder_with_such_a_name_comes_last(write, folder):
     assert order.bundled(php.build(write({f"in/{folder}/f.php": "<?php", "z.php": "<?php"}))) == {f"in/{folder}/f.php"}
 
 
+NAMED = "<?php\nnamespace %s;\nclass A {}\n"
+
+
+def test_the_apps_own_classes_in_a_lib_folder_are_its_own(write):
+    project = php.build(write({"z.php": NAMED % "Shop", "lib/Shop/a.php": NAMED % "shop\\Mail",
+                               "lib/Log/a.php": NAMED % "Log", "lib/b.php": "<?php",
+                               # these say more than the name of the folder
+                               "lib/Fork/a.php": NAMED % "Shop", "lib/Fork/LICENSE": "MIT",
+                               "tests/a.php": NAMED % "Shop\\Tests", "lib/Shop/tests/a.php": NAMED % "Shop"}))
+    assert order.bundled(project) == {"lib/Log/a.php", "lib/b.php", "lib/Fork/a.php", "tests/a.php", "lib/Shop/tests/a.php"}
+
+
 def test_the_licence_of_the_app_itself_says_nothing(write):
     assert not order.bundled(php.build(write({"LICENSE": "MIT", "composer.json": '{"name": "x/y"}', "z.php": "<?php"})))
 

@@ -331,10 +331,11 @@ is not judged.
   libraries, tests and examples last. Such a file is known by its folder: one
   named `lib`, `libs`, `library`, `vendor`, `third_party`, `test`, `example`
   and the like, or one below the root with a licence file (`LICENSE`,
-  `COPYING.txt`) or the `composer.json` of a package. This is a guess. Library
+  `COPYING.txt`) or the `composer.json` of a package. This is a guess. A file
+  in `lib` with the namespace of the app's other files is the app's own. Library
   code that an own page calls is followed with that page.
-- Following stops after a fixed amount of work (9 million steps, about four to
-  five minutes), so two scans of the same code give the same findings on a
+- Following stops after a fixed amount of work (12 million steps, about six
+  minutes), so two scans of the same code give the same findings on a
   fast and on a slow computer. After 3.5 million steps no more library
   functions are begun, so a large library is followed only in part, and what
   only such a function puts in a property is unknown. A scan note names the
