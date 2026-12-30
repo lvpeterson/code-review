@@ -7,23 +7,22 @@ import json
 import re
 
 from checks.php.files import read
-from checks.php.parse import Tree
+from checks.php.parse import Tree, walk
 from checks.php.project import Project
 
 _LIB, _SURE = 1, 2       # a folder by its name: an app may keep its own classes there too; it leaves no doubt
 _NAMES = {**dict.fromkeys(("lib", "libs", "library", "libraries"), _LIB),
           **dict.fromkeys(("vendor", "third_party", "third-party", "thirdparty", "test", "tests", "example",
                            "examples"), _SURE)}
-# files that an app has and a library has not; a folder with one is an app, whatever its licence or composer.json says
+# files that an app has and a library has not, in small letters; a folder with one is an app, whatever its licence or composer.json says
 _ENTRIES = ("index.php", "public/index.php", "web/index.php", "www/index.php", "htdocs/index.php", "webroot/index.php",
             "artisan", "bin/console", "spark", "yii", "routes/web.php", "routes/api.php", "config/routes.php",
             "config/routes.yaml", "app/config/routes.php")
 _REQUEST = re.compile(rb"\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b|\bINPUT_(?:GET|POST|COOKIE)\b|php://input", re.I)
-_LOOKED_AT = 100         # places in one file
 _NAMED = frozenset({"function_definition", "method_declaration", "class_declaration", "trait_declaration",
                     "enum_declaration", "interface_declaration", "anonymous_class"})
-_NAMESPACE = re.compile(rb"^[ \t]*(?:<\?php\s+)?namespace\s+(\w+)", re.I | re.M)
-_LICENCE = re.compile(r"(?:licen[sc]e|copying)(?:[-_.](?:mit|bsd|apache|[al]?gpl|mpl|isc|lesser|v?\d[\d.]*))*"
+_NAMESPACE = re.compile(rb"^[ \t]*(?:<\?php\s+)?(?:declare[^;\n]{0,40};[ \t]*)?namespace\s+(\w+)", re.I | re.M)
+_LICENCE = re.compile(r"(?:licen[sc]e|copying)(?:[-_.](?:mit|bsd|apache|[al]?gpl|mpl|isc|lesser|v?\d+))*"
                       r"(?:\.(?:txt|md|rst))?", re.I)
 
 
@@ -46,19 +45,27 @@ def _is_library(folder) -> bool:
 
 def _reads_request(tree: Tree) -> tuple[bool, bool]:
     """(the code reads what the client sent, it does so outside every named function: it is a page)."""
-    reads = False
-    for count, match in enumerate(_REQUEST.finditer(tree.text)):
-        if count == _LOOKED_AT:
-            return True, True       # in doubt it is the app's
-        node = tree.root.descendant_for_byte_range(match.start(), match.end())
-        if node is None or node.type == "comment":
-            continue
-        reads = True
-        while node is not None and node.type not in _NAMED:
-            node = node.parent
-        if node is None:
-            return True, True
+    reads, named = False, 0         # where the last named function ends
+    if not _REQUEST.search(tree.text):
+        return False, False
+    for node in walk(tree.root):
+        if node.type in _NAMED:
+            named = max(named, node.end_byte)
+        elif node.type != "comment" and (node.type == "variable_name" or not node.child_count) \
+                and _REQUEST.search(tree.text, node.start_byte, node.end_byte):
+            reads = True
+            if node.start_byte >= named:
+                return True, True
     return reads, False
+
+
+def _has(folder, parts: list[str]) -> bool:
+    """Whether the folder holds such a file. The case does not matter, so the answer is the same on every system."""
+    try:
+        found = [p for p in folder.iterdir() if p.name.lower() == parts[0]]
+        return any(_has(p, parts[1:]) if parts[1:] else p.is_file() for p in found)
+    except OSError:
+        return False
 
 
 def bundled(project: Project) -> set[str]:
@@ -80,7 +87,7 @@ def bundled(project: Project) -> set[str]:
                 apps.add("/".join(folders[:i]))
 
     def is_app(folder: str) -> bool:
-        return folder in apps or any((project.root / folder / entry).is_file() for entry in _ENTRIES)
+        return folder in apps or any(_has(project.root / folder, entry.split("/")) for entry in _ENTRIES)
 
     def kind(folder: str) -> tuple[int, bool]:
         """(what its name says, whether a licence or a package there or above says that it is a library)."""

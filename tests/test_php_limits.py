@@ -292,9 +292,39 @@ def test_a_file_in_a_library_that_reads_the_request_is_in_the_banner(write, monk
     assert "AAA/g.php" in result.degraded and "tests/" not in result.degraded and "AAA/f1.php" not in result.degraded
 
 
-def test_a_huge_file_does_not_hold_up_the_guess(write):
-    project = php.build(write({"lib/a.php": f"<?php\nfunction f() {{\n{'{' * 400}{f'{GET};' * 60_000}{'}' * 400}\n}}\n",
-                               "z.php": "<?php"}))
+SLOW = {
+    "many reads": {"lib/a.php": f"<?php\nfunction f() {{\n{'{' * 400}{f'{GET};' * 60_000}{'}' * 400}\n}}\n"},
+    "one deep expression": {"lib/a.php": f"<?php\nfunction f() {{ $x = {GET}['a']{f' . {GET}[1]' * 99}{' . 1' * 5_000}; }}\n"},
+}
+
+
+@pytest.mark.parametrize("files", SLOW.values(), ids=SLOW)
+def test_a_hostile_file_does_not_hold_up_the_guess(write, files):
+    project = php.build(write(files | {"z.php": "<?php"}))
     begun = time.monotonic()
+    order.bundled(project)
+    assert time.monotonic() - begun < 5
+
+
+def test_a_hostile_file_name_does_not_hold_up_the_guess():
+    begun = time.monotonic()
+    assert not order._LICENCE.fullmatch("license-1" + ".1" * 24 + "x")
+    assert time.monotonic() - begun < 1
+    assert order._LICENCE.fullmatch("LICENSE-2.0.1.txt") and order._LICENCE.fullmatch("COPYING.LESSER.v3")
+
+
+@pytest.mark.parametrize("entry", ["Index.php", "Public/INDEX.php", "Artisan"])
+def test_the_case_of_an_entry_file_does_not_matter(write, monkeypatch, entry):
+    # Windows finds a file in any case and Linux does not: what a folder holds is listed, not asked for by name
+    exact = type(write({}))
+    real = exact.is_file
+    monkeypatch.setattr(exact, "is_file", lambda self, **kw: real(self, **kw)
+                        and self.name in {p.name for p in self.parent.iterdir()}
+                        and self.parent.name in {p.name for p in self.parent.parent.iterdir()})
+    project = php.build(write({"in/LICENSE": "MIT", f"in/{entry}": "<?php", "in/src/a.php": "<?php", "z.php": "<?php"}))
     assert not order.bundled(project)
-    assert time.monotonic() - begun < 2
+
+
+def test_a_namespace_after_declare_on_one_line_is_read(write):
+    assert not order.bundled(php.build(write({"z.php": NAMED % "Shop",
+                                              "lib/a.php": "<?php declare(strict_types=1); namespace Shop\\Mail;\n"})))

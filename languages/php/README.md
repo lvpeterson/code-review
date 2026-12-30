@@ -333,7 +333,8 @@ is not judged.
   or one below the root with a licence file (`LICENSE`, `COPYING.txt`) or the
   `composer.json` of a package. Library code that an own page calls is followed
   with that page.
-- This is a guess, and in doubt a file is the app's own:
+- This is a guess, and in doubt a file is the app's own (folders named `vendor`
+  are not read at all):
   - A licence or a `composer.json` does not count when the folder has an entry
     file (`index.php`, `public/index.php`, `artisan`, `bin/console`,
     `routes/web.php` and the like) or a page that reads the request.
