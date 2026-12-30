@@ -17,26 +17,26 @@ from __future__ import annotations
 from pathlib import Path
 
 from checks.javaengine import (entry_points, frameworks, project, routes_jaxrs, routes_servlet,
-                               routes_spring, rules_auth, rules_coverage)
+                               routes_spring, rules_auth, rules_coverage, rules_taint)
 from checks.javaengine.findings import java_finding
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
 from core.registry import register
 
 _KINDS = ("spring", "webflux", "jaxrs", "servlet", "java")
-_NOT_SPRING = ("Only routes and authentication were checked in this Java code: the injection, IDOR, "
-               "validation and configuration checks run for Spring projects only, so no finding there "
-               "is not proof of safety.")
+_NOT_SPRING = ("Only routes, authentication and injection (SQL, command, path, SSRF) were checked in this Java "
+               "code: the IDOR, validation, redirect, deserialization and configuration checks run for Spring "
+               "projects only, so no finding there is not proof of safety.")
 
 
-def _guarded(model, name: str, fn, lost: str = ""):
+def _guarded(model, name: str, fn, lost: str = "", missing: str = "its findings are missing"):
     # One crashing rule module must not hide the others; say so in the report.
     try:
         return fn()
     except Exception as exc:  # noqa: BLE001
         note = (f"{lost} failed ({type(exc).__name__}: {exc}): its routes are not listed and their "
                 "authentication was not checked") if lost else \
-            f"{name} failed ({type(exc).__name__}: {exc}); its findings are missing"
+            f"{name} failed ({type(exc).__name__}: {exc}); {missing}"
         if note not in model.notes:
             model.notes.append(note)
         reason = f"{name} failed ({type(exc).__name__})"
@@ -109,6 +109,8 @@ def _results(model) -> dict:
         for r in routes:    # the auth rules crashed: a route without a verdict is not a clean one
             r.meta.setdefault("auth", {"state": "unknown", "source": "",
                                        "reason": "authentication was not resolved", "ignored": False})
+        findings += _guarded(model, "rules_taint", lambda: rules_taint.check(model, routes),
+                             missing="taint analysis failed and no injection finding was checked")
     for r in routes:
         _report_verdict(r)
     findings += _guarded(model, "rules_coverage", lambda: rules_coverage.check(model, routes))
