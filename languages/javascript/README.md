@@ -293,14 +293,27 @@ Read the first list before trusting a `protected` result. It holds with both swi
 - an Express error handler is left `unknown` although it is harmless: a function it gives the response
   to only sets headers or logs, or is also what routes send their answers with (`send(res, 200, data)`),
   or it calls a member of the request that Express does not define (`req.flash(..)`, `req.t(..)`);
+- an error handler that goes on is in a spread list the scanner cannot read, which counts as a list
+  without one: `app.use(...load('errors'))`, `app.use(...names.map((n) => make(n)))`,
+  `(a, ...errs) => a.use(...errs)`, `...require('pkg')`;
+- an error handler answers with a route's handler that is registered only through a list or a table
+  (`const chain = [validate, show]; app.get('/a', chain)`, `table.forEach((r) => app.get(r.path, r.run))`),
+  so that the scanner does not know `show` as a handler;
+- an error handler goes on by a function kept on the request and run indirectly
+  (`(req.goOn || noop)()`, `req.hooks.forEach((f) => f())`, `_.defer(req.goOn)`), by a `next` kept outside
+  the request (`AsyncLocalStorage`, a `Map`, a variable of the module, an event), or after a labelled
+  block that it leaves by `break`;
 - an error handler that goes on is in a list the scanner does not find behind its name (an entry taken
   by destructuring or kept in a variable of its own, a list filled by `push.apply` or `Object.assign`,
-  `Object.values` of an object that is not written out), in an object built with
+  `Object.values` of an object that is not written out, `Array.of`, `new Array`, `flatMap`, `reduce`,
+  a list made by a package or kept in a class field), in an object built with
   `...require('./err')` or `Object.assign(exports, ..)`, or is picked by a run-time key or added in a
   `forEach`;
 - an error handler that goes on is added by a function of the project that is given the app by another
   one (`setup(app)` calls `errors(app)`; routes added that way are listed as `unknown`), or whose call
-  is not followed: `module.exports = f; module.exports.errors = (app) => ..`,
+  is not followed: `module.exports = f; module.exports.errors = (app) => ..`, a method or constructor of
+  a class that another CommonJS file exports (`module.exports = class { static register(app) {..} }`),
+  `const use = (m) => app.use(m)`,
   `register.call(null, app)`, `(0, require('./errors'))(app)`, `(a || b)(app)`,
   `for (const f of [..]) f(app)`, `m.default(app)` through a variable, or the app is passed inside a
   list or an object (`register({app})`);
