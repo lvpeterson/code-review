@@ -1,5 +1,6 @@
 """What is added to an app and cannot be read may hold an error handler that goes on: the guarded
 routes it could affect are REVIEW. Every test runs on both frontends (js_mode)."""
+import re
 from pathlib import Path
 
 import pytest
@@ -15,8 +16,11 @@ _APP = ("const express = require('express');\nconst jwt = require('jsonwebtoken'
 
 
 def _auth(root: Path, js_mode: str, use: str, files: dict) -> dict:
+    given = dict(files)
     files = {"package.json": '{"name":"p","dependencies":{"express":"*","jsonwebtoken":"^9"}}',
              "app.js": _APP + use + "\napp.get('/a', h);\n", **files}
+    if not re.search(r"\bon\b", use + " ".join(given.values())):
+        files["app.js"] = files["app.js"].replace("const on = (err, req, res, next) => next();", "")
     for rel, text in files.items():
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -75,15 +79,18 @@ _ERRS = "module.exports = class { static register(app) { app.use((e, q, r, n) =>
 ])
 def test_what_cannot_be_read_is_review(tmp_path, js_mode, use, files):
     auth = _auth(tmp_path, js_mode, use, files)
+    if not re.search(r"\bon\b|\(\w+, ?\w+, ?\w+, ?\w+\)", use + " ".join(files.values())):
+        assert auth["state"] == "protected", auth  # the project has no error handler of its own
+        return
     assert auth["state"] == "unknown"
-    assert any("app.js:" in r and "error handler" in r for r in auth["reasons"])
+    assert any("error handler" in r for r in auth["reasons"])
 
 
 def test_the_reason_names_the_line(tmp_path, js_mode):
-    auth = _auth(tmp_path, js_mode, "app.use(...load('errors'));", {})
-    line = _APP.count("\n") + 1
-    assert (f"auth auth: what is added to the app at app.js:{line} could not be read; it may hold an error "
-            "handler that lets a refused request go on") in auth["reasons"]
+    auth = _auth(tmp_path, js_mode, "registry.errors = on;", {})
+    line = _APP[:_APP.index("const on")].count("\n") + 1
+    assert any(f"the error handler at app.js:{line} may let a refused request go on" in r
+               for r in auth["reasons"]), auth
 
 
 @pytest.mark.parametrize("handlers", [

@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
-from checks.jsengine import (assumptions, casing, classes, credential_writes, flow, inventory, objuse, table_options,
+from checks.jsengine import (assumptions, casing, classes, credential_writes, flow, harmful, inventory, objuse, table_options,
                              unless, writes)
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, STATE_READERS, key_in, table_class
 from checks.jsengine.bindings import origins, resolve_function, resolve_value
@@ -1150,448 +1150,18 @@ def _match(framework: str, ev: RouterEvent, path: str, dynamic: bool, cased: boo
 
 # -- error handlers that let a refused request go on ------------------------------
 
-def _error_handlers(model, file: str, expr: dict, fn: FunctionIR) -> list:
-    """[(file, function)] of the error handlers (4 parameters) that middleware `expr` may be, or may
-    hold when it is a list."""
-    memo = _memo(model, "jsauth_errexpr")
-    key = (file, id(expr))
-    if key not in memo:
-        memo[key] = []  # cycle guard
-        k = expr.get("k")
-        if k == "arr":
-            memo[key] = [h for i in expr.get("items") or [] for h in _error_handlers(model, file, i, fn)]
-        elif k == "spread":
-            memo[key] = _error_handlers(model, file, expr.get("e") or {}, fn)
-        else:
-            found = origins(model, file, expr, fn)
-            funcs = [(o.file, model.ir[o.file].function(o.key)) for o in found
-                     if o.kind == "func" and o.file in model.ir]
-            memo[key] = [(rel, f) for rel, f in funcs if f is not None and len(f.params) == 4]
-            if any(o.kind == "unknown" for o in found):  # a list in a variable has no origin
-                memo[key] += _listed_handlers(model, file, expr, fn)
-    return memo[key]
+def _judged(model, events) -> tuple[dict, list]:
+    """({id of a node given to `use` or a route: handlers}, handlers that may be added anywhere)."""
+    memo = _memo(model, "jsauth_harmful")
+    if memo.get("events") is not events:
+        memo["events"], memo["found"] = events, harmful.judge(model, events, _may_go_on)
+    return memo["found"]
 
 
-def _listed_handlers(model, file: str, expr: dict, fn: FunctionIR) -> list:
-    """The error handlers of the list that `expr` stands for. An item of it that cannot be read
-    counts as one that goes on."""
-    out: list = []
-    todo = list(_list_items(model, file, expr, fn, set()) or [])
-    while todo:
-        item, rel, g = todo.pop(0)
-        k = item.get("k")
-        if k == "cond":
-            todo += [(item.get(x) or {}, rel, g) for x in ("then", "else")]
-        elif k == "bin" and item.get("op") in ("&&", "||", "??"):
-            todo += [(item.get(x) or {}, rel, g) for x in (("r",) if item["op"] == "&&" else ("l", "r"))]
-        else:
-            out += _error_handlers(model, rel, item, g)
-    return out
-
-
-# -- what is added to an app and cannot be read ----------------------------------
-#
-# It may hold an error handler that goes on, so it counts as one unless it is shown not to.
-
-def _unread_handler(rel: str, expr: dict) -> tuple:
-    """A stand-in for what `expr` adds: 4 nameless parameters, so it may do anything."""
-    line = expr.get("line", 0)
-    return rel, FunctionIR(id=f"<unread>@{line}:{id(expr)}", line=line, params=[ParamIR() for _ in range(4)])
-
-
-def _from_package(o) -> bool:
-    while o is not None:
-        if o.key.startswith("npm:"):
-            return True
-        o = o.base
-    return False
-
-
-def _class_method(model, rel: str, fn: FunctionIR, member: dict) -> list:
-    """[(file, function)] of the method that `member` names on an instance or a class of the project."""
-    base = origins(model, rel, member.get("obj") or {}, fn)
-    hit = classes.find_class(model, base[0]) if len(base) == 1 else None
-    if hit is None:
-        return []
-    crel, cls = hit
-    return [(crel, f) for f in model.ir[crel].functions
-            if f.name == member.get("prop") and cls.line <= f.line <= cls.end_line]
-
-
-def _replaced(model, method: tuple, name: str) -> bool:
-    """Is the method given another value in its class than itself, bound (`this.m = this.m.bind(this)`)?"""
-    rel, m = method
-    for g in model.ir[rel].functions:
-        for n in _nodes(g.body) if g.class_ == m.class_ else []:
-            if n.get("k") in ("assign", "assignx") and (n.get("target") or {}).get("prop") == name:
-                f = (n.get("value") or {}).get("callee") or {}
-                if f.get("prop") != "bind" or (f.get("obj") or {}).get("prop") != name:
-                    return True
-    return False
-
-
-def _shown(model, events, file: str, expr: dict, fn: FunctionIR, seen: set, indirect: bool = False) -> bool:
-    """Is `expr`, given to `use`, shown to hold no error handler that goes on, other than those
-    `_error_handlers` finds behind it? With `indirect` it does not look there, so a function of 4
-    parameters has to be proven here."""
-    k = expr.get("k")
-    if k in ("str", "num", "bool", "null", "tpl", "regex", "obj"):
-        return True
-    if k == "name" and expr.get("id") == "undefined":
-        return True
-    if (file, id(expr)) in seen:
-        return True
-    seen = seen | {(file, id(expr))}
-
-    def all_shown(values, rel, g, ind=indirect) -> bool:
-        return all(_shown(model, events, rel, v, g, seen, ind) for v in values)
-
-    if k == "arr":
-        items = _list_items(model, file, expr, fn, set()) or []
-        return all(_shown(model, events, rel, v, g, seen, indirect) for v, rel, g in items)
-    if k == "spread":
-        return all_shown([expr.get("e") or {}], file, fn)
-    if k == "cond":
-        return all_shown([expr.get(x) or {} for x in ("then", "else")], file, fn)
-    if k == "bin":
-        sides = ("r",) if expr.get("op") == "&&" else ("l", "r")
-        return all_shown([expr.get(x) or {} for x in sides], file, fn)
-    if k in ("await", "assignx"):
-        return all_shown([expr.get("e") or expr.get("value") or {}], file, fn)
-
-    spec = EXPRESS
-
-    def function_shown(rel, g) -> bool:
-        return len(g.params) != 4 or not indirect or not _may_go_on(model, events, rel, g)[0]
-
-    found = origins(model, file, expr, fn)
-    if found and all(o.kind in ("func", "class", "obj", "param") or spec.is_router(o) or _from_package(o)
-                     for o in found):
-        for o in found:
-            if o.kind == "func" and o.file in model.ir:
-                g = model.ir[o.file].function(o.key)
-                if g is None or not function_shown(o.file, g):
-                    return False
-            elif o.kind == "param":
-                given = _param_args(_Ctx(model, spec), o)
-                if not given or not all(_shown(model, events, rel, a, g, seen, True) for rel, g, a in given):
-                    return False
-        return True
-    items = _list_items(model, file, expr, fn, set())
-    if items is not None:
-        return all(_shown(model, events, rel, v, g, seen, True) for v, rel, g in items)
-    if k == "member" and expr.get("prop"):
-        got = _class_method(model, file, fn, expr)
-        if got:  # `_error_handlers` does not find it; one without parameters is a getter
-            return not _replaced(model, got[0], expr["prop"]) and all(
-                g.params and (len(g.params) != 4 or not _may_go_on(model, events, rel, g)[0]) for rel, g in got)
-    if k == "call":
-        hit = resolve_function(model, file, expr.get("callee") or {}, fn)
-        if hit:
-            rel, g = hit
-            back = [n["e"] for n in flow.tree(model.ir[rel], g) if n.get("k") == "return" and n.get("e")]
-            return all(_shown(model, events, rel, v, g, seen, True) for v in back)
-    return False
-
-
-_LAST = 10 ** 9  # the line of what may be added at any time
-
-
-def _statements(body) -> list:
-    return body if isinstance(body, list) else [body]
-
-
-_QUIET_GLOBALS = ("console", "JSON", "String", "Boolean", "process")
-
-
-def _given_away(model, events) -> dict:
-    """{router: [(event, handlers)]}: a stand-in at every call or `new` that is given the app or a
-    router, unless what it calls is shown to add no unread error handler to it."""
-    memo = _memo(model, "jsauth_givenaway")
-    if memo.get("events") is events:
-        return memo["found"]
-    out: dict = {}
-    memo["events"], memo["found"] = events, out
-    ctx = _Ctx(model, EXPRESS)
-    sites = {id(u.site) for evs in events.values() for u in evs if u.site is not None}
-    done: dict = {}
-
-    def routers(rel, e, g) -> list:
-        if e.get("k") not in ("name", "member", "this"):
-            return []
-        got = _router_origins(ctx, rel, e, g)[0]
-        return [i for i in dict.fromkeys(_identity(ctx, o) for o in got) if i in events]
-
-    def held(a):
-        """The expressions an argument hands over: itself, or what an object or a list holds."""
-        k = a.get("k")
-        if k == "obj":
-            for p in a.get("props") or []:
-                for key, x in held(p.get("value") or {}):
-                    yield (p.get("key"), *key), x
-        elif k == "arr":
-            for i in a.get("items") or []:
-                yield from held(i)
-        elif k == "spread":
-            yield from held(a.get("e") or {})
-        else:
-            yield (), a
-
-    def handed(call):
-        """(callee, [(position, argument)]) of a call, `.call`, `.apply` and `.bind` undone."""
-        callee, args = call.get("callee") or {}, call.get("args") or []
-        if callee.get("k") == "member" and callee.get("prop") in ("call", "apply", "bind"):
-            rest = args[1:]
-            if callee["prop"] == "apply":
-                rest = (rest[0].get("items") or []) if rest and rest[0].get("k") == "arr" else rest
-            return callee.get("obj") or {}, [(None, a) for a in args[:1]] + list(enumerate(rest))
-        return callee, list(enumerate(args))
-
-    def harmless(rel, fn, call, index, key, depth) -> bool:
-        """Is what `call` does with its argument `index` (under `key` of it) harmless?"""
-        callee = handed(call)[0]
-        if index is None and path(callee)[:1] == ("this",):  # a method of the same class, read with it
-            return True
-        if index is None:  # given as `this`
-            found = origins(model, rel, callee, fn)
-            return bool(found) and all(_from_package(o) for o in found)
-        found = origins(model, rel, callee, fn)
-        if found and all(_from_package(o) for o in found):
-            return True
-        targets = []
-        for o in found:
-            if o.kind == "func" and o.file in model.ir and model.ir[o.file].function(o.key):
-                targets.append((o.file, model.ir[o.file].function(o.key)))
-            elif o.kind == "class" and (hit := classes.find_class(model, o)):
-                crel, cls = hit
-                ctor = [(crel, f) for f in [classes._constructor(model, crel, cls)] if f is not None]
-                if not ctor and cls.extends:
-                    return False
-                targets += ctor
-            elif not _from_package(o):
-                targets = None
-                break
-        if not targets and callee.get("k") == "member":  # a method of a class of the project
-            targets = _class_method(model, rel, fn, callee) or targets
-        if (found or targets) and targets is not None:
-            return all(uses(r, g, index, key, depth + 1)
-                       and ((r, g.id) not in gives_back or id(call) in dropped(rel)) for r, g in targets)
-        if callee.get("k") == "member":
-            base = origins(model, rel, callee.get("obj") or {}, fn)
-            if base and all(_from_package(o) for o in base):
-                return True
-        return _root(callee) in _QUIET_GLOBALS
-
-    gives_back: set = set()  # functions that return the app they are given
-    statements: dict = {}
-
-    def dropped(rel) -> set:
-        """The calls of file `rel` whose result nobody takes."""
-        if rel not in statements:
-            statements[rel] = got = set()
-            for g in model.ir[rel].functions:
-                for n in _nodes(g.body):
-                    if n.get("k") == "expr":
-                        e = n.get("e") or {}
-                        got.add(id(e.get("e") if e.get("k") == "await" else e))
-        return statements[rel]
-
-    def uses(rel, g, index, key, depth) -> bool:
-        """Is every use of parameter `index` of `g`, which holds the app under `key`, harmless?"""
-        memo_key = (rel, g.id, index, key)
-        if memo_key in done:
-            return done[memo_key]
-        if depth > 8:
-            return False
-        done[memo_key] = True  # recursion
-        if index >= len(g.params):
-            done[memo_key] = not any(n.get("k") == "name" and n.get("id") == "arguments"
-                                     for n in flow.tree(model.ir[rel], g))
-            return done[memo_key]
-        p = g.params[index]
-        if p.name:
-            names = {(p.name, *key)}
-        else:
-            bound = {n.get("id") for n in _nodes(p.pattern or {}) if n.get("k") == "name"}
-            names = {(key[0], *key[1:])} if key and key[0] in bound else {(b,) for b in bound}
-            if not bound:
-                done[memo_key] = False
-                return False
-        done[memo_key] = read(rel, g, g.body, names, depth)
-        return done[memo_key]
-
-    def path(e) -> tuple:
-        if e.get("k") == "name":
-            return (e.get("id"),)
-        if e.get("k") == "this":
-            return ("this",)
-        if e.get("k") == "member" and e.get("prop") is not None:
-            base = path(e.get("obj") or {})
-            return (*base, e["prop"]) if base else ()
-        return ()
-
-    def on_app(e, names) -> bool:
-        """Is `e` the app, or what a chain of its methods gives back (`app.use(..).use(..)`)?"""
-        while e.get("k") == "call" and (e.get("callee") or {}).get("k") == "member":
-            e = e["callee"].get("obj") or {}
-        return path(e) in names
-
-    def rests(e, names) -> list:
-        """What follows `e` in each of `names`: () when `e` is the app, more when it holds it."""
-        p = path(e)
-        return [n[len(p):] for n in names if p and n[:len(p)] == p]
-
-    def read(rel, g, body, names, depth) -> bool:
-        todo = [body]
-        own = {n for n in names if n[0] == "this"}
-        while todo:
-            x = todo.pop()
-            if isinstance(x, list):
-                todo += x
-                continue
-            if not isinstance(x, dict):
-                continue
-            k = x.get("k")
-            if rests(x, names):
-                return False  # kept, or given to something that cannot be read
-            if k == "return" and on_app(x.get("e") or {}, names) and names.isdisjoint(own):
-                gives_back.add((rel, g.id))
-                if path(x.get("e") or {}) in names:
-                    continue
-            if k == "func":
-                h = model.ir[rel].function(x.get("ref"))
-                if h is not None:
-                    todo.append(h.body)
-                continue
-            if k == "unknown" and any(n[0] in (x.get("text") or "") for n in names):
-                return False
-            if k == "member" and path(x.get("obj") or {}) in names:
-                if x.get("prop") in ("use", None):
-                    return False
-                continue
-            if path(x):
-                continue
-            if k == "call":
-                callee, args = handed(x)
-                raw = x.get("callee") or {}
-                if raw.get("k") == "member" and on_app(raw.get("obj") or {}, names):
-                    given, adds = x.get("args") or [], raw.get("prop") in ("use", None)
-                    if adds and id(x) not in sites and not all(
-                            _shown(model, events, rel, a, g, set(), True) for a in given):
-                        return False
-                    if not adds and any(_may_go_on(model, events, r, h)[0] for a in given
-                                        for r, h in _error_handlers(model, rel, a, g)):
-                        return False
-                    todo += x.get("args") or []
-                    if raw["obj"].get("k") == "call":
-                        todo.append(raw["obj"])
-                    continue
-                for i, a in args:
-                    for key, e in held(a):
-                        rest = rests(e, names)
-                        if not all(harmless(rel, g, x, i, (*key, *more), depth) for more in rest):
-                            return False
-                        if not rest:
-                            todo.append(e)
-                todo.append(raw)
-                continue
-            if k == "var" and rests(x.get("init") or {}, names):
-                more = set()
-                for rest in rests(x["init"], names):
-                    if x.get("name"):
-                        more.add((x["name"], *rest))
-                        continue
-                    for q in (x.get("pattern") or {}).get("props") or []:
-                        value = q.get("value") or {}
-                        value = value.get("target") or {} if value.get("k") == "assignx" else value
-                        if q.get("spread") or q.get("computed") or not rest or value.get("k") != "name":
-                            return False
-                        if q.get("key") == rest[0]:
-                            more.add((value.get("id"), *rest[1:]))
-                if not more <= names:
-                    return read(rel, g, body, names | more, depth)
-                continue
-            if k in ("assign", "assignx") and path(x.get("value") or {}) in names:
-                t = path(x.get("target") or {})
-                if len(t) == 2 and t[0] == "this" and g.class_:
-                    kept = (rel, g.class_, t)
-                    if kept not in done:
-                        done[kept] = True  # recursion
-                        done[kept] = depth < 8 and all(read(rel, h, h.body, {t}, depth + 1)
-                                                       for h in model.ir[rel].functions if h.class_ == g.class_)
-                    if not done[kept]:
-                        return False
-                    continue
-                return False
-            if k in ("assign", "assignx") and path(x.get("target") or {}) in own:
-                todo.append(x.get("value") or {})  # the class is given the app
-                continue
-            if k == "unary" or k == "bin" and x.get("op") in ("==", "===", "!=", "!==", "instanceof", "in"):
-                todo += [v for v in x.values() if isinstance(v, dict) and path(v) not in names]
-                continue
-            todo += [v for key, v in x.items()
-                     if isinstance(v, (dict, list)) and not (key == "test" and path(v) in names)]
-        return True
-
-    def kept(rel, fn):
-        """(node, router) where the app is kept in an object, a list or a property, or `use` is taken
-        from it, and what is done with it there cannot be read."""
-        for n in _nodes(fn.body):
-            k = n.get("k")
-            if k == "var":
-                init = n.get("init") or {}
-                if init.get("k") in ("obj", "arr"):
-                    for key, e in held(init):
-                        for router in routers(rel, e, fn):
-                            if init["k"] == "arr" or not n.get("name") or None in key or not all(
-                                    read(rel, g, [x for x in _statements(g.body) if x is not n],
-                                         {(n["name"], *key)}, 0) for g in model.ir[rel].functions):
-                                yield n, router
-                elif n.get("pattern") and any(p.get("key") in ("use", None) or p.get("spread")
-                                              for p in n["pattern"].get("props") or []):
-                    for router in routers(rel, init, fn):
-                        yield n, router
-            elif k in ("assign", "assignx"):
-                t = n.get("target") or {}
-                if t.get("k") == "member" and _root(t) not in ("module", "exports", "this"):
-                    for _, e in held(n.get("value") or {}):
-                        for router in routers(rel, e, fn):
-                            yield n, router
-            elif k == "call" and (n.get("callee") or {}).get("prop") in ("call", "apply", "bind"):
-                f = n["callee"].get("obj") or {}
-                if f.get("k") == "member" and f.get("prop") == "use":
-                    for router in routers(rel, f.get("obj") or {}, fn):
-                        yield n, router
-
-    for rel in sorted(model.ir):
-        if unrun(model, rel, _is_test_file):
-            continue
-        counter = 0
-        for fn in model.ir[rel].functions:
-            pos = _post_order(fn)
-            base = counter
-            counter += len(pos)
-            for c in iter_calls(fn):
-                if c.get("k") not in ("call", "new"):
-                    continue
-                raw = c.get("callee") or {}
-                if raw.get("k") == "member" and raw.get("prop") not in ("call", "apply", "bind") \
-                        and routers(rel, raw.get("obj") or {}, fn):
-                    continue  # a method of the app: judged with its own events
-                for i, a in handed(c)[1]:
-                    for key, e in held(a):
-                        for router in routers(rel, e, fn):
-                            if not harmless(rel, fn, c, i, key, 0):
-                                line = c.get("line", 0)
-                                order = (rel, line, base + pos.get(id(c), 0))
-                                u = RouterEvent(router, order, "use", None, [], rel, line, rel, fn)
-                                if c["k"] == "new":  # what the object does later has no place
-                                    u.order = (rel, _LAST, 0)
-                                out.setdefault(router, []).append((u, [_unread_handler(rel, c)]))
-            for n, router in kept(rel, fn):
-                u = RouterEvent(router, (rel, _LAST, 0), "use", None, [], rel, n.get("line", 0), rel, fn)
-                out.setdefault(router, []).append((u, [_unread_handler(rel, n)]))
-    return out
+def _error_handlers(model, events, expr: dict) -> list:
+    """[(file, function)] of the harmful error handlers that argument `expr` adds where it stands."""
+    at = _judged(model, events)[0]
+    return [h for e in harmful._given(expr) for h in at.get(id(e), [])]
 
 
 def _list_items(model, file: str, expr: dict, fn: FunctionIR, seen: set) -> list | None:
@@ -1784,7 +1354,7 @@ def _app_handlers(model, events) -> set:
                     last = ev.args[-1]
                     last = last.get("e") or {} if last.get("k") == "spread" else last
                     if last.get("k") not in ("name", "member") or any(
-                            o.kind == "func" or _from_package(o)
+                            o.kind == "func" or harmful._from_package(o)
                             for o in origins(model, ev.file, last, ev.fn)):
                         continue
                     items = _list_items(model, ev.file, last, ev.fn, set())
@@ -2164,7 +1734,7 @@ def _may_go_on(model, events, rel: str, f: FunctionIR) -> tuple[bool, bool]:
     memo = _memo(model, "jsauth_errfn")
     if (rel, f.id) in memo:
         return memo[rel, f.id]
-    err, req, res, nxt = (p.name for p in f.params)
+    err, req, res, nxt = (p.name for p in f.params[:4])
     if nxt is None or hidden_writes(model, rel) or is_generator(f):
         memo[rel, f.id] = (True, True)  # it cannot be read
         return memo[rel, f.id]
@@ -2240,18 +1810,11 @@ def _before(model, u: RouterEvent, anchor: RouterEvent) -> bool:
 
 
 def _handler_events(model, events, router: str) -> list:
-    """[(event, handlers)] of the `use` and mount calls of `router` that register an error handler."""
+    """[(event, handlers)] of the `use` and mount calls of `router` that add a harmful error handler."""
     memo = _memo(model, "jsauth_errrouter")
     if router not in memo or memo[router][0] is not events:
-        found = []
-        for u in events.get(router, []):
-            if u.kind not in ("use", "mount"):
-                continue
-            handlers = [h for e in _mw_exprs(u.args) for h in _error_handlers(model, u.file, e, u.fn)]
-            handlers += [_unread_handler(u.file, e) for e in _mw_exprs(u.args)
-                         if not _shown(model, events, u.file, e, u.fn, set())]
-            found.append((u, handlers))
-        found += _given_away(model, events).get(router, [])
+        found = [(u, [h for e in _mw_exprs(u.args) for h in _error_handlers(model, events, e)])
+                 for u in events.get(router, []) if u.kind in ("use", "mount")]
         memo[router] = (events, [(u, hs) for u, hs in found if hs])
     return memo[router][1]
 
@@ -2261,16 +1824,14 @@ def _let_through(model, events, levels: list, level: int, check: RouterEvent, in
     """Where an error handler stands that may let a request on to the route after middleware `index`
     of `check`, registered at `levels[level]`, refused it by an error; None when there is none."""
     def found(handlers, want: int) -> str | None:
-        return next((f"{'?' if f.id.startswith('<unread>') else ''}{rel}:{f.line}" for rel, f in handlers
-                     if _may_go_on(model, events, rel, f)[want]), None)
+        return next((f"{rel}:{f.line}" for rel, f in handlers
+                     if f.id.startswith("<unread>") or _may_go_on(model, events, rel, f)[want]), None)
 
+    for rel, f in _judged(model, events)[1]:
+        return f"{'?' if f.id.endswith(':import') else '!'}{rel}:{f.line}"
     # the rest of the check's own list, the route's handler included
     for e in _mw_exprs(check.args)[index + 1:]:
-        handlers = _error_handlers(model, check.file, e, check.fn)
-        listed = e.get("k") == "spread" or _list_items(model, check.file, e, check.fn, set()) is not None
-        if listed and not _shown(model, events, check.file, e, check.fn, set()):
-            handlers = handlers + [_unread_handler(check.file, e)]
-        where = found(handlers, 0)
+        where = found(_error_handlers(model, events, e), 0)
         if where:
             return where
     for m, (router, anchor, remaining) in enumerate(levels[:level + 1]):
@@ -2292,8 +1853,11 @@ def _let_through(model, events, levels: list, level: int, check: RouterEvent, in
 
 def _refused_goes_on(text: str, where: str) -> str:
     if where.startswith("?"):
-        return (f"auth {text}: what is added to the app at {where[1:]} could not be read; it may hold an error "
+        return (f"auth {text}: the code imported at {where[1:]} is not read; it may hold an error "
                 "handler that lets a refused request go on")
+    if where.startswith("!"):
+        return (f"auth {text}: the error handler at {where[1:]} may let a refused request go on; where it is "
+                "added to the app could not be read")
     return f"auth {text}: the error handler at {where} may let a refused request go on"
 
 

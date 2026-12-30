@@ -16,7 +16,7 @@ Function  {"id": fid, "name": str|null, "line": n, "end_line": n, "async": bool,
            "params": [Param], "decorators": [Decorator], "body": [Stmt], "class": str|null,
            "generator": bool, "arrow": bool,
            "static": bool, "accessor": bool, "computed": bool}   -- these three on class members only
-Param     {"name": str|null, "pattern": Expr|null, "type": str|null, "decorators": [Decorator]}
+Param     {"name": str|null, "pattern": Expr|null, "type": str|null, "decorators": [Decorator], "rest": true (only on `...x`)}
 Class     {"name": str|null, "sym": Sym|null, "line": n, "end_line": n, "extends": Expr|null,
            "decorators": [Decorator], "methods": [fid], "static_block": bool,
            "fields": [{"name": str, "init": Expr|null, "decorators": [Decorator],

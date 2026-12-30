@@ -1429,7 +1429,8 @@ class _Lower:
                 else:
                     pattern = None if is_id else tgt
                 fn["params"].append({"name": f.text(inner) if is_id else None, "pattern": pattern, "type": None,
-                                     "decorators": self.decorators(pdecos)})
+                                     "decorators": self.decorators(pdecos),
+                                     **({"rest": True} if pn.type == "rest_pattern" else {})})
             body = n.child_by_field_name("body")
             if body is None:
                 pass

@@ -128,16 +128,14 @@ no framework is detected at all.
   does that only in a `catch`. This also holds when the check in fact answers by itself and raises no
   error. While a route's handler comes from a list or a table that cannot be read, every function of
   the project kept in a list or a table object counts as a handler.
-- **What is added to an app and cannot be read** may hold such an error handler, so the guarded
-  routes it could affect are `unknown`, and the reason names the line. This applies to what `use` is
-  given (`app.use(...load('errors'))`, `app.use(registry[name])`, `app.use(pick())`) unless it is shown
-  to be harmless: a function of the project without 4 parameters (or with 4 that passes the test
-  above), a router, a literal, what a package gives, or a list of those. It also applies when the app
-  or a router is given to a call or `new`: the scanner follows it into a function or class of the
-  project and looks at every use. A call it cannot find (`require(file)(app)` in a loop over the files
-  of a folder) is `unknown`, and so is an app kept in a list, a property or an object whose uses cannot
-  be read. A package or Node function that is given the app (`http.createServer(app)`, `socket.io`,
-  Sentry, `supertest`) is taken as harmless.
+- **Where such a handler is added**: every function of the project that Express would run as an error
+  handler and that may go on has to be added in sight: each mention of it is an argument of `use`, a
+  mount or a route on a router that is surely that one, a direct call, or an import or export. Otherwise
+  every guarded route is `unknown`, and the reason names the handler's line. A function of 4 parameters
+  is not taken as an error handler when it is given to an array method or to a package that is not
+  Express, or when it can never go on. A function of fewer parameters that a package turns into what
+  `use` is given counts as a handler unless it reads a request. Code of the project that is not read
+  and may reach the app counts in the same way.
 - **Caveat: `passport.authenticate`** -- routes behind `passport.authenticate(...)`,
   including OAuth callback routes, count as protected only for a registered strategy whose
   library checks the credential before the handler runs; others are `unknown`. A registration
@@ -309,24 +307,10 @@ Read the first list before trusting a `protected` result. It holds with both swi
   (`(req.goOn || noop)()`, `req.hooks.forEach((f) => f())`, `_.defer(req.goOn)`), by a `next` kept outside
   the request (`AsyncLocalStorage`, a `Map`, a variable of the module, an event), or after a labelled
   block that it leaves by `break`;
-- an error handler that goes on is added to an app that is sent through an event (`bus.emit('x', app)`),
-  or by a method that the code adds to Express itself (`express.application.setup = ..`);
-- an error handler that goes on is added by a TypeScript class that takes the app as a parameter property
-  (`constructor(private app: Application)`, then `this.app.use(..)`); with `this.app = app` it is read;
-- an error handler that goes on is one of several values of a rest parameter
-  (`const add = (...m) => app.use(...m); add(cors(), onError)`): only the first is looked at;
-- an error handler of the project passes through a call of a package or of Node, which counts as the
-  package's own: `app.use(...fs.readdirSync(dir).map((f) => require(dir + f)))`,
-  `app.use(_.compact([cors(), onError]))`, `promisify(errors)(app)`, `const { app: b } = expressWs(app)`;
-  so does a package of the same repository (`import { errors } from '@acme/errors'`);
-- an error handler that goes on reaches `const add = (m) => app.use(m)` in another way than the direct calls
-  that are seen (`[onError].forEach(add)`, `add.call(null, onError)`, a default value, `m = onError`);
-- an error handler that goes on is added to each app of a list (`[app, admin].forEach((a) => a.use(onError))`,
-  `errors([app])`), to an app inside an object that a function returns or that is assigned later
-  (`errors(make())`, `let ctx; ctx = { app }; errors(ctx)`), to one read through a getter or given in a chain
-  (`errors(app.disable('x'))`), or by a bound function that is kept (`const f = add.bind(null, app); f(onError)`);
-- an error handler that goes on has a fifth parameter with a default value or a rest
-  (`(err, req, res, next, o = {}) => next()`), which Express does not count;
+- an error handler that goes on is added inside a callback that is handed to a package and placed
+  where the callback is written (`const setup = _.once((a) => a.use(onError))`);
+- an Express error handler is left `unknown` although it is harmless: a function of 4 parameters that
+  nothing is seen to call, or that passes its 4th parameter on;
 - a Koa middleware around the guard catches its 401 and calls the handler itself, or a Fastify
   `setErrorHandler` returns `h(request, reply)`;
 
