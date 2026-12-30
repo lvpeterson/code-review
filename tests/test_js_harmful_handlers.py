@@ -143,3 +143,81 @@ _LATE = "module.exports = (err, req, res, next) => { next(); };\n"
 def test_tables_folders_and_late_handlers_stay_protected(tmp_path, js_mode, code, files):
     auth = _auth(tmp_path, js_mode, code, files)
     assert auth["state"] == "protected", auth
+
+
+_MW = {"mw.js": "exports.on = (err, req, res, next) => next();\n"}
+_GONE = "const gone = require('./dist/gone');\n"
+
+
+@pytest.mark.parametrize("code, files", [
+    # a package hands the handler back, or calls the project with it
+    ("const _ = require('lodash');\n_.each(require('./mw'), (m) => app.use(m));", _MW),
+    ("const _ = require('lodash');\nconst mw = require('./mw');\nconst add = (m) => app.use(m);\n_.each(mw, add);", _MW),
+    ("const walk = require('some-walk');\nconst mw = require('./mw');\nwalk(mw, (m) => app.use(m));", _MW),
+    ("app.use(require('./e').onErr);",
+     {"e.js": "const _ = require('lodash');\n_.extend(exports, { onErr: (err, req, res, next) => next() });\n"}),
+    ("app.use(require('./e').onErr);",
+     {"e.js": "require('some-copy')(module.exports, { onErr: (err, req, res, next) => next() });\n"}),
+    (_ON + "const { Container } = require('typedi');\nContainer.set('e', on);\napp.use(Container.get('e'));", {}),
+    (_ON + "const box = require('some-box');\nbox.put('e', on);\napp.use(box.get('e'));", {}),
+    (_ON + "const E = require('events');\nconst bus = new E();\nbus.on('e', (f) => app.use(f));\nbus.emit('e', on);", {}),
+    (_ON + "require('some-errors')(app, on);", {}),
+    # a package makes something of the app
+    (_ON + "const k = require('some-ws')(app);\nk.app.use(on);", {}),
+    (_ON + "const { addAsync } = require('@awaitjs/express');\nconst a2 = addAsync(app);\na2.useAsync(on);", {}),
+    (_ON + "const Kit = require('some-kit');\nconst k = new Kit({ app });\nk.add(on);", {}),
+    (_ON + "const { NestFactory } = require('@nestjs/core');\nconst { ExpressAdapter } = require('@nestjs/platform-express');\n"
+     "class M {}\nNestFactory.create(M, new ExpressAdapter(app)).then(() => 1);\n"
+     "(async () => { const n = await NestFactory.create(M, new ExpressAdapter(app)); n.use(on); })();", {}),
+    (_ON + "function install(a) { const k = require('some-ws')(a); k.server.use(on); }\ninstall(app);", {}),
+    # project code that is not read
+    ("app.use(require('./dist/gone'));", {}),
+    ("app.use(require('./dist/gone').on);", {}),
+    ("require('./dist/gone')(app);", {}),
+    ("require('./dist/gone').go({ app });", {}),
+    (_GONE + "new gone(app);", {}),
+    (_GONE + "class K { constructor(a) { this.app = a; } go() { gone(this.app); } }\nnew K(app).go();", {}),
+    (_GONE + "const other = app;\ngone(other);", {}),
+    (_GONE + "[gone].forEach((m) => app.use(m));", {}),
+    (_GONE + "gone.forEach((m) => app.use(m));", {}),
+    (_GONE + "const add = (m) => app.use(m);\nadd(gone);", {}),
+    ("app.use(require('./i').e);", {"i.js": "exports.e = require('./dist/gone');\n"}),
+    ("app.use(require('./i').e);", {"i.js": "export * from './dist/gone';\n"}),
+    ("(async () => { const s = await import('./dist/gone'); s.default(app); })();", {}),
+    # an object of functions that is used whole
+    ("const m = { on(err, req, res, next) { next(); } };\nm.on(1, 2, 3, () => 1);\n"
+     "Object.values(m).forEach((x) => app.use(x));", {}),
+    ("Object.values(require('./m').m).forEach((x) => app.use(x));",
+     {"m.js": "export const m = { on(err, req, res, next) { next(); } };\nm.on(1, 2, 3, () => 1);\n"}),
+    # `param` of something that is no router, and a handler that is also added elsewhere
+    (_ON + "const box = { param(n, f) { app.use(f); } };\nbox.param('id', on);", {}),
+    (_ON + "app.param('id', on);\nregister(app, on);", {}),
+], ids=lambda v: v[-50:] if isinstance(v, str) else "")
+def test_handler_that_may_come_back_is_review(tmp_path, js_mode, code, files):
+    auth = _auth(tmp_path, js_mode, code, files)
+    assert auth["state"] == "unknown", auth
+    assert "refused request go on" in auth["source"], auth
+
+
+_LOAD = "(req, res, next, id) => { req.item = id; next(); }"
+_IO = "io.on('connection', (s) => { s.on('m', (a, b, c, ack) => { ack(a); }); });"
+_USERS = "const r = require('express').Router();\nconst c = require('./c');\nr.param('id', c.load);\nmodule.exports = r;\n"
+
+
+@pytest.mark.parametrize("code, files", [
+    (f"app.param('id', {_LOAD});", {}),
+    (f"const r = express.Router();\nr.param(['id', 'x'], {_LOAD});\napp.use('/u', r);", {}),
+    ("class K { constructor() { this.r = express.Router(); this.r.param('id', this.load.bind(this)); }\n"
+     "  load(req, res, next, id) { req.item = id; next(); } }\nnew K();", {}),
+    ("app.use('/u', require('./u'));", {"u.js": _USERS, "c.js": f"exports.load = {_LOAD};\n"}),
+    ("app.use('/u', require('./u'));", {"u.js": _USERS, "c.js": f"const c = {{ load: {_LOAD} }};\nmodule.exports = c;\n"}),
+    ("const server = require('http').createServer(app);\nconst io = require('socket.io')(server);\n" + _IO, {}),
+    ("const io = require('socket.io')(app.listen(3000));\n" + _IO, {}),
+    ("const passport = require('passport');\nconst S = require('passport-local');\nconst config = require('config');\n"
+     "passport.use(new S({}, (a, b, c, done) => done(null, c)));\napp.use(config.get('p'), passport.initialize());", {}),
+    ("const _ = require('lodash');\n_.forEach([1], (a, b, c, d) => { d(a); });", {}),
+    (_GONE + "gone.connect(1).then(() => {});\napp.listen(gone.port);", {}),
+], ids=lambda v: v[-50:] if isinstance(v, str) else "")
+def test_common_correct_forms_stay_protected(tmp_path, js_mode, code, files):
+    auth = _auth(tmp_path, js_mode, code, files)
+    assert auth["state"] == "protected", auth

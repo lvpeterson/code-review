@@ -307,18 +307,13 @@ Read the first list before trusting a `protected` result. It holds with both swi
   block that it leaves by `break`;
 - an Express error handler is left `unknown` although it is harmless: a function of 4 parameters that
   nothing is seen to call, such as an unused helper, or that is passed on where it cannot be followed;
-- an error handler that goes on, or the module that exports it, is given to a package that hands it back or
-  calls the project with it: `_.each(require('./mw'), (m) => app.use(m))`, `_.extend(exports, { onError })`, a
-  container (`Container.set('onError', onError)`, then `app.use(Container.get('onError'))`), an event;
-- an error handler that goes on is added to what a package makes of the app (`const k = wrap(app); k.app.use(onError)`,
-  Nest with `new ExpressAdapter(app)`), when the package's name does not start with `express`;
-- project code that is not scanned (in `dist/`, `build/` or `vendor/`, or CoffeeScript) adds such a handler and is used without
-  a variable of its own (`app.use(require('./dist/errors'))`, `require('./dist/setup')(app)`);
+- an error handler that goes on is given to a package that keeps it, and comes back from it other than by `get`, `resolve`
+  and the like, or by a helper such as lodash (`box.put(onError)`, then `box.items.forEach((m) => app.use(m))`);
 - such a handler is only seen as a default value in a destructuring (`const { on = onError } = opts`), is given to the
   project's own function named like an array method (`Layer.from(onError)`), goes on by `req.next()`, or passes on a
   variable named like its error in an inner block; the first three matter only if it is also added elsewhere in sight;
-- guarded routes are left `unknown` because of `router.param('id', (req, res, next, id) => ..)` when it uses `id`,
-  or GraphQL resolvers that are kept in a variable and use their fourth parameter;
+- guarded routes are left `unknown` because of GraphQL resolvers that are kept in a variable and use their fourth
+  parameter, or because project code that is not scanned (in `dist/`, `build/` or `vendor/`) is given the app or added to it;
 - a Koa middleware around the guard catches its 401 and calls the handler itself, or a Fastify
   `setErrorHandler` returns `h(request, reply)`;
 
