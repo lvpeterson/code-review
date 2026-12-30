@@ -28,6 +28,7 @@ from core.owasp_web import TITLES as OWASP_TITLES
 from core.paths import extract_path_param_names
 from core.sarif_report import build_sarif
 from core.snippet_secrets import has_credentials, setup_py_hidden
+from core.unknown_auth import route_text, summary_lines
 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
 _SEVERITY_LABEL = {"high": "High", "medium": "Medium", "low": "Low", "info": "Info"}
@@ -394,6 +395,16 @@ def _render_group(result: ScanResult, target_path: Path, route_ids: itertools.co
             f'{_esc(result.framework_version_label)} {_esc(result.framework_version)}</a>'
         )
 
+    gaps_html = ""
+    if result.analysis_gaps:
+        items = "".join(
+            f"<li>{_esc(gfile)}:{gline} -- {_esc(greason)}</li>" for gfile, gline, greason in result.analysis_gaps
+        )
+        gaps_html = (
+            f'<details class="analysis-gaps"><summary>Analysis gaps ({len(result.analysis_gaps)})</summary>'
+            f"<ul>{items}</ul></details>"
+        )
+
     return f"""
     <section class="group" data-lang="{_esc(result.language)}">
       <h2 class="group-title">{_esc(result.language)} / {_esc(result.framework)}
@@ -401,6 +412,7 @@ def _render_group(result: ScanResult, target_path: Path, route_ids: itertools.co
         <span class="count">{len(result.routes)} route{"s" if len(result.routes) != 1 else ""}</span>
       </h2>
       {notes_html}
+      {gaps_html}
       {routes_html or '<p class="no-findings">No routes extracted.</p>'}
     </section>"""
 
@@ -508,6 +520,11 @@ def _render_standalone_finding(finding: Finding, target_path: Path, item_id: str
     </div>"""
 
 
+# Findings that can drive a per-route Authentication row: the missing-auth ids
+# plus the Ruby engine's "could not be determined" finding.
+_AUTH_ROW_IDS = MISSING_AUTH_IDS | {"RB-AUTHN-001", "RB-AUTHN-002"}
+
+
 def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_path: Path,
                            language: str = "") -> str:
     ide_link = _vscode_uri(target_path, route.file, route.line)
@@ -522,8 +539,24 @@ def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_pa
     if meta.get("unreached"):
         methods_badges += '<span class="badge" title="No include() chain from the root URLconf reaches this route">not reached from ROOT_URLCONF</span>'
     auth_state = meta.get("auth_state")
-
-    if auth_state == "protected":
+    auth_meta = route.meta.get("auth") if isinstance(route.meta, dict) else None
+    # A language that also fills `auth_state` (Java) keeps the row below, which shows its reason.
+    state = auth_meta.get("state") if isinstance(auth_meta, dict) and not auth_state else None
+    # A finding of another language (.NET) names the action: its title says more than the general text.
+    own_title = auth_finding.title if auth_finding is not None and not auth_finding.check_id.startswith("RB-") else ""
+    if state == "unknown":
+        # Never render an unresolved verdict as covered.
+        status_sev = auth_finding.severity if auth_finding is not None else "medium"
+        status_text = own_title or "unknown (REVIEW)"
+        if auth_meta.get("why_unknown"):
+            status_text += " -- " + route_text(auth_meta["why_unknown"])
+    elif state == "unprotected":
+        status_sev = auth_finding.severity if auth_finding is not None else "medium"
+        status_text = own_title or "no authentication"
+    elif state == "anonymous":
+        status_sev = "info"
+        status_text = "explicitly public"
+    elif auth_state == "protected":
         status_sev = "clean"
         status_text = str(meta.get("auth_source") or "protected")
     elif auth_state == "unknown":
@@ -608,9 +641,16 @@ def _render_auth_tab(results: list[ScanResult], target_path: Path, item_ids: ite
         for route in result.routes:
             total_routes += 1
             auth_finding = next(
-                (f for f in result.findings if f.check_id in MISSING_AUTH_IDS and f.route is route), None
+                (f for f in result.findings if f.check_id in _AUTH_ROW_IDS and f.route is route), None
             )
             rows_html += _render_auth_route_row(route, auth_finding, target_path, result.language)
+
+    unknown_html = ""
+    for result in results:
+        lines = summary_lines(result.routes)
+        if lines:
+            items = "".join(f"<li>{_esc(line.strip())}</li>" for line in lines[1:])
+            unknown_html += f'<div class="group-note unknown-auth">{_esc(lines[0])}<ul>{items}</ul></div>'
 
     table_html = f"""
     <table class="auth-table">
@@ -630,6 +670,7 @@ def _render_auth_tab(results: list[ScanResult], target_path: Path, item_ids: ite
     </section>
     <section class="auth-section">
       <h2 class="section-title">Per-route coverage<span class="count">{total_routes} route{"s" if total_routes != 1 else ""}</span></h2>
+      {unknown_html}
       {table_html}
     </section>"""
 
@@ -1010,6 +1051,14 @@ def render_html(results: list[ScanResult], target_path: Path) -> str:
         if degraded_reasons else ""
     )
 
+    gap_total = sum(len(r.analysis_gaps) for r in results)
+    gaps_banner = (
+        '<div class="gaps-banner" role="status" style="background:#8a5a00;color:#fff;padding:10px 16px;'
+        f'font-weight:600;">Analysis gaps: {gap_total} place{"s" if gap_total != 1 else ""} could not be '
+        "evaluated -- affected verdicts are unknown, not safe</div>"
+        if gap_total else ""
+    )
+
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     # Namespaces this report's "reviewed" checklist in localStorage so two
     # different reports opened in the same browser (file:// pages can share
@@ -1040,6 +1089,7 @@ def render_html(results: list[ScanResult], target_path: Path) -> str:
 </head>
 <body>
 {degraded_banner}
+{gaps_banner}
 <div class="page">
   <header class="topbar">
     <div class="brand">

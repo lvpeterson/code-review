@@ -1,0 +1,12 @@
+GEM
+  remote: https://rubygems.org/
+  specs:
+    devise (3.5.10)
+    rails (4.2.11)
+
+PLATFORMS
+  ruby
+
+DEPENDENCIES
+  devise
+  rails (= 4.2.11)
