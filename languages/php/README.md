@@ -6,6 +6,28 @@ values within and across functions and files to dangerous calls, and
 every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
 `REVIEW`) that says what was not checked.
 
+## How many findings are real
+
+Measured by hand on 2026-12-30, on the own code of three public projects (260,
+512 and 783 files): one insecure throughout, two written with
+care. The findings are those of the version before the fixes that came out of it.
+
+| | Checked | Real | False alarm | Undecided |
+|---|---|---|---|---|
+| Certain, all of them | 159 | 50 | 106 | 3 |
+| REVIEW, a sample of 971 | 141 | 18 | 122 | 1 |
+
+- 32 of the 50 are flaws, all in the insecure project; 18 are a TLS check that an
+  option of the user turns off. Of the REVIEW ones 18 of 25 were real in the
+  insecure project and none was confirmed in the other two.
+- A script with a fixed seed drew the sample: a set number for each rule, by
+  turns from the three projects, at random within each. Rare rules are therefore
+  over-represented, so the totals are no share of a whole report, and three
+  projects do not stand for all PHP. Nothing was run.
+- The fixes that followed took 80 of the 106 wrong ones away from "certain", 61 of them to
+  REVIEW, and none of the 32 flaws. They were written on these same projects, so
+  on others expect less.
+
 ## How values are followed
 
 - **Calls.** A function, static method, method of an object whose class is
@@ -146,10 +168,18 @@ every scan of a project with PHP carries one `LANG-COV-001` finding (medium,
   images) on every path (not one sent only by the right side of `&&`, `||` or
   `??`, or by one arm of a `?:`), a file that starts with `#!`, and code behind a check
   that `PHP_SAPI` or `php_sapi_name()` is `cli`. A header set by a function that
-  is not followed is not seen.
+  is not followed is not seen. After `header($x)` or `header_remove($x)` with a
+  name that is not known, the type is no longer sure: REVIEW.
+- **JSON as the whole reply, without such a type,** can be read as HTML, so it
+  is always reported. It is certain when a link or an ordinary form can send
+  the value (`$_GET`, `$_POST`), and REVIEW for the request body
+  (`php://input`, which needs a form made for it and no check of its origin),
+  a request header or the reply of another server.
 - **Certain on correct code** can happen where a request value goes into a
   method or function that is not the project's (an HTML purifier, a
-  translator): the result is taken to hold the value.
+  translator): the result is taken to hold the value. What a `NumberFormatter`
+  or `DateTime` object answers is REVIEW when a request value only chose its
+  language or date.
 - **Twig** templates are not read, so what `render()` of a `Twig\Environment`
   gives is a value that could not be followed (`REVIEW` where it is printed).
 - **Missed:** `setContent()`, `Response::make()` and `response()->make()`;
@@ -370,10 +400,17 @@ These array forms are not reported, because ordinary code is full of them:
 - casts: `'password' => 'hashed'`, `'token' => 'encrypted'`
 - Laravel validation rules: `'password' => 'required|string|min:8'`
 - in a folder named `lang`, `language`, `translations`, `locale` or `i18n`
-  (or a plural): values with a space in them, and a label equal to its key
+  (or a plural): values with a space in them, a label equal to its key, one
+  capitalised word (`Passwort`), and words with accents or in another script. A
+  value with a digit, a lower-case word and a default password stay
+
+Two more are not reported anywhere: a whole SQL statement
+(`$addTokens = 'INSERT INTO ...'`), and the code between two texts of an address
+(`'?token=' . $t . '&id='`).
 
 `'password' => 'password'` is a field name as often as a default password, so
-it is `REVIEW`, medium. A password that is exactly one of the words above (for
+it is `REVIEW`, medium. So is a name that says it is a column
+(`column_name_password = 'password'`). A password that is exactly one of the words above (for
 example `'password' => 'required'`) is missed.
 
 The framework names in the finding come from `composer.json` and WordPress file

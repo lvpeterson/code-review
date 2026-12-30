@@ -1,0 +1,196 @@
+"""Causes of wrong "certain" findings that a hand check of a sample found, each with a twin that has to stay certain."""
+import time
+
+import pytest
+
+from checks.crypto import PHP_RULES, scan_php
+from checks.php.rules_taint import scan
+from tests.test_php_limits import php
+
+GET = "$_" + "GET"
+FILES = "$_" + "FILES"
+SQL = "mysqli_query($c, 'SELECT a FROM t WHERE id IN (' . implode(',', $i) . ')');\n"
+LANGS = "$l = ['a' => 1, 'b' => 2];\n"
+
+
+def levels(tmp_path, code, *rules):
+    """The confidence of the findings of these rules: "C" certain, "R" for review."""
+    (tmp_path / "z.php").write_text("<?php\n" + code, encoding="utf-8")
+    found, _ = scan(php.build(tmp_path))
+    return "".join(sorted({"C" if f.confidence is None else "R" for f in found if f.check_id in rules}))
+
+
+PATHS = {
+    # the server makes up tmp_name, also when the upload may be missing
+    "a default": (f"$f = {FILES}['f'] ?? null;\n$x = file_get_contents($f['tmp_name']);\n", ""),
+    "a condition": (f"$f = isset({FILES}['f']) ? {FILES}['f'] : [];\n$x = file_get_contents($f['tmp_name']);\n", ""),
+    "the client's name": (f"$f = {FILES}['f'] ?? null;\n$x = file_get_contents($f['name']);\n", "C"),
+    "one of two arrays": (f"$f = $a ? {FILES}['f'] : {GET};\n$x = file_get_contents($f['tmp_name']);\n", "C"),
+}
+
+
+@pytest.mark.parametrize("code, level", PATHS.values(), ids=PATHS)
+def test_the_temporary_name_of_an_upload_is_the_servers(tmp_path, code, level):
+    assert levels(tmp_path, code, "PATH-001", "SSRF-001") == level
+
+
+NUMBERS = {
+    "array_values": (f"$i = array_values(array_map('intval', explode(',', {GET}['a'])));\n" + SQL, ""),
+    "array_slice": (f"$i = array_slice(array_map('intval', explode(',', {GET}['a'])), 0, 5);\n" + SQL, ""),
+    "keys of a split text": (f"$i = array_keys(explode(',', {GET}['a']));\n" + SQL, ""),
+    "names made of such keys": (f"$i = array_map(function ($k) {{ return \":p{{$k}}\"; }}, array_keys(explode(',', {GET}['a'])));\n"
+                                + SQL, ""),
+    "keys in a loop": (f"$i = [];\nforeach (explode(',', {GET}['a']) as $k => $v) {{ $i[] = \":p$k\"; }}\n" + SQL, ""),
+    "values only": (f"$i = array_values(explode(',', {GET}['a']));\n" + SQL, "C"),
+    "values in a loop": (f"$i = [];\nforeach (explode(',', {GET}['a']) as $k => $v) {{ $i[] = $v; }}\n" + SQL, "C"),
+    "keys of the request": (f"$i = array_keys({GET}['a']);\n" + SQL, "C"),
+    "a split text turned round": (f"$i = array_keys(array_flip(explode(',', {GET}['a'])));\n" + SQL, "C"),
+    "a split text as keys": (f"$i = array_keys(array_combine(explode(',', {GET}['a']), explode(',', {GET}['a'])));\n" + SQL, "C"),
+    "a key added": (f"$i = explode(',', {GET}['a']);\n$i[{GET}['k']] = 1;\n$i = array_keys($i);\n" + SQL, "C"),
+    "merged with the request": (f"$i = array_keys(array_merge(explode(',', {GET}['a']), {GET}['b']));\n" + SQL, "C"),
+    "replaced by the request": (f"$i = array_keys(array_replace(explode(',', {GET}['a']), {GET}['b']));\n" + SQL, "C"),
+    "a key added in a static property": (f"class A {{ static $s;\nfunction f($c) {{ self::$s = explode(',', {GET}['a']);\n"
+                                        f"self::$s[{GET}['k']] = 1;\n$i = array_keys(self::$s);\n" + SQL + "} }\n", "C"),
+    "a key added in a property": (f"class A {{ private $s;\nfunction f($c) {{ $this->s = explode(',', {GET}['a']);\n"
+                                  f"$this->s[{GET}['k']] = 1;\n$i = array_keys($this->s);\n" + SQL + "} }\n", "C"),
+    "a key added by reference": (f"$i = explode(',', {GET}['a']);\n$r = &$i;\n$r[{GET}['k']] = 1;\n$i = array_keys($i);\n" + SQL, "C"),
+    "a key added in another object": (f"$o = new stdClass;\n$o->s = explode(',', {GET}['a']);\n$o->s[{GET}['k']] = 1;\n"
+                                      "$i = array_keys($o->s);\n" + SQL, "C"),
+    "keys beside numbers": (f"$i = array_keys(array_map('intval', {GET}['a']));\n" + SQL, "C"),
+    "keys beside numbers, own function": (f"$i = array_keys(array_map(fn($x) => intval($x), {GET}['a']));\n" + SQL, "C"),
+    "keys beside numbers, a part": (f"$i = array_keys(array_slice(array_map('intval', {GET}['a']), 0));\n" + SQL, "C"),
+    "keys beside numbers, in a loop": (f"$i = [];\nforeach (array_slice(array_map('intval', {GET}['a']), 0, 5, true) as $k => $v) "
+                                       "{ $i[] = $k; }\n" + SQL, "C"),
+    "keys beside numbers, renumbered": (f"$i = array_keys(array_values(array_map('intval', {GET}['a'])));\n" + SQL, ""),
+    "added to the request": (f"$i = array_keys(explode(',', {GET}['a']) + {GET}['b']);\n" + SQL, "C"),
+}
+
+
+@pytest.mark.parametrize("code, level", NUMBERS.values(), ids=NUMBERS)
+def test_numbers_in_an_array_stay_numbers(tmp_path, code, level):
+    assert levels(tmp_path, code, "SQLI-001") == level
+
+
+CHECKED = {
+    "a global list": (LANGS + "function r($v) { global $l; if (isset($l[$v])) { return $v; } return 'en'; }\n"
+                      + f"require 'x/' . r({GET}['l']) . '.php';\n", "R"),
+    "a global list, in_array": (LANGS + "function r($v) { global $l; if (in_array($v, $l, true)) { return $v; } return 'en'; }\n"
+                                + f"require 'x/' . r({GET}['l']) . '.php';\n", "R"),
+    "a global list, array_key_exists": (LANGS + "function r($v) { global $l; if (array_key_exists($v, $l)) { return $v; } "
+                                        + f"return 'en'; }}\nrequire 'x/' . r({GET}['l']) . '.php';\n", "R"),
+    "a list of the client": (f"$v = {GET}['l'];\nif (isset({GET}[$v])) {{ require 'x/' . $v . '.php'; }}\n", "C"),
+    "no check": (LANGS + f"function r($v) {{ global $l; return $v; }}\nrequire 'x/' . r({GET}['l']) . '.php';\n", "C"),
+}
+
+
+@pytest.mark.parametrize("code, level", CHECKED.values(), ids=CHECKED)
+def test_a_check_against_a_list_that_is_not_known_leaves_a_doubt(tmp_path, code, level):
+    assert levels(tmp_path, code, "PHP-INJ-002") == level
+
+
+OBJECTS = {
+    "a number formatter": (f"$n = new NumberFormatter({GET}['l'], 2);\necho $n->formatCurrency(1.5, 'EUR');\n", "R"),
+    "a date": (f"$n = new DateTime({GET}['l']);\necho $n->format('Y-m-d');\n", "R"),
+    "kept in a static property": ("class F { private static $n;\nstatic function get() { if (self::$n === null) { "
+                                  f"self::$n = new NumberFormatter({GET}['l'], 2); }} return self::$n; }}\n"
+                                  "static function f($a) { return self::get()->formatCurrency($a, 'EUR'); } }\necho F::f(1.5);\n", "R"),
+    "a class of the project": (f"class A {{ private $v; function __construct($v) {{ $this->v = $v; }}\n"
+                               f"function get() {{ return $this->v; }} }}\n$n = new A({GET}['l']);\necho $n->get();\n", "RC"),
+    "a pattern": (f"$n = new NumberFormatter('en', 0, {GET}['p']);\necho $n->format(1);\n", "C"),
+    "a setter": (f"$n = new Widget({GET}['l']);\n$n->setTitle({GET}['t']);\necho $n->render();\n", "C"),
+    "a class that is not known": (f"$n = new Widget({GET}['l']);\necho $n->render();\n", "C"),
+    "an exception": (f"$n = new Exception({GET}['l']);\necho $n->getMessage();\n", "C"),
+    "another argument": (f"$n = new Foo({GET}['l']);\necho $n->wrap({GET}['n']);\n", "C"),
+    "an array in an object": (f"$n = new ArrayObject({GET});\necho $n->offsetGet('x');\n", "C"),
+    "the request itself": (f"echo {GET}['l'];\n", "C"),
+}
+
+
+@pytest.mark.parametrize("code, level", OBJECTS.values(), ids=OBJECTS)
+def test_what_an_object_of_another_library_answers_is_not_certain(tmp_path, code, level):
+    found = levels(tmp_path, code, "PHP-XSS-001")
+    assert found and found in level
+
+
+# ------------------------------------------------------------------ the line rules for crypto
+
+LINES = {
+    'an IV': ('$iv = "1234567890123456";', "PHP-005"),
+    'a named IV': ('$aes_iv = "1234567890123456";', "PHP-005"),
+    'an IV in hex': ('$ivHex = "00112233";', "PHP-005"),
+    'camel case': ('$cipherIv = "00112233";', "PHP-005"),
+    'capitals': ('$cipherIV = str_repeat("0", 16);', "PHP-005"),
+    'numbered': ('$iv2 = "00112233";', "PHP-005"),
+    'invalid': ('$slot_invalid_color = "#d1d9de";', None),
+    'one word': ('$aesiv = "1234567890123456";', "PHP-005"),
+    'one word, hex': ('$ivhex = "00112233";', "PHP-005"),
+    'after a d': ('$fixediv = "1234567890123456";', "PHP-005"),
+    'as OpenSSL names it': ('$ivec = "1234567812345678";', "PHP-005"),
+    'for AES': ('$ivaes = "1234567812345678";', "PHP-005"),
+    'to encrypt': ('$cipher_ivencrypt = "1234567812345678";', "PHP-005"),
+    'ivory': ('$ivory = "#fffff0";', None),
+    'a key that replaces another': ('echo $private_key_override;', "PHP-009"),
+    'a vector': ('$ivector = "1234567890123456";', "PHP-005"),
+    'a div': ('$div = "<div>";', None),
+    'a div, two words': ('$top_div = "<div>";', None),
+    'a short key name': ('$privPem = "x";', None),
+    'private': ('$private_override = "none";', None),
+    'relative': ('$relativePath = "images/" . $file;', None),
+    'expensive': ('$mostExpensiveLogo = "images/x.png";', None),
+    'a printed key': ('echo $private_key;', "PHP-009"),
+    'a printed key, camel case': ('print_r($privateKey);', "PHP-009"),
+    'a short name': ('error_log($priv);', "PHP-009"),
+    'private in PEM': ('echo "x" . $privPem;', "PHP-009"),
+    'the whole word': ('var_dump($private);', "PHP-009"),
+    'a key pair': ('echo $rsa_private;', "PHP-009"),
+    'a printed RSA key': ('echo $private_rsa_key;', "PHP-009"),
+    'a printed SSH key': ('error_log($privateSshKey);', "PHP-009"),
+    'printed bytes': ('echo $privBytes;', "PHP-009"),
+    'a printed string': ('echo $private_string;', "PHP-009"),
+    'privileges': ('print_r($privileges);', None),
+    'a secret': ('echo $client_secret;', "PHP-009"),
+    'a passphrase': ('echo $passphrase;', "PHP-009"),
+    'a private event': ('echo $is_private_field["x"] ? "a" : "b";', None),
+    'kept private': ('echo details($row, $keep_private);', None),
+    'a colour': ('echo $slot_private_type_color;', None),
+}
+
+
+@pytest.mark.parametrize("line, rule", LINES.values(), ids=LINES)
+def test_a_part_of_a_word_is_no_iv_and_no_key(tmp_path, line, rule):
+    (tmp_path / "a.php").write_text(f"<?php\n// key\n{line}\n", encoding="utf-8")
+    found = {f.check_id for f in scan_php(tmp_path)} & {"PHP-005", "PHP-009"}
+    assert found == ({rule} if rule else set())
+
+
+RANDOM = {
+    "a token": ("$token = md5(uniqid(rand(), true));", "C"),
+    "a password": ("$new_password = substr(str_shuffle($all), 0, 8);", "C"),
+    "a reset key": ("return ['reset_key' => mt_rand()];", "C"),
+    "a new password": ("$newpass = substr(str_shuffle($all), 0, 8);", "C"),
+    "a user's key": ("$userkey = md5(uniqid());", "C"),
+    "an AES key": ("$aeskey = md5(mt_rand());", "C"),
+    "an animal": ("$monkey = $turkey[array_rand($turkey)];", "R"),
+    "a compass": ("$compass = $bypass[mt_rand(0, 3)];", "R"),
+    "one word": ("$apikey = md5(uniqid(rand()));", "C"),
+    "a mail boundary": ("$boundary = '=_' . md5(rand() . microtime());", "R"),
+    "a clock": ("list($a, $b) = explode(' ', microtime());", "R"),
+    "a word around it": ("$monkey = rand(0, 3);", "R"),
+}
+
+
+@pytest.mark.parametrize("line, level", RANDOM.values(), ids=RANDOM)
+def test_weak_random_numbers_are_certain_only_where_the_line_names_a_secret(tmp_path, line, level):
+    (tmp_path / "a.php").write_text(f"<?php\n$secret = 1;\n{line}\n", encoding="utf-8")
+    found = ["C" if f.confidence is None else "R" for f in scan_php(tmp_path) if f.check_id == "PHP-001"]
+    assert found == [level]
+
+
+@pytest.mark.parametrize("line", ["$" + "div" * 30_000, "echo $" + "priva" * 20_000, "$" + "iv" * 50_000, "echo $" + "a" * 100_000,
+                                  "$iv" + " " * 100_000, "key" * 30_000], ids=str.__len__)
+def test_no_line_holds_up_these_rules(line):
+    begun = time.monotonic()
+    for rule in PHP_RULES:
+        if rule.id in ("PHP-001", "PHP-005", "PHP-009"):
+            rule.rx().search(line)
+    assert time.monotonic() - begun < 3

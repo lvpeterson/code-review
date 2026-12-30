@@ -61,6 +61,41 @@ def test_translations_are_quiet_but_not_blind():
     assert [n for _, n, *_ in _secrets(text)] == [2, 3, 4]
 
 
+@pytest.mark.parametrize("line, found", [
+    ('"password" => "Contrase\u00f1a",', False), ('"password" => "\u8bf7\u8f93\u5165\u5bc6\u7801",', False), ('"api_key" => "API\u30ad\u30fc",', False),
+    ('"password" => "Passwort",', False), ('"password" => "Mot-de-passe",', False), ('"token" => "Token:",', False),
+    ('"password" => "hunter22",', True), ('"password" => "Hunter22",', True), ('"password" => "correcthorse",', True),
+    ('"password" => "Contrase\u00f1a1",', True), ('"password" => "S\u00f1cret!pw",', True), ('"api_key" => "XkQfjQmZpTbVw",', True),
+    ('"api_key" => "XKQFJQMZPTBVW",', True), ('"password" => "Secret",', True),
+    ('"password" => "Correct-Horse-Battery",', True), ('$password = "Contrase\u00f1a";', True),
+])
+def test_only_a_word_is_a_label_in_a_translation(line, found):
+    assert bool(_secrets(line, "includes/i18n/es.php")) == found
+    assert _secrets(line)                       # anywhere else each of them is reported
+
+
+@pytest.mark.parametrize("line, found", [
+    ('$addLoginTokens = "INSERT INTO login_tokens (user_id, token) VALUES (:u, :t)";', False),
+    ('$removeOldCredentials = "DELETE FROM google WHERE user_id = :u";', False),
+    ('$tokens = "SELECT token FROM t WHERE id = ?";', False),
+    ("$u = curl_init($g . '/message?token=' . $g['appToken']);", False),
+    ("$u = $a . '?email=' . $m . '&token=' . $t . '\">x</a>';", False),
+    ('$password = "SELECTed4Pass";', True), ('$password = "UPDATE me 2024";', True), ('$password = "Update2024!";', True),
+    ("$password = '.$ecret.99';", True), ("$q = \"UPDATE user SET password = 'hunter22' WHERE id = 1\";", True),
+])
+def test_statements_and_code_between_two_texts_are_no_secrets(line, found):
+    assert bool(_secrets(line)) == found
+
+
+@pytest.mark.parametrize("line, confidence", [
+    ("$auth['db_ext']['column_name_password'] = 'password';", "REVIEW"), ("$passwordColumn = 'password';", "REVIEW"),
+    ("'field_password' => 'pass',", "REVIEW"), ("$columnist_password = 'password';", None), ("$db_password = 'password';", None),
+    ("$auth['column_name_password'] = 'admin123';", None),
+])
+def test_a_column_named_password_is_no_certain_default(line, confidence):
+    assert [(i, c) for i, _, _, c in _secrets(line)] == [("SECRET-006", confidence)]
+
+
 @pytest.mark.parametrize("line, expected", [
     ("'password' => 'admin123',", ("SECRET-006", 2, "high", None)),
     ("'password' => 'secret',", ("SECRET-006", 2, "high", None)),
