@@ -12,8 +12,10 @@ from core.models import ScanResult
 
 # Missing-authentication check ids the allowlist may suppress: the generic
 # AUTH-001, the .NET legacy analyzer's DNL-AUTHZ-001, the JS engine's JS-AUTHZ-001, Go's GO-AUTHZ-001,
-# the ORDS handler check ORDS-AUTH-001 and Java's JAVA-AUTHZ-001.
-MISSING_AUTH_IDS = {"AUTH-001", "DNL-AUTHZ-001", "JS-AUTHZ-001", "GO-AUTHZ-001", "ORDS-AUTH-001", "JAVA-AUTHZ-001"}
+# the ORDS handler check ORDS-AUTH-001, the Ruby engine's RB-AUTHN-001 (route without authentication) and
+# Java's JAVA-AUTHZ-001.
+MISSING_AUTH_IDS = {"AUTH-001", "DNL-AUTHZ-001", "JS-AUTHZ-001", "GO-AUTHZ-001", "ORDS-AUTH-001", "RB-AUTHN-001",
+                    "JAVA-AUTHZ-001"}
 
 
 def apply_allowlist(results: list[ScanResult], patterns: list[str]) -> None:

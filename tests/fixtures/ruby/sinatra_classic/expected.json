@@ -1,0 +1,59 @@
+{
+  "findings": [
+    [
+      "RB-AUTHN-001",
+      "app.rb",
+      15,
+      null
+    ],
+    [
+      "RB-CSRF-001",
+      "app.rb",
+      15,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHN-001",
+      "app.rb",
+      19,
+      null
+    ],
+    [
+      "IDOR-001",
+      "app.rb",
+      23,
+      null
+    ],
+    [
+      "RB-AUTHN-002",
+      "app.rb",
+      23,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTHN-001",
+      "app.rb",
+      28,
+      null
+    ],
+    [
+      "IDOR-001",
+      "app.rb",
+      32,
+      null
+    ],
+    [
+      "RB-AUTHN-002",
+      "app.rb",
+      32,
+      "REVIEW"
+    ]
+  ],
+  "routes": {
+    "GET /": "unprotected",
+    "GET /health": "unprotected",
+    "GET /notes/:id": "unknown",
+    "POST /notes": "unprotected",
+    "DELETE /notes/:id": "unknown"
+  }
+}
