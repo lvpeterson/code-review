@@ -17,6 +17,9 @@ Node 18+ must be on PATH, for Next.js as for every other framework. The helper d
 (`npm ci --omit=dev` in `tools/ts-ir`; needs npm). If Node or the install is missing the
 scan exits with code 2 and prints the steps.
 
+If the helper runs out of memory on a very large project, the scan also exits with code 2 and writes no
+report. Give it more with `NODE_OPTIONS=--max-old-space-size=8192`, scan a part, or use `--allow-degraded`.
+
 ### Degraded mode (`--allow-degraded`)
 
 With `--allow-degraded` the scan continues without the helper: every file is lowered by

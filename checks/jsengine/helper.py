@@ -198,8 +198,14 @@ def run_ir(node: Path, request: dict, helper_dir: Path = HELPER_DIR) -> dict:
     seconds = int((request.get("budget") or DEFAULT_BUDGET).get("max_seconds", 600))
     code, out, err = _run([str(node), str(helper_dir / "src" / "index.mjs"), "ir"],
                           cwd=helper_dir, input=json.dumps(request), timeout=seconds + 120)
+    if code != 0 and "heap out of memory" in err:
+        raise JsPreflightError(
+            "error: the TypeScript helper ran out of memory, so nothing was scanned.\n"
+            "Give it more, for example 8 GB, with the environment variable NODE_OPTIONS=--max-old-space-size=8192,\n"
+            "scan a part of the project, or re-run with --allow-degraded to analyse with tree-sitter instead.")
     if code != 0:
-        raise JsPreflightError(f"error: TypeScript helper failed (ir exited {code}): {err.strip()[-2000:]}")
+        raise JsPreflightError(f"error: TypeScript helper failed (ir exited {code}): {err.strip()[-2000:]}\n"
+                               "Re-run with --allow-degraded to analyse with tree-sitter instead.")
     try:
         data = json.loads(out)
     except ValueError:

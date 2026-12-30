@@ -254,3 +254,21 @@ def test_many_tsconfigs_do_not_run_out_of_memory(ts_helper, tmp_path, monkeypatc
     _, (files, failed, not_done) = _run(ts_helper, tmp_path, tree)
     assert not failed and not not_done and len(files) == 60
     assert _top_stmts(files["p7/b.ts"])[1]["e"]["callee"]["obj"]["sym"] == "p7/a.ts#r@2"
+
+
+@pytest.mark.parametrize("extra", [{}, {"jsx": "react-jsx"}, {"types": []}, {"strict": True}])
+def test_a_file_in_two_programs_keeps_its_own_tsconfig(ts_helper, tmp_path, extra):
+    def config(src, more):
+        return json.dumps({"compilerOptions": {"baseUrl": ".", "paths": {"@/*": [f"{src}/*"]}, **more}, "include": ["."]})
+    tree = {"a/tsconfig.json": config("open", {}), "b/tsconfig.json": config("strict", extra)}
+    for app, other in (("a", "b"), ("b", "a")):
+        # each program also loads the other app's route file, whose alias must not follow this tsconfig
+        tree[f"{app}/routes.ts"] = "import { guard } from '@/guard';\nexport const used = guard;\n"
+        tree[f"{app}/main.ts"] = f"import {{ used }} from '../{other}/routes';\nimport {{ guard }} from '@/guard';\nused(guard);\n"
+        for src in ("open", "strict"):
+            tree[f"{app}/{src}/guard.ts"] = "export function guard() {}\n"
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, tree)
+    assert not failed
+    for app, src in (("a", "open"), ("b", "strict")):
+        assert _top_stmts(files[f"{app}/routes.ts"])[0]["init"]["sym"] == f"{app}/{src}/guard.ts#guard@1"
+        assert _top_stmts(files[f"{app}/main.ts"])[0]["e"]["args"][0]["sym"] == f"{app}/{src}/guard.ts#guard@1"

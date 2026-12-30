@@ -128,3 +128,35 @@ def test_nextjs_only_target_allow_degraded_is_all_review(monkeypatch, next_app, 
     assert (result.framework, result.degraded) == ("nextjs", helper.DEGRADED_REASON)
     assert [r.path for r in result.routes] == ["/api/a"]
     assert result.findings and all(f.confidence == "REVIEW" for f in result.findings)
+
+
+@pytest.fixture
+def out_of_memory(ts_helper, monkeypatch):
+    real = helper._run
+
+    def run(cmd, **kw):
+        if cmd[-1] == "ir":
+            return 134, "", "<--- Last few GCs --->\nFATAL ERROR: Allocation failed - JavaScript heap out of memory\n"
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(helper, "_run", run)
+
+
+def test_helper_out_of_memory_leaves_no_report(out_of_memory, monkeypatch, express_app, tmp_path_factory, capsys):
+    out = tmp_path_factory.mktemp("out")
+    monkeypatch.setattr(sys, "argv", ["main.py", str(express_app), "--json", str(out / "r.json"), "--html", str(out / "r.html")])
+    assert main.main() == 2
+    shown = capsys.readouterr()
+    assert shown.err.startswith("error: the TypeScript helper ran out of memory, so nothing was scanned.")
+    assert "--max-old-space-size" in shown.err and "--allow-degraded" in shown.err
+    assert not list(out.iterdir()) and "/a" not in shown.out
+
+
+def test_helper_out_of_memory_with_allow_degraded_says_so(out_of_memory, monkeypatch, express_app, tmp_path_factory, capsys):
+    page = tmp_path_factory.mktemp("out") / "r.html"
+    monkeypatch.setattr(sys, "argv", ["main.py", str(express_app), "--allow-degraded", "--html", str(page)])
+    main.main()
+    assert "DEGRADED: TypeScript helper failed (error: the TypeScript helper ran out of memory" in capsys.readouterr().out
+    assert "Degraded scan: TypeScript helper failed" in page.read_text(encoding="utf-8")
+    model = project.get_model(express_app)
+    assert model.degraded and project.is_review(model, "server.js")

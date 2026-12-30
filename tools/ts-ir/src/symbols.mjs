@@ -68,9 +68,10 @@ export function createSession(ts, request) {
 
   // Parsed files are shared between the programs whose options parse and bind them the same way, as
   // TypeScript's language service does. Without this a repo with many tsconfigs runs out of memory.
+  // Imports are resolved per program, so `paths`, `baseUrl` and `types` need no place in the key.
   const parsedFiles = new Map();
   const optionsKey = (options) => JSON.stringify([...ts.sourceFileAffectingCompilerOptions.map((o) => o.name),
-    "jsxImportSource"].map((name) => options[name] ?? null));
+    "jsxImportSource", "strict"].map((name) => options[name] ?? null));
 
   function makeHost(options, tooDeep = new Set()) {
     const shared = optionsKey(options);
