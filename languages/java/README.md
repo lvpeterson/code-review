@@ -369,13 +369,10 @@ a header or flag word (`Authorization`, `Bearer`, `true`, `null`); a sentence of
 constant that holds its own name (`PASSWORD = "password"`); and a `token` value with no digit.
 
 **JAVA-CRY-003** reports a fixed `http://` URL to a non-local host together with credentials: `user:password@`, an
-`Authorization` header, basic or bearer auth, a password or token form field. It is certain only when the URL is shown
-to be the request's own address (the URL argument of a request call, a `URI` / `URL` passed to it, the client's base
-URL) and both are in one request. The static factories of `RequestEntity`, Apache `RequestBuilder` and fluent
-`Request`, and Unirest count when the import shows the type, as does `toURL().openConnection()`. A `url(...)` or
-`uri(...)` on an object made by `builder()` sets a field, not an address. It is REVIEW otherwise, including other `http://` text near the request (a shared
-client is no proof), and REVIEW (low) for one-word and `.local` / `.internal` host names. XML namespaces, query and
-form values, `localhost` and loopback addresses are not reported.
+`Authorization` header, basic or bearer auth, a password or token form field. It is always REVIEW, never certain:
+two requests in one method, or a URL set on a body object, can look like one request over plain HTTP. Check that the
+`http://` URL is where the request with the credentials goes. It is REVIEW (low) for one-word and `.local` /
+`.internal` host names. XML namespaces, query and form values, `localhost` and loopback addresses are not reported.
 
 **JAVA-CRY-004** reports an HMAC signing key written in the source (auth0, JJWT, Nimbus), and a key from config that
 is shorter than the algorithm needs (JJWT reads a `String` key as base64). A short `jwt` key in config with no use

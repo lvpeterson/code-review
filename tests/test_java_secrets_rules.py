@@ -255,7 +255,7 @@ HTTP = "http://api.acme-corp.io/v1"
 ])
 def test_credentials_over_http(tmp_path, body):
     findings = scan(tmp_path, java(body))
-    assert got(findings, "JAVA-CRY-003") == [("JAVA-CRY-003", None)]
+    assert got(findings, "JAVA-CRY-003") == [("JAVA-CRY-003", "REVIEW")]
     assert "Zq8vT2" not in findings[0].description
 
 
@@ -269,6 +269,17 @@ def test_credentials_over_http(tmp_path, body):
 ])
 def test_no_credentials_over_http(tmp_path, body):
     assert scan(tmp_path, java(body)) == []
+
+
+@pytest.mark.parametrize("imported,body", [
+    ("kong.unirest.Unirest",
+     f'Unirest.get("http://geo.acme-corp.io/ip").asString();\nUnirest.get("https://api.acme-corp.io").header("Authorization", p).asString();'),
+    ("", f'client.get().uri("https://api.acme-corp.io").header("Authorization", p).bodyValue(new Order.Builder().url("{HTTP}").build());'),
+    ("", f'client.get().uri("{HTTP}").header("Authorization", p).retrieve();'),
+])
+def test_plain_http_is_never_certain(tmp_path, imported, body):
+    (f,) = scan(tmp_path, java(body, imports=f"import {imported};" if imported else ""))
+    assert (f.check_id, f.confidence, f.severity) == ("JAVA-CRY-003", "REVIEW", "high")
 
 
 def test_container_name_is_review_low(tmp_path):
@@ -401,7 +412,7 @@ def test_only_a_keystore_call_leaves_a_password_to_the_crypto_family(tmp_path):
 
 def test_plain_http_and_a_secret_on_one_line_are_both_reported(tmp_path):
     body = f'client.get().uri("{HTTP}").header("Authorization", "Bearer {LONG}").retrieve();'
-    assert sorted(got(scan(tmp_path, java(body)))) == [("JAVA-CRY-003", None), ("JAVA-SEC-001", None)]
+    assert sorted(got(scan(tmp_path, java(body)))) == [("JAVA-CRY-003", "REVIEW"), ("JAVA-SEC-001", None)]
 
 
 @pytest.mark.parametrize("fields,head", [
@@ -416,7 +427,7 @@ def test_a_replaced_initial_value_is_review(tmp_path, fields, head):
 
 def test_an_at_sign_in_a_url_password_is_not_printed(tmp_path):
     findings = scan(tmp_path, java('rest.getForObject("http://svc:Zq8v@T2mKd9@api.acme-corp.io/x", String.class);'))
-    assert ("JAVA-CRY-003", None) in got(findings)
+    assert ("JAVA-CRY-003", "REVIEW") in got(findings)
     text = " ".join(f.description for f in findings)
     assert "T2mKd9" not in text and "http://api.acme-corp.io" in text
 
@@ -624,8 +635,8 @@ def test_http_text_on_the_way_is_review(tmp_path, body):
     f'URL url = new URL("{HTTP}");\nHttpURLConnection c = (HttpURLConnection) url.openConnection();\n'
     f'c.setRequestProperty("Authorization", p);',
 ])
-def test_http_address_of_the_request_is_certain(tmp_path, body):
-    assert got(scan(tmp_path, java(body))) == [("JAVA-CRY-003", None)]
+def test_http_address_of_the_request_is_reported(tmp_path, body):
+    assert got(scan(tmp_path, java(body))) == [("JAVA-CRY-003", "REVIEW")]
 
 
 @pytest.mark.parametrize("url", [
@@ -659,9 +670,9 @@ def test_a_url_field_of_a_body_object_is_not_certain(tmp_path, body):
     assert got(scan(tmp_path, java(body)), "JAVA-CRY-003") in ([], [("JAVA-CRY-003", "REVIEW")])
 
 
-def test_okhttp_builder_inside_another_call_stays_certain(tmp_path):
+def test_okhttp_builder_inside_another_call_is_reported(tmp_path):
     body = f'client.newCall(new Request.Builder().url("{HTTP}").header("Authorization", p).build()).execute();'
-    assert got(scan(tmp_path, java(body))) == [("JAVA-CRY-003", None)]
+    assert got(scan(tmp_path, java(body))) == [("JAVA-CRY-003", "REVIEW")]
 
 
 AUTH = 'c.setRequestProperty("Authorization", p);'
@@ -684,7 +695,7 @@ CLIENTS = [
 @pytest.mark.parametrize("imported,body", CLIENTS)
 def test_more_http_clients(tmp_path, imported, body):
     assert got(scan(tmp_path, java(body, imports=f"import {imported};" if imported else ""))) == \
-        [("JAVA-CRY-003", None)]
+        [("JAVA-CRY-003", "REVIEW")]
 
 
 @pytest.mark.parametrize("imported,body", CLIENTS[3:])

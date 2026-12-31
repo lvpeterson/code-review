@@ -8,7 +8,7 @@ keystore passwords), so those are left to it. No finding holds more than the fir
 A finding is certain when the value looks like a real credential, its target is named as one (or is a proven
 signing call), or the value itself is a provider key or a password in a connection string, and it applies in
 production. Samples, hashes, defaults behind a placeholder, other profiles, values that may be replaced and
-anything linked by name only are REVIEW."""
+anything linked by name only are REVIEW. JAVA-CRY-003 is always REVIEW."""
 from __future__ import annotations
 
 import re
@@ -1190,7 +1190,6 @@ def _plain_http(code, out) -> None:
             if links is None:
                 links = _Links(body, creds)
             linked = own or links.linked(site)
-            confidence = None if address and linked and not inside_network else "REVIEW"
             why = ""
             if inside_network:
                 why = (" The host looks like a name inside one network or container setup: check whether the "
@@ -1202,7 +1201,7 @@ def _plain_http(code, out) -> None:
                 why = " The http:// text is not shown to be the address of the request: check where it is sent."
             out.add("JAVA-CRY-003", "low" if inside_network else "high", "Credentials sent over plain HTTP",
                     f"A request to http://{host} carries credentials ({'in the URL' if own else 'header or form'}). "
-                    f"Anyone on the path can read them. Use https.{why}", site.file, site.line, confidence)
+                    f"Anyone on the path can read them. Use https.{why}", site.file, site.line, "REVIEW")   # never certain
 
 
 def check(model, routes) -> list:
