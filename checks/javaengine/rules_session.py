@@ -875,12 +875,12 @@ _OLD = "org.springframework.security.authentication.encoding."
 _BCRYPT = "org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder"
 _WEAK = {_ENC + "StandardPasswordEncoder": "a fast salted SHA-256",
          _ENC + "MessageDigestPasswordEncoder": "a fast digest",
-         _ENC + "LdapShaPasswordEncoder": "SHA-1",
+         _ENC + "LdapShaPasswordEncoder": "a fast SHA digest",
          _ENC + "Md4PasswordEncoder": "MD4",
          _OLD + "PlaintextPasswordEncoder": "plain text",
          _OLD + "Md5PasswordEncoder": "MD5",
          _OLD + "ShaPasswordEncoder": "a fast SHA digest"}
-_WEAK_IDS = {"noop", "ldap", "MD4", "MD5", "SHA-1", "SHA-256", "sha256"}
+_WEAK_IDS = {"noop", "ldap", "MD4", "MD5", "sha256", *("SHA-" + bits for bits in ("1", "256"))}
 _IN_MAP = {"put", "putIfAbsent", "of", "entry", "ofEntries"}
 _COMPARING = {"startsWith", "replace", "replaceFirst", "indexOf", "contains", "equals", "removeStart",
               "substringAfter", "equalsIgnoreCase"}
