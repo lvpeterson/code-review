@@ -775,7 +775,7 @@ Sinatra `configure :development` / `:test` blocks are not read; another environm
 | RB-INT-003 | -- | webhook route where nothing compares or verifies the request (followed into methods); a check that cannot be read is named |
 | RB-LOG-002 | -- | `params`, `request.headers`, `request.env` or a secret-sounding value written to the log |
 | RB-LOG-004 | -- | one finding listing `rescue_from` handlers of auth errors that do not log |
-| RB-MASS-001 | `permit!`, raw `to_unsafe_h` / `to_h` or a permit list of all columns reaching a record write, directly, through one local, one `*_params` method or `expose`, with no callback or `params` override that may change `params` | not proven to reach a record; a filter callback or `params` override that may change `params`; privilege key in `permit` (not in admin-only controllers) |
+| RB-MASS-001 | `permit!`, raw `to_unsafe_h` / `to_h` or a permit list of all columns reaching a record write, directly, through one local, one `*_params` method or `expose`, with no callback or `params` override that may change `params` | not proven to reach a record; a filter callback or `params` override that may change `params`; privilege key in `permit`, at any depth, named by its path such as `membership.role` (not in admin-only controllers). `expect` is not read |
 | RB-MASS-002 | -- | a whole model rendered as JSON while its table has secret columns, unless its own JSON is proven to leave them out |
 | RB-RES-001 | -- | an index action returns a whole table (a date window needs a lower bound) |
 | RB-RES-004 | -- | one finding per class listing outbound calls with no timeout. Request-controlled sizes are not traced |
@@ -795,9 +795,24 @@ renders are then read with the same values (see "Views"). Code no route reaches 
   are not sources: the Rails router sets them. In Sinatra and Grape the client sets them, so they count there.
 - `request`: the body, the query string and parameters, headers, cookies, the user agent, the path and the URL.
 - `request.env` / `env` keys the client writes (`HTTP_*`, `QUERY_STRING`, `CONTENT_TYPE`, `rack.input`, the path keys),
-  and `headers[...]` in Grape.
+  and `headers[...]` in Grape. OmniAuth's `omniauth.origin` and `omniauth.params` are among them: the visitor sets them.
+  `omniauth.auth` is the provider's answer and counts as another service's response (RB-CONSUME-001, REVIEW).
 - `cookies`. Signed and encrypted cookies only give REVIEW.
 - Stored data and the responses of HTTP clients (see below). These only give REVIEW.
+
+**`expose` (decent_exposure).** `expose(:u) { .. }`, `expose :u do .. end`, `expose :u, -> { .. }` and `expose!`, in a
+controller, a parent or a concern, are read as a helper method of the controller: actions, callbacks, other exposes and
+views call it. A bare `expose :post` is a stored record of the model (`expose :posts`: its records); where the project
+defines `post_params`, also what those build (REVIEW). With any other option, argument or block parameter, a call of it is
+never certain and a gap names it; so is a name that is not literal, or a bare one with no model. Ownership of the record a
+bare `expose` looks up is not judged, and a value set with `self.u =` is not followed.
+
+**Devise path hooks.** With `devise` in the project, every value returned by `after_sign_in_path_for`,
+`after_sign_out_path_for`, `after_sign_up_path_for`, `after_inactive_sign_up_path_for`, `after_update_path_for`,
+`after_resetting_password_path_for`, `after_confirmation_path_for`, `after_omniauth_failure_path_for`,
+`after_accept_path_for` or `after_invite_path_for` of a controller is judged as a `redirect_to` target (RB-REDIR-001).
+It is REVIEW in a controller other than `ApplicationController` and subclasses of Devise's own. An instance variable the
+hook reads but does not set is not followed, and is named in a gap.
 
 ### Rules
 
@@ -981,6 +996,7 @@ Everything the engine could not evaluate is recorded as an analysis gap
 `(file, line, reason)` and shown in the report. Each gap is reported once, in
 the first Ruby result. The engine records gaps for, among others:
 
+- one note for each of decent_exposure, Mongoid and Draper, when the project uses it, naming what is not followed;
 - files that cannot be read or parse with errors (the partial file is still
   analyzed, nothing it is missing is treated as absent);
 - routes: non-literal paths, options, `only:` / `except:`, loops over runtime
@@ -1011,13 +1027,12 @@ Remove a line once it is repaired.
 **No finding in these places is not an all-clear.** They came up when four real applications were read by hand, and several
 are common. No note in the report points to them, so search for them by hand:
 
-- Common: `expose(:x) { params[:x] }` (`decent_exposure`). A value from such a block is followed to **no** dangerous call.
-- Common: the path a project returns from Devise's `after_sign_in_path_for` is not read as a redirect target.
 - Common: a record found by a slug or another column (`find_by!(slug: params[:slug])`) and changed without an owner check.
   RB-IDOR-001 looks at ids only.
-- Common: `redirect_to request.env["omniauth.origin"]`, also with `omniauth.params`.
-- Common: a role or another sensitive column nested in `permit` (`permit(membership: [:role])`). RB-MASS-001 reads the top
-  level only.
+- A sensitive column in `params.expect(..)`, or in a `permit` list held in a constant or method
+  (`permit(membership: ROLES)`).
+- The record a bare `expose :post` looks up by id is not judged by RB-IDOR-001, and a value set with `self.post =` is not
+  followed (both named in one gap for the library).
 - Common with these libraries: a Mongoid `field` used in a method of its own model (`HTTParty.post(addr)`), a Mongoid
   relation inside a loop (`p.svc.url`), records in Draper's `decorate_collection`, and `h.link_to`, `h.raw` or
   `helpers.raw` in a decorator.
