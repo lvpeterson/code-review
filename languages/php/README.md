@@ -212,7 +212,7 @@ care. The findings are those of the version before the fixes that came out of it
 | `crypto / php` | PHP-001..015, see `languages/crypto/README.md` |
 
 Not checked: the routes, login and permission checks of Laravel, Symfony and
-other frameworks, roles and ownership, mass assignment, Blade and Twig
+other frameworks (those of WordPress: see below), roles and ownership, mass assignment, Blade and Twig
 templates, CSRF protection, sessions and error handling, configuration,
 mail headers, links built from the `Host` header, Composer dependencies.
 Run `--sca` for known-vulnerable packages in `composer.lock`.
@@ -225,6 +225,37 @@ scan ends with exit code 3. A file that could not be taken in counts as unread,
 what a function was not followed through counts as unknown, and a page that
 could not be judged is unknown. After more than three pages that fail, the rest
 is not judged.
+
+## WordPress plugins and themes: entry points
+
+- **Listed:** `wp_ajax_*` and `wp_ajax_nopriv_*`, `admin_post_*`,
+  `register_rest_route`, admin menu pages, shortcodes, block render callbacks,
+  and the handlers of `init`, `admin_init`, `template_redirect`, `wp_loaded`,
+  `parse_request`, `shutdown`, `plugins_loaded`, `setup_theme`,
+  `after_setup_theme`, `wp`, `send_headers` and `parse_query`, unless all of the
+  handler was read and it surely does not read the request. This includes the
+  plugin's own callbacks on the hooks that the called WordPress functions
+  apply. Registrations through a loader class are listed as unknown. What could
+  not be listed gives one REVIEW finding with its places. Other hooks, such as
+  `load-*` and `admin_action_*`, are not listed.
+- **No entry point is called protected.** It is unknown when a permission or
+  login check is seen (named with its place), when something on the way is not
+  understood, when WordPress's user variables are read, or when something
+  outside the handler may check: another callback on the hook, an `init` or
+  `admin_init` handler, a REST authentication filter or the route's argument
+  callbacks. It is unprotected otherwise.
+- **An open entry point that changes data is high and for review, never
+  certain.** The same holds, with the state unknown, when no check is seen in
+  its handler and only something outside it may check: the finding names that
+  place. Where it changes nothing and its handler holds another finding, the
+  two are linked.
+- **WordPress's own functions are not known.** A request value that went through
+  `$wpdb->prepare()`, `esc_html()`, `esc_attr()`, `sanitize_text_field()` and
+  the like stays reported (SQLI-001, PHP-XSS-001), also as certain, although
+  they may make it safe. Look for them first when you check such a finding. Not
+  every `$wpdb` method is looked at.
+- **Not checked:** the slashes WordPress adds to request data, and nonces as
+  protection against forged requests.
 
 ## Plain pages and their login
 
