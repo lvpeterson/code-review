@@ -21,7 +21,7 @@ from checks.php import html_place, tables
 from checks.php.files import php_at_least_81
 from checks.php.parse import _preorder, node_text
 from checks.php.project import Target, _Type
-from checks.php.sinks import GENERATED, GUESSED, Sinks, lead
+from checks.php.sinks import GENERATED, GUESSED, Sinks, lead, reply_label
 from checks.php.tables import ALL_USES, NUMBER_SAFE, Use
 from checks.php.values import (LOST, MAX_PARTS, PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse,
                                concat, const_text, easiest, escaped_uses, fold, is_built, is_number, join, judge, lit, reach,
@@ -45,6 +45,10 @@ _SKIP = frozenset({"comment", "php_tag", "php_end_tag", "function_definition",
                    "namespace_use_declaration", "const_declaration", "named_label_statement", "goto_statement",
                    "attribute_list", "variadic_placeholder"})
 _EXITS = frozenset({"exit", "die"})
+_ROW_READERS = frozenset({"fetcharray", "querysingle", "fetchcolumn"})
+_FORMATS = frozenset({"format", "formatcurrency"})      # of the classes in `tables.FORMATTERS`
+_SETS_TEXT = re.compile(rb"->\s*set(?:Pattern|Symbol|TextAttribute)\s*\([^;$]{0,200}\$", re.I)
+_NUMBER_NAMES = frozenset({"integer", "double", "boolean", "NULL"})     # what `gettype` says of no text
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "v": "\v", "e": "\x1b", "f": "\f"}
 _EQUALITY = frozenset({"===", "==", "!==", "!=", "<>"})
 _MIRRORED = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
@@ -223,6 +227,9 @@ def made(values: list, lost: bool = False) -> Value:
     for value in values:
         params |= value.params
         marks |= value.marks & {"mixed", "lost", "guessed"}
+    tainted = [v for v in values if v.state == TAINTED and not is_number(v)]
+    if tainted and all("called" in v.marks for v in tainted):
+        marks.add("called")
     soft = frozenset()
     if any(v.maybe or v.parts for v in values):
         tainted = [soft_uses(v) for v in values if v.state == TAINTED and not is_number(v)]
@@ -235,7 +242,7 @@ def changed(value: Value) -> Value:
     stays one."""
     if value.state == PLAIN:
         return replace(PLAIN_VALUE, marks=value.marks & {"quotes"}) if value.const != "" else value
-    kept = value.marks & {"mixed", "lost", "quotes", "record", "guessed"}
+    kept = value.marks & {"mixed", "lost", "quotes", "record", "guessed", "called", "stored"}
     return Value(value.state, value.source, params=value.params, marks=kept,
                  maybe=soft_uses(value) if value.maybe or value.parts else frozenset())
 
@@ -417,6 +424,20 @@ def _in_property(value: Value) -> Value:
     if value.keys is not None and "num" in value.keys.marks:
         return replace(value, keys=changed(value.keys))
     return value
+
+
+def _is_upload_entry(value: Value) -> bool:
+    """`$_FILES['f']` or `$_FILES`, perhaps `?? null`: never a text."""
+    choices = value.parts if value.either else (value,)
+    return (any("files" in c.marks for c in choices)
+            and all("files" in c.marks and "array" in c.marks or c.state == PLAIN for c in choices))
+
+
+def _soft_called(value: Value) -> Value:
+    """The value, with a doubt on what came out of a function that is not known."""
+    if value.parts:
+        return replace(value, parts=tuple(map(_soft_called, value.parts)))
+    return _soft(value) if "called" in value.marks else value
 
 
 def _both(a: list, b: list) -> list:
@@ -778,6 +799,9 @@ class _Walker(Sinks):
         self.assigns: set = set()               # (superglobal, key or "*") that this function assigns
         self.refilled: dict = {}                # start byte of `$a[$k] = ...` that fills `$a` again -> what it gets
         self.objects: set = set()               # variables whose properties were written here
+        self.handles: dict = {}                 # curl handle -> how its reply starts, see `sinks.reply_label`
+        self.unpicked: set = set()              # handles that got an address the request does not surely pick
+        self.chosen: dict = {}                  # see `_was_checked`
         self.elements: set = set()              # keys of superglobal elements that were written here
         self.aliased: set = set()
         self.unstructured = False       # goto: nothing is known about the order
@@ -1369,6 +1393,8 @@ class _Walker(Sinks):
 
     def on_assignment_expression(self, node):
         left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        if left is not None and left.type == "variable_name":
+            self.handles.pop((self.func, self.text(left)), None)     # another handle, until `curl_init` says
         value = yield self.visit(right)
         yield self.assign(left, value)
         self.noted(left, right)
@@ -1646,7 +1672,8 @@ class _Walker(Sinks):
         if operator == ".":
             return concat([left, right])
         if operator == "??":
-            return join(left, right) if left.const != "" else right
+            out = join(left, right) if left.const != "" else right
+            return _soft(out) if self.chosen and self._outermost(node) and self._was_checked(node) else out
         if operator in _COMPARE:
             return PLAIN_VALUE
         if operator == "|>":
@@ -2120,12 +2147,25 @@ class _Walker(Sinks):
             return join(there, missing), epoch
         return join(a[0], b[0]), min(a[1], b[1])
 
+    def _type_asked(self, condition: Node | None) -> str | None:
+        """`$v` of `switch (gettype($v))` and `switch ($t = gettype($v))`."""
+        node = _bare(condition)
+        if node is not None and node.type == "assignment_expression":
+            node = _bare(node.child_by_field_name("right"))
+        if node is None or node.type != "function_call_expression" or not self._calls(node, "gettype") \
+                or self.project.resolve_call(node, self.func).kind != "builtin":
+            return None
+        first = next((a for a in _named(node.child_by_field_name("arguments")) if _named(a)), None)
+        asked = None if first is None else _named(first)[-1]
+        return self.text(asked)[1:] if asked is not None and asked.type == "variable_name" else None
+
     def on_switch_statement(self, node):
         condition = node.child_by_field_name("condition")
         yield self.visit(condition)
         branches, falls, default = [], None, False
         # `case` compares loosely, so what a written-out label lets through is not certain either way
         key, from_default = self._guard_key(condition), False
+        typed, numeric, open_ = self._type_asked(condition), False, False    # open_: the case above goes on
 
         def run(statements):
             for statement in statements:
@@ -2149,6 +2189,11 @@ class _Walker(Sinks):
             label = case.child_by_field_name("value")
             if key and not from_default and self._is_constant(label):
                 self.apply([(key, condition, "maybe")], False)
+            if typed:       # every way into this case is one of the types that only a number or a boolean has
+                numeric = (label is not None and label.type in ("string", "encapsed_string")
+                           and self.text(label)[1:-1] in _NUMBER_NAMES and (numeric or not open_))
+                if numeric:
+                    self.write(typed, number(self.read(typed)))
             statements = [c for c in _named(case) if c != label]
             if label is not None:
                 yield self.visit(label)
@@ -2161,6 +2206,7 @@ class _Walker(Sinks):
             if leaves != 2:
                 branches.append(changes)
             falls = None if stops else changes
+            open_, numeric = not stops, numeric and not statements     # statements may have given it another value
         self.merge(branches, not default)
 
     def on_try_statement(self, node):
@@ -2476,6 +2522,12 @@ class _Walker(Sinks):
             tested = self.guards_of(target.func)[1]
             known = [(self._guard_key(a), a, "maybe") for i, a in enumerate(args) if i in tested and self._guard_key(a)]
             return known, known
+        # functions of one name, all listed: a check when every one of them is. A method that only has the same name
+        # as one of another class says nothing: which one runs is not known
+        if target.candidates and all(f.node.type == "function_definition" for f in target.candidates):
+            tested = frozenset.intersection(*(self.guards_of(f)[1] for f in target.candidates))
+            known = [(self._guard_key(a), a, "maybe") for i, a in enumerate(args) if i in tested and self._guard_key(a)]
+            return known, known
         if node.type != "function_call_expression" or target.kind != "builtin" and name not in ("isset", "empty"):
             return [], []
         checked, strength = None, "maybe"
@@ -2528,7 +2580,9 @@ class _Walker(Sinks):
         for key, node, strength in facts:
             if strength == "text":
                 if key in self.env.data:
-                    self.write(key, self.texted(self.read(key)))
+                    value = self.read(key)
+                    # an upload is an array of PHP's own: what is done when it is a text never happens with it
+                    self.write(key, _soft(value) if _is_upload_entry(value) else self.texted(value))
                 elif key.startswith("\0"):
                     self.write(key, self.texted(self.source(node)))
                 continue
@@ -2560,9 +2614,40 @@ class _Walker(Sinks):
 
     # ------------------------------------------------------------ the project's own checks
 
+    def _operands(self, node: Node) -> list:
+        """`$a` and `$b` of `$a ?? $b ?? null`; anything else by itself."""
+        out, todo = [], [node]
+        while todo:
+            current = _bare(todo.pop())
+            if current.type == "binary_expression" and _operator(current) == "??":
+                todo += [current.child_by_field_name("right"), current.child_by_field_name("left")]
+            else:
+                out.append(current)
+        while len(out) > 1 and out[-1].type == "null":
+            out.pop()
+        return out
+
+    def _outermost(self, node: Node) -> bool:
+        """Whether this `??` is not a part of a longer one: a chain is looked up once, not once per part."""
+        parent = node.parent
+        while parent is not None and parent.type == "parenthesized_expression":
+            parent = parent.parent
+        return parent is None or parent.type != "binary_expression" or _operator(parent) != "??"
+
+    def _was_checked(self, node: Node) -> bool:
+        """Whether a check that may end the request was given this very `$a ?? $b`, and nothing of it changed since."""
+        found = self.chosen.get(tuple(self.text(n) for n in self._operands(node)))
+        if found is None:
+            return False
+        # what the check wrote is taken back where its branch ends, and replaced where a value is set anew
+        return all(self.env.data.get(name) is entry for name, entry in found)
+
     def guarded(self, node: Node, func, nodes: list) -> None:
         """What was passed to a function that tests it and can end the request is not certain after the call."""
-        stops, _, answers = self.guards_of(func)
+        stops, _, answers, parts = self.guards_of(func)
+        # what was tested only through `parse_url` says something about paths and addresses, and nothing else
+        self.apply([(self._guard_key(a), a, "part") for i, a in enumerate(nodes)
+                    if i in parts and self._guard_key(a)], False)
         if not stops:
             return
         parent = node.parent
@@ -2570,12 +2655,20 @@ class _Walker(Sinks):
             parent = parent.parent
         if answers and parent is not None and parent.type == "expression_statement":
             return          # it says no by answering, and the answer is thrown away
-        self.apply([(self._guard_key(a), a, "maybe") for i, a in enumerate(nodes)
-                    if i in stops and self._guard_key(a)], False)
+        chains = [self._operands(a) for i, a in enumerate(nodes) if i in stops]
+        # of `$a ?? $b` only `$a` is surely what was looked at; `$b` only together with it, as the same choice
+        self.apply([(self._guard_key(c[0]), c[0], "maybe") for c in chains if self._guard_key(c[0])], False)
+        for chain in chains:
+            keys = [self._guard_key(n) for n in chain]
+            if len(chain) < 2 or not all(keys):
+                continue
+            names = [k[len(_ELEMENT):].split("\0")[0] if k.startswith(_ELEMENT) else k for k in keys]
+            self.chosen[tuple(self.text(n) for n in chain)] = [(name, self.env.data.get(name)) for name in names]
 
     def guards_of(self, func) -> tuple:
         """(the parameters that `func` tests before it may end the request, those it tests at all and answers about,
-        whether it can answer no), the parameters by position."""
+        whether it can answer no, those whose address it takes apart, tests and may end the request), the parameters
+        by position."""
         cache = self.project._flow.setdefault("guards", {})
         found = cache.get(func)
         if found is not None:
@@ -2585,8 +2678,8 @@ class _Walker(Sinks):
         body = func.node.child_by_field_name("body")
         if (depth >= CALLEE_DEPTH or func.unread or body is None or file.tree.is_unread(body)
                 or func.node.type not in ("function_definition", "method_declaration")):
-            return frozenset(), frozenset(), False
-        cache[func] = frozenset(), frozenset(), False       # while it is worked out: it may call itself
+            return frozenset(), frozenset(), False, frozenset()
+        cache[func] = frozenset(), frozenset(), False, frozenset()      # while it is worked out: it may call itself
         self.project._flow["guard_depth"] = depth + 1
         walker = _Walker(self.project, file)
         walker.func = func
@@ -2597,6 +2690,7 @@ class _Walker(Sinks):
     def _guards(self, func, body: Node) -> tuple:
         places = {p.name: i for i, p in enumerate(func.params)}
         conditions, returned, stops, handed, answers = [], [], False, set(), False
+        taken: dict = {}        # a variable that holds what `parse_url` gave of a parameter -> the parameter
         skip_to = 0
         for node, _ in _preorder(body):
             if node.start_byte < skip_to:
@@ -2607,6 +2701,14 @@ class _Walker(Sinks):
             elif kind in ("if_statement", "else_if_clause", "switch_statement", "conditional_expression",
                           "match_expression"):
                 conditions.append(node.child_by_field_name("condition"))
+            elif kind == "assignment_expression":
+                left, right = node.child_by_field_name("left"), _bare(node.child_by_field_name("right"))
+                if left is not None and left.type == "variable_name" and right is not None \
+                        and right.type == "function_call_expression" and self._calls(right, "parse_url"):
+                    first = next((a for a in _named(right.child_by_field_name("arguments")) if _named(a)), None)
+                    name = "" if first is None else self.text(_named(first)[-1])[1:]
+                    if name in places:
+                        taken[self.text(left)[1:]] = places[name]
             elif kind == "binary_expression" and _operator(node) in ("||", "or", "&&", "and"):
                 if self._stops(node.child_by_field_name("right")):
                     conditions.append(node.child_by_field_name("left"))
@@ -2625,6 +2727,7 @@ class _Walker(Sinks):
                     conditions.append(_named(first)[-1] if first is not None else None)
                     stops = True
                 elif target.kind == "project" and target.func is not None:
+                    stops |= self._never_returns(target.func) != 0      # it answers and ends the request
                     inner = self.guards_of(target.func)[0]
                     args = [_named(a)[-1] for a in _named(node.child_by_field_name("arguments"))
                             if a.type == "argument" and _named(a)]
@@ -2643,7 +2746,11 @@ class _Walker(Sinks):
                 answers = True
         if answers:
             answered |= tested
-        return frozenset(tested | handed if stops else ()), frozenset(answered), answers
+        parts: set = set()
+        if stops:
+            for condition in conditions:
+                parts |= self._tested(condition, taken)
+        return frozenset(tested | handed if stops else ()), frozenset(answered), answers, frozenset(parts)
 
     def _is_check(self, call: Node) -> bool:
         function = call.child_by_field_name("function")
@@ -2730,7 +2837,8 @@ class _Walker(Sinks):
                 self.bump(_PROPS)       # what runs is not known
             self.call_value(node, callee, values)
             self.changes_arguments(node, "", target, values, nodes)
-            return (yield self.into(node, target, values, nodes, made(values + [callee], True)))
+            out = made(values + [callee], True)     # "called": what runs is not known, so nor are the keys it gives
+            return (yield self.into(node, target, values, nodes, replace(out, marks=out.marks | {"called"})))
         name = _short(target.name) or written
         project_code = target.kind == "project"
         if written in _EXITS:
@@ -3105,7 +3213,11 @@ class _Walker(Sinks):
             return self.source(node, "php://input")
         if trusted and (name in tables.REPLY_FUNCTIONS
                         or name in tables.FETCHERS and tables.URL_START.match(lead(first) or "")):
-            return self.reply(node, f"{name}()")
+            if name in tables.FETCHERS:
+                asked = reply_label(first)
+            else:
+                asked = self.asked_of(nodes[0]) if nodes else None
+            return self.reply(node, f"{name}()", asked)
         if name == "realpath" and trusted and all(
                 "base" in leaf.marks for leaf, _ in judge(first, Use.PATH_READ) if leaf.state == TAINTED):
             out = changed(first)        # not on the list, but the path stayed in its folder
@@ -3157,8 +3269,8 @@ class _Walker(Sinks):
             out = changed(made(values))
             return replace(out, safe=frozenset({Use.URL_AFTER, Use.URL_AFTER_SINGLE}),
                            maybe=out.maybe | tables.FILTER_DOUBT)
-        if name in tables.KEEP_ESCAPED and values and "num" not in first.marks and all(
-                v.state == PLAIN for v in values[1:]):
+        numbers = "num" in first.marks or name in tables.SELECTORS
+        if name in tables.KEEP_ESCAPED and values and not numbers and all(v.state == PLAIN for v in values[1:]):
             kept = safe_uses(first) & _HTML_FAMILY if first.state != PLAIN else frozenset()
             if Use.HTML in kept:
                 return Value(first.state, first.source, safe=kept, maybe=first.maybe, params=first.params,
@@ -3209,7 +3321,7 @@ class _Walker(Sinks):
             # with one array the result has its keys, which no callback cleans
             return replace(out, keys=keys_of(values[1])) if len(values) == 2 and values[1].state != PLAIN else out
         if name == "array_keys":
-            return array_of(keys_of(first))
+            return array_of(_soft_called(keys_of(first)))
         if name == "compact":
             out = lit("")
             for value in values:
@@ -3559,11 +3671,22 @@ class _Walker(Sinks):
                 return PLAIN_VALUE
         out = made(everything, target.kind != "builtin" or not cls)
         # a date or a number format that is made from request data gives back no such text
-        if "foreign" in holder.marks and not any(v.state == TAINTED for v in values):
+        # only what formats a number or a date: a text of the client's among the arguments may be printed as it is
+        if ("foreign" in holder.marks and method in _FORMATS
+                and not any(v.state == TAINTED and not is_number(v) for v in values) and not self._texts_set()):
             out = _soft(out)
         if method in tables.RECORD_METHODS and holder.state != TAINTED:
             out = _fetched(out)     # its state stays: only paths ask about its fields
+        elif method in _ROW_READERS and holder.state != TAINTED:
+            out = replace(out, marks=out.marks | {"stored"})     # the app's own database, for the text of a reply
         return replace(out, marks=out.marks | {"doctrine"}) if "doctrine" in holder.marks else out
+
+    def _texts_set(self) -> bool:
+        """Whether anything but written text is given to a formatter as its pattern, symbol or text."""
+        cache = self.project._flow
+        if "texts_set" not in cache:
+            cache["texts_set"] = any(_SETS_TEXT.search(f.tree.text) for f in self.project.files.values())
+        return cache["texts_set"]
 
     def on_object_creation_expression(self, node):
         what = next((c for c in _named(node) if c.type not in ("arguments", "attribute_list")), None)
