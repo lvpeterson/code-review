@@ -9,7 +9,7 @@ from enumerator import enumerate_target
 from languages.ruby.engine.project import reset_cache
 
 FIXTURES = Path(__file__).parent / "fixtures" / "ruby"
-NAMES = ["rails42", "rails7", "sinatra_classic", "sinatra_modular"]
+NAMES = ["rails42", "rails7", "sinatra_classic", "sinatra_modular", "taint_rails", "taint_rack"]
 
 
 @pytest.fixture(autouse=True)
@@ -36,7 +36,9 @@ def _routes(results):
 def _involves_gap(route, gaps) -> bool:
     """A gap bears on a route when it sits in the route's resolved source range
     or on its registration line."""
-    for gfile, gline, _ in gaps:
+    for gfile, gline, reason in gaps:
+        if reason.startswith("ruby taint:"):
+            continue    # a flow that is not followed says nothing about the login
         if gfile == route.source_file and route.source_start_line is not None \
                 and route.source_start_line <= gline <= (route.source_end_line or route.source_start_line):
             return True

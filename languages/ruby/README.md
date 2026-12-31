@@ -575,7 +575,7 @@ It is **certain** only when all of this holds:
 - no tenant gem, session `SET` or own middleware is present, and nothing suggests a role guard.
 
 A route with an id in its path or body also keeps one low REVIEW finding unless every read of that id is the key of a
-scoped lookup, in code that was all read. Views are not followed: a view, helper or class under `app/` outside the
+scoped lookup, in code that was all read. For this proof views are not followed: a view, helper or class under `app/` outside the
 controllers that reads the id or `request`, or takes `params` as a whole, keeps the finding; so do templates that are
 not found, `__END__` templates, `layout :method`, `default_url_options` and error handlers that read the request.
 
@@ -678,8 +678,9 @@ and a gem whose group could then not be told is REVIEW.
 
 `engine/entry_points.py` lists ActiveJob and Sidekiq `perform`, Resque
 `self.perform`, rake tasks, ActionCable channel actions, ActionMailbox
-`process` and the fields of GraphQL root types, with no finding and no taint
-followed into them. `whenever` / `sidekiq-cron` schedules are not read.
+`process` and the fields of GraphQL root types, with no finding of their own.
+Request data is followed into one only from a call in the project (see "Taint
+findings"). `whenever` / `sidekiq-cron` schedules are not read.
 
 The old name-based AUTH-001 check is gone. Severity is `high | medium | low |
 info`; `confidence` is `REVIEW` whenever the verdict depends on something the
@@ -781,11 +782,26 @@ Sinatra `configure :development` / `:test` blocks are not read; another environm
 
 ## Taint findings
 
-Each route is run in the framework's order (callbacks or filters, then the action), and request input is followed across
-assignments, project methods and objects. The templates an action renders are then read
-with the same values (see "Views"). Code no route reaches is read on its own.
+### How request data is followed
 
-| Id | Severity | Trigger |
+Each route is run in the framework's order: callbacks or filters, then the action. Request data is followed across
+assignments, instance variables, blocks and project methods (callbacks, concerns, services, models, helpers), and into
+a job or mail that the code itself queues (`perform_later`, `perform_async`, `deliver_later`). The templates the action
+renders are then read with the same values (see "Views"). Code no route reaches is read on its own.
+
+### Sources
+
+- `params`, also in a Sinatra or Grape app, and Grape's `declared(params)`. `params[:controller]` and `params[:action]`
+  are not sources: the Rails router sets them. In Sinatra and Grape the client sets them, so they count there.
+- `request`: the body, the query string and parameters, headers, cookies, the user agent, the path and the URL.
+- `request.env` / `env` keys the client writes (`HTTP_*`, `QUERY_STRING`, `CONTENT_TYPE`, `rack.input`, the path keys),
+  and `headers[...]` in Grape.
+- `cookies`. Signed and encrypted cookies only give REVIEW.
+- Stored data and the responses of HTTP clients (see below). These only give REVIEW.
+
+### Rules
+
+| Id | Severity | When |
 |---|---|---|
 | RB-INJ-001 | high | request data in SQL text |
 | RB-INJ-002 | high | request data in a system command |
@@ -797,17 +813,24 @@ with the same values (see "Views"). Code no route reaches is read on its own.
 | RB-XSS-003 | medium, REVIEW | `html_safe` / `raw` / `<%==` (or Sinatra's unescaped `<%=`) on a value that is no literal, where no request data was followed to it |
 | RB-XSS-004 | medium | request data in script output (a JSONP callback name, a `<script>` or `on*` attribute of a view) |
 | RB-PATH-001 | high | request data in a file path |
-| RB-REDIR-001 | medium | request data chooses a redirect target |
+| RB-REDIR-001 | medium | request data chooses a redirect target, also through `head location:` or a `Location` header |
 | RB-SSRF-001 | high | request data chooses the address of an outbound request |
 | RB-DESER-001 | high | request data deserialized into objects |
 | RB-LOG-003 | low, REVIEW | request data written to the log |
 | RB-CONSUME-001 | medium, REVIEW | the response of another service in SQL, a command, code, `Marshal` / YAML, a redirect or HTML |
+| RB-MASS-001 | high | unfiltered parameters written to a record, or a privilege attribute permitted (see "Code rules") |
+| RB-IDOR-001 | medium, or low REVIEW | a record looked up by a request id without an ownership check (see "Records looked up by an id") |
 
-There is one finding per rule, file and line; it names up to three of the routes that reach it and counts the rest.
+There is one finding per rule, file and line (RB-IDOR-001: per lookup, or per route). A flow finding shows the path from
+the source to the call, and names up to three of the routes that reach it.
 
-A finding **without** REVIEW needs all of this; anything else is REVIEW:
+### What makes a finding REVIEW
 
-- the value is a parameter, the body, a header or an unsigned cookie, as the client sends it;
+A flow finding **without** REVIEW needs all of this; anything else is REVIEW:
+
+- the value is a parameter, the body, a header or an unsigned cookie, as the client sends it. Values the server or a
+  proxy shapes are not (`request.host`, `request.url`, `request.path`, the referer, the client address, `Host` and
+  `X-Forwarded-*` headers);
 - the dangerous call is one the engine knows, with the value in the dangerous position;
 - a route reaches it, and every callback or filter of the route was read (a missing Devise `authenticate_*!` or
   `verify_authenticity_token` callback is the one exception);
@@ -825,13 +848,47 @@ and test (`return head(404) unless Rails.env.development?`, also as a `before_ac
 that holds such a guard), or behind a callback that always
 ends the request; a link whose text starts with `/`, `http:` or `https:` (it cannot be a script URL, but `/` followed by
 input may become `//host`); a URL helper given options that may name a host (`posts_url(opts)`, `url_for(record.url)`);
+on Rails 7 defaults, a redirect without `allow_other_host: true` (Rails refuses other hosts);
 raw SQL through Sequel, pg, mysql2 or sqlite3; `head location:` and a `Location` header set by hand;
 `response_body=`, `PTY.spawn`, `CSV.foreach` / `open` / `read`, `get` / `post` of a class that includes HTTParty,
 `sum` / `average` / `minimum` / `maximum` of a column from input; a value read back from `session`, `Current` or an
 interactor's `context` where some code writes a request value to that name; a Grape param under a validator or type that
-is not read. A raise that is rescued leaves the value unchecked. Data sent to jobs, channels and mailers by something
-outside the project is only counted in a note. A method called on a relation or association whose model cannot be told
-is followed into the one to four models that define it (REVIEW), and named in a gap when there are more.
+is not read, and HTML from a Grape API. A raise that is rescued leaves the value unchecked. Data sent to jobs, channels
+and mailers by something outside the project is only counted in a note. A method called on a relation or association
+whose model cannot be told is followed into the one to four models that define it (REVIEW), and named in a gap when
+there are more.
+
+### Guards that count
+
+A guard cleans only the value it tests: a variable or one `params[:key]`.
+
+| Guard | Safe for |
+|---|---|
+| `==` with a literal; `include?` / `member?` / `key?` / `has_key?` / `in?` on a literal list, set or hash (or a constant defined once and never changed); `case` with literal `when` | everything |
+| `Integer()`, `Float()`, `BigDecimal()` | everything |
+| a pattern anchored `\A ... \z`, without options, of one class over letters, digits, `_` and `-` | everything but code and template |
+| `URI.parse(x).host` compared with a literal or a fixed list | redirect and outbound address |
+| `x.start_with?(base)` where `x` is an expanded path and `base` ends in `/` | file path |
+
+The guard may be an `if`, an early exit, or a project method that raises or returns the test (two calls deep).
+
+Cleansers: `to_i` / `to_f` (everything); `quote`, and what `sanitize_sql*` binds to a statement of an array (SQL; a string
+comes back unchanged and is judged like any other); `shellescape` (command); `h`,
+`html_escape`, `sanitize` (HTML); `j` (inside a quoted script string); `File.basename` (path); `url_from` (redirect and
+link); `CGI.escape` / `url_encode` (redirect, outbound address, link, path, HTML); `inspect` and `to_json` (log).
+
+Look-alikes that do not count: `^...$` anchors, a pattern that allows `.` or `/`, a list read at run time,
+`start_with?` on a path that was not expanded or under a base without `/`, `Regexp.escape`, and `permit`. A check the
+engine does not understand leaves the finding in place as REVIEW.
+
+Also not reported: `%d` in a format, numeric route constraints, Grape params typed as a number, boolean, `Date` or `Time`
+(`String`, `Symbol` and other types are reported), a readable Grape `values:` or
+anchored `regexp:`, `only_path: true`, redirects and links to the route helpers below (and to a project method proven to
+return only what they give), to a record or association (also the record of `if x.save` / `if x.update(..)`), or, for a
+link, starting with a fixed path (`/a...`) or a fixed host followed by `/`, `render` of an object made on the spot
+(`Component.new`), names for `send` / `constantize` from literals, Arel nodes and symbols in SQL calls, a relation or
+record of a known model in a SQL call, `raw t(".key")` with a written key (also through a project `t` that only gives
+back a translation), `html_safe` inside a body that is not HTML, and ActiveRecord hash or placeholder conditions.
 
 ### Views
 
@@ -918,15 +975,6 @@ record of the model of that name.
 **Kept addresses.** `session.delete(:return_to)` and `session[:return_to]` are reported where the project writes the
 referer, a parameter or the request URL there; keeping only `request.path` or `request.fullpath` is not.
 
-Not reported: integers (`to_i`, `Integer()`, `%d` in a format, numeric route constraints, typed Grape params), values
-checked against a fixed list (also a readable Grape `values:` or anchored `regexp:`), `url_from`, `only_path: true`,
-redirects and links to the route helpers below (and to a project method proven to return only what they give), to a record or association (also the record of `if x.save` / `if x.update(..)`), or, for a link, starting with a
-fixed path (`/a...`) or a fixed host followed by `/`,
-`render` of an object made on the spot (`Component.new`), names for `send` / `constantize` from literals, Arel nodes and
-symbols in SQL calls, a relation or record of a known model in a SQL call, `raw t(".key")` with a written key (also
-through a project `t` that only gives back a translation), `html_safe` inside a body that is not HTML, a `File.basename` in a fixed folder, and ActiveRecord
-hash or placeholder conditions.
-
 ## Analysis gaps
 
 Everything the engine could not evaluate is recorded as an analysis gap
@@ -949,12 +997,24 @@ the first Ruby result. The engine records gaps for, among others:
 - a Grape API mounted in Rails when the grape analyzer does not run;
 - Gemfile statements that cannot be followed, a lockfile or rake file that
   cannot be read, and an unreadable advisory table;
+- an inline login check looked for only in the first 120 statements of a very long method;
 - taint: a route or method whose analysis failed or ran out of time, callbacks that are not followed; a template that
   is missing, unreadable, broken, Haml or Slim, or a render target chosen at run time;
-  request data written to `session`, `Current` or `context` in a way that is not followed, and an inline login check
-  looked for only in the first 120 statements of a very long method.
+  request data written to `session`, `Current` or `context` in a way that is not followed.
 
 ## Known limits
+
+### Not reported yet
+
+Open points where the scanner says nothing although there is a risk. Remove a line once it is repaired.
+
+- A request value as the attribute name in `Net::LDAP::Filter.equals`, `begins`, `ends` or `contains`: **not reported**.
+- `where("a = %s", x)` and `where(["a = %s", x])`: a `%s` outside quotes is not safe there, and it is **not reported**.
+  The same holds for `sanitize_sql_array([SQL, x])` when the text of the statement is not in the array itself.
+- `File.basename("..")` and `CGI.escape("..")` are still `..`: a path built with either is **not reported**, so one
+  level up stays reachable (`rm_rf(File.join("u", File.basename(name)))`).
+
+### Other limits
 
 - A class macro of the project that skips the login check is not noticed when a module hook calls it
   (`def self.included(base); base.open_up; end`), nor when it is reached through `inherited` or `super`: a false `protected`.
@@ -964,6 +1024,11 @@ the first Ruby result. The engine records gaps for, among others:
   controller reached through a second constant (`K = ApplicationController; K.protect_from_forgery ...`).
 - Only `devise_for` keys the engine knows are evaluated; an unknown or non-literal key (for example `path_names:`) becomes an analysis gap and the default paths are assumed.
 - Haml and Slim templates are not modelled: only their unescaped outputs are listed.
+- `set :erb, escape_html: true` in a Sinatra app leaves a gap.
+- A bare view helper such as `link_to` in a controller is reported, although it would fail at run time there.
+- `helpers.link_to` and `view_context.link_to` in Ruby code are not seen.
+- There is no rule for response header injection. Only a `Location` header is judged, as a redirect.
+- A Grape API mounted by `map` in `config.ru` is listed without the `map` path.
 - Views: an app helper that calls a controller `helper_method` which reads request data is a gap, not followed. One
   that calls `controller.x` or `controller.send(:x)` itself is silent.
 - Views, silent: the block form `javascript_tag { .. }`, `helpers.javascript_tag` / `view_context.javascript_tag`,
@@ -1055,7 +1120,6 @@ the first Ruby result. The engine records gaps for, among others:
   in a subscriber, an object of another known class. This is noisy where `x` is an unrelated object. In a controller a
   call without a receiver does not reach a method of an unrelated class (a reopened `Object` / `Kernel`, a module and
   `def_delegators` are reached).
-- Taint: `where("a = %s", x)` and `where(["a = %s", x])` are not reported, although a `%s` outside quotes is not safe there.
 - Taint: a `render` of a new object is quiet even if its class is a `String`; `to_model` overrides are not read.
 - The detector reads every `.rb` file in full, and some project lookups scan
   the whole tree: large monorepos cost time.

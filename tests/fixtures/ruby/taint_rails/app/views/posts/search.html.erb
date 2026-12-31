@@ -1,0 +1,11 @@
+<h1><%= params[:q] %></h1> <%# safe: escaped %>
+<%= highlight(params[:q]) %>
+<%= link_to "Again", params[:again] %> <%# sink: RB-XSS-002 %>
+<%= link_to "Start", posts_search_path %> <%# safe: a route of the app %>
+<script>
+  var term = "<%= params[:q] %>"; <%# sink: RB-XSS-004 %>
+  var safe = "<%= j params[:q] %>"; <%# safe: escaped for a quoted string %>
+  var page = <%== params[:page] %>; <%# sink: RB-XSS-004 %>
+</script>
+<%= back_link(params[:back]) %>
+<%= posts_link(params[:from]) %>
