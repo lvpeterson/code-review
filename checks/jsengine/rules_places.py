@@ -79,6 +79,8 @@ class _Write(NamedTuple):
     nested: bool = False  # in a function written inside the one that declares the name
     maybe: bool = False  # the name it goes through only may be the same object
     local: frozenset = frozenset()  # the names of those inner functions
+    home: tuple = ()  # the first and last line of the innermost of those inner functions
+    ran: Optional[int] = None  # the line of the declaring function by which they have all plainly run
 
 
 def _sources(e, sure: bool = True, depth: int = 0) -> list:
@@ -252,12 +254,61 @@ def _whole(model, rel: str, fn) -> _Decls:
     return cache[fn.id]
 
 
+# methods that call what they are given before they return, and those whose callbacks have run once they are waited for
+_AT_ONCE = {"forEach", "map", "flatMap", "filter", "some", "every", "reduce", "reduceRight", "find", "findIndex",
+            "sort"}
+_SETTLED = {"then", "catch", "finally"}
+
+
+def _awaited(nodes: list) -> set:
+    """`id` of the calls that are waited for."""
+    out: set = set()
+    for d in nodes:
+        e = d.get("e") if d.get("k") == "await" else None
+        while isinstance(e, dict) and e.get("k") == "call":
+            out.add(id(e))
+            if render(e.get("callee")) == "Promise.all":
+                out.update(id(c) for c in _walk(e.get("args") or []) if c.get("k") == "call")
+            e = (e.get("callee") or {}).get("obj")
+    return out
+
+
+def _run_by(own: _Decls, functions: dict) -> dict:
+    """id of a function written in `own` -> the first line by which it has plainly run: it is called there, or
+    given to a call that runs it. An async one only counts where it is waited for."""
+    named = {name: inits[0].get("ref") for name, inits in own.found.items()
+             if len(inits) == 1 and (inits[0] or {}).get("k") == "func" and name not in own.reassigned}
+    waited, out = _awaited(own.nodes), {}
+    for d in own.nodes:
+        k = d.get("k")
+        if k not in ("call", "new"):
+            continue
+        callee = d.get("callee") or {}
+        given = []  # (what is run, can waiting for this call wait for it)
+        if k == "call":
+            prop = callee.get("prop") if callee.get("k") == "member" else None
+            given.append((callee, True))
+            if prop in _AT_ONCE or prop in _SETTLED and id(d) in waited:
+                given += [(a, prop in _SETTLED or prop in ("map", "flatMap")) for a in d.get("args") or []]
+        elif render(callee) == "Promise":
+            given = [(a, False) for a in d.get("args") or []]
+        for e, settles in given:
+            ref = e.get("ref") if e.get("k") == "func" else named.get(e.get("id")) if e.get("k") == "name" else None
+            fn = functions.get(ref)
+            if fn is None or fn.generator or fn.is_async and not (settles and id(d) in waited):
+                continue
+            line = d.get("line", 0)
+            out[ref] = min(line, out.get(ref, line))
+    return out
+
+
 def _merged(model, own: _Decls, inner: list) -> _Decls:
     out = copy.copy(own)
     out.writes = {n: list(w) for n, w in own.writes.items()}
     out.reassigned = {n: list(a) for n, a in own.reassigned.items()}
     out.aliases = {n: list(a) for n, a in own.aliases.items()}
     out.filled, out.escaped, out.inner = set(own.filled), set(own.escaped), set()
+    ran = _run_by(own, {child.fn.id: child.fn for child in inner})
     for child in inner:
         _tick(model, 1 + len(child.writes) + len(child.filled) + len(child.escaped))
 
@@ -270,7 +321,9 @@ def _merged(model, own: _Decls, inner: list) -> _Decls:
         for name, writes in child.writes.items():
             for target, sure in outside(name).items():
                 out.writes.setdefault(target, []).extend(
-                    w._replace(nested=True, maybe=w.maybe or not sure, local=w.local | child.declared)
+                    w._replace(nested=True, maybe=w.maybe or not sure, local=w.local | child.declared,
+                               home=w.home or (child.fn.line, child.fn.end_line or child.fn.line),
+                               ran=None if w.nested and w.ran is None else ran.get(child.fn.id))
                     for w in writes)
         for name, changes in child.reassigned.items():
             if name not in child.declared:
@@ -299,7 +352,7 @@ def _merged(model, own: _Decls, inner: list) -> _Decls:
     for name, writes in out.writes.items():
         # one write may arrive by two names
         _tick(model, len(writes) // 8)
-        out.writes[name] = list({(id(w.value), w.prop, w.line, w.maybe): w for w in writes}.values())
+        out.writes[name] = list({(id(w.value), w.prop, w.line, w.maybe, w.ran): w for w in writes}.values())
     for names in (out.filled, out.escaped):
         names.update([root for name in names for root in _roots(out.aliases, name)])
     return out
@@ -687,11 +740,20 @@ def _written(scope: Scope, e, depth: int = 0) -> list:
     init, decls = scope.binding(name)
     if not _is_url(init):
         return _written(scope, init, depth + 1)
-    # the order is only clear when the write and the call are both in the function that declares the object
+    # the order is only clear when the write and the call are both in the function that declares the object, or
+    # the function the write is in has plainly run by then
     here = scope.functions[0] is decls.fn
-    out = [w for w in decls.writes.get(name, [])
-           if w.prop in _URL_PARTS and (w.nested or not here or w.line <= scope.line)
-           and not _constant_for(scope, w.value, w.local)]
+    out = []
+    for w in decls.writes.get(name, []):
+        if w.prop not in _URL_PARTS or _constant_for(scope, w.value, w.local):
+            continue
+        if not w.nested:
+            if here and w.line > scope.line:
+                continue
+        elif not (w.ran is not None and (not here or w.ran <= scope.line)
+                  or not here and w.home[0] <= scope.line <= w.home[1] and w.line <= scope.line):
+            w = w._replace(maybe=True)  # the function it is in may only run after this call
+        out.append(w)
     if not out and name in decls.escaped and _loose_write(scope, decls):
         out = [_Write("?", None, "=", 0, maybe=True)]
     return out

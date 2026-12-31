@@ -671,3 +671,31 @@ _ELSEWHERE = "new URL('https://other.example.com/')"
 ])
 def test_a_second_name_given_another_object(tmp_path, js_mode, body, expected):
     _expect(_handler(tmp_path, _FIXED_URL + body, _HOSTS), "JS-SSRF-001", expected, js_mode)
+
+
+_WRITE = "u.host = req.query.h;"
+
+
+@pytest.mark.parametrize("body,expected", [
+    # a callback that is not known to have run when the call is made
+    ("await " + _QUERY + "\nres.on('close', () => { " + _WRITE + " });", "review"),
+    ("res.on('close', () => { " + _WRITE + " });\nawait " + _QUERY, "review"),
+    ("setTimeout(() => { " + _WRITE + " }, 10);\nawait " + _QUERY, "review"),
+    ("await " + _QUERY + "\n['x'].forEach(() => { " + _WRITE + " });", "review"),
+    ("const later = () => { " + _WRITE + " };\nawait " + _QUERY + "\nlater();", "review"),
+    ("const later = () => { " + _WRITE + " };\nres.on('close', later);\nawait " + _QUERY, "review"),
+    ("['x'].forEach(async () => { await login(); " + _WRITE + " });\nawait " + _QUERY, "review"),
+    ("['x'].forEach(() => { res.on('close', () => { " + _WRITE + " }); });\nawait " + _QUERY, "review"),
+    ("res.on('close', () => { fetch(u + '?q=' + req.query.q);\n" + _WRITE + " });", "review"),
+    # one that has
+    ("['x'].forEach(() => { " + _WRITE + " });\nawait " + _QUERY, "certain"),
+    ("const set = () => { " + _WRITE + " };\nset();\nawait " + _QUERY, "certain"),
+    ("function set() { " + _WRITE + " }\nset();\nawait " + _QUERY, "certain"),
+    ("const set = async () => { await login(); " + _WRITE + " };\nawait set();\nawait " + _QUERY, "certain"),
+    ("await login().then(() => { " + _WRITE + " });\nawait " + _QUERY, "certain"),
+    ("(() => { " + _WRITE + " })();\nawait " + _QUERY, "certain"),
+    ("res.on('close', () => { " + _WRITE + "\nfetch(u + '?q=' + req.query.q); });", "certain"),
+    ("['x'].forEach(() => { " + _WRITE + " });\n['y'].forEach(() => fetch(u + '?q=' + req.query.q));", "certain"),
+])
+def test_a_host_written_in_a_callback_that_may_run_later(tmp_path, js_mode, body, expected):
+    _expect(_awaiting_handler(tmp_path, _FIXED_URL + body, _HOSTS), "JS-SSRF-001", expected, js_mode)
