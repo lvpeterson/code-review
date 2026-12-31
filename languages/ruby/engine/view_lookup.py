@@ -264,8 +264,8 @@ def view_helpers(project, cls: str | None) -> dict:
                     elif hit := get_resolver(project).lookup(cls, name, False, 0):      # `attr_reader`, `delegate`
                         table[name] = [(m, cls) for m in hit[1]]
         for name in exposures.names(project, cls) if cls else []:    # each is a `helper_method`
-            if (m := exposures.method(project, cls, name)) is not None:
-                table[name] = [(m, cls)]
+            if found := exposures.methods(project, cls, name):
+                table[name] = [(m, cls) for m in found]
         project.cache[key] = table
     return project.cache[key]
 

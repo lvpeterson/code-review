@@ -1,8 +1,9 @@
 """decent_exposure: what an `expose` declares, read as a method of the class or concern that declares it.
 
 A block or lambda is the method's body. A bare `expose :post` is a stored record of the model (or what its
-`post_params` build). Whatever cannot be read is a gap. Never certain: that, a name the controller also assigns with
-`self.name =`, two `expose`s of one name, and any `expose` in a project without the gem."""
+`post_params` build). Where a name may have several values (each `expose` of it in the hierarchy, and what `self.name =`
+assigns) each is a definition of its own, judged alone, so none hides another and none is certain. Whatever cannot be
+read is a gap; neither that nor any `expose` in a project without the gem is certain."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -65,12 +66,17 @@ def _written(e) -> str:
         and not e.args else ""
 
 
-def _assigned(project, cls: str) -> set:
-    """The names that `cls`, a parent, a concern or a subclass assigns through `self`."""
+def _scope(project, cls: str) -> list:
+    """Every class and module of the hierarchy of each class that is or has `cls`: all may hold one object."""
+    having = [cls, *(c for c in project.classes if cls in project.ancestors(c))]
+    return sorted({a for c in having for a in project.ancestors(c) if a in project.classes})
+
+
+def _assigned(project, scope: list) -> set:
+    """The names that any of `scope` assigns through `self`."""
     out: set = set()
-    mine = set(project.ancestors(cls))
     todo: list = []
-    for c in sorted(mine | {c for c in project.classes if cls in project.ancestors(c)}):
+    for c in scope:
         info = project.classes.get(c)
         for d in info.defs if info is not None else []:
             todo += [*d.body, *d.concern_included]
@@ -97,13 +103,15 @@ def _assigned(project, cls: str) -> set:
     return out - {""}
 
 
-def _writable(cls: str, name: str, body: list, file: str, line: int) -> tuple[list, MethodIR]:
-    """(the reader's body, the writer): what was assigned is read back before the block's value."""
+def _written_value(cls: str, name: str, file: str, line: int) -> tuple[MethodIR, MethodIR]:
+    """(the reader, the writer) of what `self.name =` assigns: one more value the name may have."""
     held = Expr("ivar", line, value=f"@__exposed_{name}")
-    value = Expr("lvar", line, value="value")
-    writer = MethodIR(cls, name + "=", False, ["value"], [Stmt("assign", line, target=held, expr=value)], file, line,
-                      line, "public", False)
-    return [Stmt("if", line, cond=held, then=[Stmt("return", line, expr=held)]), *body], writer
+    writer = MethodIR(cls, name + "=", False, ["value"],
+                      [Stmt("assign", line, target=held, expr=Expr("lvar", line, value="value"))], file, line, line,
+                      "public", False)
+    # no parameter is ever given: it only tells this definition from the block on the same line
+    reader = MethodIR(cls, name, False, ["_held"], [Stmt("return", line, expr=held)], file, line, 0, "public", False)
+    return reader, writer
 
 
 def _doubt(project) -> dict:
@@ -127,65 +135,126 @@ def exposes(stmts: list) -> list:
             and (s.expr.receiver is None or s.expr.receiver.kind == "self")]
 
 
-def define(project, members, cls: str, d) -> None:
-    """Add the methods the `expose`s of one definition of `cls` declare. A `def` of the same name stays."""
+def _declared(project, cls: str, d) -> list:
+    """The `expose` calls one definition of `cls` makes."""
     info = project.classes.get(cls)
     stmts = list(d.concern_included)
     if info is not None and info.kind == "class" and controller_class(project, cls, d.file):
         stmts += d.body
-    found = exposes(stmts)
-    written = _assigned(project, cls) if found else set()
-    unsure = "" if not found or "decent_exposure" in gems(project) else "`expose` may not be decent_exposure's here"
-    for e in found:
-        name = _literal(e.args[0]) if e.args else ""
+    return exposes(stmts)
+
+
+def _name(e: Expr) -> str:
+    return _literal(e.args[0]) if e.args else ""
+
+
+def _read(project, d, e: Expr, name: str) -> tuple[list, str, int]:
+    """(the body one `expose` of `name` gives, why it is not wholly read, its last line)."""
+    rest = e.args[1:]
+    block = e.block or (rest[0].block if len(rest) == 1 and rest[0].kind == "lambda" else None)
+    unread = sorted(k for k in e.kwargs if block is not None or k not in _LOOKUP_OPTIONS)
+    why = f"its option `{unread[0]}:`" if unread else ""
+    if rest and (e.block is not None or block is None) or e.name == "expose_decorated":
+        why = why or ("the decorator" if e.name == "expose_decorated" else "its argument")
+    if block is not None:
+        body = block.body
+        if block.params:
+            why = why or "what its block is given"
+    else:
+        body = _default(project, name, e.line, e.kwargs)
+        if not body and not why:
+            why = "what it looks up (no model of that name)"
+    if why:
+        project.gap(d.file, e.line, f"taint: `expose :{name}`: {why} is not read; what it holds may not be followed")
+    return body, why, block.end_line if block is not None else e.line
+
+
+def _defs(project) -> set:
+    """What identifies each definition an `expose` gave."""
+    return project.cache.setdefault("rb_exposed_defs", set())
+
+
+def _at(m: MethodIR) -> tuple:
+    return m.file, m.line, m.end_line, m.owner, m.name, len(m.params)
+
+
+def united(project, results: list, out):
+    """`out`, the union of the `results` of one call. Of an exposed name every definition was read, so the call is not
+    also an unknown one, and it gives records where all that carries something does."""
+    if not all(r.method is not None and r.certain and _at(r.method) in _defs(project) for r in results):
+        return out
+    rets = [r.ret for r in results]
+    records = [v for v in rets if v.tag in ("record", "relation")]
+    carried = [v for v in rets if any(o.kind not in ("ivar", "param") for o in v.flows)]
+    ret = out.ret
+    # a request value beside a record stays plain: a redirect to a record is quiet
+    if records and not ret.tag and len({v.tag for v in records}) == 1 and all(v in records for v in carried):
+        models = {v.cls for v in records}
+        ret = replace(ret, tag=records[0].tag, cls=models.pop() if len(models) == 1 else None)
+    return replace(out, ret=ret, read=True)
+
+
+def define(project, members, cls: str, d) -> None:
+    """Add the methods the `expose`s of one definition of `cls` declare. A `def` of the same name stays."""
+    mine = _declared(project, cls, d)
+    if not mine:
+        return
+    scope = _scope(project, cls)
+    everywhere = [(owner, other, e) for owner in scope for other in project.classes[owner].defs
+                  for e in _declared(project, owner, other)]
+    everywhere.sort(key=lambda x: (x[1].file, x[2].line))
+    written = _assigned(project, scope)
+    unsure = "" if "decent_exposure" in gems(project) else "`expose` may not be decent_exposure's here"
+    for first in mine:
+        name = _name(first)
         if not name:
-            project.gap(d.file, e.line, "taint: `expose` with a name that is not literal: what it declares is not "
-                                        "followed")
+            project.gap(d.file, first.line, "taint: `expose` with a name that is not literal: what it declares is not "
+                                            "followed")
             continue
-        rest = e.args[1:]
-        block = e.block or (rest[0].block if len(rest) == 1 and rest[0].kind == "lambda" else None)
-        unread = sorted(k for k in e.kwargs if block is not None or k not in _LOOKUP_OPTIONS)
-        why = f"its option `{unread[0]}:`" if unread else ""
-        if rest and (e.block is not None or block is None) or e.name == "expose_decorated":
-            why = why or ("the decorator" if e.name == "expose_decorated" else "its argument")
-        if block is not None:
-            body = block.body
-            if block.params:
-                why = why or "what its block is given"
-        else:
-            body = _default(project, name, e.line, e.kwargs)
-            if not body and not why:
-                why = "what it looks up (no model of that name)"
-        if why:
-            project.gap(d.file, e.line, f"taint: `expose :{name}`: {why} is not read; what it holds may not be "
-                                        "followed")
         if name in members.inst:
-            if name in members.exposed:     # Ruby takes the last one; both are judged, neither is certain
-                first = members.inst[name][0]
-                either = Stmt("if", e.line, cond=Expr("other", e.line, value="which_expose"), then=first.body,
-                              orelse=body)
-                members.inst[name] = [replace(first, body=[either])]
-                members.made.add(name)
-                _doubt(project)[first.file, first.line, name] = "two `expose`s declare this name"
             continue
-        if name in written:
-            body, writer = _writable(cls, name, body, d.file, e.line)
-            members.inst.setdefault(name + "=", [writer])
-            _doubt(project)[d.file, e.line, name] = ""
-        members.inst[name] = [MethodIR(cls, name, False, [], body, d.file, e.line,
-                                       block.end_line if block is not None else e.line, "public", d.partial)]
-        members.exposed.add(name)
-        if why or unsure:
+        values, unread, at = [], False, []
+        for owner, other, e in everywhere:
+            if _name(e) != name:
+                continue
+            body, why, end = _read(project, other, e, name)
+            # two on one line are told apart by a parameter that is never given
+            same = ["_again"] * (2 * at.count((other.file, e.line)))
+            at.append((other.file, e.line))
+            unread = unread or bool(why)
+            values.append(MethodIR(owner, name, False, same, body, other.file, e.line, end, "public", other.partial))
+        if unread or unsure:
             members.made.add(name)      # a call of it is never certain
-            _doubt(project)[d.file, e.line, name] = unsure
+            for m in values:
+                _doubt(project)[m.file, m.line, name] = unsure
+        if name in written:
+            reader, writer = _written_value(values[0].owner, name, values[0].file, values[0].line)
+            members.inst.setdefault(name + "=", [writer])
+            values.append(reader)
+        members.inst[name] = values
+        members.exposed.add(name)
+        _defs(project).update(_at(m) for m in values)
 
 
-def method(project, cls: str | None, name: str):
-    """The method an `expose` gives `cls` under `name`, or None."""
+def methods(project, cls: str | None, name: str) -> list:
+    """The definitions the `expose`s give `cls` under `name`: one for each value it may have."""
     from languages.ruby.engine.solver_resolve import get_resolver
     resolver = get_resolver(project)
     hit = resolver.lookup(cls, name, False, 0) if cls else None
-    return hit[1][0] if hit is not None and name in resolver.members(hit[0]).exposed else None
+    return hit[1] if hit is not None and name in resolver.members(hit[0]).exposed else []
+
+
+def callback(project, cls: str, name: str) -> MethodIR | None:
+    """What a callback named `name` runs. A doubtful one is run as a call, which judges every value it may have."""
+    found = methods(project, cls, name)
+    if len(found) < 2 and not any((m.file, m.line, name) in _doubt(project) for m in found):
+        return found[0] if found else None
+    cache = project.cache.setdefault("rb_exposed_callbacks", {})
+    if (cls, name) not in cache:
+        file, line = found[0].file, found[0].line
+        call = Stmt("expr", line, expr=Expr("call", line, name=name))
+        cache[cls, name] = MethodIR(cls, name, False, [], [call], file, line, line, "public", False)
+    return cache[cls, name]
 
 
 def names(project, cls: str) -> list:
@@ -196,5 +265,4 @@ def names(project, cls: str) -> list:
 
 
 def bodies(project, cls: str) -> list:
-    found = [method(project, cls, n) for n in names(project, cls)]
-    return [m.body for m in found if m is not None]
+    return [m.body for n in names(project, cls) for m in methods(project, cls, n)]

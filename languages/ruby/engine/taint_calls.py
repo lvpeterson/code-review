@@ -536,7 +536,7 @@ class Calls(Results):
             ret = result.ret
             if result.yields and block_value is not None:
                 ret = merge(ret, block_value)
-            if not result.certain:      # it may as well be a call nothing is known about
+            if not result.certain and not result.read:  # it may as well be a call nothing is known about
                 ret = merge(ret, weaken(self.unresolved(e, recv, args, kwargs, keys, block_value)))
                 ret = self.kept_rows(e, recv, args, ret, block_value)
             return self.current(e, ret)

@@ -19,8 +19,8 @@ GEM = {"Gemfile": "gem 'decent_exposure'\n"}
 NO_GEM = {"Gemfile": "gem 'rails'\n"}
 
 
-def run(tmp_path, head, body="", files=None, extra=""):
-    eng = engine(tmp_path, {**GEM, "config/routes.rb": routes(SHOW), CTL: controller(body, head=head, extra=extra),
+def run(tmp_path, head, body="", files=None, extra="", sup="ApplicationController"):
+    eng = engine(tmp_path, {**GEM, "config/routes.rb": routes(SHOW), CTL: controller(body, head=head, extra=extra, sup=sup),
                             **(files or {})})
     return eng
 
@@ -218,14 +218,126 @@ def test_two_harmless_exposes_of_one_name_are_quiet(tmp_path):
     assert found(tmp_path, "  expose(:u) { 'x' }\n  expose(:u) { 'y' }", "    system(u)") == []
 
 
-def test_the_same_name_in_a_parent_is_overridden(tmp_path):
+def test_the_same_name_in_a_parent_is_review(tmp_path):
     base = {"app/controllers/base_controller.rb":
             "class BaseController < ApplicationController\n  expose(:u) { 'x' }\nend\n"}
     eng = engine(tmp_path, {**GEM, "config/routes.rb": routes(SHOW), **base,
                             CTL: controller("    system(u)", head="  expose(:u) { params[:u] }", sup="BaseController")})
-    assert verdicts(taint_of(eng)) == [("RB-INJ-002", None)]
+    assert verdicts(taint_of(eng)) == [("RB-INJ-002", "REVIEW")]
+
+
+POST = {"app/models/post.rb": "class Post < ApplicationRecord\nend\n",
+        "db/schema.rb": 'ActiveRecord::Schema.define do\n  create_table "posts" do |t|\n'
+                        '    t.string "link"\n  end\nend\n'}
+CREATE = "  def create\n    self.post = Post.new\n  end"
+# every value a name may have is judged by itself: none hides another
+HIDERS = {
+    "written elsewhere": ("  expose :post", CREATE),
+    "written by a callback": ("  expose :post\n  before_action :pin\n  def pin\n    self.post = Post.find(1)\n  end", ""),
+    "written fixed": ("  expose(:post) { Post.first }", "  def create\n    self.post = 'x'\n  end"),
+    "two blocks": ("  expose(:post) { Post.first }\n  expose(:post) { Post.last }", ""),
+    "bare twice": ("  expose :post\n  expose :post", ""),
+    "bare and block": ("  expose :post\n  expose(:post) { 'x' }", ""),
+}
+
+
+@pytest.mark.parametrize("case", HIDERS)
+@pytest.mark.parametrize("use, rule", [("    system(post.link)", "RB-INJ-002"), ("    redirect_to post.link", "RB-REDIR-001"),
+                                       ("    render html: post.link.html_safe", "RB-XSS-001")],
+                         ids=["inj", "redirect", "html"])
+def test_no_value_of_a_name_hides_another(tmp_path, case, use, rule):
+    head, extra = HIDERS[case]
+    got = found(tmp_path, head, use, files=POST, extra=extra)
+    assert (rule, "REVIEW") in got and all(c == "REVIEW" for _, c in got)
+
+
+@pytest.mark.parametrize("head, extra", [
+    ("  expose(:post) { 'a' }", "  def create\n    self.post = 'b'\n  end"),
+    ("  expose(:post) { 'a' }\n  expose(:post) { 'b' }", ""),
+], ids=["written", "twice"])
+def test_fixed_alternatives_are_quiet(tmp_path, head, extra):
+    assert found(tmp_path, head, "    system(post)\n    redirect_to post", files=POST, extra=extra) == []
+
+
+@pytest.mark.parametrize("head, files", [
+    ("  before_action :u\n  expose(:u) { system(params[:u]) }", NO_GEM),
+    ("  before_action :u\n  expose(:u) { system(params[:u]) }\n  expose(:u) { 1 }", {}),
+    ("  before_action :u\n  expose(:u) { 1 }\n  expose(:u) { system(params[:u]) }", {}),
+    ("  before_action { self.u = 1 }\n  before_action :u\n  expose(:u) { system(params[:u]) }", {}),
+], ids=["no gem", "sink first", "sink last", "written"])
+def test_a_callback_that_is_a_doubtful_expose_is_review(tmp_path, head, files):
+    assert found(tmp_path, head, files=files) == [("RB-INJ-002", "REVIEW")]
+
+
+@pytest.mark.parametrize("files", [NO_GEM, {}], ids=["no gem", "gem"])
+def test_a_harmless_callback_that_is_an_expose_is_quiet(tmp_path, files):
+    head = "  before_action :u\n  expose(:u) { system('ls') }\n  expose(:u) { 1 }"
+    assert found(tmp_path, head, files=files) == []
+
+
+def concern(name, line):
+    return (f"module {name}\n  extend ActiveSupport::Concern\n  included do\n    {line}\n  end\nend\n")
+
+
+def writes(value):
+    return f"module Sets\n  def pin\n    self.u = {value}\n  end\nend\n"
+
+
+def spread(tmp_path, block, other):
+    """A concern exposes `u`; `other` (parent, concern or the class itself) writes it or exposes it again."""
+    files = {"app/controllers/concerns/takes.rb": concern("Takes", f"expose(:u) {{ {block} }}")}
+    head, sup = "  include Takes", "ApplicationController"
+    kind, value = other
+    if kind == "parent writes":
+        sup = "BaseController"
+        files["app/controllers/base_controller.rb"] = ("class BaseController < ApplicationController\n"
+                                                       f"  before_action {{ self.u = {value} }}\nend\n")
+    elif kind == "parent exposes":
+        sup = "BaseController"
+        files["app/controllers/base_controller.rb"] = ("class BaseController < ApplicationController\n"
+                                                       f"  expose(:u) {{ {value} }}\nend\n")
+    elif kind == "concern writes":
+        head += "\n  include Sets"
+        files["app/controllers/concerns/sets.rb"] = writes(value)
+    elif kind == "concern exposes":
+        head += "\n  include Again"
+        files["app/controllers/concerns/again.rb"] = concern("Again", f"expose(:u) {{ {value} }}")
+    elif kind == "class writes":
+        head += f"\n  before_action {{ self.u = {value} }}"
+    else:
+        head += f"\n  expose(:u) {{ {value} }}"
+    return found(tmp_path, head, "    system(u)", files=files, sup=sup)
+
+
+OTHERS = ["parent writes", "parent exposes", "concern writes", "concern exposes", "class writes", "class exposes"]
+
+
+@pytest.mark.parametrize("kind", OTHERS)
+def test_a_concern_expose_shared_with_the_hierarchy_is_review(tmp_path, kind):
+    assert spread(tmp_path, "params[:u]", (kind, "'f'")) == [("RB-INJ-002", "REVIEW")]
+
+
+@pytest.mark.parametrize("kind", OTHERS)
+def test_a_harmless_concern_expose_shared_with_the_hierarchy_is_quiet(tmp_path, kind):
+    assert spread(tmp_path, "'g'", (kind, "'f'")) == []
 
 
 def test_an_unread_option_is_review_in_a_view(tmp_path):
     got = found(tmp_path, "  expose(:u, scope: -> { Post }) { params[:u] }", files={VIEW: "<%= raw u %>"})
     assert got == [("RB-XSS-001", "REVIEW")]
+
+
+@pytest.mark.parametrize("use, rule", [("    redirect_to post", "RB-REDIR-001"), ("    system(post.link)", "RB-INJ-002")],
+                         ids=["redirect", "column"])
+def test_a_request_value_beside_a_record_is_still_reported(tmp_path, use, rule):
+    head = "  expose(:post) { Post.first }\n  expose(:post) { params[:x] }"
+    assert found(tmp_path, head, use, files=POST) == [(rule, "REVIEW")]
+
+
+def test_the_other_model_does_not_hide_a_column(tmp_path):
+    files = {"app/models/post.rb": POST["app/models/post.rb"], "app/models/note.rb":
+             "class Note < ApplicationRecord\nend\n",
+             "db/schema.rb": POST["db/schema.rb"].replace("end\n", 'end\n  create_table "notes" do |t|\n'
+                                                                  '    t.integer "link"\n  end\n', 1)}
+    head = "  expose(:post) { Note.first }\n  expose(:post) { Post.first }"
+    assert found(tmp_path, head, "    system(post.link)", files=files) == [("RB-INJ-002", "REVIEW")]

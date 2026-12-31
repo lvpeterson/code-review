@@ -93,7 +93,7 @@ def _callbacks(project, cls: str, items: list, role: str, maybe: bool, macro: st
     """`items`: the method name, or the literal blocks, of one declared callback."""
     name, blocks, file, opaque = items
     if name is not None:
-        m = project.find_method(cls, name) or exposures.method(project, cls, name)
+        m = project.find_method(cls, name) or exposures.callback(project, cls, name)
         if m is None:
             return [Body([], "", None, role, maybe, unresolved=f"callback :{name} is not in the project")]
         return [_cached(project, m, (role, maybe), lambda: _method_body(m, role, maybe))]
@@ -187,9 +187,8 @@ def _run_stmts(project, run: RouteRun) -> list:
         for name in names:
             if run.cls and name not in seen:
                 seen.add(name)
-                m = project.find_method(run.cls, name) or exposures.method(project, run.cls, name)
-                if m is not None:
-                    lists.append(m.body)
+                m = project.find_method(run.cls, name)
+                lists += [x.body for x in ([m] if m is not None else exposures.methods(project, run.cls, name))]
     return lists
 
 
