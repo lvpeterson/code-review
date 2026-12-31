@@ -21,8 +21,10 @@ older checks run without a web layer too. Each route is listed by one analyzer.
 - **Every Java project**: routes, a login state per route
   (`protected`, `public`, `unprotected` or `unknown`), entry points, and the
   engine's findings: `JAVA-AUTHZ-001/002/003/005/007/008` (access control),
-  `JAVA-INJ-001`, `JAVA-INJ-003`, `JAVA-PATH-001`, `JAVA-SSRF-001` (injection,
-  see below), `JAVA-FW-001` (routes not extracted) and `JAVA-PARSE-001` (parse
+  `JAVA-INJ-001..008`, `JAVA-PATH-001`, `JAVA-SSRF-001`, `JAVA-REDIR-001`,
+  `JAVA-XSS-001` (injection, see below), `JAVA-XXE-001`, `JAVA-DESER-001`,
+  `JAVA-XSS-002`, `JAVA-VALID-001`, `JAVA-INT-001` (see "Parsers, templates,
+  validation and page tags"), `JAVA-FW-001` (routes not extracted) and `JAVA-PARSE-001` (parse
   problems).
 - **New with the engine**: JAX-RS and servlet applications, WebFlux, and
   Quarkus and Camel projects (through JAX-RS or the fallback) get analysis where
@@ -34,7 +36,8 @@ older checks run without a web layer too. Each route is listed by one analyzer.
   a `JAVA-FW-001` finding when there is nothing else to show.
 - **Replaced**: AUTH-001 by `JAVA-AUTHZ-001` and AUTH-002 by `JAVA-AUTHZ-003`.
   CMD-001, PATH-001, SSRF-001 and SQLI-001 only where the engine reports the
-  same kind of flaw on the same line.
+  same kind of flaw on the same line. REDIRECT-001, DESER-001 and VALID-001/002
+  only where the engine finding on that line is also as certain and severe.
 - **Unreadable files**: the older parser does not know newer syntax (`switch`
   expressions, text blocks and so on). Each such file gets one
   `JAVA-PARSE-002` REVIEW finding naming the checks that did not run on it. If
@@ -270,9 +273,9 @@ Building a path or a URL is not a sink; using it is.
 - Second-order (stored) data: values read back from a database are clean.
 - Message payloads and responses from other services are not sources yet.
 - Feign clients with a `URI` parameter.
-- Sort input in a `Sort` or `Pageable` object. `ORDER BY` has no rule of its own
-  (`JAVA-INJ-002` is not built); a request string concatenated into one is
-  reported as SQL injection.
+- Sort input in a `Sort` or `Pageable` object that reaches SQL another way than a
+  `@Query(nativeQuery = true)` method called on the repository type itself (a
+  request string concatenated into `ORDER BY` is reported as SQL injection).
 - A Lombok `@Builder` object handed to a thread.
 - Exception messages (from library calls or helpers) are not followed into
   sinks: `Integer.parseInt(q)` then `e.getMessage()` in SQL is missed.
@@ -290,9 +293,8 @@ Building a path or a URL is not a sink; using it is.
   not a `URL`).
 - Reflection gives REVIEW only when its result is used.
 - A MyBatis `${@Type@CONSTANT}` is taken as a constant.
-- Frameworks, libraries and sink APIs not listed above, Kotlin, and the other
-  injection classes (XSS, redirect, expression languages, deserialization, XXE,
-  templates, logs).
+- Frameworks, libraries and sink APIs not listed above, Kotlin and log
+  injection.
 
 ### Where it reports more than it should
 
@@ -331,6 +333,51 @@ Building a path or a URL is not a sink; using it is.
 In the other direction, severity only: a shell name held in a local that is
 reassigned, or an argument array changed through an alias, is rated medium where
 high may be right.
+
+### The other injection rules
+
+| Rule | Reports | REVIEW when | Can be missed |
+|---|---|---|---|
+| `JAVA-REDIR-001` | `sendRedirect`, `redirect:` view names, `RedirectView`, `Location` headers, `ResponseEntity.status(3xx).location`, JAX-RS `seeOther` | a condition in the method tests the value; a configured base comes first; the flow is partly unread | a target that starts with constant text naming a host or a path (`/x...`) is taken as safe, also when the constant sits in a helper's caller |
+| `JAVA-INJ-002` | `JpaSort.unsafe`, PageHelper and MyBatis-Plus order calls, a `Sort`/`Pageable` handed to a native query | the sort object comes from a caller other than the handler | column names passed to other query builders |
+| `JAVA-INJ-004` | SpEL, OGNL, MVEL, JEXL, EL, `ScriptEngine`, Groovy | `SimpleEvaluationContext` is the only context in the file | expression libraries not listed |
+| `JAVA-INJ-005` | templates built from input (FreeMarker, Velocity, Handlebars, Pebble) and view names from input | `TemplateEngine.process` (name or template); no Thymeleaf in the module; a helper builds the name | a view name returned by a method outside the controller |
+| `JAVA-INJ-006/007` | LDAP base and filter, XPath text, JNDI names | a condition tests the value | a JNDI name after a constant `java:` or host prefix is taken as safe |
+| `JAVA-INJ-008` | request input in a response header (low) | always: containers reject CR and LF | |
+| `JAVA-XSS-001` | input written to a response writer or returned as text | the content type is not set to HTML or cannot be read | a writer passed into a helper; the app's own encoder gives REVIEW |
+
+A condition on another variable or in another method than the sink does not lower
+these to REVIEW. `ALLOWED.contains(value)` on a constant collection settles
+redirects, view names, templates and JNDI names.
+
+## Parsers, templates, validation and page tags
+
+- **`JAVA-XXE-001`**: a `DocumentBuilderFactory`, `SAXParserFactory`,
+  `XMLInputFactory`, `SAXReader`, `SAXBuilder`, `TransformerFactory` or
+  `SchemaFactory` with nothing that stops external entities (high when request
+  input reaches it). REVIEW: settings that are only partial, a resolver or a
+  helper that cannot be read, a factory handed out. A parse of a bundled
+  classpath file is not reported unless request input reaches it. Missed: `XMLReaderFactory` parsers configured
+  in another class, JAXB over an input stream, libraries that build their own.
+- **`JAVA-DESER-001`**: Java serialization, `XMLDecoder`, Hessian, SnakeYAML
+  before 2.0, XStream before 1.4.18 or open to all types, Kryo without
+  registration, Jackson default typing and `@JsonTypeInfo` class names, Spring
+  remoting exporters. REVIEW: the input is not followed to request data, a
+  filter is set, the library version cannot be read. Missed: deserializers
+  inside other libraries (caches, queues, remoting).
+- **`JAVA-XSS-002`**: unescaped output in Thymeleaf, JSP, FreeMarker and
+  Velocity templates. Certain where the template reads the request itself or a
+  handler that renders it puts request input under that name; values that are
+  constants or message keys are not reported; the rest is one REVIEW per file.
+  Missed: names built at run time, fragments given another view's model,
+  Velocity templates no handler names, `th:attr` with `javascript:`.
+- **`JAVA-VALID-001`**: a request body whose class declares constraints, without
+  `@Valid`; before Spring 6.1, constraints on simple parameters without
+  `@Validated`. REVIEW: no validation library in the build, or the Spring
+  version is unknown. Missed: constraints only on nested types.
+- **`JAVA-INT-001`**: a `<script>` or stylesheet from another host without
+  `integrity` (one finding per file). Hosts that change their files (Google
+  Fonts and APIs, payment scripts) are left out.
 
 ### Budgets
 

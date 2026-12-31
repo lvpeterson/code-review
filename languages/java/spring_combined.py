@@ -20,6 +20,13 @@ REPLACED = {"AUTH-001", "AUTH-002"}
 SAME_FLAW = {"CMD-001": "JAVA-INJ-003", "PATH-001": "JAVA-PATH-001", "SSRF-001": "JAVA-SSRF-001",
              "SQLI-001": "JAVA-INJ-001"}
 
+# Older rule -> (engine rule, words its text must have). Dropped only where the engine finding on the
+# same line is at least as strong: as certain and as severe.
+SAME_FLAW_AS_STRONG = {"REDIRECT-001": ("JAVA-REDIR-001", ""), "DESER-001": ("JAVA-DESER-001", ""),
+                       "VALID-001": ("JAVA-VALID-001", "need @Validated"),
+                       "VALID-002": ("JAVA-VALID-001", "no @Valid")}
+_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
 _PARSER_CHECKS = (
     "IDOR (IDOR-001), request validation (VALID-001/002), mass assignment (MASS-001), sort field "
     "allowlisting (SORT-001), XML/XXE media types (XML-001), CORS (CONFIG), @JsonTypeInfo "
@@ -82,11 +89,18 @@ def _place(check_id: str, f: Finding) -> tuple[str, str, int]:
     return check_id, f.file.replace("\\", "/"), f.line
 
 
+def _covered(old: Finding, engine: list[Finding]) -> bool:
+    rule, words = SAME_FLAW_AS_STRONG.get(old.check_id, ("", ""))
+    return any(_place(f.check_id, f) == _place(rule, old) and words in f.description
+               and (not f.confidence or bool(old.confidence))
+               and _RANK.get(f.severity, 0) >= _RANK.get(old.severity, 0) for f in engine)
+
+
 def _carry(findings: list[Finding], matcher: _Matcher, engine: list[Finding]) -> list[Finding]:
     reported = {_place(f.check_id, f) for f in engine}
     out = []
     for f in findings:
-        if f.check_id in REPLACED or _place(SAME_FLAW.get(f.check_id, ""), f) in reported:
+        if f.check_id in REPLACED or _place(SAME_FLAW.get(f.check_id, ""), f) in reported or _covered(f, engine):
             continue
         if f.route is not None:
             old = f.route

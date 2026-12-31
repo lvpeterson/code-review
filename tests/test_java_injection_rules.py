@@ -48,6 +48,15 @@ def test_redirect_send_redirect(tmp_path):
         extra='  List<String> hosts;\n  private static final Set<String> ALLOWED = Set.of("/a", "/b");')
 
 
+def test_a_check_on_a_value_derived_from_the_target_is_review(tmp_path):
+    expect(tmp_path, '''
+  @GetMapping("/a") void a(@RequestParam String u, HttpServletResponse r) throws Exception {
+    java.net.URL url = new java.net.URL(u);
+    String host = url.getHost();
+    if (host.endsWith(".example.com")) r.sendRedirect(u); }
+''', [("sendRedirect", "JAVA-REDIR-001", "REVIEW")])
+
+
 def test_redirect_view_name_location_header_and_response_entity(tmp_path):
     expect(tmp_path, '''
   @GetMapping("/a") String a(@RequestParam String u) {

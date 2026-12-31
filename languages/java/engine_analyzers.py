@@ -17,20 +17,21 @@ from __future__ import annotations
 from pathlib import Path
 
 from checks.javaengine import (entry_points, frameworks, project, routes_jaxrs, routes_servlet,
-                               routes_spring, rules_auth, rules_coverage, rules_taint)
+                               routes_spring, rules_auth, rules_coverage, rules_parsers, rules_taint)
 from checks.javaengine.findings import java_finding
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
 from core.registry import register
 
 _KINDS = ("spring", "webflux", "jaxrs", "servlet", "java")
-_NOT_SPRING = ("Only routes, authentication and injection (SQL, command, path, SSRF) were checked in this Java "
-               "code: the IDOR, validation, redirect, deserialization and configuration checks run for Spring "
-               "projects only, so no finding there is not proof of safety.")
+_NOT_SPRING = ("The IDOR, mass assignment, sort field and CORS checks of the older analyzer run for Spring projects "
+               "only, so no finding there is not proof of safety.")
 
 
 # Rule modules without a flow of their own: (name, check(model, routes) -> findings, what is missing if it crashes).
 RULE_MODULES: tuple = (
+    ("rules_parsers", rules_parsers.check,
+     "the XML parser, deserialization, template output, validation and CDN findings are missing"),
 )
 
 

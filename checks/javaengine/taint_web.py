@@ -82,6 +82,11 @@ def checked(walk, exprs: list) -> bool:
     names = {n["id"] for n in _walk(exprs) if n.get("k") == "name" and walk.state.get(n.get("id"))}
     if not names:
         return False
+    for _ in range(2):      # `u = new URL(url); host = u.getHost();` then a test of `host`
+        for node in _walk(walk.m.body):
+            if node.get("k") == "local" and any(n.get("k") == "name" and n.get("id") in names
+                                                for n in _walk(node.get("init"))):
+                names.add(node.get("name"))
     for node in _walk(walk.m.body):
         if node.get("k") not in ("if", "cond"):
             continue
