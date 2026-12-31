@@ -464,13 +464,42 @@ slow (3,000 methods in one class, or 1,500 documentation mounts, take 10 to 15 s
 - **JS-CFG-001** (Web 2025 A02): CORS configured for any origin (`cors()` with no options,
   `origin: true`, `'*'`, a match-all regex, an origin callback that reflects the request),
   `high` when credentials are enabled; options that cannot be resolved are `REVIEW`.
+- **JS-INJ-001 to -005 and -007**: see "Injection rules".
 - **IDOR-001**: id-like path or body parameter, as for the other languages.
-- **CMD-001/PATH-001/SSRF-001/REDIRECT-001**: see "Dangerous sinks".
+- **PATH-001/SSRF-001/REDIRECT-001**: see "Dangerous sinks".
 
 A crash in one rule module does not stop the scan: it becomes a scan note
 (`<module> failed (<Type>); its findings are missing`).
 
-## Dangerous sinks (CMD-001/PATH-001/SSRF-001/REDIRECT-001)
+## Injection rules (data flow)
+
+Request data is followed through the first-party code to a call of a known library
+(`checks/jsengine/taint.py`, tables in `checks/jsengine/taint_tables.py`, findings in
+`checks/jsengine/rules_injection.py`). There is one finding for each sink line.
+
+- **JS-INJ-001** SQL text: `pg`, `mysql`, `mysql2`, `mariadb`, `sqlite3`, `sqlite`, `better-sqlite3`,
+  `node:sqlite`, `mssql`, `oracledb`, `postgres`, `pg-promise`, `sequelize`, `knex` raw methods, Prisma
+  `$queryRawUnsafe`/`$executeRawUnsafe`, TypeORM `query` and builder conditions, Drizzle `sql.raw`, and
+  a few more. Bound parameters and tagged `sql` queries are not reported.
+- **JS-INJ-002** NoSQL: a request object used as a Mongoose or MongoDB filter, and request data in code
+  the database runs (`$where`). A value turned into text or a number is not reported.
+- **JS-INJ-003** commands: `child_process`, `execa`, `shelljs`, `cross-spawn`, SSH libraries. A program run
+  without a shell is reported only when the program path comes from the request, or the program reads
+  an argument as code (`sh -c`, `node -e`).
+- **JS-INJ-004** code: `eval`, `Function`, `vm`, `vm2`, timers given a string, `require`/`import()` of a
+  request value.
+- **JS-INJ-005** templates: request data compiled as a template, or a request object used as the render
+  options. Values written into the render object are not reported.
+- **JS-INJ-007** XPath and LDAP searches.
+
+A finding is certain only when the source, each step and the sink are proven. Otherwise it is `REVIEW`
+and names the doubt. For SQL, commands and code, a value that is neither a constant nor traced to a
+request is also listed, as `REVIEW`. Without Node everything is `REVIEW`.
+
+Not covered: libraries that are not in the tables, Prisma filter objects, Redis, the name of a view given
+to `render`, and validation by schema libraries other than a direct `zod` number or string.
+
+## Dangerous sinks (PATH-001/SSRF-001/REDIRECT-001)
 
 One shared module, `languages/javascript/dangerous_sinks.py`, called once per scan
 by the project-wide owner analyzer -- these scans look at raw
@@ -481,10 +510,6 @@ substantial enough to share. Same philosophy as every other dangerous-sink
 check in this tool (`checks/injection.py`): presence-only, flags a call
 with a non-literal argument, never a real taint trace.
 
-- **CMD-001**: `exec()`/`execSync()` (shell-interpreted, so a non-literal
-  command argument is the whole risk) are flagged directly. `spawn()`/
-  `execFile()` are safe by default (array args, no shell) and only flagged
-  when their options object sets `shell: true`.
 - **PATH-001**: `fs.readFile/readFileSync/writeFile/writeFileSync/unlink/
   unlinkSync/createReadStream/createWriteStream` called with a non-literal
   first argument -- the string-to-path construction moment, same idea as
@@ -502,8 +527,7 @@ with a non-literal argument, never a real taint trace.
   `res.redirect()`, Hono's `c.redirect()`, and Next's
   `NextResponse.redirect()` in one check with no framework branching.
 - **Not covered**: `axios(url)`/`axios({ url })` (only `axios.<method>()`
-  is checked), WebSocket-based outbound connections, and (as always) SQL
-  injection -- no template-literal-built-query check exists for JS at all.
+  is checked), and WebSocket-based outbound connections.
 
 ## What still needs a human
 
@@ -512,8 +536,7 @@ with a non-literal argument, never a real taint trace.
 - **What authentication actually proves** -- the engine sees that a middleware denies
   unauthenticated requests, not whether it checks the right credential, role or tenant.
 - **Unknown routes** -- every REVIEW finding is a pointer, not a verdict.
-- **No SQL injection check** for JS -- raw SQL built by template-literal interpolation is
-  not detected; trace it by hand.
+- **Injection in libraries the tables do not list**, and every `REVIEW` injection finding -- trace it by hand.
 - **CORS** is checked for the `cors` package only; `next.config.*` `headers()` is not.
 - **No framework-version findings** -- an outdated `express`/`next`/`hono` is not flagged; the installed
   `next` version is read only to decide whether middleware can be relied on.

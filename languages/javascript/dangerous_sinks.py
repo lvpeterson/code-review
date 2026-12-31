@@ -1,6 +1,6 @@
 """Dangerous-sink heuristics shared by every JS/TS framework analyzer
-(Express, Hono, Next.js) -- command injection, path traversal, SSRF, open
-redirect. One shared module rather than duplicated per analyzer file (the
+(Express, Hono, Next.js) -- path traversal, SSRF, open
+redirect (command injection is a data-flow rule, checks/jsengine/rules_injection.py). One shared module rather than duplicated per analyzer file (the
 convention every other JS helper in this package follows) because these
 scans are substantial and genuinely framework-agnostic: they look at raw
 Node/browser-fetch APIs that show up identically no matter which of the
@@ -25,9 +25,6 @@ from core.models import Finding
 
 _JS_LANGUAGE = Language(tsjs.language())
 _TS_LANGUAGE = Language(tsts.language_typescript())
-
-_SHELL_EXEC_NAMES = {"exec", "execSync"}
-_SPAWN_LIKE_NAMES = {"spawn", "spawnSync", "execFile", "execFileSync"}
 
 # fs's own read/write/delete/stream APIs -- the actual string-to-path
 # construction moment, same idea as Java's `new File(...)`/`Paths.get(...)`.
@@ -88,48 +85,6 @@ def _is_literal_ish(node: Node) -> bool:
 
 def _has_non_literal_argument(args: list[Node]) -> bool:
     return any(not _is_literal_ish(a) for a in args)
-
-
-def _object_has_shell_true(node: Node, src: bytes) -> bool:
-    """True if any argument is an object literal containing `shell: true`
-    (checked textually -- good enough for the common inline-options-object
-    case; a shell flag assembled elsewhere and spread in wouldn't be seen).
-    """
-    for arg in node.named_children:
-        if arg.type == "object":
-            text = _node_text(arg, src)
-            if "shell:" in text.replace(" ", "") or "shell :" in text:
-                if "true" in text:
-                    return True
-    return False
-
-
-def _detect_command_injection_sinks(target_path: Path) -> list[Finding]:
-    findings: list[Finding] = []
-    for src_file in iter_files(target_path, (".js", ".ts")):
-        src = read_text_safe(src_file).encode("utf-8")
-        if not src:
-            continue
-        tree = _parser_for(src_file).parse(src)
-        relative_file = str(src_file.relative_to(target_path))
-
-        for node in _iter_nodes(tree.root_node):
-            if node.type != "call_expression":
-                continue
-            func = node.child_by_field_name("function")
-            if func is None:
-                continue
-            name = _callee_name(func, src)
-
-            args_node = node.child_by_field_name("arguments")
-            args = args_node.named_children if args_node else []
-            line = node.start_point[0] + 1
-
-            if name in _SHELL_EXEC_NAMES and args and not _is_literal_ish(args[0]):
-                findings.append(injection_checks.command_injection_sink_finding(relative_file, line))
-            elif name in _SPAWN_LIKE_NAMES and args_node is not None and _object_has_shell_true(args_node, src):
-                findings.append(injection_checks.command_injection_sink_finding(relative_file, line))
-    return findings
 
 
 def _detect_path_traversal_sinks(target_path: Path) -> list[Finding]:
@@ -240,7 +195,6 @@ def _detect_open_redirect_sinks(target_path: Path) -> list[Finding]:
 
 def detect_dangerous_sinks(target_path: Path) -> list[Finding]:
     findings: list[Finding] = []
-    findings += _detect_command_injection_sinks(target_path)
     findings += _detect_path_traversal_sinks(target_path)
     findings += _detect_ssrf_sinks(target_path)
     findings += _detect_open_redirect_sinks(target_path)

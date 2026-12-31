@@ -238,7 +238,7 @@ checks/                    heuristics that build Finding objects from Route data
   validation.py               VALID-001/002 -- Bean Validation wiring (Spring only)
   xml.py                       XML-001 -- XXE-adjacent produces/consumes detection (Spring only)
   deserialization.py            DESER-001 -- unsafe Jackson polymorphic typing (Spring only)
-  injection.py                   CMD-001/PATH-001/SSRF-001/REDIRECT-001 -- dangerous-sink checks (Java, JS/TS; Go has its own taint rules)
+  injection.py                   CMD-001/PATH-001/SSRF-001/REDIRECT-001 -- dangerous-sink checks (Java; JS/TS except CMD-001; Go has its own taint rules)
   binding.py                      MASS-001/SORT-001 -- request-binding shape checks (Spring only)
   sqli.py                          SQLI-001 -- SQL/JPQL built via string concatenation (Spring only)
   aop.py                            PROXY-001 -- AOP proxy self-invocation bypass (Spring only)
@@ -394,7 +394,7 @@ javascript/express (per handler), javascript/hono, go (gin, echo, fiber, grpc), 
 |---|---|---|---|---|---|
 | python | 97 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | java | 32 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
-| javascript | 9 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 API9 | API2 API3 API4 API6 API10 |
+| javascript | 14 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 API9 | API2 API3 API4 API6 API10 |
 | go | 62 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | ruby | 8 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | API1 API5 | API2 API3 API4 API6 API7 API8 API9 API10 |
 | php | 29 | A01 A02 A04 A05 A06 A07 A08 A09 | A03 A10 | API7 API10 | API1 API2 API3 API4 API5 API6 API8 API9 |

@@ -1,3 +1,4 @@
+from checks.jsengine import project, rules_injection
 from languages.javascript.dangerous_sinks import detect_dangerous_sinks
 
 
@@ -5,54 +6,49 @@ def _write(tmp_path, name, content):
     (tmp_path / name).write_text(content, encoding="utf-8")
 
 
-def test_exec_with_non_literal_command_is_flagged(tmp_path):
-    _write(
+# The command detector is now the data-flow rule JS-INJ-003; each line it reported is still reported.
+
+def _commands(tmp_path, content):
+    _write(tmp_path, "server.js", content)
+    return [f.line for f in rules_injection.check(project.get_model(tmp_path), []) if f.check_id == "JS-INJ-003"]
+
+
+def test_exec_with_non_literal_command_is_flagged(tmp_path, js_mode):
+    assert _commands(
         tmp_path,
-        "server.js",
         "const { exec } = require('child_process')\n\n"
         "function run(userInput) {\n"
         "  exec(userInput)\n"
         "}\n",
-    )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert any(f.check_id == "CMD-001" for f in findings)
+    ) == [4]
 
 
-def test_exec_with_literal_command_is_not_flagged(tmp_path):
-    _write(
+def test_exec_with_literal_command_is_not_flagged(tmp_path, js_mode):
+    assert not _commands(
         tmp_path,
-        "server.js",
         "const { exec } = require('child_process')\n\n"
         "exec('ls -la')\n",
     )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert not any(f.check_id == "CMD-001" for f in findings)
 
 
-def test_spawn_without_shell_option_is_not_flagged(tmp_path):
-    _write(
+def test_spawn_without_shell_option_is_not_flagged(tmp_path, js_mode):
+    assert not _commands(
         tmp_path,
-        "server.js",
         "const { spawn } = require('child_process')\n\n"
         "function run(userInput) {\n"
         "  spawn('ls', [userInput])\n"
         "}\n",
     )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert not any(f.check_id == "CMD-001" for f in findings)
 
 
-def test_spawn_with_shell_true_is_flagged(tmp_path):
-    _write(
+def test_spawn_with_shell_true_is_flagged(tmp_path, js_mode):
+    assert _commands(
         tmp_path,
-        "server.js",
         "const { spawn } = require('child_process')\n\n"
         "function run(userInput) {\n"
         "  spawn(userInput, [], { shell: true })\n"
         "}\n",
-    )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert any(f.check_id == "CMD-001" for f in findings)
+    ) == [4]
 
 
 def test_read_file_with_non_literal_path_is_flagged(tmp_path):

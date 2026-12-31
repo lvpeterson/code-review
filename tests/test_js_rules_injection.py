@@ -1,0 +1,260 @@
+"""JS-INJ rules on the flows of the solver; the first part uses hand-made flows. Both frontends."""
+import pytest
+
+from checks.jsengine import project, routes_express, rules_injection
+from checks.jsengine.taint_tables import SINKS
+from checks.jsengine.taint_types import Flow
+from languages.javascript.analyzers import ExpressAnalyzer
+
+
+def _model(tmp_path, files):
+    for rel, text in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return project.get_model(tmp_path)
+
+
+def _sink(symbol, args=None, when=None):
+    found = [s for s in SINKS if s.symbol == symbol and (args is None or s.args == args) and s.when == when]
+    assert found, symbol
+    return found[0]
+
+
+def _flow(sink, line, source=True, certain=True, doubts=(), at=1):
+    return Flow(sink, "a.js", line, ("a.js", at, "req.query.q") if source else None, [], certain, list(doubts))
+
+
+def _run(tmp_path, code, flows):
+    return rules_injection.findings_of(_model(tmp_path, {"a.js": code}), [], flows)
+
+
+_PG = "const { Pool } = require('pg');\nconst db = new Pool();\n"
+_CP = "const cp = require('child_process');\n"
+
+
+def test_certain_flow_is_a_normal_finding(tmp_path, js_mode):
+    f, = _run(tmp_path, _PG + "db.query('x' + q);\n", [_flow(_sink("npm:pg#*.query"), 3)])
+    assert (f.check_id, f.severity, f.line) == ("JS-INJ-001", "high", 3)
+    assert (f.confidence == "REVIEW") == (js_mode == "degraded")
+    assert "req.query.q" in f.description and "pg query" in f.description
+
+
+def test_doubtful_flow_names_the_doubt(tmp_path, js_mode):
+    f, = _run(tmp_path, _PG + "db.query('x' + q);\n",
+              [_flow(_sink("npm:pg#*.query"), 3, certain=False, doubts=["helper() was not followed"])])
+    assert f.confidence == "REVIEW" and "helper() was not followed" in f.description
+
+
+def test_one_finding_for_each_sink_line(tmp_path, js_mode):
+    sink = _sink("npm:pg#*.query")
+    found = _run(tmp_path, _PG + "db.query(a + b);\n",
+                 [_flow(sink, 3, source=False, certain=False), _flow(sink, 3, at=1), _flow(sink, 3, at=2)])
+    f, = found
+    assert "not a constant" not in f.description and "1 other traced value" in f.description
+
+
+@pytest.mark.parametrize("symbol,line,kept", [
+    ("npm:pg#*.query", "db.query(text);", True),
+    ("node:child_process#exec", "cp.exec(cmd);", True),
+    ("global:eval", "eval(cmd);", True),
+    ("npm:mongoose#*.find", "User.find(filter);", False),
+    ("npm:ejs#render", "ejs.render(t);", False),
+    ("global:setTimeout", "setTimeout(cb, 10);", False),
+    ("global:require", "require(name);", False),
+])
+def test_untraced_values_count_only_for_sql_commands_and_code(tmp_path, js_mode, symbol, line, kept):
+    found = _run(tmp_path, line + "\n", [_flow(_sink(symbol, (0,)), 1, source=False, certain=False)])
+    assert bool(found) == kept
+    assert all(f.confidence == "REVIEW" and f.severity == "medium" for f in found)
+
+
+@pytest.mark.parametrize("call,expected", [
+    ("db.query({ query: 'select ?', replacements: [req.body.x] });", None),
+    ("db.query({ text: 'select $1', values: [req.body.x] });", None),
+    ("db.query({ text: 'select ' + req.body.x, values: [] });", "certain"),
+    ("db.query(`select ${req.body.x}`);", "certain"),
+])
+def test_what_the_query_argument_looks_like(tmp_path, js_mode, call, expected):
+    found = _run(tmp_path, _PG + call + "\n", [_flow(_sink("npm:pg#*.query"), 3)])
+    _check(found, expected, js_mode)
+
+
+def _check(found, expected, js_mode):
+    if expected is None:
+        assert not found
+        return
+    f, = found
+    assert (f.confidence == "REVIEW") == (expected == "review" or js_mode == "degraded"), f.description
+
+
+def test_options_object_kept_in_a_variable(tmp_path, js_mode):
+    code = _PG + "const q = { query: 'select ?', replacements: [req.body.x] };\ndb.query(q);\n"
+    assert not _run(tmp_path, code, [_flow(_sink("npm:pg#*.query"), 4)])
+
+
+@pytest.mark.parametrize("call,source,found", [
+    ("cp.spawn(bin, list);", False, 0), ("cp.spawn(cmd, [], { shell: true });", False, 1),
+    ("cp.spawn(cmd, [], opts);", False, 1), ("const list = [a];\ncp.spawn('ls', list);", True, 0),
+    ("cp.spawn('ls', list);", True, 1),
+])
+def test_a_shell_that_was_not_asked_for(tmp_path, js_mode, call, source, found):
+    sink = _sink("node:child_process#spawn", (0, 1), ("shell", True))
+    line = 1 + call.count("\n") + 1
+    assert len(_run(tmp_path, _CP + call + "\n", [_flow(sink, line, source=source, certain=False)])) == found
+
+
+def test_filter_function_is_an_array_method(tmp_path, js_mode):
+    code = "rows.find((r) => r.id === req.query.id);\nUser.find({ id: req.query.id });\n"
+    sink = _sink("npm:mongoose#*.find")
+    assert [f.line for f in _run(tmp_path, code, [_flow(sink, 1), _flow(sink, 2)])] == [2]
+
+
+@pytest.mark.parametrize("call,expected", [
+    ("cp.spawn('ls', [x]);", None),
+    ("cp.spawn('ls', args);", None),
+    ("cp.spawn('sh', ['-c', x]);", "certain"),
+    ("cp.spawn('/bin/bash', ['-c', 'grep -r \"$0\" .', x]);", None),
+    ("cp.spawn('bash', ['run.sh', x]);", None),
+    ("cp.spawn('bash', [x]);", "review"),
+    ("cp.spawn(process.execPath, ['-e', x]);", "certain"),
+    ("cp.spawn('node', ['worker.js', x]);", None),
+    ("cp.spawn('cmd.exe', ['/c', x]);", "certain"),
+    ("cp.spawn(shell, ['-c', x]);", "review"),
+    ("cp.spawn('sh', args);", "review"),
+    ("cp.spawn(tool, [x]);", None),
+])
+def test_arguments_of_a_program_run_without_a_shell(tmp_path, js_mode, call, expected):
+    found = _run(tmp_path, _CP + call + "\n", [_flow(_sink("node:child_process#spawn", (1,)), 2)])
+    _check(found, expected, js_mode)
+
+
+def test_builder_conditions_as_values_are_bound(tmp_path, js_mode):
+    sink = _sink("npm:typeorm#*.where")
+    assert not _run(tmp_path, "qb.where({ id: req.params.id });\n", [_flow(sink, 1)])
+
+
+@pytest.mark.parametrize("options,found", [("{ filter: '(uid=*)', attributes: a }", 0),
+                                           ("{ filter: '(uid=' + u + ')' }", 1), ("opts", 1)])
+def test_ldap_search_options(tmp_path, js_mode, options, found):
+    code = f"client.search('dc=example', {options});\n"
+    sink = _sink("npm:ldapjs#*.search")
+    assert len(_run(tmp_path, code, [_flow(sink, 1)])) == found
+
+
+# -- small projects through the solver -------------------------------------------
+
+_APP = "const express = require('express');\nconst app = express();\napp.use(express.json());\n"
+
+
+def _scan(tmp_path, setup, body):
+    """The findings of a one-route app: `setup` at the top, `body` in the handler."""
+    code = _APP + setup + "\napp.post('/a', async (req, res) => {\n" + body + "\n  res.json({});\n});\n"
+    model = _model(tmp_path, {"a.js": code})
+    routes, _ = routes_express.discover(model)
+    return rules_injection.check(model, routes)
+
+
+_LIBS = {
+    "pg": "const { Pool, Client } = require('pg');\nconst db = new Pool();",
+    "mysql2": "const mysql = require('mysql2/promise');\nconst db = mysql.createPool({});",
+    "mysql": "const mysql = require('mysql');\nconst db = mysql.createConnection({});",
+    "sqlite3": "const sqlite3 = require('sqlite3');\nconst db = new sqlite3.Database('d');",
+    "better": "const Database = require('better-sqlite3');\nconst db = new Database('d');",
+    "knex": "const db = require('knex')({ client: 'pg' });",
+    "sequelize": "const { Sequelize } = require('sequelize');\nconst db = new Sequelize('u');",
+    "prisma": "const { PrismaClient } = require('@prisma/client');\nconst db = new PrismaClient();",
+    "typeorm": "const { DataSource } = require('typeorm');\nconst db = new DataSource({});",
+    "mongoose": "const mongoose = require('mongoose');\nconst User = mongoose.model('User', new mongoose.Schema({}));",
+    "mongodb": "const { MongoClient } = require('mongodb');\nconst client = new MongoClient('mongodb://x');\n"
+               "const users = client.db('a').collection('users');",
+    "cp": "const cp = require('child_process');",
+    "execa": "const { execa, execaCommand } = require('execa');",
+    "vm": "const vm = require('vm');",
+    "ejs": "const ejs = require('ejs');",
+    "lodash": "const _ = require('lodash');",
+    "xpath": "const xpath = require('xpath');",
+    "ldap": "const ldap = require('ldapjs');\nconst client = ldap.createClient({ url: 'ldap://x' });",
+}
+
+_REPORTED = [
+    ("pg", "db.query('select * from t where a = ' + req.query.a);", "JS-INJ-001"),
+    ("pg", "db.query({ text: `select ${req.body.a}` });", "JS-INJ-001"),
+    ("mysql2", "await db.execute(`select ${req.body.a}`);", "JS-INJ-001"),
+    ("mysql", "db.query('select ' + req.body.a, () => {});", "JS-INJ-001"),
+    ("sqlite3", "db.all('select ' + req.query.a, () => {});", "JS-INJ-001"),
+    ("better", "db.prepare('select ' + req.query.a).all();", "JS-INJ-001"),
+    ("knex", "await db.raw('select ' + req.query.a);", "JS-INJ-001"),
+    ("sequelize", "await db.query('select ' + req.query.a);", "JS-INJ-001"),
+    ("prisma", "await db.$queryRawUnsafe('select ' + req.query.a);", "JS-INJ-001"),
+    ("typeorm", "await db.query('select ' + req.query.a);", "JS-INJ-001"),
+    ("mongoose", "await User.find({ name: req.body.name });", "JS-INJ-002"),
+    ("mongoose", "await User.findOne(req.body);", "JS-INJ-002"),
+    ("mongoose", "await User.find({ $where: \"this.a == '\" + req.body.a + \"'\" });", "JS-INJ-002"),
+    ("mongodb", "await users.findOne({ name: req.body.name });", "JS-INJ-002"),
+    ("cp", "cp.exec('ping ' + req.query.host);", "JS-INJ-003"),
+    ("cp", "cp.spawn('sh', ['-c', req.body.c]);", "JS-INJ-003"),
+    ("cp", "cp.spawn(req.body.bin, []);", "JS-INJ-003"),
+    ("cp", "cp.execFile('git', [req.body.ref], { shell: true });", "JS-INJ-003"),
+    ("execa", "await execaCommand(req.body.c);", "JS-INJ-003"),
+    ("cp", "eval(req.body.x);", "JS-INJ-004"),
+    ("cp", "new Function('a', req.body.x);", "JS-INJ-004"),
+    ("vm", "vm.runInNewContext(req.body.x);", "JS-INJ-004"),
+    ("ejs", "ejs.render(req.body.t, {});", "JS-INJ-005"),
+    ("lodash", "_.template(req.body.t);", "JS-INJ-005"),
+    ("cp", "res.render('page', req.query);", "JS-INJ-005"),
+    ("xpath", "xpath.select(\"//a[@n='\" + req.query.n + \"']\", {});", "JS-INJ-007"),
+    ("ldap", "client.search('dc=x', { filter: '(uid=' + req.query.u + ')' }, () => {});", "JS-INJ-007"),
+]
+
+_QUIET = [
+    ("pg", "db.query('select * from t where a = $1', [req.query.a]);"),
+    ("pg", "db.query({ text: 'select $1', values: [req.body.a] });"),
+    ("pg", "db.query('select ' + Number(req.query.a));"),
+    ("mysql2", "await db.execute('select ?', [req.body.a]);"),
+    ("mysql", "db.query('select ' + db.escape(req.body.a));"),
+    ("knex", "await db.raw('select ?', [req.query.a]);"),
+    ("sequelize", "await db.query('select ?', { replacements: [req.query.a] });"),
+    ("sequelize", "await db.query({ query: 'select ?', values: [req.query.a] });"),
+    ("prisma", "await db.$queryRaw`select ${req.query.a}`;"),
+    ("mongoose", "await User.find({ name: String(req.body.name) });"),
+    ("mongoose", "await User.findOne({ name: `${req.body.name}` });"),
+    ("cp", "cp.execFile('ls', [req.query.d]);"),
+    ("cp", "cp.spawn('ls', [req.query.d]);"),
+    ("cp", "cp.exec('ls -la');"),
+    ("cp", "res.render('page', { name: req.query.name });"),
+    ("ejs", "ejs.render('<p><%= a %></p>', { a: req.body.a });"),
+]
+
+
+@pytest.mark.parametrize("lib,body,rule", _REPORTED)
+def test_request_data_at_a_sink(tmp_path, js_mode, lib, body, rule):
+    found = _scan(tmp_path, _LIBS[lib], body)
+    assert rule in [f.check_id for f in found], found
+
+
+@pytest.mark.parametrize("lib,body", _QUIET)
+def test_safe_forms_are_quiet(tmp_path, js_mode, lib, body):
+    assert not _scan(tmp_path, _LIBS[lib], body)
+
+
+@pytest.mark.parametrize("lib,body,rule", [_REPORTED[i] for i in (0, 2, 6, 8, 10, 14, 19)])
+def test_direct_flows_are_certain_with_the_helper(tmp_path, js_mode, lib, body, rule):
+    f, = _scan(tmp_path, _LIBS[lib], body)
+    assert (f.confidence == "REVIEW") == (js_mode == "degraded"), f.description
+    assert f.route and f.route.path == "/a" and "api2023" in f.owasp
+
+
+def test_a_value_that_was_not_traced_is_review(tmp_path, js_mode):
+    f, = _scan(tmp_path, _LIBS["pg"] + "\nconst table = process.env.TABLE;", "db.query('select from ' + table);")
+    assert f.confidence == "REVIEW" and f.severity == "medium"
+
+
+def test_the_analyzer_reports_injection(tmp_path, js_mode):
+    (tmp_path / "a.js").write_text(
+        _APP + "const cp = require('child_process');\napp.post('/a', (req, res) => { cp.exec(req.body.c); });\n",
+        encoding="utf-8")
+    result = ExpressAnalyzer(tmp_path).analyze()
+    f, = [f for f in result.findings if f.check_id == "JS-INJ-003"]
+    assert f.route.path == "/a" and f.line == 5
+    assert not [f for f in result.findings if f.check_id == "CMD-001"]
