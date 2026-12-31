@@ -992,6 +992,7 @@ _ADDRESS = {"uri", "url", "baseUrl", "target", "newBuilder", "getForObject", "ge
             "HttpDelete", "HttpPatch", "HttpHead"}
 _REST_ONLY = {"put", "delete", "execute"}                  # an address only on a RestTemplate
 _WRAPPERS = {"create", "parse", "get", "of"}
+_CLIENT_BUILDERS = {"WebClient", "RestClient", "HttpClient", "HttpRequest"}
 _CRED_FIELDS = {"password", "passwd", "clientsecret", "token", "accesstoken", "refreshtoken", "apikey"}
 
 
@@ -1012,6 +1013,25 @@ def _is_address(site, index) -> bool:
         return _ref_name(site.node.get("obj")) in ("WebClient", "RestClient")
     return site.name in _ADDRESS or (site.name in _REST_ONLY
                                      and site.on("org.springframework.web.client.RestTemplate"))
+
+
+def _builds_object(code, body, site) -> bool:
+    """url(..), uri(..) and the like on an object that is being built set one of its fields, not an address."""
+    if site.name not in ("url", "uri", "baseUrl", "target"):
+        return False
+    e = site.node.get("obj")
+    for _ in range(60):
+        e = _behind(code, body, e)
+        if not isinstance(e, dict):
+            return False
+        if e.get("k") == "new":
+            return site.name == "url" and not sites.simple(e.get("type") or "").endswith("Builder")
+        if e.get("k") != "call":
+            return False
+        if e.get("name") in ("builder", "toBuilder") and _ref_name(e.get("obj")) not in _CLIENT_BUILDERS:
+            return True
+        e = e.get("obj")
+    return False
 
 
 def _http_url(body, expr, code):
@@ -1128,7 +1148,7 @@ def _plain_http(code, out) -> None:
                 if index == 1 and len(site.args) == 2 and site.name in _VALUE_CALLS:
                     continue
                 got = _http_url(body, a, code)
-                address = _is_address(site, index)
+                address = _is_address(site, index) and not _builds_object(code, body, site)
                 if got and (address or not (site.name in _WRAPPERS and len(site.args) == 1)):
                     urls.append((site, got, address))
                     if address:
