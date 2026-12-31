@@ -797,6 +797,70 @@ def _caller_may_check(model, body, tokens: set[str], reads: set[int], seen: set,
     return False
 
 
+_CHECK_NAME = re.compile(r"valid|verif|check|auth|assert|ensure|require|guard|permit|allow|accept", re.I)
+
+
+def _origins(body, tokens: set[str]) -> tuple[set[str], set[str]]:
+    """Where a token comes from: (the names handed to the calls that produced it and the request
+    parameters, the objects that produced it)."""
+    params = {p.name for p in body.m.params}
+    handed = {p.name for p in body.m.params if simple(p.type or "").endswith(("Request", "WebExchange"))}
+    held: set[str] = set()
+    for name, value in _locals(body):
+        if name not in tokens or not value:
+            continue
+        for call in walk(value):
+            if call.get("k") != "call":
+                continue
+            handed |= set().union(*(_names(a) for a in call.get("args") or []))
+            obj = call.get("obj") or {}
+            root = _chain_root(obj)[0] if obj.get("k") == "call" else obj
+            if root.get("k") == "name" and not _class_name(root):
+                (handed if root["id"] in params else held).add(root["id"])
+    return handed - tokens, held - tokens
+
+
+def _guarded(model, body, handed: set[str], held: set[str], reads: set[int]) -> bool:
+    """A call that may check where the token came from, so perhaps the token: it takes the request (or is
+    made on the object that produced the token) and is tested in a condition or named like a check."""
+    tested: set = set()
+    used: set[str] = set()
+    for node in walk(body.m.body or []):
+        if node.get("k") in ("if", "cond", "while", "do"):
+            for x in walk(node.get("c") or {}):
+                tested.add(id(x))
+                if x.get("k") == "name":
+                    used.add(x["id"])
+    tested |= {id(x) for name, value in _locals(body) if name in used and value for x in walk(value)}
+    for call in walk(body.m.body or []):
+        if call.get("k") != "call" or id(call) in reads:
+            continue
+        name = call["name"]
+        if name in _HARMLESS or name == "authenticated" or _IDENTITY.fullmatch(name) \
+                or not (id(call) in tested or _CHECK_NAME.search(name)):
+            continue
+        obj = call.get("obj") or {}
+        if not (any(_names(a) & handed for a in call.get("args") or []) or obj.get("id") in held):
+            continue
+        targets = _targets(model, body, call)
+        if not targets or not all(_reads_nothing(model, helper) for helper, _ in targets):
+            return True
+    return False
+
+
+def _guarded_path(model, body, tokens: set[str], reads: set[int], depth: int = 0) -> bool:
+    """`_guarded` here or in a caller that hands the request down."""
+    handed, held = _origins(body, tokens)
+    if _guarded(model, body, handed, held, reads):
+        return True
+    at = [i for i, p in enumerate(body.m.params) if p.name in handed | tokens]
+    if depth >= 2 or not at:
+        return False
+    return any(_guarded_path(model, s.body, set().union(*(_names(s.args[i]) for i in at if i < len(s.args))),
+                             reads, depth + 1)
+               for s in _callers(model, body.m))
+
+
 def _unverified_reads(model):
     """(site, the token expression, kind) for every call that reads a token without proving it."""
     for s in sites(model, "decode", "decodeJwt"):
@@ -952,7 +1016,8 @@ def _jwt(model, r: _Report) -> None:
         seen: set = set()
         review = kind == "jjwt-keyed" or not identity or _class_verifies(model, body) \
             or _may_check(model, body, tokens | decoded, getters, reads, 0, seen) \
-            or _caller_may_check(model, body, tokens, reads, seen)
+            or _caller_may_check(model, body, tokens, reads, seen) \
+            or _guarded_path(model, body, tokens, reads)
         how = {"auth0": "JWT.decode() reads a token without checking its signature",
                "nimbus": f"{s.name}() reads a token and no verify() on it was found",
                "helper": "JwtHelper.decode() reads a token without checking its signature",
