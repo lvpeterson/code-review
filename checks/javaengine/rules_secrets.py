@@ -102,6 +102,12 @@ def _random_like(part: str) -> bool:
     return len(part) >= 20 and all(re.search(c, part) for c in ("[a-z]", "[A-Z]", r"\d"))
 
 
+def _field_name(v: str) -> bool:
+    """A camel-case identifier with a credential word in it: confirmPwd, userPwd."""
+    return bool(re.fullmatch(r"[A-Z]?[a-z]+(?:[A-Z][a-z]*)+", v)) \
+        and bool(_words(v) & {"pwd", "pass", "passwd", "password", "secret", "token", "key"})
+
+
 def _is_path(v: str) -> bool:
     if _KEY_FILE.search(v) and " " not in v:
         return True
@@ -168,7 +174,7 @@ def judge(name: str, value: str) -> str | None:
         return "sample"
     if re.fullmatch(r"[A-Za-z_.\-]+", v) and _SAMPLE_WORD.search(v):
         return "sample"
-    if v.startswith("$") or _codeish(v):
+    if v.startswith("$") or _codeish(v) or _PORT_LIKE.match(v) or _field_name(v):
         return "unsure"
     return "real"
 
@@ -301,7 +307,8 @@ def _covers(finding, text: str, values: set) -> frozenset:
 _URL_USER = re.compile(r"(?i)^[a-z][a-z0-9+.:-]{1,30}://[^/@\s:]{0,100}:([^/\s]{1,200})@(?=[^/@\s]*(?:[/?#;]|$))")
 _URL_PARAM = re.compile(r"(?i)[?&;](?:password|pwd)=([^&;\s]{1,200})")
 _ORACLE = re.compile(r"(?i)^jdbc:oracle:[a-z0-9]{1,10}:[^/@\s:]{1,100}/([^@\s]{1,200})@")
-_PORT = re.compile(r"\d{1,5}(?:[?#;]|$)")                 # host:8080?mail=a@b.io is a port, not a password
+_PORT = re.compile(r"\d{1,5}[?#;][^=]{0,200}=")            # host:8080?mail=a@b.io is a port, not a password
+_PORT_LIKE = re.compile(r"\d{1,5}[?#;]")                    # it may be either
 _DEV_PROFILE = re.compile(r"(?i)(?:^|[-_,&| (])(?:dev|development|test|testing|local|ci|it|e2e|h2|demo)(?:$|[-_,&| )0-9])")
 _DEFAULTED = re.compile(r"\$\{([^${}:]{1,200}):([^${}]{0,500})\}")
 _TEMPLATE = re.compile(r"\{\w{0,30}\}|%[sdv]|<[^<>]{0,30}>|\$\w+|#\{.*|\$\{.*|:\w+")

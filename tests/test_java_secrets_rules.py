@@ -626,3 +626,79 @@ def test_http_text_on_the_way_is_review(tmp_path, body):
 ])
 def test_http_address_of_the_request_is_certain(tmp_path, body):
     assert got(scan(tmp_path, java(body))) == [("JAVA-CRY-003", None)]
+
+
+@pytest.mark.parametrize("url", [
+    "mongodb://root:1234@db.acme.io:27017/x", "amqp://app:12345@mq.acme.io", "https://admin:1234@api.acme.io/x",
+    "amqp://app:12?x@mq.acme.io", "amqp://app:12#Zq8vT2@mq.acme.io",
+])
+def test_a_digit_password_in_a_url_is_not_taken_for_a_port(tmp_path, url):
+    assert got(scan(tmp_path / "code", java(f'open("{url}");')), "JAVA-SEC-001") == [("JAVA-SEC-001", "REVIEW")]
+    assert got(scan(tmp_path / "config", {PROPS: f"app.uri={url}\n"}), "JAVA-SEC-001") == [("JAVA-SEC-001", "REVIEW")]
+
+
+@pytest.mark.parametrize("name,value", [
+    ("CONFIRM_PASSWORD", "confirmPwd"), ("PASSWORD", "userPwd"), ("USER_PASSWORD", "AccountPwd"),
+])
+def test_a_camel_case_field_name_is_review(tmp_path, name, value):
+    assert got(scan(tmp_path, java(fields=f'static final String {name} = "{value}";'))) == [("JAVA-SEC-001", "REVIEW")]
+
+
+SENT = f'client.post().uri("{HTTPS}").header("Authorization", p)'
+DTO = 'Order.builder().url("http://app.acme.io/pic").build()'
+
+
+@pytest.mark.parametrize("body", [
+    f'{SENT}.bodyValue({DTO}).retrieve();',
+    f'{SENT}.bodyValue(Order.builder().uri("http://app.acme.io/pic").build()).retrieve();',
+    f'Order o = {DTO};\n{SENT}.bodyValue(o).retrieve();',
+    f'{SENT}.bodyValue(new Order().url("http://app.acme.io/pic")).retrieve();',
+    f'var b = Order.builder();\nb.url("http://app.acme.io/pic");\n{SENT}.bodyValue(b.build()).retrieve();',
+])
+def test_a_url_field_of_a_body_object_is_not_certain(tmp_path, body):
+    assert got(scan(tmp_path, java(body)), "JAVA-CRY-003") in ([], [("JAVA-CRY-003", "REVIEW")])
+
+
+def test_okhttp_builder_inside_another_call_stays_certain(tmp_path):
+    body = f'client.newCall(new Request.Builder().url("{HTTP}").header("Authorization", p).build()).execute();'
+    assert got(scan(tmp_path, java(body))) == [("JAVA-CRY-003", None)]
+
+
+AUTH = 'c.setRequestProperty("Authorization", p);'
+CLIENTS = [
+    ("", f'HttpURLConnection c = (HttpURLConnection) URI.create("{HTTP}").toURL().openConnection();\n{AUTH}'),
+    ("", f'URL u = URI.create("{HTTP}").toURL();\nHttpURLConnection c = (HttpURLConnection) u.openConnection();\n{AUTH}'),
+    ("", f'URI i = new URI("{HTTP}");\nHttpURLConnection c = (HttpURLConnection) i.toURL().openConnection();\n{AUTH}'),
+    ("org.springframework.http.RequestEntity",
+     f'RequestEntity.get(URI.create("{HTTP}")).header("Authorization", p).build();'),
+    ("org.springframework.http.RequestEntity",
+     f'RequestEntity.put(new URI("{HTTP}")).header("Authorization", p).body(p);'),
+    ("org.apache.http.client.methods.RequestBuilder",
+     f'RequestBuilder.get("{HTTP}").addHeader("Authorization", p).build();'),
+    ("org.apache.hc.client5.http.fluent.Request", f'Request.get("{HTTP}").addHeader("Authorization", p).execute();'),
+    ("org.apache.http.client.fluent.Request", f'Request.Post("{HTTP}").addHeader("Authorization", p).execute();'),
+    ("kong.unirest.Unirest", f'Unirest.get("{HTTP}").header("Authorization", p).asString();'),
+]
+
+
+@pytest.mark.parametrize("imported,body", CLIENTS)
+def test_more_http_clients(tmp_path, imported, body):
+    assert got(scan(tmp_path, java(body, imports=f"import {imported};" if imported else ""))) == \
+        [("JAVA-CRY-003", None)]
+
+
+@pytest.mark.parametrize("imported,body", CLIENTS[3:])
+def test_an_unproven_http_client_is_review(tmp_path, imported, body):
+    assert got(scan(tmp_path, java(body))) == [("JAVA-CRY-003", "REVIEW")]
+
+
+def test_a_secret_beside_a_crypto_family_key_is_still_named(tmp_path):
+    body = f'x.setPassword("{REAL}"); new SecretKeySpec("{LONG}".getBytes(), "AES");'
+    (f,) = scan(tmp_path, java(body, imports="import javax.crypto.spec.SecretKeySpec;"))
+    assert (f.check_id, f.confidence) == ("JAVA-SEC-001", None)
+    assert "'Zq...'" in f.description and "'k3...'" not in f.description
+
+
+@pytest.mark.parametrize("value", ["a", "1", "#"])
+def test_a_one_character_value_is_not_printed(value):
+    assert rules_secrets.mask(value) == "'...' (1 characters)"
