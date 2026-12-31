@@ -346,16 +346,18 @@ counts the unfinished methods.
 ## Configuration rules
 
 `checks/javaengine/rules_config.py`, for every Java project. Settings are read
-per module as production would see them; dev, test and local profiles, and code
-under a `@Profile` that production does not match, are left out. "Dev, test and local" means a
-profile named dev, develop, test, local, it, ci, e2e or mock, alone or as a
-part (`local-dev`). A profile with any other name (prd, cloud, live, a database
-name) may be the one production runs: what only it shows is REVIEW and names the
-profile. The same goes for `@Profile` in code and `<beans profile>` in XML.
+per module as production would see them. A profile expression (`!`, `&`, `|`,
+brackets) is left out only when it cannot be true in production: dev, develop,
+test, local, it, ci, e2e and mock names (whole or as a word, `local-dev`) are
+off, prod, production, prd and live are on, every other name may be either. A
+name holding not, non, no or a production word counts as unknown. A finding is
+certain only when it holds for a plain `prod` whatever else is active; one that
+needs prd, live, another name (cloud, not-dev) or such a name to be off is
+REVIEW. The same goes for `@Profile` in code and `<beans profile>` in XML.
 
 | Rule | Reports | REVIEW when | Can be missed |
 |---|---|---|---|
-| `JAVA-CFG-001` CORS | any origin (or `null`) with credentials, or a reflected `Origin` header with credentials; `@CrossOrigin`, registry and `CorsConfiguration` code, response headers, actuator, gateway, Quarkus and XML settings | any origin without credentials, `"*"` origins with credentials (Spring 5.3+ rejects it), origins or credentials that cannot be read, a weak origin check, a call that takes the `Origin` and could not be read (it may be the allow-list), a condition, an application whose chains are all token-only. A null or empty test is not a check | `web.xml` CORS filters, an allow-list check that does not guard the write, origins from `@ConfigurationProperties` without credentials in the same place, settings split across methods |
+| `JAVA-CFG-001` CORS | any origin (or `null`) with credentials, or a reflected `Origin` header with credentials; `@CrossOrigin`, registry and `CorsConfiguration` code, response headers, actuator, gateway, Quarkus and XML settings | any origin without credentials, `"*"` origins with credentials (Spring 5.3+ rejects it), origins or credentials that cannot be read, a weak origin check, a call that takes the `Origin`, or takes the request before the header is written, and could not be read (it may be the allow-list; logging and header reads do not count), an allow-list on a variable other than the one written, a condition, an application whose chains are all token-only. A null or empty test is not a check | `web.xml` CORS filters, an allow-list check that does not guard the write, origins from `@ConfigurationProperties` without credentials in the same place, settings split across methods |
 | `JAVA-CFG-002` headers | all headers or frame options turned off (Java and XML) | no HTML found, a condition, another framing rule that could not be read, HTML pages with no Content-Security-Policy (once per module) | Nothing is reported where the same method sets another frame rule (`frame-ancestors`, an `X-Frame-Options` writer). Headers removed by a filter; a missing CSP without Spring Security |
 | `JAVA-CFG-003` actuator | sensitive endpoints exposed and reachable without login, health details shown to all | login cannot be told, placeholder values, own management port, no actuator dependency found, `show-values=always` behind a login, only `heapdump` with no setting for it (closed by default from Spring Boot 3.5). Endpoints turned off by `enabled` or `access` settings are not reported | `EndpointRequest` matchers give REVIEW; settings made in code; Quarkus management endpoints. The older `AUTH-004` and `AUTH-005` checks do not read the settings that turn an endpoint off |
 | `JAVA-CFG-004` dev features | H2 console, `debug`/`trace`, an H2 server open to others | devtools as a runtime dependency, remote devtools or Quarkus remote development, H2 not found in the build, `debug` with no Spring Boot in the build | other dev tools |

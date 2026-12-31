@@ -707,3 +707,88 @@ def test_many_writes_and_csrf_calls_stay_fast(tmp_path):
     start = time.time()
     rules_config.check(model, routes)
     assert time.time() - start < 15
+
+
+# -- profile expressions --------------------------------------------------------
+
+@pytest.mark.parametrize("expr,want", [
+    ("dev", None), ("test", None), ("dev | test", None), ("!prod", None), ("local & dev", None),
+    ("cloud & !prod", None), ("dev & eu", None), ("aws-dev", None), ("!prd", None), ("!live", None),
+    ("!(prod | cloud)", None),
+    ("prod", "sure"), ("production", "sure"), ("prod | prd", "sure"), ("prod | cloud", "sure"),
+    ("!dev", "sure"), ("!test", "sure"), ("!dev & !test", "sure"), ("dev | !local", "sure"),
+    ("(staging) | (!dev)", "sure"),
+    ("cloud", "maybe"), ("prd", "maybe"), ("live", "maybe"), ("eu", "maybe"), ("not-dev", "maybe"),
+    ("non-local", "maybe"), ("prod-it", "maybe"), ("cloud & !test", "maybe"), ("!test & cloud", "maybe"),
+    ("!cloud", "maybe"), ("dev | (cloud & eu)", "maybe"), ("cloud & !dev", "maybe"), ("prod & eu", "maybe"),
+    ("default", "maybe"), ("cloud &", "maybe"),
+])
+def test_profile_expression(expr, want):
+    assert rules_config._profile_verdict(expr) == want
+
+
+CSRF_OFF = "http.csrf(c -> c.disable()).formLogin(f -> {});"
+PROFILE = '@Configuration\n@org.springframework.context.annotation.Profile(%s)'
+
+
+@pytest.mark.parametrize("profile,want", [
+    ('"cloud & !test"', ["REVIEW"]), ('"dev | (cloud & eu)"', ["REVIEW"]), ('"not-dev"', ["REVIEW"]),
+    ('"prod-it"', ["REVIEW"]), ('"!cloud"', ["REVIEW"]), ('{"cloud","dev"}', ["REVIEW"]),
+    ('"!dev"', ["CERTAIN"]), ('{"staging","!dev"}', ["CERTAIN"]), ('"!prod"', []), ('{"dev","test"}', []),
+])
+def test_code_under_a_profile_expression(tmp_path, profile, want):
+    out = run(tmp_path, {**app(WEB, SECURITY), SRC + "Sec.java": chain(CSRF_OFF, head=PROFILE % profile)})
+    assert levels(out, "JAVA-CSRF-001") == want
+
+
+@pytest.mark.parametrize("profile,want", [
+    ("not-dev", ["REVIEW"]), ("cloud &amp; !dev", ["REVIEW"]), ("!dev", ["CERTAIN"]), ("dev test", []),
+])
+def test_xml_profile_expression(tmp_path, profile, want):
+    out = run(tmp_path, {**app(SECURITY), "src/main/resources/security.xml":
+                         XML.format(f' profile="{profile}"', "", '<form-login/><csrf disabled="true"/>')})
+    assert levels(out, "JAVA-CSRF-001") == want
+
+
+@pytest.mark.parametrize("profile,want", [
+    ("cloud & !test", ["REVIEW"]), ("not-dev", ["REVIEW"]), ("!cloud", ["REVIEW"]),
+    ("!dev & !test", ["CERTAIN"]), ("!prd", []),
+])
+def test_settings_under_a_profile_expression(tmp_path, profile, want):
+    config = f"x=1\n#---\nspring.config.activate.on-profile={profile}\n" + STAR
+    out = run(tmp_path, {**app(WEB, ACTUATOR), RES: config})
+    assert levels(out, "JAVA-CFG-003") == want
+
+
+# -- the request handed to a call before the Origin is echoed --------------------
+
+AGAIN = 'res.setHeader("Access-Control-Allow-Origin", req.getHeader("Origin"));\n' \
+        'res.setHeader("Access-Control-Allow-Credentials", "true");\n'
+
+
+@pytest.mark.parametrize("body,want", [
+    (READ + 'if (!ALLOWED.contains(o)) { res.setStatus(403); return; }\n' + AGAIN, [[], ["REVIEW"]]),
+    (READ + 'validate(req);\n' + SET, [["REVIEW"]]),
+    (READ + 'boolean ok = allowed(req);\nif (!ok) { return; }\n' + SET, [["REVIEW"]]),
+    ('boolean ok = allowed(req);\nif (!ok) { return; }\n' + AGAIN, [["REVIEW"]]),
+    (READ + 'log.info("request {}", req);\nString h = req.getHeader("Host");\n' + SET, [["CERTAIN"]]),
+    (READ + SET + 'audit(req);\n', [["CERTAIN"]]),
+    (READ + 'if (!o.equals("*")) {\n' + SET + '}\n', [["CERTAIN"]]),
+])
+def test_request_handed_to_a_call(tmp_path, body, want):
+    out = run(tmp_path, {**app(WEB), SRC + "F.java": filter_source(body)})
+    assert levels(out, "JAVA-CFG-001") in want
+
+
+@pytest.mark.parametrize("access", ["READ_ONLY", "read-only", "UNRESTRICTED"])
+def test_endpoint_access_spellings(tmp_path, access):
+    config = STAR.replace("*", "env") + "management.endpoints.access.default=none\n" \
+        f"management.endpoint.env.access={access}\n"
+    out = run(tmp_path, {**app(WEB, ACTUATOR), RES: config})
+    assert levels(out, "JAVA-CFG-003") == ["CERTAIN"]
+
+
+def test_exposure_that_only_a_missing_profile_would_end_is_review(tmp_path):
+    config = STAR + "#---\nspring.config.activate.on-profile=!cloud\nmanagement.endpoints.web.exposure.include=health\n"
+    out = run(tmp_path, {**app(WEB, ACTUATOR), RES: config})
+    assert levels(out, "JAVA-CFG-003") == ["REVIEW"]

@@ -4,11 +4,13 @@ JAVA-INV-002 (old API versions, debug controllers) and JAVA-CRY-002 (HSTS or TLS
 
 A finding is certain only when the code or a production setting shows it. Values of dev, test and local
 profiles are left out (`Config.get`), and so is code under a `@Profile` of those names. A profile with any
-other name (prd, cloud ...) may be the production one: what only it shows is REVIEW.
+other name (prd, cloud ...) may be the production one: what only it shows is REVIEW. A profile expression is
+left out only when it cannot be true in production (`_profile_verdict`).
 """
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from xml.parsers import expat
 
 from core.models import Route
@@ -33,8 +35,12 @@ _SENSITIVE = ("env", "heapdump", "threaddump", "configprops", "beans", "mappings
               "httpexchanges", "shutdown", "jolokia", "gateway", "logfile", "sessions", "refresh", "restart",
               "auditevents", "conditions", "startup", "flyway")
 _OFF_BY_DEFAULT = ("shutdown", "restart")
-_NONPROD = re.compile(r"(?:.*[-_.])?(?:dev|devel|develop|development|test|tests|testing|unittest|junit|it|"
-                      r"local|localhost|ci|e2e|mock)(?:[-_.].*)?")
+_NONPROD_WORDS = frozenset(("dev", "devel", "develop", "development", "test", "tests", "testing", "unittest",
+                            "junit", "it", "local", "localhost", "ci", "e2e", "mock"))
+_PROD_NAMES = ("prod", "production")
+_MAYBE_PROD_NAMES = ("prd", "live")
+_UNSURE_WORDS = frozenset(("not", "non", "no", *_PROD_NAMES, *_MAYBE_PROD_NAMES))
+_PLAIN = "\0plain"      # the settings without any that need a profile of unknown use
 _SEVERE = {"env", "heapdump", "shutdown", "jolokia", "gateway", "*"}
 _OTHER_SECURITY = ("shiro", "sa-token", "keycloak", "pac4j", "apereo", "cas-client")
 _BOOT_1 = re.compile(r"spring-boot-starter-parent</artifactId>\s*<version>1\.|springBootVersion\s*=\s*['\"]1\.")
@@ -61,16 +67,38 @@ def _other_profiles(model, routes, out: list) -> None:
     and a finding that an active profile takes away is not certain."""
     names: set[str] = set()
     active: set[str] = set()
+    negated = False                   # a setting that holds only while some profile is off
     for mod in model.modules:
         config = _config(model, mod)
-        for cv in config.entries():
+        for _nk, cv, applies, _src in config._entries:
             names.update(_profile_names(cv.profile))
+            negated = negated or (applies and _profile_verdict(cv.profile) == "maybe")
         for key in ("spring.profiles.active", "spring.profiles.include"):
             active.update(p.lower() for p in _items(config, key)[0])
     # only the rules that read settings
     checks = (("CORS", _cors), ("TLS", _tls), ("actuator", _actuator), ("dev feature", _dev),
               ("API inventory", lambda m, _r: _api_docs(m)))
     base = {_key(f) for f in out}
+    if negated:
+        same = lambda f: (*_key(f), f.severity, f.description)  # noqa: E731
+        here = {same(f) for f in _run(model, routes, checks)}
+        model.cache["config_profile"] = _PLAIN
+        try:
+            plain = _run(model, routes, checks)
+        finally:
+            del model.cache["config_profile"]
+        there = {same(f) for f in plain}
+        note = " This depends on which other profiles are active; check what production runs."
+        for f in out:
+            if f.confidence is None and same(f) in here and same(f) not in there:
+                f.confidence = "REVIEW"
+                f.description += note
+        for f in plain:
+            if _key(f) not in base:
+                base.add(_key(f))
+                f.confidence = "REVIEW"
+                f.description += note
+                out.append(f)
     for name in sorted(names):
         model.cache["config_profile"] = name
         try:
@@ -141,13 +169,83 @@ def _at(model, rel: str, start: int, token: str, span: int = 60) -> int:
     return start
 
 
+def _evaluate(expr: str, production: tuple) -> tuple[bool, bool] | None:
+    """(can be true, can be false) in production, or None when the expression cannot be parsed. The names in
+    `production` are active, a dev or test name is not, any other name may be either."""
+    tokens = re.findall(r"[,;|&!()]|[^\s,;|&!()]+", expr)
+    pos = 0
+
+    def take() -> str | None:
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1] if pos <= len(tokens) else None
+
+    def peek() -> str | None:
+        return tokens[pos] if pos < len(tokens) else None
+
+    def any_of() -> tuple[bool, bool]:
+        true, false = all_of()
+        while peek() in (",", ";", "|"):
+            take()
+            t, f = all_of()
+            true, false = true or t, false and f
+        return true, false
+
+    def all_of() -> tuple[bool, bool]:
+        true, false = one()
+        while peek() == "&":
+            take()
+            t, f = one()
+            true, false = true and t, false or f
+        return true, false
+
+    def one() -> tuple[bool, bool]:
+        token = take()
+        if token == "!":
+            true, false = one()
+            return false, true
+        if token == "(":
+            value = any_of()
+            if take() != ")":
+                raise ValueError("unbalanced")
+            return value
+        if token is None or token in ",;|&)":
+            raise ValueError("unexpected token")
+        name = token.lower()
+        if name in production:
+            return True, False
+        words = set(re.split(r"[-_.]", name))
+        if words & _NONPROD_WORDS and not words & _UNSURE_WORDS:
+            return False, True
+        return True, True
+
+    try:
+        value = any_of()
+    except (ValueError, RecursionError):
+        return None
+    return value if pos == len(tokens) else None
+
+
+@lru_cache(maxsize=1024)
+def _profile_verdict(expr: str | None) -> str | None:
+    """None: cannot be true in production. "sure": true for a plain "prod", whatever else is active.
+    "maybe": depends on a profile whose use is not known."""
+    if expr is None:
+        return "sure"
+    can = _evaluate(expr, _PROD_NAMES + _MAYBE_PROD_NAMES)
+    if can is None:
+        return "maybe"
+    if not can[0]:
+        return None
+    return "maybe" if _evaluate(expr, _PROD_NAMES)[1] else "sure"
+
+
 def _profile_names(expr: str | None) -> list[str]:
-    """The names in a profile expression that does not match "prod" and may still be a production profile."""
-    if not expr or "!" in expr or appconfig._profile_matches(expr):
+    """What a "maybe" expression is tried under: its plain (not negated) names of unknown use, or itself."""
+    if _profile_verdict(expr) != "maybe":
         return []
-    tokens = [t.lower() for t in re.findall(r"[^\s,;|&()]+", expr)]
-    unknown = [t for t in tokens if not _NONPROD.fullmatch(t)]
-    return [] if "&" in expr and len(unknown) < len(tokens) else unknown
+    names = [t.lower() for t in re.findall(r"(?<![!\w.-])[^\s,;|&!()]+", expr)]
+    return [n for n in names if n not in _PROD_NAMES and _profile_verdict(n) is not None] or [expr]
 
 
 _LIBRARY_HEADERS = ("org.springframework.http.HttpHeaders", "com.google.common.net.HttpHeaders",
@@ -209,10 +307,12 @@ def _scope(model, body) -> str:
             values = model.index.string_values(a.args.get("value") or {}, body.f, body.t)
             if not values:
                 state = "conditional"
-            elif not any(appconfig._profile_matches(v) for v in values):
-                if not any(_profile_names(v) for v in values):
-                    return "nonprod"
-                state = "conditional"
+            else:
+                verdicts = {_profile_verdict(v) for v in values}
+                if "sure" not in verdicts:
+                    if "maybe" not in verdicts:
+                        return "nonprod"
+                    state = "conditional"
         elif name.startswith("Conditional"):
             state = "conditional"
     return state
@@ -385,22 +485,25 @@ def _config(model, mod):
 
 
 def _config_at(model, rel: str):
-    """The production settings; while `config_profile` is set, that profile's settings come on top."""
+    """The production settings. While `config_profile` is set, that profile's settings come on top, or with
+    `_PLAIN` the ones that need a profile of unknown use to be off are taken away."""
     config = model.config_for(rel)
     name = model.cache.get("config_profile")
-    if name is None:
-        return config
     cache = model.cache.setdefault("config_overlays", {})
     key = (model.module_of(rel).dir, name)
     if key not in cache:
-        base, extra = [], []
+        base, extra, changed = [], [], False
         for entry in config._entries:
             nk, cv, applies, src = entry
-            if not applies and name in _profile_names(cv.profile):
+            verdict = _profile_verdict(cv.profile)
+            if applies and (verdict is None or (verdict == "maybe" and name == _PLAIN)):
+                base.append((nk, cv, False, src))
+                changed = True
+            elif not applies and name in _profile_names(cv.profile):
                 extra.append((nk, cv, True, src))
             else:
                 base.append(entry)
-        cache[key] = appconfig.Config(_entries=base + extra)
+        cache[key] = appconfig.Config(notes=config.notes, _entries=base + extra) if changed or extra else config
     return cache[key]
 
 
@@ -485,9 +588,11 @@ def _by_profile(elements: list) -> list:
         up = where[parent] if parent >= 0 else -1
         conditional = up >= 0 and "#cond" in out[up][2]
         if up != -2 and name == "beans" and attrs.get("profile"):
-            values = [v for v in re.split(r"[,;\s]+", attrs["profile"]) if v]
-            if values and not any(appconfig._profile_matches(v) for v in values):
-                if any(_profile_names(v) for v in values):
+            spec = attrs["profile"]      # an expression keeps its spaces
+            split = r"[,;]" if re.search(r"[&|()]", spec) else r"[,;\s]+"
+            verdicts = {_profile_verdict(v.strip()) for v in re.split(split, spec) if v.strip()}
+            if verdicts and "sure" not in verdicts:
+                if "maybe" in verdicts:
                     conditional = True
                 else:
                     up = -2
@@ -835,11 +940,15 @@ def _origin_check(model, body, variable: str | None, read) -> str:
 
 
 def _find_origin_check(model, body, variable, read) -> str:
+    # every variable that only ever holds the header: a check on one is a check on the Origin
+    held = {n for n, values in _assigned(body).items()
+            if all(_origin_read(model, body, v) is not None for v in values)} | {variable}
+
     def is_origin(e) -> bool:
         if not isinstance(e, dict):
             return False
         if e.get("k") == "name":
-            return e["id"] == variable
+            return e["id"] in held
         return _origin_read(model, body, e) is not None
 
     def takes(c) -> bool:
@@ -856,6 +965,7 @@ def _find_origin_check(model, body, variable, read) -> str:
             continue
         inside = list(sites.walk(n.get("c")))
         exits = any(x.get("k") in ("return", "throw") for x in sites.walk(n))
+        negated = {id(x.get("e")) for x in inside if x.get("k") == "unary" and x.get("op") == "!"}
         for c in inside:
             in_condition.add(id(c))
             if c.get("k") != "call":
@@ -869,13 +979,19 @@ def _find_origin_check(model, body, variable, read) -> str:
             if _says_nothing(c) or _origin_read(model, body, c) is not None:
                 continue
             obj, args = c.get("obj"), c.get("args") or []
+            # refusing only the origin "*" lets every real origin through
+            if (exits or id(c) in negated) and c["name"] in ("equals", "equalsIgnoreCase") \
+                    and any(sites.literal(x) == "*" for x in [obj, *args]):
+                continue
             kind = body.type_of(obj) or ""
             exact = (c["name"] == "contains" and any(map(is_origin, args)) and kind.startswith("java.util.")) \
                 or (c["name"] in ("equals", "equalsIgnoreCase")
                     and any(isinstance(x, dict) and x.get("k") == "lit" for x in [obj, *args]))
             if not exact:
                 return "weak"
-            found = "exact"
+            # checked through a variable that is not the one written
+            other = any(is_origin(x) and x.get("k") == "name" and x["id"] != variable for x in [obj, *args])
+            found = "unread" if other or found == "unread" else "exact"
     if found:
         return found
     for n in nodes:
@@ -896,6 +1012,49 @@ def _find_origin_check(model, body, variable, read) -> str:
             continue
         return "unread"
     return "unread" if unread else ""
+
+
+_HEADER_READS = ("getHeader", "getHeaders", "getHeaderString", "getFirst", "getFirstHeader")
+
+
+def _request_handed_over(body, read, write) -> bool:
+    """Before `write`, the request the Origin is read from is passed to a call that may refuse the origin."""
+    root = read.get("obj")
+    while isinstance(root, dict) and root.get("k") != "name":
+        root = root.get("obj") or root.get("e")
+    if not root:
+        return False
+    cache = getattr(body, "_handed", None)
+    if cache is None:
+        nodes = list(sites.walk(body.m.body or []))
+        cache = body._handed = (nodes, {id(n): i for i, n in enumerate(nodes)}, {})
+    nodes, order, first = cache
+    name = root["id"]
+    if name not in first:
+        names = {name}
+        for value in _assigned(body).get(name, []):
+            while isinstance(value, dict) and value.get("k") == "cast":
+                value = value.get("e")
+            if isinstance(value, dict) and value.get("k") == "name":
+                names.add(value["id"])
+
+        def is_request(e) -> bool:
+            while isinstance(e, dict) and (e.get("k") == "cast" or (
+                    e.get("k") == "call" and e.get("name") in ("getRequest", "getHeaders"))):
+                e = e.get("e") or e.get("obj")
+            return isinstance(e, dict) and e.get("k") == "name" and e["id"] in names
+
+        def takes(n) -> bool:
+            if n.get("k") not in ("call", "new") or not any(map(is_request, n.get("args") or [])):
+                return False
+            if n["k"] == "new":
+                return True
+            obj = n.get("obj") or {}
+            logs = n["name"] in _LOG_CALLS and str(obj.get("id") or obj.get("name")) in _LOGGERS
+            return not (logs or n["name"] in _HEADER_READS or n["name"] == "doFilter" or _says_nothing(n))
+
+        first[name] = next((i for i, n in enumerate(nodes) if takes(n)), None)
+    return first[name] is not None and first[name] < order.get(id(write), len(nodes))
 
 
 def _cors_headers(model) -> list:
@@ -927,6 +1086,8 @@ def _cors_headers(model) -> list:
             check_kind = _origin_check(model, body, variable, read)
             if check_kind == "exact":
                 continue
+            if not check_kind and _request_handed_over(body, read, s.node):
+                check_kind = "unread"
             if creds is False:
                 severity, certain, what = "low", False, \
                     "the request's Origin is echoed back, without credentials. Check which origins should read this"
@@ -1467,6 +1628,7 @@ def _endpoint(config, name: str) -> str:
         value, _literal, cv = _setting(config, key)
         if cv is None:
             continue
+        value = value.replace("_", "-")
         if value in off:
             return "off"
         if value in on:
