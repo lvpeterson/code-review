@@ -373,8 +373,16 @@ a backslash or a blank and has no `{variable}`. Anything else, such as a builder
 kept in a variable or a call that takes the printed URL apart, is reported.
 
 A redirect address made with a URL builder is never certain: what is reported is
-REVIEW. Missed: a method of the project that returns builder text with no request
-value in it, which a value is then joined to, can still be certain.
+REVIEW. The builder is recognised by name, so a variable or getter whose name ends
+like one (`targetHttpUrl`, `myUriBuilder`) is REVIEW too, and so is
+`value + "?back=" + <builder text>`. Missed: a method of the project that returns
+builder text with no request value in it, which a value is then joined to, can
+still be certain.
+
+Not reported: an address that starts with constant text (`/?u=`, `/cb?u=`) and is
+then cut by a method of the project (`"redirect:" + cut(address)` with
+`return s.substring(4)`), although the value can then name the host. For
+`sendRedirect` the older `REDIRECT-001` still reports it.
 
 Two cases are silent in the Java rules: a builder kept in a variable whose path
 is replaced afterwards (`b.replacePath(value)`; `sendRedirect` still has the
