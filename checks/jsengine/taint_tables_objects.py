@@ -9,7 +9,7 @@ where it is known; a package without one is REVIEW.
 """
 from __future__ import annotations
 
-from checks.jsengine.taint_tables import MODELS, SANITIZERS
+from checks.jsengine.taint_tables import MODELS, SANITIZERS, SINKS
 from checks.jsengine.taint_types import Sanitizer, Sink
 
 PROTO_KEY, PROTO_MERGE, PROTO_PATH = "proto-key", "proto-merge", "proto-path"
@@ -79,6 +79,14 @@ _MERGE_SINKS += _merges("extend", "npm:extend#default", (2, 3, 4), _below(3, 0, 
 
 _REGEX_SINKS = [Sink("global:RegExp", (0,), REGEX, _RES)]
 
+# the filters of a MongoDB or Mongoose query: what `$regex` holds there is a pattern
+QUERY_SINKS = tuple(Sink(s.symbol, s.args, REGEX, _RES) for s in SINKS
+                    if s.kind == "nosql" and s.symbol.startswith(("npm:mongoose#", "npm:mongodb#",
+                                                                  "npm:@typegoose/typegoose#"))
+                    and not s.symbol.endswith(".command"))
+# `text.match(pattern)` and its like: no library call, `rules_objects` finds them
+ASKED = Sink("any:match", (0,), REGEX, _RES)
+
 _ESCAPERS = ("npm:lodash#escapeRegExp npm:lodash-es#escapeRegExp npm:lodash/escapeRegExp#default "
              "npm:lodash.escaperegexp#default npm:escape-string-regexp#default npm:escape-regexp#default "
              "npm:regex-escape#default npm:regexp.escape#default global:RegExp.escape")
@@ -105,6 +113,6 @@ _XML_SINKS = [
     Sink("npm:fast-xml-parser#XMLParser.parse", (0,), ENTITIES, _XXE),
 ]
 
-OBJECT_SINKS: tuple = tuple(_MERGE_SINKS + _REGEX_SINKS + _DESER_SINKS + _XML_SINKS)
+OBJECT_SINKS: tuple = tuple(_MERGE_SINKS + _REGEX_SINKS + list(QUERY_SINKS) + _DESER_SINKS + _XML_SINKS)
 OBJECT_SANITIZERS: tuple = SANITIZERS + tuple(Sanitizer(s, (REGEX,)) for s in _ESCAPERS.split())
 OBJECT_MODELS: tuple = MODELS

@@ -358,3 +358,54 @@ _SPLIT = "setDeep(store, req.body.path.split('.'), req.body.v);"
 ])
 def test_paths_set_by_recursion(tmp_path, js_mode, head, body, expected):
     _expect(_handler(tmp_path, body, head), "JS-PROTO-001", expected, js_mode)
+
+
+# -- regular expressions: query operators and string methods ---------------------------
+
+_MONGO = "const mongoose = require('mongoose');\nconst User = mongoose.model('User', new mongoose.Schema({}));\n"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("User.find({ name: { $regex: req.query.q, $options: 'i' } });", "certain"),
+    ("User.findOne({ $or: [{ name: { $regex: req.query.q } }] });", "certain"),
+    ("const filter = {};\nif (req.query.q) filter.name = { $regex: req.query.q };\nUser.find(filter);", "certain"),
+    ("User.find({ name: { $regex: new RegExp(req.query.q, 'i') } });", "certain"),
+    ("User.find({ name: {\n  $regex: new RegExp(req.query.q),\n} });", "certain"),
+    ("User.find({ name: { $regex: _.escapeRegExp(req.query.q) } });", None),
+    ("User.find({ name: { $regex: '^a', $options: req.query.o } });", None),
+    ("User.find({ name: req.query.q });", None),
+])
+def test_regex_query_operator(tmp_path, js_mode, body, expected):
+    found = _handler(tmp_path, body, _MONGO)
+    _expect(found, "JS-RES-004", expected, js_mode)
+    assert len([f for f in found if f.check_id == "JS-RES-004"]) <= 1
+
+
+def test_regex_query_of_a_collection(tmp_path, js_mode):
+    head = ("const { MongoClient } = require('mongodb');\nconst client = new MongoClient('x');\n"
+            "const users = client.db('a').collection('users');\n")
+    found = _handler(tmp_path, "users.find({ name: { $regex: req.query.q } });", head)
+    _expect(found, "JS-RES-004", "certain", js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("'abc'.match(req.query.q);", "certain"),
+    ("const s = 'abc';\ns.search(req.query.q);", "certain"),
+    ("'abc'.matchAll(req.query.q);", "certain"),
+    ("req.body.name.match(req.query.q);", "review"),
+    ("store.title.search(req.query.q);", "review"),
+    ("router.match(req.url);", "review"),
+    ("'abc'.match(_.escapeRegExp(req.query.q));", None),
+    ("'abc'.match('a');\nrouter.match(store.path);", None),
+    ("router.match(req.method, req.url);", None),
+    ("index.search({ query: req.query.q });", None),
+    ("const c = new (require('@elastic/elasticsearch').Client)();\nc.search(req.query.q);", None),
+    ("const svc = { search(q) { return q; } };\nsvc.search(req.query.q);", None),
+])
+def test_request_patterns_given_to_string_methods(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body), "JS-RES-004", expected, js_mode)
+
+
+def test_a_string_method_in_a_helper(tmp_path, js_mode):
+    head = "const has = (s, p) => s.match(p);\n"
+    _expect(_handler(tmp_path, "has(store.name, req.query.q);", head), "JS-RES-004", "review", js_mode)

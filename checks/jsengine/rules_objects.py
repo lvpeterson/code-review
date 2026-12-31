@@ -24,9 +24,9 @@ from checks.jsengine.ir import _walk, iter_calls
 from checks.jsengine.rules_injection import _describe, _route_of
 from checks.jsengine.rules_places import render
 from checks.jsengine.taint_calls import Calls
-from checks.jsengine.taint_tables_objects import (DESER, ENTITIES, KEY, MERGE_OWN, OBJECT_MODELS,
+from checks.jsengine.taint_tables_objects import (ASKED, DESER, ENTITIES, KEY, MERGE_OWN, OBJECT_MODELS,
                                                   OBJECT_SANITIZERS, OBJECT_SINKS, PATH_OWN, PATTERN,
-                                                  PATTERN_KIND,
+                                                  PATTERN_KIND, QUERY_SINKS,
                                                   PROTO_KEY, PROTO_MERGE, PROTO_PATH, REGEX, RUNS_CODE,
                                                   VULNERABLE, XXE, YAML_SAFE)
 from checks.jsengine.taint_types import Flow, Sink
@@ -941,11 +941,67 @@ def _objects(v: V.Val, depth: int = 0) -> V.Val:
 
 
 _APPLIED = {"match", "matchAll", "replace", "replaceAll", "split", "search"}
+_PATTERN_TAKERS = {"match", "matchAll", "search"}
+_MADE = "made into a pattern by `RegExp`"
+
+
+def _query_patterns(v: V.Val, depth: int = 0) -> V.Val:
+    """What the `$regex` operators of a query filter hold; a `RegExp` made on the way is reported there."""
+    if v.fields is None or depth >= V.MAX_DEPTH:
+        return V.CONST
+    found = [_query_patterns(f, depth + 1) for k, f in v.fields.items() if k != "$regex"]
+    if "$regex" in v.fields:
+        found.append(_not_made(v.fields["$regex"]))
+    return V.join_all(found)
+
+
+def _not_made(v: V.Val) -> V.Val:
+    flat = V.flat(v)
+    return V.Val({k: t for k, t in flat.traces.items() if not any(s[2] == _MADE for s in t.steps)}, flat.unk)
+
+
+def _is_package(v: V.Val) -> bool:
+    return any(spec != "global" and not spec.startswith("module:") for spec, _ in v.syms)
+
+
+def _surely_text(holder: dict, recv: V.Val) -> bool:
+    if isinstance(recv.lit, str) or (holder or {}).get("k") in ("str", "tpl"):
+        return True
+    return recv.fields is None and not recv.unk and bool(recv.traces) \
+        and all(t.shape == V.TEXT for t in recv.traces.values())
 
 
 class _Calls(Calls):
     def sink_value(self, sink, v):
+        if sink in QUERY_SINKS:
+            return _query_patterns(v)
         return _objects(v) if sink.kind == PROTO_MERGE else super().sink_value(sink, v)
+
+    def builtin(self, frame, state, e, path, args, name, line):
+        out = super().builtin(frame, state, e, path, args, name, line)
+        if path[0] == "RegExp" and out is not None:
+            out = V.step(out, frame.rel, line, _MADE)
+        return out
+
+    def asked_pattern(self, frame, e, fnv, recv, prop, args) -> None:
+        """A string method given a string takes it as a pattern."""
+        written = e.get("args") or []
+        if len(written) != 1 or not args or recv is None:
+            return
+        value = args[0]
+        if value.fields is not None or value.obj is not None or value.funcs:
+            return  # not one string
+        # an object of a class, of a package or with methods of its own is no text
+        if fnv.funcs or recv.funcs or recv.cls or recv.obj is not None or recv.fields is not None \
+                or recv.closed and not isinstance(recv.lit, str) or _is_package(recv):
+            return
+        value = _not_made(value)
+        holder = (e.get("callee") or {}).get("obj")
+        doubts = frozenset() if _surely_text(holder, recv) else frozenset(
+            [f"whether `{render(holder)}` is text, and so takes this as a pattern, is not known"])
+        rel, line = frame.rel, e.get("line", 0)
+        key = (rel, line, e.get("col"), ASKED.rule, ASKED.kind, ASKED, 0)
+        self.handle(frame, key, ASKED, rel, line, value, doubts, report=False)
 
     def check_sinks(self, frame, state, e, fnv, recv, prop, args, name) -> None:
         super().check_sinks(frame, state, e, fnv, recv, prop, args, name)
@@ -956,6 +1012,8 @@ class _Calls(Calls):
             path, start, callback, _ = walk
             write = _Write(path, True, None, start, (callback.id,))
             self.solver.key_sink(frame, state, write, e.get("line", 0))
+        if prop in _PATTERN_TAKERS:
+            self.asked_pattern(frame, e, fnv, recv, prop, args)
         if prop in ("test", "exec") and args:
             pattern, value = _pattern_of(self.model, frame.rel, holder), args[0]
         elif prop in _APPLIED and written and recv is not None:
@@ -1307,6 +1365,8 @@ def _sink_text(flow) -> str:
         return "a recursive merge"
     if flow.sink == PATH_OWN:
         return "a recursive setter"
+    if flow.sink == ASKED:
+        return "a pattern given to a string method"
     return "a regular expression"
 
 
@@ -1332,7 +1392,7 @@ def findings_of(model, routes: list, solver) -> list:
         if flow.sink.symbol == "node:v8#deserialize":
             severity = "medium"
         described = flow
-        if flow.sink in (KEY, MERGE_OWN, PATH_OWN, PATTERN):
+        if flow.sink in (KEY, MERGE_OWN, PATH_OWN, PATTERN, ASKED):
             steps = [s for s in flow.steps if not s[2].startswith("reaches `")]
             described = Flow(Sink("global:" + _sink_text(flow), rule=rule), file, line, flow.source, steps)
         text = _describe(described, certain, doubts, others)
