@@ -49,10 +49,10 @@ function quiet() {
 """
 
 
-def _reaching(tmp_path, monkeypatch, state="unprotected", lines=(2, 4), findings=(), notes=()):
+def _reaching(tmp_path, monkeypatch, state="unprotected", lines=(2, 4), findings=(), notes=(), **meta):
     (tmp_path / "handlers.php").write_text(_HANDLER, encoding="utf-8")
     route = Route(path="/x", methods=["GET"], handler_name="open", file="routes.php", line=9,
-                  meta={"auth_state": state})
+                  meta={"auth_state": state, **meta})
     if lines:
         route.source_file, route.source_start_line, route.source_end_line = "handlers.php", *lines
     given = [f(route) for f in findings]
@@ -85,3 +85,15 @@ def test_a_route_that_already_has_a_login_finding_gets_no_second(tmp_path, monke
                        route=route)
     (found,), _ = _reaching(tmp_path, monkeypatch, findings=[own])
     assert found.title == "t"
+
+
+def test_a_route_that_is_open_as_far_as_its_handler_shows_is_linked(tmp_path, monkeypatch):
+    def own(route):
+        return Finding(check_id="AUTH-001", severity="low", title="t", description="d", file="routes.php", line=9,
+                       route=route)
+    found, _ = _reaching(tmp_path, monkeypatch, state="unknown", findings=[own], open_in_handler="a hook may refuse")
+    linked, = [f for f in found if f.title == "Open route that leads to another finding"]
+    assert (linked.severity, linked.confidence) == ("medium", "REVIEW")
+    assert "a hook may refuse" in linked.description and "handlers.php:3" in linked.description
+    assert [f.title for f in found if f is not linked] == ["t"]
+    assert _reaching(tmp_path, monkeypatch, state="unknown", lines=(5, 7), open_in_handler="x")[0] == []
