@@ -285,6 +285,11 @@ def _merged(model, own: _Decls, inner: list) -> _Decls:
                 out.aliases.setdefault(name, []).extend(sources)
         out.filled.update(t for name in child.filled for t in outside(name))
         out.escaped.update(t for name in child.escaped for t in outside(name))
+    # a name that is set more than once may by then hold another object than the one it is a second name of
+    for name, sources in list(out.aliases.items()):
+        given = sum(v is not None for v in out.found.get(name, [])) + len(out.reassigned.get(name, []))
+        if given + (name in out.params) > 1:
+            out.aliases[name] = [(source, False) for source, _ in sources]
     # what is written through a second name is written to the object
     for name in list(out.writes):
         for root, sure in _roots(out.aliases, name).items():

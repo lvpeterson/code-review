@@ -650,3 +650,24 @@ _FILL = "['a', 'b'].forEach((k) => { cfg.headers[k] = req.headers[k]; });\n"
 ])
 def test_options_written_to_elsewhere(tmp_path, js_mode, body, rule, expected):
     _expect(_awaiting_handler(tmp_path, body, _HOSTS), rule, expected, js_mode)
+
+
+_QUERY = "fetch(u + '?q=' + req.query.q);"
+_ELSEWHERE = "new URL('https://other.example.com/')"
+
+
+@pytest.mark.parametrize("body,expected", [
+    # a second name that may by then hold another object
+    ("let cur = u;\ncur = " + _ELSEWHERE + ";\ncur.host = req.query.h;\n" + _QUERY, "review"),
+    ("let cur = u;\nif (req.query.m) { cur = new URL(API); cur.host = req.query.h; }\n" + _QUERY, "review"),
+    ("let cur = u;\nconst go = () => { cur = " + _ELSEWHERE + "; cur.host = req.query.h; };\ngo();\n" + _QUERY,
+     "review"),
+    ("let cur = u;\ncur = " + _ELSEWHERE + ";\nconst w = cur;\nw.host = req.query.h;\n" + _QUERY, "review"),
+    ("let cur = new URL(API);\nif (req.query.m) cur = u;\ncur.host = req.query.h;\n" + _QUERY, "review"),
+    # a name that is only ever that object
+    ("[1].forEach(() => { const v = u; v.host = req.query.h; });\nu.searchParams.set('q', req.query.h);\nfetch(u);",
+     "certain"),
+    ("let v;\nv = u;\nv.host = req.query.h;\nu.searchParams.set('q', req.query.h);\nfetch(u);", "certain"),
+])
+def test_a_second_name_given_another_object(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, _FIXED_URL + body, _HOSTS), "JS-SSRF-001", expected, js_mode)
