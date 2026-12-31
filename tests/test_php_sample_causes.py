@@ -418,6 +418,7 @@ REPLIES = {
                                              + GIVEN.format("off($c);"), "C"),
     "a helper of a helper": ("function off($h) { curl_setopt($h, CURLOPT_SSL_VERIFYPEER, 0); }\n"
                              "function set($h) { off($h); }\n" + GIVEN.format("set($c);"), "C"),
+    "the handle under another name": (GIVEN.format("$h = $c;\ncurl_setopt($h, CURLOPT_SSL_VERIFYPEER, 0);"), "C"),
     "a helper that is not known": (GIVEN.format("$x->prepare($c);"), "C"),
     "a context that checks nothing": ("$x = stream_context_create(['ssl' => ['verify_peer' => false]]);\n"
                                       f"echo file_get_contents({HERE}, false, $x);\n", "C"),

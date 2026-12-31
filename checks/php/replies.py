@@ -117,6 +117,10 @@ class Replies:
     def _passed_on(self, func, name: str, depth: int) -> bool:
         tree = self.project.files[func.file].tree
         for node, _ in _preorder(func.node):
+            if node.type in ("assignment_expression", "reference_assignment_expression"):
+                right = node.child_by_field_name("right")
+                if right is not None and tree.text[right.start_byte:right.end_byte].decode("utf-8", "replace") == name:
+                    return True         # under another name it may be given anything
             if not node.type.endswith("call_expression"):
                 continue
             arguments = node.child_by_field_name("arguments")
