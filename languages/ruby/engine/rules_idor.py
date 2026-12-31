@@ -156,7 +156,8 @@ def _lookup_sites(sites: list) -> list:
 
 def _column_write(project, at: _Route | None, methods: _Methods, hit) -> tuple:
     """(why, the line of the write, the lookup) when a record found through another column is changed with nothing
-    showing whose it is; None for a read, an owned record or a checked login."""
+    showing whose it is; line 0 when its use could not be followed; None for a read, an owned record or a checked
+    login."""
     sites, judge, own = [], None, False
     if at is not None:
         sites = [s for s in at.code.sites.get((hit.file, hit.line), []) if column_keys(s.expr)]
@@ -165,7 +166,8 @@ def _column_write(project, at: _Route | None, methods: _Methods, hit) -> tuple:
         found, judge = methods.sites(hit.file, hit.line)
         sites = [s for s in found if s.expr.kind == "call" and column_keys(s.expr)]
     if not sites:           # a view only shows what it finds; other code that is not seen keeps the finding
-        return ("the code around the lookup was not followed", 0, None) if hit.file.endswith(".rb") else None
+        return ("", 0, None) if hit.file.endswith(".rb") else None
+    unseen = None
     run = at.run if at is not None else None
     for site in sites:
         if judge.scoped(site):
@@ -174,10 +176,13 @@ def _column_write(project, at: _Route | None, methods: _Methods, hit) -> tuple:
         written = idor_writes.written(project, run, at.code if run is not None else None, site, method, cls)
         if written is None:
             continue
+        if not written:
+            unseen = "", 0, None
+            continue
         why = (_circumstances(project, run) if run is not None else "no route reaches this code") \
             or "such a value can be guessed or read from a page, and nothing found checks whose record it is"
         return why, written, site.expr
-    return None
+    return unseen
 
 
 class _Sink:
@@ -189,7 +194,7 @@ class _Sink:
         self.sources: dict = {}
         self.routes: dict = {}      # id(route) -> (route, why it is not certain, the line of the write)
         self.why = ""               # when no route reaches it
-        self.written = 0
+        self.written = 0            # the line of the write, when no route reaches it
 
     def add(self, hit, label: str, route: Route | None, why: str, written: int) -> None:
         self.label = self.label or label
@@ -208,9 +213,8 @@ class _Sink:
         text = [f"{self.label} takes {sources} as the id of a record, with no ownership check found."]
         if self.column:
             written = every[0][2] if every else self.written
-            changed = f"the record is changed (line {written})" if written else "the record may be changed"
-            text = [f"{self.label} picks a record by {sources}, not by an id, and {changed} with no ownership check "
-                    "found."]
+            text = [f"{self.label} picks a record by {sources}, not by an id, and the record is changed (line "
+                    f"{written}) with no ownership check found."]
         certain = bool(every) and not every[0][1]
         if certain:
             route, _, written = every[0]
@@ -288,22 +292,26 @@ def idor_findings(project, results: list, unreached: list, routes: list[Route], 
     methods = _Methods(project)
     by_route: dict = {}
     columns: dict = {}          # as `sinks`, for lookups through another column
+    unfollowed: set = set()     # (file, line) of those whose use was not seen: a gap, not a finding
 
     def add_column(hit, at: _Route | None) -> None:
         try:
             got = _column_write(project, at, methods, hit)
         except Exception as e:  # noqa: BLE001 -- what cannot be followed keeps its finding, and the id findings stay
             project.gap(hit.file, hit.line, f"IDOR: a lookup by another column was not followed ({type(e).__name__})")
-            got = "following the record failed", 0, None
+            got = "", 0, None
         if got is None:
             return
         why, written, expr = got
         key = (hit.file, hit.line)
+        if not written:
+            unfollowed.add(key)
+            return
         if key not in columns:
             columns[key] = _Sink(*key)
             columns[key].column = True
         name = hit.label[len(COLUMN):]
-        receiver = chain_root(expr.receiver) if expr is not None else None
+        receiver = chain_root(expr.receiver)
         model = str(receiver.value) if receiver is not None and receiver.kind == "const" else ""
         columns[key].add(hit, f"{model}.{name}" if model else name, at.run.route if at is not None else None, why,
                          written)
@@ -348,6 +356,11 @@ def idor_findings(project, results: list, unreached: list, routes: list[Route], 
     for hit in unreached:
         add(hit, None)
     sinks.update({k: v for k, v in columns.items() if k not in sinks})      # one finding a line: the id's
+    unseen = sorted(unfollowed - sinks.keys())
+    if unseen:
+        places = ", ".join(f"{file}:{line}" for file, line in unseen[:5])
+        project.gap(*unseen[0], f"{len(unseen)} lookup(s) by a request value other than an id could not be followed "
+                                f"to their use: {places}")
     out = [sinks[k].finding(running) for k in sorted(sinks)]
     for route in routes:
         names = [n for n in id_names(route) if n not in covered.get(id(route), ())]

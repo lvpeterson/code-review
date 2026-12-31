@@ -277,11 +277,12 @@ def test_a_change_by_other_code_or_over_a_relation_is_review(tmp_path, body):
     review(put(tmp_path, body))
 
 
-def test_a_failure_while_following_keeps_the_finding_and_the_id_findings(tmp_path, monkeypatch):
+def test_a_failure_while_following_is_a_gap_and_keeps_the_id_findings(tmp_path, monkeypatch):
     from languages.ruby.engine import idor_writes
     monkeypatch.setattr(idor_writes, "written", lambda *a: 1 / 0)
     found = lookups(put(tmp_path, f"    Post.find(params[:id]).destroy\n    @p = {FIND}"))
-    assert sorted((f.line, f.confidence) for f in found) == [(4, None), (5, "REVIEW")]
+    assert [(f.line, f.confidence) for f in found] == [(4, None)]
+    assert len(not_followed(tmp_path)) == 1
 
 
 def test_a_creating_finder_counts_when_the_record_is_then_changed(tmp_path):
@@ -519,3 +520,22 @@ def test_a_hashed_secret_the_visitor_gives_is_the_check(tmp_path, column):
 @pytest.mark.parametrize("column", ["hashed_token", "token_hash"])
 def test_a_hashed_secret_the_visitor_does_not_fill_is_no_check(tmp_path, column):
     review(put(tmp_path, f"    Post.find_by(slug: {SLUG}, {column}: Post::NONE).destroy"))
+
+
+SCOPE = ("class Post < ApplicationRecord\n  scope :named, ->(n) { where(slug: n) }\n"
+         "  scope :titled, ->(n) { where(title: n) }\nend\n")
+
+
+def test_a_change_that_is_not_visible_is_a_gap_and_no_finding(tmp_path):
+    files = {"app/models/post.rb": SCOPE}
+    body = f"    @a = Post.named({SLUG})\n    @b = Post.titled(params[:t])"
+    assert lookups(put(tmp_path, body, files=files)) == []
+    reasons = not_followed(tmp_path)
+    assert len(reasons) == 1 and reasons[0].startswith("2 lookup(s) by a request value")
+    assert "app/models/post.rb:2" in reasons[0] and "app/models/post.rb:3" in reasons[0]
+
+
+@pytest.mark.parametrize("body", [f"    @post = {FIND}", f"    {FIND}.destroy"])
+def test_a_followed_lookup_leaves_no_such_gap(tmp_path, body):
+    put(tmp_path, body)
+    assert not_followed(tmp_path) == []
