@@ -18,7 +18,7 @@ from pathlib import Path
 
 from checks.javaengine import (entry_points, frameworks, project, routes_jaxrs, routes_servlet,
                                routes_spring, rules_auth, rules_config, rules_coverage, rules_errors,
-                               rules_object, rules_resources, rules_taint)
+                               rules_object, rules_resources, rules_session, rules_taint, sca)
 from checks.javaengine.findings import java_finding
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
@@ -32,6 +32,8 @@ _NOT_SPRING = ("Only routes, authentication and injection (SQL, command, path, S
 
 # Rule modules without a flow of their own: (name, check(model, routes) -> findings, what is missing if it crashes).
 RULE_MODULES: tuple = (
+    ("rules_session", rules_session.check, "cookie, session, token and password storage checks are missing"),
+    ("sca", sca.check, "dependencies, end-of-life versions, repositories and jar files were not checked"),
     ("rules_object", rules_object.check,
      "object ownership, client-controlled roles, mass assignment and exposed fields were not checked"),
     ("rules_resources", rules_resources.check,
@@ -223,7 +225,8 @@ class JavaEngineAnalyzer(_EngineAnalyzer):
 
     def analyze(self) -> ScanResult:
         result = super().analyze()
-        if self.peer_frameworks == [self.framework] and not result.routes and not result.findings:
+        if self.peer_frameworks == [self.framework] and not result.routes \
+                and all(f.check_id.startswith("JAVA-SCA-") for f in result.findings):   # dependencies are not code
             # nothing to show is not the same as nothing wrong
             files = frameworks.java_sources(self.model) or [
                 m.build_file for m in self.model.modules if m.build_file]

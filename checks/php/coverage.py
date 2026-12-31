@@ -54,8 +54,8 @@ def finding(root: Path, found: PhpFiles, judged: list[str] = ()) -> Finding:
            "(section crypto / php) run"
            if n else "no PHP file was checked")
     others = [n for n in ("Laravel", "Symfony") if n not in judged]
-    read = (f"The routes of {', '.join(judged)} were listed, each with whether it needs a login as far as the scanner "
-            "could tell. " if judged else "")
+    read = (f"The routes of {', '.join(judged)} were listed, each with the login or permission check that was seen for "
+            "it. That such a check works is not proven, so none is called protected. " if judged else "")
     where = (found.composer or found.sources or found.skipped or [root])[0]
     return Finding(
         check_id="LANG-COV-001",
