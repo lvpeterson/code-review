@@ -16,8 +16,11 @@ LOOKUP = "lookup"
 COLUMN = "column:"          # label prefix of a lookup through another column (slug, name ..)
 _BY_COLUMN = frozenset("find_by find_by! where destroy_by delete_by find_or_create_by find_or_create_by! "
                        "find_or_initialize_by find_sole_by".split())
-# only who was given such a value has it: the lookup is the check itself
-_SECRET = re.compile(r"(?:\w*_)?token|\w*_digest|api_key|secret|code")
+_SQL_TAKERS = frozenset("where find_by find_by! find_sole_by destroy_by delete_by".split())
+# only who was given such a value has it: the lookup is the check itself (a bare `code` is a coupon or a country)
+_SECRET = re.compile(r"(?:\w*_)?token|\w*_digest|api_key|secret|hashed_(?:\w+_)?(?:key|secret)|(?:\w*_)?token_hash"
+                     r"|otp(?:_\w+)?|passcode|(?:\w*_)?(?:invite|invitation|reset|verification|confirmation|activation"
+                     r"|unlock|recovery|backup|authorization|access|login|magic|security|secret|auth)_code")
 _POSITIONAL = frozenset("find find! get get! [] exists? find_sole with_pk with_pk! find_one destroy delete update "
                         "update!".split())
 _KEYED = frozenset("find_by find_by! where exists? destroy_by delete_by find_or_create_by find_or_create_by! "
@@ -72,16 +75,43 @@ def lookup_keys(e: Expr) -> list:
 
 
 def _sql_columns(e: Expr) -> list:
-    """`where("slug = ?", x)`, `where("lower(name) = :n", n: x)`: the columns compared with a placeholder. Text with
-    the value written into it is SQL injection, reported as that."""
+    """`where("slug = ?", x)`, `where("lower(name) LIKE :n", n: x)`: [(column, the placeholder's number or name)]. Text
+    with the value written into it is SQL injection, reported as that."""
     if e.kind != "str":
         return []
     text = str(e.value)
-    for mark in ("(", ")", ".", '"', "`"):
+    for mark in ("(", ")", ".", ",", '"', "`"):
         text = text.replace(mark, " ")
-    words = text.replace("=", " = ").split()
-    return [w for i, w in enumerate(words[:-2]) if words[i + 1].lower() in ("=", "in") and w.isidentifier()
-            and (words[i + 2] == "?" or words[i + 2].startswith(":"))]
+    words = [w for w in text.replace("=", " = ").split() if w.lower() not in ("lower", "upper", "trim")]
+    out, number = [], -1
+    for i, w in enumerate(words):
+        if w == "?":
+            number += 1
+        elif len(w) < 2 or not w.startswith(":"):
+            continue
+        if i >= 2 and words[i - 1].lower() in ("=", "in", "like", "ilike") and words[i - 2].isidentifier() \
+                and words[i - 2].lower() != "not":
+            out.append((words[i - 2], number if w == "?" else w[1:]))
+    return out
+
+
+def _sql_keys(positional: list, kwargs: dict) -> list:
+    """[(column, its value)] of SQL text with placeholders; a value of a placeholder that was not read goes to every
+    column that is no secret."""
+    if not positional:
+        return []
+    text, binds = positional[0], positional[1:]
+    if text.kind == "array" and text.args:
+        text, binds = text.args[0], [*text.args[1:], *binds]
+    columns = _sql_columns(text)
+    out = []
+    for column, key in columns:
+        value = (binds[key] if key < len(binds) else None) if isinstance(key, int) else kwargs.get(key)
+        if value is not None:
+            out.append((column, value))
+    used = {key for _, key in columns}
+    spare = [v for i, v in enumerate(binds) if i not in used]
+    return out + [(c, v) for c, _ in out if not secret_column(c) for v in spare]
 
 
 def column_keys(e: Expr) -> list:
@@ -102,8 +132,8 @@ def column_keys(e: Expr) -> list:
         out = list(zip(name[len("find_by_"):].rstrip("!").split("_and_"), positional))
     else:
         out = [(k.lstrip(":").strip("\"'"), v) for k, v in kwargs.items()]
-        if name == "where" and positional:
-            out += [(c, v) for c in _sql_columns(positional[0]) for v in (*positional[1:], *kwargs.values())]
+        if name in _SQL_TAKERS:
+            out = _sql_keys(positional, kwargs) or out
     return [(k, v) for k, v in out if not _is_id_like(k)]
 
 
@@ -157,13 +187,15 @@ def record(ev, e: Expr, recv, args: list, kwargs: dict) -> None:
     for i, a in enumerate(e.args):
         if a.kind == "hash":
             values.update({id(x): args[i].fields.get(k.lstrip(":")) for k, x in a.kwargs.items()})
+        elif columns and a.kind == "array" and a.args and a.args[0].kind == "str":
+            values.update({id(x): ev.expr(x) for x in a.args[1:]})      # `where(["slug = ?", x])`
     found: list = []
     for _, x in keys:
         found += _request_values(ev, e, x, values)
     label = e.name
     if not found:
-        # a secret only its holder has, given from a variable or the request, is the check
-        if any(secret_column(k) and x.kind not in ("str", "sym", "int", "nil", "true", "false") for k, x in columns):
+        # a secret only its holder has, filled by the visitor, is the check
+        if any(secret_column(k) and _flows(ev, e, x, values) for k, x in columns):
             return
         label = COLUMN + e.name
         for _, x in columns:
@@ -178,13 +210,17 @@ def record(ev, e: Expr, recv, args: list, kwargs: dict) -> None:
 
 def _request_values(ev, e: Expr, x: Expr, values: dict) -> list:
     """[(origin, flow)] of the request data, or of a method's input, in the key expression `x`."""
+    return [(o, f) for o, f in _flows(ev, e, x, values).items() if not any(s in o.detail for s in _SEALED)]
+
+
+def _flows(ev, e: Expr, x: Expr, values: dict) -> dict:
     v = values.get(id(x))
     flows = {} if v is None else {o: f for o, f in v.flows.items() if o.kind in ("source", "param", "ivar")}
     if not flows:       # a route requirement or a check made the key harmless for sinks, not for ownership
         direct = _param_read(x)
         if direct:
             flows = {Origin("source", direct, ev.frame.file, e.line): Flow()}
-    return [(o, f) for o, f in flows.items() if not any(s in o.detail for s in _SEALED)]
+    return flows
 
 
 def _param_read(x: Expr) -> str:

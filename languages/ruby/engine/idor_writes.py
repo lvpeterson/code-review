@@ -32,9 +32,52 @@ _ACTS_ON = re.compile(r"(?:destroy|delete|remove|archive|publish|cancel|approve|
 _IDENTITY = frozenset("email username user_name login phone phone_number".split())
 _CHECKS = frozenset("authenticate authenticate! valid_password? authenticated? verify_password authenticate_password "
                     "valid_otp? verify_otp authenticate_otp".split())
-_HALTS = frozenset("raise fail halt error! throw abort".split())
+_HALTS = frozenset("raise fail halt error! throw abort redirect".split())     # `redirect` is Sinatra's, it halts
+_RENDERS = frozenset("render redirect_to redirect_back redirect_back_or_to head".split())
+# `Post.destroy(post.id)`, `Post.where(id: post.id).update_all(..)`
+_BY_ID = frozenset("destroy delete update update! update_all delete_all destroy_all destroy_by delete_by".split())
+_SENDS = ("send", "public_send", "__send__", "try", "try!")
 _LITERALS = frozenset("str sym int float nil true false const".split())
 _STORES = frozenset("session cookies flash logger Rails".split())       # keeping or logging a record changes nothing
+
+
+def _values(e: Expr) -> list:
+    """The expressions a `begin`, `if`, `case` or rescue modifier written as a value can give."""
+    kind = lambda a, names: a.kind == "other" and a.value in names
+    if e.value == "begin":
+        main = [a for a in e.args if not kind(a, ("rescue", "ensure", "else"))]
+        return main[-1:] + [a for a in e.args if kind(a, ("rescue", "else"))]
+    if e.value in ("if", "unless", "elsif", "conditional"):
+        return e.args[1:]
+    if e.value in ("case", "case_match"):
+        return [a for a in e.args if kind(a, ("when", "in_clause", "else"))]
+    if e.value in ("when", "in_clause", "rescue"):
+        return [a for a in e.args[-1:] if kind(a, ("then",))]
+    if e.value in ("then", "else"):
+        return e.args[-1:]
+    return e.args if e.value in ("rescue_modifier", "parenthesized_statements") else []
+
+
+def _tails(stmts: list):
+    """The expressions a method can end with."""
+    if not stmts:
+        return
+    s = stmts[-1]
+    if s.kind in ("assign", "opassign"):
+        yield s.target
+    elif s.kind == "begin":
+        yield from _tails(s.orelse or s.then)
+        for r in s.rescues:
+            yield from _tails(r.body)
+    elif s.kind == "if":
+        yield from _tails(s.then)
+        yield from _tails(s.orelse)
+    elif s.kind == "case":
+        for clause in s.then:
+            yield from _tails(clause.then)
+        yield from _tails(s.orelse)
+    else:
+        yield s.expr
 
 
 def written(project, run, code, site, method, cls) -> int | None:
@@ -105,7 +148,7 @@ class _Record:
         if e.kind == "other":
             if e.value in ("assignment", "operator_assignment"):
                 return len(e.args) == 2 and self.is_record(e.args[1])
-            return e.value in ("conditional", "parenthesized_statements") and any(map(self.is_record, e.args))
+            return any(map(self.is_record, _values(e)))
         if e.kind != "call":
             return False
         if e.name in ("||", "or", "&&", "and"):
@@ -115,6 +158,10 @@ class _Record:
         if self.outside and e.name == self.outside and e.name in self.names:
             return True
         return e.name not in _CONVERTED and self.is_record(e.receiver)
+
+    def _holds_record(self, e: Expr | None) -> bool:
+        """The record, or a list written with it: `[post]`."""
+        return self.is_record(e) or e is not None and e.kind == "array" and any(map(self.is_record, e.args))
 
     def _name(self, target: Expr | None, value: Expr | None) -> None:
         if target is None or not self.is_record(value):
@@ -147,7 +194,7 @@ class _Record:
                     self._name(x.args[0], x.args[1])
                 if x.kind != "call":
                     continue
-                if x.block is not None and x.name in _ITERATORS and self.is_record(x.receiver):
+                if x.block is not None and x.name in _ITERATORS and self._holds_record(x.receiver):
                     self.names.update(p.lstrip("*&").rstrip(":") for p in x.block.params)
                 m = self.methods.get(x.name) if own_call(x) else None
                 if m is not None:
@@ -156,9 +203,7 @@ class _Record:
             for name, m in self.methods.items():
                 body = m.body
                 given = [s.expr for s in self._statements(body) if s.kind == "return"]
-                if body:
-                    last = body[-1]
-                    given.append(last.target if last.kind in ("assign", "opassign") else last.expr)
+                given += _tails(body)
                 if any(map(self.is_record, given)):
                     self.names.add(name)
             if len(self.names) == before:
@@ -197,19 +242,40 @@ class _Record:
         out = []
         if self.found.name in ("destroy_by", "delete_by"):
             out.append(self.found)
+        for s in self._statements(stmts):       # `post.tag_ids = ..`, `post.comments = []` save at once
+            t = s.target
+            if s.kind in ("assign", "opassign") and t is not None and t.kind == "call" and self.is_record(t.receiver) \
+                    and (t.name.endswith("_ids") or t.name.endswith("s") and t.name in self.assocs):
+                out.append(t)
         for x in inner(stmts):
             if x.kind != "call":
                 continue
-            if x.receiver is not None and self.is_record(x.receiver):
+            if x.receiver is not None and (self.is_record(x.receiver)
+                                           or x.name in _ITERATORS and self._holds_record(x.receiver)):
                 by_name = x.block_pass is not None and x.block_pass.kind == "sym" \
                     and str(x.block_pass.value).lstrip(":") in _WRITERS
-                sent = x.name in ("send", "public_send", "__send__") and x.args and x.args[0].kind in ("sym", "str") \
-                    and str(x.args[0].value).lstrip(":") in _WRITERS
+                sent = x.name in _SENDS and x.args and x.args[0].kind in ("sym", "str") \
+                    and self._writer(str(x.args[0].value).lstrip(":"), x)
                 if by_name or sent or self._writer(x.name, x):
                     out.append(x)
-            elif self._given_away(x):
+            elif self._by_id(x) or self._given_away(x):
                 out.append(x)
         return out
+
+    def _by_id(self, x: Expr) -> bool:
+        """A model told to change the record it is given, or the rows that name it, and not the visitor's own."""
+        root = chain_root(x)
+        if x.name not in _BY_ID or root.kind != "const" or str(root.value).lstrip(":") in _STORES:
+            return False
+        given, r = [], x
+        while r is not None and r.kind == "call":
+            given += [*r.args, *r.kwargs.values()]
+            r = r.receiver
+        if any(y.kind == "call" and y.name.startswith("current_")
+               for y in inner([Stmt("expr", x.line, expr=a) for a in given])):
+            return False
+        return any(self.is_record(a) or a.kind == "call" and a.name == "id" and self.is_record(a.receiver)
+                   for a in given)
 
     def _given_away(self, x: Expr) -> bool:
         """`Posts::Destroy.call(post)`, `Archiver.new(post).publish!`: other code changes what it is given."""
@@ -234,12 +300,62 @@ class _Record:
 
     # -- a checked login -------------------------------------------------------------------------------------------------
     def _secret_of(self, e: Expr) -> bool:
-        return e.kind == "call" and secret_column(e.name) and self.is_record(e.receiver)
+        """A secret on the record itself, not on something reached from it."""
+        r = e.receiver
+        return e.kind == "call" and (secret_column(e.name) or e.name == "code") and r is not None \
+            and (r is self.found or (is_var(r) or own_call(r)) and str(r.value if is_var(r) else r.name) in self.names)
 
     def _compares(self, sides: list) -> bool:
-        """A secret of the record against a value that is not written in the code."""
-        secret = [any(self._secret_of(y) for y in inner([Stmt("expr", x.line, expr=x)])) for x in sides]
-        return any(secret) and any(not s and x.kind not in _LITERALS for s, x in zip(secret, sides))
+        """A secret of the record against a value that is not written in the code and is not the record's own."""
+        parts = [list(inner([Stmt("expr", x.line, expr=x)])) for x in sides]
+        secret = [any(map(self._secret_of, p)) for p in parts]
+        return any(secret) and any(not s and x.kind not in _LITERALS and not any(map(self.is_record, p))
+                                   for s, x, p in zip(secret, sides, parts))
+
+    def _targets(self, t: Expr) -> bool:
+        return any(is_var(x) and str(x.value) in self.names for x in (t.args if t.kind == "array" else [t]))
+
+    def _rebinds(self, *nodes, seen: frozenset = frozenset()) -> bool:
+        """A name of the record is given a value in `nodes`: what was checked may be somebody else now."""
+        stack = [n for n in nodes if n is not None]
+        while stack:
+            x = stack.pop()
+            if isinstance(x, Stmt):
+                if x.kind in ("assign", "opassign", "loop") and x.target is not None and self._targets(x.target) \
+                        and not (x.kind == "loop" and self.is_record(x.cond)):
+                    return True
+                stack += [y for y in (x.target, x.expr, x.cond) if y is not None]
+                stack += [*x.then, *x.orelse, *x.ensure, *(s for r in x.rescues for s in r.body)]
+                continue
+            if x.kind == "other" and x.value in ("assignment", "operator_assignment") and x.args \
+                    and self._targets(x.args[0]):
+                return True
+            if x.block is not None:
+                if not self._holds_record(x.receiver) \
+                        and self.names & {p.lstrip("*&").rstrip(":") for p in x.block.params}:
+                    return True
+                stack += x.block.body
+            m = self.methods.get(x.name) if own_call(x) and x.name not in seen else None
+            if m is not None and self._sets_ivar(m.body, seen | {x.name}):
+                return True
+            stack += [y for y in (x.receiver, x.block_pass, *x.args, *x.parts, *x.kwargs.values()) if y is not None]
+        return False
+
+    def _sets_ivar(self, stmts: list, seen: frozenset) -> bool:
+        """A called method gives a record's instance variable a new value (`||=` keeps the old one)."""
+        for s in self._statements(stmts):
+            if s.kind == "assign" and s.target is not None and s.target.kind == "ivar" and self._targets(s.target):
+                return True
+            for x in inner([Stmt("expr", s.line, expr=y) for y in (s.expr, s.cond) if y is not None]):
+                m = self.methods.get(x.name) if own_call(x) and x.name not in seen else None
+                if m is not None and self._sets_ivar(m.body, seen | {x.name}):
+                    return True
+        return False
+
+    def _still_hold(self, c: Expr) -> list:
+        """The sides of `a && b` that still speak of the record: a new value after a check ends it."""
+        sides = [y for y in (c.receiver, *c.args) if y is not None]
+        return sides[-1:] if self._rebinds(*sides[1:]) else sides
 
     def holds(self, c: Expr | None, truth: bool) -> bool:
         """`c` being `truth` shows that the person knows the record's password or secret."""
@@ -252,6 +368,8 @@ class _Record:
         if c.kind != "call":
             return False
         sides = [y for y in (c.receiver, *c.args) if y is not None]
+        if c.name in ("&&", "and", "||", "or"):
+            sides = self._still_hold(c)
         if c.name in ("!", "not") and len(sides) == 1:
             return self.holds(sides[0], not truth)
         if c.name in ("&&", "and", "||", "or"):
@@ -270,8 +388,11 @@ class _Record:
         return c.name == "is_password?" and self._compares(sides)
 
     def guarded(self, bodies: list, writes: list) -> bool:
-        """Each write comes after the check on every path. Writes in methods called by name are not looked into."""
+        """Each write comes after the check on every path, with no name of the record given a new value in between.
+        Writes in methods called by name are not looked into."""
         safe: set = set()
+        callback = False            # in a callback a plain `return` lets the action run
+        left: list = []             # such returns, taken before the check
 
         def mark(e: Expr | None, sure: bool) -> None:
             if e is None:
@@ -280,54 +401,77 @@ class _Record:
                 safe.add(id(e))
             if e.kind == "call" and e.name in ("&&", "and", "||", "or") and e.receiver is not None:
                 mark(e.receiver, sure)
+                kept = sure and not self._rebinds(e.receiver)
                 for a in e.args:
-                    mark(a, sure or self.holds(e.receiver, e.name in ("&&", "and")))
+                    mark(a, kept or self.holds(e.receiver, e.name in ("&&", "and")))
                 return
             if e.kind == "other" and e.value == "conditional" and len(e.args) == 3:
                 mark(e.args[0], sure)
-                mark(e.args[1], sure or self.holds(e.args[0], True))
-                mark(e.args[2], sure or self.holds(e.args[0], False))
+                kept = sure and not self._rebinds(e.args[0])
+                mark(e.args[1], kept or self.holds(e.args[0], True))
+                mark(e.args[2], kept or self.holds(e.args[0], False))
                 return
             for y in (e.receiver, e.block_pass, *e.args, *e.parts, *e.kwargs.values()):
                 mark(y, sure)
-            for s in e.block.body if e.block is not None else []:
-                walk([s], sure)
+            if e.block is not None:
+                kept = sure and not self._rebinds(e)
+                for s in e.block.body:
+                    walk([s], kept)
 
         def walk(stmts: list, sure: bool) -> bool:
             """Whether what follows `stmts` is checked."""
-            for s in stmts:
+            for i, s in enumerate(stmts):
                 if s.kind == "if":
                     mark(s.cond, sure)
+                    sure = sure and not self._rebinds(s.cond)
                     then = sure or self.holds(s.cond, not s.negated)
                     other = sure or self.holds(s.cond, s.negated)
                     then_end, other_end = walk(s.then, then), walk(s.orelse, other)
-                    if _leaves(s.then):
+                    if _leaves(s.then, callback):
                         sure = other_end
-                    elif _leaves(s.orelse):
+                    elif _leaves(s.orelse, callback):
                         sure = then_end
                     else:
                         sure = then_end and other_end
                     continue
+                if callback and not sure and _returns(s) and not _answered(stmts[:i + 1]):
+                    left.append(s)
                 mark(s.target, sure)
                 mark(s.expr, sure)
                 mark(s.cond, sure)
                 for inside in (s.then, s.orelse, s.ensure, *(r.body for r in s.rescues)):
                     walk(inside, sure)
+                sure = sure and not self._rebinds(s)
             return sure
 
         sure = False
         for b in bodies:
+            callback = b.role != "action"
+            del left[:]
             end = walk(b.stmts, sure)
-            sure = sure if b.maybe else end
+            if left or b.maybe:
+                end = end and sure
+            sure = end
         return all(id(x) in safe for x in writes)
 
 
-def _leaves(stmts: list) -> bool:
-    for s in stmts:
+def _returns(s: Stmt) -> bool:
+    e = s.expr
+    return s.kind in ("return", "next") or e is not None and e.kind == "call" and e.name in ("&&", "and", "||", "or") \
+        and any(a.kind == "other" and a.value == "return" for a in e.args)
+
+
+def _answered(stmts: list) -> bool:
+    """The last of `stmts` leaves after an answer was given, which ends the request."""
+    return any(x.kind == "call" and x.receiver is None and x.name in _RENDERS for x in inner(stmts))
+
+
+def _leaves(stmts: list, callback: bool) -> bool:
+    for i, s in enumerate(stmts):
         e = s.expr
-        if s.kind == "return" or e is not None and e.kind == "call" and (
-                e.receiver is None and e.name in _HALTS
-                or e.name in ("&&", "and") and any(a.kind == "other" and a.value == "return" for a in e.args)):
+        if e is not None and e.kind == "call" and e.receiver is None and e.name in _HALTS:
+            return True
+        if _returns(s) and (not callback or _answered(stmts[:i + 1])):
             return True
     return False
 

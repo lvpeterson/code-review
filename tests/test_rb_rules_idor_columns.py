@@ -2,6 +2,7 @@
 import pytest
 
 from test_rb_entries import routes
+from languages.ruby.engine.project import get_project
 from test_rb_rules_idor import ctl, build, lookups, of, run
 
 SLUG = "params[:slug]"
@@ -119,7 +120,7 @@ def test_a_policy_that_never_compares_is_reported(tmp_path):
                files={"app/policies/post_policy.rb": policy}))
 
 
-SECRETS = ["token", "invite_token", "password_digest", "api_key", "secret", "code"]
+SECRETS = ["token", "invite_token", "password_digest", "api_key", "secret"]
 
 
 @pytest.mark.parametrize("column", SECRETS)
@@ -300,3 +301,221 @@ def test_a_service_that_keeps_the_record_in_a_variable(tmp_path):
     service = ("class Closer\n  def initialize(slug)\n    @slug = slug\n  end\n\n  def call\n    post.destroy\n  end\n\n"
                "  def post\n    @post ||= Post.find_by(slug: @slug)\n  end\nend\n")
     review(put(tmp_path, f"    Closer.new({SLUG}).call", files={"app/services/closer.rb": service}))
+
+
+BY_MAIL = f"    user = {USER}\n"
+CHECK = "    return head(:no) unless user.authenticate(params[:password])\n"
+
+REASSIGNED = [
+    "    user = current_user\n" + CHECK + BY_MAIL + "    user.update(a: 1)",
+    BY_MAIL + CHECK + "    user = User.find_by(email: params[:other])\n    user.update(a: 1)",
+    BY_MAIL + CHECK + "    if params[:x]\n      user = User.find_by(email: params[:other])\n    end\n    user.update(a: 1)",
+    BY_MAIL + CHECK + "    begin\n      user = User.find_by(email: params[:other])\n    end\n    user.update(a: 1)",
+    BY_MAIL + CHECK + "    (user = User.find_by(email: params[:other])) && user.destroy",
+    BY_MAIL + CHECK + "    others.each { |user| user.destroy }\n    user.update(a: 1)",
+]
+
+
+@pytest.mark.parametrize("body", REASSIGNED)
+def test_an_assignment_to_a_name_of_the_record_ends_the_proof(tmp_path, body):
+    assert [f.confidence for f in lookups(put(tmp_path, body))] in (["REVIEW"], ["REVIEW", "REVIEW"])
+
+
+@pytest.mark.parametrize("body", [
+    "    user = current_user\n" + BY_MAIL + CHECK + "    user.update(a: 1)",
+    BY_MAIL + CHECK + "    other = User.new\n    user.update(a: 1)",
+    f"    unless (user = {USER}) && user.authenticate(params[:password])\n      return head(:no)\n    end\n"
+    "    user.update(a: 1)",
+])
+def test_an_assignment_before_the_check_keeps_it(tmp_path, body):
+    assert lookups(put(tmp_path, body)) == []
+
+
+@pytest.mark.parametrize("action, quiet", [("@user.update(a: 1)", True),
+                                           (f"@user = {USER}\n    @user.update(a: 1)", False)])
+def test_a_callback_check_and_a_reassigning_action(tmp_path, action, quiet):
+    first = "@user = current_user" if not quiet else f"@user = {USER}"
+    extra = f"  private\n  def chk\n    {first}\n    raise 'no' unless @user.authenticate(params[:password])\n  end"
+    found = lookups(put(tmp_path, f"    {action}", head="  before_action :chk", extra=extra))
+    assert (found == []) is quiet
+
+
+@pytest.mark.parametrize("check, quiet", [
+    ("head(401) unless @user.authenticate(params[:password])", True),
+    ("raise 'no' unless @user.authenticate(params[:password])", True),
+    ("return head(401) unless @user.authenticate(params[:password])", True),
+    ("unless @user.authenticate(params[:password])\n      redirect_to '/'\n      return\n    end", True),
+    ("return unless @user.authenticate(params[:password])\n    session[:seen] = 1", False),
+    ("return if @user.authenticate(params[:password])\n    session[:tries] = 1", False),
+    ("@user.authenticate(params[:password]) or return\n    session[:seen] = 1", False),
+    ("return if params[:skip]\n    raise 'no' unless @user.authenticate(params[:password])", False),
+])
+def test_a_plain_return_in_a_callback_is_no_refusal(tmp_path, check, quiet):
+    extra = f"  private\n  def set_u\n    @user = {USER}\n  end\n  def chk\n    {check}\n  end"
+    found = lookups(put(tmp_path, "    @user.update(a: 1)", head="  before_action :set_u, :chk", extra=extra))
+    assert (found == []) is quiet
+
+
+@pytest.mark.parametrize("fw, halt, quiet", [("sinatra", "halt 401", True), ("sinatra", "return", False),
+                                             ("grape", "error!('no', 401)", True), ("grape", "return", False)])
+def test_a_filter_must_halt(tmp_path, fw, halt, quiet):
+    check = f"  before do\n    @user = {USER}\n    {halt} unless @user.authenticate(params[:password])\n  end\n"
+    top = "class App < Sinatra::Base\n" if fw == "sinatra" else "class Api < Grape::API\n"
+    app = top + check + "  delete '/u' do\n    @user.destroy\n  end\nend\n"
+    if fw == "sinatra":
+        app = "require 'sinatra/base'\n" + app
+    found = lookups(of(build(tmp_path, {"app.rb": app, "Gemfile.lock": "GEM\n  specs:\n    %s (3.0.0)\n" % fw},
+                             fws=(fw,))))
+    assert (found == []) is quiet
+
+
+NOT_THEIR_SECRET = [
+    f"    Post.find_by(slug: {SLUG}, code: I18n.locale).destroy",
+    f"    Post.find_by(slug: {SLUG}, token: Post::NONE).destroy",
+    f"    Post.where(slug: {SLUG}, token: [nil, '']).first.destroy",
+    f"    Post.where(\"slug = ? AND token = ?\", {SLUG}, I18n.locale).first.destroy",
+]
+
+
+@pytest.mark.parametrize("body", NOT_THEIR_SECRET)
+def test_a_secret_column_the_visitor_does_not_fill_is_no_check(tmp_path, body):
+    review(put(tmp_path, body))
+
+
+@pytest.mark.parametrize("body", [
+    f"    Post.find_by(slug: {SLUG}, token: params[:t]).destroy",
+    f"    t = params[:t].to_s\n    Post.find_by(slug: {SLUG}, token: t).destroy",
+    f"    Post.where(\"slug = ? AND token = ?\", {SLUG}, params[:t]).first.destroy",
+    f"    Post.where(\"slug = :s AND token = :t\", s: {SLUG}, t: params[:t]).first.destroy",
+])
+def test_a_secret_the_visitor_gives_is_the_check(tmp_path, body):
+    assert lookups(put(tmp_path, body)) == []
+
+
+WRAPPED = [
+    f"begin\n      {FIND}\n    rescue ActiveRecord::RecordNotFound\n      nil\n    end",
+    f"begin\n      nil\n    rescue ActiveRecord::RecordNotFound\n      {FIND}\n    end",
+    f"({FIND} rescue nil)",
+    f"{FIND} rescue nil",
+    f"if params[:a]\n      {FIND}\n    else\n      nil\n    end",
+    f"if params[:a]\n      nil\n    elsif params[:b]\n      nil\n    else\n      {FIND}\n    end",
+    f"case params[:a]\n    when '1' then {FIND}\n    else nil\n    end",
+    f"params[:a] ? {FIND} : nil",
+]
+
+
+@pytest.mark.parametrize("value", WRAPPED)
+def test_a_record_out_of_a_wrapping_expression(tmp_path, value):
+    review(put(tmp_path, f"    post = {value}\n    post.destroy"))
+    review(put(tmp_path, f"    @post ||= {value}\n    @post.destroy"))
+    assert lookups(put(tmp_path, f"    post = {value}\n    @title = post.title")) == []
+
+
+@pytest.mark.parametrize("loader", [
+    f"    begin\n      {FIND}\n    rescue ActiveRecord::RecordNotFound\n      nil\n    end",
+    f"    {FIND}\n  rescue ActiveRecord::RecordNotFound\n    nil",
+    f"    if params[:x]\n      {FIND}\n    else\n      Post.new\n    end",
+    f"    case params[:t]\n    when 'a' then {FIND}\n    end",
+    f"    @post ||= begin\n      {FIND}\n    rescue StandardError\n      nil\n    end",
+])
+def test_a_loader_method_ending_in_a_wrapping_statement(tmp_path, loader):
+    extra = f"  private\n  def post\n{loader}\n  end"
+    review(put(tmp_path, "    post.destroy", extra=extra))
+    assert lookups(put(tmp_path, "    @title = post.title", extra=extra)) == []
+
+
+def test_the_condition_of_a_wrapping_expression_is_not_its_value(tmp_path):
+    assert lookups(put(tmp_path, f"    ok = if {FIND}\n      Post.new\n    end\n    ok.destroy")) == []
+
+
+TRIED = [
+    f"    {FIND}.try(:destroy)",
+    f"    post = {FIND}\n    post.try(:update, a: 1)",
+    f"    post = {FIND}\n    post.try!(:destroy)",
+    f"    Post.find_by(\"slug = ?\", {SLUG}).destroy",
+    f"    Post.find_by!(\"lower(slug) = ?\", {SLUG}.downcase).destroy",
+    f"    s = {SLUG}\n    Post.where([\"slug = ?\", s]).first.destroy",
+    f"    Post.where(\"lower(slug) = lower(?)\", {SLUG}).first.destroy",
+    f"    Post.where(\"slug LIKE ?\", {SLUG}).first.destroy",
+    f"    Post.where(\"slug ILIKE ?\", {SLUG}).first.destroy",
+    f"    Post.find_by(\"slug = :s\", s: {SLUG}).destroy",
+    f"    Post.where(\"slug LIKE :s\", {{ s: {SLUG} }}).first.destroy",
+]
+
+
+@pytest.mark.parametrize("body", TRIED)
+def test_try_and_sql_text_with_a_placeholder(tmp_path, body):
+    review(put(tmp_path, body))
+
+
+@pytest.mark.parametrize("body", [
+    f"    post = {FIND}\n    @t = post.try(:title)",
+    f"    @post = Post.find_by(\"slug = ?\", {SLUG})",
+    f"    Post.where(\"slug NOT LIKE ?\", {SLUG}).destroy_all",
+    f"    Post.where(\"views >= ?\", {SLUG}).destroy_all",
+    f"    Post.find_by(\"token = ?\", params[:t]).destroy",
+])
+def test_try_and_sql_look_alikes(tmp_path, body):
+    assert lookups(put(tmp_path, body)) == []
+
+
+@pytest.mark.parametrize("column", ["code", "country_code", "product_code", "zip_code"])
+def test_a_code_that_is_no_secret(tmp_path, column):
+    review(put(tmp_path, f"    Post.find_by({column}: params[:t]).destroy"))
+
+
+@pytest.mark.parametrize("column", ["invite_code", "reset_code", "otp", "otp_code", "verification_code",
+                                    "confirmation_code", "access_token"])
+def test_a_code_that_says_secret(tmp_path, column):
+    assert lookups(put(tmp_path, f"    Post.find_by({column}: params[:t]).destroy")) == []
+
+
+MINOR = [
+    "    post.tag_ids = params[:tags]", "    post.comments = []", "    Post.destroy(post.id)",
+    "    Post.where(id: post.id).update_all(a: 1)", "    Post.where(id: post.id).delete_all",
+    "    [post].each(&:destroy)", "    [post].each { |p| p.destroy }",
+]
+
+
+@pytest.mark.parametrize("line", MINOR)
+def test_other_ways_of_writing(tmp_path, line):
+    review(put(tmp_path, f"    post = {FIND}\n{line}"))
+
+
+@pytest.mark.parametrize("line", [
+    "    post.user = current_user", "    post.title = params[:t]", "    Post.where(id: post.id).count",
+    "    Like.where(post_id: post.id, user: current_user).delete_all", "    [post].each { |p| p.title }",
+    "    current_user.likes.where(post_id: post.id).delete_all", "    AuditLog.create(post_id: post.id)",
+])
+def test_other_writing_look_alikes(tmp_path, line):
+    assert lookups(put(tmp_path, f"    post = {FIND}\n{line}")) == []
+
+
+@pytest.mark.parametrize("test", ["user.code == user.name", "user.team.code == params[:code]",
+                                  "user.reset_token == user.email"])
+def test_a_comparison_that_is_no_login_check(tmp_path, test):
+    review(put(tmp_path, BY_MAIL + f"    return head(:no) unless {test}\n    user.update(a: 1)"))
+
+
+def test_a_code_of_the_person_compared_with_the_request_stays_a_check(tmp_path):
+    body = BY_MAIL + "    return head(:no) unless user.code == params[:code]\n    user.update(a: 1)"
+    assert lookups(put(tmp_path, body)) == []
+
+
+def not_followed(tmp_path):
+    return [g.reason for g in get_project(tmp_path).gaps if "other than an id could not be followed" in g.reason]
+
+
+HASHED = ["hashed_key", "hashed_token", "hashed_api_key", "key_digest", "token_hash"]
+
+
+@pytest.mark.parametrize("column", HASHED)
+def test_a_hashed_secret_the_visitor_gives_is_the_check(tmp_path, column):
+    value = "Digest::SHA256.hexdigest(params[:t])"
+    assert lookups(put(tmp_path, f"    Post.find_by({column}: {value}).destroy")) == []
+    assert lookups(put(tmp_path, f"    Post.find_by_{column}({value}).destroy")) == []
+
+
+@pytest.mark.parametrize("column", ["hashed_token", "token_hash"])
+def test_a_hashed_secret_the_visitor_does_not_fill_is_no_check(tmp_path, column):
+    review(put(tmp_path, f"    Post.find_by(slug: {SLUG}, {column}: Post::NONE).destroy"))
