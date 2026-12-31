@@ -30,7 +30,8 @@ MAX_DATA_BYTES = 16 * 1024 * 1024
 MAX_JAR_BYTES = 100 * 1024 * 1024
 MAX_ENTRY_BYTES = 64 * 1024
 MAX_NAMES = 8
-_SEVERITY = {"critical": "high", "high": "high", "moderate": "medium", "low": "low"}
+_SEVERITY = {"critical": "high", "high": "high", "moderate": "medium", "low": "low", "unknown": "medium"}
+_LETTERS = {"c": "critical", "h": "high", "m": "moderate", "l": "low", "u": "unknown"}
 _RANK = {"low": 0, "medium": 1, "high": 2}
 BUILD_OUTPUT = frozenset({"target", "build", "out", ".gradle", "bin", "node_modules"})
 _WRAPPERS = ("gradle/wrapper/gradle-wrapper.jar", ".mvn/wrapper/maven-wrapper.jar")
@@ -80,13 +81,37 @@ def _row_ok(row) -> bool:
             and maven_version.parse_range(row["affected"]) is not None)
 
 
+def _rows(data: dict) -> list:
+    """The advisory rows as dictionaries. The bundled extract groups short rows by package:
+    [GHSA id, CVE id, severity letter, affected, summary], the ids without their prefix."""
+    rows = data["advisories"]
+    if isinstance(rows, list):
+        return rows
+    if not isinstance(rows, dict):
+        raise ValueError("not an advisory table")
+    address = data.get("record_url")
+    out: list = []
+    for package, group in rows.items():
+        for short in group if isinstance(group, list) else [None]:
+            try:
+                ident, cve, letter, affected, summary = short
+                ident = f"GHSA-{ident}"
+                # the versions a release fixes are the upper bounds that are left out of the range
+                bounds = [v.text for clauses in maven_version.parse_range(affected) for op, v in clauses if op == "<"]
+                out.append({"package": package, "ghsa": ident, "cve": f"CVE-{cve}" if cve else None,
+                            "url": address.replace("<id>", ident.removeprefix("GHSA-")),
+                            "affected": affected, "fixed": list(dict.fromkeys(bounds)),
+                            "severity": _LETTERS[letter], "summary": summary})
+            except (ValueError, TypeError, KeyError, AttributeError):
+                out.append(None)                                   # counted as a row that could not be read
+    return out
+
+
 def load_advisories() -> tuple[dict, str, str | None, list]:
     """({"group:artifact": [rows]}, header text, why there is nothing to compare with, notes)."""
     try:
         data = _json(ADVISORY_PATH)
-        rows = data["advisories"]
-        if not isinstance(rows, list):
-            raise ValueError("not an advisory table")
+        rows = _rows(data)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as ex:
         why = f"the bundled advisory data could not be read ({type(ex).__name__})"
         return {}, "", why, [f"{why}: known advisories were not checked; run --sca"]
@@ -111,15 +136,26 @@ def load_advisories() -> tuple[dict, str, str | None, list]:
     head = (f"Java advisory data as of {as_of} ({data.get('source', 'source not named')}, "
             f"{data.get('license', 'licence not named')}) covers a curated set of packages only; run --sca for full "
             "coverage.")
+    partly = data.get("partly_read")
+    if isinstance(partly, list) and partly:
+        head += f" Some records could not be read when it was built, for: {_listed([str(n) for n in partly])}."
     return packages, head, None, notes + [head]
 
 
 def load_boot() -> tuple[dict, list]:
     """{Boot version: {"group:artifact": version}}."""
     try:
-        table = _json(BOOT_PATH)["boot"]
-        return {str(k): {n: v for n, v in row.items() if maven_version.parse(v)}
-                for k, row in table.items()}, []
+        data = _json(BOOT_PATH)
+        columns = data.get("columns") or []
+        out: dict = {}
+        for version, row in data["boot"].items():
+            if isinstance(row, str):               # the bundled extract: one value per column of packages
+                values = row.split()
+                if len(values) != len(columns):
+                    continue
+                row = {name: value for names, value in zip(columns, values) for name in names}
+            out[str(version)] = {n: v for n, v in row.items() if maven_version.parse(v)}
+        return out, []
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as ex:
         return {}, [f"The Spring Boot managed-version table could not be read ({type(ex).__name__}); versions that "
                     "Spring Boot manages were not checked."]
@@ -132,6 +168,8 @@ def _advisory(name: str, version: str, hits: list, file: str, line: int, why: st
     for row in hits:
         ids = f"{row['cve']} ({row['ghsa']})" if row.get("cve") else row["ghsa"]
         fixed = f"fixed in {', '.join(row['fixed'])}" if row["fixed"] else "no fixed release"
+        if row["severity"] == "unknown":
+            fixed += "; severity unknown"
         listed.append(f"{ids}: {row['summary']} [{fixed}] {row['url']}")
     return _finding("JAVA-SCA-001", _SEVERITY[hits[0]["severity"]], f"Vulnerable dependency: {name} {version}",
                     f"{name} {version} has known advisories. " + " ; ".join(listed) + ".", file, line, why)
@@ -208,7 +246,7 @@ def _ended(rows: list, version: str) -> str | None:
         year, month = map(int, row["eol"].split("-")[:2])
         if (year, month) >= (date.today().year, date.today().month):
             return None
-        return f"support ended {_MONTHS[month - 1]} {year}{'' if exact else ' or earlier'}"
+        return f"support ended {'' if exact else 'before or in '}{_MONTHS[month - 1]} {year}"
     return None
 
 

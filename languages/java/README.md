@@ -361,8 +361,8 @@ Dockerfiles and the jar files in the tree. Nothing is run or downloaded.
 checked: the scan says so in a note and in a `JAVA-SCA-003` finding. Run
 `--sca` (osv-scanner) instead, or fill the data from files you downloaded:
 
-    python tools/refresh_java_advisories.py path/to/all.zip     # OSV Maven export
-    python tools/refresh_java_boot_versions.py path/to/poms     # spring-boot-dependencies-<version>.pom
+    python -I tools/refresh_java_advisories.py path/to/all.zip     # OSV Maven export
+    python -I tools/refresh_java_boot_versions.py path/to/poms     # spring-boot-dependencies POMs, <version>.pom
 
 The second file gives the versions Spring Boot manages; without it, or for a
 Boot version it does not list, those versions are reported as not checked. The
@@ -383,8 +383,9 @@ What can be missed:
 - A repository address built from anything but a literal, a variable of the
   build or a property of `gradle.properties` or the POMs is not seen.
 - Properties that override a version Spring Boot manages are not applied.
-- Servlet and Jakarta EE API levels, Spring Framework 6.1 and Spring Boot 4 are
-  not judged for end of life.
+- Servlet and Jakarta EE API levels are not judged for end of life. The dates are
+  those of [endoflife.date](https://endoflife.date/) on 2026-12-30 (open-source
+  support for Spring); for an old line "before or in" is all the table claims.
 - Jars under build output or test folders are neither counted nor opened; jars
   larger than 100 MB are not opened, nor archives inside a jar. The wrapper jars
   are not counted or verified. Where no Java analyzer ran, only the names of the

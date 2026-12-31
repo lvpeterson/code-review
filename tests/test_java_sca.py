@@ -61,6 +61,12 @@ def table(tmp_path, monkeypatch):
     return install
 
 
+@pytest.fixture(autouse=True)
+def emptied(table):
+    """Every test starts with nothing bundled, so none depends on the real data."""
+    table()
+
+
 def scan(tmp_path, files):
     root = tmp_path / "app"
     write_tree(root, files)
@@ -221,13 +227,13 @@ def test_end_of_life_boot_and_framework(tmp_path):
     found, _ = scan(tmp_path, {"pom.xml": text})
     got = {f.line: f for f in of(found, 2)}
     assert set(got) == {line_of(text, "<version>2.7.18"), line_of(text, "<spring.version>")}
-    assert "support ended November 2023" in got[line_of(text, "<version>2.7.18")].description
+    assert "support ended June 2023" in got[line_of(text, "<version>2.7.18")].description
     assert all(f.confidence is None for f in got.values())
 
 
 def test_supported_lines_and_lts_java_are_quiet(tmp_path):
-    files = {"pom.xml": pom(dep("org.springframework", "spring-web", "6.2.1"),
-                            parent("4.0.1") + "<properties><java.version>17</java.version></properties>"),
+    files = {"pom.xml": pom(dep("org.springframework", "spring-web", "7.0.1"),
+                            parent("4.1.0") + "<properties><java.version>17</java.version></properties>"),
              "Dockerfile": "FROM eclipse-temurin:8-jre\n"}
     found, _ = scan(tmp_path, files)
     assert not of(found, 2)
@@ -326,38 +332,100 @@ def test_jars(tmp_path, table):
 
 
 # -- tools -----------------------------------------------------------------------------------------------------------
-def test_refresh_advisories_reads_a_local_archive(tmp_path, table, monkeypatch):
-    record = {"id": "GHSA-made-up", "aliases": ["CVE-0000-1"], "summary": "made up",
-              "database_specific": {"severity": "CRITICAL"},
-              "affected": [{"package": {"ecosystem": "Maven", "name": "org.apache.logging.log4j:log4j-core"},
-                            "ranges": [{"type": "ECOSYSTEM", "events": [
-                                {"introduced": "2.0"}, {"fixed": "2.5"}, {"introduced": "0"},
-                                {"last_affected": "1.1"}]}]},
-                           {"package": {"ecosystem": "Maven", "name": "org.example:not-curated"}, "ranges": []}]}
+LOG4 = "org.apache.logging.log4j:log4j-core"
+
+
+def record(ident="GHSA-made-up", events=None, severity="CRITICAL", kind="ECOSYSTEM", name=LOG4, **more):
+    events = events or [{"introduced": "2.0"}, {"fixed": "2.5"}, {"introduced": "0"}, {"last_affected": "1.1"}]
+    out = {"id": ident, "aliases": ["CVE-0000-1"], "summary": "made up " * 20, "modified": "2026-03-04T05:06:07Z",
+           "database_specific": {"severity": severity} if severity else {},
+           "affected": [{"package": {"ecosystem": "Maven", "name": name},
+                         "ranges": [{"type": kind, "events": events}]}]}
+    return {**out, **more}
+
+
+def build_from(tmp_path, monkeypatch, *records, raw=()):
     archive = tmp_path / "all.zip"
-    with zipfile.ZipFile(archive, "w") as z:
-        z.writestr("GHSA-made-up.json", json.dumps(record))
-        z.writestr("GHSA-gone.json", json.dumps({**record, "id": "GHSA-gone", "withdrawn": "2026-01-01"}))
-    monkeypatch.setattr(refresh_java_advisories, "OUTPUT", tmp_path / "out.json")
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        for i, got in enumerate(records):
+            z.writestr(f"{i}.json", json.dumps(got))
+        for name, data in raw:
+            z.writestr(name, data)
+    out = tmp_path / "advisories.json"
+    monkeypatch.setattr(refresh_java_advisories, "OUTPUT", out)
     assert refresh_java_advisories.main([str(archive)]) == 0
-    data = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
-    (got,) = data["advisories"]
-    assert (got["affected"], got["severity"], data["license"]) == (">=2.0,<2.5||<=1.1", "critical", "CC-BY-4.0")
-    monkeypatch.setattr(sca, "ADVISORY_PATH", tmp_path / "out.json")
-    packages, _, missing, _ = sca.load_advisories()
-    assert not missing and "org.apache.logging.log4j:log4j-core" in packages
+    monkeypatch.setattr(sca, "ADVISORY_PATH", out)
+    return json.loads(out.read_text(encoding="utf-8")), sca.load_advisories()
 
 
-def test_refresh_boot_versions_reads_local_poms(tmp_path, monkeypatch):
-    text = ('<project xmlns="http://maven.apache.org/POM/4.0.0"><properties><l.version>2.1</l.version></properties>'
-            "<dependencyManagement><dependencies>" + dep("org.yaml", "snakeyaml", "${l.version}")
-            + dep("org.springframework", "spring-framework-bom", "6.9") + "</dependencies></dependencyManagement>"
-            "</project>")
-    write_tree(tmp_path / "poms", {"spring-boot-dependencies-9.9.0.pom": text})
+def test_refresh_advisories_reads_a_local_archive(tmp_path, monkeypatch):
+    data, (packages, head, missing, _) = build_from(
+        tmp_path, monkeypatch, record(), record("GHSA-gone", withdrawn="2026-01-01"), record("GRADLE-2000-1"),
+        record("GHSA-elsewhere", name="org.example:not-curated", modified="2026-05-06T00:00:00Z"))
+    assert not missing and data["as_of"] == "2026-05-06" and "2026-05-06" in head and "curated" in head
+    assert (data["source"], data["license"]) == ("GitHub Advisory Database", "CC-BY-4.0")
+    assert all(data[k] for k in ("source_url", "retrieved_from", "license_url", "changes"))
+    (row,) = packages[LOG4]
+    assert (row["affected"], row["fixed"], row["severity"]) == (">=2.0,<2.5||<=1.1", ["2.5"], "critical")
+    assert (row["ghsa"], row["cve"]) == ("GHSA-made-up", "CVE-0000-1")
+    assert row["url"] == "https://github.com/advisories/GHSA-made-up" and len(row["summary"]) <= 60
+    assert packages["org.yaml:snakeyaml"] == []                     # selected, nothing recorded
+
+
+def test_unknown_severity_is_said(tmp_path, monkeypatch):
+    build_from(tmp_path, monkeypatch, record(severity=None))
+    (f,) = of(scan(tmp_path, {"pom.xml": pom(dep(*LOG4.split(":"), "2.1"))})[0], 1)
+    assert "severity unknown" in f.description
+
+
+def test_what_the_tool_cannot_use_is_printed_and_not_counted_as_covered(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(refresh_java_advisories, "MAX_RECORD", 2000)
+    data, (packages, head, _, _) = build_from(
+        tmp_path, monkeypatch, record(),
+        record("GHSA-semver", kind="SEMVER", name="org.yaml:snakeyaml"),
+        record("GHSA-odd", events=[{"introduced": "x y"}], name="commons-io:commons-io"),
+        raw=[("big.json", " " * 3000)])
+    printed = capsys.readouterr().out
+    assert all(x in printed for x in ("GHSA-semver", "GHSA-odd", "big.json"))
+    assert "org.yaml:snakeyaml" not in packages and "commons-io:commons-io" not in packages
+    assert "org.yaml:snakeyaml" in head and data["partly_read"] == ["commons-io:commons-io", "org.yaml:snakeyaml"]
+
+
+def test_the_archive_is_capped(tmp_path, monkeypatch):
+    monkeypatch.setattr(refresh_java_advisories, "MAX_TOTAL", 100)
+    with pytest.raises(ValueError):
+        build_from(tmp_path, monkeypatch, record())
+
+
+def boot_from(tmp_path, monkeypatch, files):
+    write_tree(tmp_path / "poms", files)
     monkeypatch.setattr(refresh_java_boot_versions, "OUTPUT", tmp_path / "boot.json")
     assert refresh_java_boot_versions.main([str(tmp_path / "poms")]) == 0
-    got = json.loads((tmp_path / "boot.json").read_text(encoding="utf-8"))["boot"]["9.9.0"]
+    monkeypatch.setattr(sca, "BOOT_PATH", tmp_path / "boot.json")
+    return json.loads((tmp_path / "boot.json").read_text(encoding="utf-8")), sca.load_boot()[0]
+
+
+def boot_pom(jackson="2.13.4", extra=""):
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<project xmlns="http://maven.apache.org/POM/4.0.0">'
+            "<properties><l.version>2.1</l.version></properties><dependencyManagement><dependencies>"
+            + dep("org.yaml", "snakeyaml", "${l.version}") + dep("org.springframework", "spring-framework-bom", "6.9")
+            + dep("com.fasterxml.jackson", "jackson-bom", jackson) + extra
+            + "</dependencies></dependencyManagement></project>")
+
+
+def test_refresh_boot_versions_reads_local_poms(tmp_path, monkeypatch, capsys):
+    data, table = boot_from(tmp_path, monkeypatch, {
+        "spring-boot-dependencies-9.9.0.pom": boot_pom(),
+        "2.0.0.RELEASE.pom": boot_pom("2.13.4.20221013"),
+        "9.9.1.pom": '<!DOCTYPE project [<!ENTITY a "b">]>\n<project/>'})
+    assert set(table) == {"9.9.0", "2.0.0.RELEASE"} and "9.9.1.pom" in capsys.readouterr().out
+    got = table["9.9.0"]
     assert got["org.yaml:snakeyaml"] == "2.1" and got["org.springframework:spring-web"] == "6.9"
+    assert got["com.fasterxml.jackson.core:jackson-databind"] == "2.13.4"
+    # the BOM 2.13.4.20221013 manages databind 2.13.4.2, so its number names no part
+    assert "com.fasterxml.jackson.core:jackson-databind" not in table["2.0.0.RELEASE"]
+    assert data["license"] == "Apache-2.0" and all(data[k] for k in ("source", "source_url", "license_url", "changes",
+                                                                     "as_of"))
 
 
 # -- review round 1 ------------------------------------------------------------------------------------------------
@@ -542,6 +610,19 @@ def test_a_jar_that_bundles_several_libraries_is_review(tmp_path, table):
     assert [f.confidence for f in of(found, 1)] == ["REVIEW"]
     (f,) = of(found, 3)
     assert "org.example:o 1.0 (lib/fat.jar)" in f.description
+
+
+def test_bundled_end_of_support_dates():
+    products = sca._eol_table()[0]
+    got = {p: {r.get("line") or "below " + r["below"]: r["eol"] for r in rows} for p, rows in products.items()}
+    boot, framework, java = got["spring-boot"], got["spring-framework"], got["java"]
+    assert [boot[x] for x in ("2.1", "2.7", "3.0", "3.1", "3.2", "4.0")] == [
+        "2019-10", "2023-06", "2023-12", "2024-06", "2024-12", "2026-12"]
+    assert [framework[x] for x in ("below 5.2", "6.0", "6.1", "6.2")] == ["2020-12", "2024-06", "2025-06", "2026-06"]
+    assert [java[x] for x in ("22", "23", "24", "26")] == ["2024-09", "2025-03", "2025-09", "2026-09"]
+    assert not {"4.1", "4.2"} & set(boot) and "7.0" not in framework and "25" not in java
+    assert all(r["source"].startswith("https://endoflife.date/") for rows in products.values() for r in rows)
+    assert sca._ended(products["spring-framework"], "3.2.18") == "support ended before or in December 2020"
 
 
 def test_eol_in_the_future_is_quiet_and_past_is_not():
