@@ -846,10 +846,14 @@ def _mentions(e, names: set) -> bool:
 
 
 _WRITERS = re.compile(r"set|assign|define|copy|put|write|add|extend|merge|clone", re.I)
+# the calls that are known to write what they are given
+_WRITING = ("Object.assign", "Object.defineProperty", "Reflect.set", "Reflect.defineProperty", "_.set", "_.assign")
 
 
-def _writes_by_key(nodes: list, targets: set, keys: set, own: str) -> bool:
-    """Does the recursion put something into a target under the key it walks?"""
+def _writes_by_key(nodes: list, targets: set, keys: set, own: str) -> Optional[str]:
+    """Does the recursion put something into a target under the key it walks: "yes", "maybe" when a
+    function that is not followed is handed the target and the key, else None."""
+    maybe = None
     holds = set(targets)
     for n in nodes:
         if n.get("k") == "var" and n.get("name") and _unwrapped(n.get("init")).get("id") in targets:
@@ -862,17 +866,20 @@ def _writes_by_key(nodes: list, targets: set, keys: set, own: str) -> bool:
                 by_key = by_key or _mentions(_computed(e), keys)
                 obj = _unwrapped(e.get("obj"))
                 if by_key and obj.get("id") in holds and not _creates(n.get("value"), obj.get("id")):
-                    return True
+                    return "yes"
                 e = obj
         elif n.get("k") == "call":
             # `_.set(t, k, v)`, `Object.assign(t, {[k]: v})` and a helper that writes
             callee = n.get("callee") or {}
             name = callee.get("prop") or callee.get("id") or ""
             args = n.get("args") or []
-            if name != own and _WRITERS.search(name) and args and _unwrapped(args[0]).get("id") in holds \
+            if name != own and args and _unwrapped(args[0]).get("id") in holds \
                     and any(_mentions(a, keys) for a in args[1:]):
-                return True
-    return False
+                if render(callee) in _WRITING:
+                    return "yes"
+                if _WRITERS.search(name) or len(args) > 2:
+                    maybe = "maybe"
+    return maybe
 
 
 def _merge_of(model, rel: str, fn, functions: list) -> Optional[_Merge]:
@@ -930,13 +937,16 @@ def _merge_of(model, rel: str, fn, functions: list) -> Optional[_Merge]:
         down = any((d.get("obj") or {}).get("id") in targets and (_computed(d) or {}).get("id") in keys
                    or d.get("k") == "name" and d.get("id") in into
                    for c in calls for a in c.get("args") or [] for d in _walk(a))
-        if not down or not _writes_by_key(nodes, targets, keys, fn.name):
+        written = down and _writes_by_key(nodes, targets, keys, fn.name)
+        if not written:
             continue
         checks = [_key_check(model, rel, [fn, *inner], key, fn.end_line or fn.line, True) for key in keys]
         if "refused" in checks:
             return None
         doubts = ("the recursive merge looks at the key; what that refuses is not proven",) \
             if "checked" in checks else ()
+        if written == "maybe":
+            doubts += ("the recursion hands the target and the key to a function whose writes are not followed",)
         return _Merge(index, rest, doubts, frozenset(f.id for f in (fn, *inner)))
     return None
 

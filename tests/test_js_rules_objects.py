@@ -465,7 +465,10 @@ def test_a_recursive_reader_is_no_merge(tmp_path, js_mode, head, body):
 @pytest.mark.parametrize("write,expected", [
     ("Object.assign(target, { [key]: source[key] });", "certain"),
     ("_.set(target, key, source[key]);", "certain"),
-    ("assignValue(target, key, source[key]);", "certain"),
+    ("Object.defineProperty(target, key, { value: source[key] });", "certain"),
+    # what the helper does with them is not followed
+    ("assignValue(target, key, source[key]);", "review"),
+    ("apply(target, key, source[key]);", "review"),
     ("const out = target || {};\n      out[key] = source[key];", "certain"),
 ])
 def test_merges_that_write_in_other_ways(tmp_path, js_mode, write, expected):
