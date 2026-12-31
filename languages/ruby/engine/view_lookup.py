@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 
+from languages.ruby.engine import exposures
 from languages.ruby.engine.ir import Expr, default_stmts
 from languages.ruby.engine.solver_resolve import get_resolver
 from languages.ruby.engine.taint import mentioned
@@ -262,6 +263,9 @@ def view_helpers(project, cls: str | None) -> dict:
                         table[m.name] = [(m, cls)]
                     elif hit := get_resolver(project).lookup(cls, name, False, 0):      # `attr_reader`, `delegate`
                         table[name] = [(m, cls) for m in hit[1]]
+        for name in exposures.names(project, cls) if cls else []:    # each is a `helper_method`
+            if (m := exposures.method(project, cls, name)) is not None:
+                table[name] = [(m, cls)]
         project.cache[key] = table
     return project.cache[key]
 
