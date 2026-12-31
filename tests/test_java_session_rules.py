@@ -743,3 +743,87 @@ def test_parse_only_processor_is_review(tmp_path):
               "public JWTClaimsSet process(SignedJWT jwt, Object c) throws Exception { return jwt.getJWTClaimsSet(); }",
               "class A extends DefaultJWTProcessor<Object>")
     assert levels(out, "JAVA-SESS-003") == ["REVIEW"]
+
+
+# -- profiles, request guards, encoded digests ------------------------------
+
+PROFILE = "import org.springframework.context.annotation.Profile;\n"
+ANON = ("AuthenticationProvider ap() {{ return new AuthenticationProvider() {{"
+        " public Authentication authenticate(Authentication authentication) {{"
+        " return new UsernamePasswordAuthenticationToken(authentication.getName(), null, l); }}"
+        " public boolean supports(Class<?> c) {{ return true; }} }}; }}")
+
+
+@pytest.mark.parametrize("profile,level", [
+    ('"dev"', "REVIEW"), ('"test"', "REVIEW"), ('"local"', "REVIEW"), ('"!prod"', "REVIEW"),
+    ('{"dev", "test"}', "REVIEW"), ('"dev & h2"', "REVIEW"), ('"!(prod | staging)"', "REVIEW"),
+    ('"oracle"', "CERTAIN"), ('"!dev"', "CERTAIN"), ('{"dev", "eu"}', "CERTAIN"), ('"dev | eu"', "CERTAIN"),
+    ('"prod"', "CERTAIN"), ('"!(prod & eu)"', "CERTAIN")])
+@pytest.mark.parametrize("shape", ["anon-method", "anon-class", "named-class", "named-method"])
+def test_only_a_development_profile_lowers_a_provider(tmp_path, profile, level, shape):
+    ann = f"@Profile({profile}) "
+    anon = ANON.format()
+    named = ("public Authentication authenticate(Authentication authentication) {"
+             " return new UsernamePasswordAuthenticationToken(authentication.getName(), null, l); }")
+    body, head = {
+        "anon-method": (ann + anon, "class A"),
+        "anon-class": (anon, ann + "class A"),
+        "named-class": (named, ann + "class A implements AuthenticationProvider"),
+        "named-method": (ann + named, "class A implements AuthenticationProvider")}[shape]
+    out = run(tmp_path, USERS + PROFILE, body, head)
+    assert levels(out, "JAVA-SESS-004") == [level]
+
+
+GUARDED = 'String token = svc.resolve(request); String user = JWT.decode(token).getSubject(); ' + AUTHED
+
+
+@pytest.mark.parametrize("body", [
+    "if (!svc.isValid(request)) return; " + GUARDED,
+    "svc.validate(request); " + GUARDED,
+    "boolean ok = svc.isFine(request); if (!ok) return; " + GUARDED,
+    "if (!svc.isFine()) return; String token = svc.getToken(); String user = JWT.decode(token).getSubject(); "
+    + AUTHED,
+    'if (!svc.isFine(request)) return; String token = request.getHeader("Authorization").substring(7); '
+    "String user = JWT.decode(token).getSubject(); " + AUTHED])
+def test_a_guard_on_the_request_is_review(tmp_path, body):
+    out = run(tmp_path, AUTH0, f"Svc svc; void f(HttpServletRequest request) {{ {body} }}")
+    assert levels(out, "JAVA-SESS-003") == ["REVIEW"]
+
+
+def test_a_guard_in_the_caller_is_review(tmp_path):
+    out = run(tmp_path, AUTH0, "Svc svc; void g(HttpServletRequest request) { if (!svc.isValid(request)) return; "
+              f"f(request); }} void f(HttpServletRequest request) {{ {GUARDED} }}")
+    assert levels(out, "JAVA-SESS-003") == ["REVIEW"]
+
+
+@pytest.mark.parametrize("body", [
+    GUARDED + " chain.doFilter(request, response);",
+    "if (skip(request)) return; " + GUARDED])
+def test_passing_the_request_on_is_not_a_guard(tmp_path, body):
+    out = run(tmp_path, AUTH0, f"Svc svc; boolean skip(Object r) {{ return false; }} "
+              f"void f(HttpServletRequest request) {{ {body} }}")
+    assert levels(out, "JAVA-SESS-003") == ["CERTAIN"]
+
+
+@pytest.mark.parametrize("encode", [
+    "return java.util.Base64.getEncoder().encodeToString(DigestUtils.sha256(raw.toString()));",
+    "return Base64.getEncoder().encodeToString(DigestUtils.sha512(raw.toString()));",
+    "return Hex.encodeHexString(DigestUtils.md5(raw.toString()));",
+    "return new String(Base64.getEncoder().encode(DigestUtils.sha1(raw.toString())));"])
+def test_encoded_digest_is_reported_like_hex(tmp_path, encode):
+    out = run(tmp_path, ENCODERS + DIGEST + "import java.util.Base64;\nimport org.apache.commons.codec.binary.Hex;\n",
+              f"public String encode(CharSequence raw) {{ {encode} }}", "class A implements PasswordEncoder")
+    assert levels(out, "JAVA-CRY-001") == ["CERTAIN"]
+
+
+def test_digest_through_an_unread_helper_is_review(tmp_path):
+    out = encoder(tmp_path, "public String encode(CharSequence raw) "
+                  "{ return helper.stretch(DigestUtils.sha256(raw.toString())); }")
+    assert levels(out, "JAVA-CRY-001") == ["REVIEW"]
+
+
+def test_long_concatenation_does_not_overflow(tmp_path):
+    long = " + ".join(['"a"'] * 1000)
+    out = run(tmp_path, AUTH0, f"void f(Svc s) {{ String user = JWT.decode(s.token({long})).getSubject(); "
+              f"other({long}); s.verify(s.token({long})); {AUTHED} }}")
+    assert len(out) <= 1

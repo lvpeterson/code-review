@@ -10,7 +10,7 @@ import re
 from types import SimpleNamespace
 
 from checks.javaengine import webxml
-from checks.javaengine.config import _profile_matches
+from checks.javaengine.config import _PROFILE_TOKEN
 from checks.javaengine.findings import java_finding
 from checks.javaengine.ir import iter_types
 from checks.javaengine.sites import (annotation, bodies, is_type, literal, news, simple, sites, strings,
@@ -39,21 +39,93 @@ class _Report:
                                            confidence="REVIEW" if review else None)
 
     def at(self, body, rule, severity, title, text, line, review=False, key=None) -> None:
-        """A finding in code; a class or method kept to a non-production profile is only REVIEW."""
+        """A finding in code; a class or method kept to a development or test profile is only REVIEW."""
         profile = _other_profile(self.model, body)
         if profile:
             review, text = True, f"{text} It is under @Profile(\"{profile}\"): check that production never uses it."
         self.add(rule, severity, title, text, body.f.path, line, review, key)
 
 
+_DEV_PROFILES = {"dev", "develop", "development", "local", "test", "testing"}
+
+
+def _development_only(expr: str) -> bool:
+    """The profile expression can only hold in development or test: it needs such a profile, or rules
+    production out. Any other name may be what production runs, and so may an unreadable expression."""
+    tokens = _PROFILE_TOKEN.findall(expr)
+    pos = 0
+
+    def take() -> str | None:
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1] if pos <= len(tokens) else None
+
+    def peek() -> str | None:
+        return tokens[pos] if pos < len(tokens) else None
+
+    # each step returns (only development, names production: so "not this" rules production out)
+    def either() -> tuple[bool, bool]:
+        dev, prod = both()
+        while peek() in (",", "|"):
+            take()
+            d, p = both()
+            dev, prod = dev and d, prod or p
+        return dev, prod
+
+    def both() -> tuple[bool, bool]:
+        dev, prod = unary()
+        while peek() == "&":
+            take()
+            d, p = unary()
+            dev, prod = dev or d, prod and p
+        return dev, prod
+
+    def unary() -> tuple[bool, bool]:
+        tok = take()
+        if tok == "!":
+            return unary()[1], False
+        if tok == "(":
+            value = either()
+            if take() != ")":
+                raise ValueError("unbalanced")
+            return value
+        if tok is None or tok in ",|&)":
+            raise ValueError("unexpected token")
+        return tok.lower() in _DEV_PROFILES, tok.lower() in ("prod", "production")
+
+    if len(tokens) > 100:
+        return False
+    try:
+        dev, _ = either()
+    except ValueError:
+        return False
+    return dev and pos == len(tokens)
+
+
+def _makers(model) -> dict:
+    """The body that creates each anonymous class."""
+    cached = model.cache.get("session_makers")
+    if cached is None:
+        cached = model.cache["session_makers"] = {
+            site.node["anon"]: body for body in bodies(model) for site in body.calls
+            if site.node["k"] == "new" and site.node.get("anon")}
+    return cached
+
+
 def _other_profile(model, body) -> str | None:
-    for anns, method in ((body.m.annotations, body.m), (body.t.annotations, None)):
-        a = annotation(anns, "Profile")
-        if a is None or "value" not in a.args:
-            continue
-        values = model.index.string_values(a.args["value"], body.f, body.t, method)
-        if values and not any(_profile_matches(v) for v in values):
-            return ", ".join(values)
+    """A development or test @Profile on the method or its class, and for an anonymous class on the code
+    that creates it."""
+    for _ in range(10):
+        for anns, method in ((body.m.annotations, body.m), (body.t.annotations, None)):
+            a = annotation(anns, "Profile")
+            if a is None or "value" not in a.args:
+                continue
+            values = model.index.string_values(a.args["value"], body.f, body.t, method)
+            if values and all(_development_only(v) for v in values):
+                return ", ".join(values)
+        body = _makers(model).get(body.t.qualified)
+        if body is None:
+            break
     return None
 
 

@@ -346,7 +346,9 @@ counts the unfinished methods.
 ## Cookie, session, token and login rules
 
 These run on every Java project, on production code and configuration. A class or method kept to a
-non-production `@Profile` is REVIEW.
+development or test `@Profile` (`dev`, `develop`, `development`, `local`, `test`, `testing`, `!prod`) is
+REVIEW, also an anonymous class created by one. Any other profile name may be production's, so the finding
+stays certain.
 
 | Id | Reported | REVIEW when |
 |---|---|---|
