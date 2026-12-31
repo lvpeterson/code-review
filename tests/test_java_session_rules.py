@@ -636,3 +636,110 @@ def test_older_cookie_finding_stays_unless_the_new_one_says_as_much(new, dropped
     ours = Finding(check_id="JAVA-SESS-001", severity=new[0], title=new[1], description="d", file="A.java", line=3,
                    confidence=new[2])
     assert spring_combined._carry([old], None, [ours]) == ([] if dropped else [old])
+
+
+# -- last review round ------------------------------------------------------
+
+DIGEST = ("import org.apache.commons.codec.digest.DigestUtils;\n"
+          "import org.springframework.security.crypto.bcrypt.BCrypt;\n")
+
+
+def encoder(tmp_path, body):
+    return run(tmp_path, ENCODERS + DIGEST, "BCryptPasswordEncoder b; PasswordEncoder d;\n" + body,
+               "class A implements PasswordEncoder")
+
+
+@pytest.mark.parametrize("encode", [
+    "return b.encode(DigestUtils.sha256Hex(raw.toString()));",
+    "return BCrypt.hashpw(DigestUtils.sha512Hex(raw.toString()), BCrypt.gensalt(12));",
+    'return "{x}" + d.encode(DigestUtils.md5Hex(raw.toString()));',
+    "return b.encode(java.util.Base64.getEncoder().encodeToString(DigestUtils.sha256(raw.toString())));"])
+def test_digest_text_hashed_again_is_fine(tmp_path, encode):
+    out = encoder(tmp_path, f"public String encode(CharSequence raw) {{ {encode} }}")
+    assert got(out, "JAVA-CRY-001") == []
+
+
+@pytest.mark.parametrize("encode", [
+    "return b.encode(new String(DigestUtils.sha256(raw.toString())));",
+    "byte[] h = DigestUtils.sha256(raw.toString()); return d.encode(new String(h));",
+    "return BCrypt.hashpw(DigestUtils.sha256(raw.toString()), BCrypt.gensalt(12));",
+    "return at.favre.lib.crypto.bcrypt.BCrypt.withDefaults().hashToString(12, DigestUtils.sha512(raw.toString()));"])
+def test_bare_digest_bytes_handed_on_is_review(tmp_path, encode):
+    out = encoder(tmp_path, f"public String encode(CharSequence raw) {{ {encode} }}")
+    assert levels(out, "JAVA-CRY-001") == ["REVIEW"]
+    assert "zero byte" in next(f for f in out if f.check_id == "JAVA-CRY-001").description
+
+
+def test_digest_with_prefix_and_case_is_still_certain(tmp_path):
+    out = encoder(tmp_path, 'public String encode(CharSequence raw) { return "{x}" + '
+                  "DigestUtils.sha256Hex(raw.toString()).toUpperCase(); }")
+    assert levels(out, "JAVA-CRY-001") == ["CERTAIN"]
+
+
+FIND = (" UserDetails u = uds.loadUserByUsername(authentication.getName());"
+        " return new UsernamePasswordAuthenticationToken(u, null, u.getAuthorities());")
+USERS = (SPRING + "import org.springframework.security.core.userdetails.*;\n"
+         "import org.springframework.security.authentication.dao.*;\n")
+
+
+@pytest.mark.parametrize("check", [
+    'org.springframework.util.Assert.notNull(authentication.getCredentials(), "x");',
+    'String pw = authentication.getCredentials().toString(); if (pw.equals("")) throw new BadCredentialsException("x");',
+    'String pw = (String) authentication.getCredentials(); if (pw == null || "".equals(pw)) '
+    'throw new BadCredentialsException("x");',
+    'String pw = (String) authentication.getCredentials(); if (pw != "") log.info("x");'])
+def test_presence_is_not_a_password_check(tmp_path, check):
+    out = run(tmp_path, USERS, "UserDetailsService uds;\npublic Authentication authenticate(Authentication "
+              f"authentication) {{ {check}{FIND} }}", "class A implements AuthenticationProvider")
+    assert levels(out, "JAVA-SESS-004") == ["REVIEW"]
+
+
+def test_anonymous_provider(tmp_path):
+    out = run(tmp_path, USERS, "AuthenticationProvider ap() { return new AuthenticationProvider() {"
+              " public Authentication authenticate(Authentication authentication) {"
+              " return new UsernamePasswordAuthenticationToken(authentication.getName(), null, l); }"
+              " public boolean supports(Class<?> c) { return true; } }; }")
+    assert levels(out, "JAVA-SESS-004") == ["CERTAIN"]
+
+
+EMPTY = "protected void additionalAuthenticationChecks(UserDetails u, UsernamePasswordAuthenticationToken a) {}\n"
+
+
+@pytest.mark.parametrize("more", [
+    "public boolean supports(Class<?> c) { return SsoToken.class.isAssignableFrom(c); }",
+    "Remote remote; public Authentication authenticate(Authentication a) { if (!remote.login(a.getName(), "
+    'a.getCredentials().toString())) throw new BadCredentialsException("x"); return super.authenticate(a); }'])
+def test_empty_checks_beside_other_overrides_is_review(tmp_path, more):
+    out = run(tmp_path, USERS, EMPTY + more, "class A extends DaoAuthenticationProvider")
+    assert levels(out, "JAVA-SESS-004") == ["REVIEW"]
+
+
+BEARER = 'String header = request.getHeader("Authorization"); String token = header.substring(7);\n'
+AUTHED = "SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(user, null, l));"
+
+
+@pytest.mark.parametrize("code", [
+    BEARER + 'String user = JWT.decode(token).getSubject(); if (!otp.verify(user, request.getHeader("X"))) return;',
+    BEARER + "String user = JWT.decode(token).getSubject(); events.process(user);",
+    'captcha.verify(request); String user = JWT.decode(request.getHeader("Authorization").substring(7)).getSubject();',
+    'String token = StringUtils.substringAfter(request.getHeader("Authorization"), " ");\n'
+    'String code = StringUtils.trim(request.getHeader("X-OTP")); otp.verify(code);\n'
+    "String user = JWT.decode(token).getSubject();"])
+def test_verifying_something_else_does_not_hide_a_decode(tmp_path, code):
+    out = run(tmp_path, AUTH0, f"void f(HttpServletRequest request) {{ {code} {AUTHED} }}")
+    assert len(levels(out, "JAVA-SESS-003")) == 1
+
+
+@pytest.mark.parametrize("body", [
+    "void f(java.util.Optional<String> t) { t.map(JWT::decode).ifPresent(j -> use(j)); }",
+    "com.auth0.jwt.interfaces.DecodedJWT kept; void f(String t) { kept = JWT.decode(t); }"])
+def test_other_decode_shapes_are_review(tmp_path, body):
+    out = run(tmp_path, AUTH0, body)
+    assert levels(out, "JAVA-SESS-003") == ["REVIEW"]
+
+
+def test_parse_only_processor_is_review(tmp_path):
+    out = run(tmp_path, "import com.nimbusds.jwt.proc.*;\nimport com.nimbusds.jwt.*;\n",
+              "public JWTClaimsSet process(SignedJWT jwt, Object c) throws Exception { return jwt.getJWTClaimsSet(); }",
+              "class A extends DefaultJWTProcessor<Object>")
+    assert levels(out, "JAVA-SESS-003") == ["REVIEW"]

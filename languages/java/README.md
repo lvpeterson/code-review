@@ -354,7 +354,7 @@ non-production `@Profile` is REVIEW.
 | `JAVA-SESS-002` | Session fixation protection off; a constant remember-me key; an idle timeout over 24 hours or none (low) | The receiver of `setMaxInactiveInterval` is not proven to be a session |
 | `JAVA-SESS-003` | A JWT read without verification whose claims decide who the user is; `Algorithm.none()` used to verify; a custom `JwtDecoder` that builds a `Jwt` unchecked | The claims only go back to the caller, or a read is only used as a format check; another method of the class, or a caller, verifies; a call that was not read receives the token; `parse()` with a signing key; `unsecured()`; jose4j with the signature check off; replaced validators |
 | `JAVA-SESS-004` | An `authenticate` method that returns an authenticated token on every path and never checks the credentials; an empty `additionalAuthenticationChecks` | It refuses some requests or passes request data on; it serves another token type; `retrieveUser` looks at the request; a password compared with `equals()`; an LDAP bind with authentication `none` |
-| `JAVA-CRY-001` | An encoder for new passwords that is `NoOpPasswordEncoder` or weak, `{noop}` or `{plain}`, a weak default id, BCrypt below 10, few PBKDF2 iterations; a project `PasswordEncoder` that returns the password or a one-call fast digest | The encoder only matches old hashes; a Shiro, Commons or Spring one-call hash of a value named like a password |
+| `JAVA-CRY-001` | An encoder for new passwords that is `NoOpPasswordEncoder` or weak, `{noop}` or `{plain}`, a weak default id, BCrypt below 10, few PBKDF2 iterations; a project `PasswordEncoder` that returns the password or a one-call fast digest (hex or Base64 text of a digest hashed again by BCrypt or another encoder is fine) | The encoder only matches old hashes; a Shiro, Commons or Spring one-call hash of a value named like a password; a bare digest passed on as raw bytes, which BCrypt can cut off at a zero byte |
 
 Login cookies deleted with max age 0 are left alone, and so is a CSRF cookie without `HttpOnly`.
 An older `AUTH-006` finding is dropped only where `JAVA-SESS-001` on the same line says at least as
@@ -369,6 +369,9 @@ What can be missed:
   simply absent, are not findings.
 - A token decoded by hand (split and Base64), and a verification or password comparison whose result
   is ignored.
+- A decoded token handed back through a lambda, or a parser held in another class or behind another name.
+- A lambda `AuthenticationManager` (or other lambda provider) is not read.
+- An `additionalAuthenticationChecks` that only checks that a password is present.
 - A custom `PasswordEncoder` whose `encode` is more than one return (`MessageDigest` use is left to the
   crypto checks), and `{noop}` held in a constant.
 - A `UserDetailsService` or filter that skips the password check, and an empty password on a simple
