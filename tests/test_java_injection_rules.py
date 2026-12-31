@@ -396,3 +396,47 @@ def test_many_sinks_long_texts_and_long_chains_are_quick(tmp_path):
     found = run(tmp_path, text)
     assert time.monotonic() - started < 20
     assert len(found) == 1502
+
+
+READ = ('  String next(HttpServletRequest q) { String n = q.getParameter("next");\n'
+        '    if (n == null || !n.matches("/[a-z]+")) throw new IllegalArgumentException(); return n; }\n')
+HELPERS = [
+    READ,
+    # through two helpers
+    READ.replace("String next(", "String inner(") + "  String next(HttpServletRequest q) { return inner(q); }\n",
+    # checked by another method, changed, or kept in a local on the way out
+    '  String next(HttpServletRequest q) { String n = q.getParameter("next"); check(n); return n; }\n'
+    "  void check(String s) {}\n",
+    '  String next(HttpServletRequest q) { return q.getParameter("next").replace("//", "/"); }\n',
+    # stored in a field by the helper that checked it
+    '  String held;\n  String next(HttpServletRequest q) { String n = q.getParameter("next");\n'
+    '    if (!n.startsWith("/a")) return "/"; this.held = n; return this.held; }\n',
+]
+
+
+@pytest.mark.parametrize("helper", HELPERS)
+@pytest.mark.parametrize("sink,rule", [
+    ("r.sendRedirect(next(q));", "JAVA-REDIR-001"),
+    ("new SpelExpressionParser().parseExpression(next(q));", "JAVA-INJ-004"),
+    ('r.setContentType("text/html"); r.getWriter().print(next(q));', "JAVA-XSS-001"),
+])
+def test_doubt_inside_a_helper_goes_with_what_it_returns(tmp_path, helper, sink, rule):
+    expect(tmp_path, f'''
+  @GetMapping("/a") void a(HttpServletRequest q, HttpServletResponse r) throws Exception {{
+    {sink} }}
+''', [(sink, rule, "REVIEW")], imports=SCRIPTS, extra=helper)
+
+
+def test_doubt_inside_a_helper_of_another_class_and_a_plain_helper(tmp_path):
+    body = '''
+  @GetMapping("/a") void a(HttpServletRequest q, HttpServletResponse r) throws Exception {
+    r.sendRedirect(Params.next(q)); }
+  @GetMapping("/b") void b(HttpServletRequest q, HttpServletResponse r) throws Exception {
+    r.sendRedirect(Params.plain(q)); }
+'''
+    params = (HEAD + IMPORTS + "public class Params {\n  static " + READ.strip()
+              + '\n  static String plain(HttpServletRequest q) { return q.getParameter("p"); }\n}\n')
+    text = web(body)
+    assert rules(run(tmp_path, text, **{"Params.java": params})) == [
+        (line_of(text, "Params.next(q)"), "JAVA-REDIR-001", "REVIEW"),
+        (line_of(text, "Params.plain(q)"), "JAVA-REDIR-001", None)]

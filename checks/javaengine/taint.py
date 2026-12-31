@@ -611,6 +611,12 @@ class _Walk:
             if value is not None:
                 self.doubted.update(value.origins)
 
+    def stamp(self, value: Taint | None) -> Taint | None:
+        """`value` as it leaves this method, to a caller, a callee or a field: the doubt goes with it."""
+        if value is None or value.origins.isdisjoint(self.doubted):
+            return value
+        return replace(value, doubted=value.doubted | (value.origins & self.doubted))
+
     def seen(self, value: Taint | None) -> Taint | None:
         """A value as it is read: inside a condition that is a test of it."""
         if self.judging:
@@ -661,6 +667,7 @@ class _Walk:
         """Weak update: a field is shared, so a later write never cleans it."""
         if value is None:
             return
+        value = self.stamp(value)
         self.field_writes[key] = Taint.merge(self.field_writes.get(key), value)
         self.set("#" + key, Taint.merge(self.state.get("#" + key), value))
 
@@ -787,7 +794,7 @@ class _Walk:
                 self.eval(e)
         elif k == "return":
             value = self.eval(s.get("e"))
-            self.ret[-1] = Taint.merge(self.ret[-1], value)
+            self.ret[-1] = Taint.merge(self.ret[-1], self.stamp(value))
             if value is not None and len(self.ret) == 1:      # not inside a lambda
                 taint_web.returned(self, s.get("e"), value, line)
         elif k == "yield":
@@ -2154,7 +2161,7 @@ class _Walk:
         if ctor:
             label = f"new {(type_q or '?').rsplit('.', 1)[-1]}(...)"
 
-        outcome = self.on_call(e, recv, args)
+        outcome = self.on_call(e, self.stamp(recv), [self.stamp(a) for a in args])
         for hit in outcome.sink_hits:
             self.add_hit(hit.sink, hit.taint, hit.file, hit.line, hit.method_key, hit.program)
         targets = [] if ctor else self.index.resolve_call(self.f, self.t, self.m, e)
@@ -2424,8 +2431,8 @@ class _Walk:
 
     def add_hit(self, sink: Sink, value: Taint, file: str, line: int, method_key: str,
                 program: frozenset[str] = frozenset()) -> None:
-        if sink.cls not in OLD_CLASSES and not value.origins.isdisjoint(self.doubted):
-            value = replace(value, doubted=value.doubted | (value.origins & self.doubted))
+        if sink.cls not in OLD_CLASSES:
+            value = self.stamp(value)
         # one hit per line and rule, and apart from it one for flows that need review
         key = (file, line, sink.rule, method_key, value.via_unknown or value.truncated)
         old = self.hits.get(key)
@@ -2493,5 +2500,5 @@ def analyze_method(env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds: dict[
         cut = "parse error"
     hits = _collapse(walk.hits)
     writes = {k: walk.field_writes[k] for k in sorted(walk.field_writes)}
-    after = {p.name: walk.state[p.name] for p in m.params if p.name in walk.state}
+    after = {p.name: walk.stamp(walk.state[p.name]) for p in m.params if p.name in walk.state}
     return MethodFacts(walk.ret[0], hits, writes, cut, after, walk.cleaned)

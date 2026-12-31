@@ -157,7 +157,7 @@ def _shape(value: Taint | None) -> tuple | None:
 
 def _signature(s: Summary) -> tuple:
     """What a recursive group must stop changing (hop trails do not count)."""
-    return (_shape(s.ret), tuple((h.file, h.line, h.sink.rule, h.sink.severity, h.program, _shape(h.taint), h.taint.doubted)
+    return (_shape(s.ret), None if s.ret is None else s.ret.doubted, tuple((h.file, h.line, h.sink.rule, h.sink.severity, h.program, _shape(h.taint), h.taint.doubted)
                                   for h in s.sinks),
             tuple((k, _shape(v)) for k, v in sorted(s.fields.items())),
             tuple((k, _shape(v)) for k, v in sorted(s.params_after.items())))
