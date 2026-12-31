@@ -379,3 +379,29 @@ def test_exposure_without_a_schema(tmp_path, js_mode):
     files = {"server.js": code, "models.js": "const { Sequelize } = require('sequelize');\nmodule.exports = load();\n"}
     found = [f for f in _scan(tmp_path, files) if f.check_id == "JS-AUTHZ-006"]
     assert len(found) == 1 and found[0].confidence == "REVIEW", found
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("db.select().from(users)", "certain"),
+    ("db.query.users.findMany()", "certain"),
+    ("db.select({ id: users.id }).from(users)", None),
+    ("db.query.users.findMany({ columns: { id: true } })", None),
+])
+def test_exposure_drizzle(tmp_path, js_mode, query, expected):
+    head = ("const { drizzle } = require('drizzle-orm/node-postgres');\nconst db = drizzle(url);\n"
+            "const { users } = require('./schema');\n")
+    schema = ("const { pgTable, text } = require('drizzle-orm/pg-core');\n"
+              "const users = pgTable('users', { id: text(), passwordHash: text() });\nmodule.exports = { users };\n")
+    findings = _express(tmp_path, head + _route(f"res.json(await {query});", "get"), {"schema.js": schema})
+    _expect(findings, "JS-AUTHZ-006", expected, js_mode)
+
+
+def test_models_or_model_is_one_model(tmp_path, js_mode):
+    code = ("const M = mongoose.models.Thing || mongoose.model('Thing', new mongoose.Schema({ a: String }));\n"
+            + _route("await M.create(req.body);", "post"))
+    _expect(_express(tmp_path, code), "JS-AUTHZ-005", "certain", js_mode)
+
+
+def test_reading_a_parameter_is_no_param_callback(tmp_path, js_mode):
+    code = _route("await Order.findByIdAndDelete(req.param('id', 0));")
+    _expect(_express(tmp_path, code), "JS-AUTHZ-004", "certain", js_mode)

@@ -416,6 +416,7 @@ class Access(NamedTuple):
     keys: list  # [(column name or "", value expr, function)] that pick the record
     data: list  # [(value expr, function)] that is written
     alternative: bool = False  # the key sits under an OR
+    table: str = ""  # the table named in SQL text
 
 
 _OR = {"OR", "$or", "or", "NOT", "$not", "$nor"}
@@ -478,7 +479,9 @@ def _sql_access(code, fn, call) -> Optional[Access]:
     items = v.get("items") if (v or {}).get("k") == "arr" else [values]
     ids = [c for c in columns if _ID_KEY.search(c)]
     column = (ids or columns or [""])[0]
-    return Access(op, [(column, item, f) for item in items or []], [], bool(re.search(r"(?i)\bor\b", where[1])))
+    table = re.search(r"(?i)\b(?:from|update)\s+[\"`]?([\w.]+)", sql)
+    return Access(op, [(column, item, f) for item in items or []], [], bool(re.search(r"(?i)\bor\b", where[1])),
+                  table.group(1) if table else "")
 
 
 def _chain_of(code, fn, call) -> list:
@@ -539,6 +542,8 @@ def _access(code: Code, fn, call: dict) -> Optional[Access]:
     op = "delete" if name in DELETES else "write" if name in CHANGES else "create" if name in CREATES else "read"
     keys, data, alternative = [], [], False
     first = args[0]
+    if op != "read" and name not in BY_ID and _is_record(code, fn, first):
+        return Access(op, [], [(first, fn)] if op == "create" else [])  # the record itself: its load is judged
     where = _prop(code, fn, first, "where")
     if name in BY_ID:
         keys = [("id", first, fn)]
@@ -779,6 +784,8 @@ class Schemas:
             v = _value_of(code, fn, holder)[1]
             if (v or {}).get("k") == "new" and _method(v) == "PrismaClient" or render(holder).split(".")[-1] == "prisma":
                 return prop, True
+            if holder.get("k") == "member" and holder.get("prop") == "query" and self.get(prop):
+                return prop, True  # drizzle `db.query.users.findMany()`
             return None, False
         if k == "call":
             args = receiver.get("args") or []
@@ -1046,7 +1053,8 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, limit: int) -> Ties
 _SCOPING = (
     (r"\$extends\s*\(|prisma\.\$use\s*\(", "the Prisma client is extended"),
     (r"\.pre\(\s*(/\^?find|\[?\s*['\"]find)", "a query hook changes what is found"),
-    (r"\.param\(\s*['\"]", "a `param` callback loads or checks ids"),
+    (r"\.param\(\s*['\"][\w-]+['\"]\s*,\s*(async\b|function\b|\(|[A-Za-z_$][\w$.]*\s*\))",
+     "a `param` callback loads or checks ids"),
     (r"defaultScope|addScope\(|addHook\(\s*['\"]beforeFind", "a default scope is set"),
     (r"(?i)row level security|set_config\(|\bSET\s+app\.", "row level security may be set up"),
 )
@@ -1081,6 +1089,21 @@ class Item(NamedTuple):
     group: Optional[tuple]  # findings with one group are reported together
 
 
+def _handed_in(code: Code, fn, value) -> bool:
+    """Can the request have put a value here that is not read in sight: a parameter, what a call returns,
+    a name set up elsewhere? A field of a loaded record is not the request's."""
+    kind = (value or {}).get("k")
+    if kind in ("call", "new", "tpl", "bin", "await"):
+        return True
+    if kind not in ("name", "member"):
+        return False
+    root = _root_of(value)
+    found = root and code.lookup(fn, root)
+    if not found:
+        return True
+    return not _is_record(code, found[1], {"k": "name", "id": root})
+
+
 def _key_reads(where: Where, access: Access, flow) -> list:
     """The key columns that hold something the client writes: [(column, request read)]."""
     out = []
@@ -1092,7 +1115,7 @@ def _key_reads(where: Where, access: Access, flow) -> list:
         if read is None:
             read = next((got for d in _walk(value or {}) if d.get("k") in ("name", "member", "call")
                          and (got := where.client_read(fn, d))), None)
-        if read is None and (value or {}).get("k") in ("name", "member", "call", "new", "tpl", "bin", "await"):
+        if read is None and _handed_in(where.code, fn, value):
             read = source  # handed in through calls the solver followed
         if read is None:
             continue
@@ -1120,13 +1143,22 @@ def _written_later(fn, call) -> Optional[tuple]:
     return None
 
 
+def _table_of(call) -> str:
+    """The table of a query chain: `knex('orders')`, `db.delete(orders)`, `.from(orders)`."""
+    for c in _links(call):
+        args = c.get("args") or []
+        if args and (_method(c) in ("from", "delete", "update", "insert", "knex", "into", "table")):
+            return args[0].get("v") or args[0].get("id") or ""
+    return ""
+
+
 def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping) -> list:
     if access.op == "create" or not access.keys:
         return []
     out = []
     receiver = (call.get("callee") or {}).get("obj")
     name, traced = schemas.of(fn, receiver)
-    label = name or render(receiver or {}) or "a table"
+    label = name or access.table or _table_of(call) or render(receiver or {}) or "a table"
     for entry, where in routes_of(flow, fn):
         reads = _key_reads(where, access, flow)
         if not reads:
@@ -1163,7 +1195,8 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping) -> lis
             notes.append("Whether the route needs a login could not be resolved (JS-AUTHZ-001)")
         only_id = len(access.keys) == 1 and not access.alternative
         # the sinks name a method on anything of the package, so a chain of calls is how they are all reached
-        doubts = [d for d in flow.doubts if "chain of calls" not in d and not (traced and "is not traced" in d)]
+        doubts = [d for d in flow.doubts if "chain of calls" not in d
+                  and not (traced and ("is not traced" in d or "may be more than one function" in d))]
         certain = (op != "read" and state == "protected" and only_id and not doubts and not role
                    and not ties.unread and not ties.user_seen and not ties.hidden and not scoping and not ties.tied)
         if not certain and not role:
@@ -1459,7 +1492,8 @@ def _mass(code, schemas, flow, fn, call, access, routes_of) -> list:
         kind, why = got
         route = entry.route
         doubts = [d for d in flow.doubts if "chain of calls" not in d
-                  and not (traced and ("is not traced" in d or "may be the same object" in d))
+                  and not (traced and ("is not traced" in d or "may be the same object" in d
+                                       or "may be more than one function" in d))
                   and not (why == _OPEN and "passes through" in d)
                   and not ("has a schema" in d and not route.meta.get("schema"))]
         certain = kind == _WHOLE and not doubts
@@ -1578,6 +1612,9 @@ class Exposure:
     def _query(self, fn, call, depth) -> list:
         code, schemas = self.code, self.schemas
         links = _links(call)
+        selected = self._selected(fn, links)
+        if selected is not None:
+            return selected
         reads = [i for i, c in enumerate(links) if _method(c) in _RECORD_READS]
         at = next((i for i in reads if schemas.of(fn, (links[i].get("callee") or {}).get("obj"))[0]), None)
         if at is None:
@@ -1635,6 +1672,20 @@ class Exposure:
         out = [(model.name, fields, traced, line)] if fields else []
         return out + self._related(fn, model, after, options, traced, line)
 
+    def _selected(self, fn, links) -> Optional[list]:
+        """drizzle `db.select().from(users)`: every column of the table. None when it is no such chain."""
+        names = [_method(c) for c in links]
+        if "from" not in names or "select" not in names:
+            return None
+        source = links[names.index("from")].get("args") or []
+        if links[names.index("select")].get("args") or not source:
+            return []  # the columns are named
+        table = self.schemas.get(source[0].get("id") or source[0].get("prop"))
+        if not table or table.library != "drizzle":
+            return []
+        fields = _all_sensitive(self.schemas, table.name)
+        return [(table.name, fields, True, links[0].get("line", 0))] if fields else []
+
     def _imports_database(self, rel) -> bool:
         return any(_DB_PACKAGES.match(i.spec) or i.resolved for i in self.code.model.ir[rel].imports)
 
@@ -1642,10 +1693,10 @@ class Exposure:
         code = self.code
         for key, value, f in (_props(code, fn, options) or ()) if options is not None else ():
             got = _props(code, f, value)
-            if key in ("select", "projection", "attributes") and got is None:
+            if key in ("select", "projection", "attributes", "columns") and got is None:
                 chosen = set(_strings_of(code, f, value))
                 fields = fields & chosen
-            elif key in ("select", "projection"):
+            elif key in ("select", "projection", "columns"):
                 on = {k for k, v, _ in got if (v or {}).get("v") not in (False, 0)}
                 fields = fields & on if on else fields - {k for k, _, _ in got}
             elif key == "omit":
