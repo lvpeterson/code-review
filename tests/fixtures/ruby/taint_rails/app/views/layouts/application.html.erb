@@ -1,0 +1,8 @@
+<html>
+  <body class="<%= params[:theme] %>"> <%# safe: escaped inside quotes %>
+    <div data-size=<%= params[:size] %>></div> <%# sink: RB-XSS-001 %>
+    <%= banner %>
+    <%= divider %>
+    <%= yield %>
+  </body>
+</html>

@@ -343,6 +343,216 @@ more time, at least 5 seconds, over all such methods): sinks that walk reaches
 are REVIEW, sinks behind calls not yet analysed are not reported, and the note
 counts the unfinished methods.
 
+## Cookie, session, token and login rules
+
+These run on every Java project, on production code and configuration. A class or method kept to a
+development or test `@Profile` (`dev`, `develop`, `development`, `local`, `test`, `testing`, `!prod`) is
+REVIEW, also an anonymous class created by one. Any other profile name may be production's, so the finding
+stays certain.
+
+| Id | Reported | REVIEW when |
+|---|---|---|
+| `JAVA-SESS-001` | A servlet `Cookie`, `ResponseCookie` or `NewCookie` sent without `Secure` or `HttpOnly`; `session.cookie.secure` or `http-only` false in configuration, `web.xml` or code | The cookie leaves the code before the flags are known; a flag comes from a value that cannot be read; the name looks like a display preference; `SameSite=None` in configuration without `secure=true` |
+| `JAVA-SESS-002` | Session fixation protection off; a constant remember-me key; an idle timeout over 24 hours or none (low) | The receiver of `setMaxInactiveInterval` is not proven to be a session |
+| `JAVA-SESS-003` | A JWT read without verification whose claims decide who the user is; `Algorithm.none()` used to verify; a custom `JwtDecoder` that builds a `Jwt` unchecked | Every JWT read without verification, also when its claims decide who the user is: another method may have verified the token, so check that. It is medium instead of high when the claims only go back to the caller, a read is only used as a format check, another method of the class, or a caller, verifies, a call that was not read receives the token, a call that takes the request (or is made on the object that gave the token) is tested in a condition or named like a check, or `parse()` has a signing key. Also REVIEW: `unsecured()`; jose4j with the signature check off; replaced validators |
+| `JAVA-SESS-004` | An `authenticate` method that returns an authenticated token on every path and never checks the credentials; an empty `additionalAuthenticationChecks` | It refuses some requests or passes request data on; it serves another token type; `retrieveUser` looks at the request; a password compared with `equals()`; an LDAP bind with authentication `none` |
+| `JAVA-CRY-001` | An encoder for new passwords that is `NoOpPasswordEncoder` or weak, `{noop}` or `{plain}`, a weak default id, BCrypt below 10, few PBKDF2 iterations; a project `PasswordEncoder` that returns the password or a one-call fast digest, as hex or Base64 (hex or Base64 text of a digest hashed again by BCrypt or another encoder is fine) | The encoder only matches old hashes; a Shiro, Commons or Spring one-call hash of a value named like a password; a bare digest passed on as raw bytes, which BCrypt can cut off at a zero byte |
+
+Login cookies deleted with max age 0 are left alone, and so is a CSRF cookie without `HttpOnly`.
+An older `AUTH-006` finding is dropped only where `JAVA-SESS-001` on the same line says at least as
+much, at least as strongly.
+
+What can be missed:
+
+- A flag set inside an `if`, or after the cookie was added, counts as set. A response filter or
+  container setting that adds flags to every cookie is not seen.
+- `Set-Cookie` headers written as text, Shiro `SimpleCookie` and framework cookie builders are not read.
+- Session settings in Spring XML (`session-fixation-protection`), and a session cookie flag that is
+  simply absent, are not findings.
+- A token decoded by hand (split and Base64), and a verification or password comparison whose result
+  is ignored.
+- A decoded token handed back through a lambda, or a parser held in another class or behind another name.
+- A lambda `AuthenticationManager` (or other lambda provider) is not read.
+- An `additionalAuthenticationChecks` that only checks that a password is present.
+- A custom `PasswordEncoder` whose `encode` is more than one return (`MessageDigest` use is left to the
+  crypto checks), and `{noop}` held in a constant.
+- A `UserDetailsService` or filter that skips the password check, and an empty password on a simple
+  LDAP bind.
+- `{noop}` in XML, SQL data or `@Value` defaults. Plain `MessageDigest` use is reported by the crypto checks.
+- Short or written-in signing keys belong to the secrets checks.
+
+## Dependencies (`JAVA-SCA-*`)
+
+Read from the build files, `gradle/libs.versions.toml`, wrapper properties,
+Dockerfiles and the jar files in the tree. Nothing is run or downloaded.
+What could not be read (a dependency notation, a module, a jar or a part of one,
+a damaged data table) is named in a `JAVA-SCA-003` or `JAVA-SCA-006` finding.
+So is a Gradle plugin that is applied but not read (any id outside a fixed list of
+public plugins and the repository's own script plugins, also from an included
+build): what it adds or changes is not checked, and the module's versions are
+REVIEW. Java sources with no build file get one `JAVA-SCA-003` for the project.
+So do sources (outside test folders) that lie under no folder of a build file:
+it names those folders. A POM that lists modules and a Gradle build whose
+settings include projects count only for their own `src/` folder, their listed
+Gradle projects and a `<sourceDirectory>`; other source folders that such a build
+adds in some other way are named too.
+What this misses: sources in the `src/` folder of such a listing build that no
+listed module covers (`src/legacy` next to a listed `src/core`) are not named, so
+nothing says that their dependencies were not checked. The same holds for every
+folder below a root build that lists no modules: it counts as covered, also a
+`legacy/src/main/java` beside the root's `src/main/java`. The other way round, a
+folder outside the project that a build adds (`srcDirs = ['../common']`, a
+`<sourceDirectory>` with `..` or a backslash) may be named although it is built.
+
+| Id | What it reports | REVIEW when |
+|---|---|---|
+| JAVA-SCA-001 | A version with a known advisory in the bundled data (also a committed jar that names its Maven coordinates) | the version may not be the one used: a profile, a Gradle platform or constraint, `dependencyManagement` only, a Boot version that a property or another BOM may change; a `provided` or `system` scope; a profile gives the version property another value; an applied script, convention plugin or force rule may change it; other dependencies of the module were not read; a Gradle build beside the POM; a jar that bundles several libraries or is not named after the one it names |
+| JAVA-SCA-002 | Spring Boot, Spring Framework or Java past its end of support (`data/java_eol.json`) | a Java compile level or tool setting; only a Dockerfile's final `FROM` is certain |
+| JAVA-SCA-003 | Versions that could not be checked, one per module (also ranges and dynamic versions); and one per scan that names what was not compared: everything while there is no advisory data, else packages the data does not cover, test dependencies and parent POMs from outside | always |
+| JAVA-SCA-004 | Dynamic versions (`1.+`, `LATEST`, version ranges) and outside `SNAPSHOT`s | the build is itself a `SNAPSHOT`, a lockfile exists, or the declaration may not apply |
+| JAVA-SCA-005 | A repository, applied script or wrapper download over `http://` (not localhost) | the address comes from `gradle.properties`; `allowInsecureProtocol` with an address that is not read; `mavenLocal()`; a wrapper with no `distributionSha256Sum` (at most one) |
+| JAVA-SCA-006 | `system`-scoped dependencies and jars with no Maven coordinates, one per folder. In a scan where no Java analyzer ran, one line for all committed jars | always |
+
+**Bundled data.** Two extracts, for a selected set of packages only. Every
+package, version or project outside them is named as not checked, and the scan
+note gives the date of the data. Run `--sca` (osv-scanner) for full coverage.
+
+| File | Data of | From | Licence | Changed |
+|---|---|---|---|---|
+| `data/java_advisories.json` | 2026-12-31 | [GitHub Advisory Database](https://github.com/advisories) (GHSA records of the OSV Maven export), credited by a link to each record | [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) | selected packages and fields only; ranges rewritten; summaries shortened |
+| `data/java_boot_versions.json` | 2026-12-30 | `spring-boot-dependencies` POMs of [Spring Boot](https://repo1.maven.org/maven2/org/springframework/boot/spring-boot-dependencies/), releases 2.0.0 to 4.2.1 | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) | versions of selected packages only, as a table |
+
+Boot 1.x is not in the table. Neither is a Jackson version where Boot takes it
+from a `jackson-bom` with a fourth number part (that BOM's number names no
+library version), nor any library Boot manages through another BOM than those of
+Spring Framework, Spring Security, Log4j, Netty and Jackson.
+
+To rebuild the extracts from files you downloaded yourself:
+
+    python -I tools/refresh_java_advisories.py path/to/all.zip     # OSV Maven export
+    python -I tools/refresh_java_boot_versions.py path/to/poms     # spring-boot-dependencies POMs, <version>.pom
+
+What can be missed:
+
+- Test-scope dependencies, build plugins and transitive dependencies are not
+  checked (`gradle.lockfile` is only used to mark dynamic versions REVIEW).
+- A POM or build file that is not part of a module found from the root, and the
+  Gradle build of a directory that also has a POM, are not read for versions.
+  With no `pom.xml` or `build.gradle` at the root and no `.java` file, Java is
+  not detected and no build file is read at all.
+- A repository address built from anything but a literal, a variable of the
+  build or a property of `gradle.properties` or the POMs is not seen.
+- Properties that override a version Spring Boot manages are not applied.
+- Servlet and Jakarta EE API levels are not judged for end of life. The dates are
+  those of [endoflife.date](https://endoflife.date/) on 2026-12-30 (open-source
+  support for Spring); for an old line "before or in" is all the table claims.
+- Jars under build output, test folders and `node_modules` are neither counted
+  nor opened. Jars larger than 100 MB and archives inside a jar are named, not
+  opened, as are jars under `vendor` and `dist`. The wrapper jars are not counted
+  or verified. Where no Java analyzer ran, only the names of the jars are read.
+  With `--language` set to another language nothing is said.
+- Version rules of external (published) Gradle plugins, Maven `settings.xml` and
+  command-line properties are not seen. A repository address that is not read and
+  a Java level written as an unresolved property are not reported. Gradle
+  verification metadata and Maven checksum policy are not checked.
+
+## Object and property rules (the tree-sitter engine)
+
+All four are always REVIEW: the code cannot show what a field means to the
+business (`Todo.status`, `Product.active`, `Doc.hash`). 004, 006 and 009 are
+shown as low: most of them need a person to judge. Where one takes the place of
+an older `IDOR-001` or `MASS-001` of a higher severity, it keeps that one.
+
+- **`JAVA-AUTHZ-004`** -- an object is loaded, changed or deleted by an id from
+  the request and no proof of an ownership check was found.
+- **`JAVA-AUTHZ-006`** -- a role or admin decision read from client input.
+- **`JAVA-AUTHZ-009`** -- request data bound to, or copied onto, a persistent or
+  saved object.
+- **`JAVA-AUTHZ-010`** -- a password, secret or token field in an API response.
+
+Several findings of 004 or 009 with the same cause in one class are one finding,
+placed at the first handler; its text names every handler with its route. The
+older Spring checks still report their own `IDOR-001` or `MASS-001` where no
+finding of these rules names the handler.
+
+### What 004 accepts as proof
+
+Only these. Anything else is reported.
+
+1. A comparison of this object with the current user (from the principal, not the
+   request) that surely refuses: `if (!mine) throw ...` (or a `return` that
+   gives nothing out), or the change inside `if (mine)`. It must hold on every
+   path before the change or the return: not inside another condition, switch
+   case, lambda or `try` with a `catch`, and not joined with something that can
+   skip it (`!force && !mine`). A `finally` block is judged as if the check had
+   not run. The current user is the servlet principal, `SecurityContextHolder`,
+   a principal parameter, followed only by plain getters; a local variable set
+   once from that; a lookup by it (`findByUsername(principal.getName())`); or
+   what a method of the project returns when it has one return that gives just
+   that and reads nothing of the request. A second assignment, a ternary,
+   `orElse` or a converted value (`Long.valueOf(..)`) is not the current user.
+   The checked object and the id it was loaded by must also come from one
+   place: assigned once, and not one of two that a helper may return (by two
+   returns, a switch, or a ternary whose arms may give different objects, also
+   through a local). A user id
+   sent by the client (also a field of the same request object) says nothing
+   about another field. A refusing `return` must be a refusal as a whole, so
+   `.orElse(notFound())` and `o == null ? notFound() : ok(o)` are no check.
+   One lambda counts: `map`, `flatMap` or
+   `ifPresent` directly on the lookup, checking before it gives anything out. A helper counts when it throws on every path, or
+   returns exactly that comparison. A comparison that only sets a value (a flag,
+   a count, `anyMatch`) is no proof.
+2. A lookup or delete that carries the current user
+   (`findByIdAndUserId(id, me.getId())`).
+3. `@PreAuthorize` or `@PostAuthorize` (reads only) that as a whole ties the
+   owner to the principal (`returnObject.owner == authentication.name`, joined
+   only with `and`), with method security on.
+4. A role annotation or URL rule that lets only full administrators in (`ADMIN`,
+   `ROOT`, `SUPERUSER`, `SUPER_ADMIN`; not `TENANT_ADMIN`). A method annotation
+   replaces the class one, also a project annotation that carries a security
+   rule (whose own rule is then not read, so it grants nothing).
+
+So these common safe shapes are reported: an owner-or-admin test or a test of two
+possible owners (`a || b`), `Optional.filter(mine).orElseThrow()`, a permission or public data
+with no owner at all, a check in a custom bean, voter or aspect.
+
+### 009 and 010: what is not reported
+
+- 009: a field is left out when the code sets it, to a value that is not the
+  request's, on every path before every save, or when no MyBatis statement that
+  receives the object names it and the object goes to no unread code (named in a
+  scan note). `@Transient` and `insertable=false, updatable=false` fields are
+  not assignable.
+- 010: a field is left out when the one object returned surely has it set to a
+  constant before the return, or is made with `new` there and never set, and
+  nothing but that object and constants goes out with it. After the blanking the
+  object may only be read or set to constants, and it may have no second name.
+  In a loop or `forEach` body the blanking counts only when no `continue`,
+  `break`, `return` or `throw` stands before it in that body, at any depth.
+  Missed: a jump after the blanking that ends the loop early
+  (`u.setPassword(null); if (..) { break; }`). The later items keep the
+  password, and nothing is reported.
+  Blanking one field says nothing about an object it holds, also not one of the
+  same class.
+- 009: a constant counts only when no later call takes the request object, apart
+  from the save itself.
+
+### What can be missed
+
+- 009: copies are followed through `BeanUtils.copyProperties`, `map`,
+  `convertValue`, `updateValue` and MapStruct methods onto a declared class.
+  Builders, constructors, one-field setters such as `setEnabled(dto.isEnabled())`
+  and a `Map` patched onto an object are not reported.
+- 004: ids inside a request body are seen through getters, record components and
+  `map.get("name")` with a literal name. An object held by a body class counts
+  when the field's class is one of the project. A key that is a constant or a variable,
+  ids taken with a method reference (`map(Item::getId)`) and
+  `map.values()` are not seen.
+- 004: a check still counts when request data was copied onto the checked object
+  before it (`copyProperties(req, order)`); 009 may report the copy.
+- A check is matched by shape, not meaning: a comparison of the wrong field with
+  the current user still counts.
+
 ## Resource, business flow and consumption rules
 
 Request values are followed inside one method and one call away from a route handler.

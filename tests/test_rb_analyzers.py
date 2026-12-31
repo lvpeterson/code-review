@@ -55,7 +55,10 @@ def test_authn_001_and_idor_fire_and_no_auth_001(tmp_path):
     res = RailsAnalyzer(tmp_path).analyze()
     ids = {(f.check_id, f.route.handler_name if f.route else None) for f in res.findings}
     assert ("RB-AUTHN-001", "orders#create") in ids
-    assert any(f.check_id == "IDOR-001" and f.route.path == "/orders/:id" for f in res.findings)
+    found = [(f.check_id, f.severity, f.confidence) for f in res.findings
+             if f.route and f.route.handler_name == "orders#show"]
+    assert [x for x in found if "IDOR" in x[0]] == [("RB-IDOR-001", "medium", "REVIEW")]     # Order.find(params[:id])
+    assert any(f.check_id == "RB-IDOR-001" and f.route.handler_name == "orders#update" for f in res.findings)
     for cls in (RailsAnalyzer, SinatraAnalyzer, GrapeAnalyzer):
         assert not any(f.check_id == "AUTH-001" for f in cls(tmp_path).analyze().findings)
 
@@ -138,7 +141,7 @@ def test_sinatra_routes_and_meta(tmp_path):
     assert "uid" in r.extra_param_names
     assert r.meta["framework"] == "sinatra" and "api_surface" not in r.meta
     assert r.meta["auth"]["state"] in ("unprotected", "unknown")
-    assert any(f.check_id == "IDOR-001" for f in res.findings)
+    assert [(f.check_id, f.line, f.confidence) for f in res.findings if "IDOR" in f.check_id] == [("RB-IDOR-001", 3, "REVIEW")]
 
 
 def test_each_gap_in_exactly_one_result(tmp_path):

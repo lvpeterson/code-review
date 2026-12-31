@@ -21,6 +21,7 @@ Conventions the Grape auth resolver relies on:
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 from dataclasses import dataclass, field, replace
 
 from languages.ruby.engine.deny import expr_tree
@@ -32,7 +33,7 @@ VERBS = ("get", "post", "put", "patch", "delete", "head", "options")
 _API_BASES = ("Grape::API", "Grape::API::Instance")
 _NAMESPACES = ("namespace", "resource", "resources", "group", "segment")
 _FILTERS = ("before", "before_validation", "after_validation")
-_IGNORED_FILTERS = ("after",)
+_AFTER_FILTERS = ("after",)
 _AUTH_DSL = ("http_basic", "http_digest", "auth")
 _WRAPPED_DSL = VERBS + _NAMESPACES + _FILTERS + ("route", "route_param", "prefix", "version", "mount", "helpers")
 _CONST_KEY = re.compile(r"^<const:(.*?)>(#\d+)?$")
@@ -52,6 +53,7 @@ class GrapeRoute:
     helpers: list = field(default_factory=list)
     version: dict = field(default_factory=dict)
     foreign: bool = False         # written inside `X.class_eval` or the like: not a route of `api`
+    afters: list = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,7 @@ class _Ctx:
     versions: tuple = ()          # ((value, using), ...); () means unversioned
     segs: tuple = ()
     filters: tuple = ()
+    afters: tuple = ()
     helpers: tuple = ()
     route_params: tuple = ()
     param_sets: dict = field(default_factory=dict)
@@ -74,6 +77,48 @@ def _lit(e: Expr | None) -> str | None:
 
 def _clean(seg: str) -> str:
     return seg.strip("/")
+
+
+_PLAIN_TYPES = frozenset(("String Symbol Hash Array File JSON Array[String] Array[Symbol] Array[Hash] Set[String] "
+                          "Array[JSON] Rack::Multipart::UploadedFile").split())
+_CLEAN_TYPES = frozenset("Integer Float BigDecimal Date Time Grape::API::Boolean Boolean".split())
+_CLEAN_LIST = re.compile(r"(Array|Set)\[(Integer|Float|BigDecimal|Date|Time)\]")
+
+
+def clean_type(kind: str | None) -> bool:
+    """Grape converts the value to a type that carries no text, or has refused all but a written list of values."""
+    return kind == "Listed" or kind in _CLEAN_TYPES or bool(kind and _CLEAN_LIST.fullmatch(kind))
+
+
+def _listed(project, v: Expr) -> bool:
+    """`values:` can be read and is a fixed list: written, of a constant, or a range of numbers or letters."""
+    from languages.ruby.engine.guards import _fixed
+    if v.kind == "hash":        # `{ except: .. }` is a deny-list
+        if "value" not in v.kwargs or set(v.kwargs) - {"value", "message"}:
+            return False
+        v = v.kwargs["value"]
+    if v.kind == "range":       # a range of strings without an end lists nothing
+        return all(a.kind == "int" for a in v.args) if not any(a.kind == "str" for a in v.args) else \
+            len(v.args) == 2 and all(a.kind == "str" and len(str(a.value)) == 1 for a in v.args)
+    return _fixed(SimpleNamespace(project=project), v)
+
+
+def _validated(project, x: Expr, kind: str | None) -> str | None:
+    """The type of a declared param, or what its validators leave it: "Listed", "Pattern" (an anchored pattern over a
+    harmless class) or "Unread" (a validator or type of which it is not known what gets through)."""
+    values, pattern = x.kwargs.get("values"), x.kwargs.get("regexp")
+    if clean_type(kind):
+        return kind
+    if "coerce_with" in x.kwargs or kind is not None and kind not in _PLAIN_TYPES:
+        return "Unread"
+    if values is not None:
+        return "Listed" if _listed(project, values) else "Unread"
+    if pattern is not None:
+        from languages.ruby.engine.guards import _pattern
+        if pattern.kind == "hash" and "value" in pattern.kwargs:
+            pattern = pattern.kwargs["value"]
+        return "Pattern" if _pattern(SimpleNamespace(project=project), pattern) else "Unread"
+    return kind
 
 
 def _type_text(e: Expr | None) -> str | None:
@@ -255,8 +300,8 @@ class _Walker:
             return self.version(e, ctx, stack)
         elif n in _FILTERS:
             return self.filter(e, ctx)
-        elif n in _IGNORED_FILTERS:
-            pass
+        elif n in _AFTER_FILTERS:     # runs after the endpoint: no part in auth, only in taint
+            return replace(ctx, afters=ctx.afters + ((e.block,) if e.block is not None else ()))
         elif n == "helpers":
             return self.helpers(e, ctx)
         elif n == "params":
@@ -453,7 +498,7 @@ class _Walker:
                         self.gap(x.line, f"grape: {n} param name not a literal")
                         continue
                     full = f"{prefix}[{nm}]" if prefix else nm
-                    out.append((full, t, required))
+                    out.append((full, _validated(self.p, x, t), required))
                     if x.block is not None:
                         out.extend(self.collect_params(x.block, full, None, sets))
             elif n in ("use", "includes"):
@@ -473,7 +518,7 @@ class _Walker:
     def generic_route(self, e: Expr, ctx: _Ctx) -> None:
         verbs: list[str] = []
         first = e.args[0] if e.args else None
-        rest = Expr("call", e.line, name="route", args=e.args[1:], kwargs=e.kwargs, block=e.block)
+        rest = Expr("call", e.line, name="route", args=e.args[1:], kwargs=e.kwargs, block=e.block, dyn_keys=e.dyn_keys)
         if first is None:
             self.gap(e.line, "grape: route without a verb")
             verbs = ["ANY"]
@@ -525,7 +570,7 @@ class _Walker:
                     self._foreign_gap(ctx, e.line, f"route {verb} {full} defined")
                     self.routes.append(GrapeRoute(verb, full, self.api, self.file, e.line, blk.end_line, blk,
                                                   list(params), list(ctx.filters), list(ctx.helpers), dict(ver),
-                                                  ctx.foreign))
+                                                  ctx.foreign, list(ctx.afters)))
 
     # ---- mount ----
     def mount(self, e: Expr, ctx: _Ctx, stack: tuple[str, ...]) -> None:

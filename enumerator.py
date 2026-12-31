@@ -19,6 +19,7 @@ from core.models import ScanResult
 from core.owasp_web import tag_results
 from core.registry import get_analyzer
 from core.unread import terraform_unread, unread_files
+from checks.javaengine import jar_files
 from languages.sql.adapter import scan_run, set_reporting
 from languages import crypto, dotnet, dotnet_legacy, go, infra, java, javascript, php, python, ruby, sql
 
@@ -75,6 +76,15 @@ def enumerate_target(
         unread = unread_files(target_path, results, force_language)
         if unread is not None:
             results.append(unread)
+    if force_language in (None, "java"):
+        with part(results, "scanner", "jar files", "looking for committed jar files",
+                  "whether there are jar files that no check looked at"):
+            # where a Java analyzer ran, it has spoken about them
+            if not any(r.language == "java" and r.framework != "unsupported" and not r.failed for r in results):
+                jars = jar_files.not_checked(target_path)
+                if jars is not None:
+                    _tag([jars])
+                    results.append(jars)
     return results
 
 

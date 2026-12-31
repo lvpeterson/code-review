@@ -46,6 +46,14 @@ class Expr:
     block_pass: "Expr | None" = None
     parts: list["Expr"] = field(default_factory=list)
     safe_nav: bool = False
+    # hash / keyword-argument keys that are expressions (not a symbol, plain string or constant), in source order;
+    # `kwargs` still holds their values under `<expr:line>` names
+    dyn_keys: list["Expr"] = field(default_factory=list)
+
+
+def kw_exprs(e: Expr) -> list[Expr]:
+    """Every expression a hash or a call's keywords evaluate: the dynamic keys and all the values."""
+    return [*e.dyn_keys, *e.kwargs.values()]
 
 
 @dataclass

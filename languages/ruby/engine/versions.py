@@ -17,6 +17,7 @@ class Versions:
     ruby: str | None = None
     sinatra: str | None = None
     grape: str | None = None
+    psych: str | None = None
     sources: dict = field(default_factory=dict)     # framework -> (file, line, description), for the reports
 
 
@@ -65,6 +66,7 @@ def read_versions(root: Path) -> Versions:
                 v.sources["rails"] = ("Gemfile", _line(gemfile, m.start(1)), "rails version from the Gemfile")
     v.sinatra = _locked(v, lock, "sinatra", "sinatra")
     v.grape = _locked(v, lock, "grape", "grape")
+    v.psych = _locked(v, lock, "psych", "psych")
     m = re.search(rf"""config\.load_defaults\s+["']?({_NUM})""", read_text_safe(root / "config" / "application.rb"))
     v.load_defaults = m.group(1) if m else None
 

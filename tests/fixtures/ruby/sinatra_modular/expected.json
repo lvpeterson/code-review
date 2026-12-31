@@ -13,10 +13,10 @@
       "REVIEW"
     ],
     [
-      "IDOR-001",
+      "RB-IDOR-001",
       "app/admin_app.rb",
-      8,
-      null
+      9,
+      "REVIEW"
     ],
     [
       "RB-AUTHZ-002",
