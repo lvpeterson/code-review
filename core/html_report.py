@@ -28,7 +28,7 @@ from core.owasp_web import TITLES as OWASP_TITLES
 from core.paths import extract_path_param_names
 from core.sarif_report import build_sarif
 from core.snippet_secrets import has_credentials, setup_py_hidden
-from core.unknown_auth import route_text, summary_lines
+from core.unknown_auth import count_text, from_tests, route_text, summary_lines
 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
 _SEVERITY_LABEL = {"high": "High", "medium": "Medium", "low": "Low", "info": "Info"}
@@ -328,13 +328,17 @@ def _route_search_blob(route: Route) -> str:
     return _esc(" ".join([route.path, route.handler_name, route.file, " ".join(route.methods)]).lower())
 
 
+_TEST_BADGE = '<span class="badge" title="Only test code makes this route">from test code</span>'
+
+
 def _render_route(route: Route, findings: list[Finding], target_path: Path, language: str, route_id: str) -> str:
     route_findings = _non_auth_findings_for_route(route, findings)
     worst = _worst_severity(route_findings)
 
     method_badges = "".join(f'<span class="method m-{_esc(m.lower())}">{_esc(m)}</span>' for m in route.methods)
     methods_attr = " ".join(m.lower() for m in route.methods)
-    finding_tags = "".join(
+    test_attr = ' data-test="1"' if from_tests(route) else ""
+    finding_tags = (_TEST_BADGE if test_attr else "") + "".join(
         f'<span class="tag sev-{_esc(f.severity)}">{_esc(f.check_id)}</span>' for f in route_findings
     )
     input_html = _render_input_note(route)
@@ -344,7 +348,7 @@ def _render_route(route: Route, findings: list[Finding], target_path: Path, lang
     code_html = _render_code_block(target_path, route, language)
 
     return f"""
-      <details class="route-card sev-{worst}" data-severity="{worst}" data-methods="{_esc(methods_attr)}" data-file="{_esc(route.file)}" data-search="{_route_search_blob(route)}">
+      <details class="route-card sev-{worst}" data-severity="{worst}" data-methods="{_esc(methods_attr)}" data-file="{_esc(route.file)}"{test_attr} data-search="{_route_search_blob(route)}">
         <summary>
           <input type="checkbox" class="review-toggle" data-item-id="{_esc(route_id)}" title="Mark reviewed" aria-label="Mark this route reviewed">
           <span class="methods">{method_badges}</span>
@@ -370,9 +374,9 @@ def _render_group(result: ScanResult, target_path: Path, route_ids: itertools.co
     # would be confusing.
     sorted_routes = sorted(
         result.routes,
-        key=lambda r: _ROUTE_SORT_RANK.get(
+        key=lambda r: (from_tests(r), _ROUTE_SORT_RANK.get(
             _worst_severity(_non_auth_findings_for_route(r, result.findings)), 9
-        ),
+        )),
     )
     routes_html = "".join(
         _render_route(r, result.findings, target_path, result.language, f"route-{next(route_ids)}")
@@ -409,7 +413,7 @@ def _render_group(result: ScanResult, target_path: Path, route_ids: itertools.co
     <section class="group" data-lang="{_esc(result.language)}">
       <h2 class="group-title">{_esc(result.language)} / {_esc(result.framework)}
         {version_html}
-        <span class="count">{len(result.routes)} route{"s" if len(result.routes) != 1 else ""}</span>
+        <span class="count">{len(result.routes)} route{"s" if len(result.routes) != 1 else ""}{count_text(result.routes)}</span>
       </h2>
       {notes_html}
       {gaps_html}
@@ -536,6 +540,8 @@ def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_pa
     if meta.get("path_unknown"):
         methods_badges += ('<span class="badge" title="A wrapper builds the address: the prefix could not be read">'
                            'address may lack a prefix</span>')
+    if from_tests(route):
+        methods_badges += _TEST_BADGE
     if meta.get("unreached"):
         methods_badges += '<span class="badge" title="No include() chain from the root URLconf reaches this route">not reached from ROOT_URLCONF</span>'
     auth_state = meta.get("auth_state")
@@ -637,13 +643,13 @@ def _render_auth_tab(results: list[ScanResult], target_path: Path, item_ids: ite
 
     rows_html = ""
     total_routes = 0
-    for result in results:
-        for route in result.routes:
-            total_routes += 1
-            auth_finding = next(
-                (f for f in result.findings if f.check_id in _AUTH_ROW_IDS and f.route is route), None
-            )
-            rows_html += _render_auth_route_row(route, auth_finding, target_path, result.language)
+    listed = [(result, route) for result in results for route in result.routes]
+    for result, route in sorted(listed, key=lambda x: from_tests(x[1])):
+        total_routes += 1
+        auth_finding = next(
+            (f for f in result.findings if f.check_id in _AUTH_ROW_IDS and f.route is route), None
+        )
+        rows_html += _render_auth_route_row(route, auth_finding, target_path, result.language)
 
     unknown_html = ""
     for result in results:
@@ -1096,7 +1102,7 @@ def render_html(results: list[ScanResult], target_path: Path) -> str:
       <span class="brand-mark">&sect;</span>
       <div>
         <h1>Appsec Review</h1>
-        <p class="meta">{_esc(target_path.name)} &middot; generated {generated_at} &middot; {len(all_routes)} route{"s" if len(all_routes) != 1 else ""}</p>
+        <p class="meta">{_esc(target_path.name)} &middot; generated {generated_at} &middot; {len(all_routes)} route{"s" if len(all_routes) != 1 else ""}{count_text(all_routes)}</p>
       </div>
     </div>
     <div class="topbar-actions">
@@ -1750,6 +1756,8 @@ function applySort() {
   document.querySelectorAll('section.group').forEach(section => {
     const cards = [...section.querySelectorAll('details.route-card')];
     cards.sort((a, b) => {
+      const ta = a.dataset.test || "", tb = b.dataset.test || "";
+      if (ta !== tb) return ta < tb ? -1 : 1;
       const va = sortValue(a, key), vb = sortValue(b, key);
       if (va < vb) return -1;
       if (va > vb) return 1;
