@@ -68,7 +68,9 @@ class PhpCodeAnalyzer(BaseFrameworkAnalyzer):
         login, notes = self._made("findings about the login", lambda: plain_login.findings(
             project, self._pages, self._page_routes, followed), ([], []))
         self._notes += notes + [n for f in self._frameworks for n in f.notes]
-        return first + followed + login + [x for f in self._frameworks for x in f.findings]
+        opened = self._made("open routes that lead to other findings",
+                            lambda: frameworks.reached(self._frameworks, first + followed), [])
+        return first + followed + login + [x for f in self._frameworks for x in f.findings] + opened
 
     def analyze(self) -> ScanResult:
         result = super().analyze()

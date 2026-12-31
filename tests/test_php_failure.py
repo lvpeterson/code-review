@@ -259,10 +259,12 @@ def test_the_list_of_pages_is_never_lost(site, monkeypatch, name):
         (site / "x.php").write_text("<?php\nsession_start();\ninclude $x;\necho 'a';\n", encoding="utf-8")
         before = set(states(parts(site)[0]))
     monkeypatch.setattr(owner, what, boom())
+    php_project._LAST.clear()       # the scan above must leave nothing behind
     code, failed = parts(site)
     assert set(states(code)) >= before and set(states(code)) <= ALL_PAGES | {"/x.php"}
     assert set(states(code).values()) == {"unknown"}
     assert len(failed) == 1 and SECRET not in failed[0]
+    assert {f.file for f in code.findings if f.check_id == "AUTH-001"} >= {path[1:] for path in before}
 
 
 @pytest.mark.parametrize("text, listed", [

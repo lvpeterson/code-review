@@ -136,7 +136,7 @@ BAD = {
     },
     "PHP-CONSUME-001": {
         "sql": f"$r = {CHOSEN}; mysqli_query($c, \"SELECT '$r'\");",
-        "curl": "$r = curl_exec($c); unserialize($r);",
+        "curl": f"$c = curl_init({GET}['u']); $r = curl_exec($c); unserialize($r);",
         "http": f"$r = Http::get({GET}['u']); DB::select('SELECT ' . $r->json('id'));",
         "guzzle": f"$g = new \\GuzzleHttp\\Client(); $r = $g->get({GET}['u']); include $r->getBody();",
         "redirect": f"$r = json_decode({CHOSEN}, true); header('Location: ' . $r['next']);",

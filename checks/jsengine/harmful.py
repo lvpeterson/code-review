@@ -733,12 +733,15 @@ def _bare_modules(p: _Project) -> tuple[set, set]:
     packages: set = set()
     for rel in p.rels:
         ir = p.model.ir[rel]
-        whole = {}  # name -> file
-        loaded = {i.spec: i.resolved for i in ir.imports if i.resolved}
+        whole: dict = {}  # name -> files
+        loaded: dict = {}  # spec -> files
+        for i in ir.imports:
+            if i.resolved:
+                loaded.setdefault(i.spec, set()).add(i.resolved)
         for i in ir.imports:
             for x in i.names:
                 if i.resolved and x.get("local") and x.get("name", x.get("imported")) in ("*", "default"):
-                    whole[x["local"]] = i.resolved
+                    whole.setdefault(x["local"], set()).add(i.resolved)
         here = p.in_file[rel]
         for g, n, up in here:
             if _is_load(n) and n.get("args") and n["args"][0].get("k") == "str":
@@ -747,12 +750,12 @@ def _bare_modules(p: _Project) -> tuple[set, set]:
                 if to and parent.get("k") == "var" and parent.get("name"):
                     whole[parent["name"]] = to
                 elif to and not p.funcs(rel, g, n) and not _by_name(up) and parent.get("k") not in ("expr", "var"):
-                    (packages if _not_a_handler(p, rel, g, n, up) else out).add(to)
+                    (packages if _not_a_handler(p, rel, g, n, up) else out).update(to)
         for g, n, up in here:
             if n.get("k") == "name" and n.get("id") in whole and not p.funcs(rel, g, n) and not _by_name(up) and not _binds(up) \
                     and not (up and up[0][0].get("k") == "var" and up[0][0].get("pattern") and not any(
                         x.get("spread") or x.get("computed") for x in up[0][0]["pattern"].get("props") or [])):
-                (packages if _not_a_handler(p, rel, g, n, up) else out).add(whole[n["id"]])
+                (packages if _not_a_handler(p, rel, g, n, up) else out).update(whole[n["id"]])
     return out, packages
 
 

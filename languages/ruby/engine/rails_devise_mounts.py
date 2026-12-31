@@ -203,6 +203,8 @@ def devise_for(w, c: Expr, scope: Scope, env: dict, file: str) -> None:
             base = _DYNAMIC
         base = (name if base is None else base).strip("/")
         mods, providers = _modules(w, name, class_name, file, c.line)
+        written = class_name or _camelize(singularize(name))
+        model = w.project.resolve_const(written, []) or written
         for mod in mods:
             for verb, suffix, ctl, action in DEVISE_ROUTES[mod]:
                 if skip is not None and ("all" in skip or ctl in skip):
@@ -220,6 +222,7 @@ def devise_for(w, c: Expr, scope: Scope, env: dict, file: str) -> None:
                     for v in verbs:
                         r = w.add(sc, v, sc.path_parts + (base,) + segs, ref, act, file, c.line)
                         r.ctx["devise"] = True
+                        r.ctx["devise_model"] = model
     if c.block is not None:
         w.body(c, sc, env, file)
 

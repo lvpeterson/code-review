@@ -8,7 +8,6 @@ import re
 from dataclasses import replace
 
 from checks.php import tables
-from checks.php.replies import Replies, is_own
 from checks.php.tables import Use
 from checks.php.values import PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN_STATE, Value, concat, is_number, join, judge, lit
 
@@ -64,11 +63,70 @@ def redirect_target(value: Value) -> Value | None:
     return concat([lit(start[found.end():]), *value.parts[1:]])
 
 
-class Sinks(Replies):
+# an address that stays on this site, whatever follows: not on the list of safe forms, so never certain
+_RELATIVE = re.compile(r"(?:/(?![/\\])[^\s]|[?#]|\.{1,2}/|[\w.~-]+[/?#]|[\w-]+\.php)")
+
+
+def _based(value) -> bool:
+    """Whether every way to the address begins with something that is neither written here nor the client's."""
+    if value.either:
+        return all(_based(choice) for choice in value.parts if choice.state == TAINTED)
+    if not value.parts:
+        return False
+    first = value.parts[0]
+    if first.either and all(choice.const is not None for choice in first.parts):
+        return False        # every base is written here, and the walk has judged each
+    return first.state != TAINTED and first.const is None
+
+
+def address_in_doubt(value) -> bool:
+    """Whether a request value in this address may still not choose the server."""
+    start = lead(value)
+    return bool(start and _RELATIVE.match(start)) or _based(value)
+
+
+def unchosen_reply(source: str | None) -> bool:
+    """Whether this is the reply of a server that the request is not known to choose."""
+    return (source or "").startswith(tables.REPLY) and not source.startswith(tables.CHOSEN_REPLY)
+
+
+def picks_server(value) -> bool:
+    """Whether the request surely picks who answers at this address: what SSRF-001 calls certain."""
+    certain = (leaf for leaf, soft in judge(value, Use.URL) if leaf.state == TAINTED and not soft)
+    return any(not unchosen_reply(leaf.source) for leaf in certain) and not address_in_doubt(value)
+
+
+def _is_stored(value) -> bool:
+    """Whether the app has stored a part of this address."""
+    todo = [value]
+    while todo:
+        current = todo.pop()
+        if current.marks & {"record", "fetched", "stored"} \
+                or (current.source or "").startswith(tables.STORED_REPLY):
+            return True
+        todo.extend(current.parts)
+    return False
+
+
+def reply_label(address) -> str | None:
+    """How the reply to a call with this address starts; None: of another server, nothing more is known."""
+    if address is None:
+        return None
+    if picks_server(address):
+        return tables.CHOSEN_REPLY
+    return tables.STORED_REPLY if _is_stored(address) else None
+
+
+class Sinks:
     """Methods of the walker."""
 
-    def reply(self, node, call: str, own: bool = False) -> Value:
-        return self.source(node, f"{tables.OWN_REPLY if own else tables.REPLY}to {call}")
+    def reply(self, node, call: str, label: str | None = None) -> Value:
+        """What an outbound call answered; `label` from `reply_label`."""
+        return self.source(node, f"{label or tables.REPLY}to {call}")
+
+    def handle(self, node, address) -> None:
+        """The curl handle written as `node` got this address. A handle that is not followed stays unknown."""
+        self.handles[self.func, self.text(node)] = reply_label(address)
 
     def _path(self, node, label: str, value: Value, mode: str) -> None:
         self.hit(Use.PATH_WRITE if mode == "w" else Use.PATH_READ, node, label, value)
@@ -88,8 +146,6 @@ class Sinks(Replies):
         """A function of PHP or of a framework, by its name. `arg(position)` is what it gets there."""
         label = f"{name}()"
         self._xml(node, label, values, nodes) if values else None
-        if name in ("curl_init", "curl_setopt", "curl_setopt_array"):
-            self.handle_call(name, node, values, nodes)
 
         def give(use: Use, position: int, kind: str = "") -> None:
             value = arg(position)
@@ -121,12 +177,17 @@ class Sinks(Replies):
                 give(Use.SERIAL, 0, kind)
         elif name == "curl_init":
             give(Use.URL, 0)
+            self.handle(node, arg(0))
+            if node.parent is not None and node.parent.type == "assignment_expression":
+                self.handle(node.parent.child_by_field_name("left"), arg(0))
         elif name == "curl_setopt" and len(nodes) > 2 and self.text(nodes[1]).lstrip("\\") == "CURLOPT_URL":
             give(Use.URL, 2)
+            self.handle(nodes[0], arg(2))
         elif name == "curl_setopt_array" and len(values) > 1:
             for key, value in values[1].fields or ():
                 if key == "CURLOPT_URL":
                     self.hit(Use.URL, node, label, value)
+                    self.handle(nodes[0], value)
         elif name in ("header", "redirect") and values:
             value = redirect_target(values[0]) if name == "header" else values[0]
             if value is not None:
@@ -190,15 +251,15 @@ class Sinks(Replies):
             based = holder.marks & {"based"}
             if url is None:
                 return Value(marks=frozenset({"http"}) | based)
+            asked = None
             if len(values) > url:
                 address = values[url]
                 if based and _BELOW_BASE.match(lead(address) or ""):
                     address = concat([PLAIN_VALUE, lit("/"), address])
                 self.hit(Use.URL, node, label, address)
+                asked = reply_label(address)
             if method != "baseurl":
-                return self.reply(node, label, len(values) > url and not based and holder.state != TAINTED
-                                  and (lead(values[url]) is None or bool(tables.URL_START.match(lead(values[url]))))
-                                  and is_own(values[url]) and not self.unchecked_somewhere())
+                return self.reply(node, label, asked)
             if first is not None and first.state == PLAIN:
                 based = frozenset({"based"})
             return Value(marks=frozenset({"http"}) | based)

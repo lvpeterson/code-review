@@ -220,7 +220,13 @@ is not judged.
   file of classes or functions that only includes besides is no page, nor is one
   whose includes only define things. Files that start with `#!` and Blade views
   are not pages. Files that boot Laravel or Symfony are not judged; the scan
-  note counts them.
+  note counts them. A file that was not read is listed as unknown, with the
+  reason, and so is a file that includes it when it is opened. When the pages
+  cannot be judged at all, every PHP file is listed as unknown.
+  In such an application, pages outside the web root that look like settings or
+  that return a class (migrations) stay in the list, but share one AUTH-001 per
+  application, which names them and asks to check the web root. One with another
+  finding keeps its own.
 - **Protected** means a login is required, not that it is the right one. Only
   these prove it, before anything is printed or done:
   `if (!isset($_SESSION['key']))` or `if (empty($_SESSION['key']))`, with
@@ -271,7 +277,9 @@ is not judged.
   included with `include`, a denial branch that does more than redirect, print
   and call harmless PHP functions (so an included login form, too), and every
   include, call or
-  class that is not one piece of the project's code.
+  class that is not one piece of the project's code. The reason says which login
+  check was seen on the way, or that a test of the session was seen that is not
+  known as a login; neither proves anything.
 - **Unprotected** only when nothing on the way could be a check: the session, a
   cookie, a header, `session_id()` or a password or key taken from the request
   is at most printed or written, never tested, kept or handed on; no call that
@@ -376,7 +384,8 @@ is not judged.
   minutes), so two scans of the same code give the same findings on a
   fast and on a slow computer. After 3.5 million steps no more library
   functions are begun, so a large library is followed only in part, and what
-  only such a function puts in a property is unknown. A scan note names the
+  only such a function puts in a property is unknown, and what it may have
+  changed since it was last walked is for review. A scan note names the
   files, and says which of them may be the app's own code because only a
   licence, a `composer.json` or a folder named `lib` says otherwise. When some
   of the app's own files were not all followed, the report says "Degraded

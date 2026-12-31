@@ -72,7 +72,7 @@ SOURCES = {
     "a referrer": (f"echo json_encode(['id' => {SERVER}['HTTP_REFERER']]);\n", "C"),
     # no JSON, or JSON in a page
     "the body, as it is": (INPUT + "echo $d['id'];\n", "C"),
-    "a reply, as it is": ("$r = curl_exec($c);\necho $r;\n", "C"),
+    "a reply, as it is": (f"$c = curl_init({GET}['u']);\n$r = curl_exec($c);\necho $r;\n", "C"),
     "in an element": (INPUT + "echo '<p>' . json_encode($d) . '</p>';\n", "C"),
     "after an element": (INPUT + "?><h1>a</h1><?php\necho json_encode($d);\n", "C"),
     "after a printed element": (INPUT + "echo '<h1>a</h1>';\necho json_encode($d);\n", "C"),
