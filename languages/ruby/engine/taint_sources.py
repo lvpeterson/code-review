@@ -19,7 +19,7 @@ _SEALED_JARS = frozenset({"signed", "encrypted", "signed_or_encrypted"})
 _HASH_REQUEST_ATTRS = frozenset("params headers query_parameters request_parameters path_parameters GET POST "
                                 "cookies cookie_jar".split())
 _CLIENT_ENV = re.compile(r"^(HTTP_|QUERY_STRING$|CONTENT_TYPE$|rack\.input$|PATH_INFO$|REQUEST_URI$|REQUEST_PATH$|"
-                         r"SCRIPT_NAME$)")
+                         r"SCRIPT_NAME$|omniauth\.(origin|params)$)")     # OmniAuth keeps what the visitor sent
 _SERVED_PATHS = frozenset({"PATH_INFO", "REQUEST_URI", "REQUEST_PATH", "SCRIPT_NAME"})
 
 
@@ -92,6 +92,8 @@ class Sources(Blocks):
         if key.kind not in ("str", "sym") or not isinstance(key.value, str):
             return None
         if recv.tag == "env":
+            if key.value == "omniauth.auth":     # what the provider answered: another service's data
+                return Value({Origin("external", text(e), self.frame.file, e.line): Flow()})
             if not _CLIENT_ENV.match(key.value):
                 return CLEAN
         held = self.nested(e)
