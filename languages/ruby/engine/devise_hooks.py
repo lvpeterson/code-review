@@ -11,6 +11,7 @@ from dataclasses import replace
 
 from languages.ruby.engine.ir import Expr, Stmt, default_stmts
 from languages.ruby.engine.libraries import controller_class, gems
+from languages.ruby.engine.solver_resolve import get_resolver
 from languages.ruby.engine.taint import Env, Frame, Hit, evaluate, mentioned
 from languages.ruby.engine.taint_values import Value
 
@@ -23,6 +24,8 @@ APP_HOOKS = frozenset({"after_sign_in_path_for", "after_sign_out_path_for"})
 # these are given the name of a scope, not a record
 SCOPE_HOOKS = frozenset({"after_sign_out_path_for", "after_omniauth_failure_path_for"})
 UNKNOWN_CALLER = "Devise is not known to call this hook of this controller"
+# these hand a full URL they are given back as it is
+_ASSET_PATHS = frozenset(f"{n}_path" for n in "asset image javascript stylesheet video audio font".split())
 
 
 def _marked(e: Expr | None, hook: str) -> Expr | None:
@@ -79,6 +82,23 @@ def _returns(stmts: list, hook: str) -> None:
             continue
         if x.kind == "other" and x.value == "return":
             x.args = [_marked(a, hook) for a in x.args]
+        todo += [y for y in (x.receiver, x.block_pass, *x.args, *x.parts, *x.kwargs.values()) if y is not None]
+        todo += x.block.body if x.block is not None else []
+
+
+def _in_app(project, stmts: list) -> None:
+    """What a route helper `x_path(..)` is given only fills a route of this application: it cannot name another target.
+    Empty those calls, unless the project has a method of that name."""
+    todo = list(stmts)
+    while todo:
+        x = todo.pop()
+        if isinstance(x, Stmt):
+            todo += [y for y in (x.target, x.expr, x.cond) if y is not None]
+            todo += [*x.then, *x.orelse, *x.ensure, *(s for r in x.rescues for s in r.body)]
+            continue
+        if x.kind == "call" and x.receiver is None and x.name.endswith("_path") and x.name not in _ASSET_PATHS \
+                and not get_resolver(project).by_name(x.name):
+            x.args, x.kwargs = [], {}
         todo += [y for y in (x.receiver, x.block_pass, *x.args, *x.parts, *x.kwargs.values()) if y is not None]
         todo += x.block.body if x.block is not None else []
 
@@ -144,6 +164,7 @@ def hook_hits(project) -> list[Hit]:
         body = deepcopy(m.body)
         _returns(body, m.name)
         _tail(body, m.name)
+        _in_app(project, body)
         frame = Frame(project, cls, False, m.file, "rails", {}, solver.hook, solver.guard, m.partial)
         try:
             result = evaluate(default_stmts(m) + body, frame, _records(project, m))

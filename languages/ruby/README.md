@@ -805,8 +805,14 @@ controller, a parent or a concern, are read as a helper method of the controller
 views call it. A bare `expose :post` is a stored record of the model (`expose :posts`: its records); where the project
 defines `post_params`, also what those build (REVIEW). With any other option, argument or block parameter, a call of it is
 never certain and a gap names it; so is a name that is not literal, or a bare one with no model. Ownership of the record a
-bare `expose` looks up is not judged. A name that is also set with `self.u =` is read back and never certain. Nor is a name exposed twice in one class, or any
-`expose` in a project whose Gemfile and lockfile do not name `decent_exposure`.
+bare `expose` looks up is not judged.
+
+A name may have several values: each `expose` of it anywhere in the hierarchy of a controller that has it, and what
+`self.u =` assigns there. Each is judged by itself, the findings are united, and none is certain; this holds too where
+Ruby would take only one, as when a subclass exposes a parent's name again. Nor is any `expose` certain in a project
+whose Gemfile and lockfile do not name `decent_exposure`. Limits: where one value is a record and another is request
+data, a column read off the name is judged on the request data only; `self.u, other = ..` is not read as an assignment
+of `u`.
 
 **Devise path hooks.** With `devise` in the project, every value returned by `after_sign_in_path_for`,
 `after_sign_out_path_for`, `after_sign_up_path_for`, `after_inactive_sign_up_path_for`, `after_update_path_for`,
@@ -814,7 +820,9 @@ bare `expose` looks up is not judged. A name that is also set with `self.u =` is
 `after_accept_path_for` or `after_invite_path_for` of a controller is judged as a `redirect_to` target (RB-REDIR-001).
 It is certain in a subclass of a Devise controller, and for sign in and sign out also in what
 `ApplicationController` has; otherwise REVIEW (Devise's controllers define the other hooks themselves). A column of the
-record the hook is given, or of another record, is stored data and only REVIEW. An instance variable the hook reads but
+record the hook is given, or of another record, is stored data and only REVIEW; given to a `*_path` route helper it
+stays inside the application and is not reported (a `*_url` helper is). A column that cannot name a host in practice, such
+as an e-mail address or an enum, is reported like any text column. An instance variable the hook reads but
 does not set is not followed, and is named in a gap.
 
 ### Rules

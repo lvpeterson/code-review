@@ -165,3 +165,24 @@ def test_a_stored_column_of_another_record_is_review(tmp_path):
 ])
 def test_the_record_itself_and_routes_are_quiet(tmp_path, files, body):
     assert found(tmp_path, body, files=files) == []
+
+
+@pytest.mark.parametrize("files", [USER, {}], ids=["model", "no model"])
+@pytest.mark.parametrize("body", [
+    "    user_path(resource.slug)",
+    "    dashboard_path(slug: resource.slug)",
+    "    path = user_path(resource.slug)\n    path",
+    "    return edit_team_path(resource.team) if resource.team\n    root_path",
+])
+def test_a_route_helper_keeps_a_column_inside_the_app(tmp_path, files, body):
+    assert found(tmp_path, body, files=files) == []
+
+
+@pytest.mark.parametrize("body", [
+    "    root_url(host: resource.slug)",
+    "    resource.link || root_path",
+    "    user_path(resource.slug) && resource.link",
+    "    landing_path(1)\n  end\n  def landing_path(n)\n    User.first.link",
+])
+def test_a_column_that_names_the_target_is_still_review(tmp_path, body):
+    assert found(tmp_path, body, files=USER) == [("RB-REDIR-001", "REVIEW")]
