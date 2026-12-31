@@ -282,6 +282,29 @@ def test_plain_http_is_never_certain(tmp_path, imported, body):
     assert (f.check_id, f.confidence, f.severity) == ("JAVA-CRY-003", "REVIEW", "high")
 
 
+INSIDE = 'client.get().uri("http://auth-service/x").header("Authorization", p).retrieve()'
+PUBLIC = f'client.get().uri("{HTTP}").header("Authorization", p).retrieve()'
+
+
+@pytest.mark.parametrize("body", [
+    f"var r = dev ? {INSIDE} : {PUBLIC};",
+    f"var r = dev ? {PUBLIC} : {INSIDE};",
+    f"{INSIDE}; {PUBLIC};",
+    f"{PUBLIC}; {INSIDE};",
+    'var r = dev ? rest.getForObject("http://svc:Zq8vT2mKd9@auth-service/x", String.class) : '
+    'rest.getForObject("http://svc:Zq8vT2mKd9@api.acme-corp.io/v1", String.class);',
+])
+def test_the_public_host_of_a_line_is_the_one_reported(tmp_path, body):
+    (f,) = [f for f in scan(tmp_path, java(body)) if f.check_id == "JAVA-CRY-003"]
+    assert (f.confidence, f.severity) == ("REVIEW", "high") and "http://api.acme-corp.io" in f.description
+
+
+def test_the_proven_address_of_a_line_is_the_one_reported(tmp_path):
+    body = f'audit.note("http://docs.acme-corp.io/help"); {PUBLIC};'
+    findings = [f for f in scan(tmp_path, java(body)) if f.check_id == "JAVA-CRY-003"]
+    assert len(findings) == 1 and "http://api.acme-corp.io" in findings[0].description
+
+
 def test_container_name_is_review_low(tmp_path):
     (f,) = scan(tmp_path, java('client.get().uri("http://auth-service/x").header("Authorization", p);'))
     assert (f.check_id, f.confidence, f.severity) == ("JAVA-CRY-003", "REVIEW", "low")

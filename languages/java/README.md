@@ -372,7 +372,7 @@ constant that holds its own name (`PASSWORD = "password"`); and a `token` value 
 `Authorization` header, basic or bearer auth, a password or token form field. It is always REVIEW, never certain:
 two requests in one method, or a URL set on a body object, can look like one request over plain HTTP. Check that the
 `http://` URL is where the request with the credentials goes. It is REVIEW (low) for one-word and `.local` /
-`.internal` host names. XML namespaces, query and form values, `localhost` and loopback addresses are not reported.
+`.internal` host names. Of several such URLs on one line one is reported, a public host before an inside one. XML namespaces, query and form values, `localhost` and loopback addresses are not reported.
 
 **JAVA-CRY-004** reports an HMAC signing key written in the source (auth0, JJWT, Nimbus), and a key from config that
 is shorter than the algorithm needs (JJWT reads a `String` key as base64). A short `jwt` key in config with no use

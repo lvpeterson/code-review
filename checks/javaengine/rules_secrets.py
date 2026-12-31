@@ -214,7 +214,8 @@ class _Out:
         self.replaced: set[tuple[str, int]] = set()   # initial values of fields that something else sets
         self.reported: dict[tuple[str, str], list] = defaultdict(list)     # (file, value): [(line, certain)]
 
-    def add(self, check_id, severity, title, text, file, line, confidence, value=None):
+    def add(self, check_id, severity, title, text, file, line, confidence, value=None, weight=0):
+        """`weight`: of several JAVA-CRY-003 on one line the heaviest stays."""
         if (file, line) in self.replaced and check_id != "JAVA-CRY-003":
             if check_id == "JAVA-SEC-001":
                 severity = "medium"
@@ -223,7 +224,7 @@ class _Out:
         if value is not None:
             self.reported[(file, value)].append((line, confidence is None))
         key = (file, line, check_id == "JAVA-CRY-003")
-        rank = (confidence is None, check_id == "JAVA-CRY-004")
+        rank = (confidence is None, check_id == "JAVA-CRY-004", weight)
         old = self.found[key].get(value)
         if old is None or rank > old[0]:
             self.found[key][value] = (rank, check_id, severity, title, text, confidence)
@@ -1201,7 +1202,8 @@ def _plain_http(code, out) -> None:
                 why = " The http:// text is not shown to be the address of the request: check where it is sent."
             out.add("JAVA-CRY-003", "low" if inside_network else "high", "Credentials sent over plain HTTP",
                     f"A request to http://{host} carries credentials ({'in the URL' if own else 'header or form'}). "
-                    f"Anyone on the path can read them. Use https.{why}", site.file, site.line, "REVIEW")   # never certain
+                    f"Anyone on the path can read them. Use https.{why}", site.file, site.line, "REVIEW",   # never certain
+                    weight=0 if inside_network else 2 if address and linked else 1)
 
 
 def check(model, routes) -> list:
