@@ -278,3 +278,18 @@ def test_idor_helpers_are_not_objects_and_a_user_name_is_no_owner(tmp_path):
                                "C": controller("""
  @PostMapping("/a/{id}") public void a(@PathVariable Long id) { Util.a(id); }""")}), "JAVA-AUTHZ-004")
     assert found == []
+
+
+def test_an_allow_list_with_a_sensitive_field_protects_nothing(tmp_path):
+    (f,) = of(scan(tmp_path, {**_USERS, "C": controller("""
+ @InitBinder void init(org.springframework.web.bind.WebDataBinder b) { b.setAllowedFields("name", "role"); }
+ @PostMapping("/b") public void b(@ModelAttribute User user) { users.save(user); }""", "UserRepo users;")}),
+        "JAVA-AUTHZ-009")
+    assert f.confidence is None
+
+
+def test_a_role_used_only_to_filter_a_read_is_review(tmp_path):
+    (f,) = of(scan(tmp_path, {"C": controller("""
+ @GetMapping("/a") public Object a(@RequestParam String role) {
+   if ("admin".equals(role)) { return products.findAll(); } return null; }""")}), "JAVA-AUTHZ-006")
+    assert f.confidence == "REVIEW"

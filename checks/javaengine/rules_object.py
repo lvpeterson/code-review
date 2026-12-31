@@ -1028,14 +1028,33 @@ def _idor(p: _Project, handlers: list) -> list:
 _MASS = "Mass assignment: request data bound to a persistent object"
 
 
-def _allowed_fields(p: _Project, t) -> tuple[bool, bool]:
-    """(setAllowedFields, setDisallowedFields) in the controller's or an advice's @InitBinder."""
+def _binder(p: _Project, t, param) -> tuple:
+    """(names in setAllowedFields, or None without an allow list; whether it could be read;
+    whether there is a deny list) for one bound parameter of a controller."""
     types = [t, *p.index.supertypes(t)]
     types += [x for f in p.model.files for x in iter_types(f)
               if _ann(x.annotations, "ControllerAdvice", "RestControllerAdvice")]
-    names = {s.name for x in types for m in x.methods if _ann(m.annotations, "InitBinder") and id(m) in p.bodies
-             for s in p.bodies[id(m)].calls}
-    return "setAllowedFields" in names, "setDisallowedFields" in names
+    allowed, readable, denied = None, True, False
+    for x in types:
+        for m in x.methods:
+            a = _ann(m.annotations, "InitBinder")
+            if a is None or id(m) not in p.bodies:
+                continue
+            value = a.args.get("value")
+            names = p.index.string_values(value, p.index.file_of(x), x) if value else None
+            if names and param.name not in names and \
+                    _simple(param.type).lower() not in [n.lower() for n in names]:
+                continue
+            for s in p.bodies[id(m)].calls:
+                if s.name == "setDisallowedFields":
+                    denied = True
+                elif s.name == "setAllowedFields":
+                    allowed = allowed or set()
+                    for arg in s.args:
+                        got = sites.strings(s, arg, p.model)
+                        readable = readable and got is not None
+                        allowed |= set(got or [])
+    return allowed, readable, denied
 
 
 def _mass(p: _Project, handlers: list) -> list:
@@ -1049,12 +1068,15 @@ def _mass(p: _Project, handlers: list) -> list:
             saved = [mapper for key, mapper in r.saves if key == param.name]
             always = {_flat(n) for n, ok in r.sets.get(param.name, {}).items() if ok}
             fields = [n for n in p.sensitive(t, form) if _flat(n) not in always]
-            allowed, denied = _allowed_fields(p, h.t) if form else (False, False)
-            if allowed:
-                continue
+            allowed, readable, denied = _binder(p, h.t, param) if form else (None, True, False)
+            if allowed is not None:
+                if readable:
+                    fields = [n for n in fields if n in allowed or f"{n}.*" in allowed]
+                    if not fields:
+                        continue
             listed = ", ".join(fields[:6])
             if entity:
-                certain = bool(fields and saved and not h.admin and not denied)
+                certain = bool(fields and saved and not h.admin and not denied and readable)
                 text = f"`{param.name}` binds the persistent class {t.name} from the request"
                 if fields:
                     text += f"; a client can set {listed}"
@@ -1062,6 +1084,8 @@ def _mass(p: _Project, handlers: list) -> list:
                     ". Where it is saved was not found; check what is stored from it."
                 if h.admin:
                     text += " The route is for administrators only."
+                if not readable:
+                    text += " The setAllowedFields list could not be read."
                 if denied:
                     text += " setDisallowedFields is a deny list; check that it names every such field."
                 severity = "high" if certain else "medium" if fields else "low"
@@ -1116,7 +1140,7 @@ _ROLE_INPUT = re.compile(r"(?i)role|admin|privilege|superuser|usertype|user_type
 _WHO_INPUT = re.compile(r"(?i)user|name|login|email")
 _GATEWAY = re.compile(r"(?i)^(x-forwarded|x-auth|x-remote|x-authenticated|remote[-_]user)")
 _PRIVILEGED = re.compile(r"^(delete|remove|update|save|insert|create|grant|revoke|set|add|reset|approve|"
-                         r"find|get|list|select|load|export|execute|promote|disable|enable|drop|purge|run)")
+                         r"export|execute|promote|disable|enable|drop|purge)")
 _WRAPPERS = {"toString", "trim", "toLowerCase", "toUpperCase", "parseBoolean", "valueOf", "getFirst"}
 
 
@@ -1274,7 +1298,8 @@ def _client_roles(p: _Project, routes: list) -> list:
                         guards_ = _privileged(allowed) or _leaves(refused, "throw") \
                             or (negated and _leaves(then, "throw", "return"))
                     gateway = filtering or (header and _GATEWAY.match(name))
-                    certain = (named or header) and guards_ and not gateway
+                    admins = any(_admin(n, v) for n, v in _expressions(p, body.t, body.m))
+                    certain = (named or header) and guards_ and not gateway and not admins
                     line = c.get("line") or s.get("line") or body.m.line
                     found.setdefault((body.f.path, line), (certain, name, header, literal, gateway, body.m.name))
             for key in ("body", "then", "else", "resources", "fin", "catches", "cases", "init"):
