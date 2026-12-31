@@ -29,6 +29,7 @@ JOIN_BUDGET = 40_000_000  # traces joined, whatever the number of nodes
 NODES_EACH = 400  # and this many for each function, where that is more
 MAX_EXPR_DEPTH = 120
 MAX_FLOWS_PER_SITE = 20
+GAPS_APART = 3  # from so many more of one kind in a file, its gaps are listed as one
 _TURNS = {1: 6, 2: 2}  # walks of a loop body, by how deeply it is nested
 _DEAD = "the code at this place cannot run as written"
 
@@ -1019,8 +1020,18 @@ def flows(model, routes: list, sinks, sanitizers=None, models=None) -> list[Flow
 
 
 def gaps(model) -> list[tuple[str, int, str]]:
-    """(file, line, why) of what the data-flow analysis did not follow."""
-    out = set(model.cache.get("js_taint_gaps", {}))
+    """(file, line, why) of what the data-flow analysis did not follow. A reason that holds for more than
+    a few functions of a file is given once, at the first, with the lines of the others."""
+    lines: dict = {}
+    for rel, line, why in model.cache.get("js_taint_gaps", {}):
+        lines.setdefault((rel, why), set()).add(line)
+    out = set()
+    for (rel, why), found in lines.items():
+        first, *others = sorted(found)
+        if len(others) < GAPS_APART:
+            out.update((rel, line, why) for line in found)
+        else:
+            out.add((rel, first, f"{why}. The same holds in this file at lines {', '.join(map(str, others))}"))
     for rel, f in model.ir.items():
         if f.too_deep:
             out.add((rel, 1, "part of the file is nested too deeply to read; flows through it may be missing"))

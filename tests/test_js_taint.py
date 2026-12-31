@@ -967,3 +967,13 @@ def test_functions_that_call_each_other_with_nested_options_settle(tmp_path, js_
     from checks.jsengine.taint_tables import SINKS
     assert any(f.source for f in taint.flows(model, routes, SINKS))
     assert not taint.gaps(model)
+
+
+def test_many_gaps_of_one_file_are_one_line(tmp_path):
+    (tmp_path / "a.js").write_text("const a = 1;\n", encoding="utf-8")
+    model = project.get_model(tmp_path)
+    model.cache["js_taint_gaps"] = {("a.js", n, "not followed"): None for n in (9, 2, 5, 7)} | {
+        ("a.js", 3, "did not settle"): None, ("b.js", 1, "not followed"): None, ("b.js", 4, "not followed"): None}
+    assert taint.gaps(model) == [
+        ("a.js", 2, "not followed. The same holds in this file at lines 5, 7, 9"), ("a.js", 3, "did not settle"),
+        ("b.js", 1, "not followed"), ("b.js", 4, "not followed")]
