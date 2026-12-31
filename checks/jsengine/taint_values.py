@@ -227,6 +227,24 @@ def member(v: Val, name: str) -> Val:
     return join(got, extra) if extra is not None else got
 
 
+UNPLACED = "which argument the spread hands on is not followed"
+
+
+def any_one(v: Val) -> Val:
+    """One element of the list `v`, taken at a position that is not followed. From a list with several
+    positions it is in doubt; of a parameter the caller is asked the same (`?` in the path)."""
+    if v.obj is not None:
+        return elements(v)
+    if v.fields is None:
+        return Val(_one_of(v.traces, "?"), v.unk, funcs=v.funcs, syms=v.syms, cls=v.cls)
+    got = join_all(v.fields.values())
+    if sum(k == "*" or k.isdigit() for k in v.fields) > 1:
+        got = doubt(got, UNPLACED)
+    if not v.closed:
+        got = join(got, Val(_one_of(v.traces, "?"), v.unk))
+    return got
+
+
 def elements(v: Val) -> Val:
     """Any element or property of `v`."""
     if v.fields is not None:
@@ -240,12 +258,12 @@ def elements(v: Val) -> Val:
     return Val(_one_of(v.traces), v.unk, funcs=v.funcs, syms=v.syms, cls=v.cls)
 
 
-def _one_of(traces: dict) -> dict:
+def _one_of(traces: dict, mark: str = "*") -> dict:
     """The traces of one element: of a parameter, the caller knows which elements there are."""
     out: dict = {}
     for t in traces.values():
         if t.src[0] == "p" and len(t.path) < MAX_PATH and t.shape not in (TEXT, STRMAP):
-            t = t._replace(path=t.path + ("*",))
+            t = t._replace(path=t.path + (mark,))
         elif t.whole:
             t = t._replace(whole=False)
         add(out, t)
@@ -381,7 +399,7 @@ def substitute(v: Val, fid: str, args: list, depth: int = 0, pick=lambda a, whol
     def arg(t):
         a = args[t.src[2]] if t.src[2] < len(args) else CONST
         for name in t.path:
-            a = elements(a) if name == "*" else member(a, name)
+            a = elements(a) if name == "*" else any_one(a) if name == "?" else member(a, name)
         return pick(a, t.whole and t.shape == ANY)
 
     if len(v.traces) == 1 and v.fields is None and v.unk is None:

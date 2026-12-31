@@ -601,3 +601,46 @@ def test_spread_arguments(tmp_path, js_mode, setup, body, want):
         assert _scan(tmp_path, _HELPED + setup, body)
     else:
         _judged(tmp_path, js_mode, setup, body, want)
+
+
+# -- a helper that unpacks the arguments it was given -------------------------
+
+_UNPACKS = {
+    "destructured": "const run = (...args) => { const [text, params] = args; db.query(text, params); };",
+    "with_a_default": "const run = (...args) => { const [sql, values = []] = args; db.query(sql, values); };",
+    "in_the_parameter": "const run = (...[text, params]) => db.query(text, params);",
+    "shifted": "const run = (...args) => { const text = args.shift(); db.query(text, ...args); };",
+    "shifted_twice": "function run(...args) { const text = args.shift(); const p = args.shift(); db.query(text, p); }",
+    "at": "const run = (...args) => db.query(args.at(0), args.at(1));",
+    "sliced": "const run = (...args) => db.query(args.slice(0, 1)[0], ...args.slice(1));",
+}
+_SHIFTS = ("shifted", "shifted_twice")
+
+
+@pytest.mark.parametrize("kind", _UNPACKS)
+def test_bound_values_are_not_certain_when_a_helper_unpacks_them(tmp_path, js_mode, kind):
+    found = _scan(tmp_path, _HELPED + _UNPACKS[kind], f"run({_BOUND});")
+    assert all(f.confidence == "REVIEW" for f in found), [(f.line, f.description) for f in found]
+
+
+@pytest.mark.parametrize("kind", _UNPACKS)
+def test_built_text_is_reported_when_a_helper_unpacks_it(tmp_path, js_mode, kind):
+    # alone, there is only one argument it can be
+    _judged(tmp_path / "alone", js_mode, _UNPACKS[kind], f"run({_BUILT});", "JS-INJ-001")
+    # which one `shift` takes of several is not followed
+    _judged(tmp_path / "first", js_mode, _UNPACKS[kind], f"run({_BUILT}, [1]);",
+            "REVIEW" if kind in _SHIFTS else "JS-INJ-001")
+
+
+@pytest.mark.parametrize("run", [
+    "function run(list) { const [text, params] = list; db.query(text, params); }",
+    "function run(list) { const text = list.shift(); db.query(text, ...list); }",
+    "function run(list) { db.query(list.pop(), list); }",
+    "function inner(list) { db.query(list.shift(), list); }\nfunction run(list) { inner(list); }",
+])
+def test_a_list_parameter_that_is_unpacked(tmp_path, js_mode, run):
+    found = _scan(tmp_path / "bound", _HELPED + run, f"run([{_BOUND}]);")
+    assert all(f.confidence == "REVIEW" for f in found), [(f.line, f.description) for f in found]
+    _judged(tmp_path / "text", js_mode, run, f"run([{_BUILT}]);", "JS-INJ-001")
+    # request data taken from a list of its own is as certain as before
+    _judged(tmp_path / "request", js_mode, run, "run(req.body.list);", "JS-INJ-001")

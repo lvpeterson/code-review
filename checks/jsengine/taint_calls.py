@@ -48,7 +48,7 @@ _TELLING = {"$queryRawUnsafe", "$executeRawUnsafe", "whereRaw", "andWhereRaw", "
 _SPREAD = 8
 # methods that move the elements of a list to other positions
 _MOVES = {"shift", "unshift", "splice", "reverse", "sort", "toSorted", "toReversed", "toSpliced"}
-_UNPLACED = "which argument the spread hands on is not followed"
+_UNPLACED = V.UNPLACED
 _ENCODERS = {"encodeURIComponent", "encodeURI", "escape"}
 # Node functions that only build a new value from their arguments
 _PURE = {("path", "join"), ("path", "resolve"), ("path", "relative"), ("path", "dirname"), ("path", "extname"),
@@ -622,7 +622,13 @@ class Calls:
         if prop in _PASS:
             if recv.obj is not None:
                 return None
-            out = V.elements(recv) if prop in ("get", "pop", "shift", "at") else V.flat(recv)
+            if prop in ("pop", "shift", "at") and _from_parameters(recv):
+                # which of a helper's arguments it is, is not followed; `at(0)` also names its position
+                out, n = V.any_one(recv), first.lit
+                if prop == "at" and type(n) in (int, float) and n >= 0 and n == int(n):
+                    out = V.join(V.member(recv, str(int(n))), out)
+            else:
+                out = V.elements(recv) if prop in ("get", "pop", "shift", "at") else V.flat(recv)
             if prop in ("get", "getAll") and args:
                 out = out.with_(unk=recv.unk)
             return out
@@ -1003,7 +1009,7 @@ class Calls:
                         continue
                     name = fn.params[t.src[2]].name if t.src[2] < len(fn.params) else None
                     if name in _REQUEST_NAMES and t.path and t.path[0] in _REQUEST_PARTS:
-                        text = ".".join((name,) + t.path)
+                        text = ".".join((name,) + t.path).replace("?", "*")
                         why = f"this function is not known to handle a route; `{name}` is taken as a request from its name"
                         got = t._replace(src=("s", text), source=(rel, fn.line, text), path=(),
                                          doubts=t.doubts | {why},
@@ -1046,7 +1052,7 @@ def _shifted(v: V.Val) -> V.Val:
     if v.obj is not None or not any(t.src[0] == "p" for t in v.traces.values()):
         return v
     fields = dict(v.fields or {})
-    fields["*"] = V.join(fields.get("*", V.CONST), V.elements(v))
+    fields["*"] = V.join(fields.get("*", V.CONST), V.any_one(v))
     return v.with_(fields=fields)
 
 

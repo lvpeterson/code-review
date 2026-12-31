@@ -520,7 +520,13 @@ class Solver:
                 if item.get("k") == "spread":
                     self.bind_pattern(frame, state, item.get("e") or {}, _shifted(value) if i else value, line)
                 else:
-                    part = value.fields[str(i)] if value.fields and str(i) in value.fields else V.elements(value)
+                    if value.fields and str(i) in value.fields:
+                        part = value.fields[str(i)]
+                    elif value.obj is None and any(x.src[0] == "p" for x in value.traces.values()):
+                        # what a helper was given: its position there, and any other in doubt
+                        part = V.join(V.member(value, str(i)), V.any_one(value))
+                    else:
+                        part = V.elements(value)
                     self.bind_pattern(frame, state, item, part, line)
         elif k == "spread":
             self.bind_pattern(frame, state, pattern.get("e") or {}, value, line)
