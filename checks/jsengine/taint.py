@@ -16,7 +16,7 @@ from checks.jsengine import project
 from checks.jsengine import taint_doubts as D
 from checks.jsengine import taint_values as V
 from checks.jsengine.common import read_lines
-from checks.jsengine.taint_calls import Calls
+from checks.jsengine.taint_calls import Calls, _shifted
 from checks.jsengine.taint_scope import Program
 from checks.jsengine.taint_sources import Request, decorated, entries, handler_params
 from checks.jsengine.taint_types import Flow, Model, Sanitizer, Sink
@@ -505,7 +505,7 @@ class Solver:
         elif k == "arr":
             for i, item in enumerate(pattern.get("items") or []):
                 if item.get("k") == "spread":
-                    self.bind_pattern(frame, state, item.get("e") or {}, value, line)
+                    self.bind_pattern(frame, state, item.get("e") or {}, _shifted(value) if i else value, line)
                 else:
                     part = value.fields[str(i)] if value.fields and str(i) in value.fields else V.elements(value)
                     self.bind_pattern(frame, state, item, part, line)
@@ -898,15 +898,26 @@ class Solver:
                 if value.fields is not None and value.closed:
                     fields.update(value.fields)
                 else:
-                    traces, unk = V.flatten(value)
-                    out = out.with_(traces={**out.traces, **traces}, unk=out.unk or unk, closed=False)
+                    # a copy: each value stays under its own name
+                    v = value if value.obj is None else V.join(value.obj.whole(), value.with_(obj=None))
+                    traces = dict(out.traces)
+                    for t in v.traces.values():
+                        V.add(traces, t)
+                    out = out.with_(traces=traces, unk=out.unk or v.unk, closed=False)
                     out.fields = fields
+                    for name, got in (v.fields or {}).items():
+                        if name in fields:
+                            fields[name] = V.join(fields[name], got)
+                        elif len(fields) < V.MAX_FIELDS:
+                            fields[name] = got
+                        else:
+                            extra.append(got)
             elif key is None or len(fields) >= V.MAX_FIELDS:
                 extra.append(value)
             else:
                 fields[key] = value
         if extra:
-            fields["*"] = V.join_all(extra)
+            fields["*"] = V.join(fields.get("*", V.CONST), V.join_all(extra))
         return out
 
     def binary(self, frame, state, e) -> V.Val:
