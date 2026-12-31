@@ -1068,7 +1068,7 @@ def _detect_spring_version(target_path) -> tuple[str, str, str, int, str] | None
         if parent_match and "spring-boot-starter-parent" in parent_match.group("block"):
             version_match = _POM_VERSION_TAG_RE.search(parent_match.group("block"))
             if version_match:
-                offset = parent_match.start() + version_match.start()
+                offset = parent_match.start("block") + version_match.start()
                 return "Spring Boot", version_match.group(1), relative_file, _line_of(text, offset), "spring-boot-starter-parent parent POM"
 
     gradle_files = _by_depth(target_path, iter_named_files(target_path, ("build.gradle", "build.gradle.kts")))

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import zipfile
 
 import pytest
@@ -158,7 +159,7 @@ def test_one_review_for_versions_from_outside(tmp_path, table):
     text = pom(dep("org.example", "lib") + dep("org.example", "b") + dep("org.example", "c", "${nowhere}")
                + dep("org.springframework.boot", "spring-boot-starter-web"), parent("3.5.0"))
     found, _ = scan(tmp_path, {"pom.xml": text})
-    (f,) = of(found, 3)
+    (f,) = [x for x in of(found, 3) if x.title.startswith("Dependency versions")]
     assert f.confidence == "REVIEW" and "2 dependency version(s) come from outside" in f.description
     assert "spring-boot-starter-parent:3.5.0" in f.description and "org.example:c" in f.description
     assert "Advisories are on file for: org.example:lib" in f.description
@@ -355,3 +356,264 @@ def test_refresh_boot_versions_reads_local_poms(tmp_path, monkeypatch):
     assert refresh_java_boot_versions.main([str(tmp_path / "poms")]) == 0
     got = json.loads((tmp_path / "boot.json").read_text(encoding="utf-8"))["boot"]["9.9.0"]
     assert got["org.yaml:snakeyaml"] == "2.1" and got["org.springframework:spring-web"] == "6.9"
+
+
+# -- review round 1 ------------------------------------------------------------------------------------------------
+LOG4J = ("org.apache.logging.log4j", "log4j-core")
+LOG4J_NAME = ":".join(LOG4J)
+
+
+def gradle(line, extra=""):
+    return extra + "dependencies {\n    " + line + "\n}\n"
+
+
+@pytest.mark.parametrize("files", [
+    {"build.gradle": "sourceCompatibility" + " " * 40000 + "x\n"},
+    {"build.gradle": "id" + " " * 40000 + "x\nid('org.springframework.boot')" + " " * 40000 + "x\n"},
+    {"pom.xml": pom(dep("org.example", "lib", "${" * 20000))},
+])
+def test_long_lines_stay_fast(tmp_path, files):
+    root = tmp_path / "app"
+    write_tree(root, files)
+    model = fresh_model(root)
+    start = time.time()
+    sca.check(model, [])
+    assert time.time() - start < 10
+
+
+@pytest.mark.parametrize("files", [
+    {"pom.xml": pom(dep(*LOG4J, "[2.14.1]"))},
+    {"build.gradle": gradle("implementation 'org.apache.logging.log4j:log4j-core:2.14.1!!'")},
+    {"build.gradle": gradle("implementation 'org.apache.logging.log4j:log4j-core:[2.14.1]'")},
+])
+def test_an_exact_version_in_another_spelling_is_judged(tmp_path, table, files):
+    table(row(LOG4J_NAME, "<2.15.0"))
+    found, _ = scan(tmp_path, files)
+    (f,) = of(found, 1)
+    assert f.confidence is None and "2.14.1" in f.title and not of(found, 4)
+
+
+@pytest.mark.parametrize("files", [
+    {"pom.xml": pom(dep(*LOG4J, "[2.0,2.14.1]"))},
+    {"build.gradle": gradle("implementation 'org.apache.logging.log4j:log4j-core:2.14.+'")},
+    {"build.gradle": gradle("implementation 'org.apache.logging.log4j:log4j-core:latest.release'")},
+])
+def test_a_moving_version_is_named_as_not_checked(tmp_path, table, files):
+    table(row(LOG4J_NAME, "<2.15.0"))
+    found, _ = scan(tmp_path, files)
+    assert of(found, 4) and not of(found, 1)
+    (f,) = of(found, 3)
+    assert "not checked" in f.description and LOG4J_NAME in f.description
+
+
+def test_a_closed_range_is_not_described_as_the_newest(tmp_path):
+    found, _ = scan(tmp_path, {"pom.xml": pom(dep("org.example", "lib", "[1.0,2.0]"))})
+    assert "inside it" in of(found, 4)[0].description
+
+
+@pytest.mark.parametrize("line", [
+    "implementation platform('org.apache.logging.log4j:log4j-bom:2.20.0')",
+    "implementation(platform(\"org.apache.logging.log4j:log4j-bom:2.20.0\"))",
+    "implementation enforcedPlatform('org.apache.logging.log4j:log4j-bom:2.20.0')",
+    "implementation platform libs.log4j.bom",
+    "implementation platform project(':bom')",
+])
+def test_a_platform_makes_the_version_review(tmp_path, table, line):
+    table(row(LOG4J_NAME, "<2.15.0"))
+    build = gradle(line + "\n    implementation 'org.apache.logging.log4j:log4j-core:2.14.1'")
+    found, _ = scan(tmp_path, {"build.gradle": build})
+    assert [f.confidence for f in of(found, 1)] == ["REVIEW"]
+
+
+def test_imported_framework_bom_gives_end_of_life(tmp_path):
+    text = pom(dep("org.springframework", "spring-webmvc"),
+               "<properties><spring.version>4.3.30.RELEASE</spring.version></properties><dependencyManagement>"
+               "<dependencies>\n" + dep("org.springframework", "spring-framework-bom", "${spring.version}",
+                                        "<type>pom</type><scope>import</scope>")
+               + "</dependencies></dependencyManagement>")
+    found, _ = scan(tmp_path, {"pom.xml": text})
+    (f,) = of(found, 2)
+    assert f.confidence is None and f.line == line_of(text, "spring-framework-bom") and "4.3.30" in f.title
+
+
+HTTP = "http://nexus.corp.example"
+
+
+@pytest.mark.parametrize("files, line, confidence", [
+    ({"build.gradle": 'repositories {\n maven {\n  url = "${nexusUrl}/releases"\n  allowInsecureProtocol = true\n }\n}\n',
+      "gradle.properties": f"nexusUrl={HTTP}\n"}, 3, "REVIEW"),
+    ({"build.gradle": f"def repo = '{HTTP}/m2'\nrepositories {{\n maven {{\n  url repo\n  allowInsecureProtocol true\n }}\n}}\n"},
+     4, None),
+    ({"build.gradle.kts": f'val repo = "{HTTP}/m2"\nrepositories {{\n maven {{\n  url = uri(repo)\n }}\n}}\n'}, 4, None),
+    ({"build.gradle": "repositories {\n maven {\n  url = findProperty('r')\n  allowInsecureProtocol = true\n }\n}\n"},
+     4, "REVIEW"),
+])
+def test_insecure_repository_through_a_variable(tmp_path, files, line, confidence):
+    found, _ = scan(tmp_path, files)
+    assert [(f.line, f.confidence) for f in of(found, 5)] == [(line, confidence)]
+
+
+def test_repository_url_from_a_parent_property(tmp_path):
+    root = pom("", "<packaging>pom</packaging><modules><module>a</module></modules>"
+               f"<properties><r>{HTTP}</r></properties>")
+    child = ("<project>" + parent("1.0.0", "app", "org.example") + "<artifactId>a</artifactId>\n<repositories>"
+             "<repository><url>${r}/m2</url></repository></repositories></project>")
+    found, _ = scan(tmp_path, {"pom.xml": root, "a/pom.xml": child})
+    assert [f.file for f in of(found, 5)] == ["a/pom.xml"]
+
+
+def not_checked(found):
+    return [f for f in of(found, 3) if "not checked" in f.title + f.description
+            or "not compared" in f.description or "Not in the bundled" in f.description]
+
+
+@pytest.mark.parametrize("data", [False, True])
+@pytest.mark.parametrize("files, named", [
+    ({"build.gradle": gradle("testImplementation 'org.example:only-test:1.0'")}, "org.example:only-test"),
+    ({"pom.xml": pom(dep("org.example", "only-test", "1.0", "<scope>test</scope>"))}, "org.example:only-test"),
+    ({"pom.xml": pom("", parent("1.0", "corp-parent", "com.corp"))}, "com.corp:corp-parent"),
+    ({"pom.xml": pom(dep("org.example", "uncovered", "1.0"))}, "org.example:uncovered"),
+])
+def test_what_is_not_covered_is_said(tmp_path, table, files, named, data):
+    if data:
+        table(row("org.example:lib"))
+    found, _ = scan(tmp_path, files)
+    hits = [f for f in of(found, 3) if f.title == "Known vulnerabilities were not checked"]
+    assert len(hits) == 1
+    if data:
+        assert named in hits[0].description
+
+
+def test_a_library_with_the_name_of_a_module_is_still_named(tmp_path, table):
+    table(row("org.example:lib"))
+    found, _ = scan(tmp_path, {"pom.xml": pom(dep("com.other", "app", "1.0"))})       # the module is org.example:app
+    assert "com.other:app" in of(found, 3)[0].description
+
+
+def test_a_selected_package_without_advisories_is_covered(tmp_path, table, monkeypatch):
+    table(row("org.example:lib"))
+    data = json.loads(sca.ADVISORY_PATH.read_text(encoding="utf-8"))
+    sca.ADVISORY_PATH.write_text(json.dumps({**data, "packages": ["org.example:quiet"]}), encoding="utf-8")
+    found, _ = scan(tmp_path, {"pom.xml": pom(dep("org.example", "quiet", "1.0") + dep("org.example", "lib", "3.0"))})
+    assert not of(found, 3) and not of(found, 1)
+
+
+# -- rules that the first tests did not hold ---------------------------------------------------------------------------
+def test_boot_itself_is_judged_once_per_place(tmp_path, table):
+    table(row("org.springframework.boot:spring-boot"))
+    files = {"a/pom.xml": pom("", parent("1.5.0")), "b/pom.xml": pom("", parent("1.5.0"))}
+    found, _ = scan(tmp_path, files)
+    assert sorted(f.file for f in of(found, 1)) == ["a/pom.xml", "b/pom.xml"]
+    assert all(f.confidence is None for f in of(found, 1))
+
+
+def test_worst_severity_first(tmp_path, table):
+    low = {**row("org.example:lib", severity="low"), "ghsa": "GHSA-a-low"}
+    crit = {**row("org.example:lib", severity="critical"), "ghsa": "GHSA-z-crit"}
+    table(low, crit)
+    (f,) = of(scan(tmp_path, {"pom.xml": pom(dep("org.example", "lib", "1.0"))})[0], 1)
+    assert f.severity == "high" and f.description.index("GHSA-z-crit") < f.description.index("GHSA-a-low")
+
+
+@pytest.mark.parametrize("files", [
+    {"pom.xml": pom("", "<dependencyManagement><dependencies>\n" + dep("org.example", "lib", "1.0")
+                    + "</dependencies></dependencyManagement>")},
+    {"build.gradle": gradle("implementation 'org.example:lib:1.0'\n    constraints { }")},
+    {"build.gradle": "if (project.hasProperty('x')) {\n    dependencies {\n        implementation 'org.example:lib:1.0'\n"
+                     "    }\n}\n"},
+    {"pom.xml": pom(dep("org.example", "lib"), parent("3.4.1") + "<dependencyManagement><dependencies>"
+                    + dep("com.corp", "corp-bom", "1", "<type>pom</type><scope>import</scope>")
+                    + "</dependencies></dependencyManagement>")},
+])
+def test_an_unproven_version_is_review(tmp_path, table, files):
+    table(row("org.example:lib"), boot={"3.4.1": {"org.example:lib": "1.0"}})
+    found, _ = scan(tmp_path, files)
+    assert [f.confidence for f in of(found, 1)] == ["REVIEW"]
+
+
+def test_a_jar_that_bundles_several_libraries_is_review(tmp_path, table):
+    table(row("org.example:lib"))
+    jar(tmp_path / "app/lib/fat.jar", {
+        "META-INF/maven/org.example/lib/pom.properties": "groupId=org.example\nartifactId=lib\nversion=1.0\n",
+        "META-INF/maven/org.example/o/pom.properties": "groupId=org.example\nartifactId=o\nversion=1.0\n"})
+    found, _ = scan(tmp_path, {})
+    assert [f.confidence for f in of(found, 1)] == ["REVIEW"]
+    (f,) = of(found, 3)
+    assert "org.example:o 1.0 (lib/fat.jar)" in f.description
+
+
+def test_eol_in_the_future_is_quiet_and_past_is_not():
+    rows = [{"line": "1.0", "eol": "2999-01"}, {"line": "2.0", "eol": "2000-01"}]
+    assert sca._ended(rows, "1.0.1") is None and sca._ended(rows, "2.0.1") == "support ended January 2000"
+
+
+@pytest.mark.parametrize("files", [
+    {"build.gradle": "sourceCompatibility = JavaVersion.VERSION_1_7\n"},
+    {".sdkmanrc": "java=7.0.352-zulu\n"},
+    {".devcontainer/Dockerfile": "FROM eclipse-temurin:7\n"},
+])
+def test_java_level_from_tool_files_is_review(tmp_path, files):
+    found, _ = scan(tmp_path, files)
+    assert [f.confidence for f in of(found, 2)] == ["REVIEW"]
+
+
+@pytest.mark.parametrize("version, severity", [("1.5.22", "high"), ("2.7.18", "medium")])
+def test_boot_end_of_life_severity(tmp_path, version, severity):
+    found, _ = scan(tmp_path, {"pom.xml": pom("", parent(version))})
+    assert [f.severity for f in of(found, 2)] == [severity]
+
+
+def test_unreadable_build_is_named_when_there_is_data(tmp_path, table):
+    table(row("org.example:lib"))
+    found, _ = scan(tmp_path, {"pom.xml": "<project><dependencies>"})
+    assert "could not be read" in of(found, 3)[0].description
+
+
+@pytest.mark.parametrize("files", [
+    {"build.gradle": gradle("implementation 'org.example:lib:1.0'")},
+    {},
+])
+def test_gradle_or_jars_only_say_there_is_no_data(tmp_path, files):
+    if not files:
+        jar(tmp_path / "app/lib/x.jar", {"a": "b"})
+    found, model = scan(tmp_path, files)
+    assert sca.NO_DATA in model.notes
+    assert [f for f in of(found, 3) if f.title == "Known vulnerabilities were not checked"]
+
+
+def test_lockfile_makes_a_dynamic_version_review(tmp_path):
+    found, _ = scan(tmp_path, {"build.gradle": gradle("implementation 'org.example:a:1.+'"),
+                               "gradle.lockfile": "org.example:a:1.2=runtimeClasspath\n"})
+    assert [f.confidence for f in of(found, 4)] == ["REVIEW"]
+
+
+def test_repository_places(tmp_path):
+    profile = pom("", f"<profiles><profile><id>x</id><repositories><repository><url>{HTTP}/m2</url></repository>"
+                  "</repositories></profile></profiles>")
+    found, _ = scan(tmp_path, {"pom.xml": profile})
+    assert [f.confidence for f in of(found, 5)] == ["REVIEW"]
+    build = f"apply from: '{HTTP}/x.gradle'\npublishing {{ repositories {{ maven {{ url '{HTTP}/up' }} }} }}\n"
+    found, _ = scan(tmp_path / "g", {"build.gradle": build})
+    assert [(f.line, f.title) for f in of(found, 5)] == [(1, "Build script applied over plain HTTP")]
+
+
+def test_large_jar_is_not_opened(tmp_path, monkeypatch):
+    jar(tmp_path / "x.jar", {"META-INF/maven/g/a/pom.properties": "groupId=g\nartifactId=a\nversion=1\n"})
+    assert sca.read_jar(tmp_path / "x.jar")[0]
+    monkeypatch.setattr(sca, "MAX_JAR_BYTES", 10)
+    assert sca.read_jar(tmp_path / "x.jar") == ([], "")
+    monkeypatch.undo()
+    monkeypatch.setattr(type(tmp_path), "is_symlink", lambda self: True)      # a real link needs a privilege
+    assert sca.read_jar(tmp_path / "x.jar") == ([], "")
+
+
+def test_older_spring_boot_finding_is_dropped_only_where_replaced(tmp_path, monkeypatch, capsys):
+    write_tree(tmp_path / "app", {
+        "pom.xml": pom(dep("org.springframework.boot", "spring-boot-starter-web"), parent("1.5.0")),
+        "src/main/java/org/example/A.java": "package org.example;\nimport org.springframework.web.bind.annotation.*;\n"
+                                            "@RestController class A { }\n"})
+    out = tmp_path / "out.json"
+    monkeypatch.setattr(sys, "argv", ["main.py", str(tmp_path / "app"), "--json", str(out)])
+    main.main()
+    ids = [f["check_id"] for r in json.loads(out.read_text(encoding="utf-8")) for f in r["findings"]]
+    assert "JAVA-SCA-002" in ids and "CONFIG-003" not in ids

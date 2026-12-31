@@ -25,11 +25,24 @@ _ASSIGN = re.compile(r"""^\s*(?:ext\.|def |val |var )?([A-Za-z_]\w*)\s*=\s*["'](
 _SET = re.compile(r"""(?:\bset\(\s*["'](\w+)["']\s*,|\bextra\[["'](\w+)["']\]\s*=|\bext\[["'](\w+)["']\]\s*=)"""
                   r"""\s*["']([^"'$]+)["']""")
 _BOOT_VERSION = (
-    re.compile(r"""\bid\s*\(?\s*["']org\.springframework\.boot["']\s*\)?\s*version\s*\(?\s*["']([^"']+)["']"""),
+    re.compile(r"""\bid\s*(?:\(\s*)?["']org\.springframework\.boot["']\s*(?:\)\s*)?version\s*(?:\(\s*)?["']([^"']+)["']"""),
     re.compile(r"""spring-boot-gradle-plugin:([^"')\s]+)"""),
     re.compile(r"""spring-boot-dependencies:([^"')\s]+)"""))
 _OVERRIDE = re.compile(r"""\[\s*["'][\w.\-]+\.version["']\s*\]\s*=""")
-_PLATFORM = re.compile(r"\b(?:enforcedPlatform|resolutionStrategy|constraints)\b")
+_PLATFORM = re.compile(r"""\b(?:enforcedPlatform|resolutionStrategy|constraints|mavenBom|dependencyManagement)\b"""
+                       r"""|\bplatform(?:\s*[("']|\s+[A-Za-z_]\w*[.(:])""")
+_TEST_CONFIG = re.compile(r"\s*(?:test|testFixtures|androidTest|integrationTest)"
+                          r"(?:Implementation|Compile|CompileOnly|Runtime|RuntimeOnly|Api|AnnotationProcessor)\b")
+_COORDINATE = re.compile(r"""["']([\w.\-]{1,100}:[\w.\-]{1,100})""")
+_ONE_VERSION = re.compile(r"\[([^,\[\]()]+)\]")
+
+
+def exact_version(text: str) -> str:
+    """`[1.2]` (Maven) and `1.2!!` (Gradle "strictly") name one version; anything else is returned as it is."""
+    if text.endswith("!!"):
+        text = text[:-2]
+    m = _ONE_VERSION.fullmatch(text)
+    return m[1] if m and maven_version.parse(m[1]) else text
 
 
 @dataclass
@@ -68,6 +81,8 @@ class Inventory:
     boot: list = field(default_factory=list)          # (file, line, version, why)
     any_dependency: bool = False
     both: list = field(default_factory=list)          # dirs with a POM and a Gradle build: the POM is read
+    test_deps: list = field(default_factory=list)     # test-scope dependencies: never compared
+    parents: list = field(default_factory=list)       # parent POMs outside the repository (not Spring Boot's)
 
 
 def in_tests(rel: str) -> bool:
@@ -198,6 +213,8 @@ class _Maven:
                 boms.append((f"{_child_text(parent, 'groupId')}:{_child_text(parent, 'artifactId')}",
                              resolve(_child_text(parent, "version") or ""), file,
                              self.texts.find(file, "<version>", start)))
+                if _child_text(parent, "groupId") != _BOOT:
+                    self.inv.parents.append(f"{boms[-1][0]}:{boms[-1][1] or '?'}")
         managed: dict = {}                            # (g, a) -> (version text, scope, file, line, profile)
         imported_poms: list = []
         queue = [(c, False) for c in chain]
@@ -226,15 +243,21 @@ class _Maven:
                 boot = boot or (got, file, line)
         if boot:
             self.inv.boot.append((boot[1], boot[2], boot[0], ""))
+        for name, got, file, line in boms:            # the framework's own BOM names the framework version
+            if name == "org.springframework:spring-framework-bom" and got:
+                why = "" if len([b for b in boms if not b[0].startswith(_BOOT + ":")]) == 1 else \
+                    "another parent or BOM may change it"
+                self.inv.deps.append(Dep("org.springframework", "spring-framework-bom", got, file, line, file, line,
+                                         d, why))
         used_props = set()
         declared: list = []                           # (element, profile, pom dir)
         for c in chain:
             declared += [(el, profile, c) for el, profile in _dependency_elements(self.poms[c], "direct")]
         for el, _p, _c in declared:
             for child in el:
-                used_props.update(re.findall(r"\$\{([^}]*)\}", child.text or ""))
+                used_props.update(re.findall(r"\$\{([^{}$]*)\}", child.text or ""))
         for entry in managed.values():
-            used_props.update(re.findall(r"\$\{([^}]*)\}", entry[0] or ""))
+            used_props.update(re.findall(r"\$\{([^{}$]*)\}", entry[0] or ""))
         overrides = any(n.endswith(".version") and n not in used_props and n not in ("java.version", "project.version")
                         for c in chain for n in _pom_properties(self.poms[c]))
         other_boms = any(not n.startswith(_BOOT + ":") for n, *_ in boms)
@@ -251,6 +274,8 @@ class _Maven:
             names.add((g, a))
             entry = managed.get((g, a))
             scope = _child_text(el, "scope") or (entry[1] if entry else None)
+            if scope == "test":
+                self.inv.test_deps.append(f"{g}:{a}")
             if scope in ("test", "system"):
                 continue
             why = "it is declared in a profile that may not be active" if profile else ""
@@ -271,6 +296,9 @@ class _Maven:
                     m = re.fullmatch(r"\$\{([^}]*)\}", text.strip())
                     if m and m[1] in where:
                         vfile, vline = where[m[1]]
+                    version = exact_version(version)
+                    if c == d and not maven_version.parse(version):
+                        got_module.unresolved.append(f"{g}:{a}")     # a range or a moving version
             elif boot and g == _BOOT and a.startswith("spring-boot"):
                 version, vfile, vline = boot[0], boot[1], boot[2]
             else:
@@ -405,6 +433,14 @@ class _Gradle:
         d = m.dir
         boot = self.boot(d)
         build = [line for rel in self.files(d, ("build.gradle", "build.gradle.kts")) for line in self.texts.lines(rel)]
+        for name in ("build.gradle", "build.gradle.kts"):
+            rel = posixpath.join(d, name) if d else name
+            if rel not in self.present:
+                continue
+            for line in self.texts.lines(rel):
+                if _TEST_CONFIG.match(line):
+                    got = _COORDINATE.search(line[:300])
+                    self.inv.test_deps.append(got[1] if got else line.strip()[:60])
         overridden = any(_PLATFORM.search(x) or _OVERRIDE.search(x) for x in build)
         if boot:
             self.inv.boot.append((boot[1], boot[2], boot[0], ""))
@@ -423,7 +459,9 @@ class _Gradle:
                 if got is None:
                     got_module.unresolved.append(f"{group}:{artifact}")
                 else:
-                    version = got[0]
+                    version = exact_version(got[0])
+                    if not maven_version.parse(version):
+                        got_module.unresolved.append(f"{group}:{artifact}")
                     if got[1]:
                         vfile, vline = got[1], got[2]
                     if not why and overridden:

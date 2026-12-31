@@ -40,7 +40,7 @@ def managed(path: Path, version: str) -> dict:
 
     def resolve(text: str) -> str | None:
         for _ in range(4):
-            text = re.sub(r"\$\{([^}]*)\}", lambda m: props.get(m[1], m[0]), text)
+            text = re.sub(r"\$\{([^{}$]*)\}", lambda m: props.get(m[1], m[0]), text)
         return None if not text or "${" in text else text
 
     out: dict = {}

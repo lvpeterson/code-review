@@ -352,9 +352,9 @@ Dockerfiles and the jar files in the tree. Nothing is run or downloaded.
 |---|---|---|
 | JAVA-SCA-001 | A version with a known advisory in the bundled data (also a committed jar that names its Maven coordinates) | the version may not be the one used: a profile, a Gradle platform or constraint, `dependencyManagement` only, a Boot version that a property or another BOM may change |
 | JAVA-SCA-002 | Spring Boot, Spring Framework or Java past its end of support (`data/java_eol.json`) | a Java compile level or tool setting; only a Dockerfile's final `FROM` is certain |
-| JAVA-SCA-003 | Versions that could not be checked, one per module; and one per scan while there is no advisory data | always |
-| JAVA-SCA-004 | Dynamic versions (`1.+`, `LATEST`, open ranges) and outside `SNAPSHOT`s | the build is itself a `SNAPSHOT`, a lockfile exists, or the declaration may not apply |
-| JAVA-SCA-005 | A repository, applied script or wrapper download over `http://` (not localhost) | `mavenLocal()`, a wrapper with no `distributionSha256Sum` (at most one) |
+| JAVA-SCA-003 | Versions that could not be checked, one per module (also ranges and dynamic versions); and one per scan that names what was not compared: everything while there is no advisory data, else packages the data does not cover, test dependencies and parent POMs from outside | always |
+| JAVA-SCA-004 | Dynamic versions (`1.+`, `LATEST`, version ranges) and outside `SNAPSHOT`s | the build is itself a `SNAPSHOT`, a lockfile exists, or the declaration may not apply |
+| JAVA-SCA-005 | A repository, applied script or wrapper download over `http://` (not localhost) | the address comes from `gradle.properties`; `allowInsecureProtocol` with an address that is not read; `mavenLocal()`; a wrapper with no `distributionSha256Sum` (at most one) |
 | JAVA-SCA-006 | `system`-scoped dependencies and jars with no Maven coordinates, one per folder | always |
 
 **The advisory data ships empty.** Until it is filled, no known advisory is
@@ -378,6 +378,10 @@ What can be missed:
   checked (`gradle.lockfile` is only used to mark dynamic versions REVIEW).
 - A POM or build file that is not part of a module found from the root, and the
   Gradle build of a directory that also has a POM, are not read for versions.
+  With no `pom.xml` or `build.gradle` at the root and no `.java` file, Java is
+  not detected and no build file is read at all.
+- A repository address built from anything but a literal, a variable of the
+  build or a property of `gradle.properties` or the POMs is not seen.
 - Properties that override a version Spring Boot manages are not applied.
 - Servlet and Jakarta EE API levels, Spring Framework 6.1 and Spring Boot 4 are
   not judged for end of life.

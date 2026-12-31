@@ -18,7 +18,7 @@ from core.models import Finding
 
 from checks.javaengine import gradle, maven_version, sca_deps
 from checks.javaengine.findings import java_finding
-from checks.javaengine.project import _child_text, _children, _parse_pom
+from checks.javaengine.project import _child_text, _children, _parse_pom, _pom_parent_dir, _pom_properties
 from checks.javaengine.sca_deps import in_tests
 
 DATA = Path(__file__).parent / "data"
@@ -42,7 +42,7 @@ _MONTHS = ("January", "February", "March", "April", "May", "June", "July", "Augu
            "November", "December")
 _JAVA_LEVEL = re.compile(r"(?:1\.)?(\d{1,2})")
 _GRADLE_JAVA = re.compile(
-    r"(?:\b(?:sourceCompatibility|targetCompatibility)\s*(?:=|\s)\s*(?:JavaVersion\.VERSION_)?[\"']?"
+    r"(?:\b(?:sourceCompatibility|targetCompatibility)(?:\s*=\s*|\s+)(?:JavaVersion\.VERSION_)?[\"']?"
     r"|\bJavaLanguageVersion\.of\(\s*|\boptions\.release(?:\.set\(\s*|\s*=\s*))(1[._]\d{1,2}|\d{1,2})\b")
 _DOCKER_JAVA = re.compile(
     r"^(?:[\w.\-]+/)*(?:openjdk|eclipse-temurin|amazoncorretto|ibm-semeru-runtimes|sapmachine|zulu-openjdk"
@@ -100,6 +100,10 @@ def load_advisories() -> tuple[dict, str, str | None, list]:
     notes = [f"{skipped} Java advisory rows were skipped because they could not be read."] if skipped else []
     if not packages:
         return {}, "", "no advisory data is bundled", notes + [NO_DATA]
+    selected = data.get("packages")
+    for name in selected if isinstance(selected, list) else ():
+        if isinstance(name, str):
+            packages.setdefault(name, [])              # compared, and nothing is recorded against it
     try:
         as_of = date.fromisoformat(data.get("as_of")).isoformat()
     except (TypeError, ValueError):
@@ -142,12 +146,15 @@ def _vulnerable(inv, packages: dict) -> list:
     found: dict = {}                                  # (file, line, name, version) -> why
     deps = [(d.name, d.version, d.file, d.line, d.why) for d in inv.deps if d.version]
     deps += [("org.springframework.boot:spring-boot", v, f, line, why) for f, line, v, why in inv.boot]
+    # Spring Boot's own version is one finding per place it is written, however many modules and jars of it use it
+    written = {(d.version, d.file, d.line): (d.version_file, d.version_line) for d in inv.deps}
     seen: set = set()
     for name, version, file, line, why in deps:
         if name == "org.springframework.boot:spring-boot":
-            if version in seen:
+            place = (version, *written.get((version, file, line), (file, line)))
+            if place in seen:
                 continue
-            seen.add(version)
+            seen.add(place)
         if name in packages:
             key = (file, line, name, version)
             if key not in found or not why:
@@ -165,7 +172,7 @@ def _unresolved(inv, packages: dict) -> list:
     for got in inv.modules.values():
         parts = []
         names = got.outside + got.unresolved
-        known = [n for n in names if n in packages]
+        known = [n for n in names if packages.get(n)]
         if got.outside:
             source = f" ({_listed(got.boms)})" if got.boms else ""
             parts.append(f"{len(set(got.outside))} dependency version(s) come from outside the repository{source}: "
@@ -175,7 +182,7 @@ def _unresolved(inv, packages: dict) -> list:
                          f"{_listed(got.unresolved)}")
         if got.unreadable:
             parts.append(f"the build could not be read ({got.unreadable})")
-        text = "; ".join(parts) + ". These were not checked against advisories."
+        text = "; ".join(parts) + ". Known vulnerabilities were not checked for these."
         if known:
             text += f" Advisories are on file for: {_listed(known)}."
         out.append(_finding("JAVA-SCA-003", "low", "Dependency versions not resolvable in the repository", text, got.file,
@@ -330,6 +337,8 @@ def _moving(model, inv) -> list:
             locked = any(posixpath.basename(f) == "gradle.lockfile" for f in model.all_files)
             why = why or ("a gradle.lockfile may pin it" if locked else "")
             severity, what = "medium", "a dynamic version: the build takes whatever is newest at build time"
+            if v[:1] in "[(":
+                what = "a version range: the build takes the newest version inside it at build time"
         elif v.endswith("-SNAPSHOT"):
             if (d.group, d.artifact) in own or (d.artifact in names and (None, d.artifact) in own):
                 continue
@@ -377,14 +386,22 @@ def _download(what: str, host: str, file: str, line: int, why: str = "") -> Find
                     "build. Use https://.", file, line, why)
 
 
-def _pom_repos(model, rel: str, texts) -> list:
+def _pom_repos(model, rel: str, texts, poms: dict) -> list:
     pom = _parse_pom(model.root / rel)
     if pom is None:
         return []
     props: dict = {}
-    for block in _children(pom, "properties"):
-        for child in block:
-            props[child.tag.rsplit("}", 1)[-1]] = (child.text or "").strip()
+    at = posixpath.dirname(rel)
+    chain = [pom]
+    seen = {at}
+    while at in poms:                                 # parent POMs in the repository give properties too
+        at = _pom_parent_dir(at, poms[at], poms)
+        if at is None or at in seen:
+            break
+        seen.add(at)
+        chain.append(poms[at])
+    for owner in reversed(chain):
+        props.update(_pom_properties(owner))
     owners = [(pom, "")]
     for profiles in _children(pom, "profiles"):
         owners += [(p, "it is in a profile that may not be active") for p in _children(profiles, "profile")]
@@ -402,16 +419,44 @@ def _pom_repos(model, rel: str, texts) -> list:
     return out
 
 
-def _gradle_repos(model, rel: str) -> list:
-    """http:// in a `repositories { }` block or `apply from:`, and mavenLocal(). Comments are not read."""
+_GRADLE_REF = re.compile(r"\$(?:\{(?:(?:rootProject|project)\.)?([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+
+
+def _gradle_repos(model, rel: str, props: dict) -> list:
+    """http:// in a `repositories { }` block or `apply from:` (also through a variable), allowInsecureProtocol and
+    mavenLocal(). Comments are not read."""
     text = sca_deps.read_text_safe(model.root / rel)
     tokens = gradle.tokenize(text, rel.endswith(".kts")).tokens
     out: list = []
     stack: list = []                                  # the name before each open brace
+    blocks: list = []                                 # a number for each open brace
+    opened = 0
+    reported: set = set()                             # repository blocks with an http address
+    allowed: list = []                                # (open blocks, line) of allowInsecureProtocol
     last = ""
     newlines = [i for i, c in enumerate(text.lstrip("\ufeff")) if c == "\n"]
+    def lookup(name: str) -> tuple:
+        value, file, _line = props.get(name) or (None, "", 0)
+        return value, ("" if not file.endswith(".properties")
+                       else "the address comes from gradle.properties and can be overridden")
+
+    def repository() -> bool:
+        return "repositories" in stack and not {"publishing", "uploadArchives", "pom"}.intersection(stack)
+
     for i, t in enumerate(tokens):
         if t.kind == "id":
+            before = [x.name if x.kind == "id" else x.text for x in tokens[max(0, i - 5):i]]
+            while before and before[-1] in ("=", "("):
+                before.pop()
+            if before and before[-1] in ("url", "uri", "set") and repository():
+                value, why = lookup(t.name)
+                host = _insecure(value or "")
+                if host:
+                    reported.update(blocks)
+                    out.append(_download("Gradle repository", host, rel, bisect_left(newlines, t.pos) + 1, why))
+            if t.name in ("allowInsecureProtocol", "isAllowInsecureProtocol") and repository():
+                if any(x.kind == "id" and x.name == "true" for x in tokens[i + 1:i + 4]):
+                    allowed.append((tuple(blocks), bisect_left(newlines, t.pos) + 1))
             if t.name not in ("url", "uri", "set", "from"):
                 last = t.name
             if t.name == "mavenLocal" and "repositories" in stack and "publishing" not in stack:
@@ -421,19 +466,39 @@ def _gradle_repos(model, rel: str) -> list:
                     bisect_left(newlines, t.pos) + 1, "confirm it is for development only"))
         elif t.kind == "open" and t.text == "{":
             stack.append(last)
+            opened += 1
+            blocks.append(opened)
         elif t.kind == "close" and t.text == "}":
             if stack:
                 stack.pop()
+                blocks.pop()
         elif t.kind == "str":
-            host = _insecure(t.value)
+            why = ""
+
+            def put(m) -> str:
+                nonlocal why
+                value, note = lookup(m[1] or m[2])
+                if value is None:
+                    return m[0]
+                why = why or note
+                return value
+
+            host = _insecure(_GRADLE_REF.sub(put, t.value) if repository() else t.value)
             if not host:
                 continue
             before = [x.name for x in tokens[max(0, i - 3):i] if x.kind == "id"]
             line = bisect_left(newlines, t.pos) + 1
             if "apply" in before and "from" in before:
                 out.append(_download("Build script applied", host, rel, line))
-            elif "repositories" in stack and not {"publishing", "uploadArchives", "pom"}.intersection(stack):
-                out.append(_download("Gradle repository", host, rel, line))
+            elif repository():
+                reported.update(blocks)
+                out.append(_download("Gradle repository", host, rel, line, why))
+    for inside, line in allowed:
+        if not inside or inside[-1] not in reported:
+            out.append(_finding(
+                "JAVA-SCA-005", "medium", "Repository that allows plain HTTP",
+                "allowInsecureProtocol lets this repository be reached over http://, where whoever can change the "
+                "traffic can put their own code in the build.", rel, line, "check the address it is used with"))
     return out
 
 
@@ -459,15 +524,22 @@ def _wrapper(rel: str, texts) -> tuple[list, tuple | None]:
 def _downloads(model, texts) -> list:
     out: list = []
     unchecked: list = []
+    poms: dict = {}
+    for m in model.modules:
+        if m.build_file and posixpath.basename(m.build_file) == "pom.xml":
+            pom = _parse_pom(model.root / m.build_file)
+            if pom is not None:
+                poms[m.dir] = pom
+    gradle_props = sca_deps._Gradle(model, texts, sca_deps.Inventory(), {}).props
     for rel in model.all_files:
         parts = rel.split("/")
         if in_tests(rel) or _BUILD_OUTPUT.intersection(parts[:-1]):
             continue
         name = parts[-1]
         if name == "pom.xml":
-            out += _pom_repos(model, rel, texts)
+            out += _pom_repos(model, rel, texts, poms)
         elif name.endswith((".gradle", ".gradle.kts")):
-            out += _gradle_repos(model, rel)
+            out += _gradle_repos(model, rel, gradle_props(posixpath.dirname(rel)))
         elif name in ("gradle-wrapper.properties", "maven-wrapper.properties"):
             found, missing = _wrapper(rel, texts)
             out += found
@@ -544,8 +616,10 @@ def _system_dependencies(model, texts) -> tuple[list, set]:
     return out, paths
 
 
-def _jars(model, texts, packages: dict) -> tuple[list, bool]:
+def _jars(model, texts, packages: dict) -> tuple[list, bool, list]:
+    """(findings, whether there are jars, libraries inside jars that could not be compared)."""
     out, system = _system_dependencies(model, texts)
+    uncompared: list = []
     unknown: dict = {}                                # folder -> [(path, manifest text)]
     identified = False
     for rel in model.all_files:
@@ -559,7 +633,9 @@ def _jars(model, texts, packages: dict) -> tuple[list, bool]:
             why = "" if len(coords) == 1 else "the jar bundles several libraries"
             for group, artifact, version in coords:
                 name = f"{group}:{artifact}"
-                hits = _hits(packages.get(name, []), version) if maven_version.parse(version) else []
+                if name not in packages or not maven_version.parse(version):
+                    uncompared.append(f"{name} {version[:40]} ({rel})")
+                hits = _hits(packages.get(name, []), version)
                 if hits:
                     out.append(_advisory(name, version, hits, rel, 1, why))
         elif rel not in system:
@@ -570,29 +646,65 @@ def _jars(model, texts, packages: dict) -> tuple[list, bool]:
             "JAVA-SCA-006", "low", f"Unidentified jar files committed: {folder or '.'}",
             f"{len(jars)} jar file(s) with no Maven coordinates inside: {listed}. They were not checked against "
             "advisories.", jars[0][0], 1, "confirm where each comes from and that it is current"))
-    return out, identified or bool(unknown)
+    return out, identified or bool(unknown), uncompared
+
+
+_MAX_UNCOVERED = 100
+
+
+def _not_covered(model, inv, packages: dict, jar_uncompared: list) -> list:
+    """What the bundled data does not speak about, as sentences. Versions that could not be told are in the
+    per-module findings."""
+    own = {(m.group_id, m.artifact_id) for m in model.modules}
+    names_of_modules = {m.artifact_id for m in model.modules}
+
+    def ours(d) -> bool:
+        return (d.group, d.artifact) in own or (d.artifact in names_of_modules and (None, d.artifact) in own)
+
+    def named(names: list) -> str:
+        names = list(dict.fromkeys(names))
+        more = f" and {len(names) - _MAX_UNCOVERED} more" if len(names) > _MAX_UNCOVERED else ""
+        return f"({len(names)}): {', '.join(names[:_MAX_UNCOVERED])}{more}"
+
+    outside = [d.name for d in inv.deps if d.version and d.name not in packages and not ours(d)
+               and not d.artifact.endswith(("-bom", "-dependencies"))] + jar_uncompared
+    out = []
+    if outside:
+        out.append(f"Not in the bundled advisory data {named(outside)}.")
+    if inv.test_deps:
+        out.append(f"Test dependencies are not compared {named(inv.test_deps)}.")
+    if inv.parents:
+        out.append(f"What these parent POMs from outside the repository add was not read {named(inv.parents)}.")
+    return out
 
 
 def check(model, routes) -> list[Finding]:
     texts = sca_deps.Texts(model.root)
     boot_table, notes = load_boot()
     inv = sca_deps.inventory(model, texts, boot_table)
-    packages, _head, missing, advisory_notes = load_advisories()
+    packages, head, missing, advisory_notes = load_advisories()
     eol, eol_notes = _eol_table()
-    jars, has_jars = _jars(model, texts, packages)
+    jars, has_jars, jar_uncompared = _jars(model, texts, packages)
     found = (_vulnerable(inv, packages) + _end_of_life(model, texts, inv, eol) + _unresolved(inv, packages)
              + _moving(model, inv) + _downloads(model, texts) + jars)
     notes += eol_notes
     if inv.both:
         notes.append(f"{_listed(inv.both)}: both a Maven and a Gradle build; dependency versions and lines were "
                      "read from the Maven one only.")
-    if inv.any_dependency or has_jars:
+    if inv.any_dependency or has_jars or inv.boot or inv.test_deps or inv.parents:
         notes += advisory_notes
+        text = ""
         if missing:
-            builds = [m.build_file for m in model.modules if m.build_file and not in_tests(m.build_file)]
-            anchor = builds[0] if builds else next(f for f in model.all_files if f.lower().endswith(".jar"))
             text = (f"The dependencies of this project were not compared with any advisory: {missing}. This is not "
                     "a clean result.")
+        else:
+            parts = _not_covered(model, inv, packages, jar_uncompared)
+            if parts:
+                text = f"{' '.join(parts)} This is not a clean result. {head}"
+        if text:
+            builds = [m.build_file for m in model.modules if m.build_file and not in_tests(m.build_file)]
+            anchor = builds[0] if builds else next((f for f in model.all_files if f.lower().endswith(".jar")),
+                                                   inv.deps[0].file if inv.deps else ".")
             # one finding per place: what a module could not resolve at the same line is said here
             for f in [f for f in found if f.check_id == "JAVA-SCA-003" and (f.file, f.line) == (anchor, 1)]:
                 found.remove(f)

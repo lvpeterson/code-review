@@ -58,8 +58,8 @@ def test_servlet_app_findings_and_tags():
 
 
 def _code(findings):
-    """The findings about code: a build with dependencies also says that advisories were not checked."""
-    return [f.check_id for f in findings if not f.check_id.startswith("JAVA-SCA-")]
+    """Without the finding that a build with dependencies gets while advisories are not all checked."""
+    return [f.check_id for f in findings if f.check_id != "JAVA-SCA-003"]
 
 
 def test_unknown_framework_app_is_never_empty():
