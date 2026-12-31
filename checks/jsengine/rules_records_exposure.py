@@ -23,6 +23,13 @@ _SAME_RECORD = {"lean", "exec", "populate", "sort", "limit", "skip", "where", "t
                 "filter", "then", "catch", "orFail", "session", "slice", "reload", "select"}
 _THROUGH = ("map", "flatMap", "then")
 _PLAIN = ("lean", "toObject", "toJSON", "get")
+# calls that answer a new secret: what they are written to still holds one
+_SECRET_MAKERS = re.compile(r"^(hash|hashSync|sign|randomBytes|randomUUID|uuid|uuidv4|nanoid|generateToken|"
+                            r"createHash|createHmac|digest|toString)$")
+_BLANK, _SECRET, _OTHER = "blank", "secret", "other"
+
+
+_COMPARISONS = {"==", "===", "!=", "!==", "<", ">", "<=", ">="}
 
 
 class Rec(NamedTuple):
@@ -127,21 +134,23 @@ class Exposure:
 
     def _without(self, fn, name, found) -> list:
         """What is left of the records held by `name` after what `fn` does to them."""
-        gone, deleted, doubt = set(), set(), False
+        gone, deleted, unsure, doubt = set(), set(), set(), False
+
+        def takes(f, held):
+            for into, more in zip((gone, deleted, unsure), self._takes(f, held)):
+                into.update(more)
         aliases = {name}
         for d in _walk(fn.body):
             if d.get("k") == "call" and _method(d) in ("forEach", "map") and d.get("args") \
                     and ((d.get("callee") or {}).get("obj") or {}).get("id") == name:
                 each = self.code.function(d["args"][0].get("ref")) if d["args"][0].get("k") == "func" else None
                 if each and each.params and _method(d) == "forEach":
-                    more, more_deleted = self._takes(each, each.params[0].name)
-                    gone, deleted = gone | more, deleted | more_deleted
+                    takes(each, each.params[0].name)
             elif d.get("k") == "loop" and d.get("of") and d.get("body") \
                     and ((d.get("head") or [{}])[0] or {}).get("id") == name:
                 aliases.add(d["body"][0].get("name"))
         for alias in aliases - {None}:
-            more, more_deleted = self._takes(fn, alias)
-            gone, deleted = gone | more, deleted | more_deleted
+            takes(fn, alias)
         for c in iter_calls(fn):
             at = [i for i, a in enumerate(c.get("args") or []) if a.get("id") == name]
             if not at:
@@ -149,8 +158,7 @@ class Exposure:
             targets = self.code.called(fn, c)
             for t in targets:
                 if at[0] < len(t.params):
-                    more, more_deleted = self._takes(t, t.params[at[0]].name)
-                    gone, deleted = gone | more, deleted | more_deleted
+                    takes(t, t.params[at[0]].name)
                     doubt = doubt or self._picks_keys(t)
             if not targets and self._first_party(fn, c):
                 doubt = True  # it is handed to code that was not read, which may take fields out
@@ -158,25 +166,49 @@ class Exposure:
         for r in found:
             fields = r.fields - gone - (set() if r.live else deleted)
             if fields:
-                out.append(r._replace(fields=fields, sure=r.sure and not doubt))
+                out.append(r._replace(fields=fields, sure=r.sure and not doubt and not fields & unsure))
         return out
 
-    @staticmethod
-    def _takes(fn, name) -> tuple:
-        """(fields written over, fields deleted) of `name` in `fn`."""
-        written, deleted = set(), set()
+    def _puts(self, fn, value) -> str:
+        """What a value written to a secret field leaves in it: nothing of it, a new secret, or what cannot
+        be told."""
+        f, v = _value_of(self.code, fn, value)
+        v = v or {}
+        k = v.get("k")
+        if k in ("null", "str", "num", "bool") or k == "name" and v.get("id") == "undefined" \
+                or k == "unary" and v.get("op") in ("!", "void") \
+                or k == "bin" and v.get("op") in _COMPARISONS:
+            return _BLANK
+        if k == "cond":
+            found = {self._puts(f, v.get("then")), self._puts(f, v.get("else"))}
+            return found.pop() if len(found) == 1 else _OTHER
+        if k == "call" and (_method(v) == "Boolean" or _SECRET_MAKERS.match(_method(v))):
+            return _BLANK if _method(v) == "Boolean" else _SECRET
+        return _SECRET if self.where.client_read(f, v) else _OTHER
+
+    def _takes(self, fn, name) -> tuple:
+        """(fields written over, fields deleted, fields given a value that could not be told) of `name`."""
+        written, deleted, unsure = set(), set(), set()
         for d in _walk(fn.body):
             if d.get("k") == "unary" and d.get("op") == "delete":
-                target, into = d.get("e") or {}, deleted
+                target, value = d.get("e") or {}, None
             elif d.get("k") == "assign":
-                target, into = d.get("target") or {}, written
-                if render(d.get("value") or {}) == render(target):
+                target, value = d.get("target") or {}, d.get("value") or {}
+                if render(value) == render(target):
                     continue
             else:
                 continue
-            if target.get("k") == "member" and render(target.get("obj") or {}).split(".")[0] == name:
-                into.add(_key_of(target))
-        return written, deleted
+            if target.get("k") != "member" or render(target.get("obj") or {}).split(".")[0] != name:
+                continue
+            if value is None:
+                deleted.add(_key_of(target))
+                continue
+            puts = self._puts(fn, value)
+            if puts == _BLANK:
+                written.add(_key_of(target))
+            elif puts == _OTHER:
+                unsure.add(_key_of(target))
+        return written, deleted, unsure
 
     def _picks_keys(self, fn) -> bool:
         """Does the helper take keys out that are only known as it runs?"""
@@ -201,9 +233,13 @@ class Exposure:
                 spread += self.leaked(fn, value, depth + 1)
                 continue
             key = p.get("key")
-            if key and not render(value or {}).endswith("." + key):
+            if key and not ((value or {}).get("k") == "member" and value.get("prop") == key):
                 # a key after the spread takes its place; a copy of a document still carries `_doc`
-                spread = [r if r.live else r._replace(fields=r.fields - {key}) for r in spread]
+                puts = self._puts(fn, value)
+                if puts == _BLANK:
+                    spread = [r if r.live else r._replace(fields=r.fields - {key}) for r in spread]
+                elif puts == _OTHER:
+                    spread = [r._replace(sure=False) if not r.live and key in r.fields else r for r in spread]
             rest += self.leaked(fn, value, depth + 1)
         return [r for r in spread if r.fields] + rest
 

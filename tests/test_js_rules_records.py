@@ -914,3 +914,28 @@ def test_a_prisma_record_is_plain_beside_a_model_of_its_name(tmp_path, js_mode):
     head = "const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n"
     body = "const u = await prisma.user.findUnique({ where: { id: 1 } });\nres.json({ ...u, password: undefined });"
     _expect(_express(tmp_path, head + _route(body, "get")), "JS-AUTHZ-006", None, js_mode)
+
+
+# -- a new secret written to the field -------------------------------------------
+
+_SECRETS = ("const bcrypt = require('bcrypt');\nconst jwt = require('jsonwebtoken');\n"
+            "const MASK = '[hidden]';\n")
+
+
+@pytest.mark.parametrize("body,expected", [
+    (_ID + "u.password = await bcrypt.hash(req.body.password, 10);\nawait u.save();\nres.json(u);", "certain"),
+    (_ID + "u.password = jwt.sign({ id: u.id }, 'k');\nawait u.save();\nres.json(u);", "certain"),
+    ("const u = new User({ name: req.body.name });\nu.password = await bcrypt.hash(req.body.password, 10);\n"
+     "await u.save();\nres.json(u);", "certain"),
+    (_ID + "u.password = req.body.password;\nawait u.save();\nres.json(u);", "certain"),
+    (_ID + "u.password = protect(u.password);\nres.json(u);", "review"),
+    (_LEAN + "res.json({ ...u, password: await bcrypt.hash('x', 10) });", "certain"),
+    # these take it out
+    (_ID + "u.password = null;\nres.json(u);", None),
+    (_ID + "u.password = '';\nres.json(u);", None),
+    (_ID + "u.password = MASK;\nres.json(u);", None),
+    (_ID + "u.password = void 0;\nres.json(u);", None),
+    (_LEAN + "res.json({ ...u, password: !!u.password });", None),
+])
+def test_a_new_secret_does_not_take_the_field_out(tmp_path, js_mode, body, expected):
+    _expect(_express(tmp_path, _SECRETS + _route(body, "get", path="/me")), "JS-AUTHZ-006", expected, js_mode)
