@@ -29,6 +29,17 @@ def route_text(why: dict) -> str:
     return f"login NOT CONFIRMED. {head} Because: " + "; ".join(c["text"] + _at(c) for c in why["causes"])
 
 
+def from_tests(route: Route) -> bool:
+    """Did the analyzer find that only test code makes this route? Such routes are listed last."""
+    return isinstance(route.meta, dict) and bool(route.meta.get("test_code"))
+
+
+def count_text(routes: list[Route]) -> str:
+    """" (3 from test code)", or "" when there are none."""
+    n = sum(map(from_tests, routes))
+    return f" ({n} from test code)" if n else ""
+
+
 def summary_lines(routes: list[Route]) -> list[str]:
     """A headline and one line per cause. A route counts once, under its first cause, so the lines add up. Empty when
     no route carries an explanation."""

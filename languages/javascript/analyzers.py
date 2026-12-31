@@ -24,7 +24,7 @@ from checks import idor as idor_checks
 from checks.jsengine import (auth, auth_fastify, auth_nestjs, auth_nextjs, project, routes_express, routes_fastify,
                              routes_hono, routes_koa, routes_nestjs, routes_nextjs, routes_node, rules_auth,
                              rules_cors, rules_node)
-from checks.jsengine.common import unrun
+from checks.jsengine.common import mark_test_routes, unrun
 from checks.jsengine.exprs import is_test_file
 from checks.jsengine.project import ProjectModel
 from core import failures
@@ -140,6 +140,10 @@ def _results(model: ProjectModel, target: Path) -> dict:
     shared += _guarded(model, "rules_node", lambda: rules_node.check(model), [])
     shared += _review(model, _guarded(
         model, "dangerous_sinks", lambda: detect_dangerous_sinks(target), []))
+    _guarded(model, "mark_test_routes", lambda: mark_test_routes(
+        model, [r for fw in _FRAMEWORKS for r in out[fw][0]]), None)
+    for fw in _FRAMEWORKS:
+        out[fw][0].sort(key=lambda r: bool(r.meta.get("test_code")))
     out["project"] = shared
     model.cache["js_results"] = out
     return out
