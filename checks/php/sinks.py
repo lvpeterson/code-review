@@ -8,6 +8,7 @@ import re
 from dataclasses import replace
 
 from checks.php import tables
+from checks.php.parse import _preorder
 from checks.php.tables import Use
 from checks.php.values import PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN_STATE, Value, concat, is_number, join, judge, lit
 
@@ -117,16 +118,195 @@ def reply_label(address) -> str | None:
     return tables.STORED_REPLY if _is_stored(address) else None
 
 
+_WRAPS = ("parenthesized_expression", "error_suppression_expression")
+_TESTS = ("===", "!==", "==", "!=", "<>", "&&", "||", "and", "or", "instanceof")
+# what may give any variable of its function another value, or hand all of them on
+_ANY_NAME = frozenset({"extract", "parse_str", "mb_parse_str", "compact", "get_defined_vars"})
+_DECLARED = ("function_definition", "class_declaration", "trait_declaration", "interface_declaration",
+             "enum_declaration", "anonymous_class", "method_declaration")
+_GLOBAL = re.compile(rb"\bglobal\s+([^;]{1,300});", re.I)
+_BY_GLOBALS = re.compile(rb"\$GLOBALS\s*\[\s*(?:['\"](\w+)['\"])?")
+
+
+def _unwrapped(node):
+    while node is not None and node.type in _WRAPS:
+        node = next((c for c in node.named_children if c.type != "comment"), None)
+    return node
+
+
 class Sinks:
     """Methods of the walker."""
+
+    def _plain_call(self, node) -> str:
+        """The name of a function of PHP that this call is; "" for anything else."""
+        node = _unwrapped(node)
+        if node is None or node.type != "function_call_expression":
+            return ""
+        function = node.child_by_field_name("function")
+        if function is None or function.type not in ("name", "qualified_name"):
+            return ""
+        if self.project.resolve_call(node, self.func).kind != "builtin":
+            return ""
+        return self.text(function).lstrip("\\").lower()
+
+    def _keeps(self, node, up: list) -> bool:
+        """Whether this occurrence of a handle leaves its address as it is: a list of what does, all else does not.
+        `up` are the nodes around it, the nearest last."""
+        at = len(up) - 1
+        while at >= 0 and up[at].type in _WRAPS:
+            node, at = up[at], at - 1
+        if at < 0:
+            return False
+        parent = up[at]
+        kind = parent.type
+        if kind == "assignment_expression":     # a new handle under the name
+            # the handle is the left side: a `curl_init` call on the right is not the handle itself
+            return self._plain_call(parent.child_by_field_name("right")) == "curl_init"
+        if kind == "unary_op_expression":
+            return self.text(parent).startswith("!")
+        if kind == "binary_expression":
+            operator = parent.child_by_field_name("operator")
+            return operator is not None and operator.type.lower() in _TESTS
+        if kind in ("if_statement", "else_if_clause", "while_statement"):
+            return parent.child_by_field_name("condition") == node
+        if kind != "argument" or at < 2 or parent.child_by_field_name("name") is not None \
+                or parent.child_by_field_name("reference_modifier") is not None:
+            return False
+        if up[at - 1].named_child_count > 8:        # none of them takes so many; and a long list is not read again
+            return False
+        name = self._plain_call(up[at - 2])
+        given = [c for c in up[at - 1].named_children if c.type != "comment"]
+        position = tables.CURL_KEEPS.get(name)
+        if position is None or len(given) <= position or given[position] != parent:
+            return False
+        if name == "curl_setopt":
+            return len(given) == 3 and self._keeping(given[1].named_children[-1])
+        if name == "curl_setopt_array":
+            options = _unwrapped(given[1].named_children[-1]) if len(given) == 2 else None
+            if options is None or options.type != "array_creation_expression":
+                return False
+            for entry in options.named_children:
+                parts = [c for c in entry.named_children if c.type != "comment"]
+                if entry.type != "comment" and not (len(parts) == 2 and self._keeping(parts[0])):
+                    return False
+        return True
+
+    def _keeping(self, option) -> bool:
+        return option.type in ("name", "qualified_name") \
+            and self.text(option).lstrip("\\") in tables.CURL_KEEPING_OPTIONS
+
+    def _handle_uses(self) -> tuple:
+        """What the function does with its variables and `$this->` properties, as far as a curl handle cares: (the
+        names that something may give another address, whether that holds for every property, where each name first
+        gets a handle, where something may change any variable)."""
+        cache = self.project._flow.setdefault("handle_uses", {})
+        found = cache.get(self.func)
+        if found is not None:
+            return found
+        loose, this_loose, first, changes = set(), False, {}, []
+        up: list = []
+        skip_to = 0
+        for node, depth in _preorder(self.func.node):
+            del up[depth:]
+            up.append(node)
+            if node.start_byte < skip_to:
+                continue
+            kind = node.type
+            if depth and kind in _DECLARED:         # it has variables of its own
+                skip_to = node.end_byte
+            elif depth and kind == "anonymous_function":
+                skip_to = node.end_byte             # it shares only what it names
+                for part, _ in _preorder(node):
+                    if part.type == "anonymous_function_use_clause":
+                        loose.update(self.text(n) for n, _ in _preorder(part) if n.type == "variable_name")
+                    this_loose |= part.type == "variable_name" and self.text(part) == "$this"
+            elif kind in ("include_expression", "include_once_expression", "require_expression",
+                          "require_once_expression"):
+                changes.append(node.start_byte)
+            elif kind == "dynamic_variable_name":
+                changes.append(node.start_byte)
+            elif kind == "scoped_call_expression":      # `parent::x()` runs on this object
+                this_loose = True
+            elif kind == "function_call_expression":
+                function = node.child_by_field_name("function")
+                if function is not None and self.text(function).lstrip("\\").lower() in _ANY_NAME | {"eval"}:
+                    changes.append(node.start_byte)
+            elif kind == "variable_name":
+                name = self.text(node)
+                parent = up[depth - 1] if depth else None
+                if name == "$this":
+                    this_loose |= parent is None or parent.type != "member_access_expression" \
+                        or parent.child_by_field_name("object") != node
+                elif not self._keeps(node, up[:-1]):
+                    loose.add(name)
+                elif parent is not None and parent.type == "assignment_expression":
+                    first.setdefault(name, node.start_byte)
+            elif kind == "member_access_expression":
+                holder = node.child_by_field_name("object")
+                if holder is not None and holder.type == "variable_name" and self.text(holder) == "$this":
+                    name = self.text(node)
+                    if not self._keeps(node, up[:-1]):
+                        loose.add(name)
+                    elif depth and up[depth - 1].type == "assignment_expression":
+                        first.setdefault(name, node.start_byte)
+        cache[self.func] = found = loose, this_loose, first, changes
+        return found
+
+    def _shared(self, name: str) -> bool:
+        """Whether some function may reach this variable of a file through `global` or `$GLOBALS`."""
+        found = self.project._flow.get("shared")
+        if found is None:
+            names, every = set(), False
+            for file in self.project.files.values():
+                for written in _GLOBAL.findall(file.tree.text):
+                    names.update(re.findall(rb"\$(\w+)", written))
+                for key in _BY_GLOBALS.findall(file.tree.text):
+                    names.add(key)
+                    every = every or not key
+            found = self.project._flow["shared"] = {n.decode("utf-8", "replace") for n in names}, every
+        return found[1] or name[1:] in found[0]
+
+    def asked_of(self, node) -> str | None:
+        """How the reply of the curl handle written as `node` starts. Only a handle that surely still has the address
+        it got: made here and now, or a variable or property that nothing else is done with."""
+        key = self.func, self.text(node)
+        written = _unwrapped(node)
+        if written is None:
+            return None
+        if self._plain_call(written) == "curl_init":
+            return self.handles.get((self.func, self.text(written)))
+        name = self.text(written)
+        this = written.type == "member_access_expression" \
+            and self.text(written.child_by_field_name("object")) == "$this"
+        if not (this or written.type == "variable_name") or self.unstructured:
+            return None
+        loose, this_loose, first, changes = self._handle_uses()
+        if name in loose or this and this_loose or not this and self.top and self._shared(name):
+            return None
+        if not this and name in first and any(at > first[name] for at in changes):
+            return None
+        label = self.handles.get(key)
+        return None if key in self.unpicked and label == tables.CHOSEN_REPLY else label
 
     def reply(self, node, call: str, label: str | None = None) -> Value:
         """What an outbound call answered; `label` from `reply_label`."""
         return self.source(node, f"{label or tables.REPLY}to {call}")
 
     def handle(self, node, address) -> None:
-        """The curl handle written as `node` got this address. A handle that is not followed stays unknown."""
-        self.handles[self.func, self.text(node)] = reply_label(address)
+        """The curl handle written as `node` got this address. A handle that is not followed stays unknown.
+        Once a name got an address that the request does not surely pick, which one it has at a later call depends on
+        the way there, until a new handle is made under it in the body of the function itself."""
+        key = self.func, self.text(node)
+        label = self.handles[key] = reply_label(address)
+        around = node.parent
+        if around is not None and around.type == "assignment_expression":
+            statement = around.parent
+            if statement is not None and statement.type == "expression_statement" \
+                    and statement.parent is not None and statement.parent.type in ("program", "compound_statement") \
+                    and (statement.parent.type == "program" or statement.parent.parent == self.func.node):
+                self.unpicked.discard(key)
+        if address is not None and label != tables.CHOSEN_REPLY:
+            self.unpicked.add(key)
 
     def _path(self, node, label: str, value: Value, mode: str) -> None:
         self.hit(Use.PATH_WRITE if mode == "w" else Use.PATH_READ, node, label, value)

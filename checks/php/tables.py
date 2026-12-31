@@ -330,6 +330,18 @@ HTTP_REQUESTS = frozenset({"request", "requestasync", "send"})      # the URL is
 # what a reply says about itself
 REPLY_NUMBERS = frozenset({"getstatuscode", "status", "successful", "ok", "failed"})
 REPLY_FUNCTIONS = frozenset({"curl_exec", "curl_multi_getcontent"})
+# The only curl calls that a handle may be given to for its address to stay known: the function and where it gets it
+CURL_KEEPS = {"curl_exec": 0, "curl_close": 0, "curl_errno": 0, "curl_error": 0, "curl_getinfo": 0,
+              "curl_copy_handle": 0, "curl_multi_getcontent": 0, "curl_multi_add_handle": 1,
+              "curl_multi_remove_handle": 1, "curl_setopt": 0, "curl_setopt_array": 0}
+# ... and the only options that may be set on it: none of them changes who answers. CURLOPT_URL is judged by its value
+CURL_KEEPING_OPTIONS = frozenset("CURLOPT_" + name for name in """
+    URL RETURNTRANSFER BINARYTRANSFER HEADER HTTPHEADER HEADEROPT POST POSTFIELDS POSTREDIR HTTPGET NOBODY UPLOAD PUT
+    INFILE INFILESIZE CUSTOMREQUEST TIMEOUT TIMEOUT_MS CONNECTTIMEOUT CONNECTTIMEOUT_MS DNS_CACHE_TIMEOUT NOSIGNAL
+    SSL_VERIFYPEER SSL_VERIFYHOST SSLVERSION SSLCERT SSLKEY KEYPASSWD CAINFO CAPATH CERTINFO USERAGENT REFERER
+    AUTOREFERER USERPWD HTTPAUTH XOAUTH2_BEARER COOKIE COOKIEFILE COOKIEJAR ENCODING ACCEPT_ENCODING HTTP_VERSION
+    FOLLOWLOCATION MAXREDIRS FAILONERROR VERBOSE STDERR NOPROGRESS FILE WRITEFUNCTION HEADERFUNCTION BUFFERSIZE
+    IPRESOLVE FRESH_CONNECT FORBID_REUSE TCP_KEEPALIVE""".split())
 REPLY = "the reply "        # starts the label of what an outbound call answered
 CHOSEN_REPLY = REPLY + "of a server named by the request "   # the only reply that is certain
 STORED_REPLY = REPLY + "of a server at a stored address "

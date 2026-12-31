@@ -313,6 +313,78 @@ def test_a_check_of_the_parts_of_an_address(tmp_path, code, rule, level):
     assert levels(tmp_path, code, rule) == level
 
 
+PARTS = "function chk($v) {{ $u = parse_url($v); {} }}\n$p = " + GET + "['p'];\nchk($p);\nfile_get_contents($p);\n"
+OTHER = "if ($u['host'] != 'a.com') { echo 'x'; } "
+NO_CHECK = {
+    "a die under another condition": OTHER + "if ($_GET['x']) die();",
+    "a branch that only prints": OTHER + "die();",
+    "a die inside, under another condition": "if ($u['host'] != 'a.com') { if ($_GET['x']) die(); }",
+    "checked only under another condition": "if ($_GET['x']) { if ($u['host'] != 'a.com') die(); }",
+    "checked only in an else": "if ($_GET['x']) { } else { if ($u['host'] != 'a.com') die(); }",
+    "a throw that is caught": "try { if ($u['host'] != 'a.com') throw new Exception(); } catch (Exception $e) { }",
+    "a return that stops nothing": "if ($u['host'] != 'a.com') { return 1; }",
+    "a return, and a die under another condition": "if ($u['host'] != 'a.com') { return 1; } if ($_GET['x']) die();",
+}
+
+
+@pytest.mark.parametrize("body", NO_CHECK.values(), ids=NO_CHECK)
+def test_a_branch_that_does_not_stop_is_no_check(tmp_path, body):
+    assert levels(tmp_path, PARTS.format(body), "SSRF-001", "PATH-001") == "C"
+
+
+STOPPED = {
+    "its own branch dies": "if ($u['host'] != 'a.com') { echo 'x'; die(); }",
+    "its own branch throws": "if ($u['host'] != 'a.com') { throw new Exception(); }",
+    "the other branch dies": "if ($u['host'] == 'a.com') { log_it(); } else { die(); }",
+    "a die after a passing return": "if ($u['host'] == 'a.com') { return 1; } die();",
+    "or die": "$u['host'] == 'a.com' or die();",
+    "under a condition of the value": "if ($v) { if ($u['host'] != 'a.com') die(); }",
+}
+
+
+@pytest.mark.parametrize("body", STOPPED.values(), ids=STOPPED)
+def test_a_branch_that_stops_is_a_check(tmp_path, body):
+    assert levels(tmp_path, PARTS.format(body), "SSRF-001", "PATH-001") == "R"
+
+
+ASKED = "function ok($v) {{ {} }}\n$p = " + GET + "['p'];\nif (!ok($p)) {{ die(); }}\nmysqli_query($c, \"SELECT '$p'\");\n"
+ANSWERS = {
+    "no by its own branch": ("if (!ctype_alnum($v)) { return false; } return true;", "R"),
+    "yes by its own branch": ("if (ctype_alnum($v)) { return true; } return false;", "R"),
+    "a switch": ("switch ($v) { case 'a': return true; default: return false; }", "R"),
+    "no under another condition": ("if (!ctype_alnum($v)) { echo 'x'; } if ($_GET['x']) { return false; } return true;",
+                                   "C"),
+}
+
+
+@pytest.mark.parametrize("body, level", ANSWERS.values(), ids=ANSWERS)
+def test_an_answer_of_no_has_to_follow_the_check(tmp_path, body, level):
+    assert levels(tmp_path, ASKED.format(body), "SQLI-001") == level
+
+
+SHAPES = {
+    "a case that dies": "switch ($v) { case 'a': break; default: die(); }",
+    "an arm that throws": "$x = match ($v) { 'a' => 1, default => throw new Exception() };",
+    "one of two": "$x = ctype_alnum($v) ? $v : die();",
+    "a loop": "foreach ($rules as $r) { if (!preg_match($r, $v)) die(); }",
+    "a helper that never returns": "if (!ctype_alnum($v)) { stop(); }",
+    "handed to a check": "inner($v);",
+}
+INNER = "function stop() { exit; }\nfunction inner($i) { if (!ctype_alnum($i)) { die(); } }\n"
+
+
+@pytest.mark.parametrize("body", SHAPES.values(), ids=SHAPES)
+def test_the_other_ways_to_refuse_are_checks_still(tmp_path, body):
+    code = INNER + f"function ok($v) {{ {body} }}\n$p = {GET}['p'];\nok($p);\nmysqli_query($c, \"SELECT '$p'\");\n"
+    assert levels(tmp_path, code, "SQLI-001") == "R"
+
+
+def test_a_check_handed_over_under_another_condition_is_none(tmp_path):
+    code = INNER + (f"function ok($v) {{ if ($_GET['x']) {{ inner($v); }} }}\n$p = {GET}['p'];\nok($p);\n"
+                    "mysqli_query($c, \"SELECT '$p'\");\n")
+    assert levels(tmp_path, code, "SQLI-001") == "C"
+
+
 KEEP = (f"$e = pathinfo({FILES}['p']['name'], PATHINFO_EXTENSION);\n$e = ok($e) ? $e : 'png';\n"
         f"move_uploaded_file({FILES}['p']['tmp_name'], 'd/x.' . $e);\n")
 CHECKS = {
@@ -424,6 +496,14 @@ PICKS = {
     "the certificate not checked too": CURL.format(ASK, "curl_setopt($c, CURLOPT_SSL_VERIFYPEER, false);\n"),
     "an address that such a server replied": (CURL.format(ASK, "") + "$d = curl_init(json_decode($r)->u);\n"
                                               "$s = curl_exec($d);\necho $s;\n"),
+    "harmless calls on the handle": (f"$c = curl_init({ASK});\nif ($c === false) {{ exit; }}\n"
+                                     "curl_setopt($c, CURLOPT_RETURNTRANSFER, true);\n"
+                                     "curl_setopt_array($c, [CURLOPT_TIMEOUT => 5, CURLOPT_HTTPHEADER => $h]);\n"
+                                     "$r = curl_exec($c);\n$e = curl_errno($c) . curl_error($c);\n"
+                                     "curl_close($c);\necho $r;\n"),
+    "a handle for many": f"$c = curl_init({ASK});\ncurl_multi_add_handle($m, $c);\necho curl_multi_getcontent($c);\n",
+    "a fixed handle, then a new one": (CURL.format(HERE, "").replace("echo $r;\n", "") + CURL.format(ASK, "")),
+    "an include before": "require 'config.php';\n" + CURL.format(ASK, ""),
 }
 
 
@@ -458,6 +538,69 @@ NOT_PICKED = {
 
 @pytest.mark.parametrize("code", NOT_PICKED.values(), ids=NOT_PICKED)
 def test_the_reply_of_any_other_server_is_for_review(tmp_path, code):
+    assert levels(tmp_path, code, "PHP-CONSUME-001") == "R"
+
+
+def _later(lines, head=""):
+    return f"{head}$c = curl_init({ASK});\n{lines}\necho curl_exec($c);\n"
+
+
+FIXED = "'https://a.example.com/'"
+SETS = f"curl_setopt($c, CURLOPT_URL, {FIXED});"
+STALE = {
+    "reset": _later("curl_reset($c);\ncurl_setopt($c, CURLOPT_PORT, 1);"),
+    "given to a function": _later("s($c);", f"function s($h) {{ curl_setopt($h, CURLOPT_URL, {FIXED}); }}\n"),
+    "given to an unknown function": _later("s($c);"),
+    "given by reference": _later("s($c);", "function s(&$h) { $h = curl_init(); }\n"),
+    "given in an array": _later("s([$c]);"),
+    "given to a method": _later("$o->s($c);"),
+    "given to a closure": _later("$f($c);"),
+    "used by a closure": _later("$f = function () use ($c) { s($c); };\n$f();"),
+    "used by a closure written first": (f"$f = function () use (&$c) {{ curl_setopt($c, CURLOPT_URL, {FIXED}); }};\n"
+                                        f"$c = curl_init({ASK});\n$f();\necho curl_exec($c);\n"),
+    "an option in a variable": _later(f"$k = CURLOPT_URL;\ncurl_setopt($c, $k, {FIXED});"),
+    "an option by constant()": _later(f"curl_setopt($c, constant('CURLOPT_URL'), {FIXED});"),
+    "an option as a number": _later(f"curl_setopt($c, 10002, {FIXED});"),
+    "an array not written out": _later("curl_setopt_array($c, $options);"),
+    "an array that is added to": _later("curl_setopt_array($c, [CURLOPT_TIMEOUT => 1] + $options);"),
+    "an array with a spread": _later("curl_setopt_array($c, [...$options, CURLOPT_TIMEOUT => 1]);"),
+    "an array with a computed key": _later(f"curl_setopt_array($c, [$k => {FIXED}]);"),
+    "a proxy": _later("curl_setopt($c, CURLOPT_PROXY, 'p:1');"),
+    "a resolve": _later("curl_setopt($c, CURLOPT_RESOLVE, $pin);"),
+    "a connect-to": _later("curl_setopt($c, CURLOPT_CONNECT_TO, $pin);"),
+    "a port": _later("curl_setopt_array($c, [CURLOPT_PORT => 1]);"),
+    "another value": _later("$c = mk();"),
+    "list()": _later("list($c) = mk();"),
+    "brackets": _later("[$c] = mk();"),
+    "foreach": f"$c = curl_init({ASK});\ncurl_exec($c);\nforeach (mk() as $c) {{ echo curl_exec($c); }}\n",
+    "a reference to it": _later(f"$d = &$c;\ncurl_setopt($d, CURLOPT_URL, {FIXED});"),
+    "a reference of it": _later("$c = &$other;"),
+    "a copy through ??": _later("s($c ?? null);"),
+    "an array in a constant": _later("curl_setopt_array($c, OPTIONS);"),
+    "a copy of the name": _later(f"$d = $c;\ncurl_setopt($d, CURLOPT_URL, {FIXED});"),
+    "global": "function f() {\nglobal $c;\n" + _later("") + "}\n",
+    "global elsewhere": _later("s();", f"function s() {{ global $c; curl_setopt($c, CURLOPT_URL, {FIXED}); }}\n"),
+    "static": "function f() {\nstatic $c;\n" + _later("") + "}\n",
+    "unset": _later("unset($c);"),
+    "extract": _later("extract($a);"),
+    "a variable variable": _later("$$n = mk();"),
+    "compact": _later("s(compact('c'));"),
+    "an include": _later("include 'x.php';"),
+    "catch": _later("try { s(); } catch (Exception $c) { }"),
+    "set only in one branch": _later(f"if ($d) {{ {SETS} }}"),
+    "a request address in one branch": (f"$c = curl_init({FIXED});\nif ($d) {{ curl_setopt($c, CURLOPT_URL, {ASK}); }}\n"
+                                        "echo curl_exec($c);\n"),
+    "a new handle in the first branch only": (f"if ($d) {{ $c = curl_init({FIXED}); }} else {{ $c = curl_init({ASK}); }}\n"
+                                              "echo curl_exec($c);\n"),
+    "a property, then a method": f"$this->c = curl_init({ASK});\n$this->setUp();\necho curl_exec($this->c);\n",
+    "a property, then the object": f"$this->c = curl_init({ASK});\ns($this);\necho curl_exec($this->c);\n",
+    "a property, then the parent": f"$this->c = curl_init({ASK});\nparent::setUp();\necho curl_exec($this->c);\n",
+    "an element of an array": f"$h['a'] = curl_init({ASK});\ns($h);\necho curl_exec($h['a']);\n",
+}
+
+
+@pytest.mark.parametrize("code", STALE.values(), ids=STALE)
+def test_a_handle_that_may_have_another_address_is_for_review(tmp_path, code):
     assert levels(tmp_path, code, "PHP-CONSUME-001") == "R"
 
 

@@ -91,7 +91,9 @@ care. The findings are those of the version before the fixes that came out of it
   is only named like a MongoDB collection, an address after a base that could
   not be followed or that may not end in `/`. A string check (`strpos`,
   `str_starts_with`, `basename($x) != $x`) counts only for paths, addresses and
-  uploads, and only when its failing way leaves. A value that could not be
+  uploads, and only when its failing way leaves. A function of the project
+  counts as a check of a value only where the branch that depends on that
+  value stops the request or answers no. A value that could not be
   followed is REVIEW where it is part of a built text, and as a whole for
   `unserialize`, templates and XML with dangerous flags; otherwise a scan note
   counts it, as it does for log messages and `phar://` paths.
@@ -108,7 +110,19 @@ care. The findings are those of the version before the fixes that came out of it
   name files the same way and are not reported.
 - **Replies of outbound calls** (cURL, `file_get_contents` of a constant URL,
   `Http`, Guzzle, Symfony HttpClient) are followed like request values and
-  reported as PHP-CONSUME-001, whatever they reach.
+  reported as PHP-CONSUME-001, whatever they reach. Such a finding is certain
+  only when the request surely picks the server that answers: request data in
+  the host part, or as the whole address, of that call. Every other reply is
+  REVIEW: a fixed, configured, stored or unknown address, and a cURL handle that
+  anything but the cURL calls and options that leave the address alone uses in
+  that function, also after the call (another function, a proxy, certificate
+  checks that are off). A proxy or options given to an HTTP client or a stream
+  context do not lower a reply whose address the request picks. The causes have
+  findings of their own (SSRF-001, PHP-012), with two gaps: a proxy or
+  `CURLOPT_RESOLVE` that the request picks, and certificate checks switched off
+  with Guzzle's `'verify' => false` or Laravel's `withoutVerifying()`, have none.
+- **Formatted values** (`number_format` and the like) are less than certain only
+  where nothing but a formatted number or date can come back.
 - **`phar://`** paths (DESER-001, REVIEW) only when `composer.json` allows PHP
   below 8, or names no PHP version.
 - **Loose comparisons** (PHP-CMP-001) are read from the code: certain when one
