@@ -21,6 +21,10 @@ _SQL_TAKERS = frozenset("where find_by find_by! find_sole_by destroy_by delete_b
 _SECRET = re.compile(r"(?:\w*_)?token|\w*_digest|api_key|secret|hashed_(?:\w+_)?(?:key|secret)|(?:\w*_)?token_hash"
                      r"|otp(?:_\w+)?|passcode|(?:\w*_)?(?:invite|invitation|reset|verification|confirmation|activation"
                      r"|unlock|recovery|backup|authorization|access|login|magic|security|secret|auth)_code")
+# a `code` is a secret when the model, the column or the parameter says what it is for
+_CODE_FOR = ("invit", "reset", "confirm", "verif", "activat", "otp", "login", "magic")
+_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+_LAST_KEY = re.compile(r"(?::|\")(\w+)\"?\]$")
 _POSITIONAL = frozenset("find find! get get! [] exists? find_sole with_pk with_pk! find_one destroy delete update "
                         "update!".split())
 _KEYED = frozenset("find_by find_by! where exists? destroy_by delete_by find_or_create_by find_or_create_by! "
@@ -79,7 +83,7 @@ def _sql_columns(e: Expr) -> list:
     with the value written into it is SQL injection, reported as that."""
     if e.kind != "str":
         return []
-    text = str(e.value)
+    text = re.sub(r"'%'\s*\|\||\|\|\s*'%'", " ", str(e.value))      # `'%' || ? || '%'`
     for mark in ("(", ")", ".", ",", '"', "`"):
         text = text.replace(mark, " ")
     words = [w for w in text.replace("=", " = ").split() if w.lower() not in ("lower", "upper", "trim")]
@@ -95,6 +99,14 @@ def _sql_columns(e: Expr) -> list:
     return out
 
 
+def _named(a: Expr) -> dict:
+    """The named values written in an array: `{s: x}`, or the bare pair `s: x`."""
+    if a.kind == "hash":
+        return a.kwargs
+    pair = a.kind == "other" and a.value == "pair" and len(a.args) == 2 and a.args[0].kind in ("sym", "str")
+    return {str(a.args[0].value).lstrip(":"): a.args[1]} if pair else {}
+
+
 def _sql_keys(positional: list, kwargs: dict) -> list:
     """[(column, its value)] of SQL text with placeholders; a value of a placeholder that was not read goes to every
     column that is no secret."""
@@ -103,6 +115,10 @@ def _sql_keys(positional: list, kwargs: dict) -> list:
     text, binds = positional[0], positional[1:]
     if text.kind == "array" and text.args:
         text, binds = text.args[0], [*text.args[1:], *binds]
+        kwargs = dict(kwargs)
+        for a in binds:
+            kwargs.update(_named(a))
+        binds = [a for a in binds if not _named(a)]
     columns = _sql_columns(text)
     out = []
     for column, key in columns:
@@ -114,13 +130,8 @@ def _sql_keys(positional: list, kwargs: dict) -> list:
     return out + [(c, v) for c, _ in out if not secret_column(c) for v in spare]
 
 
-def column_keys(e: Expr) -> list:
-    """[(the column, its expression)] when `e`, as written, may pick a record by something other than an id."""
-    name, r = e.name, e.receiver
-    by_name = name.startswith("find_by_") and name != "find_by_sql"
-    if e.kind != "call" or not (by_name or name in _BY_COLUMN) \
-            or r is not None and r.kind == "call" and r.receiver is None and r.name in _REQUEST_ROOTS:
-        return []
+def _arguments(e: Expr) -> tuple:
+    """(positional, keywords); a hash written as an argument counts as keywords."""
     kwargs = dict(e.kwargs)
     positional = []
     for a in e.args:
@@ -128,6 +139,43 @@ def column_keys(e: Expr) -> list:
             kwargs.update(a.kwargs)
         else:
             positional.append(a)
+    return positional, kwargs
+
+
+def _sql_text(e: Expr) -> str:
+    """The SQL text a condition call is given, "" when it is given none."""
+    positional, _ = _arguments(e)
+    if e.name not in _SQL_TAKERS or not positional:
+        return ""
+    text = positional[0]
+    if text.kind == "array" and text.args:
+        text = text.args[0]
+    return str(text.value) if text.kind == "str" else ""
+
+
+def _either(e: Expr) -> bool:
+    """SQL text with OR: a row may be picked without the secret column."""
+    return re.search(r"\bor\b", _sql_text(e), re.I) is not None
+
+
+def sql_equals(e: Expr) -> dict:
+    """{column: value} of the `column = ?` parts of SQL text that only narrows (no OR, no NOT)."""
+    text = _sql_text(e)
+    if not text or _either(e) or re.search(r"\bnot\b", text, re.I):
+        return {}
+    positional, kwargs = _arguments(e)
+    return {c: v for c, v in _sql_keys(positional, kwargs)
+            if re.search(rf'\b{c}\b["`]?\s*=\s*[?:]', text)}
+
+
+def column_keys(e: Expr) -> list:
+    """[(the column, its expression)] when `e`, as written, may pick a record by something other than an id."""
+    name, r = e.name, e.receiver
+    by_name = name.startswith("find_by_") and name != "find_by_sql"
+    if e.kind != "call" or not (by_name or name in _BY_COLUMN) \
+            or r is not None and r.kind == "call" and r.receiver is None and r.name in _REQUEST_ROOTS:
+        return []
+    positional, kwargs = _arguments(e)
     if by_name:
         out = list(zip(name[len("find_by_"):].rstrip("!").split("_and_"), positional))
     else:
@@ -139,6 +187,28 @@ def column_keys(e: Expr) -> list:
 
 def secret_column(name: str) -> bool:
     return _SECRET.fullmatch(name) is not None
+
+
+def _says(text: str) -> bool:
+    return any(w.lower().startswith(_CODE_FOR) for w in _WORD.findall(text))
+
+
+def _proves(ev, e: Expr, column: str, x: Expr, values: dict) -> bool:
+    """The visitor fills a column that only its holder knows."""
+    code = column == "code" or column.endswith("_code")
+    if not (code or secret_column(column)):
+        return False
+    flows = _flows(ev, e, x, values)
+    if not flows or secret_column(column):
+        return bool(flows)
+    model, r = [column], e.receiver
+    while r is not None and r.kind in ("call", "const"):
+        model.append(r.name if r.kind == "call" else str(r.value))
+        r = r.receiver
+    if e.receiver is None:
+        model.append(ev.frame.cls or "")
+    keys = [(_LAST_KEY.search(o.detail) or (None, o.detail))[1] for o in flows]
+    return any(map(_says, [*model, *keys]))
 
 
 def chain_root(e: Expr | None) -> Expr | None:
@@ -188,14 +258,15 @@ def record(ev, e: Expr, recv, args: list, kwargs: dict) -> None:
         if a.kind == "hash":
             values.update({id(x): args[i].fields.get(k.lstrip(":")) for k, x in a.kwargs.items()})
         elif columns and a.kind == "array" and a.args and a.args[0].kind == "str":
-            values.update({id(x): ev.expr(x) for x in a.args[1:]})      # `where(["slug = ?", x])`
+            for x in a.args[1:]:        # `where(["slug = ?", x])`, `["slug = :s", {s: x}]`
+                values.update({id(y): ev.expr(y) for y in (_named(x).values() if _named(x) else [x])})
     found: list = []
     for _, x in keys:
         found += _request_values(ev, e, x, values)
     label = e.name
     if not found:
         # a secret only its holder has, filled by the visitor, is the check
-        if any(secret_column(k) and _flows(ev, e, x, values) for k, x in columns):
+        if not _either(e) and any(_proves(ev, e, k, x, values) for k, x in columns):
             return
         label = COLUMN + e.name
         for _, x in columns:

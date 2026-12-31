@@ -539,3 +539,197 @@ def test_a_change_that_is_not_visible_is_a_gap_and_no_finding(tmp_path):
 def test_a_followed_lookup_leaves_no_such_gap(tmp_path, body):
     put(tmp_path, body)
     assert not_followed(tmp_path) == []
+
+
+# -- a reader, an inherited loader, finders of the model, and where the record goes on ------------------------------------
+
+LOADER = f"  private\n  def set_post\n    @post = {FIND}\n  end"
+PERSON = "class ApplicationController < ActionController::Base\n  before_action :authenticate_user!\n%s\nend\n"
+
+
+@pytest.mark.parametrize("head", [
+    "  attr_reader :post\n  before_action :set_post",
+    "  attr_accessor :post\n  before_action :set_post",
+    "  private attr_reader :post\n  before_action :set_post",
+])
+def test_a_reader_gives_the_record(tmp_path, head):
+    review(put(tmp_path, "    post.destroy", head=head, extra=LOADER))
+    assert lookups(put(tmp_path, "    @t = post.title", head=head, extra=LOADER)) == []
+
+
+def test_a_reader_of_the_base_controller(tmp_path):
+    files = {"app/controllers/application_controller.rb": PERSON % "  attr_reader :post"}
+    review(put(tmp_path, "    post.destroy", head="  before_action :set_post", extra=LOADER, files=files))
+
+
+def test_another_name_than_the_reader_is_not_the_record(tmp_path):
+    head = "  attr_reader :page\n  before_action :set_post"
+    assert lookups(put(tmp_path, "    post.destroy", head=head, extra=LOADER)) == []
+
+
+def test_a_writer_that_is_declared_keeps_the_record(tmp_path):
+    extra = LOADER.replace("@post =", "self.post =")
+    review(put(tmp_path, "    post.destroy", head="  attr_accessor :post\n  before_action :set_post", extra=extra))
+
+
+WIPER = ("class Wiper\n  attr_reader :post\n\n%s\n\n  def initialize(post)\n    @post = post\n  end\n\n"
+         "  def call\n    %s\n  end\nend\n")
+
+
+def test_a_service_that_gets_the_record_and_uses_its_reader(tmp_path):
+    builder = f"  def self.call(slug)\n    new(Post.find_by!(slug: slug)).call\n  end"
+    body = f"    Wiper.call({SLUG})"
+    review(put(tmp_path, body, files={"app/services/wiper.rb": WIPER % (builder, "post.destroy")}))
+    assert lookups(put(tmp_path, body, files={"app/services/wiper.rb": WIPER % (builder, "post.title")})) == []
+
+
+def test_a_service_that_loads_and_changes_through_its_reader(tmp_path):
+    code = ("class Wiper\n  attr_reader :post\n\n  def call(slug)\n    @post = Post.find_by!(slug: slug)\n    wipe\n"
+            "  end\n\n  def wipe\n    post.destroy\n  end\nend\n")
+    review(put(tmp_path, f"    Wiper.new.call({SLUG})", files={"app/services/wiper.rb": code}))
+
+
+def test_a_record_given_to_a_writing_class_by_an_unread_method_is_noted(tmp_path):
+    files = {"app/services/wiper.rb": WIPER.replace("def call", "def wipe") % ("", "post.destroy")}
+    assert lookups(put(tmp_path, f"    Wiper.new({FIND}).wipe", files=files)) == []
+    assert len(not_followed(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("where", ["parent", "concern"])
+def test_a_loader_from_the_base_class(tmp_path, where):
+    loader = f"  def set_post\n    @post = {FIND}\n  end\n"
+    if where == "parent":
+        files = {"app/controllers/application_controller.rb": PERSON % ("  private\n" + loader)}
+        head = "  before_action :set_post"
+    else:
+        files = {"app/controllers/concerns/loads.rb": "module Loads\n" + loader + "end\n"}
+        head = "  include Loads\n  before_action :set_post"
+    review(put(tmp_path, "    @post.destroy", head=head, files=files))
+    assert lookups(put(tmp_path, "    @t = @post.title", head=head, files=files)) == []
+
+
+MODEL = "class Post < ApplicationRecord\n  belongs_to :user\n  %s\nend\n"
+BY_CLASS = ("def self.by_slug!(x)\n    find_by_slug(x) || raise(ActiveRecord::RecordNotFound)\n  end\n"
+            "  def self.find_by_slug(x)\n    where(slug: x).first\n  end")
+FINDERS = [
+    (BY_CLASS, f"Post.by_slug!({SLUG})"),
+    ("def self.by_slug!(x)\n    find_by_slug(x) || raise(ActiveRecord::RecordNotFound)\n  end", f"Post.by_slug!({SLUG})"),
+    ("class << self\n    def look(x)\n      find_by!(slug: x)\n    end\n  end", f"Post.look({SLUG})"),
+    ("scope :slugged, ->(s) { where(slug: s) }", f"Post.slugged({SLUG}).first"),
+    ("scope :slugged, lambda { |s|\n    where(slug: s)\n  }", f"Post.order(:id).slugged({SLUG}).first"),
+]
+
+
+@pytest.mark.parametrize("model, found", FINDERS)
+def test_a_finder_of_the_model(tmp_path, model, found):
+    files = {"app/models/post.rb": MODEL % model}
+    f = review(put(tmp_path, f"    {found}.destroy", files=files))
+    assert f.file.endswith("post.rb") and not_followed(tmp_path) == []
+    assert lookups(put(tmp_path, f"    @t = {found}.title", files=files)) == []
+
+
+def test_a_scope_that_is_only_read_stays_in_the_note(tmp_path):
+    files = {"app/models/post.rb": MODEL % "scope :slugged, ->(s) { where(slug: s) }"}
+    assert lookups(put(tmp_path, f"    @posts = Post.slugged({SLUG})", files=files)) == []
+    assert len(not_followed(tmp_path)) == 1
+
+
+def test_a_scope_reached_through_the_person_is_not_followed(tmp_path):
+    files = {"app/models/post.rb": MODEL % "scope :slugged, ->(s) { where(slug: s) }"}
+    assert lookups(put(tmp_path, f"    current_user.posts.slugged({SLUG}).destroy_all", files=files)) == []
+
+
+GOES_ON = [
+    "    self.pick = post", "    context.post = post", "    h = {post: post}\n    h[:post].destroy",
+    "    opts = {}\n    opts[:post] = post", "    first, _ = post, 1\n    first.destroy",
+    "    instance_variable_set(:@kept, post)", "    CleanupJob.perform_later(post.id)",
+    "    CleanupWorker.perform_async(post.id)",
+]
+
+
+@pytest.mark.parametrize("line", GOES_ON)
+def test_a_record_that_goes_on_unfollowed_is_noted(tmp_path, line):
+    assert lookups(put(tmp_path, f"    post = {FIND}\n{line}")) == []
+    assert len(not_followed(tmp_path)) == 1
+
+
+def test_a_record_yielded_is_noted(tmp_path):
+    extra = f"  private\n  def with_post\n    yield {FIND}\n  end"
+    assert lookups(put(tmp_path, "    with_post { |q| q.destroy }", extra=extra)) == []
+    assert len(not_followed(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("line", [
+    "    session[:post] = post", "    render json: {post: post}", "    CleanupJob.perform_later(params[:t])",
+    "    @title = post.title", "    h = {title: post.title}", "    @count, _ = post.views, 1",
+])
+def test_a_read_that_goes_nowhere_leaves_no_note(tmp_path, line):
+    assert lookups(put(tmp_path, f"    post = {FIND}\n{line}")) == []
+    assert not_followed(tmp_path) == []
+
+
+def test_a_checked_login_that_is_kept_leaves_no_note(tmp_path):
+    body = BY_MAIL + "    return head(:no) unless user.authenticate(params[:password])\n    self.current_user = user"
+    assert lookups(put(tmp_path, body)) == []
+    assert not_followed(tmp_path) == []
+
+
+@pytest.mark.parametrize("line", [
+    "    list = [post]\n    list.each(&:destroy)", "    list = [post]\n    list.each { |p| p.destroy }",
+])
+def test_a_list_of_the_record_iterated(tmp_path, line):
+    review(put(tmp_path, f"    post = {FIND}\n{line}"))
+
+
+@pytest.mark.parametrize("line", ["    list = [post]\n    list.delete(1)", "    list = [post]\n    list.each(&:title)"])
+def test_a_list_of_the_record_only_read(tmp_path, line):
+    assert lookups(put(tmp_path, f"    post = {FIND}\n{line}")) == []
+
+
+# -- SQL text ------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("sql", [
+    "Post.where(\"slug = ? OR token = ?\", params[:s], params[:t])",
+    "User.find_by(\"email = ? or api_key = ?\", params[:e], params[:k])",
+    "Post.where(\"token = :t OR slug = :s\", t: params[:t], s: params[:s])",
+])
+def test_an_or_is_not_covered_by_its_secret(tmp_path, sql):
+    tail = ".update(a: 1)" if "find_by" in sql else ".first.destroy"
+    review(put(tmp_path, f"    {sql}{tail}"))
+
+
+@pytest.mark.parametrize("sql", [
+    f"Post.where([\"slug = :s\", {{s: {SLUG}}}])", f"Post.where([\"slug = :s\", s: {SLUG}])",
+    f"Post.where(\"slug LIKE '%' || ? || '%'\", {SLUG})",
+])
+def test_values_in_an_array_and_a_concatenated_like(tmp_path, sql):
+    review(put(tmp_path, f"    {sql}.first.destroy"))
+
+
+def test_sql_text_limited_to_the_person(tmp_path):
+    # `where` with `user_id = ?` is also read as an id lookup, which is judged as before; `find_by` is not
+    sql = f"Post.find_by(\"slug = ? AND user_id = ?\", {SLUG}, %s).destroy"
+    assert lookups(put(tmp_path, "    " + sql % "current_user.id")) == []
+    review(put(tmp_path, "    " + sql % "params[:u]"))
+    review(put(tmp_path, "    " + (sql % "current_user.id").replace("AND", "OR")))
+
+
+# -- a code that says what it is for --------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("found", [
+    "Invitation.find_by(code: params[:code])", "InvitationRequest.where(code: params[:t]).first",
+    "Post.find_by(code: params[:invitation_code])", "PasswordReset.find_by_code(params[:t])",
+    "Post.find_by(confirm_code: params[:t])", "Post.find_by(code: params[:magic])",
+    "current_user.team.login_links.find_by(code: params[:t])",
+])
+def test_a_code_that_says_what_it_is_for(tmp_path, found):
+    assert lookups(put(tmp_path, f"    {found}.destroy")) == []
+    assert not_followed(tmp_path) == []
+
+
+@pytest.mark.parametrize("found", [
+    "Coupon.find_by(code: params[:code])", "Product.find_by(code: params[:t])", "Country.find_by(code: params[:t])",
+    "Invitation.find_by(code: DEFAULT, slug: params[:slug])", "Post.find_by(zip_code: params[:footprint])",
+])
+def test_a_code_that_says_nothing(tmp_path, found):
+    review(put(tmp_path, f"    {found}.destroy"))

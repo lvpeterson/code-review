@@ -604,30 +604,39 @@ are judged too. So is SQL text with a placeholder in `find_by` or `where`, also 
 - Reported only when a change of the record, or of something reached from it, is seen; the finding names its line:
   `update*`, `save`, `destroy`, `delete`, `toggle!`, `increment!` (also through `try`), `create` or `build` + `save` on
   its relations, `post.tag_ids = ..` / `post.tags = ..`, `Post.destroy(post.id)`, `Post.where(id: post.id).update_all`,
-  `[post].each(&:destroy)`, another bang method, a model method that writes, or a call that says so by its name
-  (`DeletePostJob.perform_later(post)`). **A read alone is quiet**, so a public page shown by its slug is not reported.
-- A lookup whose use could not be followed (a scope, a finder method, a search lambda) is no finding. One analysis gap
-  per project counts them and names the first places.
-- Quiet when the record is scoped or checked in one of the ways listed above for ids.
+  `[post].each(&:destroy)` (also through a variable), another bang method, a model method that writes, or a call that
+  says so by its name (`DeletePostJob.perform_later(post)`). **A read alone is quiet**, so a public page shown by its
+  slug is not reported.
+- The record is followed to the lookup's callers: a loader (also inherited), an `attr_reader` / `attr_accessor` of the
+  class or its ancestors, `new(record)` inside the class that holds the lookup, a class method or a scope called on the
+  model itself (`Post.by_slug!(x)`, `Post.slugged(x).first`).
+- The lookup is counted in one analysis gap per project, which names the first places, when the record goes where it is
+  not followed (`self.x =` or `other.x =`, a hash, a destructuring, `yield`, `instance_variable_set`, a job with the
+  record or `post.id`, `new(post)` of a class that writes), or when its use could not be followed (a search lambda, a
+  scope with no change seen).
+- Quiet when the record is scoped or checked in one of the ways listed above for ids. SQL text counts like the hash
+  form when it has no `OR` or `NOT`; `where` with `user_id = ?` in its text is also read as an id lookup, as before.
 - Quiet when the request fills a column only its holder knows: `token`, `*_token`, `*_digest`, `*token_hash`,
-  `hashed_*key`, `api_key`, `secret`, `otp*`, `passcode`, `invite_code`, `reset_code`, `verification_code` and the like.
-  A fixed value in such a column checks nothing. A bare `code` (a coupon, a country or a product) is no secret.
-  `uuid` counts as an id, as before.
+  `hashed_*key`, `api_key`, `secret`, `otp*`, `passcode`, `invite_code`, `reset_code`, `verification_code` and the like;
+  also `code` / `*_code` when the model, the column or the parameter says what it is for (invite, reset, confirm, verify,
+  activate, otp, login, magic). Another `code` (a coupon, a country or a product) is no secret. SQL text with `OR` is
+  never quiet for this. A fixed value in such a column checks nothing. `uuid` counts as an id, as before.
 - Quiet for `email`, `username`, `login` or `phone` when `authenticate`, `valid_password?`, `authenticated?` or a
   secret or `code` of the record itself is checked on every path before each change. A new value for any name of the
   record ends the check, and in a callback a plain `return` is no refusal. A reset-request step that changes the record
   without such a check stays REVIEW.
 - A lookup by an id and another column is the id's finding.
 
-Not seen (quiet although the record may be changed; most are in the gap above, the rest leave nothing): a change made by
+Not seen (quiet although the record may be changed; some are in the gap above, the rest leave nothing): a change made by
 a service or presenter whose name and method do not say so; a model method without `!` that writes through another
-object, or whose model is not under `models/`; an attribute set without `save`; a job that gets only `post.id`; a record
-that goes on through `tap` with `it` / `_1`, `yield`, a renamed keyword argument, `self.post =`, destructuring or an
-instance variable of another object; the result of a finder reached through another class's method
-(`Finder.new(slug).call.destroy`); `load_and_authorize_resource find_by:`, `rewhere`, Arel and `where.not`; a lookup
-whose columns come as a whole hash (`find_by(params.permit(:slug))`), or SQL text with the value written into it (that
-line is reported as SQL injection). The change is followed by variable name without regard to order, so it may name a
-line that runs on another path.
+object, or whose model is not under `models/`; an attribute set without `save`; a record that goes on through `tap` with
+`it` / `_1`, a renamed keyword argument or an instance variable of another object; the result of a finder reached
+through another class's instance (`Finder.new(slug).call.destroy`); a scope reached through an association or given the
+person; `load_and_authorize_resource find_by:`, `rewhere`, Arel and `where.not`; a lookup whose columns come as a whole
+hash (`find_by(params.permit(:slug))`), or SQL text with the value written into it (that line is reported as SQL
+injection). Other SQL forms are not read: `CONCAT`, `CAST`, `::text`, `COALESCE`, `ANY`, constants and `squish`. An owner
+check by the caller of a scope or class method is not credited. The change is followed by variable name without regard
+to order, so it may name a line that runs on another path.
 
 ## Rules over the route list
 

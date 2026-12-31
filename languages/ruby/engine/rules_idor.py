@@ -14,7 +14,8 @@ from languages.ruby.engine import idor_proof, idor_writes
 from languages.ruby.engine.findings import rb_finding
 from languages.ruby.engine.idor_owner import walk_all_stmts
 from languages.ruby.engine.idor_scope import Code, Judge, facts, inner
-from languages.ruby.engine.lookups import COLUMN, LOOKUP, chain_root, column_keys, lookup_keys
+from languages.ruby.engine.ir import MethodIR
+from languages.ruby.engine.lookups import COLUMN, LOOKUP, chain_root, column_keys, lookup_keys, sql_equals
 from languages.ruby.engine.rules_taint import _RAW, _doubt as _value_doubt, _route_name
 
 _NAMED = 10
@@ -122,25 +123,65 @@ class _Methods:
     def __init__(self, project):
         self.project, self.found = project, {}
 
-    def around(self, file: str, line: int) -> tuple:
-        """(the method holding the line, its class), (None, None) outside every method."""
+    def around(self, file: str, line: int, scopes: bool = False) -> tuple:
+        """(the method holding the line, its class), (None, None) outside every method. `scopes`: a scope's lambda
+        counts as a class method of the model."""
         fir = self.project.files.get(file)
         if fir is None:
             return None, None
         methods = [(m, c.name) for c in fir.classes for m in (*c.methods, *c.concern_class_methods)]
         methods += [(m, None) for m in fir.top_methods]
-        return next(((m, cls) for m, cls in methods if m.line <= line <= m.end_line), (None, None))
+        found = next(((m, cls) for m, cls in methods if m.line <= line <= m.end_line), None)
+        if found is None and scopes:
+            found = next(((m, m.owner) for m in _scopes(fir) if m.line <= line <= m.end_line), None)
+        return found or (None, None)
 
-    def sites(self, file: str, line: int) -> tuple:
-        m, cls = self.around(file, line)
+    def sites(self, file: str, line: int, scopes: bool = False) -> tuple:
+        m, cls = self.around(file, line, scopes)
         if m is None:
             return [], None
-        key = (file, m.line, cls)
+        key = (file, m.line, cls, m.name)
         if key not in self.found:
             code = Code(self.project, None, cls, [_Body(m)])
             self.found[key] = code, Judge(code, self.project)
         code, judge = self.found[key]
         return code.sites.get((file, line), []), judge
+
+
+def _scopes(fir):
+    """`scope :slugged, ->(s) { .. }` as a method of its class."""
+    for c in fir.classes:
+        for s in (*c.body, *c.concern_included):
+            e = s.expr
+            if e is None or e.kind != "call" or e.name != "scope" or len(e.args) < 2 or e.args[1].block is None:
+                continue
+            block = e.args[1].block
+            end = max((x.line for x in inner(block.body)), default=s.line)
+            yield MethodIR(c.name, str(e.args[0].value).lstrip(":"), True, block.params, block.body, fir.path,
+                           s.line, end, "scope", False)
+
+
+def _own_finder(project, expr, cls: str | None) -> bool:
+    """`find_by_slug(x)` called inside a model that writes that method itself: the lookup inside it is the one judged."""
+    r = expr.receiver
+    if not expr.name.startswith("find_by_") or not (r is None or r.kind == "self") or cls not in project.classes:
+        return False
+    m = project.find_method(cls, expr.name, singleton=True)
+    return m is not None and any(x.kind == "call" and x.name != expr.name and column_keys(x) for x in inner(m.body))
+
+
+def _sql_owned(judge, site) -> bool:
+    """`where("slug = ? AND user_id = ?", x, current_user.id)`: judged as the same condition written as a hash."""
+    e = site.expr
+    condition = sql_equals(e)
+    if not condition:
+        return False
+    args, kwargs = e.args, e.kwargs
+    e.args, e.kwargs = [], condition
+    try:
+        return judge.scoped(site)
+    finally:
+        e.args, e.kwargs = args, kwargs
 
 
 class _Body:
@@ -163,16 +204,18 @@ def _column_write(project, at: _Route | None, methods: _Methods, hit) -> tuple:
         sites = [s for s in at.code.sites.get((hit.file, hit.line), []) if column_keys(s.expr)]
         judge, own = at.judge, bool(sites)
     if not sites:
-        found, judge = methods.sites(hit.file, hit.line)
+        found, judge = methods.sites(hit.file, hit.line, scopes=True)
         sites = [s for s in found if s.expr.kind == "call" and column_keys(s.expr)]
     if not sites:           # a view only shows what it finds; other code that is not seen keeps the finding
         return ("", 0, None) if hit.file.endswith(".rb") else None
     unseen = None
     run = at.run if at is not None else None
     for site in sites:
-        if judge.scoped(site):
+        if judge.scoped(site) or _sql_owned(judge, site):
             continue
-        method, cls = (None, None) if own else methods.around(hit.file, hit.line)
+        method, cls = (None, None) if own else methods.around(hit.file, hit.line, scopes=True)
+        if _own_finder(project, site.expr, cls):
+            continue
         written = idor_writes.written(project, run, at.code if run is not None else None, site, method, cls)
         if written is None:
             continue

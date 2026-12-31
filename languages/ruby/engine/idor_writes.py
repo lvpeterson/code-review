@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-from languages.ruby.engine.idor_code import inner, is_var, own_call
+from languages.ruby.engine.idor_code import SAME_RECORD, inner, is_var, own_call
 from languages.ruby.engine.idor_owner import facts
 from languages.ruby.engine.ir import Expr, Stmt, default_stmts
 from languages.ruby.engine.lookups import chain_root, column_keys, secret_column
@@ -37,6 +37,8 @@ _RENDERS = frozenset("render redirect_to redirect_back redirect_back_or_to head"
 # `Post.destroy(post.id)`, `Post.where(id: post.id).update_all(..)`
 _BY_ID = frozenset("destroy delete update update! update_all delete_all destroy_all destroy_by delete_by".split())
 _SENDS = ("send", "public_send", "__send__", "try", "try!")
+_ATTRS = ("attr", "attr_reader", "attr_writer", "attr_accessor")
+_JOBS = frozenset("perform_later perform_async perform_in perform_at".split())
 _LITERALS = frozenset("str sym int float nil true false const".split())
 _STORES = frozenset("session cookies flash logger Rails".split())       # keeping or logging a record changes nothing
 
@@ -87,20 +89,41 @@ def written(project, run, code, site, method, cls) -> int | None:
     bodies = [b for b in run.bodies if not b.unresolved] if run is not None else []
     stmts = [s for b in bodies for s in b.stmts]
     methods = dict(code.readers) if code is not None else {}
+    every = list(methods.values())
+    owner, finders = "", set()      # the class of `method`, and its methods called on the class
+    scope = method is not None and method.visibility == "scope"
     if method is not None:
         info = project.classes.get(cls) if cls else None
-        methods.update({m.name: m for m in (info.methods.values() if info is not None else ())})
+        if info is not None:
+            found = list(info.methods.values())
+            concern = [m for d in info.defs for m in getattr(d, "concern_class_methods", ())]
+            if method.singleton or method in concern:
+                called = [*info.singleton_methods.values(), *concern, method]
+                owner, finders = cls.removesuffix("::ClassMethods"), {m.name for m in called}
+                found += called
+            every += found
+            methods.update({m.name: m for m in found})
+        every.append(method)
         methods[method.name] = method
-    for m in methods.values():
+    every = list({id(m): m for m in every}.values())
+    for m in every:
         stmts += default_stmts(m) + m.body
-    record = _Record(project, site.expr, methods, method.name if method is not None else "")
+    outside = method.name if method is not None and not scope else ""    # a scope: only on its own model
+    record = _Record(project, site.expr, methods, outside)
+    record.every, record.owner, record.finders = every, owner, finders
+    record.declared([cls, run.cls if run is not None and method is None else None])
     record.follow(stmts)
     writes = record.writes(stmts)
+    checked = lambda seen: _identity_only(site.expr) \
+        and (_checked_in_chain(stmts, site.expr) or record.guarded(bodies, seen))
     if not writes:
-        outside = method is not None and run is not None and method.name in record.names \
-            and not any(x.kind == "call" and x.name == method.name for b in bodies for x in inner(b.stmts))
-        return 0 if outside else None       # handed to code that was not followed
-    if _identity_only(site.expr) and (_checked_in_chain(stmts, site.expr) or record.guarded(bodies, writes)):
+        handed = scope or outside and run is not None and outside in record.names \
+            and not any(x.kind == "call" and x.name == outside for b in bodies for x in inner(b.stmts))
+        if handed:
+            return 0        # to code that was not followed
+        gone = record.escapes(stmts)
+        return 0 if gone and not checked(gone) else None
+    if checked(writes):
         return None
     return min(x.line for x in writes)
 
@@ -123,6 +146,16 @@ def _checked_in_chain(stmts: list, found: Expr) -> bool:
     return False
 
 
+def _names_person(e: Expr) -> bool:
+    """`Post.mine(current_user, s)`: the finder is given the person, which is not looked into."""
+    given = []
+    while e is not None and e.kind == "call":
+        given += [*e.args, *e.kwargs.values()]
+        e = e.receiver
+    return any(y.kind == "call" and y.name.startswith("current_")
+               for y in inner([Stmt("expr", a.line, expr=a) for a in given]))
+
+
 def _is_model(info) -> bool:
     return any("models" in d.file.replace("\\", "/").split("/") for d in info.defs)
 
@@ -132,10 +165,31 @@ class _Record:
         self.project, self.found, self.methods = project, found, methods
         self.outside = outside      # the method outside the run whose value may be the record
         self.names: set = set()     # variables and own methods that give the record or what is reached from it
+        self.lists: set = set()     # variables holding a list written with it
+        self.every: list = []       # every method looked into; `methods` has one for each name
+        self.owner, self.finders = "", set()
+        self.readers: set = set()
+        self.writers: set = set()
         if "rb_idor_assocs" not in project.cache:
             project.cache["rb_idor_assocs"] = {name for model in project.classes
                                                for name, v in facts(project).declared(model).items() if v[0] != "scope"}
         self.assocs = project.cache["rb_idor_assocs"]
+
+    def declared(self, classes: list) -> None:
+        for cls in filter(None, classes):
+            for _, s in self.project.class_body(cls):
+                for x in inner([s]):
+                    if x.kind == "call" and x.receiver is None and x.name in _ATTRS:
+                        names = {str(a.value).lstrip(":") for a in x.args if a.kind in ("sym", "str")}
+                        if x.name != "attr_writer":
+                            self.readers |= names
+                        if x.name in ("attr_writer", "attr_accessor"):
+                            self.writers |= names
+
+    def _of_owner(self, root: Expr) -> bool:
+        const = str(root.value).lstrip(":") if root.kind == "const" else ""
+        return bool(const) and (const == self.owner
+                                or const in self.project.classes and self.owner in self.project.ancestors(const))
 
     # -- following -------------------------------------------------------------------------------------------------------
     def is_record(self, e: Expr | None) -> bool:
@@ -155,18 +209,27 @@ class _Record:
             return self.is_record(e.receiver) or any(map(self.is_record, e.args))
         if own_call(e):
             return e.name in self.names and not chain_root(e).name.startswith("current_")
-        if self.outside and e.name == self.outside and e.name in self.names:
+        if e.name in self.names and (self.outside and e.name == self.outside
+                                     or e.name in self.finders and self._of_owner(chain_root(e))
+                                     and not _names_person(e)):
             return True
         return e.name not in _CONVERTED and self.is_record(e.receiver)
 
     def _holds_record(self, e: Expr | None) -> bool:
         """The record, or a list written with it: `[post]`."""
-        return self.is_record(e) or e is not None and e.kind == "array" and any(map(self.is_record, e.args))
+        return self.is_record(e) or e is not None and (e.kind == "array" and any(map(self.is_record, e.args))
+                                                       or is_var(e) and str(e.value) in self.lists)
 
     def _name(self, target: Expr | None, value: Expr | None) -> None:
+        if target is not None and is_var(target) and value is not None and value.kind == "array" \
+                and self._holds_record(value):
+            self.lists.add(str(target.value))
         if target is None or not self.is_record(value):
             return
-        if is_var(target):
+        if target.kind == "call" and target.receiver is not None and target.receiver.kind == "self" \
+                and target.name in self.writers:
+            self.names.add("@" + target.name)
+        elif is_var(target):
             self.names.add(str(target.value))
         elif target.kind == "array":
             self.names.update(str(t.value) for t in target.args if is_var(t))
@@ -183,7 +246,7 @@ class _Record:
 
     def follow(self, stmts: list) -> None:
         for _ in range(6):
-            before = len(self.names)
+            before = len(self.names) + len(self.lists)
             for s in self._statements(stmts):
                 if s.kind in ("assign", "opassign"):
                     self._name(s.target, s.expr)
@@ -197,16 +260,19 @@ class _Record:
                 if x.block is not None and x.name in _ITERATORS and self._holds_record(x.receiver):
                     self.names.update(p.lstrip("*&").rstrip(":") for p in x.block.params)
                 m = self.methods.get(x.name) if own_call(x) else None
+                if x.name == "new" and (own_call(x) or x.receiver is not None and self._of_owner(x.receiver)):
+                    m = self.methods.get("initialize")
                 if m is not None:
                     self.names.update(p.lstrip("*&").rstrip(":") for p, a in zip(m.params, x.args)
                                       if self.is_record(a))
-            for name, m in self.methods.items():
-                body = m.body
+            for m in self.every:
+                name, body = m.name, m.body
                 given = [s.expr for s in self._statements(body) if s.kind == "return"]
                 given += _tails(body)
                 if any(map(self.is_record, given)):
                     self.names.add(name)
-            if len(self.names) == before:
+            self.names.update([n[1:] for n in self.names if n.startswith("@") and n[1:] in self.readers])
+            if len(self.names) + len(self.lists) == before:
                 return
 
     # -- writing ---------------------------------------------------------------------------------------------------------
@@ -290,13 +356,64 @@ class _Record:
         if not any(self.is_record(a) and (is_var(a) or a is self.found or own_call(a)) for a in given):
             return False
         const = str(r.value).lstrip(":") if r is not None and r.kind == "const" else ""
-        info = self.project.classes.get(const)
-        writing = info is not None and not _is_model(info) and any(
-            y.kind == "call" and y.name in _WRITERS
-            for t in (info.methods, info.singleton_methods) for m in t.values() for y in inner(m.body))
+        writing = r is not None and self._writing(r)
         return bool(_ACTS_ON.fullmatch(x.name) or const and _ACTS_ON.search(const.split("::")[-1].lower())
                     or writing and x.name in ("call", "perform", "perform_later", "perform_async", "run", "execute",
                                               "save", "submit"))
+
+    # -- going on unfollowed ---------------------------------------------------------------------------------------------
+    def _itself(self, e: Expr) -> bool:
+        """The record, not something read from it."""
+        if e.kind == "call" and e.receiver is not None and e is not self.found and not own_call(e) \
+                and e.name not in SAME_RECORD | self.finders | {self.outside, "||", "or", "&&", "and"}:
+            return False
+        return self.is_record(e)
+
+    def _carries(self, e: Expr | None) -> bool:
+        if e is None:
+            return False
+        if e.kind in ("hash", "array"):
+            return any(map(self._carries, [*e.args, *e.kwargs.values()]))
+        return self._itself(e)
+
+    def escapes(self, stmts: list) -> list:
+        """Where the record goes that is not followed: another object, a hash, a destructuring, a block, a job."""
+        out = []
+        for s in self._statements(stmts):
+            t = s.target
+            if s.kind not in ("assign", "opassign") or t is None or s.expr is None:
+                continue
+            if t.kind == "call":
+                root = chain_root(t)
+                stored = (str(root.value).lstrip(":") if root.kind == "const" else root.name) in _STORES
+                followed = t.receiver is not None and t.receiver.kind == "self" and t.name in self.writers
+                if not stored and not followed and self._carries(s.expr):
+                    out.append(s.expr)
+            elif (t.kind == "array" or s.expr.kind == "hash") and self._carries(s.expr):
+                out.append(s.expr)
+        for x in inner(stmts):
+            if x.kind != "call":
+                continue
+            if x.name == "yield" and x.receiver is None:
+                gone = any(map(self._carries, x.args))
+            elif x.name == "instance_variable_set":
+                gone = len(x.args) == 2 and self._carries(x.args[1])
+            elif x.name in _JOBS:
+                gone = any(self._carries(a) or a.kind == "call" and a.name == "id" and a.receiver is not None
+                           and self._itself(a.receiver) for a in [*x.args, *x.kwargs.values()])
+            else:
+                gone = x.name == "new" and x.receiver is not None and self._writing(x.receiver) \
+                    and any(map(self._carries, [*x.args, *x.kwargs.values()]))
+            if gone:
+                out.append(x)
+        return out
+
+    def _writing(self, r: Expr) -> bool:
+        """A class of the project, no model, that changes records."""
+        info = self.project.classes.get(str(r.value).lstrip(":")) if r.kind == "const" else None
+        return info is not None and not _is_model(info) and any(
+            y.kind == "call" and y.name in _WRITERS
+            for t in (info.methods, info.singleton_methods) for m in t.values() for y in inner(m.body))
 
     # -- a checked login -------------------------------------------------------------------------------------------------
     def _secret_of(self, e: Expr) -> bool:
