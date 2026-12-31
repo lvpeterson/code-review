@@ -416,6 +416,9 @@ with no owner at all, a check in a custom bean, voter or aspect.
   object may only be read or set to constants, and it may have no second name.
   In a loop or `forEach` body the blanking counts only when no `continue`,
   `break`, `return` or `throw` stands before it in that body, at any depth.
+  Missed: a jump after the blanking that ends the loop early
+  (`u.setPassword(null); if (..) { break; }`). The later items keep the
+  password, and nothing is reported.
   Blanking one field says nothing about an object it holds, also not one of the
   same class.
 - 009: a constant counts only when no later call takes the request object, apart
