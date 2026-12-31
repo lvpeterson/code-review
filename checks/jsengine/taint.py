@@ -253,7 +253,7 @@ class Solver:
                                 lambda t: self.program.checked_class(rel, t), read_lines(self.model, rel))
                 value = got if got is not None else (value or V.unknown("a decorated parameter"))
             if value is None:
-                t = V.Trace(("p", fn.id, i))
+                t = V.Trace(("p", fn.id, i), whole=True)
                 value = V.traced(t).with_(
                     syms=self.handed.get(fn.id, frozenset()) | self.handed.get((fn.id, i), frozenset()))
                 if p.type:
@@ -610,7 +610,20 @@ class Solver:
             return True
         return None
 
+    def element_of(self, frame, state, s):
+        """The loop variable of a `for..of` gets one element of the list."""
+        line = s.get("line", 0)
+        self.tick()
+        value = V.elements(self.eval(frame, state, s.get("init") or s.get("value") or {}))
+        if s.get("pattern") is not None:
+            self.bind_pattern(frame, state, s["pattern"], value, line)
+        elif s.get("k") == "var" and s.get("name"):
+            self.bind(frame, state, s["name"], s.get("sym"), value, line, step=True)
+        elif s.get("target"):
+            self.store(frame, state, s["target"], value, line)
+
     def loop(self, frame, state, s):
+        each = s.get("of") or 0
         head = s.get("head") or []
         jumps = D.has_jump(self.model, frame.rel, s)
         seen: dict = {}
@@ -623,7 +636,9 @@ class Solver:
                 body = state.copy()
                 for e in head:
                     self.eval(frame, body, e)
-                self.block(frame, body, s.get("body"))
+                for given in (s.get("body") or [])[:each]:
+                    self.element_of(frame, body, given)
+                self.block(frame, body, (s.get("body") or [])[each:])
                 before = {k: V.signature(v) for k, v in state.env.items()}
                 body.dead = False
                 paths = [state.copy(), body]

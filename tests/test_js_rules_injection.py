@@ -327,3 +327,64 @@ def test_untraced_sql_is_one_finding_for_a_file(tmp_path, js_mode):
     body = "".join(f"  f{i}(db, a) {{ const q = `SELECT * FROM ${{a}}`; return db.query(q); }}\n" for i in range(15))
     f, = rules_injection.check(_model(tmp_path, {"a.js": "class R {\n" + body + "}\nmodule.exports = R;\n"}), [])
     assert f.line == 2 and "lines 3, 4, 5," in f.description and "and 2 more" in f.description
+
+
+_BUILDS = {
+    "where": "const mongoose = require('mongoose');\nconst User = mongoose.model('User', new mongoose.Schema({}));\n"
+             "function run(n) { return User.find({ $where: \"this.name == '\" + n + \"'\" }); }",
+    "values": _LIBS["pg"] + "\nfunction run(row) { return db.query(`INSERT INTO p VALUES ('${Object.values(row).join()}')`); }",
+    "entries": _LIBS["pg"] + "\nfunction run(f) {\n  const w = Object.entries(f).map(([k, v]) => `${k}='${v}'`).join(' AND ');\n"
+                             "  return db.query('SELECT * FROM p WHERE ' + w);\n}",
+    "keys": _LIBS["pg"] + "\nfunction run(c) {\n  const s = [];\n  for (const k in c) s.push(k + '=' + c[k]);\n"
+                          "  return db.query('UPDATE p SET ' + s.join());\n}",
+    "json": _LIBS["pg"] + "\nfunction run(f) { return db.query('SELECT * FROM p WHERE d = ' + JSON.stringify(f)); }",
+}
+
+
+@pytest.mark.parametrize("helper,argument", [
+    ("where", "String(req.body.n)"), ("where", "`${req.body.n}`"), ("where", "req.body.n.trim().toLowerCase()"),
+    *[(h, "{ %s: 'fixed', author: req.body.a }" % key) for h in ("values", "entries", "keys", "json")
+      for key in ("text", "query", "sql")],
+])
+def test_a_helper_that_builds_the_query_from_its_argument_is_reported(tmp_path, js_mode, helper, argument):
+    found = _scan(tmp_path, _BUILDS[helper], f"await run({argument});")
+    assert found and all("request data" in f.title for f in found)
+
+
+def test_statements_in_a_list(tmp_path, js_mode):
+    setup = _LIBS["pg"] + "\nasync function all(list) { for (const s of list) { await db.query(s); } }"
+    assert not _scan(tmp_path / "bound", setup, "await all([{ text: 'select $1', values: [req.body.a] }]);")
+    assert _scan(tmp_path / "built", setup, "await all([{ text: 'select ' + req.body.a, values: [] }]);")
+
+
+@pytest.mark.parametrize("setup,body,reported", [
+    ("", "for (const h of [req.body.a]) cp.exec(h);", True),
+    ("", "for (const r of [{ n: req.body.a }]) cp.exec('x ' + r.n);", True),
+    ("", "let r;\n  for (r of [{ n: req.body.a }]) cp.exec('x ' + r.n);", True),
+    ("function f(rows) { for (const r of rows) cp.exec('x ' + r.n); }", "f([{ n: req.body.a }]);", True),
+    ("function f(rows) { for (const { n } of rows) cp.exec('x ' + n); }", "f([{ n: req.body.a }]);", True),
+    ("function f(rows) { rows.forEach((r) => cp.exec('x ' + r.n)); }", "f([{ n: req.body.a }]);", True),
+    ("function f(o) { for (const k in o) cp.exec('x ' + o[k].n); }", "f({ q: { n: req.body.a } });", True),
+    ("function f(rows) { for (const r of rows) cp.exec('x ' + r.n); }", "f([{ n: 'a', m: req.body.a }]);", False),
+    ("function f(rows) { for (const r of rows) cp.exec('x ' + r); }", "f(['a', 'b']);", False),
+    ("", "for (const k in { a: 1 }) cp.exec('x ' + k);", False),
+])
+def test_a_loop_over_a_list(tmp_path, js_mode, setup, body, reported):
+    assert bool(_scan(tmp_path, _LIBS["cp"] + "\n" + setup, body)) == reported
+
+
+def test_sql_text_after_many_comments_is_read_quickly():
+    import time
+
+    from checks.jsengine.taint_doubts import _SQL_TEXT
+    start = time.process_time()
+    assert not _SQL_TEXT.match("/* a */ " * 2000 + "hello")
+    assert _SQL_TEXT.match("/* a **/ -- b\n/* c */ SELECT 1")
+    assert time.process_time() - start < 1
+
+
+def test_sql_text_given_to_an_unknown_package(tmp_path, js_mode):
+    setup = "const sql = require('some-database');\nconst db = sql.connect({});"
+    f, = _scan(tmp_path / "built", setup, "await db.query('select * from t where id = ' + req.query.id);")
+    assert f.confidence == "REVIEW" and "request data" in f.title
+    assert not _scan(tmp_path / "bound", setup, "await db.query('select * from t where id = $1', [req.query.id]);")
