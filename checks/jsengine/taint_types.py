@@ -1,0 +1,52 @@
+"""The records shared by the data-flow solver (`taint.py`), its tables (`taint_tables.py`) and the
+rule modules.
+
+Symbols (`symbol` of Sink, Sanitizer and Model) are written as
+
+- `npm:<spec>#<export>[.member...]` for a package. `default` stands for the default import,
+  `require()` and the namespace, and is left out before a member (`npm:mysql2#createConnection.query`;
+  `npm:knex#default` is the package itself). Calls and `new` along the way are not written:
+  `new Pool().query` is `npm:pg#Pool.query`.
+- `node:<module>#<export>` for a Node built-in; it also matches `require('<module>')`.
+- `global:<name>[.member]` for a global: `global:eval`, `global:Function`, `global:JSON.parse`.
+- The objects a route handler is given are `npm:express#Request` / `npm:express#Response`,
+  `npm:koa#Context`, `npm:hono#Context`, `npm:fastify#Request` / `npm:fastify#Reply`,
+  `npm:next#Request` / `npm:next#Response` (pages API), so `npm:express#Response.render` is a sink.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class Sink:
+    symbol: str
+    args: tuple = (0,)  # positions that must not hold request data; () means every argument
+    kind: str = ""  # sql, nosql, command, code, template, xpath, ldap, ...
+    rule: str = ""  # the finding id
+    # None, or (option, value): the sink applies when an object argument of the call has that property
+    # with that value, e.g. ("shell", True). Options that cannot be read keep the flow, as doubtful.
+    when: tuple | None = None
+
+
+@dataclass(frozen=True)
+class Sanitizer:
+    symbol: str
+    kinds: tuple = ()  # the sink kinds the result is clean for; ("*",) means all
+
+
+@dataclass(frozen=True)
+class Model:
+    symbol: str
+    passes: tuple | None = None  # argument positions that reach the result; -1 the receiver; None all
+
+
+@dataclass
+class Flow:
+    sink: Sink
+    file: str
+    line: int
+    source: tuple | None  # (file, line, text) of the request read; None: not traced, not constant
+    steps: list = field(default_factory=list)  # (file, line, text)
+    certain: bool = False
+    doubts: list = field(default_factory=list)  # plain-language reasons it is not certain
