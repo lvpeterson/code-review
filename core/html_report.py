@@ -447,6 +447,8 @@ def _without_secrets(target_path: Path, file_rel: str, numbered: list) -> list:
 # Every id of the Ruby `config` result. None of them gets a snippet: file and line are enough.
 _RB_CONFIG_IDS = ("RB-AUTH-001", "RB-CFG-001", "RB-CFG-002", "RB-CFG-003", "RB-CFG-004", "RB-CFG-005", "RB-CRY-004",
                   "RB-DESER-001", "RB-LOG-001", "RB-LOG-005", "RB-SEC-001", "RB-SESS-001", "RB-XSS-004")
+# Code rules whose own line can hold a key, a password or a token.
+_RB_SECRET_LINE_IDS = ("RB-AUTH-002", "RB-AUTH-004", "RB-CRY-001", "RB-CRY-002")
 
 
 def _render_finding_snippet(finding: Finding, target_path: Path, language: str) -> str:
@@ -464,7 +466,7 @@ def _render_finding_snippet(finding: Finding, target_path: Path, language: str) 
         return ""
     if finding.check_id.startswith("PY-SCA-") or (finding.check_id == "CONFIG-003" and language == "python"):
         return ""
-    if finding.check_id in _RB_CONFIG_IDS:
+    if finding.check_id in _RB_CONFIG_IDS + _RB_SECRET_LINE_IDS:
         return ""                       # settings files hold secrets
     start = finding.line - _SNIPPET_CONTEXT_LINES
     numbered_lines, error = _read_lines(target_path, finding.file, start, finding.line + _SNIPPET_CONTEXT_LINES)
