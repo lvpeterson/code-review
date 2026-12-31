@@ -401,6 +401,16 @@ def _resource(node, src: bytes, ctx) -> list[dict]:
     return [{"k": "expr", "e": lower_expr(ek[0], src, ctx), "line": ts.line(node)}] if ek else []
 
 
+def _has_comment(node) -> bool:
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if n.type in _COMMENTS:
+            return True
+        stack.extend(n.named_children)
+    return False
+
+
 def _try(node, src: bytes, ctx, ln: int) -> dict:
     res = node.child_by_field_name("resources")
     resources = [s for r in _kids(res) for s in _resource(r, src, ctx)] if res is not None else []
@@ -412,7 +422,8 @@ def _try(node, src: bytes, ctx, ln: int) -> dict:
             pname = p.child_by_field_name("name") if p is not None else None
             catches.append({"types": [_simple_type(x, src) for x in _kids(ct)] if ct is not None else [],
                             "name": ts.text(pname, src) if pname is not None else "",
-                            "body": lower_block(c.child_by_field_name("body"), src, ctx)})
+                            "body": lower_block(c.child_by_field_name("body"), src, ctx),
+                            "line": ts.line(c), "comment": _has_comment(c)})
         elif c.type == "finally_clause":
             fin = lower_block(next((x for x in _kids(c) if x.type == "block"), None), src, ctx)
     return {"k": "try", "resources": resources,
