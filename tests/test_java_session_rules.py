@@ -1,6 +1,8 @@
 """JAVA-SESS-001..004 and JAVA-CRY-001: cookies, sessions, JWT, login code and password storage."""
 from __future__ import annotations
 
+import pytest
+
 from checks.javaengine import rules_session
 from javaengine_util import fresh_model, write_tree
 
@@ -203,10 +205,19 @@ def test_jjwt_parsers(tmp_path):
             var c = (Claims) Jwts.parser().parse(t).getBody();
             return new UsernamePasswordAuthenticationToken(c.getSubject(), null, null);
         }
-        Object maybe(String t) { return Jwts.parser().setSigningKey(k).parse(t).getBody(); }
+        Object maybe(String t) { return Jwts.parser().setSigningKey(k).parse(t).getBody(); }""")
+    assert got(out, "JAVA-SESS-003") == [(9, "REVIEW"), (11, "CERTAIN"), (14, "REVIEW")]
+
+
+def test_jjwt_verifying_parsers_are_fine(tmp_path):
+    out = run(tmp_path, JJWT, """
+        String k;
         Object good(String t) { return Jwts.parser().setSigningKey(k).parseClaimsJws(t).getBody(); }
-        Object good2(String t) { return Jwts.parser().verifyWith(null).build().parseSignedClaims(t); }""")
-    assert got(out, "JAVA-SESS-003") == [(9, "CERTAIN"), (11, "CERTAIN"), (14, "REVIEW")]
+        Object good2(String t) { return Jwts.parser().verifyWith(null).build().parseSignedClaims(t); }
+        Object good3(String t) {
+            return new UsernamePasswordAuthenticationToken(Jwts.parser().verifyWith(null).build().parse(t)
+                .accept(Jws.CLAIMS).getPayload().getSubject(), null, null); }""")
+    assert got(out, "JAVA-SESS-003") == []
 
 
 def test_nimbus(tmp_path):
@@ -364,3 +375,264 @@ def test_the_ids_are_mapped():
     from core.owasp_web import RULES
 
     assert {"JAVA-CRY-001", *(f"JAVA-SESS-00{n}" for n in range(1, 5))} <= set(RULES)
+
+
+# -- review round 1 ------------------------------------------------------------
+
+SECURITY = ("import org.springframework.security.authentication.*;\n"
+            "import org.springframework.security.core.*;\n"
+            "import org.springframework.security.core.context.SecurityContextHolder;\n"
+            "import org.springframework.security.core.userdetails.*;\n")
+TOKENS = ("import com.auth0.jwt.JWT;\nimport com.auth0.jwt.algorithms.Algorithm;\n"
+          "import com.auth0.jwt.interfaces.*;\n" + SECURITY)
+LOGIN = ("SecurityContextHolder.getContext().setAuthentication("
+         "new UsernamePasswordAuthenticationToken(user, null, java.util.List.of()));")
+VALIDATOR = ("Algorithm alg; public boolean validate(String t) {"
+             " JWT.require(alg).build().verify(t); return true; }")
+
+
+def named(imports, name, body, head=None):
+    return java(imports, body, head or f"public class {name}", name)
+
+
+@pytest.mark.parametrize("body", [
+    """JwtDecoder d; void auth(String token) { d.decode(token);
+       String user = JWT.decode(token).getSubject(); LOGIN }""",
+    """void auth(String token) { FirebaseAuth.getInstance().verifyIdToken(token);
+       String user = JWT.decode(token).getSubject(); LOGIN }""",
+    """Lib v; void auth(String token) { if (!v.validateToken(token)) return;
+       String user = JWT.decode(token).getSubject(); LOGIN }""",
+    """Lib v; void auth(String header) { String token = header.substring(7); v.check(header);
+       String user = JWT.decode(token).getSubject(); LOGIN }""",
+])
+def test_a_token_handed_to_an_unread_check_is_review(tmp_path, body):
+    out = run(tmp_path, TOKENS, body.replace("LOGIN", LOGIN))
+    assert levels(out, "JAVA-SESS-003") == ["REVIEW"]
+
+
+def test_logging_a_token_does_not_hide_an_unverified_read(tmp_path):
+    out = run(tmp_path, TOKENS, """void auth(String h) { log.debug(h); String token = h.substring(7);
+        if (token.isEmpty()) return; String user = JWT.decode(token).getSubject(); LOGIN }""".replace("LOGIN", LOGIN))
+    assert levels(out, "JAVA-SESS-003") == ["CERTAIN"]
+
+
+def test_helper_verifies_an_expression_of_the_token(tmp_path):
+    out = scan(tmp_path, {**named(TOKENS, "T", """V v; void auth(String h) { if (!v.validate(h.substring(7))) return;
+        String user = JWT.decode(h.substring(7)).getSubject(); LOGIN }""".replace("LOGIN", LOGIN)),
+                          **named(TOKENS, "V", VALIDATOR)})
+    assert got(out, "JAVA-SESS-003") == []
+
+
+def test_tenant_read_before_verification_is_fine(tmp_path):
+    out = run(tmp_path, "import io.jsonwebtoken.*;\n" + SECURITY, """Keys keys;
+        void auth(String token) {
+            String unsigned = token.substring(0, token.lastIndexOf('.') + 1);
+            String tenant = Jwts.parser().parseClaimsJwt(unsigned).getBody().get("tenant", String.class);
+            Claims claims = Jwts.parser().setSigningKey(keys.of(tenant)).parseClaimsJws(token).getBody();
+            String user = claims.getSubject(); LOGIN }""".replace("LOGIN", LOGIN))
+    assert got(out, "JAVA-SESS-003") == []
+
+
+def test_verified_by_the_caller_through_another_class_is_review(tmp_path):
+    out = scan(tmp_path, {
+        **named(TOKENS, "V", VALIDATOR),
+        **named(TOKENS, "Conv", """public Authentication toAuth(String token) {
+            return new UsernamePasswordAuthenticationToken(JWT.decode(token).getSubject(), null, null); }"""),
+        **named(TOKENS, "Fil", """V v; Conv conv; void doFilter(String token) { if (v.validate(token)) {
+            SecurityContextHolder.getContext().setAuthentication(conv.toAuth(token)); } }""")})
+    assert levels(out, "JAVA-SESS-003") == ["REVIEW"]
+
+
+def test_class_with_validate_and_unsigned_read_is_review(tmp_path):
+    out = run(tmp_path, "import io.jsonwebtoken.*;\n" + SECURITY, """String k;
+        boolean validate(String t) { Jwts.parser().setSigningKey(k).parseClaimsJws(t); return true; }
+        Authentication get(String token) {
+            var c = Jwts.parser().parseClaimsJwt(token.substring(0, token.lastIndexOf('.') + 1)).getBody();
+            return new UsernamePasswordAuthenticationToken(c.getSubject(), null, null); }""")
+    assert levels(out, "JAVA-SESS-003") == ["REVIEW"]
+
+
+def test_format_check_is_review(tmp_path):
+    out = run(tmp_path, TOKENS, """boolean isJwt(String t) {
+        try { JWT.decode(t); return true; } catch (Exception e) { return false; } }""")
+    assert levels(out, "JAVA-SESS-003") == ["REVIEW"]
+
+
+@pytest.mark.parametrize("imports,body,level", [
+    ("import com.nimbusds.jose.JWSObject;\n",
+     "String user = JWSObject.parse(token).getPayload().toString(); LOGIN", "CERTAIN"),
+    ("import org.springframework.security.jwt.JwtHelper;\n",
+     "String user = JwtHelper.decode(token).getClaims(); LOGIN", "CERTAIN"),
+    ("import org.jose4j.jwt.consumer.JwtConsumerBuilder;\n",
+     "var c = new JwtConsumerBuilder().setSkipSignatureVerification().build();", "REVIEW"),
+])
+def test_other_unverified_readers(tmp_path, imports, body, level):
+    out = run(tmp_path, SECURITY + imports, f"void auth(String token) throws Exception {{ {body} }}".replace("LOGIN", LOGIN))
+    assert levels(out, "JAVA-SESS-003") == [level]
+
+
+def authn(tmp_path, body, head="class A implements AuthenticationProvider", more=""):
+    return run(tmp_path, SECURITY, "UserDetailsService uds;\npublic Authentication authenticate("
+               "Authentication authentication) {\n" + body + "\n}\n" + more, head)
+
+
+@pytest.mark.parametrize("body", [
+    """AppToken t = (AppToken) authentication; var c = svc.parse(t.getToken());
+       return new UsernamePasswordAuthenticationToken(c, null, roles());""",
+    """return new PreAuthenticatedAuthenticationToken(authentication.getName(), null, roles());""",
+])
+def test_manager_that_may_be_checked_elsewhere_is_review(tmp_path, body):
+    out = authn(tmp_path, body, "class A implements AuthenticationManager")
+    assert levels(out, "JAVA-SESS-004") == ["REVIEW"]
+
+
+@pytest.mark.parametrize("body", [
+    """UserDetails u = uds.loadUserByUsername(authentication.getName());
+       return new UsernamePasswordAuthenticationToken(u, authentication.getCredentials(), u.getAuthorities());""",
+    """String name = authentication.getName(); String password = authentication.getCredentials().toString();
+       UserDetails u = uds.loadUserByUsername(name); if (password == null) throw new BadCredentialsException("x");
+       return new UsernamePasswordAuthenticationToken(u, password, u.getAuthorities());""",
+])
+def test_credentials_read_but_never_checked(tmp_path, body):
+    assert levels(authn(tmp_path, body), "JAVA-SESS-004") == ["REVIEW"]
+
+
+def test_credentials_only_passed_on_is_certain(tmp_path):
+    out = authn(tmp_path, """return new UsernamePasswordAuthenticationToken(authentication.getName(),
+        authentication.getCredentials().toString(), roles());""")
+    assert levels(out, "JAVA-SESS-004") == ["CERTAIN"]
+
+
+@pytest.mark.parametrize("body", [
+    """String p = (String) authentication.getCredentials(); if (!stored.equals(p)) return null;
+       return new UsernamePasswordAuthenticationToken(authentication.getName(), p, roles());""",
+    """check(authentication.getName(), authentication.getCredentials().toString());
+       return new UsernamePasswordAuthenticationToken(authentication.getName(), null, roles());""",
+    """var t = new UsernamePasswordAuthenticationToken("n", authentication.getCredentials()); delegate.authenticate(t);
+       return new UsernamePasswordAuthenticationToken(authentication.getName(), null, roles());""",
+])
+def test_credentials_that_reach_a_check(tmp_path, body):
+    assert got(authn(tmp_path, body), "JAVA-SESS-004") == []
+
+
+@pytest.mark.parametrize("retrieve,level", [("return uds.loadUserByUsername(n);", "CERTAIN"),
+                                            ("return ldap.login(n, a.getCredentials());", "REVIEW")])
+def test_empty_additional_checks(tmp_path, retrieve, level):
+    out = run(tmp_path, SECURITY + "import org.springframework.security.authentication.dao.*;\n", f"""
+        UserDetailsService uds;
+        protected void additionalAuthenticationChecks(UserDetails u, UsernamePasswordAuthenticationToken a) {{}}
+        protected UserDetails retrieveUser(String n, UsernamePasswordAuthenticationToken a) {{ {retrieve} }}""",
+              "class A extends AbstractUserDetailsAuthenticationProvider")
+    assert levels(out, "JAVA-SESS-004") == [level]
+
+
+ENCODERS = CRYPTO + ("import java.util.*;\nimport org.springframework.security.crypto.factory.*;\n"
+                     "import org.springframework.util.DigestUtils;\n")
+
+
+@pytest.mark.parametrize("body", [
+    """Object e() { var d = (DelegatingPasswordEncoder) PasswordEncoderFactories.createDelegatingPasswordEncoder();
+       d.setDefaultPasswordEncoderForMatches(new MessageDigestPasswordEncoder("SHA-256")); return d; }""",
+    """Object e() { var d = (DelegatingPasswordEncoder) PasswordEncoderFactories.createDelegatingPasswordEncoder();
+       PasswordEncoder legacy = NoOpPasswordEncoder.getInstance();
+       d.setDefaultPasswordEncoderForMatches(legacy); return d; }""",
+    """private final PasswordEncoder legacy = new StandardPasswordEncoder("p");
+       private final PasswordEncoder cur = new BCryptPasswordEncoder();
+       String enc(String r) { return cur.encode(r); }
+       boolean ok(String r, String e) { return legacy.matches(r, e); }""",
+])
+def test_encoder_for_old_hashes_is_review_at_most(tmp_path, body):
+    out = run(tmp_path, ENCODERS, body)
+    assert "CERTAIN" not in levels(out, "JAVA-CRY-001")
+
+
+def test_old_encoder_kept_in_a_local_for_the_map(tmp_path):
+    out = run(tmp_path, ENCODERS, """Object e() { PasswordEncoder old = new StandardPasswordEncoder();
+        Map<String, PasswordEncoder> m = new HashMap<>(); m.put("bcrypt", new BCryptPasswordEncoder());
+        m.put("sha256", old); return new DelegatingPasswordEncoder("bcrypt", m); }""")
+    assert got(out, "JAVA-CRY-001") == []
+
+
+def test_encoder_field_that_encodes_is_certain(tmp_path):
+    out = run(tmp_path, ENCODERS, """PasswordEncoder enc = new StandardPasswordEncoder();
+        String e(String r) { return enc.encode(r); }""")
+    assert levels(out, "JAVA-CRY-001") == ["CERTAIN"]
+
+
+@pytest.mark.parametrize("encode", ["return raw.toString();",
+                                    "return DigestUtils.md5DigestAsHex(raw.toString().getBytes());"])
+def test_custom_password_encoder(tmp_path, encode):
+    methods = (f"public String encode(CharSequence raw) {{ {encode} }}\n"
+               "public boolean matches(CharSequence raw, String e) { return encode(raw).equals(e); }")
+    out = scan(tmp_path, {**java(ENCODERS, methods, "class A implements PasswordEncoder"),
+                          **java(ENCODERS, f"Object e() {{ return new PasswordEncoder() {{ {methods} }}; }}",
+                                 "class B", "B")})
+    assert levels(out, "JAVA-CRY-001") == ["CERTAIN", "CERTAIN"]
+
+
+def test_custom_encoder_that_delegates_is_fine(tmp_path):
+    out = run(tmp_path, ENCODERS, """BCryptPasswordEncoder b = new BCryptPasswordEncoder();
+        public String encode(CharSequence raw) { return b.encode(raw); }
+        public boolean matches(CharSequence raw, String e) { return b.matches(raw, e); }""",
+              "class A implements PasswordEncoder")
+    assert got(out, "JAVA-CRY-001") == []
+
+
+def test_low_gensalt(tmp_path):
+    out = run(tmp_path, "import org.springframework.security.crypto.bcrypt.BCrypt;\n",
+              "String h(String p) { return BCrypt.hashpw(p, BCrypt.gensalt(4)); }")
+    assert levels(out, "JAVA-CRY-001") == ["CERTAIN"]
+
+
+def test_secure_flag_from_something_that_is_not_the_request(tmp_path):
+    out = run(tmp_path, SERVLET, """Props props;
+        void a(HttpServletResponse r, String v) {
+            Cookie c = new Cookie("sid", v); c.setHttpOnly(true); c.setSecure(props.isSecure()); r.addCookie(c); }""")
+    assert levels(out, "JAVA-SESS-001") == ["REVIEW"]
+
+
+def test_reused_cookie_variable(tmp_path):
+    out = run(tmp_path, SERVLET, """
+        void a(HttpServletResponse r, String v) {
+            Cookie c = new Cookie("sid", v);
+            r.addCookie(c);
+            c = new Cookie("other", v);
+            c.setHttpOnly(true); c.setSecure(true);
+            r.addCookie(c);
+        }
+        void b(HttpServletResponse r, String v, boolean x) {
+            Cookie c;
+            if (x) { c = new Cookie("a", v); }
+            else { c = new Cookie("b", v); }
+            c.setHttpOnly(true); c.setSecure(true); r.addCookie(c);
+        }""")
+    assert got(out, "JAVA-SESS-001") == [(9, "CERTAIN")]
+
+
+def test_long_alias_chain_does_not_crash(tmp_path):
+    chain = "".join(f"Cookie c{i} = c{i - 1};\n" for i in range(1, 1500))
+    out = run(tmp_path, SERVLET, "void a(HttpServletResponse r, String v) {\n"
+              f'Cookie c0 = new Cookie("sid", v);\n{chain}r.addCookie(c1499); }}')
+    assert levels(out, "JAVA-SESS-001") == ["REVIEW"]
+
+
+def test_http_session_annotation_timeout(tmp_path):
+    out = run(tmp_path, "import org.springframework.session.data.redis.config.annotation.web.http.*;\n", "",
+              "@EnableRedisHttpSession(maxInactiveIntervalInSeconds = 60 * 60 * 24 * 30)\nclass A")
+    assert levels(out, "JAVA-SESS-002") == ["CERTAIN"]
+
+
+@pytest.mark.parametrize("new,dropped", [
+    (("medium", "Cookie without Secure and HttpOnly", None), True),
+    (("medium", "Cookie without Secure", None), False),
+    (("low", "Cookie may be missing Secure and HttpOnly", "REVIEW"), False),
+])
+def test_older_cookie_finding_stays_unless_the_new_one_says_as_much(new, dropped):
+    from core.models import Finding
+    from languages.java import spring_combined
+
+    old = Finding(check_id="AUTH-006", severity="medium", title="x missing Secure and HttpOnly (Secure, HttpOnly)",
+                  description="d", file="A.java", line=3)
+    ours = Finding(check_id="JAVA-SESS-001", severity=new[0], title=new[1], description="d", file="A.java", line=3,
+                   confidence=new[2])
+    assert spring_combined._carry([old], None, [ours]) == ([] if dropped else [old])

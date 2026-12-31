@@ -7,6 +7,7 @@ name, an unread value or what another method may do is REVIEW. No secret value i
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 
 from checks.javaengine import webxml
 from checks.javaengine.config import _profile_matches
@@ -19,7 +20,8 @@ from checks.javaengine.sites import (annotation, bodies, is_type, literal, news,
 def check(model, routes) -> list:
     r = _Report(model)
     for step in (_cookies, _cookie_settings, _web_xml, _fixation, _remember_me, _session_length, _jwt,
-                 _jwt_decoders, _providers, _password_compare, _ldap, _password_storage):
+                 _jwt_decoders, _providers, _empty_checks, _password_compare, _ldap, _password_storage,
+                 _custom_encoders):
         step(model, r)
     return sorted(r.found.values(), key=lambda f: (f.file, f.line, f.check_id))
 
@@ -154,7 +156,8 @@ def _flag_value(model, body, expr) -> bool | None:
         return None
     if expr.get("k") == "lit" and expr.get("t") == "bool":
         return expr["v"]
-    if expr.get("k") == "call" and expr.get("name") == "isSecure":
+    if expr.get("k") == "call" and expr.get("name") == "isSecure" \
+            and "Request" in simple(body.type_of(expr.get("obj"))):
         return True                 # secure exactly when the request is
     const = _constant(body, expr)
     return literal(const) if const is not None and isinstance(literal(const), bool) else None
@@ -220,7 +223,7 @@ def _follow(model, body, node, state: _Cookie, seen: set, depth: int) -> None:
         target = p.get("target") or {}
         if target.get("k") == "name" and any(
                 n.get("k") == "local" and n.get("name") == target["id"] for n in walk(body.m.body or [])):
-            _variable(model, body, target["id"], state, seen, depth)
+            _variable(model, body, target["id"], state, seen, depth, p.get("line") or 0)
         else:
             state.away = True
     elif k in ("return", "yield", "array", "newarray", "new") or ("k" not in p):
@@ -231,11 +234,19 @@ def _variable(model, body, name: str, state: _Cookie, seen: set, depth: int, sta
     """Follow every use of the variable, up to where a later declaration reuses its name."""
     if (id(body), name, start) in seen:
         return
+    if len(seen) > 100:             # a long chain of copies: not read to the end
+        state.away = True
+        return
     seen.add((id(body), name, start))
     nodes = list(walk(body.m.body or []))
     end = min((n["line"] for n in nodes if n.get("k") == "local" and n.get("name") == name
                and n.get("line", 0) > start), default=None) if start else None
     for node in nodes:
+        # the variable gets another cookie: what follows is about that one, once this one was sent
+        if node.get("k") == "assign" and (node.get("target") or {}).get("id") == name \
+                and node.get("line", 0) > start and name not in _names(node.get("value")) \
+                and (state.added or state.away):
+            break
         if node.get("k") == "name" and node.get("id") == name \
                 and (not start or node.get("line", 0) >= start and (end is None or node["line"] < end)):
             _follow(model, body, node, state, seen, depth)
@@ -345,6 +356,9 @@ def _judge(model, r: _Report, site, api: str, state: _Cookie) -> None:
     text = f"{api} creates {label}"
     if not review:
         text += f" and sends it without {' and '.join(listed)}."
+        rest = [f for f in missing if f not in listed]
+        if rest:
+            text += f" {' and '.join(rest)} is not set in the code that was read either: check it."
     elif missing:
         text += (f"; {' and '.join(missing)} is not set in the code that was read, and the cookie leaves it. "
                  "Check that the flags are set before it is sent.")
@@ -523,7 +537,20 @@ def _remember_me(model, r: _Report) -> None:
                  "cookies; read it from a secret store.", s.line)
 
 
+_HTTP_SESSION = re.compile(r"Enable\w{0,40}HttpSession")
+
+
 def _session_length(model, r: _Report) -> None:
+    for f in model.files:
+        for t in iter_types(f):
+            for a in t.annotations:
+                expr = a.args.get("maxInactiveIntervalInSeconds")
+                if expr is None or not _HTTP_SESSION.fullmatch(a.name.rsplit(".", 1)[-1]):
+                    continue
+                where = SimpleNamespace(f=f, t=t, m=SimpleNamespace(params=[], body=[], annotations=[]))
+                seconds = _int(model, where, expr)
+                if seconds is not None:
+                    _too_long(r, seconds, f.path, a.line, f"maxInactiveIntervalInSeconds = {seconds}", body=where)
     for s in sites(model, "setMaxInactiveInterval"):
         seconds = _int(model, s.body, s.args[0]) if len(s.args) == 1 else None
         if seconds is not None:
@@ -536,12 +563,14 @@ def _session_length(model, r: _Report) -> None:
 
 _AUTH0 = "com.auth0.jwt.JWT"
 _ALGORITHM = "com.auth0.jwt.algorithms.Algorithm"
-_NIMBUS = ("com.nimbusds.jwt.SignedJWT", "com.nimbusds.jwt.JWTParser", "com.nimbusds.jwt.PlainJWT")
+_NIMBUS = ("com.nimbusds.jwt.SignedJWT", "com.nimbusds.jwt.JWTParser", "com.nimbusds.jwt.PlainJWT",
+           "com.nimbusds.jose.JWSObject", "com.nimbusds.jose.JOSEObject")
+_JWT_HELPER = "org.springframework.security.jwt.JwtHelper"
 _UNSIGNED = {"parseClaimsJwt", "parsePlaintextJwt", "parseContentJwt", "parseUnsecuredClaims",
              "parseUnsecuredContent"}
 _JJWT_KEYS = {"setSigningKey", "verifyWith", "setSigningKeyResolver", "keyLocator", "setKeyLocator", "decryptWith"}
-_VERIFYING = {"verify", "parseClaimsJws", "parseSignedClaims", "parseSignedContent", "parsePlaintextJws",
-              "process"}
+_VERIFYING = {"verify", "verifySignature", "parseClaimsJws", "parseSignedClaims", "parseSignedContent",
+              "parsePlaintextJws", "process"}
 # calls that only describe a token, and the steps on the way to its claims
 _ABOUT_TOKEN = {"getKeyId", "getKeyID", "getExpiresAt", "getExpiresAtAsInstant", "getExpiration",
                 "getExpirationTime", "getAlgorithm", "getType", "getIssuedAt", "getNotBefore", "getIssuer",
@@ -561,11 +590,141 @@ def _chain_root(node) -> tuple[dict, set[str]]:
     return node, names
 
 
+_STRING_OPS = {"substring", "replace", "replaceFirst", "replaceAll", "trim", "strip", "split", "toString", "valueOf",
+               "substringAfter", "removeStart", "removePrefix", "concat", "toCharArray"}
+# calls that receive a token or a password and cannot be what checks it
+_HARMLESS = _STRING_OPS | {"startsWith", "endsWith", "length", "isEmpty", "isBlank", "indexOf", "lastIndexOf",
+                           "equals", "equalsIgnoreCase", "contains", "hasText", "hasLength", "isNotBlank",
+                           "isNotEmpty", "isNullOrEmpty", "requireNonNull", "nonNull", "isNull", "getBytes",
+                           "trace", "debug", "info", "warn", "error", "format", "just", "setDetails"}
+
+
+def _source(expr, depth: int = 0) -> set[str]:
+    """The names a string is made of, through string operations only: `header.substring(7)` -> header."""
+    if not isinstance(expr, dict) or depth > 30:
+        return set()
+    k = expr.get("k")
+    if k == "name":
+        return {expr["id"]}
+    if k == "call":
+        if expr.get("name") not in _STRING_OPS:
+            return set()
+        parts = [expr.get("obj"), *(expr.get("args") or [])[:1]]
+    elif k == "new":
+        parts = expr.get("args") or []
+    else:
+        parts = [v for v in expr.values() if isinstance(v, dict)]
+    return set().union(*(_source(p, depth + 1) for p in parts)) if parts else set()
+
+
+def _locals(body) -> list:
+    """(name, value) of every declaration and assignment."""
+    cached = getattr(body, "_held", None)
+    if cached is None:
+        cached = body._held = [
+            (n.get("name") or (n.get("target") or {}).get("id"), n.get("init") or n.get("value"))
+            for n in walk(body.m.body or []) if n.get("k") in ("local", "assign")]
+    return cached
+
+
+def _same_string(body, names: set[str]) -> set[str]:
+    """`names` with the variables they were cut from and the ones cut from them."""
+    out = set(names)
+    pairs = [(name, _source(value)) for name, value in _locals(body) if name and value]
+    for _ in range(4):
+        before = len(out)
+        for name, source in pairs:
+            if name in out:
+                out |= source
+            elif source & out:
+                out.add(name)
+        if len(out) == before:
+            break
+    return out
+
+
+def _has_verify(model, body) -> bool:
+    cached = model.cache.setdefault("session_has_verify", {})
+    if id(body.m) not in cached:
+        cached[id(body.m)] = any(c.get("k") == "call" and c["name"] in _VERIFYING for c in walk(body.m.body or []))
+    return cached[id(body.m)]
+
+
+def _may_check(model, body, tokens: set[str], getters: set[str], reads: set[int], depth: int = 0,
+               seen: set | None = None) -> bool:
+    """Whether a call that receives the token could have verified it: one that is not read, or one that
+    leads to a verification. `getters` are the calls that fetch the token when no variable holds it."""
+    seen = set() if seen is None else seen
+    key = (id(body.m), frozenset(tokens))
+    if key in seen:
+        return False
+    seen.add(key)
+
+    def carried(expr) -> bool:
+        if not isinstance(expr, dict):
+            return False
+        if _source(expr) & tokens:
+            return True
+        if expr.get("k") == "new":
+            return any(carried(a) for a in expr.get("args") or [])
+        return expr.get("k") == "call" and expr["name"] in getters and id(expr) not in reads
+
+    for call in walk(body.m.body or []):
+        if call.get("k") != "call" or id(call) in reads:
+            continue
+        name, args = call["name"], call.get("args") or []
+        if name in _HARMLESS or name == "authenticated" or _IDENTITY.fullmatch(name):
+            continue
+        handed = [i for i, a in enumerate(args) if carried(a)]
+        piped = any(a.get("k") in ("lambda", "mref") for a in args) \
+            and bool(_names(_chain_root(call.get("obj") or {})[0]) & tokens)
+        if not handed and not piped:
+            continue
+        targets = _targets(model, body, call)
+        if name in _VERIFYING or piped or not targets or depth >= 3:
+            return True
+        for helper, method in targets:
+            params = {method.params[i].name for i in handed if i < len(method.params)}
+            if _may_check(model, helper, _same_string(helper, params), set(), reads, depth + 1, seen):
+                return True
+    return False
+
+
+def _callers(model, method) -> list:
+    cached = model.cache.setdefault("session_callers", {})
+    if id(method) not in cached:
+        cached[id(method)] = [s for s in sites(model, method.name)
+                              if any(m is method for _, m in _targets(model, s.body, s.node))]
+    return cached[id(method)]
+
+
+def _caller_may_check(model, body, tokens: set[str], reads: set[int], seen: set, depth: int = 0) -> bool:
+    """The same for the code that hands the token to this method."""
+    if (id(body.m), "callers") in seen:
+        return False
+    seen.add((id(body.m), "callers"))
+    at = [i for i, p in enumerate(body.m.params) if p.name in tokens]
+    for s in _callers(model, body.m):
+        caller = s.body
+        handed = set().union(*(_source(s.args[i]) for i in at if i < len(s.args))) if at else set()
+        handed = _same_string(caller, handed)
+        if _may_check(model, caller, handed, set(), reads, 1, seen):
+            return True
+        if any(_has_verify(model, helper) for c in caller.calls if c.node["k"] == "call"
+               for helper, _ in _targets(model, caller, c.node)):
+            return True
+        if depth < 2 and _caller_may_check(model, caller, handed, reads, seen, depth + 1):
+            return True
+    return False
+
+
 def _unverified_reads(model):
     """(site, the token expression, kind) for every call that reads a token without proving it."""
     for s in sites(model, "decode", "decodeJwt"):
         if s.args and s.on(_AUTH0):
             yield s, s.args[0], "auth0"
+        elif s.args and s.name == "decode" and s.on(_JWT_HELPER):
+            yield s, s.args[0], "helper"
     for s in sites(model, "parse", *_UNSIGNED):
         if not s.args:
             continue
@@ -596,7 +755,7 @@ def _verifies(model, body, tokens: set[str], depth: int = 0, skip=None) -> bool:
             return True
         if depth < 2:
             for i, a in enumerate(args):
-                if a.get("k") == "name" and a["id"] in tokens:
+                if _source(a) & tokens:
                     for helper, method in _targets(model, body, call):
                         if i < len(method.params) and helper.m is not body.m and _verifies(
                                 model, helper, {method.params[i].name}, depth + 1):
@@ -658,26 +817,41 @@ def _identity_line(body, node, holders: set[str]) -> int | None:
 
 
 def _class_verifies(model, body) -> bool:
-    return any(c.get("k") == "call" and c["name"] in _VERIFYING
-               for other in bodies(model) if other.t is body.t for c in walk(other.m.body or []))
+    cached = model.cache.get("session_verifying_classes")
+    if cached is None:
+        cached = model.cache["session_verifying_classes"] = {
+            id(other.t) for other in bodies(model) if _has_verify(model, other)}
+    return id(body.t) in cached
 
 
 def _jwt(model, r: _Report) -> None:
-    for s, token, kind in _unverified_reads(model):
+    found = list(_unverified_reads(model))
+    reads = {id(s.node) for s, _, _ in found}
+    for s, token, kind in found:
         body = s.body
-        tokens = _names(token)
+        tokens = _same_string(body, _source(token))
+        getters = set() if tokens else {n["name"] for n in walk(token) if n.get("k") == "call"} - _STRING_OPS
         claims, holders = _uses(body, s.node)
-        if _verifies(model, body, tokens | holders, skip=s.node):
+        if _verifies(model, body, tokens | _names(token) | holders, skip=s.node):
             continue
+        parent = _parents(body).get(id(s.node)) or {}
+        if parent.get("k") == "call" and parent["name"] == "accept" \
+                and any((_dotted(a) or "").startswith("Jws.") for a in parent.get("args") or []):
+            continue                # JJWT 0.12: only a signed token is accepted
         discarded = [p for n, p in claims if p.get("k") == "expr"]
         if not claims:
             continue
         identity = _identity_line(body, s.node, holders)
         validator = bool(discarded) and body.m.return_type == "boolean" and kind in ("auth0", "jjwt")
-        review = kind == "jjwt-keyed" or not (identity or validator) \
-            or kind != "jjwt" and _class_verifies(model, body)
+        # variables that hold the decoded token itself, not a claim
+        decoded = {name for name, value in _locals(body) if name and value is s.node}
+        seen: set = set()
+        review = kind == "jjwt-keyed" or not identity or _class_verifies(model, body) \
+            or _may_check(model, body, tokens | decoded, getters, reads, 0, seen) \
+            or _caller_may_check(model, body, tokens, reads, seen)
         how = {"auth0": "JWT.decode() reads a token without checking its signature",
                "nimbus": f"{s.name}() reads a token and no verify() on it was found",
+               "helper": "JwtHelper.decode() reads a token without checking its signature",
                "jjwt": f"{s.name}() accepts a token that is not signed",
                "jjwt-keyed": "parse() with a signing key also accepts unsigned tokens in old JJWT versions"}[kind]
         if identity:
@@ -706,6 +880,11 @@ def _jwt(model, r: _Report) -> None:
              "Algorithm.none() is used to verify tokens, so an unsigned token is accepted." if verifying else
              "Algorithm.none() makes unsigned tokens. Check that nothing accepts them.",
              s.line, review=not verifying)
+    for s in sites(model, "setSkipSignatureVerification"):
+        if any(i.startswith("org.jose4j.") for i in s.body.f.imports):
+            r.at(s.body, "JAVA-SESS-003", "medium", "JWT signature check switched off",
+                 "setSkipSignatureVerification() builds a consumer that accepts any signature. Check that the "
+                 "token is verified before its claims are trusted.", s.line, review=True)
     for s in sites(model, "unsecured"):
         root, _ = _chain_root(s.node.get("obj") or {})
         if root.get("name") in ("parser", "parserBuilder") \
@@ -783,6 +962,106 @@ def _authenticated(body, expr, held: set[str]) -> bool:
     return k == "name" and expr["id"] in held
 
 
+_COMPARE_CALLS = {"equals", "equalsIgnoreCase", "contentEquals", "matches", "isEqual", "compareTo", "areEqual",
+                  "contains"}
+_NOT_A_CHECK = (_HARMLESS - _COMPARE_CALLS) | {"setCredentials", "setAuthentication", "of", "ofNullable"}
+_AUTH_TYPES = ("AuthenticationToken", "Authentication")
+
+
+def _secret(expr, held: set[str], depth: int = 0) -> bool:
+    """The expression is, or carries, the credentials."""
+    if not isinstance(expr, dict) or depth > 30:
+        return False
+    k = expr.get("k")
+    if k == "name":
+        return expr["id"] in held
+    if k == "call":
+        if expr.get("name") == "getCredentials":
+            return True
+        if expr.get("name") == "unauthenticated":
+            return any(_secret(a, held, depth + 1) for a in expr.get("args") or [])
+        if expr.get("name") not in _STRING_OPS:
+            return False
+        parts = [expr.get("obj"), *(expr.get("args") or [])[:1]]
+    elif k == "new":
+        parts = expr.get("args") or []
+    else:
+        parts = [v for v in expr.values() if isinstance(v, dict)]
+    return any(_secret(p, held, depth + 1) for p in parts)
+
+
+def _credentials_checked(model, body, held: set[str], depth: int = 0) -> bool:
+    """Whether the credentials reach a comparison or a call that could check them. Putting them into the
+    token that is returned is not a check."""
+    held = set(held)
+    for _ in range(3):
+        held |= {name for name, value in _locals(body)
+                 if name and isinstance(value, dict) and _secret(value, held)}
+    tokens = {name for name, value in _locals(body) if name and isinstance(value, dict)
+              and value.get("k") == "new" and simple(value.get("type")).endswith(_AUTH_TYPES)}
+    for node in walk(body.m.body or []):
+        k = node.get("k")
+        if k == "bin" and node.get("op") in ("==", "!="):
+            sides = [node.get("l") or {}, node.get("r") or {}]
+            if any(_secret(x, held) for x in sides) \
+                    and not any(x.get("k") == "lit" and x.get("v") is None for x in sides):
+                return True
+        if k != "call":
+            continue
+        name, args = node["name"], node.get("args") or []
+        if name in ("getCredentials", "authenticated", "unauthenticated") or name in _NOT_A_CHECK:
+            continue
+        handed = [i for i, a in enumerate(args) if _secret(a, held)]
+        obj = node.get("obj") or {}
+        on_secret = _secret(obj, held) and obj.get("id") not in tokens  # not the token being filled in
+        if not handed and not on_secret:
+            continue
+        targets = _targets(model, body, node)
+        if name in _COMPARE_CALLS or on_secret or not targets or depth >= 2:
+            return True
+        for helper, method in targets:
+            params = {method.params[i].name for i in handed if i < len(method.params)}
+            if _credentials_checked(model, helper, params, depth + 1):
+                return True
+    return False
+
+
+def _reads_nothing(model, body, depth: int = 0) -> bool:
+    """A project method with no step that could refuse anyone."""
+    for node in walk(body.m.body or []):
+        k = node.get("k")
+        if k in ("throw", "if", "cond", "switch"):
+            return False
+        if k == "call":
+            targets = _targets(model, body, node)
+            if not targets or depth >= 2 or not all(_reads_nothing(model, h, depth + 1) for h, _ in targets):
+                return False
+    return True
+
+
+def _hands_on(model, body, request: str) -> bool:
+    """Something from the request goes to a method that may check it."""
+    derived = {request}
+    for _ in range(3):
+        derived |= {name for name, value in _locals(body)
+                    if name and isinstance(value, dict) and _names(value) & derived}
+
+    def mentions(expr) -> bool:
+        if expr.get("k") == "new" and simple(expr.get("type")).endswith(_AUTH_TYPES):
+            return False
+        return any(x.get("k") == "name" and x.get("id") in derived for x in walk(expr))
+
+    for call in walk(body.m.body or []):
+        if call.get("k") != "call" or call["name"] in _HARMLESS | {"authenticated", "of"}:
+            continue
+        if not any(mentions(a) for a in call.get("args") or []):
+            continue
+        targets = _targets(model, body, call)
+        if not targets or not all(_reads_nothing(model, helper) for helper, _ in targets):
+            return True
+    return False
+
+
 def _providers(model, r: _Report) -> None:
     for body in bodies(model):
         m = body.m
@@ -794,7 +1073,7 @@ def _providers(model, r: _Report) -> None:
         lambdas = {id(x) for n in walk(m.body or []) if n.get("k") == "lambda" for x in walk(n["body"])}
         nodes = list(walk(m.body or []))
         calls = [n for n in nodes if n.get("k") == "call"]
-        if any(c["name"] == "getCredentials" for c in calls):
+        if _credentials_checked(model, body, set()):
             continue
         held = {n["name"] for n in nodes if n.get("k") == "local" and _authenticated(body, n.get("init"), set())}
         held |= {_dotted(c.get("obj")) for c in calls if c["name"] == "setAuthenticated"
@@ -808,18 +1087,45 @@ def _providers(model, r: _Report) -> None:
             doubts.append("some requests are refused")
         if any(a.get("k") == "name" and a["id"] == request for c in calls for a in c.get("args") or []):
             doubts.append("the whole request is passed to another method")
+        elif _hands_on(model, body, request):
+            doubts.append("data from the request is passed to another method")
         if any(c["name"] in ("getPrincipal", "getDetails") for c in calls):
             doubts.append("the principal or details may be checked")
         others = [o for o in bodies(model) if o.t is body.t and o.m.name == "supports"]
-        if any(n.get("k") == "class_lit" and n["type"] not in ("UsernamePasswordAuthenticationToken", "Authentication")
-               for o in others for n in walk(o.m.body or [])):
+        usual = ("UsernamePasswordAuthenticationToken", "Authentication")
+        if any(n.get("k") == "class_lit" and n["type"] not in usual
+               for o in others for n in walk(o.m.body or [])) \
+                or any(n.get("k") == "cast" and simple(n.get("type")).endswith(_AUTH_TYPES)
+                       and simple(n.get("type")) not in usual for n in nodes) \
+                or any(n.get("k") == "new" and simple(n.get("type")) == "PreAuthenticatedAuthenticationToken"
+                       for n in nodes):
             doubts.append("it serves a token type that may be verified earlier")
-        text = "authenticate() returns an authenticated token and never reads the credentials"
+        text = "authenticate() returns an authenticated token and never checks the credentials"
         text += f". {'; '.join(doubts).capitalize()}: check what proves who the user is." if doubts else \
             ", on every path: any password is accepted."
         r.at(body, "JAVA-SESS-004", "medium" if doubts else "high",
              "Authentication may not check credentials" if doubts else "Authentication always succeeds",
              text, good[0].get("line") or m.line, bool(doubts))
+
+
+_DETAILS_PROVIDERS = {"AbstractUserDetailsAuthenticationProvider", "DaoAuthenticationProvider"}
+
+
+def _empty_checks(model, r: _Report) -> None:
+    for body in bodies(model):
+        m = body.m
+        if m.name != "additionalAuthenticationChecks" or len(m.params) != 2 or not _spring_security(body) \
+                or not {simple(i.split("<")[0]) for i in body.t.extends} & _DETAILS_PROVIDERS \
+                or any(n.get("k") != "return" for n in m.body):
+            continue
+        # a retrieveUser that looks at the request may check the password itself
+        doubt = any(o.t is body.t and o.m.name == "retrieveUser" and len(o.m.params) == 2
+                    and o.m.params[1].name in _names(o.m.body or []) for o in bodies(model))
+        r.at(body, "JAVA-SESS-004", "medium" if doubt else "high",
+             "Authentication may not check credentials" if doubt else "Authentication always succeeds",
+             "additionalAuthenticationChecks() is empty, so the password is not compared here"
+             + (". Check that retrieveUser() verifies it." if doubt else ": any password is accepted."),
+             m.line, doubt)
 
 
 _PASSWORD_GETTER = re.compile(r"get\w{0,30}(Password|Passwd|Pwd)(Hash)?")
@@ -891,20 +1197,99 @@ def _weak(r: _Report, body, line, what, review=False, severity="high") -> None:
          f"{what} Use BCrypt, Argon2, scrypt or PBKDF2.", line, review)
 
 
-def _password_storage(model, r: _Report) -> None:
-    def upgrading(site) -> bool:    # one entry of an encoder map: only the default id decides
-        return any(n.get("name") in _IN_MAP for n in site.inside)
+def _role(model, site) -> str:
+    """What an encoder made here is for: "new" passwords, only "matching" old hashes, or only an entry
+    of an encoder map ("upgrade"), where the default id decides."""
+    if any(n.get("name") == "setDefaultPasswordEncoderForMatches" for n in site.inside):
+        return "matching"
+    if any(n.get("name") in _IN_MAP for n in site.inside):
+        return "upgrade"
+    body = site.body
+    node = site.node
+    parent = _parents(body).get(id(node)) or {}
+    while parent.get("k") in ("cast", "cond"):
+        node, parent = parent, _parents(body).get(id(parent)) or {}
+    name, where = None, [body]
+    if body.m.name.startswith("<field "):
+        name = body.m.name[7:-1]
+        where = [b for b in bodies(model) if b.t is body.t]
+    elif parent.get("k") == "local":
+        name = parent.get("name")
+    elif parent.get("k") == "assign":
+        target = parent.get("target") or {}
+        name = target.get("id") or target.get("name")
+        if any(x.name == name for x in body.t.fields):
+            where = [b for b in bodies(model) if b.t is body.t]
+    if not name:
+        return "new"
+    uses = set()
+    for b in where:
+        parents = _parents(b)
+        for x in walk(b.m.body or []):
+            if not (x.get("k") == "name" and x.get("id") == name
+                    or x.get("k") == "field" and x.get("name") == name and (x.get("obj") or {}).get("k") == "this"):
+                continue
+            p = parents.get(id(x)) or {}
+            if p.get("k") == "assign" and p.get("target") is x:
+                continue
+            if p.get("k") == "call" and p.get("obj") is x and p["name"] in ("matches", "upgradeEncoding") \
+                    or p.get("k") == "call" and p["name"] == "setDefaultPasswordEncoderForMatches":
+                uses.add("matching")
+            elif p.get("k") == "call" and p.get("obj") is not x and p["name"] in _IN_MAP:
+                uses.add("upgrade")
+            else:
+                uses.add("new")
+    if not uses or "new" in uses:
+        return "new"
+    return "matching" if "matching" in uses else "upgrade"
 
+
+_FAST_DIGESTS = {"md5Hex", "sha1Hex", "sha256Hex", "sha512Hex", "md5DigestAsHex"}
+
+
+def _custom_encoders(model, r: _Report) -> None:
+    """A PasswordEncoder of the project whose encode() is one readable return."""
+    for body in bodies(model):
+        m = body.m
+        if m.name != "encode" or len(m.params) != 1 or len(m.body) != 1 or m.body[0].get("k") != "return" \
+                or "PasswordEncoder" not in {simple(i) for i in body.t.implements + body.t.extends}:  # anon: extends
+            continue
+        raw, expr = m.params[0].name, m.body[0].get("e") or {}
+        if _source(expr) == {raw} or _source(expr) == {"String", raw}:
+            how = "returns the password unchanged, so it is stored as plain text"
+        elif any(s.name in _FAST_DIGESTS and raw in _names(s.node.get("args") or [])
+                 and s.on("org.apache.commons.codec.digest.DigestUtils", "org.springframework.util.DigestUtils")
+                 for s in body.calls):
+            how = "hashes the password once with a fast digest"
+        else:
+            continue
+        made = [s for s in news(model, body.t.name, "PasswordEncoder")
+                if s.node.get("anon") == body.t.qualified or s.name == body.t.name]
+        old = bool(made) and all(_role(model, s) != "new" for s in made)
+        _weak(r, body, m.body[0].get("line") or m.line, f"This PasswordEncoder's encode() {how}."
+              + (" It seems to be used only for old hashes: check that." if old else ""), review=old)
+
+
+def _password_storage(model, r: _Report) -> None:
     for s in sites(model, "getInstance"):
-        if s.on(_ENC + "NoOpPasswordEncoder") and not upgrading(s):
-            matching = any(n.get("name") == "setDefaultPasswordEncoderForMatches" for n in s.inside)
-            _weak(r, s.body, s.line, "NoOpPasswordEncoder keeps and compares passwords as plain text." if not matching
-                  else "Stored values with no {id} prefix are compared as plain text: check that none exist.",
-                  review=matching)
+        if s.on(_ENC + "NoOpPasswordEncoder"):
+            role = _role(model, s)
+            if role == "new":
+                _weak(r, s.body, s.line, "NoOpPasswordEncoder keeps and compares passwords as plain text.")
+            elif role == "matching":
+                _weak(r, s.body, s.line, "Old stored values are compared as plain text by NoOpPasswordEncoder: "
+                      "check that none exist.", review=True)
     for type_q, how in _WEAK.items():
         for s in news(model, simple(type_q)):
-            if s.on(type_q) and not upgrading(s):
+            if not s.on(type_q):
+                continue
+            role = _role(model, s)
+            if role == "new":
                 _weak(r, s.body, s.line, f"{simple(type_q)} stores passwords with {how}.")
+            elif role == "matching":
+                _weak(r, s.body, s.line, f"{simple(type_q)} ({how}) checks old stored passwords. Check that new "
+                      "passwords use another encoder and old hashes are replaced at login.", review=True,
+                      severity="medium")
     for s in news(model, "DelegatingPasswordEncoder"):
         if s.on(_ENC + "DelegatingPasswordEncoder") and s.args:
             ids = strings(s, s.args[0], model)
@@ -925,6 +1310,11 @@ def _password_storage(model, r: _Report) -> None:
         rounds = _int(model, s.body, s.args[1 if len(s.args) == 3 else 2])
         if rounds is not None and rounds < 100_000:
             _weak(r, s.body, s.line, f"PBKDF2 with {rounds} iterations is too fast to guess.", severity="low")
+    for s in sites(model, "gensalt"):
+        if s.on("org.springframework.security.crypto.bcrypt.BCrypt", "org.mindrot.jbcrypt.BCrypt"):
+            strength = next((v for v in (_int(model, s.body, a) for a in s.args[:2]) if v is not None), None)
+            if strength is not None and 0 <= strength < 10:
+                _weak(r, s.body, s.line, f"BCrypt strength {strength} is below 10.", severity="medium")
     for s in sites(model, "withDefaultPasswordEncoder"):
         if s.on("org.springframework.security.core.userdetails.User"):
             _weak(r, s.body, s.line, "User.withDefaultPasswordEncoder() is for demos: the password is in the "

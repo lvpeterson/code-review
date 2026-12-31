@@ -352,12 +352,13 @@ non-production `@Profile` is REVIEW.
 |---|---|---|
 | `JAVA-SESS-001` | A servlet `Cookie`, `ResponseCookie` or `NewCookie` sent without `Secure` or `HttpOnly`; `session.cookie.secure` or `http-only` false in configuration, `web.xml` or code | The cookie leaves the code before the flags are known; a flag comes from a value that cannot be read; the name looks like a display preference; `SameSite=None` in configuration without `secure=true` |
 | `JAVA-SESS-002` | Session fixation protection off; a constant remember-me key; an idle timeout over 24 hours or none (low) | The receiver of `setMaxInactiveInterval` is not proven to be a session |
-| `JAVA-SESS-003` | A JWT read without verification whose claims decide who the user is; `Algorithm.none()` used to verify; a custom `JwtDecoder` that builds a `Jwt` unchecked | The claims only go back to the caller; another method of the class verifies; `parse()` with a signing key; `unsecured()`; replaced validators |
-| `JAVA-SESS-004` | An `authenticate` method that returns an authenticated token on every path without reading the credentials | It refuses some requests or passes the request on; a password compared with `equals()`; an LDAP bind with authentication `none` |
-| `JAVA-CRY-001` | `NoOpPasswordEncoder`, `{noop}` or `{plain}`, a weak encoder, a weak default id, BCrypt below 10, few PBKDF2 iterations | A Shiro, Commons or Spring one-call hash of a value named like a password |
+| `JAVA-SESS-003` | A JWT read without verification whose claims decide who the user is; `Algorithm.none()` used to verify; a custom `JwtDecoder` that builds a `Jwt` unchecked | The claims only go back to the caller, or a read is only used as a format check; another method of the class, or a caller, verifies; a call that was not read receives the token; `parse()` with a signing key; `unsecured()`; jose4j with the signature check off; replaced validators |
+| `JAVA-SESS-004` | An `authenticate` method that returns an authenticated token on every path and never checks the credentials; an empty `additionalAuthenticationChecks` | It refuses some requests or passes request data on; it serves another token type; `retrieveUser` looks at the request; a password compared with `equals()`; an LDAP bind with authentication `none` |
+| `JAVA-CRY-001` | An encoder for new passwords that is `NoOpPasswordEncoder` or weak, `{noop}` or `{plain}`, a weak default id, BCrypt below 10, few PBKDF2 iterations; a project `PasswordEncoder` that returns the password or a one-call fast digest | The encoder only matches old hashes; a Shiro, Commons or Spring one-call hash of a value named like a password |
 
 Login cookies deleted with max age 0 are left alone, and so is a CSRF cookie without `HttpOnly`.
-An older `AUTH-006` finding is dropped only where `JAVA-SESS-001` is on the same line.
+An older `AUTH-006` finding is dropped only where `JAVA-SESS-001` on the same line says at least as
+much, at least as strongly.
 
 What can be missed:
 
@@ -366,7 +367,10 @@ What can be missed:
 - `Set-Cookie` headers written as text, Shiro `SimpleCookie` and framework cookie builders are not read.
 - Session settings in Spring XML (`session-fixation-protection`), and a session cookie flag that is
   simply absent, are not findings.
-- A token decoded by hand (split and Base64), and a verification whose result is ignored.
+- A token decoded by hand (split and Base64), and a verification or password comparison whose result
+  is ignored.
+- A custom `PasswordEncoder` whose `encode` is more than one return (`MessageDigest` use is left to the
+  crypto checks), and `{noop}` held in a constant.
 - A `UserDetailsService` or filter that skips the password check, and an empty password on a simple
   LDAP bind.
 - `{noop}` in XML, SQL data or `@Value` defaults. Plain `MessageDigest` use is reported by the crypto checks.
