@@ -1035,3 +1035,69 @@ def test_a_record_a_middleware_put_on_the_request(tmp_path, js_mode):
             "  if (req.order.owner !== req.user.id) return res.sendStatus(403);\n  next();\n}\n"
             + _route(_DEL, guard="login, load, "))
     _expect(_express(tmp_path, code), "JS-AUTHZ-004", None, js_mode)
+
+
+# -- privileged fields, however they are written ---------------------------------
+
+_MASS = ("const _ = require('lodash');\nconst { z } = require('zod');\n"
+         "const Input = z.object({ name: z.string(), role: z.string() });\n")
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("await User.create({ name: req.body.name, role: req.body.role || 'user' });", "review"),
+    ("await User.create({ name: req.body.name, role: req.body.role ? req.body.role : 'user' });", "review"),
+    ("const u = await User.findById(req.user.id);\nu.role = req.body.role;\nawait u.save();", "review"),
+    ("const u = await User.findById(req.user.id);\nu.set('role', req.body.role);\nawait u.save();", "review"),
+    ("await User.create({ ..._.pick(req.body, ['name', 'role']), active: true });", "review"),
+    ("const v = Input.parse(req.body);\nawait User.create({ ...v, password: 'x' });", "review"),
+    # the code chooses the value
+    ("await User.create({ name: req.body.name, role: req.body.role === 'a' ? 'a' : 'b' });", None),
+    ("const u = await User.findById(req.user.id);\nu.name = req.body.name;\nawait u.save();", None),
+    ("if (req.user.role !== 'admin') return res.sendStatus(403);\n"
+     "const u = await User.findById(req.user.id);\nu.role = req.body.role;\nawait u.save();", None),
+])
+def test_a_privileged_field_from_the_body(tmp_path, js_mode, body, expected):
+    _expect(_express(tmp_path, _MASS + _route(body, "put", path="/me")), "JS-AUTHZ-005", expected, js_mode)
+
+
+@pytest.mark.parametrize("body", [
+    "req.body.role = 'user';\nawait User.create(req.body);",
+    "const data = { ...req.body };\ndata.role = 'user';\nawait User.create(data);",
+    "const u = new User(req.body);\nu.role = 'user';\nawait u.save();",
+    "const u = await User.findById(req.user.id);\nObject.assign(u, req.body);\nu.role = 'user';\nawait u.save();",
+])
+def test_a_field_the_code_sets_afterwards_is_not_the_clients(tmp_path, js_mode, body):
+    found = _expect(_express(tmp_path, _route(body, "put", path="/me")), "JS-AUTHZ-005", "review", js_mode)
+    assert "client can then set" not in found.description and "No field that gives" not in found.description, \
+        found.description
+    assert found.severity == "medium", found.description
+
+
+def test_an_upsert_that_takes_the_role_from_the_body(tmp_path, js_mode):
+    head = "const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n"
+    body = ("await prisma.user.upsert({ where: { id: req.user.id }, update: { role: req.body.role },\n"
+            "  create: { name: req.body.name, role: req.body.role } });\nres.end();")
+    _expect(_express(tmp_path, head + _route(body, "put", path="/me")), "JS-AUTHZ-005", "review", js_mode)
+
+
+@pytest.mark.parametrize("setup", [
+    "const { strip } = require('./strip');\napp.use(strip);\n",
+    "app.use((req, res, next) => { delete req.body.role; next(); });\n",
+])
+def test_a_body_filter_for_the_whole_app_is_review(tmp_path, js_mode, setup):
+    code = setup + _route("await User.create(req.body);", "post", path="/u")
+    extra = {"strip.js": "exports.strip = (req, res, next) => { req.body = { name: req.body.name }; next(); };\n"}
+    _expect(_express(tmp_path, code, extra), "JS-AUTHZ-005", "review", js_mode)
+
+
+@pytest.mark.parametrize("decorator,main", [
+    ("  @UsePipes(new ZodValidationPipe(createOrder))\n", ""),
+    ("", "@Module({ providers: [{ provide: APP_PIPE, useClass: ZodValidationPipe }] })\nexport class App {}\n"),
+    ("", "async function main() { app.useGlobalPipes(new TrimPipe()); }\n"),
+])
+def test_another_pipe_is_not_the_validation_pipe(tmp_path, js_mode, decorator, main):
+    controller = decorator + "  @Post()\n  create(@Body() dto: any) { return this.orders.create(dto); }\n"
+    service = "  create(dto) { return this.repo.save(dto); }\n"
+    extra = {"main.ts": "import { ZodValidationPipe } from 'nestjs-zod';\n" + main}
+    found = _expect(_nest(tmp_path, controller, service, extra), "JS-AUTHZ-005", "review", js_mode)
+    assert "whitelist" not in found.description, found.description

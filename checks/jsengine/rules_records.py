@@ -12,7 +12,7 @@ from checks.jsengine.taint_tables_records import MODELS, RAW, SINKS
 from checks.jsengine.rules_records_common import (_MODEL_NAME, _method, Code, Where, _through_wrapper, _access,
                                                   _is_record, Schemas, Entry)
 from checks.jsengine.rules_records_owner import _project_scoping, _ownership, _ownership_findings
-from checks.jsengine.rules_records_assign import _mass, _copied, _mass_findings
+from checks.jsengine.rules_records_assign import _mass, _copied, _written, _mass_findings
 from checks.jsengine.rules_records_exposure import _exposure_findings
 
 
@@ -70,5 +70,6 @@ def check(model, routes: list) -> list:
     for e in entries:
         if e.handler:
             mass += _copied(code, e, wheres[id(e)])
+            mass += _written(code, e, wheres[id(e)])
     return (_ownership_findings(model, owned) + _mass_findings(model, mass)
             + _exposure_findings(code, schemas, entries, wheres))
