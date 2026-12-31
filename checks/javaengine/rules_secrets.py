@@ -992,6 +992,15 @@ _ADDRESS = {"uri", "url", "baseUrl", "target", "newBuilder", "getForObject", "ge
             "HttpDelete", "HttpPatch", "HttpHead"}
 _REST_ONLY = {"put", "delete", "execute"}                  # an address only on a RestTemplate
 _WRAPPERS = {"create", "parse", "get", "of"}
+# static request factories whose first argument is the address: simple name -> qualified types
+_FACTORIES = {
+    "RequestEntity": ("org.springframework.http.RequestEntity",),
+    "RequestBuilder": ("org.apache.http.client.methods.RequestBuilder",),
+    "Request": ("org.apache.http.client.fluent.Request", "org.apache.hc.client5.http.fluent.Request"),
+    "Unirest": ("kong.unirest.Unirest", "kong.unirest.core.Unirest", "com.mashape.unirest.http.Unirest"),
+}
+_VERBS = {"get", "post", "put", "delete", "patch", "head", "options", "Get", "Post", "Put", "Delete", "Patch", "Head",
+          "Options"}
 _CLIENT_BUILDERS = {"WebClient", "RestClient", "HttpClient", "HttpRequest"}
 _CRED_FIELDS = {"password", "passwd", "clientsecret", "token", "accesstoken", "refreshtoken", "apikey"}
 
@@ -1138,10 +1147,14 @@ def _plain_http(code, out) -> None:
     for body in sites.bodies(code.model):
         urls, creds, opened, sent = [], [], set(), set()
         for site in body.calls:
+            if site.name in ("openConnection", "openStream"):
+                target = _behind(code, body, site.node.get("obj"))
+                if (target or {}).get("name") == "toURL":
+                    target = _behind(code, body, target.get("obj"))
+                opened.add(id(target))
+        for site in body.calls:
             if _credential(site, code):
                 creds.append(site)
-            if site.name in ("openConnection", "openStream"):
-                opened.add(id(_behind(code, body, site.node.get("obj"))))
             if site.name in _NOT_REQUESTS:
                 continue
             for index, a in enumerate(site.args[:2]):
@@ -1149,9 +1162,15 @@ def _plain_http(code, out) -> None:
                     continue
                 got = _http_url(body, a, code)
                 address = _is_address(site, index) and not _builds_object(code, body, site)
-                if got and (address or not (site.name in _WRAPPERS and len(site.args) == 1)):
+                factory = _ref_name(site.node.get("obj")) if not index and site.name in _VERBS else None
+                if factory not in _FACTORIES:
+                    factory = None
+                elif site.on(*_FACTORIES[factory]):
+                    address = True
+                if got and (address or factory or id(site.node) in opened
+                            or not (site.name in _WRAPPERS and len(site.args) == 1)):
                     urls.append((site, got, address))
-                    if address:
+                    if address or factory:
                         sent.add(id(_behind(code, body, a)))     # new URI(..) behind it is not reported again
                     break
         links = None
