@@ -879,3 +879,16 @@ def test_note_when_the_base_settings_switch_on_a_profile(tmp_path, config, count
     model = fresh_model(tmp_path)
     rules_config.check(model, [])
     assert len([n for n in model.notes if "spring.profiles.include" in n]) == count
+
+
+@pytest.mark.parametrize("config,count", [
+    (_exposure("env,beans") + _block("!docker", _exposure("env,mappings")), 1),
+    (STAR + _block("!docker", SHOW), 0),
+    ("x=1\n" + _block("!docker", STAR), 0),
+])
+def test_note_when_two_endpoint_lists_partly_overlap(tmp_path, config, count):
+    write_tree(tmp_path, {**app(WEB, ACTUATOR), RES: config})
+    model = fresh_model(tmp_path)
+    found = [f for f in rules_config.check(model, []) if f.check_id == "JAVA-CFG-003"]
+    assert found and (count == 0 or {f.confidence for f in found} == {"REVIEW"})
+    assert len([n for n in model.notes if "not for the same names" in n]) == count

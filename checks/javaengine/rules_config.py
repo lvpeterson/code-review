@@ -90,6 +90,11 @@ def _without_unknown(model, out: list, here: list, plain: list) -> None:
         if f.confidence is None and _key(f) in shown and not _holds(model, f, plain):
             f.confidence = "REVIEW"
             f.description += note
+            if any(g.confidence is None and _flaw(model, g) == _flaw(model, f) for g in plain):
+                said = (f"{f.title.partition(': ')[0]} ({f.file}): certain with and without another profile, but not "
+                        "for the same names; reported as REVIEW.")
+                if said not in model.notes:
+                    model.notes.append(said)
     for g in plain:
         at = next((i for i, f in enumerate(out) if _key(f) == _key(g)), None)
         if g.confidence is None and _holds(model, g, here):

@@ -356,6 +356,9 @@ needs prd, live, another name (cloud, not-dev) or such a name to be off is
 REVIEW. The same goes for `@Profile` in code and `<beans profile>` in XML.
 A profile that the base settings switch on (`spring.profiles.include`) is still
 treated as unknown: what only its settings show is REVIEW, and a scan note says so.
+Two endpoint lists that only partly overlap (`env,beans` in the base settings and
+`env,mappings` under `!docker`) are REVIEW as well, even though `env` is open both
+ways, and the older certain `AUTH-004` on that line gives way; a scan note says so.
 
 | Rule | Reports | REVIEW when | Can be missed |
 |---|---|---|---|
