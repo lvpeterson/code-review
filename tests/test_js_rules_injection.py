@@ -681,3 +681,23 @@ def test_a_named_parameter_after_the_eighth(tmp_path, js_mode, last):
 def test_bound_values_stay_quiet_behind_a_spread_of_a_spread(tmp_path, js_mode, run):
     setup = "function send(...a) { db.query(a[0], a[1]); }\n" + run
     _judged(tmp_path, js_mode, setup, f"run({_BOUND});", None)
+
+
+@pytest.mark.parametrize("run", [
+    "const run = (...a) => hi.apply(...a);",
+    "function run(a) { return hi.apply(...a); }",
+])
+def test_apply_with_spread_arguments_does_not_stop_the_analysis(tmp_path, js_mode, run):
+    setup = "function hi(x) { return x; }\n" + run
+    _judged(tmp_path, js_mode, setup, "run(null, [req.body.a]); exec(req.body.b);", "JS-INJ-003")
+
+
+@pytest.mark.parametrize("run,around", [
+    ("const run = (...a) => sh.apply(...a);", "run(%s);"),
+    ("function run(a) { return sh.apply(...a); }", "run([%s]);"),
+    ("function run(...a) { return sh.apply(...a.slice(0)); }", "run(%s);"),
+])
+def test_apply_with_spread_arguments_hands_on_the_list(tmp_path, js_mode, run, around):
+    setup = "function sh(x) { exec(x); }\n" + run
+    _judged(tmp_path / "request", js_mode, setup, around % "null, [req.body.a]", "REVIEW")
+    assert not _scan(tmp_path / "fixed", _HELPED + setup, around % "null, ['ls']")

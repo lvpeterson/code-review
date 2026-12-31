@@ -412,11 +412,15 @@ class Calls:
             if prop == "call":
                 rest, at = args[1:], None if at is None else max(at - 1, 0)
             else:
+                # the list is the second argument, or comes out of a spread that stands for both
+                listed = args[1] if len(args) > 1 else None
+                if at is not None and at <= 1:
+                    listed = V.join_all(args[at:])
                 rest, at = [], None
-                if len(args) > 1:
-                    rest = self.positions(frame, args_in[1], args[1])
+                if listed is not None:
+                    rest = self.positions(frame, args_in[1], listed) if len(args_in) > 1 else None
                     if rest is None:  # the list is made of anything: its parameters are not told apart
-                        rest = [_unplaced(V.elements(args[1]))] * 6
+                        rest = [_unplaced(V.elements(listed))] * 6
                     else:
                         at = V.SPREAD
             fnv, args, recv, prop = recv, rest, None, None
