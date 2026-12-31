@@ -1,6 +1,8 @@
 """Shared plumbing for the Ruby analyzers (rails, sinatra, grape).
 
-All three run on one cached `RubyProject` and one eagerly computed engine:
+`config` and `deps` are analyzers with findings only (no routes; see ROUTELESS).
+
+All of them run on one cached `RubyProject` and one eagerly computed engine:
 the first Ruby analyzer that runs in a scan builds every framework's routes,
 auth and findings once (`project.cache["rb_engine"]`). Afterwards each
 analyzer only reads its slice:
@@ -10,7 +12,9 @@ analyzer only reads its slice:
     analyzer that runs, so each appears in exactly one result and nothing
     created later can be lost (nothing creates gaps after the engine ran);
   * routes of a framework whose analyzer does not run in this scan (forced
-    `--framework`, or undetected) are not reported; a note says so.
+    `--framework`, or undetected) are not reported; a note says so;
+  * a route-less result (`ROUTELESS`) holds its own findings and notes;
+  * the non-HTTP entry points are listed with the first analyzer.
 
 `begin_scan` (called by the enumerator once per scan) drops the cached project
 and records which frameworks run and which one is first. Without it (direct
@@ -24,14 +28,16 @@ from types import SimpleNamespace
 
 from checks import idor as idor_checks
 from core.base import BaseFrameworkAnalyzer
-from core.models import Finding, Route, ScanResult
-from languages.ruby.detector import detect_frameworks
-from languages.ruby.engine import project as project_mod
+from core.models import EntryPoint, Finding, Route, ScanResult
+from languages.ruby.detector import ROUTELESS, detect_frameworks
+from languages.ruby.engine import entry_points, project as project_mod
 from languages.ruby.engine.auth import AuthInfo
 from languages.ruby.engine.project import RubyProject, get_project
 from languages.ruby.engine.rails_actions import request_param_names
 from languages.ruby.engine.rails_routes import RailsRoute, rails_routes
 from languages.ruby.engine.rules_auth import auth_findings, csrf_findings
+from languages.ruby.engine.rules_inventory import inventory_findings
+from languages.ruby.engine.rules_routes import route_rule_findings
 from languages.ruby.engine.sinatra_routes import SinatraApp, SinatraRoute, sinatra_apps
 
 FRAMEWORKS = ("rails", "sinatra", "grape")
@@ -76,6 +82,8 @@ class Engine:
     routeless: list[Finding] = field(default_factory=list)
     gaps: list[tuple[str, int, str]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    own_notes: dict[str, list[str]] = field(default_factory=dict)    # per route-less result
+    entry_points: list[EntryPoint] = field(default_factory=list)
 
 
 def _scan_state(project: RubyProject, caller: str) -> dict:
@@ -89,7 +97,8 @@ def _scan_state(project: RubyProject, caller: str) -> dict:
 
 
 def _compute(project: RubyProject, caller: str) -> Engine:
-    from languages.ruby import grape_analyzer, rails_analyzer, sinatra_analyzer
+    from languages.ruby import (config_analyzer, deps_analyzer, grape_analyzer, rails_analyzer,
+                                sinatra_analyzer)
     st = _scan_state(project, caller)
     running = st["running"]
     eng = Engine(running=running, first=st["first"])
@@ -97,18 +106,31 @@ def _compute(project: RubyProject, caller: str) -> Engine:
     for fw in FRAMEWORKS:
         eng.routes[fw] = builders[fw](project, running)
     everything = [r for fw in FRAMEWORKS for r in eng.routes[fw]]
+    for name in ROUTELESS:
+        eng.routes[name] = []
     found: list[Finding] = list(idor_checks.check_id_param_routes(everything))
-    for name, rule in (("auth", auth_findings), ("csrf", csrf_findings)):
+    for name, rule in (("auth", auth_findings), ("csrf", csrf_findings), ("route", route_rule_findings),
+                       ("inventory", inventory_findings)):
         try:
             found += rule(project, everything)
         except Exception as e:  # noqa: BLE001 -- a failed rule is a gap, never a clean result
             project.gap(".", 1, f"ruby {name} rules failed: {type(e).__name__}: {e}")
     eng.findings = {fw: [] for fw in FRAMEWORKS}
+    for name in ROUTELESS:
+        eng.findings[name] = []
     for f in found:
         if f.route is None:
             eng.routeless.append(f)
         else:
             eng.findings[f.route.meta.get("framework", st["first"])].append(f)
+    if "config" in running:                  # before the gaps are taken: these rules add their own
+        eng.findings["config"], eng.own_notes["config"] = config_analyzer.build(project), list(config_analyzer.NOTES)
+    if "deps" in running:
+        eng.findings["deps"], eng.own_notes["deps"] = deps_analyzer.build(project)
+    try:
+        eng.entry_points = entry_points.find(project)
+    except Exception as e:  # noqa: BLE001
+        project.gap(".", 1, f"ruby entry points could not be listed: {type(e).__name__}: {e}")
     for fw in FRAMEWORKS:
         if fw not in running and eng.routes[fw]:
             eng.notes.append(f"ruby: {fw} code found but not analyzed in this run ({len(eng.routes[fw])} routes)")
@@ -134,7 +156,7 @@ class RubyAnalyzerBase(BaseFrameworkAnalyzer):
         findings)."""
         project_mod._PROJECTS.pop(Path(target_path).resolve(), None)
         project = get_project(target_path)
-        running = [f for f in frameworks if f in FRAMEWORKS]
+        running = [f for f in frameworks if f in FRAMEWORKS + ROUTELESS]
         if running:
             project.cache["rb_scan"] = {"running": running, "first": running[0]}
 
@@ -159,15 +181,19 @@ class RubyAnalyzerBase(BaseFrameworkAnalyzer):
         project, eng = self._engine()
         first = self.framework == eng.first
         version = getattr(project.versions, self.version_attr) if self.version_attr else None
-        return ScanResult(
+        result = ScanResult(
             language=self.language,
             framework=self.framework,
             routes=eng.routes[self.framework],
             findings=self.run_baseline_checks(eng.routes[self.framework]),
-            notes=list(eng.notes) if first else [],
+            notes=eng.own_notes.get(self.framework, []) + (eng.notes if first else []),
+            entry_points=list(eng.entry_points) if first else [],
             global_auth_source=self.global_auth_source(project),
             framework_version=version,
             framework_version_label=self.version_label if version else None,
             framework_version_source=project.versions.sources.get(self.version_attr) if version else None,
             analysis_gaps=list(eng.gaps) if first else [],
         )
+        if self.framework in ROUTELESS and any(r.meta.get("api_surface") for rs in eng.routes.values() for r in rs):
+            result.api_surface = True        # app-wide settings of an app that serves an API
+        return result

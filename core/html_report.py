@@ -444,6 +444,11 @@ def _without_secrets(target_path: Path, file_rel: str, numbered: list) -> list:
     return [(n, _CREDENTIAL_LINE if has_credentials(text) else text) for n, text in numbered]
 
 
+# Every id of the Ruby `config` result. None of them gets a snippet: file and line are enough.
+_RB_CONFIG_IDS = ("RB-AUTH-001", "RB-CFG-001", "RB-CFG-002", "RB-CFG-003", "RB-CFG-004", "RB-CFG-005", "RB-CRY-004",
+                  "RB-DESER-001", "RB-LOG-001", "RB-LOG-005", "RB-SEC-001", "RB-SESS-001", "RB-XSS-004")
+
+
 def _render_finding_snippet(finding: Finding, target_path: Path, language: str) -> str:
     """A few lines either side of a project-wide finding's own line, with
     that line highlighted -- these have no route card to show the handler
@@ -459,6 +464,8 @@ def _render_finding_snippet(finding: Finding, target_path: Path, language: str) 
         return ""
     if finding.check_id.startswith("PY-SCA-") or (finding.check_id == "CONFIG-003" and language == "python"):
         return ""
+    if finding.check_id in _RB_CONFIG_IDS:
+        return ""                       # settings files hold secrets
     start = finding.line - _SNIPPET_CONTEXT_LINES
     numbered_lines, error = _read_lines(target_path, finding.file, start, finding.line + _SNIPPET_CONTEXT_LINES)
     if error or not numbered_lines:
@@ -887,6 +894,12 @@ _ENTRY_POINT_LABELS = {
     "ReadOperation": "ACTUATOR",
     "WriteOperation": "ACTUATOR",
     "DeleteOperation": "ACTUATOR",
+    "ActiveJob": "JOB",
+    "SidekiqJob": "JOB",
+    "ResqueJob": "JOB",
+    "RakeTask": "RAKE",
+    "CableAction": "WEBSOCKET",
+    "Mailbox": "MAIL",
 }
 _ENTRY_POINT_TRIGGER_DESCRIPTIONS = {
     "Scheduled": "Spring's task scheduler on a timer, not an HTTP client",
@@ -904,6 +917,12 @@ _ENTRY_POINT_TRIGGER_DESCRIPTIONS = {
     "ReadOperation": "a request to this custom Actuator endpoint",
     "WriteOperation": "a request to this custom Actuator endpoint",
     "DeleteOperation": "a request to this custom Actuator endpoint",
+    "ActiveJob": "a queued job -- check who chooses its arguments",
+    "SidekiqJob": "a Sidekiq job -- check who chooses its arguments",
+    "ResqueJob": "a Resque job -- check who chooses its arguments",
+    "RakeTask": "an operator or scheduler running rake, not an HTTP client",
+    "CableAction": "a WebSocket message from a connected client",
+    "Mailbox": "an inbound e-mail, sent by anyone who knows the address",
 }
 
 
