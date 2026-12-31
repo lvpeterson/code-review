@@ -122,6 +122,11 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
         kept = copies(results)
         _drop_repeated_php(kept)
         results[:] = kept
+    with part(results, "scanner", "Java secret duplicates", "removing repeated Java secret findings",
+              "nothing is left out, but a secret in Java code can be listed twice"):
+        kept = copies(results)
+        _drop_repeated_java_secrets(kept)
+        results[:] = kept
     _tag(results)
     return results
 
@@ -143,6 +148,17 @@ def _drop_repeated_php(results: list[ScanResult]) -> None:
         if (r.language, r.framework) == ("crypto", "php"):
             r.findings = [f for f in r.findings if (f.check_id, f.file, f.line) not in seen]
             r.notes = [n for n in r.notes if n not in noted]
+
+
+def _drop_repeated_java_secrets(results: list[ScanResult]) -> None:
+    """crypto / java runs the credential line rules over Java files of projects that use JCA. Where JAVA-SEC-001 or
+    JAVA-CRY-004 reports the same line, the SECRET-* finding is the same secret and is left out."""
+    mine = {(f.file.replace("\\", "/"), f.line) for r in results if r.language == "java"
+            for f in r.findings if f.check_id in ("JAVA-SEC-001", "JAVA-CRY-004")}
+    for r in results:
+        if (r.language, r.framework) == ("crypto", "java"):
+            r.findings = [f for f in r.findings if not f.check_id.startswith("SECRET-")
+                          or (f.file.replace("\\", "/"), f.line) not in mine]
 
 
 def _report_not_analysed(results: list[ScanResult], target_path: Path, language_name: str,
