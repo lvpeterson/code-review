@@ -29,6 +29,11 @@ _NOT_SPRING = ("Only routes, authentication and injection (SQL, command, path, S
                "projects only, so no finding there is not proof of safety.")
 
 
+# Rule modules without a flow of their own: (name, check(model, routes) -> findings, what is missing if it crashes).
+RULE_MODULES: tuple = (
+)
+
+
 def _guarded(model, name: str, fn, lost: str = "", missing: str = "its findings are missing"):
     # One crashing rule module must not hide the others; say so in the report.
     try:
@@ -111,6 +116,8 @@ def _results(model) -> dict:
                                        "reason": "authentication was not resolved", "ignored": False})
         findings += _guarded(model, "rules_taint", lambda: rules_taint.check(model, routes),
                              missing="taint analysis failed and no injection finding was checked")
+        for name, check, missing in RULE_MODULES:
+            findings += _guarded(model, name, lambda check=check: check(model, routes), missing=missing)
     for r in routes:
         _report_verdict(r)
     findings += _guarded(model, "rules_coverage", lambda: rules_coverage.check(model, routes))
