@@ -799,3 +799,32 @@ _PUT = "t[k] = isObj(s[k]) ? merge(t[k] || {}, s[k]) : s[k];"
 def test_a_check_in_a_merge_on_one_line(tmp_path, js_mode, body, expected):
     _expect(_handler(tmp_path, "merge(store, req.body);", _LINE.replace("BODY", body)),
             "JS-PROTO-001", expected, js_mode)
+
+
+# -- a filter property that is replaced ----------------------------------------------------
+
+_FILTER = "const f = { $or: [{ name: { $regex: req.query.q } }] };\n"
+
+
+@pytest.mark.parametrize("body,expected", [
+    (_FILTER + "f.$or = [{ name: 'x' }];\nUser.find(f);", None),
+    (_FILTER + "f['$or'] = [];\nUser.find(f);", None),
+    ("const f = { name: { $regex: req.query.q } };\nf.name = 'x';\nUser.find(f);", None),
+    ("const q = { filter: { $or: [{ name: { $regex: req.query.q } }] } };\nq.filter.$or = [];\n"
+     "User.find(q.filter);", None),
+    (_FILTER + "f.$or[0] = { name: 'x' };\nUser.find(f);", None),
+    (_FILTER + "User.find({ ...f, $or: [{ name: 'x' }] });", None),
+    (_FILTER + "f.owner = req.user.id;\nUser.find(f);", "certain"),
+    (_FILTER + "if (req.query.x) f.$or = [{ name: 'x' }];\nUser.find(f);", "certain"),
+    (_FILTER + "f.$or = [{ name: { $regex: req.query.q } }];\nUser.find(f);", "certain"),
+    (_FILTER + "f[req.query.k] = 'x';\nUser.find(f);", "certain"),
+    ("const f = { $or: [{ name: { $regex: req.query.q } }], $and: [{ n: { $regex: req.query.q } }] };\n"
+     "f.$or = [];\nUser.find(f);", "certain"),
+    ("const q = { filter: { $or: [{ name: { $regex: req.query.q } }] } };\nq.filter.limit = 1;\n"
+     "User.find(q.filter);", "certain"),
+    ("const f = { $and: [{ $or: [{ $and: [{ $or: [{ name: { $regex: req.query.q } }] }] }] }] };\n"
+     "f.limit = 1;\nUser.find(f);", "certain"),
+    (_FILTER + "User.find({ ...f, limit: 1 });", "certain"),
+])
+def test_a_replaced_filter_property(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body, _MONGO), "JS-RES-004", expected, js_mode)

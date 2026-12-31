@@ -1396,8 +1396,9 @@ _PATTERN_TAKERS = {"match", "matchAll", "search"}
 _MADE = "made into a pattern by `RegExp`"
 
 
-# not a property name: what the `$regex` operators anywhere under a literal hold. The value model joins and
-# copies only a few levels of an object, so this is kept at the top of each literal around them.
+# followed by a property name, not a name of its own: what the `$regex` operators anywhere under that
+# property of a literal hold. The value model joins and copies only a few levels of an object, so this is
+# kept at the top of each literal around them, a property at a time so that replacing one drops its own.
 _HELD = "\0$regex"
 _QUERY_DEPTH = 16
 
@@ -1408,18 +1409,46 @@ def _regex_parts(v: V.Val, depth: int = 0) -> list:
         return []
     out = []
     for name, f in v.fields.items():
-        out += [f] if name in ("$regex", _HELD) else _regex_parts(f, depth + 1)
+        out += [f] if name == "$regex" or name.startswith(_HELD) else _regex_parts(f, depth + 1)
     return out
 
 
-def _keep_patterns(v: V.Val) -> None:
-    """`v`, an object or array literal just made: keep the `$regex` parts under it within reach."""
-    parts = [p for name, f in (v.fields or {}).items() if name != "$regex"
-             for p in ([f] if name == _HELD else _regex_parts(f))]
-    held = V.join_all(V.flat(p) for p in parts)
-    if held.traces:
-        v.fields[_HELD] = held
-        v.heavy = None
+def _keep_patterns(v: V.Val, names=None) -> None:
+    """`v`, an object or array literal just made: keep the `$regex` parts under its properties `names`,
+    all of them when None, within reach."""
+    for name, f in list((v.fields or {}).items()):
+        if name == "$regex" or name.startswith(_HELD) or names is not None and name not in names:
+            continue
+        held = V.join_all(V.flat(p) for p in _regex_parts(f))
+        if held.traces:
+            v.fields[_HELD + name] = held
+            v.heavy = None
+
+
+def _without(v: V.Val, path: list) -> V.Val:
+    """`v` before the property at `path` is replaced: without it and what was kept for it."""
+    name = path[0]
+    if v.fields is None or name is None or _HELD + name not in v.fields and name not in v.fields:
+        return v
+    fields = dict(v.fields)
+    kept = fields.pop(_HELD + name, None) is not None
+    if len(path) == 1:
+        fields.pop(name, None)  # what is kept further out is read again without it
+    elif name in fields:
+        fields[name] = _without(fields[name], path[1:])
+    out = v.with_(fields=fields)
+    if kept and len(path) > 1:
+        _keep_patterns(out, (name,))
+    return out
+
+
+def _overridden(value: V.Val, e: dict) -> None:
+    """`{...f, a: x}`: what was kept for the `a` of `f` goes with it."""
+    spread = False
+    for prop in e.get("props") or []:
+        spread = spread or bool(prop.get("spread"))
+        if spread and prop.get("key") is not None:
+            value.fields.pop(_HELD + prop["key"], None)
 
 
 def _query_patterns(v: V.Val) -> V.Val:
@@ -1610,6 +1639,8 @@ class _Solver(taint.Solver):
         if e.get("k") == "unary" and e.get("op") in _STEPS and (e.get("e") or {}).get("k") == "member":
             self.written(frame, state, e["e"], e.get("line", 0))
         value = super().expression(frame, state, e)
+        if e.get("k") == "obj" and value.fields:
+            _overridden(value, e)
         if e.get("k") in ("obj", "arr"):
             _keep_patterns(value)
         return value
@@ -1618,6 +1649,20 @@ class _Solver(taint.Solver):
         if isinstance(target, dict) and target.get("k") == "member":
             self.written(frame, state, target, line)
         return super().assign(frame, state, target, value_expr, op, line)
+
+    def store(self, frame, state, target, value, line, alias=False):
+        path, e = [], target
+        while e.get("k") == "member":
+            prop = e.get("prop")
+            if prop is None and (e.get("computed") or {}).get("k") in ("str", "num"):
+                prop = str(e["computed"]["v"])
+            path.append(prop)
+            e = e["obj"]
+        if path and e.get("k") == "name":
+            held = self.local_key(frame, state, e.get("id"), e.get("sym"))
+            if held is not None and len(path) <= V.MAX_DEPTH:  # deeper, the old value is joined in
+                state.env[held] = _without(state.env[held], path[::-1])
+        super().store(frame, state, target, value, line, alias)
 
     def read_member(self, frame, state, e):
         fid = frame.fn.id
