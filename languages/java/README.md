@@ -553,6 +553,49 @@ with no owner at all, a check in a custom bean, voter or aspect.
 - A check is matched by shape, not meaning: a comparison of the wrong field with
   the current user still counts.
 
+## Secrets (JAVA-SEC-001, JAVA-CRY-003, JAVA-CRY-004)
+
+No finding shows more than the first two characters of a value, and the HTML report quotes no code for these ids
+(a route card can still show the handler that holds one).
+
+**JAVA-SEC-001** reports a literal credential in `application*` / `bootstrap*` config, in a secret-named field,
+local, setter, login or connection call, or annotation attribute, a password inside a URL or connection string, and a
+value in the format of a provider key or platform token, wherever that literal stands. PEM private key text counts only
+when key material follows the header. Every secret found on a line is named in that line's finding (a key that the
+crypto review reports there is left to it). It is certain only
+when the value looks like a credential. It is REVIEW when the value looks like a key, code, path, page or template
+(`jdbc.pwd`, `AUTH_NEEDED`, `account/pwd`, `acme-prod-db`, `confirmPwd`, a leading `/`), looks like a sample, default or placeholder
+(`changeme`, `admin`, `your-token-here`), is a password hash, sits under a name that describes a credential
+(`resetPassword`, `wrongPassword`, `cachePassword`), is the default behind `${X:...}` / `getOrDefault` / `orElse` or
+one arm of a `?:`, belongs to a profile that is not production and not made active by the base config, is replaced by
+the production profile, is the initial value of a field that a constructor, a setter binding or `@Value` can replace,
+or is only linked by name (`map.put("password", ...)`, `Map.of`, `setProperty`, a comparison, `return "..."` in
+`getPassword()`). The crypto review's `SECRET-*` finding on the same line is left out only where it is the same value
+and this finding is at least as strong.
+
+**Not reported under a secret name:** an empty value or a mask (`******`); a reference (`${...}`, `#{...}`, `vault:`, `ENC(...)` and the
+like, or a key file such as `certs/key.pem`); an `http://` or `jdbc:` URL (a password inside it is reported by itself);
+a header or flag word (`Authorization`, `Bearer`, `true`, `null`); a sentence of three or more words (a message); a
+constant that holds its own name (`PASSWORD = "password"`); and a `token` value with no digit.
+
+**JAVA-CRY-003** reports a fixed `http://` URL to a non-local host together with credentials: `user:password@`, an
+`Authorization` header, basic or bearer auth, a password or token form field. It is always REVIEW, never certain:
+two requests in one method, or a URL set on a body object, can look like one request over plain HTTP. Check that the
+`http://` URL is where the request with the credentials goes. It is REVIEW (low) for one-word and `.local` /
+`.internal` host names. Of several such URLs on one line one is reported, a public host before an inside one. XML namespaces, query and form values, `localhost` and loopback addresses are not reported.
+
+**JAVA-CRY-004** reports an HMAC signing key written in the source (auth0, JJWT, Nimbus), and a key from config that
+is shorter than the algorithm needs (JJWT reads a `String` key as base64). A short `jwt` key in config with no use
+found is REVIEW; if the value is also a real-looking secret, the certain JAVA-SEC-001 is reported instead and names the
+length. A long key in config is JAVA-SEC-001; a key from the environment is not reported. Literal keys given to
+`SecretKeySpec`, `PBEKeySpec` and `KeyStore` calls belong to the crypto review (`JC-*`).
+
+**Can be missed:** config outside the standard Spring / Quarkus / MicroProfile files (server XML, `.env`, custom
+property files, test resources); values computed, encoded or joined at run time; keys reached through
+`@ConfigurationProperties` getters (judged only by their config name); URLs taken from config; a credential whose name
+does not end in a word such as `password`, `secret`, `token` or `apiKey` and whose value has no known key format
+(for example a client call such as `auth("...")`); Kotlin files.
+
 ## Resource, business flow and consumption rules
 
 Request values are followed inside one method and one call away from a route handler.

@@ -133,6 +133,11 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
         _drop_repeated_php(kept)
         _drop_repeated_ruby_keys(kept)
         results[:] = kept
+    with part(results, "scanner", "Java secret duplicates", "removing repeated Java secret findings",
+              "nothing is left out, but a secret in Java code can be listed twice"):
+        kept = copies(results)
+        _drop_repeated_java_secrets(kept)
+        results[:] = kept
     _tag(results)
     return results
 
@@ -154,6 +159,17 @@ def _drop_repeated_php(results: list[ScanResult]) -> None:
         if (r.language, r.framework) == ("crypto", "php"):
             r.findings = [f for f in r.findings if (f.check_id, f.file, f.line) not in seen]
             r.notes = [n for n in r.notes if n not in noted]
+
+
+def _drop_repeated_java_secrets(results: list[ScanResult]) -> None:
+    """crypto / java runs the credential line rules over Java files of projects that use JCA. A SECRET-* finding is
+    left out only where a JAVA-* finding on the same line says it covers it: the same secret, at least as strong."""
+    covered = {(f.file.replace("\\", "/"), f.line, check_id) for r in results if r.language == "java"
+               for f in r.findings for check_id in getattr(f, "covers", ())}
+    for r in results:
+        if (r.language, r.framework) == ("crypto", "java"):
+            r.findings = [f for f in r.findings
+                          if (f.file.replace("\\", "/"), f.line, f.check_id) not in covered]
 
 
 def _drop_repeated_ruby_keys(results: list[ScanResult]) -> None:

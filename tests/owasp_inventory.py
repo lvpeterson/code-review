@@ -59,7 +59,8 @@ NOT_RULE_IDS: frozenset[str] = frozenset()
 # main.py imports only the JS engine's helper preflight (JsPreflightError), none of its rules.
 EXCLUDED_EDGES = {("aws_lambda", "tf_graph"), ("py.rules_flows", "tf_graph"), ("py.dynamo_schema", "tf_graph"),
                   ("rules_crypto", "rules_config"), ("rules_logging", "rules_config"),
-                  ("main", "jsengine"), ("main", "jsengine.helper")}
+                  ("main", "jsengine"), ("main", "jsengine.helper"),
+                  ("javaengine.rules_secrets", "secrets")}      # its token patterns only; no SECRET-* id
 
 # Ids inside modules Core does run that do not fire on conventional SDK projects (see
 # languages/dotnet/CARRIED_RULES.md for the edge layouts, e.g. a stray .aspx inside an SDK project
@@ -250,7 +251,7 @@ def families_of(rid: str) -> set[str]:
             by_func = set()
             if func and not func.startswith("_"):
                 for r, n in names.items():
-                    if func not in n or module not in imports[r]:
+                    if func not in n or module not in imports[r] or (module_key(r), module) in EXCLUDED_EDGES:
                         continue
                     if _lang_of(r):
                         by_func.add(_lang_of(r))

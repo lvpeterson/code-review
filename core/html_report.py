@@ -464,6 +464,8 @@ def _render_finding_snippet(finding: Finding, target_path: Path, language: str) 
     snippet either: the lines beside the flagged one are secrets as well."""
     if Path(finding.file.replace("\\", "/")).name.startswith(".env"):
         return ""
+    if finding.check_id in ("JAVA-SEC-001", "JAVA-CRY-003", "JAVA-CRY-004"):
+        return ""     # the lines hold the secret that the finding only shows masked
     if finding.check_id.startswith("PY-SCA-") or (finding.check_id == "CONFIG-003" and language == "python"):
         return ""
     if finding.check_id in _RB_CONFIG_IDS + _RB_SECRET_LINE_IDS:
