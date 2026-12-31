@@ -343,6 +343,35 @@ more time, at least 5 seconds, over all such methods): sinks that walk reaches
 are REVIEW, sinks behind calls not yet analysed are not reported, and the note
 counts the unfinished methods.
 
+## Cookie, session, token and login rules
+
+These run on every Java project, on production code and configuration. A class or method kept to a
+non-production `@Profile` is REVIEW.
+
+| Id | Reported | REVIEW when |
+|---|---|---|
+| `JAVA-SESS-001` | A servlet `Cookie`, `ResponseCookie` or `NewCookie` sent without `Secure` or `HttpOnly`; `session.cookie.secure` or `http-only` false in configuration, `web.xml` or code | The cookie leaves the code before the flags are known; a flag comes from a value that cannot be read; the name looks like a display preference; `SameSite=None` in configuration without `secure=true` |
+| `JAVA-SESS-002` | Session fixation protection off; a constant remember-me key; an idle timeout over 24 hours or none (low) | The receiver of `setMaxInactiveInterval` is not proven to be a session |
+| `JAVA-SESS-003` | A JWT read without verification whose claims decide who the user is; `Algorithm.none()` used to verify; a custom `JwtDecoder` that builds a `Jwt` unchecked | The claims only go back to the caller; another method of the class verifies; `parse()` with a signing key; `unsecured()`; replaced validators |
+| `JAVA-SESS-004` | An `authenticate` method that returns an authenticated token on every path without reading the credentials | It refuses some requests or passes the request on; a password compared with `equals()`; an LDAP bind with authentication `none` |
+| `JAVA-CRY-001` | `NoOpPasswordEncoder`, `{noop}` or `{plain}`, a weak encoder, a weak default id, BCrypt below 10, few PBKDF2 iterations | A Shiro, Commons or Spring one-call hash of a value named like a password |
+
+Login cookies deleted with max age 0 are left alone, and so is a CSRF cookie without `HttpOnly`.
+An older `AUTH-006` finding is dropped only where `JAVA-SESS-001` is on the same line.
+
+What can be missed:
+
+- A flag set inside an `if`, or after the cookie was added, counts as set. A response filter or
+  container setting that adds flags to every cookie is not seen.
+- `Set-Cookie` headers written as text, Shiro `SimpleCookie` and framework cookie builders are not read.
+- Session settings in Spring XML (`session-fixation-protection`), and a session cookie flag that is
+  simply absent, are not findings.
+- A token decoded by hand (split and Base64), and a verification whose result is ignored.
+- A `UserDetailsService` or filter that skips the password check, and an empty password on a simple
+  LDAP bind.
+- `{noop}` in XML, SQL data or `@Value` defaults. Plain `MessageDigest` use is reported by the crypto checks.
+- Short or written-in signing keys belong to the secrets checks.
+
 ## What's not covered at all
 
 Real gaps, not built this session, worth knowing about explicitly rather
