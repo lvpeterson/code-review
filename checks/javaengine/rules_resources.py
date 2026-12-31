@@ -1143,6 +1143,69 @@ def _url_like(e) -> bool:
         or bool(_URL_NAME.search(e.get("name") or ""))
 
 
+def _parts(e) -> list:
+    """The pieces of a `+` concatenation, left to right."""
+    out = []
+    while isinstance(e, dict) and e.get("k") == "bin" and e.get("op") == "+":
+        out.append(e.get("r"))
+        e = e.get("l")
+    return [e, *reversed(out)]
+
+
+def _resolved(model, body, e):
+    facts = _facts(model, body)
+    for _ in range(4):
+        e = _strip_cast(e)
+        if not (isinstance(e, dict) and e.get("k") == "name" and e.get("id") in facts["inits"]
+                and not _assigns(body.m.body, e["id"])):
+            break
+        e = facts["inits"][e["id"]]
+    return e
+
+
+def _address(texts) -> str:
+    low = [t.lower() for t in texts]
+    if all(t.startswith(("file:", "jar:file:", "jrt:", "classpath:")) for t in low):
+        return "local"
+    return "remote" if all(t.startswith(("http:", "https:", "ftp:")) for t in low) else "unknown"
+
+
+def _jar_inside(model, body, parts) -> str:
+    """What a jar: URL is wrapped around: "local", "remote" or "unknown"."""
+    if not parts:
+        return "unknown"
+    texts = sites.strings(body, parts[0], model)
+    if texts:
+        return _address(texts)
+    e = _resolved(model, body, parts[0])
+    if isinstance(e, dict) and e.get("k") == "bin":
+        return _jar_inside(model, body, _parts(e))
+    if isinstance(e, dict) and e.get("k") == "call" and e.get("name") in ("toString", "toExternalForm",
+                                                                          "toASCIIString"):
+        e = _resolved(model, body, e.get("obj"))
+    if isinstance(e, dict) and e.get("k") == "call" and e.get("name") in ("toURI", "toUri"):
+        return "local" if _local_source(model, body, e.get("obj")) else "unknown"
+    return "local" if isinstance(e, dict) and _url_origin(model, body, e)[1] == "local" else "unknown"
+
+
+def _jar_url(model, body, args) -> str | None:
+    """For `new URL(...)` of a jar: address, where what it wraps is; None for any other address."""
+    if len(args) == 1:
+        parts = _parts(_resolved(model, body, args[0]))
+    elif len(args) >= 3:
+        parts = [args[0]]
+    else:
+        return None
+    heads = sites.strings(body, _resolved(model, body, parts[0]), model)
+    if not heads or not all(t.lower() == "jar" or t.lower().startswith("jar:") for t in heads):
+        return None
+    if len(args) >= 3:
+        return _jar_inside(model, body, _parts(args[-1]))
+    if all(t.lower() == "jar:" for t in heads):
+        return _jar_inside(model, body, parts[1:])
+    return _address([t[4:] for t in heads])
+
+
 def _url_origin(model, body, url) -> tuple[dict | None, str]:
     """(the expression that made the URL, "local", "remote" or "unknown")."""
     facts = _facts(model, body)
@@ -1170,6 +1233,9 @@ def _url_origin(model, body, url) -> tuple[dict | None, str]:
     if made.get("k") != "new":
         return made, "remote"
     args = made.get("args") or []
+    wrapped = _jar_url(model, body, args)
+    if wrapped is not None:
+        return made, wrapped
     first = args[0] if args else None
     while isinstance(first, dict) and first.get("k") == "bin":
         first = first.get("l")
@@ -1184,6 +1250,219 @@ def _url_origin(model, body, url) -> tuple[dict | None, str]:
     elif len(args) > 1:
         return made, "unknown"      # resolved against another URL, or the protocol is not known
     return made, "remote"
+
+
+# calls that hand on an element of what they are called on
+_HANDS_ON = {"get", "orElse", "orElseThrow", "orElseGet", "stream", "findFirst", "findAny", "filter", "sorted",
+             "peek", "distinct", "limit", "skip", "toList", "iterator", "next", "values", "getFirst", "getLast"}
+
+
+def _declared(body, e) -> tuple[str | None, dict | None]:
+    """(declared type text, `var` initialiser) of a local, parameter or field named by `e`."""
+    obj = e.get("obj") or {}
+    if e.get("k") == "field" and obj.get("k") != "this":
+        return None, None
+    name = e.get("id") or e.get("name")
+    if e.get("k") == "name":
+        for n in sites.walk(body.m.body):
+            if n.get("k") == "local" and n.get("name") == name:
+                text = n.get("type")
+                return (None, n.get("init")) if text == "var" else (text, None)
+        for p in body.m.params:
+            if p.name == name:
+                return p.type, None
+    for t in (body.t, *body.f.types):
+        for x in t.fields:
+            if x.name == name:
+                return x.type, None
+    return None, None
+
+
+def _element(model, body, e, opened=False, depth=0) -> str | None:
+    """What `e` gives, read from declarations: "url", "other", or None when nothing says. `opened` means a
+    call of _HANDS_ON was passed on the way, so a generic type argument is what counts."""
+    e = _strip_cast(e)
+    if not isinstance(e, dict) or depth > 6:
+        return None
+    text, k = None, e.get("k")
+    if k in ("name", "field"):
+        text, init = _declared(body, e)
+        if init is not None:
+            return _element(model, body, init, opened, depth + 1)
+    elif k == "index":
+        return _element(model, body, e.get("obj"), True, depth + 1)
+    elif k == "call":
+        target = _callee(model, body, e, 0)
+        if target is not None:
+            text, body = target.m.return_type, target
+        elif e.get("name") in _HANDS_ON and e.get("obj") is not None:
+            return _element(model, body, e["obj"], True, depth + 1)
+        else:
+            return "other" if (e.get("name") or "").endswith("Source") else None
+    if not text:
+        return None
+    text = text.strip()
+    generic = "<" in text
+    while "<" in text and text.endswith((">", "]")):
+        inner, level, start = text[text.index("<") + 1:text.rindex(">")], 0, 0
+        for i, ch in enumerate(inner):
+            level += (ch == "<") - (ch == ">")
+            if ch == "," and level == 0:
+                start = i + 1
+        text = inner[start:].strip()
+    words = text.replace("...", "").replace("[]", "").split()
+    name = words[-1] if words else ""
+    if len(name) < 2 or name == "?":
+        return None
+    if name.rsplit(".", 1)[-1] == "URL" and model.index.resolve_type(name, body.f) is None:
+        return "url"
+    # `config.get()` on a type with no argument says nothing about what comes out
+    return None if opened and not generic and not text.endswith(("[]", "...")) else "other"
+
+
+_SETTERS = {"setConnectTimeout", "setReadTimeout"}
+
+
+def _aliases(body, name: str) -> set:
+    """The names that hold the same object as `name` in this method."""
+    names = {name}
+    for _ in range(3):
+        for n in sites.walk(body.m.body):
+            k = n.get("k")
+            if k == "local" and _is_any(n.get("init"), names):
+                names.add(n.get("name"))
+            elif k == "assign" and _is_any(n.get("value"), names):
+                names.add((n.get("target") or {}).get("id"))
+            elif k == "instanceof" and _is_any(n.get("e"), names):
+                names.update(pair[1] for pair in n.get("binds") or [] if len(pair) == 2)
+    return names - {None}
+
+
+def _is_any(e, names: set) -> bool:
+    return any(_is_var(e, n) for n in names)
+
+
+def _setters(model, body, calls, names: set, depth=0) -> set:
+    """The timeout setters run on one of these variables, here or by a project method it is passed to."""
+    out = set()
+    for c in calls:
+        if c.node["k"] == "call" and c.name in _SETTERS and _is_any(c.node.get("obj"), names):
+            out.add(c.name)
+        for i, a in enumerate(c.args):
+            if _is_any(a, names):
+                out |= _param_setters(model, c, i, depth)
+    return out
+
+
+def _param_setters(model, call, i: int, depth: int) -> set:
+    """What a project method does to the argument in place `i`."""
+    target = _callee(model, call.body, call.node, depth) if call.node["k"] == "call" else None
+    if target is None or i >= len(target.m.params):
+        return set()
+    return _setters(model, target, target.calls, _aliases(target, target.m.params[i].name), depth + 1)
+
+
+def _assigned(body) -> list:
+    """(variable, value) of every local with a value and every assignment to a name or `this.name`."""
+    out = []
+    for n in sites.walk(body.m.body):
+        if n.get("k") == "local" and n.get("init") is not None:
+            out.append((n.get("name"), _strip_cast(n["init"])))
+        elif n.get("k") == "assign":
+            target = n.get("target") or {}
+            out.append((target.get("id") or target.get("name"), _strip_cast(n.get("value"))))
+    return out
+
+
+def _local_names(body) -> set:
+    return {p.name for p in body.m.params} | {n.get("name") for n in sites.walk(body.m.body)
+                                              if n.get("k") == "local"}
+
+
+def _connection(model, s) -> tuple[set, bool]:
+    """(timeout setters run on the connection this call opens, whether another could be meant)."""
+    out = set()
+    for c in s.body.calls:
+        if c.name in _SETTERS and _strip_cast(c.node.get("obj")) is s.node:
+            out.add(c.name)         # url.openConnection().setReadTimeout(..)
+        for i, a in enumerate(c.args):
+            if _strip_cast(a) is s.node:
+                out |= _param_setters(model, c, i, 0)
+    name = next((n for n, value in _assigned(s.body) if value is s.node), None)
+    if name is None:
+        return out, False
+    bodies = [s.body]
+    if name not in _local_names(s.body):        # a field: any method of the class can set it
+        seen = {id(s.body): s.body}
+        for c in _type_calls(model, s.body):
+            if name not in _local_names(c.body):
+                seen.setdefault(id(c.body), c.body)
+        bodies = list(seen.values())
+    opened, later = 0, []
+    for b in bodies:
+        values = {id(value) for n, value in _assigned(b)
+                  if n == name and isinstance(value, dict) and value.get("k") == "call"}
+        opened += len(values)
+        if b is s.body:
+            at = next(i for i, c in enumerate(b.calls) if c.node is s.node)
+            for c in b.calls[at + 1:]:
+                if id(c.node) in values:
+                    break
+                later.append(c)
+    if opened <= 1:
+        for b in bodies:
+            out |= _setters(model, b, b.calls, _aliases(b, name))
+        return out, False
+    # the variable holds more than one connection: only what follows this one, up to the next, is its own
+    out |= _setters(model, s.body, later, _aliases(s.body, name))
+    return out, any(_setters(model, b, b.calls, _aliases(b, name)) for b in bodies)
+
+
+def _only_used_here(body, name: str) -> bool:
+    """Every mention of the variable is a call on it, an assignment or a comparison."""
+    names, known = _aliases(body, name), set()
+    for n in sites.walk(body.m.body):
+        k = n.get("k")
+        used = []
+        if k == "call":
+            used = [n.get("obj")]
+        elif k == "local":
+            used = [n.get("init")]
+        elif k == "assign":
+            used = [n.get("target"), n.get("value")]
+        elif k == "bin" and n.get("op") in ("==", "!="):
+            used = [n.get("l"), n.get("r")]
+        elif k == "instanceof":
+            used = [n.get("e")]
+        known.update(id(_strip_cast(x)) for x in used if x is not None)
+    return all(id(n) in known for n in sites.walk(body.m.body) if n.get("k") == "name" and n.get("id") in names)
+
+
+def _timed_factory(model, body, calls, e, depth=0) -> bool:
+    """The request factory given to a RestTemplate is one that a timeout is set on."""
+    e = _strip_cast(e)
+    if not isinstance(e, dict) or depth > 2:
+        return False
+    k = e.get("k")
+    if k == "new":
+        return any(_timed_factory(model, body, calls, a, depth + 1) for a in e.get("args") or [])
+    if k == "call":
+        target = _callee(model, body, e, 0)
+        return target is not None and any(c.name in _SETTERS for c in target.calls)
+    name = e.get("id") or e.get("name")
+    if k not in ("name", "field") or not name:
+        return False
+    if name in _local_names(body):
+        if _setters(model, body, body.calls, _aliases(body, name)):
+            return True
+        value = next((v for n, v in _assigned(body) if n == name), None)
+    else:
+        seen = {id(c.body): c.body for c in _type_calls(model, body)}
+        if any(_setters(model, b, b.calls, _aliases(b, name)) for b in seen.values()
+               if name not in _local_names(b)):
+            return True
+        value = next((x.init for x in body.t.fields if x.name == name), None)
+    return value is not None and _timed_factory(model, body, calls, value, depth + 1)
 
 
 def _timeouts(model) -> list:
@@ -1204,50 +1483,51 @@ def _timeouts(model) -> list:
     factory_set = any(sites.sites(model, "setRequestFactory"))
     jvm = _jvm_timeouts(model)
     type_names: dict[int, set] = {}
-    factories: dict[int, set] = {}
 
     def names_of(calls):
         if id(calls) not in type_names:
             type_names[id(calls)] = {c.name for c in calls}
         return type_names[id(calls)]
 
-    def configured(calls):
-        if id(calls) not in factories:
-            factories[id(calls)] = {(_strip_cast(c.node.get("obj")) or {}).get(key) for c in calls
-                                    if c.name == "setRequestFactory" for key in ("id", "name")}
-        return factories[id(calls)]
     for s in sites.news(model, "RestTemplate"):
         if not s.on("org.springframework.web.client.RestTemplate") or s.args:
             continue
         held = _holder(model, s.body, s.node)
         sure = False
+        what = "This RestTemplate uses the default request factory, which waits without limit."
         if held:
             name, calls, escapes, field = held
-            if name and name in configured(calls):
-                if names_of(_type_calls(model, s.body)) & {"setReadTimeout", "setConnectTimeout"}:
+            given = [c for c in calls if name and c.name == "setRequestFactory" and len(c.args) == 1
+                     and _is_var(c.node.get("obj"), name)]
+            if given:
+                if all(_timed_factory(model, c.body, calls, c.args[0]) for c in given):
                     continue
+                what = "No timeout is seen on the request factory given to this RestTemplate."
             else:
                 sure = not escapes and not (field and factory_set) \
                     and _used_in_handler(model, s.body, handlers, name, s.node) and not jvm
-        add(s, sure, "This RestTemplate uses the default request factory, which waits without limit.")
+        add(s, sure, what)
 
     for s in sites.sites(model, "openConnection", "openStream"):
-        if not (s.on("java.net.URL") or s.owner is None and _url_like(s.node.get("obj"))):
+        obj = s.node.get("obj")
+        if not (s.on("java.net.URL") or s.owner is None and obj is not None and (
+                _url_like(obj) or not s.args and _element(model, s.body, obj) != "other")):
             continue
         made, origin = _url_origin(model, s.body, _strip_cast(s.node.get("obj")))
         if origin == "local":
             continue
         built = origin == "remote" and isinstance(made, dict) \
             and (made.get("k") == "new" or made.get("name") == "toURL") and not jvm
-        set_ = names_of(_type_calls(model, s.body)) & {"setConnectTimeout", "setReadTimeout"}
         if s.name == "openStream":
             sure = built and id(s.body) in handlers
             add(s, sure, "URL.openStream() cannot be given a timeout.")
             continue
+        set_, another = _connection(model, s)
         if len(set_) == 2:
             continue
         held = _holder(model, s.body, s.node)
-        sure = bool(held) and not set_ and built and not held[2] and not held[3] and id(s.body) in handlers
+        sure = bool(held) and not set_ and not another and built and not held[2] and not held[3] \
+            and id(s.body) in handlers and (not held[0] or _only_used_here(s.body, held[0]))
         add(s, sure, "This connection is opened without " + (
             "one of setConnectTimeout and setReadTimeout." if set_ else "setConnectTimeout or setReadTimeout."))
 
