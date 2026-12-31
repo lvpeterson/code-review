@@ -556,7 +556,10 @@ Server code only.
   pug `!=` and `!{}`, nunjucks `| safe` or autoescape off. A render call with request data under a name the
   template (or one it includes) writes this way is one finding at the call. Other unescaped outputs are
   one `REVIEW` for each template; include, partial, layout and `body` calls are quiet. Vendored,
-  generated, linked, minified and large files are not read.
+  generated, linked, minified and large files are not read. In the template itself, a `replace`, a call
+  of another function or helper (also one from `app.locals`) or another nunjucks filter makes the finding
+  `REVIEW`, however complete the escaping looks. It stays certain through string methods that keep
+  markup, a `replace` whose pattern cannot match `<`, `String` and `JSON.stringify`.
 - **JS-LOG-001** (`low`) log injection: `console`, `log4js`, Nest's `Logger`, and `winston` when the project
   sets up a text format. There is one finding for each file, which lists the other lines. Quiet: pino,
   bunyan and the Fastify and request loggers (JSON), objects and whole request parts, `JSON.stringify`,

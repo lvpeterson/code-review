@@ -1131,6 +1131,7 @@ class Output(NamedTuple):
     text: str
     names: frozenset
     quiet: str = ""  # "layout": filled by the engine unless passed; else the function it is wrapped in
+    doubt: str = ""  # a filter or helper of the engine that the value goes through
 
 
 def _templates(model) -> dict:
@@ -1196,6 +1197,35 @@ def _wrapped_in_escaper(text: str) -> str:
         if depth == 0:
             return head.group(1) if i == len(text) - 1 else ""
     return ""
+
+
+# a `replace` whose pattern plainly cannot match `<`, so every `<` is still there afterwards
+_KEEPS_LT = re.compile(r"""\.\s*replace(?:All)?\s*\(\s*(?:/(?:\\[rnts]|[\w |+*?()^$:]|\[(?:\\[rnts]|[\w ])+\])+/[a-z]*"""
+                       r"""|'(?:\\[rnt]|[^'\\<])*'|"(?:\\[rnt]|[^"\\<])*")\s*,""")
+_CALL = re.compile(r"(?:(\.)\s*)?(JSON\s*\.\s*stringify|[\w$]+|[\])])\s*(?:\?\.\s*)?\(")
+_QUOTED = re.compile(r"""'(\\.|[^'\\])*'|"(\\.|[^"\\])*\"""" + '"')
+# filters of nunjucks that leave the characters of a text as markup
+_KEEPING_FILTERS = {"safe", "trim", "lower", "upper", "title", "capitalize", "nl2br", "string", "default", "join"}
+
+
+def _view_doubt(output: Output, data: Optional[dict]) -> str:
+    """Why a written expression is not plainly the value itself: it is rewritten or goes through a function
+    that cannot be judged from the template. `data`: the render data, when all of it is written out."""
+    text = _QUOTED.sub("''", _KEEPS_LT.sub(".trim(", output.text))
+    called = False
+    for found in _CALL.finditer(text):
+        dot, name = found.group(1), "".join(found.group(2).split())
+        if name in ("replace", "replaceAll"):
+            return "the text is rewritten by `replace`"
+        if not (dot and name in _STRING_METHODS or not dot and name in ("String", "JSON.stringify")):
+            shown = f"`{name}`" if name not in (")", "]") else "a function"
+            return f"{shown} is called in the template and is not shown to escape"
+        called = True
+    if re.search(r"""\[\s*['"]replace""", output.text):
+        return "the text is rewritten by `replace`"
+    if called and data is not None and not _names(text) <= set(data):
+        return "a method is called in the template on something the render call does not pass"
+    return output.doubt
 
 
 def _line_of(text: str, at: int) -> int:
@@ -1266,13 +1296,15 @@ def _outputs(path: str, text: str, setup: dict) -> list:
         for m in re.finditer(r"\{\{-?(.*?)-?\}\}", plain, re.S):
             expr = m.group(1)
             filters = [p.strip().split("(")[0] for p in expr.split("|")[1:]]
+            other = next((f for f in filters if f not in _KEEPING_FILTERS | {"escape", "e"}), None)
             safe = "safe" in filters and not {"escape", "e"} & set(filters[:filters.index("safe")])
             raw = (setup["raw_nunjucks"] or any(a <= m.start() < b for a, b in off)) \
                 and not {"escape", "e"} & set(filters)
             if safe or raw:
-                found.append((_line_of(plain, m.start()), expr.split("|")[0]))
+                doubt = f"the filter `{other}` is not shown to escape" if other else ""
+                found.append((_line_of(plain, m.start()), expr.split("|")[0], doubt))
     out = []
-    for line, expr in found:
+    for line, expr, *doubt in found:
         expr = " ".join(expr.split())
         if not expr or re.fullmatch(r"'[^']*'|\"[^\"]*\"|\d+", expr):
             continue
@@ -1280,7 +1312,9 @@ def _outputs(path: str, text: str, setup: dict) -> list:
         if names:
             quiet = "layout" if _QUIET.match(expr) else _wrapped_in_escaper(expr)
             if quiet not in _GLOBAL_ESCAPERS:  # `escape`, `encodeURIComponent`: the engine's own
-                out.append(Output(line, expr, names, quiet))
+                if engine == "handlebars" and len(_QUOTED.sub("''", expr).split()) > 1 and quiet != "layout":
+                    doubt = ["a helper is called in the template and is not shown to escape"]
+                out.append(Output(line, expr, names, quiet, *doubt))
     return out
 
 
@@ -1444,6 +1478,10 @@ def _traced_outputs(model, call: dict, flows: list, setup: dict) -> tuple[list, 
                 doubts = []
                 if output.quiet not in ("", "layout"):
                     doubts.append(f"`{output.quiet}` is not shown to escape")
+                elif not output.quiet:
+                    doubt = _view_doubt(output, named if held is None else None)
+                    if doubt:
+                        doubts.append(doubt)
                 keys = [k for k in names if k in named and _holds(scope, here[k], f)]
                 if keys:
                     if not any(_plain(scope, here[k]) for k in keys):

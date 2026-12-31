@@ -580,3 +580,32 @@ def test_koa_type_property(tmp_path, js_mode, body, expected):
 def test_log_line_break_removal(tmp_path, js_mode, replaced, expected):
     body = "console.log('q=' + String(req.query.n)" + replaced + ");\nres.json(1);"
     _expect(_handler(tmp_path, body), "JS-LOG-001", expected, js_mode)
+
+
+# -- text rewritten or passed to a function in a view ------------------------------
+
+@pytest.mark.parametrize("name,template,expected", [
+    ("views/a.ejs", "<%- q.replace(/</g, '&lt;') %>", "review"),
+    ("views/a.ejs", "<%- q.replace(/</g, '&lt;').replace(/\\n/g, '<br>') %>", "review"),
+    ("views/a.ejs", "<%- q.replaceAll('<', '&lt;') %>", "review"),
+    ("views/a.ejs", "<%- q.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') %>", "review"),
+    ("views/a.ejs", "<%- q['replace'](/</g, '&lt;') %>", "review"),
+    ("views/a.ejs", "<%- q.split('<').join('&lt;') %>", "review"),
+    ("views/a.ejs", "<%- clean(q) %>", "review"),
+    ("views/a.ejs", "<p><%- 'a' + clean(q) %></p>", "review"),
+    ("views/a.ejs", "<%- helpers.trim(q) %>", "review"),
+    ("views/a.pug", "p!= clean(q)", "review"),
+    ("views/a.hbs", "<p>{{{ clean q }}}</p>", "review"),
+    ("views/a.njk", "<p>{{ q | clean | safe }}</p>", "review"),
+    ("views/a.njk", "<p>{{ q | replace('<', '&lt;') | safe }}</p>", "review"),
+    ("views/a.ejs", "<%- q.replace(/\\n/g, '<br>') %>", "certain"),
+    ("views/a.ejs", "<%- q.replace(/(\\r\\n|\\n)/g, '<br>').trim() %>", "certain"),
+    ("views/a.ejs", "<%- String(q).toUpperCase() %>", "certain"),
+    ("views/a.ejs", "<%- JSON.stringify(q) %>", "certain"),
+    ("views/a.ejs", "<%- q || 'none (yet)' %>", "certain"),
+    ("views/a.njk", "<p>{{ q | trim | safe }}</p>", "certain"),
+])
+def test_rewrites_and_calls_in_a_view(tmp_path, js_mode, name, template, expected):
+    head = "app.locals.clean = (s) => s.replace(/</g, '&lt;');\n"
+    found = _view(tmp_path, template, "res.render('a', { q: req.query.q });", name=name, head=head)
+    _expect([f for f in found if f.severity == "high"], "JS-XSS-002", expected, js_mode)
