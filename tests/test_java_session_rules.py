@@ -170,7 +170,8 @@ def test_decoded_token_used_as_identity(tmp_path):
                 new UsernamePasswordAuthenticationToken(user, null, null));
         }"""), **java(AUTH0, "Object b(String t) { return JWT.require(Algorithm.none()).build().verify(t); }",
                       "class B", "B")})
-    assert levels(out, "JAVA-SESS-003") == ["CERTAIN", "CERTAIN"]
+    assert levels(out, "JAVA-SESS-003") == ["REVIEW", "CERTAIN"]
+    assert [f.severity for f in out if f.check_id == "JAVA-SESS-003"] == ["high", "high"]
 
 
 def test_decode_around_verification_is_fine(tmp_path):
@@ -206,7 +207,8 @@ def test_jjwt_parsers(tmp_path):
             return new UsernamePasswordAuthenticationToken(c.getSubject(), null, null);
         }
         Object maybe(String t) { return Jwts.parser().setSigningKey(k).parse(t).getBody(); }""")
-    assert got(out, "JAVA-SESS-003") == [(9, "REVIEW"), (11, "CERTAIN"), (14, "REVIEW")]
+    assert got(out, "JAVA-SESS-003") == [(9, "REVIEW"), (11, "REVIEW"), (14, "REVIEW")]
+    assert [f.severity for f in out if f.check_id == "JAVA-SESS-003"] == ["medium", "high", "medium"]
 
 
 def test_jjwt_verifying_parsers_are_fine(tmp_path):
@@ -234,7 +236,8 @@ def test_nimbus(tmp_path):
             if (!j.verify(v)) return null;
             return new UsernamePasswordAuthenticationToken(j.getJWTClaimsSet().getSubject(), null, null);
         }""", "class B", "B")})
-    assert levels(out, "JAVA-SESS-003") == ["CERTAIN", "REVIEW"]
+    assert levels(out, "JAVA-SESS-003") == ["REVIEW", "REVIEW"]
+    assert [f.severity for f in out if f.check_id == "JAVA-SESS-003"] == ["high", "medium"]
 
 
 def test_custom_jwt_decoder(tmp_path):
@@ -413,7 +416,8 @@ def test_a_token_handed_to_an_unread_check_is_review(tmp_path, body):
 def test_logging_a_token_does_not_hide_an_unverified_read(tmp_path):
     out = run(tmp_path, TOKENS, """void auth(String h) { log.debug(h); String token = h.substring(7);
         if (token.isEmpty()) return; String user = JWT.decode(token).getSubject(); LOGIN }""".replace("LOGIN", LOGIN))
-    assert levels(out, "JAVA-SESS-003") == ["CERTAIN"]
+    assert levels(out, "JAVA-SESS-003") == ["REVIEW"]
+    assert [f.severity for f in out if f.check_id == "JAVA-SESS-003"] == ["high"]
 
 
 def test_helper_verifies_an_expression_of_the_token(tmp_path):
@@ -460,15 +464,16 @@ def test_format_check_is_review(tmp_path):
 
 @pytest.mark.parametrize("imports,body,level", [
     ("import com.nimbusds.jose.JWSObject;\n",
-     "String user = JWSObject.parse(token).getPayload().toString(); LOGIN", "CERTAIN"),
+     "String user = JWSObject.parse(token).getPayload().toString(); LOGIN", "REVIEW"),
     ("import org.springframework.security.jwt.JwtHelper;\n",
-     "String user = JwtHelper.decode(token).getClaims(); LOGIN", "CERTAIN"),
+     "String user = JwtHelper.decode(token).getClaims(); LOGIN", "REVIEW"),
     ("import org.jose4j.jwt.consumer.JwtConsumerBuilder;\n",
      "var c = new JwtConsumerBuilder().setSkipSignatureVerification().build();", "REVIEW"),
 ])
 def test_other_unverified_readers(tmp_path, imports, body, level):
     out = run(tmp_path, SECURITY + imports, f"void auth(String token) throws Exception {{ {body} }}".replace("LOGIN", LOGIN))
     assert levels(out, "JAVA-SESS-003") == [level]
+    assert [f.severity for f in out if f.check_id == "JAVA-SESS-003"] == ["medium" if "jose4j" in imports else "high"]
 
 
 def authn(tmp_path, body, head="class A implements AuthenticationProvider", more=""):
@@ -802,7 +807,8 @@ def test_a_guard_in_the_caller_is_review(tmp_path):
 def test_passing_the_request_on_is_not_a_guard(tmp_path, body):
     out = run(tmp_path, AUTH0, f"Svc svc; boolean skip(Object r) {{ return false; }} "
               f"void f(HttpServletRequest request) {{ {body} }}")
-    assert levels(out, "JAVA-SESS-003") == ["CERTAIN"]
+    assert levels(out, "JAVA-SESS-003") == ["REVIEW"]
+    assert [f.severity for f in out if f.check_id == "JAVA-SESS-003"] == ["high"]
 
 
 @pytest.mark.parametrize("encode", [
@@ -827,3 +833,30 @@ def test_long_concatenation_does_not_overflow(tmp_path):
     out = run(tmp_path, AUTH0, f"void f(Svc s) {{ String user = JWT.decode(s.token({long})).getSubject(); "
               f"other({long}); s.verify(s.token({long})); {AUTHED} }}")
     assert len(out) <= 1
+
+
+FILTER = """Svc svc; void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
+    throws Exception { HttpServletRequest req = (HttpServletRequest) request; if (!svc.isValid(req)) return;
+    String user = JWT.decode(req.getHeader("Authorization").substring(7)).getSubject(); LOGIN }"""
+CAST_AUTHENTICATION = """Svc svc; void auth(Object authentication) { BearerToken bearer = (BearerToken) authentication;
+    if (!svc.isValid(bearer)) return; String token = bearer.getToken();
+    String user = JWT.decode(token).getSubject(); LOGIN }"""
+IF_PRESENT = """Svc svc; void auth(HttpServletRequest request) { svc.token(request).ifPresent(token -> {
+    String user = JWT.decode(token).getSubject(); LOGIN }); }"""
+DIRECT = """void auth(String header) { String token = header.substring(7);
+    String user = JWT.decode(token).getSubject(); LOGIN }"""
+
+
+@pytest.mark.parametrize("body", [FILTER, CAST_AUTHENTICATION, IF_PRESENT, DIRECT])
+def test_an_unverified_read_that_decides_the_user_is_review(tmp_path, body):
+    out = run(tmp_path, TOKENS, body.replace("LOGIN", LOGIN))
+    found = [f for f in out if f.check_id == "JAVA-SESS-003"]
+    assert [(f.confidence, f.severity) for f in found] == [("REVIEW", "high")]
+    assert "may be" in found[0].title and "another method verified the token" in found[0].description
+
+
+def test_the_higher_severity_is_kept_for_two_reads_on_one_line(tmp_path):
+    out = run(tmp_path, TOKENS, """Lib v; void auth(String a, String b) { v.check(a);
+        String x = JWT.decode(a).getSubject(); String user = JWT.decode(b).getSubject(); LOGIN }""".replace(
+        "LOGIN", LOGIN.replace("user", "user + x", 1)))
+    assert [f.severity for f in out if f.check_id == "JAVA-SESS-003"] == ["high"]

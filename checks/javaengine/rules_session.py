@@ -994,6 +994,7 @@ def _class_verifies(model, body) -> bool:
 def _jwt(model, r: _Report) -> None:
     found = list(_unverified_reads(model))
     reads = {id(s.node) for s, _, _ in found}
+    verdicts = []
     for s, token, kind in found:
         body = s.body
         tokens = _same_string(body, _source(token))
@@ -1018,7 +1019,7 @@ def _jwt(model, r: _Report) -> None:
         identity = _identity_line(body, s.node, holders)
         validator = bool(discarded) and body.m.return_type == "boolean" and kind in ("auth0", "jjwt")
         seen: set = set()
-        review = kind == "jjwt-keyed" or not identity or _class_verifies(model, body) \
+        unsure = kind == "jjwt-keyed" or not identity or _class_verifies(model, body) \
             or _may_check(model, body, tokens | decoded, getters, reads, 0, seen) \
             or _caller_may_check(model, body, tokens, reads, seen) \
             or _guarded_path(model, body, tokens, reads)
@@ -1033,11 +1034,16 @@ def _jwt(model, r: _Report) -> None:
             after = ", and the method treats a successful read as a valid token."
         else:
             after = "."
-        if review:
+        if identity:
+            after += " Check whether another method verified the token before any claim is trusted."
+        elif unsure:
             after += " Check that the signature is verified before any claim is trusted."
-        r.at(body, "JAVA-SESS-003", "medium" if review else "high",
-             "JWT may be accepted without verification" if review else "JWT accepted without verification",
-             how + after, s.line, review)
+        # the reader cannot be sure no other method verified the token, so this is never certain
+        verdicts.append((unsure, body, how + after, s.line))
+    # the surer ones first: of two reads on one line the higher severity stays
+    for unsure, body, text, line in sorted(verdicts, key=lambda v: v[0]):
+        r.at(body, "JAVA-SESS-003", "medium" if unsure else "high", "JWT may be accepted without verification",
+             text, line, review=True)
     _jwt_refs(model, r)
     for s in sites(model, "none"):
         if s.args or not s.on(_ALGORITHM):
