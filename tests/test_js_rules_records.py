@@ -1,7 +1,7 @@
 """JS-AUTHZ-004, -005 and -006 from the source text. Both frontends; the degraded one gives REVIEW only."""
 import pytest
 
-from checks.jsengine import project, routes_express, routes_nestjs, routes_nextjs, rules_records
+from checks.jsengine import project, routes_express, routes_koa, routes_nestjs, routes_nextjs, rules_records
 
 _HEAD = ("const express = require('express');\n"
          "const mongoose = require('mongoose');\nconst app = express();\napp.use(express.json());\n"
@@ -412,3 +412,41 @@ def test_a_name_that_feeds_itself_ends(tmp_path, js_mode):
     code = _route("let q = req.query;\n" + steps + "await Order.findByIdAndDelete(req.params.id, q);\n"
                   "await Order.create(q);")
     _expect(_express(tmp_path, code), "JS-AUTHZ-004", "certain", js_mode)
+
+
+# -- a field written on the context or the request --------------------------------
+
+_KOA_HEAD = ("const Koa = require('koa');\nconst Router = require('@koa/router');\n"
+             "const mongoose = require('mongoose');\nconst app = new Koa();\nconst router = new Router();\n"
+             "const User = mongoose.model('User', new mongoose.Schema({ name: String, role: String }));\n"
+             "const Order = mongoose.model('Order', new mongoose.Schema({ owner: String, total: Number }));\n"
+             "const login = async (ctx, next) => { if (!ctx.session.user) ctx.throw(401); "
+             "ctx.state.user = ctx.session.user; await next(); };\n")
+
+
+def _koa(tmp_path, body, verb="del"):
+    code = (_KOA_HEAD + f"router.{verb}('/orders/:id', login, async (ctx) => {{\n{body}\n}});\n"
+            "app.use(router.routes());\n")
+    return _scan(tmp_path, {"server.js": code}, routes_koa.discover)
+
+
+def test_a_response_field_does_not_hide_the_context(tmp_path, js_mode):
+    body = ("const o = await Order.findById(ctx.params.id);\nif (o.owner !== ctx.state.user.id) ctx.throw(403);\n"
+            "await o.deleteOne();\nctx.body = { ok: 1 };")
+    _expect(_koa(tmp_path, body), "JS-AUTHZ-004", None, js_mode)
+
+
+def test_a_response_field_does_not_hide_a_delete_by_id(tmp_path, js_mode):
+    found = [f for f in _koa(tmp_path, "await Order.findByIdAndDelete(ctx.params.id);\nctx.status = 204;")
+             if f.check_id == "JS-AUTHZ-004"]
+    assert len(found) == 1, found
+
+
+def test_a_response_field_does_not_hide_the_body(tmp_path, js_mode):
+    findings = _koa(tmp_path, "await User.create(ctx.request.body);\nctx.body = 1;", "post")
+    _expect(findings, "JS-AUTHZ-005", "certain", js_mode)
+
+
+def test_a_field_on_the_request_does_not_hide_the_body(tmp_path, js_mode):
+    code = _route("req.started = Date.now();\nawait User.create(req.body);\nres.end();", "post")
+    _expect(_express(tmp_path, code), "JS-AUTHZ-005", "certain", js_mode)

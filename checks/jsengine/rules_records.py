@@ -99,6 +99,7 @@ class Code:
                 for c in iter_calls(fn):
                     self.calls_by_line.setdefault((rel, c.get("line")), []).append((fn, c))
         self._defs: dict = {}
+        self._fields: dict = {}
         self._targets: dict = {}
         self._text = None
 
@@ -155,11 +156,20 @@ class Code:
                     target = d.get("target") or {}
                     if target.get("k") == "name":
                         out.setdefault(target.get("id"), []).append((d.get("value"), ()))
-                    elif target.get("k") == "member" and (target.get("obj") or {}).get("k") == "name":
-                        # `where.userId = x` adds to what `where` holds
-                        added = {"k": "obj", "props": [{"key": target.get("prop"), "value": d.get("value")}]}
-                        out.setdefault(target["obj"].get("id"), []).append((added, ()))
         return out
+
+    def fields(self, fn, name: str) -> list:
+        """[(key, value)] of the fields `fn` writes on `name`: `where.userId = x` adds to what `where` holds.
+        A table of its own, so that `ctx.body = x` does not make `ctx` a local name."""
+        out = self._fields.get(fn.id)
+        if out is None:
+            out = self._fields[fn.id] = {}
+            for d in _walk(fn.body):
+                if d.get("k") in ("assign", "assignx"):
+                    target = d.get("target") or {}
+                    if target.get("k") == "member" and (target.get("obj") or {}).get("k") == "name":
+                        out.setdefault(target["obj"].get("id"), []).append((target.get("prop"), d.get("value")))
+        return out.get(name, [])
 
     def lookup(self, fn, name: str):
         """("var", function, [(value, path)]) or ("param", function, (index, path))."""
@@ -409,10 +419,13 @@ def _props(code: Code, fn, e) -> Optional[list]:
     out = []
     if isinstance(e, dict) and e.get("k") == "name":
         found = code.lookup(fn, e.get("id"))
-        if found and found[0] == "var":
-            for value, _ in found[2][1:]:
-                if (value or {}).get("k") == "obj":
-                    out += [(p.get("key"), p.get("value"), found[1]) for p in value.get("props") or []]
+        if found:
+            owner = found[1]
+            if found[0] == "var":
+                for value, _ in found[2][1:]:
+                    if (value or {}).get("k") == "obj":
+                        out += [(p.get("key"), p.get("value"), owner) for p in value.get("props") or []]
+            out += [(k, v, owner) for k, v in code.fields(owner, e.get("id"))]
     fn, e = _value_of(code, fn, e)
     if not isinstance(e, dict) or e.get("k") != "obj":
         return None
@@ -1352,7 +1365,8 @@ class Mass:
                            and render((d.get("e") or {}).get("obj") or {}) == e.get("id") for d in _walk(owner.body)):
                         return _FILTERED, "some fields are removed first"
                     return inner
-            return None
+            added = [{"key": k, "value": v} for k, v in code.fields(owner, e.get("id"))]
+            return self.kind(owner, {"k": "obj", "props": added}, depth + 1) if added else None
         index, keys = got
         if keys:
             return None
@@ -1466,7 +1480,9 @@ class Mass:
                 if d.get("k") == "unary" and d.get("op") == "delete" \
                         and where.client_read(g, (d.get("e") or {}).get("obj")):
                     return _FILTERED, "some fields are removed first"
-                if d.get("k") == "assign" and where.client_read(g, d.get("target")) == f"req.{part}":
+                # `ctx.body` is what a Koa handler answers with, not what it was sent
+                if d.get("k") == "assign" and where.client_read(g, d.get("target")) == f"req.{part}" \
+                        and not re.match(r"ctx\.(body|response)\b", render(d.get("target") or {})):
                     return _FILTERED, "the request body is replaced first"
         return _WHOLE, ""
 
@@ -1520,7 +1536,10 @@ def _mass(code, schemas, flow, fn, call, access, routes_of) -> list:
                   and not (traced and ("is not traced" in d or "may be the same object" in d
                                        or "may be more than one function" in d))
                   and not (why == _OPEN and "passes through" in d)
-                  and not ("has a schema" in d and not route.meta.get("schema"))]
+                  and not ("has a schema" in d and not route.meta.get("schema"))
+                  # the solver takes `ctx.body = ..`, the response, for a new request body
+                  and not ("replaces `ctx.request.body`" in d
+                           and not re.search(r"\brequest\.body\s*=(?!=)", code.text()))]
         certain = kind == _WHOLE and not doubts
         schema = schemas.get(name)
         notes = [why[0].upper() + why[1:]] if why else []
