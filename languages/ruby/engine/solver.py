@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
+from languages.ruby.engine import lookups
 from languages.ruby.engine.guards import HOOK
 from languages.ruby.engine.identity import _memory_limit_mb, process_memory_mb
 from languages.ruby.engine.ir import Expr, MethodIR, Stmt, default_stmts, kw_exprs
@@ -460,10 +461,12 @@ class Solver:
         for h in sorted(hits, key=lambda h: (h.file, h.line, h.kind, h.review, h.origin)):
             held = h.origin.kind in ("param", "ivar")
             best.setdefault((h.kind, h.file, h.line, h.origin if held else h.origin.kind), h)
-        kept, over, counts = [], {}, [0, 0]
+        kept, over, counts = [], {}, [0, 0, 0]
         for h in best.values():
-            if h.origin.kind not in ("param", "ivar") or counts[h.kind == "lookup"] < MAX_HITS:
-                counts[h.kind == "lookup"] += 1
+            # lookups by another column are counted apart: they must not push out a lookup by id
+            share = 2 if h.label.startswith(lookups.COLUMN) else int(h.kind == "lookup")
+            if h.origin.kind not in ("param", "ivar") or counts[share] < MAX_HITS:
+                counts[share] += 1
                 kept.append(h)
             else:
                 over.setdefault((h.kind, h.file, h.line), h)

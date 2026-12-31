@@ -507,7 +507,7 @@ and role checks guarding a deny.
 | RB-AUTHZ-003 | low, REVIEW | one finding per scanned project that lists every controller that includes Pundit without `after_action :verify_authorized` (or with it skipped by `skip_after_action` / `skip_after_filter` / `skip_callback :process_action, :after`), with the reason per controller; one finding per controller that uses CanCanCan without `check_authorization` (or with `skip_authorization_check`) |
 | RB-AUTHZ-004 | high / medium REVIEW | a known admin tool (Sidekiq::Web, Resque, RailsAdmin, Flipper, PgHero, Blazer ...) mounted without authentication (`unprotected`), or with authentication that could not be determined (`unknown`) |
 | RB-CSRF-001 | low to medium, REVIEW | no `protect_from_forgery` where the Rails version does not default it on (before 5.2), or `ActionController::API` with the forgery module; `skip_forgery_protection` / `skip_before_action :verify_authenticity_token` on a state-changing action; conditional `protect_from_forgery`; `with: :null_session` on a session-authenticated controller; a routed controller that is not a project class; a state-changing-looking action reachable by GET; a Sinatra app with sessions and no token-based protection |
-| RB-IDOR-001 | medium, or low REVIEW | a record looked up by an id from the request with no ownership check found (see below) |
+| RB-IDOR-001 | medium, or low REVIEW | a record looked up by an id from the request, or by another value and then changed, with no ownership check found (see below) |
 
 ## Records looked up by an id (RB-IDOR-001)
 
@@ -593,6 +593,50 @@ Known limits (these stay quiet or unseen):
   `Ability.class_eval`, an `ApplicationPolicy#initialize` that replaces `@user`, and an error handler that renders
   `e.record` or rescues `Pundit::Error`. A `current_<noun>` chosen through an aliased session or a cache (`Rails.cache`,
   Redis) is still an owner, and an all-capitals model (`FAQ`) keeps only the low route finding.
+
+### Records found by another column
+
+A slug, a name or a user name can be guessed or read from a page, so `find_by` / `find_by!`, `find_by_<column>`,
+`where(column: value)`, `destroy_by` / `delete_by` and `find_or_create_by` / `find_or_initialize_by` with a request value
+are judged too. So is SQL text with a placeholder in `find_by` or `where`, also as an array (`=`, `IN`, `LIKE`, `ILIKE`,
+`?` or `:name`, with `lower(..)` on either side). Always REVIEW.
+
+- Reported only when a change of the record, or of something reached from it, is seen; the finding names its line:
+  `update*`, `save`, `destroy`, `delete`, `toggle!`, `increment!` (also through `try`), `create` or `build` + `save` on
+  its relations, `post.tag_ids = ..` / `post.tags = ..`, `Post.destroy(post.id)`, `Post.where(id: post.id).update_all`,
+  `[post].each(&:destroy)` (also through a variable), another bang method, a model method that writes, or a call that
+  says so by its name (`DeletePostJob.perform_later(post)`). **A read alone is quiet**, so a public page shown by its
+  slug is not reported.
+- The record is followed to the lookup's callers: a loader (also inherited), an `attr_reader` / `attr_accessor` of the
+  class or its ancestors, `new(record)` inside the class that holds the lookup, a class method or a scope called on the
+  model itself (`Post.by_slug!(x)`, `Post.slugged(x).first`).
+- The lookup is counted in one analysis gap per project, which names the first places, when the record goes where it is
+  not followed (`self.x =` or `other.x =`, a hash, a destructuring, `yield`, `instance_variable_set`, a job with the
+  record or `post.id`, `new(post)` of a class that writes), or when its use could not be followed (a search lambda, a
+  scope with no change seen).
+- Quiet when the record is scoped or checked in one of the ways listed above for ids. SQL text counts like the hash
+  form when it has no `OR` or `NOT`; `where` with `user_id = ?` in its text is also read as an id lookup, as before.
+- Quiet when the request fills a column only its holder knows: `token`, `*_token`, `*_digest`, `*token_hash`,
+  `hashed_*key`, `api_key`, `secret`, `otp*`, `passcode`, `invite_code`, `reset_code`, `verification_code` and the like;
+  also `code` / `*_code` when the model, the column or the parameter says what it is for (invite, reset, confirm, verify,
+  activate, otp, login, magic). Another `code` (a coupon, a country or a product) is no secret. SQL text with `OR` is
+  never quiet for this. A fixed value in such a column checks nothing. `uuid` counts as an id, as before.
+- Quiet for `email`, `username`, `login` or `phone` when `authenticate`, `valid_password?`, `authenticated?` or a
+  secret or `code` of the record itself is checked on every path before each change. A new value for any name of the
+  record ends the check, and in a callback a plain `return` is no refusal. A reset-request step that changes the record
+  without such a check stays REVIEW.
+- A lookup by an id and another column is the id's finding.
+
+Not seen (quiet although the record may be changed; some are in the gap above, the rest leave nothing): a change made by
+a service or presenter whose name and method do not say so; a model method without `!` that writes through another
+object, or whose model is not under `models/`; an attribute set without `save`; a record that goes on through `tap` with
+`it` / `_1`, a renamed keyword argument or an instance variable of another object; the result of a finder reached
+through another class's instance (`Finder.new(slug).call.destroy`); a scope reached through an association or given the
+person; `load_and_authorize_resource find_by:`, `rewhere`, Arel and `where.not`; a lookup whose columns come as a whole
+hash (`find_by(params.permit(:slug))`), or SQL text with the value written into it (that line is reported as SQL
+injection). Other SQL forms are not read: `CONCAT`, `CAST`, `::text`, `COALESCE`, `ANY`, constants and `squish`. An owner
+check by the caller of a scope or class method is not credited. The change is followed by variable name without regard
+to order, so it may name a line that runs on another path.
 
 ## Rules over the route list
 
@@ -1036,13 +1080,13 @@ the first Ruby result. The engine records gaps for, among others:
 Remove a line once it is repaired.
 
 **No finding in these places is not an all-clear.** They came up when four real applications were read by hand, and several
-are common. No note in the report points to them, so search for them by hand:
+are common. Only some are named in a note of the report, so search for them by hand:
 
-- Common: a record found by a slug or another column (`find_by!(slug: params[:slug])`) and changed without an owner check.
-  RB-IDOR-001 looks at ids only.
 - A sensitive column in `params.expect(..)`, or in a `permit` list held in a constant or method
   (`permit(membership: ROLES)`).
 - The record a bare `expose :post` looks up by id is not judged by RB-IDOR-001 (named in the gap for the library).
+- `expose` blocks that use each other in a circle are cut after a few rounds: a finding inside one can be missing or
+  REVIEW. A gap (`no fixed point for ..`) names the block.
 - Common with these libraries: a Mongoid `field` used in a method of its own model (`HTTParty.post(addr)`), a Mongoid
   relation inside a loop (`p.svc.url`), records in Draper's `decorate_collection`, and `h.link_to`, `h.raw` or
   `helpers.raw` in a decorator.
