@@ -1332,7 +1332,7 @@ def _judge_key(model, solver, flow) -> Optional[list]:
             continue
         if _excluded(_declared(model, flow.file, write.key)):
             continue
-        others = [fn for fn in model.ir[flow.file].functions if fn.id in write.also]
+        others = [solver.functions(flow.file)[i] for i in write.also if i in solver.functions(flow.file)]
         check = _key_check(model, flow.file, [*functions, *others], key, flow.line, write.deep)
         if check == "refused":
             continue
