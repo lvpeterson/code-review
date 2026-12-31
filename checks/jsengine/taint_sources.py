@@ -2,6 +2,8 @@
 and the decorated parameters of NestJS."""
 from __future__ import annotations
 
+import re
+
 from checks.jsengine import taint_values as V
 from checks.jsengine.bindings import origins
 from checks.jsengine.handlers import resolve_handler
@@ -51,6 +53,10 @@ class Request:
         self.attrs = attrs  # (property) -> Val or None
         self.wrap = wrap  # applied to every trace read (a change made to the whole object)
 
+    def reads(self, prop: str) -> bool:
+        """Is `prop` a part of the request the client writes?"""
+        return prop in _PROPS.get("express" if self.kind == "next" else self.kind, {})
+
     def _read(self, text: str, shape: str, line: int | None = None) -> V.Val:
         file, at_line = self.at
         t = V.Trace(("s", text), (file, line or at_line, text), shape=shape, doubts=self.doubts,
@@ -68,6 +74,11 @@ class Request:
             return V.Val(obj=self._child("koa.request", f"{self.name}.request"))
         if kind == "koa" and prop == "req" or kind == "fastify" and prop == "raw" or kind == "hono.req" and prop == "raw":
             return V.Val(obj=self._child("web" if kind == "hono.req" else "node", f"{self.name}.{prop}"))
+        if kind == "koa" and prop == "response":
+            return V.Val(obj=self._child("koa.response", f"{self.name}.response"),
+                         syms=frozenset([("koa", ("Context", "response"))]))
+        if kind == "koa" and prop == "res":
+            return V.Val(syms=frozenset([RESPONSES["node"]]))
         if kind == "hono" and prop == "req":
             return V.Val(obj=self._child("hono.req", f"{self.name}.req"))
         if kind in ("koa", "koa.request") and prop == "cookies":
@@ -100,6 +111,13 @@ class Request:
         arg = f"'{literal}'" if literal is not None else ""
         return self._read(f"{self.name}.{method}({arg})", shape, line)
 
+    def receiver(self, method: str) -> tuple | None:
+        """The symbol of `method` called on a Koa or Hono context, which is also the response."""
+        if self.kind in ("koa", "koa.response", "hono"):
+            spec, path = SYMBOLS["hono" if self.kind == "hono" else "koa"]
+            return spec, path + (("response",) if self.kind == "koa.response" else ()) + (method,)
+        return None
+
     def whole(self) -> V.Val:
         return self._read(self.name, V.ANY)
 
@@ -107,6 +125,10 @@ class Request:
         old = self.wrap
         wrap = fn if old is None else lambda t: (lambda got: fn(got) if got else None)(old(t))
         return Request(self.kind, self.name, self.at, self.doubts, self.attrs, wrap)
+
+
+def is_response(v: V.Val) -> bool:
+    return any(s in v.syms for s in RESPONSES.values())
 
 
 def source(file: str, line: int, text: str, shape=V.ANY, doubts=(), clean=()) -> V.Val:
@@ -165,7 +187,10 @@ def entries(model, routes: list) -> dict:
                 doubts.add(f"`{name}` runs before the handler and may check the request")
         if route.meta.get("schema"):
             doubts.add("the route has a schema, whose limits are not read")
-        put(fid, Entry(framework, route.meta.get("kind") or "", doubts))
+        kind = route.meta.get("kind") or ""
+        if kind == "page" and route.handler_name == "getServerSideProps":
+            kind = "server_props"
+        put(fid, Entry(framework, kind, doubts))
 
     for rel in sorted(model.ir):
         for fn in model.ir[rel].functions:
@@ -222,6 +247,12 @@ def handler_params(entry: Entry, rel: str, fn, attrs) -> dict:
         if entry.kind == "pages_api":
             request(0, "next", "req")
             response(1, "next")
+        elif entry.kind == "server_props":
+            if fn.params:
+                given = _props(fn.params[0].name or "context", at, entry.doubts, ("params", "query"))
+                req = Request("next", f"{fn.params[0].name or 'context'}.req", at, entry.doubts, attrs)
+                url = source(rel, fn.line, f"{fn.params[0].name or 'context'}.resolvedUrl", V.TEXT, entry.doubts)
+                out[0] = given.with_(fields={**given.fields, "req": V.Val(obj=req), "resolvedUrl": url})
         elif entry.kind == "page":
             if fn.params:
                 out[0] = _props(fn.params[0].name or "props", at, entry.doubts, ("params", "searchParams"))
@@ -249,7 +280,7 @@ _CONVERTING = ("ParseIntPipe", "ParseBoolPipe", "ParseUUIDPipe", "ParseFloatPipe
                "ParseDatePipe", "ParseArrayPipe")
 
 
-def decorated(rel: str, fn, param, decorator_names, checked_type) -> V.Val | None:
+def decorated(rel: str, fn, param, decorator_names, checked_type, lines=()) -> V.Val | None:
     """The value of a NestJS parameter. `decorator_names(d)` gives (decorator name, package or None),
     `checked_type(name)` says whether the class of that name has validation decorators."""
     for d in param.decorators:
@@ -259,6 +290,12 @@ def decorated(rel: str, fn, param, decorator_names, checked_type) -> V.Val | Non
         if package in _NEST_PACKAGES and name in ("Req", "Request"):
             return V.Val(obj=Request("express", param.name or "req", (rel, line)),
                          syms=frozenset([SYMBOLS["express"]]))
+        if package in _NEST_PACKAGES and name in ("Res", "Response"):
+            # the frontends give no type for a class they cannot load, so the source is read too
+            written = "\n".join(lines[fn.line - 1:fn.end_line or fn.line])
+            typed = param.type == "FastifyReply" or re.search(rf"\b{param.name}\??\s*:\s*FastifyReply\b", written)
+            kind = "fastify" if typed else "express"
+            return V.Val(syms=frozenset([RESPONSES[kind]]))
         if package in _NEST_PACKAGES and name in _NEST_UNRELATED or name in _NEST_UNRELATED and package is None:
             return None
         known = package in _NEST_PACKAGES and name in _NEST_SOURCES

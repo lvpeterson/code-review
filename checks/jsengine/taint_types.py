@@ -12,6 +12,12 @@ Symbols (`symbol` of Sink, Sanitizer and Model) are written as
 - The objects a route handler is given are `npm:express#Request` / `npm:express#Response`,
   `npm:koa#Context`, `npm:hono#Context`, `npm:fastify#Request` / `npm:fastify#Reply`,
   `npm:next#Request` / `npm:next#Response` (pages API), so `npm:express#Response.render` is a sink.
+  A Node response is `npm:http#ServerResponse`. `ctx.x()` and `ctx.response.x()` are both
+  `npm:koa#Context.x`, `c.x()` is `npm:hono#Context.x`; a NestJS `@Res()` parameter is the Express
+  response, or the Fastify reply when it is declared `FastifyReply`. These are kept when the object is
+  given to a first-party function.
+- A symbol that ends in `=` is a write to that property: `npm:koa#Context.body=` for `ctx.body = x`,
+  `any:innerHTML=` for the property on whatever object (always doubtful). `args` is not read for it.
 """
 from __future__ import annotations
 

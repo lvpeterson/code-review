@@ -13,7 +13,9 @@ from __future__ import annotations
 from heapq import heappop, heappush
 
 from checks.jsengine import project
+from checks.jsengine import taint_doubts as D
 from checks.jsengine import taint_values as V
+from checks.jsengine.common import read_lines
 from checks.jsengine.taint_calls import Calls
 from checks.jsengine.taint_scope import Program
 from checks.jsengine.taint_sources import Request, decorated, entries, handler_params
@@ -83,6 +85,11 @@ class Frame:
         self.thrown: list = []
         self.depth = 0
         self.loops = 0
+        self.mids: list = []  # for each open loop or `try`: what was held anywhere inside it
+
+    def held(self, key, value):
+        for seen in self.mids:
+            seen[key] = V.join(seen[key], value) if key in seen else value
 
 
 class Solver:
@@ -96,7 +103,7 @@ class Solver:
         self.readers: dict = {}  # cell or function id -> ids of the functions that read it
         self.changed: set = set()
         self.called: set = set()
-        self.handed: dict = {}  # callback id -> the client symbols its parameters may be
+        self.handed: dict = {}  # callback id, or (id, parameter index) -> the symbols it may be given
         self.sites: dict = {}  # site -> {source key: Flow}
         self.unknown_sites: dict = {}
         self.gaps: dict = {}
@@ -106,6 +113,10 @@ class Solver:
         self.queued: set = set()
         self.order = self.program.order()
         self.position = {fid: i for i, fid in enumerate(self.order)}
+        self.refusals = D.refusals(model, routes, self.entries)
+        self.app_sanitizer = D.app_sanitizer(model)
+        self.instances = D.instances(self.program)
+        self.aliases = D.aliases(self.program)
 
     # -- the fixed point ------------------------------------------------------
 
@@ -114,10 +125,10 @@ class Solver:
             self.queued.add(fid)
             heappush(self.queue, self.position[fid])
 
-    def hand_on(self, fid, syms):
-        if not syms <= self.handed.get(fid, frozenset()):
-            self.handed[fid] = self.handed.get(fid, frozenset()) | syms
-            self.queue_up(fid)
+    def hand_on(self, key, syms):
+        if not syms <= self.handed.get(key, frozenset()):
+            self.handed[key] = self.handed.get(key, frozenset()) | syms
+            self.queue_up(key[0] if isinstance(key, tuple) else key)
 
     def solve(self):
         order = self.order
@@ -173,6 +184,8 @@ class Solver:
 
         if any(t.src[0] == "p" and t.src[1] not in scope for t in V.flatten(v)[0].values()):
             v = V.join(V.map_traces(v, foreign), V.unknown("a parameter of another function was stored here"))
+        if key[0] == "this" and self.instances.get(key[1], 0) > 1:
+            v = V.doubt(v, f"`{key[1][1]}` has more than one instance; which one holds this value is not followed")
         return v
 
     def write_cell(self, key, value: V.Val):
@@ -221,11 +234,12 @@ class Solver:
             value = given.get(i)
             if p.decorators:
                 got = decorated(rel, fn, p, lambda d: self.program.decorator_name(rel, fn, d),
-                                lambda t: self.program.checked_class(rel, t))
+                                lambda t: self.program.checked_class(rel, t), read_lines(self.model, rel))
                 value = got if got is not None else (value or V.unknown("a decorated parameter"))
             if value is None:
                 t = V.Trace(("p", fn.id, i))
-                value = V.traced(t).with_(syms=self.handed.get(fn.id, frozenset()))
+                value = V.traced(t).with_(
+                    syms=self.handed.get(fn.id, frozenset()) | self.handed.get((fn.id, i), frozenset()))
                 if p.type:
                     cls = self.program.class_named(rel, p.type)
                     if cls:
@@ -259,6 +273,7 @@ class Solver:
         if step and name:
             value = V.step(value, frame.rel, line, f"assigned to `{name}`")
         state.env[key] = value
+        frame.held(key, value)
         owner = frame.fn.id
         if self.program.captured(owner, key) or owner == self.program.top(frame.rel):
             if self.program.writes(owner, key) > 1:
@@ -268,14 +283,13 @@ class Solver:
     def lookup(self, frame, state, e) -> V.Val:
         """The value of the name `e`."""
         ident, sym = e.get("id", ""), e.get("sym")
-        key = sym if sym in state.env else \
-            ident if ident in state.env and not self.program.declared(frame.fn.id, sym) else None
+        key = self.local_key(frame, state, ident, sym)
         if key is not None:
             value = state.env[key]
             if (frame.fn.id, key) in self.program.changed_inside:
                 value = V.join(value, self.read_cell(frame, (frame.fn.id, key)))
             return value
-        found = self.program.owner(frame.fn.id, ident, sym)
+        found = self.declaration(frame, ident, sym)
         if found is not None:
             owner, key = found
             if owner == frame.fn.id:
@@ -286,6 +300,21 @@ class Solver:
                 return V.Val(funcs=frozenset([init]))
             return self.read_cell(frame, (owner, key))
         return self.calls.outer_name(frame, e)
+
+    def declaration(self, frame, ident, sym) -> tuple | None:
+        """(function, key) of the name; `sym` may be that of what an import or `require` names."""
+        return self.program.owner(frame.fn.id, ident, sym) or self.program.owner(frame.fn.id, ident, None)
+
+    def local_key(self, frame, state, ident, sym):
+        """The key of the name in `state`, or None."""
+        if sym in state.env:
+            return sym
+        if self.program.declared(frame.fn.id, sym):
+            return None
+        if ident in state.env:
+            return ident
+        found = self.declaration(frame, ident, sym)
+        return found[1] if found and found[0] == frame.fn.id and found[1] in state.env else None
 
     # -- statements -----------------------------------------------------------
 
@@ -345,20 +374,21 @@ class Solver:
                 value = V.join(old, value)
             else:
                 value = V.CONST
+        prop = target.get("prop") or (target.get("computed") or {}).get("v")
+        if target.get("k") == "member" and isinstance(prop, str) and prop in self.calls.by_assign:
+            self.calls.assigned(frame, state, target, prop, value, line)
         self.store(frame, state, target, value, line)
         return value
 
-    def store(self, frame, state, target, value, line):
+    def store(self, frame, state, target, value, line, alias=False):
         k = target.get("k")
         if k == "name":
             ident, sym = target.get("id", ""), target.get("sym")
-            key = sym if sym in state.env or self.program.declared(frame.fn.id, sym) else None
-            if key is None and ident in state.env:
-                key = ident
+            key = sym if self.program.declared(frame.fn.id, sym) else self.local_key(frame, state, ident, sym)
             if key is not None:
                 self.bind(frame, state, ident, key, value, line)
                 return
-            found = self.program.owner(frame.fn.id, ident, sym)
+            found = self.declaration(frame, ident, sym)
             if found is not None:
                 cell = found
                 value = V.step(value, frame.rel, line, f"assigned to `{ident}`")
@@ -402,21 +432,23 @@ class Solver:
         if e.get("k") != "name":
             self.eval(frame, state, e)
             return
+        if not alias:
+            self.calls.store_aliases(frame, state, e, path, value, line)
         base = self.lookup(frame, state, e)
         self.calls.patched(base, path)
-        if base.obj is not None and isinstance(base.obj, Request) and path[0] is not None and len(path) == 1:
-            self.write_cell(("req", path[0]), value)
+        self.calls.store_elsewhere(frame, state, base, path, value, line)
         new = V.set_path(base, tuple(path), value)
-        key = e.get("sym") if e.get("sym") in state.env else e.get("id")
-        if key in state.env:
+        key = self.local_key(frame, state, e.get("id"), e.get("sym"))
+        if key is not None:
             state.env[key] = new
+            frame.held(key, new)
             if self.program.captured(frame.fn.id, key) or frame.fn.id == self.program.top(frame.rel):
                 self.write_cell((frame.fn.id, key), new)
             index = self.program.param_index(frame.fn, e.get("id"))
             if index is not None and not self.program.declared(frame.fn.id, e.get("sym")):
                 self.keep_param_write(frame, index, tuple(path), value)
         else:
-            found = self.program.owner(frame.fn.id, e.get("id", ""), e.get("sym"))
+            found = self.declaration(frame, e.get("id", ""), e.get("sym"))
             if found is not None:
                 stored = V.set_path(V.CONST, tuple(path), value)
                 self.write_cell(found, stored)
@@ -497,7 +529,7 @@ class Solver:
     def put(self, frame, state, path, value):
         name, props = path
         base = self.lookup(frame, state, name)
-        key = name.get("sym") if name.get("sym") in state.env else name.get("id")
+        key = self.local_key(frame, state, name.get("id"), name.get("sym")) or name.get("id")
         if not props:
             state.env[key] = value
         else:
@@ -562,7 +594,11 @@ class Solver:
 
     def loop(self, frame, state, s):
         head = s.get("head") or []
+        jumps = D.has_jump(self.model, frame.rel, s)
+        seen: dict = {}
         frame.loops += 1
+        if jumps:
+            frame.mids.append(seen)
         try:
             # a value may move one variable along on each turn
             for turn in range(_TURNS.get(frame.loops, 1)):
@@ -572,11 +608,16 @@ class Solver:
                 self.block(frame, body, s.get("body"))
                 before = {k: V.signature(v) for k, v in state.env.items()}
                 body.dead = False
-                state.merge([state.copy(), body])
+                paths = [state.copy(), body]
+                if jumps:
+                    paths.append(_midway(seen, "a `break` or `continue` may leave this value in place"))
+                state.merge(paths)
                 if before == {k: V.signature(v) for k, v in state.env.items()}:
                     break
         finally:
             frame.loops -= 1
+            if jumps:
+                frame.mids.pop()
 
     def switch(self, frame, state, s):
         line = s.get("line", 0)
@@ -584,7 +625,12 @@ class Solver:
         self.eval(frame, state, subject)
         path = path_of(subject)
         ends, carried, default = [], None, False
-        for case in s.get("cases") or []:
+        cases = s.get("cases") or []
+        seen: dict = {}
+        jumps = D.has_jump(self.model, frame.rel, s, len(cases))
+        if jumps:
+            frame.mids.append(seen)
+        for case in cases:
             inner = state.copy()
             test = case.get("test")
             if test is None:
@@ -603,17 +649,26 @@ class Solver:
                 ends.append(inner)
         if not default:
             ends.append(state.copy())
+        if jumps:
+            frame.mids.pop()
+            ends.append(_midway(seen, "a `break` may leave this value in place"))
         state.merge(ends)
 
     def attempt(self, frame, state, s):
         before = state.copy()
         outer, frame.thrown = frame.thrown, []
-        self.block(frame, state, s.get("body"))
+        seen: dict = {}
+        frame.mids.append(seen)
+        try:
+            self.block(frame, state, s.get("body"))
+        finally:
+            frame.mids.pop()
+        midway = _midway(seen, "an error may leave the `try` while this value is held")
         thrown, frame.thrown = frame.thrown, outer
         paths = [] if state.dead else [state.copy()]
         if s.get("catch") is not None:
             caught = before.copy()
-            caught.merge([before.copy(), State(dict(state.env), dict(state.poison))])
+            caught.merge([before.copy(), State(dict(state.env), dict(state.poison)), midway])
             if s.get("param"):
                 value = V.join_all(thrown)
                 value = V.join(value, V.unknown("an error that was caught"))
@@ -629,6 +684,7 @@ class Solver:
         state.merge(paths)
         if s.get("finally") is not None:
             dead, state.dead = state.dead, False
+            state.merge([state.copy(), midway])
             self.block(frame, state, s.get("finally"))
             state.dead = state.dead or dead
 
@@ -728,6 +784,11 @@ class Solver:
             return self.binary(frame, state, e)
         if k == "unary":
             value = self.eval(frame, state, e.get("e"))
+            if e.get("op") in ("yield", "yield*"):
+                # what a generator yields is what its caller gets, as if it were returned
+                given = self.poisoned(state, V.step(value, frame.rel, line, "yielded"))
+                frame.summary.ret = V.join(frame.summary.ret, given)
+                return V.unknown("what `yield` answers")
             if e.get("op") == "!" and value.lit is not V.NOT_LITERAL:
                 return V.Val(lit=not value.lit)
             return V.CONST
@@ -790,6 +851,10 @@ class Solver:
         for i, pr in enumerate(e.get("props") or []):
             value = self.eval(frame, state, pr.get("value"))
             key = pr.get("key")
+            if key is not None and (pr.get("value") or {}).get("k") == "func":
+                fid = pr["value"].get("ref")
+                if fid in self.program.functions and D.is_getter(self.model, frame.rel, self.program.functions[fid][1], key):
+                    value = self.calls.got(frame, fid)
             computed = pr.get("computed")
             if computed is not None:
                 got = self.eval(frame, state, computed)
@@ -833,6 +898,11 @@ class Solver:
         if op == "&&":
             return right
         return V.CONST
+
+
+def _midway(seen: dict, why: str) -> State:
+    """The values held somewhere inside a loop or `try`."""
+    return State({k: V.doubt(v, why) for k, v in seen.items()})
 
 
 def _covers(checked: tuple, read: tuple) -> bool:

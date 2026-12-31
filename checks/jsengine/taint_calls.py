@@ -5,29 +5,36 @@ from __future__ import annotations
 import re
 
 from checks.jsengine import project
+from checks.jsengine import taint_doubts as D
 from checks.jsengine import taint_values as V
 from checks.jsengine.exprs import text as render
-from checks.jsengine.taint_sources import Request, source
+from checks.jsengine.taint_sources import Request, is_response, source
 from checks.jsengine.taint_types import Flow
 
 _NODE_BUILTINS = {"child_process", "fs", "fs/promises", "vm", "path", "util", "url", "http", "https", "net", "os",
                   "crypto", "querystring", "stream", "zlib", "module", "worker_threads", "dns", "tls", "events"}
-_OBJECTS = ("Response", "Reply", "Context", "Request")
+_OBJECTS = ("Response", "Reply", "Context", "Request", "ServerResponse")
+# the objects that answer a request, followed into the functions they are given to
+_ANSWERS = {("Response",), ("Reply",), ("Context",), ("Context", "response"), ("ServerResponse",)}
 _CHECK_NAME = re.compile(r"valid|check|assert|verify|ensure|sanitiz|guard|schema|parse|clean|allow|restrict|permit", re.I)
 _REQUEST_NAMES = {"req", "request", "ctx"}
 _REQUEST_PARTS = {"query", "body", "params", "headers", "cookies", "url", "originalUrl"}
 
-_PASS = {"trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase",
-         "toString", "valueOf", "slice", "substring", "substr", "padStart", "padEnd", "repeat", "normalize", "at",
-         "charAt", "get", "getAll", "entries", "values", "keys", "pop", "shift", "reverse", "flat", "match",
-         "matchAll", "next", "split", "toSorted", "toReversed"}
+# methods whose result is text whatever the receiver is, and those that give a list of texts
+_TEXTUAL = {"trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase",
+            "toString", "substring", "substr", "padStart", "padEnd", "repeat", "normalize", "charAt"}
+_TEXTS = {"split", "match", "matchAll"}
+_PASS = {"valueOf", "slice", "at", "get", "getAll", "entries", "values", "keys", "pop", "shift", "reverse", "flat",
+         "next", "toSorted", "toReversed"}
+# methods whose callback decides which elements count
+_PICKS = {"find", "findLast", "findIndex", "findLastIndex", "some", "every", "filter"}
 _TESTS = {"includes", "indexOf", "lastIndexOf", "startsWith", "endsWith", "test", "search", "has", "localeCompare"}
 _STORES = {"push", "unshift", "add", "set", "append", "splice", "fill"}
 _EACH = {"map", "flatMap", "forEach", "filter", "find", "findLast", "some", "every", "findIndex", "sort"}
 _NUMERIC = {"Number", "parseInt", "parseFloat", "Boolean", "BigInt", "isNaN", "isFinite", "Symbol",
             "setImmediate", "clearTimeout", "clearInterval", "alert"}
 _SAME = {"Object", "Array", "decodeURIComponent", "decodeURI", "atob", "btoa", "structuredClone", "Set", "Map",
-         "URL", "URLSearchParams", "RegExp", "Error", "Buffer", "unescape", "FormData", "Headers"}
+         "URL", "URLSearchParams", "Error", "Buffer", "unescape", "FormData", "Headers"}
 _ENCODERS = {"encodeURIComponent", "encodeURI", "escape"}
 # Node functions that only build a new value from their arguments
 _PURE = {("path", "join"), ("path", "resolve"), ("path", "relative"), ("path", "dirname"), ("path", "extname"),
@@ -43,7 +50,9 @@ _HAND_ON = {"connect", "getConnection", "transaction", "$transaction"}
 
 def parse_symbol(symbol: str) -> tuple:
     """(package, member path) of a symbol written in a table."""
-    kind, _, rest = symbol.partition(":")
+    kind, _, rest = symbol.rstrip("=").partition(":")
+    if kind == "any":
+        return "any", (rest,)
     if kind == "global":
         return "global", tuple(rest.split("."))
     spec, _, export = rest.rpartition("#")
@@ -107,7 +116,10 @@ class Calls:
         self.sanitizers = [(parse_symbol(s.symbol), s) for s in sanitizers]
         self.models = [(parse_symbol(m.symbol), m) for m in models]
         self.by_last: dict = {}
-        for wanted, s in self.sinks:
+        self.by_assign: dict = {}  # property -> sinks that are written to, not called
+        for wanted, s in [x for x in self.sinks if x[1].symbol.endswith("=")]:
+            self.by_assign.setdefault(wanted[1][-1], []).append((wanted, s))
+        for wanted, s in [x for x in self.sinks if not x[1].symbol.endswith("=")]:
             self.by_last.setdefault(wanted[1][-1] if wanted[1] else "", []).append((wanted, s))
         self.packages = {_spec(i.spec) for f in self.model.ir.values() for i in f.imports
                          if not i.resolved and not i.spec.startswith((".", "/"))}
@@ -226,8 +238,17 @@ class Calls:
             for spec, path in modules:
                 if not path:
                     got = V.join(got, self.exported(frame, spec[7:], name))
+        if name == "locals" and is_response(base):
+            stored = self.solver.request_attr(frame, name)
+            got = got if stored is None else V.join(got, stored)
         for cls in base.cls:
-            methods = self.program.methods(cls, name)
+            methods = []
+            for fid in self.program.methods(cls, name):
+                fn = self.program.functions[fid][1]
+                if not fn.accessor:
+                    methods.append(fid)
+                elif not fn.params:  # a getter: reading it runs it
+                    got = V.join(got, self.got(frame, fid))
             if methods:
                 got = V.join(got, V.Val(funcs=frozenset(methods)))
             for key in self.program.lineage(cls):
@@ -236,6 +257,11 @@ class Calls:
                     if field.get("name") == name and field.get("init") is not None:
                         got = V.join(got, self.value_in(frame, key[0], field["init"]))
         return got
+
+    def got(self, frame, fid) -> V.Val:
+        """What the getter `fid` gives."""
+        summary = self.solver.summary(frame, fid)
+        return V.CONST if summary is None else V.substitute(summary.ret, fid, [])
 
     def this_member(self, frame, name: str) -> V.Val:
         cls = self.program.class_of(frame.fn.id)
@@ -324,8 +350,11 @@ class Calls:
             fnv = solver.eval(frame, state, callee)
         args = self.arguments(frame, state, e)
         name = render(callee)
+        if recv is not None and recv.obj is not None and prop and (sym := recv.obj.receiver(prop)):
+            fnv = fnv.with_(syms=fnv.syms | {sym})
 
-        if prop in ("call", "apply") and recv is not None and recv.funcs | recv.syms:
+        if prop in ("call", "apply") and recv is not None and recv.funcs | recv.syms \
+                and ("global", ("Reflect",)) not in recv.syms:
             rest = args[1:] if prop == "call" else ([V.elements(args[1])] * 6 if len(args) > 1 else [])
             fnv, args, recv, prop = recv, rest, None, None
         elif prop == "bind" and recv is not None and recv.funcs | recv.syms:
@@ -338,16 +367,24 @@ class Calls:
             solver.hand_on(fid, handed)
 
         self.check_sinks(frame, state, e, fnv, recv, prop, args, name)
+        self.check_handed(frame, e, recv, args)
+        self.uploads(frame, state, e, fnv, recv, prop, args, name, line)
 
+        at = next((i for i, a in enumerate(args_in) if a.get("k") == "spread"), None)
+        for i, a in enumerate(args):
+            answers = frozenset(s for s in a.syms if s[1] in _ANSWERS)
+            for fid in fnv.funcs if answers else ():
+                solver.hand_on((fid, i), answers)
         if fnv.funcs:
-            out = V.join_all(self.apply(frame, state, fid, args, line, name, e) for fid in sorted(fnv.funcs))
+            out = V.join_all(self.apply(frame, state, fid, self.spread(args, at, fid), line, name, e)
+                             for fid in sorted(fnv.funcs))
             if len(fnv.funcs) + len(fnv.syms) > 1:
                 out = V.doubt(out, f"`{name}` may be more than one function")
             return out
         if fnv.cls and (e["k"] == "new" or callee.get("k") == "name" and callee.get("id") == "super"):
             for cls in fnv.cls:
                 for fid in self.program.constructors(cls):
-                    self.apply(frame, state, fid, args, line, name, e)
+                    self.apply(frame, state, fid, self.spread(args, at, fid), line, name, e)
             return V.Val(cls=fnv.cls)
         if recv is not None and recv.obj is not None and prop:
             if prop == "on" and len(args) > 1 and args[1].funcs:
@@ -420,7 +457,7 @@ class Calls:
         first = args[0] if args else V.CONST
         if head in _NUMERIC or head in ("Math", "Number", "Date", "console", "Reflect") or name == "Array.isArray":
             return V.CONST
-        if head == "String":
+        if head in ("String", "RegExp"):
             return V.as_text(first)
         if head == "JSON" and tail == "parse":
             return V.map_traces(V.flat(first), lambda t: t._replace(shape=V.ANY))
@@ -457,6 +494,10 @@ class Calls:
         """A method of a string, array, collection or promise."""
         first = args[0] if args else V.CONST
         holder = (e.get("callee") or {}).get("obj")
+        if prop in _PICKS:
+            for fid in first.funcs:
+                if fid in self.program.functions:
+                    self.closed_over(frame, state, fid, prop, line)
         if prop in _EACH and first.funcs:
             element = V.elements(recv)
             got = V.join_all(self.apply(frame, state, f, [element, V.CONST, recv], line, name, e) for f in first.funcs)
@@ -490,6 +531,9 @@ class Calls:
             if not recv.cls:
                 self.write_back(frame, state, holder, V.set_path(recv, (None,), stored))
             return V.CONST
+        if (prop in _TEXTUAL or prop in _TEXTS) and recv.obj is None:
+            out = V.as_text(recv)
+            return out if prop in _TEXTUAL else V.Val(out.traces, out.unk, fields={"*": out}, closed=True)
         if prop in _PASS:
             if recv.obj is not None:
                 return None
@@ -551,21 +595,132 @@ class Calls:
             solver.keep_write(frame, cell, value)
         for (index, path), value in list(summary.param_writes.items()):
             holders = e.get("args") or []
-            if index < len(holders) and holders[index].get("k") == "name":
-                holder = holders[index]
-                base = solver.lookup(frame, state, holder)
-                key = holder.get("sym") if holder.get("sym") in state.env else holder.get("id")
-                new = V.set_path(base, path, V.substitute(value, fid, given))
-                if key in state.env:
-                    state.env[key] = new
-                    if base.obj is not None and len(path) == 1:
-                        solver.write_cell(("req", path[0]), new.fields[path[0]])
+            if index < len(holders) and holders[index].get("k") in ("name", "member"):
+                target = holders[index]
+                for prop in path:
+                    target = {"k": "member", "obj": target, "prop": prop, "line": line}
+                solver.store(frame, state, target, V.substitute(value, fid, given), line)
         if summary.throws:
             frame.thrown.append(V.flat(V.join_all(V.flat(a) for a in given)))
         out = V.substitute(summary.ret, fid, given)
         return V.step(out, frame.rel, line, f"returned by `{name}`") if out.traces else out
 
+    def spread(self, args, at, fid) -> list:
+        """The arguments as `fid` may get them when one is spread: from there on each parameter may hold
+        any of the values."""
+        if at is None or at >= len(args) or fid not in self.program.functions:
+            return args
+        params = len(self.program.functions[fid][1].params)
+        pool = V.join_all(args[at:])
+        if params - at > 1 or len(args) - at > 1:
+            pool = V.doubt(pool, "the arguments are spread, so which parameter holds the value is not followed")
+        return args[:at] + [pool] * max(1, params - at)
+
+    def uploads(self, frame, state, e, fnv, recv, prop, args, name, line) -> None:
+        """The callbacks of multer and busboy are given the names and fields the client sent."""
+        rel = frame.rel
+        options = []
+        for spec, path in fnv.syms:
+            if spec == "multer" and args and args[0].fields is not None:
+                given = args[0].fields
+                if _path(path) == ("diskStorage",):
+                    options += [given.get("filename"), given.get("destination")]
+                elif not _path(path):
+                    options.append(given.get("fileFilter"))
+        for option in options:
+            for fid in option.funcs if option is not None else ():
+                request = V.Val(obj=Request("express", "req", (rel, line)))
+                self.apply(frame, state, fid, [request, source(rel, line, "file"), V.CONST], line, name, e)
+        event = args[0].lit if args else None
+        if prop == "on" and len(args) > 1 and event in ("file", "field") and recv is not None \
+                and any(spec in ("busboy", "@fastify/busboy") for spec, _ in recv.syms):
+            for fid in args[1].funcs:
+                given = [source(rel, line, f"the upload {event} ({name})") for _ in range(3)]
+                self.apply(frame, state, fid, given, line, name, e)
+
+    # -- writes and callbacks ---------------------------------------------------
+
+    def store_aliases(self, frame, state, e, path, value, line):
+        """A write through one name is one through each name that may stand for the same object."""
+        found = self.solver.declaration(frame, e.get("id", ""), e.get("sym"))
+        for under, other, onto, fid in self.solver.aliases.get(found, ())[:8]:
+            if tuple(path[:len(under)]) != under or len(path) == len(under) or fid not in self.program.scope(frame.fn.id):
+                continue
+            target = other
+            for prop in (*onto, *path[len(under):]):
+                target = {"k": "member", "obj": target, "prop": prop, "line": line}
+            why = f"`{e.get('id')}` and `{other.get('id')}` may be the same object"
+            self.solver.store(frame, state, target, V.doubt(value, why), line, alias=True)
+
+    def store_elsewhere(self, frame, state, base, path, value, line):
+        """What a member write changes besides the name: a request, the response, a class or a setter."""
+        name = path[0]
+        if name is None:
+            return
+        rest = tuple(path[1:])
+        if isinstance(base.obj, Request) and (not rest or not base.obj.reads(name)):
+            self.solver.write_cell(("req", name), V.set_path(V.CONST, rest, value))
+        if name == "locals" and is_response(base):
+            self.solver.write_cell(("req", name), V.set_path(V.CONST, rest, value))
+        for cls in base.cls:
+            stored = V.set_path(V.CONST, rest, value)
+            self.solver.write_cell(("this", cls, name), stored)
+            self.solver.keep_write(frame, ("this", cls, name), stored)
+            if not rest:
+                for fid in self.program.methods(cls, name):
+                    fn = self.program.functions[fid][1]
+                    if fn.accessor and fn.params:
+                        self.apply(frame, state, fid, [value], line, name, {"args": []})
+
+    def closed_over(self, frame, state, fid, method, line):
+        """A function given to `method` that compares the names around it may be a check of them."""
+        _, fn = self.program.functions[fid]
+        for name, props in D.reads_in(fn.body):
+            found = self.program.owner(fid, name.get("id", ""), name.get("sym"))
+            if found is None or found[0] == fid:
+                continue
+            for t in V.flatten(self.solver.path_value(frame, state, (name, props)))[0].values():
+                label = ".".join((name.get("id", "?"),) + props)
+                state.poison.setdefault(t.src, f"`{label}` is read by a function given to `{method}` at line {line}, "
+                                               "which may be a check of it")
+
     # -- sinks ------------------------------------------------------------------
+
+    def assigned(self, frame, state, target, prop, value, line) -> None:
+        """A write to a property that a table names as a sink: `ctx.body = x`, `el.innerHTML = x`."""
+        obj = target.get("obj") or {}
+        base = self.solver.eval(frame, state, obj)
+        syms = set(base.syms)
+        if base.obj is not None and (sym := base.obj.receiver(prop)):
+            syms.add((sym[0], sym[1][:-1]))
+        for wanted, sink in self.by_assign.get(prop, ()):
+            doubts, sure = set(), wanted[0] != "any"
+            if not sure:
+                doubts.add(f"what `{render(obj)}` is is not traced; it is matched by the property name")
+            elif not any(match((spec, path + (prop,)), wanted) for spec, path in syms):
+                continue
+            key = (frame.rel, line, obj.get("col"), sink.rule, sink.kind, sink, 0)
+            self.handle(frame, key, sink, frame.rel, line, self.sink_value(sink, self.solver.poisoned(state, value)),
+                        frozenset(doubts), sure)
+
+    def check_handed(self, frame, e, recv, args) -> None:
+        """A sink given as a value: what it is then called with may be any other value of the call."""
+        for i, a in enumerate(args):
+            syms = a.syms.union(*(f.syms for f in (a.fields or {}).values()))
+            for spec, path in syms:
+                last = _path(path)[-1] if _path(path) else ""
+                for wanted, sink in self.by_last.get(last, ()):
+                    if sink.when is not None or sink.kind == "options" or sink.args and 0 not in sink.args \
+                            or not match((spec, path), wanted):
+                        continue
+                    rest = [V.flat(x) for j, x in enumerate(args) if j != i]
+                    if recv is not None and recv is not a:
+                        rest.append(V.flat(recv))
+                    written = render((e.get("args") or [])[i]) if i < len(e.get("args") or []) else "a sink"
+                    why = f"`{written}` is handed on as a value; what it is then called with is not followed"
+                    key = (frame.rel, e.get("line", 0), e.get("col"), sink.rule, sink.kind, sink, ("value", i))
+                    self.handle(frame, key, sink, frame.rel, e.get("line", 0),
+                                self.sink_value(sink, V.join_all(rest)), frozenset([why]), report=False)
 
     def check_sinks(self, frame, state, e, fnv, recv, prop, args, name) -> None:
         hits = []
@@ -601,11 +756,31 @@ class Calls:
                     why = f"the object `{name.rpartition('.')[0]}` is not traced; it is read as `{spec}` from the method name"
                     hits.append((sink, {why}, False))
                     break
+        if untraced and not any(sure for _, _, sure in hits):
+            self.check_shape(frame, e, args, name)
         seen = set()
         for sink, doubts, sure in hits:
             if sink not in seen:
                 seen.add(sink)
                 self.check_args(frame, state, e, sink, doubts, sure, args)
+
+    def check_shape(self, frame, e, args, name) -> None:
+        """`exec`, or a spawn with a shell, on something that was not traced: by its name and arguments
+        it may run a command, so it is reported to be looked at."""
+        found = D.command_shape(self.model, frame.rel, e)
+        if found is None or not args:
+            return
+        for wanted, sink in self.by_last.get(found, ()):
+            if wanted[0] == "child_process" and sink.args in ((0,), (0, 1)):
+                why = f"what `{name}` belongs to is not traced; it is read as a command from its name"
+                line = e.get("line", 0)
+                key = (frame.rel, line, e.get("col"), sink.rule, sink.kind, sink, 0)
+                value = V.flat(args[0] if found in ("exec", "execSync") else V.join_all(args))
+                if value.traces or value.unk:
+                    self.handle(frame, key, sink, frame.rel, line, value, frozenset([why]), report=False)
+                    if self.solver.collect:
+                        self.solver.unknown_sites[key[:6]] = (sink, frame.rel, line)
+                return
 
     def check_args(self, frame, state, e, sink, doubts, sure, args) -> None:
         if sink.when is not None:
@@ -687,7 +862,9 @@ class Calls:
             solver.unknown_sites[key[:6]] = (sink, file, line)
 
     def emit(self, key, sink, file, line, t, doubts) -> None:
-        all_doubts = set(t.doubts) | set(doubts)
+        all_doubts = set(t.doubts) | set(doubts) | D.refused(self.solver.refusals, t.source[2])
+        if sink.kind == "nosql" and self.solver.app_sanitizer:
+            all_doubts.add(self.solver.app_sanitizer)
         steps = list(t.steps) + [(file, line, f"reaches `{sink.symbol}`")]
         if any(project.is_review(self.model, f) for f in {s[0] for s in steps} | {t.source[0]} if f in self.model.ir):
             all_doubts.add("part of the code was read by the simpler parser, which cannot prove a flow")

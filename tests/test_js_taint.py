@@ -414,7 +414,7 @@ def _nest(method, service="run(c: string) { exec(c); }", extra=""):
     return dict(_pkg("@nestjs/common", "@nestjs/core"), **{
         "src/a.service.ts": "import { Injectable } from '@nestjs/common';\nimport { exec } from 'child_process';\n"
                             "@Injectable()\nexport class AService { " + service + " }\n",
-        "src/a.controller.ts": "import { Controller, Get, Post, Body, Query, Param, ParseIntPipe } from '@nestjs/common';\n"
+        "src/a.controller.ts": "import { Controller, Get, Post, Body, Query, Param, Res, ParseIntPipe } from '@nestjs/common';\n"
                                "import { AService } from './a.service';\n@Controller('a')\nexport class AController {\n"
                                "  constructor(private readonly svc: AService) {}\n  " + method + "\n}\n",
         "src/a.module.ts": "import { Module } from '@nestjs/common';\nimport { AController } from './a.controller';\n"
@@ -619,3 +619,237 @@ def test_injected_package_class(tmp_path, js_mode):
         "  run(c: string) { this.db.query('select ' + c); } }\n")
     found = _all(tmp_path, files, tables=True)
     assert found and found[0].sink.rule == "JS-INJ-001" and found[0].certain == (js_mode == "helper")
+
+
+# -- flows that must not go quiet ----------------------------------------------
+
+CP = "const cp = require('child_process');\n"
+MG = "const mongoose = require('mongoose');\nconst User = mongoose.model('U', new mongoose.Schema({}));\n"
+
+
+def _cmd(body, pre="", files=None):
+    src = ("const express = require('express');\nconst app = express();\n" + CP + pre
+           + "app.post('/a', async (req, res) => {\n" + body + "\n});\n")
+    return dict({"app.js": src}, **(files or {}))
+
+
+REPO = "class S { lookup(n) { cp.exec(n); } }\nmodule.exports = S;\n"
+
+# name -> (files, verdict)
+REACHED = {
+    "made_from_a_required_class": (_cmd("s.lookup(req.body.n);", "const S = require('./s');\nconst s = new S();\n",
+                                        {"s.js": CP + REPO}), "certain"),
+    "class_expression_file": (_cmd("s.lookup(req.body.n);", "const S = require('./s');\nconst s = new S();\n", {
+        "s.js": CP + "module.exports = class S { lookup(n) { cp.exec(n); } };\n"}), "certain"),
+    "factory": (_cmd("repo.run(req.query.a);", "const make = require('./r');\nconst repo = make(1);\n",
+                     {"r.js": CP + "module.exports = x => ({ run(n) { cp.exec(n); } });\n"}), "certain"),
+    "res_locals": ({"app.js": HEAD + "app.use((req, res, next) => { res.locals.cmd = req.query.x; next(); });\n"
+                              "app.get('/a', (req, res) => { exec(res.locals.cmd); });\n"}, "review"),
+    "getter": (_cmd("new S(req.query.a).go();", "class S { constructor(c) { this.c = c; }\n"
+                    " get cmd() { return this.c; }\n go() { cp.exec(this.cmd); } }\n"), "certain"),
+    "literal_getter": (_cmd("const o = { get cmd() { return req.query.a; } };\ncp.exec(o.cmd);"), "certain"),
+    "outside_field": (_cmd("const s = new S(); s.c = req.query.a; s.go();",
+                           "class S { c = 'ls'; go() { cp.exec(this.c); } }\n"), "certain"),
+    "setter": (_cmd("const s = new S(); s.c = req.query.a;", "class S { set c(v) { cp.exec(v); } }\n"), "certain"),
+    "spread_list": (_cmd("go(...req.body.list);", "function go(a, b) { cp.exec(b); }\n"), "review"),
+    "spread_array": (_cmd("go(...['x', req.query.a]);", "function go(a, b) { cp.exec(b); }\n"), "review"),
+    "generator": (_cmd("for (const v of gen(req.query.a)) cp.exec(v);", "function* gen(c) { yield c; }\n"),
+                  "certain"),
+    "delegating_generator": (_cmd("for (const v of outer(req.query.a)) cp.exec(v);",
+                                  "function* gen(c) { yield c; }\nfunction* outer(c) { yield* gen(c); }\n"), "certain"),
+    "sink_for_each": (_cmd("[req.query.a].forEach(cp.exec);"), "review"),
+    "sink_then": (_cmd("Promise.resolve(req.query.a).then(cp.exec);"), "review"),
+    "sink_map_eval": (_cmd("req.body.list.map(eval);"), "review"),
+    "sink_passed": (_cmd("go(cp.exec, req.query.a);", "function go(f, v) { f(v); }\n"), "review"),
+    "sink_reflect": (_cmd("Reflect.apply(cp.exec, cp, [req.query.a]);"), "review"),
+    "sink_in_object": (_cmd("run({ e: cp.exec }, req.query.a);", "function run(o, v) { o.e(v); }\n"), "review"),
+    "break": (_cmd("let t = 'ls';\nfor (const x of ['a']) {\n if (x) { t = req.query.a; break; }\n t = 'ls';\n}\n"
+                   "cp.exec(t);"), "review"),
+    "continue": (_cmd("let t = 'ls';\nwhile (req.query.n) { if (req.query.z) { t = req.query.a; continue; } "
+                      "t = 'ls'; }\ncp.exec(t);"), "review"),
+    "switch_break": (_cmd("let t = 'ls';\nswitch (req.query.k) {\n case 'a':\n  t = req.query.a;\n"
+                          "  if (x) break;\n  t = 'ls';\n}\ncp.exec(t);"), "review"),
+    "catch_midway": (_cmd("let t = 'ls';\ntry { t = req.query.a; await run(); t = 'ls'; } catch (e) { cp.exec(t); }"),
+                     "review"),
+    "finally_midway": (_cmd("let t = 'ls';\ntry { t = req.query.a; await run(); t = 'ls'; } finally { cp.exec(t); }"),
+                       "review"),
+    "alias_write": (_cmd("const o = {};\nconst p = o;\np.c = req.query.c;\ncp.exec(o.c);"), "review"),
+    "alias_read": (_cmd("const o = {};\nconst p = o.a;\no.a.c = req.query.c;\ncp.exec(p.c);"), "review"),
+    "write_into_member_argument": (_cmd("const o = { a: {} };\nput(o.a, req.query.c);\ncp.exec(o.a.c);",
+                                        "function put(t, v) { t.c = v; }\n"), "certain"),
+    "exec_on_untraced": ({"s.js": "class S { constructor(shell) { this.shell = shell; }\n"
+                                  " run(cmd) { return this.shell.exec(cmd); } }\nmodule.exports = S;\n"}, "untraced"),
+    "exec_on_parameter": ({"s.js": "exports.run = (conn, cmd) => {\n conn.exec(cmd, () => {});\n};\n"}, "untraced"),
+    "exec_injected": ({"s.js": "module.exports = ({ exec }) => (cmd) => exec(cmd);\n"}, "untraced"),
+    "exec_template": ({"s.js": "exports.run = (shell, d) => shell.execSync(`ls ${d}`);\n"}, "untraced"),
+    "spawn_shell_untraced": ({"s.js": "exports.run = (foo, a) => foo.spawn('ls', a, { shell: true });\n"},
+                             "untraced"),
+    "exec_request_on_untraced": (_cmd("req.app.locals.shell.exec(req.query.c);"), "review"),
+}
+
+
+@pytest.mark.parametrize("name", REACHED)
+def test_reached(tmp_path, js_mode, name):
+    files, want = REACHED[name]
+    found = _flows(tmp_path, files)
+    if js_mode == "degraded":
+        assert not any(f.certain for f in found)
+        want = "review" if want == "certain" else want
+    assert _verdict(found) == want, [(f.file, f.line, f.source, f.doubts) for f in found]
+
+
+QUIET = {
+    "length_of_a_list": _cmd("const p = []; p.push(req.query.a);\ncp.exec('echo ' + p.length);"),
+    "regex_literal": _cmd("const m = /a+/.exec(req.query.a);"),
+    "regex_on_a_parameter": {"s.js": "exports.run = (re, pattern, text) => {\n re.exec(text); pattern.exec(text);\n};\n"},
+    "regex_by_its_other_uses": {"s.js": "exports.run = (m, text) => {\n m.lastIndex = 0;\n return m.exec(text);\n};\n"},
+    "constant_on_untraced": {"s.js": "exports.run = (db) => { db.exec('create table a (b)'); db.exec(); };\n"},
+    "callback_on_a_query": {"s.js": "exports.run = (q, done) => q.find().exec((e, r) => done(e, r));\n"},
+    "spawn_without_shell": {"s.js": "exports.run = (foo, a) => foo.spawn('ls', a);\n"},
+    "sink_given_nothing": _cmd("go(cp.exec, 'ls');", "function go(f, v) { f(v); }\n"),
+}
+
+
+@pytest.mark.parametrize("name", QUIET)
+def test_quiet(tmp_path, js_mode, name):
+    assert _flows(tmp_path, QUIET[name]) == []
+
+
+def test_break_free_loop_replaces_the_value(tmp_path, js_mode):
+    assert _flows(tmp_path, _cmd("let t;\nfor (const x of [1]) { t = req.query.a; t = 'ls'; cp.exec(t); }")) == []
+
+
+# -- flows that must not be certain --------------------------------------------
+
+def _mw(middleware, read="req.body.a", route="'/a'", between=""):
+    return {"app.js": HEAD + middleware + f"app.post({route}, {between}(req, res) => {{ exec({read}); }});\n"}
+
+
+DOUBTED = {
+    "some": _app("const t = req.query.t;\nif (!['a', 'b'].some(x => x === t)) return;\nexec(t);"),
+    "find": _app("const t = req.query.t;\nconst f = ['a'].find(x => x === t);\nif (!f) return;\nexec(t);"),
+    "validate_body": _mw("function validateBody(req, res, next) { if (req.body.a !== 'x') return res.end(); next(); }\n",
+                         between="validateBody, "),
+    "used_on_the_app": _mw("app.use((req, res, next) => { if (!/^a*$/.test(req.body.a)) return res.status(400).end(); "
+                           "next(); });\n"),
+    "made_by_a_factory": _mw("const allow = l => (req, res, next) => { if (!l.includes(req.body.a)) "
+                             "return res.end(); next(); };\n", between="allow(['x']), "),
+    "param_callback": _mw("app.param('id', (req, res, next, id) => { if (!/^\\d+$/.test(id)) return next(new Error()); "
+                          "next(); });\n", "req.params.id", "'/a/:id'"),
+    "route_pattern": _mw("", "req.params.id", "'/a/:id(\\\\d+)'"),
+}
+
+
+@pytest.mark.parametrize("name", DOUBTED)
+def test_check_elsewhere_is_review(tmp_path, js_mode, name):
+    _check(tmp_path, js_mode, DOUBTED[name], "review")
+
+
+@pytest.mark.parametrize("middleware", [
+    "app.use((req, res, next) => { if (!req.body.a) return res.end(); next(); });\n",
+    "app.use((req, res, next) => { if (req.headers.k !== 's') return res.status(401).end(); next(); });\n",
+    "app.use((req, res, next) => { if (!req.headers.k) return res.end(); logger.info(req.body.a); next(); });\n",
+])
+def test_middleware_that_does_not_limit_it(tmp_path, js_mode, middleware):
+    _check(tmp_path, js_mode, _mw(middleware), "certain")
+
+
+@pytest.mark.parametrize("setup", ["app.use(require('express-mongo-sanitize')());\n",
+                                   "const ms = require('express-mongo-sanitize');\napp.use(ms());\n",
+                                   "mongoose.set('sanitizeFilter', true);\n"])
+def test_app_wide_sanitizer_is_review(tmp_path, js_mode, setup):
+    _check(tmp_path, js_mode, HEAD + MG + setup + "app.post('/a', (req, res) => { User.find({ n: req.body.n }); });\n",
+           "review")
+
+
+@pytest.mark.parametrize("value", ["req.query.n.toString()", "req.query.n.trim()", "req.body.n.toLowerCase()",
+                                   "req.query.n.split(',')", "new RegExp(req.query.n)"])
+def test_text_is_no_query_operator(tmp_path, js_mode, value):
+    assert _flows(tmp_path, _app(f"User.find({{ n: {value} }});", MG)) == []
+
+
+@pytest.mark.parametrize("makes, want", [("const x = new B();\n", "certain"),
+                                         ("const x = new B();\nconst y = new B();\n", "review")])
+def test_fields_of_several_instances(tmp_path, js_mode, makes, want):
+    second = "y.set('ls');\n" if "y" in makes else ""
+    reads = "y" if second else "x"
+    src = HEAD + "class B { set(v) { this.v = v; } get() { return this.v; } }\n" + makes + (
+        f"app.post('/a', (req, res) => {{\n x.set(req.query.a);\n {second} exec({reads}.get());\n}});\n")
+    _check(tmp_path, js_mode, src, want)
+
+
+# -- more request data ---------------------------------------------------------
+
+SOURCES = {
+    "server_side_props": {"pages/a.js": CP + "export async function getServerSideProps(context) {\n"
+                                             " cp.exec(context.query.a);\n return { props: {} };\n}\n"
+                                             "export default function A() { return null; }\n"},
+    "server_side_props_parts": {"pages/a.js": CP + "export const getServerSideProps = async ({ params, req }) => {\n"
+                                                   " cp.exec(params.id);\n return { props: {} };\n};\n"
+                                                   "export default function A() { return null; }\n"},
+    "multer_file_name": {"a.js": CP + "const multer = require('multer');\nmulter.diskStorage({\n"
+                                      " filename: (req, file, cb) => { cp.exec(file.originalname); cb(null, 'a'); }\n"
+                                      "});\n"},
+    "busboy": {"a.js": CP + "const express = require('express');\nconst busboy = require('busboy');\n"
+                            "const app = express();\napp.post('/a', (req, res) => {\n"
+                            " const bb = busboy({ headers: req.headers });\n"
+                            " bb.on('file', (name, file, info) => { cp.exec(info.filename); });\n req.pipe(bb);\n});\n"},
+}
+
+
+@pytest.mark.parametrize("name", SOURCES)
+def test_more_request_data(tmp_path, js_mode, name):
+    files = dict(_pkg("next", "express", "multer", "busboy"), **SOURCES[name])
+    found = _all(tmp_path, files)
+    assert found and all(f.source for f in found), found
+
+
+# -- responses as sink receivers -----------------------------------------------
+
+ANSWER_SINKS = (
+    Sink("npm:koa#Context.redirect", (0,), "command", "T-ANS"),
+    Sink("npm:hono#Context.header", (1,), "command", "T-ANS"),
+    Sink("npm:express#Response.setHeader", (1,), "command", "T-ANS"),
+    Sink("npm:fastify#Reply.header", (1,), "command", "T-ANS"),
+    Sink("npm:koa#Context.body=", (), "command", "T-ANS"),
+    Sink("npm:express#Response.innerHTML=", (), "command", "T-ANS"),
+    Sink("any:outerHTML=", (), "command", "T-ANS"),
+)
+KOA = "const Koa = require('koa');\nconst app = new Koa();\n"
+HONO = "const { Hono } = require('hono');\nconst app = new Hono();\n"
+ANSWERS = {
+    "koa": ("koa", KOA + "app.use(async (ctx) => { ctx.redirect(ctx.query.u); });\n", "certain"),
+    "koa_response": ("koa", KOA + "app.use(async (ctx) => { ctx.response.redirect(ctx.query.u); });\n", "certain"),
+    "koa_passed": ("koa", KOA + "function go(c, u) { c.redirect(u); }\n"
+                          "app.use(async (ctx) => { go(ctx, ctx.query.u); });\n", "certain"),
+    "koa_response_passed": ("koa", KOA + "function go(r, u) { r.redirect(u); }\n"
+                                   "app.use(async (ctx) => { go(ctx.response, ctx.query.u); });\n", "certain"),
+    "koa_body": ("koa", KOA + "app.use(async (ctx) => { ctx.body = ctx.query.u; });\n", "certain"),
+    "koa_response_body": ("koa", KOA + "app.use(async (ctx) => { ctx.response.body = ctx.query.u; });\n", "certain"),
+    "hono": ("hono", HONO + "app.get('/a', (c) => { c.header('X', c.req.query('v')); });\n", "certain"),
+    "hono_passed": ("hono", HONO + "function go(x, v) { x.header('X', v); }\n"
+                            "app.get('/a', (c) => { go(c, c.req.query('v')); });\n", "certain"),
+    "express_passed": ("express", HEAD + "function go(r, v) { r.setHeader('X', v); }\n"
+                                  "app.get('/a', (req, res) => { go(res, req.query.v); });\n", "certain"),
+    "express_property": ("express", HEAD + "app.get('/a', (req, res) => { res.innerHTML = req.query.v; });\n", "certain"),
+    "any_property": ("express", HEAD + "app.get('/a', (req, res) => { el.outerHTML = req.query.v; });\n", "review"),
+}
+
+
+@pytest.mark.parametrize("name", ANSWERS)
+def test_response_sinks(tmp_path, js_mode, name):
+    package, src, want = ANSWERS[name]
+    model = _model(tmp_path, dict(_pkg(package), **{"app.js": src}))
+    routes = []
+    for module in (routes_express, routes_hono, routes_koa):
+        routes += module.discover(model)[0]
+    _expect(taint.flows(model, routes, ANSWER_SINKS, sanitizers=(), models=()), js_mode, want)
+
+
+@pytest.mark.parametrize("kind, package", [("Response", "express"), ("FastifyReply", "fastify")])
+def test_nest_response_is_a_sink_receiver(tmp_path, js_mode, kind, package):
+    header = "setHeader" if package == "express" else "header"
+    files = _nest(f"@Get() a(@Query('c') c: string, @Res() res: {kind}) {{ res.{header}('X', c); }}")
+    model = _model(tmp_path, files)
+    found = taint.flows(model, routes_nestjs.discover(model)[0], ANSWER_SINKS, sanitizers=(), models=())
+    assert found and found[0].source and found[0].certain == (js_mode == "helper"), found
