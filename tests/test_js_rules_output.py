@@ -604,6 +604,11 @@ def test_log_line_break_removal(tmp_path, js_mode, replaced, expected):
     ("views/a.ejs", "<%- JSON.stringify(q) %>", "certain"),
     ("views/a.ejs", "<%- q || 'none (yet)' %>", "certain"),
     ("views/a.njk", "<p>{{ q | trim | safe }}</p>", "certain"),
+    # written as it is beside something else
+    ("views/a.ejs", "<%- clean('a') + q %>", "certain"),
+    ("views/a.ejs", "<%- q.length + clean(q) %>", "review"),
+    ("views/a.ejs", "<%- q ? clean(q) : 'a' + q %>", "review"),
+    ("views/a.ejs", "<%- clean('a' + q) %>", "review"),
 ])
 def test_rewrites_and_calls_in_a_view(tmp_path, js_mode, name, template, expected):
     head = "app.locals.clean = (s) => s.replace(/</g, '&lt;');\n"

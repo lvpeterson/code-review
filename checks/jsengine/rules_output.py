@@ -1299,9 +1299,28 @@ _QUOTED = re.compile(r"""'(\\.|[^'\\])*'|"(\\.|[^"\\])*\"""" + '"')
 _KEEPING_FILTERS = {"safe", "trim", "lower", "upper", "title", "capitalize", "nl2br", "string", "default", "join"}
 
 
-def _view_doubt(output: Output, data: Optional[dict]) -> str:
+def _joined_as_is(text: str, held: list) -> bool:
+    """Is one of the names that hold the data a whole part of a `+` chain, so nothing touches it there?"""
+    terms, depth, term = [], 0, ""
+    for c in _QUOTED.sub("''", text):
+        depth += 1 if c in "([{" else -1 if c in ")]}" else 0
+        if depth == 0 and c in "?|&,=<>":
+            return False
+        if depth == 0 and c == "+":
+            terms.append(term)
+            term = ""
+        else:
+            term += c
+    return any(re.fullmatch(r"[\w$]+(\.[\w$]+)*", t) and t.split(".")[0] in held and not t.endswith(".length")
+               for t in (x.strip() for x in [*terms, term]))
+
+
+def _view_doubt(output: Output, data: Optional[dict], keys: list) -> str:
     """Why a written expression is not plainly the value itself: it is rewritten or goes through a function
-    that cannot be judged from the template. `data`: the render data, when all of it is written out."""
+    that cannot be judged from the template. `data`: the render data, when all of it is written out;
+    `keys`: its names that hold the request data."""
+    if _joined_as_is(output.text, keys):
+        return output.doubt
     text = _QUOTED.sub("''", _KEEPS_LT.sub(".trim(", output.text))
     called = False
     for found in _CALL.finditer(text):
@@ -1569,11 +1588,11 @@ def _traced_outputs(model, call: dict, flows: list, setup: dict) -> tuple[list, 
                 doubts = []
                 if output.quiet not in ("", "layout"):
                     doubts.append(f"`{output.quiet}` is not shown to escape")
-                elif not output.quiet:
-                    doubt = _view_doubt(output, named if held is None else None)
+                keys = [k for k in names if k in named and _holds(scope, here[k], f)]
+                if not output.quiet:
+                    doubt = _view_doubt(output, named if held is None else None, keys)
                     if doubt:
                         doubts.append(doubt)
-                keys = [k for k in names if k in named and _holds(scope, here[k], f)]
                 if keys:
                     if not any(_plain(scope, here[k]) for k in keys):
                         doubts.append("what the template is given under this name is not proven to be the "
