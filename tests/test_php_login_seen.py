@@ -155,3 +155,95 @@ def test_the_note_counts_them_and_never_calls_them_safe(tmp_path):
     assert "2 unknown (1 of them with a login check that was seen but not confirmed)" in note
     said = (text(result) + text(result, "q.php")).lower()
     assert not any(word in said for word in ("protected", "likely", "probably", "safe"))
+
+
+GATE = "class Gate { function need() { if (!isset($_SESSION['uid'])) { " + DENY + " } } }\n"
+U = "$u = $_SESSION['u'] ?? null;\n"
+
+# the same, for tests of the session that are not written as `if (!isset(...))`
+SEEN_TOO = {
+    "or die": (page("isset($_SESSION['u']) or die();\n"), "session check of 'u'", "p.php", 4),
+    "pipes exit": (page("isset($_SESSION['u']) || exit('no');\n"), "session check of 'u'", "p.php", 4),
+    "and die": (page("empty($_SESSION['u']) && die();\n"), "session check of 'u'", "p.php", 4),
+    "value or die": (page("$_SESSION['u'] ?? die();\n"), "session check of 'u'", "p.php", 4),
+    "ternary": (page("isset($_SESSION['u']) ? null : die();\n"), "session check of 'u'", "p.php", 4),
+    "a variable": (page(U + "if (!$u) { " + DENY + " }\n"), "session check of 'u'", "p.php", 5),
+    "a variable that is empty": (page("$u = @$_SESSION['u'];\nif (empty($u)) { " + DENY + " }\n"),
+                                 "session check of 'u'", "p.php", 5),
+    "a variable of a ternary": (page("$u = isset($_SESSION['u']) ? $_SESSION['u'] : null;\n"
+                                     "if ($u === null) { " + DENY + " }\n"), "session check of 'u'", "p.php", 5),
+    "set in the condition": (check("!($u = $_SESSION['u'] ?? null)"), "session check of 'u'", "p.php", 4),
+    "key exists": (check("!array_key_exists('u', $_SESSION)"), "session check of 'u'", "p.php", 4),
+    "no session at all": (check("empty($_SESSION)"), "session check of $_SESSION", "p.php", 4),
+    "an empty array": (check("$_SESSION === []"), "session check of $_SESSION", "p.php", 4),
+    "count of the session": (check("count($_SESSION) == 0"), "session check of $_SESSION", "p.php", 4),
+    "isset is false": (check("isset($_SESSION['u']) === false"), "session check of 'u'", "p.php", 4),
+    "empty is true": (check("empty($_SESSION['u']) == true"), "session check of 'u'", "p.php", 4),
+    "a level": (check("$_SESSION['level'] < 2"), "session check of 'level'", "p.php", 4),
+    "a level the other way": (check("2 > $_SESSION['level']"), "session check of 'level'", "p.php", 4),
+    "in a list": (check("!in_array($_SESSION['role'], ['a', 'b'])"), "session check of 'role'", "p.php", 4),
+    "a method": (page(GATE + "$a = new Gate;\n$a->need();\n"), "session check of 'uid' in Gate::need()", "p.php", 4),
+    "a method of an included object": (page("require 'g.php';\n$gate->need();\n", g=GATE + "$gate = new Gate();\n"),
+                                       "session check of 'uid' in Gate::need()", "g.php", 2),
+    "a catch that leaves": (page("try { if (!isset($_SESSION['u'])) { throw new Exception('a'); } }\n"
+                                 "catch (Exception $e) { " + DENY + " }\n"), "session check of 'u'", "p.php", 4),
+}
+
+
+@pytest.mark.parametrize("name", SEEN_TOO)
+def test_other_ways_to_write_a_session_check_are_named(tmp_path, name):
+    site, what, file, line = SEEN_TOO[name]
+    result = scan(tmp_path, site)
+    assert state(result) == "unknown"
+    assert why_unknown(result)["check_found"] == {"name": what, "file": file, "line": line}
+
+
+DB_ONLY = ("function check_login() {\n    $c = mysqli_connect('h');\n    if (!$c) { die('no database'); }\n"
+           "    $r = mysqli_query($c, 'select 1') or die('failed');\n    if ($r === false) exit;\n"
+           "    try { $c->query('x'); } catch (Exception $e) { die('failed'); }\n}\ncheck_login();\n")
+
+# nothing is named, and for these nothing is left that was not understood
+NO_CHECK = {
+    "database errors only": page(DB_ONLY),
+    "caught on the spot": page("try { if (!isset($_SESSION['u'])) { throw new Exception('a'); } }\n"
+                               "catch (Exception $e) { $guest = true; }\n"),
+    "caught in the branch": page("if (!isset($_SESSION['u'])) { try { throw new Exception('a'); }\n"
+                                 "catch (Exception $e) { } }\n"),
+    "never true": check("false && !isset($_SESSION['u'])"),
+    "never true, last": check("!isset($_SESSION['u']) && false"),
+    "never true, a call": page("if (false && x()) { if (!isset($_SESSION['u'])) { " + DENY + " } }\n"),
+    "or without a stop": page("isset($_SESSION['u']) or header('Location: a.php');\n"),
+    "stops who is logged in": page("isset($_SESSION['u']) and die();\n"),
+    "a variable that was set again": page(U + "$u = 1;\nif (!$u) { " + DENY + " }\n"),
+    "a token in a variable": page("$t = $_SESSION['csrf'];\nif (!$t) { " + DENY + " }\n"),
+    "a method of another object": page(GATE + "$a = new Other;\n$a->need();\n"),
+}
+
+
+@pytest.mark.parametrize("name", NO_CHECK)
+def test_what_is_no_login_check_is_not_named(tmp_path, name):
+    result = scan(tmp_path, NO_CHECK[name])
+    assert state(result) == "unknown"
+    assert why_unknown(result)["check_found"] is None
+    if name != "a variable that was set again":
+        assert "No login check found." in text(result)
+
+
+# a test of the session that stops the request, but that is not taken to be a login
+NOT_RECOGNISED = {
+    "a value that is no login": check("$_SESSION['color'] != 'red'"),
+    "given to a function": check("!allowed($_SESSION['u'])"),
+    "compared with a variable": check("$_SESSION['u'] !== $owner"),
+    "a default in a variable": page("$r = $_SESSION['r'] ?? 'guest';\nif ($r == $x) { " + DENY + " }\n"),
+    "or die": page("allowed($_SESSION['u']) or die();\n"),
+}
+
+
+@pytest.mark.parametrize("name", NOT_RECOGNISED)
+def test_a_session_test_that_is_not_understood_is_not_called_no_check(tmp_path, name):
+    result = scan(tmp_path, NOT_RECOGNISED[name])
+    assert state(result) == "unknown"
+    assert why_unknown(result)["check_found"] is None
+    said = text(result)
+    assert "No login check was recognised, but a test of the session at p.php:" in said
+    assert "No login check found" not in said and "check seen" not in said
