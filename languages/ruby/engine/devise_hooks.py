@@ -1,7 +1,8 @@
 """Devise redirects to what a path hook of a controller returns: each returned value is a `redirect_to` target.
 
 The hook is evaluated once, with every returned value marked as a redirect; its parameter is a record. It is certain
-only where Devise is known to call it: in `ApplicationController` or a subclass of a Devise controller."""
+only where Devise is known to call it: in a subclass of a Devise controller, and for sign in and sign out in what
+`ApplicationController` has. Devise's other controllers define the other hooks themselves, over the parent's."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -15,6 +16,8 @@ MARK = "__devise_redirect__"
 HOOKS = frozenset(f"after_{n}_path_for" for n in (
     "sign_in", "sign_out", "sign_up", "inactive_sign_up", "update", "resetting_password", "confirmation",
     "omniauth_failure", "accept", "invite"))
+# the hooks no controller of Devise defines: the application's own is the one called
+APP_HOOKS = frozenset({"after_sign_in_path_for", "after_sign_out_path_for"})
 UNKNOWN_CALLER = "Devise is not known to call this hook of this controller"
 
 
@@ -105,7 +108,7 @@ def _hooks(project) -> list:
             m = project.find_method(cls, name)
             if m is None:
                 continue
-            certain = devise or app in project.classes and project.find_method(app, name) is m
+            certain = devise or name in APP_HOOKS and app in project.classes and project.find_method(app, name) is m
             at = (m.file, m.line)
             if at not in found or certain and not found[at][2]:
                 found[at] = (m, cls, certain)

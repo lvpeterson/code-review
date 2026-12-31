@@ -811,7 +811,8 @@ bare `expose` looks up is not judged, and a value set with `self.u =` is not fol
 `after_sign_out_path_for`, `after_sign_up_path_for`, `after_inactive_sign_up_path_for`, `after_update_path_for`,
 `after_resetting_password_path_for`, `after_confirmation_path_for`, `after_omniauth_failure_path_for`,
 `after_accept_path_for` or `after_invite_path_for` of a controller is judged as a `redirect_to` target (RB-REDIR-001).
-It is REVIEW in a controller other than `ApplicationController` and subclasses of Devise's own. An instance variable the
+It is certain in a subclass of a Devise controller, and for sign in and sign out also in what
+`ApplicationController` has; otherwise REVIEW (Devise's controllers define the other hooks themselves). An instance variable the
 hook reads but does not set is not followed, and is named in a gap.
 
 ### Rules

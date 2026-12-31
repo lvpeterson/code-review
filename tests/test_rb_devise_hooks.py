@@ -29,8 +29,10 @@ def found(tmp_path, body, **kw):
 
 @pytest.mark.parametrize("name", NAMES)
 def test_each_hook_is_a_redirect_target(tmp_path, name):
+    """In the application's own controller only sign in and sign out are certain: Devise's other controllers
+    define the rest themselves."""
     got = taint_of(app(tmp_path, hook("    params[:next]", name)))
-    assert verdicts(got) == [("RB-REDIR-001", None)]
+    assert verdicts(got) == [("RB-REDIR-001", None if name in NAMES[:2] else "REVIEW")]
     assert name in got[0].description
 
 
@@ -111,3 +113,25 @@ def test_a_value_from_a_variable_set_elsewhere_is_named(tmp_path):
     source = hook("    @back || root_path", extra="  before_action { @back = params[:back] }")
     eng = app(tmp_path, source)
     assert any("@back" in reason for _, _, reason in eng.gaps)
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_every_hook_of_a_devise_controller_is_certain(tmp_path, name):
+    files = {"app/controllers/users/things_controller.rb":
+             "class Users::ThingsController < Devise::RegistrationsController\n  protected\n\n"
+             f"  def {name}(r)\n    params[:next]\n  end\nend\n"}
+    source = "class ApplicationController < ActionController::Base\nend\n"
+    assert verdicts(taint_of(app(tmp_path, source, files=files))) == [("RB-REDIR-001", None)]
+
+
+@pytest.mark.parametrize("files", [
+    {"app/controllers/concerns/sends.rb":
+     "module Sends\n  def after_sign_up_path_for(r)\n    params[:next]\n  end\nend\n",
+     APP: "class ApplicationController < ActionController::Base\n  include Sends\nend\n"},
+    {"app/controllers/base_controller.rb":
+     "class BaseController < ActionController::Base\n  def after_update_path_for(r)\n    params[:next]\n  end\nend\n",
+     APP: "class ApplicationController < BaseController\nend\n"},
+], ids=["concern", "parent"])
+def test_another_hook_from_above_is_review(tmp_path, files):
+    source = files.pop(APP)
+    assert verdicts(taint_of(app(tmp_path, source, files=files))) == [("RB-REDIR-001", "REVIEW")]
