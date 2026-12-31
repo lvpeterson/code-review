@@ -1260,7 +1260,21 @@ def _index(model, rel: str) -> _Index:
                 out.calls.setdefault(c.get("line"), []).append(c)
                 if _escapes(model, rel, c):
                     out.escapes.add(c.get("line"))
+                if _cuts(c):
+                    out.cuts.add(c.get("line"))
     return cache[rel]
+
+
+def _cuts(c: dict) -> bool:
+    """`s.slice(0, 10)`, `s.slice(-10)`, `s.substr(2, 8)`: at most a fixed number of characters."""
+    prop = (c.get("callee") or {}).get("prop")
+    args = c.get("args") or []
+    if prop not in ("slice", "substring", "substr"):
+        return False
+    if len(args) == 2:
+        return args[1].get("k") == "num" and (prop == "substr" or args[0].get("k") == "num")
+    return prop == "slice" and len(args) == 1 and args[0].get("k") == "unary" and args[0].get("op") == "-" \
+        and (args[0].get("e") or {}).get("k") == "num"
 
 
 def _escapes(model, rel: str, c: dict) -> bool:
@@ -1364,6 +1378,9 @@ def _judge_pattern(model, solver, flow) -> list:
         if any(s.get("k") == "bin" and s.get("op") in ("<", ">", "<=", ">=")
                and any((s.get(side) or {}).get("prop") == "length" for side in "lr") for s in _walk(fn.body)):
             doubts.append("a length is checked, which may keep the text short enough")
+    if any(file in model.ir and line in _index(model, file).cuts
+           for file, line in [(flow.file, flow.line), *((s[0], s[1]) for s in flow.steps)]):
+        doubts.append("the text is cut to a fixed length, which may keep it short enough")
     return doubts
 
 

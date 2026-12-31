@@ -495,3 +495,16 @@ def test_judging_one_large_file_is_quick(tmp_path):
     spent = time.process_time() - started
     assert len(found) == 1500
     assert spent < 6, f"{spent:.1f}s of processor time"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("/^(a+)+$/.test(req.body.v.slice(0, 10));", "review"),
+    ("const s = req.body.v.substring(0, 20);\n/^(a+)+$/.test(s);", "review"),
+    ("/^(a+)+$/.test(req.body.v.substr(2, 8));", "review"),
+    ("/^(a+)+$/.test(req.body.v.slice(-12));", "review"),
+    ("req.body.v.slice(0, 10).match(/^(a+)+$/);", "review"),
+    ("const s = req.body.v.slice(1);\n/^(a+)+$/.test(s);", "certain"),
+    ("store.list.slice(0, 5);\n/^(a+)+$/.test(req.body.v);", "certain"),
+])
+def test_a_pattern_on_text_cut_short(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body), "JS-RES-004", expected, js_mode)
