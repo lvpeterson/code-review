@@ -359,6 +359,7 @@ def test_dsih_escapers(tmp_path, js_mode, head, value, expected):
             "  return <div dangerouslySetInnerHTML={{ __html: " + value + " }} />;\n}\n")
     lib = ("export function sanitizeTitle(s) { return String(s).replace(/[&<>]/g, (c) => M[c]); }\n"
            "export function escapeTitle(s) { return s; }\n")
+    lib = "const M = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };\n" + lib
     files = {"app/a/page.tsx": page, "lib.js": lib, "package.json": '{"dependencies": {"next": "15.0.0"}}'}
     _expect(_scan(tmp_path, files, routes_nextjs.discover), "JS-XSS-001", expected, js_mode)
 
@@ -465,3 +466,45 @@ def test_hono_raw_anywhere(tmp_path, js_mode, head, body, files, expected):
     code = _HONO + head + "app.get('/a', (c) => {\n" + body + "\n});\n"
     found = _scan(tmp_path, {"server.tsx": code, **files}, routes_hono.discover)
     _expect(found, "JS-XSS-001", expected, js_mode)
+
+
+_ENTITIES = "const M = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };\n"
+
+
+@pytest.mark.parametrize("returned,expected", [
+    ("String(s).replace(/<script>/gi, '')", "review"),
+    ("s.replace('<', '&lt;')", "review"),
+    ("s.replace(/</, '&lt;')", "review"),
+    ("s.replace(/<br\\s*\\/?>/g, '\\n')", "review"),
+    ("s.replace(/<.*?>/g, '')", "review"),
+    ("s.replace(/</g, '')", "review"),
+    ("s.replace(/[^<]/g, '&lt;')", "review"),
+    ("s.replace(/[<>]/g, (c) => c)", "review"),
+    ("s.replace(/[<>]/g, (c) => OTHER[c])", "review"),
+    ("s.replace(/</g, '&lt;').replace(/&lt;/g, '<')", "review"),
+    ("s.replace(/</g, '&lt;').concat(s)", "review"),
+    ("s.replace(/</g, '&lt;')", None),
+    ("String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\\n/g, '<br>')", None),
+    ("s.replaceAll('<', '&#60;').trim()", None),
+    ("s.replace(/[&<>\"']/g, (c) => M[c])", None),
+    ("s.replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]))", None),
+    ("s.replace(/[&<>]/g, (c) => '&#' + c.charCodeAt(0) + ';')", None),
+])
+def test_first_party_escapers_by_replace(tmp_path, js_mode, returned, expected):
+    head = _ENTITIES + "function clean(s) { return " + returned + "; }\n"
+    found = _view(tmp_path, "<%- q %>", "res.render('a', { q: clean(req.query.n) });", head=head)
+    # where the value is escaped, the view is still listed as writing something unescaped
+    high = [f for f in found if f.check_id == "JS-XSS-002" and f.severity == "high"]
+    _expect(high, "JS-XSS-002", expected, js_mode)
+
+
+@pytest.mark.parametrize("returned,expected", [
+    ("s.replace(/<br\\s*\\/?>/g, '\\n')", "review"),
+    ("s.replace(/</g, '&lt;')", None),
+])
+def test_dsih_replace_escapers(tmp_path, js_mode, returned, expected):
+    page = ("function format(s) { return " + returned + "; }\n"
+            "export default function P({ searchParams }) {\n"
+            "  return <p dangerouslySetInnerHTML={{ __html: format(searchParams.q) }} />;\n}\n")
+    files = {"app/a/page.tsx": page, "package.json": '{"dependencies": {"next": "15.0.0"}}'}
+    _expect(_scan(tmp_path, files, routes_nextjs.discover), "JS-XSS-001", expected, js_mode)

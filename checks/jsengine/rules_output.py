@@ -112,6 +112,87 @@ def _escaper(scope: Scope, callee: dict, depth: int = 0) -> bool:
     return bool(verdicts) and all(v is not False for v in verdicts) and any(verdicts)
 
 
+_LT_ENTITY = re.compile(r"&(lt|#0*60|#[xX]0*3[cC]);")
+_CLASS = re.compile(r"\[(?!\^)((?:\\.|[^\\\]])*)\]")
+
+
+def _regex(e: dict) -> Optional[tuple[str, str]]:
+    """(source, flags) of a regex literal."""
+    found = re.fullmatch(r"/(.*)/([a-z]*)", str(e.get("v")), re.S) if e.get("k") == "regex" else None
+    return (found[1], found[2]) if found else None
+
+
+def _replaces_every_lt(scope: Scope, call: dict, depth: int) -> bool:
+    """Surely a replacement of every `<` with its entity."""
+    args = call.get("args") or []
+    if len(args) != 2:
+        return False
+    pattern = _strip(scope.follow(args[0]))
+    regex = _regex(pattern)
+    if regex:
+        source, flags = regex
+        held = _CLASS.fullmatch(source)
+        if "g" not in flags or not (source in ("<", "\\<")
+                                    or held and {"<", "\\<"} & set(re.findall(r"\\.|.", held[1], re.S))):
+            return False
+    elif not (_constant(pattern) == "<" and call["callee"].get("prop") == "replaceAll"):
+        return False
+    given = _strip(scope.follow(args[1]))
+    if _constant(given) is not None:
+        return bool(_LT_ENTITY.fullmatch(_constant(given)))
+    return _gives_entities(scope, given, depth)
+
+
+def _gives_entities(scope: Scope, e: dict, depth: int) -> bool:
+    """A function that gives the entity of the character it is called with: by a table written out that
+    has one for `<`, or from the character code."""
+    found = None
+    if e.get("k") == "func":
+        fn = scope.model.ir[scope.rel].function(e.get("ref"))
+        found = (scope.rel, fn) if fn else None
+    elif scope.functions:
+        found = resolve_function(scope.model, scope.rel, e, scope.functions[0])
+    if not found or depth > 3 or not found[1].params or not found[1].params[0].name:
+        return False
+    rel, fn = found
+    char = fn.params[0].name
+    inner = Scope(scope.model, rel, fn.line)
+    inner.functions = [fn] + [f for f in inner.functions if f.id != fn.id]
+    returns = [_strip(s["e"]) for s in _walk(fn.body) if s.get("k") == "return" and s.get("e") is not None]
+
+    def entity(value: dict) -> bool:
+        if value.get("k") == "member" and value.get("prop") is None and render(value.get("computed")) == char:
+            table = _strip(inner.follow(value.get("obj")))
+            props = table.get("props") or [] if table.get("k") == "obj" else []
+            if any(p.get("spread") or p.get("key") is None for p in props):
+                return False
+            held = [p.get("value") for p in props if p.get("key") == "<"]
+            return bool(held) and bool(_LT_ENTITY.fullmatch(str(_constant(held[-1]))))
+        items = parts(inner, value)
+        return len(items) == 3 and items[0] == "&#" and items[2] == ";" and isinstance(items[1], dict) \
+            and render(items[1].get("callee")) == f"{char}.charCodeAt"
+
+    return bool(returns) and all(entity(v) for v in returns)
+
+
+def _adds_no_markup(scope: Scope, call: dict) -> bool:
+    """A string method applied to escaped text: can what it puts in open a tag of its own?"""
+    prop, args = call["callee"].get("prop"), call.get("args") or []
+    if prop in ("replace", "replaceAll"):
+        if len(args) != 2:
+            return False
+        pattern = _strip(scope.follow(args[0]))
+        text = _constant(_strip(scope.follow(args[1])))
+        if text is None:
+            return False
+        # a whole tag, such as `<br>` for a line break, where no entity is undone
+        return "<" not in text or bool(re.fullmatch(r"(</?[A-Za-z]\w*\s*/?>)+", text)) \
+            and "&" not in str(pattern.get("v"))
+    if prop in ("concat", "join", "padStart", "padEnd"):
+        return all(free(scope, a) for a in args)
+    return True
+
+
 def _escaped_value(scope: Scope, e, depth: int) -> Optional[bool]:
     """True: the value is escaped. None: a constant. False: not shown to be either."""
     e = _strip(scope.follow(e))
@@ -119,12 +200,12 @@ def _escaped_value(scope: Scope, e, depth: int) -> Optional[bool]:
         return None
     while e.get("k") == "call":
         callee = e.get("callee") or {}
-        if callee.get("prop") in ("replace", "replaceAll"):
-            pattern = str((e.get("args") or [{}])[0].get("v"))
-            if "<" in pattern and "[^" not in pattern:
-                return True
-        elif callee.get("prop") not in _STRING_METHODS:
+        if callee.get("prop") in ("replace", "replaceAll") and _replaces_every_lt(scope, e, depth):
+            return True
+        if callee.get("prop") not in _STRING_METHODS:
             return _escaper(scope, callee, depth)
+        if not _adds_no_markup(scope, e):
+            return False
         e = _strip(scope.follow(callee.get("obj")))
     return False
 

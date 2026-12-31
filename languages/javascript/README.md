@@ -542,7 +542,10 @@ Server code only.
   `text/plain`, redirects, files and objects (literals, whole `req.body`/`req.query`, database lookups on a
   model or `prisma`) are not reported. `write`/`end` with no type, and a type that cannot be read, are
   `REVIEW`. JSX, Hono's `html` tag, `escape-html`, `he`, `lodash.escape`, `validator.escape`, DOMPurify,
-  `sanitize-html`, `xss` and `encodeURIComponent` count as escaping (wherever the value is then put).
+  `sanitize-html`, `xss` and `encodeURIComponent` count as escaping (wherever the value is then put). A
+  function of the project that uses `replace` counts only when it surely replaces every `<` with its entity:
+  a global pattern for that one character (or a class that has it, or `replaceAll('<', ..)`), and the entity
+  as text, from a table written out, or from the character code.
   A `raw()` of Hono that is not written directly into the `html` sent (in a helper, a `.map` callback or
   JSX) and is given something that is not surely a constant makes the finding `REVIEW`.
   `dangerouslySetInnerHTML` that visibly reads the request is `REVIEW`. A value that was not traced is
