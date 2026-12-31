@@ -543,7 +543,9 @@ Server code only.
   `text/plain`, redirects, files and objects (literals, whole `req.body`/`req.query`, database lookups on a
   model or `prisma`) are not reported. Only `res.type` and `ctx.response.type` are read as a type, not a
   `type` kept deeper (`res.locals.type`). A type set through another name of the response
-  (`const r = ctx.response`) is not trusted: the finding is `REVIEW`. `write`/`end` with no type, and a type that cannot be read, are
+  (`const r = ctx.response`), also in a helper that is given it, or in Koa a type other than HTML set after
+  the body, is not trusted: the finding is `REVIEW`. Not seen: in Koa, an HTML type set after a body that
+  does not start with `<` (`ctx.body = 'Hi <b>' + q; ctx.type = 'html'`). `write`/`end` with no type, and a type that cannot be read, are
   `REVIEW`. JSX, Hono's `html` tag, `escape-html`, `he`, `lodash.escape`, `validator.escape`, DOMPurify,
   `sanitize-html`, `xss` and `encodeURIComponent` count as escaping (wherever the value is then put). A
   function of the project that uses `replace` counts only when it surely replaces every `<` with its entity:
@@ -560,8 +562,9 @@ Server code only.
   generated, linked, minified and large files are not read. In the template itself, a `replace`, a call
   of another function or helper (also one from `app.locals`) or another nunjucks filter makes the finding
   `REVIEW`, however complete the escaping looks. It stays certain through string methods that keep
-  markup, a `replace` whose pattern cannot match `<`, `String` and `JSON.stringify`, and where the value
-  is also joined in unchanged with `+`.
+  markup (called on the value, not given it, as in `helpers.trim(q)`), a `replace` whose pattern cannot
+  match `<`, `String` and `JSON.stringify`, and where the value, not a number made of it, is also joined in
+  unchanged with `+`.
 - **JS-LOG-001** (`low`) log injection: `console`, `log4js`, Nest's `Logger`, and `winston` when the project
   sets up a text format. There is one finding for each file, which lists the other lines. Quiet: pino,
   bunyan and the Fastify and request loggers (JSON), objects and whole request parts, `JSON.stringify`,

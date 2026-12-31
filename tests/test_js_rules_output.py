@@ -616,6 +616,23 @@ def test_rewrites_and_calls_in_a_view(tmp_path, js_mode, name, template, expecte
     _expect([f for f in found if f.severity == "high"], "JS-XSS-002", expected, js_mode)
 
 
+@pytest.mark.parametrize("template,data,expected", [
+    ("<%- helpers.trim(q) %>", "req.query", "review"),
+    ("<%- helpers.trim(q) %>", "{ ...req.query }", "review"),
+    ("<%- helpers.trim(data.q) %>", "{ data: req.query, helpers }", "review"),
+    ("<%- q.trim() %>", "req.query", "certain"),
+    ("<%- q.slice(0, 5) %>", "{ q: req.query.q }", "certain"),
+    ("<%- escapeHtml(q) + count %>", "{ q: req.query.q, count: parseInt(req.query.c, 10) }", "review"),
+    ("<%- escapeHtml(q) + count %>", "{ q: req.query.q, count: Number(req.query.c) }", "review"),
+    ("<%- escapeHtml(o) + q %>", "{ q: req.query.q, o: req.query.o }", "certain"),
+])
+def test_a_helper_named_like_a_string_method_and_a_number(tmp_path, js_mode, template, data, expected):
+    head = ("const escape = require('escape-html');\nconst helpers = { trim: (s) => escape(s.trim()) };\n"
+            "app.locals.helpers = helpers;\n")
+    found = _view(tmp_path, template, f"res.render('a', {data});", head=head)
+    _expect([f for f in found if f.severity == "high"], "JS-XSS-002", expected, js_mode)
+
+
 # -- an HTML type on some path or in middleware, in Koa and Hono -------------------
 
 def _koa(tmp_path, head, body):
@@ -688,6 +705,33 @@ def test_koa_type_through_an_alias(tmp_path, js_mode, body, expected):
 ])
 def test_express_type_through_an_alias(tmp_path, js_mode, body, expected):
     _expect(_handler(tmp_path, body), "JS-XSS-001", expected, js_mode)
+
+
+_SET_JSON = "function setJson(x) { x.type = 'json'; }\nfunction setId(x) { x.set('x-id', '1'); }\n"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("setJson(ctx.response);\nctx.body = '<b>' + ctx.query.n;", "review"),
+    ("const r = ctx.response;\nsetJson(r);\nctx.body = '<b>' + ctx.query.n;", "review"),
+    ("setId(ctx.response);\nctx.body = '<b>' + ctx.query.n;", "certain"),
+    ("ctx.body = '<b>' + ctx.query.n;\nctx.type = 'json';", "review"),
+    ("ctx.body = '<b>' + ctx.query.n;\nctx.set('Content-Type', 'text/plain');", "review"),
+    ("ctx.body = '<b>' + ctx.query.n;\nctx.type = 'html';", "certain"),
+    ("ctx.body = '<b>' + ctx.query.n;\nctx.set('x-a', '1');", "certain"),
+    ("if (ctx.query.n) {\n  ctx.body = '<b>' + ctx.query.n;\n  return;\n}\nctx.type = 'json';\nctx.body = {};", "certain"),
+])
+def test_koa_type_set_by_a_helper_or_after_the_body(tmp_path, js_mode, body, expected):
+    _expect(_koa(tmp_path, _SET_JSON, body), "JS-XSS-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("const r = res;\nsetPlain(r);\nres.send('<h1>' + req.query.n);", "review"),
+    ("const r = res;\nsetId(r);\nres.send('<h1>' + req.query.n);", "certain"),
+    ("const r = res;\nr.set('x-a', '1');\nres.send('<h1>' + req.query.n);\nres.type('json');", "certain"),
+])
+def test_express_type_set_by_a_helper_through_an_alias(tmp_path, js_mode, body, expected):
+    head = "function setPlain(x) { x.type('text/plain'); }\nfunction setId(x) { x.set('x-id', '1'); }\n"
+    _expect(_handler(tmp_path, body, head=head), "JS-XSS-001", expected, js_mode)
 
 
 def test_alias_type_in_express_middleware(tmp_path, js_mode):

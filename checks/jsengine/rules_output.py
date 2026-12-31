@@ -775,6 +775,39 @@ def _alias_types(model, flow, root: str) -> set:
     return out
 
 
+def _type_elsewhere(model, flow, root: str) -> bool:
+    """May the response get a type other than HTML where `_response_type` does not look: from a helper that is
+    given it under another name, or, in Koa, after the body was set?"""
+    fns = Scope(model, flow.file, flow.line).functions
+    aliases = set(_aliases(fns, root))
+    if flow.sink.symbol.startswith("npm:koa#"):
+        for fn in fns[:1]:
+            here, gone = next(((path, leaves) for s, path, leaves in _blocks(fn.body)
+                               if s.get("line") == flow.line), ((), False))
+            for x in _settings(model, flow.file, fn, aliases | ({root} if root else _ANSWER_NAMES)):
+                if x.line > flow.line and x.kind != HTML_TYPE and not (gone and x.path[:len(here)] != here):
+                    return True
+    own = {root} if root else _ANSWER_NAMES
+    for fn in fns:
+        for s in _walk(fn.body):
+            for e in _own(s):
+                if e.get("k") != "call" or _root(e.get("callee")) in aliases | own:
+                    continue
+                for i, a in enumerate(e.get("args") or []):
+                    name = render(_strip(a))
+                    base, _, rest = name.partition(".")
+                    if not (name in aliases and name not in own or base in aliases | own and rest in ("response", "res")):
+                        continue
+                    found = resolve_function(model, flow.file, e.get("callee") or {}, fn)
+                    if found is None:
+                        return True  # a function that is not read may set the type
+                    rel, helper = found
+                    if i < len(helper.params) and helper.params[i].name \
+                            and any(x.kind != HTML_TYPE for x in _settings(model, rel, helper, {helper.params[i].name}, 1)):
+                        return True
+    return False
+
+
 def _response_type(model, flow, sink_expr: Optional[dict], root: str,
                    plain: bool = False) -> tuple[Optional[str], bool]:
     """`_own_type`, made unknown when the response also gets a type through another name of it."""
@@ -1020,6 +1053,8 @@ def _judge_one(model, flow, expr, value) -> Optional[list]:
         kind, other = _response_type(model, flow, expr, root, symbol.startswith("npm:fastify#"))
         if other:
             doubts.append("middleware sets another content type, which may apply here")
+        if kind in (None, HTML_TYPE) and _type_elsewhere(model, flow, root):
+            doubts.append("another content type may be set for the response")
     if kind == SAFE_TYPE:
         return None
     if kind == UNKNOWN_TYPE:
@@ -1315,6 +1350,15 @@ def _joined_as_is(text: str, held: list) -> bool:
                for t in (x.strip() for x in [*terms, term]))
 
 
+def _given_a_name(text: str, start: int) -> bool:
+    """Is there a name among the arguments that begin at `start`?"""
+    depth, end = 1, start
+    while end < len(text) and depth:
+        depth += {"(": 1, ")": -1}.get(text[end], 0)
+        end += 1
+    return bool(re.search(r"[A-Za-z_$]", text[start:end]))
+
+
 def _view_doubt(output: Output, data: Optional[dict], keys: list) -> str:
     """Why a written expression is not plainly the value itself: it is rewritten or goes through a function
     that cannot be judged from the template. `data`: the render data, when all of it is written out;
@@ -1330,6 +1374,8 @@ def _view_doubt(output: Output, data: Optional[dict], keys: list) -> str:
         if not (dot and name in _STRING_METHODS or not dot and name in ("String", "JSON.stringify")):
             shown = f"`{name}`" if name not in (")", "]") else "a function"
             return f"{shown} is called in the template and is not shown to escape"
+        if dot and _given_a_name(text, found.end()):
+            return f"`{name}` is given a value in the template and is not shown to be the method of a string"
         called = True
     if re.search(r"""\[\s*['"]replace""", output.text):
         return "the text is rewritten by `replace`"
@@ -1590,7 +1636,9 @@ def _traced_outputs(model, call: dict, flows: list, setup: dict) -> tuple[list, 
                     doubts.append(f"`{output.quiet}` is not shown to escape")
                 keys = [k for k in names if k in named and _holds(scope, here[k], f)]
                 if not output.quiet:
-                    doubt = _view_doubt(output, named if held is None else None, keys)
+                    # a value made into a number is not the request data as it came
+                    doubt = _view_doubt(output, named if held is None else None,
+                                        [k for k in keys if _plain(scope, here[k])])
                     if doubt:
                         doubts.append(doubt)
                 if keys:
