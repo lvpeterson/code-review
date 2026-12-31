@@ -2,6 +2,9 @@
 the wall-clock budget of the whole pass."""
 from __future__ import annotations
 
+from dataclasses import replace
+
+from languages.ruby.engine import exposures
 from languages.ruby.engine.ir import Expr
 from languages.ruby.engine.solver import _PENDING, Budget, Solver
 from languages.ruby.engine.solver_resolve import Found
@@ -21,6 +24,8 @@ class TimedBudget(Budget):
     def spent(self) -> bool:
         return super().spent() or self.clock() >= self.deadline
 
+EXPOSE_ROUNDS = 8       # evaluations of one `expose` in a circle
+
 
 class EntrySolver(Solver):
     def hook(self, frame: Frame, e: Expr, recv: Value, args: list, kwargs: dict, env: Env) -> CallResult | None:
@@ -34,6 +39,20 @@ class EntrySolver(Solver):
             if sent is not None:
                 return sent
         return super().hook(frame, e, recv, args, kwargs, env)
+
+    def _most_rounds(self, key: tuple) -> int:
+        """`expose`s that use each other in a circle never end in Ruby: they get few rounds."""
+        most = super()._most_rounds(key)
+        return min(EXPOSE_ROUNDS, most) if exposures.gave(self.project, self.units[key].method) else most
+
+    def _capped(self, key: tuple, old):
+        """Nothing is passed to an exposed name: what was found so far is all there is to keep."""
+        if old is not None and exposures.gave(self.project, self.units[key].method):
+            return replace(old, capped=True)
+        return super()._capped(key, old)
+
+    def _combine(self, results: list, certain: bool) -> CallResult:
+        return exposures.united(self.project, results, Solver._combine(results, certain))
 
     def _mailed(self, frame: Frame, e: Expr, args: list, kwargs: dict, env: Env) -> CallResult | None:
         """`UserMailer.hello(x)`, also after `.with(..)`: what the method sets is what the mail's template sees."""

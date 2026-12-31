@@ -39,6 +39,7 @@ class Hit:
     flow: Flow
     review: bool
     why: str = ""
+    rooted: bool = False        # no route leads here, yet a library is known to run it
 
 
 @dataclass
@@ -55,6 +56,7 @@ class CallResult:
     certain: bool = True        # False: the sinks are still checked, and the call also counts as unresolved
     checked: frozenset = frozenset()    # (kind, detail) the callee tested without the test being understood
     leaves: bool = False        # a method that may run ends the request outside development and test
+    read: bool = False          # every definition that may run was read: not certain, and still no unknown call
 
 
 @dataclass

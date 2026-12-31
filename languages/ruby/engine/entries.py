@@ -306,10 +306,11 @@ def taint_results(project, runs: list, clock=time.monotonic) -> tuple[list[RunRe
             done[key] = run_route(project, run)
             results.append(done[key])
     _notes(project, runs)
+    from languages.ruby.engine.devise_hooks import hook_hits
     from languages.ruby.engine.view_flow import other_views, run_views
     results = run_views(project, results, clock, deadline)
     routed = frozenset((h.kind, h.file, h.line) for r in results for h in r.hits)
-    hits = run_unreached(project, runs, routed)
+    hits = run_unreached(project, runs, routed) + hook_hits(project)
     hits = hits + [h for h in other_views(project, runs) if (h.kind, h.file, h.line) not in routed]
     methods = project.cache.get("rb_taint_skipped", 0)
     if skipped or methods:

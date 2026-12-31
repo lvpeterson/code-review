@@ -295,12 +295,12 @@ class Solver:
                 self._store(key, self._fallback(key, self.done.get(key), failed=True), stack)
                 continue
             rounds = self.rounds.get(key, 0)
-            if rounds and rounds >= max(MIN_ROUNDS, ROUNDS_PER_MEMBER * len(self.cyclic)):
+            if rounds and rounds >= self._most_rounds(key):
                 unit = self.units[key]
                 self.project.gap(unit.method.file, unit.method.line,
                                  f"taint: no fixed point for {unit.method.name}")
                 self.rounds[key] = None
-                self._store(key, self._fallback(key, self.done.get(key), capped=True), stack)
+                self._store(key, self._capped(key, self.done.get(key)), stack)
                 continue
             summary = self._evaluate(key)
             need = [d for d in dict.fromkeys(self._missing)
@@ -318,6 +318,12 @@ class Solver:
             if rounds >= JOIN_AFTER:
                 summary = self._joined(self.done[key], summary)
             self._store(key, summary, stack)
+
+    def _most_rounds(self, key: tuple) -> int:
+        return max(MIN_ROUNDS, ROUNDS_PER_MEMBER * len(self.cyclic))
+
+    def _capped(self, key: tuple, old: Summary | None) -> Summary:
+        return self._fallback(key, old, capped=True)
 
     def _store(self, key: tuple, summary: Summary, stack: list) -> None:
         old = self.done.get(key, _BOTTOM)
