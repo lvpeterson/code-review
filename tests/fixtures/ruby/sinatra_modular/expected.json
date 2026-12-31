@@ -1,6 +1,12 @@
 {
   "findings": [
     [
+      "RB-SCA-004",
+      "Gemfile",
+      1,
+      "REVIEW"
+    ],
+    [
       "RB-AUTHZ-002",
       "app/admin_app.rb",
       4,

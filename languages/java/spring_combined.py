@@ -12,14 +12,16 @@ from core.registry import register
 from . import engine_analyzers, spring_analyzer
 
 # The older rules the engine does itself: AUTH-001 (JAVA-AUTHZ-001) and AUTH-002 (JAVA-AUTHZ-003).
-# CSRF, actuator and cookie flags (AUTH-003..006) have no engine rule, so they stay.
+# CSRF, actuator and CORS findings give way only on the same line (SAME_FLAW); cookie flags (AUTH-006) stay.
 REPLACED = {"AUTH-001", "AUTH-002"}
 
 # The older presence checks and the engine rule that follows the flow. An older finding is dropped only
 # where the engine reports the same kind of flaw on the same line; every other one stays.
 SAME_FLAW = {"CMD-001": "JAVA-INJ-003", "PATH-001": "JAVA-PATH-001", "SSRF-001": "JAVA-SSRF-001",
              "SQLI-001": "JAVA-INJ-001",
-             "IDOR-001": "JAVA-AUTHZ-004", "MASS-001": "JAVA-AUTHZ-009"}
+             "IDOR-001": "JAVA-AUTHZ-004", "MASS-001": "JAVA-AUTHZ-009",
+             "AUTH-003": "JAVA-CSRF-001", "AUTH-004": "JAVA-CFG-003", "AUTH-005": "JAVA-CFG-003",
+             "CONFIG-002": "JAVA-CFG-001"}
 
 # the object rules are shown low; where one replaces an older finding, the higher severity stays
 _KEEPS_SEVERITY = {"IDOR-001", "MASS-001"}

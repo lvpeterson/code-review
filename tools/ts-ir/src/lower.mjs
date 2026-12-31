@@ -29,7 +29,8 @@ export function lowerFile(ts, S, entry, rel) {
       ? nm.text : null;
 
   function addImport(node, spec, names) {
-    imports.push({ spec, resolved: S.resolveSpec(group, spec, rel).resolved, line: line(node), names });
+    // one record per file: tsconfigs that share this file may give an alias to different files
+    for (const resolved of S.resolveAll(group, spec, rel)) imports.push({ spec, resolved, line: line(node), names });
   }
 
   // Bind a require()/import() result to declared names; returns the import `names`.
@@ -626,8 +627,8 @@ export function lowerFile(ts, S, entry, rel) {
   const exports = [];
   const isExported = (n) => !!(ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Export);
   const isDefault = (n) => !!(ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Default);
-  const addExport = (name, sym, node, value = null, local = null) =>
-    exports.push({ name, sym, line: line(node), value, local });
+  const addExport = (name, sym, node, value = null, local = null, via = null) =>
+    exports.push({ name, sym, line: line(node), value, local, via });
   const unwrapped = (e) => {
     while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) ||
       ts.isNonNullExpression(e)) e = e.expression;
@@ -646,6 +647,12 @@ export function lowerFile(ts, S, entry, rel) {
     e = unwrapped(e);
     return ts.isIdentifier(e) ? symOfNode(e) : null;
   };
+  // the local name of an import that an export hands on: `sym` is the declaration, past every file between
+  const viaSymbol = (s) => (s && (s.declarations || []).some((d) => bindings.has(d)) ? s.name : null);
+  const viaValue = (e) => {
+    e = unwrapped(e);
+    return ts.isIdentifier(e) ? viaSymbol(checker.getSymbolAtLocation(e)) : null;
+  };
   // the module body is lowered first: exports only refer to it
   const moduleBody = stmts(sf.statements);
   // an anonymous `export default function () {}` / `class {}`
@@ -658,7 +665,7 @@ export function lowerFile(ts, S, entry, rel) {
   for (const n of sf.statements) {
     if (ts.isExportAssignment(n)) {
       const plain = ts.isIdentifier(unwrapped(n.expression));
-      addExport("default", valueSym(n.expression), n, plain ? null : ex(n.expression));
+      addExport("default", valueSym(n.expression), n, plain ? null : ex(n.expression), null, viaValue(n.expression));
     }
     else if (ts.isExportDeclaration(n)) {
       if (n.exportClause && ts.isNamedExports(n.exportClause)) {
@@ -669,7 +676,8 @@ export function lowerFile(ts, S, entry, rel) {
             ? S.importSym(group, rel, n.moduleSpecifier.text, local)
             : symOfSymbol(checker.getExportSpecifierLocalTargetSymbol(el));
           // `export { a as b }` of this file records the local name `a`
-          addExport(el.name.text, sym, el, null, n.moduleSpecifier ? null : local);
+          const via = n.moduleSpecifier ? null : viaSymbol(checker.getExportSpecifierLocalTargetSymbol(el));
+          addExport(el.name.text, sym, el, null, n.moduleSpecifier ? null : local, via);
         }
       } else if (n.exportClause && ts.isNamespaceExport(n.exportClause)) addExport(n.exportClause.name.text, null, n);
     } else if (ts.isVariableStatement(n) && isExported(n)) {
@@ -690,11 +698,14 @@ export function lowerFile(ts, S, entry, rel) {
     } else if (ts.isExpressionStatement(n) && ts.isBinaryExpression(n.expression) && n.expression.operatorToken.kind === K.EqualsToken) {
       const name = cjsTarget(n.expression.left);
       if (name === null) continue;
-      addExport(name, valueSym(n.expression.right), n);
+      addExport(name, valueSym(n.expression.right), n, null, null, viaValue(n.expression.right));
       if (name === "default" && ts.isObjectLiteralExpression(n.expression.right)) {
         for (const p of n.expression.right.properties) {
-          if (ts.isShorthandPropertyAssignment(p)) addExport(p.name.text, symOfSymbol(checker.getShorthandAssignmentValueSymbol(p)), p);
-          else if (ts.isPropertyAssignment(p) && propName(p.name) !== null) addExport(propName(p.name), valueSym(p.initializer), p);
+          if (ts.isShorthandPropertyAssignment(p)) {
+            const s = checker.getShorthandAssignmentValueSymbol(p);
+            addExport(p.name.text, symOfSymbol(s), p, null, null, viaSymbol(s));
+          }
+          else if (ts.isPropertyAssignment(p) && propName(p.name) !== null) addExport(propName(p.name), valueSym(p.initializer), p, null, null, viaValue(p.initializer));
         }
       }
     }

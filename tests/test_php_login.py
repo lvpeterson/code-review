@@ -4,6 +4,7 @@ import time
 import pytest
 
 from checks.php.login import EFFECT, PROOF, UNKNOWN, Step, judge
+from checks.php.project import build
 from core.owasp_web import owasp_for
 from languages.php.analyzers import PhpCodeAnalyzer
 
@@ -1198,3 +1199,31 @@ def test_a_check_that_goes_too_deep_is_named_in_a_note(tmp_path, monkeypatch, wh
     assert any("nested too deeply" in n for n in result.notes)
     assert any(f.check_id == "LANG-COV-001" for f in result.findings)
     assert "protected" not in {r.meta["auth"]["state"] for r in result.routes} or name != "SessionWrites"
+
+
+# ---- a guard on a constant does not make a page quiet: a server may define it before the page (auto_prepend_file) ----
+
+GUARD = "if (!defined('APP')) exit;\n"
+WORK = "$pdo->exec('delete from notes');\n"
+
+
+@pytest.mark.parametrize("text", [
+    "<?php\n" + GUARD + WORK,
+    "<?php\ndefined('APP') or die();\n" + WORK,
+    "<?php\nif (!defined('ABSPATH')) { return; }\n" + WORK,
+    "<?php\nreturn new class extends M { public function up() { $this->db->exec('drop table a'); } };\n",
+], ids=["if", "or", "a host system", "a returned class"])
+def test_a_page_that_looks_like_it_does_nothing_keeps_its_login_finding(tmp_path, text):
+    result = scan(tmp_path, {"public/p.php": text, "index.php": "<?php\ndefine('APP', 1);\n",
+                             "docker/php/php.ini": "auto_prepend_file = /app/index.php\n"})
+    assert any(f.check_id == "AUTH-001" and f.file == "public/p.php" for f in result.findings)
+    assert any(r.file == "public/p.php" and r.meta["auth_state"] != "protected" for r in result.routes)
+
+
+def test_hostile_files_are_judged_in_time(tmp_path):
+    site = {"public/p.php": "<?php\n// " + "const " * 20000 + "\n" + GUARD + WORK,
+            "public/q.php": "<?php\nreturn new class implements " + ", ".join(["I"] * 10000) + " {};\n",
+            "r.php": "<?php\ninclude $x;\n$_SESSION['u']" + " ?? $a" * 3000 + " ?? die();\n"}
+    started = time.monotonic()
+    scan(tmp_path, site)
+    assert time.monotonic() - started < 30

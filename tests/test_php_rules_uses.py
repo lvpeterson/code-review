@@ -12,6 +12,7 @@ from core.owasp_web import owasp_for
 GET, POST, FILES = "$_" + "GET", "$_" + "POST", "$_" + "FILES"
 NAME, TMP = f"{FILES}['f']['name']", f"{FILES}['f']['tmp_name']"
 API = "file_get_contents('https://api.example.com/v1/x')"
+CHOSEN = f"file_get_contents('https://' . {GET}['h'] . '/v1/x')"      # the client says which server replies
 
 
 def scan(tmp_path, code, composer=None, raw=False):
@@ -134,11 +135,11 @@ BAD = {
         "wrong quote": f"preg_match('#' . preg_quote({GET}['q'], '/') . '#', $s);",
     },
     "PHP-CONSUME-001": {
-        "sql": f"$r = {API}; mysqli_query($c, \"SELECT '$r'\");",
-        "curl": "$r = curl_exec($c); unserialize($r);",
-        "http": "$r = Http::get('https://api.example.com/u'); DB::select('SELECT ' . $r->json('id'));",
-        "guzzle": "$g = new \\GuzzleHttp\\Client(); $r = $g->get('https://api.example.com'); include $r->getBody();",
-        "redirect": f"$r = json_decode({API}, true); header('Location: ' . $r['next']);",
+        "sql": f"$r = {CHOSEN}; mysqli_query($c, \"SELECT '$r'\");",
+        "curl": f"$c = curl_init({GET}['u']); $r = curl_exec($c); unserialize($r);",
+        "http": f"$r = Http::get({GET}['u']); DB::select('SELECT ' . $r->json('id'));",
+        "guzzle": f"$g = new \\GuzzleHttp\\Client(); $r = $g->get({GET}['u']); include $r->getBody();",
+        "redirect": f"$r = json_decode({CHOSEN}, true); header('Location: ' . $r['next']);",
     },
     "SORT-001": {
         "column": "DB::table('t')->orderBy($request->input('s'))->get();",
@@ -280,6 +281,12 @@ CORRECT = {
 
 # a check or a change that may not be enough: never certain, never quiet
 NEAR = {
+    "PHP-CONSUME-001": {
+        "a fixed address": f"$r = {API}; mysqli_query($c, \"SELECT '$r'\");",
+        "a fixed address, client": "$r = Http::get('https://api.example.com/u'); DB::select('SELECT ' . $r->json('id'));",
+        "a fixed address, guzzle": "$g = new \\GuzzleHttp\\Client(); $r = $g->get('https://a.example.com'); include $r->getBody();",
+        "a fixed address, redirect": f"$r = json_decode({API}, true); header('Location: ' . $r['next']);",
+    },
     "PATH-001": {
         "realpath and strpos": f"$p = realpath('d/' . {GET}['f']); "
                                "if ($p === false || strpos($p, __DIR__ . '/d/') !== 0) exit; readfile($p);",
@@ -362,7 +369,7 @@ CROSSING = {
     "PHP-INJ-005": f"function f($t) {{ Blade::render($t); }}\nf({GET}['t']);",
     "PHP-LOG-001": f"function note($m) {{ error_log('m: ' . $m); }}\nnote({GET}['m']);",
     "PHP-RES-002": f"function f($p) {{ preg_match(\"/$p/\", 'a'); }}\nf({GET}['p']);",
-    "PHP-CONSUME-001": f"function load($d) {{ unserialize($d); }}\nload({API});",
+    "PHP-CONSUME-001": f"function load($d) {{ unserialize($d); }}\nload({CHOSEN});",
     "SORT-001": f"function f($q, $s) {{ $q->orderBy($s); }}\nf($q, {GET}['s']);",
 }
 

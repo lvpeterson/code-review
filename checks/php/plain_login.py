@@ -19,7 +19,9 @@ from checks.php.harmless import (CLIENT, HARMLESS_CALLS, HARMLESS_CLASSES, HARML
 from checks.php.login import EFFECT, PROOF, UNKNOWN, Login, Step, judge
 from checks.php.login_seen import LoginSeen
 from checks.php.nodes import _EXITS, _children, _exits, _named_call, _operator
-from checks.php.pages import Page, framework_files, pages
+from checks.php import page_list
+from checks.php.page_list import listed
+from checks.php.pages import Page, framework_files, not_served, pages
 from checks.php.parse import _preorder, node_text
 from checks.php.project import (_CALLS, _CLASSES, _INCLUDES, Budget, Func, PhpFile, Project, _arguments, _bare,
                                 _literal, _value)
@@ -1415,13 +1417,14 @@ class _Judged:
         self.functions = [k for k in keys if not isinstance(k, str)]
         self.looked = bool(units)           # whether it was looked through for a login check
         self.seen: dict | None = None       # the one that was found on the way to an unknown page
+        self.doubted: tuple | None = None   # (file, line) of a test of the session that was not understood
 
 
 _TOO_DEEP = "some code is nested too deeply to follow"
 
 
 def judged(project: Project) -> list[_Judged]:
-    found = pages(project)
+    found, lost = listed(project, pages(project))
     if not found:
         return []
     budget = project.clock(SCAN_SECONDS)
@@ -1445,6 +1448,9 @@ def judged(project: Project) -> list[_Judged]:
         if budget.spent():
             out.append(_Judged(page, Login("unknown", "the time for the scan was spent"), [], []))
             continue
+        if page.file in lost:
+            out.append(_Judged(page, Login("unknown", lost[page.file]), [], []))
+            continue
         # after an error, what the judges have kept so far may be half done, so no later page is judged with it
         try:
             out.append(_judge_page(project, page, proof, reach, guards))
@@ -1453,15 +1459,20 @@ def judged(project: Project) -> list[_Judged]:
             break
         except Exception as ex:
             failures += 1
-            lost = found[at:] if failures > _FAILURES else [page]
-            for one in lost:
+            given_up = found[at:] if failures > _FAILURES else [page]
+            for one in given_up:
                 project.failed.add("judging the login of a page", one.file, ex)
                 out.append(_Judged(one, Login("unknown", "the scanner failed on this page"), [], []))
-            if len(lost) > 1:
+            if len(given_up) > 1:
                 break
             proof, reach = judges()
     _name_checks(project, out, reach, budget)
     return out
+
+
+def unjudged(project: Project) -> list[_Judged]:
+    """Every file that could be a page, as unknown: for when `judged` fails."""
+    return [_Judged(p, Login("unknown", page_list.NOT_JUDGED), [], []) for p in page_list.every(project)]
 
 
 def _name_checks(project: Project, found: list[_Judged], reach: _Reach, budget: Budget) -> None:
@@ -1476,6 +1487,7 @@ def _name_checks(project: Project, found: list[_Judged], reach: _Reach, budget: 
             continue
         try:
             item.seen = looking.find(item.page.file)
+            item.doubted = looking.doubted
         except RecursionError:
             continue
         except Exception as ex:
@@ -1498,6 +1510,9 @@ def _why_unknown(item: _Judged) -> dict:
 def _said(item: _Judged) -> str:
     if not item.looked:
         return ""
+    if item.seen is None and item.doubted:
+        return (" No login check was recognised, but a test of the session at "
+                f"{item.doubted[0]}:{item.doubted[1]} can stop the request.")
     if item.seen is None:
         return " No login check found."
     return (f" Login check seen: {item.seen['name']} ({item.seen['file']}:{item.seen['line']}), but the scanner could "
@@ -1552,6 +1567,10 @@ def routes(found: list[_Judged]) -> list[Route]:
     return out
 
 
+def _listed(files: list[str]) -> str:
+    return ", ".join(files[:20]) + (f" and {len(files) - 20} more" if len(files) > 20 else "")
+
+
 def findings(project: Project, found: list[_Judged], made: list[Route], others: list[Finding]) -> tuple[list, list]:
     """(AUTH-001 and PHP-AUTHZ-004, notes). `others` are the findings of the other rules."""
     out = []
@@ -1559,6 +1578,8 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
     for f in others:
         lines.setdefault(f.file, []).append(f.line)
     states, quiet, why = Counter(), 0, Counter()
+    outside_root = {rel: front for front, files in not_served(project).items() for rel in files}
+    together: dict[str, list[str]] = {}     # the front file of an application -> its files that share one finding
     outside: dict[str, bool] = {}       # a file -> whether a finding of it is outside its functions
 
     def at_top(rel: str) -> bool:
@@ -1587,8 +1608,20 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
         else:
             quiet += state == "unprotected"
             continue
+        if route.file in outside_root and not reached:
+            together.setdefault(outside_root[route.file], []).append(route.file)
+            continue
         out.append(Finding(check_id="AUTH-001", severity="medium" if item.changes else "low", title=title,
                            description=text, file=route.file, line=route.line, route=route, confidence="REVIEW"))
+    for front, files in together.items():
+        folder = front.rpartition("/")[0]
+        out.append(Finding(
+            check_id="AUTH-001", severity="low", confidence="REVIEW", file=front, line=1,
+            title="Pages outside the web root share one finding",
+            description=(f"Whether a login is required was not proven for {len(files)} files outside the web root: "
+                         f"{_listed(files)}. They look like settings or definitions, which was not proven either. They "
+                         "can be opened only if the server hands out the whole project folder, so check that the web "
+                         f"root is {folder}/.")))
     notes = []
     skipped = framework_files(project)
     # also with no page at all, so that none is missing without a word; a file of an open tag says nothing
@@ -1611,6 +1644,10 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
         if skipped:
             notes[-1] += (f" Files that boot Laravel or Symfony are not judged ({len(skipped)}): "
                           f"{', '.join(skipped[:5])}.")
+        left = sorted(f for files in together.values() for f in files)
+        if left:
+            notes[-1] += (f" Pages of a Laravel or Symfony application outside its web root ({len(left)}) share the "
+                          f"AUTH-001 finding of its front file: {_listed(left)}.")
         other = _other_includes(project)
         if other:
             notes[-1] += (f" Includes of files with another extension, whose PHP is not read, writes of the session "
