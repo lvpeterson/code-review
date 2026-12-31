@@ -97,11 +97,10 @@ _NOSQL_SINKS = [
 def _program(package: str, members: str) -> list[Sink]:
     """`run(program, args, options)`: the program always; everything when a shell is asked for (`shell`
     with any value that is not false). The arguments of a fixed program are listed too: the rule keeps
-    them only when the program may read them as code (`sh -c`). The solver keeps one flow for a symbol
-    and position, the first of equals, so the shell entry stands before the one for the arguments."""
+    them only when the program may read them as code (`sh -c`)."""
     return [*_sinks(COMMAND, "JS-INJ-003", package, members),
-            *_sinks(COMMAND, "JS-INJ-003", package, members, (0, 1), ("shell", True)),
-            *_sinks(COMMAND, "JS-INJ-003", package, members, (1,))]
+            *_sinks(COMMAND, "JS-INJ-003", package, members, (1,)),
+            *_sinks(COMMAND, "JS-INJ-003", package, members, (0, 1), ("shell", True))]
 
 
 _COMMANDS = [

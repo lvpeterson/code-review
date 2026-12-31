@@ -22,7 +22,9 @@ from dataclasses import dataclass, field
 class Sink:
     symbol: str
     args: tuple = (0,)  # positions that must not hold request data; () means every argument
-    kind: str = ""  # sql, nosql, command, code, template, xpath, ldap, ...
+    # sql, nosql, command, code, template, xpath, ldap; `options`: only the object itself is checked,
+    # not the values written into a literal
+    kind: str = ""
     rule: str = ""  # the finding id
     # None, or (option, value): the sink applies when an object argument of the call has that property
     # with that value, e.g. ("shell", True). Options that cannot be read keep the flow, as doubtful.

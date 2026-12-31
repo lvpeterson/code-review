@@ -213,6 +213,11 @@ def clean(v: Val, kinds) -> Val:
     return map_traces(v, lambda t: t._replace(clean=t.clean | frozenset(kinds)))
 
 
+def reshape(v: Val, shape: str, only: str | None = None) -> Val:
+    """`v` parsed or built into something of `shape`; `only` limits which traces change."""
+    return map_traces(v, lambda t: t._replace(shape=shape) if only is None or t.shape == only else t)
+
+
 def as_text(v: Val) -> Val:
     """`v` converted to a string."""
     traces, unk = flatten(v)

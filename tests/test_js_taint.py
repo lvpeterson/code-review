@@ -435,19 +435,14 @@ NEST = {
 @pytest.mark.parametrize("name", NEST)
 def test_nestjs(tmp_path, js_mode, name):
     method, want = NEST[name]
-    _nest_expect(_all(tmp_path, _nest(method)), js_mode, want)
+    _expect(_all(tmp_path, _nest(method)), js_mode, want)
 
 
-def _nest_expect(found, js_mode, want):
-    if js_mode == "degraded":  # no types: the service is not found, and its sink is listed without a source
-        assert _verdict(found) == "untraced" and not found[0].certain
-    else:
-        _expect(found, js_mode, want)
 
 
 def test_replaced_provider_is_review(tmp_path, js_mode):
     files = _nest(NEST["query"][0], extra="export const P = { provide: AService, useClass: Object };\n")
-    _nest_expect(_all(tmp_path, files), js_mode, "review")
+    _expect(_all(tmp_path, files), js_mode, "review")
 
 
 # -- module shapes -------------------------------------------------------------
@@ -563,3 +558,64 @@ def test_many_functions(tmp_path, ts_helper):
     print(f"2000 functions: {took:.1f}s, {len(found)} flows, {len(taint.gaps(model))} gaps")
     assert took < 60 and [f.file for f in found] == ["m19.js"] and found[0].source and not taint.gaps(model)
     project.reset_cache()
+
+
+# -- text parsed back into objects ---------------------------------------------
+
+PARSED = {
+    "qs": "User.find(require('qs').parse(req.url));",
+    "querystring": "User.find(require('querystring').parse(req.url));",
+    "url": "User.find(require('url').parse(req.url, true).query);",
+    "json": "User.find(JSON.parse(req.url));",
+    "from_entries": "User.find(Object.fromEntries(new URLSearchParams(req.url)));",
+    "search_params": "User.find(Object.fromEntries(new URL(req.url, 'http://x').searchParams));",
+    "other_package": "User.find(require('wat').parse(req.url));",
+}
+
+
+@pytest.mark.parametrize("name", PARSED)
+def test_parsed_text_is_an_object_again(tmp_path, js_mode, name):
+    extra = "const mongoose = require('mongoose');\nconst User = mongoose.model('U', {});\n"
+    found = _flows(tmp_path, _app(PARSED[name], extra))
+    assert any(f.source for f in found), found
+
+
+def test_one_value_of_a_query_string_is_text(tmp_path, js_mode):
+    extra = "const mongoose = require('mongoose');\nconst User = mongoose.model('U', {});\n"
+    body = "User.find({ a: require('querystring').parse(req.url).a });"
+    assert _flows(tmp_path, _app(body, extra)) == []
+
+
+def test_two_sinks_of_one_symbol_and_position(tmp_path, js_mode):
+    sinks = (Sink("node:child_process#execFile", (1,), "command", "T-CMD", ("shell", True)),
+             Sink("node:child_process#execFile", (1,), "command", "T-CMD"))
+    for order in (sinks, sinks[::-1]):
+        src = _app("require('child_process').execFile('git', [req.query.a], { shell: true });")
+        model = _model(tmp_path, {"app.js": src})
+        found = taint.flows(model, routes_express.discover(model)[0], order, sanitizers=(), models=())
+        assert {f.sink.when for f in found} == {None, ("shell", True)}
+
+
+# -- clients handed on ---------------------------------------------------------
+
+CLIENTS = {
+    "callback": ("const { Pool } = require('pg');\nconst pool = new Pool();\n",
+                 "pool.connect((err, client) => { client.query('select ' + req.query.id); });", "certain"),
+}
+
+
+def test_client_given_to_a_callback(tmp_path, js_mode):
+    head, body, want = CLIENTS["callback"]
+    files = dict(_pkg("express", "pg"),
+                 **{"app.js": HEAD + head + "app.post('/a', (req, res) => {\n" + body + "\n});\n"})
+    _expect(_all(tmp_path, files, tables=True), js_mode, want)
+
+
+def test_injected_package_class(tmp_path, js_mode):
+    files = _nest("@Get() a(@Query('c') c: string) { this.svc.run(c); }")
+    files["src/a.service.ts"] = (
+        "import { Injectable } from '@nestjs/common';\nimport { DataSource } from 'typeorm';\n@Injectable()\n"
+        "export class AService { constructor(private db: DataSource) {}\n"
+        "  run(c: string) { this.db.query('select ' + c); } }\n")
+    found = _all(tmp_path, files, tables=True)
+    assert found and found[0].sink.rule == "JS-INJ-001" and found[0].certain == (js_mode == "helper")

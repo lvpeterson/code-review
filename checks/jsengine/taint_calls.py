@@ -31,8 +31,14 @@ _SAME = {"Object", "Array", "decodeURIComponent", "decodeURI", "atob", "btoa", "
 _ENCODERS = {"encodeURIComponent", "encodeURI", "escape"}
 # Node functions that only build a new value from their arguments
 _PURE = {("path", "join"), ("path", "resolve"), ("path", "relative"), ("path", "dirname"), ("path", "extname"),
-         ("util", "format"), ("url", "parse"), ("querystring", "parse"), ("qs", "parse"), ("url", "URL"),
-         ("url", "URLSearchParams"), ("path", "parse"), ("path", "format")}
+         ("util", "format"), ("path", "parse"), ("path", "format")}
+# Node and query-string functions that build an object from text, and what its members then are: with
+# `qs` anything, else strings. The names of the members are the client's in every one.
+_PARSERS = {("qs", "parse"): V.ANY, ("url", "parse"): V.ANY, ("querystring", "parse"): V.STRMAP,
+            ("url", "URL"): V.STRMAP, ("url", "URLSearchParams"): V.STRMAP}
+_URL_TEXT = ("href", "protocol", "host", "hostname", "port", "pathname", "path", "search", "hash", "auth")
+# calls that hand the client they are called on to their callback
+_HAND_ON = {"connect", "getConnection", "transaction", "$transaction"}
 
 
 def parse_symbol(symbol: str) -> tuple:
@@ -240,6 +246,10 @@ class Calls:
         if typed and not got.funcs:
             value = V.Val(cls=frozenset([typed]))
             got = V.join(got.with_(unk=None), value) if got is not V.CONST else value
+        packaged = None if typed or got.funcs else self.program.constructor_package(cls, name)
+        if packaged:
+            value = V.Val(syms=frozenset([(_spec(packaged[0]), _path((packaged[1],)))]))
+            got = V.join(got.with_(unk=None), value) if got is not V.CONST else value
         if got is V.CONST and not any(f.get("name") == name for f in self.program.classes[cls].fields) \
                 and ("this", cls, name) not in self.solver.cells:
             return V.unknown(f"`this.{name}`, which the class does not set")
@@ -323,6 +333,10 @@ class Calls:
         if any(spec == "util" and path == ("promisify",) for spec, path in fnv.syms) and args:
             return args[0]
 
+        handed = frozenset(s for s in fnv.syms if s[0] != "global" and s[1] and s[1][-1] in _HAND_ON)
+        for fid in (f for a in args if handed for f in a.funcs):
+            solver.hand_on(fid, handed)
+
         self.check_sinks(frame, state, e, fnv, recv, prop, args, name)
 
         if fnv.funcs:
@@ -359,6 +373,13 @@ class Calls:
             got = self.builtin(frame, state, e, glob, args, name, line)
             if got is not None:
                 return got
+        shape = next((_PARSERS[s] for s in ((spec, path[0] if path else "") for spec, path in fnv.syms)
+                      if s in _PARSERS), None)
+        if shape is not None:
+            out = V.reshape(V.flat(everything), shape)
+            if ("url", ("parse",)) in fnv.syms:
+                out = out.with_(fields={k: V.as_text(out) for k in _URL_TEXT})
+            return out
         if any((spec, path) in _PURE for spec, path in fnv.syms):
             out = V.as_text(everything) if recv is None or not recv.traces else V.flat(everything)
             return out.with_(unk=V.join_all(args).unk or V.flatten(V.join_all(args))[1])
@@ -366,7 +387,8 @@ class Calls:
             got = self.method(frame, state, e, recv, prop, args, name, line)
             if got is not None:
                 return got
-        traces, _ = V.flatten(everything)
+        # what an unknown function makes of a text may be an object again
+        traces, _ = V.flatten(V.reshape(everything, V.ANY))
         if fnv.syms and not fnv.unk or _packaged(fnv):
             out = V.Val(traces, f"what `{name}` returns", syms=fnv.syms)
             return V.doubt(out, f"it passes through `{name}`, whose effect on it is not known")
@@ -416,6 +438,10 @@ class Calls:
             merged = V.join_all(args)
             self.write_back(frame, state, (e.get("args") or [None])[0], merged)
             return merged
+        if head == "Object" and tail == "fromEntries":
+            return V.reshape(V.flat(first), V.STRMAP, only=V.TEXT)
+        if head in ("URL", "URLSearchParams", "FormData"):
+            return V.reshape(everything, V.STRMAP)
         if head == "Object" and tail == "create":
             return V.CONST
         if head in _SAME:
@@ -618,7 +644,7 @@ class Calls:
             if parse_symbol(sink.symbol) in (("global", ("setTimeout",)), ("global", ("setInterval",))) \
                     and expr.get("k") not in ("tpl", "bin"):
                 report = False  # it is almost always a function
-            key = (rel, line, e.get("col"), sink.rule, sink.kind, sink.symbol, pos)
+            key = (rel, line, e.get("col"), sink.rule, sink.kind, sink, pos)
             self.handle(frame, key, sink, rel, line, value, frozenset(doubts), report)
 
     def sink_value(self, sink, v: V.Val) -> V.Val:

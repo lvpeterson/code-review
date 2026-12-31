@@ -1,6 +1,9 @@
 """Who declares each name, which functions and classes there are, for the data-flow solver."""
 from __future__ import annotations
 
+import re
+
+from checks.jsengine.common import read_lines
 from checks.jsengine.exprs import assigned_names, pattern_names
 from checks.jsengine.ir import _walk
 
@@ -264,14 +267,37 @@ class Program:
                 return found
         return []
 
+    def constructor_package(self, key, name: str):
+        """(package, class) of the constructor parameter `name` when its type is imported from a package."""
+        for m in (m for k in self.lineage(key) for m in self.constructors(k)):
+            rel, fn = self.functions[m]
+            for p in fn.params:
+                if p.name != name or not (wanted := self._declared_type(rel, fn, p)):
+                    continue
+                for imp in self.model.ir[rel].imports:
+                    for n in imp.names:
+                        if n.get("local") == wanted and not imp.resolved and not imp.spec.startswith((".", "/")):
+                            return imp.spec, n.get("imported", "default")
+        return None
+
     def constructor_type(self, key, name: str):
         """The class of the constructor parameter `name`, which Nest and TypeScript keep on the object."""
         for m in self.constructors(key):
             rel, fn = self.functions[m]
             for p in fn.params:
-                if p.name == name and p.type:
-                    return self.class_named(rel, p.type.partition("<")[0].strip())
+                if p.name == name and (wanted := self._declared_type(rel, fn, p)):
+                    return self.class_named(rel, wanted)
         return None
+
+    def _declared_type(self, rel: str, fn, p) -> str:
+        """The class a constructor parameter is declared with. The frontends give no type for a class they
+        cannot load, so it is then read from the source: a parameter kept on the object has a modifier."""
+        if p.type:
+            return p.type.partition("<")[0].strip()
+        text = "\n".join(read_lines(self.model, rel)[fn.line - 1:fn.end_line or fn.line])
+        found = re.search(rf"\b(?:private|public|protected|readonly)\s+{re.escape(p.name)}\??\s*:\s*([A-Za-z_]\w*)",
+                          text)
+        return found.group(1) if found else ""
 
     def decorator_name(self, rel: str, fn, d):
         callee = d.get("callee") or {}

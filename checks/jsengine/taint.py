@@ -96,6 +96,7 @@ class Solver:
         self.readers: dict = {}  # cell or function id -> ids of the functions that read it
         self.changed: set = set()
         self.called: set = set()
+        self.handed: dict = {}  # callback id -> the client symbols its parameters may be
         self.sites: dict = {}  # site -> {source key: Flow}
         self.unknown_sites: dict = {}
         self.gaps: dict = {}
@@ -112,6 +113,11 @@ class Solver:
         if fid not in self.queued and fid in self.program.functions:
             self.queued.add(fid)
             heappush(self.queue, self.position[fid])
+
+    def hand_on(self, fid, syms):
+        if not syms <= self.handed.get(fid, frozenset()):
+            self.handed[fid] = self.handed.get(fid, frozenset()) | syms
+            self.queue_up(fid)
 
     def solve(self):
         order = self.order
@@ -219,7 +225,7 @@ class Solver:
                 value = got if got is not None else (value or V.unknown("a decorated parameter"))
             if value is None:
                 t = V.Trace(("p", fn.id, i))
-                value = V.traced(t)
+                value = V.traced(t).with_(syms=self.handed.get(fn.id, frozenset()))
                 if p.type:
                     cls = self.program.class_named(rel, p.type)
                     if cls:
