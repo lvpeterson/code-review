@@ -1023,3 +1023,67 @@ def test_a_nested_plugins_block_applies_no_gradle_plugin(tmp_path, table, name, 
     found, _ = scan(tmp_path, {name: build + 'dependencies { implementation("%s:1.0") }\n' % _LOG4J})
     assert not _not_read(found)
     assert [f.confidence for f in of(found, 1)] == [None]
+
+
+def _uncovered(found):
+    return [f.description for f in of(found, 3) if "no build file covers these sources" in f.description]
+
+
+_SRC = "class A {}"
+_MODS = "<packaging>pom</packaging>\n<modules><module>a</module><module>b</module></modules>"
+
+
+@pytest.mark.parametrize("files, folder", [
+    ({"legacy/src/A.java": _SRC, "tools/gen/build.gradle": "plugins { id 'java' }\n"}, "legacy"),
+    ({"src/A.java": _SRC, "samples/demo/pom.xml": pom()}, "src"),
+    ({"pom.xml": pom(head=_MODS), "a/pom.xml": pom(), "b/pom.xml": pom(), "legacy/A.java": _SRC}, "legacy"),
+    ({"settings.gradle": "include 'a'\n", "build.gradle": "", "a/build.gradle": "", "old/A.java": _SRC}, "old"),
+    ({"settings.gradle": "include 'a'\n", "a/src/main/java/A.java": _SRC, "x/build.gradle": ""}, "a"),
+])
+def test_sources_that_no_build_file_covers_are_named(tmp_path, table, files, folder):
+    table(row(_LOG4J))
+    found, _ = scan(tmp_path, files)
+    got = _uncovered(found)
+    assert len(got) == 1 and f"covers these sources: {folder}." in got[0]
+
+
+def test_two_uncovered_folders_are_one_finding(tmp_path, table):
+    table(row(_LOG4J))
+    found, _ = scan(tmp_path, {"app/pom.xml": pom(), "legacy/A.java": _SRC, "extra/src/B.java": _SRC,
+                               "extra/src/deep/C.java": _SRC, "D.java": _SRC})
+    got = _uncovered(found)
+    assert len(got) == 1 and "covers these sources: the root folder, extra, legacy." in got[0]
+
+
+def test_many_uncovered_folders_are_cut_short(tmp_path, table):
+    table(row(_LOG4J))
+    files = {f"d{i:02}/A.java": _SRC for i in range(12)}
+    found, _ = scan(tmp_path, {**files, "app/pom.xml": pom()})
+    assert "d07 and 4 more." in _uncovered(found)[0]
+
+
+@pytest.mark.parametrize("files", [
+    {"pom.xml": pom(head=_MODS), "a/pom.xml": pom(), "a/src/main/java/A.java": _SRC,
+     "b/pom.xml": pom(), "b/src/main/java/B.java": _SRC, "src/test/java/T.java": _SRC},
+    {"settings.gradle": "include 'a', 'b'\n", "a/build.gradle": "", "a/src/main/java/A.java": _SRC,
+     "b/build.gradle": "", "b/src/main/java/B.java": _SRC},
+    {"settings.gradle": "include 'a'\n", "build.gradle": "subprojects { apply plugin: 'java' }\n",
+     "a/src/main/java/A.java": _SRC, "src/main/java/R.java": _SRC},
+    {"app/pom.xml": pom(head="<build><sourceDirectory>../shared</sourceDirectory></build>"), "shared/A.java": _SRC},
+    {"pom.xml": "<project>", "legacy/A.java": _SRC},          # unreadable: its own SCA-003 says so
+    {"build.gradle": "", "java/A.java": _SRC, "test/B.java": _SRC},
+])
+def test_covered_sources_add_no_uncovered_finding(tmp_path, table, files):
+    table(row(_LOG4J))
+    found, _ = scan(tmp_path, files)
+    assert not _uncovered(found)
+
+
+def test_an_aggregators_own_src_stays_covered_whatever_is_judged_first(tmp_path, table):
+    table(row(_LOG4J))
+    found, _ = scan(tmp_path, {"settings.gradle": "include 'a'\n", "build.gradle": "", "a/build.gradle": "",
+                               "A.java": _SRC, "src/main/java/B.java": _SRC})
+    assert "covers these sources: the root folder." in _uncovered(found)[0]
+    found, _ = scan(tmp_path / "two", {"settings.gradle": "include 'a'\n", "build.gradle": "", "a/build.gradle": "",
+                                       "z.java": _SRC, "src/main/java/B.java": _SRC})
+    assert len(_uncovered(found)) == 1

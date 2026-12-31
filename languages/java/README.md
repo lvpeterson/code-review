@@ -353,6 +353,11 @@ So is a Gradle plugin that is applied but not read (any id outside a fixed list 
 public plugins and the repository's own script plugins, also from an included
 build): what it adds or changes is not checked, and the module's versions are
 REVIEW. Java sources with no build file get one `JAVA-SCA-003` for the project.
+So do sources (outside test folders) that lie under no folder of a build file:
+it names those folders. A POM that lists modules and a Gradle build whose
+settings include projects count only for their own `src/` folder, their listed
+Gradle projects and a `<sourceDirectory>`; other source folders that such a build
+adds in some other way are named too.
 
 | Id | What it reports | REVIEW when |
 |---|---|---|

@@ -19,7 +19,8 @@ from core.models import Finding
 
 from checks.javaengine import gradle, maven_version, sca_deps
 from checks.javaengine.findings import java_finding
-from checks.javaengine.project import _child_text, _children, _parse_pom, _pom_parent_dir, _pom_properties
+from checks.javaengine.project import (_child_text, _children, _parse_pom, _pom_modules, _pom_parent_dir,
+                                       _pom_properties, _pom_source_dir, _rel_join)
 from checks.javaengine.sca_deps import in_tests
 
 DATA = Path(__file__).parent / "data"
@@ -797,12 +798,83 @@ def _partly_read() -> set:
     return {n for n in got if isinstance(n, str)} if isinstance(got, list) else set()
 
 
-def _buildless(model) -> str:
-    """The first Java source of a project in which no build file was found, else ""."""
-    if any(m.build_file and not in_tests(m.build_file) for m in model.modules):
-        return ""
-    return next((f for f in sorted(model.all_files)
-                 if f.endswith(".java") and not in_tests(f) and not BUILD_OUTPUT.intersection(f.split("/")[:-1])), "")
+def _buildless(model, texts) -> tuple[str, str]:
+    """(a Java source whose dependencies were not checked, the sentence that says so), else ("", "")."""
+    sources = [f for f in sorted(model.all_files)
+               if f.endswith(".java") and not in_tests(f) and not BUILD_OUTPUT.intersection(f.split("/")[:-1])]
+    builds = {m.dir: m for m in model.modules if m.build_file and not in_tests(m.build_file)}
+    if not builds:
+        return (sources[0], "Known vulnerabilities were not checked: no build file found, so the dependencies of "
+                            "the Java sources are not known.") if sources else ("", "")
+    modules = {m.dir: m for m in model.modules}
+    declared: set = set()                             # <sourceDirectory> folders: compiled by the POM that names them
+    lists_others: set = set()                         # aggregators: their other folders are not theirs
+    for d, m in builds.items():
+        if posixpath.basename(m.build_file) == "pom.xml":
+            pom = _parse_pom(model.root / m.build_file)
+            if pom is None:
+                continue
+            if _pom_modules(pom):
+                lists_others.add(d)
+            source = _pom_source_dir(pom)
+            target = _rel_join(d, source) if source else None
+            if target:
+                declared.add(target)
+            continue
+        for name in ("settings.gradle", "settings.gradle.kts"):
+            rel = posixpath.join(d, name) if d else name
+            text = "\n".join(texts.lines(rel)) if rel in model.all_files else ""
+            if text and gradle.scan_settings(text, name.endswith(".kts")).includes:
+                lists_others.add(d)
+
+    known: dict = {}                                  # folder -> covered; each folder is judged once
+
+    def covered(d: str) -> bool:
+        walked, at = [], d
+        while at not in known:
+            walked.append(at)
+            m = modules.get(at)
+            # an unreadable module has its own JAVA-SCA-003, which already speaks for this folder
+            if at in declared or m is not None and m.build_unreadable:
+                got = True
+            elif posixpath.basename(at) == "src" and posixpath.dirname(at) in lists_others:
+                got = True
+            elif at in builds:
+                got = at not in lists_others
+            elif m is not None and at:                # a listed Gradle project with no build file of its own
+                up = at
+                while up and up not in builds:
+                    up = posixpath.dirname(up)
+                got = up in builds
+            elif not at:
+                got = False
+            else:
+                at = posixpath.dirname(at)
+                continue
+            break
+        else:
+            got = known[at]
+        known.update(dict.fromkeys(walked, got))
+        return got
+
+    holds_builds = {""}                               # folders with a build file in or below them
+    for d in builds:
+        while d not in holds_builds:
+            holds_builds.add(d)
+            d = posixpath.dirname(d)
+    named: dict = {}                                  # folder to name -> its first source
+    for f in sources:
+        d = posixpath.dirname(f)
+        if covered(d):
+            continue
+        parts = d.split("/") if d else []
+        top = next((p for i in range(len(parts)) if (p := "/".join(parts[:i + 1])) not in holds_builds), d)
+        named.setdefault(top, f)
+    if not named:
+        return "", ""
+    shown = _listed([n or "the root folder" for n in sorted(named)])
+    return (named[min(named)], f"Known vulnerabilities were not checked: no build file covers these sources: "
+                               f"{shown}.")
 
 
 def check(model, routes) -> list[Finding]:
@@ -818,13 +890,12 @@ def check(model, routes) -> list[Finding]:
     if inv.both:
         notes.append(f"{_listed(inv.both)}: both a Maven and a Gradle build; dependency versions and lines were "
                      "read from the Maven one only.")
-    source = _buildless(model)
+    source, uncovered = _buildless(model, texts)
     if source or inv.any_dependency or named_jars or inv.boot or inv.test_deps or inv.parents or inv.unread:
         notes += advisory_notes
         gaps = list(inv.unread)
         if source:
-            gaps.insert(0, "Known vulnerabilities were not checked: no build file found, so the dependencies of the "
-                           "Java sources are not known.")
+            gaps.insert(0, uncovered)
         partial = _partly_read()
         partial = [d.name for d in inv.deps if d.name in partial]
         if partial:
