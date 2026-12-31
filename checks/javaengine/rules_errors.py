@@ -260,18 +260,20 @@ _USERISH = re.compile(r"(?i)user|account|credential|login|principal|auth|member|
 _HIDERS = re.compile(r"(?i)encode|encrypt|hash|mask|digest|redact|obfuscat|anonym")
 _AUTH_HEADERS = {"authorization", "proxy-authorization"}
 _STRING_OR_UNKNOWN = (None, "String", "java.lang.String", "char[]")
-_SECRET_KEY = re.compile(r"(?i)passw|pwd[._-]|[._-]pwd|secret|token|key|credential|auth")
+# the only system properties and environment variables known to hold no secret; any other key may
+_ORDINARY_KEY = re.compile(r"(?:java|os)\.[\w.]+|user\.(?:dir|home|name)|line\.separator|file\.separator|"
+                           r"path\.separator|PWD|HOME|PATH")
 _MASK = re.compile(r"[*xX#.\-]{3,}")
 
 
 def _no_secret_value(init) -> bool:
-    """The initialiser proves the value is a mask or an ordinary system property such as user.dir."""
+    """The initialiser is a mask, or one of a few system settings such as user.dir."""
     if _kind(init) == "lit":
         return isinstance(init.get("v"), str) and bool(_MASK.fullmatch(init["v"]))
     if _kind(init) == "call" and init["name"] in ("getProperty", "getenv") and _ident(init.get("obj")) == "System":
         args = init.get("args") or []
         key = sites.literal(args[0]) if args else None
-        return isinstance(key, str) and not _SECRET_KEY.search(key)
+        return isinstance(key, str) and bool(_ORDINARY_KEY.fullmatch(key))
     return False
 
 
@@ -840,7 +842,10 @@ class _Exposure:
                 value = n.get("init") if k == "local" else n.get("value")
                 target = n.get("name") if k == "local" else _ident(n.get("target"))
                 got = self.detail(value)
-                if target and got and (got[0] or _kind(value) != "new"):
+                holder = self._holder(n.get("target")) if k == "assign" else None
+                if got and holder:
+                    self._hand_over(holder, got, plain=False)
+                elif target and got and (got[0] or _kind(value) != "new"):
                     self.names.add(target)
                     if got[1]:
                         self.stack.add(target)
@@ -858,6 +863,22 @@ class _Exposure:
                     direct = got[0] and self.rest_like
                     self.add(line, "returns it", (direct, got[1]))
 
+    def _holder(self, e) -> str | None:
+        """The local object a field or getter chain starts from: `d` in `d.message`, `d.getErrors()`."""
+        steps = 0
+        while _kind(e) in ("field", "call") and e.get("obj") is not None:
+            e, steps = e["obj"], steps + 1
+        return e["id"] if steps and _kind(e) == "name" and e["id"] in self.locals else None
+
+    def _hand_over(self, holder: str, got: tuple[bool, bool], plain: bool) -> None:
+        """Sent later, the object takes the details with it. Unless it is a plain holder of a direct
+        value, it may not show them."""
+        if holder not in self.names and not (plain and got[0]):
+            self.weak.add(holder)
+        self.names.add(holder)
+        if got[1]:
+            self.stack.add(holder)
+
     def _call(self, n, line: int) -> None:
         name, args, obj = n["name"], n.get("args") or [], n.get("obj")
         if name == "printStackTrace" and obj is not None and self._root(obj) and args:
@@ -874,15 +895,11 @@ class _Exposure:
         if not hits:
             return
         got = max(hits)
-        if _kind(obj) == "name" and obj["id"] in self.locals and obj["id"] not in self.writers \
+        holder = obj["id"] if _kind(obj) == "name" and obj["id"] in self.locals else self._holder(obj)
+        if holder and holder not in self.writers \
                 and (name in ("put", "putIfAbsent", "append") or name.startswith(("set", "add", "with"))):
-            holder = obj["id"]          # sent later, the object takes the details with it
-            if holder not in self.names and (not got[0] or sites.simple(self.body.type_of(obj))
-                                             not in _PLAIN_HOLDERS):
-                self.weak.add(holder)
-            self.names.add(holder)
-            if got[1]:
-                self.stack.add(holder)
+            self._hand_over(holder, got, plain=_kind(obj) == "name"
+                            and sites.simple(self.body.type_of(obj)) in _PLAIN_HOLDERS)
         if name in _WRITES and obj is not None and self._response_writer(obj):
             self.add(line, "writes it to the response", (True, got[1]))
         elif name == "sendError" and self._response(obj):
@@ -1142,9 +1159,12 @@ def _credential_call(node) -> bool:
 def _can_refuse(stmts: list, catches: list) -> bool:
     """Outside its catch blocks an interceptor can say no: a refusal, or a return that is not `true`."""
     skip = {id(x) for _t, c in catches for x in sites.walk(c["body"])}
-    return any(id(n) not in skip and (_refusal(n) or n.get("k") == "return" and n.get("e") is not None
-                                      and sites.literal(n["e"]) is not True)
-               for n in sites.walk(stmts))
+    return any(id(n) not in skip and _turns_away(n) for n in sites.walk(stmts))
+
+
+def _turns_away(n: dict) -> bool:
+    """A refusal, or a return that is not `true`."""
+    return _refusal(n) or n.get("k") == "return" and n.get("e") is not None and sites.literal(n["e"]) is not True
 
 
 def _fail_open(ctx, reported: set) -> list:
@@ -1168,6 +1188,8 @@ def _fail_open(ctx, reported: set) -> list:
         grants_after = _after(m.body, lambda s: any(n.get("k") == "return" and _grants(n.get("e"))
                                                     for n in sites.walk(s)))
         passes_after = _after(m.body, lambda s: _passes_on(s, chains)) if kind == "filter" else {}
+        turns_away = kind == "interceptor" and any(
+            _turns_away(n) or n.get("k") == "call" and n["name"] == "sendRedirect" for n in sites.walk(m.body))
         for tried, c in found:
             stmts = c["body"]
             granting = next((n for n in sites.walk(stmts) if n.get("k") == "return" and _grants(n.get("e"))), None)
@@ -1176,7 +1198,7 @@ def _fail_open(ctx, reported: set) -> list:
                          or n.get("k") in ("call", "new") and _CHECK_CALL.search(n.get("name") or n.get("type") or "")
                          for n in sites.walk(tries))
             credential = _credential_call(tries)
-            if kind == "interceptor" and not can_refuse and not credential:
+            if kind == "interceptor" and not turns_away and not credential:
                 continue        # it lets every request through anyway: no access check
             why = None
             certain = False

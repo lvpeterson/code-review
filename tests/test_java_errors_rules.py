@@ -540,3 +540,76 @@ def test_details_sent_only_outside_production_are_review(tmp_path, src):
 def test_a_not_dev_profile_is_still_production(tmp_path):
     src = java(ADVICE, head='@org.springframework.context.annotation.Profile("!dev") @RestControllerAdvice')
     assert one(tmp_path, {"A.java": src}, "JAVA-ERR-002").confidence is None
+
+
+@pytest.mark.parametrize("name,value", [
+    ("password", 'System.getenv("DB_PASS")'),
+    ("password", 'System.getenv("DB_PW")'),
+    ("password", 'System.getenv("SMTP_PASS")'),
+    ("password", 'System.getProperty("mail.smtp.pass")'),
+    ("password", 'System.getProperty("spring.datasource.pass")'),
+    ("password", 'System.getProperty("db.pass", "x")'),
+    ("apiSecret", 'System.getenv("STRIPE_SK")'),
+    ("clientSecret", 'System.getenv("OAUTH_CS")'),
+    ("password", 'System.getenv("APP_PIN")'),
+])
+def test_a_key_without_secret_words_still_holds_a_secret(tmp_path, name, value):
+    body = 'void f() { String %s = %s; log.info("using {}", %s); }' % (name, value, name)
+    assert one(tmp_path, {"A.java": java(body)}, "JAVA-LOG-002")
+
+
+@pytest.mark.parametrize("value", [
+    'System.getProperty("user.home")', 'System.getProperty("user.name", "x")',
+    'System.getProperty("java.io.tmpdir")', 'System.getProperty("os.name")',
+    'System.getProperty("line.separator")', 'System.getenv("PWD")', 'System.getenv("HOME")',
+    'System.getenv("PATH")',
+])
+def test_the_few_ordinary_system_keys_are_not_secrets(tmp_path, value):
+    body = 'void f() { String pwd = %s; log.info("dir {}", pwd); }' % value
+    assert not run(tmp_path, {"A.java": java(body)}, "JAVA-LOG-002")
+
+
+def _interceptor(body):
+    return java("""
+        public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object h)
+                throws Exception { %s }""" % body,
+                head="", extra="", name="A").replace(
+        "public class A {", "public class A implements org.springframework.web.servlet.HandlerInterceptor {")
+
+
+@pytest.mark.parametrize("body", [
+    'try { jwtUtil.parse(request.getHeader("Authorization")); return true; } '
+    'catch (JwtException e) { response.setStatus(401); return false; } catch (Exception e) { return true; }',
+    'try { sessions.validate(request); return true; } '
+    'catch (InvalidSessionException e) { response.sendError(401); return false; } '
+    'catch (Exception e) { return true; }',
+    'try { sessions.validate(request.getSession()); return true; } '
+    'catch (ExpiredException e) { response.sendRedirect("/login"); return false; } '
+    'catch (Exception e) { return true; }',
+    'try { sessions.check(request); } '
+    'catch (InvalidSessionException e) { response.sendRedirect("/login"); } '
+    'catch (RuntimeException e) { return true; } return true;',
+])
+def test_an_interceptor_that_refuses_only_in_a_catch_is_review(tmp_path, body):
+    assert one(tmp_path, {"A.java": _interceptor(body)}, "JAVA-ERR-003").confidence == "REVIEW"
+
+
+def test_a_language_interceptor_stays_silent(tmp_path):
+    body = ('try { request.setAttribute("locale", parse(request.getParameter("lang"))); } '
+            'catch (IllegalArgumentException e) { return true; } return true;')
+    assert not run(tmp_path, {"A.java": _interceptor(body)}, "JAVA-ERR-003")
+
+
+@pytest.mark.parametrize("body", [
+    "ErrorDto d = new ErrorDto(); d.message = e.getMessage(); return ResponseEntity.status(500).body(d);",
+    "ErrorDto d = new ErrorDto(); d.getErrors().add(e.getMessage()); return ResponseEntity.status(500).body(d);",
+    "ErrorDto d = new ErrorDto(); d.detail.message = e.getMessage(); return ResponseEntity.status(500).body(d);",
+])
+def test_details_put_through_a_field_or_getter_are_review(tmp_path, body):
+    assert one(tmp_path, {"A.java": java(caught(body))}, "JAVA-ERR-002").confidence == "REVIEW"
+
+
+def test_a_field_of_an_object_that_is_not_sent_is_not_reported(tmp_path):
+    body = ('AuditRow a = new AuditRow(); a.detail = e.getMessage(); a.getNotes().add(e.getMessage()); repo.save(a); '
+            'return ResponseEntity.status(500).body("Internal error");')
+    assert not run(tmp_path, {"A.java": java(caught(body))}, "JAVA-ERR-002")
