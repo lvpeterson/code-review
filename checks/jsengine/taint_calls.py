@@ -509,6 +509,9 @@ class Calls:
         if summary is None:
             return V.CONST
         given = [V.step(a, frame.rel, line, f"passed to `{name}`") if a.traces or a.fields else a for a in args]
+        if fid in self.program.replaced:
+            why = f"Nest is told to supply something else for `{self.program.replaced[fid]}`"
+            given = [V.doubt(a, why) for a in given]
         for i, p in enumerate(fn.params):
             if p.rest:
                 rest = given[i:]

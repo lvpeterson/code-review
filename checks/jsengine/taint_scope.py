@@ -8,6 +8,21 @@ from checks.jsengine.ir import _walk
 _STORES = {"push", "unshift", "add", "set", "append", "splice", "fill"}
 
 
+def _provided(model) -> set:
+    """The names given as `{provide: X, useClass/useValue/...: other}`."""
+    out = set()
+    for f in model.ir.values():
+        roots = [fn.body for fn in f.functions] + [c.decorators for c in f.classes]
+        for d in _walk(roots):
+            if d.get("k") != "obj":
+                continue
+            props = {p.get("key"): p.get("value") or {} for p in d.get("props") or []}
+            name = (props.get("provide") or {}).get("id")
+            if name and any(k and k.startswith("use") and v.get("id") != name for k, v in props.items()):
+                out.add(name)
+    return out
+
+
 class Program:
     def __init__(self, model):
         self.model = model
@@ -18,7 +33,6 @@ class Program:
         self.params: dict = {}  # fid -> {name: index}
         self.classes: dict = {}  # (rel, name, line) -> ClassIR
         self.method_of: dict = {}  # fid -> class key
-        self.overridden: set = set()  # names given to Nest as `{provide: X}`
         for rel, f in model.ir.items():
             for fn in f.functions:
                 self.functions[fn.id] = (rel, fn)
@@ -27,6 +41,12 @@ class Program:
                 self.classes[key] = c
                 for m in c.methods:
                     self.method_of[m] = key
+        self.replaced: dict = {}  # method id -> the class Nest is told to supply something else for
+        names = _provided(model)
+        for key, c in self.classes.items():
+            if c.name in names:
+                for m in c.methods:
+                    self.replaced[m] = c.name
         self._writes: dict = {}
         self._values: dict = {}
         self._captured: set = set()

@@ -25,6 +25,7 @@ MAX_WALKS = 12  # walks of one function before the fixed point gives up on it
 NODE_BUDGET = 4_000_000  # expressions and statements evaluated for one project
 MAX_EXPR_DEPTH = 120
 MAX_FLOWS_PER_SITE = 20
+_TURNS = {1: 6, 2: 2}  # walks of a loop body, by how deeply it is nested
 _DEAD = "the code at this place cannot run as written"
 
 
@@ -472,7 +473,7 @@ class Solver:
             if kind == "fixed":
                 self.put(frame, state, path, V.CONST)
                 for t in traces.values():
-                    state.poison.setdefault(t.src, f"the same request value is compared to fixed values on line {line}")
+                    state.poison.setdefault(t.src, f"checked on line {line}; only the name that was checked is limited")
             elif kind == "text":
                 self.put(frame, state, path, V.as_text(v))
             else:
@@ -517,7 +518,7 @@ class Solver:
             self.apply_facts(frame, state, tested, line)
         elif sides:
             for key, why in state.poison.copy().items():
-                if f"on line {line};" in why:
+                if f"on line {line};" in why or why.startswith(f"checked on line {line};"):
                     del state.poison[key]
         # a test whose other side went on without stopping may have lost a `continue`
         if not (s.get("then") or s.get("else")):
@@ -551,13 +552,11 @@ class Solver:
         head = s.get("head") or []
         frame.loops += 1
         try:
-            for turn in range(2 if frame.loops <= 2 else 1):
+            # a value may move one variable along on each turn
+            for turn in range(_TURNS.get(frame.loops, 1)):
                 body = state.copy()
                 for e in head:
-                    if e.get("k") == "assignx":
-                        self.eval(frame, body, e)
-                    else:
-                        self.eval(frame, body, e)
+                    self.eval(frame, body, e)
                 self.block(frame, body, s.get("body"))
                 before = {k: V.signature(v) for k, v in state.env.items()}
                 body.dead = False

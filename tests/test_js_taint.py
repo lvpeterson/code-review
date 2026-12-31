@@ -1,9 +1,11 @@
 """The JavaScript data-flow solver, with small tables of its own; every test runs on both frontends."""
+import time
 from pathlib import Path
 
 import pytest
 
-from checks.jsengine import project, routes_express, taint
+from checks.jsengine import (project, routes_express, routes_fastify, routes_hono, routes_koa, routes_nestjs,
+                             routes_nextjs, taint, taint_tables)
 from checks.jsengine.taint_types import Model, Sanitizer, Sink
 
 SINKS = (
@@ -330,3 +332,234 @@ def test_deep_expression_keeps_the_flow(tmp_path, js_mode):
 
 def test_long_concatenation(tmp_path, js_mode):
     _flows(tmp_path, _app("exec(req.query.c" + " + 'a'" * 3000 + ");"))
+
+
+# -- other frameworks ----------------------------------------------------------
+
+def _all(tmp_path, files, tables=False):
+    model = _model(tmp_path, files)
+    routes = []
+    for module in (routes_express, routes_fastify, routes_hono, routes_koa, routes_nestjs, routes_nextjs):
+        routes += module.discover(model)[0]
+    if tables:
+        return taint.flows(model, routes, taint_tables.SINKS)
+    return taint.flows(model, routes, SINKS, sanitizers=SANITIZERS, models=MODELS)
+
+
+def _expect(found, js_mode, want):
+    if js_mode == "degraded":
+        assert not any(f.certain for f in found)
+        want = "review" if want == "certain" else want
+    assert _verdict(found) == want, [(f.file, f.line, f.source, f.doubts) for f in found]
+
+
+def _pkg(*deps):
+    return {"package.json": '{"name": "a", "dependencies": {%s}}' % ", ".join(f'"{d}": "*"' for d in deps)}
+
+
+FRAMEWORKS = {
+    "koa": ("koa", "const Koa = require('koa');\nconst app = new Koa();\n"
+                   "app.use(async (ctx) => { exec(ctx.request.body.c); });\n", "certain"),
+    "koa_cookie": ("koa", "const Koa = require('koa');\nconst app = new Koa();\n"
+                          "app.use(async (ctx) => { exec(ctx.cookies.get('a')); });\n", "certain"),
+    "koa_state": ("koa", "const Koa = require('koa');\nconst app = new Koa();\n"
+                         "app.use(async (ctx) => { exec(ctx.state.cmd); });\n", "untraced"),
+    "hono": ("hono", "const { Hono } = require('hono');\nconst app = new Hono();\n"
+                     "app.get('/a', async (c) => { const b = await c.req.json(); exec(b.cmd); });\n", "certain"),
+    "hono_query": ("hono", "const { Hono } = require('hono');\nconst app = new Hono();\n"
+                           "app.get('/a', (c) => { exec(c.req.query('q')); return c.text('x'); });\n", "certain"),
+    "fastify": ("fastify", "const app = require('fastify')();\n"
+                           "app.get('/a', async (request, reply) => { exec(request.query.c); });\n", "certain"),
+    "fastify_hook": ("fastify", "const app = require('fastify')();\n"
+                                "app.addHook('preHandler', async (request) => { exec(request.headers['x']); });\n"
+                                "app.get('/a', async () => 'x');\n", "certain"),
+    "fastify_schema": ("fastify", "const app = require('fastify')();\n"
+                                  "app.post('/a', { schema: { body: { type: 'object' } } }, async (r) => exec(r.body.c));\n",
+                       "review"),
+}
+
+
+@pytest.mark.parametrize("name", FRAMEWORKS)
+def test_frameworks(tmp_path, js_mode, name):
+    dep, code, want = FRAMEWORKS[name]
+    files = dict(_pkg(dep), **{"app.js": "const { exec } = require('child_process');\n" + code})
+    _expect(_all(tmp_path, files), js_mode, want)
+
+
+NEXT = {
+    "route": ("app/api/a/route.ts", "export async function POST(request) {\n  const { c } = await request.json();\n"
+                                    "  exec(c);\n}\n", "certain"),
+    "search_params": ("app/api/a/route.ts", "export async function GET(request) {\n"
+                                            "  exec(request.nextUrl.searchParams.get('c'));\n}\n", "certain"),
+    "params": ("app/api/[id]/route.ts", "export async function GET(request, { params }) {\n"
+                                        "  const { id } = await params;\n  exec(id);\n}\n", "certain"),
+    "page": ("app/a/page.tsx", "export default async function Page({ searchParams }) {\n  exec(searchParams.q);\n"
+                               "  return <div />;\n}\n", "certain"),
+    "pages_api": ("pages/api/a.ts", "export default function handler(req, res) {\n  exec(req.query.c);\n}\n",
+                  "certain"),
+    "action": ("app/actions.ts", "'use server';\nimport { exec } from 'child_process';\n"
+                                 "export async function run(name: string) {\n  exec(name);\n}\n", "certain"),
+}
+
+
+@pytest.mark.parametrize("name", NEXT)
+def test_nextjs(tmp_path, js_mode, name):
+    rel, code, want = NEXT[name]
+    if not code.startswith("'use server'"):
+        code = "import { exec } from 'child_process';\n" + code
+    _expect(_all(tmp_path, dict(_pkg("next"), **{rel: code})), js_mode, want)
+
+
+def _nest(method, service="run(c: string) { exec(c); }", extra=""):
+    return dict(_pkg("@nestjs/common", "@nestjs/core"), **{
+        "src/a.service.ts": "import { Injectable } from '@nestjs/common';\nimport { exec } from 'child_process';\n"
+                            "@Injectable()\nexport class AService { " + service + " }\n",
+        "src/a.controller.ts": "import { Controller, Get, Post, Body, Query, Param, ParseIntPipe } from '@nestjs/common';\n"
+                               "import { AService } from './a.service';\n@Controller('a')\nexport class AController {\n"
+                               "  constructor(private readonly svc: AService) {}\n  " + method + "\n}\n",
+        "src/a.module.ts": "import { Module } from '@nestjs/common';\nimport { AController } from './a.controller';\n"
+                           "import { AService } from './a.service';\n" + extra +
+                           "@Module({ controllers: [AController], providers: [AService] })\nexport class AModule {}\n",
+    })
+
+
+NEST = {
+    "query": ("@Get() a(@Query('c') c: string) { this.svc.run(c); }", "certain"),
+    "body_dto": ("@Post() a(@Body() dto: any) { this.svc.run(dto.name); }", "certain"),
+    "converted": ("@Get(':id') a(@Param('id', ParseIntPipe) id: number) { this.svc.run('' + id); }", "none"),
+    "declared_number": ("@Get(':id') a(@Param('id') id: number) { this.svc.run('' + id); }", "review"),
+    "constant": ("@Get() a(@Query('c') c: string) { this.svc.run('ls'); }", "none"),
+}
+
+
+@pytest.mark.parametrize("name", NEST)
+def test_nestjs(tmp_path, js_mode, name):
+    method, want = NEST[name]
+    _nest_expect(_all(tmp_path, _nest(method)), js_mode, want)
+
+
+def _nest_expect(found, js_mode, want):
+    if js_mode == "degraded":  # no types: the service is not found, and its sink is listed without a source
+        assert _verdict(found) == "untraced" and not found[0].certain
+    else:
+        _expect(found, js_mode, want)
+
+
+def test_replaced_provider_is_review(tmp_path, js_mode):
+    files = _nest(NEST["query"][0], extra="export const P = { provide: AService, useClass: Object };\n")
+    _nest_expect(_all(tmp_path, files), js_mode, "review")
+
+
+# -- module shapes -------------------------------------------------------------
+
+SHAPES = {
+    "esm_named": {"run.ts": "import * as cp from 'node:child_process';\nexport function run(c) { cp.exec(c); }\n",
+                  "app.ts": "import { run } from './run';\nUSE run(req.query.c)"},
+    "esm_default_class": {"run.ts": "import cp from 'child_process';\nexport default class R { go(c) { cp.exec(c); } }\n",
+                          "app.ts": "import R from './run';\nconst r = new R();\nUSE r.go(req.query.c)"},
+    "esm_object": {"run.ts": "import { exec } from 'child_process';\nexport const api = { go: (c) => exec(c) };\n",
+                   "app.ts": "import { api } from './run';\nUSE api.go(req.query.c)"},
+    "reexport": {"run.ts": "import { exec } from 'child_process';\nexport const go = (c) => exec(c);\n",
+                 "index.ts": "export * from './run';\n",
+                 "app.ts": "import { go } from './index';\nUSE go(req.query.c)"},
+    "namespace": {"run.ts": "import { exec } from 'child_process';\nexport const go = (c) => exec(c);\n",
+                  "app.ts": "import * as r from './run';\nUSE r.go(req.query.c)"},
+    "cjs_function": {"run.js": "const { exec } = require('child_process');\nmodule.exports = (c) => exec(c);\n",
+                     "app.ts": "const run = require('./run');\nUSE run(req.query.c)"},
+    "reexported_sink": {"run.js": "const { exec } = require('child_process');\nmodule.exports = { exec };\n",
+                        "app.ts": "const { exec } = require('./run');\nUSE exec(req.query.c)"},
+    "async_return": {"run.ts": "import { exec } from 'child_process';\nexport async function get(x) { return x; }\n"
+                               "export async function go(c) { const v = await get(c); exec(v); }\n",
+                     "app.ts": "import { go } from './run';\nUSE go(req.query.c)"},
+}
+
+
+@pytest.mark.parametrize("name", SHAPES)
+def test_module_shapes(tmp_path, js_mode, name):
+    files = dict(SHAPES[name])
+    head, _, call = files["app.ts"].partition("USE ")
+    files["app.ts"] = ("import express from 'express';\n" + head + "const app = express();\n"
+                       "app.get('/a', async (req, res) => { " + call + "; });\n")
+    _expect(_all(tmp_path, dict(_pkg("express"), **files)), js_mode, "certain")
+
+
+# -- with the tables of the rules ----------------------------------------------
+
+TABLES = {
+    "pg_module": ("const db = require('./db');\n", "db.query(`select ${req.query.id}`);",
+                  "const { Pool } = require('pg');\nmodule.exports = new Pool();\n", "certain"),
+    "mysql": ("const mysql = require('mysql2/promise');\nconst db = mysql.createPool({});\n",
+              "db.execute('select ' + req.query.id);", None, "certain"),
+    "prisma": ("const { PrismaClient } = require('@prisma/client');\nconst db = new PrismaClient();\n",
+               "db.$queryRawUnsafe('select ' + req.query.id);", None, "certain"),
+    "prisma_tagged": ("const { PrismaClient } = require('@prisma/client');\nconst db = new PrismaClient();\n",
+                      "db.$queryRaw`select ${req.query.id}`;", None, "none"),
+    "knex": ("const db = require('knex')({});\n", "db.raw('select ' + req.query.id);", None, "certain"),
+    "mongoose_file": ("const User = require('./db');\n", "User.findOne({ name: req.body.name });",
+                      "const mongoose = require('mongoose');\nconst s = new mongoose.Schema({});\n"
+                      "module.exports = mongoose.model('User', s);\n", "certain"),
+    "exec_file_fixed": ("const { execFile } = require('child_process');\n", "execFile('ls', ['-l']);", None, "none"),
+    "spawn_shell_string": ("const { spawn } = require('child_process');\n",
+                           "spawn('ls', [req.query.a], { shell: '/bin/sh' });", None, "certain"),
+    "render": ("", "res.render('x', req.body);", None, "certain"),
+    "number_clean": ("const { Pool } = require('pg');\nconst db = new Pool();\n",
+                     "db.query('select ' + Number(req.query.id));", None, "none"),
+    "vm": ("const vm = require('vm');\n", "vm.runInNewContext(req.body.code);", None, "certain"),
+    "require_taint": ("", "require(req.query.m);", None, "certain"),
+}
+
+
+@pytest.mark.parametrize("name", TABLES)
+def test_with_rule_tables(tmp_path, js_mode, name):
+    head, body, db, want = TABLES[name]
+    files = dict(_pkg("express", "pg", "knex", "mongoose"),
+                 **{"app.js": HEAD + head + "app.post('/a', async (req, res) => {\n" + body + "\n});\n"})
+    if db:
+        files["db.js"] = db
+    _expect(_all(tmp_path, files, tables=True), js_mode, want)
+
+
+# -- doubt in the other direction ----------------------------------------------
+
+MORE = {
+    "continue_guard": ("for (const x of req.body.list) { if (!/^a+$/.test(x)) continue; exec(x); }", "review"),
+    "continue_equal": ("for (const x of req.body.list) { if (x !== 'a') continue; exec(x); }", "review"),
+    "guard_without_exit": ("const c = req.query.c;\nif (!['a'].includes(c)) { console.log('bad'); }\nexec(c);", "certain"),
+    "guard_other_name": ("const c = req.query.c;\nif (!['a'].includes(c)) return;\nconst d = req.query.d;\nexec(d);",
+                         "certain"),
+    "or_guard": ("const c = req.query.c;\nif (!c || !['a'].includes(c)) return res.end();\nexec(c);", "none"),
+    "and_guard": ("const c = req.query.c;\nif (c === 'a' || other) { exec(c); }", "review"),
+    "set_has": ("const OK = new Set(['a']);\nif (!OK.has(req.query.c)) return;\nexec(req.query.c);", "none"),
+    "typeof_string": ("const c = req.query.c;\nif (typeof c !== 'string') return;\nexec(c);", "certain"),
+    "finally": ("let c;\ntry { c = req.query.c; } finally { exec(c); }", "certain"),
+    "catch_keeps": ("let c = 'a';\ntry { c = req.query.c; go(); } catch (e) { exec(c); }", "certain"),
+    "loop_carried": ("let a = 'x', b = 'y';\nfor (let i = 0; i < 3; i++) { exec(a); a = b; b = req.query.c; }",
+                     "certain"),
+}
+
+
+@pytest.mark.parametrize("name", MORE)
+def test_more_checks(tmp_path, js_mode, name):
+    body, want = MORE[name]
+    _check(tmp_path, js_mode, _app(body), want)
+
+
+def test_many_functions(tmp_path, ts_helper):
+    project.reset_cache()
+    files = {"app.js": HEAD + "const m = require('./m0');\napp.get('/a', (req, res) => m.f0(req.query.c));\n"}
+    for i in range(20):
+        lines = ["const { exec } = require('child_process');", f"const next = require('./m{i + 1}');" if i < 19 else ""]
+        for j in range(100):
+            call = f"f{j + 1}(y)" if j < 99 else "next.f0(y)" if i < 19 else "exec(y)"
+            lines.append(f"function f{j}(x) {{ const o = {{ a: x, b: 'k' }}; let y = `${{o.a}}`; "
+                         f"if (y) {{ y = y.trim(); }} return {call}; }}")
+        lines.append("module.exports = { " + ", ".join(f"f{j}" for j in range(100)) + " };")
+        files[f"m{i}.js"] = "\n".join(lines) + "\n"
+    model = _model(tmp_path, files)
+    routes = routes_express.discover(model)[0]
+    start = time.perf_counter()
+    found = taint.flows(model, routes, SINKS, sanitizers=(), models=())
+    took = time.perf_counter() - start
+    print(f"2000 functions: {took:.1f}s, {len(found)} flows, {len(taint.gaps(model))} gaps")
+    assert took < 60 and [f.file for f in found] == ["m19.js"] and found[0].source
+    project.reset_cache()
