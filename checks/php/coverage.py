@@ -35,7 +35,8 @@ def frameworks(found: PhpFiles) -> list[str]:
     return sorted(names)
 
 
-def finding(root: Path, found: PhpFiles) -> Finding:
+def finding(root: Path, found: PhpFiles, judged: list[str] = ()) -> Finding:
+    """`judged`: the frameworks whose routes and logins were read."""
     n = len(found.sources)
     used = frameworks(found)
     files = f"{n} PHP file{'' if n == 1 else 's'}{' (uses ' + ', '.join(used) + ')' if used else ''}"
@@ -52,14 +53,17 @@ def finding(root: Path, found: PhpFiles) -> Finding:
            "one (see the scan notes); and in a full scan the cryptography rules "
            "(section crypto / php) run"
            if n else "no PHP file was checked")
+    others = [n for n in ("Laravel", "Symfony") if n not in judged]
+    read = (f"The routes of {', '.join(judged)} were listed, each with whether it needs a login as far as the scanner "
+            "could tell. " if judged else "")
     where = (found.composer or found.sources or found.skipped or [root])[0]
     return Finding(
         check_id="LANG-COV-001",
         severity="medium",
         title="Language Coverage: php code was " + ("only partly checked" if n
                                                     else "not checked"),
-        description=f"{files}: {ran}. Not checked: the routes, login and permission checks of Laravel, Symfony and "
-                    "other frameworks, who may do what after logging in (roles and ownership), mass assignment, Blade "
+        description=f"{files}: {ran}. {read}Not checked: the routes, login and permission checks of "
+                    f"{', '.join(others) + ' and ' if others else ''}other frameworks, who may do what after logging in (roles and ownership), mass assignment, Blade "
                     "and Twig templates, CSRF protection, sessions and error handling, configuration, mail headers, "
                     "links built from the Host header and Composer dependencies. The "
                     "absence of other php findings says nothing about its security. Review this code by hand.",
