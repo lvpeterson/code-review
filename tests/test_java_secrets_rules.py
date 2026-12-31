@@ -1,0 +1,305 @@
+"""JAVA-SEC-001, JAVA-CRY-003 and JAVA-CRY-004 (checks/javaengine/rules_secrets.py)."""
+import pytest
+
+from checks.javaengine import rules_secrets
+from javaengine_util import fresh_model, write_tree
+
+REAL = "Zq8#vT2!mKd9xLp4"          # looks like a credential, matches no token format
+LONG = "k3Jd9sLq0Pz7Xc2Vb8Nm4Rt6Yh1Ug5Ws-Ae3Fo7Ij9Tk2"   # 48 bytes
+
+PROPS = "src/main/resources/application.properties"
+
+
+def scan(root, files):
+    write_tree(root, files)
+    return rules_secrets.check(fresh_model(root), [])
+
+
+def java(body="", fields="", imports="", head=""):
+    return {"src/main/java/app/A.java":
+            f"package app;\n{imports}\n{head}\nclass A {{\n{fields}\nvoid run(String p) {{\n{body}\n}}\n}}\n"}
+
+
+def got(findings, check_id=None):
+    return [(f.check_id, f.confidence) for f in findings if check_id in (None, f.check_id)]
+
+
+# -- JAVA-SEC-001, config ---------------------------------------------------
+
+def test_config_password_is_certain_and_masked(tmp_path):
+    (f,) = scan(tmp_path, {PROPS: f"spring.datasource.password={REAL}\n"})
+    assert (f.check_id, f.confidence, f.severity, f.line) == ("JAVA-SEC-001", None, "high", 1)
+    assert REAL not in f.title + f.description and "Zq" in f.description and REAL[:3] not in f.description
+
+
+def test_config_yaml_client_secret(tmp_path):
+    (f,) = scan(tmp_path, {"src/main/resources/application.yml":
+                           f"oauth:\n  client:\n    client-secret: {REAL}\n"})
+    assert (f.confidence, f.line) == (None, 3)
+
+
+@pytest.mark.parametrize("line", [
+    "spring.datasource.password=${DB_PASSWORD}",
+    "spring.datasource.password=",
+    "app.secret={cipher}AQB9b0Lk",
+    "app.secret=ENC(9b0LkZq8vT2)",
+    "app.secret=vault://secret/data/app",
+    "app.password-parameter=password",
+    "app.token-expiration=3600000",
+    "app.secret-name=prod/db/main",
+    "app.token.header=Authorization",
+    "app.password.encoder=org.example.security.Encoder9",
+    "app.token-url=/oauth/token",
+    "error.password=Password must not be empty",
+    "app.api-key=#{T(x.Y).key()}",
+    "app.secret=@secret.value@",
+])
+def test_config_values_that_are_no_secret(tmp_path, line):
+    assert scan(tmp_path, {PROPS: line + "\n"}) == []
+
+
+@pytest.mark.parametrize("line", [
+    "spring.datasource.password=changeme", "spring.datasource.password=root", "app.secret=your-secret-here",
+    "app.password=<password>", "app.api-key=test-api-key", "app.client-secret=abcdefghijklmnopqrstuvwxyz",
+    "app.login-password=123456", "spring.datasource.password=${DB_PASSWORD:s3cr3tPass}",
+])
+def test_config_samples_and_defaults_are_review(tmp_path, line):
+    assert got(scan(tmp_path, {PROPS: line + "\n"})) == [("JAVA-SEC-001", "REVIEW")]
+
+
+def test_config_dev_profile_is_review_one_lower(tmp_path):
+    (f,) = scan(tmp_path, {"src/main/resources/application-dev.properties": f"app.password={REAL}\n"})
+    assert (f.confidence, f.severity) == ("REVIEW", "medium")
+
+
+def test_config_profile_made_active_by_the_base_file_counts_as_default(tmp_path):
+    (f,) = scan(tmp_path, {
+        PROPS: "spring.profiles.active=maindb\n",
+        "src/main/resources/application-maindb.properties": f"app.password={REAL}\n"})
+    assert f.confidence is None
+
+
+def test_config_value_that_production_replaces_is_review(tmp_path):
+    (f,) = scan(tmp_path, {PROPS: f"app.password={REAL}\n",
+                           "src/main/resources/application-prod.properties": "app.password=${PW}\n"})
+    assert f.confidence == "REVIEW"
+
+
+def test_config_url_with_credentials(tmp_path):
+    (f,) = scan(tmp_path, {PROPS: f"spring.data.mongodb.uri=mongodb://svc:Zq8vT2mKd9@db.internal.acme.io/x\n"})
+    assert f.check_id == "JAVA-SEC-001" and f.confidence is None and "Zq8vT2mKd9" not in f.description
+
+
+def test_config_known_token_under_any_name(tmp_path):
+    (f,) = scan(tmp_path, {PROPS: "app.thing=ghp_" + "a1B2" * 9 + "\n"})
+    assert f.confidence is None
+
+
+# -- JAVA-SEC-001, code -----------------------------------------------------
+
+@pytest.mark.parametrize("body,fields,imports", [
+    ("", f'static final String API_KEY = "{REAL}";', ""),
+    (f'String dbPassword = "{REAL}";', "", ""),
+    (f'ds.setPassword("{REAL}");', "", ""),
+    (f'DriverManager.getConnection(p, "sa", "{REAL}");', "", "import java.sql.DriverManager;"),
+    (f'DriverManager.getConnection(p, "sa", X);', f'static final String X = "{REAL}";',
+     "import java.sql.DriverManager;"),
+    (f'new UsernamePasswordCredentials("u", "{REAL}");', "",
+     "import org.apache.http.auth.UsernamePasswordCredentials;"),
+    (f'User.withUsername("u").password("{{noop}}{REAL}").build();', "",
+     "import org.springframework.security.core.userdetails.User;"),
+    (f'headers.setBasicAuth("u", "{REAL}");', "", ""),
+    (f'this.secret = "{REAL}";', "String secret;", ""),
+])
+def test_code_literal_credentials(tmp_path, body, fields, imports):
+    findings = scan(tmp_path, java(body, fields, imports))
+    assert got(findings) == [("JAVA-SEC-001", None)]
+    assert REAL not in findings[0].description
+
+
+@pytest.mark.parametrize("body,fields", [
+    ("", 'static final String PASSWORD = "password";'),
+    ("", 'static final String CSRF_TOKEN = "csrf_token";'),
+    ("", 'static final String X_CSRF_TOKEN = "X-CSRF-Token";'),
+    ("", 'static final String PASSWORD_PATTERN = "^(?=.*[0-9]).{8,}$";'),
+    ("", 'static final String PASSWORD_ERROR = "Password must not be empty";'),
+    ("", 'static final String PASSWORD_MESSAGE = "bad";'),
+    ("", 'static final String USER_PASSWORD = "user:pwd:";'),
+    ("", 'static final String REFRESH_TOKEN = "refreshToken";'),
+    ('String tokenType = "Bearer";', ""),
+    ('String password = System.getenv("PASSWORD");', ""),
+    ('ds.setPassword(p);', ""),
+    ('String password = "";', ""),
+])
+def test_code_look_alikes(tmp_path, body, fields):
+    assert scan(tmp_path, java(body, fields)) == []
+
+
+@pytest.mark.parametrize("body", [
+    'String password = "changeme";',
+    'if ("Adm1n#Back".equals(password)) {}',
+    'params.put("password", "Zq8vT2mKd9");',
+])
+def test_code_uncertain(tmp_path, body):
+    assert got(scan(tmp_path, java(body))) == [("JAVA-SEC-001", "REVIEW")]
+
+
+@pytest.mark.parametrize("body,fields", [
+    ("", '@Value("${app.password:s3cr3tPass}") String password;'),
+    ('String s = System.getenv().getOrDefault("DB_PASSWORD", "s3cr3tPass");', ""),
+    ('String s = System.getProperty("app.secret", "s3cr3tPass");', ""),
+    ('String s = Optional.ofNullable(System.getenv("API_TOKEN")).orElse("s3cr3tPass1");', ""),
+])
+def test_literal_defaults_are_review(tmp_path, body, fields):
+    assert got(scan(tmp_path, java(body, fields))) == [("JAVA-SEC-001", "REVIEW")]
+
+
+def test_value_without_default_is_nothing(tmp_path):
+    assert scan(tmp_path, java("", '@Value("${app.password}") String password;')) == []
+
+
+def test_annotation_attribute(tmp_path):
+    findings = scan(tmp_path, java(head=f'@DataSourceDefinition(name = "x", password = "{REAL}")'))
+    assert got(findings) == [("JAVA-SEC-001", None)]
+
+
+def test_a_constant_that_names_itself_is_reported_where_it_is_used(tmp_path):
+    findings = scan(tmp_path, java("ds.setPassword(PASSWORD);", 'static final String PASSWORD = "password";'))
+    assert got(findings) == [("JAVA-SEC-001", "REVIEW")]
+
+
+def test_masked_value_is_no_secret(tmp_path):
+    assert scan(tmp_path, java('user.setPassword("******");')) == []
+
+
+def test_shiro_cipher_key(tmp_path):
+    assert got(scan(tmp_path, {PROPS: f"shiro.cookie.cipherKey={REAL}\n"})) == [("JAVA-SEC-001", None)]
+
+
+def test_crypto_family_places_are_left_to_it(tmp_path):
+    imports = "import javax.crypto.spec.SecretKeySpec;"
+    assert scan(tmp_path, java('new SecretKeySpec("abc".getBytes(), "HmacSHA256");', "", imports)) == []
+    assert scan(tmp_path, java(f'String secretKey = "{REAL}"; new SecretKeySpec(secretKey.getBytes(), "AES");',
+                               "", imports)) == []
+
+
+# -- JAVA-CRY-004 -----------------------------------------------------------
+
+JWT = "import com.auth0.jwt.algorithms.Algorithm;\nimport io.jsonwebtoken.Jwts;\n" \
+      "import io.jsonwebtoken.SignatureAlgorithm;\nimport io.jsonwebtoken.security.Keys;"
+
+
+@pytest.mark.parametrize("body,fields", [
+    ('Algorithm.HMAC256("shortkey");', ""),
+    (f'Algorithm.HMAC256("{LONG}");', ""),
+    ('Keys.hmacShaKeyFor("shortkey".getBytes());', ""),
+    ('Algorithm.HMAC256(SECRET);', 'static final String SECRET = "shortkey";'),
+    ('Algorithm.HMAC256(secret);', 'private String secret = "shortkey";'),
+    ('String key = "shortkey"; Jwts.builder().signWith(SignatureAlgorithm.HS256, key);', ""),
+])
+def test_literal_signing_key_is_one_certain_finding(tmp_path, body, fields):
+    assert got(scan(tmp_path, java(body, fields, JWT))) == [("JAVA-CRY-004", None)]
+
+
+def test_jjwt_string_key_is_base64_decoded(tmp_path):
+    (f,) = scan(tmp_path, java(f'Jwts.parser().setSigningKey("{"abcd" * 8}");', "", JWT))
+    assert "24 bytes" in f.description
+
+
+def test_signing_key_of_an_unknown_library_is_review(tmp_path):
+    assert got(scan(tmp_path, java('x.signWith("shortkey");'))) == [("JAVA-CRY-004", "REVIEW")]
+
+
+def test_signing_key_from_the_environment_is_nothing(tmp_path):
+    assert scan(tmp_path, java('Algorithm.HMAC256(System.getenv("K"));', "", JWT)) == []
+
+
+FIELD = '@Value("${app.jwt.secret}") String secret;'
+
+
+def test_short_config_key_used_to_sign(tmp_path):
+    findings = scan(tmp_path, {PROPS: "app.jwt.secret=Zq8vT2mKd9\n",
+                               **java("Algorithm.HMAC256(secret);", FIELD, JWT)})
+    (f,) = findings
+    assert (f.check_id, f.confidence, f.file, f.line) == ("JAVA-CRY-004", None, PROPS, 1)
+
+
+def test_long_config_key_is_only_a_hardcoded_secret(tmp_path):
+    findings = scan(tmp_path, {PROPS: f"app.jwt.secret={LONG}\n",
+                               **java("Algorithm.HMAC256(secret);", FIELD, JWT)})
+    assert got(findings) == [("JAVA-SEC-001", None)]
+
+
+def test_config_key_from_the_environment_is_nothing(tmp_path):
+    assert scan(tmp_path, {PROPS: "app.jwt.secret=${JWT}\n",
+                           **java("Algorithm.HMAC256(secret);", FIELD, JWT)}) == []
+
+
+def test_short_jwt_key_with_no_sink_found_is_review(tmp_path):
+    assert got(scan(tmp_path, {PROPS: "app.jwt.secret=Zq8vT2mKd9\n"})) == [("JAVA-CRY-004", "REVIEW")]
+
+
+# -- JAVA-CRY-003 -----------------------------------------------------------
+
+HTTP = "http://api.acme-corp.io/v1"
+
+
+@pytest.mark.parametrize("body", [
+    f'client.get().uri("{HTTP}").header("Authorization", p).retrieve();',
+    f'HttpHeaders h = new HttpHeaders(); h.setBearerAuth(p); rest.exchange("{HTTP}", GET, new HttpEntity<>(h), String.class);',
+    f'HttpPost post = new HttpPost("{HTTP}"); post.setHeader("Authorization", p);',
+    f'String url = "{HTTP}"; Request r = new Request.Builder().url(url).addHeader("Authorization", p).build();',
+    'rest.getForObject("http://svc:Zq8vT2@api.acme-corp.io/x", String.class);',
+    f'form.add("password", p); rest.postForObject("{HTTP}", form, String.class);',
+])
+def test_credentials_over_http(tmp_path, body):
+    findings = scan(tmp_path, java(body))
+    assert got(findings, "JAVA-CRY-003") == [("JAVA-CRY-003", None)]
+    assert "Zq8vT2" not in findings[0].description
+
+
+@pytest.mark.parametrize("body", [
+    f'rest.getForObject("{HTTP}", String.class);',
+    'client.get().uri("https://api.acme-corp.io").header("Authorization", p);',
+    'client.get().uri("http://localhost:8080/x").header("Authorization", p);',
+    'client.get().uri("http://127.0.0.1/x").header("Authorization", p);',
+    f'client.get().uri("{HTTP}").header("Accept", p);',
+    'client.get().uri(p).header("Authorization", p);',
+])
+def test_no_credentials_over_http(tmp_path, body):
+    assert scan(tmp_path, java(body)) == []
+
+
+def test_container_name_is_review_low(tmp_path):
+    (f,) = scan(tmp_path, java('client.get().uri("http://auth-service/x").header("Authorization", p);'))
+    assert (f.check_id, f.confidence, f.severity) == ("JAVA-CRY-003", "REVIEW", "low")
+
+
+def test_unlinked_url_and_credentials_in_one_method_are_review(tmp_path):
+    body = f'a.getForObject("{HTTP}", String.class); b.setBearerAuth(p);'
+    assert got(scan(tmp_path, java(body))) == [("JAVA-CRY-003", "REVIEW")]
+
+
+# -- wiring -----------------------------------------------------------------
+
+def test_ids_are_mapped_and_registered():
+    from core.owasp_web import owasp_for
+    from languages.java import engine_analyzers
+
+    assert "A07" in owasp_for("JAVA-SEC-001", True)["2025"]
+    assert "A04" in owasp_for("JAVA-CRY-003")["2025"] and "A04" in owasp_for("JAVA-CRY-004")["2025"]
+    assert any(name == "rules_secrets" for name, _, _ in engine_analyzers.RULE_MODULES)
+
+
+def test_the_crypto_family_repeat_is_dropped_only_on_the_same_line():
+    from core.models import Finding, ScanResult
+    from enumerator import _drop_repeated_java_secrets
+
+    def f(check_id, line):
+        return Finding(check_id=check_id, severity="high", title="t", description="d", file="A.java", line=line)
+
+    java_r = ScanResult(language="java", framework="java", routes=[], findings=[f("JAVA-SEC-001", 3)])
+    crypto_r = ScanResult(language="crypto", framework="java", routes=[],
+                          findings=[f("SECRET-005", 3), f("SECRET-006", 4), f("JC-006", 3)])
+    _drop_repeated_java_secrets([java_r, crypto_r])
+    assert [(x.check_id, x.line) for x in crypto_r.findings] == [("SECRET-006", 4), ("JC-006", 3)]

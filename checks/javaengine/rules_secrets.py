@@ -1,0 +1,788 @@
+"""JAVA-SEC-001 (hardcoded secret or credential), JAVA-CRY-003 (credentials sent over plain http://) and
+JAVA-CRY-004 (short or literal HMAC signing secret).
+
+Token formats are copied from checks/secrets.py (design decision 4: that module is not imported). The crypto
+family reports literal JCA keys (SecretKeySpec, PBEKeySpec, keystore passwords), so those are left to it. No
+finding holds more than the first two characters of a value.
+
+A finding is certain when the value looks like a real credential, its target is named as one (or is a proven
+signing call) and it applies in production. Samples, defaults behind a placeholder, other profiles and anything
+linked by name only are REVIEW."""
+from __future__ import annotations
+
+import re
+
+from checks.javaengine import sites
+from checks.javaengine.config import _profile_matches
+from checks.javaengine.findings import java_finding
+from checks.javaengine.ir import iter_types
+
+# -- names ------------------------------------------------------------------
+
+# the last words of a name that holds a credential
+_SECRET_END = re.compile(
+    r"(?:password|passwd|passphrase|pwd|secret|secretkey|secretaccesskey|apikey|privatekey|signingkey|signkey|"
+    r"encryptionkey|encryptkey|cipherkey|remembermekey|hmackey|jwtkey|token|credential|credentials)$")
+_TOKEN_END = re.compile(r"token$")
+_JWT_NAME = re.compile(r"jwt|jws|signingkey|signkey|hmac|tokensecret|tokenkey")
+
+
+def _squash(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def secret_name(name: str) -> bool:
+    """`name` (an identifier, a property key, a header or field name) is one that holds a credential. It must
+    END with the word: `passwordPattern`, `token-expiration` and `secret-name` describe one."""
+    flat = _squash(name.rstrip("]0123456789["))
+    return bool(_SECRET_END.search(flat)) or bool(re.search(r"(?:^|[._-])jwt[._-]key$", name.lower()))
+
+
+def _signing_name(name: str) -> bool:
+    flat = _squash(name)
+    return bool(_JWT_NAME.search(flat)) and bool(re.search(r"(?:secret|key|secretkey)$", flat))
+
+
+# -- values -----------------------------------------------------------------
+
+_TOKEN_FORMAT = re.compile(
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bglpat-[0-9A-Za-z_-]{20}|\bgh[pousr]_[A-Za-z0-9]{36}|"
+    r"\bxox[baprs]-[0-9A-Za-z-]{10}|\bsk_live_[0-9A-Za-z]{16}|\bAIza[0-9A-Za-z_-]{35}|"
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY")
+_REFERENCE = re.compile(r"(?i)^(?:\{cipher\}|ENC\(|vault:|configserver:|secret:|sm:|ssm:|arn:|classpath:|file:|"
+                        r"env:|keyvault:|\$[A-Za-z_]|%[A-Za-z_]+%|#\{|\{\{|@[\w.]+@$)")
+_CLASS_NAME = re.compile(r"(?:[a-z_][a-z0-9_]*\.){2,}[A-Z]\w*")
+_PATH = re.compile(r"\.{0,2}/[\w./{}*-]*")
+_HEADERS = {"authorization", "bearer", "basic", "cookie", "setcookie", "xauthtoken", "xcsrftoken", "xxsrftoken",
+            "xapikey", "true", "false", "null", "none", "undefined", "required", "optional", "enabled", "disabled"}
+_SAMPLES = {
+    "admin", "administrator", "password", "password1", "password123", "passw0rd", "p@ssw0rd", "changeme",
+    "changeit", "secret", "root", "toor", "default", "letmein", "welcome", "welcome1", "12345678", "123456",
+    "qwerty", "postgres", "mysql", "oracle", "guest", "test", "test123", "admin123", "pass", "master", "demo",
+    "user", "secretkey", "apikey", "token", "key", "example", "sample", "dummy", "sa",
+}
+_SAMPLE_PART = re.compile(r"(?i)change.?me|your[-_ ]|example|sample|dummy|placeholder|replace|redacted|todo|"
+                          r"x{4}|\*{3}|^<.*>$|^test|[-_]test|test[-_]|abcdefg|1234567|secret.?key.?here")
+_SAMPLE_WORD = re.compile(r"(?i)password|passwd|secret|token|apikey|api[-_]key|demo|test")
+
+
+def judge(name: str, value: str) -> str | None:
+    """None: not a credential. "sample": hardcoded, but it looks like a stand-in or a default. "real"."""
+    v = value.strip()
+    if len(v) < 3 or set(v) <= {"*"} or "${" in v or _REFERENCE.match(v) or v.lower().startswith(("http://", "https://", "jdbc:")):
+        return None
+    if _TOKEN_FORMAT.search(v):
+        return None if "EXAMPLE" in v else "real"
+    flat = _squash(v)
+    if not flat or flat in _HEADERS or _CLASS_NAME.fullmatch(v) or _PATH.fullmatch(v):
+        return None
+    if len(v.split()) >= 3 or v.endswith((":", "_", "-", ".")):    # a message, or a prefix of a key
+        return None
+    word = _squash(name)
+    if v.isdigit() and not re.search(r"(?:password|passwd|pwd|secret|passphrase)$", word):
+        return None
+    # a "token" is often the name of one (a header, an attribute, a session key): a real one has digits
+    if _TOKEN_END.search(word) and not word.endswith("secrettoken") and not any(c.isdigit() for c in v) \
+            and (len(v) < 20 or "_" in v or "-" in v):
+        return None
+    if flat in _SAMPLES or _SAMPLE_PART.search(v) or len(set(v)) < 3 or len(v) < 6 or " " in v \
+            or v.isdigit() or flat == word:
+        return "sample"
+    if re.fullmatch(r"[A-Za-z_.\-]+", v) and _SAMPLE_WORD.search(v):
+        return "sample"
+    return "real"
+
+
+def _names_itself(name: str, value: str) -> bool:
+    """A constant that holds the NAME of a parameter or attribute: PASSWORD = "password"."""
+    if any(c.isdigit() for c in value):
+        return False
+    a, b = _squash(name), _squash(value)
+    return bool(b) and (a == b or (bool(re.fullmatch(r"[A-Za-z_.:\-]+", value)) and (b in a or a in b)))
+
+
+def mask(value: str) -> str:
+    return f"'{value[:2] if len(value) > 3 else value[:1]}...' ({len(value)} characters)"
+
+
+# -- collecting -------------------------------------------------------------
+
+class _Out:
+    """One finding per place. JAVA-CRY-004 wins over JAVA-SEC-001, certain over REVIEW."""
+
+    def __init__(self):
+        self.found: dict[tuple[str, int], tuple] = {}
+        self.taken: set[tuple[str, int]] = set()     # places the crypto family reports
+
+    def add(self, check_id, severity, title, text, file, line, confidence):
+        rank = (check_id == "JAVA-CRY-004", confidence is None)
+        old = self.found.get((file, line))
+        if old is None or rank > old[0]:
+            self.found[(file, line)] = (rank, check_id, severity, title, text, confidence)
+
+    def secret(self, name, value, where, file, line, *, confidence=None, why=""):
+        """JAVA-SEC-001 for `value` given to `name`, if the value can be a credential."""
+        verdict = judge(name, value)
+        if verdict is None:
+            return
+        if verdict == "sample":
+            confidence = "REVIEW"
+            why = (why + " The value looks like a sample or a default: check that no running system "
+                         "accepts it.").strip()
+        token = " It has the format of a platform token or key: revoke it." if _TOKEN_FORMAT.search(value) else ""
+        self.add("JAVA-SEC-001", "high" if confidence is None else "medium", "Hardcoded secret or credential",
+                 f"{where} holds the literal value {mask(value)}.{token} Anyone who can read the source or the build "
+                 f"can use it. Load it from the environment or a secret store and change the value. {why}".strip(),
+                 file, line, confidence)
+
+    def findings(self):
+        return [java_finding(check_id, severity, title, text, file, line, confidence=confidence)
+                for (file, line), (_, check_id, severity, title, text, confidence) in sorted(self.found.items())
+                if check_id != "JAVA-SEC-001" or (file, line) not in self.taken]
+
+
+# -- application config -----------------------------------------------------
+
+_URL_USER = re.compile(r"(?i)^[a-z][a-z0-9+.:-]{1,30}://[^/@\s:]{0,100}:([^/@\s]{1,200})@")
+_URL_PARAM = re.compile(r"(?i)[?&;](?:password|pwd)=([^&;\s]{1,200})")
+_DEV_PROFILE = re.compile(r"(?i)(?:^|[-_,&| (])(?:dev|development|test|testing|local|ci|it|e2e|h2|demo)(?:$|[-_,&| )0-9])")
+_DEFAULTED = re.compile(r"\$\{([^${}:]{1,200}):([^${}]{0,500})\}")
+
+
+class _Entry:
+    def __init__(self, cv, key, confidence, why):
+        self.cv, self.key, self.confidence, self.why = cv, key, confidence, why
+        self.value, self.default_of = cv.value.strip(), None
+        m = _DEFAULTED.fullmatch(self.value)
+        if m:
+            self.default_of, self.value = m.group(1), m.group(2).strip()
+            self.confidence = "REVIEW"
+            self.why = (f"{self.why} It is the default behind ${{{self.default_of}}}: it is used where that "
+                        "is not set.").strip()
+
+
+def _config_entries(model) -> dict[str, list]:
+    """{module dir: [_Entry]} of every literal-bearing setting, with what applies in production."""
+    out = {}
+    for module in model.modules:
+        config = model.config_for(module.dir)
+        all_entries = config.entries()
+        active = set()
+        for cv in all_entries:
+            if cv.profile is None and _normal(cv.raw_key) in ("spring.profiles.active", "spring.profiles.include"):
+                active |= {p.strip() for p in cv.value.split(",")}
+        entries = []
+        for cv in all_entries:
+            key = cv.raw_key.partition(".")[2] if cv.raw_key.startswith("%") else cv.raw_key
+            confidence, why = None, ""
+            profile = cv.profile
+            if profile is not None and not (profile in active and not _DEV_PROFILE.search(profile)) \
+                    and not _profile_matches(profile):
+                confidence, why = "REVIEW", f"It is set for the profile '{profile}', not for production."
+            else:
+                winner = config.get(key)
+                if winner is not None and winner is not cv and winner.profile is not None \
+                        and winner.value != cv.value:
+                    confidence, why = "REVIEW", "The production profile replaces this value."
+            entries.append(_Entry(cv, key, confidence, why))
+        out[module.dir] = entries
+    return out
+
+
+def _normal(key: str) -> str:
+    return ".".join(re.sub(r"[_\-]", "", part) for part in key.lower().split("."))
+
+
+def _config_findings(entries: dict, used: dict, out: _Out) -> None:
+    for module_dir, settings in entries.items():
+        for e in settings:
+            cv, value = e.cv, e.value
+            sink = used.get((module_dir, _normal(e.key)))
+            if sink or _signing_name(e.key):
+                size = len(value.encode())
+                if sink and sink[2]:
+                    size = min(size, _decoded(value))
+                need = sink[1] if sink else 32
+                if value and "${" not in value and not _REFERENCE.match(value) and size < need:
+                    confidence = e.confidence if sink and sink[0] else "REVIEW"
+                    note = "" if sink else (" No call that uses it was found: check that it is the key of an HMAC "
+                                            "algorithm.")
+                    _short_key(out, f"The setting '{e.key}'", value, size, need, cv.file, cv.line, confidence,
+                               f"{e.why}{note}")
+                    continue
+            url = _URL_USER.match(value) or _URL_PARAM.search(value)
+            if url:
+                out.secret("password", url.group(1), f"The URL in the setting '{e.key}'", cv.file, cv.line,
+                           confidence=e.confidence, why=e.why)
+                continue
+            if secret_name(e.key):
+                name = e.key.rsplit(".", 1)[-1]
+                name = name if secret_name(name) else e.key
+            elif _TOKEN_FORMAT.search(value):
+                name = "secret"
+            else:
+                continue
+            out.secret(name, value, f"The setting '{e.key}'", cv.file, cv.line, confidence=e.confidence, why=e.why)
+
+
+def _short_key(out, what, value, size, need, file, line, confidence, why=""):
+    out.add("JAVA-CRY-004", "high", "Short or hardcoded HMAC signing secret",
+            f"{what} is the signing secret {mask(value)}, {size} bytes where the algorithm needs {need}. A short "
+            "key can be guessed from one signed token, and a key in the source lets its readers sign tokens and "
+            f"sessions. Use at least {need} random bytes from a secret store. {why}".strip(), file, line, confidence)
+
+
+def _decoded(text: str) -> int:
+    return len(re.sub(r"[^A-Za-z0-9+/_-]", "", text)) * 3 // 4
+
+
+# -- code -------------------------------------------------------------------
+
+_VALUE = re.compile(r"\$\{([^${}:]{1,200})(?::([^${}]{0,500}))?\}")
+_HMAC = {"HMAC256": 32, "HMAC384": 48, "HMAC512": 64, "HS256": 32, "HS384": 48, "HS512": 64}
+_AUTH0 = "com.auth0.jwt.algorithms.Algorithm"
+_JJWT_KEYS = "io.jsonwebtoken.security.Keys"
+_SETTERS = re.compile(r"(?i)^(?:set|with)?(?:password|passwd|pwd|secret|clientsecret|apikey|apisecret|secretkey|"
+                      r"accesskeysecret|secretaccesskey|privatekey|passphrase|credentials|storepassword|keypassword)$")
+# constructors: qualified type -> (argument index of the secret, argument count)
+_CONSTRUCTED = {
+    "org.apache.http.auth.UsernamePasswordCredentials": (1, 2),
+    "org.apache.hc.client5.http.auth.UsernamePasswordCredentials": (1, 2),
+    "org.springframework.security.authentication.UsernamePasswordAuthenticationToken": (1, None),
+    "org.springframework.security.core.userdetails.User": (1, None),
+    "java.net.PasswordAuthentication": (1, 2),
+}
+_CRYPTO_OWNS = {"SecretKeySpec": (0,), "PBEKeySpec": (0,), "PasswordProtection": (0,)}
+
+
+def _unwrap(expr):
+    """(the expression behind the byte conversion, True when it was base64-decoded)."""
+    decoded = False
+    for _ in range(6):
+        if not isinstance(expr, dict):
+            break
+        k, name = expr.get("k"), expr.get("name")
+        if k == "cast":
+            expr = expr.get("e")
+        elif k == "call" and name in ("getBytes", "toCharArray", "trim"):
+            expr = expr.get("obj")
+        elif k == "call" and name in ("decode", "parseBase64Binary", "decodeBase64") and len(expr.get("args") or []) == 1:
+            decoded = True
+            expr = expr["args"][0]
+        else:
+            break
+    return expr, decoded
+
+
+def _ref_name(expr) -> str | None:
+    if not isinstance(expr, dict):
+        return None
+    if expr.get("k") == "name":
+        return expr.get("id")
+    if expr.get("k") == "field":
+        return expr.get("name")
+    return None
+
+
+class _Code:
+    def __init__(self, model, entries: dict, out: _Out):
+        self.model, self.entries, self.out = model, entries, out
+        self.used: dict[tuple[str, str], tuple] = {}     # (module, key) -> (proven, bytes needed, base64 decoded)
+        self._locals: dict[int, dict] = {}
+        self._declared: dict[int, set] = {}
+        self._fields: dict[int, dict] = {}
+        self._types: dict[str, list] | None = None
+
+    # where a value was written
+
+    def locals_of(self, body) -> dict:
+        """{name: (init expression, line)} of the locals that are never assigned again."""
+        got = self._locals.get(id(body))
+        if got is None:
+            got, assigned, declared = {}, set(), set()
+            for n in sites.walk(body.m.body or []):
+                if n.get("k") == "local" and "name" in n:
+                    declared.add(n["name"])
+                if n.get("k") == "local" and n.get("init") is not None:
+                    if n["name"] in got:
+                        assigned.add(n["name"])
+                    got[n["name"]] = (n["init"], n.get("line") or n["init"].get("line"))
+                elif n.get("k") == "assign":
+                    assigned.add(_ref_name(n.get("target")))
+            self._declared[id(body)] = declared
+            got = self._locals[id(body)] = {k: v for k, v in got.items() if k not in assigned}
+        return got
+
+    def declared_locals(self, body) -> set:
+        self.locals_of(body)
+        return self._declared[id(body)]
+
+    def field_of(self, body, expr):
+        name = _ref_name(expr)
+        if name is None or (expr["k"] == "field" and (expr.get("obj") or {}).get("k") != "this"):
+            return None
+        fields = self._fields.get(id(body.t))
+        if fields is None:
+            fields = self._fields[id(body.t)] = {f.name: f for f in body.t.fields}
+        return fields.get(name)
+
+    def source(self, body, expr):
+        """What an expression holds: ("literal", text, file, line, name), ("config", key, default, line) or None."""
+        expr, _ = _unwrap(expr)
+        if not isinstance(expr, dict):
+            return None
+        path = body.f.path
+        if expr.get("k") == "lit":
+            return ("literal", expr["v"], path, expr.get("line"), "") if expr.get("t") == "str" else None
+        name = _ref_name(expr)
+        if name is not None:
+            if expr["k"] == "name":
+                for p in body.m.params:
+                    if p.name == name:
+                        return self.from_value(body, p.annotations, p.line)
+                local = self.locals_of(body).get(name)
+                if local is not None:
+                    init, line = local
+                    init, _ = _unwrap(init)
+                    values = sites.strings(body, init, self.model) if init.get("k") != "name" else None
+                    if init.get("k") == "lit" and init.get("t") == "str":
+                        values = [init["v"]]
+                    if values and len(values) == 1:
+                        return "literal", values[0], path, line, name
+                    return self.source(body, init) if init.get("k") == "field" else None
+                if name in self.declared_locals(body):
+                    return None
+            field = self.field_of(body, expr)
+            if field is not None:
+                got = self.from_value(body, field.annotations, field.line)
+                if got:
+                    return got
+                # an assignment from a parameter carries its @Value (constructor injection)
+                for n in self.assigned(body.t, name):
+                    for p in n[0].params:
+                        if p.name == n[1]:
+                            got = self.from_value(body, p.annotations, p.line)
+                            if got:
+                                return got
+                init = field.init
+                if isinstance(init, dict) and init.get("k") == "lit" and init.get("t") == "str":
+                    return "literal", init["v"], path, field.line, name
+        values = sites.strings(body, expr, self.model)
+        if values and len(values) == 1:
+            line, file = expr.get("line"), path
+            declared = self.declaration(body, expr)
+            if declared:
+                file, line = declared
+            return "literal", values[0], file, line, name or ""
+        return None
+
+    def declaration(self, body, expr):
+        """(file, line) of the constant a name or `Type.NAME` refers to."""
+        field = self.field_of(body, expr)
+        if field is not None:
+            return body.f.path, field.line
+        if expr.get("k") == "field":
+            if self._types is None:
+                self._types = {}
+                for f in self.model.files:
+                    for t in iter_types(f):
+                        self._types.setdefault(t.name, []).append((f, t))
+            for f, t in self._types.get(_ref_name(expr.get("obj")), ()):
+                for fld in t.fields:
+                    if fld.name == expr.get("name"):
+                        return f.path, fld.line
+        return None
+
+    def assigned(self, t, field_name):
+        """(constructor, name) of each `this.field = name` in the constructors of `t`."""
+        for m in t.methods:
+            if m.is_constructor:
+                for n in sites.walk(m.body or []):
+                    if n.get("k") == "assign" and _ref_name(n.get("target")) == field_name \
+                            and (n.get("value") or {}).get("k") == "name":
+                        yield m, n["value"]["id"]
+
+    def from_value(self, body, annotations, line):
+        a = sites.annotation(annotations, "Value")
+        values = sites.strings(body, (a.args or {}).get("value"), self.model) if a else None
+        m = _VALUE.fullmatch(values[0].strip()) if values else None
+        return ("config", m.group(1), m.group(2), line) if m else None
+
+    # declarations
+
+    def declarations(self) -> None:
+        for f in self.model.files:
+            for t in iter_types(f):
+                for field in t.fields:
+                    constant = t.kind == "interface" or {"static", "final"} <= field.modifiers
+                    self.declared(f, t, None, field.name, field.init, field.line, field.annotations, constant)
+                for m in t.methods:
+                    for p in m.params:
+                        self.declared(f, t, m, p.name, None, p.line, p.annotations, False)
+                self.annotated(f, t.annotations)
+                for x in (*t.fields, *t.methods):
+                    self.annotated(f, x.annotations)
+        for body in sites.bodies(self.model):
+            if body.m.name.startswith("<field "):
+                continue
+            for n in sites.walk(body.m.body or []):
+                k = n.get("k")
+                if k == "local" and n.get("init") is not None:
+                    self.declared(body.f, body.t, body.m, n["name"], n["init"], n.get("line") or body.m.line, [], False)
+                elif k == "assign" and n.get("op") == "=":
+                    name = _ref_name(n.get("target"))
+                    if name:
+                        self.declared(body.f, body.t, body.m, name, n.get("value"), n.get("line") or body.m.line,
+                                      [], False)
+                elif k == "call" and n.get("name") == "equals" and len(n.get("args") or []) == 1:
+                    self.compared(body, n)
+
+    def declared(self, f, t, m, name, init, line, annotations, constant) -> None:
+        for annotation_name, key in (("Value", "value"), ("ConfigProperty", "defaultValue")):
+            a = sites.annotation(annotations, annotation_name)
+            expr = (a.args or {}).get(key) if a else None
+            values = self.model.index.string_values(expr, f, t) if expr else None
+            if not values:
+                continue
+            text = values[0].strip()
+            match = _VALUE.fullmatch(text) if annotation_name == "Value" else None
+            if match:
+                setting, default = match.group(1), match.group(2)
+                if default and (secret_name(setting) or secret_name(name)):
+                    self.out.secret(name if secret_name(name) else setting, default,
+                                    f"The default of @Value(\"${{{setting}}}\")", f.path, a.line, confidence="REVIEW",
+                                    why="The default is used wherever the setting is missing.")
+            elif annotation_name == "ConfigProperty":
+                if secret_name(name):
+                    self.out.secret(name, text, f"The defaultValue of @ConfigProperty on '{name}'", f.path, a.line,
+                                    confidence="REVIEW", why="The default is used where the setting is missing.")
+            elif "${" not in text and not text.startswith("#{") and secret_name(name):
+                self.out.secret(name, text, f"@Value on '{name}'", f.path, a.line)
+        if init is None or not secret_name(name):
+            return
+        expr, _ = _unwrap(init)
+        if not isinstance(expr, dict) or expr.get("k") not in ("lit", "bin"):
+            return
+        values = [expr["v"]] if expr.get("k") == "lit" and expr.get("t") == "str" else \
+            self.model.index.string_values(expr, f, t, m) if expr.get("k") == "bin" else None
+        if not values or len(values) != 1 or (constant and _names_itself(name, values[0])):
+            return
+        self.out.secret(name, values[0], f"'{name}'", f.path, line)
+
+    def annotated(self, f, annotations) -> None:
+        """Attributes such as @DataSourceDefinition(password = "...")."""
+        for a in annotations:
+            for key, expr in (a.args or {}).items():
+                if key != "value" and secret_name(key) and expr.get("k") == "lit" and expr.get("t") == "str":
+                    self.out.secret(key, expr["v"], f"@{a.name}({key} = ...)", f.path, expr.get("line") or a.line)
+
+    def compared(self, body, call) -> None:
+        sides = [call.get("obj"), call["args"][0]]
+        for literal, other in (sides, sides[::-1]):
+            other, _ = _unwrap(other)
+            name = _ref_name(other) or (other or {}).get("name") or ""
+            if (literal or {}).get("k") == "lit" and literal.get("t") == "str" and secret_name(name) \
+                    and not _names_itself(name, literal["v"]):
+                self.out.secret(name, literal["v"], f"The comparison with '{name}'", body.f.path,
+                                call.get("line") or body.m.line, confidence="REVIEW",
+                                why="A credential compared with a literal is a password written into the code.")
+
+    # calls
+
+    def calls(self) -> None:
+        for body in sites.bodies(self.model):
+            for site in body.calls:
+                if site.node["k"] == "new":
+                    self.created(site)
+                else:
+                    self.called(site)
+
+    def given(self, site, expr, name, what, *, confidence=None, why="") -> None:
+        """A credential passed to a call."""
+        expr, _ = _unwrap(expr)
+        if not isinstance(expr, dict) or expr.get("k") not in ("lit", "name", "field", "bin"):
+            return
+        ref = _ref_name(expr)
+        got = self.source(site.body, expr)
+        if not got or got[0] != "literal":
+            return
+        value = re.sub(r"^\{[\w-]{1,20}\}", "", got[1])
+        file, line = got[2], got[3] or site.line
+        if ref is not None and secret_name(ref):
+            if not _names_itself(ref, value):
+                return                              # reported where it is declared
+            file, line = site.file, site.line       # skipped there as a name, but used as the value here
+        self.out.secret(name, value, what, file, line, confidence=confidence, why=why)
+
+    def created(self, site) -> None:
+        if site.name in _CRYPTO_OWNS:
+            self.crypto_owned(site, site.args)
+            return
+        for qualified, (index, count) in _CONSTRUCTED.items():
+            if site.name == qualified.rsplit(".", 1)[-1] and site.on(qualified) and len(site.args) > index \
+                    and (count is None or len(site.args) == count):
+                self.given(site, site.args[index], "password", f"The password of new {site.name}(...)")
+        if site.name in ("MACSigner", "MACVerifier") and len(site.args) == 1:
+            self.signing(site, site.args[0], 32, site.on("com.nimbusds.jose.crypto." + site.name), False)
+
+    def crypto_owned(self, site, args) -> None:
+        for index in _CRYPTO_OWNS[site.name]:
+            if len(args) > index:
+                got = self.source(site.body, args[index])
+                if got and got[0] == "literal":
+                    self.out.taken.add((got[2], got[3] or site.line))
+                elif got:
+                    self.config_use(site, got, 32, False, False)
+
+    def called(self, site) -> None:
+        name, args = site.name, site.args
+        if name in _HMAC and len(args) == 1:
+            if site.on(_AUTH0):
+                self.signing(site, args[0], _HMAC[name], True, False)
+        elif name == "hmacShaKeyFor" and len(args) == 1:
+            self.signing(site, args[0], 32, site.on(_JJWT_KEYS), False)
+        elif name in ("signWith", "setSigningKey", "verifyWith") and args:
+            self.jjwt(site)
+        elif name == "getConnection" and len(args) == 3:
+            if site.on("java.sql.DriverManager"):
+                self.given(site, args[2], "password", "The password of DriverManager.getConnection")
+        elif name in ("load", "getKey", "store", "setKeyEntry"):
+            for a in args:
+                if a.get("k") == "call" and a.get("name") == "toCharArray":
+                    got = self.source(site.body, a)
+                    if got and got[0] == "literal":
+                        self.out.taken.add((got[2], got[3] or site.line))
+        elif name == "setBasicAuth" and len(args) >= 2 or name in ("basicAuth", "basicAuthentication") and len(args) >= 2:
+            self.given(site, args[1], "password", f"The password of {name}(...)")
+        elif name == "basic" and len(args) >= 2 and site.on("okhttp3.Credentials"):
+            self.given(site, args[1], "password", "The password of Credentials.basic(...)")
+        elif name in ("setBearerAuth", "bearerAuth") and len(args) == 1:
+            self.given(site, args[0], "accesstoken", f"The token of {name}(...)")
+        elif name in ("getOrDefault", "getProperty") and len(args) == 2:
+            self.defaulted(site, args[0], args[1])
+        elif name == "orElse" and len(args) == 1:
+            for n in sites.walk(site.node.get("obj") or {}):
+                if n.get("k") == "call" and n.get("name") in ("getenv", "getProperty") and n.get("args"):
+                    self.defaulted(site, n["args"][0], args[0])
+                    break
+        elif name == "encode" and len(args) == 1:
+            outer = next((n.get("name") for n in site.inside if n.get("k") == "call"), "")
+            if _SETTERS.match(outer) or site.on("org.springframework.security.crypto.password.PasswordEncoder",
+                                                "org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder"):
+                self.given(site, args[0], "password", "The password given to the password encoder")
+        elif len(args) == 1 and _SETTERS.match(name):
+            what = re.sub(r"^(?:set|with)", "", name)
+            self.given(site, args[0], what, f"The argument of {name}(...)")
+        elif name in ("put", "add", "param", "setParameter", "addFormDataPart") and len(args) == 2:
+            key = sites.strings(site, args[0], self.model)
+            if key and secret_name(key[0]):
+                self.given(site, args[1], key[0], f"The value put under '{key[0]}'", confidence="REVIEW",
+                           why="Check that this value is used as a credential.")
+        elif name in ("header", "setHeader", "addHeader", "defaultHeader", "setRequestProperty") and len(args) == 2:
+            key = sites.strings(site, args[0], self.model)
+            got = self.source(site.body, args[1])
+            if key and key[0].lower() == "authorization" and got and got[0] == "literal":
+                m = re.match(r"(?i)(?:bearer|basic|token|apikey)\s+(\S+)$", got[1])
+                if m:
+                    self.out.secret("secret", m.group(1), "The Authorization header", got[2], got[3] or site.line)
+
+    def defaulted(self, site, key_expr, value_expr) -> None:
+        key = sites.strings(site, key_expr, self.model)
+        value = sites.strings(site, value_expr, self.model)
+        if key and value and len(value) == 1 and secret_name(key[0]):
+            self.out.secret(key[0], value[0], f"The fallback for '{key[0]}'", site.file, site.line,
+                            confidence="REVIEW", why="The fallback is used wherever the variable or property is "
+                                                     "not set.")
+
+    def jjwt(self, site) -> None:
+        args = site.args
+        algorithm = next((a.get("name") or a.get("id") for a in args
+                          if a.get("k") in ("field", "name") and (a.get("name") or a.get("id")) in _HMAC), None)
+        key = args[0]
+        if len(args) == 2:      # signWith(SignatureAlgorithm.HS256, key) or signWith(key, Jwts.SIG.HS256)
+            key = args[1] if (args[0].get("name") or args[0].get("id")) in _HMAC else args[0]
+        proven = any(_mentions_jjwt(n) for n in (site.node, *site.inside)) and \
+            any(imp.startswith("io.jsonwebtoken.") for imp in site.body.f.imports)
+        _, decoded = _unwrap(key)
+        self.signing(site, key, _HMAC.get(algorithm, 32), proven, not decoded and _is_string(site, key, self))
+
+    def signing(self, site, expr, need, proven, base64_string) -> None:
+        inner, decoded = _unwrap(expr)
+        got = self.source(site.body, inner)
+        if got is None:
+            return
+        if got[0] == "config":
+            self.config_use(site, got, need, proven, decoded or base64_string)
+            return
+        _, value, file, line, _name = got
+        line = line or site.line
+        if _REFERENCE.match(value) or "${" in value or not value:
+            return
+        size = _decoded(value) if decoded or base64_string else len(value.encode())
+        where = f"The key of {site.name}(...) at line {site.line}"
+        confidence = None if proven else "REVIEW"
+        why = "" if proven else "The signing library could not be proven: check what this call does with the key."
+        if size < need:
+            _short_key(self.out, where, value, size, need, file, line, confidence, why)
+        else:
+            self.out.add("JAVA-CRY-004", "high", "Short or hardcoded HMAC signing secret",
+                         f"{where} is a literal in the source, {mask(value)}. Anyone who can read the code can sign "
+                         f"tokens and sessions that this application accepts. Load the key from a secret store and "
+                         f"change it. {why}".strip(), file, line, confidence)
+
+    def config_use(self, site, got, need, proven, base64_string) -> None:
+        """A signing key read from a setting: judged on the literal in the config."""
+        _, setting, default, line = got
+        module = self.model.module_of(site.file).dir
+        wanted = _normal(setting)
+        self.used[(module, wanted)] = (proven, need, base64_string)
+        if default and not any(_normal(e.key) == wanted for e in self.entries.get(module, ())):
+            size = _decoded(default) if base64_string else len(default.encode())
+            if size < need:
+                _short_key(self.out, f"The default of ${{{setting}}}", default, size, need, site.file, line, "REVIEW",
+                           "The default is used wherever the setting is missing.")
+
+
+def _mentions_jjwt(node) -> bool:
+    for n in sites.walk(node.get("obj") or {}):
+        if n.get("k") == "name" and n.get("id") == "Jwts":
+            return True
+    return False
+
+
+def _is_string(site, expr, code) -> bool:
+    """JJWT's deprecated signWith/setSigningKey(String) base64-decodes the string."""
+    if site.name == "verifyWith":
+        return False
+    if (expr or {}).get("k") == "lit":
+        return expr.get("t") == "str"
+    if site.body.type_of(expr) == "java.lang.String":
+        return True
+    name = _ref_name(expr)
+    field = code.field_of(site.body, expr) if name else None
+    return field is not None and field.type == "String"
+
+
+# -- JAVA-CRY-003 -----------------------------------------------------------
+
+_HTTP = re.compile(r"(?i)http://(?:([^/@\s?#]{1,200})@)?(\[[0-9a-fA-F:]{2,45}\]|[^/:\s?#\[\]]{1,253})")
+_AUTH_CALLS = {"setBasicAuth", "setBearerAuth", "basicAuth", "bearerAuth", "basicAuthentication",
+               "BasicAuthenticationInterceptor", "BasicAuthentication", "UsernamePasswordCredentials"}
+_HEADER_CALLS = {"header", "setHeader", "addHeader", "defaultHeader", "setRequestProperty", "add", "set",
+                 "addRequestProperty", "BasicHeader"}
+_FORM_CALLS = {"add", "put", "param", "setParameter", "addFormDataPart", "addParameter", "BasicNameValuePair"}
+_CRED_FIELDS = {"password", "passwd", "clientsecret", "token", "accesstoken", "refreshtoken", "apikey"}
+
+
+def _http_url(body, expr, code):
+    """(host, user info) when the expression is, or starts with, a fixed plain http:// URL."""
+    if not isinstance(expr, dict):
+        return None
+    if expr.get("k") == "call" and expr.get("name") in ("create", "parse", "get", "of") and len(expr.get("args") or []) == 1:
+        expr = expr["args"][0]
+    prefix_only = False
+    while expr.get("k") == "bin":
+        whole = sites.strings(body, expr, code.model)
+        if whole:
+            break
+        expr, prefix_only = expr.get("l") or {}, True
+    local = code.locals_of(body).get(expr.get("id")) if expr.get("k") == "name" else None
+    if local:
+        expr = local[0]
+    values = sites.strings(body, expr, code.model)
+    for value in values or ():
+        m = _HTTP.match(value)
+        # a host that the next part of the string could still extend is not known
+        if m and (not prefix_only or len(value) > m.end()):
+            return m.group(2), m.group(1)
+    return None
+
+
+def _credential(site, code) -> bool:
+    name, args = site.name, site.args
+    if name in _AUTH_CALLS:
+        return bool(args)
+    if not args:
+        return False
+    first = args[0]
+    key = sites.strings(site, first, code.model)
+    key = key[0] if key else ("authorization" if _ref_name(first) == "AUTHORIZATION" else "")
+    if name in _HEADER_CALLS and key.lower() == "authorization":
+        return len(args) >= 2
+    return name in _FORM_CALLS and len(args) >= 2 and _squash(key) in _CRED_FIELDS
+
+
+def _names(node) -> set:
+    return {n["id"] for n in sites.walk(node) if n.get("k") == "name"} | \
+        {n["name"] for n in sites.walk(node) if n.get("k") == "local" and "name" in n}
+
+
+def _statements(body) -> list:
+    """(ids of the nodes, local names used) of each simple statement of a body."""
+    fields = {f.name for f in body.t.fields}
+    out = []
+    for s in sites.walk(body.m.body or []):
+        if s.get("k") in ("local", "expr", "return", "throw"):
+            out.append(({id(n) for n in sites.walk(s)}, _names(s) - fields))
+    return out
+
+
+def _linked(statements, url_site, creds) -> bool:
+    """The URL and a credential are in one fluent chain or statement, or share a local variable."""
+    url = id(url_site.node)
+    nodes = {id(c.node) for c in creds}
+    if any(url in ids and ids & nodes for ids, _ in statements):
+        return True
+    reach = set().union(*(names for ids, names in statements if url in ids))
+    for _ in range(4):      # builder -> request -> call: a few hops are enough
+        for _ids, names in statements:
+            if names & reach:
+                reach |= names
+    return any(names & reach for ids, names in statements if ids & nodes)
+
+
+def _plain_http(code, out) -> None:
+    for body in sites.bodies(code.model):
+        urls, creds = [], []
+        for site in body.calls:
+            if _credential(site, code):
+                creds.append(site)
+            for a in site.args[:2]:
+                got = _http_url(body, a, code)
+                if got and not (site.name in ("create", "parse", "get", "of") and len(site.args) == 1):
+                    urls.append((site, got))
+                    break
+        statements = None
+        for site, (host, user) in urls:
+            flat = host.strip("[]").lower()
+            if flat in ("localhost", "0.0.0.0", "::1") or flat.startswith("127."):
+                continue
+            own = bool(user) and ":" in user
+            if not own and not creds:
+                continue
+            inside_network = "." not in flat and ":" not in flat or flat.endswith((".local", ".internal", ".svc"))
+            if statements is None:
+                statements = _statements(body)
+            linked = own or _linked(statements, site, creds)
+            confidence = None if linked and not inside_network else "REVIEW"
+            why = ""
+            if inside_network:
+                why = (" The host looks like a name inside one network or container setup: check whether the "
+                       "traffic can leave a trusted link or a TLS proxy.")
+            elif not linked:
+                why = (" The URL and the credential are in the same method, but it could not be shown that they "
+                       "go out in the same request: check that.")
+            out.add("JAVA-CRY-003", "low" if inside_network else "high", "Credentials sent over plain HTTP",
+                    f"A request to http://{host} carries credentials ({'in the URL' if own else 'header or form'}). "
+                    f"Anyone on the path can read them. Use https.{why}", site.file, site.line, confidence)
+
+
+def check(model, routes) -> list:
+    out = _Out()
+    entries = _config_entries(model)
+    code = _Code(model, entries, out)
+    code.declarations()
+    code.calls()
+    _plain_http(code, out)
+    _config_findings(entries, code.used, out)
+    return out.findings()
