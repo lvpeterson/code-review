@@ -49,6 +49,9 @@ def _expect(findings, rule, expected, js_mode):
     ("res.download(req.query.f, 'a.txt', { root: BASE });", None),
     ("res.sendFile(req.query.f, { root: req.query.d });", "certain"),
     ("fs.unlink(req.file.path, () => {});", None),
+    ("const f = req.files[0];\nfs.unlink(f.path, () => {});", None),
+    ("fs.unlink(req.body.file.path, () => {});", "certain"),
+    ("const { file } = req.body;\nfs.unlink(file.path, () => {});", "certain"),
     ("const p = path.resolve(BASE, req.query.f);\nif (!p.startsWith(BASE)) return res.end();\nfs.readFileSync(p);",
      "review"),
     ("const p = path.resolve(BASE, req.query.f);\nif (!p.startsWith(BASE + path.sep)) return res.end();\n"

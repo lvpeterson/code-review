@@ -661,8 +661,10 @@ def _parsed_pathname(scope: Scope, e, depth: int = 0) -> bool:
     return False
 
 
-# where an upload library put the file
-_GENERATED = re.compile(r"(^|\.)files?(\.[A-Za-z_]\w*|\.\*)*\.(path|destination|filename|tempFilePath|filepath)$")
+# Where an upload library put the file: only on the objects the library fills, never on a field of the body
+# that happens to be called `file`.
+_GENERATED = re.compile(r"^((req|request|ctx|ctx\.request)\.files?|@UploadedFiles?\(\) \w+)(\.\w+|\.\*)*"
+                        r"\.(path|destination|filename|tempFilePath|filepath)$")
 
 
 def _judge_path(model, flow, call) -> Optional[Verdict]:
@@ -673,7 +675,7 @@ def _judge_path(model, flow, call) -> Optional[Verdict]:
     severity = "medium" if member.removesuffix("Sync") in _LOOKUPS else "high"
     doubts: tuple = ()
     source = flow.source[2]
-    if _GENERATED.search(source):
+    if _GENERATED.search(flow.source[2]):
         return None  # the client does not choose it
     if re.search(r"\.files?\b.*\.originalname$", source):
         doubts = ("multer removes the directories from the file name unless `preservePath` is set",)
