@@ -1,0 +1,113 @@
+"""Devise redirects to what a path hook returns: each such value is judged as a `redirect_to` target."""
+import pytest
+
+from test_rb_entries import routes
+from test_rb_rules_taint import engine, taint_of, verdicts
+
+APP = "app/controllers/application_controller.rb"
+LOCK = "GEM\n  specs:\n    rails (6.1.0)\n    devise (4.9.0)\n"
+NAMES = ["after_sign_in_path_for", "after_sign_out_path_for", "after_sign_up_path_for",
+         "after_inactive_sign_up_path_for", "after_update_path_for", "after_resetting_password_path_for",
+         "after_confirmation_path_for", "after_omniauth_failure_path_for", "after_accept_path_for",
+         "after_invite_path_for"]
+
+
+def hook(body, name="after_sign_in_path_for", extra=""):
+    return ("class ApplicationController < ActionController::Base\n"
+            f"  def {name}(resource)\n{body}\n  end\n{extra}\nend\n")
+
+
+def app(tmp_path, source, lock=LOCK, files=None):
+    return engine(tmp_path, {"Gemfile.lock": lock, APP: source,
+                             "config/routes.rb": routes('  devise_for :users\n  root to: "home#index"'),
+                             **(files or {})})
+
+
+def found(tmp_path, body, **kw):
+    return verdicts(taint_of(app(tmp_path, hook(body), **kw)))
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_each_hook_is_a_redirect_target(tmp_path, name):
+    got = taint_of(app(tmp_path, hook("    params[:next]", name)))
+    assert verdicts(got) == [("RB-REDIR-001", None)]
+    assert name in got[0].description
+
+
+@pytest.mark.parametrize("body", [
+    "    params[:next] || root_path",
+    "    stored_location_for(resource) || params[:next] || super",
+    "    return params[:next] if params[:next].present?\n    super",
+    "    params[:next] ? params[:next] : root_path",
+    "    if params[:next]\n      params[:next]\n    else\n      root_path\n    end",
+    "    path = params[:next]\n    path",
+    "    path = params[:next]",
+    "    [1].each { return params[:next] }\n    root_path",
+    "    case params[:k]\n    when 'a' then params[:next]\n    else root_path\n    end",
+    "    back\n  end\n  def back\n    params[:next]",
+])
+def test_every_returned_value_counts(tmp_path, body):
+    assert [v[0] for v in found(tmp_path, body)] == ["RB-REDIR-001"]
+
+
+@pytest.mark.parametrize("body", [
+    "    stored_location_for(resource) || root_path",
+    "    stored_location_for(resource) || super",
+    "    '/dashboard'",
+    "    root_path",
+    "    root_path(tab: params[:tab])",
+    "    params[:tab] ? root_path : '/b'",
+    "    \"/posts/#{params[:id]}\"",
+    "    resource",
+    "    x = params[:next]\n    root_path",
+    "    return params[:next] if ['/a', '/b'].include?(params[:next])\n    root_path",
+])
+def test_harmless_returns_are_quiet(tmp_path, body):
+    assert found(tmp_path, body) == []
+
+
+def test_without_devise_the_name_means_nothing(tmp_path):
+    assert found(tmp_path, "    params[:next]", lock="GEM\n  specs:\n    rails (6.1.0)\n") == []
+
+
+def test_another_method_name_is_quiet(tmp_path):
+    assert verdicts(taint_of(app(tmp_path, hook("    params[:next]", "after_save_path_for")))) == []
+
+
+def test_rails_7_refuses_other_hosts_so_review(tmp_path):
+    lock = LOCK.replace("6.1.0", "7.1.0")
+    assert found(tmp_path, "    params[:next]", lock=lock) == [("RB-REDIR-001", "REVIEW")]
+
+
+@pytest.mark.parametrize("files", [
+    {"app/controllers/concerns/sends.rb": "module Sends\n  def after_sign_in_path_for(r)\n    params[:next]\n  end\nend\n",
+     APP: "class ApplicationController < ActionController::Base\n  include Sends\nend\n"},
+    {"app/controllers/users/sessions_controller.rb":
+     "class Users::SessionsController < Devise::SessionsController\n  protected\n\n"
+     "  def after_sign_in_path_for(r)\n    params[:next]\n  end\nend\n"},
+], ids=["concern", "devise controller"])
+def test_a_concern_and_a_devise_controller(tmp_path, files):
+    source = files.pop(APP, "class ApplicationController < ActionController::Base\nend\n")
+    assert verdicts(taint_of(app(tmp_path, source, files=files))) == [("RB-REDIR-001", None)]
+
+
+def test_a_controller_devise_is_not_known_to_call_is_review(tmp_path):
+    other = {"app/controllers/things_controller.rb":
+             "class ThingsController < ApplicationController\n  def after_sign_in_path_for(r)\n"
+             "    params[:next]\n  end\nend\n"}
+    source = "class ApplicationController < ActionController::Base\nend\n"
+    assert verdicts(taint_of(app(tmp_path, source, files=other))) == [("RB-REDIR-001", "REVIEW")]
+
+
+def test_once_per_place_whatever_the_routes(tmp_path):
+    source = hook("    params[:next]")
+    files = {"app/controllers/posts_controller.rb":
+             "class PostsController < ApplicationController\n  def a\n  end\n  def b\n  end\nend\n",
+             "config/routes.rb": routes('  devise_for :users\n  get "a", to: "posts#a"\n  get "b", to: "posts#b"')}
+    assert verdicts(taint_of(app(tmp_path, source, files=files))) == [("RB-REDIR-001", None)]
+
+
+def test_a_value_from_a_variable_set_elsewhere_is_named(tmp_path):
+    source = hook("    @back || root_path", extra="  before_action { @back = params[:back] }")
+    eng = app(tmp_path, source)
+    assert any("@back" in reason for _, _, reason in eng.gaps)

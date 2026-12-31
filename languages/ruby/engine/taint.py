@@ -39,6 +39,7 @@ class Hit:
     flow: Flow
     review: bool
     why: str = ""
+    rooted: bool = False        # no route leads here, yet a library is known to run it
 
 
 @dataclass

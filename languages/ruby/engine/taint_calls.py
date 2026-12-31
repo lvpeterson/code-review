@@ -30,7 +30,7 @@ CONTENT = "__content_"
 # calls whose result is thrown away and that are no check of what they are given
 _NO_CHECK = frozenset(("__rb_body __rb_body_unsure puts print p pp log debug info warn error fatal render redirect_to "
                        "redirect head halt body raise fail send_file send_data respond_to create create! save save! "
-                       "update update! insert perform_later perform_async deliver_later deliver_now set_header "
+                       "update update! insert __devise_redirect__ perform_later perform_async deliver_later deliver_now set_header "
                        "expires_in fresh_when stale? content_type status headers URI String Array Hash format sprintf __rb_out __rb_raw content_for provide").split())
 _VALIDATOR = re.compile(r"(validate|check|verify|assert|ensure|authorize|sanitize|restrict)")
 

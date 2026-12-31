@@ -73,7 +73,7 @@ def _doubt(hit, run) -> str:
     if hit.kind == "path" and any("original_filename" in t for _, _, t in hit.flow.path):
         return "Rack strips the folders from an upload's name"
     if run is None:
-        return "no route reaches this code"
+        return "" if hit.rooted else "no route reaches this code"
     if hit.kind == "html" and run.run.framework == "grape":
         return "the response of a Grape API is not rendered as HTML by default"
     if any(detail == v or detail.startswith(v + "[") for v in run.run.validated):
