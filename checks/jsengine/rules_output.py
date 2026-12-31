@@ -64,7 +64,8 @@ def _start(scope: Scope, e) -> dict:
     e = scope.follow(e)
     if e.get("k") != "name":
         return e
-    _, nodes = scope.binding(e.get("id"))
+    _, decls = scope.binding(e.get("id"))
+    nodes = decls.nodes
     inits = [d.get("init") for d in nodes if d.get("k") == "var" and d.get("name") == e.get("id")]
     moved = any(d.get("k") in ("assign", "assignx") and render(d.get("target")) == e.get("id") for d in nodes)
     return inits[0] if len(inits) == 1 and not moved and _strip(inits[0]).get("k") in ("obj", "arr") else e
@@ -101,7 +102,7 @@ def _escaper(scope: Scope, callee: dict, depth: int = 0) -> bool:
     found = resolve_function(scope.model, scope.rel, callee, scope.functions[0])
     if found is None:
         name = callee.get("id") if callee.get("k") == "name" else None
-        return name in _GLOBAL_ESCAPERS and scope.binding(name) == (None, []) and not any(
+        return name in _GLOBAL_ESCAPERS and not scope.binding(name)[1] and not any(
             n.get("local") == name for i in scope.model.ir[scope.rel].imports for n in i.names)
     rel, fn = found
     inner = Scope(scope.model, rel, fn.line)
