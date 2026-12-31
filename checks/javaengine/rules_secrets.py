@@ -189,7 +189,8 @@ def _names_itself(name: str, value: str) -> bool:
 
 
 def mask(value: str) -> str:
-    return f"'{value[:2] if len(value) > 3 else value[:1]}...' ({len(value)} characters)"
+    shown = 2 if len(value) > 3 else 1 if len(value) > 1 else 0
+    return f"'{value[:shown]}...' ({len(value)} characters)"
 
 
 # -- collecting -------------------------------------------------------------
@@ -208,9 +209,8 @@ class _Out:
     line are both kept. Of two secret findings certain wins over REVIEW, then JAVA-CRY-004 over JAVA-SEC-001."""
 
     def __init__(self):
-        self.found: dict[tuple[str, int, bool], tuple] = {}
-        self.values: dict[tuple[str, int, bool], dict] = defaultdict(dict)    # every value of a place: its best rank
-        self.taken: set[tuple[str, int]] = set()      # places the crypto family reports
+        self.found: dict[tuple[str, int, bool], dict] = defaultdict(dict)     # place: {value: its strongest}
+        self.taken: set[tuple[str, int, str]] = set()      # values the crypto family reports, where it does
         self.replaced: set[tuple[str, int]] = set()   # initial values of fields that something else sets
         self.reported: dict[tuple[str, str], list] = defaultdict(list)     # (file, value): [(line, certain)]
 
@@ -224,11 +224,9 @@ class _Out:
             self.reported[(file, value)].append((line, confidence is None))
         key = (file, line, check_id == "JAVA-CRY-003")
         rank = (confidence is None, check_id == "JAVA-CRY-004")
-        if value is not None:
-            self.values[key][value] = max(rank, self.values[key].get(value, rank))
-        old = self.found.get(key)
+        old = self.found[key].get(value)
         if old is None or rank > old[0]:
-            self.found[key] = (rank, check_id, severity, title, text, confidence, value)
+            self.found[key][value] = (rank, check_id, severity, title, text, confidence)
 
     def known(self, value, file, line, certain, literal_lines) -> bool:
         """This literal is already reported, at least as strongly: on its line, or a line or two away at the
@@ -256,16 +254,20 @@ class _Out:
 
     def findings(self, model):
         out, texts = [], {}
-        for key, (rank, check_id, severity, title, text, confidence, first) in sorted(self.found.items()):
+        for key, entries in sorted(self.found.items()):
             file, line, _ = key
-            if check_id == "JAVA-SEC-001" and (file, line) in self.taken:
+            entries = {v: e for v, e in entries.items()
+                       if e[1] != "JAVA-SEC-001" or (file, line, v) not in self.taken}
+            if not entries:
                 continue
-            for other in self.values[key]:
+            first = max(entries, key=lambda v: entries[v][0])
+            rank, check_id, severity, title, text, confidence = entries[first]
+            for other in entries:
                 if other != first:
                     token = _REVOKE if _TOKEN_FORMAT.search(other) and judge("secret", other) == "real" else ""
                     text += f" Another secret on this line: {mask(other)}.{token}"
             # an older finding may go only for a value that is reported here as strongly as this finding
-            values = {v for v, best in self.values[key].items() if best == rank}
+            values = {v for v, e in entries.items() if v is not None and e[0] == rank}
             finding = java_finding(check_id, severity, title, text, file, line, confidence=confidence)
             if check_id != "JAVA-CRY-003" and file.endswith(".java"):
                 if file not in texts:
@@ -827,7 +829,7 @@ class _Code:
             if len(args) > index:
                 got = self.source(site.body, args[index])
                 if got and got[0] == "literal":
-                    self.out.taken.add((got[2], got[3] or site.line))
+                    self.out.taken.add((got[2], got[3] or site.line, got[1]))
                 elif got:
                     self.config_use(site, got, 32, False, False)
 
@@ -848,7 +850,7 @@ class _Code:
                 if a.get("k") == "call" and a.get("name") == "toCharArray":
                     got = self.source(site.body, a)
                     if got and got[0] == "literal":
-                        self.out.taken.add((got[2], got[3] or site.line))
+                        self.out.taken.add((got[2], got[3] or site.line, got[1]))
         elif name == "setBasicAuth" and len(args) >= 2 or name in ("basicAuth", "basicAuthentication") and len(args) >= 2:
             self.given(site, args[1], "password", f"The password of {name}(...)")
         elif name == "basic" and len(args) >= 2 and site.on("okhttp3.Credentials"):
