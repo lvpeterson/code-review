@@ -2436,7 +2436,7 @@ class _Walk:
         if sink.cls not in OLD_CLASSES:
             value = self.stamp(value)
         # one hit per line and rule, and apart from it one for flows that need review
-        key = (file, line, sink.rule, method_key, value.via_unknown or value.truncated, value.built_url)
+        key = (file, line, sink.rule, method_key, value.built_url, value.via_unknown or value.truncated)
         old = self.hits.get(key)
         if old is not None:
             value = Taint.merge(old.taint, value)
