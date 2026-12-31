@@ -58,6 +58,8 @@ _SQL = [
     ("npm:knex", _on("knex", "raw whereRaw andWhereRaw orWhereRaw orderByRaw groupByRaw havingRaw "
                              "orHavingRaw joinRaw fromRaw")),
     ("npm:@prisma/client", _on("PrismaClient", "$queryRawUnsafe $executeRawUnsafe") + " Prisma.raw"),
+    ("npm:@clickhouse/client", _on("createClient", "query exec command")),
+    ("npm:@clickhouse/client-web", _on("createClient", "query exec command")),
     ("npm:typeorm", _on("DataSource Connection EntityManager Repository QueryRunner getConnection getManager "
                         "getRepository DataSource.manager DataSource.getRepository", "query")
                     + " *.where *.andWhere *.orWhere *.having *.andHaving *.orHaving *.orderBy *.addOrderBy "

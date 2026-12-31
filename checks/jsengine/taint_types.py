@@ -18,6 +18,12 @@ Symbols (`symbol` of Sink, Sanitizer and Model) are written as
   given to a first-party function.
 - A symbol that ends in `=` is a write to that property: `npm:koa#Context.body=` for `ctx.body = x`,
   `any:innerHTML=` for the property on whatever object (always doubtful). `args` is not read for it.
+- `return:<framework>` is what a route handler of that framework returns, and `return:<framework>#a.b` the
+  property `a.b` inside it: `return:nestjs` (HTTP handlers only), `return:fastify`, `return:hono`, and for
+  Next.js `return:nextjs.app_route`, `.server_props`, `.static_props` (`#redirect.destination`). Which of
+  them is sent is for the rule module to read (`@Redirect`, `@Res`, ...). A property sink sees only objects
+  whose properties are known (a literal, also through a name or a helper, or one with a spread or a computed
+  key); a value returned whole (`return dto`) is for the sink without a path.
 """
 from __future__ import annotations
 

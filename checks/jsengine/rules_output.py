@@ -16,13 +16,15 @@ import posixpath
 import re
 from typing import NamedTuple, Optional
 
+from checks.jsengine.bindings import origins, resolve_function
 from checks.jsengine.common import read_lines
 from checks.jsengine.findings import js_finding
 from checks.jsengine.ir import _walk, iter_calls, iter_exprs
 from checks.jsengine.project import EXCLUDED_DIRS, MAX_BYTES
 from checks.jsengine.rules_injection import _constant, _describe, _route_of
-from checks.jsengine.rules_places import Scope, _calls_at, free, parts, render
-from checks.jsengine.taint_tables_output import (OUTPUT_MODELS, OUTPUT_SANITIZERS, OUTPUT_SINKS,
+from checks.jsengine.rules_places import Scope, _calls_at, free, parts, reads, render
+from checks.jsengine.taint_calls import match, parse_symbol
+from checks.jsengine.taint_tables_output import (HTML, OUTPUT_MODELS, OUTPUT_SANITIZERS, OUTPUT_SINKS,
                                                  RESPONSE_RULE, TEMPLATE_RULE)
 from core.fsutil import is_link, walk
 
@@ -44,7 +46,11 @@ _RECORD_CALLS = re.compile(r"^(find([A-Z]\w*)?|aggregate|create|createMany|updat
                            r"insertOne|insertMany|toObject|toJSON)$")
 _QUERY_CHAIN = {"lean", "exec", "select", "sort", "limit", "skip", "populate", "where"}
 _ARRAY_CALLS = {"map", "filter", "flatMap", "split", "match", "matchAll"}
-_ESCAPERS = re.compile(r"(^|\.)(escape\w*|sanitize\w*|encodeURIComponent|encodeURI|inHTMLData)$", re.I)
+# a name that says it escapes; the name alone proves nothing
+_ESCAPER_NAME = re.compile(r"(^|\.)(escape\w*|sanitize\w*|encodeURIComponent|encodeURI|inHTMLData)$", re.I)
+_GLOBAL_ESCAPERS = {"encodeURIComponent", "encodeURI", "escape"}
+_DATABASES = re.compile(r"^(mongoose|mongodb|sequelize|sequelize-typescript|typeorm|knex|objection|monk|"
+                        r"@prisma/client|@sequelize/core|@mikro-orm/[\w-]+)$")
 
 
 def _strip(e) -> dict:
@@ -64,8 +70,100 @@ def _start(scope: Scope, e) -> dict:
     return inits[0] if len(inits) == 1 and not moved and _strip(inits[0]).get("k") in ("obj", "arr") else e
 
 
-def _records(e: dict) -> bool:
-    """A lookup in a database: what it gives is records, not text."""
+def _known_escaper(spec: str, path: tuple) -> bool:
+    sym = (spec.removeprefix("node:"), path)
+    return any(HTML in s.kinds and match(sym, parse_symbol(s.symbol)) == "exact" for s in OUTPUT_SANITIZERS)
+
+
+def _from_package(scope: Scope, callee: dict) -> bool:
+    """Is it a function of a package that is known to make text safe in HTML?"""
+    path, e = [], callee
+    while e.get("k") == "member" and e.get("prop"):
+        path.insert(0, e["prop"])
+        e = e.get("obj") or {}
+    args = e.get("args") or []
+    if e.get("k") == "call" and render(e.get("callee")) == "require" and args:
+        return _known_escaper(str(_constant(args[0])), ("default", *path))
+    if e.get("k") != "name":
+        return False
+    return any(n.get("local") == e.get("id") and imp.resolved is None
+               and _known_escaper(imp.spec, (n.get("imported") or "default", *path))
+               for imp in scope.model.ir[scope.rel].imports for n in imp.names)
+
+
+def _escaper(scope: Scope, callee: dict, depth: int = 0) -> bool:
+    """Surely an escaper: a function of a known package, a global encoder, or a first-party function whose
+    body is read and escapes."""
+    if not callee or depth > 3 or not scope.functions:
+        return False
+    if _from_package(scope, callee):
+        return True
+    found = resolve_function(scope.model, scope.rel, callee, scope.functions[0])
+    if found is None:
+        name = callee.get("id") if callee.get("k") == "name" else None
+        return name in _GLOBAL_ESCAPERS and scope.binding(name) == (None, []) and not any(
+            n.get("local") == name for i in scope.model.ir[scope.rel].imports for n in i.names)
+    rel, fn = found
+    inner = Scope(scope.model, rel, fn.line)
+    inner.functions = [fn] + [f for f in inner.functions if f.id != fn.id]
+    returns = [s["e"] for s in _walk(fn.body) if s.get("k") == "return" and s.get("e") is not None]
+    verdicts = [_escaped_value(inner, e, depth + 1) for e in returns]
+    return bool(verdicts) and all(v is not False for v in verdicts) and any(verdicts)
+
+
+def _escaped_value(scope: Scope, e, depth: int) -> Optional[bool]:
+    """True: the value is escaped. None: a constant. False: not shown to be either."""
+    e = _strip(scope.follow(e))
+    if _constant(e) is not None or e.get("k") in ("num", "bool", "null"):
+        return None
+    while e.get("k") == "call":
+        callee = e.get("callee") or {}
+        if callee.get("prop") in ("replace", "replaceAll"):
+            pattern = str((e.get("args") or [{}])[0].get("v"))
+            if "<" in pattern and "[^" not in pattern:
+                return True
+        elif callee.get("prop") not in _STRING_METHODS:
+            return _escaper(scope, callee, depth)
+        e = _strip(scope.follow(callee.get("obj")))
+    return False
+
+
+def _database(scope: Scope, e: dict) -> bool:
+    """Is `e` traced to a database package, or to a model defined with one?"""
+    if not scope.functions:
+        return False
+    cache = scope.model.cache.setdefault("js_database_names", {})
+
+    def known(found, depth: int) -> bool:
+        for o in found:
+            while o is not None:
+                if o.kind in ("npm", "new", "call") and o.key.startswith("npm:") \
+                        and _DATABASES.match(o.key[4:].rpartition("#")[0]):
+                    return True
+                if o.kind == "class" and depth < 4:
+                    for c in scope.model.ir[o.file].classes if o.file in scope.model.ir else []:
+                        if c.line == o.line and c.extends:
+                            top = next(f for f in scope.model.ir[o.file].functions
+                                       if f.id == scope.model.ir[o.file].top)
+                            if known(origins(scope.model, o.file, c.extends, top), depth + 1):
+                                return True
+                o = o.base
+        return False
+
+    while e:
+        key = (scope.rel, scope.functions[0].id, render(e))
+        if key not in cache:
+            cache[key] = known(origins(scope.model, scope.rel, e, scope.functions[0]), 0)
+        if cache[key]:
+            return True
+        e = (e.get("obj") if e.get("k") == "member" else e.get("callee") if e.get("k") in ("call", "new")
+             else None) or {}
+    return False
+
+
+def _lookup(scope: Scope, e) -> Optional[tuple[str, bool]]:
+    """For a call that reads like a database lookup: (its text, whether the receiver is known to be a
+    database or a model)."""
     e = _strip(e)
     while e.get("k") == "call":
         callee = e.get("callee") or {}
@@ -75,12 +173,23 @@ def _records(e: dict) -> bool:
             e = obj
             continue
         if not _RECORD_CALLS.match(prop):
-            return False
-        if prop in ("toObject", "toJSON"):
-            return True
+            return None
         holder = render(obj)
-        return holder.split(".")[0] in ("prisma", "db") or bool(re.match(r"[A-Z][a-z]\w*$", holder))
-    return False
+        if _database(scope, obj):
+            return f"{holder}.{prop}", True
+        if prop in ("toObject", "toJSON"):
+            inner = _lookup(scope, scope.follow(obj))
+            return (f"{holder}.{prop}", inner[1]) if inner else None
+        if holder.split(".")[0] in ("prisma", "db") or re.match(r"[A-Z][a-z]\w*$", holder):
+            return f"{holder}.{prop}", False
+        return None
+    return None
+
+
+def _records(scope: Scope, e) -> bool:
+    """A lookup in a database: what it gives is records, not text."""
+    found = _lookup(scope, e)
+    return bool(found) and found[1]
 
 
 def _is_object(scope: Scope, e, text_body: bool, depth: int = 0) -> bool:
@@ -103,7 +212,7 @@ def _is_object(scope: Scope, e, text_body: bool, depth: int = 0) -> bool:
         return False
     callee = e.get("callee") or {}
     prop = callee.get("prop")
-    if prop in _ARRAY_CALLS or _records(e):
+    if prop in _ARRAY_CALLS or _records(scope, e):
         return True
     return render(callee) in ("Object.keys", "Object.values", "Object.entries", "Object.assign", "Array.from",
                               "Buffer.from", "Buffer.concat")
@@ -153,15 +262,43 @@ def _statements(model, file: str, line: int) -> list:
     return by_line.get(line, [])
 
 
-def _markup(model, flow, e: dict) -> bool:
-    """Is `e` JSX, or `html\\`..\\`` of Hono? Both escape what is written into them."""
+def _hono_html(model, rel: str, e: dict) -> bool:
+    """Is `e` an `html\\`..\\`` of Hono?"""
+    tag = e.get("tag") if e.get("k") == "tpl" else None
+    if tag is None or render(tag) != "html" or rel not in model.ir:
+        return False
+    return any(i.spec == "hono/html" for i in model.ir[rel].imports)
+
+
+def _raws(model, scope: Scope, e: dict, depth: int = 0) -> list:
+    """What an `html\\`..\\`` of Hono writes unescaped, through `raw()`."""
+    if not _hono_html(model, scope.rel, e) or depth > 3:
+        return []
+    names = {n.get("local") for i in model.ir[scope.rel].imports if i.spec == "hono/html"
+             for n in i.names if n.get("imported") == "raw"}
+    out = []
+    for part in e.get("parts") or []:
+        if isinstance(part, str):
+            continue
+        value = _strip(scope.follow(part))
+        if value.get("k") == "call" and render(value.get("callee")) in names:
+            out += (value.get("args") or [])[:1]
+        else:
+            out += _raws(model, scope, value, depth + 1)
+    return out
+
+
+def _markup(model, flow, e: dict, scope: Optional[Scope] = None) -> bool:
+    """Is `e` JSX, or `html\\`..\\`` of Hono? Both escape what is written into them, except what Hono's
+    `raw()` passes through."""
     e = _strip(e)
     if e.get("k") == "jsx":
         return True
-    tag = e.get("tag") if e.get("k") == "tpl" else None
-    if tag is None or render(tag) != "html":
+    if not _hono_html(model, flow.file, e):
         return False
-    return any(i.spec == "hono/html" for i in model.ir[flow.file].imports) if flow.file in model.ir else False
+    scope = scope or Scope(model, flow.file, flow.line)
+    return not any(_holds(scope, a, flow) if flow.source is not None else not free(scope, a)
+                   for a in _raws(model, scope, e))
 
 
 def _through_markup(model, flow) -> bool:
@@ -169,7 +306,7 @@ def _through_markup(model, flow) -> bool:
         for s in _statements(model, file, line):
             value = s.get("init") if s.get("k") == "var" else s.get("value") if s.get("k") == "assign" \
                 else s.get("e") if s.get("k") == "return" else None
-            if _markup(model, flow, value or {}):
+            if _markup(model, flow, value or {}, Scope(model, file, line) if file == flow.file else None):
                 return True
     return False
 
@@ -197,19 +334,21 @@ def _given(model, flow) -> list:
     return out
 
 
-def _returns(model, scope: Scope, flow, e, text_body: bool) -> bool:
-    """Is `e` a call of a function on the way that returns an object?"""
+def _returns(model, scope: Scope, e, text_body: bool, depth: int = 0) -> bool:
+    """Is `e` a call of a function that always returns an object?"""
     e = _strip(scope.follow(e))
-    if e.get("k") != "call":
+    if e.get("k") != "call" or depth > 3 or not scope.functions:
         return False
-    for file, line, text in flow.steps:
-        if text != "returned" or file not in model.ir:
-            continue
-        inner = Scope(model, file, line)
-        for s in _statements(model, file, line):
-            if s.get("k") == "return" and s.get("e") is not None and _is_object(inner, s["e"], text_body):
-                return True
-    return False
+    found = resolve_function(model, scope.rel, e.get("callee") or {}, scope.functions[0])
+    if found is None:
+        return False
+    rel, fn = found
+    values = []
+    for s in _walk(fn.body):
+        if s.get("k") == "return" and s.get("e") is not None:
+            inner = Scope(model, rel, s.get("line", fn.line))
+            values.append(_is_object(inner, s["e"], text_body) or _returns(model, inner, s["e"], text_body, depth + 1))
+    return bool(values) and all(values)
 
 
 # -- the type of a response -------------------------------------------------------
@@ -316,7 +455,30 @@ def _type_set(scope: Scope, e: dict) -> Optional[str]:
     return None
 
 
-def _settings(model, file: str, fn, roots: set) -> list:
+_DEEPEST = 2  # helpers of helpers
+
+
+def _by_helper(model, file: str, fn, call: dict, roots: set, depth: int) -> list:
+    """[(type, whether it is set on every path)] of a function that is given the response."""
+    callee = call.get("callee") or {}
+    args = call.get("args") or []
+    given = [i for i, a in enumerate(args) if a.get("k") == "name" and a.get("id") in roots & _ANSWER_NAMES]
+    if not given or depth >= _DEEPEST or _root(callee) in roots:
+        return []
+    found = resolve_function(model, file, callee, fn)
+    if found is None:
+        # a function that is not read may set the type
+        return [(UNKNOWN_TYPE, False)] if callee.get("k") == "name" and callee.get("id") != "next" else []
+    rel, helper = found
+    out = []
+    for i in given:
+        if i < len(helper.params) and helper.params[i].name:
+            out += [(x.kind, not x.path and not x.leaves)
+                    for x in _settings(model, rel, helper, {helper.params[i].name}, depth + 1)]
+    return out
+
+
+def _settings(model, file: str, fn, roots: set, depth: int = 0) -> list:
     out = []
     scope = Scope(model, file, fn.line)
     for s, path, leaves in _blocks(fn.body):
@@ -326,6 +488,9 @@ def _settings(model, file: str, fn, roots: set) -> list:
                 out.append(Setting(_type_of_value(scope, s.get("value")), s.get("line", 0), path, leaves))
         for e in _own(s):
             holder = (e.get("callee") or {}).get("obj") if e.get("k") == "call" else e.get("target")
+            if e.get("k") == "call":
+                for kind, always in _by_helper(model, file, fn, e, roots, depth):
+                    out.append(Setting(kind, e.get("line", 0), path if always else path + ("maybe",), leaves))
             if e.get("k") not in ("call", "assignx") or _root(holder) not in roots:
                 continue
             kind = _type_set(scope, e)
@@ -339,7 +504,7 @@ def _middleware_types(model) -> bool:
     cache = model.cache
     if "js_middleware_types" not in cache:
         cache["js_middleware_types"] = any(
-            any(x.kind != HTML_TYPE for x in _settings(model, rel, fn, _ANSWER_NAMES))
+            any(x.kind != HTML_TYPE for x in _settings(model, rel, fn, _ANSWER_NAMES, _DEEPEST))
             for rel in model.ir for fn in model.ir[rel].functions if any(p.name == "next" for p in fn.params))
     return cache["js_middleware_types"]
 
@@ -374,6 +539,19 @@ def _response_type(model, flow, sink_expr: Optional[dict], root: str) -> tuple[O
         return (kind if all(m == kind for m in maybe) else UNKNOWN_TYPE), False
     if maybe:
         return (None if all(m == HTML_TYPE for m in maybe) else UNKNOWN_TYPE), False
+    hidden: set = set()
+    for inner, outer in zip(scope.functions, scope.functions[1:]):
+        hidden |= {p.name for p in inner.params}
+        if outer.id == model.ir[flow.file].top or root in hidden:
+            break
+        found = _settings(model, flow.file, outer, {root} if root else _ANSWER_NAMES)
+        if not found:
+            continue
+        sure = [x.kind for x in found if x.line <= flow.line and not x.path]
+        if sure and all(x.kind == sure[-1] for x in found):
+            return sure[-1], False
+        if any(x.kind != HTML_TYPE for x in found):
+            return UNKNOWN_TYPE, False
     callers = []
     for file, line, text in flow.steps:
         if text.startswith("passed to ") and file in model.ir:
@@ -387,11 +565,75 @@ def _response_type(model, flow, sink_expr: Optional[dict], root: str) -> tuple[O
 # -- JS-XSS-001 -------------------------------------------------------------------
 
 _HAS_TAG = re.compile(r"<[A-Za-z!/]")
+_UNTRACED_MODEL = "but what it is called on is not traced to a database or a model"
 _NO_TYPE = "no content type is set for this response; a browser may read the text as HTML"
+
+
+def _decorator(node, names: tuple) -> Optional[dict]:
+    return next((d for d in node.decorators or [] if render(d.get("callee")) in names), None)
+
+
+def _nest_type(model, flow, fn) -> tuple[bool, Optional[str]]:
+    """(whether what a Nest handler returns is sent as it is, the content type when one is set)."""
+    if _decorator(fn, ("Render",)):
+        return False, None  # the data of a view
+    for p in fn.params:
+        taken = _decorator(p, ("Res", "Response"))
+        if taken and not any(q.get("key") == "passthrough" for a in taken.get("args") or []
+                             for q in a.get("props") or []):
+            return False, None  # the handler answers itself
+    header = _decorator(fn, ("Header",))
+    args = (header or {}).get("args") or []
+    if len(args) == 2 and str(_constant(args[0])).lower() == "content-type":
+        return True, _type_of_value(Scope(model, flow.file, flow.line), args[1])
+    kind, _ = _response_type(model, flow, None, "")
+    return True, kind
+
+
+def _texty(model, flow, scope: Scope, e, depth: int = 0) -> bool:
+    """Is there a sign that a returned value is text, not the records or objects of a JSON answer?"""
+    e = _strip(e)
+    k = e.get("k")
+    if depth > 4:
+        return False
+    if k in ("str", "tpl") or k == "bin" and e.get("op") == "+":
+        return True
+    if k in ("cond", "bin"):
+        sides = (e.get("then"), e.get("else")) if k == "cond" else (e.get("l"), e.get("r"))
+        return any(_texty(model, flow, scope, x, depth + 1) for x in sides)
+    if k == "member":
+        root = _root(e)
+        return bool(_REQUEST_READ.match(render(e))) or any(p.name == root for fn in scope.functions
+                                                           for p in fn.params)
+    if k == "name":
+        for fn in scope.functions:
+            for p in fn.params:
+                if p.name == e.get("id"):
+                    # `@Query() q` without a name, or a class as its type, is a whole object
+                    named = not p.decorators or any(d.get("args") for d in p.decorators)
+                    return named and str(p.type or "string") in ("string", "any", "unknown")
+        init, _ = scope.binding(e.get("id"))
+        return isinstance(init, dict) and _texty(model, flow, scope, init, depth + 1)
+    if k == "call":
+        callee = e.get("callee") or {}
+        if callee.get("k") == "name" or callee.get("prop") in _STRING_METHODS:
+            return True
+    for file, line, _ in flow.steps:
+        for s in _statements(model, file, line):
+            value = s.get("init") if s.get("k") == "var" else s.get("e") if s.get("k") == "return" else None
+            value = _strip(value or {})
+            if value.get("k") in ("tpl", "bin") and any(
+                    "<" in x for x in [*(value.get("parts") or []), _constant(value.get("l")) or ""]
+                    if isinstance(x, str)):
+                return True
+    return False
 
 
 def _sink_exprs(model, flow) -> list:
     """[(expression at the sink, the values sent)]."""
+    if flow.sink.symbol.startswith("return:"):
+        return [({}, [s["e"]]) for s in _statements(model, flow.file, flow.line)
+                if s.get("k") == "return" and s.get("e") is not None]
     if flow.sink.symbol.endswith("="):
         out = []
         for s in _statements(model, flow.file, flow.line):
@@ -424,7 +666,7 @@ def _built_html(scope: Scope, e) -> bool:
 
 def _escaped(scope: Scope, e) -> bool:
     e = _strip(scope.follow(e))
-    return e.get("k") == "call" and bool(_ESCAPERS.search(render(e.get("callee"))))
+    return e.get("k") == "call" and _escaper(scope, e.get("callee") or {})
 
 
 def _text_body(model) -> bool:
@@ -443,11 +685,26 @@ def _judge_one(model, flow, expr, value) -> Optional[list]:
     scope = Scope(model, flow.file, flow.line)
     text_body = _text_body(model)
     target = _strip(scope.follow(value))
-    if _markup(model, flow, target) or _through_markup(model, flow):
+    if _markup(model, flow, target, scope) or _through_markup(model, flow):
         return None
+    raws = _raws(model, scope, target)
     root = _root(expr)
     doubts: list = []
-    if symbol in ("global:Response", "npm:next/server#NextResponse"):
+    if symbol == "return:nestjs":
+        sent, kind = _nest_type(model, flow, scope.functions[0])
+        if not sent or not _texty(model, flow, scope, value):
+            return None
+        if any(f.name == "intercept" for x in model.ir.values() for f in x.functions):
+            doubts.append("an interceptor may change what the handler returns")
+        if kind is None and any(i.spec == "@nestjs/platform-fastify" for x in model.ir.values() for i in x.imports):
+            return None  # Fastify sends a string as text/plain
+        if kind is None and _middleware_types(model):
+            doubts.append("middleware sets another content type, which may apply here")
+    elif symbol == "return:fastify":
+        kind, other = _response_type(model, flow, None, "")
+        if kind is None or not _texty(model, flow, scope, value):
+            return None  # a string is sent as text/plain
+    elif symbol in ("global:Response", "npm:next/server#NextResponse"):
         args = expr.get("args") or []
         options = _strip(_start(scope, args[1])) if len(args) > 1 else {}
         if len(args) < 2:
@@ -482,13 +739,19 @@ def _judge_one(model, flow, expr, value) -> Optional[list]:
     write = re.search(r"\.(write|end)$", symbol)
     if not write and _is_object(scope, value, text_body):
         return None
-    if _returns(model, scope, flow, value, text_body):
+    if _returns(model, scope, value, text_body):
         return None
     if flow.source is None:
         return doubts if _built_html(scope, value) else None
 
     helper = _param_of_helper(model, scope, flow, target)
-    if helper:
+    looked = _lookup(scope, target)
+    if looked and not looked[1]:
+        doubts.append(f"`{looked[0]}` reads like a database lookup, {_UNTRACED_MODEL}")
+    elif raws:
+        if not all(_plain(scope, a) for a in raws):
+            doubts.append("whether what is sent is text is not proven")
+    elif helper:
         given = _given(model, flow)
         sent = [(s, a) for s, a in given if _reads_request(s, a)] or given
         if sent and all(_is_object(s, a, text_body) for s, a in sent) and not write:
@@ -523,6 +786,8 @@ def _judge_response(model, flow) -> Optional[list]:
 
 def _sent_to(symbol: str) -> str:
     member = symbol.rstrip("=").rsplit("#", 1)[-1].rsplit(":", 1)[-1]
+    if symbol.startswith("return:"):
+        return "the response the handler returns"
     return {"Response": "new Response", "NextResponse": "new NextResponse"}.get(
         member, member.replace("Context.", "ctx.").replace("Response.", "res.").replace("Reply.", "reply.")
         .replace("ServerResponse.", "res."))
@@ -559,8 +824,17 @@ def _best(found: list) -> tuple:
 def _responses(model, routes: list, flows: list) -> list:
     out = []
     kept = _by_line([f for f in flows if f.sink.rule == RESPONSE_RULE], lambda f: _judge_response(model, f))
+    lookups: dict = {}  # one finding for a file: an app answers with records in many places
     for (file, line), found in sorted(kept.items()):
         certain, flow, doubts, others = _best(found)
+        if not certain and any(d.endswith(_UNTRACED_MODEL) for d in doubts):
+            lookups.setdefault(file, []).append((line, flow, doubts, others))
+            continue
+        out.append((file, line, certain, flow, doubts, others, []))
+    out += [(file, found[0][0], False, *found[0][1:], [n for n, *_ in found[1:]])
+            for file, found in lookups.items()]
+    findings = []
+    for file, line, certain, flow, doubts, others, more in sorted(out, key=lambda x: x[:2]):
         text = _describe(flow, certain, doubts, others).replace(
             f"reaches {flow.sink.symbol.rsplit('#', 1)[-1]}", f"reaches {_sent_to(flow.sink.symbol)}")
         if flow.source is None:
@@ -569,9 +843,12 @@ def _responses(model, routes: list, flows: list) -> list:
                    "comes from was not traced. Check that it is escaped."
         else:
             severity, title = "high", "Cross-site scripting: request data in an HTML response"
-        out.append(_finding(model, routes, RESPONSE_RULE, severity, title, text, file, line, certain,
-                            flow.source and flow.source[:2]))
-    return out
+        if more:
+            text += f" The same holds on line{'s' if len(more) > 1 else ''} {', '.join(map(str, more[:20]))}" \
+                    f"{' and others' if len(more) > 20 else ''}."
+        findings.append(_finding(model, routes, RESPONSE_RULE, severity, title, text, file, line, certain,
+                                 flow.source and flow.source[:2]))
+    return findings
 
 
 # -- dangerouslySetInnerHTML ------------------------------------------------------
@@ -584,7 +861,7 @@ def _reads_request(scope: Scope, e, depth: int = 0) -> bool:
     e = _strip(e)
     if not e or depth > 4:
         return False
-    if e.get("k") == "call" and _ESCAPERS.search(render(e.get("callee"))):
+    if e.get("k") == "call" and _escaper(scope, e.get("callee") or {}):
         return False
     if e.get("k") in ("name", "member", "call"):
         if _REQUEST_READ.match(render(e)):
@@ -652,6 +929,7 @@ class Output(NamedTuple):
     line: int
     text: str
     names: frozenset
+    quiet: str = ""  # "layout": filled by the engine unless passed; else the function it is wrapped in
 
 
 def _templates(model) -> dict:
@@ -705,18 +983,18 @@ def _names(text: str) -> frozenset:
     return frozenset(n for n in found if n not in _WORDS)
 
 
-def _wrapped_in_escaper(text: str) -> bool:
-    """Is the whole expression one call of an escaper?"""
+def _wrapped_in_escaper(text: str) -> str:
+    """The function, when the whole expression is one call of something named as an escaper; else ""."""
     text = text.strip().rstrip(";").strip()
     head = re.match(r"([\w$.]+)\s*\(", text)
-    if not head or not _ESCAPERS.search(head.group(1)) or not text.endswith(")"):
-        return False
+    if not head or not _ESCAPER_NAME.search(head.group(1)) or not text.endswith(")"):
+        return ""
     depth = 0
     for i, c in enumerate(text[head.end() - 1:], head.end() - 1):
         depth += 1 if c == "(" else -1 if c == ")" else 0
         if depth == 0:
-            return i == len(text) - 1
-    return False
+            return head.group(1) if i == len(text) - 1 else ""
+    return ""
 
 
 def _line_of(text: str, at: int) -> int:
@@ -795,12 +1073,13 @@ def _outputs(path: str, text: str, setup: dict) -> list:
     out = []
     for line, expr in found:
         expr = " ".join(expr.split())
-        if not expr or _QUIET.match(expr) or _wrapped_in_escaper(expr) \
-                or re.fullmatch(r"'[^']*'|\"[^\"]*\"|\d+", expr):
+        if not expr or re.fullmatch(r"'[^']*'|\"[^\"]*\"|\d+", expr):
             continue
         names = _names(expr)
         if names:
-            out.append(Output(line, expr, names))
+            quiet = "layout" if _QUIET.match(expr) else _wrapped_in_escaper(expr)
+            if quiet not in _GLOBAL_ESCAPERS:  # `escape`, `encodeURIComponent`: the engine's own
+                out.append(Output(line, expr, names, quiet))
     return out
 
 
@@ -885,14 +1164,49 @@ def _entries(scope: Scope, data) -> tuple[dict, Optional[str], Optional[dict]]:
 
 def _holds(scope: Scope, e, flow) -> bool:
     """Can the value `e` hold what the flow carries?"""
-    from checks.jsengine.rules_places import reads
-
     if flow.source is None:
         return False
     value = _strip(scope.follow(e))
-    if value.get("k") == "call" and (_ESCAPERS.search(render(value.get("callee"))) or _records(value)):
+    if value.get("k") == "call" and (_escaper(scope, value.get("callee") or {}) or _records(scope, value)):
         return False
     return reads(scope, e, flow)
+
+
+def _at_path(scope: Scope, named: dict, text: str) -> dict:
+    """The render data, with the name that `text` reads a property of (`block.html`) narrowed to the
+    property, when the object is written out."""
+    path = text.strip().rstrip(";").split(".")
+    if len(path) < 2 or not all(re.fullmatch(r"[\w$]+", p) for p in path) or path[0] not in named:
+        return named
+    value = named[path[0]]
+    for prop in path[1:]:
+        held = _strip(scope.follow(value))
+        found = [q.get("value") for q in held.get("props") or [] if q.get("key") == prop] if held.get("k") == "obj" \
+            else []
+        if not found:
+            break
+        value = found[-1]
+    return {**named, path[0]: value}
+
+
+def _local_escaper(model, scope: Scope, name: str, named: dict) -> bool:
+    """Is the function a template calls given to it as a known escaper?"""
+    head, _, rest = name.partition(".")
+    given = [(scope, named[head])] if head in named else []
+    for rel, f in model.ir.items():
+        for fn in f.functions:
+            for s in _walk(fn.body):
+                target = s.get("target") or {}
+                if s.get("k") == "assign" and target.get("prop") == head \
+                        and render(target.get("obj")).endswith(".locals"):
+                    given.append((Scope(model, rel, s.get("line", fn.line)), s.get("value")))
+    for where, value in given:
+        value = _strip(value)
+        if rest:
+            value = {"k": "member", "obj": value, "prop": rest}
+        if _escaper(where, value):
+            return True
+    return False
 
 
 def _traced_outputs(model, call: dict, flows: list, setup: dict) -> tuple[list, list]:
@@ -918,16 +1232,25 @@ def _traced_outputs(model, call: dict, flows: list, setup: dict) -> tuple[list, 
     for template in templates:
         for output in outputs[template]:
             best = None
+            names, rest = output.names, other
+            here = _at_path(scope, named, output.text)
+            if output.quiet == "layout":  # only what the render call passes by that name
+                names, rest = names & {re.match(r"\s*([\w$]*)", output.text).group(1)}, None
+            elif output.quiet and _local_escaper(model, scope, output.quiet, named):
+                covered.append((template, output))
+                continue
             for f in flows:
                 doubts = []
-                keys = [k for k in output.names if k in named and _holds(scope, named[k], f)]
+                if output.quiet not in ("", "layout"):
+                    doubts.append(f"`{output.quiet}` is not shown to escape")
+                keys = [k for k in names if k in named and _holds(scope, here[k], f)]
                 if keys:
-                    if not any(_plain(scope, named[k]) for k in keys):
+                    if not any(_plain(scope, here[k]) for k in keys):
                         doubts.append("what the template is given under this name is not proven to be the "
                                       "request data itself")
-                elif other and any(k not in named for k in output.names) \
+                elif rest and any(k not in named for k in names) \
                         and (held is not None and _holds(scope, held, f)):
-                    if other != "request":
+                    if rest != "request":
                         doubts.append("which template value holds the request data is not clear")
                 else:
                     continue
@@ -971,7 +1294,7 @@ def _template_findings(model, routes: list, flows: list) -> list:
     for path, content in sorted(_templates(model).items()):
         if posixpath.splitext(path)[1].lower() == ".html" and not {"views", "templates"} & set(path.split("/")):
             continue  # a page of its own, not a server template
-        rest = [o for o in _outputs(path, content, setup) if (path, o) not in covered]
+        rest = [o for o in _outputs(path, content, setup) if not o.quiet and (path, o) not in covered]
         if not rest:
             continue
         shown = "; ".join(f"`{o.text}` (line {o.line})" for o in rest[:8])
@@ -1011,7 +1334,7 @@ def _quoted(scope: Scope, e, depth: int = 0) -> bool:
                    for p in value.get("parts") or [])
     if value.get("k") == "bin" and value.get("op") == "+":
         return all(_quoted(scope, x, depth + 1) or free(scope, x) for x in (value.get("l"), value.get("r")))
-    if _WHOLE_PARTS.match(render(value)) or _records(value):
+    if _WHOLE_PARTS.match(render(value)) or _records(scope, value):
         return True
     if value.get("k") != "call":
         return False
@@ -1024,6 +1347,17 @@ def _quoted(scope: Scope, e, depth: int = 0) -> bool:
         pattern = str(args[0].get("v"))
         return "\\n" in pattern or "\\s" in pattern or "\n" in pattern
     return False
+
+
+def _formatted(symbol: str, scope: Scope, args: list) -> set:
+    """The arguments that the format string writes quoted or as a number."""
+    if not symbol.startswith(("global:console.", "node:console#", "npm:log4js#")) or not args:
+        return set()
+    first = _constant(_strip(scope.follow(args[0])))
+    if first is None:
+        return set()
+    specs = [s for s in re.findall(r"%[sdifjoOc%]", first) if s != "%%"]
+    return {i for i, s in enumerate(specs, 1) if s != "%s"}
 
 
 def _judge_log(model, flow) -> Optional[list]:
@@ -1042,8 +1376,9 @@ def _judge_log(model, flow) -> Optional[list]:
         return []
     for call in calls:
         args = call.get("args") or []
-        read = [a for a in args if _holds(scope, a, flow)] or args
-        if not all(_quoted(scope, a) for a in read):
+        held = [i for i, a in enumerate(args) if _holds(scope, a, flow)] or range(len(args))
+        safe = _formatted(flow.sink.symbol, scope, args)
+        if not all(i in safe or _quoted(scope, args[i]) for i in held):
             return []
     return None
 

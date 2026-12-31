@@ -35,6 +35,10 @@ _NUMERIC = {"Number", "parseInt", "parseFloat", "Boolean", "BigInt", "isNaN", "i
             "setImmediate", "clearTimeout", "clearInterval", "alert"}
 _SAME = {"Object", "Array", "decodeURIComponent", "decodeURI", "atob", "btoa", "structuredClone", "Set", "Map",
          "URL", "URLSearchParams", "Error", "Buffer", "unescape", "FormData", "Headers"}
+_PRISMA_CLIENT = re.compile(r"generated/(.*/)?(prisma|client)|prisma/(.*/)?client", re.I)
+# methods whose name alone says that they take SQL text: reported on an object that is not traced, too
+_TELLING = {"$queryRawUnsafe", "$executeRawUnsafe", "whereRaw", "andWhereRaw", "orWhereRaw", "orderByRaw",
+            "groupByRaw", "havingRaw", "orHavingRaw", "joinRaw", "fromRaw"}
 _ENCODERS = {"encodeURIComponent", "encodeURI", "escape"}
 # Node functions that only build a new value from their arguments
 _PURE = {("path", "join"), ("path", "resolve"), ("path", "relative"), ("path", "dirname"), ("path", "extname"),
@@ -94,6 +98,8 @@ def match(sym: tuple, wanted: tuple) -> str | None:
     spec, path = sym[0], _path(sym[1])
     if spec != wanted[0]:
         return None
+    if spec == "vm" and path[:1] == ("Script",) and len(path) > 1:
+        return None  # the code was given to `new Script`; its methods take a context, not code
     want = wanted[1]
     if "*" in want:
         got = _wild(want, path)
@@ -117,6 +123,12 @@ class Calls:
         self.models = [(parse_symbol(m.symbol), m) for m in models]
         self.by_last: dict = {}
         self.by_assign: dict = {}  # property -> sinks that are written to, not called
+        self.by_return: dict = {}  # framework -> (property path, sink) for what a route handler returns
+        for s in sinks:
+            if s.symbol.startswith("return:"):
+                name, _, path = s.symbol[len("return:"):].partition("#")
+                self.by_return.setdefault(name, []).append((tuple(path.split(".")) if path else (), s))
+        self.sinks = [x for x in self.sinks if not x[1].symbol.startswith("return:")]
         for wanted, s in [x for x in self.sinks if x[1].symbol.endswith("=")]:
             self.by_assign.setdefault(wanted[1][-1], []).append((wanted, s))
         for wanted, s in [x for x in self.sinks if not x[1].symbol.endswith("=")]:
@@ -152,6 +164,10 @@ class Calls:
         return V.Val(syms=frozenset([("global", (ident,))]), unk=f"`{ident}`, which the code does not declare")
 
     def imported(self, frame, imp, name) -> V.Val:
+        if imp.resolved not in self.model.ir and (
+                name == "PrismaClient" or name in ("Prisma", "default", "*") and _PRISMA_CLIENT.search(imp.spec)):
+            # Prisma writes its client into a folder of the app, which is not kept with the code
+            return V.Val(syms=frozenset([("@prisma/client", _path((name,)))]))
         if imp.resolved is None:
             if imp.spec.startswith((".", "/")):
                 return V.unknown(f"the import `{imp.spec}` is not resolved")
@@ -302,7 +318,7 @@ class Calls:
             for key, record in summary.records.items():
                 value = V.map_traces(record[3], not_own)
                 if value.traces:
-                    self.handle(frame, key, record[0], record[1], record[2], value.with_(unk=None), record[4])
+                    self.handle(frame, key, *record[:3], value.with_(unk=None), *record[4:])
             for cell, value in summary.writes.items():
                 value = V.map_traces(value, not_own)
                 if value.traces:
@@ -345,6 +361,11 @@ class Calls:
                 fnv = self.this_member(frame, prop)
             else:
                 fnv = self.member(frame, recv, prop)
+                stored = recv.fields or {}
+                if prop in _STORES | _EACH | _PASS and "*" in stored and prop not in stored:
+                    # `cache.get(k)` calls the Map, not the package object that is kept in it
+                    own = recv.with_(fields={k: v for k, v in stored.items() if k != "*"})
+                    fnv = fnv.with_(syms=self.member(frame, own, prop).syms)
             recv = solver.poisoned(state, recv)
         else:
             fnv = solver.eval(frame, state, callee)
@@ -552,6 +573,8 @@ class Calls:
         value = self.solver.eval(frame, state, tag)
         out = V.as_text(V.join_all(V.flat(p) for p in parts))
         name = render(tag)
+        if value.syms == {("hono/html", ("html",))} and not value.funcs:
+            return out  # Hono's own: it writes each value, escaped unless `raw()` made it
         if name.rpartition(".")[2] in ("sql", "$queryRaw", "$executeRaw", "gql"):
             if value.syms and not value.funcs:
                 return V.clean(out, ["sql"])
@@ -587,8 +610,8 @@ class Calls:
                 rest = given[i:]
                 given[i:] = [V.Val(fields={"*": V.join_all(rest)}, closed=True)] if rest else []
         for key, record in list(summary.records.items()):
-            value = V.substitute(record[3], fid, given)
-            self.handle(frame, key, record[0], record[1], record[2], value, record[4])
+            value = V.substitute(record[3], fid, given, pick=lambda a, sink=record[0]: self.sink_value(sink, a))
+            self.handle(frame, key, *record[:3], value, *record[4:])
         for cell, value in list(summary.writes.items()):
             value = V.substitute(value, fid, given)
             solver.write_cell(cell, value)
@@ -709,6 +732,8 @@ class Calls:
             syms = a.syms.union(*(f.syms for f in (a.fields or {}).values()))
             for spec, path in syms:
                 last = _path(path)[-1] if _path(path) else ""
+                if spec != "global" and last[:1].isupper():
+                    continue  # an object made by that class; its text was judged where it was made
                 for wanted, sink in self.by_last.get(last, ()):
                     if sink.when is not None or sink.kind == "options" or sink.args and 0 not in sink.args \
                             or not match((spec, path), wanted):
@@ -741,12 +766,19 @@ class Calls:
         untraced = not (fnv.funcs or recv and recv.funcs) and all(
             spec == "global" for spec, _ in fnv.syms | (recv.syms if recv else frozenset()))
         if not hits and prop and recv is not None and untraced:
-            # the object cannot be traced: only request data that is followed is reported, as doubtful
+            # the object cannot be traced: only request data that is followed is reported, as doubtful,
+            # but for the names that say what they do
             if not recv.closed and recv.obj is None and recv.lit is V.NOT_LITERAL \
                     and not any(t.src[0] == "s" for t in recv.traces.values()):
-                for wanted, sink in self.by_last.get(prop, ()):
+                sinks = self.by_last.get(prop, ())
+                texts = any(s.kind == "sql" for _, s in sinks) and D.sql_text(self.model, frame.rel, e)
+                telling = prop in _TELLING or texts
+                for wanted, sink in sinks:
                     spec = wanted[0]
-                    if not wanted[1] or spec == "global" or spec in _NODE_BUILTINS or spec not in self.packages:
+                    if texts and sink.kind != "sql":
+                        continue
+                    if not wanted[1] or spec == "global" or spec in _NODE_BUILTINS and not texts or (
+                            spec not in self.packages and not telling):
                         continue
                     if wanted[1][0] == "*" and len(wanted[1]) < 2:
                         continue
@@ -754,7 +786,9 @@ class Calls:
                             "res", "response", "reply", "ctx", "c"):
                         continue
                     why = f"the object `{name.rpartition('.')[0]}` is not traced; it is read as `{spec}` from the method name"
-                    hits.append((sink, {why}, False))
+                    if texts:
+                        why = f"the object `{name.rpartition('.')[0]}` is not traced; it is read as a database from the SQL text"
+                    hits.append((sink, {why}, telling))
                     break
         if untraced and not any(sure for _, _, sure in hits):
             self.check_shape(frame, e, args, name)
@@ -763,6 +797,27 @@ class Calls:
             if sink not in seen:
                 seen.add(sink)
                 self.check_args(frame, state, e, sink, doubts, sure, args)
+
+    def check_return(self, frame, value: V.Val, line: int) -> None:
+        """The `return:` sinks: what a route handler returns, or a property inside it."""
+        entry = self.solver.entries.get(frame.fn.id)
+        if entry is None:
+            return
+        if entry.framework == "nextjs":
+            name = f"nextjs.{entry.kind}"
+        elif entry.kind in ("", "http"):  # not a resolver or a message handler
+            name = entry.framework
+        else:
+            return
+        for path, sink in self.by_return.get(name, ()):
+            got = value
+            for prop in path:
+                if got.fields is None or prop not in got.fields and "*" not in got.fields:
+                    break  # no such property is written; a value returned whole is for the sink without a path
+                got = V.member(got, prop)
+            else:
+                key = (frame.rel, line, None, sink.rule, sink.kind, sink, 0)
+                self.handle(frame, key, sink, frame.rel, line, self.sink_value(sink, got), frozenset())
 
     def check_shape(self, frame, e, args, name) -> None:
         """`exec`, or a spawn with a shell, on something that was not traced: by its name and arguments
@@ -828,9 +883,9 @@ class Calls:
                 return v.fields.get("*", V.CONST) if v.closed else V.Val(v.traces, v.unk)
             return V.flat(v)
         if sink.kind == "sql" and v.fields is not None:
-            for key in ("text", "sql"):
-                if key in v.fields:
-                    return V.flat(v.fields[key])
+            texts = [V.member(v, key) for key in ("text", "sql", "query") if key in v.fields]
+            if texts:  # `{ text, values }`; what is not a literal may also be the text itself
+                return V.flat(V.join_all(texts + ([] if v.closed else [V.Val(v.traces, v.unk)])))
         if sink.kind == "nosql":
             return _operators(v)
         return V.flat(v)
