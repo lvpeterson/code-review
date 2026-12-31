@@ -19,6 +19,7 @@ _LEAVING = frozenset({"if_statement", "conditional_expression", "match_expressio
 _GUARDING = frozenset({"abort", "abort_if", "abort_unless", "throw_if", "throw_unless"})
 _EXISTING = frozenset({"delete", "destroy", "forcedelete", "truncate", "update", "increment", "decrement",
                        "deletequietly", "updatequietly"})
+_COUNTING = frozenset({"increment", "decrement"})
 _WRITES = _EXISTING | frozenset({
     "save", "savequietly", "create", "forcecreate", "insert", "insertgetid", "upsert", "updateorcreate",
     "updateorinsert", "firstorcreate", "restore", "attach", "detach", "sync", "put", "forget", "flush", "statement",
@@ -68,6 +69,7 @@ _ASSIGNS = ("assignment_expression", "augmented_assignment_expression", "referen
 class Does(NamedTuple):
     writes: bool        # it is seen to write or delete something
     existing: bool      # ... among it an existing record that is changed or deleted
+    replaces: bool      # ... by more than counting, as a page does that counts its visitors
     secret: bool        # a password or a signature is looked at, or a password is hashed
     by_id: bool         # a record is loaded by what the client sends
 
@@ -597,30 +599,32 @@ class Handlers:
                 if called is not None and called not in seen and depth < 2:
                     seen.add(called)
                     todo.append((called, depth + 1))
-        return Does(writes, self._existing(source, func, bound), secret, by_id)
+        existing = self._existing(source, func, bound)
+        return Does(writes, bool(existing), bool(existing - _COUNTING), secret, by_id)
 
-    def _existing_write(self, source: Source, node: Node | None, loaded: set) -> bool:
+    def _existing_write(self, source: Source, node: Node | None, loaded: set) -> set:
+        """The names in the chain that change or delete an existing record."""
         base, calls = source.chain(node)
         if base is None or not calls:
-            return False
-        names = [c.name for c in calls]
+            return set()
+        names = {c.name for c in calls}
+        writes = names & _EXISTING
         if base.type == "variable_name":
-            return source.variable(base) in loaded and any(n in _EXISTING or n in ("save", "savequietly")
-                                                           for n in names)
+            return writes | names & {"save", "savequietly"} if source.variable(base) in loaded else set()
         if base.type not in ("name", "qualified_name"):
-            return False
+            return set()
         if source.facade(base, "db"):
-            return names[0] in ("delete", "update") or names[0] == "table" and any(n in _EXISTING for n in names)
-        return self.is_model(source.class_name(base)) and any(n in _EXISTING for n in names)
+            return writes if calls[0].name in ("delete", "update", "table") else set()
+        return writes if self.is_model(source.class_name(base)) else set()
 
     def _loads(self, source: Source, node: Node | None) -> bool:
         base, calls = source.chain(node)
         return base is not None and base.type in ("name", "qualified_name") and bool(calls) \
             and calls[-1].name in _LOADS and self.is_model(source.class_name(base))
 
-    def _existing(self, source: Source, func: Func, bound: set) -> bool:
-        """Whether the handler has a call that changes or deletes an existing record."""
-        loaded = set(bound)
+    def _existing(self, source: Source, func: Func, bound: set) -> set:
+        """The names of the handler's calls that change or delete an existing record."""
+        loaded, found = set(bound), set()
         for node, _ in _preorder(func.node):
             if node.type == "assignment_expression":
                 name = source.variable(node.child_by_field_name("left"))
@@ -628,7 +632,6 @@ class Handlers:
                     loaded.add(name)
             # each chain is looked at once, from its outer end
             elif node.type in CALLS and node.parent.type not in ("member_call_expression",
-                                                                "nullsafe_member_call_expression") \
-                    and self._existing_write(source, node, loaded):
-                return True
-        return False
+                                                                "nullsafe_member_call_expression"):
+                found |= self._existing_write(source, node, loaded)
+        return found

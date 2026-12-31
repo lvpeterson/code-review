@@ -216,6 +216,23 @@ def test_open_by_design_is_not_high(tmp_path, middleware):
     assert [f.severity for f in s.auth_findings(result, P)] == ["medium"]
 
 
+GET = "Route::get('/admin/posts/{id}', [PostController::class, 'destroy']);"
+
+
+@pytest.mark.parametrize("body,severity", [
+    ("Post::destroy($id);", "high"),
+    ("$post = Post::findOrFail($id);\n $post->update(['a' => 1]);", "high"),
+    ("Post::where('id', $id)->increment('views');\n Post::destroy($id);", "high"),
+    ("Post::where('id', $id)->increment('views');", "medium"),       # a page that counts its visitors
+    ("$post = Post::findOrFail($id);\n $post->decrement('left');", "medium"),
+    ("Post::create(['a' => 1]);", "medium"),
+    ("return Post::findOrFail($id);", "low")])
+def test_a_get_is_rated_by_what_it_does(tmp_path, body, severity):
+    finding, = s.auth_findings(handled(tmp_path, body, GET), "/admin/posts/{id}")
+    assert (finding.confidence, finding.severity) == ("REVIEW", severity)
+    assert ("link" in finding.description) == (severity == "high")
+
+
 def test_a_get_that_deletes_and_a_get_that_only_reads(tmp_path):
     routes = "Route::get('/p/{id}', [PostController::class, 'destroy']);\nRoute::get('/q', fn () => view('x'));"
     result = handled(tmp_path, "Post::truncate();", routes)
