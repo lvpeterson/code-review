@@ -357,20 +357,24 @@ Dockerfiles and the jar files in the tree. Nothing is run or downloaded.
 | JAVA-SCA-005 | A repository, applied script or wrapper download over `http://` (not localhost) | the address comes from `gradle.properties`; `allowInsecureProtocol` with an address that is not read; `mavenLocal()`; a wrapper with no `distributionSha256Sum` (at most one) |
 | JAVA-SCA-006 | `system`-scoped dependencies and jars with no Maven coordinates, one per folder. In a scan where no Java analyzer ran, one line for all committed jars | always |
 
-**The advisory data ships empty.** Until it is filled, no known advisory is
-checked: the scan says so in a note and in a `JAVA-SCA-003` finding. Run
-`--sca` (osv-scanner) instead, or fill the data from files you downloaded:
+**Bundled data.** Two extracts, for a selected set of packages only. Every
+package, version or project outside them is named as not checked, and the scan
+note gives the date of the data. Run `--sca` (osv-scanner) for full coverage.
+
+| File | Data of | From | Licence | Changed |
+|---|---|---|---|---|
+| `data/java_advisories.json` | 2026-12-31 | [GitHub Advisory Database](https://github.com/advisories) (GHSA records of the OSV Maven export), credited by a link to each record | [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) | selected packages and fields only; ranges rewritten; summaries shortened |
+| `data/java_boot_versions.json` | 2026-12-30 | `spring-boot-dependencies` POMs of [Spring Boot](https://repo1.maven.org/maven2/org/springframework/boot/spring-boot-dependencies/), releases 2.0.0 to 4.2.1 | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) | versions of selected packages only, as a table |
+
+Boot 1.x is not in the table. Neither is a Jackson version where Boot takes it
+from a `jackson-bom` with a fourth number part (that BOM's number names no
+library version), nor any library Boot manages through another BOM than those of
+Spring Framework, Spring Security, Log4j, Netty and Jackson.
+
+To rebuild the extracts from files you downloaded yourself:
 
     python -I tools/refresh_java_advisories.py path/to/all.zip     # OSV Maven export
     python -I tools/refresh_java_boot_versions.py path/to/poms     # spring-boot-dependencies POMs, <version>.pom
-
-The second file gives the versions Spring Boot manages; without it, or for a
-Boot version it does not list, those versions are reported as not checked. The
-data covers a curated set of packages only.
-
-Advisory data: [OSV](https://osv.dev/), licensed
-[CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/); the scripts keep only
-the curated packages and shorten summaries.
 
 What can be missed:
 
