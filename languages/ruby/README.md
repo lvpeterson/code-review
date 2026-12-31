@@ -1006,7 +1006,26 @@ the first Ruby result. The engine records gaps for, among others:
 
 ### Not reported yet
 
-Open points where the scanner says nothing although there is a risk. Remove a line once it is repaired.
+Remove a line once it is repaired.
+
+**No finding in these places is not an all-clear.** They came up when four real applications were read by hand, and several
+are common. No note in the report points to them, so search for them by hand:
+
+- Common: `expose(:x) { params[:x] }` (`decent_exposure`). A value from such a block is followed to **no** dangerous call.
+- Common: the path a project returns from Devise's `after_sign_in_path_for` is not read as a redirect target.
+- Common: a record found by a slug or another column (`find_by!(slug: params[:slug])`) and changed without an owner check.
+  RB-IDOR-001 looks at ids only.
+- Common: `redirect_to request.env["omniauth.origin"]`, also with `omniauth.params`.
+- Common: a role or another sensitive column nested in `permit` (`permit(membership: [:role])`). RB-MASS-001 reads the top
+  level only.
+- Common with these libraries: a Mongoid `field` used in a method of its own model (`HTTParty.post(addr)`), a Mongoid
+  relation inside a loop (`p.svc.url`), records in Draper's `decorate_collection`, and `h.link_to`, `h.raw` or
+  `helpers.raw` in a decorator.
+- Common, low risk: a log value given as a keyword or a hash (`logger.info("m", error: params[:e])`).
+- Rare: `instance_variable_set` with a name from the request; a column that decides about rights under a name that does not
+  show it (`permit(:github)`).
+
+Further open points where the scanner says nothing although there is a risk:
 
 - A request value as the attribute name in `Net::LDAP::Filter.equals`, `begins`, `ends` or `contains`: **not reported**.
 - `where("a = %s", x)` and `where(["a = %s", x])`: a `%s` outside quotes is not safe there, and it is **not reported**.
