@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from checks.jsengine import taint_values as V
-from checks.jsengine.bindings import origins
+from checks.jsengine.bindings import origins, export_origins
 from checks.jsengine.handlers import resolve_handler
 from checks.jsengine.ir import iter_calls
 
@@ -191,6 +191,11 @@ def entries(model, routes: list) -> dict:
         if kind == "page" and route.handler_name == "getServerSideProps":
             kind = "server_props"
         put(fid, Entry(framework, kind, doubts))
+        if framework == "nextjs" and route.meta.get("kind") == "page":
+            static = doubts | {"the values a static page is built for may be limited by `getStaticPaths`"}
+            for o in export_origins(model, rel, "getStaticProps") or []:
+                if o.kind == "func":
+                    put(o.key, Entry(framework, "static_props", static))
 
     for rel in sorted(model.ir):
         for fn in model.ir[rel].functions:
@@ -253,6 +258,9 @@ def handler_params(entry: Entry, rel: str, fn, attrs) -> dict:
                 req = Request("next", f"{fn.params[0].name or 'context'}.req", at, entry.doubts, attrs)
                 url = source(rel, fn.line, f"{fn.params[0].name or 'context'}.resolvedUrl", V.TEXT, entry.doubts)
                 out[0] = given.with_(fields={**given.fields, "req": V.Val(obj=req), "resolvedUrl": url})
+        elif entry.kind == "static_props":
+            if fn.params:
+                out[0] = _props(fn.params[0].name or "context", at, entry.doubts, ("params",))
         elif entry.kind == "page":
             if fn.params:
                 out[0] = _props(fn.params[0].name or "props", at, entry.doubts, ("params", "searchParams"))

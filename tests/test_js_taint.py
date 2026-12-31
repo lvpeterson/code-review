@@ -853,3 +853,52 @@ def test_nest_response_is_a_sink_receiver(tmp_path, js_mode, kind, package):
     model = _model(tmp_path, files)
     found = taint.flows(model, routes_nestjs.discover(model)[0], ANSWER_SINKS, sanitizers=(), models=())
     assert found and found[0].source and found[0].certain == (js_mode == "helper"), found
+
+
+# -- what a handler returns ----------------------------------------------------------
+
+_RETURNS = tuple(Sink(symbol, (0,), "t", "T-RET") for symbol in (
+    "return:nestjs", "return:nestjs#url", "return:fastify", "return:hono", "return:nextjs.app_route",
+    "return:nextjs.server_props#redirect.destination", "return:nextjs.static_props#redirect.destination"))
+
+
+def _returned(tmp_path, files, discover):
+    model = _model(tmp_path, files)
+    found = taint.flows(model, discover(model)[0], _RETURNS, sanitizers=SANITIZERS, models=MODELS)
+    return {(f.sink.symbol, _verdict([f])) for f in found}
+
+
+@pytest.mark.parametrize("method,want", [
+    ("@Get() a(@Query('q') q: string) { return q; }", {("return:nestjs", "certain")}),
+    ("@Get() a(@Query('q') q: string) { return { url: q }; }",
+     {("return:nestjs", "certain"), ("return:nestjs#url", "certain")}),
+    ("@Get() a(@Query('q') q: string) { return { other: q }; }", {("return:nestjs", "certain")}),
+    ("@Get() a() { return { url: '/x' }; }", set()),
+])
+def test_nest_returns(tmp_path, js_mode, method, want):
+    code = ("import { Controller, Get, Query, Redirect } from '@nestjs/common';\n@Controller('x')\n"
+            "export class X {\n" + method + "\n}\n")
+    files = {"x.controller.ts": code, "package.json": '{"dependencies":{"@nestjs/common":"10"}}'}
+    if js_mode == "degraded":
+        want = {(s, "review") for s, _ in want}
+    assert _returned(tmp_path, files, routes_nestjs.discover) == want
+
+
+@pytest.mark.parametrize("discover,name,code,symbol", [
+    (routes_fastify.discover, "s.js", "const fastify = require('fastify')();\n"
+     "fastify.get('/a', async (request, reply) => { return request.query.q; });\n", "return:fastify"),
+    (routes_hono.discover, "s.ts", "import { Hono } from 'hono';\nconst app = new Hono();\n"
+     "app.get('/a', (c) => { return c.req.query('q'); });\n", "return:hono"),
+    (routes_nextjs.discover, "app/a/route.ts", "export async function GET(request) {\n"
+     "  return new URL(request.url).searchParams.get('q');\n}\n", "return:nextjs.app_route"),
+    (routes_nextjs.discover, "pages/a.js", "export async function getServerSideProps({ query }) {\n"
+     "  return { redirect: { destination: query.q } };\n}\nexport default function P() { return null; }\n",
+     "return:nextjs.server_props#redirect.destination"),
+    (routes_nextjs.discover, "pages/[q].js", "export async function getStaticProps({ params }) {\n"
+     "  return { redirect: { destination: params.q } };\n}\nexport default function P() { return null; }\n",
+     "return:nextjs.static_props#redirect.destination"),
+])
+def test_returns_of_other_frameworks(tmp_path, js_mode, discover, name, code, symbol):
+    files = {name: code, "package.json": '{"dependencies":{"next":"15.0.0"}}'}
+    found = _returned(tmp_path, files, discover)
+    assert {s for s, _ in found} == {symbol}, found
