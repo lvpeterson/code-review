@@ -47,6 +47,8 @@ _TELLING = {"$queryRawUnsafe", "$executeRawUnsafe", "whereRaw", "andWhereRaw", "
             "groupByRaw", "havingRaw", "orHavingRaw", "joinRaw", "fromRaw"}
 # methods that move the elements of a list to other positions
 _MOVES = {"shift", "unshift", "splice", "reverse", "sort", "toSorted", "toReversed", "toSpliced"}
+# of these, the ones after which it is open what stands at which position of the list itself
+_REORDERS = {"shift", "splice", "reverse", "sort"}
 _UNPLACED = V.UNPLACED
 _ENCODERS = {"encodeURIComponent", "encodeURI", "escape"}
 # Node functions that only build a new value from their arguments
@@ -575,7 +577,9 @@ class Calls:
         """A method of a string, array, collection or promise."""
         first = args[0] if args else V.CONST
         holder = (e.get("callee") or {}).get("obj")
-        if prop in _MOVES and holder and not recv.cls and self.positions(frame, holder, recv) is not None:
+        if prop in _REORDERS and holder and _is_list(recv):
+            self.write_back(frame, state, holder, _reordered(recv))
+        elif prop in _MOVES and holder and not recv.cls and self.positions(frame, holder, recv) is not None:
             self.write_back(frame, state, holder, _shifted(recv))
         if prop in _PICKS:
             for fid in first.funcs:
@@ -611,6 +615,8 @@ class Calls:
             # the positions shift
             return recv.with_(fields={"*": V.join_all(recv.fields.values())}, lit=V.NOT_LITERAL)
         if prop in ("reverse", "sort", "toSorted", "toReversed", "toSpliced") and recv.obj is None:
+            if _is_list(recv):
+                return _reordered(recv)
             if any(t.src[0] == "p" for t in recv.traces.values()):
                 return _shifted(recv)
         if prop in ("join", "concat"):
@@ -928,6 +934,9 @@ class Calls:
         written = e.get("args") or []
         positions = sink.args or range(len(args))
         rel, line = frame.rel, e.get("line", 0)
+        spread = written[at] if at is not None and at < len(written) else {}
+        # `query(...[text, values])`: the list is handed on as one value
+        mixed = spread.get("k") == "spread" and _several(self.solver.eval(frame, state, spread.get("e")))
         for pos in positions:
             if at is not None and pos >= at:
                 pos = at
@@ -935,7 +944,8 @@ class Calls:
                 continue
             value = self.sink_value(sink, args[pos])
             expr = written[pos] if pos < len(written) else {}
-            unsure = {_UNPLACED} if at is not None and pos >= at and _from_parameters(value) else set()
+            unsure = {_UNPLACED} if at is not None and pos >= at \
+                and (mixed or _from_parameters(value)) else set()
             report = sure
             if parse_symbol(sink.symbol) in (("global", ("setTimeout",)), ("global", ("setInterval",))) \
                     and expr.get("k") not in ("tpl", "bin"):
@@ -1056,6 +1066,25 @@ def _unplaced(v: V.Val) -> V.Val:
     """`v`, taken from a helper's own list without knowing which of its elements it is."""
     return V.map_traces(v, lambda t: t._replace(doubts=t.doubts | {_UNPLACED})
                         if t.src[0] == "p" and _UNPLACED not in t.doubts else t)
+
+
+def _several(v: V.Val) -> bool:
+    """A list with more than one position."""
+    return v.obj is None and sum(k == "*" or k.isdigit() for k in v.fields or ()) > 1
+
+
+def _is_list(v: V.Val) -> bool:
+    """A list with several positions, or one of a caller, who knows how many it has."""
+    if v.obj is not None or v.cls:
+        return False
+    if v.fields:
+        return all(k == "*" or k.isdigit() for k in v.fields) and (_several(v) or not v.closed and _from_parameters(v))
+    return any(t.src[0] == "p" and t.shape not in (V.TEXT, V.STRMAP) for t in v.traces.values())
+
+
+def _reordered(v: V.Val) -> V.Val:
+    """`v`, a list of which it is no longer followed what stands where."""
+    return V.Val(unk=v.unk, fields={"*": V.any_one(v)}, closed=True)
 
 
 def _shifted(v: V.Val) -> V.Val:

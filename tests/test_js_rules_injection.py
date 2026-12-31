@@ -737,3 +737,39 @@ def test_a_slice_of_a_list_of_data(tmp_path, js_mode, body, want):
 ])
 def test_unpacking_what_was_made_of_a_parameter_stays_certain(tmp_path, js_mode, run):
     _judged(tmp_path, js_mode, run, "run({ c: [req.query.a, 'now'] });", "JS-INJ-003")
+
+
+# -- which element of a list it is -------------------------------------------
+
+_SPREAD = "'select * from t where id = $1', [req.query.a]"
+
+
+@pytest.mark.parametrize("setup,body", [
+    ("function run(...args) { args.shift(); db.query(args[0]); }", "run(req.query.a, 'select 1');"),
+    ("function run(list) { list.shift(); db.query(list[0]); }", "run([req.query.a, 'select 1']);"),
+    ("function run(...args) { args.reverse(); db.query(args[0], args[1]); }", "run([req.query.a], 'select $1');"),
+    ("function run(...args) { db.query(args.reverse()[0]); }", "run(req.query.a, 'select 1');"),
+    ("", "const q = [[req.query.a], 'select $1'];\nq.reverse();\ndb.query(q[0], q[1]);"),
+    ("", "const q = [req.query.a, 'select 1'];\nq.shift();\ndb.query(q[0]);"),
+    ("", f"db.query(...[{_SPREAD}]);"),
+    ("", f"const q = [{_SPREAD}];\ndb.query(...q);"),
+    ("const build = x => ['select * from t where id = $1', [x]];", "db.query(...build(req.query.a));"),
+])
+def test_a_value_at_another_position_is_not_certain(tmp_path, js_mode, setup, body):
+    found = _scan(tmp_path, _HELPED + setup, body)
+    assert all(f.confidence == "REVIEW" for f in found), [(f.line, f.description) for f in found]
+
+
+@pytest.mark.parametrize("setup,body,want", [
+    ("function run(...args) { args.shift(); db.query(args[0]); }", "run('tag', 'select ' + req.query.a);", "REVIEW"),
+    ("function run(...args) { args.reverse(); db.query(args[0]); }", "run([1], 'select ' + req.query.a);", "REVIEW"),
+    ("function run(...args) { args.reverse(); db.query(args[0]); }", "run('select ' + req.query.a);", "JS-INJ-001"),
+    ("", "db.query(...['select ' + req.query.a, [1]]);", "REVIEW"),
+    ("", "db.query(...['select ' + req.query.a]);", "JS-INJ-001"),
+    ("", "const l = req.body.list;\nl.shift();\ndb.query(l[0]);", "JS-INJ-001"),
+    ("", "const parts = ['select ', req.query.a];\ndb.query(parts.join(''));", "JS-INJ-001"),
+    ("", "const parts = ['select '];\nparts.push(...['x', req.query.a]);\ndb.query(parts.join(''));", "JS-INJ-001"),
+    ("", "const todo = [req.query.a];\nwhile (todo.length) { db.query('select ' + todo.shift()); }", "JS-INJ-001"),
+])
+def test_built_text_at_another_position_is_reported(tmp_path, js_mode, setup, body, want):
+    _judged(tmp_path, js_mode, setup, body, want)
