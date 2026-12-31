@@ -40,6 +40,9 @@ _RESPONSE_SINKS = [
     *_responses("npm:hono", "Context.html Context.body"),
     *_responses("npm:next/server", "NextResponse"),
     Sink("global:Response", (0,), HTML, RESPONSE_RULE),
+    # what the handler returns is sent
+    Sink("return:nestjs", (0,), HTML, RESPONSE_RULE),
+    Sink("return:fastify", (0,), HTML, RESPONSE_RULE),
 ]
 
 _VIEW_SINKS = [

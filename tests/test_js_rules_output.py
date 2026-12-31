@@ -21,7 +21,7 @@ def _scan(tmp_path, files, discover=routes_express.discover):
 
 def _handler(tmp_path, body, head="", files=None):
     code = _EXPRESS + head + "app.get('/a', async (req, res) => {\n" + body + "\n});\n"
-    return _scan(tmp_path, {"server.js": code, **(files or {})})
+    return _scan(tmp_path, {"server.js": code, "models/user.js": _MODEL, **(files or {})})
 
 
 def _expect(findings, rule, expected, js_mode):
@@ -269,3 +269,166 @@ def test_across_files(tmp_path, js_mode):
                      head="const { ok, note } = require('./helpers');\n", files={"helpers.js": helpers})
     _expect(found, "JS-XSS-001", "certain", js_mode)
     _expect(found, "JS-LOG-001", "certain", js_mode)
+
+
+# -- returned values of handlers -----------------------------------------------
+
+def _nest(tmp_path, method, files=None):
+    code = ("import { Controller, Get, Query, Body, Header, Res, Render } from '@nestjs/common';\n"
+            "@Controller('x')\nexport class X {\n  constructor(private svc: Svc) {}\n" + method + "\n}\n")
+    return _scan(tmp_path, {"x.controller.ts": code, "package.json": '{"dependencies":{"@nestjs/common":"10"}}',
+                            **(files or {})}, routes_nestjs.discover)
+
+
+@pytest.mark.parametrize("method,expected", [
+    ("@Get() a(@Query('n') n: string) { return `<h1>Hello ${n}</h1>`; }", "certain"),
+    ("@Get() a(@Query('n') n: string) { return 'No item ' + n; }", "certain"),
+    ("@Get() @Header('Content-Type','text/html') a(@Query('n') n: string) { return `<h1>${n}</h1>`; }", "certain"),
+    ("@Get() @Header('Content-Type','text/plain') a(@Query('n') n: string) { return `<h1>${n}</h1>`; }", None),
+    ("@Get() a(@Query('n') n: string) { return { name: n }; }", None),
+    ("@Get() a(@Body() dto: Dto) { return dto; }", None),
+    ("@Get() a(@Query('n') n: string) { return this.svc.find(n); }", None),
+    ("@Get() @Render('p') a(@Query('n') n: string) { return `${n}`; }", None),
+    ("@Get() a(@Query('n') n: string, @Res() res) { res.json(1); return `<h1>${n}</h1>`; }", None),
+])
+def test_nest_returns(tmp_path, js_mode, method, expected):
+    _expect(_nest(tmp_path, method), "JS-XSS-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("reply.type('text/html');\nreturn `<h1>${request.query.n}</h1>`;", "certain"),
+    ("reply.header('content-type', 'text/html; charset=utf-8');\nreturn '<h1>' + request.query.n + '</h1>';",
+     "certain"),
+    ("return `<h1>${request.query.n}</h1>`;", None),
+    ("reply.type('text/html');\nreturn { n: request.query.n };", None),
+])
+def test_fastify_returns(tmp_path, js_mode, body, expected):
+    code = ("const fastify = require('fastify')();\nfastify.get('/a', async (request, reply) => {\n"
+            + body + "\n});\n")
+    _expect(_scan(tmp_path, {"server.js": code}, routes_fastify.discover), "JS-XSS-001", expected, js_mode)
+
+
+# -- objects returned on the way -------------------------------------------------
+
+@pytest.mark.parametrize("head,body,expected", [
+    ("function getInput(req) { return { name: req.query.n }; }\nfunction page(t) { return `<h1>${t}</h1>`; }\n",
+     "const { name } = getInput(req);\nres.send(page(name));", "review"),
+    ("function readForm(req) { return { title: req.body.title }; }\nconst render = (t) => `<title>${t}</title>`;\n",
+     "const f = readForm(req);\nres.send(render(f.title));", "review"),
+    ("function getInput(req) { return { name: req.query.n }; }\nfunction wrap(x) { return '<h1>' + x; }\n",
+     "const input = getInput(req);\nres.send(wrap(input.name));", "review"),
+    ("function page(n) { if (!n) { return { error: 'none' }; }\n return '<h1>' + n; }\n",
+     "res.send(page(req.query.n));", "review"),
+    ("function wrap(n) { return { n }; }\nfunction outer(n) { return wrap(n); }\n",
+     "res.send(outer(req.query.n));", None),
+])
+def test_object_returns_of_the_called_function_only(tmp_path, js_mode, head, body, expected):
+    _expect(_handler(tmp_path, body, head=head), "JS-XSS-001", expected, js_mode)
+
+
+# -- template names and escapers -------------------------------------------------
+
+@pytest.mark.parametrize("name,template,data,expected", [
+    ("views/a.ejs", "<div><%- body %></div>", "{ body: req.body.body }", "certain"),
+    ("views/a.hbs", "<div>{{{body}}}</div>", "{ body: req.body.body }", "certain"),
+    ("views/a.ejs", "<div><%- block.html %></div>", "{ block: { html: req.query.n } }", "certain"),
+    ("views/a.ejs", "<div><%- layout %></div>", "{ layout: req.query.n }", "certain"),
+    ("views/a.ejs", "<div><%- body %></div>", "{ layout: 'x', q: req.query.q }", None),
+    ("views/a.ejs", "<div><%- sanitizeInput(name) %></div>", "{ name: req.query.n }", "review"),
+    ("views/a.ejs", "<div><%- q %></div>", "{ q: escapeRegex(req.query.n) }", "review"),
+    ("views/a.ejs", "<div><%- encodeURIComponent(q) %></div>", "{ q: req.query.n }", None),
+])
+def test_passed_names_and_named_escapers(tmp_path, js_mode, name, template, data, expected):
+    _expect(_view(tmp_path, template, f"res.render('a', {data});", name=name), "JS-XSS-002", expected, js_mode)
+
+
+def test_template_escaper_from_a_known_package(tmp_path, js_mode):
+    found = _view(tmp_path, "<%- sanitizeHtml(q) %>", "res.render('a', { q: req.query.q });",
+                  head="app.locals.sanitizeHtml = require('sanitize-html');\n")
+    _expect(found, "JS-XSS-002", None, js_mode)
+
+
+@pytest.mark.parametrize("head,value,expected", [
+    ("", "sanitizeTitle(searchParams.q)", "review"),
+    ("import DOMPurify from 'isomorphic-dompurify';\n", "DOMPurify.sanitize(searchParams.q)", None),
+    ("import { sanitizeTitle } from '../../lib';\n", "sanitizeTitle(searchParams.q)", None),
+    ("import { escapeTitle } from '../../lib';\n", "escapeTitle(searchParams.q)", "review"),
+])
+def test_dsih_escapers(tmp_path, js_mode, head, value, expected):
+    page = (head + "export default function P({ searchParams }) {\n"
+            "  return <div dangerouslySetInnerHTML={{ __html: " + value + " }} />;\n}\n")
+    lib = ("export function sanitizeTitle(s) { return String(s).replace(/[&<>]/g, (c) => M[c]); }\n"
+           "export function escapeTitle(s) { return s; }\n")
+    files = {"app/a/page.tsx": page, "lib.js": lib, "package.json": '{"dependencies": {"next": "15.0.0"}}'}
+    _expect(_scan(tmp_path, files, routes_nextjs.discover), "JS-XSS-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("return c.html(html`<h1>${raw(c.req.query('n'))}</h1>`);", "certain"),
+    ("const page = html`<h1>${raw(c.req.query('n'))}</h1>`;\nreturn c.html(page);", "certain"),
+    ("return c.html(html`<h1>${raw('<br>')}${c.req.query('n')}</h1>`);", None),
+])
+def test_hono_raw(tmp_path, js_mode, body, expected):
+    code = ("import { Hono } from 'hono';\nimport { html, raw } from 'hono/html';\nconst app = new Hono();\n"
+            "app.get('/a', (c) => {\n" + body + "\n});\n")
+    _expect(_scan(tmp_path, {"server.ts": code}, routes_hono.discover), "JS-XSS-001", expected, js_mode)
+
+
+# -- database lookups -------------------------------------------------------------
+
+_MODEL = "const mongoose = require('mongoose');\nmodule.exports = mongoose.model('B', new mongoose.Schema({}));\n"
+
+
+@pytest.mark.parametrize("head,body,files,expected", [
+    ("const Banner = require('./banner');\n", "res.send(Banner.create(req.query.n));", {}, "review"),
+    ("const Utils = require('./utils');\n", "res.send(Utils.findAndReplace(req.query.n));", {}, "review"),
+    ("const Banner = require('./banner');\n", "res.send(await Banner.findById(req.query.n));",
+     {"banner.js": _MODEL}, None),
+    ("const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n",
+     "res.send(await prisma.user.findMany(req.query.n));", {}, None),
+    ("const { Model } = require('sequelize');\nclass Item extends Model {}\n",
+     "res.send(await Item.findByPk(req.query.n));", {}, None),
+])
+def test_lookups_need_a_known_database(tmp_path, js_mode, head, body, files, expected):
+    _expect(_handler(tmp_path, body, head=head, files=files), "JS-XSS-001", expected, js_mode)
+
+
+def test_untraced_lookups_are_one_finding_for_a_file(tmp_path, js_mode):
+    code = (_EXPRESS + "app.get('/a', async (req, res) => {\nres.send(await User.findById(req.query.a));\n});\n"
+            "app.get('/b', async (req, res) => {\nres.send(await User.findById(req.query.b));\n});\n")
+    found = [f for f in _scan(tmp_path, {"server.js": code}) if f.check_id == "JS-XSS-001"]
+    assert len(found) == 1 and found[0].confidence == "REVIEW" and "line " in found[0].description
+
+
+# -- the type set elsewhere -------------------------------------------------------
+
+def test_type_set_by_a_fastify_helper(tmp_path, js_mode):
+    code = ("const fastify = require('fastify')();\nfunction asHtml(reply) { reply.type('text/html'); }\n"
+            "fastify.get('/a', async (request, reply) => {\nasHtml(reply);\nreply.send(request.query.n);\n});\n")
+    _expect(_scan(tmp_path, {"server.js": code}, routes_fastify.discover), "JS-XSS-001", "certain", js_mode)
+
+
+@pytest.mark.parametrize("head,body,expected", [
+    ("function plain(res) { res.setHeader('Content-Type', 'text/plain'); }\n",
+     "plain(res);\nres.send(req.query.n);", None),
+    ("function plain(res, x) { if (x) { res.type('text'); } }\n",
+     "plain(res, req.query.x);\nres.send(req.query.n);", "review"),
+    ("const { prepare } = require('some-pkg');\n", "prepare(res);\nres.send(req.query.n);", "review"),
+    ("", "res.type('json');\nsetTimeout(() => { res.send(req.query.n); }, 1);", None),
+    ("", "res.setHeader('Content-Type', 'text/plain');\nPromise.resolve().then(() => { res.send(req.query.n); });",
+     None),
+    ("", "if (req.query.x) { res.type('json'); }\nsetTimeout(() => { res.send(req.query.n); }, 1);", "review"),
+])
+def test_type_set_elsewhere(tmp_path, js_mode, head, body, expected):
+    _expect(_handler(tmp_path, body, head=head), "JS-XSS-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("console.log('q=%j', req.query.n);", None),
+    ("console.log('q=%o', req.query.n);", None),
+    ("console.log('%s q=%O', 'a', req.query.n);", None),
+    ("console.log('q=%s', req.query.n);", "certain"),
+    ("console.log('%j', 1, req.query.n);", "certain"),
+])
+def test_log_format_specifiers(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body + "\nres.json(1);"), "JS-LOG-001", expected, js_mode)
