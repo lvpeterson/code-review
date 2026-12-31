@@ -50,6 +50,12 @@ _PATH_SINKS = [
     *_sinks(PATH, "npm:serve-static", "default"),
     *_sinks(PATH, "npm:send", "default", 1),
     *_sinks(PATH, "npm:koa-send", "default", 1),
+    # the options, or the root itself, after the file name: the rule looks for a `root`
+    *_sinks(PATH, "npm:express", "Response.sendFile Response.sendfile", 1),
+    *_sinks(PATH, "npm:express", "Response.download", 1, 2),
+    *_sinks(PATH, "npm:fastify", "Reply.sendFile", 1),
+    *_sinks(PATH, "npm:send", "default", 2),
+    *_sinks(PATH, "npm:koa-send", "default", 2),
     # the archive to open, and where it is unpacked to
     *_sinks(PATH, "npm:adm-zip", "default default.extractAllTo"),
     *_sinks(PATH, "npm:unzipper", "Extract Open.file"),
@@ -74,6 +80,9 @@ _SSRF_SINKS = [
     *_sinks(SSRF, "npm:isomorphic-fetch", "default"),
     *_sinks(SSRF, "npm:axios", "default request create postForm getUri " + _VERBS + " "
                                + _each("create.", _VERBS + " request")),
+    # the options after the address: the rule looks for a `baseURL`
+    *_sinks(SSRF, "npm:axios", "default get delete head options " + _each("create.", "get delete head options"), 1),
+    *_sinks(SSRF, "npm:axios", "post put patch postForm " + _each("create.", "post put patch"), 2),
     *_sinks(SSRF, "npm:got", "default stream paginate " + _VERBS + " " + _each("extend.", _VERBS)),
     *_sinks(SSRF, "npm:ky", "default " + _VERBS),
     *_sinks(SSRF, "npm:undici", "request fetch stream pipeline connect upgrade Client Pool"),
@@ -107,6 +116,11 @@ _REDIRECT_SINKS = [
     *_sinks(REDIRECT, "npm:next/server", "NextResponse.redirect"),
     *_sinks(REDIRECT, "npm:next/navigation", "redirect permanentRedirect"),
     Sink("global:Response.redirect", (0,), REDIRECT, "JS-REDIR-001"),
+    # what a handler returns: the rule reads which of these a redirect is made from
+    Sink("return:nestjs#url", (), REDIRECT, "JS-REDIR-001"),
+    Sink("return:nestjs", (), REDIRECT, "JS-REDIR-001"),
+    Sink("return:nextjs.server_props#redirect.destination", (), REDIRECT, "JS-REDIR-001"),
+    Sink("return:nextjs.static_props#redirect.destination", (), REDIRECT, "JS-REDIR-001"),
 ]
 
 # -- headers -------------------------------------------------------------------------
@@ -121,7 +135,18 @@ _HEADER_SINKS = [
     *_sinks(HEADER, "npm:koa", "Context.set Context.append Context.response.set Context.response.append", 0, 1),
     *_sinks(HEADER, "npm:fastify", "Reply.header", 0, 1),
     *_sinks(HEADER, "npm:fastify", "Reply.headers"),
+    *_sinks(HEADER, "npm:fastify", "Reply.raw.setHeader Reply.raw.appendHeader", 0, 1),
+    *_sinks(HEADER, "npm:fastify", "Reply.raw.writeHead", 1, 2),
     *_sinks(HEADER, "npm:hono", "Context.header", 0, 1),
+    # the headers of a Next response that already exists
+    *_sinks(HEADER, "npm:next/server", _each("NextResponse. NextResponse.json. NextResponse.next. "
+                                             "NextResponse.redirect. NextResponse.rewrite.",
+                                             "headers.set headers.append"), 0, 1),
+    # the headers given when a response is made: the rule reads them out of the argument
+    Sink("global:Response", (1,), HEADER, "JS-INJ-006"),
+    Sink("global:Response.json", (1,), HEADER, "JS-INJ-006"),
+    *_sinks(HEADER, "npm:next/server", "NextResponse NextResponse.json", 1),
+    *_sinks(HEADER, "npm:hono", "Context.body Context.text Context.json Context.html", 1, 2),
 ]
 
 PLACE_SINKS: tuple = tuple(_PATH_SINKS + _SSRF_SINKS + _REDIRECT_SINKS + _HEADER_SINKS)
