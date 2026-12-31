@@ -42,6 +42,7 @@ class Page(NamedTuple):
 
 
 _DEPTH = ""         # no file has this name: how many includes deep the question is
+_OWN = "?"          # nor this one: whether the project has a `defined` of its own
 
 
 def pages(project: Project) -> list[Page]:
@@ -217,7 +218,7 @@ def _does_nothing(project: Project, file: PhpFile, known: dict, depth: int) -> b
                 return False
         elif kind == "if_statement":
             # `if (!defined('APP')) exit;`: what follows never runs for who asks for this file
-            return not included and _guard(project, file, node)
+            return not included and _guard(project, file, node, known)
         elif kind == "return_statement":
             value = _bare(_inside(node)[0]) if _inside(node) else None
             return value is None or _constant(tree, value) or not included and _only_a_class(file, value)
@@ -233,7 +234,7 @@ def _does_nothing(project: Project, file: PhpFile, known: dict, depth: int) -> b
             elif inner.type == "binary_expression" and _operator(tree, inner) in ("||", "or"):
                 left = inner.child_by_field_name("left")
                 right = inner.child_by_field_name("right")
-                return not included and _defined(project, file, left) and _leaves(tree, right)
+                return not included and _defined(project, file, left, known) and _leaves(tree, right)
             elif not _defines(tree, inner):
                 return False
         else:
@@ -273,7 +274,7 @@ def _defines(tree, node) -> bool:
     return len(values) == 2 and _literal(tree, values[0]) is not None and _constant(tree, values[1])
 
 
-def _defined(project: Project, file: PhpFile, node) -> bool:
+def _defined(project: Project, file: PhpFile, node, known: dict) -> bool:
     """`defined('APP')`, of a constant that neither PHP nor this file defines."""
     node = _bare(node)
     tree = file.tree
@@ -287,10 +288,12 @@ def _defined(project: Project, file: PhpFile, node) -> bool:
     if not name or _OF_PHP.fullmatch(name.lstrip("\\")):
         return False
     short = re.escape(name.rpartition("\\")[2].encode())
-    if re.search(rb"\bconst\s[^;]*\b" + short + rb"\s*=|\bdefine\s*\(\s*['\"]\\*" + short + rb"['\"]", tree.text):
+    if re.search(rb"\bdefine\s*\(\s*['\"]\\*" + short + rb"['\"]", tree.text) \
+            or re.search(rb"\bconst\b", tree.text) and re.search(rb"\b" + short + rb"\s*=(?!=)", tree.text):
         return False
-    # in a namespace, a function of the project could be meant
-    return not any(b"function defined" in f.tree.text.lower() for f in project.files.values())
+    if _OWN not in known:       # in a namespace, a function of the project could be meant
+        known[_OWN] = any(b"function defined" in f.tree.text.lower() for f in project.files.values())
+    return not known[_OWN]
 
 
 def _leaves(tree, node) -> bool:
@@ -309,14 +312,14 @@ def _leaves(tree, node) -> bool:
         and all(_constant(tree, _value(a)) for a in _arguments(node) if a.type == "argument")
 
 
-def _guard(project: Project, file: PhpFile, node) -> bool:
+def _guard(project: Project, file: PhpFile, node, known: dict) -> bool:
     """`if (!defined('APP')) exit;`, with nothing else in the branch and no other branch."""
     tree = file.tree
     condition = _bare(node.child_by_field_name("condition"))
     body = node.child_by_field_name("body")
     if node.children_by_field_name("alternative") or body is None or condition is None \
             or condition.type != "unary_op_expression" or condition.children[0].type != "!" \
-            or not _defined(project, file, condition.named_children[-1]):
+            or not _defined(project, file, condition.named_children[-1], known):
         return False
     if body.type in ("compound_statement", "colon_block"):
         inside = _inside(body)
@@ -338,6 +341,7 @@ def _only_a_class(file: PhpFile, node) -> bool:
     made = _inside(node)
     if len(made) != 1 or made[0].type != "anonymous_class":
         return False
+    declared = {name.lower() for name in re.findall(rb"\b[Cc][Ll][Aa][Ss][Ss]\s+(\w+)", tree.text)}
     for part, _ in _preorder(made[0]):
         if part.type == "arguments" and part.parent == made[0] and _inside(part) or part.type == "use_declaration":
             return False
@@ -347,7 +351,6 @@ def _only_a_class(file: PhpFile, node) -> bool:
                 return False
         if part.type in ("base_clause", "class_interface_clause"):
             # a parent of this file could have a constructor
-            if any(re.search(rb"\bclass\s+" + re.escape(node_text(tree, c).rpartition("\\")[2].encode()) + rb"\b",
-                             tree.text, re.I) for c in _inside(part)):
+            if any(node_text(tree, c).rpartition("\\")[2].lower().encode() in declared for c in _inside(part)):
                 return False
     return True

@@ -1280,3 +1280,12 @@ def test_a_file_run_before_each_page_takes_the_guard_away(tmp_path):
                              "public/.user.ini": "auto_prepend_file = boot.php\n",
                              "public/boot.php": "<?php\ndefine('APP', 1);\n"})
     assert findings_of(result, "public/p.php")
+
+
+def test_hostile_files_are_judged_in_time(tmp_path):
+    site = {"public/p.php": "<?php\n// " + "const " * 20000 + "\n" + GUARD + WORK,
+            "public/q.php": "<?php\nreturn new class implements " + ", ".join(["I"] * 10000) + " {};\n",
+            "r.php": "<?php\ninclude $x;\n$_SESSION['u']" + " ?? $a" * 3000 + " ?? die();\n"}
+    started = time.monotonic()
+    scan(tmp_path, site)
+    assert time.monotonic() - started < 30

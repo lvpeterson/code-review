@@ -517,7 +517,7 @@ class LoginSeen:
         if key is None:
             key, branch = _asks(tree, condition, False, names) if small else None, other
         if key is None:
-            if self.of_session(tree, condition, holds) \
+            if not out.doubts and self.of_session(tree, condition, holds) \
                     and any(b is not None and self.leaves(b, file, scope, caught)[0] for b in (body, other)):
                 out.doubts.append(line)
             return
@@ -544,7 +544,8 @@ class LoginSeen:
         if condition is None or condition.end_byte - condition.start_byte > 1000 or _never(tree, condition):
             return
         for side, when in sides:
-            if side is None or not self.leaves(side, file, scope, caught)[0]:
+            # a longer one is not read, so that a long chain is not walked again for each of its links
+            if side is None or side.end_byte - side.start_byte > 1000 or not self.leaves(side, file, scope, caught)[0]:
                 continue
             if node.type == "binary_expression" and _operator(tree, node) == "??":
                 key = _session_key(tree, condition, names)
